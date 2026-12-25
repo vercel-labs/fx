@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import http.server
 import json
 import os
 import pathlib
@@ -11,6 +12,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import threading
 import uuid
 from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import Any, TypeVar
@@ -2112,14 +2114,23 @@ def collect_no_merge_functions(
     return paths.no_merge_functions
 
 
+_COLD_RODATA_POPULATED_SESSION_COUNT = 40
+_COLD_RODATA_POPULATED_TUI_RUNS = 2
+_COLD_RODATA_ASK_PROBE_MODEL = "openai/gpt-5"
+
 _COLD_RODATA_CLI_PROBES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("completion-zsh", ("completion", "zsh")),
     ("mcp-help", ("mcp", "--help")),
     ("config-help", ("config", "--help")),
 )
 
+_COLD_RODATA_ERROR_CLI_PROBES: tuple[tuple[str, tuple[str, ...], tuple[int, ...]], ...] = (
+    ("unknown-flag", ("--definitely-unknown-flag",), (2,)),
+)
+
 _COLD_RODATA_POPULATED_CLI_PROBES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("sessions-populated-json", ("sessions", "--json")),
+    ("sessions-populated-paginated", ("sessions", "--json", "--limit", "20")),
     ("sessions-populated-text", ("sessions",)),
     ("status-populated-json", ("status", "--json")),
     ("status-populated-text", ("status",)),
@@ -2128,9 +2139,22 @@ _COLD_RODATA_POPULATED_CLI_PROBES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("mcp-list-populated-text", ("mcp", "list")),
 )
 
+_COLD_RODATA_POPULATED_ERROR_CLI_PROBES: tuple[tuple[str, tuple[str, ...], tuple[int, ...]], ...] = (
+    ("resume-missing", ("--resume", "nonexistent-id-xyz"), (1,)),
+)
+
 _COLD_RODATA_GOOGLE_STATUS_PROBES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("status-google-populated-json", ("status", "--json")),
     ("status-google-populated-text", ("status",)),
+)
+
+_COLD_RODATA_TUI_OFFLINE_ENV: tuple[str, ...] = (
+    "FX_GATEWAY_BASE_URL=http://127.0.0.1:9",
+    "FX_TEST_GATEWAY_MODELS_URL=http://127.0.0.1:9/coding-agent/v1/models",
+    "FX_TEST_GATEWAY_CREDITS_URL=http://127.0.0.1:9/coding-agent/v1/credits",
+    "HTTP_PROXY=http://127.0.0.1:9",
+    "HTTPS_PROXY=http://127.0.0.1:9",
+    "NO_PROXY=127.0.0.1,localhost",
 )
 
 _COLD_RODATA_TUI_PROBES: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -2199,6 +2223,9 @@ def _prepare_google_auth_probe_home(
             "FX_AUTO_UPGRADE": "0",
             "FX_TEST_SKIP_ONBOARDING": "1",
             "NO_COLOR": "1",
+            "HTTP_PROXY": "http://127.0.0.1:9",
+            "HTTPS_PROXY": "http://127.0.0.1:9",
+            "NO_PROXY": "127.0.0.1,localhost",
         }
     )
     return google_env
@@ -2228,7 +2255,7 @@ def _prepare_populated_probe_home(
             "--workspace",
             str(pop_ws),
             "--sessions",
-            "4",
+            str(_COLD_RODATA_POPULATED_SESSION_COUNT),
             "--log-size",
             "4096",
         ),
@@ -2244,6 +2271,7 @@ def _prepare_populated_probe_home(
         pop_fx_dir / "settings.json",
         json.dumps(
             {
+                "auto_upgrade": False,
                 "effort": "high",
                 "model": "anthropic/claude-opus-4.7",
                 "permission_mode": "auto",
@@ -2264,6 +2292,13 @@ def _prepare_populated_probe_home(
         json.dumps(
             {
                 "mcpServers": {
+                    "local_tool": {
+                        "args": ["ok"],
+                        "command": "echo",
+                    },
+                    "remote_docs": {
+                        "url": "http://127.0.0.1:9/mcp",
+                    },
                     "sample-http": {
                         "type": "http",
                         "url": "http://127.0.0.1:9/mcp",
@@ -2282,7 +2317,19 @@ def _prepare_populated_probe_home(
     )
     write_text(
         pop_ws / ".fx.json",
-        json.dumps({"max_agent_steps": 40}, sort_keys=True) + "\n",
+        json.dumps(
+            {
+                "max_agent_steps": 40,
+                "mcpServers": {
+                    "workspace_tool": {
+                        "args": ["ws"],
+                        "command": "echo",
+                    }
+                },
+            },
+            sort_keys=True,
+        )
+        + "\n",
         "cold-rodata populated project config",
     )
     skill_dir = pop_fx_dir / "skills" / "sample-skill"
@@ -2300,9 +2347,335 @@ def _prepare_populated_probe_home(
             "FX_AUTO_UPGRADE": "0",
             "FX_TEST_SKIP_ONBOARDING": "1",
             "NO_COLOR": "1",
+            "HTTP_PROXY": "http://127.0.0.1:9",
+            "HTTPS_PROXY": "http://127.0.0.1:9",
+            "NO_PROXY": "127.0.0.1,localhost",
         }
     )
     return pop_home, pop_ws, populated_env
+
+
+def _sse_payload(events: Sequence[Mapping[str, object]]) -> bytes:
+    body = "".join(f"data: {json.dumps(event, separators=(',', ':'))}\n\n" for event in events)
+    return (body + "data: [DONE]\n\n").encode("utf-8")
+
+
+def _tool_result_count(body: bytes) -> int:
+    try:
+        payload = json.loads(body.decode("utf-8", errors="replace"))
+    except ValueError:
+        return 0
+    prompt = payload.get("prompt")
+    if not isinstance(prompt, list):
+        return 0
+    count = 0
+    for message in prompt:
+        if not isinstance(message, dict) or message.get("role") != "tool":
+            continue
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if isinstance(part, dict) and part.get("type") == "tool-result":
+                count += 1
+    return count
+
+
+def _extract_handle_from_text(text: str) -> str | None:
+    for pattern in (
+        r"<tool_result_handle>([^<]+)</tool_result_handle>",
+        r'"full_output_handle"\s*:\s*"([^"\\]+)"',
+        r'\\"full_output_handle\\"\s*:\s*\\"([^"\\]+)\\"',
+    ):
+        match = re.search(pattern, text)
+        if match:
+            return match.group(1)
+    return None
+
+
+def _extract_tool_result_handle(body: bytes) -> str | None:
+    """Extract a truncated tool-result replay handle from a fake-gateway chat
+    request body, supporting both XML `<tool_result_handle>` and shell JSON
+    `"full_output_handle"` payloads (raw or JSON-escaped)."""
+    raw_text = body.decode("utf-8", errors="replace")
+    try:
+        payload = json.loads(raw_text)
+    except ValueError:
+        payload = None
+    if isinstance(payload, dict):
+        stack: list[object] = [payload]
+        while stack:
+            current = stack.pop()
+            if isinstance(current, dict):
+                direct = current.get("full_output_handle")
+                if isinstance(direct, str) and direct:
+                    return direct
+                stack.extend(current.values())
+            elif isinstance(current, list):
+                stack.extend(current)
+            elif isinstance(current, str):
+                found = _extract_handle_from_text(current)
+                if found:
+                    return found
+    return _extract_handle_from_text(raw_text)
+
+
+def _ask_tool_call_sse(call_id: str, tool_name: str, tool_input: Mapping[str, object]) -> bytes:
+    return _sse_payload(
+        (
+            {
+                "type": "tool-call",
+                "toolCallId": call_id,
+                "toolName": tool_name,
+                "input": dict(tool_input),
+            },
+            {
+                "type": "finish",
+                "finishReason": {"unified": "tool-calls", "raw": "tool-calls"},
+                "usage": {"inputTokens": {"total": 24}, "outputTokens": {"total": 12}},
+            },
+        )
+    )
+
+
+def _ask_final_text_sse(text: str) -> bytes:
+    return _sse_payload(
+        (
+            {"type": "text-delta", "id": "t1", "delta": text},
+            {
+                "type": "finish",
+                "finishReason": {"unified": "stop", "raw": "stop"},
+                "usage": {"inputTokens": {"total": 32}, "outputTokens": {"total": 16}},
+            },
+        )
+    )
+
+
+def _run_ask_cold_rodata_probes(
+    paths: PipelinePaths,
+    *,
+    instrumented_binary: pathlib.Path,
+    probe_dir: pathlib.Path,
+    base_root: pathlib.Path,
+    base_env: Mapping[str, str],
+) -> list[pathlib.Path]:
+    """Run two short loopback fake-gateway `fx ask` probes (file search/edit
+    tools and streaming reasoning + shell output) so cold-rodata guards stay
+    off the headless `fx ask` path in train, distributed, and stale builds."""
+    ask_home = base_root / "ask-probe-home"
+    ask_fx_dir = ask_home / ".fx"
+    ask_ws = base_root / "ask-probe-workspace"
+    make_folder(ask_home, "cold-rodata ask probe home")
+    make_folder(ask_fx_dir, "cold-rodata ask probe profile folder")
+    make_folder(ask_ws, "cold-rodata ask probe workspace")
+    write_text(
+        ask_fx_dir / "settings.json",
+        json.dumps({"sandbox": {"mode": "none"}}, sort_keys=True) + "\n",
+        "cold-rodata ask probe settings",
+    )
+    write_text(ask_ws / ".gitignore", "ignored_dir/\n", "cold-rodata ask probe gitignore")
+    pkg_dir = ask_ws / "packages"
+    make_folder(pkg_dir, "cold-rodata ask probe package folder")
+    sample_file = pkg_dir / "sample.ts"
+    write_text(
+        sample_file,
+        "export const NEEDLE_TOKEN = 41;\nexport const ProbeHit = 'MixedCaseProbe';\n",
+        "cold-rodata ask probe sample file",
+    )
+    emit_script = ask_ws / "emit.sh"
+    write_text(
+        emit_script,
+        "#!/bin/sh\n"
+        "i=0\n"
+        "while [ \"$i\" -lt 1600 ]; do\n"
+        "  printf 'probe_line_%04d: https://example.com/status alpha_beta_gamma_delta_0123456789\\n' \"$i\"\n"
+        "  i=$((i + 1))\n"
+        "done\n"
+        "printf 'PROBE_TAIL=OK\\n'\n",
+        "cold-rodata ask probe shell script",
+    )
+    _set_private_mode(emit_script, 0o755, "cold-rodata ask probe shell script")
+
+    active_mode = ["file-tools"]
+    shell_turn1_seen = [False]
+    read_tool_result_fired = [False]
+
+    def response_for_request(body: bytes) -> bytes:
+        if b'"permission_decision"' in body:
+            return _ask_tool_call_sse(
+                "permission_decision_1",
+                "permission_decision",
+                {"risk": "low", "decision": "clear", "rationale": "probe"},
+            )
+        n = _tool_result_count(body)
+        if active_mode[0] == "file-tools":
+            if n == 0:
+                return _ask_tool_call_sse("c_glob", "glob_files", {"pattern": "**/*.ts"})
+            if n == 1:
+                return _ask_tool_call_sse(
+                    "c_grep",
+                    "grep_files",
+                    {"pattern": "mixedcaseprobe", "case_insensitive": True},
+                )
+            if n == 2:
+                return _ask_tool_call_sse(
+                    "c_read",
+                    "read_file",
+                    {"path": "packages/sample.ts", "start_line": 1, "line_count": 2, "for_edit": True},
+                )
+            if n == 3:
+                return _ask_tool_call_sse(
+                    "c_edit",
+                    "edit_file",
+                    {
+                        "path": "packages/sample.ts",
+                        "old_string": "NEEDLE_TOKEN = 41",
+                        "new_string": "NEEDLE_TOKEN = 42",
+                    },
+                )
+            if n == 4:
+                return _ask_tool_call_sse(
+                    "c_write",
+                    "write_file",
+                    {"path": "packages/summary.ts", "content": "export const SUMMARY = 42;\n"},
+                )
+            if n == 5:
+                return _ask_tool_call_sse(
+                    "c_echo",
+                    "shell",
+                    {"action": "run", "command": "printf 'summary_ok\\n'"},
+                )
+            return _ask_final_text_sse("Updated sample and wrote summary.")
+        if n == 0:
+            return _sse_payload(
+                (
+                    {"type": "reasoning-start", "id": "r1"},
+                    {"type": "reasoning-delta", "id": "r1", "delta": "Checking local probe output."},
+                    {"type": "reasoning-end", "id": "r1"},
+                    {"type": "text-delta", "id": "t0", "delta": "Running shell probe.\n"},
+                    {
+                        "type": "tool-call",
+                        "toolCallId": "c_sh",
+                        "toolName": "shell",
+                        "input": {"action": "run", "command": "sh ./emit.sh"},
+                    },
+                    {
+                        "type": "finish",
+                        "finishReason": {"unified": "tool-calls", "raw": "tool-calls"},
+                        "usage": {"inputTokens": {"total": 24}, "outputTokens": {"total": 12}},
+                    },
+                )
+            )
+        if n == 1:
+            shell_turn1_seen[0] = True
+            handle = _extract_tool_result_handle(body)
+            if handle:
+                read_tool_result_fired[0] = True
+                return _ask_tool_call_sse(
+                    "c_tr",
+                    "read_tool_result",
+                    {"handle": handle, "query": "PROBE_TAIL"},
+                )
+        return _ask_final_text_sse("Shell probe finished.")
+
+    models_body = json.dumps(
+        {"data": [{"id": _COLD_RODATA_ASK_PROBE_MODEL, "type": "language", "tags": ["tool-use"]}]}
+    ).encode("utf-8")
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def do_GET(self) -> None:
+            if self.path.endswith("/models"):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(models_body)))
+                self.end_headers()
+                self.wfile.write(models_body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            body = self.rfile.read(length) if length > 0 else b""
+            if self.path.endswith("/language-model"):
+                payload = response_for_request(body)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    produced_files: list[pathlib.Path] = []
+    try:
+        base_url = f"http://127.0.0.1:{port}"
+        chat_url = f"{base_url}/v4/ai/language-model"
+        ask_env = {
+            **base_env,
+            "HOME": str(ask_home),
+            "FX_HOME": str(ask_home / ".fx"),
+            "FX_DISABLE_KEYCHAIN": "1",
+            "FX_E2E_DISABLE_DOTENV": "1",
+            "AI_GATEWAY_API_KEY": "synthetic-pgso-rodata-probe-key",
+            "FX_GATEWAY_BASE_URL": base_url,
+            "FX_GATEWAY_CHAT_URL": chat_url,
+            "FX_TEST_GATEWAY_CHAT_URL": chat_url,
+            "FX_TEST_GATEWAY_MODELS_URL": f"{base_url}/coding-agent/v1/models",
+            "FX_TEST_GATEWAY_CREDITS_URL": "http://127.0.0.1:9/coding-agent/v1/credits",
+            "HTTP_PROXY": "http://127.0.0.1:9",
+            "HTTPS_PROXY": "http://127.0.0.1:9",
+            "NO_PROXY": "127.0.0.1,localhost",
+            "FX_MODEL": _COLD_RODATA_ASK_PROBE_MODEL,
+        }
+        for tag, mode, argv in (
+            (
+                "ask-file-tools",
+                "file-tools",
+                ("ask", "--json", "Inspect and update packages/sample.ts"),
+            ),
+            (
+                "ask-streaming-shell",
+                "streaming-shell",
+                (
+                    "ask",
+                    "Please run the local emit.sh script and report the final probe status.",
+                ),
+            ),
+        ):
+            active_mode[0] = mode
+            _remove_stale_probe_profiles(probe_dir, tag)
+            pattern = probe_dir / f"{tag}-%m-%p-%c.profraw"
+            run_checked(
+                (str(instrumented_binary), *argv),
+                cwd=ask_ws,
+                env={**ask_env, "LLVM_PROFILE_FILE": str(pattern)},
+                timeout_s=60,
+                log_path=paths.logs / f"cold-rodata-probe-{tag}.json",
+            )
+            if mode == "streaming-shell" and shell_turn1_seen[0] and not read_tool_result_fired[0]:
+                raise PgsoError(
+                    f"cold-rodata probe '{tag}' did not emit a tool result handle for read_tool_result"
+                )
+            produced = _probe_profiles(probe_dir, tag)
+            if not produced:
+                raise PgsoError(
+                    f"cold-rodata probe '{tag}' wrote no non-empty raw profile in {display(str(probe_dir))}"
+                )
+            produced_files.extend(produced)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+    return produced_files
 
 
 def _probe_input_is_file(path: pathlib.Path, what: str) -> bool:
@@ -2410,6 +2783,9 @@ def collect_cold_rodata_exclude_functions(
                 "FX_AUTO_UPGRADE": "0",
                 "FX_TEST_SKIP_ONBOARDING": "1",
                 "NO_COLOR": "1",
+                "HTTP_PROXY": "http://127.0.0.1:9",
+                "HTTPS_PROXY": "http://127.0.0.1:9",
+                "NO_PROXY": "127.0.0.1,localhost",
             }
         )
         for tag, argv in _COLD_RODATA_CLI_PROBES:
@@ -2490,7 +2866,7 @@ def collect_cold_rodata_exclude_functions(
                 "--env",
                 "FX_TEST_SKIP_ONBOARDING=1",
             ]
-            for entry in extra_env:
+            for entry in (*_COLD_RODATA_TUI_OFFLINE_ENV, *extra_env):
                 tui_argv.extend(("--env", entry))
             run_checked(
                 tuple(tui_argv),
@@ -2515,7 +2891,7 @@ def collect_cold_rodata_exclude_functions(
                 "--cwd",
                 str(pop_ws),
                 "--runs",
-                "1",
+                str(_COLD_RODATA_POPULATED_TUI_RUNS),
                 "--warmup",
                 "0",
                 "--window",
@@ -2529,11 +2905,13 @@ def collect_cold_rodata_exclude_functions(
                 "--env",
                 f"FX_HOME={pop_fx_dir}",
                 "--env",
+                "FX_DISABLE_KEYCHAIN=1",
+                "--env",
                 "FX_SOUND=0",
                 "--env",
                 "FX_TEST_SKIP_ONBOARDING=1",
             ]
-            for entry in extra_env:
+            for entry in (*_COLD_RODATA_TUI_OFFLINE_ENV, *extra_env):
                 pop_tui_argv.extend(("--env", entry))
             run_checked(
                 tuple(pop_tui_argv),
@@ -2548,6 +2926,49 @@ def collect_cold_rodata_exclude_functions(
                     f"cold-rodata probe '{tui_tag}' wrote no non-empty raw profile in {display(str(probe_dir))}"
                 )
             raw_files.extend(tui_produced)
+        for tag, argv, allowed_codes in _COLD_RODATA_ERROR_CLI_PROBES:
+            _remove_stale_probe_profiles(probe_dir, tag)
+            pattern = probe_dir / f"{tag}-%m-%p-%c.profraw"
+            run_checked(
+                (str(instrumented_binary), *argv),
+                cwd=paths.root,
+                env={**base_env, "LLVM_PROFILE_FILE": str(pattern)},
+                timeout_s=30,
+                log_path=paths.logs / f"cold-rodata-probe-{tag}.json",
+                allowed_returncodes=allowed_codes,
+            )
+            produced = _probe_profiles(probe_dir, tag)
+            if not produced:
+                raise PgsoError(
+                    f"cold-rodata probe '{tag}' wrote no non-empty raw profile in {display(str(probe_dir))}"
+                )
+            raw_files.extend(produced)
+        for tag, argv, allowed_codes in _COLD_RODATA_POPULATED_ERROR_CLI_PROBES:
+            _remove_stale_probe_profiles(probe_dir, tag)
+            pattern = probe_dir / f"{tag}-%m-%p-%c.profraw"
+            run_checked(
+                (str(instrumented_binary), *argv),
+                cwd=pop_ws,
+                env={**populated_env, "LLVM_PROFILE_FILE": str(pattern)},
+                timeout_s=30,
+                log_path=paths.logs / f"cold-rodata-probe-{tag}.json",
+                allowed_returncodes=allowed_codes,
+            )
+            produced = _probe_profiles(probe_dir, tag)
+            if not produced:
+                raise PgsoError(
+                    f"cold-rodata probe '{tag}' wrote no non-empty raw profile in {display(str(probe_dir))}"
+                )
+            raw_files.extend(produced)
+        raw_files.extend(
+            _run_ask_cold_rodata_probes(
+                paths,
+                instrumented_binary=instrumented_binary,
+                probe_dir=probe_dir,
+                base_root=tmp_root,
+                base_env=base_env,
+            )
+        )
     merged_probe = probe_dir / "probes.profdata"
     run_checked(
         (
