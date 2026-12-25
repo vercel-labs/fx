@@ -206,6 +206,15 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
+      - name: Upload failed fast-verify evidence
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pgso-aarch64-linux-fast-failure-evidence
+          path: ${{ runner.temp }}/fx-pgso-fast-evidence/manifest.json
+          retention-days: 7
+          if-no-files-found: ignore
+
   build-linux-x86_64-fast:
     needs: select
     if: needs.select.outputs.pgso_mode == 'fast'
@@ -285,6 +294,15 @@ jobs:
           path: ${{ runner.temp }}/fx-pgso-fast-evidence
           retention-days: 7
           if-no-files-found: error
+
+      - name: Upload failed fast-verify evidence
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pgso-x86_64-linux-fast-failure-evidence
+          path: ${{ runner.temp }}/fx-pgso-fast-evidence/manifest.json
+          retention-days: 7
+          if-no-files-found: ignore
 
   build-macos-arm64-fast:
     needs: select
@@ -367,6 +385,15 @@ jobs:
           path: ${{ runner.temp }}/fx-pgso-fast-evidence
           retention-days: 7
           if-no-files-found: error
+
+      - name: Upload failed fast-verify evidence
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pgso-aarch64-macos-fast-failure-evidence
+          path: ${{ runner.temp }}/fx-pgso-fast-evidence/manifest.json
+          retention-days: 7
+          if-no-files-found: ignore
 
   # Keep the packaging steps in sync with Release after choosing the source.
   # scripts/tests/test_release_dry_run.py keeps the two the same.

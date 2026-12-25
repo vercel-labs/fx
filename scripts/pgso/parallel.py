@@ -794,7 +794,7 @@ def _verify_measure_output(
     target: str,
     candidate_sha256: str,
 ) -> None:
-    for kind in ("startup", "heavy"):
+    for kind in ("startup", "heavy", "interactive"):
         raw = str(row.get(kind, ""))
         if not raw:
             continue
@@ -842,15 +842,17 @@ def _collect_measurement_proofs(
     proof_dir: pathlib.Path,
     measure_plan: Sequence[Mapping[str, object]],
     root: pathlib.Path,
-) -> tuple[pathlib.Path, pathlib.Path]:
+) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
     parallel_native.remove_owned_dir(proof_dir, root)
     startup_proof = proof_dir / "startup"
     heavy_proof = proof_dir / "heavy"
+    interactive_proof = proof_dir / "interactive"
     make_folder(startup_proof, "startup proof directory")
     make_folder(heavy_proof, "heavy proof directory")
+    make_folder(interactive_proof, "interactive proof directory")
     for row in measure_plan:
         shard_id = str(row["id"])
-        for kind, dst_root in (("startup", startup_proof), ("heavy", heavy_proof)):
+        for kind, dst_root in (("startup", startup_proof), ("heavy", heavy_proof), ("interactive", interactive_proof)):
             parent = measure_dir / shard_id / kind
             if not checked_is_dir(parent):
                 continue
@@ -860,7 +862,7 @@ def _collect_measurement_proofs(
                     dst = dst_root / shard_id / entry.name
                     make_folder(dst, f"proof directory {shard_id}/{entry.name}")
                     copy_file(manifest, dst / "manifest.json", "measurement manifest", "proof manifest")
-    return startup_proof, heavy_proof
+    return startup_proof, heavy_proof, interactive_proof
 
 
 def _ensure_output_root(output_dir: pathlib.Path, *, retry: bool) -> pathlib.Path:
@@ -1374,6 +1376,8 @@ def _run_measure(
                 str(row.get("startup", "")),
                 "--heavy",
                 str(row.get("heavy", "")),
+                "--interactive",
+                str(row.get("interactive", "")),
                 "--output-dir",
                 str(shard_out),
             ),
@@ -1416,7 +1420,7 @@ def _run_aggregate(
 ) -> tuple[pathlib.Path, pathlib.Path, str, float]:
     agg_dir = output_dir / "aggregate"
     t0 = time.monotonic()
-    startup_proof, heavy_proof = _collect_measurement_proofs(
+    startup_proof, heavy_proof, interactive_proof = _collect_measurement_proofs(
         measure_dir=measure_dir,
         proof_dir=output_dir / "proof",
         measure_plan=measure_plan,
@@ -1436,6 +1440,8 @@ def _run_aggregate(
             str(startup_proof),
             "--heavy-dir",
             str(heavy_proof),
+            "--interactive-dir",
+            str(interactive_proof),
             "--output-dir",
             str(agg_dir),
         ),
