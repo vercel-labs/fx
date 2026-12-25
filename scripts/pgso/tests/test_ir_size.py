@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 from scripts.pgso.pipeline import _require_bitcode_header
@@ -3038,6 +3039,40 @@ class CompactErrorNameTests(LlvmCase):
         # 5 + 'F' (70) + len("BarBaz") (6) = 81.
         self.assertEqual(81, self.exit_code(source))
         self.assertEqual(81, self.exit_code(output))
+
+    def test_many_reads_in_one_block_stays_linear(self) -> None:
+        count = 5000
+        lines = [
+            "define internal i64 @many(i64 %e) {\n",
+            "entry:\n",
+        ]
+        prev = "0"
+        for i in range(count):
+            lines.append(
+                f"  %g{i} = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+                f"  %p{i} = load ptr, ptr %g{i}, align 8\n"
+                f"  %la{i} = getelementptr inbounds nuw i8, ptr %g{i}, i64 8\n"
+                f"  %l{i} = load i64, ptr %la{i}, align 8\n"
+                f"  %nz{i} = icmp ne ptr %p{i}, null\n"
+                f"  %z{i} = zext i1 %nz{i} to i64\n"
+                f"  %s{i} = add i64 %l{i}, %z{i}\n"
+                f"  %acc{i} = add i64 {prev}, %s{i}\n"
+            )
+            prev = f"%acc{i}"
+        lines.append(f"  ret i64 {prev}\n}}\n")
+        source = self.assemble("many_one_block", ERROR_NAMES + "".join(lines))
+        started = time.monotonic()
+        result, output = self.run_pass("compact-error-names", source)
+        elapsed = time.monotonic() - started
+        self.assertEqual(0, result.returncode, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(count, summary["rewritten_reads"])
+        self.assertLess(
+            elapsed,
+            5.0,
+            f"compact-error-names took {elapsed:.3f}s for {count} reads in one block (expected linear <5s)",
+        )
+        subprocess.run([str(LLVM_BIN / "opt"), "-passes=verify", "-disable-output", str(output)], check=True)
 
 
 @unittest.skipUnless(AVAILABLE, "pinned LLVM 22 with libLLVM is not installed")

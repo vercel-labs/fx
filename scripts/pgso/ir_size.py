@@ -1912,16 +1912,40 @@ def _entry_reads(
     )
 
 
-def _earliest_in_block(llvm: Llvm, block, targets: set):
-    inst = llvm.FirstInstruction(block)
-    while inst:
-        if inst in targets:
-            return inst
-        inst = llvm.NextInstruction(inst)
-    raise _Skip("error name entry used other than by reading it")
+def _earliest_in_block(
+    llvm: Llvm,
+    block,
+    targets: set,
+    block_orders: dict[int, dict[int, int]] | None = None,
+):
+    if len(targets) == 1:
+        return next(iter(targets))
+    if not targets:
+        raise _Skip("error name entry used other than by reading it")
+    order = block_orders.get(block) if block_orders is not None else None
+    if order is None:
+        order = {}
+        pos = 0
+        inst = llvm.FirstInstruction(block)
+        while inst:
+            order[inst] = pos
+            pos += 1
+            inst = llvm.NextInstruction(inst)
+        if block_orders is not None:
+            block_orders[block] = order
+    try:
+        return min(targets, key=order.__getitem__)
+    except KeyError as error:
+        raise _Skip("error name entry used other than by reading it") from error
 
 
-def _select_plan(llvm: Llvm, gep, entry_selects: list, length_selects: list):
+def _select_plan(
+    llvm: Llvm,
+    gep,
+    entry_selects: list,
+    length_selects: list,
+    block_orders: dict[int, dict[int, int]] | None = None,
+):
     """For selects reading an error-name entry (and/or its +8 length field),
     verifies they all sit in one block under one (condition, polarity) and
     returns `(earliest_select, condition, picks_table_on_true)`."""
@@ -1938,7 +1962,7 @@ def _select_plan(llvm: Llvm, gep, entry_selects: list, length_selects: list):
         if c != cond or pt != picks_true or llvm.InstParent(sel) != block:
             raise _Skip("error name entry used other than by reading it")
         select_set.add(sel)
-    return _earliest_in_block(llvm, block, select_set), cond, picks_true
+    return _earliest_in_block(llvm, block, select_set, block_orders), cond, picks_true
 
 
 def _error_name_function(llvm: Llvm, ctx, mod, names: list[bytes]):
@@ -2350,6 +2374,7 @@ def compact_error_names(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) 
             auto_roots["crash"] | auto_roots["signal"] | auto_roots["fork"] | auto_roots["inflate"]
         )
         plans, phis = [], {}
+        block_orders: dict[int, dict[int, int]] = {}
         for user in _users(llvm, table):
             if llvm.IsAConstantExpr(user) and not _users(llvm, user):
                 continue
@@ -2374,7 +2399,7 @@ def compact_error_names(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) 
                 raise _Skip("unexpected error name index")
             try:
                 reads = _entry_reads(llvm, user, allow_phi=True, allow_select=True)
-                sel_plan = _select_plan(llvm, user, reads[5], reads[6])
+                sel_plan = _select_plan(llvm, user, reads[5], reads[6], block_orders)
                 if sel_plan is not None and any(reads[i] for i in (0, 1, 3, 4, 7, 8)):
                     raise _Skip("error name entry used other than by reading it")
                 for lphi, _ in reads[7]:
@@ -2490,7 +2515,7 @@ def compact_error_names(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) 
                 blocks.setdefault(llvm.InstParent(passing), ([], [], [], []))[3].append((passing, lf))
             for block, (b_names, b_lengths, b_calls, b_lcalls) in blocks.items():
                 targets = set(b_names) | set(b_lengths) | set(b_calls) | {p for p, _ in b_lcalls}
-                llvm.PositionBefore(builder, _earliest_in_block(llvm, block, targets))
+                llvm.PositionBefore(builder, _earliest_in_block(llvm, block, targets, block_orders))
                 call = llvm.BuildCall2(builder, fn_type, fn, (P * 1)(index), 1, b"")
                 name = llvm.BuildExtractValue(builder, call, 0, b"") if (b_names or b_calls or b_lcalls) else None
                 length = llvm.BuildExtractValue(builder, call, 1, b"") if (b_lengths or b_calls or b_lcalls) else None
