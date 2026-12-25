@@ -1,7 +1,8 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { processAlive } from "./process-alive";
 import { execFileSync } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -9,12 +10,20 @@ import {
   readdirSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import { FX_BIN, runFx } from "../evals/eval-helpers";
+import {
+  cleanupIsolatedTestHome,
+  createIsolatedTestHome,
+  FX_BIN,
+  runFx,
+  runTeardown,
+} from "../evals/eval-helpers";
+import { ignoresFileModes } from "./file-modes";
 import { rootSessionIds } from "./saved-sessions";
-import { parseToolResultJson } from "./tool-result-json";
+import { contentText, parseToolResultJson, stripCarriedContextNotes } from "./tool-result-json";
 import {
   buildChannel,
   FAKE_GATEWAY_MODEL,
@@ -1862,3 +1871,599 @@ test.skipIf(!tmuxAvailable())(
   },
   TIMEOUT * 2,
 );
+
+describe("shell pre-launch failure errors", () => {
+  const NOT_DIR_RE = /NotDir|not a directory|ENOTDIR/i;
+  const ACCESS_DENIED_RE = /AccessDenied|access denied|permission denied|EACCES|EPERM/i;
+  const NOT_FOUND_RE = /FileNotFound|no such file|ENOENT/i;
+  const SCOPED_RULES_DEFER_MARKER = "Scoped project instructions were added before execution";
+
+  type IsolatedShellEnv = {
+    home: string;
+    workspace: string;
+    tracePath: string;
+  };
+
+  type ToolOutcome = {
+    raw: string;
+    stripped: string;
+    parsed: Record<string, unknown> | null;
+    status: string | undefined;
+    commandResult: Record<string, unknown> | undefined;
+    returnedRunning: boolean;
+  };
+
+  function isJsonRecord(value: unknown): value is Record<string, unknown> {
+    return value !== null && typeof value === "object" && !Array.isArray(value);
+  }
+
+  function tryParseJsonObject(text: string): Record<string, unknown> | null {
+    if (!text.startsWith("{")) return null;
+    try {
+      const parsed: unknown = JSON.parse(text);
+      return isJsonRecord(parsed) ? parsed : null;
+    } catch (error) {
+      if (error instanceof SyntaxError) return null;
+      throw error;
+    }
+  }
+
+  function mulberry32(seed: number): () => number {
+    let state = seed >>> 0;
+    return () => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function createIsolatedShellEnv(permissionMode: "yolo" | "auto" = "yolo"): IsolatedShellEnv {
+    const home = realpathSync(createIsolatedTestHome());
+    const fxHome = join(home, ".fx");
+    const workspace = join(home, "workspace");
+    const tracePath = join(home, "trace.log");
+    mkdirSync(fxHome, { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(
+      join(fxHome, "settings.json"),
+      `${JSON.stringify({
+        permission_mode: permissionMode,
+        sandbox: "os",
+        yolo_acknowledged: true,
+        permission: {},
+      })}\n`,
+    );
+    return { home, workspace, tracePath };
+  }
+
+  function isolatedAskEnv(
+    env: IsolatedShellEnv,
+    gateway: ReturnType<typeof startDynamicFakeGateway>,
+    permissionMode: "yolo" | "auto" = "yolo",
+    extra: Record<string, string | undefined> = {},
+  ): Record<string, string | undefined> {
+    return {
+      HOME: env.home,
+      FX_HOME: join(env.home, ".fx"),
+      SHELL: terminalFixtureShell(),
+      AI_GATEWAY_API_KEY: "fake-shell-tool-key",
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_TEST_SKIP_ONBOARDING: "1",
+      FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0",
+      FX_PERMISSION_MODE: permissionMode,
+      FX_MODEL: FAKE_GATEWAY_MODEL,
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GEMINI_BASE_URL: "http://127.0.0.1:9",
+      FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/v1/models`,
+      FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/coding-agent/v1/credits",
+      FX_TRACE_LOG: env.tracePath,
+      FX_TRACE_SCOPES: "shell,terminal,terminal_client,terminal_host,tool",
+      ...extra,
+    };
+  }
+
+  function readToolOutputText(requestBody: string, callId: string): string {
+    const parsed = JSON.parse(requestBody) as {
+      prompt?: Array<{ role?: string; content?: Array<Record<string, unknown>> }>;
+    };
+    for (const message of parsed.prompt ?? []) {
+      if (message.role !== "tool" || !Array.isArray(message.content)) continue;
+      for (const part of message.content) {
+        if ((part.toolCallId ?? part.tool_call_id) === callId) {
+          return contentText(part.output);
+        }
+      }
+    }
+    throw new Error(`missing tool output for ${callId}`);
+  }
+
+  function restoreModes(paths: readonly { path: string; mode: number }[]): void {
+    for (let i = paths.length - 1; i >= 0; i -= 1) {
+      const entry = paths[i]!;
+      if (existsSync(entry.path)) chmodSync(entry.path, entry.mode);
+    }
+  }
+
+  function expectPrelaunchError(outcome: ToolOutcome, osReason: RegExp, label: string): void {
+    expect(outcome.stripped.length, `${label}: empty tool output`).toBeGreaterThan(0);
+    expect(outcome.returnedRunning, `${label}: must fail before returning state=running: ${outcome.stripped}`).toBe(
+      false,
+    );
+    expect(
+      outcome.stripped,
+      `${label}: termination_indeterminate must be omitted: ${outcome.stripped}`,
+    ).not.toContain("termination_indeterminate");
+    expect(
+      outcome.stripped,
+      `${label}: must not report indeterminate execution: ${outcome.stripped}`,
+    ).not.toContain("Execution status is indeterminate");
+    expect(outcome.stripped, `${label}: missing OS reason in ${outcome.stripped}`).toMatch(osReason);
+    if (outcome.parsed !== null) {
+      expect(outcome.parsed.state, `${label}: state must not be lost`).not.toBe("lost");
+      expect(outcome.parsed.state, `${label}: state must not be running`).not.toBe("running");
+      expect(outcome.parsed.state, `${label}: state must not be completed`).not.toBe("completed");
+      expect(Object.hasOwn(outcome.parsed, "termination_indeterminate")).toBe(false);
+    }
+    expect(outcome.status, `${label}: call status must not be success`).not.toBe("success");
+    if (outcome.commandResult !== undefined) {
+      expect(Object.hasOwn(outcome.commandResult, "termination_indeterminate")).toBe(false);
+    }
+  }
+
+  async function runShellSequence(
+    env: IsolatedShellEnv,
+    requests: readonly { label: string; input: Record<string, unknown>; followUp?: "interact" | "stop" }[],
+    options: { permissionMode?: "yolo" | "auto"; maxSteps?: number; timeoutMs?: number } = {},
+  ): Promise<ToolOutcome[]> {
+    const mode = options.permissionMode ?? "yolo";
+    const outcomes: Array<Omit<ToolOutcome, "status" | "commandResult">> = [];
+    let reqIndex = 0;
+    let callSeq = 0;
+    let lastCallId = "";
+    let retriedScopedDefer = false;
+    let followUpPolls = 0;
+    let returnedRunning = false;
+    const finalCallIdByIndex: string[] = [];
+
+    const gateway = startDynamicFakeGateway((body) => {
+      if (lastCallId.length > 0) {
+        const raw = readToolOutputText(body, lastCallId);
+        const stripped = stripCarriedContextNotes(raw).trim();
+        const currentReq = requests[reqIndex - 1]!;
+        if (stripped.includes(SCOPED_RULES_DEFER_MARKER) && !retriedScopedDefer) {
+          retriedScopedDefer = true;
+          callSeq += 1;
+          lastCallId = `shell_retry_${callSeq}`;
+          finalCallIdByIndex[reqIndex - 1] = lastCallId;
+          return fakeGatewayToolCall(lastCallId, "shell", currentReq.input);
+        }
+        const parsed = tryParseJsonObject(stripped);
+        const runningSessionId =
+          parsed !== null && parsed.state === "running" && typeof parsed.session_id === "string"
+            ? parsed.session_id
+            : "";
+        if (runningSessionId.length > 0) returnedRunning = true;
+        if (currentReq.followUp !== undefined && runningSessionId.length > 0 && followUpPolls < 4) {
+          followUpPolls += 1;
+          callSeq += 1;
+          lastCallId = `shell_follow_${callSeq}`;
+          finalCallIdByIndex[reqIndex - 1] = lastCallId;
+          const action = followUpPolls === 1 ? currentReq.followUp : "interact";
+          return fakeGatewayToolCall(
+            lastCallId,
+            "shell",
+            action === "stop"
+              ? { action: "stop", session_id: runningSessionId, force: false }
+              : { action: "interact", session_id: runningSessionId, yield_time_ms: 3_000 },
+          );
+        }
+        outcomes.push({ raw, stripped, parsed, returnedRunning });
+      }
+      if (reqIndex < requests.length) {
+        retriedScopedDefer = false;
+        followUpPolls = 0;
+        returnedRunning = false;
+        callSeq += 1;
+        lastCallId = `shell_req_${callSeq}`;
+        finalCallIdByIndex[reqIndex] = lastCallId;
+        const input = requests[reqIndex]!.input;
+        reqIndex += 1;
+        return fakeGatewayToolCall(lastCallId, "shell", input);
+      }
+      return fakeGatewayFinalText("SEQUENCE_DONE");
+    });
+
+    try {
+      const result = await runFx(["ask", "--json", "Run the shell sequence."], {
+        cwd: env.workspace,
+        env: isolatedAskEnv(env, gateway, mode, {
+          FX_MAX_AGENT_STEPS: String(options.maxSteps ?? requests.length * 4 + 4),
+        }),
+        timeoutMs: options.timeoutMs ?? TIMEOUT,
+      });
+      expect(result.code, `fx ask failed: ${result.stderr}`).toBe(0);
+      const report = JSON.parse(result.stdout) as {
+        tool_calls?: Array<{ call_id?: string; status?: string; command_result?: Record<string, unknown> }>;
+      };
+      const byId = new Map((report.tool_calls ?? []).map((call) => [call.call_id, call]));
+      expect(outcomes).toHaveLength(requests.length);
+      return outcomes.map((outcome, index) => {
+        const record = byId.get(finalCallIdByIndex[index]);
+        return { ...outcome, status: record?.status, commandResult: record?.command_result };
+      });
+    } finally {
+      gateway.stop();
+    }
+  }
+
+  test("valid cwd and nonexistent cwd guards hold for non-TTY and TTY runs", async () => {
+    const env = createIsolatedShellEnv("yolo");
+    let bodyFailed = false;
+    try {
+      const subDir = join(env.workspace, "valid-sub");
+      mkdirSync(subDir);
+      const outcomes = await runShellSequence(env, [
+        { label: "non-tty valid", input: { action: "run", command: "echo PLAIN_OK", cwd: "valid-sub", tty: false, profile: "clean" } },
+        { label: "tty valid", input: { action: "run", command: "echo TTY_OK", cwd: "valid-sub", tty: true, profile: "clean" } },
+        { label: "non-tty missing", input: { action: "run", command: "pwd", cwd: "no-such-dir", tty: false, profile: "clean" } },
+        { label: "tty missing", input: { action: "run", command: "pwd", cwd: "no-such-dir", tty: true, profile: "clean" } },
+      ]);
+      expect(outcomes[0]!.parsed).toMatchObject({ state: "completed", exit_code: 0 });
+      expect(outcomes[0]!.stripped).toContain("PLAIN_OK");
+      expect(outcomes[0]!.stripped).not.toContain("termination_indeterminate");
+      expect(outcomes[1]!.parsed).toMatchObject({ state: "completed", exit_code: 0, backend: "tty" });
+      expect(outcomes[1]!.stripped).toContain("TTY_OK");
+      expect(outcomes[1]!.stripped).not.toContain("termination_indeterminate");
+      expect(outcomes[2]!.stripped).toContain("shell run cwd is invalid: FileNotFound");
+      expect(outcomes[3]!.stripped).toContain("shell run cwd is invalid: FileNotFound");
+      expectPrelaunchError(outcomes[2]!, NOT_FOUND_RE, "non-tty missing cwd");
+      expectPrelaunchError(outcomes[3]!, NOT_FOUND_RE, "tty missing cwd");
+    } catch (error) {
+      bodyFailed = true;
+      throw error;
+    } finally {
+      await runTeardown([["remove home", () => cleanupIsolatedTestHome(env.home)]], bodyFailed);
+    }
+  }, TIMEOUT);
+
+  test("non-TTY regular-file cwd returns NotDir immediately across yolo, auto, and yield_time_ms 0", async () => {
+    const yoloEnv = createIsolatedShellEnv("yolo");
+    const autoEnv = createIsolatedShellEnv("auto");
+    let bodyFailed = false;
+    try {
+      writeFileSync(join(yoloEnv.workspace, "plain-file"), "not a directory\n");
+      const marker = join(yoloEnv.workspace, "must-not-exist");
+      const yoloOutcomes = await runShellSequence(yoloEnv, [
+        {
+          label: "yolo regfile",
+          input: { action: "run", command: `touch ${shellQuote(marker)}`, cwd: "plain-file", tty: false, profile: "clean" },
+        },
+        {
+          label: "yolo regfile yield=0",
+          input: {
+            action: "run",
+            command: `touch ${shellQuote(marker)}`,
+            cwd: "plain-file",
+            tty: false,
+            profile: "clean",
+            yield_time_ms: 0,
+          },
+          followUp: "interact",
+        },
+      ]);
+      expect(existsSync(marker)).toBe(false);
+      expectPrelaunchError(yoloOutcomes[0]!, NOT_DIR_RE, "yolo non-tty regfile cwd");
+      expectPrelaunchError(yoloOutcomes[1]!, NOT_DIR_RE, "yolo non-tty regfile cwd yield=0");
+
+      writeFileSync(join(autoEnv.workspace, "plain-file"), "not a directory\n");
+      const autoOutcomes = await runShellSequence(
+        autoEnv,
+        [{ label: "auto regfile", input: { action: "run", command: "ls", cwd: "plain-file", tty: false, profile: "clean" } }],
+        { permissionMode: "auto" },
+      );
+      expectPrelaunchError(autoOutcomes[0]!, NOT_DIR_RE, "auto non-tty regfile cwd");
+    } catch (error) {
+      bodyFailed = true;
+      throw error;
+    } finally {
+      await runTeardown(
+        [
+          ["remove yolo home", () => cleanupIsolatedTestHome(yoloEnv.home)],
+          ["remove auto home", () => cleanupIsolatedTestHome(autoEnv.home)],
+        ],
+        bodyFailed,
+      );
+    }
+  }, TIMEOUT);
+
+  test.skipIf(ignoresFileModes())(
+    "non-TTY unsearchable cwd (0000 and 0444) returns AccessDenied while execute-only (0111) still runs",
+    async () => {
+      const env = createIsolatedShellEnv("yolo");
+      const locked: Array<{ path: string; mode: number }> = [];
+      let bodyFailed = false;
+      try {
+        const marker = join(env.workspace, "must-not-exist");
+        for (const [name, mode] of [
+          ["locked-000", 0o000],
+          ["locked-444", 0o444],
+          ["exec-111", 0o111],
+        ] as const) {
+          const full = join(env.workspace, name);
+          mkdirSync(full, { mode: 0o755 });
+          locked.push({ path: full, mode: 0o755 });
+          chmodSync(full, mode);
+        }
+        const outcomes = await runShellSequence(env, [
+          {
+            label: "non-tty 000",
+            input: { action: "run", command: `touch ${shellQuote(marker)}`, cwd: "locked-000", tty: false, profile: "clean" },
+          },
+          {
+            label: "non-tty 000 yield=0",
+            input: {
+              action: "run",
+              command: `touch ${shellQuote(marker)}`,
+              cwd: "locked-000",
+              tty: false,
+              profile: "clean",
+              yield_time_ms: 0,
+            },
+            followUp: "interact",
+          },
+          {
+            label: "non-tty 444",
+            input: { action: "run", command: `touch ${shellQuote(marker)}`, cwd: "locked-444", tty: false, profile: "clean" },
+          },
+          {
+            label: "non-tty 111",
+            input: { action: "run", command: "echo EXEC_ONLY_OK", cwd: "exec-111", tty: false, profile: "clean" },
+          },
+        ]);
+        expect(existsSync(marker)).toBe(false);
+        expectPrelaunchError(outcomes[0]!, ACCESS_DENIED_RE, "non-tty chmod 000 cwd");
+        expectPrelaunchError(outcomes[1]!, ACCESS_DENIED_RE, "non-tty chmod 000 cwd yield=0");
+        expectPrelaunchError(outcomes[2]!, ACCESS_DENIED_RE, "non-tty chmod 444 cwd");
+        expect(outcomes[3]!.parsed).toMatchObject({ state: "completed", exit_code: 0 });
+        expect(outcomes[3]!.stripped).toContain("EXEC_ONLY_OK");
+      } catch (error) {
+        bodyFailed = true;
+        throw error;
+      } finally {
+        await runTeardown(
+          [
+            ["restore modes", () => restoreModes(locked)],
+            ["remove home", () => cleanupIsolatedTestHome(env.home)],
+          ],
+          bodyFailed,
+        );
+      }
+    },
+    TIMEOUT,
+  );
+
+  test("symlink cwd targets resolve cleanly for non-TTY and TTY runs", async () => {
+    const env = createIsolatedShellEnv("yolo");
+    let bodyFailed = false;
+    try {
+      const targetDir = join(env.workspace, "real-dir");
+      const targetFile = join(env.workspace, "real-file");
+      mkdirSync(targetDir);
+      writeFileSync(targetFile, "file\n");
+      symlinkSync(targetDir, join(env.workspace, "link-dir"));
+      symlinkSync(targetFile, join(env.workspace, "link-file"));
+      symlinkSync(join(env.workspace, "missing-target"), join(env.workspace, "link-dangling"));
+      const marker = join(env.workspace, "must-not-exist");
+
+      const outcomes = await runShellSequence(env, [
+        { label: "non-tty link-dir", input: { action: "run", command: "echo LINK_DIR_OK", cwd: "link-dir", tty: false, profile: "clean" } },
+        { label: "non-tty link-file", input: { action: "run", command: `touch ${shellQuote(marker)}`, cwd: "link-file", tty: false, profile: "clean" } },
+        { label: "non-tty link-dangling", input: { action: "run", command: `touch ${shellQuote(marker)}`, cwd: "link-dangling", tty: false, profile: "clean" } },
+        { label: "tty link-dir", input: { action: "run", command: "echo TTY_LINK_DIR_OK", cwd: "link-dir", tty: true, profile: "clean" } },
+        { label: "tty link-file", input: { action: "run", command: `touch ${shellQuote(marker)}`, cwd: "link-file", tty: true, profile: "clean" } },
+        { label: "tty link-dangling", input: { action: "run", command: `touch ${shellQuote(marker)}`, cwd: "link-dangling", tty: true, profile: "clean" } },
+      ]);
+      expect(existsSync(marker)).toBe(false);
+      expect(outcomes[0]!.parsed).toMatchObject({ state: "completed", exit_code: 0 });
+      expect(outcomes[0]!.stripped).toContain("LINK_DIR_OK");
+      expectPrelaunchError(outcomes[1]!, NOT_DIR_RE, "non-tty symlink-to-file cwd");
+      expectPrelaunchError(outcomes[2]!, NOT_FOUND_RE, "non-tty dangling symlink cwd");
+      expect(outcomes[3]!.parsed).toMatchObject({ state: "completed", exit_code: 0, backend: "tty" });
+      expect(outcomes[3]!.stripped).toContain("TTY_LINK_DIR_OK");
+      expectPrelaunchError(outcomes[4]!, NOT_DIR_RE, "tty symlink-to-file cwd");
+      expectPrelaunchError(outcomes[5]!, NOT_FOUND_RE, "tty dangling symlink cwd");
+    } catch (error) {
+      bodyFailed = true;
+      throw error;
+    } finally {
+      await runTeardown([["remove home", () => cleanupIsolatedTestHome(env.home)]], bodyFailed);
+    }
+  }, TIMEOUT);
+
+  test("TTY regular-file and unsearchable cwd are rejected before launch", async () => {
+    const env = createIsolatedShellEnv("yolo");
+    const locked: Array<{ path: string; mode: number }> = [];
+    let bodyFailed = false;
+    try {
+      writeFileSync(join(env.workspace, "not-a-dir"), "file\n");
+      const marker = join(env.workspace, "must-not-exist");
+      const cases: Array<{ label: string; input: Record<string, unknown>; reason: RegExp }> = [
+        {
+          label: "tty regfile cwd",
+          input: { action: "run", command: `touch ${shellQuote(marker)}`, cwd: "not-a-dir", tty: true, profile: "clean" },
+          reason: NOT_DIR_RE,
+        },
+      ];
+      if (!ignoresFileModes()) {
+        const lockedDir = join(env.workspace, "locked-tty-dir");
+        mkdirSync(lockedDir, { mode: 0o755 });
+        locked.push({ path: lockedDir, mode: 0o755 });
+        chmodSync(lockedDir, 0o000);
+        cases.push({
+          label: "tty chmod 000 cwd",
+          input: { action: "run", command: `touch ${shellQuote(marker)}`, cwd: "locked-tty-dir", tty: true, profile: "clean" },
+          reason: ACCESS_DENIED_RE,
+        });
+      }
+      const outcomes = await runShellSequence(env, cases);
+      expect(existsSync(marker)).toBe(false);
+      for (let i = 0; i < cases.length; i += 1) {
+        expectPrelaunchError(outcomes[i]!, cases[i]!.reason, cases[i]!.label);
+      }
+    } catch (error) {
+      bodyFailed = true;
+      throw error;
+    } finally {
+      await runTeardown(
+        [
+          ["restore modes", () => restoreModes(locked)],
+          ["remove home", () => cleanupIsolatedTestHome(env.home)],
+        ],
+        bodyFailed,
+      );
+    }
+  }, TIMEOUT);
+
+  test("deterministic fixed-seed fuzz of shell cwd paths across non-TTY and TTY", async () => {
+    const seed = 0x5eedb722;
+    const next = mulberry32(seed);
+    const env = createIsolatedShellEnv("yolo");
+    const locked: Array<{ path: string; mode: number }> = [];
+    const violations: string[] = [];
+    let bodyFailed = false;
+    try {
+      const kinds = !ignoresFileModes()
+        ? (["valid", "regfile", "chmod000", "chmod444", "link_file", "link_dangling", "missing", "link_dir"] as const)
+        : (["valid", "regfile", "link_file", "link_dangling", "missing", "link_dir"] as const);
+      const marker = join(env.workspace, "fuzz-must-not-exist");
+      const cases: Array<{
+        label: string;
+        ok: boolean;
+        followUp?: "interact" | "stop";
+        reason?: RegExp;
+        input: Record<string, unknown>;
+      }> = [];
+
+      const trials = 16;
+      for (let i = 0; i < trials; i += 1) {
+        const tty = next() < 0.5;
+        const kind = kinds[Math.floor(next() * kinds.length)]!;
+        const yieldZero = !tty && next() < 0.5;
+        const ok = kind === "valid" || kind === "link_dir";
+        const yieldExtra = yieldZero ? { yield_time_ms: 0 } : {};
+        const followUp: "interact" | "stop" | undefined = yieldZero ? "interact" : undefined;
+        const label = `seed=${seed.toString(16)} trial=${i} tty=${tty} yield0=${yieldZero} kind=${kind}`;
+        if (kind === "valid") {
+          const name = `ok-${i}`;
+          mkdirSync(join(env.workspace, name));
+          cases.push({
+            label,
+            ok: true,
+            followUp,
+            input: { action: "run", command: `echo FUZZ_OK_${i}`, cwd: name, tty, profile: "clean", ...yieldExtra },
+          });
+        } else if (kind === "link_dir") {
+          const target = join(env.workspace, `target-dir-${i}`);
+          const name = `ld-${i}`;
+          mkdirSync(target);
+          symlinkSync(target, join(env.workspace, name));
+          cases.push({
+            label,
+            ok: true,
+            followUp,
+            input: { action: "run", command: `echo FUZZ_OK_${i}`, cwd: name, tty, profile: "clean", ...yieldExtra },
+          });
+        } else if (kind === "regfile") {
+          const name = `rf-${i}`;
+          writeFileSync(join(env.workspace, name), "x\n");
+          cases.push({
+            label,
+            ok: false,
+            followUp,
+            reason: NOT_DIR_RE,
+            input: { action: "run", command: `touch ${shellQuote(marker)}`, cwd: name, tty, profile: "clean", ...yieldExtra },
+          });
+        } else if (kind === "link_file") {
+          const target = join(env.workspace, `target-file-${i}`);
+          const name = `lf-${i}`;
+          writeFileSync(target, "x\n");
+          symlinkSync(target, join(env.workspace, name));
+          cases.push({
+            label,
+            ok: false,
+            followUp,
+            reason: NOT_DIR_RE,
+            input: { action: "run", command: `touch ${shellQuote(marker)}`, cwd: name, tty, profile: "clean", ...yieldExtra },
+          });
+        } else if (kind === "link_dangling") {
+          const name = `lx-${i}`;
+          symlinkSync(join(env.workspace, `absent-target-${i}`), join(env.workspace, name));
+          cases.push({
+            label,
+            ok: false,
+            followUp,
+            reason: NOT_FOUND_RE,
+            input: { action: "run", command: `touch ${shellQuote(marker)}`, cwd: name, tty, profile: "clean", ...yieldExtra },
+          });
+        } else if (kind === "chmod000" || kind === "chmod444") {
+          const name = `locked-${i}`;
+          const full = join(env.workspace, name);
+          mkdirSync(full, { mode: 0o755 });
+          locked.push({ path: full, mode: 0o755 });
+          chmodSync(full, kind === "chmod000" ? 0o000 : 0o444);
+          cases.push({
+            label,
+            ok: false,
+            followUp,
+            reason: ACCESS_DENIED_RE,
+            input: { action: "run", command: `touch ${shellQuote(marker)}`, cwd: name, tty, profile: "clean", ...yieldExtra },
+          });
+        } else {
+          cases.push({
+            label,
+            ok: false,
+            followUp,
+            reason: NOT_FOUND_RE,
+            input: { action: "run", command: `touch ${shellQuote(marker)}`, cwd: `absent-${i}`, tty, profile: "clean", ...yieldExtra },
+          });
+        }
+        expect(ok).toBe(cases[cases.length - 1]!.ok);
+      }
+
+      const outcomes = await runShellSequence(env, cases, { maxSteps: trials * 5 + 4, timeoutMs: 60_000 });
+      if (existsSync(marker)) violations.push("invalid cwd created sentinel marker file");
+      for (let i = 0; i < cases.length; i += 1) {
+        const entry = cases[i]!;
+        const outcome = outcomes[i]!;
+        try {
+          if (entry.ok) {
+            expect(outcome.parsed, `${entry.label}: expected JSON result`).toMatchObject({ state: "completed", exit_code: 0 });
+            expect(outcome.stripped).not.toContain("termination_indeterminate");
+          } else {
+            expectPrelaunchError(outcome, entry.reason!, entry.label);
+          }
+        } catch (error) {
+          violations.push(error instanceof Error ? error.message : String(error));
+        }
+      }
+    } catch (error) {
+      bodyFailed = true;
+      throw error;
+    } finally {
+      await runTeardown(
+        [
+          ["restore modes", () => restoreModes(locked)],
+          ["remove home", () => cleanupIsolatedTestHome(env.home)],
+        ],
+        bodyFailed,
+      );
+    }
+
+    expect(violations, `${violations.length} cwd fuzz violation(s):\n${violations.slice(0, 5).join("\n")}`).toEqual([]);
+  }, 60_000);
+});
