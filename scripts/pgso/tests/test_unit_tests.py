@@ -531,7 +531,7 @@ with pathlib.Path({str(actions)!r}).open("a") as stream:
     stream.write("ir_size " + " ".join(args) + "\\n")
 i = 0
 while i < len(args) and args[i].startswith("--"):
-    i += 2 if args[i] in ("--mode", "--functions", "--exclude-functions", "--min-bytes", "--max-helper-bytes", "--min-helper-uses", "--max-chunk-bytes") else 1
+    i += 2 if args[i] in ("--codec", "--mode", "--functions", "--exclude-functions", "--min-bytes", "--max-helper-bytes", "--min-helper-uses", "--max-chunk-bytes") else 1
 cmd = args[i] if i < len(args) else ""
 if cmd == "dropped-outputs":
     print(json.dumps({{"callers": [], "instances": [], "outlined_functions": 3}}))
@@ -632,7 +632,7 @@ print(json.dumps({{"pass": "insert-lifetime"}}))""",
         self.assertTrue(any(line.startswith("ir_size tail-merge-strings ") for line in lines), lines)
         self.assertTrue(any(line.startswith("ir_size cold-memops ") for line in lines), lines)
         self.assertTrue(any(line.startswith("merge-similar-cold ") for line in lines), lines)
-        self.assertTrue(any(line.startswith("ir_size compress-cold-rodata ") for line in lines), lines)
+        self.assertTrue(any(line.startswith("ir_size --codec auto compress-cold-rodata ") for line in lines), lines)
         self.assertTrue(any(line.startswith("sret-error-tag ") for line in lines), lines)
         self.assertTrue(
             any(line.startswith("insert-lifetime ") and "--min-bytes 32" in line for line in lines),
