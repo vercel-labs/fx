@@ -18438,7 +18438,7 @@ fn processQueuedPromptLoop(
                     &summary_accumulator,
                     stop_state,
                     &finish_trace,
-                    try fmt_rt.allocPrint(arena, "{f} answered with only an image or other media, which fx cannot show. Choose a chat model.", .{text_utils.terminalSafe(gateway_model)}),
+                    try arena.print("{f} answered with only an image or other media, which fx cannot show. Choose a chat model.", .{text_utils.terminalSafe(gateway_model)}),
                     "media_only_reply",
                     null,
                 );
