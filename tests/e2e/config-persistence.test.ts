@@ -3767,9 +3767,11 @@ describe.skipIf(!tmuxAvailable())("allowlist view settings", () => {
           fx.settingsPath,
           {
             prompt_history: { enabled: false },
-            skill_match_fuzzy: true,
             permission: {
               bash: { "echo postcommit": "allow", "echo extra": "allow" },
+            },
+            workspaces: {
+              [fx.workspace]: { additional_directories: ["relative/path"] },
             },
           },
           fx.profile,
@@ -4338,22 +4340,6 @@ describe.skipIf(!tmuxAvailable())("allowlist view settings", () => {
             reason: "fx can't read it as settings",
           },
           { payload: { theme: 123 }, reason: "fx can't read it as settings" },
-          {
-            payload: { skill_match_fuzzy: true },
-            reason: "it sets skill_match_fuzzy",
-          },
-          {
-            payload: { tool_placement: 123 },
-            reason: "each tool_placement key must be",
-          },
-          {
-            payload: { context_limits: "bad" },
-            reason: "each context_limits key must be",
-          },
-          {
-            payload: { skill_symlink_authorities: "bad" },
-            reason: "skill_symlink_authorities must be",
-          },
         ];
 
         for (const item of fieldCases) {
@@ -5066,12 +5052,16 @@ describe("startup settings guard", () => {
       fx.writeSettings({ permission: BASE_PERM }, 0o666);
       if (spawnSync("chflags", ["uchg", fx.settingsPath]).status === 0) {
         try {
-          for (const argv of [["permissions", "--json"], ["ask", "--json", "--no-save", "hi"]]) {
+          for (const argv of [["permissions", "--json"], ["ask", "--no-save", "hi"], ["ask", "--stream-events", "--no-save", "hi"]]) {
             const res = await cli(argv, fx);
-            expect(res.code, argv[0]).not.toBe(0);
-            expect(res.stderr, argv[0]).toContain(MSG_PRIVATE);
+            expect(res.code, argv.join(" ")).not.toBe(0);
+            expect(res.stderr, argv.join(" ")).toContain(MSG_PRIVATE);
             assertNoRawErrors(res.stderr);
           }
+          const askJsonPrivate = await cli(["ask", "--json", "--no-save", "hi"], fx);
+          expect(askJsonPrivate.code).not.toBe(0);
+          expect(askJsonPrivate.stderr).toBe("");
+          expect(JSON.parse(askJsonPrivate.stdout).error).toBe("InvalidProfileConfiguration");
           await checkInitErr(MSG_PRIVATE);
         } finally { fx.unlock(); }
       }
@@ -5083,10 +5073,20 @@ describe("startup settings guard", () => {
       expect(perm.stderr.trim()).not.toBe("fx: invalid profile configuration");
       assertNoRawErrors(perm.stderr);
 
+      const askPlain = await cli(["ask", "--no-save", "hi"], fx);
+      expect(askPlain.code).not.toBe(0);
+      expect(askPlain.stderr).toContain(MSG_MALFORMED);
+      assertNoRawErrors(askPlain.stderr);
+
+      const askStream = await cli(["ask", "--stream-events", "--no-save", "hi"], fx);
+      expect(askStream.code).not.toBe(0);
+      expect(askStream.stderr).toContain(MSG_MALFORMED);
+      assertNoRawErrors(askStream.stderr);
+      expect(JSON.parse(askStream.stdout).error).toBe("InvalidProfileConfiguration");
+
       const ask = await cli(["ask", "--json", "--no-save", "hi"], fx);
       expect(ask.code).not.toBe(0);
-      expect(ask.stderr).toContain(MSG_MALFORMED);
-      assertNoRawErrors(ask.stderr);
+      expect(ask.stderr).toBe("");
       expect(JSON.parse(ask.stdout).error).toBe("InvalidProfileConfiguration");
 
       await checkInitErr(MSG_MALFORMED, -32600);
@@ -5179,7 +5179,7 @@ describe("startup settings guard", () => {
   serialTest("reports ACP skipped-setting warning and keeps edit deny", async () => {
     const fx = makeCase();
     try {
-      fx.writeSettings({ permission_mode: "full-access", permission: { edit: "deny" }, tool_placement: 123 });
+      fx.writeSettings({ permission_mode: "auto", permission: { edit: "deny" }, tool_placement: 123 });
 
       const withNotices = openAcp(fx);
       expect((await withNotices.req(1, "initialize", CAP_NOTICES)).error).toBeUndefined();
