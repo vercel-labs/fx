@@ -23,6 +23,7 @@ const tool_names = @import("../mcp/tool_names.zig");
 
 pub const PermissionMode = types.PermissionMode;
 pub const ToolPermissionDecision = types.ToolPermissionDecision;
+pub const isAuthorityKey = control_file_targets.isAuthorityKey;
 
 pub const PermissionCallTarget = struct {
     role: []const u8,
