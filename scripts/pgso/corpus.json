@@ -1139,6 +1139,17 @@
       "test_file": "tui-resume-history-fill.test.ts"
     },
     {
+      "name": "verify-tui-shell-history",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-shell-history.test.ts"
+      ],
+      "test_file": "tui-shell-history.test.ts"
+    },
+    {
       "name": "verify-tui-program-resume",
       "argv": [
         "bun",
@@ -1455,6 +1466,18 @@
         "./tui-subagent-failure-diagnostics.test.ts"
       ],
       "test_file": "tui-subagent-failure-diagnostics.test.ts"
+    },
+    {
+      "name": "verify-shell-action-repair",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./shell-action-repair.test.ts"
+      ],
+      "test_file": "shell-action-repair.test.ts",
+      "requires_tmux": false
     }
   ]
 }

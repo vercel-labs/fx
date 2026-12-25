@@ -18,7 +18,7 @@
 EXTENDS ShellContract, ShellObserved
 
 VARIABLE turn
-traceVars == <<phase, pending, calls, lastRejected, turn>>
+traceVars == <<phase, pending, calls, lastError, turn>>
 
 Active == turn <= Len(Observed)
 T == Observed[turn]
@@ -34,7 +34,7 @@ GuardTripped ==
   /\ Len(calls) >= 2
   /\ ~calls[Len(calls)].accepted
   /\ ~calls[Len(calls) - 1].accepted
-  /\ calls[Len(calls)].e = calls[Len(calls) - 1].e
+  /\ ErrorKey(calls[Len(calls)].e) = ErrorKey(calls[Len(calls) - 1].e)
 
 TurnMatched ==
   /\ Active
@@ -71,7 +71,7 @@ NextTurn ==
   /\ phase' = "model"
   /\ pending' = NoCall
   /\ calls' = << >>
-  /\ lastRejected' = NoCall
+  /\ lastError' = NoError
 
 TraceNext == EmitStep \/ ProcessStep \/ FinishStep \/ NextTurn
 
