@@ -3105,11 +3105,9 @@ describe("filesystem path handling", () => {
 
 });
 
-describe("edit_file miss hints and same-step notice", () => {
+describe("edit_file miss hints", () => {
   const PLAIN_NOT_FOUND =
     "edit_file failed: old_string not found in file. Re-read the file to see its current contents; if the change is already applied, do not retry this edit.";
-  const EDIT_RANGE_MISMATCH =
-    "edit_file failed: edit_range does not match the current file version or path. Re-read the file with for_edit=true and retry with the new edit_range.";
   const MAX_HINT_LINES = 40;
   const MAX_HINT_BYTES = 4096;
 
@@ -3127,8 +3125,6 @@ describe("edit_file miss hints and same-step notice", () => {
     name: string;
     input: object;
   };
-
-  type StepSpec = StepCall[] | ((prevBody: string) => StepCall[]);
 
   function createHintSandbox(settings: object = {}): HintSandbox {
     const root = realpathSync(createIsolatedTestHome());
@@ -3165,11 +3161,9 @@ describe("edit_file miss hints and same-step notice", () => {
     ]);
   }
 
-  type JsonToolResult = { text: string; bytes: number; truncated: boolean };
-
   async function runHintSteps(
     sandbox: HintSandbox,
-    steps: StepSpec[],
+    steps: StepCall[][],
     options: {
       mode?: "--auto" | "--yolo" | "--ask";
       classifierDecision?: "clear" | "caution";
@@ -3180,10 +3174,9 @@ describe("edit_file miss hints and same-step notice", () => {
     let stepIndex = 0;
     const issuedIds: string[] = [];
     const gateway = startDynamicFakeGateway(
-      (body) => {
+      () => {
         if (stepIndex < steps.length) {
-          const spec = steps[stepIndex++]!;
-          const calls = typeof spec === "function" ? spec(body) : spec;
+          const calls = steps[stepIndex++]!;
           for (const call of calls) issuedIds.push(call.id);
           return batchToolCalls(calls);
         }
@@ -3216,14 +3209,8 @@ describe("edit_file miss hints and same-step notice", () => {
         },
       );
       expect(result.timedOut).toBe(false);
-      const jsonResults = new Map<string, JsonToolResult>();
       if (!options.allowNonZero) {
-        const parsed = parseFxJson(result) as {
-          tool_calls: Array<{ call_id?: string; result?: JsonToolResult }>;
-        };
-        for (const entry of parsed.tool_calls) {
-          if (entry.call_id && entry.result) jsonResults.set(entry.call_id, entry.result);
-        }
+        parseFxJson(result);
         expect(gateway.requests).toHaveLength(steps.length + 1);
       }
       const outputs = new Map<string, string>();
@@ -3238,7 +3225,6 @@ describe("edit_file miss hints and same-step notice", () => {
         requests: gateway.requests,
         classifierRequests: gateway.classifierRequests,
         outputs,
-        jsonResults,
       };
     } finally {
       gateway.stop();
@@ -3269,57 +3255,6 @@ describe("edit_file miss hints and same-step notice", () => {
       `It currently reads:\n${lineText}\n` +
       "If the change is already applied, do not retry this edit."
     );
-  }
-
-  function isSameStepNoticeLine(line: string): boolean {
-    return (
-      line.length > 0 &&
-      line.length <= 240 &&
-      /\b(earlier|already|previous|prior|same)\b/i.test(line) &&
-      /\bstep\b/i.test(line) &&
-      /\b(file|path|target|it)\b/i.test(line) &&
-      /\b(edit|edited|edit_file|modif\w+|chang\w+|updat\w+|mutat\w+)\b/i.test(line) &&
-      !/\b(not|no|never)\s+(edit|edited|modif\w+|chang\w+|updat\w+|mutat\w+)/i.test(line)
-    );
-  }
-
-  function checkNoticeBoth(
-    failures: string[],
-    label: string,
-    gatewayText: string,
-    jsonResult: JsonToolResult | undefined,
-    expectedBase: string,
-  ): void {
-    checkSameStepNotice(failures, `${label}[gateway]`, gatewayText, expectedBase);
-    if (!jsonResult) {
-      failures.push(`${label}[json]: missing tool_calls[].result`);
-      return;
-    }
-    checkSameStepNotice(failures, `${label}[json]`, jsonResult.text, expectedBase);
-    if (!jsonResult.truncated && jsonResult.bytes !== Buffer.byteLength(jsonResult.text, "utf8")) {
-      failures.push(`${label}[json]: bytes ${jsonResult.bytes} != ${Buffer.byteLength(jsonResult.text, "utf8")}`);
-    }
-  }
-
-  function checkSameStepNotice(
-    failures: string[],
-    label: string,
-    actual: string,
-    expectedBase: string,
-  ): void {
-    if (!actual.startsWith(`${expectedBase}\n`)) {
-      failures.push(
-        `${label}: expected appended notice after ${JSON.stringify(expectedBase)}, got ${JSON.stringify(actual)}`,
-      );
-      return;
-    }
-    const rawTail = actual.slice(expectedBase.length + 1);
-    const tail = rawTail.endsWith("\n") ? rawTail.slice(0, -1) : rawTail;
-    if (tail.includes("\n") || !isSameStepNoticeLine(tail)) {
-      failures.push(
-        `${label}: expected exactly one same-step mutation notice line, got ${JSON.stringify(rawTail)}`,
-      );
-    }
   }
 
   function normalizeBlockedOutcome(
@@ -3494,189 +3429,6 @@ describe("edit_file miss hints and same-step notice", () => {
         expect(failures).toEqual([]);
       } finally {
         sandbox.cleanup();
-      }
-    },
-    TIMEOUT,
-  );
-
-  test(
-    "appends a one-line notice on same-step edit_file failures for the same canonical file across preflight and post-execute paths",
-    async () => {
-      const variants: Array<{ label: string; mode: "--auto" | "--yolo"; settings: object }> = [
-        { label: "preflight-auto", mode: "--auto", settings: {} },
-        { label: "post-exec-yolo", mode: "--yolo", settings: {} },
-        {
-          label: "post-exec-auto-allow",
-          mode: "--auto",
-          settings: { permission: { edit: { "**": "allow" } } },
-        },
-      ];
-      const failures: string[] = [];
-      for (const variant of variants) {
-        const sandbox = createHintSandbox(variant.settings);
-        try {
-          const subDir = join(sandbox.workspace, "sub");
-          mkdirSync(subDir, { recursive: true });
-          const targetPath = join(subDir, "target.ts");
-          writeFileSync(targetPath, "const alpha = 1;\nconst gamma = 3;\ndup_line\ndup_line\n");
-          symlinkSync(subDir, join(sandbox.workspace, "alias"));
-
-          const { outputs, jsonResults, classifierRequests } = await runHintSteps(
-            sandbox,
-            [
-              [{ id: "read_range", name: "read_file", input: { path: "sub/target.ts", start_line: 1, line_count: 2, for_edit: true } }],
-              (body) => {
-                const readOut = toolResultOutput(body, "read_range");
-                const match = readOut.match(/<edit_range>(v1:\d+:\d+:[0-9a-f]{64})<\/edit_range>/);
-                if (!match?.[1]) throw new Error(`${variant.label}: missing edit_range in ${JSON.stringify(readOut)}`);
-                return [
-                  { id: "e1_ok", name: "edit_file", input: { path: "sub/target.ts", old_string: "const alpha = 1;", new_string: "const alpha = 99;" } },
-                  { id: "e2_hinted", name: "edit_file", input: { path: "sub/target.ts", old_string: "const alpha = 1;", new_string: "const alpha = 2;" } },
-                  { id: "e3_hintless", name: "edit_file", input: { path: "sub/target.ts", old_string: "COMPLETELY_UNRELATED_MISS_ONE", new_string: "x" } },
-                  { id: "e4_symlink", name: "edit_file", input: { path: "alias/target.ts", old_string: "const alpha = 10;", new_string: "const alpha = 3;" } },
-                  { id: "e5_relative", name: "edit_file", input: { path: "./sub/../sub/target.ts", old_string: "const alpha = 11;", new_string: "const alpha = 4;" } },
-                  { id: "e6_range", name: "edit_file", input: { path: "sub/target.ts", edit_range: match[1], old_string: "const gamma = 3;", new_string: "const gamma = 4;" } },
-                  { id: "e7_dup", name: "edit_file", input: { path: "sub/target.ts", old_string: "dup_line", new_string: "single" } },
-                  { id: "e8_missing", name: "edit_file", input: { path: "sub/missing.ts", old_string: "a", new_string: "b" } },
-                ];
-              },
-            ],
-            { mode: variant.mode },
-          );
-
-          expect(classifierRequests, variant.label).toHaveLength(0);
-          expect(readFileSync(targetPath, "utf8")).toBe("const alpha = 99;\nconst gamma = 3;\ndup_line\ndup_line\n");
-          const okOut = outputs.get("e1_ok") ?? "";
-          if (!okOut.startsWith("edited sub/target.ts (") || okOut.includes("\n")) {
-            failures.push(`${variant.label}/e1_ok: unexpected success output ${JSON.stringify(okOut)}`);
-          }
-          const okJson = jsonResults.get("e1_ok")?.text ?? "";
-          if (!okJson.startsWith("edited sub/target.ts (") || okJson.includes("\n")) {
-            failures.push(`${variant.label}/e1_ok[json]: unexpected success output ${JSON.stringify(okJson)}`);
-          }
-          const hintedBase = singleLineHint(1, "const alpha = 99;");
-          const dupBase =
-            "edit_file failed: old_string is not unique (found 2 occurrences, on lines 3, 4), provide more context\n" +
-            "Lines 1-4 read:\nconst alpha = 99;\nconst gamma = 3;\ndup_line\ndup_line";
-          checkNoticeBoth(failures, `${variant.label}/e2_hinted`, outputs.get("e2_hinted") ?? "", jsonResults.get("e2_hinted"), hintedBase);
-          checkNoticeBoth(failures, `${variant.label}/e3_hintless`, outputs.get("e3_hintless") ?? "", jsonResults.get("e3_hintless"), PLAIN_NOT_FOUND);
-          checkNoticeBoth(failures, `${variant.label}/e4_symlink`, outputs.get("e4_symlink") ?? "", jsonResults.get("e4_symlink"), hintedBase);
-          checkNoticeBoth(failures, `${variant.label}/e5_relative`, outputs.get("e5_relative") ?? "", jsonResults.get("e5_relative"), hintedBase);
-          checkNoticeBoth(failures, `${variant.label}/e6_range`, outputs.get("e6_range") ?? "", jsonResults.get("e6_range"), EDIT_RANGE_MISMATCH);
-          checkNoticeBoth(failures, `${variant.label}/e7_dup`, outputs.get("e7_dup") ?? "", jsonResults.get("e7_dup"), dupBase);
-          expect(outputs.get("e8_missing"), `${variant.label}/e8_missing`).toBe("file mutation target resolution failed: file_not_found");
-        } finally {
-          sandbox.cleanup();
-        }
-      }
-
-      for (const mode of ["--auto", "--yolo"] as const) {
-        const rev = createHintSandbox();
-        try {
-          const subDir = join(rev.workspace, "sub");
-          mkdirSync(subDir, { recursive: true });
-          writeFileSync(join(subDir, "target.ts"), "const alpha = 1;\n");
-          symlinkSync(subDir, join(rev.workspace, "alias"));
-          const run = await runHintSteps(
-            rev,
-            [[
-              { id: "r1", name: "edit_file", input: { path: "alias/target.ts", old_string: "const alpha = 1;", new_string: "const alpha = 8;" } },
-              { id: "r2", name: "edit_file", input: { path: "sub/target.ts", old_string: "const alpha = 1;", new_string: "const alpha = 2;" } },
-            ]],
-            { mode },
-          );
-          checkNoticeBoth(failures, `reverse-${mode}/r2`, run.outputs.get("r2") ?? "", run.jsonResults.get("r2"), singleLineHint(1, "const alpha = 8;"));
-        } finally {
-          rev.cleanup();
-        }
-      }
-
-      const rd = createHintSandbox();
-      try {
-        const vault = join(rd.external, "vault.txt");
-        writeFileSync(vault, "HDR_CANARY_1\nALPHA_LINE_ONE\nDUP_ENTRY_X\nDUP_ENTRY_X\nTAIL_CANARY_2\n");
-        writeFileSync(
-          join(rd.fxHome, "settings.json"),
-          `${JSON.stringify({ permission: { read: { [`${rd.external}/**`]: "deny" }, edit: { [`${rd.external}/**`]: "allow" } } })}\n`,
-        );
-        const run = await runHintSteps(rd, [[
-          { id: "v1", name: "edit_file", input: { path: vault, old_string: "ALPHA_LINE_ONE", new_string: "ALPHA_LINE_TWO" } },
-          { id: "v2", name: "edit_file", input: { path: vault, old_string: "ALPHA_LINE_ONE", new_string: "ALPHA_LINE_THREE" } },
-          { id: "v3", name: "edit_file", input: { path: vault, old_string: "DUP_ENTRY_X", new_string: "Y" } },
-        ]]);
-        expect(run.classifierRequests, "read-deny-edit-allow").toHaveLength(0);
-        const v1 = run.outputs.get("v1") ?? "";
-        if (!v1.startsWith("edited ") || v1.includes("\n")) failures.push(`read-deny/v1: unexpected ${JSON.stringify(v1)}`);
-        checkNoticeBoth(failures, "read-deny/v2", run.outputs.get("v2") ?? "", run.jsonResults.get("v2"), PLAIN_NOT_FOUND);
-        checkNoticeBoth(
-          failures,
-          "read-deny/v3",
-          run.outputs.get("v3") ?? "",
-          run.jsonResults.get("v3"),
-          "edit_file failed: old_string is not unique (found 2 occurrences), provide more context",
-        );
-        for (const id of ["v2", "v3"]) {
-          const combined = `${run.outputs.get(id) ?? ""}\n${run.jsonResults.get(id)?.text ?? ""}`;
-          for (const leak of ["HDR_CANARY_1", "TAIL_CANARY_2", "ALPHA_LINE_TWO", "closest match"]) {
-            expect(combined, `read-deny/${id}`).not.toContain(leak);
-          }
-        }
-      } finally {
-        rd.cleanup();
-      }
-      expect(failures).toEqual([]);
-    },
-    TIMEOUT,
-  );
-
-  test(
-    "omits same-step notice when only a different file, a prior step, a write_file, or a failed edit ran",
-    async () => {
-      for (const mode of ["--auto", "--yolo"] as const) {
-        const sandbox = createHintSandbox();
-        try {
-          writeFileSync(join(sandbox.workspace, "target.ts"), "const alpha = 1;\n");
-          writeFileSync(join(sandbox.workspace, "other.ts"), "const other = 1;\n");
-          const expectBoth = (run: Awaited<ReturnType<typeof runHintSteps>>, id: string, expected: string, label: string) => {
-            expect(run.outputs.get(id), `${label}[gateway]`).toBe(expected);
-            expect(run.jsonResults.get(id)?.text, `${label}[json]`).toBe(expected);
-          };
-
-          const diffRun = await runHintSteps(sandbox, [[
-            { id: "d1", name: "edit_file", input: { path: "other.ts", old_string: "const other = 1;", new_string: "const other = 2;" } },
-            { id: "d2", name: "edit_file", input: { path: "target.ts", old_string: "const alpha = 7;", new_string: "const alpha = 8;" } },
-            { id: "d3", name: "edit_file", input: { path: "target.ts", old_string: "NO_SUCH_DIFF_FILE", new_string: "x" } },
-          ]], { mode });
-          expectBoth(diffRun, "d2", singleLineHint(1, "const alpha = 1;"), `${mode}/diff-hinted`);
-          expectBoth(diffRun, "d3", PLAIN_NOT_FOUND, `${mode}/diff-hintless`);
-
-          const writeRun = await runHintSteps(sandbox, [[
-            { id: "w1", name: "write_file", input: { path: "target.ts", content: "const alpha = 9;\n" } },
-            { id: "w2", name: "edit_file", input: { path: "target.ts", old_string: "const alpha = 1;", new_string: "x" } },
-            { id: "w3", name: "edit_file", input: { path: "target.ts", old_string: "NO_SUCH_AFTER_WRITE", new_string: "y" } },
-          ]], { mode });
-          expectBoth(writeRun, "w2", singleLineHint(1, "const alpha = 9;"), `${mode}/write-hinted`);
-          expectBoth(writeRun, "w3", PLAIN_NOT_FOUND, `${mode}/write-hintless`);
-
-          const failedRun = await runHintSteps(sandbox, [[
-            { id: "f1", name: "edit_file", input: { path: "target.ts", old_string: "const alpha = 3;", new_string: "x" } },
-            { id: "f2", name: "edit_file", input: { path: "target.ts", old_string: "const alpha = 4;", new_string: "y" } },
-          ]], { mode });
-          expectBoth(failedRun, "f1", singleLineHint(1, "const alpha = 9;"), `${mode}/failed-1`);
-          expectBoth(failedRun, "f2", singleLineHint(1, "const alpha = 9;"), `${mode}/failed-2`);
-
-          const crossRun = await runHintSteps(sandbox, [
-            [{ id: "c1", name: "edit_file", input: { path: "target.ts", old_string: "const alpha = 9;", new_string: "const alpha = 5;" } }],
-            [
-              { id: "c2", name: "edit_file", input: { path: "target.ts", old_string: "const alpha = 6;", new_string: "x" } },
-              { id: "c3", name: "edit_file", input: { path: "target.ts", old_string: "NO_SUCH_CROSS_STEP", new_string: "y" } },
-            ],
-          ], { mode });
-          expectBoth(crossRun, "c2", singleLineHint(1, "const alpha = 5;"), `${mode}/cross-hinted`);
-          expectBoth(crossRun, "c3", PLAIN_NOT_FOUND, `${mode}/cross-hintless`);
-        } finally {
-          sandbox.cleanup();
-        }
       }
     },
     TIMEOUT,

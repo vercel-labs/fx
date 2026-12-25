@@ -101,6 +101,7 @@
     {"name": "skill_file", "module": "fx", "test": "parseSkillFile keeps fuzzed borrowed slices inside the input", "iterations": 5000000},
     {"name": "command_output_content", "module": "fx", "test": "fuzz command output content", "iterations": 76000},
     {"name": "edit_failure_hints", "module": "fx", "test": "edit failure hints stay within their bounds for any file and old_string", "iterations": 440000},
+    {"name": "edit_failure_hint_matching", "module": "fx", "test": "edit failure hint matching keeps bounds and word invariants for any content and old_string", "iterations": 50000},
     {"name": "file_index", "module": "fx", "test": "file index raw-list and Unicode query bytes remain bounded", "iterations": 620000},
     {"name": "grok_access_token", "module": "fx", "test": "a Grok access token gives its Team, none, or a refusal on fuzzed bytes", "iterations": 70000},
     {"name": "subscription_expiry", "module": "fx", "test": "a stored subscription expiry reads as expired or live on fuzzed values", "iterations": 30000},
