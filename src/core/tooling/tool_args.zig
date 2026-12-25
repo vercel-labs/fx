@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const json_depth = @import("../shared/json_depth.zig");
 
@@ -306,7 +307,7 @@ pub const FieldNames = struct {
             if (index > 0) try out.writeAll(", ");
             try out.print("{f}", .{std.json.fmt(name, .{})});
         }
-        if (self.unnamedCount() > 0) try out.print(", and {d} more", .{self.unnamedCount()});
+        if (self.unnamedCount() > 0) try fmt_rt.print(out, ", and {d} more", .{self.unnamedCount()});
     }
 };
 
@@ -353,7 +354,7 @@ const FieldProblems = struct {
             try self.not_strings.format(out);
             try out.writeAll(if (self.not_strings.count == 1) " must be a string" else " must be strings");
         }
-        if (self.unknown.count > 0) try out.print("; its fields are {s}", .{field_list});
+        if (self.unknown.count > 0) try fmt_rt.print(out, "; its fields are {s}", .{field_list});
     }
 };
 

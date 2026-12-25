@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const browser_callback = @import("browser_callback.zig");
@@ -271,7 +272,7 @@ fn prepareBrowserSignIn(
     var listener = try bindBrowserCallback();
     errdefer listener.deinit(io_mod.getIo());
     const callback_port = listener.socket.address.getPort();
-    const redirect_uri = try alloc.print("http://127.0.0.1:{d}" ++ redirect_path, .{callback_port});
+    const redirect_uri = try fmt_rt.allocPrint(alloc, "http://127.0.0.1:{d}" ++ redirect_path, .{callback_port});
     errdefer alloc.free(redirect_uri);
 
     const code_verifier = try randomUrlSafeSecret(alloc);
@@ -1483,7 +1484,7 @@ fn buildBrowserAuthorizationUrl(
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     const sep: []const u8 = if (std.mem.findScalar(u8, auth_base_url, '?') != null) "&" else "?";
-    try out.writer.print("{s}{s}", .{ auth_base_url, sep });
+    try fmt_rt.print(&out.writer, "{s}{s}", .{ auth_base_url, sep });
     var form: FormBody = .{};
     const base_fields = [_][2][]const u8{
         .{ "client_id", client_id_arg },
@@ -1866,15 +1867,12 @@ fn buildTestIdToken(
 ) ![]u8 {
     const encoder = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null);
     const header = "eyJhbGciOiJSUzI1NiJ9";
-    const claims_json = try alloc.print(
-        "{{\"iss\":\"{s}\",\"aud\":\"{s}\",\"exp\":{d},\"nonce\":\"{s}\",\"sub\":\"{s}\",\"email\":\"{s}\"}}",
-        .{ iss, aud, exp, nonce, sub, email },
-    );
+    const claims_json = try fmt_rt.allocPrint(alloc, "{{\"iss\":\"{s}\",\"aud\":\"{s}\",\"exp\":{d},\"nonce\":\"{s}\",\"sub\":\"{s}\",\"email\":\"{s}\"}}", .{ iss, aud, exp, nonce, sub, email });
     defer alloc.free(claims_json);
     const payload = try alloc.alloc(u8, encoder.calcSize(claims_json.len));
     defer alloc.free(payload);
     _ = encoder.encode(payload, claims_json);
-    return alloc.print("{s}.{s}.c2lnbmF0dXJl", .{ header, payload });
+    return fmt_rt.allocPrint(alloc, "{s}.{s}.c2lnbmF0dXJl", .{ header, payload });
 }
 
 fn saveTestAccount(alloc: Allocator, sub: []const u8, access_token: []const u8, access_exp_s: i64, refresh_exp_s: i64, nonce: ?[]const u8) !void {

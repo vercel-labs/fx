@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const browser_callback = @import("browser_callback.zig");
 const io_mod = @import("../shared/io.zig");
@@ -240,7 +241,7 @@ pub fn discover(
     transport: oauth_transport.Provider,
     issuer_url: []const u8,
 ) !Metadata {
-    const url = try alloc.print("{s}/.well-known/openid-configuration", .{issuer_url});
+    const url = try fmt_rt.allocPrint(alloc, "{s}/.well-known/openid-configuration", .{issuer_url});
     defer alloc.free(url);
     const bytes = try fetchMetadata(alloc, transport, url);
     defer alloc.free(bytes);

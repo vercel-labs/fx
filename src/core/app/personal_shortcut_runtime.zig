@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const shortcut_rules = @import("../shortcuts/shortcuts.zig");
 const builtin_commands = @import("../../builtins/commands.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
@@ -33,12 +34,12 @@ pub fn reconcile(state: *State, stamp: ?profile_shortcuts.Stamp, load: profile_s
 fn formatInvalidNotice(writer: *std.Io.Writer, invalid: profile_shortcuts.Invalid, active: usize) !void {
     const outcome: []const u8 = if (active == 0) "no shortcuts are active" else "your previous shortcuts stay active";
     if (invalid.chord().len == 0) {
-        return writer.print("profile shortcuts could not be read; {s}", .{outcome});
+        return fmt_rt.print(writer, "profile shortcuts could not be read; {s}", .{outcome});
     }
     if (invalid.reason().len == 0) {
-        return writer.print("profile shortcut \"{s}\" is invalid; {s}", .{ invalid.chord(), outcome });
+        return fmt_rt.print(writer, "profile shortcut \"{s}\" is invalid; {s}", .{ invalid.chord(), outcome });
     }
-    try writer.print("profile shortcut \"{s}\" is invalid; {s}; {s}", .{ invalid.chord(), invalid.reason(), outcome });
+    try fmt_rt.print(writer, "profile shortcut \"{s}\" is invalid; {s}; {s}", .{ invalid.chord(), invalid.reason(), outcome });
 }
 
 test "invalid profile notice names the chord and keeps the previous shortcuts" {

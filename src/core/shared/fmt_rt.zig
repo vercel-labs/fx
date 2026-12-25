@@ -71,6 +71,12 @@ const InvokeMode = enum {
     writer,
     alloc,
     buf,
+    append,
+};
+
+const AppendTarget = struct {
+    list: *std.ArrayList(u8),
+    alloc: Allocator,
 };
 
 pub inline fn print(writer: *std.Io.Writer, comptime fmt: []const u8, args: anytype) std.Io.Writer.Error!void {
@@ -85,11 +91,16 @@ pub inline fn bufPrint(buf: []u8, comptime fmt: []const u8, args: anytype) BufPr
     return invoke(.buf, buf, fmt, args);
 }
 
+pub inline fn appendPrint(list: *std.ArrayList(u8), alloc: Allocator, comptime fmt: []const u8, args: anytype) Allocator.Error!void {
+    return invoke(.append, AppendTarget{ .list = list, .alloc = alloc }, fmt, args);
+}
+
 fn invokeReturnType(comptime mode: InvokeMode) type {
     return switch (mode) {
         .writer => std.Io.Writer.Error!void,
         .alloc => Allocator.Error![]u8,
         .buf => BufPrintError![]u8,
+        .append => Allocator.Error!void,
     };
 }
 
@@ -149,6 +160,7 @@ inline fn dispatchFormat(comptime mode: InvokeMode, target: anytype, tmpl: [*:0]
         .writer => formatInto(target, tmpl, words),
         .alloc => allocFormat(target, tmpl, words),
         .buf => bufFormat(target, tmpl, words),
+        .append => appendFormat(target.list, target.alloc, tmpl, words),
     };
 }
 
@@ -164,6 +176,13 @@ noinline fn allocFormat(alloc: Allocator, tmpl: [*:0]const u8, words: [*]const u
     errdefer out.deinit();
     formatInto(&out.writer, tmpl, words) catch return error.OutOfMemory;
     return out.toOwnedSlice();
+}
+
+noinline fn appendFormat(list: *std.ArrayList(u8), alloc: Allocator, tmpl: [*:0]const u8, words: [*]const u64) Allocator.Error!void {
+    var out: std.Io.Writer.Allocating = .fromArrayList(alloc, list);
+    errdefer list.* = out.toArrayList();
+    formatInto(&out.writer, tmpl, words) catch return error.OutOfMemory;
+    list.* = out.toArrayList();
 }
 
 noinline fn bufFormat(buf: []u8, tmpl: [*:0]const u8, words: [*]const u64) BufPrintError![]u8 {
@@ -923,4 +942,12 @@ test "fmt_rt matches std.Io.Writer.print across randomized values and option com
     inline for (char_fmts) |fmt| {
         for (0..256) |b| try expectPairMatchesStd(fmt, .{@as(u8, @intCast(b))});
     }
+}
+
+test "fmt_rt appendPrint appends into ArrayList without losing prior bytes" {
+    var list: std.ArrayList(u8) = .empty;
+    defer list.deinit(std.testing.allocator);
+    try list.appendSlice(std.testing.allocator, "prefix:");
+    try appendPrint(&list, std.testing.allocator, " {s}={d} ({x:0>4})", .{ "count", @as(u32, 42), @as(u16, 0xab) });
+    try std.testing.expectEqualStrings("prefix: count=42 (00ab)", list.items);
 }

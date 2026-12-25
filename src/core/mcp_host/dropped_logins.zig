@@ -15,6 +15,7 @@
 //! store saves it under (`credentials.keyDigest`). Pure: this file reads and
 //! writes bytes the store hands it, and does no I/O.
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const login_words = @import("login_words.zig");
 const json_decode = @import("../shared/json_decode.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -114,12 +115,12 @@ pub const Doc = struct {
     }
 
     pub fn encode(d: *const Doc, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        try w.print("{{\"version\":{d},\"dropped\":[", .{version});
+        try fmt_rt.print(w, "{{\"version\":{d},\"dropped\":[", .{version});
         for (d.records.items, 0..) |*r, i| {
             if (i > 0) try w.writeByte(',');
-            try w.print("{{\"key\":\"{s}\",\"kind\":\"{s}\",\"code\":", .{ &r.key, @tagName(r.kind) });
+            try fmt_rt.print(w, "{{\"key\":\"{s}\",\"kind\":\"{s}\",\"code\":", .{ &r.key, @tagName(r.kind) });
             try text_utils.writeJsonCompact(if (r.code_len > 0) @as(?[]const u8, r.code[0..r.code_len]) else null, w);
-            try w.print(",\"status\":{d},\"at_ms\":{d}}}", .{ r.status, r.at_ms });
+            try fmt_rt.print(w, ",\"status\":{d},\"at_ms\":{d}}}", .{ r.status, r.at_ms });
         }
         try w.writeAll("]}");
     }

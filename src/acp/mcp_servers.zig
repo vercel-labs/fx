@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../core/shared/fmt_rt.zig");
 const acp_types = @import("types.zig");
 const builtin_tools = @import("../builtins/tools.zig");
 const mcp_contract = @import("../core/mcp/mcp_contract.zig");
@@ -140,7 +141,7 @@ pub fn duplicateNameMessage(alloc: Allocator, configs: *const OwnedServerConfigs
     for (items, 0..) |config, i| {
         for (items[0..i]) |earlier| {
             if (std.mem.eql(u8, earlier.name, config.name))
-                return try alloc.print("MCP server names must be unique: {s} appears more than once", .{config.name});
+                return try fmt_rt.allocPrint(alloc, "MCP server names must be unique: {s} appears more than once", .{config.name});
         }
     }
     return null;
@@ -162,7 +163,7 @@ pub fn prepare(
     // Read only while the host starts.
     var inherited = io_mod.cloneEnvironMap(alloc) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return .{ .failed = try alloc.print("MCP servers could not read the environment: {s}", .{@errorName(err)}) },
+        else => return .{ .failed = try fmt_rt.allocPrint(alloc, "MCP servers could not read the environment: {s}", .{@errorName(err)}) },
     };
     defer inherited.deinit();
     // Servers shared with other fx sessions live under the profile's folder;
@@ -186,7 +187,7 @@ pub fn prepare(
         .tool_names_dir = tool_names_dir,
     }, builtin_tools.registry) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return .{ .failed = try alloc.print("MCP servers could not start: {s}", .{@errorName(err)}) },
+        else => return .{ .failed = try fmt_rt.allocPrint(alloc, "MCP servers could not start: {s}", .{@errorName(err)}) },
     };
     h.notes = copyNotes(alloc, configs.notes) catch |err| {
         h.destroy();
@@ -335,7 +336,7 @@ fn parseAcpServerInto(
     errdefer alloc.free(owned_name);
     const owned_server_id = try alloc.dupe(u8, server_id_value.string);
     errdefer alloc.free(owned_server_id);
-    const owned_url = try alloc.print("acp:{s}", .{server_id_value.string});
+    const owned_url = try fmt_rt.allocPrint(alloc, "acp:{s}", .{server_id_value.string});
 
     out.* = .{
         .name = owned_name,

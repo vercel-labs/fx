@@ -15,6 +15,7 @@
 //! `signOutOnDevice` takes the same lock.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -877,9 +878,9 @@ fn writeRecordJson(writer: *std.Io.Writer, named_sub: []const u8, picked: bool, 
         try text_utils.writeJsonCompact(account.client_id, writer);
         try writer.writeAll(",\"refresh_token\":");
         try text_utils.writeJsonCompact(account.refresh_token, writer);
-        try writer.print(",\"refresh_token_expires_at_s\":{d},\"access_token\":", .{account.refresh_token_expires_at_s});
+        try fmt_rt.print(writer, ",\"refresh_token_expires_at_s\":{d},\"access_token\":", .{account.refresh_token_expires_at_s});
         try text_utils.writeJsonCompact(account.access_token, writer);
-        try writer.print(",\"access_token_expires_at_s\":{d},\"dpop_private_key\":", .{account.access_token_expires_at_s});
+        try fmt_rt.print(writer, ",\"access_token_expires_at_s\":{d},\"dpop_private_key\":", .{account.access_token_expires_at_s});
         try text_utils.writeJsonCompact(account.dpop_private_key, writer);
         if (account.dpop_nonce) |nonce| {
             try writer.writeAll(",\"dpop_nonce\":");

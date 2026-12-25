@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const Allocator = std.mem.Allocator;
 
 const debug_trace = @import("../../core/shared/debug_trace.zig");
@@ -136,7 +137,7 @@ pub const SgrState = struct {
         fn set(self: *Color, parameters: []const u8, sequence: []const u8) bool {
             self.* = .{};
             if (parameters.len == 0) return false;
-            const bytes = std.mem.print(&self.open_buf, "\x1b[{s}m", .{parameters}) catch return false;
+            const bytes = fmt_rt.bufPrint(&self.open_buf, "\x1b[{s}m", .{parameters}) catch return false;
             self.open_len = @intCast(bytes.len);
             if (sequence.len <= self.escape_buf.len) {
                 @memcpy(self.escape_buf[0..sequence.len], sequence);
@@ -526,7 +527,7 @@ pub const SgrState = struct {
     fn writeSlotOpens(self: SgrState, style: []const u8, buf: []u8) usize {
         const slot = readSlot(style);
         var open: [shared_theme.max_restorable_open_bytes]u8 = undefined;
-        const color = if (slot.foreground.len == 0) "" else std.mem.print(&open, "\x1b[{s}m", .{slot.foreground}) catch "";
+        const color = if (slot.foreground.len == 0) "" else fmt_rt.bufPrint(&open, "\x1b[{s}m", .{slot.foreground}) catch "";
         if (!self.slot_whole) {
             var n: usize = 0;
             appendOpen(buf, &n, color);

@@ -160,9 +160,9 @@ pub fn scheduledRunBody(alloc: Allocator, composed_text: []const u8, exit_code: 
 pub fn timeoutBody(alloc: Allocator, partial_text: []const u8, timeout_ms: usize) Allocator.Error![]u8 {
     var dur_buf: [32]u8 = undefined;
     const dur = if (timeout_ms >= 1000 and timeout_ms % 1000 == 0)
-        std.mem.print(&dur_buf, "{d}s", .{timeout_ms / 1000}) catch unreachable
+        fmt_rt.bufPrint(&dur_buf, "{d}s", .{timeout_ms / 1000}) catch unreachable
     else
-        std.mem.print(&dur_buf, "{d}ms", .{timeout_ms}) catch unreachable;
+        fmt_rt.bufPrint(&dur_buf, "{d}ms", .{timeout_ms}) catch unreachable;
     if (partial_text.len == 0) {
         return fmt_rt.allocPrint(alloc, "Scheduled run timed out after {s} and was stopped.", .{dur});
     }

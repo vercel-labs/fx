@@ -749,7 +749,7 @@ fn renderToVtText(alloc: Allocator, p: Projection, width: u16, row_budget: u16) 
     for (rows, 0..) |r, idx| {
         try std.testing.expect(display_width.visibleWidthIgnoringAnsi(r.items) < width);
         var pos_buf: [32]u8 = undefined;
-        try grid.feed(try std.mem.print(&pos_buf, "\x1b[{d};1H", .{idx + 1}));
+        try grid.feed(try fmt_rt.bufPrint(&pos_buf, "\x1b[{d};1H", .{idx + 1}));
         try grid.feed(r.items);
     }
     var out: std.ArrayList(u8) = .empty;

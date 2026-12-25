@@ -3,6 +3,7 @@
 //! The logic is `core/mcp_host/menu.zig`; this only turns it into rows.
 
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const profile_paths = @import("../../core/shared/profile_paths.zig");
 const display_width = @import("../../core/shared/display_width.zig");
@@ -431,7 +432,7 @@ fn listRow(alloc: Allocator, arena: Allocator, p: Projection, list: ListFrame, i
     if (index == 0) return title(alloc, "MCP servers", width);
     const has_note = p.notes > 0;
     if (has_note and index == row_count - 1) {
-        const note = try arena.print("{d} config note{s}: /mcp list shows {s}", .{ p.notes, if (p.notes == 1) "" else "s", if (p.notes == 1) "it" else "them" });
+        const note = try fmt_rt.allocPrint(arena, "{d} config note{s}: /mcp list shows {s}", .{ p.notes, if (p.notes == 1) "" else "s", if (p.notes == 1) "it" else "them" });
         return row_text.composeTextRow(alloc, note, width, ui_render.dim_style, row_indent);
     }
     const tail = @as(u16, @intFromBool(has_note)) + @intFromBool(p.reloading);
@@ -637,7 +638,7 @@ fn serverLine(alloc: Allocator, arena: Allocator, p: Projection, s: ServerScreen
         if (width >= 56) {
             try row_text.appendSpacesToColumn(alloc, &row, 16);
             const runs = menu.commandOf(cs[at], r);
-            const command = try arena.print("/mcp {s}", .{try std.mem.join(arena, " ", runs.words())});
+            const command = try fmt_rt.allocPrint(arena, "/mcp {s}", .{try std.mem.join(arena, " ", runs.words())});
             try row_text.appendTerminalSafeSingleLine(alloc, &row, command, @as(usize, width) -| 16);
         }
         try row.appendSlice(alloc, ui_render.reset_style);
@@ -688,7 +689,7 @@ fn serverLine(alloc: Allocator, arena: Allocator, p: Projection, s: ServerScreen
             .loading => return loadingTextRow(alloc, "loading tools…", p.marker_phase, width),
             .needs_login => "its tools show here once you log in.",
             .needs_approval => "its tools show here once you approve it.",
-            .failed => |reason| try arena.print("its tools couldn't load: {s}", .{reason}),
+            .failed => |reason| try fmt_rt.allocPrint(arena, "its tools couldn't load: {s}", .{reason}),
             .ready => |t| if (t.len == 0)
                 "it has no tools."
             else if (l.tools == 0)
@@ -758,7 +759,7 @@ fn serverRow(alloc: Allocator, arena: Allocator, p: Projection, s: ServerScreen,
     const v = scrolled(p.state, l, window);
     const slot: usize = index - 1;
     if (slot < v.lines) return serverLine(alloc, arena, p, s, v.top + slot, width);
-    if (slot == v.lines and v.below > 0) return menu_frame.composeMessageRowAt(alloc, try arena.print("↓ {d} more", .{v.below}), width, row_indent);
+    if (slot == v.lines and v.below > 0) return menu_frame.composeMessageRowAt(alloc, try fmt_rt.allocPrint(arena, "↓ {d} more", .{v.below}), width, row_indent);
     return .empty;
 }
 
@@ -802,10 +803,10 @@ const Confirm = struct {
         const name = r.status.name;
         var asked_buf: [512]u8 = undefined;
         const asked = switch (c) {
-            .remove => std.mem.print(&asked_buf, "Remove {s} from {s}?", .{ name, p.fileOf(r) }),
-            .approve => std.mem.print(&asked_buf, "Approve {s} for this project? It {s}:", .{ name, if (r.status.transport == .stdio) "runs" else "connects to" }),
-            .reject => std.mem.print(&asked_buf, "Reject {s}? fx won't start it in this project.", .{name}),
-            .login, .logout => std.mem.print(&asked_buf, "{s} {s}?", .{ c.label(), name }),
+            .remove => fmt_rt.bufPrint(&asked_buf, "Remove {s} from {s}?", .{ name, p.fileOf(r) }),
+            .approve => fmt_rt.bufPrint(&asked_buf, "Approve {s} for this project? It {s}:", .{ name, if (r.status.transport == .stdio) "runs" else "connects to" }),
+            .reject => fmt_rt.bufPrint(&asked_buf, "Reject {s}? fx won't start it in this project.", .{name}),
+            .login, .logout => fmt_rt.bufPrint(&asked_buf, "{s} {s}?", .{ c.label(), name }),
         } catch "Are you sure?";
         out.question = try drawnText(alloc, asked);
         switch (c) {
@@ -911,10 +912,10 @@ fn confirmRowFrom(alloc: Allocator, arena: Allocator, p: Projection, lines: []co
     if (1 + total > row_count and index + 1 == row_count) {
         const shown = row_count -| 2;
         const hidden = total - 1 - (shown -| 1);
-        return menu_frame.composeMessageRowAt(alloc, try arena.print("⋯ {d} {s} hidden · resize to review", .{ hidden, if (hidden == 1) "line" else "lines" }), width, row_indent);
+        return menu_frame.composeMessageRowAt(alloc, try fmt_rt.allocPrint(arena, "⋯ {d} {s} hidden · resize to review", .{ hidden, if (hidden == 1) "line" else "lines" }), width, row_indent);
     }
     // The confirmation hides the server's facts, so its title keeps the status.
-    if (index == 0) return title(alloc, try arena.print("{s} · {s}", .{ r.status.name, try statusFact(arena, r) }), width);
+    if (index == 0) return title(alloc, try fmt_rt.allocPrint(arena, "{s} · {s}", .{ r.status.name, try statusFact(arena, r) }), width);
     if (index > lines.len) return .empty;
     const line = lines[index - 1];
     return switch (line.style) {
@@ -986,10 +987,10 @@ fn question(arena: Allocator, p: Projection, r: menu.Row, c: menu.Choice) ![]con
     const name = r.status.name;
     return switch (c) {
         .remove => if (r.status.signed_in)
-            arena.print("Remove {s} and its login from {s}?", .{ name, p.fileOf(r) })
+            fmt_rt.allocPrint(arena, "Remove {s} and its login from {s}?", .{ name, p.fileOf(r) })
         else
-            arena.print("Remove {s} from {s}?", .{ name, p.fileOf(r) }),
-        else => arena.print("Reject {s}? fx won't start it in this project.", .{name}),
+            fmt_rt.allocPrint(arena, "Remove {s} from {s}?", .{ name, p.fileOf(r) }),
+        else => fmt_rt.allocPrint(arena, "Reject {s}? fx won't start it in this project.", .{name}),
     };
 }
 
@@ -1014,7 +1015,7 @@ fn renderIn(p: Projection, width: u16, budget: u16) ![]u8 {
         var row = try composeRow(testing.allocator, p, i, width, rows);
         defer row.deinit(testing.allocator);
         try testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= width);
-        try out.writer.print("{s}\n", .{try stripped(row.items)});
+        try fmt_rt.print(&out.writer, "{s}\n", .{try stripped(row.items)});
     }
     return out.toOwnedSlice();
 }

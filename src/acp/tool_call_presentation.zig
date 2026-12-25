@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../core/shared/fmt_rt.zig");
 const toolbox = @import("../core/tooling/toolbox.zig");
 const acp_types = @import("types.zig");
 const server = @import("server.zig");
@@ -62,7 +63,7 @@ pub fn describeToolTitle(registry: tool_dispatch.Registry, arena: Allocator, cal
         });
     }
     if (tool_dispatch.toolCallPresentation(registry, call)) |presentation| {
-        return arena.print("{s}", .{presentation.action_label});
+        return fmt_rt.allocPrint(arena, "{s}", .{presentation.action_label});
     }
     // A toolbox run (`shownCall` keeps the call it came from in
     // `carried_by`) runs an MCP tool, so its alias never shows, even one no
@@ -76,7 +77,7 @@ pub fn describeToolTitle(registry: tool_dispatch.Registry, arena: Allocator, cal
             try mcp_tool_words.guess(arena, call.name, call.mcp_server_hint);
         if (words) |shown| return mcpTitle(arena, try mcp_tool_words.action(arena, shown), shown);
     }
-    return arena.print("{s}", .{call.name});
+    return fmt_rt.allocPrint(arena, "{s}", .{call.name});
 }
 
 /// The call an editor is shown for `call`: for a toolbox run, the tool it
@@ -112,9 +113,9 @@ pub fn progressAction(arena: Allocator, call: ToolCall, identity: ?catalog_state
 pub fn finalTitle(alloc: Allocator, action: mcp_tool_words.Action, end: End) Allocator.Error![]u8 {
     const verb = action.verb;
     return switch (end) {
-        .completed => alloc.print("{s} {s}", .{ verb.done, action.target }),
-        .failed => alloc.print("Couldn't {s} {s}", .{ verb.base, action.target }),
-        .cancelled => alloc.print("Cancelled {c}{s} {s}", .{ std.ascii.toLower(verb.active[0]), verb.active[1..], action.target }),
+        .completed => fmt_rt.allocPrint(alloc, "{s} {s}", .{ verb.done, action.target }),
+        .failed => fmt_rt.allocPrint(alloc, "Couldn't {s} {s}", .{ verb.base, action.target }),
+        .cancelled => fmt_rt.allocPrint(alloc, "Cancelled {c}{s} {s}", .{ std.ascii.toLower(verb.active[0]), verb.active[1..], action.target }),
     };
 }
 
@@ -134,7 +135,7 @@ pub fn mcpTarget(registry: tool_dispatch.Registry, arena: Allocator, shown: Tool
 
 fn mcpTitle(arena: Allocator, known: ?mcp_tool_words.Action, fallback: []const u8) Allocator.Error![]const u8 {
     const action = known orelse return fallback;
-    return arena.print("{s} {s}", .{ action.verb.active, action.target });
+    return fmt_rt.allocPrint(arena, "{s} {s}", .{ action.verb.active, action.target });
 }
 
 /// Title and host metadata for one tool call. `mcp_identity`, resolved from

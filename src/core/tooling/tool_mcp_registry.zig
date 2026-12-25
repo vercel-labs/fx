@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const core_types = @import("../shared/types.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
 const tool_mcp_runtime = @import("tool_mcp_runtime.zig");
@@ -137,7 +138,7 @@ pub fn unsupportedOutputTexts(
         try mcp_tool_words.words(scratch.allocator(), name, mcp_tool, "")
     else
         try scratch.allocator().print("{f}", .{text_utils.terminalSafe(name)});
-    const display = try alloc.print("{s} is no longer available.", .{shown});
+    const display = try fmt_rt.allocPrint(alloc, "{s} is no longer available.", .{shown});
     display[0] = std.ascii.toUpper(display[0]);
     if (texts.display) |old| alloc.free(old);
     return .{ .model = texts.model, .display = display };

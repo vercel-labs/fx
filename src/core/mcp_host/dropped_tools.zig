@@ -17,6 +17,7 @@
 //! are traced, and the second is also told once to the person (`Notice.tool_left_out`).
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const mcp = @import("../../mcp/mcp.zig");
 const tools_feature = @import("../mcp/features/tools.zig");
 
@@ -121,7 +122,7 @@ pub fn wide(gpa: Allocator, n: usize) ![]u8 {
     try out.appendSlice(gpa, "{\"type\":\"object\",\"properties\":{");
     for (0..n) |k| {
         if (k > 0) try out.append(gpa, ',');
-        try out.print(gpa, "\"p{d}\":{{}}", .{k});
+        try fmt_rt.appendPrint(&out, gpa, "\"p{d}\":{{}}", .{k});
     }
     try out.appendSlice(gpa, "}}");
     return out.toOwnedSlice(gpa);

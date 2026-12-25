@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 
 pub const emergency_ceiling_bytes: usize = 64 * 1024 * 1024;
 
@@ -101,13 +102,13 @@ const Amount = struct {
     pub fn format(self: Amount, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         // "1 byte", not "1 bytes": a person can set a limit of 1, and a file can be 1 byte.
         const shown = if (self.amount == 1 and std.mem.endsWith(u8, self.unit, "s")) self.unit[0 .. self.unit.len - 1] else self.unit;
-        try writer.print("{d} {s}", .{ self.amount, shown });
+        try fmt_rt.print(writer, "{d} {s}", .{ self.amount, shown });
     }
 };
 
 /// Writes "; change it with --context-limit <name>=BYTES|off".
 pub fn writeChangeHint(writer: *std.Io.Writer, name: Name) std.Io.Writer.Error!void {
-    try writer.print("; change it with --context-limit {s}=BYTES|off", .{@tagName(name)});
+    try fmt_rt.print(writer, "; change it with --context-limit {s}=BYTES|off", .{@tagName(name)});
 }
 
 test "a limit reads in words, with where its value came from" {

@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const collections = @import("../shared/collections.zig");
 const agent_frame = @import("../shared/agent_frame.zig");
 const recovery_prompt = @import("../shared/recovery_prompt.zig");
@@ -170,7 +171,7 @@ pub const continued_turn_notice: core_types.SemanticNotice = .{
 
 pub fn projectSnapshotLocator(buffer: []u8, path: []const u8) ![]const u8 {
     if (!std.Io.Dir.path.isAbsolute(path)) return path;
-    return std.mem.print(buffer, "images/{s}", .{std.Io.Dir.path.basename(path)});
+    return fmt_rt.bufPrint(buffer, "images/{s}", .{std.Io.Dir.path.basename(path)});
 }
 
 pub const interrupted_before_completion_output = "The previous response ended before completion.";

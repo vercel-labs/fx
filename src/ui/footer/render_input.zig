@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const question_prompt = @import("../../core/agent/question_prompt.zig");
 const wait_card = @import("../../core/agent/wait_card.zig");
 const approval_prompt = @import("../../core/permissions/approval_prompt.zig");
@@ -870,7 +871,7 @@ pub const hidden_count_buf_len = 48;
 
 /// The count row's text, such as `… 61 more queued`. Borrows `buf`.
 pub fn hiddenCountText(buf: *[hidden_count_buf_len]u8, hidden: usize) []const u8 {
-    return std.mem.print(buf, "… {d} more queued", .{hidden}) catch "… more queued";
+    return fmt_rt.bufPrint(buf, "… {d} more queued", .{hidden}) catch "… more queued";
 }
 
 pub fn steeringBannerRowsForMessages(

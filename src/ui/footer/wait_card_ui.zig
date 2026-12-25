@@ -5,6 +5,7 @@
 //! clipped, terminal-safe rows.
 
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const wait_card = @import("../../core/agent/wait_card.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
@@ -41,13 +42,13 @@ pub fn composeRow(
     errdefer row.deinit(alloc);
     const choice_count: u16 = @intCast(card.choices().len);
     if (row_index == 0) {
-        const line = try alloc.print("  {s}{s}: {s}", .{ warning_sign, card.nameText(), card.reasonText() });
+        const line = try fmt_rt.allocPrint(alloc, "  {s}{s}: {s}", .{ warning_sign, card.nameText(), card.reasonText() });
         defer alloc.free(line);
         try row.appendSlice(alloc, ui_render.bold_style);
         try appendTerminalSafe(alloc, &row, line, width);
     } else if (row_index == 1) {
         if (card.detailText().len > 0) {
-            const line = try alloc.print("  {s}", .{card.detailText()});
+            const line = try fmt_rt.allocPrint(alloc, "  {s}", .{card.detailText()});
             defer alloc.free(line);
             try row.appendSlice(alloc, ui_render.dim_style);
             try appendTerminalSafe(alloc, &row, line, width);
@@ -59,7 +60,7 @@ pub fn composeRow(
         const choice = card.choiceAt(index) orelse return row;
         var label_buf: [96]u8 = undefined;
         const chosen = index == card.selected;
-        const line = try alloc.print("  {s}{d} {s}", .{
+        const line = try fmt_rt.allocPrint(alloc, "  {s}{d} {s}", .{
             if (chosen) chosen_mark else spare_mark,
             index + 1,
             card.labelFor(choice, &label_buf),

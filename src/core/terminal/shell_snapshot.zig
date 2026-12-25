@@ -17,6 +17,7 @@
 //! TLA+ model: `tests/tla/terminal/ShellSnapshot.tla`.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const collections = @import("../shared/collections.zig");
 const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -160,7 +161,7 @@ fn fingerprintFor(kind: shell_resolver.ShellKind, user_dirs: []const ?[]const u8
         if (repeated) continue;
         var user_iter: packed_words.Iter = .{ .bytes = user_files };
         while (user_iter.next()) |name| {
-            const path = std.mem.print(&path_buffer, "{s}/{s}", .{ dir, name }) catch continue;
+            const path = fmt_rt.bufPrint(&path_buffer, "{s}/{s}", .{ dir, name }) catch continue;
             result.add(path);
         }
     }
@@ -774,11 +775,7 @@ pub const Owner = struct {
         @memcpy(self.failed_shell[0..len], shell_path[0..len]);
         self.failed_shell_len = len;
         self.failed_fingerprint = fingerprint.*;
-        const text = std.mem.print(
-            &self.notice.text,
-            fallback_notice_prefix ++ "({s}); startup files run for every command",
-            .{reason.description()},
-        ) catch self.notice.text[0..0];
+        const text = fmt_rt.bufPrint(&self.notice.text, fallback_notice_prefix ++ "({s}); startup files run for every command", .{reason.description()}) catch self.notice.text[0..0];
         self.notice.len = text.len;
         self.notice.ui_pending = true;
         self.notice.result_pending = true;

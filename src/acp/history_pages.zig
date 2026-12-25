@@ -15,6 +15,7 @@
 //! damaged.
 
 const std = @import("std");
+const fmt_rt = @import("../core/shared/fmt_rt.zig");
 const jsonrpc = @import("jsonrpc.zig");
 const acp_types = @import("types.zig");
 const server = @import("server.zig");
@@ -95,7 +96,7 @@ pub const Cursor = struct {
     /// The cursor as the client gets it. The log's start is offset 0, seq 1.
     pub fn write(self: Cursor, w: *std.Io.Writer) !void {
         const start = self.start orelse LogCursor{ .offset = 0, .seq = 1 };
-        try w.print("{{\"offset\":{d},\"seq\":{d},\"part\":{d},\"end\":{d},\"endSeq\":{d}}}", .{ start.offset, start.seq, self.part, self.end.offset, self.end.seq });
+        try fmt_rt.print(w, "{{\"offset\":{d},\"seq\":{d},\"part\":{d},\"end\":{d},\"endSeq\":{d}}}", .{ start.offset, start.seq, self.part, self.end.offset, self.end.seq });
     }
 
     /// A cursor the client sent back, or null for one fx never wrote.
@@ -552,36 +553,36 @@ const host_target = @import("../core/hosts/target.zig");
 /// A shell step whose output fx saved as command replay `number`, which a
 /// later read row names.
 fn shellStep(a: Allocator, number: usize) !types.ToolExecutionStep {
-    const id = try a.print("run_{d}", .{number});
-    const calls = try a.dupe(types.ToolCall, &.{.{ .id = id, .name = "shell", .arguments_json = try a.print("{{\"action\":\"run\",\"command\":\"make test {d}\"}}", .{number}) }});
+    const id = try fmt_rt.allocPrint(a, "run_{d}", .{number});
+    const calls = try a.dupe(types.ToolCall, &.{.{ .id = id, .name = "shell", .arguments_json = try fmt_rt.allocPrint(a, "{{\"action\":\"run\",\"command\":\"make test {d}\"}}", .{number}) }});
     const results = try a.dupe(types.PersistedToolResult, &.{.{
         .tool_call_id = id,
         .tool_name = @constCast("shell"),
         .status = .success,
-        .output = try a.print("{{\"exit_code\":0,\"run\":{d}}}", .{number}),
-        .output_handle = try a.print("result-run-{d}.txt", .{number}),
+        .output = try fmt_rt.allocPrint(a, "{{\"exit_code\":0,\"run\":{d}}}", .{number}),
+        .output_handle = try fmt_rt.allocPrint(a, "result-run-{d}.txt", .{number}),
         .output_bytes = 24,
         .stored_output_bytes = 24,
         .command_output_replay = .{ .available = .{ .handle = try replayHandle(a, number), .framed_bytes = 64 } },
     }});
-    return .{ .assistant = try a.print("running {d}", .{number}), .tool_calls = calls, .tool_results = results };
+    return .{ .assistant = try fmt_rt.allocPrint(a, "running {d}", .{number}), .tool_calls = calls, .tool_results = results };
 }
 
 fn replayHandle(a: Allocator, number: usize) ![]u8 {
-    return a.print("fx-command-replay-{d:0>4}.bin", .{number});
+    return fmt_rt.allocPrint(a, "fx-command-replay-{d:0>4}.bin", .{number});
 }
 
 /// A step that reads more of command replay `number`'s output.
 fn readStep(a: Allocator, id_number: usize, number: usize) !types.ToolExecutionStep {
-    const id = try a.print("read_{d}", .{id_number});
-    const args = try a.print("{{\"request\":{{\"handle\":\"{s}\",\"query\":\"error:\"}}}}", .{try replayHandle(a, number)});
+    const id = try fmt_rt.allocPrint(a, "read_{d}", .{id_number});
+    const args = try fmt_rt.allocPrint(a, "{{\"request\":{{\"handle\":\"{s}\",\"query\":\"error:\"}}}}", .{try replayHandle(a, number)});
     const calls = try a.dupe(types.ToolCall, &.{.{ .id = id, .name = "read_tool_result", .arguments_json = args }});
     const results = try a.dupe(types.PersistedToolResult, &.{.{
         .tool_call_id = id,
         .tool_name = @constCast("read_tool_result"),
         .status = .success,
         .output = @constCast("error: found"),
-        .output_handle = try a.print("result-read-{d}.txt", .{id_number}),
+        .output_handle = try fmt_rt.allocPrint(a, "result-read-{d}.txt", .{id_number}),
         .output_bytes = 12,
         .stored_output_bytes = 12,
     }});
@@ -608,18 +609,18 @@ fn writeChat(store: *session_adapter.Store, a: Allocator, workspace: []const u8,
     try s.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("first") }, .assistant = @constCast("hello") } }, language);
     var shells: usize = 0;
     for (0..count) |index| {
-        const user: types.UserTurn = .{ .text = try a.print("prompt {d}", .{index}) };
+        const user: types.UserTurn = .{ .text = try fmt_rt.allocPrint(a, "prompt {d}", .{index}) };
         switch (random.uintLessThan(u8, 9)) {
-            0 => try s.commitTurn(.{ .assistant = .{ .user = user, .assistant = try a.print("reply {d}", .{index}) } }, language),
+            0 => try s.commitTurn(.{ .assistant = .{ .user = user, .assistant = try fmt_rt.allocPrint(a, "reply {d}", .{index}) } }, language),
             8 => {
                 // Images whose files are gone replay as notices under the
                 // prompt's message id: one message in several updates, which
                 // a page can cut.
                 const images = try a.alloc(types.ImageAttachment, 1 + random.uintLessThan(usize, 3));
-                for (images, 1..) |*image, number| image.* = .{ .id = number, .path = try a.print("/Users/example/gone-{d}.png", .{number}), .media_type = @constCast("image/png") };
+                for (images, 1..) |*image, number| image.* = .{ .id = number, .path = try fmt_rt.allocPrint(a, "/Users/example/gone-{d}.png", .{number}), .media_type = @constCast("image/png") };
                 var pictured = user;
                 pictured.images = images;
-                try s.commitTurn(.{ .assistant = .{ .user = pictured, .assistant = try a.print("seen {d}", .{index}) } }, language);
+                try s.commitTurn(.{ .assistant = .{ .user = pictured, .assistant = try fmt_rt.allocPrint(a, "seen {d}", .{index}) } }, language);
             },
             1, 2 => {
                 var steps: std.ArrayList(types.ToolExecutionStep) = .empty;
@@ -633,10 +634,10 @@ fn writeChat(store: *session_adapter.Store, a: Allocator, workspace: []const u8,
                         shells += 1;
                     }
                 }
-                const steering = try a.dupe(types.PersistedSteering, &.{.{ .text = try a.print("also check {d}", .{index}), .after_tool_step_count = 1 }});
+                const steering = try a.dupe(types.PersistedSteering, &.{.{ .text = try fmt_rt.allocPrint(a, "also check {d}", .{index}), .after_tool_step_count = 1 }});
                 try s.commitTurn(.{ .assistant = .{
                     .user = user,
-                    .assistant = try a.print("done {d}", .{index}),
+                    .assistant = try fmt_rt.allocPrint(a, "done {d}", .{index}),
                     .execution = .{ .tool_steps = steps.items, .steering = if (random.boolean()) steering else &.{} },
                 } }, language);
             },
@@ -665,7 +666,7 @@ fn writeChat(store: *session_adapter.Store, a: Allocator, workspace: []const u8,
                 try s.appendProgress(user, .{ .tool_steps = both }, .{});
                 try s.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("continued"), .execution = .{ .tool_steps = both } } }, language);
             },
-            else => try s.commitCompaction(.{ .summary = try a.print("summary {d}", .{index}), .removed_turn_count = 1, .compaction_count = 1 }, false, null),
+            else => try s.commitCompaction(.{ .summary = try fmt_rt.allocPrint(a, "summary {d}", .{index}), .removed_turn_count = 1, .compaction_count = 1 }, false, null),
         }
     }
     // The newest turn reads the oldest output, so the newest page holds a
@@ -783,7 +784,7 @@ fn pageToTop(state: *server.ServerState, a: Allocator, dir: std.Io.Dir, limit: u
         var msg = jsonrpc.Message{
             .id = .{ .integer = @intCast(10 + number) },
             .method = "_fx/session/history",
-            .params_raw = try a.print("{{\"sessionId\":\"{s}\",\"cursor\":{s}}}", .{ session_id, cursor_text.writer.buffered() }),
+            .params_raw = try fmt_rt.allocPrint(a, "{{\"sessionId\":\"{s}\",\"cursor\":{s}}}", .{ session_id, cursor_text.writer.buffered() }),
         };
         const Older = struct {
             msg: *jsonrpc.Message,
@@ -793,7 +794,7 @@ fn pageToTop(state: *server.ServerState, a: Allocator, dir: std.Io.Dir, limit: u
             }
         };
         var older: Older = .{ .msg = &msg, .limit = limit };
-        const name = try a.print("older-{d}.jsonl", .{number});
+        const name = try fmt_rt.allocPrint(a, "older-{d}.jsonl", .{number});
         const result = try capturedResult(a, try capture(state, a, dir, name, &older));
         try testing.expect(!result.object.get("damaged").?.bool);
         const items = result.object.get("updates").?.array.items;

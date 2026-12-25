@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const types = @import("session_store_types.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
 const session_layout = @import("session_layout.zig");
@@ -92,7 +93,7 @@ pub const list_cursor_max_bytes = "v1:".len + "-9223372036854775808".len + ":".l
 /// `v1:<updated_at_ms>:<id>`, in `buffer`. `parseListCursor` reads it back
 /// for every time and every valid id.
 pub fn formatListCursor(buffer: *[list_cursor_max_bytes]u8, position: ResumableSessionContinuation) error{NoSpaceLeft}![]const u8 {
-    return std.mem.print(buffer, "v1:{d}:{s}", .{ position.updated_at_ms, position.id });
+    return fmt_rt.bufPrint(buffer, "v1:{d}:{s}", .{ position.updated_at_ms, position.id });
 }
 
 /// The position a list cursor names, its id borrowed from `text`. Only the

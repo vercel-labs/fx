@@ -3,6 +3,7 @@
 //! The transport owns the connection, headers, deadlines, and credentials;
 //! nothing here does I/O beyond the reader it is handed.
 const std = @import("std");
+const fmt_rt = @import("../core/shared/fmt_rt.zig");
 const collections = @import("../core/shared/collections.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const stream_provider = @import("../core/agent/stream_provider.zig");
@@ -266,7 +267,7 @@ fn write_generation_config(
             .none => "\"none\"",
         });
     }
-    if (request.max_output_tokens) |limit| try writer.print(",\"max_output_tokens\":{d}", .{limit});
+    if (request.max_output_tokens) |limit| try fmt_rt.print(writer, ",\"max_output_tokens\":{d}", .{limit});
     try writer.writeByte('}');
 }
 

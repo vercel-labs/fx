@@ -165,7 +165,7 @@ pub fn read(object: std.json.ObjectMap) Usage {
 /// `25% used`, or `- used` when the share is unknown.
 pub fn formatUsed(buf: *[16]u8, window: Window) []const u8 {
     const percent = window.usedPercent() orelse return "- used";
-    return std.mem.print(buf, "{d}% used", .{percent}) catch "- used";
+    return fmt_rt.bufPrint(buf, "{d}% used", .{percent}) catch "- used";
 }
 
 /// `$3.75 left of $5`, `$3.75 left`, `used up`, or `- left`.

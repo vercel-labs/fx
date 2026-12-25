@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const command_specs = @import("../../core/slash_commands/command_specs.zig");
 const picker_presentation = @import("picker_presentation.zig");
@@ -205,7 +206,7 @@ fn helpCategoryIndex(category: ?command_specs.SlashPresentationCategory) usize {
 fn appendHeaderTitle(alloc: Allocator, row: *std.ArrayList(u8), count: usize) !void {
     try row.appendSlice(alloc, ui_render.selected_completion_style);
     var buf: [48]u8 = undefined;
-    const title = std.mem.print(&buf, "Commands {d}", .{count}) catch "Commands";
+    const title = fmt_rt.bufPrint(&buf, "Commands {d}", .{count}) catch "Commands";
     try row.appendSlice(alloc, title);
     try row.appendSlice(alloc, ui_render.reset_style);
 }

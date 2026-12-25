@@ -4,6 +4,7 @@
 //! without waiting, so reports stay ordered without a dedicated thread.
 
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const net_connect = @import("../../core/shared/net_connect.zig");
@@ -320,7 +321,7 @@ fn drainResponse(socket: std.posix.socket_t, deadline_ms: i64) void {
 /// herdr's JSON-RPC requires the request id to be a string, not a number.
 fn writeId(w: *std.Io.Writer, id: u64) !void {
     try w.writeAll("{\"id\":\"");
-    try w.print("{d}", .{id});
+    try fmt_rt.print(w, "{d}", .{id});
     try w.writeAll("\"");
 }
 

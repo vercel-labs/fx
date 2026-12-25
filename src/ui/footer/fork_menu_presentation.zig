@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const input_presentation = @import("input_presentation.zig");
 const render_input = @import("render_input.zig");
@@ -481,7 +482,7 @@ fn renderForkMenuToGrid(
         var row = try composeForkMenuRow(alloc, projection, @intCast(row_index), width, row_budget);
         defer row.deinit(alloc);
         var pos_buf: [32]u8 = undefined;
-        const move = try std.mem.print(&pos_buf, "\x1b[{d};1H", .{row_index + 1});
+        const move = try fmt_rt.bufPrint(&pos_buf, "\x1b[{d};1H", .{row_index + 1});
         try grid.feed(move);
         try grid.feed(row.items);
     }

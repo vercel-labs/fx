@@ -225,7 +225,7 @@ fn writeUnknownFields(out: *std.Io.Writer, unknown: *const UnknownFields) std.Io
     }
     const unnamed = unknown.count - unknown.named().len;
     if (unnamed == 1) try out.writeAll("; and 1 more question or option has fields it does not take");
-    if (unnamed > 1) try out.print("; and {d} more questions or options have fields they do not take", .{unnamed});
+    if (unnamed > 1) try fmt_rt.print(out, "; and {d} more questions or options have fields they do not take", .{unnamed});
 }
 
 fn writePlaceUnknownFields(out: *std.Io.Writer, place: PlaceUnknownFields) std.Io.Writer.Error!void {

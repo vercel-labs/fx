@@ -295,24 +295,24 @@ fn primaryWarning(row: Row) ?RowWarning {
 pub fn formatDuration(buf: []u8, ms: i64) []const u8 {
     const clamped: u64 = if (ms <= 0) 0 else @intCast(@divTrunc(ms, std.time.ms_per_s));
     if (clamped < 60) {
-        return std.mem.print(buf, "{d}s", .{clamped}) catch "0s";
+        return fmt_rt.bufPrint(buf, "{d}s", .{clamped}) catch "0s";
     }
     if (clamped < 3600) {
         const mins = clamped / 60;
         const secs = clamped % 60;
-        if (secs == 0) return std.mem.print(buf, "{d}m", .{mins}) catch "0m";
-        return std.mem.print(buf, "{d}m {d}s", .{ mins, secs }) catch "0m";
+        if (secs == 0) return fmt_rt.bufPrint(buf, "{d}m", .{mins}) catch "0m";
+        return fmt_rt.bufPrint(buf, "{d}m {d}s", .{ mins, secs }) catch "0m";
     }
     if (clamped < 86_400) {
         const hours = clamped / 3600;
         const mins = (clamped % 3600) / 60;
-        if (mins == 0) return std.mem.print(buf, "{d}h", .{hours}) catch "0h";
-        return std.mem.print(buf, "{d}h {d}m", .{ hours, mins }) catch "0h";
+        if (mins == 0) return fmt_rt.bufPrint(buf, "{d}h", .{hours}) catch "0h";
+        return fmt_rt.bufPrint(buf, "{d}h {d}m", .{ hours, mins }) catch "0h";
     }
     const days = clamped / 86_400;
     const hours = (clamped % 86_400) / 3600;
-    if (hours == 0) return std.mem.print(buf, "{d}d", .{days}) catch "0d";
-    return std.mem.print(buf, "{d}d {d}h", .{ days, hours }) catch "0d";
+    if (hours == 0) return fmt_rt.bufPrint(buf, "{d}d", .{days}) catch "0d";
+    return fmt_rt.bufPrint(buf, "{d}d {d}h", .{ days, hours }) catch "0d";
 }
 
 /// Countdown to `next_run_ms` relative to `now_ms`, or empty when `now_ms <= 0`.
@@ -323,7 +323,7 @@ pub fn formatCountdown(buf: []u8, next_run_ms: i64, now_ms: i64) []const u8 {
     const ceil_secs: i64 = @divCeil(diff, std.time.ms_per_s);
     var dur_buf: [32]u8 = undefined;
     const dur = formatDuration(&dur_buf, ceil_secs *| std.time.ms_per_s);
-    return std.mem.print(buf, "in {s}", .{dur}) catch "";
+    return fmt_rt.bufPrint(buf, "in {s}", .{dur}) catch "";
 }
 
 /// Local wall-clock time (`HH:MM:SS` on the same local date as `now_ms`, or
@@ -339,13 +339,13 @@ fn formatClockTime(buf: []u8, timestamp_ms: i64, now_ms: i64) ?[]const u8 {
             reading.day == now_reading.day;
     };
     if (same_day) {
-        return std.mem.print(buf, "{d:0>2}:{d:0>2}:{d:0>2}", .{
+        return fmt_rt.bufPrint(buf, "{d:0>2}:{d:0>2}:{d:0>2}", .{
             reading.hour,
             reading.minute,
             reading.second,
         }) catch null;
     }
-    return std.mem.print(buf, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}", .{
+    return fmt_rt.bufPrint(buf, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}", .{
         reading.year,
         reading.month.numeric(),
         reading.day,
@@ -370,7 +370,7 @@ pub fn formatStarted(buf: []u8, started_at_ms: i64, now_ms: i64) []const u8 {
     if (now_ms <= 0) return copyInto(buf, clock);
     var dur_buf: [32]u8 = undefined;
     const elapsed = formatDuration(&dur_buf, now_ms -| started_at_ms);
-    return std.mem.print(buf, "{s} · {s}", .{ clock, elapsed }) catch copyInto(buf, clock);
+    return fmt_rt.bufPrint(buf, "{s} · {s}", .{ clock, elapsed }) catch copyInto(buf, clock);
 }
 
 /// Formats the `last` check/output/firing fact value with outcome and timing.

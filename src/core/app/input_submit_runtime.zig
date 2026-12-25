@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const agents = @import("../agents/agents.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
@@ -650,9 +651,9 @@ pub fn SubmitRuntime(comptime App: type) type {
         fn writeHeldPromptsNotSentNotice(app: *App, count: usize, err: anyerror) void {
             var body_buf: [160]u8 = undefined;
             const printed = if (count == 1)
-                std.mem.print(&body_buf, "1 queued prompt was not sent ({s}).", .{@errorName(err)})
+                fmt_rt.bufPrint(&body_buf, "1 queued prompt was not sent ({s}).", .{@errorName(err)})
             else
-                std.mem.print(&body_buf, "{d} queued prompts were not sent ({s}).", .{ count, @errorName(err) });
+                fmt_rt.bufPrint(&body_buf, "{d} queued prompts were not sent ({s}).", .{ count, @errorName(err) });
             const body = printed catch "Queued prompts were not sent.";
             app.writeDomainNotice(.{ .topic = "prompt", .tone = .@"error", .body = body }, true) catch |notice_err| {
                 debug_trace.logf("input", "held prompt failure notice output failed err={s}", .{@errorName(notice_err)});
@@ -991,10 +992,7 @@ pub fn SubmitRuntime(comptime App: type) type {
 
         fn finishPendingSubmissionFailure(app: *App, agent: *AppAgent, err: anyerror) void {
             const turn_id = agent.submission.pending.?.draft.turn_id;
-            const body = app.alloc.print(
-                "failed to submit prompt after presentation ({s})",
-                .{@errorName(err)},
-            ) catch |notice_err| {
+            const body = fmt_rt.allocPrint(app.alloc, "failed to submit prompt after presentation ({s})", .{@errorName(err)}) catch |notice_err| {
                 debug_trace.logf(
                     "input",
                     "pending prompt failure notice allocation failed err={s}",
@@ -1159,7 +1157,7 @@ pub fn SubmitRuntime(comptime App: type) type {
                         .topic = "subagent",
                         .tone = .@"error",
                         .body = if (err == error.OneOffChild)
-                            std.mem.print(&body_buf, "This subagent ran a single task and can't take messages. Press {s} and pick {s} to go back.", .{ home.key, home.name }) catch
+                            fmt_rt.bufPrint(&body_buf, "This subagent ran a single task and can't take messages. Press {s} and pick {s} to go back.", .{ home.key, home.name }) catch
                                 "This subagent ran a single task and can't take messages."
                         else
                             "This subagent can't take a message right now, so your message wasn't sent.",
@@ -1183,7 +1181,7 @@ pub fn SubmitRuntime(comptime App: type) type {
                     error.InvalidImageId, error.ImageIdOverflow => return err,
                     error.UnsupportedImageType => try app.alloc.dupe(u8, "unsupported image type"),
                     error.FileNotFound => try app.alloc.dupe(u8, "image file not found"),
-                    else => try app.alloc.print("failed to attach image: {s}", .{@errorName(err)}),
+                    else => try fmt_rt.allocPrint(app.alloc, "failed to attach image: {s}", .{@errorName(err)}),
                 };
                 defer app.alloc.free(message);
                 try app.writeDomainNotice(.{
@@ -1345,7 +1343,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             var name_buf: [32]u8 = undefined;
             var body_buf: [192]u8 = undefined;
             const home = homeHint(app, &name_buf);
-            const body = std.mem.print(&body_buf, "{s} works on {s}'s screen. Press {s} and pick {s} to go back.", .{ app.slashRegistry().commandText(command.*), home.name, home.key, home.name }) catch
+            const body = fmt_rt.bufPrint(&body_buf, "{s} works on {s}'s screen. Press {s} and pick {s} to go back.", .{ app.slashRegistry().commandText(command.*), home.name, home.key, home.name }) catch
                 "This command works on an fx instance's screen, not a subagent's.";
             try app.writeDomainNotice(.{ .topic = "subagent", .tone = .neutral, .body = body }, true);
             app.shell.render_requests.request(.footer);
@@ -1839,7 +1837,7 @@ pub fn SubmitRuntime(comptime App: type) type {
         /// Says the held list is full, then `outcome`: what happens to the refused prompt.
         fn writeHeldListFullNotice(app: *App, outcome: []const u8) !void {
             var body_buf: [192]u8 = undefined;
-            const body = std.mem.print(&body_buf, "{d} prompts already wait behind one that has not started, so this one {s}", .{ submission_state.held_prompt_cap, outcome }) catch
+            const body = fmt_rt.bufPrint(&body_buf, "{d} prompts already wait behind one that has not started, so this one {s}", .{ submission_state.held_prompt_cap, outcome }) catch
                 "Too many prompts already wait behind one that has not started.";
             try app.writeDomainNotice(.{ .topic = "prompt", .tone = .neutral, .body = body }, true);
         }
@@ -1963,10 +1961,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             if (outcome != .warning) return;
             const err = app.prompt_history.lastAppendError() orelse
                 error.PromptHistoryWriteFailed;
-            const notice = app.alloc.print(
-                "failed to save input history ({s}); submission continued",
-                .{@errorName(err)},
-            ) catch |notice_err| {
+            const notice = fmt_rt.allocPrint(app.alloc, "failed to save input history ({s}); submission continued", .{@errorName(err)}) catch |notice_err| {
                 debug_trace.logf(
                     "prompt_history",
                     "warning allocation failed err={s}",

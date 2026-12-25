@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const list_window = @import("../../core/shared/list_window.zig");
 const model_cache_runtime = @import("../../core/app/model_cache_runtime.zig");
@@ -580,7 +581,7 @@ fn speedFacts(buf: *[speed_cell_bytes]u8, capabilities: model_capabilities.Capab
     if (!capabilities.supports_fast_mode and !capabilities.supports_ultrafast_mode) return writer.buffered();
     if (capabilities.intrinsic_fast) writer.writeAll(" ") catch return "";
     if (capabilities.supports_ultrafast_mode) {
-        writer.print("{s}{s}{s}", .{ ui_render.ultrafastMarkerStyle(), ui_render.fast_marker, row_style }) catch return "";
+        fmt_rt.print(&writer, "{s}{s}{s}", .{ ui_render.ultrafastMarkerStyle(), ui_render.fast_marker, row_style }) catch return "";
     } else {
         writer.writeAll(ui_render.fast_marker) catch return "";
     }
@@ -621,16 +622,16 @@ fn tokenCountWidth(tokens: u32) usize {
 /// reads 1M; other sizes count 1,000 per K, so 128000 reads 128K and 1050000
 /// reads 1.05M. Thousands round to a whole number, millions to two places.
 fn formatTokenCount(buf: []u8, tokens: u32) ![]const u8 {
-    if (tokens < 1000) return std.mem.print(buf, "{d}", .{tokens});
+    if (tokens < 1000) return fmt_rt.bufPrint(buf, "{d}", .{tokens});
     const unit: u64 = if (tokens % 1024 == 0 and tokens % 1000 != 0) 1024 else 1000;
     const thousands = (@as(u64, tokens) + unit / 2) / unit;
-    if (thousands < 1000) return std.mem.print(buf, "{d}K", .{thousands});
+    if (thousands < 1000) return fmt_rt.bufPrint(buf, "{d}K", .{thousands});
     const hundredths = (@as(u64, tokens) * 100 + unit * unit / 2) / (unit * unit);
     const whole = hundredths / 100;
     const fraction = hundredths % 100;
-    if (fraction == 0) return std.mem.print(buf, "{d}M", .{whole});
-    if (fraction % 10 == 0) return std.mem.print(buf, "{d}.{d}M", .{ whole, fraction / 10 });
-    return std.mem.print(buf, "{d}.{d:0>2}M", .{ whole, fraction });
+    if (fraction == 0) return fmt_rt.bufPrint(buf, "{d}M", .{whole});
+    if (fraction % 10 == 0) return fmt_rt.bufPrint(buf, "{d}.{d}M", .{ whole, fraction / 10 });
+    return fmt_rt.bufPrint(buf, "{d}.{d:0>2}M", .{ whole, fraction });
 }
 
 fn composeTitleRow(

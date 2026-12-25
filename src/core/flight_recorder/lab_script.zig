@@ -2,6 +2,7 @@
 //! Reads JSONL actions from stdin and prints one JSONL observation per action to stdout.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const testing = std.testing;
 const fr = @import("flight_recorder.zig");
 const lab = @import("lab.zig");
@@ -105,7 +106,7 @@ const ScriptSession = struct {
 
 fn writeStartedLine(io: std.Io, count: u64) !void {
     var buf: [64]u8 = undefined;
-    const msg = std.mem.print(&buf, "{{\"started\":{d}}}\n", .{count}) catch return;
+    const msg = fmt_rt.bufPrint(&buf, "{{\"started\":{d}}}\n", .{count}) catch return;
     try std.Io.File.stdout().writeStreamingAll(io, msg);
 }
 

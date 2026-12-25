@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("fmt_rt.zig");
 const text_utils = @import("text_utils.zig");
 
 /// Encodes untrusted dynamic metadata once at its final model-markup boundary; source-owned instruction bodies remain raw within their own limits.
@@ -27,7 +28,7 @@ pub fn writeScalar(writer: *std.Io.Writer, value: []const u8) std.Io.Writer.Erro
             '<' => try writer.writeAll("&lt;"),
             '>' => try writer.writeAll("&gt;"),
             '"' => try writer.writeAll("&quot;"),
-            0x00...0x1f, 0x7f => try writer.print("&#x{x:0>2};", .{byte}),
+            0x00...0x1f, 0x7f => try fmt_rt.print(writer, "&#x{x:0>2};", .{byte}),
             else => try writer.writeByte(byte),
         }
         index += 1;

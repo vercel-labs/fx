@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../../shared/fmt_rt.zig");
 const file_links = @import("../../file_links/file_links.zig");
 const builtin = @import("builtin");
 const display_width = @import("../../shared/display_width.zig");
@@ -1386,7 +1387,7 @@ fn emitCodeSpan(alloc: Allocator, out: *std.ArrayList(u8), content: []const u8, 
         const id = link_id.*;
         link_id.* +%= 1;
         var id_buf: [32]u8 = undefined;
-        const open = try std.mem.print(&id_buf, "\x1b]8;id=fx-{d};", .{id});
+        const open = try fmt_rt.bufPrint(&id_buf, "\x1b]8;id=fx-{d};", .{id});
         try out.appendSlice(alloc, open);
         try out.appendSlice(alloc, content[0..url_end]);
         try out.appendSlice(alloc, "\x1b\\");
@@ -1480,7 +1481,7 @@ fn parseFootnoteReference(text: []const u8, start: usize, close: usize) ?ParsedF
 
 fn writeFootnoteMarker(alloc: Allocator, out: *std.ArrayList(u8), number: usize) !void {
     var marker: [32]u8 = undefined;
-    const bytes = try std.mem.print(&marker, "[{d}]", .{number});
+    const bytes = try fmt_rt.bufPrint(&marker, "[{d}]", .{number});
     try ansi.writeDim(alloc, out, bytes);
 }
 
@@ -1537,7 +1538,7 @@ fn emitInlineLink(
     const id = link_id.*;
     link_id.* +%= 1;
     var id_buf: [32]u8 = undefined;
-    const open = try std.mem.print(&id_buf, "\x1b]8;id=fx-{d};", .{id});
+    const open = try fmt_rt.bufPrint(&id_buf, "\x1b]8;id=fx-{d};", .{id});
     var uri_buf: file_links.AddressBuffer = undefined;
     var destination = link.url;
     if (needsFileTarget(link)) {

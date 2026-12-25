@@ -4,6 +4,7 @@
 //! every paint, so it wraps like the text around it after a resize.
 
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const display_width = @import("../../core/shared/display_width.zig");
@@ -118,7 +119,7 @@ fn writeQuestionAnswer(
     // answer hangs beneath, aligned under the question text. Pure
     // typography, so the block never reads as a tool group.
     var prefix_buf: [16]u8 = undefined;
-    const question_prefix = std.mem.print(&prefix_buf, "  {d}) ", .{number}) catch "  ";
+    const question_prefix = fmt_rt.bufPrint(&prefix_buf, "  {d}) ", .{number}) catch "  ";
     var indent_buf: [16]u8 = undefined;
     const indent = blk: {
         const width = @min(display_width.visibleWidth(question_prefix), indent_buf.len);

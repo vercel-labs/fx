@@ -4,6 +4,7 @@
 //! the App's terminal input runtime owns the reader.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const agents = @import("../agents/agents.zig");
 const app_auth_runtime = @import("app_auth_runtime.zig");
 const app_input_runtime = @import("app_input_runtime.zig");
@@ -45,7 +46,7 @@ pub fn Runtime(comptime App: type) type {
                 reader.cancel();
                 app.terminal_input_runtime.pending_clipboard_read = .none;
                 debug_trace.logf("clipboard", "clipboard request write failed err={s}", .{@errorName(err)});
-                const line = try app.alloc.print("failed to paste clipboard image: {s}", .{@errorName(err)});
+                const line = try fmt_rt.allocPrint(app.alloc, "failed to paste clipboard image: {s}", .{@errorName(err)});
                 defer app.alloc.free(line);
                 try status_note.showOn(app, .{ .topic = "images", .tone = .@"error", .body = line });
                 return;
@@ -368,7 +369,7 @@ pub fn Runtime(comptime App: type) type {
                 reader.cancel();
                 app.terminal_input_runtime.pending_clipboard_read = .none;
                 debug_trace.logf("clipboard", "paste event read write failed err={s}", .{@errorName(err)});
-                const line = try app.alloc.print("failed to read clipboard paste: {s}; paste again", .{@errorName(err)});
+                const line = try fmt_rt.allocPrint(app.alloc, "failed to read clipboard paste: {s}; paste again", .{@errorName(err)});
                 defer app.alloc.free(line);
                 try status_note.showOn(app, .{ .topic = "input", .tone = .@"error", .body = line });
                 return;

@@ -2,6 +2,7 @@
 //! fx profile directory and changed only under an advisory lock.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const text_utils = @import("../shared/text_utils.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -272,7 +273,7 @@ pub fn Store(comptime spec: Spec, comptime invalid_session: anytype, comptime un
             try text_utils.writeJsonCompact(session.access_token, &out.writer);
             try out.writer.writeAll(",\"refresh_token\":");
             try text_utils.writeJsonCompact(session.refresh_token, &out.writer);
-            try out.writer.print(",\"expires_at_ms\":{d},\"account_id\":", .{session.expires_at_ms});
+            try fmt_rt.print(&out.writer, ",\"expires_at_ms\":{d},\"account_id\":", .{session.expires_at_ms});
             try text_utils.writeJsonCompact(session.account_id, &out.writer);
             try out.writer.writeAll("}\n");
             return out.toOwnedSlice();

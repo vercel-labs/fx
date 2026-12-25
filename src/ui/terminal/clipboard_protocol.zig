@@ -22,6 +22,7 @@
 //! fx as keys.
 
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const secret = @import("../../core/auth/secret.zig");
@@ -1405,7 +1406,7 @@ fn deliverData(reader: *Reader, chunk: []const u8, now_ms: i64) !void {
     var encoded: [256]u8 = undefined;
     const payload = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encode(&encoded, chunk);
     var body: [320]u8 = undefined;
-    const text = try std.mem.print(&body, "type=read:status=DATA:mime={s};{s}", .{ png_mime_base64, payload });
+    const text = try fmt_rt.bufPrint(&body, "type=read:status=DATA:mime={s};{s}", .{ png_mime_base64, payload });
     deliverPacket(reader, text, "\x1b\\", now_ms);
 }
 

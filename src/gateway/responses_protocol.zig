@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../core/shared/fmt_rt.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const stream_provider = @import("../core/agent/stream_provider.zig");
 const model_tool_schema = @import("../core/tooling/model_tool_schema.zig");
@@ -170,7 +171,7 @@ pub fn writeInput(
                     try text_utils.writeJsonCompact(message.content orelse "", writer);
                 } else {
                     const failed = message.tool_result_status == .failure;
-                    const text = if (failed) try scratch_alloc.print("Tool error: {s}", .{message.content orelse ""}) else message.content orelse "";
+                    const text = if (failed) try fmt_rt.allocPrint(scratch_alloc, "Tool error: {s}", .{message.content orelse ""}) else message.content orelse "";
                     defer if (failed) scratch_alloc.free(text);
                     try writer.writeByte('[');
                     if (text.len > 0) {
@@ -180,7 +181,7 @@ pub fn writeInput(
                     }
                     for (tool_images, 0..) |image, index| {
                         try budget.check();
-                        const url = try scratch_alloc.print("data:{s};base64,{s}", .{ image.mime_type, image.data });
+                        const url = try fmt_rt.allocPrint(scratch_alloc, "data:{s};base64,{s}", .{ image.mime_type, image.data });
                         defer scratch_alloc.free(url);
                         if (index > 0 or text.len > 0) try writer.writeByte(',');
                         try writer.writeAll("{\"type\":\"input_image\",\"image_url\":");

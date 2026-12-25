@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const base64_decode = @import("../shared/base64_decode.zig");
 const credentials = @import("credentials.zig");
 const browser_callback = @import("browser_callback.zig");
@@ -167,10 +168,7 @@ fn prepareBrowserSignIn(alloc: Allocator) !PreparedBrowserLogin {
     var listener_owned = true;
     errdefer if (listener_owned) listener.deinit(io_mod.getIo());
     const callback_port = listener.socket.address.getPort();
-    const redirect_uri = try alloc.print(
-        "http://127.0.0.1:{d}/callback",
-        .{callback_port},
-    );
+    const redirect_uri = try fmt_rt.allocPrint(alloc, "http://127.0.0.1:{d}/callback", .{callback_port});
     errdefer alloc.free(redirect_uri);
     const code_verifier = try randomUrlSafeSecret(alloc);
     errdefer secret.zeroAndFree(alloc, code_verifier);
@@ -945,7 +943,7 @@ fn buildBrowserAuthorizationUrl(
 ) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    try out.writer.print("{s}/oauth2/authorize?", .{std.mem.trimEnd(u8, issuer, "/")});
+    try fmt_rt.print(&out.writer, "{s}/oauth2/authorize?", .{std.mem.trimEnd(u8, issuer, "/")});
     var form: FormBody = .{};
     try form.append(&out.writer, "response_type", "code");
     try form.append(&out.writer, "client_id", client_id);

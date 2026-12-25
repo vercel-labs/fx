@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../core/shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const assistant_presentation = @import("../core/agent/assistant_presentation.zig");
 const diff_mod = @import("../core/output/diff.zig");
@@ -256,7 +257,7 @@ const cursor_move_max_bytes = "\x1b[65535;65535H".len;
 fn cursorMove(buf: *[cursor_move_max_bytes]u8, cell: Cell) []const u8 {
     var writer = std.Io.Writer.fixed(buf);
     // The buffer holds the longest move, so the print cannot fail.
-    writer.print("\x1b[{d};{d}H", .{ cell.row, cell.col }) catch unreachable;
+    fmt_rt.print(&writer, "\x1b[{d};{d}H", .{ cell.row, cell.col }) catch unreachable;
     return writer.buffered();
 }
 

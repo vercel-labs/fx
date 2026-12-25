@@ -7,6 +7,7 @@
 //! safety review reads it as the user's answer to that whole question.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const elicitation = @import("../mcp/elicitation.zig");
 const mrtr = @import("../mcp/mrtr.zig");
 const question_prompt = @import("question_prompt.zig");
@@ -96,7 +97,7 @@ fn writeChoice(writer: *std.Io.Writer, label: []const u8) !void {
 }
 
 fn writeFieldName(writer: *std.Io.Writer, number: usize) !void {
-    try writer.print("\"answer_{d}\"", .{number});
+    try fmt_rt.print(writer, "\"answer_{d}\"", .{number});
 }
 
 /// Each question with its options and their descriptions. Caller owns the
@@ -111,11 +112,11 @@ fn messageText(alloc: Allocator, entries: []const types.QuestionBatchEntry) Allo
 fn writeMessage(writer: *std.Io.Writer, entries: []const types.QuestionBatchEntry) std.Io.Writer.Error!void {
     for (entries, 1..) |entry, number| {
         if (number > 1) try writer.writeAll("\n\n");
-        if (entries.len > 1) try writer.print("{d}. ", .{number});
+        if (entries.len > 1) try fmt_rt.print(writer, "{d}. ", .{number});
         try writer.writeAll(entry.question);
         for (entry.options) |option| {
             const description = option.description orelse continue;
-            try writer.print("\n- {s}: {s}", .{ option.label, description });
+            try fmt_rt.print(writer, "\n- {s}: {s}", .{ option.label, description });
         }
     }
 }
@@ -150,7 +151,7 @@ pub fn readReply(alloc: Allocator, entries: []const types.QuestionBatchEntry, re
     }
     var name_buffer: [32]u8 = undefined;
     while (filled < entries.len) : (filled += 1) {
-        const name = std.mem.print(&name_buffer, "answer_{d}", .{filled + 1}) catch return error.InvalidAnswer;
+        const name = fmt_rt.bufPrint(&name_buffer, "answer_{d}", .{filled + 1}) catch return error.InvalidAnswer;
         const answer = stringField(content, name) orelse return error.InvalidAnswer;
         answers[filled] = try alloc.dupe(u8, answer);
     }

@@ -5,6 +5,7 @@
 //! reads one flag.
 
 const std = @import("std");
+const fmt_rt = @import("fmt_rt.zig");
 const debug_trace = @import("debug_trace.zig");
 const io_mod = @import("io.zig");
 
@@ -150,9 +151,9 @@ fn eventSummary(buf: []u8) []const u8 {
 fn writeEventSummary(writer: *std.Io.Writer) std.Io.Writer.Error!void {
     for (pass.event_kinds[0..pass.event_kind_count], pass.event_counts[0..pass.event_kind_count], 0..) |kind, count, index| {
         if (index > 0) try writer.writeByte(',');
-        try writer.print("{s}:{d}", .{ kind, count });
+        try fmt_rt.print(writer, "{s}:{d}", .{ kind, count });
     }
-    if (pass.other_events > 0) try writer.print(",other:{d}", .{pass.other_events});
+    if (pass.other_events > 0) try fmt_rt.print(writer, ",other:{d}", .{pass.other_events});
 }
 
 /// A test's own trace file for the `loop` scope. `read` stops the trace and

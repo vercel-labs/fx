@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const list_window = @import("../../core/shared/list_window.zig");
 const picker_presentation = @import("picker_presentation.zig");
@@ -346,7 +347,7 @@ fn composeHeaderRow(alloc: Allocator, projection: SessionMenuProjection, width: 
 fn appendHeaderTitle(alloc: Allocator, row: *std.ArrayList(u8), count: usize) !void {
     try row.appendSlice(alloc, ui_render.selected_completion_style);
     var buf: [48]u8 = undefined;
-    const title = std.mem.print(&buf, "Sessions {d}", .{count}) catch "Sessions";
+    const title = fmt_rt.bufPrint(&buf, "Sessions {d}", .{count}) catch "Sessions";
     try row.appendSlice(alloc, title);
     try row.appendSlice(alloc, ui_render.reset_style);
 }
@@ -377,11 +378,7 @@ fn sessionWorkspaceLabel(summary: session_store.SessionSummary) []const u8 {
 }
 
 fn sessionTurnsText(buf: []u8, history_len: usize) []const u8 {
-    return std.mem.print(
-        buf,
-        "{d} {s}",
-        .{ history_len, if (history_len == 1) "turn" else "turns" },
-    ) catch "";
+    return fmt_rt.bufPrint(buf, "{d} {s}", .{ history_len, if (history_len == 1) "turn" else "turns" }) catch "";
 }
 
 fn matchingColumns(projection: SessionMenuProjection) MetadataColumns {

@@ -416,7 +416,7 @@ fn stopUntilNoneNew(tree: *process_tree.Tracker, pid: std.posix.pid_t) StopRound
     var subject_buf: [32]u8 = undefined;
     return tree.stopUntilNoneNew(pid, .{
         .trace_scope = "doctor",
-        .subject = std.mem.print(&subject_buf, "check {d}", .{pid}) catch "check",
+        .subject = fmt_rt.bufPrint(&subject_buf, "check {d}", .{pid}) catch "check",
         .max_rounds = max_stop_rounds,
         .land_ms = stop_land_ms,
         .after_stop = if (builtin.is_test) test_after_stop else null,
@@ -849,7 +849,7 @@ fn providerLabel(provider: model_provider.ProviderId) []const u8 {
 /// address, while that setting is on.
 fn checkedLabel(buf: []u8, provider: model_provider.ProviderId) []const u8 {
     if (provider == .gateway) if (gateway_endpoint.shownBaseUrl()) |base| {
-        return std.mem.print(buf, "the gateway endpoint at {s}", .{base}) catch providerLabel(provider);
+        return fmt_rt.bufPrint(buf, "the gateway endpoint at {s}", .{base}) catch providerLabel(provider);
     };
     return providerLabel(provider);
 }

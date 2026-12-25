@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const display_width = @import("../shared/display_width.zig");
 const entity_spans = @import("../shared/entity_spans.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -496,10 +497,7 @@ pub const State = struct {
         );
         const retained_len = editor.input.items.len - (replace_end - replace_start);
         const final_len = try std.math.add(usize, retained_len, inserted_len);
-        const raw = try alloc.print(
-            "${s}{s}",
-            .{ name, if (append_separator) " " else "" },
-        );
+        const raw = try fmt_rt.allocPrint(alloc, "${s}{s}", .{ name, if (append_separator) " " else "" });
         defer alloc.free(raw);
 
         const owned_name = try alloc.dupe(u8, name);

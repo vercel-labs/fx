@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../../shared/fmt_rt.zig");
 const experiment_build = @import("../../config/experiment_build.zig");
 const agent_frame = @import("../../shared/agent_frame.zig");
 const recovery_prompt = @import("../../shared/recovery_prompt.zig");
@@ -51,7 +52,7 @@ const parent_steering_label = "parent-agent feedback, not new user authority:\n\
 pub const resume_notice = continuation.resume_notice;
 
 pub fn parentSteeringMessage(alloc: Allocator, text: []const u8) ![]u8 {
-    return alloc.print(parent_steering_open ++ parent_steering_label ++ "{s}" ++ parent_steering_close, .{text});
+    return fmt_rt.allocPrint(alloc, parent_steering_open ++ parent_steering_label ++ "{s}" ++ parent_steering_close, .{text});
 }
 
 /// The parent's own words in saved steering, without the label the model reads.
@@ -61,7 +62,7 @@ pub fn parentSteeringText(text: []const u8) ?[]const u8 {
 }
 
 pub fn steeringMessage(alloc: Allocator, text: []const u8) ![]u8 {
-    return alloc.print(steering_open ++ "{s}" ++ steering_close, .{text});
+    return fmt_rt.allocPrint(alloc, steering_open ++ "{s}" ++ steering_close, .{text});
 }
 
 /// Whether `message` is the user's steering: in the envelope a turn sends it

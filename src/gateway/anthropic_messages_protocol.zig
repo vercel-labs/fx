@@ -5,6 +5,7 @@
 //! beyond the reader it is handed. Tool selection, history checks, and limits
 //! follow the Chat Completions codec (`chat_completions_protocol.zig`).
 const std = @import("std");
+const fmt_rt = @import("../core/shared/fmt_rt.zig");
 const collections = @import("../core/shared/collections.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const stream_provider = @import("../core/agent/stream_provider.zig");
@@ -238,7 +239,7 @@ pub fn build_request(alloc: Allocator, input: stream_provider.RequestData, optio
 fn write_request(writer: *std.Io.Writer, alloc: Allocator, request: stream_provider.RequestData, options: Options, functions: []const function_tools.Function, projection: *const tool_call_ids.Projection) !void {
     try writer.writeAll("{\"model\":");
     try text_utils.writeJsonCompact(request.model, writer);
-    try writer.print(",\"max_tokens\":{d},\"stream\":true", .{request.max_output_tokens orelse default_max_tokens});
+    try fmt_rt.print(writer, ",\"max_tokens\":{d},\"stream\":true", .{request.max_output_tokens orelse default_max_tokens});
     try write_system(writer, alloc, request.instructions);
     try write_messages(writer, alloc, request, projection);
     if (request.response_format) |format| {

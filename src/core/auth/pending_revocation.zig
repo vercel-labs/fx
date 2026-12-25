@@ -38,6 +38,7 @@
 //! the request, no longer holds it back.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -424,10 +425,10 @@ fn stringify(alloc: Allocator, list: List) ![]u8 {
     var wiping: secret.Wiping = .init(alloc);
     var out: std.Io.Writer.Allocating = .init(wiping.allocator());
     errdefer out.deinit();
-    try out.writer.print("{{\"version\":{d},\"entries\":[", .{schema_version});
+    try fmt_rt.print(&out.writer, "{{\"version\":{d},\"entries\":[", .{schema_version});
     for (list.entries.items, 0..) |entry, index| {
         if (index != 0) try out.writer.writeByte(',');
-        try out.writer.print("{{\"saved_at_ms\":{d},\"refresh_token\":", .{entry.saved_at_ms});
+        try fmt_rt.print(&out.writer, "{{\"saved_at_ms\":{d},\"refresh_token\":", .{entry.saved_at_ms});
         try text_utils.writeJsonCompact(entry.refresh_token, &out.writer);
         inline for (optional_field_names) |name| {
             const value = @field(entry, name);
@@ -437,14 +438,14 @@ fn stringify(alloc: Allocator, list: List) ![]u8 {
             }
         }
         if (entry.lease) |lease| {
-            try out.writer.print(",\"sender_pid\":{d},\"sending_until_ms\":{d}", .{ lease.pid, lease.until_ms });
+            try fmt_rt.print(&out.writer, ",\"sender_pid\":{d},\"sending_until_ms\":{d}", .{ lease.pid, lease.until_ms });
         }
         try out.writer.writeByte('}');
     }
     try out.writer.writeByte(']');
-    if (list.dropped != 0) try out.writer.print(",\"dropped\":{d}", .{list.dropped});
+    if (list.dropped != 0) try fmt_rt.print(&out.writer, ",\"dropped\":{d}", .{list.dropped});
     if (list.telling) |held| {
-        try out.writer.print(",\"telling\":{d},\"teller_pid\":{d},\"telling_until_ms\":{d}", .{ held.count, held.lease.pid, held.lease.until_ms });
+        try fmt_rt.print(&out.writer, ",\"telling\":{d},\"teller_pid\":{d},\"telling_until_ms\":{d}", .{ held.count, held.lease.pid, held.lease.until_ms });
     }
     try out.writer.writeAll("}\n");
     return out.toOwnedSlice();
@@ -1013,8 +1014,8 @@ pub const DroppedNotice = struct {
     provider: []const u8 = "",
 
     pub fn format(self: DroppedNotice, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-        try writer.print("{d} earlier ", .{self.count});
-        if (self.provider.len != 0) try writer.print("{s} ", .{self.provider});
+        try fmt_rt.print(writer, "{d} earlier ", .{self.count});
+        if (self.provider.len != 0) try fmt_rt.print(writer, "{s} ", .{self.provider});
         try writer.writeAll(if (self.count == 1)
             "sign-out was dropped before fx could revoke it; it may stay active until it expires."
         else

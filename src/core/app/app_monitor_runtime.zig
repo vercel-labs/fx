@@ -309,7 +309,7 @@ pub fn Runtime(comptime App: type) type {
         pub fn stopFromSlash(app: *App, agent: *AppAgent, id: []const u8) !void {
             const registry = &agent.monitors;
             const kept = registry.removeKeeping(id) orelse {
-                const msg = try app.alloc.print("No running monitor with id {s}.", .{id});
+                const msg = try fmt_rt.allocPrint(app.alloc, "No running monitor with id {s}.", .{id});
                 defer mem_utils.free(app.alloc, msg);
                 writeNotice(app, agent, .{ .topic = "monitor", .tone = .warning, .body = msg }, "stop_notice_failed");
                 return;
@@ -347,9 +347,9 @@ pub fn Runtime(comptime App: type) type {
                 _ = registry.noteSaveFailed();
             }
             const msg = if (failure) |err|
-                app.alloc.print("Monitor {s} stopped here, but the snapshot could not be saved ({s}). It may restart when you reopen this session.", .{ id, @errorName(err) }) catch return
+                fmt_rt.allocPrint(app.alloc, "Monitor {s} stopped here, but the snapshot could not be saved ({s}). It may restart when you reopen this session.", .{ id, @errorName(err) }) catch return
             else
-                app.alloc.print("Monitor {s} stopped.", .{id}) catch return;
+                fmt_rt.allocPrint(app.alloc, "Monitor {s} stopped.", .{id}) catch return;
             defer mem_utils.free(app.alloc, msg);
             debug_trace.logf("monitor", "event=stop id={s} reason={s}", .{ monitor.traceId(id), if (failure == null) "slash_stop" else "slash_stop_unsaved" });
             writeNotice(app, agent, .{ .topic = "monitor", .tone = if (failure == null) .neutral else .warning, .body = msg }, "stop_notice_failed");
@@ -1483,7 +1483,7 @@ pub fn Runtime(comptime App: type) type {
                     if (!agent.monitors.noteLogFailure(id)) return;
                     debug_trace.logf("monitor", "event=log_failed id={s} err={s}", .{ monitor.traceId(id), @errorName(err) });
                     var buf: [192]u8 = undefined;
-                    const msg = std.mem.print(&buf, "Could not write the log for {s} ({s}). Monitoring continues, but the log is incomplete.", .{ id, @errorName(err) }) catch "Could not write the monitor log.";
+                    const msg = fmt_rt.bufPrint(&buf, "Could not write the log for {s} ({s}). Monitoring continues, but the log is incomplete.", .{ id, @errorName(err) }) catch "Could not write the monitor log.";
                     writeNotice(app, agent, .{ .topic = "monitor", .tone = .warning, .body = msg }, "log_notice_failed");
                 },
             }

@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const app_worker_runtime = @import("app_worker_runtime.zig");
 const image_attachments = @import("../images/image_attachments.zig");
 const tool_result_errors = @import("../tooling/tool_result_errors.zig");
@@ -255,13 +256,13 @@ pub fn Runtime(comptime App: type) type {
             }
             if (try config_runtime.configuredProviderMessage(alloc, err)) |message| {
                 defer alloc.free(message);
-                return alloc.print("{s}: {s}", .{ context, message });
+                return fmt_rt.allocPrint(alloc, "{s}: {s}", .{ context, message });
             }
             if (detailedErrorSummary(err)) |detail| {
-                return alloc.print("{s}: {s}", .{ context, detail });
+                return fmt_rt.allocPrint(alloc, "{s}: {s}", .{ context, detail });
             }
             var words: [128]u8 = undefined;
-            return alloc.print("{s}: {s}", .{ context, types.plainErrorText(@errorName(err), &words) });
+            return fmt_rt.allocPrint(alloc, "{s}: {s}", .{ context, types.plainErrorText(@errorName(err), &words) });
         }
 
         fn agentWorkerThreadMain(app: *App, agent: *AppAgent) void {

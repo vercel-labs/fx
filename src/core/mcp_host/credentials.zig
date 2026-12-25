@@ -25,6 +25,7 @@
 //! for a login's refresh, `tests/tla/mcp_host/RefreshLease.tla`.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -110,7 +111,7 @@ pub const Store = struct {
     /// written: <why>", held in `buffer`.
     pub fn writeFailure(s: Store, buffer: []u8, err: anyerror) []const u8 {
         var place_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        return std.mem.print(buffer, "{s} couldn't be written: {s}", .{ s.place(&place_buffer), cause(err, "write") }) catch "the saved MCP sign-ins couldn't be written";
+        return fmt_rt.bufPrint(buffer, "{s} couldn't be written: {s}", .{ s.place(&place_buffer), cause(err, "write") }) catch "the saved MCP sign-ins couldn't be written";
     }
 
     /// Why the store couldn't be read, for a server's status: "<place>
@@ -118,7 +119,7 @@ pub const Store = struct {
     pub fn readFailure(s: Store, buffer: []u8, err: anyerror) []const u8 {
         if (err == error.CredentialStoreUnreadable) if (s.refusalText(buffer)) |text| return text;
         var place_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        return std.mem.print(buffer, "{s} couldn't be read: {s}", .{ s.place(&place_buffer), cause(err, "read") }) catch "the saved MCP sign-ins couldn't be read";
+        return fmt_rt.bufPrint(buffer, "{s} couldn't be read: {s}", .{ s.place(&place_buffer), cause(err, "read") }) catch "the saved MCP sign-ins couldn't be read";
     }
 
     /// Why fx does not read the store's file and what to do, held in

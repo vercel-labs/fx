@@ -111,8 +111,8 @@ pub const Detail = struct {
 
 fn writeFinding(w: *std.Io.Writer, finding: shared_theme.Finding) std.Io.Writer.Error!void {
     try w.writeAll(finding.path);
-    if (finding.value) |value| try w.print(" \"{s}\"", .{value});
-    try w.print(" {s}", .{finding.issue.text()});
+    if (finding.value) |value| try fmt_rt.print(w, " \"{s}\"", .{value});
+    try fmt_rt.print(w, " {s}", .{finding.issue.text()});
 }
 
 /// Why a theme file fx found does not load, with the parser's first error
