@@ -612,6 +612,19 @@ pub fn effectiveEffort(capabilities: Capabilities, wish: types.ReasoningEffort) 
     return effectiveEffortIn(capabilities.reasoning_efforts.slice(), wish);
 }
 
+/// The lowest level on `effort_ladder` in `listed`, `none` included, or null
+/// when none is ranked. Never returns `.auto` or truncates slices past
+/// `types.ReasoningEffort.max_options`.
+pub fn lowestReasoningEffortIn(listed: []const types.ReasoningEffort) ?types.ReasoningEffort {
+    const lowest = effectiveEffortIn(listed, .literal("none"));
+    return if (lowest.isDefault()) null else lowest;
+}
+
+/// The lowest ranked reasoning effort `capabilities` lists, or null.
+pub fn lowestReasoningEffort(capabilities: Capabilities) ?types.ReasoningEffort {
+    return lowestReasoningEffortIn(capabilities.reasoning_efforts.slice());
+}
+
 /// The name of the effort the model runs at for `wish`, as `effectiveEffort`
 /// picks it, or "" for the provider's default. Borrows `wish` when the model
 /// lists it; a level fitted in its place is a static ladder name.
@@ -1282,4 +1295,189 @@ test "chosenEffortRejection reports models without advertised efforts" {
     const rejection = (try chosenEffortRejection(alloc, .{}, .literal("high"), "provider/plain")).?;
     defer alloc.free(rejection);
     try std.testing.expectEqualStrings("Reasoning effort is unavailable for the active model", rejection);
+}
+
+test "lowestReasoningEffortIn picks the lowest ranked effort without truncating or returning auto" {
+    const e = types.ReasoningEffort.literal;
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), lowestReasoningEffortIn(&.{}));
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), lowestReasoningEffortIn(&.{.auto}));
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), lowestReasoningEffortIn(&.{ e("fast"), e("deep") }));
+    try std.testing.expect(lowestReasoningEffortIn(&.{ e("high"), e("low"), e("minimal") }).?.eql(e("minimal")));
+    try std.testing.expect(lowestReasoningEffortIn(&.{ e("high"), e("low"), e("none") }).?.eql(e("none")));
+    try std.testing.expect(lowestReasoningEffortIn(&.{ .auto, e("custom"), e("high") }).?.eql(e("high")));
+    var wide: [types.ReasoningEffort.max_options + 1]types.ReasoningEffort = @splat(e("high"));
+    wide[types.ReasoningEffort.max_options] = e("none");
+    try std.testing.expect(lowestReasoningEffortIn(&wide).?.eql(e("none")));
+    wide[types.ReasoningEffort.max_options] = e("low");
+    try std.testing.expect(lowestReasoningEffortIn(&wide).?.eql(e("low")));
+    try std.testing.expect(lowestReasoningEffort(.{ .reasoning_efforts = .fromSlice(&.{ e("high"), e("none") }) }).?.eql(e("none")));
+    try std.testing.expect(lowestReasoningEffort(.{ .reasoning_efforts = .fromSlice(&.{ e("low"), e("high") }) }).?.eql(e("low")));
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), lowestReasoningEffort(.{}));
+}
+
+test "fuzz lowestReasoningEffort and main-chat effort resolution across random option lists" {
+    const alloc = std.testing.allocator;
+    const none = types.ReasoningEffort.literal("none");
+    const Helpers = struct {
+        const ladder = [_][]const u8{ "none", "minimal", "low", "medium", "high", "xhigh", "max" };
+
+        fn rankOf(name: []const u8) ?usize {
+            for (ladder, 0..) |entry, rank| {
+                if (std.mem.eql(u8, entry, name)) return rank;
+            }
+            return null;
+        }
+
+        fn oracleLowest(items: []const types.ReasoningEffort) ?types.ReasoningEffort {
+            var best_rank: ?usize = null;
+            var best: ?types.ReasoningEffort = null;
+            for (items) |item| {
+                if (item.isDefault()) continue;
+                const rank = rankOf(item.label()) orelse continue;
+                if (best_rank == null or rank < best_rank.?) {
+                    best_rank = rank;
+                    best = item;
+                }
+            }
+            return best;
+        }
+
+        fn containsEffort(items: []const types.ReasoningEffort, target: types.ReasoningEffort) bool {
+            for (items) |item| {
+                if (item.eql(target)) return true;
+            }
+            return false;
+        }
+
+        fn optionalEql(a: ?types.ReasoningEffort, b: ?types.ReasoningEffort) bool {
+            const left = a orelse return b == null;
+            const right = b orelse return false;
+            return left.eql(right);
+        }
+    };
+
+    const e = types.ReasoningEffort.literal;
+    const long_over_cap: [types.ReasoningEffort.max_name_bytes + 16]u8 = @splat('a');
+    const exact_cap: [types.ReasoningEffort.max_name_bytes]u8 = @splat('z');
+    try std.testing.expect(types.ReasoningEffort.parse(&long_over_cap) == null);
+    try std.testing.expect(types.ReasoningEffort.parse(&exact_cap) != null);
+    try std.testing.expect(types.ReasoningEffort.parse("") == null);
+    try std.testing.expect(types.ReasoningEffort.parse("none ") == null);
+    try std.testing.expect(types.ReasoningEffort.parse("none\x00") == null);
+    try std.testing.expect(types.ReasoningEffort.parse("auto").?.isDefault());
+    try std.testing.expect(types.ReasoningEffort.parse("DEFAULT").?.isDefault());
+    try std.testing.expect(types.ReasoningEffort.parse("Adaptive").?.isDefault());
+    try std.testing.expect(!types.ReasoningEffort.parse("NONE").?.eql(none));
+    try std.testing.expect(!types.ReasoningEffort.parse("None").?.eql(none));
+
+    const token_pool = [_][]const u8{
+        "none",      "minimal", "low",      "medium",   "high",     "xhigh",        "max",
+        "auto",      "AUTO",    "default",  "DEFAULT",  "adaptive", "NONE",         "None",
+        "off",       "fast",    "deep",     "custom-1", "tier_2.0", "",             " ",
+        "bad value", "none ",   "none\x00", "low\n",    &exact_cap, &long_over_cap,
+    };
+    const wishes = [_]types.ReasoningEffort{
+        .auto,     none,       e("minimal"), e("low"),      e("medium"),
+        e("high"), e("xhigh"), e("max"),     e("custom-1"), e("deep"),
+        e("NONE"),
+    };
+    const descending = [_]types.ReasoningEffort{
+        e("max"), e("xhigh"), e("high"), e("medium"), e("low"), e("minimal"), none,
+    };
+
+    var prng = std.Random.DefaultPrng.init(0x7317_c0de_2026);
+    const random = prng.random();
+    var listed: std.ArrayList(types.ReasoningEffort) = .empty;
+    defer listed.deinit(alloc);
+
+    for (0..1_000) |iter| {
+        listed.clearRetainingCapacity();
+        const mode: usize = if (iter < 9) iter else random.uintLessThan(usize, 14);
+        switch (mode) {
+            0 => {},
+            1 => try listed.append(alloc, none),
+            2 => try listed.appendSlice(alloc, &descending),
+            3 => try listed.appendSlice(alloc, &.{ e("minimal"), e("low") }),
+            4 => try listed.appendSlice(alloc, &.{ e("low"), e("high") }),
+            5 => try listed.appendSlice(alloc, &.{ e("high"), e("low"), none }),
+            6 => try listed.appendSlice(alloc, &.{ e("low"), e("low"), none, e("high"), none }),
+            7 => try listed.appendSlice(alloc, &.{ .auto, e("NONE"), e("fast"), e("deep") }),
+            8 => {
+                for (0..types.ReasoningEffort.max_options) |_| try listed.append(alloc, e("high"));
+                try listed.append(alloc, none);
+            },
+            else => {
+                const len = random.intRangeAtMost(usize, 0, types.ReasoningEffort.max_options * 2 + 8);
+                for (0..len) |_| {
+                    const raw = token_pool[random.uintLessThan(usize, token_pool.len)];
+                    if (types.ReasoningEffort.parse(raw)) |parsed| {
+                        try listed.append(alloc, parsed);
+                    }
+                }
+            },
+        }
+
+        const expected_in = Helpers.oracleLowest(listed.items);
+        const actual_in = lowestReasoningEffortIn(listed.items);
+        try std.testing.expect(Helpers.optionalEql(expected_in, actual_in));
+        try std.testing.expectEqual(
+            Helpers.containsEffort(listed.items, none),
+            actual_in != null and actual_in.?.eql(none),
+        );
+        if (actual_in) |got| {
+            try std.testing.expect(!got.isDefault());
+            try std.testing.expect(Helpers.containsEffort(listed.items, got));
+        }
+
+        const supports_flag = random.boolean();
+        const fallback_with_none = random.boolean();
+        const fallback: Capabilities = if (fallback_with_none)
+            .{ .supports_reasoning = true, .reasoning_efforts = .fromSlice(&.{ none, e("high") }) }
+        else
+            .{ .supports_reasoning = random.boolean() };
+        const caps = mergeCapabilities(fallback, .{
+            .supports_reasoning = supports_flag,
+            .reasoning_efforts = .fromSlice(listed.items),
+        });
+        const capped = caps.reasoning_efforts.slice();
+        try std.testing.expectEqual(@min(listed.items.len, types.ReasoningEffort.max_options), capped.len);
+
+        const expected_caps = Helpers.oracleLowest(capped);
+        const caps_before = caps;
+        const fast_mode = random.boolean();
+        var main_before: [wishes.len]ResolvedProviderOptions = undefined;
+        for (wishes, 0..) |wish, i| {
+            main_before[i] = resolveProviderOptionsForCapabilities(caps, wish, fast_mode);
+        }
+
+        const actual_caps = lowestReasoningEffort(caps);
+        try std.testing.expect(Helpers.optionalEql(expected_caps, actual_caps));
+        try std.testing.expectEqual(
+            Helpers.containsEffort(capped, none),
+            actual_caps != null and actual_caps.?.eql(none),
+        );
+        if (capped.len == 0) {
+            try std.testing.expectEqual(@as(?types.ReasoningEffort, null), actual_caps);
+        }
+        if (actual_caps) |got| {
+            try std.testing.expect(!got.isDefault());
+            try std.testing.expect(Helpers.containsEffort(capped, got));
+        }
+
+        try expectCapabilitiesEqualForTest(caps_before, caps);
+        for (wishes, 0..) |wish, i| {
+            const main_after = resolveProviderOptionsForCapabilities(caps, wish, fast_mode);
+            try std.testing.expect(Helpers.optionalEql(main_before[i].reasoning, main_after.reasoning));
+            try std.testing.expectEqual(main_before[i].fast, main_after.fast);
+            const expected_eff = effectiveEffort(caps, wish);
+            if (wish.isDefault() or expected_eff.isDefault()) {
+                try std.testing.expectEqual(@as(?types.ReasoningEffort, null), main_after.reasoning);
+            } else {
+                try std.testing.expect(main_after.reasoning != null and main_after.reasoning.?.eql(expected_eff));
+            }
+            if (Helpers.containsEffort(capped, e("high")) and wish.eql(e("high"))) {
+                try std.testing.expect(main_after.reasoning != null and main_after.reasoning.?.eql(e("high")));
+            }
+        }
+    }
 }

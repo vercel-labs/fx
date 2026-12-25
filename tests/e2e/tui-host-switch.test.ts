@@ -21,6 +21,7 @@ import {
   tmuxAvailable,
   turnSettled,
   hasEmptyComposer,
+  nonRepeatingText,
   shellQuote,
 } from "./tmux-helpers";
 import { readTapeFrames, stdoutFrames } from "./render-lab/tape";
@@ -4088,7 +4089,8 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
       // About 117,000 tokens: past the room a compaction leaves the kept
       // turns on this 256,000-token model (about 90,000), so the subagent's
       // one turn, a read and a reply, is compacted rather than kept whole.
-      const history = "history alpha beta gamma delta sample line\n".repeat(9000);
+      const historyLine = "history alpha beta gamma delta sample line\n";
+      const history = nonRepeatingText(historyLine.length * 9000, 0, historyLine);
       let mainCalls = 0;
       const bodies = await withFx((body) => {
         // The compactor asks for its summary with no tools.
