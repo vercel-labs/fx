@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { parseToolResultJson } from "./tool-result-json";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -17,13 +17,13 @@ import {
   truncateSync,
   writeFileSync,
 } from "node:fs";
-import { createServer, type AddressInfo } from "node:net";
+import { createServer, type AddressInfo, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN, REPO_ROOT, runFx } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, REPO_ROOT, runFx } from "../evals/eval-helpers";
 import { jpegHeader, jpegPixelSize, paddedPng, solidPng, storedScreenshotPng } from "./fixtures/image-encoding";
 import { fakeGatewayFinalText, fakeGatewaySse, fakeGatewayTitleDefault, fakeGatewayToolCall, hasEmptyComposer, startDynamicFakeGateway, TITLE_GENERATION_MARKER, TmuxSession, tmuxAvailable, shellQuote, droppedPath } from "./tmux-helpers";
-import { copyV1Fixture, rootSessionIds, savedText, sessionDir } from "./saved-sessions";
+import { copyV1Fixture, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot } from "./saved-sessions";
 import { withoutCallDetails } from "./ask-tool-calls";
 
 const TIMEOUT = 15_000;
@@ -4745,4 +4745,828 @@ describe("vision: agent trace headers", () => {
       rmSync(root.root, { recursive: true, force: true });
     }
   }, TIMEOUT * 2);
+});
+
+describe("vision permission deny and subagent fallback", () => {
+  type GatewayReq = {
+    model: string | null;
+    tools: string[];
+    toolChoice: { type?: string } | undefined;
+    body: string;
+  };
+
+  class WatchProxy {
+    readonly tried: string[] = [];
+    private readonly server: Server;
+
+    private constructor(server: Server) {
+      this.server = server;
+    }
+
+    static async start(): Promise<WatchProxy> {
+      const proxy = new WatchProxy(createServer());
+      proxy.server.on("connection", (socket) => {
+        let head = "";
+        socket.on("data", (chunk) => {
+          head += chunk.toString("latin1");
+          const end = head.indexOf("\r\n");
+          if (end < 0) return;
+          proxy.tried.push(head.slice(0, end).split(" ").slice(0, 2).join(" "));
+          socket.end("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        });
+        socket.on("error", () => {});
+      });
+      await new Promise<void>((resolve) => proxy.server.listen(0, "127.0.0.1", resolve));
+      return proxy;
+    }
+
+    get url(): string {
+      return `http://127.0.0.1:${(this.server.address() as AddressInfo).port}`;
+    }
+
+    stop(): void {
+      this.server.close();
+    }
+  }
+
+  const cleanups: Array<() => void> = [];
+  const activeProxies: WatchProxy[] = [];
+
+  afterEach(() => {
+    const proxies = activeProxies.splice(0);
+    for (const fn of cleanups.splice(0).reverse()) fn();
+    const leaked = proxies.flatMap((proxy) => proxy.tried);
+    expect(leaked).toEqual([]);
+  });
+
+  function proxyEnv(proxy: WatchProxy): Record<string, string | undefined> {
+    return {
+      HTTP_PROXY: proxy.url,
+      HTTPS_PROXY: proxy.url,
+      http_proxy: undefined,
+      https_proxy: undefined,
+      ALL_PROXY: undefined,
+      all_proxy: undefined,
+      NO_PROXY: undefined,
+      no_proxy: undefined,
+    };
+  }
+
+  async function createFixture(
+    settings: Record<string, unknown>,
+    handler: (req: GatewayReq) => Response,
+    options: { model?: string; profiles?: Record<string, Record<string, unknown>> } = {},
+  ) {
+    const home = realpathSync(createIsolatedTestHome());
+    const fxHome = join(home, ".fx");
+    const workspace = join(home, "workspace");
+    const imagePath = join(workspace, "logo.png");
+    mkdirSync(fxHome, { recursive: true, mode: 0o700 });
+    mkdirSync(workspace, { recursive: true });
+    copyFileSync(IMAGE_PATH, imagePath);
+    writeFileSync(join(fxHome, "settings.json"), JSON.stringify(settings), { mode: 0o600 });
+
+    for (const [name, profile] of Object.entries(options.profiles ?? {})) {
+      const dir = join(fxHome, "agents", name);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "profile.json"), JSON.stringify(profile));
+    }
+
+    const proxy = await WatchProxy.start();
+    activeProxies.push(proxy);
+    const requests: GatewayReq[] = [];
+    const gateway: ReturnType<typeof startDynamicFakeGateway> = startDynamicFakeGateway(
+      (body) => {
+        const parsed = JSON.parse(body) as {
+          tools?: Array<{ name: string }>;
+          toolChoice?: { type?: string };
+        };
+        const record: GatewayReq = {
+          model: gateway.requests.at(-1)?.headers.get("ai-language-model-id") ?? null,
+          tools: (parsed.tools ?? []).map((tool) => tool.name),
+          toolChoice: parsed.toolChoice,
+          body,
+        };
+        requests.push(record);
+        return handler(record);
+      },
+      {
+        models: [
+          { id: GLM_MODEL, type: "language", tags: ["tool-use"], context_window: 128_000 },
+          { id: GEMINI_MODEL, type: "language", tags: ["vision", "file-input", "tool-use"], context_window: 128_000 },
+        ],
+      },
+    );
+
+    cleanups.push(() => {
+      gateway.stop();
+      proxy.stop();
+      cleanupIsolatedTestHome(home);
+    });
+
+    const envFor = (extra: Record<string, string | undefined> = {}): Record<string, string | undefined> => ({
+      HOME: home,
+      FX_HOME: fxHome,
+      FX_SOUND: "0",
+      FX_AUTO_UPGRADE: "0",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      FX_TEST_GEMINI_BASE_URL: `${gateway.baseUrl}/unexpected-gemini`,
+      FX_E2E_DISABLE_DOTENV: "1",
+      FX_MODEL: options.model ?? GLM_MODEL,
+      AI_GATEWAY_API_KEY: "synthetic-key",
+      VERCEL_OIDC_TOKEN: undefined,
+      VERCEL_TOKEN: undefined,
+      ...proxyEnv(proxy),
+      ...extra,
+    });
+
+    const writeSettings = (next: Record<string, unknown>) => {
+      writeFileSync(join(fxHome, "settings.json"), JSON.stringify(next), { mode: 0o600 });
+    };
+
+    return { home, workspace, imagePath, proxy, requests, envFor, writeSettings };
+  }
+
+  function findToolResultPart(body: string, callId: string): { type?: string; value?: unknown } | undefined {
+    const parsed = JSON.parse(body) as { prompt?: Array<{ content?: unknown }> };
+    const part = (parsed.prompt ?? [])
+      .flatMap((msg) => (Array.isArray(msg.content) ? msg.content : []) as Array<Record<string, unknown>>)
+      .find((entry) => entry.type === "tool-result" && entry.toolCallId === callId);
+    return part?.output as { type?: string; value?: unknown } | undefined;
+  }
+
+  function expectDeadEnd(text: string) {
+    expect(text).toMatch(/does not accept inline images|cannot see|cannot inspect/i);
+    expect(text).toMatch(/no vision fallback|without.*vision|unavailable/i);
+    expect(text).not.toMatch(/ask the user to attach.*directly/i);
+    expect(text).not.toMatch(/through the vision tool/i);
+    expect(text).not.toMatch(/call vision/i);
+  }
+
+  test("global permission.vision deny hides vision and emits dead-end on read_file PNG", async () => {
+    for (const rule of ["deny", { "*": "deny" }] as const) {
+      for (const mode of ["--auto", "--ask"] as const) {
+        let mainStep = 0;
+        const f = await createFixture({ permission: { vision: rule } }, () =>
+          ++mainStep === 1
+            ? fakeGatewayToolCall("r_deny", "read_file", { path: "logo.png" })
+            : fakeGatewayFinalText("READ_DENY_OK"),
+        );
+
+        const res = await runFx(["ask", "--json", mode, "--no-color", "Read logo.png."], {
+          cwd: f.workspace,
+          env: f.envFor(),
+          timeoutMs: TIMEOUT,
+        });
+        const label = `rule=${JSON.stringify(rule)} mode=${mode}`;
+        expect(res.code, `${label}: ${res.stderr}`).toBe(0);
+        expect(f.requests.filter((r) => r.model === GEMINI_MODEL), label).toHaveLength(0);
+        expect(f.requests, label).toHaveLength(2);
+        for (const req of f.requests) {
+          expect(req.tools, label).not.toContain("vision");
+          expect(req.toolChoice?.type, label).not.toBe("required");
+        }
+        expectDeadEnd(toolResultText(f.requests[1]!.body, "r_deny"));
+        expect(f.proxy.tried, label).toEqual([]);
+      }
+    }
+  }, TIMEOUT * 3);
+
+  test("global permission.vision deny withholds earlier-turn image on resume with dead-end message", async () => {
+    const f = await createFixture({}, () => fakeGatewayFinalText("TURN_OK"), { model: GEMINI_MODEL });
+    const first = await runFx(["ask", "--json", "--auto", "--no-color", "--image", f.imagePath, "Remember this image."], {
+      cwd: f.workspace,
+      env: f.envFor({ FX_MODEL: GEMINI_MODEL }),
+      timeoutMs: TIMEOUT,
+    });
+    expect(first.code, first.stderr).toBe(0);
+    const sessionId = JSON.parse(first.stdout).session_id as string;
+    const before = f.requests.length;
+
+    f.writeSettings({ permission: { vision: "deny" } });
+    const resumed = await runFx(["ask", "--json", "--auto", "--no-color", "--resume", sessionId, "Continue in text."], {
+      cwd: f.workspace,
+      env: f.envFor({ FX_MODEL: GLM_MODEL }),
+      timeoutMs: TIMEOUT,
+    });
+    expect(resumed.code, resumed.stderr).toBe(0);
+    const after = f.requests.slice(before);
+    expect(after).toHaveLength(1);
+    expect(after[0]!.model).toBe(GLM_MODEL);
+    expect(after[0]!.tools).not.toContain("vision");
+    expect(after[0]!.toolChoice?.type).not.toBe("required");
+    expect(after[0]!.body).not.toContain('"type":"file"');
+    expectDeadEnd(after[0]!.body);
+    expect(f.proxy.tried).toEqual([]);
+  }, TIMEOUT * 2);
+
+  test("global permission.vision deny fails fast on --image with zero HTTP calls", async () => {
+    for (const rule of ["deny", { "*": "deny" }] as const) {
+      for (const mode of ["--auto", "--ask"] as const) {
+        const f = await createFixture({ permission: { vision: rule } }, () => fakeGatewayFinalText("UNEXPECTED"));
+        const label = `rule=${JSON.stringify(rule)} mode=${mode}`;
+
+        const jsonRes = await runFx(["ask", "--json", mode, "--no-color", "--image", f.imagePath, "Describe it."], {
+          cwd: f.workspace,
+          env: f.envFor(),
+          timeoutMs: TIMEOUT,
+        });
+        expect(jsonRes.code, label).toBe(1);
+        expect(f.requests, `${label} json`).toHaveLength(0);
+        expect(JSON.parse(jsonRes.stdout.trim()).error, label).toBe("SubscriptionNativeImageUnavailable");
+
+        const textRes = await runFx(["ask", mode, "--no-color", "--image", f.imagePath, "Describe it."], {
+          cwd: f.workspace,
+          env: f.envFor(),
+          timeoutMs: TIMEOUT,
+        });
+        expect(textRes.code, label).toBe(1);
+        expect(f.requests, `${label} text`).toHaveLength(0);
+        expect(textRes.stdout, label).toBe("");
+        expect(textRes.stderr, label).toMatch(/image/i);
+        expect(textRes.stderr, label).toMatch(/model/i);
+        expect(textRes.stderr, label).toMatch(/vision|fallback|unavailable/i);
+        expect(textRes.stderr, label).not.toContain("RequiredVisionToolCallMissing");
+        expect(textRes.stderr, label).not.toContain("SubscriptionNativeImageUnavailable");
+        expect(f.proxy.tried, label).toEqual([]);
+      }
+    }
+  }, TIMEOUT * 3);
+
+  test("control: --yolo ignores permission.vision deny and still runs vision fallback", async () => {
+    let mainStep = 0;
+    const f = await createFixture({ permission: { vision: "deny" } }, (req) => {
+      if (req.model === GEMINI_MODEL) return fakeGatewayFinalText(VISION_RESULT);
+      return ++mainStep === 1
+        ? fakeGatewayToolCall("v_yolo", "vision", { image_ids: [1], focus: "describe" })
+        : fakeGatewayFinalText("YOLO_OK");
+    });
+
+    const res = await runFx(["ask", "--json", "--yolo", "--no-color", "--image", f.imagePath, "Describe it."], {
+      cwd: f.workspace,
+      env: f.envFor(),
+      timeoutMs: TIMEOUT,
+    });
+    expect(res.code, res.stderr).toBe(0);
+    expect(f.requests[0]?.tools).toContain("vision");
+    expect(f.requests.filter((r) => r.model === GEMINI_MODEL)).toHaveLength(1);
+    expect(JSON.parse(res.stdout).final_output).toBe("YOLO_OK");
+    expect(f.proxy.tried).toEqual([]);
+  }, TIMEOUT * 2);
+
+  test("control: scoped and overridden permission.vision deny rules keep vision offered", async () => {
+    for (const rule of [{ "*.png": "deny" }, { "*": "deny", "a.png": "allow" }] as const) {
+      let mainStep = 0;
+      const f = await createFixture({ permission: { vision: rule } }, () =>
+        ++mainStep === 1
+          ? fakeGatewayToolCall("r_scoped", "read_file", { path: "logo.png" })
+          : fakeGatewayFinalText("SCOPED_OK"),
+      );
+
+      const res = await runFx(["ask", "--json", "--auto", "--no-color", "Read logo.png."], {
+        cwd: f.workspace,
+        env: f.envFor(),
+        timeoutMs: TIMEOUT,
+      });
+      const label = JSON.stringify(rule);
+      expect(res.code, `${label}: ${res.stderr}`).toBe(0);
+      expect(f.requests, label).toHaveLength(2);
+      expect(f.requests[0]?.tools, label).toContain("vision");
+      expect(toolResultText(f.requests[1]!.body, "r_scoped"), label).toContain("through the vision tool");
+      expect(f.proxy.tried, label).toEqual([]);
+    }
+  }, TIMEOUT * 2);
+
+  test("subagent hides vision and emits dead-end when profile omits vision or parent denies it", async () => {
+    const cases = [
+      { label: "profile auto", mode: "--auto" as const, settings: {}, profile: "reader" as string | undefined },
+      { label: "profile yolo", mode: "--yolo" as const, settings: {}, profile: "reader" as string | undefined },
+      { label: "parent deny auto", mode: "--auto" as const, settings: { permission: { vision: "deny" } }, profile: undefined },
+    ];
+    for (const entry of cases) {
+      const childRequests: GatewayReq[] = [];
+      let childReadBody = "";
+      let childVisionPart: { type?: string; value?: unknown } | undefined;
+      const f = await createFixture(
+        entry.settings,
+        (req) => {
+          if (req.model === GEMINI_MODEL) return fakeGatewayFinalText(VISION_RESULT);
+          if (req.body.includes("You are the subagent")) {
+            childRequests.push(req);
+            if (req.body.includes('"toolCallId":"cv_direct"')) {
+              childVisionPart = findToolResultPart(req.body, "cv_direct");
+              return fakeGatewayFinalText("CHILD_FINISHED");
+            }
+            if (req.body.includes('"toolCallId":"cr_img"')) {
+              childReadBody = toolResultText(req.body, "cr_img");
+              return fakeGatewayToolCall("cv_direct", "vision", { paths: ["logo.png"], focus: "desc" });
+            }
+            return fakeGatewayToolCall("cr_img", "read_file", { path: "logo.png" });
+          }
+          if (req.body.includes("CHILD_FINISHED")) return fakeGatewayFinalText("PARENT_FINISHED");
+          if (req.body.includes('"toolCallId":"sp_restricted"')) return fakeGatewayFinalText("PARENT_WAIT");
+          return fakeGatewayToolCall("sp_restricted", "subagent", {
+            request: {
+              action: "message",
+              agent: "worker",
+              ...(entry.profile ? { profile: entry.profile } : {}),
+              message: "Inspect logo.png",
+            },
+          });
+        },
+        entry.profile ? { profiles: { reader: { description: "Read only", tools: ["read_file"] } } } : {},
+      );
+
+      const res = await runFx(["ask", "--json", entry.mode, "--no-color", "Delegate image read."], {
+        cwd: f.workspace,
+        env: f.envFor(),
+        timeoutMs: TIMEOUT * 2,
+      });
+      expect(res.code, `${entry.label}: ${res.stderr}`).toBe(0);
+      expect(f.requests.filter((r) => r.model === GEMINI_MODEL), entry.label).toHaveLength(0);
+      expect(childRequests.length, entry.label).toBeGreaterThanOrEqual(2);
+      expect(childRequests[0]!.tools, entry.label).toContain("read_file");
+      for (const req of childRequests) {
+        expect(req.tools, entry.label).not.toContain("vision");
+        expect(req.toolChoice?.type, entry.label).not.toBe("required");
+      }
+      expectDeadEnd(childReadBody);
+      expect(childVisionPart?.type, entry.label).toBe("error-text");
+      expect(f.proxy.tried, entry.label).toEqual([]);
+    }
+  }, TIMEOUT * 4);
+
+  test(
+    "outside fuzz (fixed seed 0x7512f00d): split UTF-8 SSE across shuffled deny/allow/scoped/overridden rules and modes",
+    async () => {
+      const SEED = 0x7512f00d;
+      const SECRET_OPENAI = "sk-proj-VisionFuzzSecret9876543210abcdef";
+      const SECRET_BEARER = "vision-fuzz-bearer-123456";
+      const SECRET_GATEWAY = "vck_VisionFuzzKey0123456789abcdef";
+      const MODELS_JSON = JSON.stringify({
+        data: [
+          { id: GLM_MODEL, type: "language", tags: ["tool-use"], context_window: 128_000 },
+          { id: GEMINI_MODEL, type: "language", tags: ["vision", "file-input", "tool-use"], context_window: 128_000 },
+        ],
+      });
+
+      function mulberry32(seed: number): () => number {
+        let state = seed >>> 0;
+        return () => {
+          state = (state + 0x6d2b79f5) >>> 0;
+          let t = Math.imul(state ^ (state >>> 15), 1 | state);
+          t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+          return (t ^ (t >>> 14)) >>> 0;
+        };
+      }
+
+      const finishEvents = (events: Array<Record<string, unknown>>): string => {
+        const hasToolCall = events.some((event) => event.type === "tool-call");
+        const all = [
+          ...events,
+          {
+            type: "finish",
+            finishReason: { unified: hasToolCall ? "tool-calls" : "stop", raw: hasToolCall ? "tool_calls" : "stop" },
+            usage: { inputTokens: { total: 40 }, outputTokens: { total: 10 } },
+          },
+        ];
+        return `${all.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("")}data: [DONE]\n\n`;
+      };
+
+      const toChunkedWire = (body: Buffer, chunkRng: () => number): Buffer => {
+        const parts: Buffer[] = [];
+        let offset = 0;
+        while (offset < body.length) {
+          const step = Math.min(body.length - offset, 1 + (chunkRng() % 13));
+          parts.push(Buffer.from(`${step.toString(16)}\r\n`, "ascii"), body.subarray(offset, offset + step), Buffer.from("\r\n", "ascii"));
+          offset += step;
+        }
+        parts.push(Buffer.from("0\r\n\r\n", "ascii"));
+        return Buffer.concat(parts);
+      };
+
+      const decodeChunked = (buf: Buffer): { body: Buffer; complete: boolean } => {
+        const chunks: Buffer[] = [];
+        let offset = 0;
+        while (true) {
+          const lineEnd = buf.indexOf("\r\n", offset);
+          if (lineEnd < 0) return { body: Buffer.alloc(0), complete: false };
+          const sizeText = buf.subarray(offset, lineEnd).toString("ascii").split(";")[0]!.trim();
+          const size = Number.parseInt(sizeText, 16);
+          if (!Number.isFinite(size) || size < 0) return { body: Buffer.alloc(0), complete: false };
+          offset = lineEnd + 2;
+          if (size === 0) {
+            if (buf.length < offset + 2) return { body: Buffer.alloc(0), complete: false };
+            return { body: Buffer.concat(chunks), complete: true };
+          }
+          if (buf.length < offset + size + 2) return { body: Buffer.alloc(0), complete: false };
+          chunks.push(buf.subarray(offset, offset + size));
+          offset += size + 2;
+        }
+      };
+
+      type RawAction =
+        | { kind: "sse"; body: string; chunked: boolean }
+        | { kind: "raw"; head: string; body: Buffer };
+
+      let utf8ContinuationSplits = 0;
+      let totalFragments = 0;
+      let badFragmentSizes = 0;
+
+      const startRawGateway = async (baseSeed: number, onChat: (req: GatewayReq) => RawAction) => {
+        const sockets = new Set<Socket>();
+        const immediates = new Set<ReturnType<typeof setImmediate>>();
+        const requests: GatewayReq[] = [];
+        const callbackErrors: string[] = [];
+        let stopped = false;
+        let connSeq = 0;
+
+        const sendFragmented = (socket: Socket, data: Buffer, chunkRng: () => number) => {
+          let offset = 0;
+          const step = () => {
+            if (stopped || socket.destroyed || !socket.writable) return;
+            if (offset >= data.length) {
+              socket.end();
+              return;
+            }
+            let size = 1 + (chunkRng() % 13);
+            if (offset + size > data.length) size = data.length - offset;
+            if (offset + size < data.length) {
+              for (let probe = offset + 1; probe < offset + size; probe += 1) {
+                if ((data[probe]! & 0xc0) === 0x80) {
+                  size = probe - offset;
+                  break;
+                }
+              }
+            }
+            if (offset + size < data.length && (data[offset + size]! & 0xc0) === 0x80) {
+              utf8ContinuationSplits += 1;
+            }
+            totalFragments += 1;
+            if (size < 1 || size > 13) badFragmentSizes += 1;
+            const slice = data.subarray(offset, offset + size);
+            offset += size;
+            try {
+              socket.write(slice);
+            } catch {
+              return;
+            }
+            const handle = setImmediate(() => {
+              immediates.delete(handle);
+              step();
+            });
+            immediates.add(handle);
+          };
+          const handle = setImmediate(() => {
+            immediates.delete(handle);
+            step();
+          });
+          immediates.add(handle);
+        };
+
+        const dispatch = (socket: Socket, method: string, path: string, headers: Record<string, string>, body: string) => {
+          try {
+            if (stopped || socket.destroyed) return;
+            const pathname = path.split("?")[0] ?? path;
+            if (method === "GET" && pathname === "/coding-agent/v1/models") {
+              const payload = Buffer.from(MODELS_JSON, "utf8");
+              socket.end(
+                `HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${payload.length}\r\nConnection: close\r\n\r\n${MODELS_JSON}`,
+              );
+              return;
+            }
+            if (method === "POST" && pathname === "/v4/ai/evaluation-model") {
+              const evalJson = JSON.stringify({
+                answers: { decision: { type: "choice", choice: "clear", probabilities: { clear: 0.99, caution: 0.01 } } },
+                rounding: { probabilityDecimals: 2, scoreDecimals: 2 },
+                usage: { inputTokens: 10, outputTokens: 2 },
+                warnings: [],
+                providerMetadata: { typesafe: { confidence: { decision: 0.97 } } },
+              });
+              const payload = Buffer.from(evalJson, "utf8");
+              socket.end(
+                `HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${payload.length}\r\nConnection: close\r\n\r\n${evalJson}`,
+              );
+              return;
+            }
+            if (method !== "POST") {
+              socket.end("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+              return;
+            }
+            if (body.includes(TITLE_GENERATION_MARKER)) {
+              const titleBody = Buffer.from(finishEvents([{ type: "text-delta", id: "t", delta: "fuzz title" }]), "utf8");
+              const titleHead = Buffer.from(
+                `HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${titleBody.length}\r\nConnection: close\r\n\r\n`,
+                "ascii",
+              );
+              socket.end(Buffer.concat([titleHead, titleBody]));
+              return;
+            }
+            const parsed = JSON.parse(body) as {
+              tools?: Array<{ name: string }>;
+              toolChoice?: { type?: string };
+            };
+            const req: GatewayReq = {
+              model: headers["ai-language-model-id"] ?? null,
+              tools: (parsed.tools ?? []).map((tool) => tool.name),
+              toolChoice: parsed.toolChoice,
+              body,
+            };
+            requests.push(req);
+            const action = onChat(req);
+            const chunkRng = mulberry32(baseSeed ^ (++connSeq * 0x9e3779b1));
+            if (action.kind === "raw") {
+              sendFragmented(socket, Buffer.concat([Buffer.from(action.head, "ascii"), action.body]), chunkRng);
+              return;
+            }
+            const bodyBuf = Buffer.from(action.body, "utf8");
+            if (action.chunked) {
+              const head = Buffer.from(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                "ascii",
+              );
+              sendFragmented(socket, Buffer.concat([head, toChunkedWire(bodyBuf, chunkRng)]), chunkRng);
+              return;
+            }
+            const head = Buffer.from(
+              `HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${bodyBuf.length}\r\nConnection: close\r\n\r\n`,
+              "ascii",
+            );
+            sendFragmented(socket, Buffer.concat([head, bodyBuf]), chunkRng);
+          } catch (err) {
+            callbackErrors.push(String(err));
+            try {
+              socket.destroy();
+            } catch {}
+          }
+        };
+
+        const server = createServer((socket) => {
+          sockets.add(socket);
+          socket.on("close", () => sockets.delete(socket));
+          socket.on("error", () => {});
+          let buf: Buffer<ArrayBufferLike> = Buffer.alloc(0);
+          let handled = false;
+          socket.on("data", (chunk) => {
+            if (handled || stopped) return;
+            try {
+              buf = Buffer.concat([buf, chunk]);
+              const headEnd = buf.indexOf("\r\n\r\n");
+              if (headEnd < 0) return;
+              const lines = buf.subarray(0, headEnd).toString("latin1").split("\r\n");
+              const [method = "", path = ""] = (lines[0] ?? "").split(" ");
+              const headers: Record<string, string> = {};
+              for (const line of lines.slice(1)) {
+                const colon = line.indexOf(":");
+                if (colon < 0) continue;
+                headers[line.slice(0, colon).trim().toLowerCase()] = line.slice(colon + 1).trim();
+              }
+              const rest = buf.subarray(headEnd + 4);
+              const te = headers["transfer-encoding"]?.toLowerCase() ?? "";
+              if (te.includes("chunked")) {
+                const decoded = decodeChunked(rest);
+                if (!decoded.complete) return;
+                handled = true;
+                dispatch(socket, method, path, headers, decoded.body.toString("utf8"));
+                return;
+              }
+              const contentLength = Number.parseInt(headers["content-length"] ?? "0", 10);
+              if (!Number.isFinite(contentLength) || contentLength < 0 || rest.length < contentLength) return;
+              handled = true;
+              dispatch(socket, method, path, headers, rest.subarray(0, contentLength).toString("utf8"));
+            } catch (err) {
+              callbackErrors.push(String(err));
+              try {
+                socket.destroy();
+              } catch {}
+            }
+          });
+        });
+
+        await new Promise<void>((resolve, reject) => {
+          server.once("error", reject);
+          server.listen(0, "127.0.0.1", () => resolve());
+        });
+        const port = (server.address() as AddressInfo).port;
+        const stop = async () => {
+          if (stopped) return;
+          stopped = true;
+          for (const handle of Array.from(immediates)) clearImmediate(handle);
+          immediates.clear();
+          for (const socket of Array.from(sockets)) socket.destroy();
+          sockets.clear();
+          await new Promise<void>((resolve) => server.close(() => resolve()));
+        };
+        return {
+          baseUrl: `http://127.0.0.1:${port}`,
+          chatUrl: `http://127.0.0.1:${port}/v4/ai/language-model`,
+          requests,
+          callbackErrors,
+          stop,
+        };
+      };
+
+      const assertNoSecretsOrAnsi = (label: string, home: string, stdout: string, stderr: string) => {
+        const secrets = [SECRET_OPENAI, "VisionFuzzSecret9876543210abcdef", SECRET_BEARER, SECRET_GATEWAY];
+        const checkText = (where: string, text: string) => {
+          for (const secret of secrets) {
+            expect(text, `${label} ${where} leaked secret`).not.toContain(secret);
+          }
+          expect(text, `${label} ${where} leaked raw ESC`).not.toContain("\x1b");
+          expect(text, `${label} ${where} leaked JSON-escaped ESC`).not.toMatch(/\\u001b/i);
+        };
+        checkText("stdout", stdout);
+        checkText("stderr", stderr);
+        if (existsSync(storeRoot(home))) {
+          for (const sid of savedSessionIds(home)) {
+            const dir = sessionDir(home, sid);
+            for (const entry of readdirSync(dir)) {
+              if (entry.endsWith(".json") || entry.endsWith(".jsonl")) {
+                checkText(`session:${sid}/${entry}`, readFileSync(join(dir, entry), "utf8"));
+              }
+            }
+          }
+        }
+      };
+
+      type TrialSpec = {
+        ruleKind: "deny_str" | "deny_glob" | "none" | "scoped" | "overridden";
+        cliMode: "--ask" | "--auto" | "--yolo";
+        via: "read_file" | "image";
+        chunked: boolean;
+        invokeVision?: "ok" | "http_400_tainted";
+      };
+
+      const trials: TrialSpec[] = [
+        { ruleKind: "deny_str", cliMode: "--ask", via: "read_file", chunked: true },
+        { ruleKind: "deny_glob", cliMode: "--auto", via: "read_file", chunked: false },
+        { ruleKind: "deny_str", cliMode: "--auto", via: "image", chunked: true },
+        { ruleKind: "deny_glob", cliMode: "--ask", via: "image", chunked: false },
+        { ruleKind: "deny_str", cliMode: "--yolo", via: "image", chunked: true, invokeVision: "ok" },
+        { ruleKind: "none", cliMode: "--auto", via: "read_file", chunked: false },
+        { ruleKind: "none", cliMode: "--auto", via: "image", chunked: true, invokeVision: "http_400_tainted" },
+        { ruleKind: "scoped", cliMode: "--auto", via: "read_file", chunked: true },
+        { ruleKind: "overridden", cliMode: "--ask", via: "read_file", chunked: false },
+        { ruleKind: "scoped", cliMode: "--yolo", via: "read_file", chunked: true },
+      ];
+
+      const rng = mulberry32(SEED);
+      for (let i = trials.length - 1; i > 0; i -= 1) {
+        const j = rng() % (i + 1);
+        const tmp = trials[i]!;
+        trials[i] = trials[j]!;
+        trials[j] = tmp;
+      }
+
+      const ruleSetting = (kind: TrialSpec["ruleKind"]): Record<string, unknown> => {
+        switch (kind) {
+          case "deny_str":
+            return { permission: { vision: "deny" } };
+          case "deny_glob":
+            return { permission: { vision: { "*": "deny" } } };
+          case "none":
+            return {};
+          case "scoped":
+            return { permission: { vision: { "*.png": "deny" } } };
+          case "overridden":
+            return { permission: { vision: { "*": "deny", "a.png": "allow" } } };
+        }
+      };
+
+      for (let trial = 0; trial < trials.length; trial += 1) {
+        const spec = trials[trial]!;
+        const label = `seed=0x${SEED.toString(16)} trial=${trial} ${spec.ruleKind} ${spec.cliMode} ${spec.via}`;
+        const sentinel = `FUZZ_SENTINEL_${trial}_cafe_日本語_é`;
+        const home = realpathSync(createIsolatedTestHome());
+        const fxHome = join(home, ".fx");
+        const workspace = join(home, "workspace");
+        const imagePath = join(workspace, "tiny.png");
+        mkdirSync(fxHome, { recursive: true, mode: 0o700 });
+        mkdirSync(workspace, { recursive: true });
+        copyFileSync(IMAGE_PATH, imagePath);
+        writeFileSync(join(fxHome, "settings.json"), JSON.stringify(ruleSetting(spec.ruleKind)), { mode: 0o600 });
+
+        let proxy: WatchProxy | undefined;
+        let gateway: Awaited<ReturnType<typeof startRawGateway>> | undefined;
+        try {
+          proxy = await WatchProxy.start();
+          let mainStep = 0;
+          let visionCallsSent = 0;
+          const expectHidden = (spec.ruleKind === "deny_str" || spec.ruleKind === "deny_glob") && spec.cliMode !== "--yolo";
+
+          gateway = await startRawGateway(SEED + trial * 97, (req) => {
+            if (req.model === GEMINI_MODEL) {
+              visionCallsSent += 1;
+              if (spec.invokeVision === "http_400_tainted") {
+                const tainted = Buffer.from(
+                  `\x1b[31mvision boom ${SECRET_OPENAI} Bearer ${SECRET_BEARER} ${SECRET_GATEWAY}\x1b[0m`,
+                  "utf8",
+                );
+                return {
+                  kind: "raw",
+                  head: `HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: ${tainted.length}\r\nConnection: close\r\n\r\n`,
+                  body: tainted,
+                };
+              }
+              return {
+                kind: "sse",
+                body: finishEvents([{ type: "text-delta", id: "v", delta: visionResult(1, sentinel) }]),
+                chunked: spec.chunked,
+              };
+            }
+            mainStep += 1;
+            if (spec.via === "read_file" && mainStep === 1) {
+              return {
+                kind: "sse",
+                body: finishEvents([{ type: "tool-call", toolCallId: `rf_${trial}`, toolName: "read_file", input: { path: "tiny.png" } }]),
+                chunked: spec.chunked,
+              };
+            }
+            if (spec.via === "image" && spec.invokeVision && mainStep === 1) {
+              return {
+                kind: "sse",
+                body: finishEvents([{ type: "tool-call", toolCallId: `vf_${trial}`, toolName: "vision", input: { image_ids: [1], focus: "describe" } }]),
+                chunked: spec.chunked,
+              };
+            }
+            return {
+              kind: "sse",
+              body: finishEvents([{ type: "text-delta", id: "a", delta: sentinel }]),
+              chunked: spec.chunked,
+            };
+          });
+
+          const env: Record<string, string | undefined> = {
+            HOME: home,
+            FX_HOME: fxHome,
+            FX_SOUND: "0",
+            FX_AUTO_UPGRADE: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+            FX_TEST_GEMINI_BASE_URL: `${gateway.baseUrl}/unexpected-gemini`,
+            FX_E2E_DISABLE_DOTENV: "1",
+            FX_MODEL: GLM_MODEL,
+            AI_GATEWAY_API_KEY: SECRET_GATEWAY,
+            VERCEL_OIDC_TOKEN: undefined,
+            VERCEL_TOKEN: undefined,
+            ...proxyEnv(proxy),
+          };
+          const args = [
+            "ask",
+            "--json",
+            spec.cliMode,
+            "--no-color",
+            ...(spec.via === "image" ? ["--image", imagePath] : []),
+            spec.via === "image" ? "Describe tiny.png." : "Read tiny.png.",
+          ];
+          const res = await runFx(args, { cwd: workspace, env, timeoutMs: TIMEOUT * 2 });
+          expect(gateway.callbackErrors, label).toEqual([]);
+          if (expectHidden) {
+            expect(visionCallsSent, label).toBe(0);
+            for (const req of gateway.requests) {
+              expect(req.tools, label).not.toContain("vision");
+              expect(req.toolChoice?.type, label).not.toBe("required");
+            }
+            if (spec.via === "image") {
+              expect(res.code, `${label}: ${res.stderr}`).toBe(1);
+              expect(gateway.requests, label).toHaveLength(0);
+              expect(JSON.parse(res.stdout.trim()).error, label).toBe("SubscriptionNativeImageUnavailable");
+            } else {
+              expect(res.code, `${label}: ${res.stderr}`).toBe(0);
+              expect(gateway.requests, label).toHaveLength(2);
+              expectDeadEnd(toolResultText(gateway.requests[1]!.body, `rf_${trial}`));
+              expect(JSON.parse(res.stdout).final_output, label).toBe(sentinel);
+            }
+          } else {
+            expect(res.code, `${label}: ${res.stderr}`).toBe(0);
+            expect(gateway.requests[0]?.tools, label).toContain("vision");
+            if (spec.invokeVision) {
+              expect(visionCallsSent, label).toBe(1);
+            } else {
+              expect(toolResultText(gateway.requests[1]!.body, `rf_${trial}`), label).toContain("through the vision tool");
+            }
+            expect(JSON.parse(res.stdout).final_output, label).toBe(sentinel);
+          }
+          assertNoSecretsOrAnsi(label, home, res.stdout, res.stderr);
+          expect(proxy.tried, label).toEqual([]);
+        } finally {
+          await gateway?.stop();
+          proxy?.stop();
+          cleanupIsolatedTestHome(home);
+        }
+      }
+
+      expect(totalFragments).toBeGreaterThan(0);
+      expect(badFragmentSizes).toBe(0);
+      expect(utf8ContinuationSplits).toBeGreaterThan(0);
+    },
+    TIMEOUT * 6,
+  );
 });

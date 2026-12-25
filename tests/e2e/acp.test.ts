@@ -2,6 +2,7 @@ import { textReply as geminiText } from "./gemini-review-fake";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import { EventEmitter } from "node:events";
+import { createServer as createNetServer, type AddressInfo as NetAddressInfo } from "node:net";
 import { afterEach, describe, expect, test } from "bun:test";
 import { processAlive, processGroupAlive } from "./process-alive";
 import { parseToolResultJson } from "./tool-result-json";
@@ -19355,7 +19356,7 @@ describe("acp: model-independent", () => {
         const rejected = await readResponse(client, 100);
         expect(rejected.error).toEqual({
           code: -32602,
-          message: "Image prompts are unavailable for the selected model",
+          message: "Image prompts are unavailable for the selected model without vision fallback",
         });
         expect(codex.requests).toHaveLength(0);
         expect(gateway.requests).toHaveLength(0);
@@ -22121,6 +22122,147 @@ describe("acp: model-independent", () => {
         await traceClient?.close();
         gateway.stop();
         rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  async function startVisionWatchProxy() {
+    const tried: string[] = [];
+    const server = createNetServer((socket) => {
+      let head = "";
+      socket.on("data", (chunk) => {
+        head += chunk.toString("latin1");
+        const end = head.indexOf("\r\n");
+        if (end < 0) return;
+        tried.push(head.slice(0, end).split(" ").slice(0, 2).join(" "));
+        socket.end("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+      });
+      socket.on("error", () => {});
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const url = `http://127.0.0.1:${(server.address() as NetAddressInfo).port}`;
+    return { tried, url, stop: () => server.close() };
+  }
+
+  function visionAcpEnv(
+    root: ReturnType<typeof createIsolatedRoot>,
+    gateway: ReturnType<typeof startFakeGateway>,
+    proxyUrl: string,
+  ): Record<string, string | undefined> {
+    return {
+      HOME: root.home,
+      FX_HOME: join(root.home, ".fx"),
+      FX_SOUND: "0",
+      FX_AUTO_UPGRADE: "0",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      FX_TEST_GEMINI_BASE_URL: `${gateway.baseUrl}/unexpected-gemini`,
+      FX_E2E_DISABLE_DOTENV: "1",
+      FX_MODEL: FAKE_GATEWAY_MODEL,
+      AI_GATEWAY_API_KEY: "synthetic-key",
+      VERCEL_OIDC_TOKEN: undefined,
+      VERCEL_TOKEN: undefined,
+      HTTP_PROXY: proxyUrl,
+      HTTPS_PROXY: proxyUrl,
+      http_proxy: undefined,
+      https_proxy: undefined,
+      ALL_PROXY: undefined,
+      all_proxy: undefined,
+      NO_PROXY: undefined,
+      no_proxy: undefined,
+    };
+  }
+
+  test(
+    "vision-deny: ACP global permission.vision deny rejects inline image with zero HTTP calls",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-vision-deny-");
+      const proxy = await startVisionWatchProxy();
+      const imageData = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9WlXYX0AAAAASUVORK5CYII=";
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ permission: { vision: "deny" } }), { mode: 0o600 });
+      const gateway = startFakeGateway([finalText("UNEXPECTED")], {
+        models: [
+          { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 128_000 },
+          { id: "google/gemini-2.5-flash", type: "language", tags: ["vision", "file-input", "tool-use"], context_window: 128_000 },
+        ],
+      });
+      let acp: AcpClient | undefined;
+      try {
+        acp = await AcpClient.create({ cwd: root.workspace, env: visionAcpEnv(root, gateway, proxy.url) });
+        await startAutoSession(acp);
+        const prompt = await runPromptBlocks(acp, [
+          { type: "text", text: "Describe the image." },
+          { type: "image", data: imageData, mimeType: "image/png" },
+        ], TIMEOUT);
+        expect(gateway.requests).toHaveLength(0);
+        expect(prompt.promptResult.error).toBeDefined();
+        expect(prompt.promptResult.error.code).toBe(-32602);
+        const errMessage = String(prompt.promptResult.error.message);
+        expect(errMessage).not.toBe("Image prompts are unavailable for the selected model");
+        expect(errMessage).toContain("without vision fallback");
+        expect(proxy.tried).toEqual([]);
+      } finally {
+        await acp?.close();
+        gateway.stop();
+        proxy.stop();
+        rmSync(root.root, { recursive: true, force: true });
+        if (proxy.tried.length > 0) throw new Error(`unexpected proxy traffic: ${proxy.tried.join(", ")}`);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "vision-deny: ACP restricted subagent profile omits vision from child tools",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-vision-profile-");
+      const proxy = await startVisionWatchProxy();
+      const imageData = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9WlXYX0AAAAASUVORK5CYII=";
+      writeFileSync(join(root.workspace, "logo.png"), Buffer.from(imageData, "base64"));
+      writeAcpProfile(root.home, "reader", { description: "Read only", tools: ["read_file"] });
+      const childBodies: string[] = [];
+      let visionRequests = 0;
+      const gateway: ReturnType<typeof startDynamicFakeGateway> = startDynamicFakeGateway((body) => {
+        if (gateway.requests.at(-1)?.headers.get("ai-language-model-id") === "google/gemini-2.5-flash") {
+          visionRequests += 1;
+          return finalText('{"images":[{"image_id":1,"status":"ok","summary":"small","visible_text":[],"details":[]}]}');
+        }
+        if (!body.includes('"name":"subagent"')) {
+          childBodies.push(body);
+          if (body.includes('"toolCallId":"acp_child_read"')) return finalText("ACP_CHILD_DONE");
+          return fakeGatewayToolCall("acp_child_read", "read_file", { path: "logo.png" });
+        }
+        if (acpLatestUserIsReport(body)) return finalText("ACP_PARENT_DONE");
+        if (body.includes('"toolCallId":"acp_spawn_reader"')) return finalText("ACP_PARENT_WAIT");
+        return fakeGatewayToolCall("acp_spawn_reader", "subagent", {
+          request: { action: "message", agent: "reader", profile: "reader", message: "Inspect logo.png" },
+        });
+      });
+      let acp: AcpClient | undefined;
+      try {
+        acp = await AcpClient.create({ cwd: root.workspace, env: visionAcpEnv(root, gateway, proxy.url) });
+        await startAutoSession(acp);
+        const prompt = await runPrompt(acp, "Delegate reading logo.png.", TIMEOUT);
+        expect(prompt.promptResult.error).toBeUndefined();
+        expect(visionRequests).toBe(0);
+        expect(childBodies.length).toBeGreaterThanOrEqual(2);
+        expect(acpOfferedTools(childBodies[0]!)).not.toContain("vision");
+        const readResult = acpToolResultText(childBodies[1]!, "acp_child_read");
+        expect(readResult).toMatch(/does not accept inline images|cannot see|cannot inspect/i);
+        expect(readResult).not.toMatch(/ask the user to attach.*directly/i);
+        expect(readResult).not.toMatch(/through the vision tool/i);
+        expect(readResult).not.toMatch(/call vision/i);
+        expect(proxy.tried).toEqual([]);
+      } finally {
+        await acp?.close();
+        gateway.stop();
+        proxy.stop();
+        rmSync(root.root, { recursive: true, force: true });
+        if (proxy.tried.length > 0) throw new Error(`unexpected proxy traffic: ${proxy.tried.join(", ")}`);
       }
     },
     TIMEOUT,
