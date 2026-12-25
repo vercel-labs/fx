@@ -5735,6 +5735,65 @@ class CompressColdRodataTests(LlvmCase):
             body = cleaned.split(f"define internal void {fn_name}(", 1)[1].split("\n}\n", 1)[0]
             self.assertNotIn("pgso.ensure_cold_rodata", body, fn_name)
 
+    def test_traces_pointer_typed_load_nonzero_offset_indirection(self) -> None:
+        s_alloca_ptr, _ = self._compressible_str("s_ptr_alloca_off8", "ptr_load_from_alloca_gep8_sig_handler")
+        s_glob_ptr, _ = self._compressible_str("s_ptr_glob_off8", "ptr_load_from_global_gep8_sig_handler")
+        s_cold, _ = self._compressible_str("s_ptr_cold", "normal_cold_after_ptr_load_indirection")
+        ir = (
+            self.INFLATE_RO_STUB
+            + s_alloca_ptr
+            + s_glob_ptr
+            + s_cold
+            + "@wg_alloca = internal global { i64, ptr } zeroinitializer, align 8\n"
+            + "@wg_glob = internal global { i64, ptr } zeroinitializer, align 8\n"
+            + "@ptr_to_wg = internal global ptr null, align 8\n"
+            + "declare ptr @signal(i32, ptr)\n"
+            + "declare void @sink(ptr)\n"
+            + "define internal void @sig_ptr_alloca_off8(i32 %sig) minsize {\n  call void @sink(ptr @s_ptr_alloca_off8)\n  ret void\n}\n"
+            + "define internal void @sig_ptr_glob_off8(i32 %sig) minsize {\n  call void @sink(ptr @s_ptr_glob_off8)\n  ret void\n}\n"
+            + "define internal void @normal_cold_fn() minsize {\n  call void @sink(ptr @s_ptr_cold)\n  ret void\n}\n"
+            + "define internal void @publish_indirected_handlers() minsize {\n"
+            + "  %p1 = getelementptr inbounds { i64, ptr }, ptr @wg_alloca, i32 0, i32 1\n"
+            + "  store ptr @sig_ptr_alloca_off8, ptr %p1, align 8\n"
+            + "  %p2 = getelementptr inbounds { i64, ptr }, ptr @wg_glob, i32 0, i32 1\n"
+            + "  store ptr @sig_ptr_glob_off8, ptr %p2, align 8\n"
+            + "  %old = atomicrmw xchg ptr @ptr_to_wg, ptr @wg_glob seq_cst, align 8\n"
+            + "  ret void\n"
+            + "}\n"
+            + "define internal void @install_indirected_handlers() minsize {\n"
+            + "  %slot = alloca ptr, align 8\n"
+            + "  store ptr @wg_alloca, ptr %slot, align 8\n"
+            + "  %p1 = load ptr, ptr %slot, align 8\n"
+            + "  %f1 = getelementptr inbounds { i64, ptr }, ptr %p1, i32 0, i32 1\n"
+            + "  %h1 = load ptr, ptr %f1, align 8\n"
+            + "  %r1 = call ptr @signal(i32 15, ptr %h1)\n"
+            + "  %p2 = load atomic ptr, ptr @ptr_to_wg acquire, align 8\n"
+            + "  %f2 = getelementptr inbounds { i64, ptr }, ptr %p2, i32 0, i32 1\n"
+            + "  %h2 = load ptr, ptr %f2, align 8\n"
+            + "  %r2 = call ptr @signal(i32 2, ptr %h2)\n"
+            + "  ret void\n"
+            + "}\n"
+            + "define i32 @main() {\n"
+            + "  call void @publish_indirected_handlers()\n"
+            + "  call void @install_indirected_handlers()\n"
+            + "  call void @normal_cold_fn()\n"
+            + "  ret i32 0\n"
+            + "}\n"
+        )
+        source = self.assemble("ptr_load_nonzero_offset_indirection", ir)
+        res, out = self.run_pass("compress-cold-rodata", source)
+        self.assertEqual(0, res.returncode, res.stderr)
+        summary = json.loads(res.stdout)
+        self.assertEqual(2, summary["excluded_auto_signal"], summary)
+        self.assertEqual(1, summary["items"], summary)
+        cleaned = self.cleaned_ir(out)
+        self.assertIn("@s_ptr_alloca_off8 =", cleaned)
+        self.assertIn("@s_ptr_glob_off8 =", cleaned)
+        self.assertNotIn("@s_ptr_cold =", cleaned)
+        for fn_name in ("@sig_ptr_alloca_off8", "@sig_ptr_glob_off8"):
+            body = cleaned.split(f"define internal void {fn_name}(", 1)[1].split("\n}\n", 1)[0]
+            self.assertNotIn("pgso.ensure_cold_rodata", body, fn_name)
+
     def test_strips_invariant_load_and_constant_tbaa_so_machine_licm_cannot_hoist_above_ensure(self) -> None:
         s_inv, _ = self._compressible_str("s_loop_inv", "invariant_load_loop_payload")
         s_tbaa, _ = self._compressible_str("s_loop_tbaa", "const_tbaa_loop_payload")

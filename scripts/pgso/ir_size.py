@@ -3985,10 +3985,16 @@ def _detect_cold_rodata_auto_exclusions(
                             and llvm.GetAtomicRMWBinOp(u) == ATOMIC_RMW_XCHG
                             and llvm.GetOperand(u, 0) == cur_val
                         ):
-                            trace_handler_ptrs(llvm.GetOperand(u, 1), u_fn, allowed_params, out, seen, cur_depth + 1)
+                            next_off = None if (target_offset is None or cur_offset is None) else 0
+                            trace_handler_ptrs(
+                                llvm.GetOperand(u, 1), u_fn, allowed_params, out, seen, cur_depth + 1, next_off
+                            )
                     elif u_op == ATOMIC_CMP_XCHG:
                         if matches_offset and llvm.GetOperand(u, 0) == cur_val:
-                            trace_handler_ptrs(llvm.GetOperand(u, 2), u_fn, allowed_params, out, seen, cur_depth + 1)
+                            next_off = None if (target_offset is None or cur_offset is None) else 0
+                            trace_handler_ptrs(
+                                llvm.GetOperand(u, 2), u_fn, allowed_params, out, seen, cur_depth + 1, next_off
+                            )
                     elif llvm.IsACallInst(u) or llvm.IsAInvoke(u):
                         callee = llvm.CalledValue(u)
                         if (
@@ -4098,18 +4104,23 @@ def _detect_cold_rodata_auto_exclusions(
                         trace_handler_ptrs(sv, fn_obj, allowed_params, out, seen, depth + 1, 0)
                 return
             if llvm.IsALoadInst(val):
-                next_off = 0 if llvm.TypeKind(llvm.TypeOf(val)) == POINTER else total_offset
+                if llvm.TypeKind(llvm.TypeOf(val)) == POINTER:
+                    next_off = None if total_offset != 0 else 0
+                else:
+                    next_off = total_offset
                 trace_handler_ptrs(llvm.GetOperand(val, 0), fn_obj, allowed_params, out, seen, depth + 1, next_off)
                 return
             op = llvm.InstOpcode(val)
             if op == ATOMIC_RMW:
                 if llvm.GetAtomicRMWBinOp(val) == ATOMIC_RMW_XCHG:
-                    trace_handler_ptrs(llvm.GetOperand(val, 0), fn_obj, allowed_params, out, seen, depth + 1)
-                    trace_handler_ptrs(llvm.GetOperand(val, 1), fn_obj, allowed_params, out, seen, depth + 1)
+                    next_off = None if total_offset != 0 else 0
+                    trace_handler_ptrs(llvm.GetOperand(val, 0), fn_obj, allowed_params, out, seen, depth + 1, next_off)
+                    trace_handler_ptrs(llvm.GetOperand(val, 1), fn_obj, allowed_params, out, seen, depth + 1, next_off)
                 return
             if op == ATOMIC_CMP_XCHG:
-                trace_handler_ptrs(llvm.GetOperand(val, 0), fn_obj, allowed_params, out, seen, depth + 1)
-                trace_handler_ptrs(llvm.GetOperand(val, 2), fn_obj, allowed_params, out, seen, depth + 1)
+                next_off = None if total_offset != 0 else 0
+                trace_handler_ptrs(llvm.GetOperand(val, 0), fn_obj, allowed_params, out, seen, depth + 1, next_off)
+                trace_handler_ptrs(llvm.GetOperand(val, 2), fn_obj, allowed_params, out, seen, depth + 1, next_off)
                 return
             if op in HANDLER_PASSTHROUGH_OPCODES or op in CASTS:
                 next_off = total_offset if op in CASTS else 0
