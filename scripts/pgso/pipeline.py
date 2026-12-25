@@ -1473,7 +1473,10 @@ def validate_archive_unchanged(
 def _discover_compiler_runtime(
     toolchain: Toolchain,
     paths: PipelinePaths,
+    *,
+    objects: Sequence[pathlib.Path] | None = None,
 ) -> pathlib.Path:
+    probe_objects = tuple(objects) if objects is not None else (paths.instrumented_object,)
     result = run_checked(
         (
             str(toolchain.zig),
@@ -1481,7 +1484,7 @@ def _discover_compiler_runtime(
             "-target",
             toolchain.target,
             "-###",
-            str(paths.instrumented_object),
+            *(str(obj) for obj in probe_objects),
             str(toolchain.profile_runtime),
             "-o",
             str(paths.instrumented / "runtime-probe"),
@@ -1585,6 +1588,99 @@ def collect_instrumented_profile(
     return generated
 
 
+INSTRUMENTED_LLC_MAX_SHARDS = 8
+
+
+def instrumented_llc_shards(shards: int | None = None) -> int:
+    if shards is None:
+        return min(INSTRUMENTED_LLC_MAX_SHARDS, max(1, os.cpu_count() or 1))
+    if shards < 1:
+        raise PgsoError("instrumented llc shards must be at least 1")
+    return shards
+
+
+def _compile_instrumented_objects(
+    toolchain: Toolchain,
+    paths: PipelinePaths,
+    *,
+    shards: int | None = None,
+) -> tuple[pathlib.Path, ...]:
+    shard_count = instrumented_llc_shards(shards)
+    if shard_count == 1:
+        run_checked(
+            (
+                str(toolchain.llc),
+                "-filetype=obj",
+                "-O=2",
+                str(paths.instrumented_bitcode),
+                "-o",
+                str(paths.instrumented_object),
+            ),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=900,
+            log_path=paths.logs / "instrumented-object.json",
+            require_empty_stderr=True,
+        )
+        _require_nonempty_file(paths.instrumented_object, "instrumented object")
+        return (paths.instrumented_object,)
+
+    split_dir = paths.instrumented / "split"
+    if present(split_dir):
+        shutil.rmtree(split_dir)
+    make_folder(split_dir, "instrumented split bitcode folder")
+    split_prefix = f"{split_dir / paths.binary_name}."
+    run_checked(
+        (
+            str(toolchain.llvm_split),
+            f"-j={shard_count}",
+            "-o",
+            split_prefix,
+            str(paths.instrumented_bitcode),
+        ),
+        cwd=paths.root,
+        env=os.environ.copy(),
+        timeout_s=900,
+        log_path=paths.logs / "instrumented-split.json",
+        require_empty_stderr=True,
+    )
+    shard_bitcodes = tuple(
+        split_dir / f"{paths.binary_name}.{index}" for index in range(shard_count)
+    )
+    for shard_bc in shard_bitcodes:
+        _require_nonempty_file(shard_bc, "instrumented split bitcode")
+
+    def compile_shard(index: int, shard_bc: pathlib.Path) -> pathlib.Path:
+        shard_obj = split_dir / f"{paths.binary_name}.{index}.o"
+        run_checked(
+            (
+                str(toolchain.llc),
+                "-filetype=obj",
+                "-O=2",
+                str(shard_bc),
+                "-o",
+                str(shard_obj),
+            ),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=900,
+            log_path=paths.logs / f"instrumented-object-{index}.json",
+            require_empty_stderr=True,
+        )
+        _require_nonempty_file(shard_obj, "instrumented shard object")
+        return shard_obj
+
+    return tuple(
+        run_build_steps(
+            tuple(
+                (lambda i=index, bc=shard_bc: compile_shard(i, bc))
+                for index, shard_bc in enumerate(shard_bitcodes)
+            ),
+            workers=shard_count,
+        )
+    )
+
+
 def build_instrumented(
     toolchain: Toolchain,
     paths: PipelinePaths,
@@ -1592,6 +1688,7 @@ def build_instrumented(
     *,
     training_argv: Sequence[str] = ("help",),
     training_name: str = "help",
+    llc_shards: int | None = None,
 ) -> tuple[pathlib.Path, ...]:
     _require_nonempty_file(paths.bitcode, "ReleaseSafe LLVM bitcode")
     run_checked(
@@ -1603,24 +1700,9 @@ def build_instrumented(
         require_empty_stderr=True,
     )
     _require_nonempty_file(paths.instrumented_bitcode, "instrumented bitcode")
-    run_checked(
-        (
-            str(toolchain.llc),
-            "-filetype=obj",
-            "-O=2",
-            str(paths.instrumented_bitcode),
-            "-o",
-            str(paths.instrumented_object),
-        ),
-        cwd=paths.root,
-        env=os.environ.copy(),
-        timeout_s=900,
-        log_path=paths.logs / "instrumented-object.json",
-        require_empty_stderr=True,
-    )
-    _require_nonempty_file(paths.instrumented_object, "instrumented object")
+    objects = _compile_instrumented_objects(toolchain, paths, shards=llc_shards)
 
-    toolchain.platform.link_instrumented(toolchain, paths, control)
+    toolchain.platform.link_instrumented(toolchain, paths, control, objects=objects)
 
     return collect_instrumented_profile(
         toolchain,
