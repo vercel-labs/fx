@@ -815,8 +815,69 @@ class PgsoCorpusTests(unittest.TestCase):
 
         self.assertEqual(1, len(kept))
         self.assertEqual(startup_dir / "direct-help.profdata", kept[0][1])
-        self.assertEqual(merges[1], kept[0][0])
-        self.assertEqual(2, len(merges))
+        self.assertEqual(1, len(merges))
+        self.assertEqual(kept[0][0], merges[0][-len(kept[0][0]):])
+
+    def test_training_corpus_runs_scenarios_in_parallel_and_merges_once_in_manifest_order(self) -> None:
+        import threading
+
+        names = ("s1", "s2", "s3", "s4")
+        corpus = self.make_corpus(*(self.make_scenario(name) for name in names))
+        barrier = threading.Barrier(len(names), timeout=5)
+        release = {name: threading.Event() for name in names}
+        release["s4"].set()
+        completion_order: list[str] = []
+
+        def on_run(env: dict[str, str]) -> None:
+            name = pathlib.Path(env["HOME"]).name
+            barrier.wait()
+            self.assertTrue(release[name].wait(5))
+            completion_order.append(name)
+            idx = names.index(name)
+            if idx > 0:
+                release[names[idx - 1]].set()
+
+        result, _calls, merges, _binary, _merged = self.run_fixture(
+            corpus,
+            on_scenario_run=on_run,
+        )
+
+        self.assertEqual(["s4", "s3", "s2", "s1"], completion_order)
+        self.assertEqual(names, tuple(item.name for item in result.results))
+        self.assertEqual(4, result.passed)
+        self.assertEqual(4, result.merged_raw_profiles)
+        self.assertEqual(1, len(merges))
+        self.assertEqual(
+            names,
+            tuple(raw_name.split("-module-", 1)[0] for raw_name in merges[0]),
+        )
+
+    def test_training_corpus_parallel_failure_cancels_siblings_and_skips_merge(self) -> None:
+        import threading
+        from scripts.pgso import runner
+
+        corpus = self.make_corpus(
+            self.make_scenario("stay"),
+            self.make_scenario("fail-fast"),
+        )
+        started = threading.Barrier(2, timeout=5)
+        cancelled = threading.Event()
+
+        def on_run(env: dict[str, str]) -> None:
+            name = pathlib.Path(env["HOME"]).name
+            started.wait()
+            if name == "stay":
+                self.assertTrue(runner._worker_cancel_event().wait(5))
+                cancelled.set()
+                raise runner.PipelineCancelled("cancelled")
+
+        with self.assertRaises(CorpusRunError):
+            self.run_fixture(
+                corpus,
+                fail_scenario="fail-fast",
+                on_scenario_run=on_run,
+            )
+        self.assertTrue(cancelled.is_set())
 
     def test_startup_scenarios_must_be_in_the_corpus(self) -> None:
         corpus = self.make_corpus(self.make_scenario("first"))
@@ -854,17 +915,18 @@ class PgsoCorpusTests(unittest.TestCase):
         self.assertFalse((self.root / "zig-out" / "bin" / "fx").exists())
         self.assertTrue(merged.is_file())
         self.assertEqual(2, len(calls))
-        self.assertNotIn("PGSO_INHERITED", calls[0]["env"])
-        self.assertNotIn("PGSO_UNSET_ME", calls[0]["env"])
-        self.assertNotIn("TMUX", calls[0]["env"])
-        self.assertNotIn("TMUX_PANE", calls[0]["env"])
-        self.assertNotIn("FX_TRACE_LOG", calls[0]["env"])
-        self.assertNotIn("FX_TRACE_SCOPES", calls[0]["env"])
-        self.assertEqual("1", calls[0]["env"]["FX_E2E_DISABLE_DOTENV"])
-        self.assertEqual(os.environ["PATH"], calls[0]["env"]["PATH"])
+        first_call = next(call for call in calls if call["argv"][1] == "first")
+        self.assertNotIn("PGSO_INHERITED", first_call["env"])
+        self.assertNotIn("PGSO_UNSET_ME", first_call["env"])
+        self.assertNotIn("TMUX", first_call["env"])
+        self.assertNotIn("TMUX_PANE", first_call["env"])
+        self.assertNotIn("FX_TRACE_LOG", first_call["env"])
+        self.assertNotIn("FX_TRACE_SCOPES", first_call["env"])
+        self.assertEqual("1", first_call["env"]["FX_E2E_DISABLE_DOTENV"])
+        self.assertEqual(os.environ["PATH"], first_call["env"]["PATH"])
         self.assertEqual(
             str(self.root / "output" / "profiles" / "home" / "first"),
-            calls[0]["env"]["HOME"],
+            first_call["env"]["HOME"],
         )
         self.assertEqual(
             "set-option -g history-limit 100000\n",
@@ -880,8 +942,11 @@ class PgsoCorpusTests(unittest.TestCase):
         patterns = [call["env"]["LLVM_PROFILE_FILE"] for call in calls]
         self.assertNotEqual(patterns[0], patterns[1])
         self.assertTrue(all("%m-%p-%c.profraw" in pattern for pattern in patterns))
-        self.assertEqual(("first-module-1-.profraw",), merges[0])
-        self.assertEqual(("second-module-2-.profraw",), merges[1])
+        self.assertEqual(1, len(merges))
+        self.assertEqual(
+            ("first", "second"),
+            tuple(name.split("-module-", 1)[0] for name in merges[0]),
+        )
 
     def test_training_profile_runs_repeat_one_direct_scenario(self) -> None:
         payload = self.manifest()
@@ -1394,12 +1459,125 @@ class PgsoCorpusTests(unittest.TestCase):
 
         with self.assertRaises(CorpusRunError) as raised:
             run_corpus(corpus, binary, profile_dir, output / "merged.profdata", toolchain=object(), command_runner=command_runner, profile_merger=profile_merger)
-        self.assertEqual("training corpus scenario failed: first: profile merge failed: llvm-profdata merge failed", str(raised.exception))
+        self.assertEqual("training corpus profile merge failed: llvm-profdata merge failed", str(raised.exception))
         self.assertEqual(["the staged merge /tmp/x could not be removed"], raised.exception.__notes__)
-        self.assertEqual(
-            "profile merge failed: llvm-profdata merge failed\nthe staged merge /tmp/x could not be removed",
-            raised.exception.result.results[-1].error,
+        # Passed scenario results stay passed instead of misattributing the corpus merge error.
+        self.assertEqual(1, len(raised.exception.result.results))
+        self.assertEqual("passed", raised.exception.result.results[0].status)
+        self.assertEqual(1, raised.exception.result.results[0].raw_profiles)
+        self.assertIsNone(raised.exception.result.results[0].error)
+        self.assertEqual(0, raised.exception.result.merged_raw_profiles)
+
+    def test_run_corpus_empty_scenarios_does_not_crash_on_merge(self) -> None:
+        corpus = self.make_corpus()
+        output = self.root / "empty-output"
+        profile_dir = output / "profiles" / "raw"
+        binary = self.root / "empty-fx"
+        binary.write_bytes(b"instrumented")
+        merges: list[object] = []
+
+        def profile_merger(*args):
+            merges.append(args)
+            return 0
+
+        result = run_corpus(
+            corpus,
+            binary,
+            profile_dir,
+            output / "merged.profdata",
+            toolchain=object(),
+            profile_merger=profile_merger,
         )
+        self.assertEqual((), result.results)
+        self.assertEqual(0, result.merged_raw_profiles)
+        self.assertEqual([], merges)
+
+    def test_run_corpus_rejects_bool_and_non_int_workers(self) -> None:
+        corpus = self.make_corpus(self.make_scenario("first"))
+        output = self.root / "bad-workers-output"
+        binary = self.root / "bad-workers-fx"
+        binary.write_bytes(b"instrumented")
+        for bad in (True, False, "4", 1.5, 0, -2):
+            with self.subTest(workers=bad), self.assertRaisesRegex(
+                PgsoError, "training corpus workers must be at least 1"
+            ):
+                run_corpus(
+                    corpus,
+                    binary,
+                    output / "profiles" / "raw",
+                    output / "merged.profdata",
+                    toolchain=object(),
+                    workers=bad,  # type: ignore[arg-type]
+                )
+
+    def test_parallel_failure_preserves_completed_sibling_results(self) -> None:
+        import threading
+
+        corpus = self.make_corpus(self.make_scenario("fast"), self.make_scenario("broken"))
+        output = self.root / "parallel-partial"
+        profile_dir = output / "profiles" / "raw"
+        binary = self.root / "parallel-partial-fx"
+        binary.write_bytes(b"instrumented")
+        fast_done = threading.Event()
+
+        def command_runner(argv, **kwargs):
+            env = kwargs["env"]
+            if "broken" in env["LLVM_PROFILE_FILE"]:
+                fast_done.wait(timeout=5)
+                raise PgsoError("broken scenario boom")
+            raw = pathlib.Path(env["LLVM_PROFILE_FILE"].replace("%m", "m").replace("%p", "1").replace("%c", ""))
+            raw.write_bytes(b"profile")
+            fast_done.set()
+            return CommandResult(argv=tuple(argv), returncode=0, stdout="", stderr="", elapsed_seconds=0.25)
+
+        with self.assertRaises(CorpusRunError) as raised:
+            run_corpus(
+                corpus,
+                binary,
+                profile_dir,
+                output / "merged.profdata",
+                toolchain=object(),
+                command_runner=command_runner,
+                workers=2,
+            )
+        by_name = {item.name: item for item in raised.exception.result.results}
+        self.assertIn("fast", by_name)
+        self.assertEqual("passed", by_name["fast"].status)
+        self.assertEqual(1, by_name["fast"].raw_profiles)
+        self.assertIn("broken", by_name)
+        self.assertEqual("failed", by_name["broken"].status)
+
+    def test_sequential_multi_run_failure_records_elapsed_seconds(self) -> None:
+        import dataclasses
+
+        scenario = dataclasses.replace(self.make_scenario("multi"), profile_runs=2)
+        corpus = self.make_corpus(scenario)
+        output = self.root / "seq-elapsed"
+        profile_dir = output / "profiles" / "raw"
+        binary = self.root / "seq-elapsed-fx"
+        binary.write_bytes(b"instrumented")
+        calls = 0
+
+        def command_runner(argv, **_kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return CommandResult(argv=tuple(argv), returncode=0, stdout="", stderr="", elapsed_seconds=0.42)
+            raise PgsoError("second run failed")
+
+        with self.assertRaises(CorpusRunError) as raised:
+            run_corpus(
+                corpus,
+                binary,
+                profile_dir,
+                output / "merged.profdata",
+                toolchain=object(),
+                command_runner=command_runner,
+                workers=1,
+            )
+        self.assertEqual(1, len(raised.exception.result.results))
+        self.assertEqual("failed", raised.exception.result.results[0].status)
+        self.assertAlmostEqual(0.42, raised.exception.result.results[0].elapsed_seconds)
 
     def test_a_failed_restore_keeps_its_notes_on_the_first_error(self) -> None:
         # A failed restore is noted with its notes, not by its message only.
@@ -1618,7 +1796,7 @@ class PgsoCorpusTests(unittest.TestCase):
         )
 
         with self.assertRaises(CorpusRunError) as raised:
-            self.run_fixture(corpus, fail_scenario="broken")
+            self.run_fixture(corpus, fail_scenario="broken", workers=1)
 
         self.assertEqual(1, raised.exception.result.passed)
         self.assertEqual(1, raised.exception.result.failed)
@@ -1659,7 +1837,7 @@ class PgsoCorpusTests(unittest.TestCase):
         # so the scenario would have "produced no raw profile".
         from scripts.pgso.tests.test_unreadable_paths import mode_holds
 
-        profile_dir = self.root / "output" / "profiles" / "raw"
+        profile_dir = self.root / "output" / "profiles" / "raw" / "first"
         message = f"training corpus scenario failed: first: could not read raw profile folder: {profile_dir}: Permission denied"
         for case, after in (("before the scenario", False), ("after the scenario", True)):
             with self.subTest(case=case):
@@ -1828,7 +2006,7 @@ class PgsoCorpusTests(unittest.TestCase):
         # 3.13, and on 3.14 says the scenario produced no raw profile.
         from scripts.pgso.tests.test_unreadable_paths import denied, unsearchable_on_3_14
 
-        raw = self.root / "output" / "profiles" / "raw" / "first-module-1-.profraw"
+        raw = self.root / "output" / "profiles" / "raw" / "first" / "first-module-1-.profraw"
         message = f"training corpus scenario failed: first: could not read raw profile: {raw}: Permission denied"
         for name, patch in (
             ("is_file", lambda: denied("is_file", raw)),
