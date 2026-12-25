@@ -57,6 +57,11 @@ pub const TurnProgress = struct {
     /// The text of the message that issued `running_calls`, so a crash also
     /// leaves what fx already showed (D51).
     running_assistant: ?[]const u8 = null,
+    /// Discards earlier `running_calls` and `running_assistant` entries recorded
+    /// in the open v2 turn (for example when a stream-guard abort drops an
+    /// attempt before retry) before saving any new `running_calls`. Ignored by
+    /// hosts whose `session_log_turns` is false.
+    discard_running: bool = false,
     /// The recovery module's record for the send this write goes before,
     /// saved in the same write (`tests/tla/recovery/Resume.tla`).
     recovery_record: types.RecoveryRecordWrite = .keep,
@@ -255,6 +260,14 @@ pub const RefreshedGatewayCredential = struct {
     gateway_team: ?[]u8 = null,
     /// That team's slug, which fx shows the user.
     gateway_team_label: ?[]u8 = null,
+};
+
+/// Outcome of proving a turn's live fx login token against an unlearned old
+/// login that another process rewrote during a model pick.
+pub const ChangedFxLoginProof = union(enum) {
+    same: RefreshedGatewayCredential,
+    turn_bound,
+    unproven,
 };
 
 /// The tone a hook's notice shows with. A failure or a dropped answer is a warning; the rest are neutral.
@@ -590,6 +603,10 @@ pub const AgentRuntimeDeps = struct {
     /// (`credentials.sameFxLoginAccount`). Only the TUI, which continues a
     /// turn after a model pick, sets it.
     same_fx_login_account: ?*const fn (ctx: *anyopaque, alloc: Allocator, turn_token: []const u8, new_token: []const u8) anyerror!credentials.TurnAccountProof = null,
+    /// Compares `turn_token` against an unlearned old login refused with
+    /// `error.OldFxLoginChanged` during a model pick (`credentials.proveChangedFxLogin`).
+    /// Only the TUI sets it.
+    prove_changed_fx_login: ?*const fn (ctx: *anyopaque, alloc: Allocator, turn_token: []const u8) anyerror!?ChangedFxLoginProof = null,
     /// Asks the user what to do when the account is out of credits, and
     /// blocks until they answer. Only the TUI sets it.
     ask_out_of_credits: ?*const fn (ctx: *anyopaque) anyerror!OutOfCreditsChoice = null,

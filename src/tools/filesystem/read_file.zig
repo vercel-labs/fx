@@ -194,11 +194,13 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
     const actual_len = readIntoBuffer(&reader.interface, content) catch |err| {
         return readFileFailure(ctx.allocator, err, target);
     };
-    const text = content[0..actual_len];
+    const raw = content[0..actual_len];
+    const snapshot_covers_full_file = !truncated_by_size and actual_len == stat.size;
+    const text = trimIncompletePrefix(raw, !snapshot_covers_full_file);
     const rel = try pathing.workspaceRelativePath(arena, ctx.workspace_root, target);
 
     if (!text_utils.isModelSafeText(text)) {
-        if (try imageToolResult(ctx, arena, rel, text, stat.size, truncated_by_size or actual_len != stat.size)) |result| return result;
+        if (try imageToolResult(ctx, arena, rel, raw, stat.size, !snapshot_covers_full_file)) |result| return result;
         tool_dispatch.reportToolResultMemory(ctx, .{
             .model_view_covers_full_file = false,
         });
@@ -215,7 +217,6 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
     var records: std.ArrayList(LineRecord) = .empty;
     defer freeLineRecords(arena, &records);
     const scan = try selectLinesFromContent(arena, text, &selected, ctx.max_read_file_line_len, &records);
-    const snapshot_covers_full_file = !truncated_by_size and actual_len == stat.size;
     const model_view_covers_full_file = snapshot_covers_full_file and modelViewCoversFullFile(&selected, scan, records.items.len);
     try recordSuccessfulRead(ctx, target, stat, scan.content_hash, model_view_covers_full_file, snapshot_covers_full_file);
     tool_dispatch.reportToolResultMemory(ctx, .{
@@ -235,6 +236,7 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
         snapshot_covers_full_file,
         range_text,
         ctx.max_tool_result_bytes,
+        ctx.max_read_file_line_len,
     ) };
 }
 
@@ -274,6 +276,30 @@ fn readFileFailure(alloc: Allocator, err: anyerror, path: []const u8) tool_dispa
 /// until the buffer is full or the stream ends, so one call is enough.
 fn readIntoBuffer(reader: *std.Io.Reader, buffer: []u8) !usize {
     return reader.readSliceShort(buffer);
+}
+
+fn isValidUtf8Prefix(tail: []const u8) bool {
+    if (tail.len == 0 or tail.len > text_utils.max_incomplete_utf8_tail) return false;
+    for (tail[1..]) |byte| if (byte & 0b1100_0000 != 0b1000_0000) return false;
+    return switch (tail[0]) {
+        0xC2...0xDF => tail.len == 1,
+        0xE0 => tail.len == 1 or (tail.len == 2 and tail[1] >= 0xA0),
+        0xE1...0xEC, 0xEE...0xEF => tail.len <= 2,
+        0xED => tail.len == 1 or (tail.len == 2 and tail[1] <= 0x9F),
+        0xF0 => tail.len == 1 or tail[1] >= 0x90,
+        0xF1...0xF3 => true,
+        0xF4 => tail.len == 1 or tail[1] <= 0x8F,
+        else => false,
+    };
+}
+
+/// Drops a trailing 1-3 byte incomplete UTF-8 sequence only when the snapshot
+/// ended before EOF, rejecting byte prefixes that RFC 3629 can never complete.
+fn trimIncompletePrefix(raw: []const u8, truncated: bool) []const u8 {
+    if (!truncated) return raw;
+    const tail_len = text_utils.incompleteUtf8Tail(raw);
+    if (tail_len == 0 or !isValidUtf8Prefix(raw[raw.len - tail_len ..])) return raw;
+    return raw[0 .. raw.len - tail_len];
 }
 
 /// Raw image bytes that fit the encoded tool-image attach limit.
@@ -384,11 +410,6 @@ const ReadScan = struct {
     content_truncated: bool,
 };
 
-const DisplayBudget = struct {
-    width: usize = 1,
-    bytes: usize = 0,
-};
-
 const LineSelectionState = struct {
     alloc: Allocator,
     input: *const Input,
@@ -397,7 +418,7 @@ const LineSelectionState = struct {
     display_truncated: bool = false,
     content_truncated: bool = false,
     stop_display: bool = false,
-    budget: DisplayBudget = .{},
+    budget_bytes: usize = 0,
 
     fn keepLine(self: *LineSelectionState, line_number: usize, text: []const u8) !void {
         if (self.stop_display) return;
@@ -407,15 +428,10 @@ const LineSelectionState = struct {
             self.stop_display = true;
             return;
         }
-        const width = digitCount(line_number);
-        if (width > self.budget.width) {
-            self.budget.bytes += self.records.items.len * (width - self.budget.width);
-            self.budget.width = width;
-        }
-        const clipped_len = @min(text.len, self.max_line_len);
         const line_truncated = text.len > self.max_line_len;
+        const clipped_len = if (line_truncated) text_utils.utf8BackwardBoundary(text, self.max_line_len) else text.len;
         const display_len = clipped_len + if (line_truncated) line_truncated_suffix.len else 0;
-        const rendered_bytes = self.budget.bytes + renderedLineBytes(self.budget.width, display_len);
+        const rendered_bytes = self.budget_bytes + renderedLineBytes(digitCount(line_number), display_len);
         if (rendered_bytes > max_model_output_bytes) {
             self.display_truncated = true;
             self.content_truncated = true;
@@ -434,7 +450,7 @@ const LineSelectionState = struct {
             .number = line_number,
             .text = display_text,
         });
-        self.budget.bytes = rendered_bytes;
+        self.budget_bytes = rendered_bytes;
     }
 };
 
@@ -524,6 +540,7 @@ fn formatReadOutput(
     snapshot_covers_full_file: bool,
     edit_range_text: ?[]const u8,
     max_tool_result_bytes: usize,
+    max_line_len: usize,
 ) tool_dispatch.DispatchError![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
@@ -537,7 +554,7 @@ fn formatReadOutput(
 
     const include_sentinel = !modelViewCoversFullFile(input, scan, records.len) or !snapshot_covers_full_file;
     if (include_sentinel and (records.len > 0 or scan.display_truncated)) {
-        writeTruncationSentinel(&out.writer, records.len, scan.total_lines, snapshot_covers_full_file) catch return error.OutOfMemory;
+        writeTruncationSentinel(&out.writer, records.len, scan.total_lines, snapshot_covers_full_file, max_line_len) catch return error.OutOfMemory;
     }
     out.writer.writeAll("</content>") catch return error.OutOfMemory;
     if (edit_range_text) |token| {
@@ -551,31 +568,31 @@ fn formatReadOutput(
 }
 
 fn writeRecords(writer: *std.Io.Writer, records: []const LineRecord) !void {
-    const width = digitCount(records[records.len - 1].number);
-    try writeRecordsWithWidth(writer, records, width);
-}
-
-fn writeRecordsWithWidth(writer: *std.Io.Writer, records: []const LineRecord, width: usize) !void {
     for (records) |record| {
-        try writer.print("{d}", .{record.number});
-        var pad = width - digitCount(record.number);
-        while (pad > 0) : (pad -= 1) try writer.writeByte(' ');
-        try writer.writeByte('\t');
+        try writer.print("{d}\t", .{record.number});
         try writer.writeAll(record.text);
         try writer.writeByte('\n');
     }
 }
 
-fn writeTruncationSentinel(writer: *std.Io.Writer, shown_lines: usize, total_lines: usize, snapshot_covers_full_file: bool) !void {
-    if (snapshot_covers_full_file) {
+fn writeTruncationSentinel(
+    writer: *std.Io.Writer,
+    shown_lines: usize,
+    total_lines: usize,
+    snapshot_covers_full_file: bool,
+    max_line_len: usize,
+) !void {
+    if (!snapshot_covers_full_file) {
+        try fmt_rt.print(writer, "... [showing {d} of at least {d} lines; file snapshot was capped before EOF.]\n", .{ shown_lines, total_lines });
+    } else if (shown_lines < total_lines) {
         try fmt_rt.print(writer, "... [showing {d} of {d} lines; use start_line/line_count to read more.]\n", .{ shown_lines, total_lines });
     } else {
-        try fmt_rt.print(writer, "... [showing {d} of at least {d} lines; file snapshot was capped before EOF.]\n", .{ shown_lines, total_lines });
+        try fmt_rt.print(writer, "... [showing {d} of {d} lines; some lines were clipped at {d} bytes.]\n", .{ shown_lines, total_lines, max_line_len });
     }
 }
 
-fn renderedLineBytes(width: usize, text_len: usize) usize {
-    return width + 1 + text_len + 1;
+fn renderedLineBytes(digits: usize, text_len: usize) usize {
+    return digits + 1 + text_len + 1;
 }
 
 fn freeLineRecords(alloc: Allocator, records: *std.ArrayList(LineRecord)) void {
@@ -1435,7 +1452,7 @@ test "read_file records full coverage for files within both caps" {
     try std.testing.expectEqualSlices(u8, &read_tracker.contentHash(content), &record.content_hash);
 }
 
-test "read_file display budget tracks line number width growth" {
+test "read_file display budget counts unpadded line number digits" {
     const alloc = std.testing.allocator;
     var records: std.ArrayList(LineRecord) = .empty;
     defer freeLineRecords(alloc, &records);
@@ -1449,13 +1466,11 @@ test "read_file display budget tracks line number width growth" {
 
     try selection.keepLine(9, "aa");
     try std.testing.expect(!selection.display_truncated);
-    try std.testing.expectEqual(@as(usize, 1), selection.budget.width);
-    try std.testing.expectEqual(renderedLineBytes(1, "aa".len), selection.budget.bytes);
+    try std.testing.expectEqual(renderedLineBytes(1, "aa".len), selection.budget_bytes);
 
     try selection.keepLine(10, "bbb");
     try std.testing.expect(!selection.display_truncated);
-    try std.testing.expectEqual(@as(usize, 2), selection.budget.width);
-    try std.testing.expectEqual(renderedLineBytes(2, "aa".len) + renderedLineBytes(2, "bbb".len), selection.budget.bytes);
+    try std.testing.expectEqual(renderedLineBytes(1, "aa".len) + renderedLineBytes(2, "bbb".len), selection.budget_bytes);
 }
 
 test "read_file records full-file hash for successful full read" {
@@ -1777,4 +1792,377 @@ test "read_file keeps default 400-line read while allowing explicit line_count u
     defer edit_res.deinit(alloc);
     try std.testing.expectEqual(.success, edit_res.status);
     try std.testing.expect(std.mem.find(u8, edit_res.body, "\n<edit_range>") != null);
+}
+
+test "read_file clips 2-, 3-, and 4-byte UTF-8 lines on codepoint boundaries" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try workspaceRoot(alloc, tmp);
+    defer alloc.free(workspace);
+
+    const Case = struct { ascii_len: usize, rune: []const u8 };
+    const cases = [_]Case{
+        .{ .ascii_len = 1999, .rune = "é" },
+        .{ .ascii_len = 1998, .rune = "界" },
+        .{ .ascii_len = 1999, .rune = "界" },
+        .{ .ascii_len = 1997, .rune = "𐐀" },
+        .{ .ascii_len = 1999, .rune = "𐐀" },
+    };
+    for (cases) |case| {
+        var buf: [2008]u8 = undefined;
+        @memset(buf[0..case.ascii_len], 'a');
+        @memcpy(buf[case.ascii_len..][0..case.rune.len], case.rune);
+        buf[case.ascii_len + case.rune.len] = '\n';
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "clip.txt", .data = buf[0 .. case.ascii_len + case.rune.len + 1] });
+
+        const res = try dispatchReadFileInWorkspace(alloc, workspace, "{\"path\":\"clip.txt\"}");
+        defer res.deinit(alloc);
+        try std.testing.expectEqual(.success, res.status);
+        try std.testing.expect(text_utils.isModelSafeText(res.body));
+        try std.testing.expect(std.mem.find(u8, res.body, "binary or non-utf8") == null);
+        try std.testing.expect(std.mem.find(u8, res.body, case.rune) == null);
+        const expected_line = try std.mem.concat(alloc, u8, &.{ "\n1\t", buf[0..case.ascii_len], line_truncated_suffix, "\n" });
+        defer alloc.free(expected_line);
+        try std.testing.expect(std.mem.find(u8, res.body, expected_line) != null);
+        try std.testing.expect(!res.tool_result_memory.?.model_view_covers_full_file.?);
+    }
+
+    // Exact 2000-byte fit preserves the multibyte character without clipping.
+    var exact: [2001]u8 = undefined;
+    @memset(exact[0..1998], 'a');
+    @memcpy(exact[1998..2000], "é");
+    exact[2000] = '\n';
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "exact_utf8.txt", .data = &exact });
+    {
+        const res = try dispatchReadFileInWorkspace(alloc, workspace, "{\"path\":\"exact_utf8.txt\"}");
+        defer res.deinit(alloc);
+        try std.testing.expectEqual(.success, res.status);
+        try std.testing.expect(std.mem.find(u8, res.body, line_truncated_suffix) == null);
+        try std.testing.expect(std.mem.find(u8, res.body, "é\n</content>") != null);
+        try std.testing.expect(res.tool_result_memory.?.model_view_covers_full_file.?);
+    }
+
+    // max_line_len == 0 or narrower than the first codepoint clips to 0 bytes safely.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "smp.txt", .data = "𐐀\n" });
+    const registry = tool_dispatch.Registry{ .tools = &.{read_file_dispatch_tool} };
+    for ([_]usize{ 0, 2 }) |limit| {
+        const res = try tool_dispatch.dispatchToolCall(.{
+            .allocator = alloc,
+            .permission_mode = .auto,
+            .workspace_root = workspace,
+            .max_read_file_line_len = limit,
+        }, registry, .{ .id = "c_tiny", .name = "read_file", .arguments_json = "{\"path\":\"smp.txt\"}" });
+        defer res.deinit(alloc);
+        try std.testing.expectEqual(.success, res.status);
+        try std.testing.expect(text_utils.isModelSafeText(res.body));
+        try std.testing.expect(std.mem.find(u8, res.body, "\n1\t" ++ line_truncated_suffix ++ "\n") != null);
+    }
+}
+
+test "read_file trims valid incomplete UTF-8 at 10 MiB prefix and rejects invalid tails" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try workspaceRoot(alloc, tmp);
+    defer alloc.free(workspace);
+
+    const bytes = try alloc.alloc(u8, max_snapshot_file_bytes + 4);
+    defer alloc.free(bytes);
+    @memset(bytes, 'a');
+    @memcpy(bytes[0..5], "head\n");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "big.txt", .data = bytes });
+
+    var rw = try tmp.dir.openFile(io_mod.getIo(), "big.txt", .{ .mode = .read_write });
+    defer rw.close(io_mod.getIo());
+    const reset = "aaaaaaaa";
+
+    const ValidSplit = struct { tail_inside: []const u8, rest: []const u8 };
+    for ([_]ValidSplit{
+        .{ .tail_inside = "\xc3", .rest = "\xa9" },
+        .{ .tail_inside = "\xe2", .rest = "\x82\xac" },
+        .{ .tail_inside = "\xe2\x82", .rest = "\xac" },
+        .{ .tail_inside = "\xf0", .rest = "\x90\x90\x80" },
+        .{ .tail_inside = "\xf0\x90", .rest = "\x90\x80" },
+        .{ .tail_inside = "\xf0\x90\x90", .rest = "\x80" },
+    }) |case| {
+        try rw.writePositionalAll(io_mod.getIo(), reset, max_snapshot_file_bytes - 4);
+        try rw.writePositionalAll(io_mod.getIo(), case.tail_inside, max_snapshot_file_bytes - case.tail_inside.len);
+        try rw.writePositionalAll(io_mod.getIo(), case.rest, max_snapshot_file_bytes);
+
+        const res = try dispatchReadFileInWorkspace(alloc, workspace, "{\"path\":\"big.txt\",\"start_line\":1,\"line_count\":1}");
+        defer res.deinit(alloc);
+        try std.testing.expectEqual(.success, res.status);
+        try std.testing.expect(text_utils.isModelSafeText(res.body));
+        try std.testing.expect(std.mem.find(u8, res.body, "binary or non-utf8") == null);
+        try std.testing.expect(std.mem.find(u8, res.body, "\n1\thead\n") != null);
+        try std.testing.expect(std.mem.find(u8, res.body, "file snapshot was capped before EOF") != null);
+    }
+
+    // RFC 3629 impossible-to-complete tails at the exact 10 MiB boundary must be rejected.
+    for ([_][]const u8{
+        "\xc0",
+        "\xc1",
+        "\xf5",
+        "\xf6",
+        "\xf7",
+        "\xe0\x80",
+        "\xe0\x9f",
+        "\xed\xa0",
+        "\xed\xbf",
+        "\xf0\x80",
+        "\xf0\x8f",
+        "\xf4\x90",
+        "\xf4\xbf",
+        "\x80",
+    }) |bad_tail| {
+        try rw.writePositionalAll(io_mod.getIo(), reset, max_snapshot_file_bytes - 4);
+        try rw.writePositionalAll(io_mod.getIo(), bad_tail, max_snapshot_file_bytes - bad_tail.len);
+        try rw.writePositionalAll(io_mod.getIo(), "\x80\x80\x80", max_snapshot_file_bytes);
+
+        const res = try dispatchReadFileInWorkspace(alloc, workspace, "{\"path\":\"big.txt\",\"start_line\":1,\"line_count\":1}");
+        defer res.deinit(alloc);
+        try std.testing.expectEqual(.success, res.status);
+        try std.testing.expect(std.mem.find(u8, res.body, "binary or non-utf8 file omitted") != null);
+    }
+
+    // Interior invalid UTF-8 is still rejected even when the 10 MiB boundary splits a valid rune.
+    try rw.writePositionalAll(io_mod.getIo(), reset, max_snapshot_file_bytes - 4);
+    try rw.writePositionalAll(io_mod.getIo(), "\xc3\xa9", max_snapshot_file_bytes - 1);
+    try rw.writePositionalAll(io_mod.getIo(), "\xff", 10);
+    {
+        const res = try dispatchReadFileInWorkspace(alloc, workspace, "{\"path\":\"big.txt\",\"start_line\":1,\"line_count\":1}");
+        defer res.deinit(alloc);
+        try std.testing.expectEqual(.success, res.status);
+        try std.testing.expect(std.mem.find(u8, res.body, "binary or non-utf8 file omitted") != null);
+    }
+
+    // Unclipped file ending in an incomplete UTF-8 sequence must stay rejected.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "unclipped.txt", .data = "ab\xc3" });
+    {
+        const res = try dispatchReadFileInWorkspace(alloc, workspace, "{\"path\":\"unclipped.txt\"}");
+        defer res.deinit(alloc);
+        try std.testing.expectEqual(.success, res.status);
+        try std.testing.expect(std.mem.find(u8, res.body, "binary or non-utf8 file omitted") != null);
+    }
+}
+
+test "read_file prints truthful clipped footer when all lines are shown and preserves for_edit and paging" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try workspaceRoot(alloc, tmp);
+    defer alloc.free(workspace);
+
+    const data = text_utils.repeat("a", 2500) ++ "\nend\n";
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "clip2.txt", .data = data });
+
+    {
+        const res = try dispatchReadFileInWorkspace(alloc, workspace, "{\"path\":\"clip2.txt\"}");
+        defer res.deinit(alloc);
+        try std.testing.expectEqual(.success, res.status);
+        try std.testing.expect(std.mem.find(u8, res.body, "use start_line/line_count") == null);
+        try std.testing.expect(std.mem.endsWith(u8, res.body, "... [showing 2 of 2 lines; some lines were clipped at 2000 bytes.]\n</content>"));
+        try std.testing.expect(!res.tool_result_memory.?.model_view_covers_full_file.?);
+    }
+    {
+        const res = try dispatchReadFileInWorkspace(alloc, workspace, "{\"path\":\"clip2.txt\",\"start_line\":1,\"line_count\":2,\"for_edit\":true}");
+        defer res.deinit(alloc);
+        try std.testing.expectEqual(.success, res.status);
+        try std.testing.expect(std.mem.find(u8, res.body, "<edit_range>") == null);
+    }
+    {
+        const res = try dispatchReadFileInWorkspace(alloc, workspace, "{\"path\":\"clip2.txt\",\"start_line\":1,\"line_count\":1}");
+        defer res.deinit(alloc);
+        try std.testing.expectEqual(.success, res.status);
+        try std.testing.expect(std.mem.endsWith(u8, res.body, "... [showing 1 of 2 lines; use start_line/line_count to read more.]\n</content>"));
+    }
+
+    const registry = tool_dispatch.Registry{ .tools = &.{read_file_dispatch_tool} };
+    const custom = try tool_dispatch.dispatchToolCall(.{
+        .allocator = alloc,
+        .permission_mode = .auto,
+        .workspace_root = workspace,
+        .max_read_file_line_len = 80,
+    }, registry, .{ .id = "c_80", .name = "read_file", .arguments_json = "{\"path\":\"clip2.txt\"}" });
+    defer custom.deinit(alloc);
+    try std.testing.expectEqual(.success, custom.status);
+    try std.testing.expect(std.mem.endsWith(u8, custom.body, "... [showing 2 of 2 lines; some lines were clipped at 80 bytes.]\n</content>"));
+}
+
+test "read_file omits padding spaces before tab for multi-digit line numbers" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try workspaceRoot(alloc, tmp);
+    defer alloc.free(workspace);
+
+    for ([_]usize{ 12, 100 }) |count| {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        for (1..count + 1) |i| try out.writer.print("L{d}\n", .{i});
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "lines.txt", .data = out.written() });
+
+        const res = try dispatchReadFileInWorkspace(alloc, workspace, "{\"path\":\"lines.txt\"}");
+        defer res.deinit(alloc);
+        try std.testing.expectEqual(.success, res.status);
+        try std.testing.expect(std.mem.find(u8, res.body, "\n1\tL1\n") != null);
+        try std.testing.expect(std.mem.find(u8, res.body, "\n9\tL9\n") != null);
+        try std.testing.expect(std.mem.find(u8, res.body, "\n10\tL10\n") != null);
+        try std.testing.expect(std.mem.find(u8, res.body, " \t") == null);
+        if (count == 100) {
+            try std.testing.expect(std.mem.find(u8, res.body, "\n99\tL99\n") != null);
+            try std.testing.expect(std.mem.find(u8, res.body, "\n100\tL100\n") != null);
+        }
+    }
+}
+
+fn canCompleteSingleUtf8(prefix: []const u8) bool {
+    const seq_len = std.unicode.utf8ByteSequenceLength(prefix[0]) catch return false;
+    if (seq_len <= prefix.len) return false;
+    var buf: [4]u8 = undefined;
+    @memcpy(buf[0..prefix.len], prefix);
+    if (prefix.len == 1) {
+        for (0x80..0xC0) |b1| {
+            buf[1] = @intCast(b1);
+            buf[2] = 0x80;
+            buf[3] = 0x80;
+            if (std.unicode.utf8ValidateSlice(buf[0..seq_len])) return true;
+        }
+        return false;
+    }
+    buf[2] = 0x80;
+    buf[3] = 0x80;
+    return std.unicode.utf8ValidateSlice(buf[0..seq_len]);
+}
+
+test "trimIncompletePrefix matches RFC 3629 extendability for all 1- and 2-byte tails and short reads" {
+    for (0..256) |b0| {
+        const s = [_]u8{@intCast(b0)};
+        const expected = canCompleteSingleUtf8(&s);
+        try std.testing.expectEqual(expected, isValidUtf8Prefix(&s));
+        const input = [_]u8{ 'a', @intCast(b0) };
+        try std.testing.expectEqual(@as(usize, if (expected) 1 else 2), trimIncompletePrefix(&input, true).len);
+        try std.testing.expectEqual(@as(usize, 2), trimIncompletePrefix(&input, false).len);
+    }
+    for (0..256) |b0| {
+        for (0..256) |b1| {
+            const s = [_]u8{ @intCast(b0), @intCast(b1) };
+            try std.testing.expectEqual(canCompleteSingleUtf8(&s), isValidUtf8Prefix(&s));
+        }
+    }
+    try std.testing.expectEqualStrings("a", trimIncompletePrefix("a\xf0\x90\x80", true));
+    try std.testing.expectEqualStrings("a\xf0\x80\x80", trimIncompletePrefix("a\xf0\x80\x80", true));
+    try std.testing.expectEqualStrings("a\xf4\x90\x80", trimIncompletePrefix("a\xf4\x90\x80", true));
+    try std.testing.expectEqualStrings("ab", trimIncompletePrefix("ab\xc3", true));
+    try std.testing.expectEqualStrings("ab\xc3", trimIncompletePrefix("ab\xc3", false));
+    try std.testing.expectEqualStrings("", trimIncompletePrefix("\xc3", true));
+    try std.testing.expectEqualStrings("", trimIncompletePrefix("", true));
+}
+
+const read_file_clip_format_buffer_bytes: usize = 512;
+
+fn fuzzReadFileClipFormat(_: void, smith: *std.testing.Smith) !void {
+    const alloc = std.testing.allocator;
+    var raw_buf: [read_file_clip_format_buffer_bytes]u8 = undefined;
+    const raw = raw_buf[0..smith.slice(&raw_buf)];
+    const truncated = smith.value(bool);
+    const start_line: usize = smith.valueRangeAtMost(u8, 1, 8);
+    const line_count: usize = smith.valueRangeAtMost(u8, 0, 24);
+    const max_line_len: usize = smith.valueRangeAtMost(u8, 0, 64);
+
+    const trimmed = trimIncompletePrefix(raw, truncated);
+    try std.testing.expect(trimmed.len <= raw.len);
+    try std.testing.expect(raw.len - trimmed.len <= text_utils.max_incomplete_utf8_tail);
+    if (!truncated) try std.testing.expectEqual(raw.len, trimmed.len);
+    if (text_utils.isModelSafeText(raw)) try std.testing.expectEqual(raw.len, trimmed.len);
+    if (trimmed.len < raw.len) try std.testing.expect(isValidUtf8Prefix(raw[trimmed.len..]));
+    if (!text_utils.isModelSafeText(trimmed)) return;
+
+    const input: Input = .{
+        .path = @constCast("fuzz.txt"),
+        .start_line = start_line,
+        .line_count = line_count,
+    };
+    var records: std.ArrayList(LineRecord) = .empty;
+    defer freeLineRecords(alloc, &records);
+    const scan = try selectLinesFromContent(alloc, trimmed, &input, max_line_len, &records);
+
+    var expected_record_bytes: usize = 0;
+    for (records.items) |record| {
+        expected_record_bytes += renderedLineBytes(digitCount(record.number), record.text.len);
+        try std.testing.expect(text_utils.isModelSafeText(record.text));
+        try std.testing.expect(std.mem.findScalar(u8, record.text, '\n') == null);
+        if (std.mem.endsWith(u8, record.text, line_truncated_suffix)) {
+            const prefix = record.text[0 .. record.text.len - line_truncated_suffix.len];
+            try std.testing.expect(prefix.len <= max_line_len);
+        }
+    }
+    try std.testing.expect(expected_record_bytes <= max_model_output_bytes);
+
+    var rendered_records: std.Io.Writer.Allocating = .init(alloc);
+    defer rendered_records.deinit();
+    try writeRecords(&rendered_records.writer, records.items);
+    try std.testing.expectEqual(expected_record_bytes, rendered_records.written().len);
+
+    var rec_it = std.mem.splitScalar(u8, rendered_records.written(), '\n');
+    while (rec_it.next()) |line| {
+        if (line.len == 0) continue;
+        const tab = std.mem.findScalar(u8, line, '\t') orelse return error.TestUnexpectedResult;
+        try std.testing.expect(tab > 0);
+        for (line[0..tab]) |ch| try std.testing.expect(std.ascii.isDigit(ch));
+    }
+
+    const snapshot_covers_full_file = !truncated;
+    const output = try formatReadOutput(
+        alloc,
+        "fuzz.txt",
+        &input,
+        records.items,
+        scan,
+        snapshot_covers_full_file,
+        null,
+        0,
+        max_line_len,
+    );
+    defer alloc.free(output);
+    try std.testing.expect(text_utils.isModelSafeText(output));
+
+    const header = "<path>fuzz.txt</path>\n<content>\n";
+    const close = "</content>";
+    try std.testing.expect(std.mem.startsWith(u8, output, header));
+    try std.testing.expect(std.mem.endsWith(u8, output, close));
+    const footer = output[header.len + rendered_records.written().len .. output.len - close.len];
+    if (snapshot_covers_full_file and records.items.len == scan.total_lines) {
+        try std.testing.expect(std.mem.find(u8, footer, "use start_line/line_count to read more") == null);
+        if (scan.display_truncated) {
+            try std.testing.expect(std.mem.find(u8, footer, "some lines were clipped at") != null);
+        } else {
+            try std.testing.expectEqual(@as(usize, 0), footer.len);
+        }
+    } else if (records.items.len > 0 or scan.display_truncated) {
+        const expected = if (snapshot_covers_full_file) "use start_line/line_count to read more" else "file snapshot was capped before EOF";
+        try std.testing.expect(std.mem.find(u8, footer, expected) != null);
+    }
+}
+
+test "read_file prefix trimming, UTF-8 line clipping, and formatting stay valid and unpadded on fuzzed bytes" {
+    const fuzz_seed = @import("fuzz_seed");
+    const seeds = [_][]const u8{
+        fuzz_seed.sequence(.{ "", @as(u64, 0), @as(u64, 1), @as(u64, 0), @as(u64, 0) }),
+        fuzz_seed.sequence(.{ "aaaaé\n", @as(u64, 0), @as(u64, 1), @as(u64, 10), @as(u64, 5) }),
+        fuzz_seed.sequence(.{ "head\nabc\xf0\x90\x90", @as(u64, 1), @as(u64, 1), @as(u64, 10), @as(u64, 16) }),
+        fuzz_seed.sequence(.{ "abc\xc0", @as(u64, 1), @as(u64, 1), @as(u64, 10), @as(u64, 16) }),
+        fuzz_seed.sequence(.{ "abc\xed\xa0", @as(u64, 1), @as(u64, 1), @as(u64, 10), @as(u64, 16) }),
+        fuzz_seed.sequence(.{ "𐐀\n", @as(u64, 0), @as(u64, 1), @as(u64, 4), @as(u64, 2) }),
+        fuzz_seed.sequence(.{ "use start_line/line_count to read more\n", @as(u64, 0), @as(u64, 1), @as(u64, 10), @as(u64, 16) }),
+    };
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzReadFileClipFormat, &seeds);
+    try std.testing.fuzz({}, fuzzReadFileClipFormat, .{
+        .corpus = &(seeds ++ @import("fuzz_corpus").read_file_clip_format.*),
+    });
+}
+
+test "every saved input of the read_file_clip_format fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").read_file_clip_format, read_file_clip_format_buffer_bytes);
 }
