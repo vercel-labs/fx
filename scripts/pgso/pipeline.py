@@ -25,6 +25,7 @@ from scripts.pgso.ir_cold_pre_minsize import (
     check_profile_summary_equal,
     classify_unprofiled_bench_inlined,
     compute_keep_cone,
+    expand_hash_warning_cone,
     extract_hash_mismatch_functions,
     extract_return_path_warning_functions,
     find_newly_exposed_excluded_callees,
@@ -3012,15 +3013,25 @@ def _converge_cold_pre_minsize(
                 )
                 if unmark_targets:
                     previous_cold_mark = frozenset(cold_mark)
-                    for target in unmark_targets:
-                        if ctx.prep_insns.get(target, 0) <= MAX_HOT_DIFF_PIN_INSNS:
-                            pinned_unmarked.add(target)
-                        else:
-                            soft_pinned.add(target)
-                    cold_mark -= (
-                        compute_keep_cone(unmark_targets, ctx.prep_callees, ctx.prep_insns)
-                        - force_cold_warned
-                    )
+                    small_targets = {
+                        t
+                        for t in unmark_targets
+                        if ctx.prep_insns.get(t, 0) <= MAX_HOT_DIFF_PIN_INSNS
+                    }
+                    large_targets = unmark_targets - small_targets
+                    pinned_unmarked |= small_targets
+                    for target in small_targets:
+                        cold_mark -= (
+                            expand_hash_warning_cone(
+                                target, ctx.prep_callees, ctx.prep_insns, hops=1
+                            )
+                            - force_cold_warned
+                        )
+                    if large_targets:
+                        cold_mark -= (
+                            compute_keep_cone(large_targets, ctx.prep_callees, ctx.prep_insns)
+                            - force_cold_warned
+                        )
                     if cold_mark != previous_cold_mark:
                         cand_info = None
                         continue

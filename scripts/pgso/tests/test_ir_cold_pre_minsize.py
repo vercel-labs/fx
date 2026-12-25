@@ -5298,14 +5298,15 @@ elif cmd == "inspect":
         )
         self.assertEqual(targets, {"direct_cold", "small_cold"})
 
-    def test_large_hot_diff_target_uses_soft_pinned_and_avoids_deep_gateway_cascade(
+    def test_large_hot_diff_target_stays_unpinned_and_snaps_cold_on_warning(
         self,
     ) -> None:
         from scripts.pgso import ir_cold_pre_minsize as mod
 
-        # A huge cold function (> MAX_HOT_DIFF_PIN_INSNS) placed in soft_pinned
-        # clears at most 2 hops then snaps back to force_cold_warned instead of
-        # unwinding a deep 5-hop cold subtree round by round.
+        # A huge cold function (> MAX_HOT_DIFF_PIN_INSNS) unmarked during a hot-set
+        # diff is kept out of both pinned_unmarked and soft_pinned so that if it
+        # triggers a hash warning on the next round, it snaps straight back to
+        # force_cold_warned instead of unwinding its cold subtree across rounds.
         callees = {
             "huge_gateway": ["h1"],
             "h1": ["h2"],
@@ -5314,9 +5315,9 @@ elif cmd == "inspect":
             "h4_cert": [],
         }
         insns = {"huge_gateway": mod.MAX_HOT_DIFF_PIN_INSNS + 500, "h1": 300, "h2": 300, "h3": 300, "h4_cert": 10}
-        cold_mark = {"h3", "h4_cert"}
+        cold_mark = {"h1", "h2", "h3", "h4_cert"}
         pinned: set[str] = set()
-        soft = {"huge_gateway"}
+        soft: set[str] = set()
         force_cold: set[str] = set()
         mod.apply_warning_round_update(
             {"huge_gateway"},
@@ -5330,10 +5331,9 @@ elif cmd == "inspect":
             prep_insns=insns,
             soft_pinned=soft,
         )
-        self.assertNotIn("huge_gateway", soft)
         self.assertIn("huge_gateway", force_cold)
         self.assertIn("huge_gateway", cold_mark)
-        self.assertEqual(cold_mark, {"huge_gateway", "h3", "h4_cert"})
+        self.assertEqual(cold_mark, {"huge_gateway", "h1", "h2", "h3", "h4_cert"})
 
     def test_return_path_warning_fast_reject_stays_linear_on_adversarial_line(self) -> None:
         from scripts.pgso import ir_cold_pre_minsize as mod
