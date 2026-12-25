@@ -22,6 +22,7 @@ const provider_picker_catalog = @import("../auth/provider_picker_catalog.zig");
 const model_provider = @import("../config/model_provider.zig");
 const picker_state = @import("../input/picker_state.zig");
 const picker_columns = @import("../input/picker_columns.zig");
+const paste_blocks = @import("../input/pasted_blocks.zig");
 const list_window = @import("../shared/list_window.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const app_auth_runtime = @import("app_auth_runtime.zig");
@@ -140,6 +141,10 @@ pub fn Runtime(comptime App: type) type {
         pub fn columnQuery(app: *App) ?Query {
             if (comptime !supported(App)) return null;
             const editor = &app.input_runtime.edit_state;
+            if (paste_blocks.hasRegisteredBlock(
+                editor.input.items,
+                app.input_runtime.entities.pasted_blocks.items,
+            )) return null;
             const command = app.input_runtime.picker.activeProviderCommand(editor) orelse return null;
             return queryOf(app, command);
         }
@@ -2068,6 +2073,29 @@ test "a host without native sign-in shows no provider column for typed text" {
         try wasm_app.input_runtime.textReplacementState().replace(alloc, text);
         try std.testing.expect(Runtime(WasmColumnTestApp).columnQuery(&wasm_app) == null);
     }
+}
+
+test "provider picker hasQuery returns false when composer contains a collapsed paste" {
+    const alloc = std.testing.allocator;
+    const rt = Runtime(ColumnTestApp);
+    var app = ColumnTestApp.init(alloc);
+    defer app.deinit();
+
+    const placeholder = "[Pasted text #1, 1 line]";
+    const raw = "/provider " ++ placeholder;
+    try app.input_runtime.textReplacementState().replace(alloc, raw);
+    // Without a registered block, a literal placeholder string is ordinary text.
+    try std.testing.expect(rt.hasQuery(&app));
+
+    try app.input_runtime.entities.pasted_blocks.append(alloc, .{
+        .id = 1,
+        .text = try alloc.dupe(u8, "vercel"),
+        .line_count = 1,
+        .span = .{ .raw_start = "/provider ".len, .raw_end = raw.len },
+    });
+    try std.testing.expect(rt.columnQuery(&app) == null);
+    try std.testing.expect(!rt.hasQuery(&app));
+    try std.testing.expect(!try rt.submit(&app));
 }
 
 fn expectColumnForTest(app: *ColumnTestApp, text: []const u8, stage: ProviderPickerStage, query: []const u8) !void {

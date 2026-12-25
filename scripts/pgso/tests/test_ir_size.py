@@ -4,11 +4,13 @@ import json
 import os
 import pathlib
 import platform
+import random
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 from scripts.pgso.pipeline import _require_bitcode_header
@@ -1907,6 +1909,87 @@ class ZeroFillGlobalTests(LlvmCase):
         self.assertIn('"skipped": "no main"', result.stdout)
         self.assertIn("i32 255", self.text(output))
 
+    def test_store_alignment_respects_global_alignment_and_packed_offsets(self) -> None:
+        ir = (
+            "@g_packed = internal global <{ i8, i64, [4096 x i8] }> "
+            "<{ i8 1, i64 42, [4096 x i8] zeroinitializer }>, align 1\n"
+            "@g_packed_a8 = internal global <{ i8, i16, i8, i64, i16, i64, [4096 x i8] }> "
+            "<{ i8 3, i16 5, i8 0, i64 11, i16 0, i64 13, [4096 x i8] zeroinitializer }>, align 8\n"
+            "@g_underaligned = internal global { [4096 x i8], i64 } "
+            "{ [4096 x i8] zeroinitializer, i64 55 }, align 2\n"
+            "@g_packed_default = internal global <{ i64, [4096 x i8] }> "
+            "<{ i64 17, [4096 x i8] zeroinitializer }>\n"
+            "@g_aligned = internal global { [4096 x i8], i64 } "
+            "{ [4096 x i8] zeroinitializer, i64 23 }, align 8\n"
+            "define i32 @main() {\n"
+            "entry:\n"
+            "  %a0 = load i8, ptr @g_packed, align 1\n"
+            "  %a0_64 = zext i8 %a0 to i64\n"
+            "  %a1_p = getelementptr inbounds i8, ptr @g_packed, i64 1\n"
+            "  %a1 = load i64, ptr %a1_p, align 1\n"
+            "  %b0 = load i8, ptr @g_packed_a8, align 8\n"
+            "  %b0_64 = zext i8 %b0 to i64\n"
+            "  %b1_p = getelementptr inbounds i8, ptr @g_packed_a8, i64 1\n"
+            "  %b1 = load i16, ptr %b1_p, align 1\n"
+            "  %b1_64 = zext i16 %b1 to i64\n"
+            "  %b2_p = getelementptr inbounds i8, ptr @g_packed_a8, i64 4\n"
+            "  %b2 = load i64, ptr %b2_p, align 4\n"
+            "  %b3_p = getelementptr inbounds i8, ptr @g_packed_a8, i64 14\n"
+            "  %b3 = load i64, ptr %b3_p, align 2\n"
+            "  %c_p = getelementptr inbounds i8, ptr @g_underaligned, i64 4096\n"
+            "  %c = load i64, ptr %c_p, align 2\n"
+            "  %d = load i64, ptr @g_packed_default, align 1\n"
+            "  %e_p = getelementptr inbounds i8, ptr @g_aligned, i64 4096\n"
+            "  %e = load i64, ptr %e_p, align 8\n"
+            "  %s1 = add i64 %a0_64, %a1\n"
+            "  %s2 = add i64 %s1, %b0_64\n"
+            "  %s3 = add i64 %s2, %b1_64\n"
+            "  %s4 = add i64 %s3, %b2\n"
+            "  %s5 = add i64 %s4, %b3\n"
+            "  %s6 = add i64 %s5, %c\n"
+            "  %s7 = add i64 %s6, %d\n"
+            "  %s8 = add i64 %s7, %e\n"
+            "  %ret = trunc i64 %s8 to i32\n"
+            "  ret i32 %ret\n"
+            "}\n"
+        )
+        source = self.assemble("packed_align", ir)
+        result, output = self.run_pass("zero-fill-globals", source)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(5, json.loads(result.stdout)["zero_filled_globals"])
+        subprocess.run(
+            [str(LLVM_BIN / "opt"), "-passes=verify", "-disable-output", str(output)],
+            check=True,
+        )
+
+        dis = self.text(output)
+        body = dis[dis.index("define i32 @main()") :]
+        emitted: list[tuple[str, str, int]] = []
+        for match in re.finditer(
+            r"store\s+(i\d+\s+\d+),\s+ptr\s+([^,]+(?:,\s*[^,]+)*?),\s*align\s+(\d+)",
+            body,
+        ):
+            target = re.search(r"@(\w+)", match.group(2))
+            self.assertIsNotNone(target, match.group(0))
+            emitted.append((target.group(1), match.group(1), int(match.group(3))))
+
+        self.assertEqual(
+            [
+                ("g_packed", "i8 1", 1),
+                ("g_packed", "i64 42", 1),
+                ("g_packed_a8", "i8 3", 1),
+                ("g_packed_a8", "i16 5", 1),
+                ("g_packed_a8", "i64 11", 4),
+                ("g_packed_a8", "i64 13", 2),
+                ("g_underaligned", "i64 55", 2),
+                ("g_packed_default", "i64 17", 1),
+                ("g_aligned", "i64 23", 8),
+            ],
+            emitted,
+        )
+        self.assertEqual(170, self.exit_code(source))
+        self.assertEqual(self.exit_code(source), self.exit_code(output))
+
 
 ERROR_NAMES = (
     '@n1 = internal unnamed_addr constant [4 x i8] c"Foo\\00", align 1\n'
@@ -2844,6 +2927,234 @@ class CompactErrorNameTests(LlvmCase):
                 ir = self.text(output)
                 self.assertIn("@__zig_error_name_table = internal", ir)
                 self.assertNotIn("pgso.error_name", ir)
+
+    def test_hoisted_gep_before_guard_branch_places_call_at_load_and_does_not_speculate(self) -> None:
+        decls = []
+        entries = ["{ ptr, i64 } undef"]
+        for i in range(1, 25):
+            text = f"SessionStoreUnavailableError_{i:02d}"
+            decls.append(f'@e{i} = internal unnamed_addr constant [{len(text) + 1} x i8] c"{text}\\00", align 1\n')
+            entries.append(f"{{ ptr, i64 }} {{ ptr @e{i}, i64 {len(text)} }}")
+        hoisted = (
+            "@inflate_calls = internal global i64 0, align 8\n"
+            "@alt_text = private unnamed_addr constant [5 x i8] c\"Alt!\\00\", align 1\n"
+            "@alt_pair = internal constant { ptr, i64 } { ptr @alt_text, i64 4 }, align 8\n"
+            "define void @__pgso_inflate_once(ptr %state, ptr %dst, i64 %dst_len, ptr %src, i64 %src_len) {\n"
+            "  %n = load i64, ptr @inflate_calls, align 8\n"
+            "  %n1 = add i64 %n, 1\n"
+            "  store i64 %n1, ptr @inflate_calls, align 8\n"
+            "  store atomic i8 2, ptr %state release, align 1\n"
+            "  ret void\n"
+            "}\n"
+            + "".join(decls)
+            + f"@__zig_error_name_table = internal unnamed_addr constant [25 x {{ ptr, i64 }}] [{', '.join(entries)}], align 8\n"
+            + "define internal i64 @read_entry(ptr %p) {\n"
+            "  %lp = getelementptr inbounds nuw i8, ptr %p, i64 8\n"
+            "  %len = load i64, ptr %lp, align 8\n"
+            "  ret i64 %len\n"
+            "}\n"
+            "define internal i64 @guarded_load(i1 %is_err, i64 %e) {\n"
+            "entry:\n"
+            "  %slot = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+            "  %len_at = getelementptr inbounds nuw i8, ptr %slot, i64 8\n"
+            "  br i1 %is_err, label %err, label %ok\n"
+            "err:\n"
+            "  %name = load ptr, ptr %slot, align 8\n"
+            "  %len = load i64, ptr %len_at, align 8\n"
+            "  %ok_ptr = icmp ne ptr %name, null\n"
+            "  %bump = zext i1 %ok_ptr to i64\n"
+            "  %sum = add i64 %len, %bump\n"
+            "  ret i64 %sum\n"
+            "ok:\n"
+            "  ret i64 11\n"
+            "}\n"
+            "define internal i64 @guarded_call(i1 %is_err, i64 %e) {\n"
+            "entry:\n"
+            "  %slot = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+            "  br i1 %is_err, label %err, label %ok\n"
+            "err:\n"
+            "  %name = load ptr, ptr %slot, align 8\n"
+            "  %ok_ptr = icmp ne ptr %name, null\n"
+            "  %bump = zext i1 %ok_ptr to i64\n"
+            "  %len = call i64 @read_entry(ptr %slot)\n"
+            "  %sum = add i64 %len, %bump\n"
+            "  ret i64 %sum\n"
+            "ok:\n"
+            "  ret i64 13\n"
+            "}\n"
+            "define internal i64 @guarded_phi(i1 %is_err, i64 %e) {\n"
+            "entry:\n"
+            "  %slot = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+            "  br i1 %is_err, label %err, label %ok\n"
+            "err:\n"
+            "  br label %join\n"
+            "ok:\n"
+            "  br label %join\n"
+            "join:\n"
+            "  %merged = phi ptr [ %slot, %err ], [ @alt_pair, %ok ]\n"
+            "  %lp = getelementptr inbounds nuw i8, ptr %merged, i64 8\n"
+            "  %len = load i64, ptr %lp, align 8\n"
+            "  ret i64 %len\n"
+            "}\n"
+            "define i32 @main() {\n"
+            "  %a = call i64 @guarded_load(i1 false, i64 1000000000)\n"
+            "  %b = call i64 @guarded_call(i1 false, i64 -1)\n"
+            "  %c = call i64 @guarded_phi(i1 false, i64 1000000000)\n"
+            "  %inflated = load i64, ptr @inflate_calls, align 8\n"
+            "  %d = call i64 @guarded_load(i1 true, i64 2)\n"
+            "  %e = call i64 @guarded_call(i1 true, i64 1)\n"
+            "  %f = call i64 @guarded_phi(i1 true, i64 3)\n"
+            "  %s1 = add i64 %a, %b\n"
+            "  %s2 = add i64 %s1, %c\n"
+            "  %s3 = add i64 %s2, %d\n"
+            "  %s4 = add i64 %s3, %e\n"
+            "  %s5 = add i64 %s4, %f\n"
+            "  %penalty = mul i64 %inflated, 100\n"
+            "  %total = add i64 %s5, %penalty\n"
+            "  %res = trunc i64 %total to i32\n"
+            "  ret i32 %res\n"
+            "}\n"
+        )
+        source = self.assemble("hoisted_guard", hoisted)
+        result, output = self.run_pass("compact-error-names", source)
+        self.assertEqual(0, result.returncode, result.stderr)
+
+        ir = self.cleaned_ir(output)
+        self.assertNotIn("@__zig_error_name_table", ir)
+        for fn_name in ("guarded_load", "guarded_call", "guarded_phi"):
+            body = ir.split(f"define internal i64 @{fn_name}(", 1)[1].split("\n}\n", 1)[0]
+            entry_part = body.split("br i1 %is_err", 1)[0]
+            self.assertNotIn(
+                "@pgso.error_name(",
+                entry_part,
+                f"{fn_name} entry block must not speculatively call @pgso.error_name before guard branch:\n{body}",
+            )
+            err_part = body.split("\nerr:", 1)[1].split("\nok:", 1)[0]
+            self.assertIn("@pgso.error_name(", err_part)
+        # 11 + 13 + 4 + (31 + 1) + (31 + 1) + 31 = 123, with 0 premature inflate calls.
+        self.assertEqual(123, self.exit_code(source))
+        self.assertEqual(123, self.exit_code(output))
+
+    def test_error_name_helper_clamps_out_of_bounds_indices(self) -> None:
+        # A hoisted GEP whose PHI arrives from a conditional predecessor keeps
+        # the call before the branch; @pgso.error_name must clamp OOB indices
+        # to entry 0 rather than reading pgso.error_name_offsets OOB.
+        cond_phi = (
+            '@alt_text = private unnamed_addr constant [5 x i8] c"Alt!\\00", align 1\n'
+            "@alt_pair = internal constant { ptr, i64 } { ptr @alt_text, i64 4 }, align 8\n"
+            "define internal i64 @cond_edge(i1 %take_err, i64 %e) {\n"
+            "entry:\n"
+            "  %slot = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+            "  br i1 %take_err, label %join, label %alt\n"
+            "alt:\n"
+            "  br label %join\n"
+            "join:\n"
+            "  %merged = phi ptr [ %slot, %entry ], [ @alt_pair, %alt ]\n"
+            "  %lp = getelementptr inbounds nuw i8, ptr %merged, i64 8\n"
+            "  %len = load i64, ptr %lp, align 8\n"
+            "  ret i64 %len\n"
+            "}\n"
+            "define i32 @main() {\n"
+            "  %a = call i64 @cond_edge(i1 false, i64 4)\n"
+            "  %b = call i64 @cond_edge(i1 false, i64 1000000000)\n"
+            "  %c = call i64 @cond_edge(i1 false, i64 -1)\n"
+            "  %d = call i64 @cond_edge(i1 true, i64 2)\n"
+            "  %s1 = add i64 %a, %b\n"
+            "  %s2 = add i64 %s1, %c\n"
+            "  %s3 = add i64 %s2, %d\n"
+            "  %res = trunc i64 %s3 to i32\n"
+            "  ret i32 %res\n"
+            "}\n"
+        )
+        source = self.assemble("clamp_oob", ERROR_NAMES + cond_phi)
+        result, output = self.run_pass("compact-error-names", source)
+        self.assertEqual(0, result.returncode, result.stderr)
+
+        ir = self.cleaned_ir(output)
+        helper = ir.split("define internal { ptr, i64 } @pgso.error_name(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("icmp ult i64 %0, 4", helper)
+        self.assertIn("select i1", helper)
+        # 4 + 4 + 4 + 6 = 18.
+        self.assertEqual(18, self.exit_code(source))
+        self.assertEqual(18, self.exit_code(output))
+
+    def test_hoisted_gep_with_loads_in_separate_blocks_and_dead_gep(self) -> None:
+        split_loads = (
+            "define internal i64 @split(i1 %want_name, i1 %is_err, i64 %e) {\n"
+            "entry:\n"
+            "  %slot = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+            "  %len_at = getelementptr inbounds nuw i8, ptr %slot, i64 8\n"
+            "  %dead = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 999999999\n"
+            "  br i1 %is_err, label %pick, label %ok\n"
+            "pick:\n"
+            "  br i1 %want_name, label %read_name, label %read_len\n"
+            "read_name:\n"
+            "  %ptr = load ptr, ptr %slot, align 8\n"
+            "  %ch = load i8, ptr %ptr, align 1\n"
+            "  %v = zext i8 %ch to i64\n"
+            "  ret i64 %v\n"
+            "read_len:\n"
+            "  %len = load i64, ptr %len_at, align 8\n"
+            "  ret i64 %len\n"
+            "ok:\n"
+            "  ret i64 5\n"
+            "}\n"
+            "define i32 @main() {\n"
+            "  %a = call i64 @split(i1 true, i1 false, i64 1000000000)\n"
+            "  %b = call i64 @split(i1 true, i1 true, i64 1)\n"
+            "  %c = call i64 @split(i1 false, i1 true, i64 2)\n"
+            "  %s1 = add i64 %a, %b\n"
+            "  %s2 = add i64 %s1, %c\n"
+            "  %res = trunc i64 %s2 to i32\n"
+            "  ret i32 %res\n"
+            "}\n"
+        )
+        source = self.assemble("split_loads", ERROR_NAMES + split_loads)
+        result, output = self.run_pass("compact-error-names", source)
+        self.assertEqual(0, result.returncode, result.stderr)
+
+        ir = self.cleaned_ir(output)
+        body = ir.split("define internal i64 @split(", 1)[1].split("\n}\n", 1)[0]
+        entry_part = body.split("br i1 %is_err", 1)[0]
+        self.assertNotIn("@pgso.error_name(", entry_part)
+        self.assertEqual(2, body.count("call { ptr, i64 } @pgso.error_name("))
+        # 5 + 'F' (70) + len("BarBaz") (6) = 81.
+        self.assertEqual(81, self.exit_code(source))
+        self.assertEqual(81, self.exit_code(output))
+
+    def test_many_reads_in_one_block_stays_linear(self) -> None:
+        count = 5000
+        lines = [
+            "define internal i64 @many(i64 %e) {\n",
+            "entry:\n",
+        ]
+        prev = "0"
+        for i in range(count):
+            lines.append(
+                f"  %g{i} = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+                f"  %p{i} = load ptr, ptr %g{i}, align 8\n"
+                f"  %la{i} = getelementptr inbounds nuw i8, ptr %g{i}, i64 8\n"
+                f"  %l{i} = load i64, ptr %la{i}, align 8\n"
+                f"  %nz{i} = icmp ne ptr %p{i}, null\n"
+                f"  %z{i} = zext i1 %nz{i} to i64\n"
+                f"  %s{i} = add i64 %l{i}, %z{i}\n"
+                f"  %acc{i} = add i64 {prev}, %s{i}\n"
+            )
+            prev = f"%acc{i}"
+        lines.append(f"  ret i64 {prev}\n}}\n")
+        source = self.assemble("many_one_block", ERROR_NAMES + "".join(lines))
+        started = time.monotonic()
+        result, output = self.run_pass("compact-error-names", source)
+        elapsed = time.monotonic() - started
+        self.assertEqual(0, result.returncode, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(count, summary["rewritten_reads"])
+        self.assertLess(
+            elapsed,
+            5.0,
+            f"compact-error-names took {elapsed:.3f}s for {count} reads in one block (expected linear <5s)",
+        )
+        subprocess.run([str(LLVM_BIN / "opt"), "-passes=verify", "-disable-output", str(output)], check=True)
 
 
 @unittest.skipUnless(AVAILABLE, "pinned LLVM 22 with libLLVM is not installed")
@@ -5857,32 +6168,21 @@ class ColdRodataAndErrorNameHardeningTests(LlvmCase):
         res, out = self.run_pass("compress-cold-rodata", src)
         self.assertEqual(0, res.returncode, res.stderr)
         summary = json.loads(res.stdout)
-        self.assertEqual(2, summary["items"], summary)
-        self.assertEqual(1, summary["guard_calls"], summary)
-        self.assertEqual(2, summary["skipped_sink_auto_reachable"], summary)
+        self.assertEqual(0, summary["items"], summary)
+        self.assertEqual(0, summary["guard_calls"], summary)
+        self.assertEqual(4, summary["skipped_sink_auto_reachable"], summary)
 
         cleaned = self.cleaned_ir(out)
-        self.assertNotIn("@s_normal_4 =", cleaned)
-        self.assertNotIn("@s_normal_0 =", cleaned)
+        self.assertIn("@s_normal_4 =", cleaned)
+        self.assertIn("@s_normal_0 =", cleaned)
         self.assertIn("@s_sig_4 =", cleaned)
         self.assertIn("@s_shared =", cleaned)
 
         orig_sink = cleaned.split("define internal fastcc void @core.shared.debug_trace.emitPackedLogWords(", 1)[1].split("\n}\n", 1)[0]
         self.assertNotIn("pgso.ensure_cold_rodata", orig_sink)
-        disp_body = cleaned.split("define internal fastcc void @core.shared.debug_trace.emitPackedLogWords.pgso_dispatch(", 1)[1].split("\n}\n", 1)[0]
-        self.assertIn("call void @pgso.ensure_cold_rodata.0()", disp_body)
-        sig_body = cleaned.split("define internal void @on_sig(", 1)[1].split("\n}\n", 1)[0]
-        self.assertIn("@core.shared.debug_trace.emitPackedLog4.pgso_raw(", sig_body)
-        self.assertNotIn("@core.shared.debug_trace.emitPackedLog4(", sig_body)
-        w4_body = cleaned.split("define internal fastcc void @core.shared.debug_trace.emitPackedLog4(", 1)[1].split("\n}\n", 1)[0]
-        self.assertIn("@core.shared.debug_trace.emitPackedLog4.pgso_impl(", w4_body)
-        self.assertIn("i1 true)", w4_body)
-        raw4_body = cleaned.split("define internal fastcc void @core.shared.debug_trace.emitPackedLog4.pgso_raw(", 1)[1].split("\n}\n", 1)[0]
-        self.assertIn("@core.shared.debug_trace.emitPackedLog4.pgso_impl(", raw4_body)
-        self.assertIn("i1 false)", raw4_body)
-        w0_body = cleaned.split("define internal fastcc void @core.shared.debug_trace.emitPackedLog0(", 1)[1].split("\n}\n", 1)[0]
-        self.assertIn("@core.shared.debug_trace.emitPackedLogWords.pgso_dispatch(", w0_body)
-        self.assertIn("i1 true)", w0_body)
+        self.assertNotIn("pgso_dispatch", cleaned)
+        self.assertNotIn("pgso_raw", cleaned)
+        self.assertNotIn("pgso_impl", cleaned)
 
     def test_debug_trace_sink_split_refuses_address_taken_sink(self) -> None:
         ir = (
@@ -5914,6 +6214,55 @@ class ColdRodataAndErrorNameHardeningTests(LlvmCase):
         cleaned = self.cleaned_ir(out)
         self.assertIn("@s_normal =", cleaned)
         self.assertNotIn("pgso_dispatch", cleaned)
+
+    def test_auto_reachable_debug_trace_sink_does_not_leave_outlined_wrapper_unguarded(self) -> None:
+        ir = (
+            self.INFLATE_RO_STUB
+            + self._compressible_cstr("s_outlined", "outlined_wrapper_packed_log_tmpl")
+            + self._compressible_cstr("s_sig_4", "signal_wrapper_packed_log_tmpl")
+            + "declare void @sink(ptr)\n"
+            + "declare i32 @signal(i32, ptr)\n"
+            + "define internal fastcc void @core.shared.debug_trace.emitPackedLogWords(ptr %t, ptr %w) minsize {\n"
+            + "  call void @sink(ptr %t)\n"
+            + "  ret void\n}\n"
+            + "define internal fastcc void @outlined_trace_helper(ptr %t) minsize {\n"
+            + "  call fastcc void @core.shared.debug_trace.emitPackedLogWords(ptr %t, ptr null)\n"
+            + "  ret void\n}\n"
+            + "define internal fastcc void @core.shared.debug_trace.emitPackedLog0(ptr %t) minsize {\n"
+            + "  call fastcc void @outlined_trace_helper(ptr %t)\n"
+            + "  ret void\n}\n"
+            + "define internal fastcc void @core.shared.debug_trace.emitPackedLog4(ptr %t, i8 zeroext %flag, i64 %a, i64 %b, i64 %c) minsize {\n"
+            + "  call fastcc void @core.shared.debug_trace.emitPackedLogWords(ptr %t, ptr null)\n"
+            + "  ret void\n}\n"
+            + "define internal void @on_sig(i32 %sig) {\n"
+            + "  call fastcc void @core.shared.debug_trace.emitPackedLog4(ptr @s_sig_4, i8 zeroext 1, i64 1, i64 2, i64 3)\n"
+            + "  ret void\n}\n"
+            + "define void @normal_caller() {\n"
+            + "  call fastcc void @core.shared.debug_trace.emitPackedLog0(ptr @s_outlined)\n"
+            + "  call fastcc void @core.shared.debug_trace.emitPackedLog4(ptr @s_outlined, i8 zeroext 1, i64 4, i64 5, i64 6)\n"
+            + "  ret void\n}\n"
+            + "define i32 @main() {\n"
+            + "  %r = call i32 @signal(i32 2, ptr @on_sig)\n"
+            + "  call void @normal_caller()\n"
+            + "  ret i32 %r\n}\n"
+        )
+        src = self.assemble("trace_split_v04_08_09", ir)
+        res, out = self.run_pass("compress-cold-rodata", src)
+        self.assertEqual(0, res.returncode, res.stderr)
+        summary = json.loads(res.stdout)
+        cleaned = self.cleaned_ir(out)
+        # V04-08: an auto-reachable sink must never compress templates read through
+        # a wrapper that reaches the sink via an outlined helper without an ensure guard.
+        self.assertEqual(0, summary["items"], summary)
+        self.assertIn("@s_outlined =", cleaned)
+        self.assertNotIn("pgso_dispatch", cleaned)
+        self.assertNotIn("pgso_impl", cleaned)
+        # V04-09: call-site ABI attributes (zeroext) on debug-trace wrappers must stay intact.
+        self.assertNotIn("pgso_raw", cleaned)
+        self.assertIn(
+            "call fastcc void @core.shared.debug_trace.emitPackedLog4(ptr @s_outlined, i8 zeroext 1,",
+            cleaned,
+        )
 
     def test_cold_rodata_alignment_and_const_ptr_addend_soundness(self) -> None:
         import ctypes as C
@@ -6105,3 +6454,2167 @@ class ColdFramePointerTests(LlvmCase):
         self.assertNotEqual(0, bad.returncode)
         self.assertIn("--mode goes only with cold-frame-pointer", bad.stderr)
 
+
+@unittest.skipUnless(
+    AVAILABLE
+    and (LLVM_BIN / "llvm-dis").is_file()
+    and (LLVM_BIN / "opt").is_file()
+    and (LLVM_BIN / "llc").is_file(),
+    "pinned LLVM 22 tools (llvm-as, llvm-dis, opt, llc) and libLLVM are required",
+)
+class LazyInflateAttrAndMetadataCliTests(LlvmCase):
+    INFLATE_RO_STUB = (
+        "declare void @ext_inflate_ro(ptr, ptr, i64, i64, ptr, i64, ptr, ptr)\n"
+        "define void @__pgso_inflate_once_ro("
+        "ptr %s, ptr %d, i64 %dl, i64 %ml, ptr %src, i64 %sl, ptr %pf, ptr %pc) noinline {\n"
+        "  call void @ext_inflate_ro(ptr %s, ptr %d, i64 %dl, i64 %ml, ptr %src, i64 %sl, ptr %pf, ptr %pc)\n"
+        "  ret void\n}\n"
+    )
+    INFLATE_ERR_STUB = (
+        "declare void @ext_inflate_err(ptr, ptr, i64, ptr, i64)\n"
+        "define void @__pgso_inflate_once(ptr %s, ptr %d, i64 %dl, ptr %z, i64 %zl) noinline {\n"
+        "  call void @ext_inflate_err(ptr %s, ptr %d, i64 %dl, ptr %z, i64 %zl)\n"
+        "  ret void\n}\n"
+    )
+    META_DECLS = (
+        "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n"
+        "declare ptr @llvm.invariant.start.p0(i64 immarg, ptr)\n"
+        "declare void @llvm.invariant.end.p0(ptr, i64 immarg, ptr)\n"
+    )
+    META_DEFS = (
+        "!0 = !{}\n"
+        "!1 = !{!3, !3, i64 0, i64 1}\n"
+        "!2 = !{!3, !3, i64 0, i64 0}\n"
+        '!3 = !{!"omnipotent char", !4, i64 0}\n'
+        '!4 = !{!"Simple C/C++ TBAA"}\n'
+        "!5 = !{!9}\n"
+        "!6 = !{!10}\n"
+        "!7 = !{i64 0, i64 4, !1}\n"
+        '!8 = distinct !{!8, !"alias_domain"}\n'
+        '!9 = distinct !{!9, !8, !"scope_a"}\n'
+        '!10 = distinct !{!10, !8, !"scope_b"}\n'
+    )
+    FORBIDDEN_ATTRS = (
+        ("memory(...)", re.compile(r"\bmemory\(")),
+        ("nosync", re.compile(r"\bnosync\b")),
+        ("speculatable", re.compile(r"\bspeculatable\b")),
+        ("willreturn", re.compile(r"\bwillreturn\b")),
+        ("mustprogress", re.compile(r"\bmustprogress\b")),
+    )
+    PURE_ATTRS = ("memory(read)", "nosync", "willreturn", "mustprogress")
+    MEMORY_VARIANTS = (
+        "memory(none)",
+        "memory(read)",
+        "memory(argmem: readwrite)",
+        "memory(inaccessiblemem: readwrite)",
+    )
+
+    @staticmethod
+    def _cold_cstr(name: str, token: str, repeats: int = 16) -> str:
+        payload = f"{token}_cold_payload_0123456789_" * repeats
+        return f'@{name} = internal unnamed_addr constant [{len(payload) + 1} x i8] c"{payload}\\00", align 1\n'
+
+    @staticmethod
+    def _error_names_table(count: int = 40) -> str:
+        decls = []
+        entries = ["{ ptr, i64 } undef"]
+        for idx in range(count):
+            text = f"ErrRepeatedLongDiagnosticName_{idx:02d}_Payload"
+            decls.append(f'@err_name_{idx} = private unnamed_addr constant [{len(text) + 1} x i8] c"{text}\\00", align 1')
+            entries.append(f"{{ ptr, i64 }} {{ ptr @err_name_{idx}, i64 {len(text)} }}")
+        return (
+            "\n".join(decls)
+            + f"\n@__zig_error_name_table = internal constant [{len(entries)} x {{ ptr, i64 }}] [{', '.join(entries)}], align 8\n"
+        )
+
+    def _verify(self, bitcode: pathlib.Path) -> None:
+        result = subprocess.run(
+            [str(LLVM_BIN / "opt"), "-passes=verify", "-disable-output", str(bitcode)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(0, result.returncode, result.stderr)
+
+    def _dis_verified(self, bitcode: pathlib.Path) -> str:
+        self._verify(bitcode)
+        return subprocess.check_output([str(LLVM_BIN / "llvm-dis"), str(bitcode), "-o", "-"], text=True)
+
+    def _opt_dis(self, bitcode: pathlib.Path, passes: str, tag: str) -> str:
+        opt_bc = self.root / f"{bitcode.stem}.{tag}.bc"
+        subprocess.run([str(LLVM_BIN / "opt"), f"-passes={passes}", str(bitcode), "-o", str(opt_bc)], check=True)
+        return self._dis_verified(opt_bc)
+
+    def _llc_arm64(self, bitcode: pathlib.Path, tag: str) -> str:
+        clean_bc = self.root / f"{bitcode.stem}.{tag}.clean.bc"
+        subprocess.run([str(LLVM_BIN / "opt"), "-passes=globaldce,verify", str(bitcode), "-o", str(clean_bc)], check=True)
+        return subprocess.check_output(
+            [str(LLVM_BIN / "llc"), "-O=2", "-mtriple=arm64-apple-darwin", str(clean_bc), "-o", "-"],
+            text=True,
+        )
+
+    def _run_checked(self, name: str, command: str, ir: str) -> tuple[pathlib.Path, dict, str]:
+        source = self.assemble(name, ir)
+        self._verify(source)
+        result, output = self.run_pass(command, source)
+        self.assertEqual(0, result.returncode, result.stderr)
+        summary = json.loads(result.stdout)
+        return output, summary, self._dis_verified(output)
+
+    @staticmethod
+    def _split_top_level(text: str) -> list[str]:
+        parts: list[str] = []
+        depth = 0
+        start = 0
+        for idx, ch in enumerate(text):
+            if ch in "([{<":
+                depth += 1
+            elif ch in ")]}>":
+                depth -= 1
+            elif ch == "," and depth == 0:
+                parts.append(text[start:idx].strip())
+                start = idx + 1
+        tail = text[start:].strip()
+        if tail:
+            parts.append(tail)
+        return parts
+
+    @staticmethod
+    def _find_matching_paren(text: str, open_idx: int) -> int:
+        depth = 0
+        for idx in range(open_idx, len(text)):
+            if text[idx] == "(":
+                depth += 1
+            elif text[idx] == ")":
+                depth -= 1
+                if depth == 0:
+                    return idx
+        raise AssertionError(f"unmatched '(' in: {text}")
+
+    @staticmethod
+    def _parse_attr_groups(dis: str) -> dict[str, str]:
+        groups: dict[str, str] = {}
+        for line in dis.splitlines():
+            match = re.match(r"^attributes (#\d+) = \{(.*)\}$", line)
+            if match:
+                groups[match.group(1)] = match.group(2)
+        return groups
+
+    @classmethod
+    def _expand_attrs(cls, text: str, groups: dict[str, str]) -> str:
+        expanded = [text]
+        for ref in re.findall(r"#\d+", text):
+            if ref in groups:
+                expanded.append(groups[ref])
+        return " ".join(expanded)
+
+    @classmethod
+    def _parse_functions(cls, dis: str) -> dict[str, tuple[list[str], str, str]]:
+        groups = cls._parse_attr_groups(dis)
+        lines = dis.splitlines()
+        out: dict[str, tuple[list[str], str, str]] = {}
+        idx = 0
+        while idx < len(lines):
+            line = lines[idx]
+            if line.startswith("define "):
+                at_idx = line.index("@")
+                open_idx = line.index("(", at_idx)
+                close_idx = cls._find_matching_paren(line, open_idx)
+                name = line[at_idx + 1 : open_idx].strip('"')
+                params = cls._split_top_level(line[open_idx + 1 : close_idx])
+                tail = line[close_idx + 1 :].rsplit("{", 1)[0]
+                tail = re.split(
+                    r"\s+(?:section|comdat|align|gc|prefix|prologue|personality)\b",
+                    tail,
+                    maxsplit=1,
+                )[0]
+                attrs = cls._expand_attrs(tail, groups)
+                body_lines = []
+                idx += 1
+                while idx < len(lines) and lines[idx] != "}":
+                    body_lines.append(lines[idx])
+                    idx += 1
+                out[name] = (params, attrs, "\n".join(body_lines))
+            idx += 1
+        return out
+
+    @classmethod
+    def _callsite_attrs(cls, dis: str, body: str, callee: str) -> list[str]:
+        groups = cls._parse_attr_groups(dis)
+        pattern = re.compile(rf"\b(?:call|invoke)\b[^@\n]*@(?:{re.escape(callee)}|\"{re.escape(callee)}\")\(")
+        found: list[str] = []
+        for line in body.splitlines():
+            match = pattern.search(line)
+            if not match:
+                continue
+            close_idx = cls._find_matching_paren(line, match.end() - 1)
+            suffix = line[close_idx + 1 :].split(", !", 1)[0]
+            found.append(cls._expand_attrs(suffix, groups))
+        return found
+
+    @classmethod
+    def _parse_md_nodes(cls, dis: str) -> dict[str, str]:
+        nodes: dict[str, str] = {}
+        for line in dis.splitlines():
+            match = re.match(r"^(!\d+) = (?:distinct )?!\{(.*)\}$", line)
+            if match:
+                nodes[match.group(1)] = match.group(2)
+        return nodes
+
+    @classmethod
+    def _is_constant_tbaa_node(cls, md_id: str, nodes: dict[str, str]) -> bool:
+        inner = nodes.get(md_id)
+        if inner is None:
+            return False
+        ops = cls._split_top_level(inner)
+        if len(ops) < 3:
+            return False
+        if ops[0].startswith('!"'):
+            flag = ops[2]
+        elif len(ops) in (4, 5):
+            flag = ops[-1]
+        elif len(ops) == 3:
+            return False
+        else:
+            return True
+        match = re.match(r"^i\d+\s+(-?\d+)$", flag.strip())
+        return bool(match and int(match.group(1)) != 0)
+
+    @classmethod
+    def _forbidden_attrs_in(cls, attrs: str) -> list[str]:
+        return [label for label, pat in cls.FORBIDDEN_ATTRS if pat.search(attrs)]
+
+    @classmethod
+    def _forbidden_metadata_in_body(cls, dis: str, body: str) -> list[str]:
+        found: set[str] = set()
+        for tag, pat in (
+            ("!invariant.load", r"!invariant\.load\b"),
+            ("!tbaa.struct", r"!tbaa\.struct\b"),
+            ("!invariant.group", r"!invariant\.group\b"),
+            ("!noalias", r"!noalias\b"),
+            ("!alias.scope", r"!alias\.scope\b"),
+            ("llvm.invariant.start", r"\b(?:call|invoke)\b[^\n]*@llvm\.invariant\.start\b"),
+            ("llvm.invariant.end", r"\b(?:call|invoke)\b[^\n]*@llvm\.invariant\.end\b"),
+        ):
+            if re.search(pat, body):
+                found.add(tag)
+        nodes = cls._parse_md_nodes(dis)
+        for md_id in re.findall(r"!tbaa(?!\.struct)\s+(!\d+)", body):
+            if cls._is_constant_tbaa_node(md_id, nodes):
+                found.add(f"constant !tbaa ({md_id})")
+        return sorted(found)
+
+    def _assert_no_forbidden_fn_attrs(self, fns: dict[str, tuple[list[str], str, str]], name: str) -> None:
+        self.assertIn(name, fns)
+        _, attrs, _ = fns[name]
+        bad = self._forbidden_attrs_in(attrs)
+        self.assertEqual([], bad, f"@{name} kept forbidden attributes {bad} in: {attrs}")
+
+    def _assert_no_forbidden_callsite_attrs(
+        self,
+        dis: str,
+        fns: dict[str, tuple[list[str], str, str]],
+        caller: str,
+        callee: str,
+    ) -> None:
+        self.assertIn(caller, fns)
+        sites = self._callsite_attrs(dis, fns[caller][2], callee)
+        self.assertTrue(sites, f"expected call/invoke to @{callee} inside @{caller}")
+        for attrs in sites:
+            bad = self._forbidden_attrs_in(attrs)
+            self.assertEqual([], bad, f"call site @{caller} -> @{callee} kept forbidden attributes {bad} in: {attrs}")
+
+    def _assert_no_constant_zero_fold(self, opt_dis: str, entry: str, inflate_sym: str) -> None:
+        fns = self._parse_functions(opt_dis)
+        self.assertIn(entry, fns, opt_dis)
+        body = fns[entry][2]
+        self.assertNotIn("ret i8 0", body, f"@{entry} folded guarded read to zero:\n{body}")
+        call_match = re.search(r"\b(?:tail\s+|musttail\s+)?call\b", body)
+        load_match = re.search(r"\bload i8\b", body)
+        self.assertIsNotNone(call_match, f"@{entry} dropped guarded call:\n{body}")
+        self.assertIsNotNone(load_match, f"@{entry} dropped guarded load:\n{body}")
+        self.assertLess(call_match.start(), load_match.start(), f"@{entry} loaded before guard call:\n{body}")
+        self.assertRegex(opt_dis, rf"\bcall void @{re.escape(inflate_sym)}\(", opt_dis)
+
+    def _assert_branch_before_call_arm64(self, asm: str, sym: str, callee: str) -> None:
+        marker = f"_{sym}:"
+        self.assertIn(marker, asm)
+        fn_asm = asm.split(marker, 1)[1].split(".cfi_endproc", 1)[0]
+        call_match = re.search(rf"\bbl\s+_{re.escape(callee)}\b", fn_asm)
+        self.assertIsNotNone(call_match, fn_asm)
+        branch_match = re.search(r"\b(?:tbz|tbnz|cbz|cbnz|b\.(?:eq|ne))\b", fn_asm[: call_match.start()])
+        self.assertIsNotNone(branch_match, f"@{callee} was hoisted above branch in @{sym}:\n{fn_asm}")
+
+    def _split_sink_ir(self, with_metadata: bool = False) -> str:
+        if with_metadata:
+            sink_body = (
+                "  %tok = call ptr @llvm.invariant.start.p0(i64 4, ptr %t)\n"
+                "  %v = load i8, ptr %t, align 1, !invariant.load !0, !tbaa !1, !invariant.group !0, !alias.scope !5, !noalias !6\n"
+                "  call void @llvm.memcpy.p0.p0.i64(ptr %w, ptr %t, i64 4, i1 false), !tbaa.struct !7\n"
+                "  call void @llvm.invariant.end.p0(ptr %tok, i64 4, ptr %t)\n"
+                "  call void @sink(i8 %v)\n"
+            )
+            decls = self.META_DECLS
+            defs = self.META_DEFS
+        else:
+            sink_body = "  %v = load i8, ptr %t, align 1\n  call void @sink(i8 %v)\n"
+            decls = ""
+            defs = ""
+        return (
+            self.INFLATE_RO_STUB
+            + decls
+            + self._cold_cstr("s_normal_4", "normal_packed_log_four")
+            + self._cold_cstr("s_normal_0", "normal_packed_log_zero")
+            + self._cold_cstr("s_sig_4", "signal_packed_log_four")
+            + "@scratch = internal global [8 x i8] zeroinitializer, align 1\n"
+            + "declare void @sink(i8)\n"
+            + "declare i32 @signal(i32, ptr)\n"
+            + "define internal fastcc void @core.shared.debug_trace.emitPackedLogWords(ptr noalias %t, ptr noalias %w) minsize {\n"
+            + sink_body
+            + "  ret void\n}\n"
+            + "define internal fastcc void @core.shared.debug_trace.emitPackedLog0(ptr noalias %t) "
+            + "minsize memory(read) nosync speculatable willreturn mustprogress {\n"
+            + "  call fastcc void @core.shared.debug_trace.emitPackedLogWords(ptr %t, ptr @scratch)\n"
+            + "  ret void\n}\n"
+            + "define internal fastcc void @core.shared.debug_trace.emitPackedLog4("
+            + "ptr noalias %t, i64 %a, i64 %b, i64 %c, i64 %d) "
+            + "minsize memory(read) nosync speculatable willreturn mustprogress {\n"
+            + "  call fastcc void @core.shared.debug_trace.emitPackedLogWords(ptr %t, ptr @scratch)\n"
+            + "  ret void\n}\n"
+            + "define internal void @on_sig(i32 %sig) {\n"
+            + "  call fastcc void @core.shared.debug_trace.emitPackedLog4(ptr @s_sig_4, i64 1, i64 2, i64 3, i64 4)\n"
+            + "  ret void\n}\n"
+            + "define void @normal_caller() {\n"
+            + "  call fastcc void @core.shared.debug_trace.emitPackedLog4(ptr @s_normal_4, i64 1, i64 2, i64 3, i64 4)\n"
+            + "  call fastcc void @core.shared.debug_trace.emitPackedLog0(ptr @s_normal_0)\n"
+            + "  ret void\n}\n"
+            + "define i32 @main() {\n"
+            + "  %r = call i32 @signal(i32 2, ptr @on_sig)\n"
+            + "  call void @normal_caller()\n"
+            + "  ret i32 %r\n}\n"
+            + defs
+        )
+
+    def test_compress_cold_rodata_strips_guarded_attrs_and_prevents_o2_fold(self) -> None:
+        ir = (
+            self.INFLATE_RO_STUB
+            + self._cold_cstr("s_guarded", "guarded_attr_payload")
+            + "define internal ptr @get_cold() cold minsize noinline "
+            + "memory(read) nosync speculatable nounwind willreturn mustprogress {\n"
+            + "  ret ptr @s_guarded\n}\n"
+            + "define i8 @read_entry() noinline {\n"
+            + "  %p = call ptr @get_cold()\n"
+            + "  %v = load i8, ptr %p, align 1\n"
+            + "  ret i8 %v\n}\n"
+        )
+        output, summary, dis = self._run_checked("ro_guarded_attrs", "compress-cold-rodata", ir)
+        self.assertEqual(1, summary["chunks"], summary)
+        fns = self._parse_functions(dis)
+        self._assert_no_forbidden_fn_attrs(fns, "get_cold")
+
+        opt_dis = self._opt_dis(output, "default<O2>", "o2")
+        self._assert_no_constant_zero_fold(opt_dis, "read_entry", "__pgso_inflate_once_ro")
+
+    def test_compress_cold_rodata_strips_all_memory_attribute_variants(self) -> None:
+        parts = [self.INFLATE_RO_STUB]
+        for idx, mem_attr in enumerate(self.MEMORY_VARIANTS):
+            parts.append(self._cold_cstr(f"s_mem_{idx}", f"mem_variant_{idx}"))
+            parts.append(
+                f"define internal ptr @get_mem_{idx}(i64 %k) cold minsize noinline {mem_attr} {{\n"
+                f"  ret ptr @s_mem_{idx}\n}}\n"
+            )
+            parts.append(
+                f"define i64 @loop_mem_{idx}() noinline {{\n"
+                f"entry:\n  br label %loop\n"
+                f"loop:\n"
+                f"  %i = phi i64 [ 0, %entry ], [ %next, %loop ]\n"
+                f"  %acc = phi i64 [ 0, %entry ], [ %acc2, %loop ]\n"
+                f"  %p = call ptr @get_mem_{idx}(i64 %i)\n"
+                f"  %v = load i8, ptr %p, align 1\n"
+                f"  %vz = zext i8 %v to i64\n"
+                f"  %acc2 = add i64 %acc, %vz\n"
+                f"  %next = add i64 %i, 1\n"
+                f"  %done = icmp eq i64 %next, 3\n"
+                f"  br i1 %done, label %exit, label %loop\n"
+                f"exit:\n  ret i64 %acc2\n}}\n"
+            )
+        output, summary, dis = self._run_checked("ro_mem_variants", "compress-cold-rodata", "".join(parts))
+        self.assertEqual(len(self.MEMORY_VARIANTS), summary["items"], summary)
+        fns = self._parse_functions(dis)
+        for idx in range(len(self.MEMORY_VARIANTS)):
+            self._assert_no_forbidden_fn_attrs(fns, f"get_mem_{idx}")
+
+        opt_dis = self._opt_dis(output, "default<O2>", "o2")
+        opt_fns = self._parse_functions(opt_dis)
+        for idx in range(len(self.MEMORY_VARIANTS)):
+            body = opt_fns[f"loop_mem_{idx}"][2]
+            self.assertNotIn("ret i64 0", body, body)
+            call_match = re.search(r"\b(?:tail\s+)?call\b", body)
+            load_match = re.search(r"\bload i8\b", body)
+            self.assertIsNotNone(call_match, body)
+            self.assertIsNotNone(load_match, body)
+            self.assertLess(call_match.start(), load_match.start(), body)
+
+    def test_compress_cold_rodata_strips_opt_inferred_attrs_and_prevents_lto_fold(self) -> None:
+        llvm_link = LLVM_BIN / "llvm-link"
+        tu1 = (
+            self.INFLATE_RO_STUB
+            + self._cold_cstr("s_inferred", "opt_inferred_attr_payload")
+            + "define dso_local ptr @get_inferred() cold minsize noinline {\n"
+            + "  ret ptr @s_inferred\n}\n"
+        )
+        tu2 = (
+            "declare dso_local ptr @get_inferred()\n"
+            "define dso_local i8 @read_inferred() noinline {\n"
+            "  %p = call ptr @get_inferred()\n"
+            "  %v = load i8, ptr %p, align 1\n"
+            "  ret i8 %v\n}\n"
+        )
+        tu1_bc = self.assemble("ro_inferred_tu1", tu1)
+        tu1_pre = self.root / "ro_inferred_tu1.pre.bc"
+        subprocess.run([str(LLVM_BIN / "opt"), "-passes=default<O2>", str(tu1_bc), "-o", str(tu1_pre)], check=True)
+        pre_fns = self._parse_functions(self._dis_verified(tu1_pre))
+        self.assertTrue(self._forbidden_attrs_in(pre_fns["get_inferred"][1]), pre_fns["get_inferred"][1])
+
+        res, tu1_cmp = self.run_pass("compress-cold-rodata", tu1_pre)
+        self.assertEqual(0, res.returncode, res.stderr)
+        summary = json.loads(res.stdout)
+        self.assertEqual(1, summary["chunks"], summary)
+        cmp_fns = self._parse_functions(self._dis_verified(tu1_cmp))
+        self._assert_no_forbidden_fn_attrs(cmp_fns, "get_inferred")
+
+        if not llvm_link.is_file():
+            self.skipTest("llvm-link is not installed")
+        tu2_bc = self.assemble("ro_inferred_tu2", tu2)
+        linked = self.root / "ro_inferred_linked.bc"
+        subprocess.run([str(llvm_link), str(tu1_cmp), str(tu2_bc), "-o", str(linked)], check=True)
+        opt_dis = self._opt_dis(linked, "default<O2>", "lto_o2")
+        self._assert_no_constant_zero_fold(opt_dis, "read_inferred", "__pgso_inflate_once_ro")
+
+    def test_compress_cold_rodata_strips_speculatable_and_prevents_llc_hoist(self) -> None:
+        ir = (
+            self.INFLATE_RO_STUB
+            + self._cold_cstr("s_spec_only", "spec_only_payload")
+            + self._cold_cstr("s_spec_full", "spec_full_payload")
+            + "define i8 @read_spec_only() cold minsize noinline speculatable {\n"
+            + "  %v = load i8, ptr @s_spec_only, align 1\n"
+            + "  ret i8 %v\n}\n"
+            + "define i8 @read_spec_full() cold minsize noinline speculatable memory(none) nosync nounwind willreturn {\n"
+            + "  %v = load i8, ptr @s_spec_full, align 1\n"
+            + "  ret i8 %v\n}\n"
+            + "define i64 @branch_only(i1 %c) noinline {\n"
+            + "entry:\n  br i1 %c, label %t, label %f\n"
+            + "t:\n  %v = call i8 @read_spec_only()\n  %z = zext i8 %v to i64\n  ret i64 %z\n"
+            + "f:\n  ret i64 99\n}\n"
+            + "define i64 @branch_full(i1 %c) noinline {\n"
+            + "entry:\n  br i1 %c, label %t, label %f\n"
+            + "t:\n  %v = call i8 @read_spec_full()\n  %z = zext i8 %v to i64\n  ret i64 %z\n"
+            + "f:\n  ret i64 99\n}\n"
+        )
+        output, summary, dis = self._run_checked("ro_spec", "compress-cold-rodata", ir)
+        self.assertEqual(2, summary["items"], summary)
+        fns = self._parse_functions(dis)
+        self._assert_no_forbidden_fn_attrs(fns, "read_spec_only")
+        self._assert_no_forbidden_fn_attrs(fns, "read_spec_full")
+
+        asm = self._llc_arm64(output, "spec")
+        self._assert_branch_before_call_arm64(asm, "branch_only", "read_spec_only")
+        self._assert_branch_before_call_arm64(asm, "branch_full", "read_spec_full")
+
+    def test_compress_cold_rodata_strips_transitive_invoke_alias_and_callsite_attrs(self) -> None:
+        ir = (
+            self.INFLATE_RO_STUB
+            + self._cold_cstr("s_chain", "transitive_chain_payload")
+            + "declare i32 @__gxx_personality_v0(...)\n"
+            + "define internal i8 @guarded_leaf() cold minsize noinline "
+            + "memory(read) nosync speculatable willreturn mustprogress {\n"
+            + "  %v = load i8, ptr @s_chain, align 1\n"
+            + "  ret i8 %v\n}\n"
+            + "@alias_leaf = dso_local alias i8 (), ptr @guarded_leaf\n"
+            + "@alias_leaf_chain = dso_local alias i8 (), ptr @alias_leaf\n"
+            + "define internal i8 @mid_call() noinline memory(read) nosync speculatable willreturn mustprogress {\n"
+            + "  %v = call i8 @guarded_leaf() memory(read) nosync willreturn mustprogress\n"
+            + "  ret i8 %v\n}\n"
+            + "define i8 @grandparent_call() noinline memory(read) nosync speculatable willreturn mustprogress {\n"
+            + "  %v = call i8 @mid_call() memory(read) nosync willreturn mustprogress\n"
+            + "  ret i8 %v\n}\n"
+            + "define i8 @caller_invoke() noinline memory(read) nosync speculatable willreturn mustprogress "
+            + "personality ptr @__gxx_personality_v0 {\n"
+            + "entry:\n"
+            + "  %v = invoke i8 @alias_leaf_chain() memory(read) nosync willreturn mustprogress\n"
+            + "    to label %ok unwind label %lpad\n"
+            + "ok:\n  ret i8 %v\n"
+            + "lpad:\n  %lp = landingpad { ptr, i32 } cleanup\n  ret i8 0\n}\n"
+            + "define i8 @caller_alias() noinline memory(read) nosync speculatable willreturn mustprogress {\n"
+            + "  %v = call i8 @alias_leaf() memory(read) nosync willreturn mustprogress\n"
+            + "  ret i8 %v\n}\n"
+        )
+        _, summary, dis = self._run_checked("ro_transitive", "compress-cold-rodata", ir)
+        self.assertEqual(1, summary["chunks"], summary)
+        fns = self._parse_functions(dis)
+        for name in ("guarded_leaf", "mid_call", "grandparent_call", "caller_invoke", "caller_alias"):
+            self._assert_no_forbidden_fn_attrs(fns, name)
+        for caller, callee in (
+            ("mid_call", "guarded_leaf"),
+            ("grandparent_call", "mid_call"),
+            ("caller_invoke", "alias_leaf_chain"),
+            ("caller_alias", "alias_leaf"),
+        ):
+            self._assert_no_forbidden_callsite_attrs(dis, fns, caller, callee)
+
+    def test_compress_cold_rodata_strips_noalias_on_guarded_and_split_wrappers(self) -> None:
+        guarded_ir = (
+            self.INFLATE_RO_STUB
+            + self._cold_cstr("s_na", "noalias_guarded_payload")
+            + "define internal i8 @guarded_na(ptr noalias %p) cold minsize noinline {\n"
+            + "  %a = load i8, ptr %p, align 1\n"
+            + "  %b = load i8, ptr @s_na, align 1\n"
+            + "  %r = add i8 %a, %b\n"
+            + "  ret i8 %r\n}\n"
+            + "define i8 @seed_na() cold minsize noinline {\n"
+            + "  %r = call i8 @guarded_na(ptr @s_na)\n"
+            + "  ret i8 %r\n}\n"
+            + "define ptr @get_na() cold minsize noinline {\n"
+            + "  ret ptr @s_na\n}\n"
+            + "define i8 @guarded_ext_na(ptr noalias %p) cold minsize noinline {\n"
+            + "  %a = load i8, ptr %p, align 1\n"
+            + "  %b = load i8, ptr @s_na, align 1\n"
+            + "  %r = add i8 %a, %b\n"
+            + "  ret i8 %r\n}\n"
+        )
+        _, summary, dis = self._run_checked("ro_noalias", "compress-cold-rodata", guarded_ir)
+        self.assertEqual(1, summary["chunks"], summary)
+        fns = self._parse_functions(dis)
+        for name in ("guarded_na", "guarded_ext_na"):
+            self.assertNotRegex(fns[name][0][0], r"\bnoalias\b", f"@{name} kept noalias on param 0: {fns[name][0]}")
+
+        _, split_summary, split_dis = self._run_checked(
+            "ro_split_noalias", "compress-cold-rodata", self._split_sink_ir(with_metadata=True)
+        )
+        self.assertEqual(2, split_summary["items"], split_summary)
+        self.assertEqual(1, split_summary["guard_calls"], split_summary)
+        self.assertEqual(1, split_summary["skipped_sink_auto_reachable"], split_summary)
+        split_fns = self._parse_functions(split_dis)
+        for name in (
+            "core.shared.debug_trace.emitPackedLogWords.pgso_dispatch",
+            "core.shared.debug_trace.emitPackedLog4.pgso_impl",
+            "core.shared.debug_trace.emitPackedLog4",
+            "core.shared.debug_trace.emitPackedLog0",
+        ):
+            self.assertIn(name, split_fns)
+            self.assertNotRegex(
+                split_fns[name][0][0], r"\bnoalias\b", f"@{name} kept noalias on param 0: {split_fns[name][0]}"
+            )
+            self._assert_no_forbidden_fn_attrs(split_fns, name)
+        raw_name = "core.shared.debug_trace.emitPackedLog4.pgso_raw"
+        self.assertIn(raw_name, split_fns)
+        self.assertRegex(split_fns[raw_name][0][0], r"\bnoalias\b", split_fns[raw_name][0])
+        self.assertEqual(
+            [],
+            self._forbidden_metadata_in_body(
+                split_dis, split_fns["core.shared.debug_trace.emitPackedLogWords"][2]
+            ),
+        )
+
+    def test_compress_cold_rodata_strips_load_and_alias_metadata_across_functions(self) -> None:
+        meta_ops = (
+            "  %tok = call ptr @llvm.invariant.start.p0(i64 4, ptr {ptr})\n"
+            "  %v = load i8, ptr {ptr}, align 1, !invariant.load !0, !tbaa !1, "
+            "!invariant.group !0, !alias.scope !5, !noalias !6\n"
+            "  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr {ptr}, i64 4, i1 false), !tbaa.struct !7\n"
+            "  call void @llvm.invariant.end.p0(ptr %tok, i64 4, ptr {ptr})\n"
+        )
+        ir = (
+            self.INFLATE_RO_STUB
+            + self.META_DECLS
+            + self._cold_cstr("s_meta", "cross_fn_metadata_payload")
+            + "define internal i8 @callee_meta(ptr %p, ptr %dst) noinline {\n"
+            + meta_ops.format(ptr="%p")
+            + "  ret i8 %v\n}\n"
+            + "define internal i8 @callee_alwaysinline(ptr %p) alwaysinline {\n"
+            + "  %v = load i8, ptr %p, align 1, !invariant.load !0, !tbaa !1\n"
+            + "  ret i8 %v\n}\n"
+            + "define i8 @guarded_meta(ptr %dst) cold minsize noinline {\n"
+            + meta_ops.format(ptr="@s_meta")
+            + "  %c1 = call i8 @callee_meta(ptr @s_meta, ptr %dst)\n"
+            + "  %c2 = call i8 @callee_alwaysinline(ptr @s_meta)\n"
+            + "  %r1 = add i8 %v, %c1\n"
+            + "  %r2 = add i8 %r1, %c2\n"
+            + "  ret i8 %r2\n}\n"
+            + "define internal ptr @get_meta_ptr() cold minsize noinline {\n"
+            + "  ret ptr @s_meta\n}\n"
+            + "define i8 @hot_caller_meta(ptr %dst) noinline {\n"
+            + "  %p = call ptr @get_meta_ptr()\n"
+            + meta_ops.format(ptr="%p")
+            + "  ret i8 %v\n}\n"
+            + "define i64 @hot_loop_caller(i64 %n) noinline {\n"
+            + "entry:\n  br label %loop\n"
+            + "loop:\n"
+            + "  %i = phi i64 [ 0, %entry ], [ %next, %loop ]\n"
+            + "  %acc = phi i64 [ 0, %entry ], [ %acc2, %loop ]\n"
+            + "  %p = call ptr @get_meta_ptr()\n"
+            + "  %v = load i8, ptr %p, align 1, !invariant.load !0\n"
+            + "  %vz = zext i8 %v to i64\n"
+            + "  %acc2 = add i64 %acc, %vz\n"
+            + "  %next = add i64 %i, 1\n"
+            + "  %done = icmp eq i64 %next, %n\n"
+            + "  br i1 %done, label %exit, label %loop\n"
+            + "exit:\n  ret i64 %acc2\n}\n"
+            + self.META_DEFS
+        )
+        output, summary, dis = self._run_checked("ro_meta_cross", "compress-cold-rodata", ir)
+        self.assertEqual(1, summary["chunks"], summary)
+        fns = self._parse_functions(dis)
+        for name in ("guarded_meta", "callee_meta", "callee_alwaysinline", "hot_caller_meta", "hot_loop_caller"):
+            self.assertIn(name, fns)
+            bad = self._forbidden_metadata_in_body(dis, fns[name][2])
+            self.assertEqual([], bad, f"@{name} kept forbidden metadata/intrinsics: {bad}")
+
+        ipsccp_bc = self.root / "ro_meta_cross.ipsccp.bc"
+        subprocess.run([str(LLVM_BIN / "opt"), "-passes=ipsccp,verify", str(output), "-o", str(ipsccp_bc)], check=True)
+        asm = subprocess.check_output(
+            [str(LLVM_BIN / "llc"), "-O=2", "-mtriple=arm64-apple-darwin", str(ipsccp_bc), "-o", "-"],
+            text=True,
+        )
+        fn_asm = asm.split("_hot_loop_caller:", 1)[1].split(".cfi_endproc", 1)[0]
+        call_match = re.search(r"\bbl\s+_get_meta_ptr\b", fn_asm)
+        load_match = re.search(r"\bldrb\s+", fn_asm)
+        self.assertIsNotNone(call_match, fn_asm)
+        self.assertIsNotNone(load_match, fn_asm)
+        self.assertLess(call_match.start(), load_match.start(), fn_asm)
+
+    def test_compact_error_names_strips_attrs_and_prevents_o2_fold(self) -> None:
+        ir = (
+            self.INFLATE_ERR_STUB
+            + self._error_names_table()
+            + "declare i32 @__gxx_personality_v0(...)\n"
+            + "define internal ptr @err_ptr(i64 %e) noinline "
+            + "memory(read) nosync speculatable nounwind willreturn mustprogress {\n"
+            + "  %slot = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+            + "  %p = load ptr, ptr %slot, align 8\n"
+            + "  ret ptr %p\n}\n"
+            + "@alias_err_ptr = dso_local alias ptr (i64), ptr @err_ptr\n"
+            + "define internal ptr @err_mid(i64 %e) noinline "
+            + "memory(read) nosync speculatable nounwind willreturn mustprogress {\n"
+            + "  %p = call ptr @err_ptr(i64 %e) memory(read) nosync willreturn mustprogress\n"
+            + "  ret ptr %p\n}\n"
+            + "define i8 @err_entry() noinline {\n"
+            + "  %p = call ptr @err_mid(i64 1) memory(read) nosync willreturn mustprogress\n"
+            + "  %v = load i8, ptr %p, align 1\n"
+            + "  ret i8 %v\n}\n"
+            + "define i8 @err_alias_caller(i64 %e) noinline memory(none) nosync speculatable willreturn mustprogress {\n"
+            + "  %p = call ptr @alias_err_ptr(i64 %e) memory(read) nosync willreturn mustprogress\n"
+            + "  %v = load i8, ptr %p, align 1\n"
+            + "  ret i8 %v\n}\n"
+            + "define i8 @err_invoke_caller(i64 %e) noinline "
+            + "memory(argmem: readwrite) nosync speculatable willreturn mustprogress "
+            + "personality ptr @__gxx_personality_v0 {\n"
+            + "entry:\n"
+            + "  %p = invoke ptr @alias_err_ptr(i64 %e) memory(inaccessiblemem: readwrite) nosync willreturn mustprogress\n"
+            + "    to label %ok unwind label %lpad\n"
+            + "ok:\n  %v = load i8, ptr %p, align 1\n  ret i8 %v\n"
+            + "lpad:\n  %lp = landingpad { ptr, i32 } cleanup\n  ret i8 0\n}\n"
+        )
+        output, summary, dis = self._run_checked("err_attrs", "compact-error-names", ir)
+        self.assertTrue(summary["compressed"], summary)
+        self.assertGreaterEqual(summary["saved_blob_bytes"], 128, summary)
+        fns = self._parse_functions(dis)
+        for name in ("err_ptr", "err_mid", "err_alias_caller", "err_invoke_caller"):
+            self._assert_no_forbidden_fn_attrs(fns, name)
+        for caller, callee in (
+            ("err_mid", "err_ptr"),
+            ("err_entry", "err_mid"),
+            ("err_alias_caller", "alias_err_ptr"),
+            ("err_invoke_caller", "alias_err_ptr"),
+        ):
+            self._assert_no_forbidden_callsite_attrs(dis, fns, caller, callee)
+
+        opt_dis = self._opt_dis(output, "default<O2>", "o2")
+        self._assert_no_constant_zero_fold(opt_dis, "err_entry", "__pgso_inflate_once")
+
+    def test_compact_error_names_strips_speculatable_and_prevents_llc_hoist(self) -> None:
+        ir = (
+            self.INFLATE_ERR_STUB
+            + self._error_names_table()
+            + "define i8 @err_spec() noinline speculatable {\n"
+            + "  %slot = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 1\n"
+            + "  %p = load ptr, ptr %slot, align 8\n"
+            + "  %v = load i8, ptr %p, align 1\n"
+            + "  ret i8 %v\n}\n"
+            + "define i64 @err_branch(i1 %c) noinline {\n"
+            + "entry:\n  br i1 %c, label %t, label %f\n"
+            + "t:\n  %v = call i8 @err_spec()\n  %z = zext i8 %v to i64\n  ret i64 %z\n"
+            + "f:\n  ret i64 99\n}\n"
+        )
+        output, summary, dis = self._run_checked("err_spec", "compact-error-names", ir)
+        self.assertTrue(summary["compressed"], summary)
+        fns = self._parse_functions(dis)
+        self._assert_no_forbidden_fn_attrs(fns, "err_spec")
+
+        asm = self._llc_arm64(output, "spec")
+        self._assert_branch_before_call_arm64(asm, "err_branch", "err_spec")
+
+    def test_compact_error_names_strips_load_and_alias_metadata(self) -> None:
+        meta_ops = (
+            "  %tok = call ptr @llvm.invariant.start.p0(i64 4, ptr {ptr})\n"
+            "  %v = load i8, ptr {ptr}, align 1, !invariant.load !0, !tbaa !1, "
+            "!invariant.group !0, !alias.scope !5, !noalias !6\n"
+            "  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr {ptr}, i64 4, i1 false), !tbaa.struct !7\n"
+            "  call void @llvm.invariant.end.p0(ptr %tok, i64 4, ptr {ptr})\n"
+        )
+        ir = (
+            self.INFLATE_ERR_STUB
+            + self.META_DECLS
+            + self._error_names_table()
+            + "define internal i8 @err_callee_meta(ptr %p, ptr %dst) noinline {\n"
+            + meta_ops.format(ptr="%p")
+            + "  ret i8 %v\n}\n"
+            + "define i8 @err_direct_meta(i64 %e, ptr %dst) noinline {\n"
+            + "  %slot = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+            + "  %p = load ptr, ptr %slot, align 8\n"
+            + meta_ops.format(ptr="%p")
+            + "  %c = call i8 @err_callee_meta(ptr %p, ptr %dst)\n"
+            + "  %r = add i8 %v, %c\n"
+            + "  ret i8 %r\n}\n"
+            + "define internal ptr @err_get_ptr(i64 %e) noinline {\n"
+            + "  %slot = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+            + "  %p = load ptr, ptr %slot, align 8\n"
+            + "  ret ptr %p\n}\n"
+            + "define i8 @err_caller_meta(i64 %e, ptr %dst) noinline {\n"
+            + "  %p = call ptr @err_get_ptr(i64 %e)\n"
+            + meta_ops.format(ptr="%p")
+            + "  ret i8 %v\n}\n"
+            + self.META_DEFS
+        )
+        _, summary, dis = self._run_checked("err_meta", "compact-error-names", ir)
+        self.assertTrue(summary["compressed"], summary)
+        fns = self._parse_functions(dis)
+        for name in ("err_direct_meta", "err_callee_meta", "err_caller_meta"):
+            self.assertIn(name, fns)
+            bad = self._forbidden_metadata_in_body(dis, fns[name][2])
+            self.assertEqual([], bad, f"@{name} kept forbidden metadata/intrinsics: {bad}")
+
+    def test_compress_cold_rodata_preserves_unrelated_pure_and_unguarded_cold_attrs(self) -> None:
+        ir = (
+            self.INFLATE_RO_STUB
+            + self._cold_cstr("s_comp", "compressed_control_payload")
+            + self._cold_cstr("s_cold_only", "unguarded_cold_only_payload")
+            + "define internal i8 @guarded_reader() minsize noinline {\n"
+            + "  %v = load i8, ptr @s_comp, align 1\n"
+            + "  ret i8 %v\n}\n"
+            + "define i8 @unguarded_cold() cold noinline memory(read) nosync willreturn mustprogress {\n"
+            + "  %v = load i8, ptr @s_cold_only, align 1\n"
+            + "  ret i8 %v\n}\n"
+            + "define i8 @pure_unrelated(ptr %p) noinline memory(read) nosync willreturn mustprogress {\n"
+            + "  %v = load i8, ptr %p, align 1\n"
+            + "  ret i8 %v\n}\n"
+        )
+        _, summary, dis = self._run_checked("ro_ctrl", "compress-cold-rodata", ir)
+        self.assertEqual(1, summary["items"], summary)
+        self.assertIn("@s_cold_only =", dis)
+        fns = self._parse_functions(dis)
+        for name in ("unguarded_cold", "pure_unrelated"):
+            for attr in self.PURE_ATTRS:
+                self.assertIn(attr, fns[name][1], f"@{name} lost {attr}: {fns[name][1]}")
+            self.assertNotIn("pgso.ensure_cold_rodata", fns[name][2])
+
+    def test_compress_cold_rodata_preserves_split_raw_noalias(self) -> None:
+        _, summary, dis = self._run_checked("ro_split_ctrl", "compress-cold-rodata", self._split_sink_ir())
+        self.assertEqual(2, summary["items"], summary)
+        fns = self._parse_functions(dis)
+        raw_name = "core.shared.debug_trace.emitPackedLog4.pgso_raw"
+        self.assertIn(raw_name, fns)
+        self.assertIn("i1 false)", fns[raw_name][2])
+        self.assertRegex(fns[raw_name][0][0], r"\bnoalias\b", fns[raw_name][0])
+
+    def test_compact_error_names_preserves_unrelated_pure_and_uncompressed_attrs(self) -> None:
+        body = (
+            self._error_names_table()
+            + "define i8 @err_reader(i64 %e) noinline memory(read) nosync willreturn mustprogress {\n"
+            + "  %slot = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+            + "  %p = load ptr, ptr %slot, align 8\n"
+            + "  %v = load i8, ptr %p, align 1\n"
+            + "  ret i8 %v\n}\n"
+            + "define i8 @pure_unrelated(ptr %p) noinline memory(read) nosync willreturn mustprogress {\n"
+            + "  %v = load i8, ptr %p, align 1\n"
+            + "  ret i8 %v\n}\n"
+        )
+        _, comp_summary, comp_dis = self._run_checked(
+            "err_ctrl_comp", "compact-error-names", self.INFLATE_ERR_STUB + body
+        )
+        self.assertTrue(comp_summary["compressed"], comp_summary)
+        comp_fns = self._parse_functions(comp_dis)
+        for attr in self.PURE_ATTRS:
+            self.assertIn(attr, comp_fns["pure_unrelated"][1])
+
+        _, plain_summary, plain_dis = self._run_checked("err_ctrl_plain", "compact-error-names", body)
+        self.assertFalse(plain_summary.get("compressed", False), plain_summary)
+        self.assertIn("@pgso.error_names = internal unnamed_addr constant", plain_dis)
+        self.assertNotIn("__pgso_inflate_once", plain_dis)
+        plain_fns = self._parse_functions(plain_dis)
+        for name in ("err_reader", "pure_unrelated"):
+            for attr in self.PURE_ATTRS:
+                self.assertIn(attr, plain_fns[name][1], f"@{name} lost {attr}: {plain_fns[name][1]}")
+
+    def test_randomized_lazy_inflate_modules_strip_forbidden_attrs_and_metadata(self) -> None:
+        rng = random.Random(0x5EED6501)
+        seen_passes: set[str] = set()
+        failures: list[str] = []
+
+        def pick_attrs(allow_spec: bool) -> list[str]:
+            attrs: list[str] = []
+            if rng.random() < 0.75:
+                attrs.append(rng.choice(self.MEMORY_VARIANTS))
+            for attr in ("nosync", "willreturn", "mustprogress"):
+                if rng.random() < 0.6:
+                    attrs.append(attr)
+            if allow_spec and rng.random() < 0.5:
+                attrs.append("speculatable")
+            return attrs
+
+        def format_meta_ops(ptr_expr: str, load_tags: list[str], use_struct: bool, use_range: bool) -> str:
+            suffix = "".join(f", {tag}" for tag in load_tags)
+            lines = []
+            if use_range:
+                lines.append(f"  %tok = call ptr @llvm.invariant.start.p0(i64 4, ptr {ptr_expr})")
+            lines.append(f"  %mv = load i8, ptr {ptr_expr}, align 1{suffix}")
+            if use_struct:
+                lines.append(
+                    f"  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr {ptr_expr}, i64 4, i1 false), !tbaa.struct !7"
+                )
+            if use_range:
+                lines.append(f"  call void @llvm.invariant.end.p0(ptr %tok, i64 4, ptr {ptr_expr})")
+            return "\n".join(lines) + "\n"
+
+        for case_idx in range(20):
+            command = rng.choice(("compress-cold-rodata", "compact-error-names"))
+            seen_passes.add(command)
+            depth = rng.randint(0, 2)
+            leaf_attrs = pick_attrs(allow_spec=True)
+            has_noalias = rng.random() < 0.5
+            hops = []
+            for hop_idx in range(depth):
+                hops.append(
+                    (
+                        f"hop_{hop_idx}",
+                        rng.choice(("call", "invoke", "alias_call", "alias_invoke")),
+                        pick_attrs(allow_spec=True),
+                        pick_attrs(allow_spec=False),
+                    )
+                )
+            load_tags = [
+                tag
+                for tag in ("!invariant.load !0", "!tbaa !1", "!invariant.group !0", "!alias.scope !5", "!noalias !6")
+                if rng.random() < 0.55
+            ]
+            use_struct = rng.random() < 0.5
+            use_range = rng.random() < 0.5
+            meta_place = rng.choice(("leaf", "callee", "caller"))
+            if not (
+                leaf_attrs
+                or has_noalias
+                or load_tags
+                or use_struct
+                or use_range
+                or any(ha or ca for _, _, ha, ca in hops)
+            ):
+                leaf_attrs = ["memory(read)", "nosync"]
+
+            uses_invoke = any(kind in ("invoke", "alias_invoke") for _, kind, _, _ in hops)
+            parts = [self.META_DECLS]
+            if uses_invoke:
+                parts.append("declare i32 @__gxx_personality_v0(...)\n")
+            noalias_tok = "noalias " if has_noalias else ""
+            meta_block = format_meta_ops("%mp", load_tags, use_struct, use_range)
+            affected_fns = ["leaf"]
+            call_edges: list[tuple[str, str]] = []
+
+            if command == "compress-cold-rodata":
+                parts.append(self.INFLATE_RO_STUB)
+                parts.append(self._cold_cstr("s_fuzz", f"fuzz_case_{case_idx}"))
+                if meta_place == "callee":
+                    parts.append(f"define internal i8 @callee_meta(ptr %mp, ptr %dst) noinline {{\n{meta_block}  ret i8 %mv\n}}\n")
+                    meta_fn = "callee_meta"
+                    leaf_meta = "  %mv = call i8 @callee_meta(ptr @s_fuzz, ptr %dst)\n"
+                elif meta_place == "caller":
+                    parts.append("define internal ptr @get_fuzz() cold minsize noinline {\n  ret ptr @s_fuzz\n}\n")
+                    parts.append(
+                        "define i8 @caller_meta(ptr %dst) noinline {\n"
+                        "  %mp = call ptr @get_fuzz()\n"
+                        f"{meta_block}  ret i8 %mv\n}}\n"
+                    )
+                    meta_fn = "caller_meta"
+                    leaf_meta = "  %mv = load i8, ptr @s_fuzz, align 1\n"
+                else:
+                    meta_fn = "leaf"
+                    leaf_meta = "  %mp = getelementptr i8, ptr @s_fuzz, i64 0\n" + meta_block
+                parts.append(
+                    f"define i8 @leaf(ptr {noalias_tok}%p, ptr %dst) cold minsize noinline {' '.join(leaf_attrs)} {{\n"
+                    "  %pv = load i8, ptr %p, align 1\n"
+                    f"{leaf_meta}"
+                    "  %r = add i8 %pv, %mv\n"
+                    "  ret i8 %r\n}\n"
+                )
+                if has_noalias:
+                    parts.append(
+                        "define i8 @seed_alias(ptr %dst) cold minsize noinline {\n"
+                        "  %r = call i8 @leaf(ptr @s_fuzz, ptr %dst)\n"
+                        "  ret i8 %r\n}\n"
+                    )
+                sig_types = "ptr, ptr"
+                sig_params = "ptr %p, ptr %dst"
+                sig_args = "ptr %p, ptr %dst"
+                noalias_idx = 0
+            else:
+                parts.append(self.INFLATE_ERR_STUB)
+                parts.append(self._error_names_table())
+                if meta_place == "callee":
+                    parts.append(f"define internal i8 @callee_meta(ptr %mp, ptr %dst) noinline {{\n{meta_block}  ret i8 %mv\n}}\n")
+                    meta_fn = "callee_meta"
+                    leaf_meta = "  %mv = call i8 @callee_meta(ptr %ep, ptr %dst)\n"
+                elif meta_place == "caller":
+                    parts.append(
+                        "define internal ptr @get_fuzz(i64 %e) noinline {\n"
+                        "  %slot = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+                        "  %ep = load ptr, ptr %slot, align 8\n"
+                        "  ret ptr %ep\n}\n"
+                        "define i8 @caller_meta(ptr %dst) noinline {\n"
+                        "  %mp = call ptr @get_fuzz(i64 1)\n"
+                        f"{meta_block}  ret i8 %mv\n}}\n"
+                    )
+                    meta_fn = "caller_meta"
+                    leaf_meta = "  %mv = load i8, ptr %ep, align 1\n"
+                else:
+                    meta_fn = "leaf"
+                    leaf_meta = "  %mp = getelementptr i8, ptr %ep, i64 0\n" + meta_block
+                parts.append(
+                    f"define i8 @leaf(i64 %e, ptr {noalias_tok}%p, ptr %dst) noinline {' '.join(leaf_attrs)} {{\n"
+                    "  %slot = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+                    "  %ep = load ptr, ptr %slot, align 8\n"
+                    "  %pv = load i8, ptr %p, align 1\n"
+                    f"{leaf_meta}"
+                    "  %r = add i8 %pv, %mv\n"
+                    "  ret i8 %r\n}\n"
+                )
+                if has_noalias:
+                    parts.append(
+                        "define i8 @seed_alias(ptr %dst) noinline {\n"
+                        "  %slot = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 1\n"
+                        "  %ep = load ptr, ptr %slot, align 8\n"
+                        "  %r = call i8 @leaf(i64 1, ptr %ep, ptr %dst)\n"
+                        "  ret i8 %r\n}\n"
+                    )
+                sig_types = "i64, ptr, ptr"
+                sig_params = "i64 %e, ptr %p, ptr %dst"
+                sig_args = "i64 %e, ptr %p, ptr %dst"
+                noalias_idx = 1
+
+            prev_sym = "leaf"
+            for hop_name, kind, hop_attrs, cs_attrs in hops:
+                affected_fns.append(hop_name)
+                target = prev_sym
+                if kind in ("alias_call", "alias_invoke"):
+                    target = f"alias_{hop_name}"
+                    parts.append(f"@{target} = dso_local alias i8 ({sig_types}), ptr @{prev_sym}\n")
+                call_edges.append((hop_name, target))
+                cs_str = (" " + " ".join(cs_attrs)) if cs_attrs else ""
+                if kind in ("invoke", "alias_invoke"):
+                    parts.append(
+                        f"define i8 @{hop_name}({sig_params}) noinline {' '.join(hop_attrs)} "
+                        "personality ptr @__gxx_personality_v0 {\n"
+                        "entry:\n"
+                        f"  %v = invoke i8 @{target}({sig_args}){cs_str}\n"
+                        "    to label %ok unwind label %lpad\n"
+                        "ok:\n  ret i8 %v\n"
+                        "lpad:\n  %lp = landingpad { ptr, i32 } cleanup\n  ret i8 0\n}\n"
+                    )
+                else:
+                    parts.append(
+                        f"define i8 @{hop_name}({sig_params}) noinline {' '.join(hop_attrs)} {{\n"
+                        f"  %v = call i8 @{target}({sig_args}){cs_str}\n"
+                        "  ret i8 %v\n}\n"
+                    )
+                prev_sym = hop_name
+
+            parts.append(
+                "define i8 @pure_unrelated(ptr %p) noinline memory(read) nosync willreturn mustprogress {\n"
+                "  %v = load i8, ptr %p, align 1\n"
+                "  ret i8 %v\n}\n"
+            )
+            parts.append(self.META_DEFS)
+
+            _, summary, dis = self._run_checked(f"fuzz_{case_idx:02d}", command, "".join(parts))
+            if command == "compress-cold-rodata":
+                self.assertGreaterEqual(summary["chunks"], 1, (case_idx, summary))
+            else:
+                self.assertTrue(summary["compressed"], (case_idx, summary))
+            fns = self._parse_functions(dis)
+            for attr in self.PURE_ATTRS:
+                self.assertIn(attr, fns["pure_unrelated"][1], (case_idx, fns["pure_unrelated"][1]))
+
+            case_issues: list[str] = []
+            for fn_name in affected_fns:
+                bad = self._forbidden_attrs_in(fns[fn_name][1])
+                if bad:
+                    case_issues.append(f"@{fn_name} attrs={bad}")
+            for caller, callee in call_edges:
+                sites = self._callsite_attrs(dis, fns[caller][2], callee)
+                self.assertTrue(sites, f"case {case_idx:02d}: expected call/invoke @{caller} -> @{callee}")
+                for attrs in sites:
+                    bad = self._forbidden_attrs_in(attrs)
+                    if bad:
+                        case_issues.append(f"@{caller}->@{callee} cs_attrs={bad}")
+            if has_noalias and re.search(r"\bnoalias\b", fns["leaf"][0][noalias_idx]):
+                case_issues.append("@leaf param kept noalias")
+            bad_meta = self._forbidden_metadata_in_body(dis, fns[meta_fn][2])
+            if bad_meta:
+                case_issues.append(f"@{meta_fn} meta={bad_meta}")
+            if case_issues:
+                failures.append(f"case {case_idx:02d} ({command}, depth={depth}): " + "; ".join(case_issues))
+
+        self.assertEqual({"compress-cold-rodata", "compact-error-names"}, seen_passes)
+        self.assertEqual([], failures, "\n".join(failures))
+
+
+@unittest.skipUnless(
+    AVAILABLE
+    and (LLVM_BIN / "llvm-dis").is_file()
+    and (LLVM_BIN / "opt").is_file()
+    and (LLVM_BIN / "llc").is_file(),
+    "pinned LLVM 22 tools (llvm-as, llvm-dis, opt, llc) and libLLVM are required",
+)
+class LazyInflateSideEffectStrippingTests(LlvmCase):
+    CLI = LazyInflateAttrAndMetadataCliTests
+
+    def _run_checked(self, name: str, command: str, ir: str) -> tuple[pathlib.Path, dict, str]:
+        return self.CLI._run_checked(self, name, command, ir)
+
+    def _dis_verified(self, bitcode: pathlib.Path) -> str:
+        return self.CLI._dis_verified(self, bitcode)
+
+    def _verify(self, bitcode: pathlib.Path) -> None:
+        self.CLI._verify(self, bitcode)
+
+    def _opt_dis(self, bitcode: pathlib.Path, passes: str, tag: str) -> str:
+        return self.CLI._opt_dis(self, bitcode, passes, tag)
+
+    def test_compress_cold_rodata_strips_attrs_keeps_untainted_noalias_and_musttail(self) -> None:
+        ir = (
+            self.CLI.INFLATE_RO_STUB
+            + self.CLI._cold_cstr("s_attr", "attr_strip_payload")
+            + "declare i32 @__gxx_personality_v0(...)\n"
+            + "define internal i8 @read_cold(ptr noalias %p) cold minsize noinline nounwind "
+            + "memory(read) nosync speculatable willreturn mustprogress {\n"
+            + "  %a = load i8, ptr %p, align 1\n"
+            + "  %b = load i8, ptr @s_attr, align 1\n"
+            + "  %r = add i8 %a, %b\n"
+            + "  ret i8 %r\n}\n"
+            + "define internal i8 @read_argmem(ptr noalias %p) cold minsize noinline nounwind "
+            + "memory(argmem: read) nosync speculatable willreturn mustprogress {\n"
+            + "  %v = load i8, ptr @s_attr, align 1\n"
+            + "  %w = load i8, ptr %p, align 1\n"
+            + "  %r = add i8 %v, %w\n"
+            + "  ret i8 %r\n}\n"
+            + "define internal i8 @read_inacc() cold minsize noinline nounwind "
+            + "memory(inaccessiblemem: read) nosync willreturn mustprogress {\n"
+            + "  %v = load i8, ptr @s_attr, align 1\n"
+            + "  ret i8 %v\n}\n"
+            + "define internal i8 @read_mixed() cold minsize noinline nounwind "
+            + "memory(read, argmem: readwrite) nosync willreturn mustprogress {\n"
+            + "  %v = load i8, ptr @s_attr, align 1\n"
+            + "  ret i8 %v\n}\n"
+            + "@alias_h1 = internal alias i8 (ptr), ptr @read_cold\n"
+            + "@alias_h2 = internal alias i8 (ptr), ptr @alias_h1\n"
+            + "define i8 @mid_untainted_noalias(ptr noalias %u) noinline nounwind "
+            + "memory(none) nosync speculatable willreturn mustprogress {\n"
+            + "  %v = call i8 @alias_h2(ptr %u) memory(read) nosync willreturn mustprogress\n"
+            + "  ret i8 %v\n}\n"
+            + "define i8 @invoke_caller(ptr %p) noinline memory(read) nosync speculatable willreturn mustprogress "
+            + "personality ptr @__gxx_personality_v0 {\n"
+            + "entry:\n"
+            + "  %v = invoke i8 @alias_h2(ptr noalias %p) memory(read) nosync willreturn mustprogress\n"
+            + "    to label %ok unwind label %lpad\n"
+            + "ok:\n  ret i8 %v\n"
+            + "lpad:\n  %lp = landingpad { ptr, i32 } cleanup\n  ret i8 0\n}\n"
+            + "define i8 @tail_caller(ptr %p) noinline memory(read) nosync speculatable willreturn mustprogress {\n"
+            + "  %v = musttail call i8 @read_cold(ptr %p)\n"
+            + "  ret i8 %v\n}\n"
+            + "define i8 @unrelated_pure(ptr noalias %p) noinline nounwind "
+            + "memory(read) nosync speculatable willreturn mustprogress {\n"
+            + "  %v = load i8, ptr %p, align 1\n"
+            + "  ret i8 %v\n}\n"
+            + "define i8 @entry(ptr %p) noinline {\n"
+            + "  %a = call i8 @read_argmem(ptr %p)\n"
+            + "  %b = call i8 @read_inacc()\n"
+            + "  %c = call i8 @read_mixed()\n"
+            + "  %d = add i8 %a, %b\n"
+            + "  %e = add i8 %d, %c\n"
+            + "  ret i8 %e\n}\n"
+        )
+        output, summary, dis = self._run_checked("inside_attrs", "compress-cold-rodata", ir)
+        self.assertEqual(1, summary["chunks"], summary)
+        fns = self.CLI._parse_functions(dis)
+        for name in (
+            "read_cold",
+            "read_argmem",
+            "read_inacc",
+            "read_mixed",
+            "mid_untainted_noalias",
+            "invoke_caller",
+            "tail_caller",
+        ):
+            self.assertEqual([], self.CLI._forbidden_attrs_in(fns[name][1]), (name, fns[name][1]))
+        self.assertIn("nounwind", fns["read_cold"][1])
+        self.assertIn("minsize", fns["read_cold"][1])
+        self.assertNotRegex(fns["read_cold"][0][0], r"\bnoalias\b")
+        self.assertRegex(fns["mid_untainted_noalias"][0][0], r"\bnoalias\b")
+        for caller, callee in (("mid_untainted_noalias", "alias_h2"), ("invoke_caller", "alias_h2")):
+            sites = self.CLI._callsite_attrs(dis, fns[caller][2], callee)
+            self.assertTrue(sites, (caller, callee))
+            for attrs in sites:
+                self.assertEqual([], self.CLI._forbidden_attrs_in(attrs), (caller, callee, attrs))
+        self.assertNotRegex(fns["invoke_caller"][2], r"@alias_h2\(ptr[^)]*\bnoalias\b")
+        self.assertIn("musttail call", fns["tail_caller"][2])
+        for attr in (*self.CLI.PURE_ATTRS, "speculatable"):
+            self.assertIn(attr, fns["unrelated_pure"][1])
+        self.assertRegex(fns["unrelated_pure"][0][0], r"\bnoalias\b")
+
+        opt_dis = self._opt_dis(output, "default<O2>,ipsccp,always-inline,attributor,verify", "opt")
+        opt_fns = self.CLI._parse_functions(opt_dis)
+        body = opt_fns["read_inacc"][2]
+        self.assertLess(body.index("pgso.ensure_cold_rodata.0"), body.index("load i8"))
+        asm = subprocess.check_output(
+            [str(LLVM_BIN / "llc"), "-O=2", "-mtriple=arm64-apple-darwin", str(output), "-o", "-"],
+            text=True,
+        )
+        self.assertIn("_read_cold:", asm)
+
+    def test_compress_cold_rodata_metadata_escapes_and_multihop_out_param(self) -> None:
+        base_ir = (
+            self.CLI.INFLATE_RO_STUB
+            + self.CLI.META_DECLS
+            + self.CLI._cold_cstr("s_esc", "escape_taint_payload")
+            + "@ptr_table = internal global ptr null, align 8\n"
+            + "define internal void @leaf_out(ptr %out) cold minsize noinline {\n"
+            + "  store ptr @s_esc, ptr %out, align 8\n"
+            + "  ret void\n}\n"
+            + "define internal void @mid_out(ptr %out2) noinline {\n"
+            + "  call void @leaf_out(ptr %out2)\n"
+            + "  ret void\n}\n"
+            + "define i8 @top_out() noinline {\n"
+            + "  %slot = alloca ptr, align 8\n"
+            + "  call void @mid_out(ptr %slot)\n"
+            + "  %p = load ptr, ptr %slot, align 8\n"
+            + "  %v = load i8, ptr %p, align 1, !invariant.load !0, !tbaa !1\n"
+            + "  ret i8 %v\n}\n"
+            + "define i8 @expr_paths(i1 %c, ptr %other, ptr %dst) cold minsize noinline {\n"
+            + "entry:\n"
+            + "  %g = getelementptr i8, ptr @s_esc, i64 2\n"
+            + "  %sel = select i1 %c, ptr %g, ptr %other\n"
+            + "  br i1 %c, label %t, label %f\n"
+            + "t:\n  br label %join\n"
+            + "f:\n  br label %join\n"
+            + "join:\n"
+            + "  %ph = phi ptr [ %sel, %t ], [ %other, %f ]\n"
+            + "  %iv = ptrtoint ptr %ph to i64\n"
+            + "  %ip = inttoptr i64 %iv to ptr\n"
+            + "  %agg = insertvalue { ptr, i64 } poison, ptr %ip, 0\n"
+            + "  %ex = extractvalue { ptr, i64 } %agg, 0\n"
+            + "  %sp = alloca ptr, align 8\n"
+            + "  store ptr %ex, ptr %sp, align 8\n"
+            + "  %re = load ptr, ptr %sp, align 8\n"
+            + "  store ptr %re, ptr @ptr_table, align 8\n"
+            + "  %gv = load ptr, ptr @ptr_table, align 8\n"
+            + "  %orphan = call ptr @llvm.invariant.start.p0(i64 4, ptr %gv)\n"
+            + "  %tok = call ptr @llvm.invariant.start.p0(i64 4, ptr %ex)\n"
+            + "  %v1 = load i8, ptr %gv, align 1, !invariant.load !0, !tbaa !1\n"
+            + "  %v2 = load i8, ptr %ex, align 1, !tbaa !2\n"
+            + "  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %gv, i64 4, i1 false), !tbaa.struct !7, !noalias !6, !alias.scope !5\n"
+            + "  call void @llvm.invariant.end.p0(ptr %tok, i64 4, ptr %ex)\n"
+            + "  %r = add i8 %v1, %v2\n"
+            + "  ret i8 %r\n}\n"
+            + "define i8 @unrelated_load(ptr %u) noinline {\n"
+            + "  %v = load i8, ptr %u, align 1, !invariant.load !0, !tbaa !1\n"
+            + "  ret i8 %v\n}\n"
+            + self.CLI.META_DEFS
+        )
+        _, summary, dis = self._run_checked("inside_meta_multihop", "compress-cold-rodata", base_ir)
+        self.assertEqual(1, summary["chunks"], summary)
+        fns = self.CLI._parse_functions(dis)
+        self.assertEqual([], self.CLI._forbidden_metadata_in_body(dis, fns["top_out"][2]))
+        self.assertEqual([], self.CLI._forbidden_metadata_in_body(dis, fns["expr_paths"][2]))
+        self.assertIn("!tbaa !", fns["expr_paths"][2])
+        self.assertIn("!invariant.load", fns["unrelated_load"][2])
+
+        for tag, extra in (
+            (
+                "reloaded_out",
+                "define internal void @leaf_r(ptr %o) cold minsize noinline {\n"
+                "  store ptr @s_h, ptr %o, align 8\n  ret void\n}\n"
+                "define void @caller_r(ptr %pp) noinline {\n"
+                "  %o = load ptr, ptr %pp, align 8\n"
+                "  call void @leaf_r(ptr %o)\n  ret void\n}\n",
+            ),
+            (
+                "addr_taken_ret",
+                "@g_fp = global ptr @get_h, align 8\n"
+                "define internal ptr @get_h() cold minsize noinline {\n  ret ptr @s_h\n}\n",
+            ),
+            (
+                "heap_store",
+                "define void @store_h(ptr %heap) cold minsize noinline {\n"
+                "  store ptr @s_h, ptr %heap, align 8\n  ret void\n}\n",
+            ),
+        ):
+            with self.subTest(tag):
+                esc_ir = (
+                    self.CLI.INFLATE_RO_STUB
+                    + self.CLI._cold_cstr("s_h", f"heap_{tag}_payload")
+                    + extra
+                    + "define i8 @other_reader(ptr %p) noinline {\n"
+                    + "  %v1 = load i8, ptr %p, align 1, !invariant.load !0, !tbaa !1\n"
+                    + "  %v2 = load i8, ptr %p, align 1, !tbaa !2\n"
+                    + "  %r = add i8 %v1, %v2\n  ret i8 %r\n}\n"
+                    + self.CLI.META_DEFS
+                )
+                _, esc_summary, esc_dis = self._run_checked(f"inside_{tag}", "compress-cold-rodata", esc_ir)
+                self.assertEqual(1, esc_summary["chunks"], esc_summary)
+                esc_fns = self.CLI._parse_functions(esc_dis)
+                self.assertEqual([], self.CLI._forbidden_metadata_in_body(esc_dis, esc_fns["other_reader"][2]))
+                self.assertIn("!tbaa !", esc_fns["other_reader"][2])
+
+        ind_ir = (
+            self.CLI.INFLATE_RO_STUB
+            + self.CLI._cold_cstr("s_ind", "indirect_call_payload")
+            + "@cb_slot = global ptr @cb, align 8\n"
+            + "define internal i8 @cb(ptr %p) noinline {\n"
+            + "  %v = load i8, ptr %p, align 1, !invariant.load !0, !tbaa !1\n"
+            + "  ret i8 %v\n}\n"
+            + "define i8 @dispatch_ind(ptr %fp) cold minsize noinline {\n"
+            + "  %v = call i8 %fp(ptr @s_ind)\n"
+            + "  ret i8 %v\n}\n"
+            + "define i8 @keep_meta(ptr %u) noinline {\n"
+            + "  %v = load i8, ptr %u, align 1, !invariant.load !0\n"
+            + "  ret i8 %v\n}\n"
+            + self.CLI.META_DEFS
+        )
+        _, _, ind_dis = self._run_checked("inside_ind", "compress-cold-rodata", ind_ir)
+        ind_fns = self.CLI._parse_functions(ind_dis)
+        self.assertEqual([], self.CLI._forbidden_metadata_in_body(ind_dis, ind_fns["cb"][2]))
+        self.assertIn("!invariant.load", ind_fns["keep_meta"][2])
+
+    def test_compact_error_names_compressed_vs_uncompressed_spill_and_select(self) -> None:
+        body = (
+            self.CLI.META_DECLS
+            + self.CLI._error_names_table(24)
+            + "define internal i8 @read_entry(ptr %entry) noinline {\n"
+            + "  %p = load ptr, ptr %entry, align 8\n"
+            + "  %tok = call ptr @llvm.invariant.start.p0(i64 4, ptr %p)\n"
+            + "  %v = load i8, ptr %p, align 1, !invariant.load !0, !tbaa !1, !invariant.group !0, !alias.scope !5, !noalias !6\n"
+            + "  call void @llvm.invariant.end.p0(ptr %tok, i64 4, ptr %p)\n"
+            + "  ret i8 %v\n}\n"
+            + "define internal i8 @use_spill(i64 %e) noinline memory(read) nosync willreturn mustprogress {\n"
+            + "  %slot = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+            + "  %v = call i8 @read_entry(ptr %slot)\n"
+            + "  ret i8 %v\n}\n"
+            + "@alias_spill = dso_local alias i8 (i64), ptr @use_spill\n"
+            + "define i8 @call_alias(i64 %e) noinline memory(read) nosync willreturn mustprogress {\n"
+            + "  %v = call i8 @alias_spill(i64 %e)\n"
+            + "  ret i8 %v\n}\n"
+            + "define i8 @use_select(i1 %c, i64 %e, ptr %fallback) noinline memory(read) nosync willreturn mustprogress {\n"
+            + "  %slot = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+            + "  %pick = select i1 %c, ptr %slot, ptr %fallback\n"
+            + "  %p = load ptr, ptr %pick, align 8\n"
+            + "  %v = load i8, ptr %p, align 1, !invariant.load !0, !tbaa !1\n"
+            + "  ret i8 %v\n}\n"
+            + "define i8 @unrelated_pure(ptr %p) noinline memory(read) nosync willreturn mustprogress {\n"
+            + "  %v = load i8, ptr %p, align 1, !invariant.load !0\n"
+            + "  ret i8 %v\n}\n"
+            + self.CLI.META_DEFS
+        )
+        comp_bc, comp_sum, comp_dis = self._run_checked(
+            "inside_err_comp", "compact-error-names", self.CLI.INFLATE_ERR_STUB + body
+        )
+        self.assertTrue(comp_sum.get("compressed"), comp_sum)
+        comp_fns = self.CLI._parse_functions(comp_dis)
+        for name in ("use_spill", "call_alias", "use_select"):
+            self.assertEqual([], self.CLI._forbidden_attrs_in(comp_fns[name][1]), name)
+        for name in ("read_entry", "use_select"):
+            self.assertEqual([], self.CLI._forbidden_metadata_in_body(comp_dis, comp_fns[name][2]), name)
+        for attr in self.CLI.PURE_ATTRS:
+            self.assertIn(attr, comp_fns["unrelated_pure"][1])
+        self.assertIn("!invariant.load", comp_fns["unrelated_pure"][2])
+        self._opt_dis(comp_bc, "default<O2>,verify", "o2")
+
+        _, plain_sum, plain_dis = self._run_checked("inside_err_plain", "compact-error-names", body)
+        self.assertFalse(plain_sum.get("compressed", False), plain_sum)
+        plain_fns = self.CLI._parse_functions(plain_dis)
+        for name in ("use_spill", "call_alias", "use_select"):
+            for attr in self.CLI.PURE_ATTRS:
+                self.assertIn(attr, plain_fns[name][1], name)
+        self.assertIn("!invariant.load", plain_fns["read_entry"][2])
+
+    def test_debug_trace_sink_split_strips_caller_attrs_and_preserves_readonly_and_raw(self) -> None:
+        ir = self.CLI._split_sink_ir(self.CLI, with_metadata=True)
+        ir = ir.replace("ptr noalias %t", "ptr noalias readonly %t")
+        ir = ir.replace(
+            "define internal void @on_sig(i32 %sig) {",
+            "define internal void @on_sig(i32 %sig) memory(read) nosync willreturn mustprogress {",
+        )
+        ir = ir.replace(
+            "define void @normal_caller() {",
+            "define void @normal_caller() memory(read) nosync speculatable willreturn mustprogress {",
+        )
+        output, summary, dis = self._run_checked("inside_sink_split", "compress-cold-rodata", ir)
+        self.assertEqual(2, summary["items"], summary)
+        fns = self.CLI._parse_functions(dis)
+        for name in (
+            "core.shared.debug_trace.emitPackedLogWords.pgso_dispatch",
+            "core.shared.debug_trace.emitPackedLog4.pgso_impl",
+            "core.shared.debug_trace.emitPackedLog4",
+            "core.shared.debug_trace.emitPackedLog0",
+            "normal_caller",
+        ):
+            self.assertEqual([], self.CLI._forbidden_attrs_in(fns[name][1]), (name, fns[name][1]))
+        for name in (
+            "core.shared.debug_trace.emitPackedLogWords.pgso_dispatch",
+            "core.shared.debug_trace.emitPackedLog4.pgso_impl",
+            "core.shared.debug_trace.emitPackedLog4",
+            "core.shared.debug_trace.emitPackedLog0",
+        ):
+            self.assertNotRegex(fns[name][0][0], r"\bnoalias\b", name)
+            self.assertRegex(fns[name][0][0], r"\breadonly\b", name)
+        raw_name = "core.shared.debug_trace.emitPackedLog4.pgso_raw"
+        self.assertRegex(fns[raw_name][0][0], r"\bnoalias\b", fns[raw_name][0])
+        for attr in self.CLI.PURE_ATTRS:
+            self.assertIn(attr, fns["on_sig"][1])
+        self.assertEqual(
+            [],
+            self.CLI._forbidden_metadata_in_body(dis, fns["core.shared.debug_trace.emitPackedLogWords"][2]),
+        )
+        self._opt_dis(output, "default<O2>,verify", "o2")
+
+    def test_strip_inflate_side_effects_direct_helper(self) -> None:
+        from scripts.pgso import ir_size
+
+        ir = (
+            self.CLI.META_DEFS
+            + "@buf = internal global [8 x i8] zeroinitializer, align 1\n"
+            + "declare i32 @__gxx_personality_v0(...)\n"
+            + "define void @seeded_ext(ptr noalias %p) noinline memory(read) nosync speculatable willreturn mustprogress {\n"
+            + "  %v = load i8, ptr %p, align 1\n  ret void\n}\n"
+            + "define void @caller_inv(ptr %p) noinline memory(read) nosync speculatable willreturn mustprogress "
+            + "personality ptr @__gxx_personality_v0 {\n"
+            + "entry:\n"
+            + "  invoke void @seeded_ext(ptr noalias %p) memory(read) nosync willreturn mustprogress\n"
+            + "    to label %ok unwind label %lpad\n"
+            + "ok:\n  ret void\n"
+            + "lpad:\n  %lp = landingpad { ptr, i32 } cleanup\n  ret void\n}\n"
+            + "define void @skipped_raw(ptr noalias %p) noinline memory(read) nosync willreturn mustprogress {\n"
+            + "  call void @seeded_ext(ptr noalias %p) memory(read) nosync willreturn mustprogress\n"
+            + "  ret void\n}\n"
+            + "define i8 @ignored_helper() noinline {\n"
+            + "  %v = load i8, ptr @buf, align 1, !invariant.load !0\n"
+            + "  ret i8 %v\n}\n"
+        )
+        src = self.assemble("inside_direct", ir)
+        out = self.root / "inside_direct.out.bc"
+        ll = ir_size.Llvm(LIBLLVM)
+        ctx, mod = ll.load(src)
+        seeded = ll.GetNamedFunction(mod, b"seeded_ext")
+        skipped = ll.GetNamedFunction(mod, b"skipped_raw")
+        ignored = ll.GetNamedFunction(mod, b"ignored_helper")
+        buf = ll.GetNamedGlobal(mod, b"buf")
+        ir_size._strip_inflate_side_effects(
+            ll, ctx, mod, [seeded], [buf], skip_fns=[skipped], ignore_values=[ignored]
+        )
+        ll.save(mod, out)
+        dis = self._dis_verified(out)
+        fns = self.CLI._parse_functions(dis)
+        self.assertEqual([], self.CLI._forbidden_attrs_in(fns["seeded_ext"][1]))
+        self.assertNotRegex(fns["seeded_ext"][0][0], r"\bnoalias\b")
+        self.assertEqual([], self.CLI._forbidden_attrs_in(fns["caller_inv"][1]))
+        sites = self.CLI._callsite_attrs(dis, fns["caller_inv"][2], "seeded_ext")
+        self.assertTrue(sites)
+        self.assertEqual([], self.CLI._forbidden_attrs_in(sites[0]))
+        self.assertNotRegex(fns["caller_inv"][2], r"@seeded_ext\(ptr[^)]*\bnoalias\b")
+        for attr in self.CLI.PURE_ATTRS:
+            self.assertIn(attr, fns["skipped_raw"][1])
+        self.assertRegex(fns["skipped_raw"][0][0], r"\bnoalias\b")
+        self.assertIn("!invariant.load", fns["ignored_helper"][2])
+
+    def test_compress_cold_rodata_strips_callsite_speculatable(self) -> None:
+        ir = (
+            self.CLI.INFLATE_RO_STUB
+            + self.CLI._cold_cstr("s_spec", "callsite_spec_payload")
+            + "declare i32 @__gxx_personality_v0(...)\n"
+            + "define internal i8 @read_spec() cold minsize noinline speculatable "
+            + "memory(read) nosync willreturn mustprogress {\n"
+            + "  %v = load i8, ptr @s_spec, align 1\n"
+            + "  ret i8 %v\n}\n"
+            + "define i8 @call_spec() noinline speculatable memory(read) nosync willreturn mustprogress {\n"
+            + "  %v = call i8 @read_spec() speculatable memory(read) nosync willreturn mustprogress\n"
+            + "  ret i8 %v\n}\n"
+            + "define i8 @invoke_spec() noinline speculatable memory(read) nosync willreturn mustprogress "
+            + "personality ptr @__gxx_personality_v0 {\n"
+            + "entry:\n"
+            + "  %v = invoke i8 @read_spec() speculatable memory(read) nosync willreturn mustprogress\n"
+            + "    to label %ok unwind label %lpad\n"
+            + "ok:\n  ret i8 %v\n"
+            + "lpad:\n  %lp = landingpad { ptr, i32 } cleanup\n  ret i8 0\n}\n"
+        )
+        _, summary, dis = self._run_checked("inside_cs_spec", "compress-cold-rodata", ir)
+        self.assertEqual(1, summary["chunks"], summary)
+        fns = self.CLI._parse_functions(dis)
+        for name in ("read_spec", "call_spec", "invoke_spec"):
+            self.assertEqual([], self.CLI._forbidden_attrs_in(fns[name][1]), (name, fns[name][1]))
+        for caller in ("call_spec", "invoke_spec"):
+            sites = self.CLI._callsite_attrs(dis, fns[caller][2], "read_spec")
+            self.assertTrue(sites, caller)
+            for attrs in sites:
+                self.assertEqual([], self.CLI._forbidden_attrs_in(attrs), (caller, attrs))
+
+    def test_compress_cold_rodata_strips_callsite_alias_metadata(self) -> None:
+        ir = (
+            self.CLI.INFLATE_RO_STUB
+            + self.CLI._cold_cstr("s_alias", "callsite_alias_payload")
+            + "define internal i8 @touch_cold() cold minsize noinline {\n"
+            + "  %v = load i8, ptr @s_alias, align 1\n"
+            + "  ret i8 %v\n}\n"
+            + "define internal i8 @helper(ptr %p) noinline memory(read) willreturn nounwind {\n"
+            + "  %v = load i8, ptr %p, align 1\n"
+            + "  ret i8 %v\n}\n"
+            + "define i8 @caller(ptr %p) noinline {\n"
+            + "  %a = call i8 @helper(ptr %p), !alias.scope !5, !noalias !6\n"
+            + "  %t = call i8 @touch_cold(), !noalias !5, !alias.scope !6, !tbaa !1, !tbaa.struct !7\n"
+            + "  %b = call i8 @helper(ptr %p), !alias.scope !5, !noalias !6\n"
+            + "  %r = add i8 %a, %b\n"
+            + "  ret i8 %r\n}\n"
+            + self.CLI.META_DEFS
+        )
+        output, summary, dis = self._run_checked("inside_cs_alias", "compress-cold-rodata", ir)
+        self.assertEqual(1, summary["chunks"], summary)
+        caller_body = self.CLI._parse_functions(dis)["caller"][2]
+        touch_lines = [line for line in caller_body.splitlines() if "@touch_cold(" in line]
+        self.assertEqual(1, len(touch_lines), caller_body)
+        self.assertEqual([], self.CLI._forbidden_metadata_in_body(dis, touch_lines[0]), touch_lines[0])
+        opt_dis = self._opt_dis(output, "default<O2>", "o2")
+        opt_caller = self.CLI._parse_functions(opt_dis)["caller"][2]
+        self.assertEqual(2, len(re.findall(r"\bcall\b[^\n]*@helper\(", opt_caller)), opt_caller)
+
+    def test_compress_cold_rodata_memcpy_ptr_bearing_and_tbaa(self) -> None:
+        sret_ir = (
+            self.CLI.INFLATE_RO_STUB
+            + self.CLI.META_DECLS
+            + self.CLI._cold_cstr("s_mc", "memcpy_sret_payload")
+            + "define internal void @make_slice(ptr sret({ ptr, i64 }) align 8 %out) cold minsize noinline {\n"
+            + "  %tmp = alloca { ptr, i64 }, align 8\n"
+            + "  store ptr @s_mc, ptr %tmp, align 8\n"
+            + "  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %out, ptr align 8 %tmp, i64 16, i1 false), !tbaa !1\n"
+            + "  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %out, ptr align 8 %tmp, i64 16, i1 false), !tbaa !2\n"
+            + "  ret void\n}\n"
+            + "define i8 @read_sret() noinline {\n"
+            + "  %slot = alloca { ptr, i64 }, align 8\n"
+            + "  call void @make_slice(ptr sret({ ptr, i64 }) align 8 %slot)\n"
+            + "  %p = load ptr, ptr %slot, align 8\n"
+            + "  %v = load i8, ptr %p, align 1, !invariant.load !0, !tbaa !1\n"
+            + "  ret i8 %v\n}\n"
+            + "define i8 @unrelated_load(ptr %u) noinline {\n"
+            + "  %v = load i8, ptr %u, align 1, !invariant.load !0\n"
+            + "  ret i8 %v\n}\n"
+            + self.CLI.META_DEFS
+        )
+        _, summary, dis = self._run_checked("inside_mc_sret", "compress-cold-rodata", sret_ir)
+        self.assertEqual(1, summary["chunks"], summary)
+        fns = self.CLI._parse_functions(dis)
+        self.assertEqual([], self.CLI._forbidden_metadata_in_body(dis, fns["make_slice"][2]))
+        self.assertIn("!tbaa !", fns["make_slice"][2])
+        self.assertEqual([], self.CLI._forbidden_metadata_in_body(dis, fns["read_sret"][2]))
+        self.assertIn("!invariant.load", fns["unrelated_load"][2])
+
+        heap_ir = (
+            self.CLI.INFLATE_RO_STUB
+            + self.CLI.META_DECLS
+            + self.CLI._cold_cstr("s_mc", "memcpy_heap_payload")
+            + "define void @copy_to_heap(ptr %heap) cold minsize noinline {\n"
+            + "  %tmp = alloca ptr, align 8\n"
+            + "  store ptr @s_mc, ptr %tmp, align 8\n"
+            + "  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %heap, ptr align 8 %tmp, i64 8, i1 false), !tbaa !1\n"
+            + "  ret void\n}\n"
+            + "define i8 @other_reader(ptr %p) noinline {\n"
+            + "  %v = load i8, ptr %p, align 1, !invariant.load !0, !tbaa !1\n"
+            + "  ret i8 %v\n}\n"
+            + self.CLI.META_DEFS
+        )
+        _, heap_sum, heap_dis = self._run_checked("inside_mc_heap", "compress-cold-rodata", heap_ir)
+        self.assertEqual(1, heap_sum["chunks"], heap_sum)
+        heap_fns = self.CLI._parse_functions(heap_dis)
+        self.assertEqual([], self.CLI._forbidden_metadata_in_body(heap_dis, heap_fns["copy_to_heap"][2]))
+        self.assertEqual([], self.CLI._forbidden_metadata_in_body(heap_dis, heap_fns["other_reader"][2]))
+
+        tbl_ir = (
+            self.CLI.INFLATE_RO_STUB
+            + self.CLI.META_DECLS
+            + self.CLI._cold_cstr("s_mc", "memcpy_tbl_payload")
+            + "@tbl = internal constant { ptr, i64 } { ptr @s_mc, i64 16 }, align 8\n"
+            + "define void @copy_tbl(ptr %heap) cold minsize noinline {\n"
+            + "  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %heap, ptr align 8 @tbl, i64 16, i1 false), !tbaa !1\n"
+            + "  ret void\n}\n"
+            + "define i8 @other_reader(ptr %p) noinline {\n"
+            + "  %v = load i8, ptr %p, align 1, !invariant.load !0, !tbaa !1\n"
+            + "  ret i8 %v\n}\n"
+            + self.CLI.META_DEFS
+        )
+        _, tbl_sum, tbl_dis = self._run_checked("inside_mc_tbl", "compress-cold-rodata", tbl_ir)
+        self.assertEqual(1, tbl_sum["chunks"], tbl_sum)
+        tbl_fns = self.CLI._parse_functions(tbl_dis)
+        self.assertEqual([], self.CLI._forbidden_metadata_in_body(tbl_dis, tbl_fns["copy_tbl"][2]))
+        self.assertEqual([], self.CLI._forbidden_metadata_in_body(tbl_dis, tbl_fns["other_reader"][2]))
+
+    def test_compress_cold_rodata_external_return_escapes(self) -> None:
+        for linkage, expect_escape in (("", True), ("internal ", False)):
+            with self.subTest(linkage=linkage or "external"):
+                ir = (
+                    self.CLI.INFLATE_RO_STUB
+                    + self.CLI._cold_cstr("s_ret", f"ret_{linkage.strip() or 'ext'}_payload")
+                    + f"define {linkage}ptr @get_ptr() cold minsize noinline {{\n"
+                    + "  ret ptr @s_ret\n}\n"
+                    + "define i8 @keep_live() noinline {\n"
+                    + "  %p = call ptr @get_ptr()\n"
+                    + "  %v = load i8, ptr %p, align 1\n"
+                    + "  ret i8 %v\n}\n"
+                    + "define i8 @other_reader(ptr %p) noinline {\n"
+                    + "  %v = load i8, ptr %p, align 1, !invariant.load !0, !tbaa !1\n"
+                    + "  ret i8 %v\n}\n"
+                    + self.CLI.META_DEFS
+                )
+                _, summary, dis = self._run_checked(
+                    f"inside_ret_{linkage.strip() or 'ext'}", "compress-cold-rodata", ir
+                )
+                self.assertEqual(1, summary["chunks"], summary)
+                body = self.CLI._parse_functions(dis)["other_reader"][2]
+                if expect_escape:
+                    self.assertEqual([], self.CLI._forbidden_metadata_in_body(dis, body))
+                else:
+                    self.assertIn("!invariant.load", body)
+
+
+class _FakeStripLlvm:
+    """Minimal in-memory LLVM-C double using integer handles for unconditional fuzzing."""
+
+    def __init__(self, attr_kinds: dict[str, int]) -> None:
+        self._next = 1
+        self.attr_kinds = dict(attr_kinds)
+        self.md_kinds: dict[str, int] = {}
+        self.mdnodes: dict[int, list[int | None]] = {}
+        self.mdstrings: set[int] = set()
+        self.const_ints: dict[int, int] = {}
+        self.types: dict[int, int] = {}
+        self.val_type: dict[int, int] = {}
+        self.names: dict[int, str] = {}
+        self.tag: dict[int, str] = {}
+        self.linkage: dict[int, int] = {}
+        self.is_decl: set[int] = set()
+        self.functions: list[int] = []
+        self.params: dict[int, list[int]] = {}
+        self.blocks: dict[int, list[int]] = {}
+        self.block_parent: dict[int, int] = {}
+        self.insts: dict[int, list[int]] = {}
+        self.inst_parent: dict[int, int] = {}
+        self.opcode: dict[int, int] = {}
+        self.operands: dict[int, list[int]] = {}
+        self.called: dict[int, int] = {}
+        self.num_args: dict[int, int] = {}
+        self.alias_target: dict[int, int] = {}
+        self.users: dict[int, list[int]] = {}
+        self.md: dict[int, dict[int, int]] = {}
+        self.fn_attrs: dict[int, set[tuple[int, int]]] = {}
+        self.cs_attrs: dict[int, set[tuple[int, int]]] = {}
+        self.removed_fn: list[tuple[int, int, int]] = []
+        self.removed_cs: list[tuple[int, int, int]] = []
+        self.erased: list[int] = []
+        self.erased_set: set[int] = set()
+        self.rauw_log: list[tuple[int, int]] = []
+
+    def _id(self) -> int:
+        vid = self._next
+        self._next += 1
+        return vid
+
+    def mk_type(self, kind: int) -> int:
+        tid = self._id()
+        self.types[tid] = kind
+        return tid
+
+    def mk_const_int(self, val: int, ty: int) -> int:
+        vid = self._id()
+        self.tag[vid] = "cint"
+        self.val_type[vid] = ty
+        self.const_ints[vid] = val
+        self.users[vid] = []
+        return vid
+
+    def mk_mdstring(self) -> int:
+        mid = self._id()
+        self.mdstrings.add(mid)
+        return mid
+
+    def mk_mdnode(self, ops: list[int | None]) -> int:
+        mid = self._id()
+        self.mdnodes[mid] = list(ops)
+        return mid
+
+    def add_use(self, val: int, user: int) -> None:
+        self.users.setdefault(val, []).append(user)
+
+    def mk_global(self, name: str, ty: int, linkage: int) -> int:
+        gid = self._id()
+        self.tag[gid] = "global"
+        self.names[gid] = name
+        self.val_type[gid] = ty
+        self.linkage[gid] = linkage
+        self.users[gid] = []
+        return gid
+
+    def mk_alias(self, name: str, target: int, ty: int) -> int:
+        aid = self._id()
+        self.tag[aid] = "alias"
+        self.names[aid] = name
+        self.alias_target[aid] = target
+        self.val_type[aid] = ty
+        self.users[aid] = []
+        if target:
+            self.add_use(target, aid)
+        return aid
+
+    def mk_cexpr(self, op: int, ops: list[int], ty: int) -> int:
+        cid = self._id()
+        self.tag[cid] = "cexpr"
+        self.opcode[cid] = op
+        self.operands[cid] = list(ops)
+        self.val_type[cid] = ty
+        self.users[cid] = []
+        for o in ops:
+            self.add_use(o, cid)
+        return cid
+
+    def mk_fn(self, name: str, param_tys: list[int], fn_ty: int, decl: bool = False) -> int:
+        fid = self._id()
+        self.tag[fid] = "fn"
+        self.names[fid] = name
+        self.val_type[fid] = fn_ty
+        self.functions.append(fid)
+        self.users[fid] = []
+        self.fn_attrs[fid] = set()
+        if decl:
+            self.is_decl.add(fid)
+        self.params[fid] = []
+        for pty in param_tys:
+            pid = self._id()
+            self.tag[pid] = "arg"
+            self.val_type[pid] = pty
+            self.users[pid] = []
+            self.params[fid].append(pid)
+        self.blocks[fid] = []
+        return fid
+
+    def mk_block(self, fn: int) -> int:
+        bid = self._id()
+        self.blocks[fn].append(bid)
+        self.block_parent[bid] = fn
+        self.insts[bid] = []
+        return bid
+
+    def mk_inst(self, bb: int, itag: str, ty: int, ops: list[int], *, op: int = 0, callee: int = 0, n_args: int | None = None) -> int:
+        iid = self._id()
+        self.tag[iid] = itag
+        self.val_type[iid] = ty
+        self.opcode[iid] = op
+        self.operands[iid] = list(ops)
+        self.inst_parent[iid] = bb
+        self.insts[bb].append(iid)
+        self.users[iid] = []
+        self.md[iid] = {}
+        self.cs_attrs[iid] = set()
+        if callee:
+            self.called[iid] = callee
+            self.num_args[iid] = len(ops) if n_args is None else n_args
+            self.add_use(callee, iid)
+        for o in ops:
+            if o:
+                self.add_use(o, iid)
+        return iid
+
+    def kind(self, name: str) -> int:
+        return self.attr_kinds.get(name, 0)
+
+    def name(self, val: int) -> str:
+        return self.names.get(val, "")
+
+    def GetMDKindIDInContext(self, ctx, raw: bytes, length: int) -> int:
+        key = raw[:length].decode()
+        if key not in self.md_kinds:
+            self.md_kinds[key] = len(self.md_kinds) + 1
+        return self.md_kinds[key]
+
+    def GetMetadata(self, inst: int, kind: int):
+        return self.md.get(inst, {}).get(kind)
+
+    def SetMetadata(self, inst: int, kind: int, val) -> None:
+        if val is None:
+            self.md.setdefault(inst, {}).pop(kind, None)
+        else:
+            self.md.setdefault(inst, {})[kind] = val
+
+    def GetMDNodeNumOperands(self, md: int) -> int:
+        return len(self.mdnodes[md])
+
+    def GetMDNodeOperands(self, md: int, out) -> None:
+        for i, op in enumerate(self.mdnodes[md]):
+            out[i] = op
+
+    def IsAMDString(self, val) -> bool:
+        return val in self.mdstrings
+
+    def IsAConstantInt(self, val) -> bool:
+        return val in self.const_ints
+
+    def ConstZExt(self, val: int) -> int:
+        return self.const_ints[val]
+
+    def FirstFunction(self, mod):
+        return self.functions[0] if self.functions else None
+
+    def NextFunction(self, fn: int):
+        idx = self.functions.index(fn) + 1
+        return self.functions[idx] if idx < len(self.functions) else None
+
+    def IsDeclaration(self, fn: int) -> bool:
+        return fn in self.is_decl
+
+    def GetLinkage(self, val: int) -> int:
+        return self.linkage.get(val, 0)
+
+    def FirstBlock(self, fn: int):
+        bs = self.blocks.get(fn, ())
+        return bs[0] if bs else None
+
+    def NextBlock(self, bb: int):
+        bs = self.blocks[self.block_parent[bb]]
+        idx = bs.index(bb) + 1
+        return bs[idx] if idx < len(bs) else None
+
+    def FirstInstruction(self, bb: int):
+        ins = self.insts[bb]
+        return ins[0] if ins else None
+
+    def NextInstruction(self, inst: int):
+        ins = self.insts[self.inst_parent[inst]]
+        idx = ins.index(inst) + 1
+        return ins[idx] if idx < len(ins) else None
+
+    def InstParent(self, inst: int) -> int:
+        return self.inst_parent[inst]
+
+    def BlockParent(self, bb: int) -> int:
+        return self.block_parent[bb]
+
+    def _active_users(self, val: int) -> list[int]:
+        return [u for u in self.users.get(val, ()) if u not in self.erased_set]
+
+    def FirstUse(self, val: int):
+        us = self._active_users(val)
+        return (us, 0) if us else None
+
+    def NextUse(self, use):
+        us, idx = use
+        return (us, idx + 1) if idx + 1 < len(us) else None
+
+    def GetUser(self, use) -> int:
+        return use[0][use[1]]
+
+    def IsAFunction(self, v) -> bool:
+        return self.tag.get(v) == "fn"
+
+    def IsAGlobalVariable(self, v) -> bool:
+        return self.tag.get(v) == "global"
+
+    def IsAGlobalAlias(self, v) -> bool:
+        return self.tag.get(v) == "alias"
+
+    def AliasTarget(self, v: int) -> int:
+        return self.alias_target[v]
+
+    def IsAConstantExpr(self, v) -> bool:
+        return self.tag.get(v) == "cexpr"
+
+    def IsConstant(self, v) -> bool:
+        return self.tag.get(v) in ("global", "alias", "cexpr", "cint", "fn")
+
+    def ConstOpcode(self, v: int) -> int:
+        return self.opcode.get(v, 0)
+
+    def IsAInstruction(self, v) -> bool:
+        return v in self.inst_parent
+
+    def IsALoadInst(self, v) -> bool:
+        return self.tag.get(v) == "load"
+
+    def IsAStoreInst(self, v) -> bool:
+        return self.tag.get(v) == "store"
+
+    def IsAGEPInst(self, v) -> bool:
+        return self.tag.get(v) == "gep"
+
+    def IsAPHINode(self, v) -> bool:
+        return self.tag.get(v) == "phi"
+
+    def IsASelectInst(self, v) -> bool:
+        return self.tag.get(v) == "select"
+
+    def IsAReturn(self, v) -> bool:
+        return self.tag.get(v) == "ret"
+
+    def IsACallInst(self, v) -> bool:
+        return self.tag.get(v) == "call"
+
+    def IsAInvoke(self, v) -> bool:
+        return self.tag.get(v) == "invoke"
+
+    def IsAAllocaInst(self, v) -> bool:
+        return self.tag.get(v) == "alloca"
+
+    def IsAArgument(self, v) -> bool:
+        return self.tag.get(v) == "arg"
+
+    def IsAInlineAsm(self, v) -> bool:
+        return self.tag.get(v) == "asm"
+
+    def InstOpcode(self, v: int) -> int:
+        return self.opcode.get(v, 0)
+
+    def GetOperand(self, v: int, i: int) -> int:
+        return self.operands[v][i]
+
+    def NumOperands(self, v: int) -> int:
+        return len(self.operands[v])
+
+    def NumArgOperands(self, v: int) -> int:
+        return self.num_args[v]
+
+    def CalledValue(self, v: int) -> int:
+        return self.called[v]
+
+    def CountParams(self, fn: int) -> int:
+        return len(self.params[fn])
+
+    def GetParam(self, fn: int, i: int) -> int:
+        return self.params[fn][i]
+
+    def TypeOf(self, v: int) -> int:
+        return self.val_type[v]
+
+    def TypeKind(self, ty: int) -> int:
+        return self.types[ty]
+
+    def GetPoison(self, ty: int) -> int:
+        pid = self._id()
+        self.tag[pid] = "poison"
+        self.val_type[pid] = ty
+        self.users[pid] = []
+        return pid
+
+    def ReplaceAllUses(self, old: int, new: int) -> None:
+        if old in self.erased_set:
+            raise AssertionError(f"RAUW on erased {old}")
+        self.rauw_log.append((old, new))
+        for u in self._active_users(old):
+            self.operands[u] = [new if o == old else o for o in self.operands.get(u, ())]
+            self.add_use(new, u)
+        self.users[old] = []
+
+    def Erase(self, inst: int) -> None:
+        if inst in self.erased_set:
+            raise AssertionError(f"double erase {inst}")
+        if self._active_users(inst):
+            raise AssertionError(f"erase {inst} with live users {self._active_users(inst)}")
+        self.erased.append(inst)
+        self.erased_set.add(inst)
+        self.insts[self.inst_parent[inst]].remove(inst)
+
+    def RemoveEnumAttrAt(self, fn: int, index: int, kind: int) -> None:
+        if kind == 0:
+            raise AssertionError("RemoveEnumAttrAt called with kind 0")
+        self.removed_fn.append((fn, index, kind))
+        self.fn_attrs[fn].discard((index, kind))
+
+    def RemoveCallSiteEnumAttr(self, cs: int, index: int, kind: int) -> None:
+        if kind == 0:
+            raise AssertionError("RemoveCallSiteEnumAttr called with kind 0")
+        self.removed_cs.append((cs, index, kind))
+        self.cs_attrs[cs].discard((index, kind))
+
+
+class StripInflateSideEffectsFuzzTests(unittest.TestCase):
+    def test_randomized_strip_graphs_without_llvm(self) -> None:
+        from scripts.pgso import ir_size
+
+        rng = random.Random(0x5EED6502)
+        base_kinds = {
+            "memory": 95,
+            "readonly": 53,
+            "readnone": 52,
+            "writeonly": 81,
+            "nosync": 41,
+            "willreturn": 79,
+            "mustprogress": 20,
+            "speculatable": 70,
+            "noalias": 23,
+        }
+        for trial in range(150):
+            kinds = {k: (v if rng.random() > 0.1 else 0) for k, v in base_kinds.items()}
+            kinds["noalias"] = 23
+            kinds["speculatable"] = 70
+            ll = _FakeStripLlvm(kinds)
+            ty_ptr = ll.mk_type(ir_size.POINTER)
+            ty_i64 = ll.mk_type(ir_size.INTEGER)
+            ty_void = ll.mk_type(ir_size.VOID)
+            md_empty = ll.mk_mdnode([])
+            md_root = ll.mk_mdnode([ll.mk_mdstring()])
+            c0 = ll.mk_const_int(0, ty_i64)
+            c1 = ll.mk_const_int(1, ty_i64)
+            md_tbaa_const = ll.mk_mdnode([md_root, md_root, c0, c1])
+            md_tbaa_mut = ll.mk_mdnode([md_root, md_root, c0, c0])
+            md_inv = ll.GetMDKindIDInContext(0, b"invariant.load", 14)
+            md_tbaa = ll.GetMDKindIDInContext(0, b"tbaa", 4)
+            md_noalias = ll.GetMDKindIDInContext(0, b"noalias", 7)
+
+            inv_start_decl = ll.mk_fn("llvm.invariant.start.p0", [ty_i64, ty_ptr], ty_ptr, decl=True)
+            inv_end_decl = ll.mk_fn("llvm.invariant.end.p0", [ty_ptr, ty_i64, ty_ptr], ty_void, decl=True)
+            buf = ll.mk_global("pgso.buf", ty_ptr, ir_size.INTERNAL_LINKAGE)
+            other_glob = ll.mk_global("other.glob", ty_ptr, ir_size.INTERNAL_LINKAGE)
+
+            n_fns = rng.randint(4, 9)
+            fns: list[int] = []
+            bbs: dict[int, int] = {}
+            for i in range(n_fns):
+                ptys = [rng.choice((ty_ptr, ty_i64)) for _ in range(rng.randint(1, 3))]
+                fn = ll.mk_fn(f"f{i}", ptys, ty_ptr)
+                fns.append(fn)
+                bbs[fn] = ll.mk_block(fn)
+                for k in kinds.values():
+                    if k and k != 23:
+                        ll.fn_attrs[fn].add((ir_size.FUNCTION_INDEX, k))
+                for pi in range(len(ptys)):
+                    ll.fn_attrs[fn].add((1 + pi, 23))
+
+            # Optional alias chain and alias cycle.
+            aliases: list[tuple[int, int]] = []
+            for _ in range(rng.randint(0, 3)):
+                tgt = rng.choice(fns)
+                a1 = ll.mk_alias("a1", tgt, ty_ptr)
+                a2 = ll.mk_alias("a2", a1, ty_ptr)
+                aliases.append((a2, tgt))
+            cyc1 = ll.mk_alias("cyc1", 0, ty_ptr)
+            cyc2 = ll.mk_alias("cyc2", cyc1, ty_ptr)
+            ll.alias_target[cyc1] = cyc2
+
+            # Random direct/alias/bitcast/invoke edges + extra invoke sentinel operands.
+            sentinel = ll.mk_const_int(999, ty_i64)
+            call_edges: list[tuple[int, int, int]] = []
+            for caller in fns:
+                for _ in range(rng.randint(1, 2)):
+                    if aliases and rng.random() < 0.35:
+                        callee_ref, callee_fn = rng.choice(aliases)
+                    elif rng.random() < 0.2:
+                        callee_fn = rng.choice(fns)
+                        callee_ref = ll.mk_cexpr(41, [callee_fn], ty_ptr)
+                    else:
+                        callee_fn = rng.choice(fns)
+                        callee_ref = callee_fn
+                    is_inv = rng.random() < 0.4
+                    args = [other_glob if ll.TypeKind(ll.TypeOf(p)) == ir_size.POINTER else c0 for p in ll.params[callee_fn]]
+                    ops = args + ([sentinel, sentinel, callee_ref] if is_inv else [])
+                    cs = ll.mk_inst(
+                        bbs[caller],
+                        "invoke" if is_inv else "call",
+                        ty_ptr,
+                        ops,
+                        callee=callee_ref,
+                        n_args=len(args),
+                    )
+                    for k in kinds.values():
+                        if k and k != 23:
+                            ll.cs_attrs[cs].add((ir_size.FUNCTION_INDEX, k))
+                    for pi in range(len(args)):
+                        ll.cs_attrs[cs].add((1 + pi, 23))
+                    call_edges.append((caller, callee_fn, cs))
+                if rng.random() < 0.25:
+                    ll.mk_inst(bbs[caller], "call", ty_void, [], callee=cyc1, n_args=0)
+
+            # Seeded / skipped / ignored partitions.
+            skip_fns = set(rng.sample(fns, rng.randint(0, 1)))
+            seeded = {f for f in rng.sample(fns, rng.randint(1, 2)) if f not in skip_fns}
+            ignore_fns = set(rng.sample([f for f in fns if f not in seeded], rng.randint(0, 1)))
+            trunc_ce = ll.mk_cexpr(ir_size.TRUNC, [buf], ty_i64)
+            ll.mk_inst(bbs[fns[0]], "ret", ty_i64, [trunc_ce])
+
+            # Multi-hop out-param chain (top -> mid -> leaf) on dedicated functions.
+            f_top = ll.mk_fn("top", [], ty_void)
+            f_mid = ll.mk_fn("mid", [ty_ptr], ty_void)
+            f_leaf = ll.mk_fn("leaf", [ty_ptr], ty_void)
+            ll.linkage[f_mid] = ll.linkage[f_leaf] = ir_size.INTERNAL_LINKAGE
+            b_top, b_mid, b_leaf = ll.mk_block(f_top), ll.mk_block(f_mid), ll.mk_block(f_leaf)
+            alloca = ll.mk_inst(b_top, "alloca", ty_ptr, [])
+            ll.mk_inst(b_top, "call", ty_void, [alloca], callee=f_mid, n_args=1)
+            ll.mk_inst(b_mid, "call", ty_void, [ll.params[f_mid][0]], callee=f_leaf, n_args=1)
+            ll.mk_inst(b_leaf, "store", ty_void, [buf, ll.params[f_leaf][0]])
+            reloaded = ll.mk_inst(b_top, "load", ty_ptr, [alloca])
+            top_ld = ll.mk_inst(b_top, "load", ty_i64, [reloaded])
+            ll.md[top_ld] = {md_inv: md_empty, md_tbaa: md_tbaa_const, md_noalias: md_empty}
+            top_mut = ll.mk_inst(b_top, "load", ty_i64, [reloaded])
+            ll.md[top_mut] = {md_tbaa: md_tbaa_mut}
+
+            # Paired invariant.start/end plus an orphan start with a lingering user.
+            s_pair = ll.mk_inst(b_top, "call", ty_ptr, [c1, reloaded], callee=inv_start_decl, n_args=2)
+            e_pair = ll.mk_inst(b_top, "call", ty_void, [s_pair, c1, reloaded], callee=inv_end_decl, n_args=3)
+            s_orphan = ll.mk_inst(b_top, "call", ty_ptr, [c1, reloaded], callee=inv_start_decl, n_args=2)
+            ll.mk_inst(b_top, "gep", ty_ptr, [s_orphan, c0], op=ir_size.GET_ELEMENT_PTR)
+
+            # Optional recursive out-param cycle + escape via reloaded ptr or addr-taken ret.
+            expect_escape = False
+            mode = rng.choice(("none", "cycle", "load_escape", "addr_ret", "ext_ret", "ext_out"))
+            if mode == "cycle":
+                ll.mk_inst(b_mid, "call", ty_void, [ll.params[f_mid][0]], callee=f_mid, n_args=1)
+            elif mode == "ext_out":
+                ll.linkage[f_mid] = ir_size.EXTERNAL_LINKAGE
+                expect_escape = True
+            elif mode == "load_escape":
+                p_src = ll.mk_global("ext.ptr", ty_ptr, ir_size.EXTERNAL_LINKAGE)
+                p_ld = ll.mk_inst(b_top, "load", ty_ptr, [p_src])
+                ll.mk_inst(b_top, "call", ty_void, [p_ld], callee=f_mid, n_args=1)
+                expect_escape = True
+            elif mode == "addr_ret":
+                f_ret = ll.mk_fn("ret_buf", [], ty_ptr)
+                ll.linkage[f_ret] = ir_size.INTERNAL_LINKAGE
+                b_ret = ll.mk_block(f_ret)
+                ll.mk_inst(b_ret, "ret", ty_ptr, [buf])
+                holder = ll.mk_global("fp.holder", ty_ptr, ir_size.EXTERNAL_LINKAGE)
+                ll.add_use(f_ret, holder)
+                expect_escape = True
+            elif mode == "ext_ret":
+                f_ret = ll.mk_fn("ret_buf_ext", [], ty_ptr)
+                ll.linkage[f_ret] = ir_size.EXTERNAL_LINKAGE
+                b_ret = ll.mk_block(f_ret)
+                ll.mk_inst(b_ret, "ret", ty_ptr, [buf])
+                expect_escape = True
+
+            # Unrelated non-alloca load (stripped only on escape).
+            f_unrel = ll.mk_fn("unrel", [ty_ptr], ty_void)
+            b_unrel = ll.mk_block(f_unrel)
+            unrel_ld = ll.mk_inst(b_unrel, "load", ty_i64, [ll.params[f_unrel][0]])
+            ll.md[unrel_ld] = {md_inv: md_empty, md_tbaa: md_tbaa_const}
+
+            # Optional tainted pointer argument passed into one random fn.
+            tainted_arg_fn = rng.choice(fns)
+            ptr_idxs = [pi for pi, p in enumerate(ll.params[tainted_arg_fn]) if ll.TypeKind(ll.TypeOf(p)) == ir_size.POINTER]
+            tainted_pair: tuple[int, int] | None = None
+            if ptr_idxs:
+                tpi = rng.choice(ptr_idxs)
+                args = [buf if pi == tpi else (other_glob if ll.TypeKind(ll.TypeOf(p)) == ir_size.POINTER else c0) for pi, p in enumerate(ll.params[tainted_arg_fn])]
+                ll.mk_inst(b_top, "call", ty_ptr, args, callee=tainted_arg_fn, n_args=len(args))
+                tainted_pair = (tainted_arg_fn, tpi)
+
+            skip_before = {f: set(ll.fn_attrs[f]) for f in skip_fns}
+            skip_cs_before = {cs: set(ll.cs_attrs[cs]) for c, _, cs in call_edges if c in skip_fns}
+
+            ir_size._strip_inflate_side_effects(
+                ll, 0, 0, list(seeded), [buf], skip_fns=list(skip_fns), ignore_values=list(ignore_fns)
+            )
+
+            # Reference fixed-point reverse reachability.
+            expected_mut = set(seeded)
+            changed = True
+            while changed:
+                changed = False
+                for caller, callee, _ in call_edges:
+                    if callee in expected_mut and caller not in expected_mut and caller not in skip_fns:
+                        expected_mut.add(caller)
+                        changed = True
+
+            expected_fn_strip = {k for k in kinds.values() if k and k != 23}
+            for caller, callee, cs in call_edges:
+                if caller in skip_fns:
+                    continue
+                cs_rem = {k for idx, k in ll.cs_attrs[cs] if idx == ir_size.FUNCTION_INDEX}
+                self.assertEqual(
+                    set() if callee in expected_mut else expected_fn_strip,
+                    cs_rem,
+                    (trial, caller, callee, cs),
+                )
+            for fn in fns:
+                fn_rem = {k for idx, k in ll.fn_attrs[fn] if idx == ir_size.FUNCTION_INDEX}
+                if fn in expected_mut:
+                    self.assertEqual(set(), fn_rem, (trial, fn))
+                else:
+                    self.assertEqual(expected_fn_strip, fn_rem, (trial, fn))
+                for pi, p in enumerate(ll.params[fn]):
+                    has_na = (1 + pi, 23) in ll.fn_attrs[fn]
+                    if ll.TypeKind(ll.TypeOf(p)) == ir_size.INTEGER or fn not in expected_mut:
+                        self.assertTrue(has_na, (trial, fn, pi))
+                    elif fn in seeded or expect_escape or (tainted_pair == (fn, pi) and fn not in ignore_fns):
+                        self.assertFalse(has_na, (trial, fn, pi))
+                    else:
+                        self.assertTrue(has_na, (trial, fn, pi))
+            for fn, before in skip_before.items():
+                self.assertEqual(before, ll.fn_attrs[fn], (trial, fn))
+            for cs, before in skip_cs_before.items():
+                self.assertEqual(before, ll.cs_attrs[cs], (trial, cs))
+
+            self.assertEqual({}, ll.md[top_ld], trial)
+            self.assertEqual({md_tbaa: md_tbaa_mut}, ll.md[top_mut], trial)
+            self.assertEqual({}, ll.md[unrel_ld]) if expect_escape else self.assertIn(md_inv, ll.md[unrel_ld], trial)
+            self.assertIn(e_pair, ll.erased)
+            self.assertIn(s_pair, ll.erased)
+            self.assertIn(s_orphan, ll.erased)
+            self.assertLess(ll.erased.index(e_pair), ll.erased.index(s_pair), trial)
+            self.assertTrue(any(old == s_orphan for old, _ in ll.rauw_log), trial)
+
+    def test_deep_out_param_chain_without_recursion_error(self) -> None:
+        from scripts.pgso import ir_size
+
+        ll = _FakeStripLlvm({})
+        ty_ptr = ll.mk_type(ir_size.POINTER)
+        ty_i64 = ll.mk_type(ir_size.INTEGER)
+        ty_void = ll.mk_type(ir_size.VOID)
+        md_empty = ll.mk_mdnode([])
+        md_inv = ll.GetMDKindIDInContext(0, b"invariant.load", 14)
+        buf = ll.mk_global("pgso.buf", ty_ptr, ir_size.INTERNAL_LINKAGE)
+
+        hops = 1100
+        chain: list[int] = []
+        blocks: list[int] = []
+        for idx in range(hops):
+            fn = ll.mk_fn(f"h{idx}", [ty_ptr], ty_void)
+            ll.linkage[fn] = ir_size.INTERNAL_LINKAGE
+            chain.append(fn)
+            blocks.append(ll.mk_block(fn))
+        for idx in range(hops - 1):
+            ll.mk_inst(blocks[idx], "call", ty_void, [ll.params[chain[idx]][0]], callee=chain[idx + 1], n_args=1)
+        ll.mk_inst(blocks[-1], "store", ty_void, [buf, ll.params[chain[-1]][0]])
+
+        f_top = ll.mk_fn("top", [], ty_void)
+        b_top = ll.mk_block(f_top)
+        slot = ll.mk_inst(b_top, "alloca", ty_ptr, [])
+        ll.mk_inst(b_top, "call", ty_void, [slot], callee=chain[0], n_args=1)
+        reloaded = ll.mk_inst(b_top, "load", ty_ptr, [slot])
+        top_ld = ll.mk_inst(b_top, "load", ty_i64, [reloaded])
+        ll.md[top_ld] = {md_inv: md_empty}
+
+        f_unrel = ll.mk_fn("unrel", [ty_ptr], ty_void)
+        b_unrel = ll.mk_block(f_unrel)
+        unrel_ld = ll.mk_inst(b_unrel, "load", ty_i64, [ll.params[f_unrel][0]])
+        ll.md[unrel_ld] = {md_inv: md_empty}
+
+        ir_size._strip_inflate_side_effects(ll, 0, 0, [], [buf])
+        self.assertEqual({}, ll.md[top_ld])
+        self.assertIn(md_inv, ll.md[unrel_ld])
