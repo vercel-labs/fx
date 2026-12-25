@@ -5262,4 +5262,131 @@ describe("startup settings guard", () => {
       }
     } finally { fx.cleanup(); }
   }, 120_000);
+
+  serialTest("ignores provider_order and provider_strict in project .fx.json", async () => {
+    const fx = makeCase();
+    try {
+      const env = fx.baseEnv({ FX_PROVIDER_ORDER: undefined, FX_PROVIDER_STRICT: undefined });
+      const projectPath = join(fx.workspace, ".fx.json");
+      writeFileSync(projectPath, `${JSON.stringify({ provider_order: ["anthropic", "bedrock"], provider_strict: true })}\n`);
+
+      for (const expectedOrder of [undefined, ["openai"]] as const) {
+        fx.writeSettings(expectedOrder ? { provider_order: [...expectedOrder] } : {});
+        const reqBefore = fx.gateway.requests.length;
+        const ask = await runFx(["ask", "--json", "--no-save", "hello"], { cwd: fx.workspace, env, timeoutMs: TIMEOUT });
+        expect(ask.signal).toBeNull();
+        expect(ask.timedOut).toBe(false);
+        expect(ask.code, ask.stderr).toBe(0);
+        const sent = fx.gateway.requests.slice(reqBefore);
+        expect(sent.length).toBeGreaterThan(0);
+        for (const req of sent) {
+          const gateway = JSON.parse(req.body).providerOptions?.gateway ?? {};
+          expect(gateway.only).toBeUndefined();
+          expect(gateway.order).toEqual(expectedOrder ? [...expectedOrder] : undefined);
+        }
+
+        const list = await runFx(["config", "list", "--json"], { cwd: fx.workspace, env, timeoutMs: TIMEOUT });
+        expect(list.signal).toBeNull();
+        expect(list.timedOut).toBe(false);
+        expect(list.code, list.stderr).toBe(0);
+        const parsed = JSON.parse(list.stdout) as {
+          entries: Array<{ key: string; value: unknown; origin: string }>;
+          unknown: Array<{ key: string }>;
+        };
+        const projectRouting = parsed.entries.filter(
+          (e) => e.origin === "project" && (e.key === "provider_order" || e.key === "provider_strict"),
+        );
+        expect(projectRouting).toEqual([]);
+        expect(parsed.unknown.map((u) => u.key)).not.toContain("provider_order");
+        expect(parsed.unknown.map((u) => u.key)).not.toContain("provider_strict");
+        if (expectedOrder) {
+          expect(parsed.entries.find((e) => e.key === "provider_order")).toMatchObject({
+            origin: "global",
+            value: [...expectedOrder],
+          });
+        } else {
+          expect(parsed.entries.find((e) => e.key === "provider_order")).toBeUndefined();
+          expect(parsed.entries.find((e) => e.key === "provider_strict")).toBeUndefined();
+        }
+      }
+    } finally { fx.cleanup(); }
+  }, 60_000);
+
+  serialTest("ignores provider_order and provider_strict across 20 seeded project .fx.json cases", async () => {
+    const SEED = 20261225;
+    const ITERATIONS = 20;
+    const rng = mulberry32(SEED);
+    const pick = <T,>(items: readonly T[]): T => items[Math.floor(rng() * items.length)]!;
+    const orderVals = [
+      '["anthropic","bedrock"]',
+      '["azure"]',
+      "[]",
+      '"anthropic"',
+      "42",
+      "null",
+      "true",
+      '{"only":["vertex"]}',
+      '["anthropic",7]',
+    ] as const;
+    const strictVals = ["true", "false", '"true"', "1", "null", "[]", "{}"] as const;
+    const malformed = [
+      '{"provider_order":["anthropic"]',
+      '{"provider_strict":true,}',
+      '{provider_order:["azure"]}',
+      '["anthropic"]',
+      '{"provider_order":',
+    ] as const;
+
+    const fx = makeCase();
+    try {
+      const env = fx.baseEnv({ FX_PROVIDER_ORDER: undefined, FX_PROVIDER_STRICT: undefined });
+      const projectPath = join(fx.workspace, ".fx.json");
+      for (let i = 0; i < ITERATIONS; i += 1) {
+        const expectedOrder = i % 2 === 0 ? ["openai"] : undefined;
+        fx.writeSettings(expectedOrder ? { provider_order: expectedOrder } : {});
+        let raw: string;
+        const mode = i < 5 ? i : Math.floor(rng() * 5);
+        if (mode === 0) {
+          raw = `{"provider_order":${pick(orderVals)},"provider_strict":${pick(strictVals)}}`;
+        } else if (mode === 1) {
+          raw = `{"provider_order":${pick(orderVals)},"provider_order":["anthropic"],"provider_strict":false,"provider_strict":true}`;
+        } else if (mode === 2) {
+          raw = ` \n\t{\n  "provider_order" : ${pick(orderVals)} , "provider_strict" : ${pick(strictVals)} , "max_agent_steps" : 5 \n}\n`;
+        } else if (mode === 3) {
+          raw = pick(malformed);
+        } else {
+          raw = `{"provider_order":${pick(orderVals)},"provider_strict":${pick(strictVals)},"max_agent_steps":4}`;
+        }
+        writeFileSync(projectPath, raw);
+
+        const reqBefore = fx.gateway.requests.length;
+        const ask = await runFx(["ask", "--json", "--no-save", `ping ${i}`], { cwd: fx.workspace, env, timeoutMs: TIMEOUT });
+        const label = `seed=${SEED} iter=${i} raw=${raw}`;
+        expect(ask.signal, label).toBeNull();
+        expect(ask.timedOut, label).toBe(false);
+        expect(ask.stderr, label).not.toContain("panic:");
+        expect(ask.code, `${label}\n${ask.stderr}`).toBe(0);
+        const sent = fx.gateway.requests.slice(reqBefore);
+        expect(sent.length, label).toBeGreaterThan(0);
+        for (const req of sent) {
+          const gateway = JSON.parse(req.body).providerOptions?.gateway ?? {};
+          expect(gateway.only, label).toBeUndefined();
+          expect(gateway.order, label).toEqual(expectedOrder);
+        }
+
+        const list = await runFx(["config", "list", "--json"], { cwd: fx.workspace, env, timeoutMs: TIMEOUT });
+        expect(list.signal, label).toBeNull();
+        expect(list.timedOut, label).toBe(false);
+        expect(list.stderr, label).not.toContain("panic:");
+        expect([0, 1], `${label}\n${list.stderr}`).toContain(list.code);
+        if (list.code === 0) {
+          const entries = (JSON.parse(list.stdout) as { entries: Array<{ key: string; origin: string }> }).entries;
+          expect(
+            entries.filter((e) => e.origin === "project" && (e.key === "provider_order" || e.key === "provider_strict")),
+            label,
+          ).toEqual([]);
+        }
+      }
+    } finally { fx.cleanup(); }
+  }, 120_000);
 });
