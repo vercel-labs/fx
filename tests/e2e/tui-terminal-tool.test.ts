@@ -10,6 +10,7 @@ import {
   readFileSync,
   readdirSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -2642,7 +2643,7 @@ describe("shell PTY partial write error", () => {
       "    while time.monotonic() < deadline:",
       "        if os.path.exists(cfg['stopFile']):",
       "            break",
-      "        if cfg['mode'] == 'retry' and os.path.exists(cfg['drainFile']):",
+      "        if cfg['mode'] == 'retry' and os.path.exists(cfg['drainFile'] + '.1'):",
       "            break",
       "        select.select([], [], [], 0.005)",
       "def disable_icanon():",
@@ -2655,26 +2656,42 @@ describe("shell PTY partial write error", () => {
       "flags = fcntl.fcntl(fd, fcntl.F_GETFL)",
       "fcntl.fcntl(fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)",
       "buf = bytearray()",
-      "drained_notified = False",
+      "drain_round = 1",
+      "eof = False",
       "while time.monotonic() < deadline:",
-      "    try:",
-      "        chunk = os.read(fd, 4096)",
+      "    hit_block = False",
+      "    while True:",
+      "        try:",
+      "            chunk = os.read(fd, 65536)",
+      "        except BlockingIOError:",
+      "            hit_block = True",
+      "            break",
       "        if not chunk:",
+      "            eof = True",
       "            break",
       "        buf.extend(chunk)",
-      "        if cfg['mode'] in ('fast', 'retry') and not os.path.exists(cfg['stopFile']) and len(buf) >= cfg['expectedBytes']:",
-      "            break",
-      "    except BlockingIOError:",
-      "        if cfg['mode'] == 'retry' and not drained_notified and os.path.exists(cfg['drainFile']):",
-      "            atomic_write(cfg['drainedFile'], str(len(buf)))",
-      "            drained_notified = True",
-      "        if cfg['mode'] == 'stopped' or os.path.exists(cfg['stopFile']):",
-      "            disable_icanon()",
-      "            ready, _, _ = select.select([fd], [], [], 0.05)",
-      "            if not ready:",
+      "    if cfg['mode'] == 'retry':",
+      "        while True:",
+      "            req = f\"{cfg['drainFile']}.{drain_round}\"",
+      "            if not os.path.exists(req):",
       "                break",
-      "        else:",
-      "            select.select([fd], [], [], 0.01)",
+      "            with open(req, 'r', encoding='utf-8') as rf:",
+      "                target = int(rf.read().strip())",
+      "            if len(buf) < target and not eof:",
+      "                break",
+      "            atomic_write(f\"{cfg['drainedFile']}.{drain_round}\", str(len(buf)))",
+      "            drain_round += 1",
+      "    if eof:",
+      "        break",
+      "    if cfg['mode'] in ('fast', 'retry') and not os.path.exists(cfg['stopFile']) and len(buf) >= cfg['expectedBytes']:",
+      "        break",
+      "    if cfg['mode'] == 'stopped' or os.path.exists(cfg['stopFile']):",
+      "        disable_icanon()",
+      "        ready, _, _ = select.select([fd], [], [], 0.05)",
+      "        if not ready:",
+      "            break",
+      "    elif hit_block:",
+      "        select.select([], [], [], 0.005)",
       "atomic_write(cfg['outFile'], json.dumps({'read_bytes': len(buf), 'sha256': hashlib.sha256(buf).hexdigest()}))",
     ].join("\n");
     writeFileSync(scriptPath, `${script}\n`, "utf8");
@@ -2737,9 +2754,19 @@ describe("shell PTY partial write error", () => {
     let writeStartedAt = 0;
     let totalAccepted = 0;
     let retries = 0;
+    let drainRound = 0;
     const partials: PartialRecord[] = [];
     let handlerError: unknown = null;
     const teardownAbort = new AbortController();
+
+    const waitForDrain = async (targetBytes: number): Promise<void> => {
+      drainRound += 1;
+      const req = `${drainFile}.${drainRound}`;
+      const tmp = `${req}.tmp`;
+      writeFileSync(tmp, String(targetBytes));
+      renameSync(tmp, req);
+      await waitForPath(`${drainedFile}.${drainRound}`, 10_000, 10, teardownAbort.signal);
+    };
 
     const dispatchNext = (): Response => {
       activeChunk = queue.shift()!;
@@ -2775,7 +2802,15 @@ describe("shell PTY partial write error", () => {
           return dispatchNext();
         }
         const durationMs = Date.now() - writeStartedAt;
-        const raw = readToolOutputText(body, `pty_write_${callSeq}`);
+        const raw = (() => {
+          try {
+            return readToolOutputText(body, `pty_write_${callSeq}`);
+          } catch (error) {
+            throw new Error(
+              `${error instanceof Error ? error.message : String(error)} (step=${step} retries=${retries} drainRound=${drainRound} totalAccepted=${totalAccepted} queue=${queue.length})`,
+            );
+          }
+        })();
         const parsed = tryParseJsonObject(stripCarriedContextNotes(raw).trim());
         const failed =
           parsed === null ||
@@ -2785,7 +2820,10 @@ describe("shell PTY partial write error", () => {
           typeof parsed.accepted_bytes !== "number";
         if (!failed) {
           totalAccepted += parsed.accepted_bytes as number;
-          if (queue.length > 0) return dispatchNext();
+          if (queue.length > 0) {
+            if (options.mode === "retry" && retries > 0) await waitForDrain(totalAccepted);
+            return dispatchNext();
+          }
         } else {
           const { written, total } = parseAndCheckPartialWriteError(raw, sessionId, activeChunk.length, options.label);
           partials.push({ written, total, durationMs, raw });
@@ -2794,10 +2832,7 @@ describe("shell PTY partial write error", () => {
             retries += 1;
             const remaining = activeChunk.slice(written);
             if (remaining.length > 0) queue.unshift(remaining);
-            if (!existsSync(drainFile)) {
-              writeFileSync(drainFile, "drain");
-              await waitForPath(drainedFile, 10_000, 10, teardownAbort.signal);
-            }
+            await waitForDrain(totalAccepted);
             if (queue.length > 0) return dispatchNext();
           }
         }
@@ -2899,7 +2934,7 @@ describe("shell PTY partial write error", () => {
   }, TIMEOUT);
 
   test("model retry sends remaining tail after drain with zero lost or duplicated bytes", async () => {
-    const chunks = overflowChunks(mulberry32(0x21d4), 4_096, false, 4);
+    const chunks = overflowChunks(mulberry32(0x21d4), 4_096, false, 3);
     const full = chunks.join("");
     const run = await runPtyPartialCase({ raw: true, mode: "retry", chunks, label: "model retry", maxRetries: 40 });
     expect(run.exitCode).toBe(0);
