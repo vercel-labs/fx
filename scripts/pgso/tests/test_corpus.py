@@ -163,6 +163,9 @@ PR_CI_ONLY_E2E_TESTS = (
     "imitated-turn.test.ts",
     "imitated-turn-providers.test.ts",
     "tui-imitated-turn.test.ts",
+    "gateway-replay.test.ts",
+    "subagent-failure-diagnostics.test.ts",
+    "tui-subagent-failure-diagnostics.test.ts",
 )
 
 EXCLUDED_E2E_TESTS = (
