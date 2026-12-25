@@ -167,6 +167,7 @@ test {
     _ = @import("tools/filesystem/grep_files.zig");
     _ = @import("tools/filesystem/read_file.zig");
     _ = @import("tools/session/read_tool_result.zig");
+    _ = @import("tools/shell/shell.zig");
     _ = @import("tools/web/http_fetch.zig");
     _ = @import("tools/web/url_policy.zig");
     _ = @import("ui/assistant/pacer.zig");
