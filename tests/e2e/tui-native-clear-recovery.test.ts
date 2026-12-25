@@ -1036,26 +1036,41 @@ test("PTY: split CPR interrupted by Ctrl+Z drains col-2 immediately and runs tra
   });
 }, 30_000);
 
-test("PTY: bracketed paste arriving during suspend drain is flushed and never executes in the shell", async () => {
-  await runPtyShellScenario("paste-during-drain", async ({ term, waitOut, onCsi6n, clearOut }) => {
-    let probes = 0;
-    onCsi6n(() => {
-      probes++;
-      if (probes > 1) return;
-      // Inject a multiline bracketed paste while the suspend probe drain is active.
-      term.write("\x1b[200~echo PASTE_EXEC_SENTINEL_1\necho PASTE_EXEC_SENTINEL_2\n\x1b[201~");
+test("PTY: queued or delayed bracketed paste arriving during suspend drain never executes in the shell", async () => {
+  for (const delayMs of [0, 80] as const) {
+    await runPtyShellScenario(`paste-during-drain-${delayMs}ms`, async ({ term, waitOut, onCsi6n, clearOut }) => {
+      let probes = 0;
+      onCsi6n(() => {
+        probes++;
+        if (probes > 1) return;
+        // Inject the bracketed paste opener during the suspend probe drain,
+        // and send the multiline body immediately or 80 ms later (chunked paste).
+        term.write("\x1b[200~");
+        const body = "echo PASTE_EXEC_SENTINEL_1\necho PASTE_EXEC_SENTINEL_2\n\x1b[201~";
+        if (delayMs === 0) {
+          term.write(body);
+        } else {
+          setTimeout(() => term.write(body), delayMs);
+        }
+      });
+      clearOut();
+      term.write("a\x1a");
+      // fx cancels the suspend and absorbs the multiline paste into its composer;
+      // wait until the pasted text renders inside fx, then exit cleanly and verify bash ran none of it.
+      const inFx = await waitOut((o) => o.includes("PASTE_EXEC_SENTINEL_2") || o.includes("SH> "));
+      expect(inFx).not.toContain("SH> ");
+      // Now exit fx cleanly and confirm bash is idle and never executed the pasted lines.
+      clearOut();
+      term.write("\x03\x03");
+      await waitOut((o) => o.includes("SH> "));
+      term.write("echo SHELL_IDLE_OK\r");
+      const s = await waitOut((o) => o.includes("SHELL_IDLE_OK") && o.lastIndexOf("SH> ") > o.indexOf("SHELL_IDLE_OK"));
+      expect(probes).toBeGreaterThanOrEqual(1);
+      expect(s).not.toContain("PASTE_EXEC_SENTINEL_1");
+      expect(s).not.toContain("PASTE_EXEC_SENTINEL_2");
     });
-    clearOut();
-    term.write("a\x1a");
-    await waitOut((o) => o.includes("SH> "));
-    // Run a clean sentinel command to verify the shell prompt is idle and no pasted lines ran.
-    term.write("echo SHELL_IDLE_OK\r");
-    const s = await waitOut((o) => o.includes("SHELL_IDLE_OK") && o.lastIndexOf("SH> ") > o.indexOf("SHELL_IDLE_OK"));
-    expect(probes).toBeGreaterThanOrEqual(1);
-    expect(s).not.toContain("PASTE_EXEC_SENTINEL_1");
-    expect(s).not.toContain("PASTE_EXEC_SENTINEL_2");
-  });
-}, 30_000);
+  }
+}, 45_000);
 
 test("PTY: type-ahead arriving inside the drain window is never truncated into a broken shell command", async () => {
   await runPtyShellScenario("typeahead-inside-drain", async ({ term, waitOut, onCsi6n, clearOut }) => {

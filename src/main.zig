@@ -2039,9 +2039,29 @@ const App = struct {
         AgentsAppRuntime.resendSubagentStatus(self);
     }
 
-    pub fn suspendToJobControl(self: *App) !void {
+    pub fn suspendToJobControl(self: *App) anyerror!void {
         const drain_outcome = self.suspendNativeClearProbeForJobControl();
         defer self.resumeNativeClearProbeAfterJobControl();
+        switch (drain_outcome) {
+            .saw_paste => |paste_bytes| {
+                // A bracketed paste opener (`\x1b[200~`) or its prefix arrived
+                // during the pre-suspend probe drain. Restoring those bytes to
+                // fx's normal paste decoder and cancelling the suspend keeps
+                // raw-mode terminal ownership across all delayed paste chunks
+                // until `\x1b[201~`, so multiline pasted text can never execute
+                // unbracketed in the parent shell (`RULES.md` R4.1).
+                debug_trace.logf(
+                    "native_clear",
+                    "event=suspend_cancelled_for_paste bytes={d}",
+                    .{paste_bytes.len},
+                );
+                for (paste_bytes.slice()) |fwd_byte| {
+                    try self.handleTerminalInputByteWithReplay(fwd_byte, true);
+                }
+                return;
+            },
+            .clean, .timed_out, .saw_non_probe => {},
+        }
         try self.flushBeforeBlockingExternalWork();
         // Suspending clears fx's terminal title and status records; report
         // them again on resume.
@@ -2053,9 +2073,9 @@ const App = struct {
         // Preserve unread TTY bytes for the shell ONLY when the pre-suspend
         // probe drain finished cleanly with zero consumed/forwarded non-probe
         // bytes and no bracketed paste is active. If any non-probe byte (such
-        // as user type-ahead or a `\x1b[200~` paste opener) was read or the
-        // drain timed out, flush via `disableRawMode()` (`TCIFLUSH`) so the
-        // shell never receives a truncated command or unframed multiline paste.
+        // as early shell type-ahead) was read or the drain timed out, flush via
+        // `disableRawMode()` (`TCIFLUSH`) so the shell never receives a
+        // truncated command.
         const keep_input = drain_outcome == .clean and !InputAppRuntime.terminalPasteActive(self);
         try SessionAppRuntime.suspendToJobControl(self, footer_rows, keep_input);
         // The suspend restore turned theme notifications off, and the theme
@@ -2065,12 +2085,44 @@ const App = struct {
 
     const leave_probe_drain_min_ms: i64 = 20;
     const leave_probe_drain_max_ms: i64 = 120;
+    const exit_paste_drain_idle_ms: i64 = 250;
+    const exit_paste_drain_total_ms: i64 = 1500;
 
-    const ProbeDrainOutcome = enum {
+    const ProbeDrainOutcome = union(enum) {
         clean,
         timed_out,
         saw_non_probe,
+        saw_paste: cursor_probe.ForwardBytes,
     };
+
+    fn isBracketedPasteOpener(bytes: []const u8) bool {
+        var i: usize = 0;
+        if (bytes.len >= 2 and bytes[0] == 0x1b and bytes[1] == '[') {
+            i = 2;
+        } else if (bytes.len >= 1 and bytes[0] == 0x9b) {
+            i = 1;
+        } else {
+            return false;
+        }
+        while (i < bytes.len and bytes[i] == '0') : (i += 1) {}
+        return std.mem.eql(u8, bytes[i..], "200~");
+    }
+
+    fn isBracketedPastePrefix(bytes: []const u8) bool {
+        if (bytes.len == 0) return false;
+        if (bytes.len == 1) return bytes[0] == 0x1b or bytes[0] == 0x9b;
+        var i: usize = 0;
+        if (bytes[0] == 0x1b and bytes[1] == '[') {
+            i = 2;
+        } else if (bytes[0] == 0x9b) {
+            i = 1;
+        } else {
+            return false;
+        }
+        while (i < bytes.len and bytes[i] == '0') : (i += 1) {}
+        const tail = bytes[i..];
+        return std.mem.startsWith(u8, "200~", tail);
+    }
 
     fn leaveProbeDrainTimeoutMs(self: *const App) i64 {
         const rtt_ms = self.terminal_input_runtime.native_clear_probe.lastRttMs() orelse return leave_probe_drain_min_ms;
@@ -2090,7 +2142,58 @@ const App = struct {
             _ = probe.expire(now_ms);
         }
         if (had_waiting_probe or hasPartialCursorProbeInput(probe)) {
-            _ = self.drainInFlightCursorProbeBeforeLeave(self.leaveProbeDrainTimeoutMs());
+            switch (self.drainInFlightCursorProbeBeforeLeave(self.leaveProbeDrainTimeoutMs())) {
+                .saw_paste => self.drainBracketedPasteBeforeExit(),
+                .clean, .timed_out, .saw_non_probe => {},
+            }
+        }
+    }
+
+    /// Consumes delayed bracketed-paste chunks until `\x1b[201~` (or `\x9b201~`)
+    /// while raw mode is still active on an exit path, preventing multiline
+    /// paste bytes from reaching the parent shell after `disableRawMode()`.
+    fn drainBracketedPasteBeforeExit(self: *App) void {
+        if (comptime host_target.is_wasm) return;
+        if (!self.terminal.raw_enabled) return;
+        const start_ms = io_mod.milliTimestamp();
+        const total_deadline_ms = io_mod.addMillis(start_ms, exit_paste_drain_total_ms);
+        var idle_deadline_ms = io_mod.addMillis(start_ms, exit_paste_drain_idle_ms);
+        var end_match_stage: u8 = 0; // 0=idle, 1=ESC, 2=CSI, 3=2, 4=20, 5=201
+        var dropped: usize = 0;
+        while (true) {
+            const now_ms = io_mod.milliTimestamp();
+            const deadline_ms = @min(total_deadline_ms, idle_deadline_ms);
+            const remaining_i64: i64 = @max(@as(i64, 0), deadline_ms - now_ms);
+            if (remaining_i64 == 0) break;
+            const remaining_ms: i32 = @intCast(@min(remaining_i64, std.math.maxInt(i32)));
+            const poll = self.terminal.pollInput(remaining_ms) catch break;
+            if (poll.closed()) break;
+            if (!poll.readable) continue;
+            var byte: [1]u8 = undefined;
+            const n = self.terminal.read(&byte) catch |err| switch (err) {
+                error.WouldBlock => continue,
+                else => break,
+            };
+            if (n == 0) break;
+            dropped += 1;
+            idle_deadline_ms = io_mod.addMillis(io_mod.milliTimestamp(), exit_paste_drain_idle_ms);
+            const b = byte[0];
+            end_match_stage = switch (end_match_stage) {
+                0 => if (b == 0x1b) 1 else if (b == 0x9b) 2 else 0,
+                1 => if (b == '[') 2 else if (b == 0x1b) 1 else if (b == 0x9b) 2 else 0,
+                2 => if (b == '0') 2 else if (b == '2') 3 else if (b == 0x1b) 1 else if (b == 0x9b) 2 else 0,
+                3 => if (b == '0') 4 else if (b == 0x1b) 1 else if (b == 0x9b) 2 else 0,
+                4 => if (b == '1') 5 else if (b == 0x1b) 1 else if (b == 0x9b) 2 else 0,
+                5 => if (b == '~') break else if (b == 0x1b) 1 else if (b == 0x9b) 2 else 0,
+                else => 0,
+            };
+        }
+        if (dropped > 0) {
+            debug_trace.logf(
+                "native_clear",
+                "event=exit_paste_drain_bytes dropped={d} reason=terminal_leave",
+                .{dropped},
+            );
         }
     }
 
@@ -2107,7 +2210,9 @@ const App = struct {
         // draining so Ctrl+Z never blocks on an already-silent terminal.
         if (had_waiting_probe or hasPartialCursorProbeInput(probe)) {
             const outcome = self.drainInFlightCursorProbeBeforeLeave(self.leaveProbeDrainTimeoutMs());
-            if (outcome != .clean and had_native_probe) {
+            if (outcome == .timed_out and had_native_probe) {
+                self.terminal_input_runtime.native_clear_probe.noteSuspendDrainTimeout(io_mod.milliTimestamp());
+            } else if (outcome == .saw_non_probe and had_native_probe) {
                 self.terminal_input_runtime.native_clear_probe.noteSuspendDrainTimeout(io_mod.milliTimestamp());
             }
             return outcome;
@@ -2119,10 +2224,12 @@ const App = struct {
     /// so an unanswered `CSI 6 n` response never leaks onto the shell prompt
     /// after `SIGTSTP` or process exit (`RULES.md` R1.6, R2.1, R3.8). Reads one
     /// byte at a time so draining stops on the reply's final byte without eating
-    /// trailing shell type-ahead. If any non-probe byte arrives (user type-ahead
-    /// or a bracketed-paste opener `\x1b[200~`), stops immediately and reports
-    /// `.saw_non_probe` so the caller flushes unread TTY input rather than
-    /// handing a truncated command or unframed paste body to the parent shell.
+    /// trailing shell type-ahead. If a bracketed-paste opener (`\x1b[200~`) or
+    /// its prefix arrives, returns `.saw_paste` with those bytes so suspend can
+    /// cancel and restore them to the normal paste decoder (or exit can drain
+    /// until `\x1b[201~`). Any other non-probe byte stops immediately and
+    /// reports `.saw_non_probe` so the caller flushes unread TTY input rather
+    /// than handing a truncated command to the parent shell.
     fn drainInFlightCursorProbeBeforeLeave(self: *App, timeout_ms: i64) ProbeDrainOutcome {
         if (comptime host_target.is_wasm) return .clean;
         if (!self.terminal.raw_enabled) return .clean;
@@ -2153,6 +2260,9 @@ const App = struct {
             switch (self.feedCursorProbeByte(byte[0])) {
                 .pending, .position, .late_response => {},
                 .forward => |forwarded| {
+                    if (isBracketedPasteOpener(forwarded.slice())) {
+                        return .{ .saw_paste = forwarded };
+                    }
                     dropped_non_probe += forwarded.slice().len;
                     break;
                 },
@@ -2169,6 +2279,14 @@ const App = struct {
         if (!probe.interceptsInput()) {
             self.terminal_input_runtime.native_clear_probe.finishLateResponse();
             return .clean;
+        }
+        if (probe.candidate_len > 0 and isBracketedPastePrefix(probe.candidate[0..probe.candidate_len])) {
+            var forwarded = cursor_probe.ForwardBytes{};
+            @memcpy(forwarded.storage[0..probe.candidate_len], probe.candidate[0..probe.candidate_len]);
+            forwarded.len = probe.candidate_len;
+            probe.candidate_len = 0;
+            probe.candidate_held_across_gap = false;
+            return .{ .saw_paste = forwarded };
         }
         return .timed_out;
     }
@@ -9612,7 +9730,7 @@ test "job-control suspend drains in-flight CPR replies without blocking new prob
     const wire = "\x1b[19;1R\x1b[19;2Rfg\n";
     try std.testing.expectEqual(@as(isize, wire.len), std.c.write(stdin_pipe[1], wire.ptr, wire.len));
 
-    try std.testing.expectEqual(App.ProbeDrainOutcome.clean, app.suspendNativeClearProbeForJobControl());
+    try std.testing.expect(app.suspendNativeClearProbeForJobControl() == .clean);
     // In-flight CPR reply was consumed before SIGTSTP; trailing shell type-ahead remains.
     try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.active());
     try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.awaitingLateResponse());
@@ -9676,7 +9794,7 @@ test "split CPR interrupted by Ctrl+Z drains col-2 immediately and preserves tra
     const tail = "\x1b[19;2Recho OK\n";
     try std.testing.expectEqual(@as(isize, tail.len), std.c.write(stdin_pipe[1], tail.ptr, tail.len));
 
-    try std.testing.expectEqual(App.ProbeDrainOutcome.clean, app.suspendNativeClearProbeForJobControl());
+    try std.testing.expect(app.suspendNativeClearProbeForJobControl() == .clean);
     try std.testing.expect(!app.terminal_input_runtime.terminal_cursor_probe.interceptsInput());
     try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.awaitingLateResponse());
 
@@ -9727,12 +9845,12 @@ test "silent terminal suspend drain timeout keeps backoff across fg, remote RTT 
     // Silent terminal: drain times out in <= 20 ms, reports .timed_out (so caller flushes), and backoff persists across fg.
     app.maybeProbeNativeClearBeforeFrame(false, false, true);
     try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
-    try std.testing.expectEqual(App.ProbeDrainOutcome.timed_out, app.suspendNativeClearProbeForJobControl());
+    try std.testing.expect(app.suspendNativeClearProbeForJobControl() == .timed_out);
     app.resumeNativeClearProbeAfterJobControl();
     try std.testing.expect(app.terminal_input_runtime.native_clear_probe.backoff_until_ms != null);
     try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.shouldProbe(.input, false, io_mod.milliTimestamp()));
 
-    // Bracketed paste arriving during suspend drain returns .saw_non_probe so caller flushes unread paste body.
+    // Bracketed paste opener arriving during suspend drain returns .saw_paste with the opener bytes so suspend cancels and restores paste framing.
     app.terminal_input_runtime.native_clear_probe.backoff_until_ms = null;
     app.terminal_input_runtime.native_clear_probe.consecutive_timeouts = 0;
     app.terminal_input_runtime.native_clear_probe.finishLateResponse();
@@ -9741,11 +9859,33 @@ test "silent terminal suspend drain timeout keeps backoff across fg, remote RTT 
     try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
     const paste_wire = "\x1b[200~echo PWNED\n\x1b[201~";
     try std.testing.expectEqual(@as(isize, paste_wire.len), std.c.write(stdin_pipe[1], paste_wire.ptr, paste_wire.len));
-    try std.testing.expectEqual(App.ProbeDrainOutcome.saw_non_probe, app.suspendNativeClearProbeForJobControl());
+    const paste_outcome = app.suspendNativeClearProbeForJobControl();
+    try std.testing.expect(paste_outcome == .saw_paste);
+    try std.testing.expectEqualStrings("\x1b[200~", paste_outcome.saw_paste.slice());
     app.resumeNativeClearProbeAfterJobControl();
-    // Drain the unread paste body from the test pipe before the exit-probe check.
     var discard_buf: [64]u8 = undefined;
     _ = std.c.read(stdin_pipe[0], &discard_buf, discard_buf.len);
+
+    // Partial paste opener prefix across drain timeout also returns .saw_paste.
+    app.terminal_input_runtime.native_clear_probe.finishLateResponse();
+    app.terminal_input_runtime.terminal_cursor_probe.cancel();
+    app.maybeProbeNativeClearBeforeFrame(false, false, true);
+    try std.testing.expectEqual(@as(isize, 4), std.c.write(stdin_pipe[1], "\x1b[20", 4));
+    const prefix_outcome = app.suspendNativeClearProbeForJobControl();
+    try std.testing.expect(prefix_outcome == .saw_paste);
+    try std.testing.expectEqualStrings("\x1b[20", prefix_outcome.saw_paste.slice());
+    app.resumeNativeClearProbeAfterJobControl();
+
+    // Exit release path drains bracketed paste chunks through `\x1b[201~`.
+    app.terminal_input_runtime.native_clear_probe.finishLateResponse();
+    app.terminal_input_runtime.terminal_cursor_probe.cancel();
+    app.maybeProbeNativeClearBeforeFrame(false, false, true);
+    const exit_paste = "\x1b[200~echo PWN\n\x1b[201~ok\n";
+    try std.testing.expectEqual(@as(isize, exit_paste.len), std.c.write(stdin_pipe[1], exit_paste.ptr, exit_paste.len));
+    app.drainCursorProbeBeforeTerminalRelease();
+    const after_paste_n = std.c.read(stdin_pipe[0], &discard_buf, discard_buf.len);
+    try std.testing.expectEqualStrings("ok\n", discard_buf[0..@intCast(after_paste_n)]);
+    app.resumeNativeClearProbeAfterJobControl();
 
     // Exit release path (`drainCursorProbeBeforeTerminalRelease`) drains an active probe cleanly.
     app.terminal_input_runtime.native_clear_probe.backoff_until_ms = null;
