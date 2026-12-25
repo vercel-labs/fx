@@ -116,6 +116,11 @@ _PAC_RE = re.compile(
     r"hint\s+#(?:7|2[4-9]|3[01])|hint\s+#0x(?:7|1[89a-f]))\b",
     re.IGNORECASE,
 )
+_TRAP_OR_SYSCALL_RE = re.compile(r"^(?:svc|hvc|smc)\b", re.IGNORECASE)
+_UNCONDITIONAL_TERM_RE = re.compile(
+    r"^(?:b|br|braa\w*|brab\w*|ret\w*|eret\w*|brk|udf)\b",
+    re.IGNORECASE,
+)
 _BRANCH_OR_CALL_OP_RE = re.compile(
     r"^(?:b(?:\.[a-z]{2})?|bl|blr|br|braa\w*|brab\w*|blraa\w*|blrab\w*|"
     r"cbz|cbnz|tbz|tbnz|ret\w*|eret\w*)\b",
@@ -789,7 +794,12 @@ def _is_safe_prolog_helper(lines: list[str], start: int, end: int, *, is_macos: 
             return False
         if saw_ret or insn_count >= MAX_HELPER_INSNS:
             return False
-        if _X16_RE.search(code) or _X30_RE.search(code) or _PAC_RE.search(code):
+        if (
+            _X16_RE.search(code)
+            or _X30_RE.search(code)
+            or _PAC_RE.search(code)
+            or _TRAP_OR_SYSCALL_RE.match(code)
+        ):
             return False
         parts = code.split(None, 1)
         op = parts[0].lower()
@@ -970,6 +980,7 @@ class _FnScanState:
     jt_candidates: list[tuple[_JtKey, int, int, int]] = dataclasses.field(default_factory=list)
     prev_was_loh_label: bool = False
     saw_insn: bool = False
+    last_was_terminator: bool = False
 
 
 def _scan_cold_patterns(
@@ -1030,6 +1041,13 @@ def _scan_cold_patterns(
             prev_had_no_insn = cur_fn is not None and not cur_fn.saw_insn
             if not prev_had_no_insn:
                 pending_noncold_label = False
+            if (
+                cur_fn is not None
+                and cur_fn.saw_insn
+                and cur_fn.prolog_candidate is not None
+                and (not is_macos or not cur_fn.last_was_terminator)
+            ):
+                cur_fn.has_unsafe_after_entry = True
             flush_fn()
             if cur_sec[0]:
                 is_cold = (
@@ -1166,6 +1184,7 @@ def _scan_cold_patterns(
         if cur_fn is None:
             continue
         cur_fn.saw_insn = True
+        cur_fn.last_was_terminator = _UNCONDITIONAL_TERM_RE.match(code) is not None
         pending_noncold_label = False
 
         if not cur_fn.eligible:
@@ -1175,6 +1194,8 @@ def _scan_cold_patterns(
 
         # Entry homogeneous prologue + `sub sp` tracking.
         if cur_fn.prolog_candidate is not None:
+            if _TRAP_OR_SYSCALL_RE.match(code) is not None:
+                cur_fn.has_unsafe_after_entry = True
             if not cur_fn.has_x30_after_entry and (
                 _X30_RE.search(code) is not None
                 or _BARE_RET_RE.match(code) is not None

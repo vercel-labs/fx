@@ -2463,6 +2463,171 @@ OUTLINED_FUNCTION_EPILOG_TAIL_x19x20x21x22x30x29:
             with self.subTest(allow=label):
                 self.assertEqual(1, self._run_prolog_case(body)["prolog_helpers"], label)
 
+    def test_prolog_fusion_rejects_svc_hvc_smc_and_mid_function_nonlocal_labels(self) -> None:
+        for label, body in (
+            ("svc", "\tsvc\t#0\n"),
+            ("SVC_upper", "\tSVC\t#0x80\n"),
+            ("hvc", "\thvc\t#0\n"),
+            ("smc", "\tsmc\t#0\n"),
+        ):
+            with self.subTest(body=label):
+                self.assertEqual(0, self._run_prolog_case(body)["prolog_helpers"], label)
+            with self.subTest(helper=label):
+                self.assertEqual(
+                    0,
+                    self._run_prolog_case("\tnop\n", prolog_body=f"{body}\tret\n")["prolog_helpers"],
+                    label,
+                )
+
+        # Mid-function non-local label on ELF before `.size`: must not flush
+        # `prolog_candidate` early before scanning the remainder of the function.
+        elf_mid = (
+            "\tadd\tx0, x0, #1\n"
+            "mid_inline_label:\n"
+            "\tstr\tx30, [sp, #8]\n"
+        )
+        elf_funcs = []
+        for i in range(6):
+            elf_funcs.append(
+                f"c{i}:\n"
+                "\tstp\tx29, x30, [sp, #-16]!\n"
+                "\tbl\tOUTLINED_FUNCTION_PROLOG_safe\n"
+                "\tsub\tsp, sp, #32\n"
+                f"{elf_mid.replace('mid_inline_label', f'mid_inline_label_{i}')}"
+                "\tadd\tsp, sp, #32\n"
+                "\tb\tepilog\n"
+                f"\t.size\tc{i}, .-c{i}\n"
+            )
+        elf_asm = (
+            '\t.section\t.text.unlikely,"ax",@progbits\n'
+            + "".join(elf_funcs)
+            + "OUTLINED_FUNCTION_PROLOG_safe:\n\tstp\tx20, x19, [sp, #16]\n\tret\n"
+            + "\t.size\tOUTLINED_FUNCTION_PROLOG_safe, .-OUTLINED_FUNCTION_PROLOG_safe\n"
+        )
+        in_elf = self.root / "mid_elf.s"
+        out_elf = self.root / "mid_elf.out.s"
+        in_elf.write_text(elf_asm, encoding="utf-8")
+        self.assertEqual(
+            0,
+            outliner_suffix.rewrite_assembly(in_elf, out_elf, is_macos=False)["prolog_helpers"],
+        )
+
+        # Mid-function non-local label on Mach-O (fallthrough before next symbol):
+        # must also reject prolog fusion fail-closed.
+        mac_ir = self.root / "mid_mac.ll"
+        mac_ir.write_text(
+            'target triple = "arm64-apple-macosx15.0.0"\n'
+            + "".join(f"define internal void @c{i}() #0 {{ ret void }}\n" for i in range(6))
+            + "attributes #0 = { cold minsize }\n",
+            encoding="utf-8",
+        )
+        mac_funcs = []
+        for i in range(6):
+            mac_funcs.append(
+                f"_c{i}:\n"
+                "\tstp\tx29, x30, [sp, #-16]!\n"
+                "\tbl\t_OUTLINED_FUNCTION_PROLOG_safe\n"
+                "\tsub\tsp, sp, #32\n"
+                "\tadd\tx0, x0, #1\n"
+                f"_mid_inline_label_{i}:\n"
+                "\tstr\tx30, [sp, #8]\n"
+                "\tadd\tsp, sp, #32\n"
+                "\tb\t_epilog\n"
+            )
+        mac_asm = (
+            "\t.section\t__TEXT,__text,regular,pure_instructions\n"
+            + "".join(mac_funcs)
+            + "_OUTLINED_FUNCTION_PROLOG_safe:\n\tstp\tx20, x19, [sp, #16]\n\tret\n"
+            + ".subsections_via_symbols\n"
+        )
+        in_mac = self.root / "mid_mac.s"
+        out_mac = self.root / "mid_mac.out.s"
+        in_mac.write_text(mac_asm, encoding="utf-8")
+        self.assertEqual(
+            0,
+            outliner_suffix.rewrite_assembly(
+                in_mac, out_mac, is_macos=True, ir_path=mac_ir
+            )["prolog_helpers"],
+        )
+
+    def test_emit_candidate_object_passes_ir_path_on_aarch64_linux_for_guarded_symbols(self) -> None:
+        from scripts.pgso import linux
+
+        paths = PipelinePaths.create(self.root / "linux-guarded", selector="fx")
+        paths.profile_use_ir.write_text(
+            'target triple = "aarch64-unknown-linux-musl"\n'
+            'define internal void @guarded_nooutline_fn() cold nooutline { ret void }\n'
+            'define internal void @guarded_naked_fn() cold naked { ret void }\n'
+            'define internal void @normal_cold_fn() cold { ret void }\n',
+            encoding="utf-8",
+        )
+        asm_text = (
+            '\t.section\t.text.unlikely.guarded_nooutline_fn,"ax",@progbits\n'
+            'guarded_nooutline_fn:\n'
+            '\tldrb\tw10, [x9, x0]\n'
+            '\tadd\tx11, x11, x10, lsl #2\n'
+            '\tbr\tx11\n'
+            '\t.size\tguarded_nooutline_fn, .-guarded_nooutline_fn\n'
+            '\t.section\t.text.unlikely.guarded_naked_fn,"ax",@progbits\n'
+            'guarded_naked_fn:\n'
+            '\tldrb\tw10, [x9, x0]\n'
+            '\tadd\tx11, x11, x10, lsl #2\n'
+            '\tbr\tx11\n'
+            '\t.size\tguarded_naked_fn, .-guarded_naked_fn\n'
+            '\t.section\t.text.unlikely.normal_cold_fn,"ax",@progbits\n'
+            'normal_cold_fn:\n'
+            '\tldrb\tw10, [x9, x0]\n'
+            '\tadd\tx11, x11, x10, lsl #2\n'
+            '\tbr\tx11\n'
+            '\t.size\tnormal_cold_fn, .-normal_cold_fn\n'
+            '\t.section\t.text.OUTLINED_FUNCTION_0,"ax",@progbits\n'
+            'OUTLINED_FUNCTION_0:\n'
+            '\tadd\tx0, x0, #1\n'
+            '\tadd\tx0, x0, #2\n'
+            '\tret\n'
+            '\t.size\tOUTLINED_FUNCTION_0, .-OUTLINED_FUNCTION_0\n'
+            '\t.section\t.text.OUTLINED_FUNCTION_1,"ax",@progbits\n'
+            'OUTLINED_FUNCTION_1:\n'
+            '\tadd\tx0, x0, #2\n'
+            '\tret\n'
+            '\t.size\tOUTLINED_FUNCTION_1, .-OUTLINED_FUNCTION_1\n'
+            '\t.section\t.text.caller,"ax",@progbits\n'
+            'caller:\n'
+            '\tbl\tOUTLINED_FUNCTION_1\n'
+            '\tret\n'
+            '\t.size\tcaller, .-caller\n'
+        )
+        tc = types.SimpleNamespace(
+            target="aarch64-linux",
+            llc=pathlib.Path("/usr/bin/llc"),
+            llvm_mc=pathlib.Path("/usr/bin/llvm-mc"),
+            platform=linux.ARM64,
+        )
+        seen_ir_paths: list[pathlib.Path | None] = []
+        real_rewrite = outliner_suffix.rewrite_assembly
+
+        def spy_rewrite(*args, **kwargs):
+            seen_ir_paths.append(kwargs.get("ir_path"))
+            return real_rewrite(*args, **kwargs)
+
+        def fake_run(argv: tuple[str, ...], **_kwargs: object) -> None:
+            out_path = pathlib.Path(argv[-1])
+            if "-filetype=asm" in argv:
+                out_path.write_text(asm_text, encoding="utf-8")
+            else:
+                out_path.write_bytes(b"object")
+
+        with (
+            mock.patch("scripts.pgso.pipeline.run_checked", side_effect=fake_run),
+            mock.patch("scripts.pgso.outliner_suffix.rewrite_assembly", side_effect=spy_rewrite),
+        ):
+            emit_candidate_object(tc, paths)
+
+        self.assertEqual([paths.profile_use_ir], seen_ir_paths)
+        summary = json.loads((paths.logs / "outliner-suffix.json").read_text(encoding="utf-8"))
+        self.assertEqual(0, summary["jt_helpers"], summary)
+        self.assertEqual(0, summary["jt_rewritten_sites"], summary)
+
 
 if __name__ == "__main__":
     unittest.main()
