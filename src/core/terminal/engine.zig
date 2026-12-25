@@ -6932,11 +6932,13 @@ test "checkpoint rejects combining suffix pool entries above max_cell_text_bytes
     // Saving a grid whose in-memory pool holds an oversized entry is also refused.
     var dirty = try Grid.init(alloc, 4, 2);
     defer dirty.deinit();
-    const bad = try alloc.alloc(u8, contracts.max_cell_text_bytes + 1);
-    errdefer alloc.free(bad);
-    fillTestCombiningSuffix(bad);
-    try dirty.combining_suffix_pool.append(alloc, bad);
-    dirty.combining_pool_bytes += bad.len;
+    {
+        const bad = try alloc.alloc(u8, contracts.max_cell_text_bytes + 1);
+        errdefer alloc.free(bad);
+        fillTestCombiningSuffix(bad);
+        try dirty.combining_suffix_pool.append(alloc, bad);
+        dirty.combining_pool_bytes += bad.len;
+    }
     try testing.expectError(error.InvalidEngineCheckpoint, dirty.checkpointPayload(alloc));
 }
 
@@ -6976,7 +6978,11 @@ test "normal writing never stores a combining suffix above max_cell_text_bytes" 
             var grid = try Grid.init(alloc, 4, 2);
             defer grid.deinit();
             grid.over_limit = policy;
-            grid.feed(input) catch |err| try testing.expectEqual(error.CombiningPoolCapacityExceeded, err);
+            if (policy == .fail and input.len == over_marks.len) {
+                try testing.expectError(error.CombiningPoolCapacityExceeded, grid.feed(input));
+            } else {
+                try grid.feed(input);
+            }
             for (grid.combining_suffix_pool.items) |entry| {
                 try testing.expect(entry.len > 0 and entry.len <= contracts.max_cell_text_bytes);
             }
@@ -6993,7 +6999,7 @@ test "normal writing never stores a combining suffix above max_cell_text_bytes" 
 
 test "bounded deterministic corrupt checkpoint fuzz exercises combining suffix pools and replay" {
     const alloc = testing.allocator;
-    var prng: std.Random.DefaultPrng = .init(0x46343350);
+    var prng: std.Random.DefaultPrng = .init(0x54435031);
     const random = prng.random();
     const lengths = [_]usize{ 0, 1, 2, 32, 63, 64, 65, 66, 82, 200, 4096 };
     for (0..512) |_| {

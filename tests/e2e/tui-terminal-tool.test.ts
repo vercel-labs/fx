@@ -3277,15 +3277,18 @@ describe("terminal checkpoint combining suffix bounds", () => {
       }),
       fakeGatewayFinalText("CP_RESUMED"),
     ]);
-    gateways.push(gateway);
-    const result = await runFx(["ask", "--json", "--resume", tpl.sessionId, "resume tty"], {
-      cwd: tpl.fixture.workspace,
-      env: askEnv({ ...tpl.fixture, home, tracePath }, gateway),
-      timeoutMs: TIMEOUT,
-    });
-    const after = JSON.parse(readFileSync(recPath, "utf8")) as Record<string, any>;
-    const toolText = gateway.requests.length >= 2 ? toolResultEnvelope(gateway.requests[1]!.body, "cp_interact") : "";
-    return { result, after, toolText, trace: readFileSync(tracePath, "utf8") };
+    try {
+      const result = await runFx(["ask", "--json", "--resume", tpl.sessionId, "resume tty"], {
+        cwd: tpl.fixture.workspace,
+        env: askEnv({ ...tpl.fixture, home, tracePath }, gateway),
+        timeoutMs: TIMEOUT,
+      });
+      const after = JSON.parse(readFileSync(recPath, "utf8")) as Record<string, any>;
+      const toolText = gateway.requests.length >= 2 ? toolResultEnvelope(gateway.requests[1]!.body, "cp_interact") : "";
+      return { result, after, toolText, trace: readFileSync(tracePath, "utf8") };
+    } finally {
+      gateway.stop();
+    }
   }
 
   test("accepts checkpoints with combining suffixes up to 64 bytes and long hyperlinks", async () => {
@@ -3347,12 +3350,13 @@ describe("terminal checkpoint combining suffix bounds", () => {
     });
     expect(fallback.result.code, fallback.result.stderr).toBe(0);
     expect(fallback.result.signal).toBeNull();
+    expect(fallback.after.screen_recovery).toEqual({ unavailable: "corrupt" });
     expect(fallback.toolText).toContain(`a${"\u0301".repeat(8)}`);
   }, TIMEOUT * 2);
 
   test("deterministic fixed-seed outside fuzz rejects only oversized combining suffixes", async () => {
     const tpl = await createExitedTtyTemplate();
-    const next = mulberry32(0x46343301);
+    const next = mulberry32(0x54435032);
     const lengths = [1, 16, 62, 64, 65, 66, 82, 128, 512, 4096] as const;
     let sawValid = false;
     let sawOversized = false;
