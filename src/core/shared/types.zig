@@ -1671,13 +1671,6 @@ pub const McpToolBinding = struct {
     auth_generation: u64,
     authority_id: u64 = 0,
     definition_digest: [32]u8 = @splat(0),
-
-    /// Transport renewal may change epochs without changing the advertised action.
-    pub fn sameDefinition(self: McpToolBinding, other: McpToolBinding) bool {
-        return self.runtime_generation == other.runtime_generation and
-            self.authority_id == other.authority_id and
-            std.mem.eql(u8, &self.definition_digest, &other.definition_digest);
-    }
 };
 
 /// A `toolbox` open or search as the tool it replaced: `skill` with the

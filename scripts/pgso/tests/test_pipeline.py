@@ -3004,7 +3004,7 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
         )
 
         lines = actions.read_text().splitlines()
-        self.assertEqual(23, len(lines))
+        self.assertEqual(24, len(lines))
         self.assertIn(f"-passes={PROFILE_PREPARATION_PASSES}", lines[0])
         self.assertTrue(lines[1].startswith("opt "))
         self.assertEqual("nm", lines[2])
@@ -3035,7 +3035,7 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
         self.assertEqual(self.paths.profile_use_bitcode, result)
         self.assertEqual(b"bitcode", result.read_bytes())
         lines = actions.read_text().splitlines()
-        self.assertEqual(22, len(lines))
+        self.assertEqual(23, len(lines))
         self.assertIn(f"-passes={PROFILE_PREPARATION_PASSES}", lines[0])
         self.assertIn("-passes=default<O2>,mergefunc", lines[1])
         self.assertNotIn("iroutliner", lines[1])
@@ -3072,10 +3072,12 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
         self.assertTrue(lines[17].startswith("merge-similar-cold --libllvm "))
         self.assertIn("compress-cold-rodata ", lines[18])
         self.assertIn("overlay-pointer-constants ", lines[19])
-        self.assertIn("-passes=globaldce ", lines[20])
-        self.assertTrue(lines[20].endswith(f"-o {self.paths.profile_use_bitcode}"))
-        self.assertEqual("nm", lines[21])
-        for suffix in (".sparse", ".overlaid", ".zero-filled", ".compacted", ".tail-merged", ".memops", ".merged-similar", ".cold-rodata", ".ptr-overlaid"):
+        self.assertIn("cold-frame-pointer ", lines[20])
+        self.assertIn("--mode non-leaf", lines[20])
+        self.assertIn("-passes=globaldce ", lines[21])
+        self.assertTrue(lines[21].endswith(f"-o {self.paths.profile_use_bitcode}"))
+        self.assertEqual("nm", lines[22])
+        for suffix in (".sparse", ".overlaid", ".zero-filled", ".compacted", ".tail-merged", ".memops", ".merged-similar", ".cold-rodata", ".ptr-overlaid", ".cold-fp"):
             self.assertFalse(
                 self.paths.profile_use_bitcode.with_name(
                     self.paths.profile_use_bitcode.name + suffix
@@ -3103,13 +3105,16 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
                     lines = actions.read_text().splitlines()
                     compress_idx = next(i for i, line in enumerate(lines) if "compress-cold-rodata " in line)
                     overlay_idx = next(i for i, line in enumerate(lines) if "overlay-pointer-constants " in line)
+                    fp_idx = next(i for i, line in enumerate(lines) if "cold-frame-pointer " in line)
                     verify_idx = next(i for i, line in enumerate(lines) if "-passes=globaldce " in line)
                     self.assertLess(compress_idx, overlay_idx, lines)
-                    self.assertLess(overlay_idx, verify_idx, lines)
+                    self.assertLess(overlay_idx, fp_idx, lines)
+                    self.assertLess(fp_idx, verify_idx, lines)
                     if target == "aarch64-linux":
                         sched_idx = next(i for i, line in enumerate(lines) if "cold-arm64-scheduling " in line)
                         self.assertLess(overlay_idx, sched_idx, lines)
-                    for suffix in (".cold-rodata", ".ptr-overlaid"):
+                        self.assertLess(sched_idx, fp_idx, lines)
+                    for suffix in (".cold-rodata", ".ptr-overlaid", ".cold-fp"):
                         self.assertFalse(
                             paths.profile_use_bitcode.with_name(
                                 paths.profile_use_bitcode.name + suffix
@@ -3175,6 +3180,41 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
                 self.assertFalse(
                     paths.profile_use_bitcode.with_name(
                         paths.profile_use_bitcode.name + ".cold-sched"
+                    ).exists()
+                )
+
+    def test_cold_frame_pointer_runs_on_all_targets_for_fx_and_unit_tests(self) -> None:
+        from scripts.pgso import linux
+        from scripts.pgso.pipeline import rewrite_sparse_constants
+
+        cases = (
+            ("x86_64-linux", linux.X86_64, "fx", True),
+            ("x86_64-linux", linux.X86_64, "unit_tests", True),
+            ("aarch64-linux", linux.ARM64, "fx", True),
+            ("aarch64-macos", macos, "fx", True),
+            ("aarch64-macos", macos, "unit_tests", True),
+            ("x86_64-linux", linux.X86_64, "ui_activity", False),
+        )
+        for target, plat, selector, expected in cases:
+            with self.subTest(target=target, selector=selector):
+                actions = self.root / f"fp-actions-{target}-{selector}"
+                paths = PipelinePaths.create(self.root / f"fp-{target}-{selector}", selector=selector)
+                paths.profile_use_bitcode.write_bytes(b"BC\xc0\xde" + b"bitcode")
+                toolchain = dataclasses.replace(
+                    self.profile_use_toolchain(actions),
+                    target=target,
+                    platform=plat,
+                )
+                rewrite_sparse_constants(toolchain, paths)
+                lines = actions.read_text().splitlines()
+                fp_lines = [line for line in lines if "cold-frame-pointer " in line]
+                self.assertEqual(1 if expected else 0, len(fp_lines), lines)
+                self.assertEqual(expected, (paths.logs / "cold-frame-pointer.json").is_file())
+                if expected:
+                    self.assertIn("--mode non-leaf", fp_lines[0])
+                self.assertFalse(
+                    paths.profile_use_bitcode.with_name(
+                        paths.profile_use_bitcode.name + ".cold-fp"
                     ).exists()
                 )
 
@@ -3370,14 +3410,21 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
 
         populated_checks_log = self.root / "populated-checks.txt"
         google_checks_log = self.root / "google-checks.txt"
+        error_checks_log = self.root / "error-checks.txt"
+        ask_checks_log = self.root / "ask-checks.txt"
+        session_fixture_args_log = self.root / "session-fixture-args.txt"
         fake_bin = self.root / "fake-instrumented-fx"
         fake_bin.write_text(
             "#!/usr/bin/env python3\n"
             "import json, os, pathlib, stat, sys\n"
             "pat = os.environ.get('LLVM_PROFILE_FILE', '')\n"
+            "rc = 0\n"
             "if 'status-google-populated-' in pat:\n"
             "    assert os.environ.get('FX_DISABLE_KEYCHAIN') == '1', os.environ\n"
             "    assert os.environ.get('FX_PROVIDER') == 'google', os.environ\n"
+            "    assert os.environ.get('HTTP_PROXY') == 'http://127.0.0.1:9', os.environ\n"
+            "    assert os.environ.get('HTTPS_PROXY') == 'http://127.0.0.1:9', os.environ\n"
+            "    assert os.environ.get('NO_PROXY') == '127.0.0.1,localhost', os.environ\n"
             "    fx_home = pathlib.Path(os.environ['FX_HOME'])\n"
             "    assert stat.S_IMODE(fx_home.stat().st_mode) == 0o700, oct(fx_home.stat().st_mode)\n"
             "    gpath = fx_home / 'google-auth.json'\n"
@@ -3389,7 +3436,27 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
             "    assert len(gdata['accounts'][sub]['dpop_private_key']) == 43, gdata\n"
             f"    with pathlib.Path({str(google_checks_log)!r}).open('a', encoding='utf-8') as f:\n"
             "        f.write(' '.join(sys.argv[1:]) + '\\n')\n"
+            "elif 'unknown-flag-' in pat:\n"
+            "    rc = 2\n"
+            f"    with pathlib.Path({str(error_checks_log)!r}).open('a', encoding='utf-8') as f:\n"
+            "        f.write(' '.join(sys.argv[1:]) + '\\n')\n"
+            "elif 'resume-missing-' in pat:\n"
+            "    rc = 1\n"
+            f"    with pathlib.Path({str(error_checks_log)!r}).open('a', encoding='utf-8') as f:\n"
+            "        f.write(' '.join(sys.argv[1:]) + '\\n')\n"
+            "elif 'ask-' in pat:\n"
+            "    assert os.environ.get('FX_GATEWAY_BASE_URL', '').startswith('http://127.0.0.1:'), os.environ\n"
+            "    assert os.environ.get('FX_GATEWAY_CHAT_URL', '').endswith('/v4/ai/language-model'), os.environ\n"
+            "    assert os.environ.get('AI_GATEWAY_API_KEY'), os.environ\n"
+            "    assert os.environ.get('HTTP_PROXY') == 'http://127.0.0.1:9', os.environ\n"
+            "    assert os.environ.get('HTTPS_PROXY') == 'http://127.0.0.1:9', os.environ\n"
+            "    assert os.environ.get('NO_PROXY') == '127.0.0.1,localhost', os.environ\n"
+            f"    with pathlib.Path({str(ask_checks_log)!r}).open('a', encoding='utf-8') as f:\n"
+            "        f.write(' '.join(sys.argv[1:]) + '\\n')\n"
             "elif '-populated-' in pat:\n"
+            "    assert os.environ.get('HTTP_PROXY') == 'http://127.0.0.1:9', os.environ\n"
+            "    assert os.environ.get('HTTPS_PROXY') == 'http://127.0.0.1:9', os.environ\n"
+            "    assert os.environ.get('NO_PROXY') == '127.0.0.1,localhost', os.environ\n"
             "    fx_home = pathlib.Path(os.environ['FX_HOME'])\n"
             "    assert (fx_home / 'sessions' / 'benchmark-session-00' / 'session.json').is_file(), fx_home\n"
             "    settings = json.loads((fx_home / 'settings.json').read_text(encoding='utf-8'))\n"
@@ -3398,12 +3465,14 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
             "    mcp = json.loads((fx_home / 'mcp.json').read_text(encoding='utf-8'))\n"
             "    assert 'sample-stdio' in mcp.get('mcpServers', {}), mcp\n"
             "    assert mcp['mcpServers'].get('sample-http', {}).get('type') == 'http', mcp\n"
-            "    assert (pathlib.Path.cwd() / '.fx.json').is_file(), pathlib.Path.cwd()\n"
+            "    project_cfg = json.loads((pathlib.Path.cwd() / '.fx.json').read_text(encoding='utf-8'))\n"
+            "    assert 'mcpServers' in project_cfg, project_cfg\n"
             f"    with pathlib.Path({str(populated_checks_log)!r}).open('a', encoding='utf-8') as f:\n"
             "        f.write(' '.join(sys.argv[1:]) + '\\n')\n"
             "if '%m-%p-%c.profraw' in pat:\n"
             "    out = pathlib.Path(pat.replace('%m', 'mod').replace('%p', str(os.getpid())).replace('%c', ''))\n"
-            "    out.write_bytes(b'raw')\n",
+            "    out.write_bytes(b'raw')\n"
+            "sys.exit(rc)\n",
             encoding="utf-8",
         )
         fake_bin.chmod(0o755)
@@ -3424,7 +3493,8 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
             "if 'tui-populated-mcp-' in pat:\n"
             "    assert '--isolated-home' not in sys.argv, sys.argv\n"
             "    cwd = pathlib.Path(sys.argv[sys.argv.index('--cwd') + 1])\n"
-            "    assert (cwd / '.fx.json').is_file(), cwd\n"
+            "    project_cfg = json.loads((cwd / '.fx.json').read_text(encoding='utf-8'))\n"
+            "    assert 'mcpServers' in project_cfg, project_cfg\n"
             "    fx_home = pathlib.Path(envs['FX_HOME'])\n"
             "    assert pathlib.Path(envs['HOME']) == fx_home.parent, envs\n"
             "    mcp = json.loads((fx_home / 'mcp.json').read_text(encoding='utf-8'))\n"
@@ -3438,6 +3508,7 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
         )
         (fake_repo / "benchmarks" / "session_list_fixture.py").write_text(
             "import pathlib, sys\n"
+            f"pathlib.Path({str(session_fixture_args_log)!r}).write_text(' '.join(sys.argv[1:]) + '\\n', encoding='utf-8')\n"
             "home = pathlib.Path(sys.argv[sys.argv.index('--home') + 1])\n"
             "s = home / '.fx' / 'sessions' / 'benchmark-session-00'\n"
             "s.mkdir(parents=True, exist_ok=True)\n"
@@ -3498,12 +3569,13 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
             out_path.read_text(encoding="utf-8"),
         )
         merged_inputs = merged_inputs_log.read_text(encoding="utf-8").splitlines()
-        self.assertEqual(15, len(merged_inputs), merged_inputs)
+        self.assertEqual(20, len(merged_inputs), merged_inputs)
         for tag in (
             "completion-zsh-",
             "mcp-help-",
             "config-help-",
             "sessions-populated-json-",
+            "sessions-populated-paginated-",
             "sessions-populated-text-",
             "status-populated-json-",
             "status-populated-text-",
@@ -3515,12 +3587,18 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
             "tui-first-frame-",
             "tui-debug-record-",
             "tui-populated-mcp-",
+            "unknown-flag-",
+            "resume-missing-",
+            "ask-file-tools-",
+            "ask-streaming-shell-",
         ):
             self.assertTrue(any(tag in item for item in merged_inputs), (tag, merged_inputs))
+        self.assertIn("--sessions 40", session_fixture_args_log.read_text(encoding="utf-8"))
         populated_ran = populated_checks_log.read_text(encoding="utf-8").splitlines()
         self.assertEqual(
             [
                 "sessions --json",
+                "sessions --json --limit 20",
                 "sessions",
                 "status --json",
                 "status",
@@ -3532,17 +3610,285 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
         )
         google_ran = google_checks_log.read_text(encoding="utf-8").splitlines()
         self.assertEqual(["status --json", "status"], google_ran)
+        error_ran = error_checks_log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(["--definitely-unknown-flag", "--resume nonexistent-id-xyz"], error_ran)
+        ask_ran = ask_checks_log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(2, len(ask_ran), ask_ran)
+        self.assertTrue(all(line.startswith("ask ") for line in ask_ran), ask_ran)
         tui_invocations = tui_invocations_log.read_text(encoding="utf-8").splitlines()
         self.assertEqual(3, len(tui_invocations), tui_invocations)
+        for line in tui_invocations:
+            self.assertIn("--env FX_GATEWAY_BASE_URL=http://127.0.0.1:9", line)
+            self.assertIn("--env FX_TEST_GATEWAY_MODELS_URL=http://127.0.0.1:9/coding-agent/v1/models", line)
+            self.assertIn("--env HTTP_PROXY=http://127.0.0.1:9", line)
+            self.assertIn("--env HTTPS_PROXY=http://127.0.0.1:9", line)
+            self.assertIn("--env NO_PROXY=127.0.0.1,localhost", line)
         self.assertIn("--isolated-home", tui_invocations[0])
         self.assertNotIn("FX_DEBUG_RECORD=1", tui_invocations[0])
         self.assertIn("--isolated-home", tui_invocations[1])
         self.assertIn("--env FX_DEBUG_RECORD=1", tui_invocations[1])
         self.assertNotIn("--isolated-home", tui_invocations[2])
         self.assertIn("--cwd ", tui_invocations[2])
+        self.assertIn("--runs 2", tui_invocations[2])
         self.assertIn("tui-populated-mcp-", tui_invocations[2])
         summary = json.loads((self.paths.logs / "cold-rodata-probes-summary.json").read_text(encoding="utf-8"))
-        self.assertEqual(15, summary["raw_profiles"])
+        self.assertEqual(20, summary["raw_profiles"])
+
+    def test_cold_rodata_exclude_fails_closed_when_error_probe_exits_zero(self) -> None:
+        from scripts.pgso.pipeline import collect_cold_rodata_exclude_functions
+
+        self.paths.no_merge_functions.parent.mkdir(parents=True, exist_ok=True)
+        self.paths.no_merge_functions.write_text("bench.executed\n", encoding="utf-8")
+
+        fake_bin = self.root / "fake-zero-error-probe-fx"
+        fake_bin.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, pathlib\n"
+            "pat = os.environ.get('LLVM_PROFILE_FILE', '')\n"
+            "if '%m-%p-%c.profraw' in pat:\n"
+            "    out = pathlib.Path(pat.replace('%m', 'mod').replace('%p', str(os.getpid())).replace('%c', ''))\n"
+            "    out.write_bytes(b'raw')\n",
+            encoding="utf-8",
+        )
+        fake_bin.chmod(0o755)
+        fake_repo = self.root / "fake-repo-zero-error-probe"
+        (fake_repo / "benchmarks").mkdir(parents=True, exist_ok=True)
+        (fake_repo / "benchmarks" / "session_list_fixture.py").write_text(
+            "import pathlib, sys\n"
+            "home = pathlib.Path(sys.argv[sys.argv.index('--home') + 1])\n"
+            "(home / '.fx' / 'sessions').mkdir(parents=True, exist_ok=True)\n",
+            encoding="utf-8",
+        )
+        (fake_repo / "benchmarks" / "first_frame.py").write_text(
+            "import os, pathlib, sys\n"
+            "for i, a in enumerate(sys.argv):\n"
+            "    if a == '--env' and i + 1 < len(sys.argv) and sys.argv[i+1].startswith('LLVM_PROFILE_FILE='):\n"
+            "        pat = sys.argv[i+1].split('=', 1)[1]\n"
+            "        if '%m-%p-%c.profraw' in pat:\n"
+            "            out = pathlib.Path(pat.replace('%m', 'mod').replace('%p', str(os.getpid())).replace('%c', ''))\n"
+            "            out.write_bytes(b'tui-raw')\n",
+            encoding="utf-8",
+        )
+
+        with self.assertRaisesRegex(PgsoError, "exit code 0"):
+            collect_cold_rodata_exclude_functions(
+                self.toolchain,
+                self.paths,
+                no_merge_functions=self.paths.no_merge_functions,
+                instrumented_binary=fake_bin,
+                repo_root=fake_repo,
+            )
+        self.assertTrue((self.paths.logs / "cold-rodata-probe-unknown-flag.json").is_file())
+
+    def test_cold_rodata_exclude_fails_closed_when_ask_probe_writes_no_profile(self) -> None:
+        from scripts.pgso.pipeline import collect_cold_rodata_exclude_functions
+
+        self.paths.no_merge_functions.parent.mkdir(parents=True, exist_ok=True)
+        self.paths.no_merge_functions.write_text("bench.executed\n", encoding="utf-8")
+
+        fake_bin = self.root / "fake-silent-ask-probe-fx"
+        fake_bin.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, pathlib, sys\n"
+            "pat = os.environ.get('LLVM_PROFILE_FILE', '')\n"
+            "if 'ask-file-tools-' in pat:\n"
+            "    sys.exit(0)\n"
+            "rc = 2 if 'unknown-flag-' in pat else (1 if 'resume-missing-' in pat else 0)\n"
+            "if '%m-%p-%c.profraw' in pat:\n"
+            "    out = pathlib.Path(pat.replace('%m', 'mod').replace('%p', str(os.getpid())).replace('%c', ''))\n"
+            "    out.write_bytes(b'raw')\n"
+            "sys.exit(rc)\n",
+            encoding="utf-8",
+        )
+        fake_bin.chmod(0o755)
+        fake_repo = self.root / "fake-repo-silent-ask-probe"
+        (fake_repo / "benchmarks").mkdir(parents=True, exist_ok=True)
+        (fake_repo / "benchmarks" / "session_list_fixture.py").write_text(
+            "import pathlib, sys\n"
+            "home = pathlib.Path(sys.argv[sys.argv.index('--home') + 1])\n"
+            "(home / '.fx' / 'sessions').mkdir(parents=True, exist_ok=True)\n",
+            encoding="utf-8",
+        )
+        (fake_repo / "benchmarks" / "first_frame.py").write_text(
+            "import os, pathlib, sys\n"
+            "for i, a in enumerate(sys.argv):\n"
+            "    if a == '--env' and i + 1 < len(sys.argv) and sys.argv[i+1].startswith('LLVM_PROFILE_FILE='):\n"
+            "        pat = sys.argv[i+1].split('=', 1)[1]\n"
+            "        if '%m-%p-%c.profraw' in pat:\n"
+            "            out = pathlib.Path(pat.replace('%m', 'mod').replace('%p', str(os.getpid())).replace('%c', ''))\n"
+            "            out.write_bytes(b'tui-raw')\n",
+            encoding="utf-8",
+        )
+
+        with self.assertRaisesRegex(PgsoError, "ask-file-tools.*raw profile"):
+            collect_cold_rodata_exclude_functions(
+                self.toolchain,
+                self.paths,
+                no_merge_functions=self.paths.no_merge_functions,
+                instrumented_binary=fake_bin,
+                repo_root=fake_repo,
+            )
+
+    def test_extract_tool_result_handle_matches_xml_and_json_formats(self) -> None:
+        from scripts.pgso.pipeline import _extract_tool_result_handle
+
+        xml_body = b'{"prompt":[{"role":"tool","content":[{"type":"tool-result","output":"<tool_result_handle>fx-xml-1</tool_result_handle>"}]}]}'
+        self.assertEqual("fx-xml-1", _extract_tool_result_handle(xml_body))
+
+        json_raw = b'{"full_output_handle":"fx-command-replay-raw-2"}'
+        self.assertEqual("fx-command-replay-raw-2", _extract_tool_result_handle(json_raw))
+
+        nested_shell = json.dumps(
+            {
+                "prompt": [
+                    {
+                        "role": "tool",
+                        "content": [
+                            {
+                                "type": "tool-result",
+                                "output": {
+                                    "type": "text",
+                                    "value": json.dumps(
+                                        {
+                                            "state": "completed",
+                                            "output_truncated": True,
+                                            "full_output_handle": "fx-command-replay-nested-3.bin",
+                                        }
+                                    ),
+                                },
+                            }
+                        ],
+                    }
+                ]
+            }
+        ).encode("utf-8")
+        self.assertEqual("fx-command-replay-nested-3.bin", _extract_tool_result_handle(nested_shell))
+        self.assertIsNone(_extract_tool_result_handle(b'{"prompt":[{"role":"tool","content":[{"type":"tool-result","output":"no handle"}]}]}'))
+
+    def test_cold_rodata_exclude_fails_closed_when_streaming_shell_emits_no_handle(self) -> None:
+        from scripts.pgso.pipeline import collect_cold_rodata_exclude_functions
+
+        self.paths.no_merge_functions.parent.mkdir(parents=True, exist_ok=True)
+        self.paths.no_merge_functions.write_text("bench.executed\n", encoding="utf-8")
+
+        fake_bin = self.root / "fake-no-handle-ask-fx"
+        fake_bin.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, pathlib, sys, urllib.request\n"
+            "pat = os.environ.get('LLVM_PROFILE_FILE', '')\n"
+            "if 'ask-streaming-shell-' in pat:\n"
+            "    url = os.environ['FX_GATEWAY_CHAT_URL']\n"
+            "    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))\n"
+            "    req0 = urllib.request.Request(url, data=json.dumps({'prompt': [{'role': 'user', 'content': 'go'}]}).encode(), method='POST')\n"
+            "    opener.open(req0, timeout=5).read()\n"
+            "    turn1 = {'prompt': [{'role': 'tool', 'content': [{'type': 'tool-result', 'output': 'short output without handle'}]}]}\n"
+            "    req1 = urllib.request.Request(url, data=json.dumps(turn1).encode(), method='POST')\n"
+            "    opener.open(req1, timeout=5).read()\n"
+            "rc = 2 if 'unknown-flag-' in pat else (1 if 'resume-missing-' in pat else 0)\n"
+            "if '%m-%p-%c.profraw' in pat:\n"
+            "    out = pathlib.Path(pat.replace('%m', 'mod').replace('%p', str(os.getpid())).replace('%c', ''))\n"
+            "    out.write_bytes(b'raw')\n"
+            "sys.exit(rc)\n",
+            encoding="utf-8",
+        )
+        fake_bin.chmod(0o755)
+        fake_repo = self.root / "fake-repo-no-handle-ask"
+        (fake_repo / "benchmarks").mkdir(parents=True, exist_ok=True)
+        (fake_repo / "benchmarks" / "session_list_fixture.py").write_text(
+            "import pathlib, sys\n"
+            "home = pathlib.Path(sys.argv[sys.argv.index('--home') + 1])\n"
+            "(home / '.fx' / 'sessions').mkdir(parents=True, exist_ok=True)\n",
+            encoding="utf-8",
+        )
+        (fake_repo / "benchmarks" / "first_frame.py").write_text(
+            "import os, pathlib, sys\n"
+            "for i, a in enumerate(sys.argv):\n"
+            "    if a == '--env' and i + 1 < len(sys.argv) and sys.argv[i+1].startswith('LLVM_PROFILE_FILE='):\n"
+            "        pat = sys.argv[i+1].split('=', 1)[1]\n"
+            "        if '%m-%p-%c.profraw' in pat:\n"
+            "            out = pathlib.Path(pat.replace('%m', 'mod').replace('%p', str(os.getpid())).replace('%c', ''))\n"
+            "            out.write_bytes(b'tui-raw')\n",
+            encoding="utf-8",
+        )
+
+        with self.assertRaisesRegex(PgsoError, "ask-streaming-shell.*read_tool_result"):
+            collect_cold_rodata_exclude_functions(
+                self.toolchain,
+                self.paths,
+                no_merge_functions=self.paths.no_merge_functions,
+                instrumented_binary=fake_bin,
+                repo_root=fake_repo,
+            )
+
+    def test_cold_rodata_exclude_streaming_shell_triggers_read_tool_result(self) -> None:
+        from scripts.pgso.pipeline import collect_cold_rodata_exclude_functions
+
+        self.paths.no_merge_functions.parent.mkdir(parents=True, exist_ok=True)
+        self.paths.no_merge_functions.write_text("bench.executed\n", encoding="utf-8")
+
+        sse_log = self.root / "streaming-shell-turn1-sse.txt"
+        fake_bin = self.root / "fake-handle-ask-fx"
+        fake_bin.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, pathlib, sys, urllib.request\n"
+            "pat = os.environ.get('LLVM_PROFILE_FILE', '')\n"
+            "if 'ask-streaming-shell-' in pat:\n"
+            "    url = os.environ['FX_GATEWAY_CHAT_URL']\n"
+            "    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))\n"
+            "    req0 = urllib.request.Request(url, data=json.dumps({'prompt': [{'role': 'user', 'content': 'go'}]}).encode(), method='POST')\n"
+            "    opener.open(req0, timeout=5).read()\n"
+            "    shell_out = json.dumps({'output_truncated': True, 'full_output_handle': 'fx-command-replay-probe-99.bin'})\n"
+            "    turn1 = {'prompt': [{'role': 'tool', 'content': [{'type': 'tool-result', 'output': {'type': 'text', 'value': shell_out}}]}]}\n"
+            "    req1 = urllib.request.Request(url, data=json.dumps(turn1).encode(), method='POST')\n"
+            "    body1 = opener.open(req1, timeout=5).read().decode('utf-8')\n"
+            f"    pathlib.Path({str(sse_log)!r}).write_text(body1, encoding='utf-8')\n"
+            "rc = 2 if 'unknown-flag-' in pat else (1 if 'resume-missing-' in pat else 0)\n"
+            "if '%m-%p-%c.profraw' in pat:\n"
+            "    out = pathlib.Path(pat.replace('%m', 'mod').replace('%p', str(os.getpid())).replace('%c', ''))\n"
+            "    out.write_bytes(b'raw')\n"
+            "sys.exit(rc)\n",
+            encoding="utf-8",
+        )
+        fake_bin.chmod(0o755)
+        fake_repo = self.root / "fake-repo-handle-ask"
+        (fake_repo / "benchmarks").mkdir(parents=True, exist_ok=True)
+        (fake_repo / "benchmarks" / "session_list_fixture.py").write_text(
+            "import pathlib, sys\n"
+            "home = pathlib.Path(sys.argv[sys.argv.index('--home') + 1])\n"
+            "(home / '.fx' / 'sessions').mkdir(parents=True, exist_ok=True)\n",
+            encoding="utf-8",
+        )
+        (fake_repo / "benchmarks" / "first_frame.py").write_text(
+            "import os, pathlib, sys\n"
+            "for i, a in enumerate(sys.argv):\n"
+            "    if a == '--env' and i + 1 < len(sys.argv) and sys.argv[i+1].startswith('LLVM_PROFILE_FILE='):\n"
+            "        pat = sys.argv[i+1].split('=', 1)[1]\n"
+            "        if '%m-%p-%c.profraw' in pat:\n"
+            "            out = pathlib.Path(pat.replace('%m', 'mod').replace('%p', str(os.getpid())).replace('%c', ''))\n"
+            "            out.write_bytes(b'tui-raw')\n",
+            encoding="utf-8",
+        )
+        llvm_profdata = self.root / "fake-profdata-handle"
+        llvm_profdata.write_text(
+            "#!/usr/bin/env python3\n"
+            "import pathlib, sys\n"
+            "if sys.argv[1] == 'merge':\n"
+            "    pathlib.Path(sys.argv[sys.argv.index('-output') + 1]).write_bytes(b'merged')\n"
+            "elif sys.argv[1] == 'show':\n"
+            "    pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_text('Counters:\\n  fx;probe.ok:\\n    Hash: 0x1\\n    Counters: 1\\n    Block counts: [1]\\n')\n",
+            encoding="utf-8",
+        )
+        llvm_profdata.chmod(0o755)
+        collect_cold_rodata_exclude_functions(
+            self.make_toolchain(llvm_profdata=llvm_profdata),
+            self.paths,
+            no_merge_functions=self.paths.no_merge_functions,
+            instrumented_binary=fake_bin,
+            repo_root=fake_repo,
+        )
+        turn1_sse = sse_log.read_text(encoding="utf-8")
+        self.assertIn('"toolName":"read_tool_result"', turn1_sse)
+        self.assertIn('"handle":"fx-command-replay-probe-99.bin"', turn1_sse)
 
     def test_cold_rodata_exclude_fails_closed_when_populated_tui_probe_writes_no_profile(self) -> None:
         from scripts.pgso.pipeline import collect_cold_rodata_exclude_functions
@@ -3756,11 +4102,13 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
         fake_bin = self.root / "fake-redundant-probe-fx"
         fake_bin.write_text(
             "#!/usr/bin/env python3\n"
-            "import os, pathlib\n"
+            "import os, pathlib, sys\n"
             "pat = os.environ.get('LLVM_PROFILE_FILE', '')\n"
+            "rc = 2 if 'unknown-flag-' in pat else (1 if 'resume-missing-' in pat else 0)\n"
             "if '%m-%p-%c.profraw' in pat:\n"
             "    out = pathlib.Path(pat.replace('%m', 'mod').replace('%p', str(os.getpid())).replace('%c', ''))\n"
-            "    out.write_bytes(b'raw')\n",
+            "    out.write_bytes(b'raw')\n"
+            "sys.exit(rc)\n",
             encoding="utf-8",
         )
         fake_bin.chmod(0o755)

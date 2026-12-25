@@ -1,14 +1,17 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { processAlive } from "./process-alive";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   chmodSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -2466,4 +2469,930 @@ describe("shell pre-launch failure errors", () => {
 
     expect(violations, `${violations.length} cwd fuzz violation(s):\n${violations.slice(0, 5).join("\n")}`).toEqual([]);
   }, 60_000);
+});
+
+describe("shell PTY partial write error", () => {
+  const PAYLOAD_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-_";
+  const IS_DARWIN = process.platform === "darwin";
+  // macOS PTY input queues ~1 KiB; Linux n_tty plus tty_buffer queues ~68 KiB.
+  // Keep every interact write <= 60_000 bytes (below the 65_536-byte cap).
+  const LINUX_CHUNK_BYTES = 60_000;
+  const FORBIDDEN_WRITE_ERROR_FIELDS = [
+    "written_bytes",
+    "bytes_written",
+    "partial_bytes",
+    "accepted_bytes",
+    "shortfall_bytes",
+    "remaining_bytes",
+  ] as const;
+
+  type PtyReaderReport = { read_bytes: number; sha256: string };
+  type PartialRecord = { written: number; total: number; durationMs: number; raw: string };
+
+  function isJsonRecord(value: unknown): value is Record<string, unknown> {
+    return value !== null && typeof value === "object" && !Array.isArray(value);
+  }
+
+  function tryParseJsonObject(text: string): Record<string, unknown> | null {
+    if (!text.startsWith("{")) return null;
+    try {
+      const parsed: unknown = JSON.parse(text);
+      return isJsonRecord(parsed) ? parsed : null;
+    } catch (error) {
+      if (error instanceof SyntaxError) return null;
+      throw error;
+    }
+  }
+
+  function sha256Hex(text: string): string {
+    return createHash("sha256").update(text, "utf8").digest("hex");
+  }
+
+  function mulberry32(seed: number): () => number {
+    let state = seed >>> 0;
+    return () => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function randInt(next: () => number, min: number, max: number): number {
+    return min + Math.floor(next() * (max - min + 1));
+  }
+
+  function buildPayload(next: () => number, length: number, canonicalMultiLine: boolean): string {
+    if (!canonicalMultiLine) {
+      let out = "";
+      for (let i = 0; i < length; i += 1) {
+        out += PAYLOAD_ALPHABET[Math.floor(next() * PAYLOAD_ALPHABET.length)]!;
+      }
+      return out;
+    }
+    const parts: string[] = [];
+    let remaining = length;
+    while (remaining > 0) {
+      // Keep every canonical line well below macOS MAX_CANON (1024 bytes).
+      const lineLen = remaining <= 200 ? remaining : randInt(next, 24, 180);
+      let line = "";
+      for (let i = 0; i < lineLen - 1; i += 1) {
+        line += PAYLOAD_ALPHABET[Math.floor(next() * PAYLOAD_ALPHABET.length)]!;
+      }
+      parts.push(`${line}\n`);
+      remaining -= lineLen;
+    }
+    return parts.join("");
+  }
+
+  function overflowChunks(next: () => number, darwinBytes: number, canonicalMultiLine: boolean, linuxChunkCount = 4): string[] {
+    if (IS_DARWIN) return [buildPayload(next, darwinBytes, canonicalMultiLine)];
+    const chunks: string[] = [];
+    for (let i = 0; i < linuxChunkCount; i += 1) {
+      chunks.push(buildPayload(next, LINUX_CHUNK_BYTES, canonicalMultiLine));
+    }
+    return chunks;
+  }
+
+  function readToolOutputText(requestBody: string, callId: string): string {
+    const parsed = JSON.parse(requestBody) as {
+      prompt?: Array<{ role?: string; content?: Array<Record<string, unknown>> }>;
+    };
+    for (const message of parsed.prompt ?? []) {
+      if (message.role !== "tool" || !Array.isArray(message.content)) continue;
+      for (const part of message.content) {
+        if ((part.toolCallId ?? part.tool_call_id) === callId) {
+          return contentText(part.output);
+        }
+      }
+    }
+    throw new Error(`missing tool output for ${callId}`);
+  }
+
+  function extractWriteErrorObject(parsed: Record<string, unknown> | null): Record<string, unknown> | null {
+    if (parsed === null) return null;
+    if (isJsonRecord(parsed.failure)) return parsed.failure;
+    if (isJsonRecord(parsed.error)) return parsed.error;
+    return parsed;
+  }
+
+  function parseAndCheckPartialWriteError(
+    raw: string,
+    sessionId: string,
+    sentBytes: number,
+    label: string,
+  ): { written: number; total: number } {
+    const stripped = stripCarriedContextNotes(raw).trim();
+    const parsed = tryParseJsonObject(stripped);
+    expect(parsed, `${label}: expected JSON error payload, got ${stripped}`).not.toBeNull();
+    const errObj = extractWriteErrorObject(parsed)!;
+    expect(errObj.retryable, `${label}: expected retryable=true in ${stripped}`).toBe(true);
+    expect(errObj.code, `${label}: must not be invalid_request in ${stripped}`).not.toBe("invalid_request");
+    for (const container of [parsed!.failure, parsed!.error]) {
+      if (!isJsonRecord(container)) continue;
+      for (const extraField of FORBIDDEN_WRITE_ERROR_FIELDS) {
+        expect(
+          Object.hasOwn(container, extraField),
+          `${label}: unexpected error JSON field ${extraField} in ${stripped}`,
+        ).toBe(false);
+      }
+    }
+    const redacted = sessionId.length > 0 ? stripped.split(sessionId).join("") : stripped;
+    const match = /\b(\d+)\s+of\s+(\d+)\s+bytes\b/i.exec(redacted);
+    expect(match, `${label}: expected "X of Y bytes" in ${stripped}`).not.toBeNull();
+    const written = Number(match![1]);
+    const total = Number(match![2]);
+    expect(total, `${label}: reported total must equal sentBytes in ${stripped}`).toBe(sentBytes);
+    expect(written, `${label}: written must be >= 0`).toBeGreaterThanOrEqual(0);
+    expect(written, `${label}: written must be < sentBytes`).toBeLessThan(sentBytes);
+    return { written, total };
+  }
+
+  function writePtyReaderScript(
+    scriptPath: string,
+    config: {
+      raw: boolean;
+      mode: "fast" | "stopped" | "retry";
+      expectedBytes: number;
+      readyFile: string;
+      drainFile: string;
+      drainedFile: string;
+      stopFile: string;
+      outFile: string;
+      pidFile: string;
+    },
+  ): void {
+    const script = [
+      "import fcntl, hashlib, json, os, select, sys, termios, time, tty",
+      `cfg = json.loads(${JSON.stringify(JSON.stringify(config))})`,
+      "def atomic_write(path, data):",
+      "    tmp = path + '.tmp'",
+      "    with open(tmp, 'w', encoding='utf-8') as handle:",
+      "        handle.write(data)",
+      "    os.replace(tmp, path)",
+      "atomic_write(cfg['pidFile'], str(os.getpid()))",
+      "fd = sys.stdin.fileno()",
+      "if cfg['raw']:",
+      "    tty.setraw(fd)",
+      "else:",
+      "    attrs = termios.tcgetattr(fd)",
+      "    attrs[3] &= ~termios.ECHO",
+      "    termios.tcsetattr(fd, termios.TCSANOW, attrs)",
+      "atomic_write(cfg['readyFile'], 'ready')",
+      "deadline = time.monotonic() + 25.0",
+      "if cfg['mode'] in ('stopped', 'retry'):",
+      "    while time.monotonic() < deadline:",
+      "        if os.path.exists(cfg['stopFile']):",
+      "            break",
+      "        if cfg['mode'] == 'retry' and os.path.exists(cfg['drainFile'] + '.1'):",
+      "            break",
+      "        select.select([], [], [], 0.005)",
+      "def disable_icanon():",
+      "    attrs = termios.tcgetattr(fd)",
+      "    if attrs[3] & termios.ICANON:",
+      "        attrs[3] &= ~termios.ICANON",
+      "        termios.tcsetattr(fd, termios.TCSANOW, attrs)",
+      "if cfg['mode'] == 'stopped' or os.path.exists(cfg['stopFile']):",
+      "    disable_icanon()",
+      "flags = fcntl.fcntl(fd, fcntl.F_GETFL)",
+      "fcntl.fcntl(fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)",
+      "buf = bytearray()",
+      "drain_round = 1",
+      "eof = False",
+      "while time.monotonic() < deadline:",
+      "    hit_block = False",
+      "    while True:",
+      "        try:",
+      "            chunk = os.read(fd, 65536)",
+      "        except BlockingIOError:",
+      "            hit_block = True",
+      "            break",
+      "        if not chunk:",
+      "            eof = True",
+      "            break",
+      "        buf.extend(chunk)",
+      "    if cfg['mode'] == 'retry':",
+      "        while True:",
+      "            req = f\"{cfg['drainFile']}.{drain_round}\"",
+      "            if not os.path.exists(req):",
+      "                break",
+      "            with open(req, 'r', encoding='utf-8') as rf:",
+      "                target = int(rf.read().strip())",
+      "            if len(buf) < target and not eof:",
+      "                break",
+      "            atomic_write(f\"{cfg['drainedFile']}.{drain_round}\", str(len(buf)))",
+      "            drain_round += 1",
+      "    if eof:",
+      "        break",
+      "    if cfg['mode'] in ('fast', 'retry') and not os.path.exists(cfg['stopFile']) and len(buf) >= cfg['expectedBytes']:",
+      "        break",
+      "    if cfg['mode'] == 'stopped' or os.path.exists(cfg['stopFile']):",
+      "        disable_icanon()",
+      "        ready, _, _ = select.select([fd], [], [], 0.05)",
+      "        if not ready:",
+      "            break",
+      "    elif hit_block:",
+      "        select.select([], [], [], 0.005)",
+      "atomic_write(cfg['outFile'], json.dumps({'read_bytes': len(buf), 'sha256': hashlib.sha256(buf).hexdigest()}))",
+    ].join("\n");
+    writeFileSync(scriptPath, `${script}\n`, "utf8");
+  }
+
+  function createIsolatedShellEnv(): { home: string; workspace: string } {
+    const home = realpathSync(createIsolatedTestHome());
+    const fxHome = join(home, ".fx");
+    const workspace = join(home, "workspace");
+    mkdirSync(fxHome, { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(
+      join(fxHome, "settings.json"),
+      `${JSON.stringify({ permission_mode: "yolo", sandbox: "os", yolo_acknowledged: true, permission: {} })}\n`,
+    );
+    return { home, workspace };
+  }
+
+  async function runPtyPartialCase(options: {
+    raw: boolean;
+    mode: "fast" | "stopped" | "retry";
+    chunks: readonly string[];
+    label: string;
+    maxRetries?: number;
+  }): Promise<{
+    exitCode: number | null;
+    sessionId: string;
+    totalAccepted: number;
+    partials: PartialRecord[];
+    report: PtyReaderReport;
+  }> {
+    const env = createIsolatedShellEnv();
+    const readyFile = join(env.workspace, "ready");
+    const drainFile = join(env.workspace, "drain");
+    const drainedFile = join(env.workspace, "drained");
+    const stopFile = join(env.workspace, "stop");
+    const outFile = join(env.workspace, "out.json");
+    const pidFile = join(env.workspace, "reader.pid");
+    const scriptPath = join(env.workspace, "reader.py");
+    const totalExpected = options.chunks.reduce((sum, c) => sum + c.length, 0);
+    const maxRetries = options.maxRetries ?? 24;
+    writePtyReaderScript(scriptPath, {
+      raw: options.raw,
+      mode: options.mode,
+      expectedBytes: totalExpected,
+      readyFile,
+      drainFile,
+      drainedFile,
+      stopFile,
+      outFile,
+      pidFile,
+    });
+
+    const queue = [...options.chunks];
+    let step = 0;
+    let callSeq = 0;
+    let sessionId = "";
+    let childPid: number | null = null;
+    let activeChunk = "";
+    let writeStartedAt = 0;
+    let totalAccepted = 0;
+    let retries = 0;
+    let drainRound = 0;
+    const partials: PartialRecord[] = [];
+    let handlerError: unknown = null;
+    const teardownAbort = new AbortController();
+
+    const waitForDrain = async (targetBytes: number): Promise<void> => {
+      drainRound += 1;
+      const req = `${drainFile}.${drainRound}`;
+      const tmp = `${req}.tmp`;
+      writeFileSync(tmp, String(targetBytes));
+      renameSync(tmp, req);
+      await waitForPath(`${drainedFile}.${drainRound}`, 10_000, 10, teardownAbort.signal);
+    };
+
+    const dispatchNext = (): Response => {
+      activeChunk = queue.shift()!;
+      callSeq += 1;
+      writeStartedAt = Date.now();
+      return fakeGatewayToolCall(`pty_write_${callSeq}`, "shell", {
+        action: "interact",
+        session_id: sessionId,
+        chars: activeChunk,
+        yield_time_ms: options.mode === "fast" && queue.length === 0 ? 1_000 : 0,
+      });
+    };
+
+    const gateway = startDynamicFakeGateway(async (body) => {
+      try {
+        step += 1;
+        if (step === 1) {
+          return fakeGatewayToolCall("pty_run", "shell", {
+            action: "run",
+            tty: true,
+            profile: "clean",
+            command: `python3 ${shellQuote(scriptPath)}`,
+            yield_time_ms: 0,
+            timeout_ms: 25_000,
+          });
+        }
+        if (step === 2) {
+          const started = parseToolResultJson<{ session_id?: string }>(readToolOutputText(body, "pty_run"));
+          sessionId = started.session_id ?? "";
+          if (!/^shell-/.test(sessionId)) throw new Error(`unexpected session_id: ${sessionId}`);
+          await waitForPath(readyFile, 10_000, 10, teardownAbort.signal);
+          if (existsSync(pidFile)) childPid = Number(readFileSync(pidFile, "utf8").trim());
+          return dispatchNext();
+        }
+        const durationMs = Date.now() - writeStartedAt;
+        const raw = (() => {
+          try {
+            return readToolOutputText(body, `pty_write_${callSeq}`);
+          } catch (error) {
+            throw new Error(
+              `${error instanceof Error ? error.message : String(error)} (step=${step} retries=${retries} drainRound=${drainRound} totalAccepted=${totalAccepted} queue=${queue.length})`,
+            );
+          }
+        })();
+        const parsed = tryParseJsonObject(stripCarriedContextNotes(raw).trim());
+        const failed =
+          parsed === null ||
+          isJsonRecord(parsed.failure) ||
+          isJsonRecord(parsed.error) ||
+          typeof parsed.error === "string" ||
+          typeof parsed.accepted_bytes !== "number";
+        if (!failed) {
+          totalAccepted += parsed.accepted_bytes as number;
+          if (queue.length > 0) {
+            if (options.mode === "retry" && retries > 0) await waitForDrain(totalAccepted);
+            return dispatchNext();
+          }
+        } else {
+          const { written, total } = parseAndCheckPartialWriteError(raw, sessionId, activeChunk.length, options.label);
+          partials.push({ written, total, durationMs, raw });
+          totalAccepted += written;
+          if (options.mode === "retry" && retries < maxRetries) {
+            retries += 1;
+            const remaining = activeChunk.slice(written);
+            if (remaining.length > 0) queue.unshift(remaining);
+            await waitForDrain(totalAccepted);
+            if (queue.length > 0) return dispatchNext();
+          }
+        }
+        if (options.mode === "stopped" || queue.length > 0) {
+          if (!existsSync(stopFile)) writeFileSync(stopFile, "stop");
+        }
+        await waitForPath(outFile, 10_000, 10, teardownAbort.signal);
+        return fakeGatewayFinalText("done");
+      } catch (error) {
+        handlerError = error;
+        if (existsSync(env.workspace) && !existsSync(stopFile)) writeFileSync(stopFile, "stop");
+        return fakeGatewayFinalText("error");
+      }
+    });
+
+    let bodyFailed = false;
+    try {
+      const result = await runFx(["ask", "--json", "Drive the PTY reader."], {
+        cwd: env.workspace,
+        env: {
+          HOME: env.home,
+          FX_HOME: join(env.home, ".fx"),
+          SHELL: terminalFixtureShell(),
+          AI_GATEWAY_API_KEY: "fake-shell-tool-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_TEST_SKIP_ONBOARDING: "1",
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_PERMISSION_MODE: "yolo",
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GEMINI_BASE_URL: "http://127.0.0.1:9",
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/v1/models`,
+          FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/coding-agent/v1/credits",
+          FX_MAX_AGENT_STEPS: String(options.chunks.length + maxRetries + 8),
+        },
+        timeoutMs: TIMEOUT,
+      });
+      if (handlerError !== null) throw handlerError;
+      if (!existsSync(outFile)) {
+        if (!existsSync(stopFile)) writeFileSync(stopFile, "stop");
+        await waitForPath(outFile, 5_000, 10);
+      }
+      const report = JSON.parse(readFileSync(outFile, "utf8")) as PtyReaderReport;
+      return { exitCode: result.code, sessionId, totalAccepted, partials, report };
+    } catch (error) {
+      bodyFailed = true;
+      throw error;
+    } finally {
+      teardownAbort.abort();
+      await runTeardown(
+        [
+          ["signal reader", () => { if (existsSync(env.workspace) && !existsSync(stopFile)) writeFileSync(stopFile, "stop"); }],
+          ["kill reader", () => {
+            if (childPid !== null && Number.isInteger(childPid) && childPid > 0 && processAlive(childPid)) {
+              try { process.kill(childPid, "SIGKILL"); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+            }
+          }],
+          ["stop gateway", () => gateway.stop()],
+          ["remove isolated home", () => cleanupIsolatedTestHome(env.home)],
+        ],
+        bodyFailed,
+      );
+    }
+  }
+
+  test("normal short raw and canonical PTY writes report full accepted_bytes", async () => {
+    const rawPayload = "short-raw-payload-0123456789";
+    const rawRun = await runPtyPartialCase({ raw: true, mode: "fast", chunks: [rawPayload], label: "short raw" });
+    expect(rawRun.exitCode).toBe(0);
+    expect(rawRun.partials).toHaveLength(0);
+    expect(rawRun.totalAccepted).toBe(rawPayload.length);
+    expect(rawRun.report.read_bytes).toBe(rawPayload.length);
+    expect(rawRun.report.sha256).toBe(sha256Hex(rawPayload));
+
+    const canonPayload = "first line\nsecond line\nthird line\n";
+    const canonRun = await runPtyPartialCase({ raw: false, mode: "fast", chunks: [canonPayload], label: "short canonical" });
+    expect(canonRun.exitCode).toBe(0);
+    expect(canonRun.partials).toHaveLength(0);
+    expect(canonRun.totalAccepted).toBe(canonPayload.length);
+    expect(canonRun.report.read_bytes).toBe(canonPayload.length);
+    expect(canonRun.report.sha256).toBe(sha256Hex(canonPayload));
+  }, TIMEOUT);
+
+  test("raw full-buffer PTY write returns immediately with retryable exact byte count", async () => {
+    const chunks = overflowChunks(mulberry32(0x21c3), 4_096, false, 4);
+    const full = chunks.join("");
+    const run = await runPtyPartialCase({ raw: true, mode: "stopped", chunks, label: "raw full-buffer" });
+    expect(run.exitCode).toBe(0);
+    expect(run.partials).toHaveLength(1);
+    const partial = run.partials[0]!;
+    if (IS_DARWIN) expect(partial.written).toBeGreaterThan(0);
+    expect(partial.durationMs, `expected immediate return without waiting, took ${partial.durationMs}ms`).toBeLessThan(3_000);
+    expect(run.report.read_bytes, `raw response: ${partial.raw}`).toBe(run.totalAccepted);
+    expect(run.report.sha256).toBe(sha256Hex(full.slice(0, run.totalAccepted)));
+  }, TIMEOUT);
+
+  test("model retry sends remaining tail after drain with zero lost or duplicated bytes", async () => {
+    const chunks = overflowChunks(mulberry32(0x21d4), 4_096, false, 3);
+    const full = chunks.join("");
+    const run = await runPtyPartialCase({ raw: true, mode: "retry", chunks, label: "model retry", maxRetries: 40 });
+    expect(run.exitCode).toBe(0);
+    expect(run.partials.length).toBeGreaterThan(0);
+    expect(run.totalAccepted).toBe(full.length);
+    expect(run.report.read_bytes).toBe(full.length);
+    expect(run.report.sha256).toBe(sha256Hex(full));
+  }, TIMEOUT);
+
+  test("canonical multi-line full-buffer PTY write returns retryable exact byte count", async () => {
+    const chunks = overflowChunks(mulberry32(0x21e5), 2_400, true, 4);
+    const full = chunks.join("");
+    const run = await runPtyPartialCase({ raw: false, mode: "stopped", chunks, label: "canonical full-buffer" });
+    expect(run.exitCode).toBe(0);
+    expect(run.partials).toHaveLength(1);
+    const partial = run.partials[0]!;
+    expect(partial.durationMs, `expected immediate return without waiting, took ${partial.durationMs}ms`).toBeLessThan(3_000);
+    expect(run.report.read_bytes, `raw response: ${partial.raw}`).toBe(run.totalAccepted);
+    expect(run.report.sha256).toBe(sha256Hex(full.slice(0, run.totalAccepted)));
+  }, TIMEOUT);
+
+  test("deterministic fixed-seed outside fuzz matches exact written and drained bytes", async () => {
+    const next = mulberry32(0x5eedb721);
+    let sawSmall = false;
+    let sawPartial = false;
+    for (let i = 0; i < 8; i += 1) {
+      const raw = i % 2 === 0;
+      const shouldOverflow = i % 3 !== 0;
+      const chunks = shouldOverflow
+        ? overflowChunks(next, randInt(next, 1_500, 6_000), !raw, 4)
+        : [buildPayload(next, randInt(next, 16, 256), !raw)];
+      const full = chunks.join("");
+      const run = await runPtyPartialCase({
+        raw,
+        mode: shouldOverflow ? "stopped" : "fast",
+        chunks,
+        label: `fuzz[${i}] raw=${raw} overflow=${shouldOverflow}`,
+      });
+      expect(run.exitCode).toBe(0);
+      if (shouldOverflow) {
+        expect(run.partials).toHaveLength(1);
+        expect(run.partials[0]!.durationMs).toBeLessThan(3_000);
+        sawPartial = true;
+      } else {
+        expect(run.partials).toHaveLength(0);
+        expect(run.totalAccepted).toBe(full.length);
+        sawSmall = true;
+      }
+      expect(run.report.read_bytes).toBe(run.totalAccepted);
+      expect(run.report.sha256).toBe(sha256Hex(full.slice(0, run.totalAccepted)));
+    }
+    expect(sawSmall).toBe(true);
+    expect(sawPartial).toBe(true);
+  }, TIMEOUT * 3);
+});
+
+describe("terminal checkpoint combining suffix bounds", () => {
+  const MAX_CELL_TEXT_BYTES = 64;
+  const CHECKPOINT_REVISIONS = [1, 2, 3, 4] as const;
+
+  class BinWriter {
+    private readonly chunks: Buffer[] = [];
+    bytes(value: Buffer | Uint8Array | string): void {
+      this.chunks.push(typeof value === "string" ? Buffer.from(value, "utf8") : Buffer.from(value));
+    }
+    u8(value: number): void {
+      const b = Buffer.alloc(1);
+      b.writeUInt8(value, 0);
+      this.chunks.push(b);
+    }
+    bool(value: boolean): void {
+      this.u8(value ? 1 : 0);
+    }
+    u16(value: number): void {
+      const b = Buffer.alloc(2);
+      b.writeUInt16LE(value, 0);
+      this.chunks.push(b);
+    }
+    u32(value: number): void {
+      const b = Buffer.alloc(4);
+      b.writeUInt32LE(value, 0);
+      this.chunks.push(b);
+    }
+    u64(value: bigint): void {
+      const b = Buffer.alloc(8);
+      b.writeBigUInt64LE(value, 0);
+      this.chunks.push(b);
+    }
+    sized(value: Buffer | Uint8Array): void {
+      this.u32(value.length);
+      this.bytes(value);
+    }
+    finish(): Buffer {
+      return Buffer.concat(this.chunks);
+    }
+  }
+
+  function makeSuffix(length: number): Buffer {
+    const out = Buffer.alloc(length);
+    for (let i = 0; i < length; i += 2) {
+      if (i + 1 < length) {
+        out[i] = 0xcc;
+        out[i + 1] = 0x81;
+      } else {
+        out[i] = 0x20;
+      }
+    }
+    return out;
+  }
+
+  function encodeCheckpoint(opts: {
+    rows: number;
+    cols: number;
+    revision: 1 | 2 | 3 | 4;
+    codepoint?: number;
+    cellWidth?: number;
+    suffixLen: number;
+    referenced: boolean;
+    hyperlinkUri?: string;
+    pendingUtf8?: Uint8Array;
+    pendingUtf8Expected?: number;
+  }): Buffer {
+    const e = new BinWriter();
+    const codepoint = opts.codepoint ?? "a".charCodeAt(0);
+    const width = opts.cellWidth ?? (codepoint > 0xffff ? 2 : 1);
+    const linkId = opts.hyperlinkUri ? 1 : 0;
+    const count = opts.rows * opts.cols;
+    e.bytes("FXTE");
+    e.u16(opts.revision);
+    e.u16(opts.rows);
+    e.u16(opts.cols);
+    e.u32(count);
+    for (let i = 0; i < count; i += 1) {
+      if (i === 0) {
+        e.u32(codepoint);
+        e.u8(width);
+        e.u32(opts.suffixLen > 0 && opts.referenced ? 1 : 0);
+        e.u8(0);
+        e.u8(0);
+        e.u8(0);
+        e.u32(linkId);
+      } else if (i === 1 && width === 2) {
+        e.u32(0);
+        e.u8(0);
+        e.u32(0);
+        e.u8(0);
+        e.u8(0);
+        e.u8(0);
+        e.u32(linkId);
+      } else {
+        e.u32(" ".charCodeAt(0));
+        e.u8(1);
+        e.u32(0);
+        e.u8(0);
+        e.u8(0);
+        e.u8(0);
+        e.u32(0);
+      }
+    }
+    e.u16(0); // row_origin
+    e.u16(1); // cursor_row
+    e.u16(Math.min(opts.cols, width + 1)); // cursor_col
+    e.bool(true); // autowrap
+    e.bool(false); // pending_wrap
+    e.bool(true); // cursor_visible
+    e.u8(0); // cursor_shape
+    e.bool(false); // cursor_blinking
+    e.u16(1); // scroll_top
+    e.u16(opts.rows); // scroll_bottom
+    e.bool(false); // origin_mode
+    e.bool(false); // insert_mode
+    e.bool(false); // bracketed_paste
+    e.u16(0); // mouse_modes
+    e.bool(false); // focus_tracking
+    e.bool(false); // application_cursor_keys
+    e.bool(false); // application_keypad
+    e.bool(false); // keyboard_protocol
+    for (let c = 0; c < opts.cols; c += 1) e.bool(c % 8 === 0);
+    e.bool(false); // sync_active
+    e.bool(false); // defer_sync_updates
+    e.sized(Buffer.alloc(0)); // sync_buffer
+    e.u8(0); e.u8(0); e.u8(0); e.u32(0); // current_style
+    e.u8(0); // state = normal
+    for (let i = 0; i < 16; i += 1) e.u16(0);
+    e.u8(0); // csi_param_count
+    e.bool(false); // csi_has_digit
+    e.u8(0); // csi_private
+    e.bytes(Buffer.alloc(2)); // csi_intermediates
+    e.u8(0); // csi_intermediate_count
+    e.bool(false); // osc_saw_esc
+    e.sized(Buffer.alloc(0)); // osc_buffer
+    e.bool(false); // dcs_saw_esc
+    e.sized(Buffer.alloc(0)); // dcs_buffer
+    const utf8 = Buffer.alloc(4);
+    if (opts.pendingUtf8) Buffer.from(opts.pendingUtf8).copy(utf8, 0, 0, Math.min(4, opts.pendingUtf8.length));
+    e.bytes(utf8);
+    e.u8(opts.pendingUtf8?.length ?? 0);
+    e.u8(opts.pendingUtf8Expected ?? 0);
+    if (opts.hyperlinkUri) {
+      e.u32(1);
+      e.sized(Buffer.from(opts.hyperlinkUri, "utf8"));
+      if (opts.revision >= 2) e.sized(Buffer.alloc(0));
+    } else {
+      e.u32(0);
+    }
+    if (opts.suffixLen > 0) {
+      e.u32(1);
+      e.sized(makeSuffix(opts.suffixLen));
+    } else {
+      e.u32(0);
+    }
+    e.sized(Buffer.alloc(0)); // active_hyperlink_params
+    e.bool(false); // saved_normal_screen
+    e.bool(false); // saved_cursor
+    e.bool(true); // last_printable_idx present
+    e.u64(0n); // idx = 0
+    if (opts.revision >= 3) e.bool(false); // last_column_write
+    return e.finish();
+  }
+
+  function wrapCheckpoint(payload: Buffer, revision: number, segment: bigint, offset: bigint) {
+    const digest = createHash("sha256").update(payload).digest();
+    const e = new BinWriter();
+    e.bytes("FXCP");
+    e.u16(1);
+    e.u16(revision);
+    e.u64(segment);
+    e.u64(offset);
+    e.u32(payload.length);
+    e.bytes(digest);
+    e.bytes(payload);
+    return { bytes: e.finish(), checksum: Array.from(digest) };
+  }
+
+  function mulberry32(seed: number): () => number {
+    let state = seed >>> 0;
+    return () => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  async function createExitedTtyTemplate() {
+    const fixture = createFixture("fx-term-cp-tpl-");
+    let ttyId = "";
+    const command = "printf '\\033[0ma\\314\\201\\314\\201\\314\\201\\314\\201\\314\\201\\314\\201\\314\\201\\314\\201'";
+    const gateway = startFakeGateway([
+      () => ttyRun("cp_tpl_run", command, { yield_time_ms: 0 }),
+      async (body) => {
+        ttyId = findSessionId(JSON.parse(body)) ?? "";
+        const exited = await waitForCondition(
+          () => ttyId.length > 0 && terminalRecords(fixture.home).some((r) => r.session_id === ttyId && r.lifecycle === "exited"),
+          TIMEOUT,
+        );
+        expect(exited).toBe(true);
+        return fakeGatewayFinalText("TPL_DONE");
+      },
+    ]);
+    gateways.push(gateway);
+    const res = await runFx(["ask", "--json", "seed tty"], {
+      cwd: fixture.workspace,
+      env: askEnv(fixture, gateway),
+      timeoutMs: TIMEOUT,
+    });
+    expect(res.code).toBe(0);
+    const sessionId = readdirSync(join(fixture.home, ".fx", "terminal"))[0]!;
+    const stateDir = join(fixture.home, ".fx", "terminal", sessionId, "terminal", "state");
+    const recName = readdirSync(stateDir).find((n) => n.startsWith("record-") && n.endsWith(".json"))!;
+    const record = JSON.parse(readFileSync(join(stateDir, recName), "utf8")) as Record<string, any>;
+    expect(record.lifecycle).toBe("exited");
+    expect(record.authority_revoked).toBe(false);
+    return { fixture, sessionId, ttyId: String(record.session_id), recName, record };
+  }
+
+  async function runResumeCase(
+    tpl: Awaited<ReturnType<typeof createExitedTtyTemplate>>,
+    opts: {
+      revision: 1 | 2 | 3 | 4;
+      codepoint?: number;
+      cellWidth?: number;
+      suffixLen: number;
+      referenced: boolean;
+      tailBytes: number;
+      rawReplayExact: boolean;
+      hyperlinkUri?: string;
+      pendingUtf8?: Uint8Array;
+      pendingUtf8Expected?: number;
+    },
+  ) {
+    const runRoot = realpathSync(mkdtempSync(join("/tmp", "fx-term-cp-run-")));
+    roots.push(runRoot);
+    const home = join(runRoot, "home");
+    const tracePath = join(runRoot, "trace.log");
+    cpSync(tpl.fixture.home, home, { recursive: true });
+    writeFileSync(tracePath, "");
+    const stateDir = join(home, ".fx", "terminal", tpl.sessionId, "terminal", "state");
+    const recPath = join(stateDir, tpl.recName);
+    const rec = JSON.parse(readFileSync(recPath, "utf8")) as Record<string, any>;
+    const rows = Number(rec.dimensions.rows);
+    const cols = Number(rec.dimensions.columns);
+    const segment = BigInt(rec.output_cursor.segment);
+    const appliedOffset = Math.max(0, Number(rec.output_cursor.offset) - opts.tailBytes);
+    const payload = encodeCheckpoint({
+      rows,
+      cols,
+      revision: opts.revision,
+      codepoint: opts.codepoint,
+      cellWidth: opts.cellWidth,
+      suffixLen: opts.suffixLen,
+      referenced: opts.referenced,
+      hyperlinkUri: opts.hyperlinkUri,
+      pendingUtf8: opts.pendingUtf8,
+      pendingUtf8Expected: opts.pendingUtf8Expected,
+    });
+    const wrapped = wrapCheckpoint(payload, opts.revision, segment, BigInt(appliedOffset));
+    const gen = Number(rec.checkpoint_generation ?? 0) + 1;
+    const cpPath = join(stateDir, `checkpoint-${tpl.ttyId}-${gen}.bin`);
+    writeFileSync(cpPath, wrapped.bytes, { mode: 0o600 });
+    chmodSync(cpPath, 0o600);
+    rec.checkpoint_generation = gen;
+    rec.checkpoint_payload_bytes = payload.length;
+    rec.raw_replay_exact = opts.rawReplayExact;
+    rec.screen_recovery = {
+      available: {
+        engine_schema_revision: opts.revision,
+        applied_cursor: { segment: Number(segment), offset: appliedOffset },
+        payload_len: payload.length,
+        checksum: wrapped.checksum,
+      },
+    };
+    writeFileSync(recPath, JSON.stringify(rec) + "\n", { mode: 0o600 });
+    chmodSync(recPath, 0o600);
+
+    const gateway = startFakeGateway([
+      () => fakeGatewayToolCall("cp_interact", "shell", {
+        request: { action: "interact", session_id: tpl.ttyId, yield_time_ms: 0 },
+      }),
+      fakeGatewayFinalText("CP_RESUMED"),
+    ]);
+    try {
+      const result = await runFx(["ask", "--json", "--resume", tpl.sessionId, "resume tty"], {
+        cwd: tpl.fixture.workspace,
+        env: askEnv({ ...tpl.fixture, home, tracePath }, gateway),
+        timeoutMs: TIMEOUT,
+      });
+      const after = JSON.parse(readFileSync(recPath, "utf8")) as Record<string, any>;
+      const toolText = gateway.requests.length >= 2 ? toolResultEnvelope(gateway.requests[1]!.body, "cp_interact") : "";
+      return { result, after, toolText, trace: readFileSync(tracePath, "utf8") };
+    } finally {
+      gateway.stop();
+    }
+  }
+
+  test("accepts checkpoints with combining suffixes up to 64 bytes and long hyperlinks", async () => {
+    const tpl = await createExitedTtyTemplate();
+    for (const revision of CHECKPOINT_REVISIONS) {
+      const exactUnref = await runResumeCase(tpl, {
+        revision,
+        suffixLen: MAX_CELL_TEXT_BYTES,
+        referenced: false,
+        tailBytes: 2,
+        rawReplayExact: false,
+        hyperlinkUri: "https://example.com/" + "p".repeat(200),
+      });
+      expect(exactUnref.result.code, `rev=${revision} stderr=${exactUnref.result.stderr}`).toBe(0);
+      expect(exactUnref.after.screen_recovery).toHaveProperty("available");
+      expect(exactUnref.toolText).toContain("a\u0301");
+    }
+    const referencedFits = await runResumeCase(tpl, {
+      revision: 3,
+      suffixLen: 60,
+      referenced: true,
+      tailBytes: 2,
+      rawReplayExact: false,
+    });
+    expect(referencedFits.result.code, referencedFits.result.stderr).toBe(0);
+    expect(referencedFits.after.screen_recovery).toHaveProperty("available");
+    expect(referencedFits.toolText).toContain(`a${"\u0301".repeat(31)}`);
+  }, TIMEOUT * 2);
+
+  test("refuses oversized combining suffix entries across boundaries without crashing", async () => {
+    const tpl = await createExitedTtyTemplate();
+    const corruptCases = [
+      { label: "len=200 referenced", suffixLen: 200, referenced: true, codepoint: "a".charCodeAt(0), tailBytes: 2 },
+      { label: "len=65 4-byte cp + 16-byte tail", suffixLen: MAX_CELL_TEXT_BYTES + 1, referenced: true, codepoint: 0x1f600, tailBytes: 16 },
+      { label: "len=65 unreferenced", suffixLen: MAX_CELL_TEXT_BYTES + 1, referenced: false, codepoint: "a".charCodeAt(0), tailBytes: 0 },
+      { label: "len=4096 referenced", suffixLen: 4096, referenced: true, codepoint: "a".charCodeAt(0), tailBytes: 2 },
+    ] as const;
+    for (const c of corruptCases) {
+      const run = await runResumeCase(tpl, {
+        revision: 3,
+        codepoint: c.codepoint,
+        suffixLen: c.suffixLen,
+        referenced: c.referenced,
+        tailBytes: c.tailBytes,
+        rawReplayExact: false,
+      });
+      expect(run.result.code, `${c.label} stderr=${run.result.stderr}`).toBe(0);
+      expect(run.result.signal, c.label).toBeNull();
+      expect(run.result.stderr, c.label).not.toContain("panic:");
+      expect(run.after.screen_recovery, c.label).toEqual({ unavailable: "corrupt" });
+    }
+
+    const fallback = await runResumeCase(tpl, {
+      revision: 3,
+      suffixLen: 200,
+      referenced: true,
+      tailBytes: 2,
+      rawReplayExact: true,
+    });
+    expect(fallback.result.code, fallback.result.stderr).toBe(0);
+    expect(fallback.result.signal).toBeNull();
+    expect(fallback.after.screen_recovery).toEqual({ unavailable: "corrupt" });
+    expect(fallback.toolText).toContain(`a${"\u0301".repeat(8)}`);
+  }, TIMEOUT * 2);
+
+  test("deterministic fixed-seed outside fuzz rejects only oversized combining suffixes", async () => {
+    const tpl = await createExitedTtyTemplate();
+    const next = mulberry32(0x54435032);
+    const lengths = [1, 16, 62, 64, 65, 66, 82, 128, 512, 4096] as const;
+    let sawValid = false;
+    let sawOversized = false;
+    for (let i = 0; i < 16; i += 1) {
+      const revision = CHECKPOINT_REVISIONS[Math.floor(next() * CHECKPOINT_REVISIONS.length)]!;
+      const suffixLen = lengths[i < lengths.length ? i : Math.floor(next() * lengths.length)]!;
+      const oversized = suffixLen > MAX_CELL_TEXT_BYTES;
+      const referenced = oversized ? next() < 0.75 : false;
+      const rawReplayExact = oversized && next() < 0.35;
+      const splitUtf8 = next() < 0.25;
+      const tailBytes = splitUtf8 ? 1 : [0, 2, 16][Math.floor(next() * 3)]!;
+      const run = await runResumeCase(tpl, {
+        revision,
+        codepoint: next() < 0.3 ? 0x1f600 : "a".charCodeAt(0),
+        suffixLen,
+        referenced,
+        tailBytes,
+        rawReplayExact,
+        hyperlinkUri: next() < 0.5 ? "https://example.com/" + "h".repeat(120) : undefined,
+        pendingUtf8: splitUtf8 ? new Uint8Array([0xcc]) : undefined,
+        pendingUtf8Expected: splitUtf8 ? 2 : 0,
+      });
+      const tag = `i=${i} rev=${revision} len=${suffixLen} ref=${referenced} exact=${rawReplayExact} split=${splitUtf8}`;
+      expect(run.result.code, `${tag} stderr=${run.result.stderr}`).toBe(0);
+      expect(run.result.signal, tag).toBeNull();
+      expect(run.result.stderr, tag).not.toContain("panic:");
+      if (oversized) {
+        sawOversized = true;
+        expect(run.after.screen_recovery, tag).toEqual({ unavailable: "corrupt" });
+        if (rawReplayExact) expect(run.toolText, tag).toContain(`a${"\u0301".repeat(8)}`);
+      } else {
+        sawValid = true;
+        expect(run.after.screen_recovery, tag).toHaveProperty("available");
+      }
+    }
+    expect(sawValid).toBe(true);
+    expect(sawOversized).toBe(true);
+  }, TIMEOUT * 3);
 });
