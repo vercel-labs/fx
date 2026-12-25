@@ -26851,6 +26851,487 @@ describe("parallel tool batch execution", () => {
   }, 40_000);
 });
 
+describe("identical failure escalation", () => {
+  const ESCALATION_NEEDLE = "already failed";
+  const SHELL_STOP_NOTICE = "Repeated identical shell failures stopped the tool loop.";
+  const STEP_TIMEOUT_MS = 20_000;
+
+  function escalationSuffix(count: number): string {
+    return `\n\nThis exact call has already failed ${count} times this turn with the same arguments. Do not retry it unchanged.`;
+  }
+
+  function escalationEnv(
+    root: FixtureRoot,
+    gateway: GatewayFixture,
+    tracePath: string,
+  ): Record<string, string | undefined> {
+    return {
+      ...fixtureEnv(root, gateway, tracePath),
+      FX_HOME: join(root.home, ".fx"),
+      FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_TEST_GEMINI_BASE_URL: gateway.baseUrl,
+      FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/coding-agent/v1/credits",
+      FX_TRACE_SCOPES: "agent,tool,permission",
+    };
+  }
+
+  function startScriptedGateway(steps: Array<(body: string) => Response>) {
+    const bodies: string[] = [];
+    const gateway = startDynamicFakeGateway(
+      (body) => {
+        bodies.push(body);
+        const step = steps[bodies.length - 1];
+        return step ? step(body) : fakeGatewayFinalText("UNEXPECTED_EXTRA_STEP");
+      },
+      { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] },
+    );
+    return { gateway, bodies };
+  }
+
+  function batchCallStep(...calls: Array<[id: string, name: string, input: unknown]>): Response {
+    return fakeGatewaySse([
+      ...calls.map(([toolCallId, toolName, input]) => ({
+        type: "tool-call",
+        toolCallId,
+        toolName,
+        input,
+      })),
+      { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+    ]);
+  }
+
+  type ShellProbeOutcome = {
+    code: number;
+    stream: "out" | "err";
+    body: string;
+    spin: number;
+  };
+
+  function writeProbeScript(workspace: string): void {
+    writeFileSync(
+      join(workspace, "probe.sh"),
+      [
+        "#!/bin/sh",
+        'slot="$1"',
+        '. "./state-${slot}.env"',
+        'if [ "$SPIN" -gt 0 ]; then awk -v n="$SPIN" \'BEGIN{for(i=0;i<n;i++);}\'; fi',
+        'if [ "$STREAM" = "err" ]; then printf \'%s\\n\' "$BODY" >&2; else printf \'%s\\n\' "$BODY"; fi',
+        'exit "$CODE"',
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+  }
+
+  function stageProbe(workspace: string, slot: string, outcome: ShellProbeOutcome): void {
+    writeFileSync(
+      join(workspace, `state-${slot}.env`),
+      `CODE=${outcome.code}\nSTREAM=${outcome.stream}\nBODY='${outcome.body}'\nSPIN=${outcome.spin}\n`,
+    );
+  }
+
+  function serializeProbeCall(slot: string, reversed: boolean): string {
+    const command = `sh ./probe.sh ${slot}`;
+    return reversed
+      ? JSON.stringify({ command, action: "run" })
+      : JSON.stringify({ action: "run", command });
+  }
+
+  test("unchanged repeated shell failures escalate on 2nd and stop on 3rd despite duration jitter", async () => {
+    const root = createFixtureRoot("esc-shell-repeat");
+    const tracePath = join(root.root, "trace.log");
+    writeProbeScript(root.workspace);
+    const { gateway, bodies } = startScriptedGateway([
+      () => {
+        stageProbe(root.workspace, "s0", { code: 7, stream: "err", body: "SAME_ERR", spin: 0 });
+        return fakeGatewaySerializedToolCall("sh_1", "shell", serializeProbeCall("s0", false));
+      },
+      () => {
+        stageProbe(root.workspace, "s0", { code: 7, stream: "err", body: "SAME_ERR", spin: 60_000 });
+        return fakeGatewaySerializedToolCall("sh_2", "shell", serializeProbeCall("s0", true));
+      },
+      () => {
+        stageProbe(root.workspace, "s0", { code: 7, stream: "err", body: "SAME_ERR", spin: 0 });
+        return fakeGatewaySerializedToolCall("sh_3", "shell", serializeProbeCall("s0", false));
+      },
+    ]);
+    try {
+      const result = await runFx(["ask", "--yolo", "--json", "--no-save", "Run probe."], {
+        cwd: root.workspace,
+        env: escalationEnv(root, gateway, tracePath),
+        timeoutMs: STEP_TIMEOUT_MS,
+      });
+      expect(result.code).toBe(1);
+      expect(bodies).toHaveLength(3);
+      expect(toolResultOutput(bodies[1]!, "sh_1")).not.toContain(ESCALATION_NEEDLE);
+      const out2 = toolResultOutput(bodies[2]!, "sh_2");
+      expect(out2.endsWith(escalationSuffix(2))).toBe(true);
+      const parsed1 = JSON.parse(toolResultOutput(bodies[1]!, "sh_1")) as { exit_code: number; output_delta: string };
+      const parsed2 = JSON.parse(out2.slice(0, -escalationSuffix(2).length)) as { exit_code: number; output_delta: string };
+      expect(parsed1).toMatchObject({ exit_code: 7, output_delta: "SAME_ERR\n" });
+      expect(parsed2).toMatchObject({ exit_code: 7, output_delta: "SAME_ERR\n" });
+      expect(result.stderr).toContain(SHELL_STOP_NOTICE);
+      expect(result.stdout).not.toContain("UNEXPECTED_EXTRA_STEP");
+      expect(readFileSync(tracePath, "utf8")).toContain("repeated_shell_execution_failure");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  });
+
+  test("different failure output or exit code resets the escalation count", async () => {
+    const root = createFixtureRoot("esc-diff-reset");
+    const tracePath = join(root.root, "trace.log");
+    writeProbeScript(root.workspace);
+    writeFileSync(join(root.workspace, "ok.txt"), "OK\n");
+    const { gateway, bodies } = startScriptedGateway([
+      () => {
+        stageProbe(root.workspace, "s0", { code: 1, stream: "err", body: "ERR_ONE", spin: 0 });
+        return fakeGatewaySerializedToolCall("sh_1", "shell", serializeProbeCall("s0", false));
+      },
+      () => {
+        stageProbe(root.workspace, "s0", { code: 1, stream: "err", body: "ERR_TWO", spin: 0 });
+        return fakeGatewaySerializedToolCall("sh_2", "shell", serializeProbeCall("s0", false));
+      },
+      () => fakeGatewayToolCall("rd_1", "read_file", { path: "ok.txt" }),
+      () => {
+        stageProbe(root.workspace, "s0", { code: 1, stream: "err", body: "ERR_TWO", spin: 40_000 });
+        return fakeGatewaySerializedToolCall("sh_3", "shell", serializeProbeCall("s0", true));
+      },
+      () => {
+        stageProbe(root.workspace, "s0", { code: 2, stream: "err", body: "ERR_TWO", spin: 0 });
+        return fakeGatewaySerializedToolCall("sh_4", "shell", serializeProbeCall("s0", false));
+      },
+      () => fakeGatewayFinalText("DONE"),
+    ]);
+    try {
+      const result = await runFx(["ask", "--yolo", "--json", "--no-save", "Run probe."], {
+        cwd: root.workspace,
+        env: escalationEnv(root, gateway, tracePath),
+        timeoutMs: STEP_TIMEOUT_MS,
+      });
+      expect(result.code, result.stderr).toBe(0);
+      expect(bodies).toHaveLength(6);
+      expect(toolResultOutput(bodies[1]!, "sh_1")).not.toContain(ESCALATION_NEEDLE);
+      expect(toolResultOutput(bodies[2]!, "sh_2")).not.toContain(ESCALATION_NEEDLE);
+      expect(toolResultOutput(bodies[4]!, "sh_3").endsWith(escalationSuffix(2))).toBe(true);
+      expect(toolResultOutput(bodies[5]!, "sh_4")).not.toContain(ESCALATION_NEEDLE);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  });
+
+  test("success resets the escalation count for the same call", async () => {
+    const root = createFixtureRoot("esc-success-reset");
+    const tracePath = join(root.root, "trace.log");
+    writeProbeScript(root.workspace);
+    const { gateway, bodies } = startScriptedGateway([
+      () => {
+        stageProbe(root.workspace, "s0", { code: 3, stream: "out", body: "FLAKY", spin: 0 });
+        return fakeGatewaySerializedToolCall("sh_1", "shell", serializeProbeCall("s0", false));
+      },
+      () => {
+        stageProbe(root.workspace, "s0", { code: 3, stream: "out", body: "FLAKY", spin: 0 });
+        return fakeGatewaySerializedToolCall("sh_2", "shell", serializeProbeCall("s0", false));
+      },
+      () => {
+        stageProbe(root.workspace, "s0", { code: 0, stream: "out", body: "RECOVERED", spin: 0 });
+        return fakeGatewaySerializedToolCall("sh_3", "shell", serializeProbeCall("s0", false));
+      },
+      () => {
+        stageProbe(root.workspace, "s0", { code: 3, stream: "out", body: "FLAKY", spin: 0 });
+        return fakeGatewaySerializedToolCall("sh_4", "shell", serializeProbeCall("s0", false));
+      },
+      () => fakeGatewayFinalText("DONE"),
+    ]);
+    try {
+      const result = await runFx(["ask", "--yolo", "--json", "--no-save", "Run probe."], {
+        cwd: root.workspace,
+        env: escalationEnv(root, gateway, tracePath),
+        timeoutMs: STEP_TIMEOUT_MS,
+      });
+      expect(result.code, result.stderr).toBe(0);
+      expect(bodies).toHaveLength(5);
+      expect(toolResultOutput(bodies[1]!, "sh_1")).not.toContain(ESCALATION_NEEDLE);
+      expect(toolResultOutput(bodies[2]!, "sh_2").endsWith(escalationSuffix(2))).toBe(true);
+      expect(toolResultOutput(bodies[3]!, "sh_3")).not.toContain(ESCALATION_NEEDLE);
+      expect(toolResultOutput(bodies[4]!, "sh_4")).not.toContain(ESCALATION_NEEDLE);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  });
+
+  test("parallel and serial schema-invalid calls do not escalate", async () => {
+    const root = createFixtureRoot("esc-schema-invalid");
+    const tracePath = join(root.root, "trace.log");
+    writeFileSync(join(root.workspace, "ok.txt"), "OK_SIBLING\n");
+    const { gateway, bodies } = startScriptedGateway([
+      () =>
+        batchCallStep(
+          ["r_ok_1", "read_file", { path: "ok.txt" }],
+          ["r_bad_1", "read_file", { bogus: 1 }],
+          ["g_bad_1", "glob_files", { nope: 1 }],
+        ),
+      () =>
+        batchCallStep(
+          ["r_ok_2", "read_file", { path: "ok.txt" }],
+          ["r_bad_2", "read_file", { bogus: 1 }],
+          ["g_bad_2", "glob_files", { nope: 1 }],
+        ),
+      () => fakeGatewayToolCall("r_bad_3", "read_file", { bogus: 1 }),
+      () => fakeGatewayFinalText("DONE"),
+    ]);
+    try {
+      const result = await runFx(["ask", "--yolo", "--json", "--no-save", "Run invalid calls."], {
+        cwd: root.workspace,
+        env: escalationEnv(root, gateway, tracePath),
+        timeoutMs: STEP_TIMEOUT_MS,
+      });
+      expect(result.code, result.stderr).toBe(0);
+      expect(bodies).toHaveLength(4);
+      expect(readFileSync(tracePath, "utf8")).toContain("parallel_tool_group_start");
+      const r1 = toolResultOutput(bodies[1]!, "r_bad_1");
+      const r2 = toolResultOutput(bodies[2]!, "r_bad_2");
+      const r3 = toolResultOutput(bodies[3]!, "r_bad_3");
+      const g1 = toolResultOutput(bodies[1]!, "g_bad_1");
+      const g2 = toolResultOutput(bodies[2]!, "g_bad_2");
+      for (const out of [r1, r2, r3, g1, g2]) {
+        expect(out).not.toContain(ESCALATION_NEEDLE);
+      }
+      expect(r2).toBe(r1);
+      expect(r3).toBe(r1);
+      expect(g2).toBe(g1);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  });
+
+  test("seeded outside fuzz (0x5eed7432) matches escalation oracle across randomized turns", async () => {
+    let state = 0x5eed7432 >>> 0;
+    const nextU32 = (): number => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return (t ^ (t >>> 14)) >>> 0;
+    };
+    const pick = <T>(items: readonly T[]): T => items[nextU32() % items.length]!;
+
+    type FuzzStep =
+      | { id: string; slot: "s0" | "s1"; kind: "shell"; outcome: ShellProbeOutcome; reversed: boolean }
+      | { id: string; slot: "r0"; kind: "read_file"; missing: boolean };
+
+    const coverage = {
+      escalated2: 0,
+      shellStopped: 0,
+      resetBySuccess: 0,
+      resetByDiffOutput: 0,
+      resetByDiffExit: 0,
+      reorderedKeys: 0,
+      readEscalated: 0,
+      stdoutFailure: 0,
+      stderrFailure: 0,
+      durationJitterSameStreak: 0,
+    };
+    const mismatches: string[] = [];
+
+    const makeSteps = (turnIdx: number): FuzzStep[] => {
+      const steps: FuzzStep[] = [];
+      const prefix = `t${turnIdx}`;
+      if (turnIdx === 0) {
+        // Seed a guaranteed reset-by-diff, reset-by-exit, reset-by-success, and 3-step shell stop.
+        steps.push(
+          { id: `${prefix}_0`, slot: "s0", kind: "shell", outcome: { code: 1, stream: "err", body: "A", spin: 0 }, reversed: false },
+          { id: `${prefix}_1`, slot: "s0", kind: "shell", outcome: { code: 1, stream: "err", body: "B", spin: 0 }, reversed: true },
+          { id: `${prefix}_2`, slot: "s0", kind: "shell", outcome: { code: 0, stream: "out", body: "OK", spin: 0 }, reversed: false },
+          { id: `${prefix}_3`, slot: "s0", kind: "shell", outcome: { code: 2, stream: "out", body: "B", spin: 0 }, reversed: false },
+          { id: `${prefix}_4`, slot: "s0", kind: "shell", outcome: { code: 2, stream: "out", body: "B", spin: 60_000 }, reversed: true },
+          { id: `${prefix}_5`, slot: "s0", kind: "shell", outcome: { code: 2, stream: "out", body: "B", spin: 0 }, reversed: false },
+        );
+        return steps;
+      }
+      const prevOutcome = new Map<string, ShellProbeOutcome>();
+      for (let i = 0; i < 7; i++) {
+        const id = `${prefix}_${i}`;
+        const slotRoll = nextU32() % 5;
+        if (slotRoll === 4) {
+          steps.push({ id, slot: "r0", kind: "read_file", missing: (nextU32() % 3) !== 0 });
+          continue;
+        }
+        const slot: "s0" | "s1" = slotRoll < 3 ? "s0" : "s1";
+        const prev = prevOutcome.get(slot);
+        let outcome: ShellProbeOutcome;
+        const mode = nextU32() % 6;
+        if (prev && prev.code !== 0 && mode < 2) {
+          outcome = { ...prev, spin: prev.spin === 0 ? 50_000 : 0 };
+        } else if (prev && prev.code !== 0 && mode === 2) {
+          outcome = { ...prev, code: prev.code === 1 ? 2 : 1, spin: 0 };
+        } else if (prev && prev.code !== 0 && mode === 3) {
+          outcome = { ...prev, body: prev.body === "ALPHA" ? "BETA" : "ALPHA", spin: 0 };
+        } else if (mode === 4) {
+          outcome = { code: 0, stream: pick(["out", "err"] as const), body: "OK", spin: 0 };
+        } else {
+          outcome = {
+            code: pick([0, 1, 2, 3] as const),
+            stream: pick(["out", "err"] as const),
+            body: pick(["ALPHA", "BETA", "GAMMA"] as const),
+            spin: pick([0, 40_000] as const),
+          };
+        }
+        prevOutcome.set(slot, outcome);
+        steps.push({ id, slot, kind: "shell", outcome, reversed: (nextU32() & 1) === 1 });
+      }
+      return steps;
+    };
+
+    for (let turnIdx = 0; turnIdx < 4; turnIdx++) {
+      const label = `fuzz-${turnIdx}`;
+      const steps = makeSteps(turnIdx);
+      const esc = new Map<string, { sig: string; code?: number; body?: string; count: number; lastDuration?: number }>();
+      let shellStreak: { slot: string; steps: number } | null = null;
+      const preds = steps.map((step) => {
+        const prev = esc.get(step.slot);
+        const failed = step.kind === "shell" ? step.outcome.code !== 0 : step.missing;
+        let expectedCount = 0;
+        if (failed) {
+          const sig = step.kind === "shell" ? `${step.outcome.code}:${step.outcome.body}` : "missing";
+          if (prev && prev.sig === sig) {
+            expectedCount = prev.count + 1;
+            esc.set(step.slot, { ...prev, count: expectedCount });
+          } else {
+            expectedCount = 1;
+            esc.set(step.slot, {
+              sig,
+              code: step.kind === "shell" ? step.outcome.code : undefined,
+              body: step.kind === "shell" ? step.outcome.body : undefined,
+              count: 1,
+            });
+          }
+        } else {
+          esc.delete(step.slot);
+        }
+        let shouldStop = false;
+        if (step.kind === "shell" && failed) {
+          const nextSteps = shellStreak && shellStreak.slot === step.slot ? shellStreak.steps + 1 : 1;
+          shellStreak = { slot: step.slot, steps: nextSteps };
+          shouldStop = nextSteps >= 3;
+        } else {
+          shellStreak = null;
+        }
+        return { expectedCount, shouldStop, prev: prev ? { ...prev } : undefined };
+      });
+      const stopIdx = preds.findIndex((p) => p.shouldStop);
+      const executed = stopIdx >= 0 ? steps.slice(0, stopIdx + 1) : steps;
+
+      const root = createFixtureRoot(`esc-${label}`);
+      const tracePath = join(root.root, "trace.log");
+      writeProbeScript(root.workspace);
+      const readPath = join(root.workspace, "slot.txt");
+      const handlers: Array<(body: string) => Response> = executed.map((step) => () => {
+        if (step.kind === "shell") {
+          stageProbe(root.workspace, step.slot, step.outcome);
+          return fakeGatewaySerializedToolCall(step.id, "shell", serializeProbeCall(step.slot, step.reversed));
+        }
+        if (step.missing) rmSync(readPath, { force: true });
+        else writeFileSync(readPath, "PRESENT\n");
+        return fakeGatewayToolCall(step.id, "read_file", { path: "slot.txt" });
+      });
+      if (stopIdx < 0) handlers.push(() => fakeGatewayFinalText(`DONE_${label}`));
+      const { gateway, bodies } = startScriptedGateway(handlers);
+      try {
+        const result = await runFx(["ask", "--yolo", "--json", "--no-save", `Run ${label}.`], {
+          cwd: root.workspace,
+          env: escalationEnv(root, gateway, tracePath),
+          timeoutMs: STEP_TIMEOUT_MS,
+        });
+        if (/panic/i.test(result.stderr)) mismatches.push(`${label}: panic in stderr`);
+        const expectedReqs = stopIdx >= 0 ? executed.length : executed.length + 1;
+        if (bodies.length !== expectedReqs) {
+          mismatches.push(`${label}: requests ${bodies.length} != ${expectedReqs}`);
+        }
+        const prevDuration = new Map<string, number>();
+        const observable = stopIdx >= 0 ? executed.length - 1 : executed.length;
+        for (let i = 0; i < observable; i++) {
+          const step = executed[i]!;
+          const pred = preds[i]!;
+          const observed = toolResultOutput(bodies[i + 1]!, step.id);
+          let payload = observed;
+          if (pred.expectedCount >= 2) {
+            const want = escalationSuffix(pred.expectedCount);
+            if (!observed.endsWith(want)) {
+              mismatches.push(`${label}/${step.id}: missing suffix for count ${pred.expectedCount}: ${observed}`);
+            } else {
+              payload = observed.slice(0, -want.length);
+            }
+            if (pred.expectedCount === 2) coverage.escalated2 += 1;
+            if (step.kind === "read_file") coverage.readEscalated += 1;
+          } else if (observed.includes(ESCALATION_NEEDLE)) {
+            mismatches.push(`${label}/${step.id}: unexpected escalation (expected ${pred.expectedCount}): ${observed}`);
+            continue;
+          }
+          if (step.kind === "shell") {
+            if (step.reversed) coverage.reorderedKeys += 1;
+            const parsed = JSON.parse(payload) as { exit_code: number; output_delta: string; duration_ms: number };
+            if (parsed.exit_code !== step.outcome.code || parsed.output_delta !== `${step.outcome.body}\n`) {
+              mismatches.push(`${label}/${step.id}: shell payload mismatch ${payload}`);
+            }
+            if (step.outcome.code !== 0) {
+              if (step.outcome.stream === "out") coverage.stdoutFailure += 1;
+              else coverage.stderrFailure += 1;
+              const lastDur = prevDuration.get(step.slot);
+              if (pred.expectedCount >= 2 && lastDur !== undefined && parsed.duration_ms !== lastDur) {
+                coverage.durationJitterSameStreak += 1;
+              }
+              prevDuration.set(step.slot, parsed.duration_ms);
+              if (pred.prev && pred.expectedCount === 1) {
+                if (pred.prev.body !== step.outcome.body) coverage.resetByDiffOutput += 1;
+                if (pred.prev.code !== step.outcome.code) coverage.resetByDiffExit += 1;
+              }
+            } else {
+              prevDuration.delete(step.slot);
+              if (pred.prev) coverage.resetBySuccess += 1;
+            }
+          } else if (!step.missing && pred.prev) {
+            coverage.resetBySuccess += 1;
+          }
+        }
+        if (stopIdx >= 0) {
+          coverage.shellStopped += 1;
+          if (result.code !== 1) mismatches.push(`${label}: expected exit 1, got ${result.code}`);
+          if (!result.stderr.includes(SHELL_STOP_NOTICE)) mismatches.push(`${label}: missing stop notice`);
+          if (!readFileSync(tracePath, "utf8").includes("repeated_shell_execution_failure")) {
+            mismatches.push(`${label}: missing trace marker`);
+          }
+        } else {
+          if (result.code !== 0) mismatches.push(`${label}: expected exit 0, got ${result.code}`);
+          const parsed = parseAskJson(result.stdout);
+          if (!parsed.final_output.includes(`DONE_${label}`)) mismatches.push(`${label}: missing final output`);
+          const v2 = join(root.home, ".fx", "sessions", "v2");
+          if (existsSync(v2) && readdirSync(v2).length > 0) mismatches.push(`${label}: --no-save created session`);
+        }
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+
+    expect(mismatches).toEqual([]);
+    expect(coverage.escalated2).toBeGreaterThan(0);
+    expect(coverage.shellStopped).toBeGreaterThan(0);
+    expect(coverage.resetBySuccess).toBeGreaterThan(0);
+    expect(coverage.resetByDiffOutput).toBeGreaterThan(0);
+    expect(coverage.resetByDiffExit).toBeGreaterThan(0);
+    expect(coverage.reorderedKeys).toBeGreaterThan(0);
+    expect(coverage.stdoutFailure).toBeGreaterThan(0);
+    expect(coverage.stderrFailure).toBeGreaterThan(0);
+    expect(coverage.durationJitterSameStreak).toBeGreaterThan(0);
+  }, 40_000);
+});
+
 describe("scoped rules execution gate", () => {
   const CREDITS_DISCARD_URL = "http://127.0.0.1:9/coding-agent/v1/credits";
   const TRACE_SCOPES = "agent,core,context,permission,tool";
@@ -27019,44 +27500,38 @@ describe("scoped rules execution gate", () => {
     }
   }, 30_000);
 
-  test("direct read-only shell pwd and ls do not defer on unseen scoped rules", async () => {
-    const root = createFixtureRoot("sr-ro-shell");
+  test("shell run pwd defers on unseen scoped rules until retry", async () => {
+    const root = createFixtureRoot("sr-shell-defer");
     const tracePath = join(root.root, "trace.log");
     const ro1 = join(root.workspace, "ro1");
-    const ro2 = join(root.workspace, "ro2");
     mkdirSync(ro1, { recursive: true });
-    mkdirSync(ro2, { recursive: true });
     writeFileSync(join(ro1, "AGENTS.md"), "RO1_RULE\n");
-    writeFileSync(join(ro2, "AGENTS.md"), "RO2_RULE\n");
-    writeFileSync(join(ro2, "item.txt"), "x\n");
 
-    let pwdOut = "";
-    let lsOut = "";
+    let firstOut = "";
+    let retryOut = "";
     const gateway = startGateGateway((body, step) => {
       if (step === 0) {
-        return toolBatch([
-          { id: "p1", name: "shell", input: { action: "run", cwd: "ro1", command: "pwd" } },
-          { id: "l1", name: "shell", input: { action: "run", cwd: "ro2", command: "ls" } },
-        ]);
+        return toolBatch([{ id: "p1", name: "shell", input: { action: "run", cwd: "ro1", command: "pwd" } }]);
       }
-      pwdOut = toolResultOutput(body, "p1");
-      lsOut = toolResultOutput(body, "l1");
+      if (step === 1) {
+        firstOut = toolResultOutput(body, "p1");
+        return toolBatch([{ id: "p2", name: "shell", input: { action: "run", cwd: "ro1", command: "pwd" } }]);
+      }
+      retryOut = toolResultOutput(body, "p2");
       return fakeGatewayFinalText("done");
     });
 
     try {
-      const result = await runFx(["ask", "--json", "--auto", "--no-save", "Run pwd and ls."], {
+      const result = await runFx(["ask", "--json", "--auto", "--no-save", "Run pwd."], {
         cwd: root.workspace,
         env: gateEnv(root, gateway, tracePath),
         timeoutMs: 20_000,
       });
       expect(result.code, result.stderr).toBe(0);
-      expect(pwdOut).not.toContain(DEFERRED_NOTICE);
-      expect(parseShellPrefix(pwdOut)?.output_delta).toContain(realpathSync(ro1));
-      expect(lsOut).not.toContain(DEFERRED_NOTICE);
-      expect(parseShellPrefix(lsOut)?.output_delta).toContain("item.txt");
-      expect(lsOut).toContain("RO1_RULE");
-      expect(lsOut).toContain("RO2_RULE");
+      expect(firstOut).toContain(DEFERRED_NOTICE);
+      expect(firstOut).toContain("RO1_RULE");
+      expect(retryOut).not.toContain(DEFERRED_NOTICE);
+      expect(parseShellPrefix(retryOut)?.output_delta).toContain(realpathSync(ro1));
     } finally {
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });
@@ -27125,7 +27600,7 @@ describe("scoped rules execution gate", () => {
     }
   }, 30_000);
 
-  test("toolbox run read-only does not defer while mutating shell defers", async () => {
+  test("toolbox run read-only file tool does not defer while shell defers", async () => {
     const root = createFixtureRoot("sr-toolbox");
     const tracePath = join(root.root, "trace.log");
     for (const dir of ["r", "s", "m"]) {
@@ -27148,10 +27623,7 @@ describe("scoped rules execution gate", () => {
         }
         case 2: {
           const out = toolResultOutput(body, "ts");
-          if (out.includes(DEFERRED_NOTICE)) failures.push("toolbox shell pwd deferred");
-          if (!parseShellPrefix(out)?.output_delta.includes(realpathSync(join(root.workspace, "s")))) {
-            failures.push("toolbox shell pwd missing cwd");
-          }
+          if (!out.includes(DEFERRED_NOTICE)) failures.push("toolbox shell pwd not deferred");
           if (!out.includes("TB_S_RULE")) failures.push("toolbox shell pwd missing TB_S_RULE");
           return toolBatch([{ id: "tm", name: "toolbox", input: { run: "shell", arguments: { action: "run", cwd: "m", command: "touch x.txt" } } }]);
         }
@@ -27209,6 +27681,7 @@ describe("scoped rules execution gate", () => {
 
     const DIRS = ["a", "a/x", "a/y", "b", "b/x", "c"] as const;
     const OP_KINDS: readonly OpKind[] = ["read", "pwd", "ls", "write", "edit", "touch"];
+    const SAMPLED_OPS: readonly OpKind[] = ["read", "read", "pwd", "ls", "write", "edit", "touch"];
     const ROOT_RULE = "ROOT_FUZZ_RULE\n";
     const failures: string[] = [];
     const opCounts: Record<OpKind, number> = { read: 0, pwd: 0, ls: 0, write: 0, edit: 0, touch: 0 };
@@ -27259,8 +27732,8 @@ describe("scoped rules execution gate", () => {
       };
 
       const queue: PlannedOp[] = [];
-      for (let i = 0; i < 5; i++) {
-        queue.push({ dir: DIRS[nextU32() % DIRS.length]!, kind: OP_KINDS[nextU32() % OP_KINDS.length]! });
+      for (let i = 0; i < 6; i++) {
+        queue.push({ dir: DIRS[nextU32() % DIRS.length]!, kind: SAMPLED_OPS[nextU32() % SAMPLED_OPS.length]! });
       }
       const delivered = new Set<string>();
       const executed: BuiltOp[] = [];
@@ -27280,7 +27753,7 @@ describe("scoped rules execution gate", () => {
             expectedDistinctDirs.push(d);
           }
         }
-        const isReadOnly = planned.kind === "read" || planned.kind === "pwd" || planned.kind === "ls";
+        const isReadOnly = planned.kind === "read";
         const expectedDeferred = !isReadOnly && expectedDistinctDirs.length > 0;
         let call: ToolCallSpec;
         let artifactRel = planned.artifactRel;
@@ -27347,10 +27820,10 @@ describe("scoped rules execution gate", () => {
           }
         } else {
           if (op.isRetry) retriedMutations += 1;
-          if ((op.kind === "read" || op.kind === "pwd" || op.kind === "ls") && op.expectedDistinctDirs.length > 0) {
+          if (op.kind === "read" && op.expectedDistinctDirs.length > 0) {
             readOnlyOnUnseen += 1;
           }
-          if (!(op.kind === "read" || op.kind === "pwd" || op.kind === "ls") && op.expectedReusableDirs.length > 0) {
+          if (op.kind !== "read" && op.expectedReusableDirs.length > 0) {
             reusedImmediateMutations += 1;
           }
           if (out.includes(DEFERRED_NOTICE)) failures.push(`${tag}: unexpectedly deferred`);
@@ -27437,7 +27910,7 @@ describe("scoped rules execution gate", () => {
     expect(deferredMutations).toBeGreaterThanOrEqual(4);
     expect(retriedMutations).toBe(deferredMutations);
     expect(reusedImmediateMutations).toBeGreaterThanOrEqual(2);
-    expect(readOnlyOnUnseen).toBeGreaterThanOrEqual(3);
+    expect(readOnlyOnUnseen).toBeGreaterThanOrEqual(1);
     for (const kind of OP_KINDS) {
       expect(opCounts[kind]).toBeGreaterThan(0);
     }

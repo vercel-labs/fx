@@ -4803,7 +4803,7 @@ noinline fn settleParallelPermissionDenied(
     tool_dispatch.traceDeniedWebSearch(step_ctx, parallel_call, reason);
     recordToolActivity(deps, parallel_call, .denied, step_ctx);
     debug_trace.eventf("tool", "execution_result", step_ctx, "call_id={s} name={s} result_kind=permission_denied reason={s} model_output_bytes={d}", .{ parallel_call.id, parallel_call.name, @tagName(reason), denied_output.len });
-    precomputed_slot.* = .{ .status = .failure, .model_output = denied_output, .tool_result_memory = reviewFeedbackMemory(reason) };
+    precomputed_slot.* = .{ .status = .failure, .model_output = denied_output, .failure_kind = .denied, .tool_result_memory = reviewFeedbackMemory(reason) };
     if (hook_retry) try runtime_tool_batch.appendToolNotice(arena, step_batch, try runtime_user_hooks.deniedRetryNote(arena, parallel_call));
 }
 
@@ -6294,17 +6294,12 @@ fn activeRootForSelection(
 /// the unwrapped subject (`toolbox_subjects[i] orelse call`). Dynamic calls
 /// remain fail-closed when unseen rules apply (RULES.md R4.4).
 fn callExemptFromContextDeferral(
-    arena: Allocator,
     registry: tool_dispatch.Registry,
     subject: ToolCall,
     candidate: tool_preparation.Candidate,
-) Allocator.Error!bool {
+) bool {
     if (candidate.kind == .advertised_dynamic or candidate.kind == .deferred_dynamic) return false;
-    if (runtime_parallel_execution.isReadOnlyCall(registry, subject)) return true;
-    if (candidate.kind == .registered and candidate.applicable_targets.len == 1 and candidate.applicable_targets[0].kind == .directory) {
-        return tooling_tool_admission.isDirectReadOnlyShellRun(registry, arena, subject, candidate.applicable_targets[0].path);
-    }
-    return false;
+    return runtime_parallel_execution.isReadOnlyCall(registry, subject);
 }
 
 fn candidateHasApplicableContextDelta(
@@ -18928,19 +18923,7 @@ fn processQueuedPromptLoop(
                         .candidate => |candidate| candidate,
                     };
                     const subject = toolbox_subjects[index] orelse tool_call;
-                    const exempt = callExemptFromContextDeferral(arena, deps.tool_registry, subject, candidate) catch |err| {
-                        if (config.cancel_flag.load(.seq_cst)) break :context_probes;
-                        return settleFailedContextGate(
-                            deps,
-                            &stream_ctx.provisional_statuses,
-                            stream_ctx.alloc,
-                            turn_id,
-                            effective_tool_calls,
-                            advertised_dynamic_tool_names,
-                            err,
-                        );
-                    };
-                    if (exempt) continue;
+                    if (callExemptFromContextDeferral(deps.tool_registry, subject, candidate)) continue;
                     context_deferred_calls[index] = if (prepared_tool_calls.len == 1) true else candidateHasApplicableContextDelta(
                         arena,
                         context_registry,
@@ -19169,6 +19152,8 @@ fn processQueuedPromptLoop(
                 @memset(parallel_status_started, false);
                 const parallel_status_terminalized = try arena.alloc(bool, parallel_calls.len);
                 @memset(parallel_status_terminalized, false);
+                const precomputed_skip_escalation = try arena.alloc(bool, parallel_calls.len);
+                @memset(precomputed_skip_escalation, false);
                 const parallel_cancel: ParallelCancelContext = .{
                     .deps = deps,
                     .stream_ctx = &stream_ctx,
@@ -19228,12 +19213,15 @@ fn processQueuedPromptLoop(
                                     parallel_call,
                                     terminal,
                                 );
+                                // Match the serial path: pre-execution validation failures do not escalate.
+                                precomputed_skip_escalation[group_index] = terminal.kind == .validation_failure;
                                 continue;
                             },
                         }
                     }
                     if (try runtime_tool_admission.registeredToolValidationFailure(deps, arena, parallel_call)) |failure| {
                         precomputed_results[group_index] = failure;
+                        precomputed_skip_escalation[group_index] = true;
                         continue;
                     }
                     if (try runtime_tool_admission.toolAvailabilityFailure(deps, arena, parallel_call)) |failure| {
@@ -19474,6 +19462,7 @@ fn processQueuedPromptLoop(
                 const admitted_precomputed_results = precomputed_results[0..admitted_len];
                 const admitted_status_started = parallel_status_started[0..admitted_len];
                 const admitted_status_terminalized = parallel_status_terminalized[0..admitted_len];
+                const admitted_skip_escalation = precomputed_skip_escalation[0..admitted_len];
 
                 var has_ask_read_only_state = false;
                 if (comptime live_tool_authority_built) {
@@ -19706,6 +19695,7 @@ fn processQueuedPromptLoop(
                     if (parallel_run.*) |run| run.attempts else &.{},
                     admitted_status_started,
                     admitted_status_terminalized,
+                    admitted_skip_escalation,
                     turn_id,
                     advertised_dynamic_tool_names,
                     step_ctx,
@@ -20022,7 +20012,7 @@ fn processQueuedPromptLoop(
                                     tool_call,
                                     safe_output,
                                     prepared_terminal.memory,
-                                    .{ .increment_error = true },
+                                    .{ .increment_error = true, .escalate = terminal.kind != .validation_failure },
                                 );
                             },
                             .file_mutation_failure => {
@@ -20200,7 +20190,7 @@ fn processQueuedPromptLoop(
                         tool_call,
                         safe_tool_output,
                         prepared.memory,
-                        .{ .increment_error = true },
+                        .{ .increment_error = true, .escalate = false },
                     );
                     continue;
                 }

@@ -6874,3 +6874,185 @@ test "scoped rules gate: reused_only requires non-initial root-identical selecti
     try std.testing.expect(!empty.reused_only);
     try std.testing.expect(!empty.hasUnseenRules());
 }
+
+const scoped_rules_has_unseen_buffer_bytes = 256;
+
+fn driveScopedRulesHasUnseen(input: []const u8) anyerror!void {
+    const alloc = std.testing.allocator;
+    const b0 = if (input.len > 0) input[0] else 0;
+    const b1 = if (input.len > 1) input[1] else 0;
+    const b2 = if (input.len > 2) input[2] else 0;
+    const b3 = if (input.len > 3) input[3] else 0;
+    const b4 = if (input.len > 4) input[4] else 0;
+    const b5 = if (input.len > 5) input[5] else 0;
+    const b6 = if (input.len > 6) input[6] else 0;
+    const tail = if (input.len > 7) input[7..] else "";
+    const split = std.mem.findScalar(u8, tail, 0) orelse (tail.len / 2);
+    const fuzz_a = tail[0..split];
+    const fuzz_b = if (split < tail.len and tail[split] == 0) tail[split + 1 ..] else tail[split..];
+
+    const root_body = "ROOT_RULE\n";
+    var files_buf: [4]FakeInstructionHost.File = undefined;
+    var files_len: usize = 0;
+
+    switch (b0 % 5) {
+        0 => {},
+        1 => {
+            files_buf[files_len] = .{ .path = "/workspace/AGENTS.md", .content = " \n\t" };
+            files_len += 1;
+        },
+        2 => {
+            files_buf[files_len] = .{ .path = "/workspace/AGENTS.md", .content = root_body };
+            files_len += 1;
+        },
+        3 => {
+            files_buf[files_len] = .{ .path = "/workspace/AGENTS.md", .content = "\xff\xfe" };
+            files_len += 1;
+        },
+        else => {
+            files_buf[files_len] = .{ .path = "/workspace/AGENTS.md", .content = root_body, .total_bytes = 128 * 1024 };
+            files_len += 1;
+        },
+    }
+
+    const pickRule = struct {
+        fn get(mode: u8, distinct: []const u8, fuzzed: []const u8) ?[]const u8 {
+            return switch (mode % 7) {
+                0 => null,
+                1 => "  \n\t\n",
+                2 => "ROOT_RULE\n",
+                3 => distinct,
+                4 => "ROOT_RULE\n\n",
+                5 => "\xff\xfe",
+                else => fuzzed,
+            };
+        }
+    }.get;
+
+    if (pickRule(b1, "A_RULE\n", fuzz_a)) |content| {
+        files_buf[files_len] = .{ .path = "/workspace/a/AGENTS.md", .content = content };
+        files_len += 1;
+    }
+    if (pickRule(b2, "SUB_RULE\n", fuzz_b)) |content| {
+        files_buf[files_len] = .{ .path = "/workspace/a/sub/AGENTS.md", .content = content };
+        files_len += 1;
+    }
+    if (pickRule(b1 >> 3, "B_RULE\n", fuzz_a)) |content| {
+        files_buf[files_len] = .{ .path = "/workspace/b/AGENTS.md", .content = content };
+        files_len += 1;
+    }
+
+    FakeInstructionHost.reset(files_buf[0..files_len]);
+    defer FakeInstructionHost.reset(&.{});
+
+    var initial = try gatherProjectContext(alloc, .{
+        .workspace_root = "/workspace",
+        .instruction_files = FakeInstructionHost.instruction_files,
+    });
+    defer initial.deinit(alloc);
+    try std.testing.expect(!initial.reused_only);
+    try std.testing.expectEqual(initial.content != null, initial.hasUnseenRules());
+
+    var targets_buf: [3]context_contract.ApplicableTarget = undefined;
+    var targets_len: usize = 0;
+    if ((b3 & 1) != 0) {
+        targets_buf[targets_len] = .{ .path = "/workspace/a/f.txt", .kind = .file };
+        targets_len += 1;
+    }
+    if ((b3 & 2) != 0) {
+        targets_buf[targets_len] = .{ .path = "/workspace/a/sub/f.txt", .kind = .file };
+        targets_len += 1;
+    }
+    if ((b3 & 4) != 0) {
+        targets_buf[targets_len] = .{ .path = "/workspace/b/f.txt", .kind = .file };
+        targets_len += 1;
+    }
+
+    const has_omission = (b4 & 1) != 0;
+    const omissions: []const context_contract.ContextOmissionInput = if (has_omission)
+        &.{.{ .source = "/workspace/x/AGENTS.md", .reason = .unreadable }}
+    else
+        &.{};
+    const replaced: []const []const u8 = switch (b5 % 3) {
+        0 => &.{},
+        1 => &.{"/workspace/a/AGENTS.md"},
+        else => &.{"/workspace/a/sub/AGENTS.md"},
+    };
+    const tight_limit = (b6 & 1) != 0;
+    var limits: context_limits.Values = .{};
+    if (tight_limit) {
+        limits.project_instructions_total_bytes = .{ .value = .{ .bytes = 100 }, .source = .command_line };
+    }
+    const pass_active_root = (b4 & 2) == 0;
+    const active_root = if (pass_active_root and initial.active_root != null)
+        initial.active_root.?.view()
+    else
+        null;
+
+    var later = try selectApplicableProjectContext(alloc, .{
+        .workspace_root = "/workspace",
+        .targets = targets_buf[0..targets_len],
+        .delivered_sources = initial.delivered_sources,
+        .evaluated_endpoints = initial.evaluated_endpoints,
+        .omissions = omissions,
+        .context_limits = limits,
+        .instruction_files = FakeInstructionHost.instruction_files,
+        .active_root = active_root,
+        .replaced_sources = replaced,
+    });
+    defer later.deinit(alloc);
+
+    try std.testing.expectEqual(later.content != null and !later.reused_only, later.hasUnseenRules());
+    const visible = later.modelVisibleBytes();
+    const has_omitted_marker = std.mem.find(u8, visible, "<project-rules-omitted") != null;
+    if (later.reused_only) {
+        try std.testing.expect(later.content != null);
+        try std.testing.expect(active_root != null);
+        try std.testing.expect(!has_omission);
+        try std.testing.expect(later.delivered_rules.len > 0);
+        try std.testing.expectEqual(later.delivered_rules.len, later.delivered_sources.len);
+        for (later.delivered_rules) |copy| {
+            try std.testing.expect(copy.root_ref != .none);
+            try std.testing.expect(copy.text == null);
+        }
+        try std.testing.expect(std.mem.find(u8, visible, "same-as=\"AGENTS.md\"") != null);
+        try std.testing.expect(!has_omitted_marker);
+        try std.testing.expect(std.mem.find(u8, visible, "project_instructions_total_bytes") == null);
+    } else if (later.content != null and !has_omission and !tight_limit and later.delivered_rules.len > 0) {
+        const all_reused = for (later.delivered_rules) |copy| {
+            if (copy.root_ref == .none) break false;
+        } else true;
+        if (all_reused) try std.testing.expect(has_omitted_marker);
+    }
+}
+
+fn fuzzScopedRulesHasUnseen(_: void, smith: *std.testing.Smith) anyerror!void {
+    var buffer: [scoped_rules_has_unseen_buffer_bytes]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    try driveScopedRulesHasUnseen(buffer[0..len]);
+}
+
+test "scoped_rules_has_unseen: reused_only and hasUnseenRules stay consistent across fuzzed host rule sets" {
+    try std.testing.fuzz({}, fuzzScopedRulesHasUnseen, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "\x02\x02\x00\x01\x00\x00\x00",
+            "\x02\x03\x02\x07\x01\x01\x00CUSTOM\n",
+        }) ++ @import("fuzz_corpus").scoped_rules_has_unseen.*),
+    });
+}
+
+test "scoped_rules_has_unseen: every saved input starts with its length" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").scoped_rules_has_unseen, scoped_rules_has_unseen_buffer_bytes);
+}
+
+test "scoped rules gate: reused_only and hasUnseenRules hold on seeded random draws" {
+    var prng: std.Random.DefaultPrng = .init(0x5eed7417);
+    const random = prng.random();
+    var buf: [64]u8 = undefined;
+    for (0..500) |_| {
+        const len = random.uintLessThan(usize, buf.len);
+        random.bytes(buf[0..len]);
+        try driveScopedRulesHasUnseen(buf[0..len]);
+    }
+}
