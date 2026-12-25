@@ -9432,9 +9432,15 @@ test "a question's result is the user's answer, also when toolbox ran it" {
     const direct: ToolCall = .{ .id = "direct", .name = "ask_user_question", .arguments_json = "{}" };
     // The call fx runs for a toolbox run, whose result goes back as toolbox's.
     const carried: ToolCall = .{ .id = "carried", .name = "ask_user_question", .arguments_json = "{}", .carried_by = "toolbox" };
+    const provider_direct: ToolCall = .{ .id = "prov-direct", .name = "ask_user_question", .arguments_json = "{}", .provenance = .provider_executed };
+    const provider_carried: ToolCall = .{ .id = "prov-carried", .name = "ask_user_question", .arguments_json = "{}", .carried_by = "toolbox", .provenance = .provider_executed };
+    const provider_payload: ToolCall = .{ .id = "prov-payload", .name = "ask_user_question", .arguments_json = "{}", .provider_result = answered };
     const cases = [_]struct { call: ToolCall, output: ?[]const u8 = null, failed: bool = false, user_answer: bool }{
         .{ .call = direct, .user_answer = true },
         .{ .call = carried, .user_answer = true },
+        .{ .call = provider_direct, .user_answer = false },
+        .{ .call = provider_carried, .user_answer = false },
+        .{ .call = provider_payload, .user_answer = false },
         .{ .call = direct, .failed = true, .user_answer = false },
         .{ .call = .{ .id = "search", .name = "toolbox", .arguments_json = "{\"search\":\"files\"}" }, .user_answer = false },
         .{ .call = .{ .id = "read", .name = "read_file", .arguments_json = "{}" }, .user_answer = false },
@@ -9497,6 +9503,9 @@ test "a question's answers stored behind a preview are marked for the review onl
     }{
         .{ .call = direct, .output = preview, .memory = stored, .expected = .stored },
         .{ .call = carried, .output = preview, .memory = stored, .expected = .stored },
+        .{ .call = .{ .id = "prov-stored", .name = "ask_user_question", .arguments_json = "{}", .provenance = .provider_executed }, .output = preview, .memory = stored, .expected = null },
+        .{ .call = .{ .id = "prov-uncut", .name = "ask_user_question", .arguments_json = "{}", .provenance = .provider_executed }, .output = preview, .memory = uncut_nosave, .expected = null },
+        .{ .call = .{ .id = "prov-payload-stored", .name = "ask_user_question", .arguments_json = "{}", .provider_result = answered }, .output = preview, .memory = stored, .expected = null },
         .{ .call = direct, .output = preview, .memory = stored, .status = .failure, .expected = null },
         .{ .call = read, .output = preview, .memory = stored, .expected = null },
         .{ .call = direct, .output = answered, .memory = kept_whole, .expected = .text },
