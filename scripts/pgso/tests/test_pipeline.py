@@ -2284,6 +2284,7 @@ output.write_bytes(b'merged profile')""",
         self.assertEqual(b"merged profile", self.paths.merged_profile.read_bytes())
         self.assertFalse(any(raw.exists() for raw in raw_profiles))
         merge_log = json.loads((self.paths.logs / "merge-clean.json").read_text())
+        self.assertIn("--num-threads=1", merge_log["argv"])
         self.assertIn(TEMPORAL_PROFILE_TRACE_RESERVOIR_FLAG, merge_log["argv"])
 
     def test_startup_profile_keeps_the_raw_profiles_for_the_shared_merge(self) -> None:
