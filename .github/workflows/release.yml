@@ -205,6 +205,15 @@ jobs:
           retention-days: 90
           if-no-files-found: error
 
+      - name: Upload failed fast-verify evidence
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pgso-aarch64-linux-fast-failure-evidence
+          path: ${{ runner.temp }}/fx-pgso-fast-evidence/manifest.json
+          retention-days: 14
+          if-no-files-found: ignore
+
   build-linux-x86_64-fast:
     needs: check-version
     if: needs.check-version.outputs.needed == 'true' && needs.check-version.outputs.pgso_mode == 'fast'
@@ -283,6 +292,15 @@ jobs:
           path: ${{ runner.temp }}/fx-pgso-fast-evidence
           retention-days: 90
           if-no-files-found: error
+
+      - name: Upload failed fast-verify evidence
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pgso-x86_64-linux-fast-failure-evidence
+          path: ${{ runner.temp }}/fx-pgso-fast-evidence/manifest.json
+          retention-days: 14
+          if-no-files-found: ignore
 
   package-linux:
     needs: [check-version, build-linux-aarch64, build-linux-x86_64, build-linux-aarch64-fast, build-linux-x86_64-fast]
@@ -520,6 +538,15 @@ jobs:
           path: ${{ runner.temp }}/fx-pgso-fast-evidence
           retention-days: 90
           if-no-files-found: error
+
+      - name: Upload failed fast-verify evidence
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pgso-aarch64-macos-fast-failure-evidence
+          path: ${{ runner.temp }}/fx-pgso-fast-evidence/manifest.json
+          retention-days: 14
+          if-no-files-found: ignore
 
   # Signs and notarizes the Intel binary in parallel with the arm64 PGSO build,
   # so verify-macos-x86_64 finishes on macos-15-intel before arm64 completes.

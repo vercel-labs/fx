@@ -1,5 +1,6 @@
 const std = @import("std");
 const json_decode = @import("../core/shared/json_decode.zig");
+const ImageRefusal = @import("../core/agent/stream_provider.zig").ImageRefusal;
 
 pub const Classification = union(enum) {
     rate_limited: struct { retry_after_s: u32 },
@@ -21,7 +22,10 @@ pub const Classification = union(enum) {
     stateless_required,
     unauthenticated,
     server_error,
-    other: struct { status: u16 },
+    request_too_large,
+    /// The conversation is longer than the model's context window.
+    context_overflow,
+    other: struct { status: u16, image: ImageRefusal },
 };
 
 const body_max_bytes: usize = 8 * 1024;
@@ -78,6 +82,30 @@ const oauth_client_phrase = "oauth client is not authorized";
 // permission reaches the caller, and its message names this permission.
 const plan_setup_phrase = "serviceusage.services.use";
 const api_key_invalid_phrase = "API key not valid";
+const too_large_phrases = [_][]const u8{"payload size exceeds"};
+/// "The input token count (1200000) exceeds the maximum number of tokens
+/// allowed (1048576)."
+const context_overflow_phrases = [_][]const u8{"exceeds the maximum number of tokens"};
+
+/// The codes of a policy or safety block
+/// (aistudio.google.com/docs/api-errors, "Generation blocked codes", and
+/// aistudio.google.com/docs/safety-settings). The `image_` ones are about an
+/// image Google makes, not one the person sent.
+const blocked_codes = [_][]const u8{
+    "safety",                   "recitation",  "language",        "prohibited_content", "spii",
+    "blocklist",                "jailbreak",   "content_blocked", "image_safety",       "image_recitation",
+    "image_prohibited_content", "image_other",
+};
+const input_blocked_phrases = [_][]const u8{"Input blocked"};
+/// Codes that name a cause other than an image.
+const other_cause_codes = [_][]const u8{ "parameter_unknown", "failed_precondition", "model_not_found", "missing_thought_signature" };
+const image_phrases = [_][]const u8{ "image", "mime type", "mime_type", "inline_data", "inline data" };
+const other_cause_phrases = [_][]const u8{
+    "thinking",          "function call",     "function_call", "tool",
+    "thought signature", "thought_signature", "schema",        "temperature",
+    "unknown parameter", "not found",         "billing",       "token count",
+    "response modalit",  "image generation",  "image output",  "generate image",
+};
 
 /// Only the fields the classifier reads. String fields borrow from the body
 /// when they contain no escapes.
@@ -120,13 +148,13 @@ pub fn classify(status: u16, body: []const u8, retry_after_header: ?[]const u8) 
     const err = root.@"error" orelse ErrorObject{};
     const message = err.message orelse "";
     if (status == status_too_many_requests) return classifyTooManyRequests(body, err.details, message, retry_after_header);
-    if (status == status_bad_request) return classifyBadRequest(err.details, message);
+    if (status == status_bad_request) return classifyBadRequest(err, message);
     if (status == status_forbidden) return classifyForbidden(err.details, message);
     if (status == status_payment_required) return .not_entitled;
     if (status == status_unauthorized) return .unauthenticated;
     if (status == status_not_found) return if (namesModel(err, message)) .model_not_found else .project_not_allowlisted;
     if (status >= status_server_error_min and status <= status_server_error_max) return .server_error;
-    return .{ .other = .{ .status = status } };
+    return .{ .other = .{ .status = status, .image = imageRefusal(codeText(err), message) } };
 }
 
 fn classifyTooManyRequests(
@@ -161,12 +189,36 @@ fn isUpgradeOnly(message: []const u8, wait_s: ?u32) bool {
         std.mem.find(u8, message, retry_in_phrase) == null;
 }
 
-fn classifyBadRequest(details: []const ErrorDetail, message: []const u8) Classification {
-    if (isApiKeyInvalid(details, message)) return .api_key_invalid;
+fn classifyBadRequest(err: ErrorObject, message: []const u8) Classification {
+    if (isApiKeyInvalid(err.details, message)) return .api_key_invalid;
     if (containsAny(message, &location_phrases)) return .unsupported_location;
     if (containsAny(message, &stateless_phrases)) return .stateless_required;
     if (containsAny(message, &unsupported_feature_phrases)) return .{ .model_unavailable = .{ .model = null } };
-    return .{ .other = .{ .status = status_bad_request } };
+    if (namesContextOverflow(message)) return .context_overflow;
+    if (containsAny(message, &too_large_phrases)) return .request_too_large;
+    return .{ .other = .{ .status = status_bad_request, .image = imageRefusal(codeText(err), message) } };
+}
+
+/// Whether Google's own wording says the conversation is too long.
+pub fn namesContextOverflow(message: []const u8) bool {
+    return containsAny(message, &context_overflow_phrases);
+}
+
+fn codeText(err: ErrorObject) ?[]const u8 {
+    const code = err.code orelse return null;
+    return if (code == .string) code.string else null;
+}
+
+/// What a refusal with `code` and `message` says about the request's images.
+/// Google documents no code for a refused image, so its words decide.
+pub fn imageRefusal(code: ?[]const u8, message: []const u8) ImageRefusal {
+    if (code) |name| if (isAny(name, &blocked_codes) or isAny(name, &other_cause_codes)) return .other_cause;
+    if (containsAny(message, &input_blocked_phrases)) return .other_cause;
+    const names_image = containsAny(message, &image_phrases);
+    const names_other = containsAny(message, &other_cause_phrases);
+    if (names_image and !names_other) return .named;
+    if (names_other and !names_image) return .other_cause;
+    return .unclear;
 }
 
 fn isApiKeyInvalid(details: []const ErrorDetail, message: []const u8) bool {
@@ -455,7 +507,12 @@ fn nonEmpty(text: ?[]const u8) ?[]const u8 {
     return if (value.len > 0) value else null;
 }
 
-fn containsAny(haystack: []const u8, needles: []const []const u8) bool {
+fn isAny(name: []const u8, names: []const []const u8) bool {
+    for (names) |known| if (std.mem.eql(u8, known, name)) return true;
+    return false;
+}
+
+noinline fn containsAny(haystack: []const u8, needles: []const []const u8) bool {
     for (needles) |needle| {
         if (containsIgnoreCase(haystack, needle)) return true;
     }
@@ -950,4 +1007,34 @@ test "gemini errors classify returns for fuzzed status, body, and header bytes" 
     try std.testing.fuzz({}, fuzzClassify, .{
         .corpus = &(@import("fuzz_corpus").gemini_errors_classify.*),
     });
+}
+
+test "a refusal names an image, another cause, or neither" {
+    const Case = struct { body: []const u8, status: u16 = status_bad_request, image: ImageRefusal };
+    const cases = [_]Case{
+        .{ .body = "{\"error\":{\"code\":\"invalid_request\",\"message\":\"Image input modality is not enabled for this model.\"}}", .image = .named },
+        .{ .body = "{\"error\":{\"code\":400,\"message\":\"Unsupported MIME type: image/gif\",\"status\":\"INVALID_ARGUMENT\"}}", .image = .named },
+        .{ .body = "{\"error\":{\"code\":\"invalid_request\",\"message\":\"Invalid value for thinking_level: high\"}}", .image = .other_cause },
+        .{ .body = "{\"error\":{\"code\":\"parameter_unknown\",\"message\":\"Unknown name image_size\"}}", .image = .other_cause },
+        .{ .body = "{\"error\":{\"code\":\"safety\",\"message\":\"The image was blocked.\"}}", .image = .other_cause },
+        .{ .body = "{\"error\":{\"code\":\"image_safety\",\"message\":\"\"}}", .image = .other_cause },
+        .{ .body = "{\"error\":{\"message\":\"Input blocked: jailbreak in the image\"}}", .image = .other_cause },
+        // Words for both, and words for neither.
+        .{ .body = "{\"error\":{\"message\":\"An image cannot be sent together with a tool.\"}}", .image = .unclear },
+        .{ .body = "{\"error\":{\"code\":\"invalid_request\",\"message\":\"Request contains an invalid argument.\"}}", .image = .unclear },
+        .{ .body = "not json", .image = .unclear },
+        .{ .body = "", .status = 409, .image = .unclear },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.body});
+        try std.testing.expectEqual(case.image, classify(case.status, case.body, null).other.image);
+    }
+    // A conversation that is too long has its own handling, image or not.
+    for ([_][]const u8{
+        "{\"error\":{\"code\":\"invalid_request\",\"message\":\"The input token count (1200000) exceeds the maximum number of tokens allowed (1048576).\"}}",
+        "{\"error\":{\"code\":400,\"message\":\"The input token count exceeds the maximum number of tokens allowed 1048576, images included.\"}}",
+    }) |body| try std.testing.expect(classify(status_bad_request, body, null) == .context_overflow);
+    // So does a request over the size limit.
+    const too_large = classify(status_bad_request, "{\"error\":{\"code\":400,\"message\":\"Request payload size exceeds the limit: 20971520 bytes.\"}}", null);
+    try std.testing.expect(too_large == .request_too_large);
 }
