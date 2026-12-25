@@ -2862,6 +2862,36 @@ test("a shared-login world whose login write fails stops its issuer and gateway"
   expect({ out: (await new Response(child.stdout).text()).trim(), exit: child.signalCode ?? exitCode }).toEqual({ out: "threw", exit: 0 });
 }, TIMEOUT);
 
+function mulberry32(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function pick<T>(rng: () => number, items: readonly T[]): T {
+  return items[Math.floor(rng() * items.length)]!;
+}
+
+function allGatewayBearers(
+  gateway: ReturnType<typeof startSharedDynamicFakeGateway>,
+  extra: string[],
+): string[] {
+  const buckets = [
+    ...gateway.requests,
+    ...gateway.titleRequests,
+    ...gateway.classifierRequests,
+    ...gateway.confirmationRequests,
+    ...gateway.evaluationRequests,
+    ...gateway.modelRequests,
+  ];
+  return [...buckets.map((req) => bearer(req.headers)), ...extra].filter((tok) => tok.length > 0);
+}
+
 describe("legacy auth.json concurrent second-process swaps", () => {
   type AtomicWriteSpec = { path: string; bytes: Uint8Array; mode?: number };
 
@@ -3008,21 +3038,6 @@ describe("legacy auth.json concurrent second-process swaps", () => {
     return { issuer, refreshTokens, userinfoTokens };
   }
 
-  function allGatewayBearers(
-    gateway: ReturnType<typeof startSharedDynamicFakeGateway>,
-    extra: string[],
-  ): string[] {
-    const buckets = [
-      ...gateway.requests,
-      ...gateway.titleRequests,
-      ...gateway.classifierRequests,
-      ...gateway.confirmationRequests,
-      ...gateway.evaluationRequests,
-      ...gateway.modelRequests,
-    ];
-    return [...buckets.map((req) => bearer(req.headers)), ...extra].filter((tok) => tok.length > 0);
-  }
-
   function swapEnv(
     home: string,
     issuerUrl: string,
@@ -3052,21 +3067,6 @@ describe("legacy auth.json concurrent second-process swaps", () => {
     } catch {
       return null;
     }
-  }
-
-  function mulberry32(seed: number): () => number {
-    let state = seed >>> 0;
-    return () => {
-      state = (state + 0x6d2b79f5) >>> 0;
-      let t = state;
-      t = Math.imul(t ^ (t >>> 15), t | 1);
-      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-    };
-  }
-
-  function pick<T>(rng: () => number, items: readonly T[]): T {
-    return items[Math.floor(rng() * items.length)]!;
   }
 
   function malformedPayloads(issuerUrl: string): Array<{
@@ -3516,6 +3516,323 @@ describe("legacy auth.json concurrent second-process swaps", () => {
           expect(statSync(recordPath).mode & 0o777, diag).toBe(0o600);
           expect(saved?.access_token, diag).toBe("tok_a2");
         }
+      } finally {
+        gateway.stop();
+        issuer.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    }
+
+    expect(seenKinds.size).toBe(kinds.length);
+  }, 60_000);
+});
+
+describe("fx login failure never falls back to stored API key", () => {
+  function writeStoredApiKey(home: string, value: string): void {
+    const fxDir = join(home, ".fx");
+    mkdirSync(fxDir, { recursive: true, mode: 0o700 });
+    chmodSync(fxDir, 0o700);
+    const keyPath = join(fxDir, "api-key");
+    writeFileSync(keyPath, value, { mode: 0o600 });
+    chmodSync(keyPath, 0o600);
+  }
+
+  function seedExpiredV2Login(home: string, issuerUrl: string): string {
+    return signInKeyedFxLogin(home, {
+      issuer: issuerUrl,
+      client_id: "test-client",
+      access_token: "expired-access-token",
+      refresh_token: "seeded-refresh-token",
+      expires_at_ms: Date.now() - 60_000,
+      scope: "openid offline_access use:ai-gateway",
+      token_type: "Bearer",
+      team_id: "team_1",
+      team_slug: "example-team",
+      account_id: "acctA",
+    });
+  }
+
+  function askEnv(
+    home: string,
+    gateway: ReturnType<typeof startSharedDynamicFakeGateway>,
+    issuerUrl?: string,
+  ): Record<string, string | undefined> {
+    return {
+      HOME: home,
+      AI_GATEWAY_API_KEY: undefined,
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_TEST_SKIP_ONBOARDING: "1",
+      FX_AUTO_UPGRADE: "0",
+      FX_NO_OPEN_BROWSER: "1",
+      FX_SOUND: "0",
+      ...(issuerUrl ? { FX_TEST_OAUTH_ISSUER_URL: issuerUrl } : {}),
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_MODEL: FAKE_GATEWAY_MODEL,
+    };
+  }
+
+  for (const format of ["v2", "legacy"] as const) {
+    test(`expired ${format} fx login rejected with 400 invalid_grant stops without using stored API key`, async () => {
+      const home = createIsolatedTestHome();
+      const canary = `STORED_KEY_CANARY_400_${format}`;
+      const usageBearers: string[] = [];
+      const issuer = startFakeIssuer({
+        refresh: () => Response.json({ error: "invalid_grant" }, { status: 400 }),
+      });
+      const gateway = startDynamicFakeGateway(
+        () => fakeGatewayFinalText("UNEXPECTED_STORED_KEY_REPLY"),
+        {
+          usage: (_url, req) => {
+            const tok = bearer(req.headers);
+            if (tok) usageBearers.push(tok);
+            return null;
+          },
+        },
+      );
+      try {
+        if (format === "v2") {
+          seedExpiredV2Login(home, issuer.issuerUrl);
+        } else {
+          writeFxLogin(home, issuer.issuerUrl);
+        }
+        writeStoredApiKey(home, canary);
+
+        const result = await runFx(["ask", "--json", "--no-save", "hello"], {
+          cwd: home,
+          env: askEnv(home, gateway, issuer.issuerUrl),
+          timeoutMs: TIMEOUT,
+        });
+        const diag = `format=${format} code=${result.code} signal=${result.signal}\nstdout: ${result.stdout}\nstderr: ${result.stderr}`;
+        expect(result.signal, diag).toBeNull();
+        expect(result.code, diag).toBe(1);
+        expect(allGatewayBearers(gateway, usageBearers), diag).toEqual([]);
+        expect(JSON.parse(result.stdout).error, diag).toBe("MissingCredentials");
+        expect(`${result.stdout}\n${result.stderr}`, diag).toContain("fx login");
+        expect(result.stdout, diag).not.toContain(canary);
+        expect(result.stderr, diag).not.toContain(canary);
+      } finally {
+        gateway.stop();
+        issuer.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    }, TIMEOUT);
+  }
+
+  test("expired v2 fx login with 500 from issuer stops without using stored API key", async () => {
+    const home = createIsolatedTestHome();
+    const canary = "STORED_KEY_CANARY_500";
+    const usageBearers: string[] = [];
+    const issuer = startFakeIssuer({
+      refresh: () => new Response("upstream error", { status: 500 }),
+    });
+    const gateway = startDynamicFakeGateway(
+      () => fakeGatewayFinalText("UNEXPECTED_STORED_KEY_REPLY"),
+      {
+        usage: (_url, req) => {
+          const tok = bearer(req.headers);
+          if (tok) usageBearers.push(tok);
+          return null;
+        },
+      },
+    );
+    try {
+      seedExpiredV2Login(home, issuer.issuerUrl);
+      writeStoredApiKey(home, canary);
+
+      const jsonResult = await runFx(["ask", "--json", "--no-save", "hello"], {
+        cwd: home,
+        env: askEnv(home, gateway, issuer.issuerUrl),
+        timeoutMs: TIMEOUT,
+      });
+      const jsonDiag = `code=${jsonResult.code} signal=${jsonResult.signal}\nstdout: ${jsonResult.stdout}\nstderr: ${jsonResult.stderr}`;
+      expect(jsonResult.signal, jsonDiag).toBeNull();
+      expect(jsonResult.code, jsonDiag).toBe(1);
+      expect(allGatewayBearers(gateway, usageBearers), jsonDiag).toEqual([]);
+      expect(JSON.parse(jsonResult.stdout).error, jsonDiag).toBe("CredentialTemporarilyUnavailable");
+      expect(anyFxLoginStored(home), jsonDiag).toBe(true);
+      expect(jsonResult.stdout, jsonDiag).not.toContain(canary);
+      expect(jsonResult.stderr, jsonDiag).not.toContain(canary);
+
+      const textResult = await runFx(["ask", "--no-save", "hello"], {
+        cwd: home,
+        env: askEnv(home, gateway, issuer.issuerUrl),
+        timeoutMs: TIMEOUT,
+      });
+      const textDiag = `code=${textResult.code} signal=${textResult.signal}\nstdout: ${textResult.stdout}\nstderr: ${textResult.stderr}`;
+      expect(textResult.signal, textDiag).toBeNull();
+      expect(textResult.code, textDiag).toBe(1);
+      expect(allGatewayBearers(gateway, usageBearers), textDiag).toEqual([]);
+      expect(textResult.stderr, textDiag).toContain("Credential refresh is temporarily unavailable");
+      expect(textResult.stdout, textDiag).not.toContain(canary);
+      expect(textResult.stderr, textDiag).not.toContain(canary);
+    } finally {
+      gateway.stop();
+      issuer.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }, TIMEOUT);
+
+  test("explicit credential_source stored_key succeeds when fx login is broken", async () => {
+    const home = createIsolatedTestHome();
+    const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("EXPLICIT_STORED_KEY_OK"));
+    try {
+      writeStoredApiKey(home, "STORED_KEY_EXPLICIT_OK");
+      writeFileSync(join(home, ".fx", "auth.json"), "{not json", { mode: 0o600 });
+      chmodSync(join(home, ".fx", "auth.json"), 0o600);
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ credential_source: "stored_key" }), { mode: 0o600 });
+
+      const result = await runFx(["ask", "--json", "--no-save", "hello"], {
+        cwd: home,
+        env: askEnv(home, gateway),
+        timeoutMs: TIMEOUT,
+      });
+      const diag = `code=${result.code} signal=${result.signal}\nstdout: ${result.stdout}\nstderr: ${result.stderr}`;
+      expect(result.signal, diag).toBeNull();
+      expect(result.code, diag).toBe(0);
+      expect(JSON.parse(result.stdout).output, diag).toContain("EXPLICIT_STORED_KEY_OK");
+      expect(gateway.requests.map((req) => bearer(req.headers)), diag).toContain("STORED_KEY_EXPLICIT_OK");
+    } finally {
+      gateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }, TIMEOUT);
+
+  test("absent fx login still uses stored API key", async () => {
+    const home = createIsolatedTestHome();
+    const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("ABSENT_FX_LOGIN_OK"));
+    try {
+      writeStoredApiKey(home, "STORED_KEY_ABSENT_OK");
+
+      const result = await runFx(["ask", "--json", "--no-save", "hello"], {
+        cwd: home,
+        env: askEnv(home, gateway),
+        timeoutMs: TIMEOUT,
+      });
+      const diag = `code=${result.code} signal=${result.signal}\nstdout: ${result.stdout}\nstderr: ${result.stderr}`;
+      expect(result.signal, diag).toBeNull();
+      expect(result.code, diag).toBe(0);
+      expect(JSON.parse(result.stdout).output, diag).toContain("ABSENT_FX_LOGIN_OK");
+      expect(gateway.requests.map((req) => bearer(req.headers)), diag).toContain("STORED_KEY_ABSENT_OK");
+    } finally {
+      gateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }, TIMEOUT);
+
+  test("fixed-seed randomized failing fx login states never fall back to stored API key", async () => {
+    const SEED = 20261225;
+    const ITERATIONS = 20;
+    const rng = mulberry32(SEED);
+    const kinds = [
+      "expired_400_invalid_grant",
+      "expired_500",
+      "expired_401",
+      "corrupt_auth_json",
+      "unsupported_logins_json",
+      "corrupt_login_entry",
+      "corrupt_credential_json",
+      "mode_0644_credential_json",
+      "mode_0644_auth_json",
+    ] as const;
+    type Kind = (typeof kinds)[number];
+    const seenKinds = new Set<Kind>();
+
+    for (let i = 0; i < ITERATIONS; i += 1) {
+      const kind: Kind = i < kinds.length ? kinds[i]! : pick(rng, kinds);
+      seenKinds.add(kind);
+      const home = createIsolatedTestHome();
+      const canary = `STORED_KEY_CANARY_${i}`;
+      const usageBearers: string[] = [];
+      const issuer = startFakeIssuer({
+        refresh: () => {
+          if (kind === "expired_400_invalid_grant") {
+            return Response.json({ error: "invalid_grant" }, { status: 400 });
+          }
+          if (kind === "expired_401") {
+            return Response.json({ error: "unauthorized_client" }, { status: 401 });
+          }
+          return new Response("upstream error", { status: 500 });
+        },
+      });
+      const gateway = startDynamicFakeGateway(
+        () => fakeGatewayFinalText("UNEXPECTED_STORED_KEY_REPLY"),
+        {
+          usage: (_url, req) => {
+            const tok = bearer(req.headers);
+            if (tok) usageBearers.push(tok);
+            return null;
+          },
+        },
+      );
+
+      try {
+        writeStoredApiKey(home, canary);
+        const fxDir = join(home, ".fx");
+        switch (kind) {
+          case "expired_400_invalid_grant":
+          case "expired_500":
+          case "expired_401":
+            seedExpiredV2Login(home, issuer.issuerUrl);
+            break;
+          case "corrupt_auth_json":
+            writeFileSync(join(fxDir, "auth.json"), "{not json", { mode: 0o600 });
+            chmodSync(join(fxDir, "auth.json"), 0o600);
+            break;
+          case "unsupported_logins_json":
+            seedExpiredV2Login(home, issuer.issuerUrl);
+            writeFileSync(
+              join(fxDir, "logins.json"),
+              JSON.stringify({ version: 99, last: "acctA.team_1", keys: ["acctA.team_1"] }) + "\n",
+              { mode: 0o600 },
+            );
+            chmodSync(join(fxDir, "logins.json"), 0o600);
+            break;
+          case "corrupt_login_entry": {
+            const key = seedExpiredV2Login(home, issuer.issuerUrl);
+            const entryPath = join(fxDir, "logins", `${key}.json`);
+            writeFileSync(entryPath, "{not json", { mode: 0o600 });
+            chmodSync(entryPath, 0o600);
+            break;
+          }
+          case "corrupt_credential_json": {
+            seedExpiredV2Login(home, issuer.issuerUrl);
+            const credPath = join(fxDir, "credentials", "acctA.json");
+            writeFileSync(credPath, "{not json", { mode: 0o600 });
+            chmodSync(credPath, 0o600);
+            break;
+          }
+          case "mode_0644_credential_json": {
+            seedExpiredV2Login(home, issuer.issuerUrl);
+            chmodSync(join(fxDir, "credentials", "acctA.json"), 0o644);
+            break;
+          }
+          case "mode_0644_auth_json":
+            writeFxLogin(home, issuer.issuerUrl, Date.now() + 3_600_000);
+            chmodSync(join(fxDir, "auth.json"), 0o644);
+            break;
+        }
+
+        const result = await runFx(["ask", "--json", "--no-save", "hello"], {
+          cwd: home,
+          env: askEnv(home, gateway, issuer.issuerUrl),
+          timeoutMs: 15_000,
+        });
+        const diag =
+          `seed=${SEED} iter=${i} kind=${kind} code=${result.code} signal=${result.signal} ` +
+          `timedOut=${result.timedOut}\nstdout: ${result.stdout}\nstderr: ${result.stderr}`;
+        expect(result.timedOut, diag).toBe(false);
+        expect(result.signal, diag).toBeNull();
+        expect(result.stderr, diag).not.toContain("panic:");
+        expect(result.stderr, diag).not.toContain("reached unreachable");
+        expect(result.code, diag).not.toBe(0);
+        expect(
+          allGatewayBearers(gateway, usageBearers).filter((tok) => tok.startsWith("STORED_KEY_CANARY_")),
+          diag,
+        ).toEqual([]);
+        expect(result.stdout, diag).not.toContain("STORED_KEY_CANARY_");
+        expect(result.stderr, diag).not.toContain("STORED_KEY_CANARY_");
       } finally {
         gateway.stop();
         issuer.stop();

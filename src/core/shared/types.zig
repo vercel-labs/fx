@@ -285,6 +285,8 @@ pub const TurnFinished = struct {
     /// as `cyber_policy: This content was flagged...`, masked and cut as a
     /// status line shows them. Null when no provider error ended it.
     failure: ?ModelFailureDiagnostic = null,
+    /// True when a completed turn recovered from at least one automatic retry.
+    recovered_from_retry: bool = false,
 };
 
 /// Why a turn failed when its reply was cut off at the output limit, in the
@@ -687,7 +689,9 @@ pub const ModelFailureDiagnostic = struct {
 
     pub fn init(text: []const u8) ModelFailureDiagnostic {
         var diagnostic: ModelFailureDiagnostic = .{};
-        const kept = text_utils.cutOutsideLinks(&diagnostic.bytes, text);
+        var masked_buf: [max_bytes * 2]u8 = undefined;
+        const masked = text_utils.maskSecretsCutShortInto(masked_buf.len, &masked_buf, text);
+        const kept = text_utils.cutOutsideLinks(&diagnostic.bytes, masked);
         if (kept.ptr != @as([*]const u8, &diagnostic.bytes)) @memcpy(diagnostic.bytes[0..kept.len], kept);
         diagnostic.len = @intCast(kept.len);
         return diagnostic;
@@ -1396,6 +1400,29 @@ test "model failure diagnostic truncation is bounded and utf8 safe" {
     try std.testing.expect(std.mem.endsWith(u8, diagnostic.view(), "..."));
 }
 
+test "model failure diagnostic masks secrets while keeping normal text byte-for-byte identical" {
+    const normal_cases = [_][]const u8{
+        "no profile named 'reviewer'",
+        "HTTP 401 Unauthorized",
+        "/Users/example/src/main.zig:12:3",
+        "step_limit",
+        "Tool state needs review: UnexpectedToolCallDuringReconciliation",
+        "Provider returned invalid JSON",
+    };
+    for (normal_cases) |case| {
+        try std.testing.expectEqualStrings(case, ModelFailureDiagnostic.init(case).view());
+    }
+    const sk = ModelFailureDiagnostic.init("HTTP 401 Bearer sk-proj-SyntheticFixtureSecret9876543210abcdef");
+    try std.testing.expect(std.mem.find(u8, sk.view(), "SyntheticFixture") == null);
+    try std.testing.expect(std.mem.find(u8, sk.view(), "HTTP 401") != null);
+    const bearer = ModelFailureDiagnostic.init("HTTP 401 Authorization: Bearer my-synthetic-bearer-token-1234567890");
+    try std.testing.expect(std.mem.find(u8, bearer.view(), "my-synthetic-bearer-token") == null);
+    const with_link = text_utils.repeat("a", 240) ++ " https://example.com/docs/path/that/crosses/the/limit";
+    const cut = ModelFailureDiagnostic.init(with_link);
+    try std.testing.expect(cut.view().len <= ModelFailureDiagnostic.max_bytes);
+    try std.testing.expect(std.mem.endsWith(u8, cut.view(), "..."));
+}
+
 pub const ChatRole = enum {
     system,
     user,
@@ -1532,13 +1559,6 @@ pub const McpToolBinding = struct {
     auth_generation: u64,
     authority_id: u64 = 0,
     definition_digest: [32]u8 = @splat(0),
-
-    /// Transport renewal may change epochs without changing the advertised action.
-    pub fn sameDefinition(self: McpToolBinding, other: McpToolBinding) bool {
-        return self.runtime_generation == other.runtime_generation and
-            self.authority_id == other.authority_id and
-            std.mem.eql(u8, &self.definition_digest, &other.definition_digest);
-    }
 };
 
 /// A `toolbox` open or search as the tool it replaced: `skill` with the

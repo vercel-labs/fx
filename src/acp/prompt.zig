@@ -2732,7 +2732,7 @@ fn handleManualCompact(
         .instructions = pre_compact.instructions,
         .compactor = .{
             .history = history,
-            .append_messages = session_runtime.appendHistoryChatMessages,
+            .append_messages = agent_runtime.appendCompactionHistoryMessages,
             .size = size,
             .caller = summary_model.caller(),
             .records = if (sessionChildCapability(session)) |capability| result_store.compactorStore(capability) else null,
@@ -6649,6 +6649,11 @@ pub fn sendStartupNotes(state: *server.ServerState, session_id: []const u8) void
     if (notes.len == 0) return;
     defer state.clearStartupNotes();
     if (!state.client_notices) {
+        for (notes) |note| if (note.warning) {
+            // Best-effort stderr fallback when the client lacks session.notices, keeping stdout JSON-RPC framed (R3.1).
+            std.Io.File.stderr().writeStreamingAll(io_mod.getIo(), note.text) catch {};
+            std.Io.File.stderr().writeStreamingAll(io_mod.getIo(), "\n") catch {};
+        };
         debug_trace.logf("acp", "kept startup notes off ACP: client has no notices: count={d}", .{notes.len});
         return;
     }
@@ -7631,7 +7636,7 @@ test "an MCP identity lookup that runs out of memory fails the pending tool card
     var mcp_state: mcp_host.Host = undefined;
     try mcp_state.catalog.init(std.testing.allocator, std.testing.io, &mcp_runtime_state, .{});
     defer mcp_state.catalog.deinit();
-    try std.testing.expect(mcp_state.catalog.hasTool("mcp_fake_echo", .unrestricted, null));
+    try std.testing.expect((try mcp_state.catalog.hasTool("mcp_fake_echo", .unrestricted, null)) == .available);
     {
         var check = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer check.deinit();

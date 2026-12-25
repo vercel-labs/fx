@@ -6021,6 +6021,92 @@ class ColdRodataAndErrorNameHardeningTests(LlvmCase):
         self.assertNotIn("pgso.error_name", self._dis_verified(out_only))
 
 
+@unittest.skipUnless(AVAILABLE, "pinned LLVM 22 with libLLVM is not installed")
+class ColdFramePointerTests(LlvmCase):
+    def _dis_verified(self, bc: pathlib.Path) -> str:
+        subprocess.run([str(LLVM_BIN / "opt"), "-passes=verify", "-disable-output", str(bc)], check=True)
+        return subprocess.check_output([str(LLVM_BIN / "llvm-dis"), str(bc), "-o", "-"], text=True)
+
+    @staticmethod
+    def _fn_attrs_map(dis: str) -> dict[str, str]:
+        groups: dict[str, str] = {}
+        for line in dis.splitlines():
+            if line.startswith("attributes #"):
+                head, body = line.split(" = {", 1)
+                groups[head.split()[1]] = body
+        out: dict[str, str] = {}
+        for line in dis.splitlines():
+            if line.startswith("define "):
+                name = line.split("@", 1)[1].split("(", 1)[0].strip('"')
+                tail = line.rsplit(")", 1)[1].rsplit("{", 1)[0]
+                out[name] = ""
+                for tok in tail.split():
+                    if tok.startswith("#") and tok in groups:
+                        out[name] = groups[tok]
+                        break
+        return out
+
+    def test_cold_frame_pointer_default_and_all_and_cli_checks(self) -> None:
+        source = self.assemble(
+            "cold_fp",
+            'declare void @ext_decl()\n'
+            'define internal void @cold_replace() minsize "frame-pointer"="all" { ret void }\n'
+            'define internal void @cold_add() minsize { ret void }\n'
+            'define internal void @hot_keep() "frame-pointer"="all" { ret void }\n'
+            'define internal void @optsize_keep() optsize { ret void }\n',
+        )
+        out_default = self.root / "cold_fp_def.bc"
+        res_def = subprocess.run(
+            [sys.executable, str(IR_SIZE_SCRIPT), "--libllvm", str(LIBLLVM), "cold-frame-pointer", str(source), str(out_default)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(0, res_def.returncode, res_def.stderr)
+        self.assertEqual(
+            {"pass": "cold-frame-pointer", "mode": "non-leaf", "updated_functions": 2, "skipped_non_minsize": 2},
+            json.loads(res_def.stdout),
+        )
+        attrs_def = self._fn_attrs_map(self._dis_verified(out_default))
+        self.assertIn('"frame-pointer"="non-leaf"', attrs_def["cold_replace"])
+        self.assertNotIn('"frame-pointer"="all"', attrs_def["cold_replace"])
+        self.assertIn('"frame-pointer"="non-leaf"', attrs_def["cold_add"])
+        self.assertIn('"frame-pointer"="all"', attrs_def["hot_keep"])
+        self.assertNotIn("frame-pointer", attrs_def["optsize_keep"])
+
+        out_all = self.root / "cold_fp_all.bc"
+        res_all = subprocess.run(
+            [
+                sys.executable,
+                str(IR_SIZE_SCRIPT),
+                "--libllvm",
+                str(LIBLLVM),
+                "--mode",
+                "all",
+                "cold-frame-pointer",
+                str(out_default),
+                str(out_all),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(0, res_all.returncode, res_all.stderr)
+        self.assertEqual(
+            {"pass": "cold-frame-pointer", "mode": "all", "updated_functions": 2, "skipped_non_minsize": 2},
+            json.loads(res_all.stdout),
+        )
+        attrs_all = self._fn_attrs_map(self._dis_verified(out_all))
+        self.assertIn('"frame-pointer"="all"', attrs_all["cold_replace"])
+        self.assertIn('"frame-pointer"="all"', attrs_all["cold_add"])
+
+        bad = subprocess.run(
+            [sys.executable, str(IR_SIZE_SCRIPT), "--libllvm", str(LIBLLVM), "name-functions", "--mode", "all", str(source), str(out_all)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(0, bad.returncode)
+        self.assertIn("--mode goes only with cold-frame-pointer", bad.stderr)
+
+
 @unittest.skipUnless(
     AVAILABLE
     and (LLVM_BIN / "llvm-dis").is_file()
