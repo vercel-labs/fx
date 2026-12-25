@@ -325,7 +325,10 @@ folds the stores back into an initializer. `compact-error-names` then reads
 every error name through one function: Zig's `__zig_error_name_table` holds a
 16-byte pointer and length per error, about 26 KB of relocated data, and each
 `@errorName` reads it in place. The function returns the same pointer and
-length from 16-bit offsets into one blob of the same NUL-terminated names.
+length from 16-bit offsets into one blob of the same NUL-terminated names (when
+`__pgso_index_cstrings` and `__pgso_inflate_once_ro` are present, rebuilding
+the zero-initialized `.bss` offset table once at runtime by scanning the
+NUL-terminated blob instead of storing it in read-only data).
 Where a scalar `select`, a non-clobbering PHI, or a read-only call carries an
 entry or its `+8` length field, the pair goes to a stack slot laid out and
 aligned like the entry, and valid instruction-only constant GEPs into the table
@@ -341,22 +344,33 @@ leaving hot functions inline. On `x86_64-linux`, both run it with
 constant byte, of at most 128 bytes that appears at least 24 times instead
 calls one internal `preserve_allcc` helper made of fixed moves, so the caller
 passes no length and keeps its registers live across the call.
-`sret-error-tag` ([`ir_sret_error.py`](ir_sret_error.py)) then rewrites eligible
-local `fastcc` `void` functions with a Zig-style `sret` error-union struct
-parameter (and all direct call sites, defaulting to non-speed-optimized
-functions with at least 2 callers and 2 replaced loads) to return the `i16` tag
-as `zeroext i16` in the return register and replace matching same-block caller
-tag loads while leaving the `sret` slot writes intact. `insert-lifetime`
+`compress-cold-rodata` runs after `merge-similar-cold` with `--codec auto`: it
+packs cold-only strings, non-relocated constants, and (when `__pgso_patch_ptrs`
+is defined) data-pointer tables into chunked `zstd -22` frames (default 128 KiB
+per chunk via `--max-chunk-bytes`, single-segment with 4-byte content checksums
+verified by `__pgso_zstd_once_ro`) when available, falling back cleanly to
+raw-deflate chunks via `__pgso_inflate_once_ro` if `zstd` is unavailable or fails
+under `--codec auto`. Each chunk is inflated lazily once into page-aligned
+zero-fill `.bss` pages that are patched and `mprotect`ed read-only before
+publishing ready state. `tail-merge-strings` then runs after `compress-cold-rodata` (so
+cold-only strings compress before suffix sharing merges them with hot strings),
+followed by `overlay-pointer-constants`. `sret-error-tag`
+([`ir_sret_error.py`](ir_sret_error.py)) then rewrites eligible local `fastcc`
+`void` functions with a Zig-style `sret` error-union struct parameter (and all
+direct call sites, defaulting to non-speed-optimized functions with at least 2
+callers and 2 replaced loads) to return the `i16` tag as `zeroext i16` in the
+return register and replace matching same-block caller tag loads while leaving
+the `sret` slot writes intact. `insert-lifetime`
 ([`ir_lifetime.py`](ir_lifetime.py)) then runs on `fx` and `unit_tests` across
 all three targets with `--min-bytes 32` (CLI default 64 bytes) to insert
 `@llvm.lifetime.start.p0` and `@llvm.lifetime.end.p0` intrinsics around static
 `addrspace(0)` entry-block allocas whose uses are proven non-escaping and
 confined to a single reachable basic block, enabling `StackSlotColoring` to
-reuse stack slots across disjoint scopes. After the
-helper-emitting passes, `cold-frame-pointer` runs with `--mode non-leaf` on all
-three targets so cold `minsize` functions and helpers get
-`"frame-pointer"="non-leaf"` while hot functions keep frame pointers omitted.
-`globaldce,verify` then drops the dead constants.
+reuse stack slots across disjoint scopes. After the helper-emitting passes,
+`cold-frame-pointer` runs with `--mode non-leaf` on all three targets so cold
+`minsize` functions and helpers get `"frame-pointer"="non-leaf"` while hot
+functions keep frame pointers omitted. `globaldce,verify` then drops the dead
+constants.
 Benchmark artifacts receive the other size passes (excluding `cold-memops`) so
 their candidates keep the production code shape. The macOS candidate link passes
 `-deduplicate` for Apple `ld` identical-code folding and `-no_compact_unwind`:

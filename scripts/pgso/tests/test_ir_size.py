@@ -5784,7 +5784,7 @@ class ColdArm64SchedulingTests(LlvmCase):
 
 
 @unittest.skipUnless(AVAILABLE, "pinned LLVM 22 with libLLVM is not installed")
-class ColdRodataAndErrorNameHardeningTests(LlvmCase):
+class ColdRodataZstdAndRuntimeIndexTests(LlvmCase):
     INFLATE_RO_STUB = (
         "define void @__pgso_inflate_once_ro(ptr %s, ptr %d, i64 %dl, i64 %ml, ptr %src, i64 %sl, ptr %pf, ptr %pc) {\n"
         "  ret void\n}\n"
@@ -5793,10 +5793,6 @@ class ColdRodataAndErrorNameHardeningTests(LlvmCase):
         "define void @__pgso_patch_ptrs(ptr %d, i64 %dl, ptr %ctx) {\n"
         "  ret void\n}\n"
     )
-
-    def _dis_verified(self, bc: pathlib.Path) -> str:
-        subprocess.run([str(LLVM_BIN / "opt"), "-passes=verify", "-disable-output", str(bc)], check=True)
-        return subprocess.check_output([str(LLVM_BIN / "llvm-dis"), str(bc), "-o", "-"], text=True)
 
     @staticmethod
     def _fn_attrs_map(dis: str) -> dict[str, str]:
@@ -5820,6 +5816,229 @@ class ColdRodataAndErrorNameHardeningTests(LlvmCase):
     def _compressible_cstr(self, name: str, token: str, repeats: int = 16) -> str:
         payload = (token + "_") * repeats
         return f'@{name} = internal unnamed_addr constant [{len(payload) + 1} x i8] c"{payload}\\00", align 1\n'
+
+    def test_cold_rodata_zstd_single_chunk_and_auto_fallback_and_inflate_roots(self) -> None:
+        import ctypes as C
+        from unittest import mock
+        from scripts.pgso import ir_size
+
+        if not ir_size._zstd_available():
+            self.skipTest("neither Python compression.zstd nor zstd CLI is available")
+
+        big_a = "mod_alpha_shared_phrase_0123456789_" * 1200
+        big_b = "mod_bravo_shared_phrase_0123456789_" * 1200
+        self.assertGreater(len(big_a) + len(big_b), 65536)
+        zstd_stub = (
+            "define void @__pgso_zstd_once_ro(ptr %s, ptr %d, i64 %dl, i64 %ml, ptr %src, i64 %sl, ptr %pf, ptr %pc) {\n"
+            "  ret void\n}\n"
+        )
+        pad = ", ".join(["i64 0"] * 16)
+        common = (
+            self.PATCH_PTRS_STUB
+            + f'@s_a = internal unnamed_addr constant [{len(big_a) + 1} x i8] c"{big_a}\\00", align 1\n'
+            + f'@s_b = internal unnamed_addr constant [{len(big_b) + 1} x i8] c"{big_b}\\00", align 1\n'
+            + self._compressible_cstr("s_in_zstd", "zstd_internal_diag_msg")
+            + f'@ptr_tbl = internal constant {{ ptr, [16 x i64] }} {{ ptr @s_b, [16 x i64] [{pad}] }}, align 8\n'
+            + "declare void @sink(ptr)\n"
+            + "define void @zstd_decompress.decode() minsize {\n"
+            + "  call void @sink(ptr @s_in_zstd)\n"
+            + "  ret void\n}\n"
+            + "define void @mod_a.fn() minsize {\n"
+            + "  call void @sink(ptr @s_a)\n"
+            + "  ret void\n}\n"
+            + "define void @mod_b.fn() minsize {\n"
+            + "  call void @sink(ptr @ptr_tbl)\n"
+            + "  ret void\n}\n"
+        )
+
+        # Explicit --codec zstd respects the default 128 KiB chunk cap (single chunk here at ~84 KiB),
+        # and explicit --max-chunk-bytes 65536 splits it into >= 2 chunks.
+        src_z = self.assemble("ro_zstd", zstd_stub + common)
+        res_z, out_z = self.run_pass("compress-cold-rodata", src_z, extra_args=["--codec", "zstd"])
+        self.assertEqual(0, res_z.returncode, res_z.stderr)
+        sum_z = json.loads(res_z.stdout)
+        self.assertEqual("zstd", sum_z["codec"], sum_z)
+        self.assertEqual(1, sum_z["chunks"], sum_z)
+        self.assertGreater(sum_z["raw_bytes"], 65536, sum_z)
+        self.assertLess(sum_z["raw_bytes"], 131072, sum_z)
+        self.assertEqual(1, sum_z["data_pointer_tables"], sum_z)
+        self.assertGreaterEqual(sum_z["excluded_auto_inflate"], 3, sum_z)
+
+        res_z64, out_z64 = self.run_pass(
+            "compress-cold-rodata",
+            src_z,
+            extra_args=["--codec", "zstd", "--max-chunk-bytes", "65536"],
+        )
+        self.assertEqual(0, res_z64.returncode, res_z64.stderr)
+        self.assertGreaterEqual(json.loads(res_z64.stdout)["chunks"], 2)
+        self.assertIn("pgso.ensure_cold_rodata.1", self.cleaned_ir(out_z64))
+
+        # Default 128 KiB cap splits payloads > 128 KiB into >= 2 chunks.
+        big_c = "mod_charlie_shared_phrase_0123456789_" * 2000
+        src_big = self.assemble(
+            "ro_zstd_big",
+            zstd_stub
+            + common
+            + f'@s_c = internal unnamed_addr constant [{len(big_c) + 1} x i8] c"{big_c}\\00", align 1\n'
+            + "define void @mod_c.fn() minsize {\n  call void @sink(ptr @s_c)\n  ret void\n}\n",
+        )
+        res_big, _ = self.run_pass("compress-cold-rodata", src_big, extra_args=["--codec", "zstd"])
+        self.assertEqual(0, res_big.returncode, res_big.stderr)
+        sum_big = json.loads(res_big.stdout)
+        self.assertGreater(sum_big["raw_bytes"], 131072, sum_big)
+        self.assertGreaterEqual(sum_big["chunks"], 2, sum_big)
+
+        cleaned_z = self.cleaned_ir(out_z)
+        self.assertIn("@s_in_zstd =", cleaned_z)
+        self.assertNotIn("@s_a =", cleaned_z)
+        self.assertNotIn("@s_b =", cleaned_z)
+        self.assertNotIn("@ptr_tbl =", cleaned_z)
+        self.assertIn("call void @__pgso_zstd_once_ro(", cleaned_z)
+        self.assertIn("cold", self._fn_attrs_map(cleaned_z)["__pgso_zstd_once_ro"])
+
+        # Explicit --max-chunk-bytes 0 still allows a single chunk > 128 KiB.
+        res_z1, _ = self.run_pass(
+            "compress-cold-rodata",
+            src_big,
+            extra_args=["--codec", "zstd", "--max-chunk-bytes", "0"],
+        )
+        self.assertEqual(0, res_z1.returncode, res_z1.stderr)
+        self.assertEqual(1, json.loads(res_z1.stdout)["chunks"])
+
+        # Verify single-segment, checksummed zstd frame header (FHD bits 5 and 2 set).
+        llvm = ir_size.Llvm(LIBLLVM)
+        _, mod = llvm.load(out_z)
+        z_glob = llvm.GetNamedGlobal(mod, b"pgso.cold_rodata.0.z")
+        n = C.c_size_t()
+        z_raw = C.string_at(llvm.GetAsString(llvm.GetInitializer(z_glob), C.byref(n)), n.value)
+        self.assertEqual(b"\x28\xb5\x2f\xfd", z_raw[:4])
+        fhd = z_raw[4]
+        self.assertNotEqual(0, fhd & 0x20, f"expected Single_Segment_Flag=1, fhd=0x{fhd:02x}")
+        self.assertNotEqual(0, fhd & 0x04, f"expected checksum_flag=1, fhd=0x{fhd:02x}")
+
+        # --codec auto picks zstd when __pgso_zstd_once_ro is defined.
+        res_az, _ = self.run_pass("compress-cold-rodata", src_z, extra_args=["--codec", "auto"])
+        self.assertEqual(0, res_az.returncode, res_az.stderr)
+        self.assertEqual("zstd", json.loads(res_az.stdout)["codec"])
+
+        # --codec auto falls back to deflate (without dropping chunks) when _compress_zstd fails.
+        src_both = self.assemble("ro_auto_fail", self.INFLATE_RO_STUB + zstd_stub + common)
+        out_fb = self.root / "ro_auto_fail.out.bc"
+        with mock.patch.object(ir_size, "_compress_zstd", return_value=None):
+            sum_fb = ir_size.compress_cold_rodata(llvm, src_both, out_fb, codec="auto")
+        self.assertEqual("deflate", sum_fb["codec"], sum_fb)
+        self.assertGreaterEqual(sum_fb["chunks"], 2, sum_fb)
+        self.assertEqual(sum_z["items"], sum_fb["items"], sum_fb)
+        self.assertIn("call void @__pgso_inflate_once_ro(", self.cleaned_ir(out_fb))
+
+        # --codec auto without __pgso_inflate_once_ro raises PassError when _compress_zstd fails.
+        with mock.patch.object(ir_size, "_compress_zstd", return_value=None):
+            with self.assertRaisesRegex(ir_size.PassError, "zstd compression failed"):
+                ir_size.compress_cold_rodata(llvm, src_z, self.root / "unused_fb.bc", codec="auto")
+
+        # --codec auto falls back to deflate when __pgso_zstd_once_ro is absent.
+        src_d = self.assemble("ro_auto_deflate", self.INFLATE_RO_STUB + common)
+        res_ad, out_ad = self.run_pass("compress-cold-rodata", src_d, extra_args=["--codec", "auto"])
+        self.assertEqual(0, res_ad.returncode, res_ad.stderr)
+        sum_ad = json.loads(res_ad.stdout)
+        self.assertEqual("deflate", sum_ad["codec"], sum_ad)
+        self.assertGreaterEqual(sum_ad["chunks"], 2, sum_ad)
+        self.assertIn("call void @__pgso_inflate_once_ro(", self.cleaned_ir(out_ad))
+
+        # Explicit --codec zstd skips cleanly when __pgso_zstd_once_ro is absent.
+        res_skip, _ = self.run_pass("compress-cold-rodata", src_d, extra_args=["--codec", "zstd"])
+        self.assertEqual(0, res_skip.returncode, res_skip.stderr)
+        self.assertEqual("no __pgso_zstd_once_ro", json.loads(res_skip.stdout).get("skipped"))
+
+        # Explicit --codec zstd raises PassError when no zstd backend is available.
+        with mock.patch.object(ir_size, "_zstd_available", return_value=False):
+            with self.assertRaisesRegex(ir_size.PassError, "--codec zstd"):
+                ir_size.compress_cold_rodata(llvm, src_z, self.root / "unused.bc", codec="zstd")
+
+        # CLI fallback routes through scripts.child_process.run with a timeout.
+        if shutil.which("zstd"):
+            with mock.patch.dict(sys.modules, {"compression": None, "compression.zstd": None}):
+                cli_out = ir_size._compress_zstd(b"hello_pgso_cli_fallback_" * 20)
+            self.assertIsNotNone(cli_out)
+            self.assertEqual(b"\x28\xb5\x2f\xfd", cli_out[:4])
+            self.assertNotEqual(0, cli_out[4] & 0x20)
+            self.assertNotEqual(0, cli_out[4] & 0x04)
+
+        # --codec rejected on unrelated subcommands.
+        bad, _ = self.run_pass("name-functions", src_z, extra_args=["--codec", "zstd"])
+        self.assertNotEqual(0, bad.returncode)
+        self.assertIn("--codec goes only with compress-cold-rodata", bad.stderr)
+
+    def test_compact_error_names_runtime_index_and_legacy_fallback(self) -> None:
+        decls = []
+        entries = ["{ ptr, i64 } undef"]
+        for i in range(1, 25):
+            text = f"SessionStoreUnavailableError_{i:02d}"
+            decls.append(f'@e{i} = internal unnamed_addr constant [{len(text) + 1} x i8] c"{text}\\00", align 1\n')
+            entries.append(f"{{ ptr, i64 }} {{ ptr @e{i}, i64 {len(text)} }}")
+        table = (
+            "".join(decls)
+            + f"@__zig_error_name_table = internal constant [25 x {{ ptr, i64 }}] [{', '.join(entries)}], align 8\n"
+            + "define i64 @main(i64 %idx) {\n"
+            + "  %slot = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %idx\n"
+            + "  %lp = getelementptr inbounds nuw i8, ptr %slot, i64 8\n"
+            + "  %len = load i64, ptr %lp, align 8\n"
+            + "  ret i64 %len\n}\n"
+        )
+        inflate_once = (
+            "define void @__pgso_inflate_once(ptr %s, ptr %d, i64 %dl, ptr %src, i64 %sl) {\n"
+            "  ret void\n}\n"
+        )
+        index_stub = (
+            "define void @__pgso_index_cstrings(ptr %d, i64 %dl, ptr %ctx) {\n"
+            "  ret void\n}\n"
+        )
+
+        # With __pgso_inflate_once_ro + __pgso_index_cstrings: zero-initialized .bss offset table + ctx struct.
+        src_idx = self.assemble("err_idx", inflate_once + self.INFLATE_RO_STUB + index_stub + table)
+        res_idx, out_idx = self.run_pass("compact-error-names", src_idx)
+        self.assertEqual(0, res_idx.returncode, res_idx.stderr)
+        sum_idx = json.loads(res_idx.stdout)
+        self.assertTrue(sum_idx["compressed"], sum_idx)
+        self.assertTrue(sum_idx["indexed_at_runtime"], sum_idx)
+        self.assertEqual(26 * 2, sum_idx["saved_offset_table_bytes"], sum_idx)
+        cleaned_idx = self.cleaned_ir(out_idx)
+        self.assertIn("@pgso.error_name_offsets = internal global [26 x i16] zeroinitializer, align 2", cleaned_idx)
+        self.assertIn(
+            "@pgso.error_name_index_ctx = internal constant { ptr, i64, i64 } { ptr @pgso.error_name_offsets, i64 25, i64 2 }, align 8",
+            cleaned_idx,
+        )
+        fn_body = cleaned_idx.split("define internal { ptr, i64 } @pgso.error_name(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("call void @__pgso_inflate_once_ro(", fn_body)
+        self.assertIn(", i64 0, ptr @pgso.error_names.z,", fn_body)
+        self.assertIn(", ptr @__pgso_index_cstrings, ptr @pgso.error_name_index_ctx)", fn_body)
+        self.assertIn("cold", self._fn_attrs_map(cleaned_idx)["__pgso_index_cstrings"])
+
+        # Without __pgso_index_cstrings: legacy constant array + __pgso_inflate_once.
+        src_leg = self.assemble("err_leg", inflate_once + self.INFLATE_RO_STUB + table)
+        res_leg, out_leg = self.run_pass("compact-error-names", src_leg)
+        self.assertEqual(0, res_leg.returncode, res_leg.stderr)
+        sum_leg = json.loads(res_leg.stdout)
+        self.assertTrue(sum_leg["compressed"], sum_leg)
+        self.assertFalse(sum_leg["indexed_at_runtime"], sum_leg)
+        self.assertEqual(0, sum_leg["saved_offset_table_bytes"], sum_leg)
+        cleaned_leg = self.cleaned_ir(out_leg)
+        self.assertIn("@pgso.error_name_offsets = internal unnamed_addr constant [26 x i16] [", cleaned_leg)
+        self.assertNotIn("@pgso.error_name_index_ctx", cleaned_leg)
+        leg_body = cleaned_leg.split("define internal { ptr, i64 } @pgso.error_name(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("call void @__pgso_inflate_once(", leg_body)
+
+
+@unittest.skipUnless(AVAILABLE, "pinned LLVM 22 with libLLVM is not installed")
+class ColdRodataAndErrorNameHardeningTests(LlvmCase):
+    INFLATE_RO_STUB = ColdRodataZstdAndRuntimeIndexTests.INFLATE_RO_STUB
+    PATCH_PTRS_STUB = ColdRodataZstdAndRuntimeIndexTests.PATCH_PTRS_STUB
+    _fn_attrs_map = staticmethod(ColdRodataZstdAndRuntimeIndexTests._fn_attrs_map)
+    _compressible_cstr = ColdRodataZstdAndRuntimeIndexTests._compressible_cstr
+
+    def _dis_verified(self, bc: pathlib.Path) -> str:
+        subprocess.run([str(LLVM_BIN / "opt"), "-passes=verify", "-disable-output", str(bc)], check=True)
+        return subprocess.check_output([str(LLVM_BIN / "llvm-dis"), str(bc), "-o", "-"], text=True)
 
     def test_debug_trace_sink_split_isolates_auto_reachable_callers(self) -> None:
         ir = (
