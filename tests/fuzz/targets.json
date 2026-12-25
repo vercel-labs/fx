@@ -283,6 +283,7 @@
     {"name": "identical_failure_escalation_observe", "module": "fx", "test": "identical_failure_escalation_observe: observe stays bounded and ignores volatile shell JSON fields on fuzzed input", "iterations": 200000},
     {"name": "allowlist_view", "module": "fx", "test": "fuzz allowlist view settings", "iterations": 100000},
     {"name": "scoped_rules_has_unseen", "module": "fx", "test": "scoped_rules_has_unseen: reused_only and hasUnseenRules stay consistent across fuzzed host rule sets", "iterations": 100000},
+    {"name": "shell_validate_cwd", "module": "fx", "test": "shell_validate_cwd: resolveCwd and validateRun classify directories and non-enterable paths consistently", "iterations": 20000},
     {"name": "shell_action_repair", "module": "fx", "test": "shell action repair and rejection stay safe, bounded, and consistent on fuzzed bytes", "iterations": 200000}
   ]
 }
