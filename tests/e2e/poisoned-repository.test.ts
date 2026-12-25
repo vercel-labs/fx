@@ -1801,6 +1801,16 @@ describe("turn context .git/HEAD validation", () => {
     return match ? match[1]! : null;
   }
 
+  function countSavedSessionLogs(fxHome: string): number {
+    const v2 = join(fxHome, "sessions", "v2");
+    if (!existsSync(v2)) return 0;
+    let count = 0;
+    for (const id of readdirSync(v2)) {
+      if (existsSync(join(v2, id, "log.jsonl"))) count += 1;
+    }
+    return count;
+  }
+
   function savedSessionContains(fxHome: string, needle: string): boolean {
     const v2 = join(fxHome, "sessions", "v2");
     if (!existsSync(v2)) return false;
@@ -1837,7 +1847,10 @@ describe("turn context .git/HEAD validation", () => {
       timeoutMs: 20_000,
     });
     const body = gateway.requests[before]?.body ?? "";
-    return { result, body, turnContext: body ? extractTurnContext(body) : "" };
+    const turnContext = body ? extractTurnContext(body) : "";
+    expect(turnContext).toContain("<fx-turn-context>");
+    if (save) expect(countSavedSessionLogs(ws.fxHome)).toBeGreaterThan(0);
+    return { result, body, turnContext };
   }
 
   function expectedValidBranch(rawHead: Buffer): string | null {
@@ -1873,10 +1886,10 @@ describe("turn context .git/HEAD validation", () => {
 
   function encodeScalar(value: string): string {
     return value
+      .replaceAll("&", "&amp;")
       .replaceAll("\u0085", "&#x85;")
       .replaceAll("\u2028", "&#x2028;")
       .replaceAll("\u2029", "&#x2029;")
-      .replaceAll("&", "&amp;")
       .replaceAll("<", "&lt;")
       .replaceAll(">", "&gt;")
       .replaceAll('"', "&quot;");
@@ -1960,8 +1973,8 @@ describe("turn context .git/HEAD validation", () => {
         { name: "sym-other-head", content: Buffer.from("ref: refs/heads/canary-sym-head-03\n"), canary: "canary-sym-head-03" },
         { name: "sym-hex40", content: Buffer.from("deadbeefcafebabe0123456789abcdef00112233\n"), canary: "deadbeefcafe" },
         { name: "sym-hex64", content: Buffer.from("cafebabedeadbeef0123456789abcdef0123456789abcdef0123456789abcdef\n"), canary: "cafebabedead" },
-        { name: "sym-4kb", content: Buffer.from(`ref: ${"a".repeat(3800)}CANARY_SYM_BIG\n`), canary: "CANARY_SYM_BIG" },
-        { name: "sym-via-gitdir", content: Buffer.from("CANARY_SYM_GD_04\n"), canary: "CANARY_SYM_G", viaGitdir: true },
+        { name: "sym-4kb", content: Buffer.from(`ref: refs/heads/${"a".repeat(3800)}CANARY_SYM_BIG\n`), canary: "CANARY_SYM_BIG" },
+        { name: "sym-via-gitdir", content: Buffer.from("ref: refs/heads/canary-sym-gd-04\n"), canary: "canary-sym-gd-04", viaGitdir: true },
       ];
 
       for (const c of symlinkTargets) {
