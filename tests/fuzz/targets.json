@@ -176,6 +176,7 @@
     {"name": "mcp_call_error_text", "module": "fx", "test": "a reply's text reaches stderr terminal-safe whatever bytes the server sends", "iterations": 150000},
     {"name": "unsupported_tool_name", "module": "fx", "test": "an unsupported tool's name stays one run of visible text whatever bytes the model sends", "iterations": 300000},
     {"name": "mcp_tool_alias", "module": "fx", "test": "an alias stays within 64 bytes of a function name's bytes, the same for the same identity, on fuzzed server and tool bytes", "iterations": 400000},
+    {"name": "mcp_admission_availability", "module": "fx", "test": "mcp_admission_availability: advertised MCP admission fails closed on unavailable or absent lookup under fuzzed inputs", "iterations": 50000},
     {"name": "network_error_message", "module": "fx", "test": "fuzzed gateway error messages stay one bounded line of UTF-8", "iterations": 2000000},
     {"name": "session_address", "module": "fx", "test": "an agent address parses or is refused on fuzzed bytes", "iterations": 5000000},
     {"name": "gateway_team_display", "module": "fx", "test": "fuzzed team slugs and ids show only a valid team name", "iterations": 2000000},
@@ -283,6 +284,6 @@
     {"name": "identical_failure_escalation_observe", "module": "fx", "test": "identical_failure_escalation_observe: observe stays bounded and ignores volatile shell JSON fields on fuzzed input", "iterations": 200000},
     {"name": "allowlist_view", "module": "fx", "test": "fuzz allowlist view settings", "iterations": 100000},
     {"name": "scoped_rules_has_unseen", "module": "fx", "test": "scoped_rules_has_unseen: reused_only and hasUnseenRules stay consistent across fuzzed host rule sets", "iterations": 100000},
-    {"name": "mcp_admission_availability", "module": "fx", "test": "mcp_admission_availability: advertised MCP admission fails closed on unavailable or absent lookup under fuzzed inputs", "iterations": 50000}
+    {"name": "shell_validate_cwd", "module": "fx", "test": "shell_validate_cwd: resolveCwd and validateRun classify directories and non-enterable paths consistently", "iterations": 20000}
   ]
 }
