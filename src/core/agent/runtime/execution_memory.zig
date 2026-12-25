@@ -1179,9 +1179,12 @@ fn prepareExecutionOutputIn(
         skill_prepared.memory.truncated = false;
         break :blk skill_prepared;
     };
-    if (execution.status == .success and std.mem.eql(u8, tool_call.name, types.user_question_tool_name)) {
+    if (execution.status == .success and
+        tool_call.executionProvenance() == .fx_local and
+        std.mem.eql(u8, tool_call.name, types.user_question_tool_name))
+    {
         const clean_answer = try tool_result_limits.prepareSanitizedOutput(arena, execution.model_output);
-        if (try types.isUserAnswer(arena, tool_call.name, .success, clean_answer)) {
+        if (try types.isUserAnswer(arena, tool_call.name, .fx_local, .success, clean_answer)) {
             prepared.memory.user_answer_text = clean_answer;
         } else {
             arena.free(clean_answer);
@@ -2111,6 +2114,16 @@ test "an answer a host took outside a turn keeps the result size limit and stays
     try std.testing.expect(prepared.model_output.len <= limit);
     try std.testing.expectEqual(answer.len, prepared.memory.output_bytes);
     try std.testing.expectEqualStrings(answer, prepared.memory.user_answer_text.?);
+
+    var provider_call = call;
+    provider_call.provenance = .provider_executed;
+    const provider_prepared = try prepareHostAnswer(arena, null, limit, provider_call, answer);
+    try std.testing.expect(provider_prepared.memory.user_answer_text == null);
+
+    var payload_call = call;
+    payload_call.provider_result = answer;
+    const payload_prepared = try prepareHostAnswer(arena, null, limit, payload_call, answer);
+    try std.testing.expect(payload_prepared.memory.user_answer_text == null);
 }
 
 test "command sidebands merge without file-view metadata" {

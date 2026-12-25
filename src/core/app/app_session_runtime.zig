@@ -8583,6 +8583,8 @@ pub fn Runtime(comptime App: type) type {
             result: types.PersistedToolResult,
         ) !bool {
             if (result.status != .success or
+                result.provider_native or
+                call.executionProvenance() != .fx_local or
                 !std.mem.eql(u8, call.name, "ask_user_question") or
                 !@hasDecl(App, "writeHistoricalQuestionResolution")) return false;
 
@@ -13948,6 +13950,35 @@ test "execution replay keeps invalid question results on the generic path" {
     try std.testing.expectEqual(@as(usize, 0), app.historical_question_entry_ids.items.len);
     try std.testing.expectEqual(@as(usize, 3), app.completed_tool_statuses.items.len);
     try std.testing.expectEqual(@as(usize, 3), app.historical_tool_detail_entry_ids.items.len);
+}
+
+test "execution replay keeps provider-executed question results on the generic path" {
+    const alloc = std.testing.allocator;
+    var app = try TestApp.init(alloc, "/workspace");
+    defer app.deinit();
+
+    const answered = "[{\"question\":\"Q\",\"answer\":\"A\"}]";
+    var calls = [_]types.ToolCall{
+        .{ .id = "prov-direct", .name = "ask_user_question", .arguments_json = "{\"questions\":[]}", .provenance = .provider_executed, .provider_result = answered },
+        .{ .id = "prov-toolbox", .name = "toolbox", .arguments_json = "{\"run\":\"ask_user_question\",\"arguments\":{\"questions\":[]}}", .provenance = .provider_executed, .provider_result = answered },
+        .{ .id = "v1-payload", .name = "ask_user_question", .arguments_json = "{\"questions\":[]}", .provider_result = answered },
+        .{ .id = "native-flag", .name = "ask_user_question", .arguments_json = "{\"questions\":[]}" },
+    };
+    var results = [_]types.PersistedToolResult{
+        .{ .tool_call_id = @constCast("prov-direct"), .tool_name = @constCast("ask_user_question"), .status = .success, .output = @constCast(answered), .output_bytes = answered.len, .stored_output_bytes = answered.len },
+        .{ .tool_call_id = @constCast("prov-toolbox"), .tool_name = @constCast("toolbox"), .status = .success, .output = @constCast(answered), .output_bytes = answered.len, .stored_output_bytes = answered.len },
+        .{ .tool_call_id = @constCast("v1-payload"), .tool_name = @constCast("ask_user_question"), .status = .success, .output = @constCast(answered), .output_bytes = answered.len, .stored_output_bytes = answered.len },
+        .{ .tool_call_id = @constCast("native-flag"), .tool_name = @constCast("ask_user_question"), .status = .success, .output = @constCast(answered), .output_bytes = answered.len, .stored_output_bytes = answered.len, .provider_native = true },
+    };
+    var steps = [_]types.ToolExecutionStep{.{
+        .tool_calls = calls[0..],
+        .tool_results = results[0..],
+    }};
+
+    try Runtime(TestApp).writeExecutionHistory(&app, (&app).agent(), .{ .tool_steps = steps[0..] });
+
+    try std.testing.expectEqual(@as(usize, 0), app.historical_question_entry_ids.items.len);
+    try std.testing.expectEqual(@as(usize, 4), app.completed_tool_statuses.items.len);
 }
 
 test "execution replay preserves paired deferred tools without command output" {
