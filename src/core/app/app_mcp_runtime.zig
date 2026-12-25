@@ -992,16 +992,21 @@ pub const State = struct {
             defer arena.deinit();
             if (try typedLoginServer(arena.allocator(), args)) |server| sink.markTyped(server);
         }
-        try self.startVerbs(home, workspace_root, args, .transcript);
+        try self.startVerbs(home, workspace_root, .{ .args = args }, .transcript);
     }
+
+    const VerbInput = union(enum) {
+        args: []const []const u8,
+        menu: mcp_menu.Run,
+    };
 
     /// Where a `/mcp` command's report goes. A command typed in the
     /// composer prints it; a choice in the menu shows its result there, so
     /// only its warnings and errors print.
     const VerbReport = enum { transcript, warnings_only };
 
-    /// Runs `/mcp` with `args` off the UI thread, like `runVerbs`.
-    fn startVerbs(self: *State, home: []const u8, workspace_root: []const u8, args: []const []const u8, report: VerbReport) !void {
+    /// Runs `/mcp` with `input` off the UI thread, like `runVerbs`.
+    fn startVerbs(self: *State, home: []const u8, workspace_root: []const u8, input: VerbInput, report: VerbReport) !void {
         if (comptime builtin.single_threaded) return error.ThreadsUnsupported;
         const a = std.heap.c_allocator;
         const job = try a.create(VerbJob);
@@ -1013,10 +1018,18 @@ pub const State = struct {
             .reloads_before = self.host_reloads_started +% @intFromBool(self.host_reload_again != null or self.host_reload_due != null),
         };
         errdefer job.free();
-        const owned = try a.alloc([]const u8, args.len);
-        @memset(owned, "");
-        job.args = owned;
-        for (args, owned) |arg, *copy| copy.* = try a.dupe(u8, arg);
+        switch (input) {
+            .args => |args| {
+                const owned = try a.alloc([]const u8, args.len);
+                @memset(owned, "");
+                job.input = .{ .args = owned };
+                for (args, owned) |arg, *copy| copy.* = try a.dupe(u8, arg);
+            },
+            .menu => |item| {
+                const server = try a.dupe(u8, item.server);
+                job.input = .{ .menu = .{ .choice = item.choice, .server = server, .source = item.source } };
+            },
+        }
         job.home = try a.dupe(u8, home);
         job.workspace_root = try a.dupe(u8, workspace_root);
         _ = self.host_verbs.fetchAdd(1, .acq_rel);
@@ -1028,7 +1041,7 @@ pub const State = struct {
     const VerbJob = struct {
         state: *State,
         report: VerbReport,
-        args: []const []const u8 = &.{},
+        input: VerbInput = .{ .args = &.{} },
         home: []const u8 = "",
         workspace_root: []const u8 = "",
         /// Whether the job starts inside fx's own agent (`AI_AGENT=fx`). Read on the UI thread when the job starts.
@@ -1040,8 +1053,13 @@ pub const State = struct {
 
         fn free(job: *VerbJob) void {
             const a = std.heap.c_allocator;
-            for (job.args) |arg| a.free(arg);
-            a.free(job.args);
+            switch (job.input) {
+                .args => |args| {
+                    for (args) |arg| a.free(arg);
+                    a.free(args);
+                },
+                .menu => |item| a.free(item.server),
+            }
             a.free(job.home);
             a.free(job.workspace_root);
         }
@@ -1049,7 +1067,6 @@ pub const State = struct {
         fn run(job: *VerbJob) void {
             const a = std.heap.c_allocator;
             const self = job.state;
-            const args = job.args;
             defer {
                 job.free();
                 a.destroy(job);
@@ -1063,7 +1080,7 @@ pub const State = struct {
             defer out.deinit();
             var err: std.Io.Writer.Allocating = .init(a);
             defer err.deinit();
-            _ = mcp_verbs.run(.{
+            const ctx: mcp_verbs.Context = .{
                 .gpa = a,
                 .out = &out.writer,
                 .err = &err.writer,
@@ -1073,7 +1090,11 @@ pub const State = struct {
                 .hosts = .{ .context = self, .get = getHost, .release = putHost, .changed = configChanged, .sign_in_when_loaded = signInWhenLoaded },
                 .agent_is_fx = job.agent_is_fx,
                 .cancel = &self.host_closing,
-            }, args);
+            };
+            _ = switch (job.input) {
+                .args => |args| mcp_verbs.run(ctx, args),
+                .menu => |item| mcp_verbs.runCommand(ctx, mcp_verbs.menuCommand(item)),
+            };
             const sink = self.host_sink orelse return;
             for ([_]*std.Io.Writer.Allocating{ &out, &err }, [_]bool{ false, true }) |w, warning| {
                 if (!warning and job.report == .warnings_only) continue;
@@ -1287,7 +1308,8 @@ pub const State = struct {
     }
 
     /// A key in the menu, with `filter` typed in the composer. A choice runs
-    /// the `/mcp` command it shows, which prints in the conversation.
+    /// as a typed `/mcp` command off the UI thread and reports only warnings
+    /// and errors in the conversation.
     pub fn hostMenuKey(self: *State, key: mcp_menu.Key, filter: []const u8, home: []const u8, workspace_root: []const u8) !void {
         const buf = try std.heap.c_allocator.alloc(mcp_menu.Row, self.host_menu_rows.len);
         defer std.heap.c_allocator.free(buf);
@@ -1300,7 +1322,7 @@ pub const State = struct {
             .run => |run| {
                 // A confirmed Remove went back to the list already.
                 if (self.host_menu.screen == .list) self.stopMenuTools();
-                try self.startVerbs(home, workspace_root, run.command.words(), .warnings_only);
+                try self.startVerbs(home, workspace_root, .{ .menu = run }, .warnings_only);
                 // The status follows sooner than the next refresh would show it.
                 self.host_menu_at_ms = 0;
             },
@@ -2071,6 +2093,31 @@ test "the /mcp completions describe each server by its status row, a saved login
     }
     try std.testing.expectEqual(@as(usize, 4), saved_verbs);
     try std.testing.expect(!proj_login);
+}
+
+test "the /mcp completions omit empty and leading-dash server names" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const statuses = [_]mcp_host.Status{
+        .{ .name = "", .source = .workspace, .transport = .stdio, .state = .waiting_for_approval },
+        .{ .name = "-", .source = .workspace, .transport = .stdio, .state = .waiting_for_approval },
+        .{ .name = "--all", .source = .workspace, .transport = .stdio, .state = .waiting_for_approval },
+        .{ .name = "-h", .source = .profile, .transport = .http, .state = .ready },
+        .{ .name = "ops--all", .source = .workspace, .transport = .stdio, .state = .waiting_for_approval },
+    };
+    const entries = try State.completionsFor(arena_state.allocator(), &statuses);
+    var saw_valid = false;
+    for (entries) |e| {
+        if (std.mem.eql(u8, e.full, "/mcp approve ops--all")) saw_valid = true;
+        if (std.mem.startsWith(u8, e.full, "/mcp approve ")) {
+            try std.testing.expectEqualStrings("/mcp approve ops--all", e.full);
+        }
+        try std.testing.expect(!std.mem.endsWith(u8, e.full, " --all"));
+        try std.testing.expect(!std.mem.endsWith(u8, e.full, " -h"));
+        try std.testing.expect(!std.mem.endsWith(u8, e.full, " -"));
+        try std.testing.expect(!std.mem.endsWith(u8, e.full, " "));
+    }
+    try std.testing.expect(saw_valid);
 }
 
 test "a typed /mcp login names its server wherever --no-browser goes" {

@@ -4626,11 +4626,11 @@ test "a config problem names its file and says what is wrong in words, never a c
     try writeConfigDiagnostics(alloc, capture.deps(), &diagnostics);
     try std.testing.expectEqualStrings(
         "fx: ~/.fx/settings.json is ignored: fx can't read it as settings\n" ++
-            "fx: ~/.fx/settings.json is ignored: each tool_placement key must be a built-in tool that can move (" ++
+            "fx: ~/.fx/settings.json: tool_placement is ignored, and other settings still load; each key must be a built-in tool that can move (" ++
             config_runtime.tool_placement.movable_list ++ "), with the value \"always\" or \"on_demand\"\n" ++
-            "fx: ~/.fx/settings.json is ignored: it sets skill_match_fuzzy, which fx no longer reads; remove it, " ++
+            "fx: ~/.fx/settings.json: skill_match_fuzzy is ignored, and other settings still load; fx no longer reads it; remove it, " ++
             "since fx now loads a skill only when it is asked for by name\n" ++
-            "fx: ~/.fx/settings.json is ignored: each context_limits key must be one of " ++
+            "fx: ~/.fx/settings.json: context_limits is ignored, and other settings still load; each key must be one of " ++
             config_runtime.context_limits.name_list ++ ", with a whole number of bytes or \"off\"\n" ++
             "fx: .fx.json: model is ignored, since only ~/.fx/settings.json can set it\n" ++
             "fx: ~/.fx/settings.json: a backup you can restore is at /Users/example/.fx/settings.json.bak\n" ++
@@ -6723,8 +6723,9 @@ const workspace_write_message = "preferences apply to every workspace, so set an
 /// `fx theme set`, and names it in each message.
 fn runConfigWrite(alloc: Allocator, deps: RunDeps, opts: cli_config.Options, comptime command: []const u8) !RunResult {
     const message_line = "fx " ++ command ++ ": {s}\n";
+    const agent_is_fx = hooks_host.trust.refusedForAgent(io_mod.getenv("AI_AGENT"));
     var problem: cli_config.WriteProblem = .none;
-    const planned = cli_config.change(opts, &problem) catch |err| {
+    const planned = cli_config.change(opts, agent_is_fx, &problem) catch |err| {
         const message = try cli_config.formatWriteProblem(alloc, opts.key.?, opts.value, problem, "fx " ++ command);
         defer alloc.free(message);
         if (opts.format == .json) {

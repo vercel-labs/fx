@@ -14,7 +14,7 @@ import { endedLogLines, holdChildAnswerInOrder, rebuildLog, rootSessionIds, save
 import { TmuxSession, processRuns, reviewedActionEvidence, tmuxAvailable, shellQuote } from "./tmux-helpers";
 import { collectFiles, installCommandHelper, ipv6LoopbackAvailable, waitForCondition } from "./fixtures/shared-helpers";
 import { waitForNewTraceReport } from "./trace-report";
-import { solidPng } from "./fixtures/image-encoding";
+import { paddedPng, solidPng } from "./fixtures/image-encoding";
 import { bunSpawnFx } from "./fx-spawn";
 import { pidWrittenTo, processAlive, signalProcess } from "./process-alive";
 import { parseToolResultJson } from "./tool-result-json";
@@ -4235,5 +4235,116 @@ describe("a custom connection as a run's choice", () => {
       expect(text.stdout).not.toContain("[models] local (");
       expect(f.requests).toHaveLength(0);
     } finally { f.close(); }
+  }, 60_000);
+
+  test("openai-chat-completions sends 21 oversized and 101 small attached images without the 20-image cliff or 100-image cap", async () => {
+    const f = fixture((body) => completion(body.model, "ALL_SEEN"));
+    try {
+      const model = "gpt-5";
+      f.settings.providers.local.model_metadata = {
+        [model]: { context_window: 262144, max_output_tokens: 8192, supports_tool_use: true, supports_vision: true },
+      } as typeof f.settings.providers.local.model_metadata;
+      f.settings.models.local = model;
+      f.save();
+      const wideBase = solidPng(3420, 2224);
+      const widePaths = Array.from({ length: 21 }, (_, index) => {
+        const path = join(f.workspace, `wide-${index + 1}.png`);
+        writeFileSync(path, paddedPng(wideBase, index + 1));
+        return path;
+      });
+      const tinyBase = solidPng(64, 64);
+      const tinyPaths = Array.from({ length: 101 }, (_, index) => {
+        const path = join(f.workspace, `tiny-${index + 1}.png`);
+        writeFileSync(path, paddedPng(tinyBase, index + 1));
+        return path;
+      });
+      const imagesIn = (body: { messages: Array<{ content?: unknown }> }) =>
+        body.messages
+          .flatMap((message) => (Array.isArray(message.content) ? message.content : []) as Array<{ type?: string }>)
+          .filter((part) => part.type === "image_url").length;
+
+      const env = { ...f.env, FX_DISABLE_KEYCHAIN: "1", FX_SOUND: "0", FX_AUTO_UPGRADE: "0" };
+      const wide = await runFx(
+        ["ask", "--json", "--no-save", ...widePaths.flatMap((p) => ["--image", p]), "Count these wide images."],
+        { cwd: f.workspace, env, timeoutMs: 30_000 },
+      );
+      expect(wide.code, wide.stdout + wide.stderr).toBe(0);
+
+      const tiny = await runFx(
+        ["ask", "--json", "--no-save", ...tinyPaths.flatMap((p) => ["--image", p]), "Count these small images."],
+        { cwd: f.workspace, env, timeoutMs: 30_000 },
+      );
+      expect(tiny.code, tiny.stdout + tiny.stderr).toBe(0);
+      expect(f.requests).toHaveLength(2);
+      const wideRaw = JSON.stringify(f.requests[0]!.body);
+      const tinyRaw = JSON.stringify(f.requests[1]!.body);
+      expect({
+        model: f.requests[0]!.body.model,
+        wide: imagesIn(f.requests[0]!.body),
+        wideCliffNotice: /(?:2000|3000) per side/.test(wideRaw),
+        tiny: imagesIn(f.requests[1]!.body),
+        tinyNotSent: tinyRaw.includes("not sent"),
+      }).toEqual({
+        model,
+        wide: 21,
+        wideCliffNotice: false,
+        tiny: 101,
+        tinyNotSent: false,
+      });
+    } finally { f.close(); }
+  }, 60_000);
+
+  test("DeepSeek flash sends 21 oversized 2500x2500 images over anthropic-messages and openai-responses", async () => {
+    const model = "deepseek-v4.1-flash";
+    const base = solidPng(2500, 2500);
+    const protocols = [
+      {
+        protocol: "anthropic-messages" as const,
+        fake: messagesFake,
+        countImages: (body: { messages: Array<{ content?: unknown }> }) =>
+          body.messages
+            .flatMap((m) => (Array.isArray(m.content) ? m.content : []) as Array<{ type?: string }>)
+            .filter((p) => p.type === "image").length,
+      },
+      {
+        protocol: "openai-responses" as const,
+        fake: responsesFake,
+        countImages: (body: { input: Array<{ content?: unknown }> }) =>
+          body.input
+            .flatMap((m) => (Array.isArray(m.content) ? m.content : []) as Array<{ type?: string }>)
+            .filter((p) => p.type === "input_image").length,
+      },
+    ];
+    const results: Record<string, { count: number; notSent: boolean }> = {};
+    for (const { protocol, fake, countImages } of protocols) {
+      const f = fixture(undefined, { [fake.path]: (body) => fake.completion(body.model, "ALL_SEEN") });
+      try {
+        f.settings.providers.local.protocol = protocol;
+        f.settings.providers.local.model_metadata = {
+          [model]: { context_window: 200_000, max_output_tokens: 8192, supports_tool_use: true, supports_vision: true },
+        } as typeof f.settings.providers.local.model_metadata;
+        f.settings.models.local = model;
+        f.save();
+        const paths = Array.from({ length: 21 }, (_, index) => {
+          const p = join(f.workspace, `ds-${index + 1}.png`);
+          writeFileSync(p, paddedPng(base, index + 1));
+          return p;
+        });
+        const env = { ...f.env, FX_DISABLE_KEYCHAIN: "1", FX_SOUND: "0", FX_AUTO_UPGRADE: "0" };
+        const res = await runFx(
+          ["ask", "--json", "--no-save", ...paths.flatMap((p) => ["--image", p]), "Count these DeepSeek images."],
+          { cwd: f.workspace, env, timeoutMs: 30_000 },
+        );
+        expect(res.code, `${protocol}: ${res.stdout}${res.stderr}`).toBe(0);
+        const sent = f.requests.filter((r) => r.path === fake.path);
+        expect(sent, protocol).toHaveLength(1);
+        const raw = JSON.stringify(sent[0]!.body);
+        results[protocol] = { count: countImages(sent[0]!.body), notSent: raw.includes("not sent") };
+      } finally { f.close(); }
+    }
+    expect(results).toEqual({
+      "anthropic-messages": { count: 21, notSent: false },
+      "openai-responses": { count: 21, notSent: false },
+    });
   }, 60_000);
 });

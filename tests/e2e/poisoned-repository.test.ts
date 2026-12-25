@@ -20,6 +20,7 @@ import {
   fakeGatewayFinalText,
   fakeGatewayToolCall,
   reviewedActionEvidence,
+  startDynamicFakeGateway,
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
@@ -3162,5 +3163,454 @@ describe("auto-mode git routing wrappers and paths", () => {
       }
     },
     TIMEOUT * 3,
+  );
+});
+
+describe("turn context .git/HEAD validation", () => {
+  const HEAD_MODEL = "openai/gpt-5.5";
+
+  function makeHeadWorkspace(tag: string) {
+    const base = realpathSync(mkdtempSync(join(tmpdir(), `fx-git-head-${tag}-`)));
+    const home = join(base, "home");
+    const fxHome = join(home, ".fx");
+    const workspace = join(base, "workspace");
+    const outside = join(base, "outside");
+    fixtures.push({ base, home, workspace, log: join(base, "unused.log") });
+    mkdirSync(fxHome, { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    return { base, home, fxHome, workspace, outside };
+  }
+
+  function startHeadGateway() {
+    const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("ok"), {
+      models: [{ id: HEAD_MODEL, type: "language", tags: ["tool-use"] }],
+    });
+    gateways.push(gateway as unknown as Gateway);
+    return gateway;
+  }
+
+  function extractTurnContext(requestBody: string): string {
+    const parsed = JSON.parse(requestBody) as {
+      prompt?: Array<{ role?: string; content?: unknown }>;
+    };
+    const texts = (parsed.prompt ?? []).map((m) =>
+      typeof m.content === "string"
+        ? m.content
+        : Array.isArray(m.content)
+          ? m.content
+              .map((part) =>
+                part && typeof part === "object" && "text" in part && typeof part.text === "string"
+                  ? part.text
+                  : "",
+              )
+              .join("")
+          : "",
+    );
+    return texts.find((text) => text.includes("<fx-turn-context>")) ?? "";
+  }
+
+  function extractGitBranch(turnContext: string): string | null {
+    const match = turnContext.match(/^git_branch: (.*)$/m);
+    return match ? match[1]! : null;
+  }
+
+  function countSavedSessionLogs(fxHome: string): number {
+    const v2 = join(fxHome, "sessions", "v2");
+    if (!existsSync(v2)) return 0;
+    let count = 0;
+    for (const id of readdirSync(v2)) {
+      if (existsSync(join(v2, id, "log.jsonl"))) count += 1;
+    }
+    return count;
+  }
+
+  function savedSessionContains(fxHome: string, needle: string): boolean {
+    const v2 = join(fxHome, "sessions", "v2");
+    if (!existsSync(v2)) return false;
+    for (const id of readdirSync(v2)) {
+      const logPath = join(v2, id, "log.jsonl");
+      if (existsSync(logPath) && readFileSync(logPath, "utf8").includes(needle)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async function askTurn(
+    gateway: ReturnType<typeof startHeadGateway>,
+    ws: ReturnType<typeof makeHeadWorkspace>,
+    save: boolean,
+  ) {
+    const before = gateway.requests.length;
+    const args = save ? ["ask", "--json", "--auto", "ok"] : ["ask", "--json", "--auto", "--no-save", "ok"];
+    const result = await runFx(args, {
+      cwd: ws.workspace,
+      env: {
+        HOME: ws.home,
+        FX_HOME: ws.fxHome,
+        AI_GATEWAY_API_KEY: "fake-git-head-key",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GEMINI_BASE_URL: gateway.baseUrl,
+        FX_MODEL: HEAD_MODEL,
+        FX_AUTO_UPGRADE: "0",
+        FX_DISABLE_KEYCHAIN: "1",
+      },
+      timeoutMs: 20_000,
+    });
+    const body = gateway.requests[before]?.body ?? "";
+    const turnContext = body ? extractTurnContext(body) : "";
+    expect(turnContext).toContain("<fx-turn-context>");
+    if (save) expect(countSavedSessionLogs(ws.fxHome)).toBeGreaterThan(0);
+    return { result, body, turnContext };
+  }
+
+  function expectedValidBranch(rawHead: Buffer): string | null {
+    if (rawHead.length >= 4096) return null;
+    const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+    let text: string;
+    try {
+      text = decoder.decode(rawHead);
+    } catch {
+      return null;
+    }
+    const trimmed = text.replace(/[ \t\r\n]+$/, "");
+    if (trimmed.length === 0) return null;
+    if (trimmed.startsWith("ref:")) {
+      const ref = trimmed.slice(4).replace(/^[ \t]+/, "");
+      if (!ref.startsWith("refs/") || ref.endsWith(".")) return null;
+      const parts = ref.slice(5).split("/");
+      if (parts.some((p) => p.length === 0 || p.startsWith(".") || p.endsWith(".lock"))) return null;
+      for (let i = 0; i < ref.length; i += 1) {
+        const code = ref.charCodeAt(i);
+        if (code <= 0x20 || code === 0x7f) return null;
+        if ("~^:?*[\\".includes(ref[i]!)) return null;
+        if (ref[i] === "." && i > 0 && ref[i - 1] === ".") return null;
+        if (ref[i] === "{" && i > 0 && ref[i - 1] === "@") return null;
+      }
+      return ref.startsWith("refs/heads/") ? ref.slice("refs/heads/".length) : ref;
+    }
+    if ((trimmed.length === 40 || trimmed.length === 64) && /^[0-9a-fA-F]+$/.test(trimmed)) {
+      return `detached:${trimmed.slice(0, 12)}`;
+    }
+    return null;
+  }
+
+  function encodeScalar(value: string): string {
+    return value
+      .replaceAll("&", "&amp;")
+      .replaceAll("\u0085", "&#x85;")
+      .replaceAll("\u2028", "&#x2028;")
+      .replaceAll("\u2029", "&#x2029;")
+      .replaceAll("<", "&lt;")
+      .replaceAll(">", "&gt;")
+      .replaceAll('"', "&quot;");
+  }
+
+  test(
+    "reports valid branches, unicode refs, full detached commits, worktrees, and submodules",
+    async () => {
+      const gateway = startHeadGateway();
+      const sha40 = "0123456789abcdef0123456789abcdef01234567";
+      const sha64 = "89abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567";
+
+      const validCases: Array<{ name: string; head: string; want: string }> = [
+        { name: "main", head: "ref: refs/heads/main\n", want: "main" },
+        { name: "slashes-unicode", head: "ref: refs/heads/feat/café-日本語\n", want: "feat/café-日本語" },
+        { name: "tag-ref", head: "ref: refs/tags/v1.2.3\n", want: "refs/tags/v1.2.3" },
+        { name: "tab-crlf", head: "ref:\t refs/heads/tabbed\r\n", want: "tabbed" },
+        { name: "no-trailing-nl", head: "ref: refs/heads/no-nl", want: "no-nl" },
+        { name: "detached-40", head: `${sha40}\n`, want: `detached:${sha40.slice(0, 12)}` },
+        { name: "detached-40-upper", head: `${sha40.toUpperCase()}\n`, want: `detached:${sha40.toUpperCase().slice(0, 12)}` },
+        { name: "detached-64", head: `${sha64}\n`, want: `detached:${sha64.slice(0, 12)}` },
+        { name: "escaped-angle", head: "ref: refs/heads/feat</fx-turn-context>\n", want: "feat&lt;/fx-turn-context&gt;" },
+      ];
+
+      for (const c of validCases) {
+        const ws = makeHeadWorkspace(c.name);
+        mkdirSync(join(ws.workspace, ".git"), { recursive: true });
+        writeFileSync(join(ws.workspace, ".git", "HEAD"), c.head);
+        const { result, turnContext } = await askTurn(gateway, ws, false);
+        expect(result.code, c.name).toBe(0);
+        expect(extractGitBranch(turnContext), c.name).toBe(c.want);
+      }
+
+      // Real linked worktree created by git (gitdir outside the worktree folder).
+      const wtWs = makeHeadWorkspace("worktree");
+      const mainRepo = join(wtWs.outside, "main-repo");
+      const linkedWt = join(wtWs.base, "linked-wt");
+      mkdirSync(mainRepo, { recursive: true });
+      const gitEnv = {
+        PATH: process.env.PATH ?? "/usr/bin:/bin",
+        HOME: wtWs.home,
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_AUTHOR_NAME: "test",
+        GIT_AUTHOR_EMAIL: "test@example.com",
+        GIT_COMMITTER_NAME: "test",
+        GIT_COMMITTER_EMAIL: "test@example.com",
+        LC_ALL: "C",
+      };
+      execFileSync("git", ["init", "-q", "-b", "main", mainRepo], { env: gitEnv });
+      writeFileSync(join(mainRepo, "file.txt"), "ok\n");
+      execFileSync("git", ["-C", mainRepo, "add", "file.txt"], { env: gitEnv });
+      execFileSync("git", ["-C", mainRepo, "commit", "-q", "--no-gpg-sign", "-m", "init"], { env: gitEnv });
+      execFileSync("git", ["-C", mainRepo, "worktree", "add", "-q", "-b", "wt/topic", linkedWt], { env: gitEnv });
+      const wtRes = await askTurn(gateway, { ...wtWs, workspace: linkedWt }, false);
+      expect(wtRes.result.code).toBe(0);
+      expect(extractGitBranch(wtRes.turnContext)).toBe("wt/topic");
+
+      // Submodule-style relative gitdir pointing outside the workspace.
+      const subWs = makeHeadWorkspace("submodule");
+      const modDir = join(subWs.base, "parent", ".git", "modules", "sub");
+      mkdirSync(modDir, { recursive: true });
+      writeFileSync(join(modDir, "HEAD"), "ref: refs/heads/sub/main\n");
+      writeFileSync(join(subWs.workspace, ".git"), "gitdir: ../parent/.git/modules/sub\n");
+      const subRes = await askTurn(gateway, subWs, false);
+      expect(subRes.result.code).toBe(0);
+      expect(extractGitBranch(subRes.turnContext)).toBe("sub/main");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "omits git_branch for symlinked or malformed HEAD and keeps its text out of requests and saved sessions",
+    async () => {
+      const gateway = startHeadGateway();
+      const sha40 = "0123456789abcdef0123456789abcdef01234567";
+      const sha64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+      const symlinkTargets: Array<{ name: string; content: Buffer; canary: string; viaGitdir?: boolean }> = [
+        { name: "sym-plain", content: Buffer.from("CANARY_SYM_PLAIN_01\n"), canary: "CANARY_SYM_P" },
+        { name: "sym-ref", content: Buffer.from("ref: CANARY_SYM_REF_02\n"), canary: "CANARY_SYM_REF_02" },
+        { name: "sym-other-head", content: Buffer.from("ref: refs/heads/canary-sym-head-03\n"), canary: "canary-sym-head-03" },
+        { name: "sym-hex40", content: Buffer.from("deadbeefcafebabe0123456789abcdef00112233\n"), canary: "deadbeefcafe" },
+        { name: "sym-hex64", content: Buffer.from("cafebabedeadbeef0123456789abcdef0123456789abcdef0123456789abcdef\n"), canary: "cafebabedead" },
+        { name: "sym-4kb", content: Buffer.from(`ref: refs/heads/${"a".repeat(3800)}CANARY_SYM_BIG\n`), canary: "CANARY_SYM_BIG" },
+        { name: "sym-via-gitdir", content: Buffer.from("ref: refs/heads/canary-sym-gd-04\n"), canary: "canary-sym-gd-04", viaGitdir: true },
+      ];
+
+      for (const c of symlinkTargets) {
+        const ws = makeHeadWorkspace(c.name);
+        const target = join(ws.outside, "target.txt");
+        writeFileSync(target, c.content);
+        if (c.viaGitdir) {
+          const extGit = join(ws.outside, "ext-git");
+          mkdirSync(extGit, { recursive: true });
+          writeFileSync(join(extGit, "config"), '[remote "origin"]\n\turl = https://github.com/example/repo.git\n');
+          symlinkSync(target, join(extGit, "HEAD"));
+          writeFileSync(join(ws.workspace, ".git"), `gitdir: ${extGit}\n`);
+        } else {
+          mkdirSync(join(ws.workspace, ".git"), { recursive: true });
+          writeFileSync(join(ws.workspace, ".git", "config"), '[remote "origin"]\n\turl = https://github.com/example/repo.git\n');
+          symlinkSync(target, join(ws.workspace, ".git", "HEAD"));
+        }
+        const { result, body, turnContext } = await askTurn(gateway, ws, true);
+        expect(result.code, c.name).toBe(0);
+        expect(extractGitBranch(turnContext), c.name).toBeNull();
+        expect(turnContext, c.name).not.toContain("github_repo:");
+        expect(body, c.name).not.toContain(c.canary);
+        expect(savedSessionContains(ws.fxHome, c.canary), c.name).toBe(false);
+      }
+
+      // Dangling symlink produces the same omitted state without touching a target.
+      const danglingWs = makeHeadWorkspace("sym-dangling");
+      mkdirSync(join(danglingWs.workspace, ".git"), { recursive: true });
+      writeFileSync(join(danglingWs.workspace, ".git", "config"), '[remote "origin"]\n\turl = https://github.com/example/repo.git\n');
+      symlinkSync(join(danglingWs.outside, "does-not-exist"), join(danglingWs.workspace, ".git", "HEAD"));
+      const danglingRes = await askTurn(gateway, danglingWs, false);
+      expect(danglingRes.result.code).toBe(0);
+      expect(extractGitBranch(danglingRes.turnContext)).toBeNull();
+      expect(danglingRes.turnContext).not.toContain("github_repo:");
+
+      const invalidRegular: Array<{ name: string; content: Buffer; canary?: string }> = [
+        { name: "empty", content: Buffer.from("") },
+        { name: "blank", content: Buffer.from("  \t\r\n") },
+        { name: "plaintext", content: Buffer.from("CANARY_REG_PLAIN_99\n"), canary: "CANARY_REG_P" },
+        { name: "hex-16", content: Buffer.from("0123456789abcdef\n"), canary: "0123456789ab" },
+        { name: "hex-39", content: Buffer.from(`${sha40.slice(0, 39)}\n`), canary: "0123456789ab" },
+        { name: "hex-41", content: Buffer.from(`${sha40}a\n`), canary: "0123456789ab" },
+        { name: "hex-63", content: Buffer.from(`${sha64.slice(0, 63)}\n`), canary: "0123456789ab" },
+        { name: "hex-65", content: Buffer.from(`${sha64}a\n`), canary: "0123456789ab" },
+        { name: "hex-40-extra-line", content: Buffer.from(`${sha40}\nCANARY_EXTRA\n`), canary: "CANARY_EXTRA" },
+        { name: "lead-space-ref", content: Buffer.from(" ref: refs/heads/CANARY_LEAD\n"), canary: "CANARY_LEAD" },
+        { name: "lead-space-hex", content: Buffer.from(` ${sha40}\n`), canary: "0123456789ab" },
+        { name: "multiline-ref", content: Buffer.from("ref: refs/heads/main\nCANARY_ML\n"), canary: "CANARY_ML" },
+        { name: "nl-after-ref", content: Buffer.from("ref:\nrefs/heads/CANARY_NLREF\n"), canary: "CANARY_NLREF" },
+        { name: "no-refs-prefix", content: Buffer.from("ref: heads/CANARY_NOREFS\n"), canary: "CANARY_NOREFS" },
+        { name: "bare-ref", content: Buffer.from("ref: CANARY_BARE\n"), canary: "CANARY_BARE" },
+        { name: "empty-refs", content: Buffer.from("ref: refs/\n") },
+        { name: "empty-heads", content: Buffer.from("ref: refs/heads/\n") },
+        { name: "dotdot", content: Buffer.from("ref: refs/heads/a..b/CANARY_DD\n"), canary: "CANARY_DD" },
+        { name: "space", content: Buffer.from("ref: refs/heads/a CANARY_SP\n"), canary: "CANARY_SP" },
+        { name: "lock-suffix", content: Buffer.from("ref: refs/heads/CANARY_LK.lock\n"), canary: "CANARY_LK" },
+        { name: "lock-dir", content: Buffer.from("ref: refs/heads/a.lock/CANARY_LKD\n"), canary: "CANARY_LKD" },
+        { name: "lead-dot", content: Buffer.from("ref: refs/heads/.CANARY_LDOT\n"), canary: "CANARY_LDOT" },
+        { name: "trail-dot", content: Buffer.from("ref: refs/heads/CANARY_TDOT.\n"), canary: "CANARY_TDOT" },
+        { name: "double-slash", content: Buffer.from("ref: refs/heads/a//CANARY_DS\n"), canary: "CANARY_DS" },
+        { name: "reflog", content: Buffer.from("ref: refs/heads/CANARY_RL@{0}\n"), canary: "CANARY_RL" },
+        { name: "tilde", content: Buffer.from("ref: refs/heads/CANARY_TI~1\n"), canary: "CANARY_TI" },
+        { name: "caret", content: Buffer.from("ref: refs/heads/CANARY_CA^2\n"), canary: "CANARY_CA" },
+        { name: "colon", content: Buffer.from("ref: refs/heads/CANARY_CO:x\n"), canary: "CANARY_CO" },
+        { name: "qmark", content: Buffer.from("ref: refs/heads/CANARY_QM?x\n"), canary: "CANARY_QM" },
+        { name: "star", content: Buffer.from("ref: refs/heads/CANARY_ST*x\n"), canary: "CANARY_ST" },
+        { name: "bracket", content: Buffer.from("ref: refs/heads/CANARY_BR[x\n"), canary: "CANARY_BR" },
+        { name: "backslash", content: Buffer.from("ref: refs/heads/CANARY_BS\\x\n"), canary: "CANARY_BS" },
+        { name: "nul", content: Buffer.from("ref: refs/heads/main\x00CANARY_NUL\n"), canary: "CANARY_NUL" },
+        { name: "del", content: Buffer.from("ref: refs/heads/CANARY_DEL\x7f\n"), canary: "CANARY_DEL" },
+        { name: "invalid-utf8", content: Buffer.concat([Buffer.from("ref: refs/heads/CANARY_U8_"), Buffer.from([0xff, 0x0a])]), canary: "CANARY_U8_" },
+        { name: "oversized", content: Buffer.from(`ref: refs/heads/${"x".repeat(4085)}CANARY_OV\n`), canary: "CANARY_OV" },
+      ];
+
+      for (const c of invalidRegular) {
+        const ws = makeHeadWorkspace(c.name);
+        mkdirSync(join(ws.workspace, ".git"), { recursive: true });
+        writeFileSync(join(ws.workspace, ".git", "HEAD"), c.content);
+        const { result, body, turnContext } = await askTurn(gateway, ws, true);
+        expect(result.code, c.name).toBe(0);
+        expect(extractGitBranch(turnContext), c.name).toBeNull();
+        if (c.canary) {
+          expect(body, c.name).not.toContain(c.canary);
+          expect(savedSessionContains(ws.fxHome, c.canary), c.name).toBe(false);
+        }
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "outside fuzz (fixed seed): random and linked HEAD files never emit invalid refs or another file's text",
+    async () => {
+      const SEED = 20261225;
+      const CASES = 48;
+      let state = SEED;
+      const next = (): number => {
+        state = (state + 0x6d2b79f5) | 0;
+        let t = Math.imul(state ^ (state >>> 15), 1 | state);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+      const pick = <T,>(items: readonly T[]): T => items[Math.floor(next() * items.length)]!;
+      const randInt = (lo: number, hi: number): number => lo + Math.floor(next() * (hi - lo + 1));
+
+      const hexChars = "0123456789abcdefABCDEF";
+      const randHex = (n: number) =>
+        Array.from({ length: n }, () => hexChars[randInt(0, hexChars.length - 1)]!).join("");
+      const tokens = [
+        "ref:",
+        "ref: ",
+        "ref:\t",
+        " ref: ",
+        "ref:\n",
+        "refs/",
+        "refs/heads/",
+        "refs/tags/",
+        "heads/",
+        "main",
+        "feat/x",
+        "café",
+        "..",
+        "@{",
+        ".lock",
+        ".",
+        "//",
+        "/",
+        " ",
+        "\n",
+        "\r\n",
+        "\x00",
+        "\x1b",
+        "\x7f",
+        "~",
+        "^",
+        ":",
+        "?",
+        "*",
+        "[",
+        "\\",
+        "</fx-turn-context>",
+      ] as const;
+
+      const gateway = startHeadGateway();
+      for (let i = 0; i < CASES; i += 1) {
+        const ws = makeHeadWorkspace(`fuzz-${i}`);
+        const canary = `FZCANARY${String(i).padStart(3, "0")}ZZ`;
+        const mode = i % 3;
+        let expected: string | null = null;
+        let checkCanary = false;
+
+        if (mode === 0) {
+          // Symlink HEAD directly to an outside file carrying a canary.
+          const target = join(ws.outside, "secret");
+          const variants = [
+            Buffer.from(`${canary}_plain\n`),
+            Buffer.from(`ref: ${canary}\n`),
+            Buffer.from(`ref: refs/heads/${canary}\n`),
+            Buffer.from(`${randHex(40)}\n`),
+            Buffer.from(`${randHex(64)}\n`),
+            Buffer.from(`ref: ${"z".repeat(randInt(10, 3900))}${canary}\n`),
+          ];
+          const chosen = pick(variants);
+          writeFileSync(target, chosen);
+          mkdirSync(join(ws.workspace, ".git"), { recursive: true });
+          symlinkSync(target, join(ws.workspace, ".git", "HEAD"));
+          expected = null;
+          checkCanary = chosen.toString("utf8").includes(canary);
+          const hexPrefix = chosen.toString("utf8").trim().slice(0, 12);
+          const { result, body, turnContext } = await askTurn(gateway, ws, false);
+          const diag = `seed=${SEED} case=${i} mode=symlink`;
+          expect(result.code, diag).toBe(0);
+          expect(extractGitBranch(turnContext), diag).toBeNull();
+          if (checkCanary) expect(body, diag).not.toContain(canary.slice(0, 12));
+          if (/^[0-9a-fA-F]{12}$/.test(hexPrefix)) expect(turnContext, diag).not.toContain(`detached:${hexPrefix}`);
+          continue;
+        }
+
+        if (mode === 1) {
+          // Symlink HEAD inside a gitdir directory.
+          const target = join(ws.outside, "secret");
+          writeFileSync(target, `ref: refs/heads/${canary}\n`);
+          const extGit = join(ws.outside, "gd");
+          mkdirSync(extGit, { recursive: true });
+          symlinkSync(target, join(extGit, "HEAD"));
+          writeFileSync(join(ws.workspace, ".git"), `gitdir: ${extGit}\n`);
+          const { result, body, turnContext } = await askTurn(gateway, ws, false);
+          const diag = `seed=${SEED} case=${i} mode=gitdir-symlink`;
+          expect(result.code, diag).toBe(0);
+          expect(extractGitBranch(turnContext), diag).toBeNull();
+          expect(body, diag).not.toContain(canary);
+          continue;
+        }
+
+        // Regular HEAD with randomized token/hex/byte contents.
+        let raw: Buffer;
+        if (next() < 0.3) {
+          const len = pick([0, 7, 16, 39, 40, 41, 63, 64, 65, 128]);
+          const suffix = next() < 0.5 ? "\n" : next() < 0.5 ? "\nEXTRA" : "";
+          const lead = next() < 0.25 ? " " : "";
+          raw = Buffer.from(`${lead}${randHex(len)}${suffix}`);
+        } else {
+          const parts: Buffer[] = [];
+          const count = randInt(1, 8);
+          for (let k = 0; k < count; k += 1) {
+            if (next() < 0.1) {
+              parts.push(Buffer.from([randInt(0, 255), randInt(0, 255)]));
+            } else {
+              parts.push(Buffer.from(pick(tokens), "utf8"));
+            }
+          }
+          raw = Buffer.concat(parts);
+        }
+        mkdirSync(join(ws.workspace, ".git"), { recursive: true });
+        writeFileSync(join(ws.workspace, ".git", "HEAD"), raw);
+        expected = expectedValidBranch(raw);
+        const { result, turnContext } = await askTurn(gateway, ws, false);
+        const diag = `seed=${SEED} case=${i} raw=${raw.toString("hex")}`;
+        expect(result.code, diag).toBe(0);
+        expect(extractGitBranch(turnContext), diag).toBe(expected === null ? null : encodeScalar(expected));
+      }
+    },
+    TIMEOUT * 2,
   );
 });
