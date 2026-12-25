@@ -785,13 +785,20 @@ pub const Owner = struct {
         outcome: child_state.Outcome,
         started_by: reports.StartedBy,
         stopped_by: StoppedBy,
+        failure: ?types.ModelFailureDiagnostic,
+        recovered_from_retry: bool,
     ) TurnWorkEnd {
         // Only the user, the parent, or fx's quit cancels a turn the user
         // started, so one with no stop recorded is the user's.
         const cause: ?child_state.Cause = if (stopped_by == .parent) null else self.cancelCause(outcome, stopped_by == .user) orelse
             if (outcome == .cancelled and started_by == .user) .user_stop else null;
-        const end: child_state.EndFacts = .{ .started_by = started_by, .cause = cause };
-        return .{ .report_owed = self.finish(child_id, work_id, outcome, null, stopped_by == .parent, end).report_owed, .end = end };
+        const end: child_state.EndFacts = .{
+            .started_by = started_by,
+            .cause = cause,
+            .recovered_from_retry = outcome == .completed and recovered_from_retry,
+        };
+        const recorded_failure = if (outcome == .failed) failure else null;
+        return .{ .report_owed = self.finish(child_id, work_id, outcome, recorded_failure, stopped_by == .parent, end).report_owed, .end = end };
     }
 
     /// A work no slot began, ended. `work_id` is owned by the caller, who
@@ -1959,6 +1966,7 @@ fn slotMain(slot: *Slot) void {
         const end: child_state.EndFacts = .{
             .started_by = outcome.started_by,
             .unrun_messages = outcome.unrun_messages,
+            .recovered_from_retry = outcome.outcome == .completed and outcome.recovered_from_retry,
             .cause = if (slot.closed_by_user and (outcome.outcome == .cancelled or outcome.outcome == .completed))
                 .user_close
             else
@@ -2028,6 +2036,7 @@ const OneOutcome = struct {
     /// carried (`child_state.EndFacts.unrun_messages`); null for one that
     /// began.
     unrun_messages: ?usize = null,
+    recovered_from_retry: bool = false,
 
     fn deinit(self: OneOutcome, alloc: Allocator) void {
         alloc.free(self.work_id);
@@ -2199,6 +2208,7 @@ fn runOneSnapshot(slot: *Slot, snapshot: *const RunSnapshot, work_id: []u8) OneO
             .completed => .completed,
             .awaiting_approval, .paused => .interrupted,
         },
+        .recovered_from_retry = result == .completed and turn.recovered_from_retry,
     };
 }
 

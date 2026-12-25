@@ -10858,18 +10858,33 @@ fn pushTerminalProviderFailureStatus(
     });
 }
 
+const ReconciliationViolation = enum {
+    unexpected,
+    malformed,
+
+    fn failureText(self: ReconciliationViolation) []const u8 {
+        return switch (self) {
+            .unexpected => "Tool state needs review: UnexpectedToolCallDuringReconciliation",
+            .malformed => "Tool state needs review: MalformedToolCallDuringReconciliation",
+        };
+    }
+};
+
 /// A resend that had to reconcile uncertain tool evidence returned another
 /// tool call. fx cannot prove the earlier call didn't run, so the turn stops
 /// with its checkpoint kept for the user to inspect, as before; only the
 /// automatic recovery around it changed.
 fn finishUncertainToolReview(
+    fail_on_review: bool,
     deps: *const AgentRuntimeDeps,
     request: *runtime_request_recovery.RequestRecovery,
     finalization: *TurnFinalizationGuard,
     stream_ctx: *runtime_assistant_stream.StreamChunkContext,
+    recovery_has_unexecuted_tool_start: *bool,
     arena: Allocator,
     finish_trace: *PromptFinishTrace,
     diagnostic: types.ModelFailureDiagnostic,
+    violation: ReconciliationViolation,
 ) !void {
     try stream_ctx.provisional_statuses.finishUnmatchedRecoveryStarts(
         deps,
@@ -10878,12 +10893,20 @@ fn finishUncertainToolReview(
         finalization.turn_id,
         &.{},
     );
+    // Clear so `StepScope.deinit` does not cancel unconfirmed provider tools
+    // when a subagent ends this turn `.failed` instead of `.paused`.
+    recovery_has_unexecuted_tool_start.* = false;
     try request.replaceStatus(.{
         .kind = .unsafe_tool_start,
         .attempt = request.attempt(),
         .diagnostic = diagnostic,
     });
-    try finalization.finish(.paused, null, null);
+    if (fail_on_review) {
+        finalization.noteFailure(types.ModelFailureDiagnostic.init(violation.failureText()));
+        try finalization.finish(.failed, null, null);
+    } else {
+        try finalization.finish(.paused, null, null);
+    }
     finish_trace.finish("uncertain_tool_review");
 }
 
@@ -16373,13 +16396,16 @@ fn processQueuedPromptLoop(
                         try runtime_assistant_stream.flushAssistantStream(&stream_ctx);
                         try showPendingReplyNotices(deps, &stream_ctx, &reply_notices);
                         try finishUncertainToolReview(
+                            config.origin == .subagent or config.fail_uncertain_tool_review,
                             deps,
                             &request_recovery,
                             finalization,
                             &stream_ctx,
+                            &recovery_has_unexecuted_tool_start,
                             arena,
                             &finish_trace,
                             failure_diagnostic,
+                            .unexpected,
                         );
                         return;
                     }
@@ -16600,13 +16626,16 @@ fn processQueuedPromptLoop(
                 try runtime_assistant_stream.flushAssistantStream(&stream_ctx);
                 try showPendingReplyNotices(deps, &stream_ctx, &reply_notices);
                 try finishUncertainToolReview(
+                    config.origin == .subagent or config.fail_uncertain_tool_review,
                     deps,
                     &request_recovery,
                     finalization,
                     &stream_ctx,
+                    &recovery_has_unexecuted_tool_start,
                     arena,
                     &finish_trace,
                     types.ModelFailureDiagnostic.init("UnexpectedToolCallDuringReconciliation"),
+                    .unexpected,
                 );
                 return;
             }
@@ -17333,13 +17362,16 @@ fn processQueuedPromptLoop(
                             .keep,
                         );
                         try finishUncertainToolReview(
+                            config.origin == .subagent or config.fail_uncertain_tool_review,
                             deps,
                             &request_recovery,
                             finalization,
                             &stream_ctx,
+                            &recovery_has_unexecuted_tool_start,
                             arena,
                             &finish_trace,
                             types.ModelFailureDiagnostic.init("MalformedToolCallDuringReconciliation"),
+                            .malformed,
                         );
                         return;
                     }
@@ -17591,6 +17623,7 @@ fn processQueuedPromptLoop(
                 (settled_disposition == .completed or settled_disposition == .length_limited))
             {
                 try request_recovery.succeeded();
+                if (request_recovery.hasAutoRetried()) finalization.noteRecoveredFromRetry();
             }
             if (streamSucceeded(stream_result)) {
                 agent.image_refusals.noteRefused(images_refused_in_step);
@@ -21840,6 +21873,7 @@ fn finishFailedTurnWithNotice(
     trace_outcome: []const u8,
     disposition: ?types.ProviderCompletionDisposition,
 ) !void {
+    finalization.noteFailure(types.ModelFailureDiagnostic.init(trace_outcome));
     try deps.push_text(deps.ctx, .{ .turn_failure = notice });
     try deps.push_text(deps.ctx, .{ .turn_failure = "\n" });
     if (stop_state.retained_candidate != null) {
@@ -22225,6 +22259,47 @@ test "eb03: UserTurn carries job.input_id in turn-piece writes, checkpoints, and
     try std.testing.expectEqual(@as(usize, 1), notice_fake.history_turns.items.len);
     try std.testing.expectEqual(@as(?u64, 64), notice_fake.history_turns.items[0].assistant.user.input_id);
     try std.testing.expectEqual(@as(?u64, 64), notice_fake.finish_user_input_id);
+    try std.testing.expect(notice_guard.failure != null);
+    try std.testing.expectEqualStrings("failed_notice", notice_guard.failure.?.view());
+}
+
+test "finishUncertainToolReview fails with normalized text and clears recovery start flag when requested" {
+    const support = @import("tests/support.zig");
+    const alloc = std.testing.allocator;
+    for ([_]bool{ true, false }) |fail_on_review| {
+        var fake = support.FakeAgentRuntimeDeps.init(alloc);
+        defer fake.deinit();
+        var deps = fake.deps();
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        var request = runtime_request_recovery.RequestRecovery.init(&deps, &cancel_flag, .{});
+        defer request.deinit();
+        var guard = TurnFinalizationGuard.init(&deps, 42, support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, "/tmp"));
+        defer guard.deinit();
+        var stream_ctx = runtime_assistant_stream.StreamChunkContext{ .hooks = &deps, .turn_id = 42, .alloc = alloc };
+        defer stream_ctx.deinit();
+        var has_start = true;
+        var trace: runtime_finalization.PromptFinishTrace = .{ .ctx = .{} };
+        try finishUncertainToolReview(
+            fail_on_review,
+            &deps,
+            &request,
+            &guard,
+            &stream_ctx,
+            &has_start,
+            alloc,
+            &trace,
+            types.ModelFailureDiagnostic.init("raw provider diagnostic"),
+            .unexpected,
+        );
+        try std.testing.expect(!has_start);
+        if (fail_on_review) {
+            try std.testing.expectEqual(@as(?types.TurnPresentationOutcome, .failed), guard.outcome);
+            try std.testing.expectEqualStrings("Tool state needs review: UnexpectedToolCallDuringReconciliation", guard.failure.?.view());
+        } else {
+            try std.testing.expectEqual(@as(?types.TurnPresentationOutcome, .paused), guard.outcome);
+            try std.testing.expect(guard.failure == null);
+        }
+    }
 }
 
 test "a prompt with images goes back as one copy that the turn keeps, and a model's answer or a subagent's prompt keeps it with no copy" {
