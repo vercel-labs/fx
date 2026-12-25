@@ -1217,19 +1217,6 @@ def rewrite_sparse_constants(
     remove_file(zero_filled, "intermediate bitcode")
     cleanup_input = compacted
     if paths.selector in ("fx", "unit_tests"):
-        tail_merged = paths.profile_use_bitcode.with_name(
-            paths.profile_use_bitcode.name + ".tail-merged"
-        )
-        run_checked(
-            ir_size_argv(toolchain, "tail-merge-strings", compacted, tail_merged),
-            cwd=paths.root,
-            env=os.environ.copy(),
-            timeout_s=300,
-            log_path=paths.logs / "tail-merge-strings.json",
-            require_empty_stderr=True,
-        )
-        _require_nonempty_file(tail_merged, "tail-merged-strings bitcode")
-        remove_file(compacted, "intermediate bitcode")
         memops = paths.profile_use_bitcode.with_name(
             paths.profile_use_bitcode.name + ".memops"
         )
@@ -1239,7 +1226,7 @@ def rewrite_sparse_constants(
             else ()
         )
         run_checked(
-            ir_size_argv(toolchain, "cold-memops", tail_merged, memops, options=cold_memops_options),
+            ir_size_argv(toolchain, "cold-memops", compacted, memops, options=cold_memops_options),
             cwd=paths.root,
             env=os.environ.copy(),
             timeout_s=300,
@@ -1247,7 +1234,7 @@ def rewrite_sparse_constants(
             require_empty_stderr=True,
         )
         _require_nonempty_file(memops, "cold-memops bitcode")
-        remove_file(tail_merged, "intermediate bitcode")
+        remove_file(compacted, "intermediate bitcode")
         cleanup_input = memops
     if paths.selector in ("fx", "unit_tests"):
         merged_similar = paths.profile_use_bitcode.with_name(
@@ -1310,9 +1297,8 @@ def rewrite_sparse_constants(
                 )
             cold_exclude_path = cold_rodata_exclude_functions
         cold_rodata_options = (
-            ("--exclude-functions", str(cold_exclude_path))
-            if cold_exclude_path is not None
-            else ()
+            (("--exclude-functions", str(cold_exclude_path)) if cold_exclude_path is not None else ())
+            + ("--codec", "auto")
         )
         cold_rodata_result = run_checked(
             ir_size_argv(
@@ -1337,6 +1323,20 @@ def rewrite_sparse_constants(
         )
         remove_file(cleanup_input, "intermediate bitcode")
         cleanup_input = compressed_rodata
+        tail_merged = paths.profile_use_bitcode.with_name(
+            paths.profile_use_bitcode.name + ".tail-merged"
+        )
+        run_checked(
+            ir_size_argv(toolchain, "tail-merge-strings", cleanup_input, tail_merged),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=300,
+            log_path=paths.logs / "tail-merge-strings.json",
+            require_empty_stderr=True,
+        )
+        _require_nonempty_file(tail_merged, "tail-merged-strings bitcode")
+        remove_file(cleanup_input, "intermediate bitcode")
+        cleanup_input = tail_merged
         ptr_overlaid = paths.profile_use_bitcode.with_name(
             paths.profile_use_bitcode.name + ".ptr-overlaid"
         )
@@ -2139,7 +2139,7 @@ def collect_no_merge_functions(
     return paths.no_merge_functions
 
 
-_COLD_RODATA_POPULATED_SESSION_COUNT = 40
+_COLD_RODATA_POPULATED_SESSION_COUNT = 200
 _COLD_RODATA_POPULATED_TUI_RUNS = 2
 _COLD_RODATA_ASK_PROBE_MODEL = "openai/gpt-5"
 
