@@ -1422,6 +1422,18 @@ pub const Runtime = struct {
         return !self.anyWorking();
     }
 
+    /// Whether any child is working, mail is on its way, or `worker` has queued prompts.
+    pub fn hasPendingWork(self: *Runtime, worker: *worker_runtime.WorkerRuntime) bool {
+        return !self.nothingCanArrive(worker);
+    }
+
+    /// Whether `owner_id` has pending children or mail in flight in this host.
+    /// Only `root_id` owns children in a `Runtime`; any other caller returns false.
+    pub fn hasPendingWorkForOwner(self: *Runtime, owner_id: []const u8) bool {
+        if (!std.mem.eql(u8, owner_id, self.root_id)) return false;
+        return self.anyWorking() or self.mailOnTheWay();
+    }
+
     /// Blocks until `quiet` holds, or until `timeout` passes. The host wakes
     /// it when its last child stops working and no message waits.
     pub fn waitQuiet(self: *Runtime, timeout: std.Io.Timeout) std.Io.Condition.WaitTimeoutError!void {

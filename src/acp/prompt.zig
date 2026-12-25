@@ -4419,6 +4419,12 @@ fn acpCacheWarmer(state: *server.ServerState, session: *server.ActiveSessionStat
     return session.session_rt.cacheWarmer();
 }
 
+fn hasPendingChildWork(raw: *anyopaque) bool {
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw));
+    if (ctx.state.subagent_host) |tree| return tree.hasPendingWork(&ctx.state.worker);
+    return ctx.state.worker.queuedPromptCount() > 0;
+}
+
 fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
     const session = if (ctx.state.active_session) |*active| active else unreachable;
     session.capture_home = if (!ctx.state.workspace_capture)
@@ -4439,6 +4445,7 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .context_enabled = ctx.state.context_enabled,
         .finalize_turn = finalizeTurn,
         .take_steering_boundary = takeSteeringBoundary,
+        .has_pending_child_work = hasPendingChildWork,
         .turn_handed_off = turnHandedOff,
         // The web core's host keeps its steering queue, so the core asks it
         // while a reply streams whether a steer should cut it short.

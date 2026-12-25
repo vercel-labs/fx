@@ -232,6 +232,7 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.ModelRequ
         request.deadline,
         request.cooperative_pulse,
     );
+    reader.stop_flag = request.stop_flag;
     defer reader.deinit();
     var events = request.events;
     const completion = gateway_client.consumeGatewaySseStream(
@@ -245,6 +246,7 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.ModelRequ
         stream_provider.EventSink.onProviderToolResult,
         stream_provider.EventSink.onProviderToolStart,
         request.cancel_flag,
+        request.stop_flag,
         request.content_capture_limit,
         .{ .messages = request.messages, .current_turn_messages = request.current_turn_messages },
         request.credential.secret(),
@@ -548,7 +550,7 @@ const ReadFailure = error{ Timeout, Cancelled, HostStreamFailed };
 /// Names why a `HostStreamReader` stopped with `error.ReadFailed`.
 pub fn readFailure(reader: *const HostStreamReader, cancel_flag: *std.atomic.Value(bool)) ReadFailure {
     if (reader.timed_out) return error.Timeout;
-    if (cancel_flag.load(.seq_cst) or reader.aborted) return error.Cancelled;
+    if (cancel_flag.load(.seq_cst) or reader.isStopped() or reader.aborted) return error.Cancelled;
     return error.HostStreamFailed;
 }
 
@@ -562,7 +564,7 @@ pub fn signalConsumed(
 ) void {
     const types = @import("../core/shared/types.zig");
     if (transport.consumed_fn != null and
-        !request.cancel_flag.load(.seq_cst) and
+        !stream_provider.isStopped(request.cancel_flag, request.stop_flag) and
         types.classifyProviderCompletion(completion) == .completed and
         types.authoritativeToolAdmission(completion) == .admitted and
         completion.provider_failure_cause == null)
@@ -947,6 +949,7 @@ pub const HostStreamReader = struct {
     transport: Transport = undefined,
     handle: i32 = -1,
     cancel_flag: *std.atomic.Value(bool) = undefined,
+    stop_flag: ?*const std.atomic.Value(bool) = null,
     deadline: ?std.Io.Clock.Timestamp = null,
     cooperative_pulse: ?stream_provider.CooperativePulse = null,
     last_cooperative_pulse: ?std.Io.Clock.Timestamp = null,
@@ -983,9 +986,13 @@ pub const HostStreamReader = struct {
         std.crypto.secureZero(u8, &self.buffer);
     }
 
+    fn isStopped(self: *const @This()) bool {
+        return stream_provider.isStopped(self.cancel_flag, self.stop_flag);
+    }
+
     fn readVec(reader: *std.Io.Reader, data: [][]u8) std.Io.Reader.Error!usize {
         const self: *@This() = @alignCast(@fieldParentPtr("interface", reader));
-        if (self.cancel_flag.load(.seq_cst)) return self.abortRead();
+        if (self.isStopped()) return self.abortRead();
         for (data) |dest| if (dest.len > 0) return self.readHost(dest);
         const dest = reader.buffer[reader.end..];
         if (dest.len == 0) return 0;
@@ -1020,12 +1027,12 @@ pub const HostStreamReader = struct {
 
     fn readHost(self: *@This(), dest: []u8) std.Io.Reader.Error!usize {
         while (true) {
-            if (self.cancel_flag.load(.seq_cst)) return self.abortRead();
+            if (self.isStopped()) return self.abortRead();
             if (deadlineExpired(self.deadline)) return self.abortDeadline();
             if (self.cooperative_pulse != null) {
                 self.pulseIfDueAt(std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake)) catch return error.ReadFailed;
             }
-            if (self.cancel_flag.load(.seq_cst)) return self.abortRead();
+            if (self.isStopped()) return self.abortRead();
             const count = self.transport.next(self.handle, dest);
             if (count == -3) {
                 if (self.cooperative_pulse != null) {
@@ -1823,4 +1830,76 @@ test "host provider sends AI Gateway's agent trace headers" {
         }
         for (case.absent) |name| try std.testing.expect(std.mem.find(u8, headers, name) == null);
     }
+}
+
+test "forged frame cutoff: host stream reader and signalConsumed obey stop_flag without cancel_flag" {
+    const Fake = struct {
+        reads: usize = 0,
+        consumed: usize = 0,
+        stop_flag: std.atomic.Value(bool) = .init(false),
+        cancel_flag: std.atomic.Value(bool) = .init(false),
+        fn open(_: ?*anyopaque, _: []const u8, _: []const u8, _: []const u8, _: []const u8) !i32 {
+            return 1;
+        }
+        fn status(_: ?*anyopaque, _: i32, code: *u16) i32 {
+            code.* = 200;
+            return 1;
+        }
+        fn next(raw: ?*anyopaque, _: i32, dest: []u8) i32 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.reads += 1;
+            const chunk = "data: {\"type\":\"text-delta\",\"id\":\"a\",\"delta\":\"hi\"}\n\n";
+            @memcpy(dest[0..chunk.len], chunk);
+            self.stop_flag.store(true, .seq_cst);
+            return @intCast(chunk.len);
+        }
+        fn close(_: ?*anyopaque, _: i32) void {}
+        fn onConsumed(raw: ?*anyopaque, _: i32) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.consumed += 1;
+        }
+    };
+    var fake: Fake = .{};
+    const transport: Transport = .{
+        .context = &fake,
+        .open_fn = Fake.open,
+        .status_fn = Fake.status,
+        .next_fn = Fake.next,
+        .close_fn = Fake.close,
+        .consumed_fn = Fake.onConsumed,
+    };
+    var reader: HostStreamReader = undefined;
+    reader.init(transport, 1, &fake.cancel_flag, null, null);
+    reader.stop_flag = &fake.stop_flag;
+    defer reader.deinit();
+    var buf: [64]u8 = undefined;
+    var slices = [_][]u8{&buf};
+    _ = try reader.interface.vtable.readVec(&reader.interface, &slices);
+    try std.testing.expectEqual(@as(usize, 1), fake.reads);
+    try std.testing.expectError(error.ReadFailed, reader.interface.vtable.readVec(&reader.interface, &slices));
+    try std.testing.expectEqual(@as(usize, 1), fake.reads);
+    try std.testing.expectEqual(error.Cancelled, readFailure(&reader, &fake.cancel_flag));
+    try std.testing.expect(!fake.cancel_flag.load(.seq_cst));
+    var delivery = stream_provider.DeliveryCertainty.init();
+    var evidence: stream_provider.AttemptEvidence = .{};
+    const Noop = struct {
+        fn emit(_: *anyopaque, _: stream_provider.Event) void {}
+    };
+    const req: stream_provider.ModelRequest = .{
+        .credential = .host_managed,
+        .model = "fixture-model",
+        .retry_count = 0,
+        .messages = &.{},
+        .tool_choice = .auto,
+        .provider_options = .{},
+        .trace_ctx = .{},
+        .content_capture_limit = null,
+        .delivery = &delivery,
+        .attempt_evidence = &evidence,
+        .events = .{ .context = &fake, .emit_fn = Noop.emit },
+        .cancel_flag = &fake.cancel_flag,
+        .stop_flag = &fake.stop_flag,
+    };
+    signalConsumed(transport, 1, req, .{ .finish_reason = .stop });
+    try std.testing.expectEqual(@as(usize, 0), fake.consumed);
 }

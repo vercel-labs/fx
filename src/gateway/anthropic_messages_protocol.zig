@@ -1067,29 +1067,29 @@ fn append_bounded(alloc: Allocator, destination: *std.ArrayList(u8), text: []con
     try destination.appendSlice(alloc, text);
 }
 
-fn emit(sink: stream_provider.EventSink, deltas: Deltas, cancel_flag: *const std.atomic.Value(bool)) Error!void {
+fn emit(sink: stream_provider.EventSink, deltas: Deltas, cancel_flag: *const std.atomic.Value(bool), stop_flag: ?*const std.atomic.Value(bool)) Error!void {
     if (deltas.tool_started) |tool| {
-        if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+        if (stream_provider.isStopped(cancel_flag, stop_flag)) return error.Cancelled;
         sink.emit(.{ .tool_started = .{ .id = tool.id, .name = tool.name, .arguments_json = tool.arguments_json } });
     }
     if (deltas.reasoning_started) {
-        if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+        if (stream_provider.isStopped(cancel_flag, stop_flag)) return error.Cancelled;
         sink.emit(.reasoning_started);
     }
     if (deltas.reasoning) |text| {
-        if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+        if (stream_provider.isStopped(cancel_flag, stop_flag)) return error.Cancelled;
         sink.emit(.{ .reasoning_delta = text });
     }
     if (deltas.content) |text| {
-        if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+        if (stream_provider.isStopped(cancel_flag, stop_flag)) return error.Cancelled;
         sink.emit(.{ .content_delta = text });
     }
     if (deltas.tool_input) |text| {
-        if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+        if (stream_provider.isStopped(cancel_flag, stop_flag)) return error.Cancelled;
         sink.emit(.{ .tool_input_delta = text });
     }
     if (deltas.tool_input_progress) |progress| {
-        if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+        if (stream_provider.isStopped(cancel_flag, stop_flag)) return error.Cancelled;
         sink.emit(.{ .tool_input_progress = .{ .id = progress.id, .arguments = progress.arguments } });
     }
 }
@@ -1103,12 +1103,17 @@ fn emit(sink: stream_provider.EventSink, deltas: Deltas, cancel_flag: *const std
 /// is told about each data event. An `error` event returns a failed result
 /// whose detail is the event as sent; the caller masks credentials in it.
 pub fn consume_stream(alloc: Allocator, source: *std.Io.Reader, request: stream_provider.RequestData, limits: Limits, events: ?stream_provider.EventSink, cancel_flag: *const std.atomic.Value(bool), progress: ?sse.Progress) Error!stream_provider.Result {
-    if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+    return consume_stream_stoppable(alloc, source, request, limits, events, cancel_flag, null, progress);
+}
+
+pub fn consume_stream_stoppable(alloc: Allocator, source: *std.Io.Reader, request: stream_provider.RequestData, limits: Limits, events: ?stream_provider.EventSink, cancel_flag: *const std.atomic.Value(bool), stop_flag: ?*const std.atomic.Value(bool), progress: ?sse.Progress) Error!stream_provider.Result {
+    if (stream_provider.isStopped(cancel_flag, stop_flag)) return error.Cancelled;
     var reducer = try Reducer.init(alloc, request, limits);
     defer reducer.deinit();
-    var framing = sse.Reader{ .max_event_bytes = limits.event_bytes, .progress = progress };
+    var framing = sse.Reader{ .max_event_bytes = limits.event_bytes, .progress = progress, .stop_flag = stop_flag };
     defer framing.deinit(alloc);
     while (true) {
+        if (stream_provider.isStopped(cancel_flag, stop_flag)) return error.Cancelled;
         const remaining = limits.total_wire_bytes - framing.total_bytes;
         const event_limited = limits.event_bytes < remaining;
         framing.max_total_bytes = framing.total_bytes + @min(limits.event_bytes, remaining);
@@ -1117,9 +1122,10 @@ pub fn consume_stream(alloc: Allocator, source: *std.Io.Reader, request: stream_
             else => return err,
         };
         const chunk = data orelse return error.IncompleteStream;
-        const deltas = try reducer.accept(chunk, cancel_flag.load(.seq_cst));
-        if (events) |sink| try emit(sink, deltas, cancel_flag);
-        if (reducer.phase == .done or reducer.phase == .failed) return reducer.finish(cancel_flag.load(.seq_cst));
+        const deltas = try reducer.accept(chunk, stream_provider.isStopped(cancel_flag, stop_flag));
+        if (events) |sink| try emit(sink, deltas, cancel_flag, stop_flag);
+        if (stream_provider.isStopped(cancel_flag, stop_flag)) return error.Cancelled;
+        if (reducer.phase == .done or reducer.phase == .failed) return reducer.finish(stream_provider.isStopped(cancel_flag, stop_flag));
     }
 }
 

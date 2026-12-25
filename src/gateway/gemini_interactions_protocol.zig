@@ -915,6 +915,44 @@ const Reducer = struct {
         try writer.writeByte(']');
     }
 
+    /// Finishes early when a per-attempt `stop_flag` cut the reply (without user
+    /// cancel). Preserves already-closed signed `thought` steps so the next
+    /// stateless turn is not rejected for a missing thought signature.
+    noinline fn finish_stopped(self: *Reducer) Error!stream_provider.Result {
+        var closed_thoughts: std.ArrayList(Thought) = .empty;
+        defer closed_thoughts.deinit(self.alloc);
+        for (self.steps.items) |step| {
+            if (step.kind != .thought or step.open) continue;
+            const part = self.thoughts.items[step.slot];
+            if (part.signature.items.len == 0) continue;
+            try closed_thoughts.append(self.alloc, part);
+        }
+        var state: ?[]u8 = null;
+        if (closed_thoughts.items.len > 0) {
+            var out: std.Io.Writer.Allocating = .init(self.alloc);
+            defer out.deinit();
+            write_provider_state(&out.writer, closed_thoughts.items) catch |err| switch (err) {
+                error.WriteFailed => return error.OutOfMemory,
+            };
+            if (out.written().len <= @min(self.limits.reasoning_bytes, types.ProviderReplay.max_bytes)) {
+                state = try out.toOwnedSlice();
+            }
+        }
+        const generation_id = self.generation_id;
+        self.generation_id = null;
+        self.phase = .closed;
+        return .{ .completed = .{
+            .completion = .{
+                .content = null,
+                .tool_calls = &.{},
+                .generation_id = generation_id,
+                .finish_reason = null,
+                .provider_state_json = state,
+            },
+            .ownership = .owned,
+        } };
+    }
+
     /// Requires `interaction.completed`, or returns the failure an `error`
     /// event or `status: "failed"` reported. Results use
     /// `stream_provider.Result.deinit` with this reducer's allocator.
@@ -1045,29 +1083,29 @@ fn append_bounded(alloc: Allocator, destination: *std.ArrayList(u8), text: []con
     try destination.appendSlice(alloc, text);
 }
 
-fn emit(sink: stream_provider.EventSink, deltas: Deltas, cancel_flag: *const std.atomic.Value(bool)) Error!void {
+fn emit(sink: stream_provider.EventSink, deltas: Deltas, cancel_flag: *const std.atomic.Value(bool), stop_flag: ?*const std.atomic.Value(bool)) Error!void {
     if (deltas.tool_started) |tool| {
-        if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+        if (stream_provider.isStopped(cancel_flag, stop_flag)) return error.Cancelled;
         sink.emit(.{ .tool_started = .{ .id = tool.id, .name = tool.name, .arguments_json = tool.arguments_json } });
     }
     if (deltas.reasoning_started) {
-        if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+        if (stream_provider.isStopped(cancel_flag, stop_flag)) return error.Cancelled;
         sink.emit(.reasoning_started);
     }
     if (deltas.reasoning) |text| {
-        if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+        if (stream_provider.isStopped(cancel_flag, stop_flag)) return error.Cancelled;
         sink.emit(.{ .reasoning_delta = text });
     }
     if (deltas.content) |text| {
-        if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+        if (stream_provider.isStopped(cancel_flag, stop_flag)) return error.Cancelled;
         sink.emit(.{ .content_delta = text });
     }
     if (deltas.tool_input) |text| {
-        if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+        if (stream_provider.isStopped(cancel_flag, stop_flag)) return error.Cancelled;
         sink.emit(.{ .tool_input_delta = text });
     }
     if (deltas.tool_input_progress) |progress| {
-        if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+        if (stream_provider.isStopped(cancel_flag, stop_flag)) return error.Cancelled;
         sink.emit(.{ .tool_input_progress = .{ .id = progress.id, .arguments = progress.arguments } });
     }
 }
@@ -1078,6 +1116,50 @@ fn emit(sink: stream_provider.EventSink, deltas: Deltas, cancel_flag: *const std
 /// `status: "failed"`. `event_bytes` bounds each event and all wire between two
 /// dispatched events (including `event:` lines and `: keep-alive` comments);
 /// `total_wire_bytes` bounds the entire consumed stream.
+fn stoppedWithoutCancel(cancel_flag: *const std.atomic.Value(bool), stop_flag: ?*const std.atomic.Value(bool)) bool {
+    return stop_flag != null and stop_flag.?.load(.seq_cst) and !cancel_flag.load(.seq_cst);
+}
+
+pub fn consume_stream_stoppable(
+    alloc: Allocator,
+    source: *std.Io.Reader,
+    request: stream_provider.RequestData,
+    limits: Limits,
+    events: ?stream_provider.EventSink,
+    cancel_flag: *const std.atomic.Value(bool),
+    stop_flag: ?*const std.atomic.Value(bool),
+    progress: ?sse.Progress,
+) Error!stream_provider.Result {
+    if (stream_provider.isStopped(cancel_flag, stop_flag)) return error.Cancelled;
+    var reducer = try Reducer.init(alloc, request, limits);
+    defer reducer.deinit();
+    var framing = sse.Reader{ .max_event_bytes = limits.event_bytes, .progress = progress, .stop_flag = stop_flag };
+    defer framing.deinit(alloc);
+    while (true) {
+        if (stoppedWithoutCancel(cancel_flag, stop_flag)) return reducer.finish_stopped();
+        const remaining = limits.total_wire_bytes - framing.total_bytes;
+        const event_limited = limits.event_bytes < remaining;
+        framing.max_total_bytes = framing.total_bytes + @min(limits.event_bytes, remaining);
+        const data = framing.next(alloc, source, cancel_flag) catch |err| switch (err) {
+            error.StreamTooLarge => return if (event_limited) error.EventTooLarge else error.StreamTooLarge,
+            error.Cancelled, error.ReadFailed => return if (stoppedWithoutCancel(cancel_flag, stop_flag)) reducer.finish_stopped() else err,
+            else => return err,
+        };
+        const chunk = data orelse {
+            if (stoppedWithoutCancel(cancel_flag, stop_flag)) return reducer.finish_stopped();
+            if (reducer.phase == .completed) return reducer.finish(cancel_flag.load(.seq_cst));
+            return error.IncompleteStream;
+        };
+        const deltas = try reducer.accept(chunk, stream_provider.isStopped(cancel_flag, stop_flag));
+        if (events) |sink| emit(sink, deltas, cancel_flag, stop_flag) catch |err| switch (err) {
+            error.Cancelled => return if (stoppedWithoutCancel(cancel_flag, stop_flag)) reducer.finish_stopped() else error.Cancelled,
+            else => return err,
+        };
+        if (stoppedWithoutCancel(cancel_flag, stop_flag)) return reducer.finish_stopped();
+        if (reducer.phase == .done or reducer.phase == .failed) return reducer.finish(cancel_flag.load(.seq_cst));
+    }
+}
+
 pub fn consume_stream(
     alloc: Allocator,
     source: *std.Io.Reader,
@@ -1087,27 +1169,7 @@ pub fn consume_stream(
     cancel_flag: *const std.atomic.Value(bool),
     progress: ?sse.Progress,
 ) Error!stream_provider.Result {
-    if (cancel_flag.load(.seq_cst)) return error.Cancelled;
-    var reducer = try Reducer.init(alloc, request, limits);
-    defer reducer.deinit();
-    var framing = sse.Reader{ .max_event_bytes = limits.event_bytes, .progress = progress };
-    defer framing.deinit(alloc);
-    while (true) {
-        const remaining = limits.total_wire_bytes - framing.total_bytes;
-        const event_limited = limits.event_bytes < remaining;
-        framing.max_total_bytes = framing.total_bytes + @min(limits.event_bytes, remaining);
-        const data = framing.next(alloc, source, cancel_flag) catch |err| switch (err) {
-            error.StreamTooLarge => return if (event_limited) error.EventTooLarge else error.StreamTooLarge,
-            else => return err,
-        };
-        const chunk = data orelse {
-            if (reducer.phase == .completed) return reducer.finish(cancel_flag.load(.seq_cst));
-            return error.IncompleteStream;
-        };
-        const deltas = try reducer.accept(chunk, cancel_flag.load(.seq_cst));
-        if (events) |sink| try emit(sink, deltas, cancel_flag);
-        if (reducer.phase == .done or reducer.phase == .failed) return reducer.finish(cancel_flag.load(.seq_cst));
-    }
+    return consume_stream_stoppable(alloc, source, request, limits, events, cancel_flag, null, progress);
 }
 
 // Tests.
@@ -2286,4 +2348,65 @@ test "gemini interactions reports complete function_call steps and argument prog
     var empty_source = std.Io.Reader.fixed(empty_wire);
     try std.testing.expectError(error.InvalidToolName, consume_stream(alloc, &empty_source, test_tool_request(), .{}, .{ .context = &empty_sink, .emit_fn = Sink.emit }, &cancelled, null));
     try std.testing.expectEqualStrings("", empty_sink.started.items);
+}
+
+test "forged frame cutoff: gemini stop_flag preserves closed signed thought steps" {
+    const alloc = std.testing.allocator;
+    const Stopper = struct {
+        stop_flag: std.atomic.Value(bool) = .init(false),
+        fn emit(raw: *anyopaque, event: stream_provider.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (event == .content_delta and event.content_delta.len > 0) self.stop_flag.store(true, .seq_cst);
+        }
+    };
+    const cancelled = std.atomic.Value(bool).init(false);
+    // Closed signed thought + open thought + text (triggers stop_flag) + trailing tool/text.
+    const wire = sse_wire(&.{
+        test_created,
+        "{\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"thought\"}}",
+        "{\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"thought_summary\",\"content\":{\"type\":\"text\",\"text\":\"plan\"}}}",
+        "{\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"thought_signature\",\"signature\":\"sig_closed\"}}",
+        "{\"event_type\":\"step.stop\",\"index\":0}",
+        "{\"event_type\":\"step.start\",\"index\":1,\"step\":{\"type\":\"thought\"}}",
+        "{\"event_type\":\"step.delta\",\"index\":1,\"delta\":{\"type\":\"thought_signature\",\"signature\":\"sig_open\"}}",
+        "{\"event_type\":\"step.start\",\"index\":2,\"step\":{\"type\":\"model_output\"}}",
+        "{\"event_type\":\"step.delta\",\"index\":2,\"delta\":{\"type\":\"text\",\"text\":\"hello\\n\"}}",
+        "{\"event_type\":\"step.delta\",\"index\":2,\"delta\":{\"type\":\"text\",\"text\":\"FORGED\"}}",
+    });
+    var stopper: Stopper = .{};
+    var source = std.Io.Reader.fixed(wire);
+    var result = try consume_stream_stoppable(alloc, &source, test_request(), .{}, .{ .context = &stopper, .emit_fn = Stopper.emit }, &cancelled, &stopper.stop_flag, null);
+    defer result.deinit(alloc);
+    try std.testing.expect(result == .completed);
+    try std.testing.expectEqual(@as(?types.ProviderFinishReason, null), result.completed.completion.finish_reason);
+    try std.testing.expectEqual(@as(?[]const u8, null), result.completed.completion.content);
+    try std.testing.expectEqual(@as(usize, 0), result.completed.completion.tool_calls.len);
+    const state = result.completed.completion.provider_state_json orelse return error.TestExpectedThoughtState;
+    try std.testing.expect(std.mem.find(u8, state, "sig_closed") != null);
+    try std.testing.expect(std.mem.find(u8, state, "sig_open") == null);
+
+    // No closed thought -> provider_state_json is null.
+    const no_thought_wire = sse_wire(&.{
+        test_created,
+        "{\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"model_output\"}}",
+        "{\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"text\",\"text\":\"hello\"}}",
+        "{\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"text\",\"text\":\"FORGED\"}}",
+    });
+    var stopper2: Stopper = .{};
+    var source2 = std.Io.Reader.fixed(no_thought_wire);
+    var result2 = try consume_stream_stoppable(alloc, &source2, test_request(), .{}, .{ .context = &stopper2, .emit_fn = Stopper.emit }, &cancelled, &stopper2.stop_flag, null);
+    defer result2.deinit(alloc);
+    try std.testing.expect(result2 == .completed);
+    try std.testing.expectEqual(@as(?[]const u8, null), result2.completed.completion.provider_state_json);
+    try std.testing.expectEqual(@as(?types.ProviderFinishReason, null), result2.completed.completion.finish_reason);
+
+    // ReplayTooLarge -> provider_state_json falls back to null.
+    var stopper3: Stopper = .{};
+    var source3 = std.Io.Reader.fixed(wire);
+    var limits3: Limits = .{};
+    limits3.reasoning_bytes = 25; // enough for "plan"+"sig_closed"+"sig_open" (22) during stream, too small for JSON wrapper
+    var result3 = try consume_stream_stoppable(alloc, &source3, test_request(), limits3, .{ .context = &stopper3, .emit_fn = Stopper.emit }, &cancelled, &stopper3.stop_flag, null);
+    defer result3.deinit(alloc);
+    try std.testing.expect(result3 == .completed);
+    try std.testing.expectEqual(@as(?[]const u8, null), result3.completed.completion.provider_state_json);
 }

@@ -49,6 +49,7 @@ pub const Reader = struct {
     max_event_bytes: usize,
     max_total_bytes: ?usize = null,
     progress: ?Progress = null,
+    stop_flag: ?*const std.atomic.Value(bool) = null,
     line: std.ArrayList(u8) = .empty,
     data: std.ArrayList(u8) = .empty,
     total_bytes: usize = 0,
@@ -111,15 +112,19 @@ pub const Reader = struct {
         source.toss(count);
     }
 
+    fn isStopped(self: *const Reader, cancelled: *const std.atomic.Value(bool)) bool {
+        return cancelled.load(.seq_cst) or (self.stop_flag != null and self.stop_flag.?.load(.seq_cst));
+    }
+
     fn read_line(self: *Reader, alloc: std.mem.Allocator, source: *std.Io.Reader, cancelled: *const std.atomic.Value(bool)) Error!?[]const u8 {
         self.line.clearRetainingCapacity();
         while (true) {
-            if (cancelled.load(.seq_cst)) return error.Cancelled;
+            if (self.isStopped(cancelled)) return error.Cancelled;
             var bytes = source.peekGreedy(1) catch |err| switch (err) {
                 error.EndOfStream => return null,
                 error.ReadFailed => return error.ReadFailed,
             };
-            if (cancelled.load(.seq_cst)) return error.Cancelled;
+            if (self.isStopped(cancelled)) return error.Cancelled;
             if (self.skip_lf) {
                 self.skip_lf = false;
                 if (bytes[0] == '\n') {

@@ -86,14 +86,16 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.ModelRequ
 
     var reader: host_stream.HostStreamReader = undefined;
     reader.init(transport, opened.handle, request.cancel_flag, request.deadline, request.cooperative_pulse);
+    reader.stop_flag = request.stop_flag;
     defer reader.deinit();
-    const result = gemini_interactions_protocol.consume_stream(
+    const result = gemini_interactions_protocol.consume_stream_stoppable(
         alloc,
         &reader.interface,
         request.data(),
         .{},
         request.events,
         request.cancel_flag,
+        request.stop_flag,
         null,
     ) catch |err| switch (err) {
         error.ReadFailed => return host_stream.readFailure(&reader, request.cancel_flag),

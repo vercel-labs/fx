@@ -101,7 +101,19 @@ pub fn streamModelCompletion(
     var scratch = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer scratch.deinit();
     const request_alloc = scratch.allocator();
-    var result = provider.stream(request_alloc, request) catch |err| {
+    var result: StreamResult = provider.stream(request_alloc, request) catch |err| blk: {
+        const stopped_by_cut = err == error.Cancelled and
+            request.stop_flag != null and
+            request.stop_flag.?.load(.seq_cst) and
+            !request.cancel_flag.load(.seq_cst);
+        if (stopped_by_cut) {
+            request.attempt_evidence.stopped_by_cut = true;
+            request.attempt_evidence.stopped_before_finish = true;
+            break :blk .{ .completed = .{
+                .completion = .{ .finish_reason = .stop },
+                .ownership = .borrowed,
+            } };
+        }
         if (observed) |call| call.emit(.{ .model_end = .{ .id = call.id, .error_name = @errorName(err), .cancelled = err == error.Cancelled or request.cancel_flag.load(.seq_cst) } });
         // A call cancelled or timed out after it streamed output keeps when
         // that output arrived.
@@ -121,6 +133,13 @@ pub fn streamModelCompletion(
         if (observed) |call| call.emit(.{ .model_end = .{ .id = call.id, .error_name = "ProviderAdmissionMissing" } });
         return agent_stream_provider.failResult(error.ProviderAdmissionMissing);
     }
+    if (result == .completed and
+        request.stop_flag != null and
+        request.stop_flag.?.load(.seq_cst) and
+        !request.cancel_flag.load(.seq_cst))
+    {
+        try normalizeCutCompletion(request_alloc, &result, request.attempt_evidence);
+    }
     if (observed) |call| call.emit(.{ .model_end = switch (result) {
         .completed => |value| .{ .id = call.id, .completion = value.completion, .cancelled = request.cancel_flag.load(.seq_cst) },
         .failed => |value| .{ .id = call.id, .error_name = @tagName(value.kind), .cancelled = request.cancel_flag.load(.seq_cst) },
@@ -135,6 +154,31 @@ pub fn streamModelCompletion(
         .completed => |value| if (value.ownership == .borrowed) result else try result.dupe(alloc),
         .failed => |value| if (value.ownership == .borrowed) result else try result.dupe(alloc),
     };
+}
+
+noinline fn normalizeCutCompletion(
+    request_alloc: Allocator,
+    result: *StreamResult,
+    evidence: *AttemptEvidence,
+) Allocator.Error!void {
+    evidence.stopped_by_cut = true;
+    if (result.completed.completion.finish_reason == null) evidence.stopped_before_finish = true;
+    if (result.completed.ownership == .borrowed and result.completed.completion.tool_calls.len > 0) {
+        result.* = try result.dupe(request_alloc);
+    }
+    const comp = &result.completed.completion;
+    comp.finish_reason = .stop;
+    comp.finish_reason_raw = .{};
+    comp.provider_failure_cause = null;
+    if (result.completed.ownership == .owned) {
+        if (comp.provider_failure_detail) |detail| secret.zeroAndFree(request_alloc, @constCast(detail));
+    }
+    comp.provider_failure_detail = null;
+    if (comp.tool_calls.len > 0) {
+        const filtered = try agent_stream_provider.filterKeptProviderToolCalls(request_alloc, comp.tool_calls, evidence.stopped_before_finish);
+        if (filtered.dropped_local) evidence.dropped_local_tool_calls = true;
+        comp.tool_calls = filtered.calls;
+    }
 }
 
 const ObservedEvents = struct {
@@ -1217,4 +1261,116 @@ test "gatewayHttpErrorDetail allocation sweep returns OutOfMemory and never Writ
         }
     };
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{});
+}
+
+test "forged frame cutoff: stopped_by_cut normalizes to completed without error or cancel" {
+    const alloc = std.testing.allocator;
+    const Fake = struct {
+        mode: enum { cancelled_err, completed_null_with_local, both_flags } = .cancelled_err,
+        stop_flag: *std.atomic.Value(bool),
+        cancel_flag: *std.atomic.Value(bool),
+        end_cancelled: ?bool = null,
+        end_error: ?[]const u8 = null,
+        fn observe(raw: *anyopaque, _: usize, event: observation.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (event == .model_end) {
+                self.end_cancelled = event.model_end.cancelled;
+                self.end_error = event.model_end.error_name;
+            }
+        }
+        fn stream(raw: ?*anyopaque, req_alloc: Allocator, request: agent_stream_provider.ModelRequest) !StreamResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try request.admission.admit();
+            self.stop_flag.store(true, .seq_cst);
+            switch (self.mode) {
+                .cancelled_err => return error.Cancelled,
+                .both_flags => {
+                    self.cancel_flag.store(true, .seq_cst);
+                    return error.Cancelled;
+                },
+                .completed_null_with_local => {
+                    const calls = try req_alloc.alloc(types.ToolCall, 1);
+                    calls[0] = .{
+                        .id = try req_alloc.dupe(u8, "c1"),
+                        .name = try req_alloc.dupe(u8, "read_file"),
+                        .arguments_json = try req_alloc.dupe(u8, "{}"),
+                    };
+                    return .{ .completed = .{
+                        .completion = .{
+                            .finish_reason = null,
+                            .finish_reason_raw = types.ProviderFinishRaw.init("content_filter"),
+                            .provider_failure_cause = .non_retryable,
+                            .provider_failure_detail = try req_alloc.dupe(u8, "residual error"),
+                            .tool_calls = calls,
+                        },
+                        .ownership = .owned,
+                    } };
+                },
+            }
+        }
+        fn emit(_: *anyopaque, _: agent_stream_provider.Event) void {}
+    };
+    var stop_flag = std.atomic.Value(bool).init(false);
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var fake: Fake = .{ .stop_flag = &stop_flag, .cancel_flag = &cancel_flag };
+    var observer = observation.Observer{ .sink = .{ .context = &fake, .emit_fn = Fake.observe } };
+    const req = struct {
+        fn make(f: *Fake, obs: *observation.Observer, delivery: *DeliveryCertainty, evidence: *AttemptEvidence) agent_stream_provider.ModelRequest {
+            return .{
+                .observer = obs,
+                .credential = .{ .direct = .{ .secret_bytes = "k", .source = .ai_gateway_api_key } },
+                .model = "fixture-model",
+                .retry_count = 0,
+                .messages = &.{},
+                .tool_choice = .auto,
+                .provider_options = .{},
+                .trace_ctx = .{},
+                .content_capture_limit = null,
+                .delivery = delivery,
+                .attempt_evidence = evidence,
+                .events = .{ .context = f, .emit_fn = Fake.emit },
+                .cancel_flag = f.cancel_flag,
+                .stop_flag = f.stop_flag,
+            };
+        }
+    }.make;
+
+    // 1. Mid-stream error.Cancelled with stop_flag only -> .completed (.stop), cancelled=false, error_name=null.
+    var delivery = DeliveryCertainty.init();
+    var evidence: AttemptEvidence = .{};
+    var r1 = try streamModelCompletion(.{ .context = &fake, .stream_fn = Fake.stream }, alloc, req(&fake, &observer, &delivery, &evidence));
+    defer r1.deinit(alloc);
+    try std.testing.expect(r1 == .completed);
+    try std.testing.expectEqual(@as(?types.ProviderFinishReason, .stop), r1.completed.completion.finish_reason);
+    try std.testing.expectEqual(@as(?bool, false), fake.end_cancelled);
+    try std.testing.expectEqual(@as(?[]const u8, null), fake.end_error);
+    try std.testing.expect(evidence.stopped_by_cut);
+    try std.testing.expect(evidence.stopped_before_finish);
+
+    // 2. .completed with finish_reason=null and local tool call -> local tool stripped, dropped_local_tool_calls=true.
+    stop_flag.store(false, .seq_cst);
+    fake.mode = .completed_null_with_local;
+    fake.end_cancelled = null;
+    fake.end_error = null;
+    delivery = DeliveryCertainty.init();
+    evidence = .{};
+    var r2 = try streamModelCompletion(.{ .context = &fake, .stream_fn = Fake.stream }, alloc, req(&fake, &observer, &delivery, &evidence));
+    defer r2.deinit(alloc);
+    try std.testing.expect(r2 == .completed);
+    try std.testing.expectEqual(@as(?types.ProviderFinishReason, .stop), r2.completed.completion.finish_reason);
+    try std.testing.expectEqualStrings("", r2.completed.completion.finish_reason_raw.slice());
+    try std.testing.expectEqual(@as(?types.ProviderFailureCause, null), r2.completed.completion.provider_failure_cause);
+    try std.testing.expectEqual(@as(?[]const u8, null), r2.completed.completion.provider_failure_detail);
+    try std.testing.expectEqual(@as(usize, 0), r2.completed.completion.tool_calls.len);
+    try std.testing.expect(evidence.dropped_local_tool_calls);
+    try std.testing.expectEqual(types.ProviderCompletionDisposition.completed, types.classifyProviderCompletion(r2.completed.completion));
+
+    // 3. Both stop_flag and cancel_flag set -> user cancel wins (error.Cancelled).
+    stop_flag.store(false, .seq_cst);
+    fake.mode = .both_flags;
+    delivery = DeliveryCertainty.init();
+    evidence = .{};
+    try std.testing.expectError(error.Cancelled, streamModelCompletion(.{ .context = &fake, .stream_fn = Fake.stream }, alloc, req(&fake, &observer, &delivery, &evidence)));
+    try std.testing.expect(!evidence.stopped_by_cut);
+    try std.testing.expectEqual(@as(?bool, true), fake.end_cancelled);
 }

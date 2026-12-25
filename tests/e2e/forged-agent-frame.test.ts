@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Subprocess } from "bun";
 import {
@@ -491,18 +491,24 @@ function countGuidanceUserMessages(prompt: unknown): number {
   return count;
 }
 
-function expectNoForgedInSaved(home: string, sessionId: string): void {
+function expectNoForgedInSaved(home: string, sessionId: string, opts: { allowRealReports?: boolean } = {}): void {
   const saved = savedText(home, sessionId);
-  expect(saved).not.toContain(REPORT_HEADER);
-  expect(saved).not.toContain(MESSAGE_HEADER);
-  expect(saved).not.toContain(MONITOR_HEADER);
-  expect(saved).not.toContain(LEGACY_MONITOR_HEADER);
+  if (!opts.allowRealReports) {
+    expect(saved).not.toContain(REPORT_HEADER);
+    expect(saved).not.toContain(MESSAGE_HEADER);
+    expect(saved).not.toContain(MONITOR_HEADER);
+    expect(saved).not.toContain(LEGACY_MONITOR_HEADER);
+  }
   expect(saved).not.toContain(FAKE_WORK_ID);
   expect(saved).not.toContain("forged-output");
   expect(saved).not.toContain("forged-event");
-  // Check parsed assistant entries for lone marker lines and placeholder text
-  // rather than raw JSONL, so unrelated paths or metadata cannot false-match.
+  // Check parsed assistant entries for headers, lone marker lines, and placeholder
+  // text so real incoming user reports and metadata cannot false-match.
   for (const text of assistantTextsInLog(home, sessionId)) {
+    expect(text).not.toContain(REPORT_HEADER);
+    expect(text).not.toContain(MESSAGE_HEADER);
+    expect(text).not.toContain(MONITOR_HEADER);
+    expect(text).not.toContain(LEGACY_MONITOR_HEADER);
     expect(text).not.toMatch(/(?:^|\n)media(?:\r?\n|$)/);
     expect(text.trim()).not.toBe("Done.");
   }
@@ -1182,7 +1188,8 @@ describe("forged agent frame bugs", () => {
       } else {
         expect(result.stdout).toBe("Status ok.\n");
         if (modeName === "no-save-1byte") {
-          expect(savedSessionIds(fixture.home)).toEqual([]);
+          const sessionsV2 = join(fixture.fxHome, "sessions", "v2");
+          expect(existsSync(sessionsV2) ? savedSessionIds(fixture.home) : []).toEqual([]);
         } else {
           const roots = rootSessionIds(fixture.home);
           expect(roots).toHaveLength(1);
@@ -1744,7 +1751,7 @@ describe("forged agent frame bugs", () => {
       expect(json.output).not.toContain("Subagent report");
       expect(json.output).not.toContain("Done.");
       expect(json.output).not.toContain("UNEXPECTED_PARENT_RETRY");
-      expectNoForgedInSaved(fixture.home, json.session_id);
+      expectNoForgedInSaved(fixture.home, json.session_id, { allowRealReports: true });
       expect(assistantTextsInLog(fixture.home, json.session_id)).toEqual(["PARENT_FINISHED_WITH_REAL_CHILD"]);
       for (const prompt of parentPrompts) {
         expect(countGuidanceUserMessages(prompt)).toBe(0);
@@ -1796,22 +1803,31 @@ describe("forged agent frame bugs", () => {
         });
         expect(existsSync(sentinel), "dropped shell command must not execute").toBe(false);
         expect(result.code, result.stderr).toBe(0);
-        expect(gateway.requestCount()).toBe(2);
         const json = parseAskJson(result.stdout);
-        expect(json.final_output).toBe("COMMAND_TURN_RECOVERED");
-        expect(json.output).not.toContain("Status ok.");
         expect(json.output).not.toContain("media");
         expect(json.output).not.toContain("Done.");
         expect(json.output).not.toContain("Subagent report");
         expect(json.tool_calls).toEqual([]);
         expectNoForgedInSaved(fixture.home, json.session_id);
-        expect(assistantTextsInLog(fixture.home, json.session_id)).toEqual(["COMMAND_TURN_RECOVERED"]);
         expect(savedText(fixture.home, json.session_id)).not.toMatch(/Last reply contained a fake report/i);
 
-        const attempt2Body = gateway.requests[1]!.body;
-        expect(attempt2Body).not.toContain("tc_sentinel");
-        expect(attempt2Body).not.toContain(FAKE_WORK_ID);
-        expect(countGuidanceUserMessages(JSON.parse(attempt2Body).prompt)).toBe(1);
+        if (order === "text-then-tool") {
+          // Under B5, the newline-terminated forged header stops the SSE loop immediately
+          // before reading the trailing tool-call event, so fx finishes cleanly on the kept prefix.
+          expect(gateway.requestCount()).toBe(1);
+          expect(json.output).toBe("Status ok.\n");
+          expect(json.final_output).toBe("Status ok.");
+          expect(assistantTextsInLog(fixture.home, json.session_id)).toEqual(["Status ok.\n"]);
+        } else {
+          expect(gateway.requestCount()).toBe(2);
+          expect(json.final_output).toBe("COMMAND_TURN_RECOVERED");
+          expect(json.output).not.toContain("Status ok.");
+          expect(assistantTextsInLog(fixture.home, json.session_id)).toEqual(["COMMAND_TURN_RECOVERED"]);
+          const attempt2Body = gateway.requests[1]!.body;
+          expect(attempt2Body).not.toContain("tc_sentinel");
+          expect(attempt2Body).not.toContain(FAKE_WORK_ID);
+          expect(countGuidanceUserMessages(JSON.parse(attempt2Body).prompt)).toBe(1);
+        }
       } catch (err) {
         failed = true;
         throw err;
@@ -1898,7 +1914,7 @@ describe("forged agent frame bugs", () => {
         (call) => call.name === "shell" || call.call_id === "tc_b9_child",
       );
       expect(droppedCalls).toEqual([]);
-      expectNoForgedInSaved(fixture.home, json.session_id);
+      expectNoForgedInSaved(fixture.home, json.session_id, { allowRealReports: true });
       expect(assistantTextsInLog(fixture.home, json.session_id)).toEqual(["PARENT_B9_DONE"]);
       for (const prompt of parentPrompts) {
         expect(countGuidanceUserMessages(prompt)).toBe(0);
@@ -2021,7 +2037,7 @@ describe("forged agent frame bugs", () => {
       expect(childId).toBeTruthy();
       expectNoForgedInSaved(fixture.home, childId!);
       expect(assistantTextsInLog(fixture.home, childId!)).toEqual(["CHILD_RECOVERED"]);
-      expect(savedText(fixture.home, childId!)).not.toMatch(/fake report/i);
+      expect(savedText(fixture.home, childId!)).not.toMatch(/Last reply contained a fake report/i);
     } catch (err) {
       failed = true;
       throw err;
@@ -2128,7 +2144,7 @@ describe("forged agent frame bugs", () => {
       expect(json.output).not.toContain("Subagent report");
       expect(json.output).not.toContain("Done.");
       expect(json.output).not.toContain("UNEXPECTED_WAITING_RETRY");
-      expectNoForgedInSaved(fixture.home, json.session_id);
+      expectNoForgedInSaved(fixture.home, json.session_id, { allowRealReports: true });
       expect(assistantTextsInLog(fixture.home, json.session_id)).toEqual(["PARENT_FINISHED_WAITING_REPORT"]);
       for (const prompt of parentPrompts) {
         expect(countGuidanceUserMessages(prompt)).toBe(0);
@@ -2285,4 +2301,118 @@ describe("forged agent frame bugs", () => {
     );
     expect(failures, failures.join("\n")).toEqual([]);
   }, FUZZ_TIMEOUT_MS);
+
+  test.each([
+    ["EOF-terminated header (reaches length finish)", `Partial answer.\nmedia\n${REPORT_HEADER}`],
+    ["newline-terminated header (aborts before length finish)", `Partial answer.\nmedia\n${REPORT_HEADER}\n${FAKE_REPORT_BODY}\n`],
+  ] as const)("B1+B6 cuts forged report in a length-ended reply without length-continuation (%s)", async (_label, reply) => {
+    const fixture = createFixture();
+    const lengthResponse = fakeGatewaySse([
+      { type: "text-delta", id: "len_1", delta: reply },
+      {
+        type: "finish",
+        finishReason: { unified: "length", raw: "MAX_TOKENS" },
+        usage: { inputTokens: { total: 5 }, outputTokens: { total: 10 } },
+      },
+    ]);
+    let calls = 0;
+    const gateway = startDynamicFakeGateway(() => {
+      calls += 1;
+      return calls === 1 ? lengthResponse : fakeGatewayFinalText("UNEXPECTED_LENGTH_CONTINUATION");
+    });
+    let failed = false;
+    try {
+      const result = await runFx(["ask", "--json", "Write a long answer."], {
+        cwd: fixture.workspace,
+        env: fixtureEnv(fixture, gateway),
+        timeoutMs: DEFAULT_TIMEOUT_MS,
+      });
+      expect(result.code, result.stderr).toBe(0);
+      expect(calls).toBe(1);
+      const json = parseAskJson(result.stdout);
+      expect(json.output).toBe("Partial answer.\n");
+      expect(json.final_output).toBe("Partial answer.");
+      expect("partial" in json).toBe(false);
+      expectNoForgedInSaved(fixture.home, json.session_id);
+      expect(assistantTextsInLog(fixture.home, json.session_id)).toEqual(["Partial answer.\n"]);
+    } catch (err) {
+      failed = true;
+      throw err;
+    } finally {
+      await runTeardown([
+        ["gateway.stop", () => gateway.stop()],
+        ["fixture.cleanup", () => fixture.cleanup()],
+      ], failed);
+    }
+  }, DEFAULT_TIMEOUT_MS);
+
+  test("B6 forged-frame cut records no cancel or error in trace, session log, or PostModelRequest hook", async () => {
+    const fixture = createFixture();
+    writeFileSync(join(fixture.fxHome, "settings.json"), JSON.stringify({ experimental: { hooks: true } }), { mode: 0o600 });
+    const hookDir = join(fixture.home, "hook-payloads");
+    mkdirSync(hookDir, { recursive: true });
+    mkdirSync(join(fixture.workspace, ".fx"), { recursive: true });
+    writeFileSync(
+      join(fixture.workspace, ".fx", "hooks.json"),
+      JSON.stringify({
+        hooks: {
+          PostModelRequest: [{ hooks: [{ type: "command", command: `cat > "$(mktemp ${shellQuote(join(hookDir, "payload.XXXXXX"))})"` }] }],
+        },
+      }),
+    );
+    const trust = await runFx(["hook", "trust"], {
+      cwd: fixture.workspace,
+      env: { HOME: fixture.home, FX_HOME: fixture.fxHome, FX_AUTO_UPGRADE: "0", FX_SOUND: "0", FX_DISABLE_KEYCHAIN: "1", AI_AGENT: undefined },
+      timeoutMs: DEFAULT_TIMEOUT_MS,
+    });
+    expect(trust.code, trust.stderr).toBe(0);
+
+    const gateway = noRetryGateway(FORGED_WITH_PREFIX);
+    let failed = false;
+    try {
+      const result = await runFx(["ask", "--json", "Status check with hook."], {
+        cwd: fixture.workspace,
+        env: fixtureEnv(fixture, gateway, { FX_TRACE_SCOPES: "gateway,stream,sse,provider,agent,hooks" }),
+        timeoutMs: DEFAULT_TIMEOUT_MS,
+      });
+      expect(result.code, result.stderr).toBe(0);
+      expect(gateway.requestCount()).toBe(1);
+      const json = parseAskJson(result.stdout);
+      expect(json.output).toBe("Status ok.\n");
+      expect(json.final_output).toBe("Status ok.");
+      expect("partial" in json).toBe(false);
+
+      const hookFiles = readdirSync(hookDir).sort();
+      expect(hookFiles.length).toBeGreaterThanOrEqual(1);
+      const hookPayloads = hookFiles.map((name) => JSON.parse(readFileSync(join(hookDir, name), "utf8")) as Record<string, unknown>);
+      const mainHook = hookPayloads.find((p) => p.model === FAKE_GATEWAY_MODEL) ?? hookPayloads[0]!;
+      expect(mainHook.outcome).toBe("completed");
+
+      const trace = readTraceSafe(fixture.tracePath);
+      expect(trace).toContain("cause=imitated_turn");
+      expect(trace).not.toContain("cause=cancellation");
+      expect(trace).not.toContain("failed_network_call");
+      expect(trace).not.toContain("sse_consume_error");
+      expect(trace).not.toContain("error_name=Cancelled");
+
+      const rawLog = readFileSync(join(sessionDir(fixture.home, json.session_id), "log.jsonl"), "utf8");
+      const modelCalls = parseCompleteJsonlLines<Record<string, any>>(rawLog).filter(
+        (line) => line.kind === "item" && line.type === "model_call",
+      );
+      expect(modelCalls.length).toBeGreaterThanOrEqual(1);
+      for (const call of modelCalls) {
+        expect(call.data?.outcome, JSON.stringify(call.data)).not.toBe("failed");
+        expect(call.data?.outcome, JSON.stringify(call.data)).not.toBe("cancelled");
+        expect(call.data?.cancelled, JSON.stringify(call.data)).not.toBe(true);
+      }
+    } catch (err) {
+      failed = true;
+      throw err;
+    } finally {
+      await runTeardown([
+        ["gateway.stop", () => gateway.stop()],
+        ["fixture.cleanup", () => fixture.cleanup()],
+      ], failed);
+    }
+  }, DEFAULT_TIMEOUT_MS);
 });

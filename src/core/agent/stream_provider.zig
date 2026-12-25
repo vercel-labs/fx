@@ -30,6 +30,16 @@ pub const ToolStartCallback = *const fn (
     label_value: ?[]const u8,
     arguments_json: ?[]const u8,
 ) void;
+/// A provider-run tool start with its id, optional label/arguments, and whether
+/// it came from a standalone `tool-call` without a prior `tool-input-start`.
+pub const ProviderToolStartCallback = *const fn (
+    ctx: *anyopaque,
+    tool_id: []const u8,
+    tool_name: []const u8,
+    label_value: ?[]const u8,
+    arguments_json: ?[]const u8,
+    early_request: bool,
+) void;
 /// A provider-run call with its final result, borrowed for the call only.
 pub const ProviderToolResultCallback = *const fn (ctx: *anyopaque, call: types.ToolCall) void;
 
@@ -123,8 +133,22 @@ pub const EventSink = struct {
         fromContext(context).emit(.{ .provider_tool_result = call });
     }
 
-    pub fn onProviderToolStart(context: *anyopaque, name: []const u8) void {
-        fromContext(context).emit(.{ .tool_started = .{ .id = "", .name = name, .provider_executed = true } });
+    pub fn onProviderToolStart(
+        context: *anyopaque,
+        id: []const u8,
+        name: []const u8,
+        label: ?[]const u8,
+        arguments_json: ?[]const u8,
+        early_request: bool,
+    ) void {
+        fromContext(context).emit(.{ .tool_started = .{
+            .id = id,
+            .name = name,
+            .label = label,
+            .arguments_json = arguments_json,
+            .early_request = early_request,
+            .provider_executed = true,
+        } });
     }
 
     fn fromContext(context: *anyopaque) *EventSink {
@@ -270,6 +294,12 @@ pub const AttemptEvidence = struct {
     /// SHA-256 fingerprint of the cut stream when `GatewayStreamRepetition`
     /// fires, used to relax the third identical retry to 64 KiB.
     repetition_fingerprint: ?[32]u8 = null,
+    /// True when a per-attempt `stop_flag` stopped the reply without a user cancel.
+    stopped_by_cut: bool = false,
+    /// True when a cut ended the stream before the provider sent a finish reason.
+    stopped_before_finish: bool = false,
+    /// True when a cut stripped one or more local (non-provider-executed) tool calls.
+    dropped_local_tool_calls: bool = false,
     host_buf: [255]u8 = undefined,
     host_len: u8 = 0,
     dns_error_buf: [24]u8 = undefined,
@@ -742,6 +772,45 @@ pub const AgentTrace = struct {
 
 /// Borrowed typed request. Providers own validation, wire serialization,
 /// endpoint selection, headers, HTTP, and stream reduction.
+pub fn isStopped(cancel_flag: *const std.atomic.Value(bool), stop_flag: ?*const std.atomic.Value(bool)) bool {
+    return cancel_flag.load(.seq_cst) or (stop_flag != null and stop_flag.?.load(.seq_cst));
+}
+
+const FilteredToolCalls = struct {
+    calls: []const types.ToolCall,
+    dropped_local: bool,
+};
+
+/// Drops local (non-provider-executed) tool calls on a cut reply. When
+/// `drop_all` is true, returns an empty slice. Returned slices borrow `calls`
+/// or `alloc` (when a mixed slice is filtered).
+pub noinline fn filterKeptProviderToolCalls(
+    alloc: Allocator,
+    calls: []const types.ToolCall,
+    drop_all: bool,
+) Allocator.Error!FilteredToolCalls {
+    var kept_provider: usize = 0;
+    var saw_local = false;
+    for (calls) |call| {
+        if (call.provenance == .provider_executed) kept_provider += 1 else saw_local = true;
+    }
+    if (drop_all or kept_provider == 0) {
+        return .{ .calls = &.{}, .dropped_local = saw_local };
+    }
+    if (!saw_local) {
+        return .{ .calls = calls, .dropped_local = false };
+    }
+    const filtered = try alloc.alloc(types.ToolCall, kept_provider);
+    var idx: usize = 0;
+    for (calls) |call| {
+        if (call.provenance == .provider_executed) {
+            filtered[idx] = call;
+            idx += 1;
+        }
+    }
+    return .{ .calls = filtered, .dropped_local = true };
+}
+
 pub const ModelRequest = struct {
     observer: ?*observation.Observer = null,
     parent_call_id: ?[]const u8 = null,
@@ -786,6 +855,9 @@ pub const ModelRequest = struct {
     stage: ?StageSink = null,
     admission: Admission = .{},
     cancel_flag: *std.atomic.Value(bool),
+    /// Optional per-attempt stop signal checked alongside `cancel_flag` without
+    /// mutating the turn's shared cancel flag (e.g. when cutting an imitated frame).
+    stop_flag: ?*const std.atomic.Value(bool) = null,
     provider_attempt_owner: ProviderAttemptOwner = .transport,
     /// When true, raise the gateway repetition cut threshold from 8 KiB to
     /// 64 KiB for this single attempt after two identical repetition cuts.

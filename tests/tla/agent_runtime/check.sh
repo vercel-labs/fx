@@ -24,10 +24,12 @@
 # of such a reply. Each imitated-turn-mutation-*.cfg plants one defect, and the
 # rule it names must catch it:
 #
-#   no-cap            a note after every such reply                         EndsAfterThird
-#   no-reset          a count that survives a reply with no imitated part   GoesOnByItself
 #   run-call          the reply's tool call runs                            ImitatedCallNeverRuns
-#   ignore-limit      a note sent with no step left                         StepsBounded
+#   ignore-limit      a tool step sent with no step left                    StepsBounded
+#   cap-at-three      a third consecutive empty imitated reply stops early  NoThreeStrikeCap
+#   retry-kept-text   kept non-empty text retries instead of finishing      KeptTextFinishesCleanly
+#   retry-with-child  empty reply retries instead of waiting for child work EmptyWithChildWaits
+#   hot-retry         retry sent without waiting for backoff                RetryUsesBackoff
 #
 # ResponseLanguage.tla is the response language guard
 # (src/core/agent/runtime/response_language.zig). response-language.cfg is the
@@ -137,10 +139,12 @@ OutputLimit output-limit-mutation-lower-below-observed NeverLowerBelowObserved
 OutputLimit output-limit-mutation-drop-parts AnswerHasEveryPart
 ImitatedTurn imitated-turn -
 ImitatedTurn imitated-turn-today ImitatedCallNeverRuns
-ImitatedTurn imitated-turn-mutation-no-cap EndsAfterThird
-ImitatedTurn imitated-turn-mutation-no-reset GoesOnByItself
 ImitatedTurn imitated-turn-mutation-run-call ImitatedCallNeverRuns
 ImitatedTurn imitated-turn-mutation-ignore-limit StepsBounded
+ImitatedTurn imitated-turn-mutation-cap-at-three NoThreeStrikeCap
+ImitatedTurn imitated-turn-mutation-retry-kept-text KeptTextFinishesCleanly
+ImitatedTurn imitated-turn-mutation-retry-with-child EmptyWithChildWaits
+ImitatedTurn imitated-turn-mutation-hot-retry RetryUsesBackoff
 ResponseLanguage response-language -
 ResponseLanguage response-language-today RequestedLanguageAccepted
 ResponseLanguage response-language-limit RequestedLanguageAccepted

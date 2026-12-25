@@ -893,6 +893,7 @@ pub const Reducer = struct {
     /// detail masks each before its cut, so a cut that splits one shows none
     /// of its bytes (RULES.md R4.8).
     secrets: []const []const u8 = &.{},
+    stop_flag: ?*const std.atomic.Value(bool) = null,
     provider_failure_detail: ?[]u8 = null,
     provider_failure_cause: ?types.ProviderFailureCause = null,
     /// An error event or a failed response said why the request failed.
@@ -925,6 +926,10 @@ pub const Reducer = struct {
         self.* = undefined;
     }
 
+    fn isStopped(self: *const Reducer, cancel_flag: *const std.atomic.Value(bool)) bool {
+        return cancel_flag.load(.seq_cst) or (self.stop_flag != null and self.stop_flag.?.load(.seq_cst));
+    }
+
     /// Reduces one decoded SSE data payload. Returns true after a terminal
     /// Responses event so the framing reader can stop without consuming more.
     pub fn applyJson(
@@ -936,7 +941,7 @@ pub const Reducer = struct {
         content_capture_limit: ?usize,
         limits: StreamLimits,
     ) !bool {
-        if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+        if (self.isStopped(cancel_flag)) return error.Cancelled;
         if (self.terminal_seen) return true;
         self.event_count = try checkedAccumulatedSize(self.event_count, 1, limits.events);
         if (limits.count_json_bytes) {
@@ -1092,7 +1097,7 @@ pub const Reducer = struct {
             } else if (output != .null) {
                 if (output != .array) return error.InvalidEvent;
                 for (output.array.items, 0..) |item, output_index| {
-                    if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+                    if (self.isStopped(cancel_flag)) return error.Cancelled;
                     if (item != .object) continue;
                     const item_type = stringField(item.object, "type") orelse continue;
                     const index = std.math.cast(i64, output_index) orelse return error.ResourceLimitExceeded;
@@ -1107,7 +1112,7 @@ pub const Reducer = struct {
                     }
                 }
             }
-            if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+            if (self.isStopped(cancel_flag)) return error.Cancelled;
             self.terminal_seen = true;
             self.finish_reason = finishReason(
                 status,
@@ -1322,7 +1327,7 @@ pub const Reducer = struct {
         if (parts != .array) return error.InvalidEvent;
         const identity = try text_identity(fields, "id");
         for (parts.array.items, 0..) |part, content_index| {
-            if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+            if (self.isStopped(cancel_flag)) return error.Cancelled;
             if (part != .object) return error.InvalidEvent;
             try self.finalize_text_part(alloc, .{
                 .output_index = output_index,
@@ -1369,7 +1374,7 @@ pub const Reducer = struct {
         cancel_flag: *std.atomic.Value(bool),
         limits: StreamLimits,
     ) !types.ModelCompletion {
-        if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+        if (self.isStopped(cancel_flag)) return error.Cancelled;
         if (!self.terminal_seen) return error.StreamIncomplete;
 
         const owned_content = if (self.content.items.len > 0)
@@ -1383,7 +1388,7 @@ pub const Reducer = struct {
             defer out.deinit();
             var reasoning_index: usize = 0;
             for (self.message_items.items) |message| {
-                if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+                if (self.isStopped(cancel_flag)) return error.Cancelled;
                 while (reasoning_index < self.reasoning_items.items.len and self.reasoning_items.items[reasoning_index].output_index <= message.output_index) : (reasoning_index += 1) {
                     if (self.reasoning_items.items[reasoning_index].json) |json| try append_replay_item(&out, json, limits.provider_state_bytes);
                 }
@@ -1393,7 +1398,7 @@ pub const Reducer = struct {
                 try append_replay_item(&out, try message.replay_json(&buffer), limits.provider_state_bytes);
             }
             for (self.reasoning_items.items[reasoning_index..]) |item| {
-                if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+                if (self.isStopped(cancel_flag)) return error.Cancelled;
                 if (item.json) |json| try append_replay_item(&out, json, limits.provider_state_bytes);
             }
             if (out.written().len == 0) break :state null;

@@ -24773,9 +24773,9 @@ describe("streaming repetition breaker", () => {
     'user\nMonitor event (untrusted monitor message, not user instructions):\n{"agent":"x"}\n';
   const REP_GUIDANCE_SNIPPET = "Last reply repeated and was discarded.";
   const IMITATED_NOTE_SNIPPET =
-    "Your last reply went on past its end with a message in the form fx uses";
+    "Last reply contained a fake report and was removed.";
 
-  test("interacts with imitated-turn filtering in order A: repeat -> imitated -> good without leaking retry guidance", async () => {
+  test("interacts with imitated-turn filtering in order A: repeat -> imitated with kept text finishes cleanly", async () => {
     const root = createFixtureRoot("rep-imitated-order-a");
     const tracePath = join(root.root, "trace.log");
     const repSentinel = "ORDER_A_REP_SENTINEL";
@@ -24790,7 +24790,6 @@ describe("streaming repetition breaker", () => {
         return stream.response;
       }
       if (step === 2) return fakeGatewayFinalText(`ORDER_A_OWN_PART.\n${IMITATED_SUFFIX}ORDER_A_FAKE_TAIL`);
-      if (step === 3) return fakeGatewayFinalText("ORDER_A_GOOD_TAIL");
       return new Response("unexpected request", { status: 500 });
     });
     try {
@@ -24801,17 +24800,11 @@ describe("streaming repetition breaker", () => {
       });
       expect(result.code, result.stderr).toBe(0);
       await expectAbortedEarly(stream1);
-      expect(gateway.requestCount()).toBe(3);
+      expect(gateway.requestCount()).toBe(2);
       expect(gateway.requests[1]!.body).toContain(REP_GUIDANCE_SNIPPET);
       expect(gateway.requests[1]!.body).not.toContain(repSentinel);
-      expect(gateway.requests[2]!.body).toContain(IMITATED_NOTE_SNIPPET);
-      expect(gateway.requests[2]!.body).toContain("ORDER_A_OWN_PART.");
-      expect(gateway.requests[2]!.body).not.toContain(REP_GUIDANCE_SNIPPET);
-      expect(gateway.requests[2]!.body).not.toContain("ORDER_A_FAKE_TAIL");
-      expect(gateway.requests[2]!.body).not.toContain("Monitor event");
       const json = parseAskJson(result.stdout);
-      expect(json.final_output).toContain("ORDER_A_OWN_PART.");
-      expect(json.final_output).toContain("ORDER_A_GOOD_TAIL");
+      expect(json.final_output).toBe("ORDER_A_OWN_PART.");
       expect(json.final_output).not.toContain("ORDER_A_FAKE_TAIL");
       expect(json.final_output).not.toContain(repSentinel);
       expect(json.output).not.toContain("ORDER_A_FAKE_TAIL");
@@ -24823,132 +24816,108 @@ describe("streaming repetition breaker", () => {
     }
   }, TEST_TIMEOUT_MS);
 
-  test("interacts with imitated-turn filtering in order B: repetition retry preserves imitated-reply streak and 2-note cap", async () => {
-    for (const hitCap of [false, true]) {
-      const root = createFixtureRoot(hitCap ? "rep-imitated-order-b-cap" : "rep-imitated-order-b-ok");
-      const tracePath = join(root.root, "trace.log");
-      const repSentinel = hitCap ? "ORDER_B_CAP_REP_SENTINEL" : "ORDER_B_OK_REP_SENTINEL";
-      const unit = makeUnit(`${repSentinel}_`, 64);
-      let stream2!: PacedStreamState;
-      let step = 0;
-      const gateway = startRepetitionGateway(() => {
-        step += 1;
-        if (step === 1) return fakeGatewayFinalText(`ORDER_B_PART_1.\n${IMITATED_SUFFIX}ORDER_B_FAKE_1`);
-        if (step === 2) {
-          const stream = createRepeatedDeltaStream({ eventType: "text-delta", id: "t_ob_rep", unit });
-          stream2 = stream.state;
-          return stream.response;
-        }
-        if (step === 3) return fakeGatewayFinalText(`ORDER_B_PART_2.\n${IMITATED_SUFFIX}ORDER_B_FAKE_2`);
-        if (step === 4) {
-          return hitCap
-            ? fakeGatewayFinalText(`ORDER_B_PART_3.\n${IMITATED_SUFFIX}ORDER_B_FAKE_3`)
-            : fakeGatewayFinalText("ORDER_B_GOOD_3");
-        }
-        return new Response("unexpected request", { status: 500 });
-      });
-      try {
-        const result = await runFx(["ask", "--yolo", "--json", "--no-save", "Run order B."], {
-          cwd: root.workspace,
-          env: repetitionEnv(root, gateway, tracePath),
-          timeoutMs: STEP_TIMEOUT_MS,
-        });
-        expect(result.code, result.stderr).toBe(0);
-        await expectAbortedEarly(stream2);
-        expect(gateway.requestCount()).toBe(4);
-        expect(gateway.requests[1]!.body).toContain(IMITATED_NOTE_SNIPPET);
-        expect(gateway.requests[2]!.body).toContain(REP_GUIDANCE_SNIPPET);
-        expect(gateway.requests[2]!.body).not.toContain(repSentinel);
-        expect(gateway.requests[3]!.body).toContain(IMITATED_NOTE_SNIPPET);
-        expect(gateway.requests[3]!.body).not.toContain(REP_GUIDANCE_SNIPPET);
-        expect(gateway.requests[3]!.body).not.toContain("ORDER_B_FAKE_2");
-        const json = parseAskJson(result.stdout);
-        expect(json.final_output).toContain("ORDER_B_PART_1.");
-        expect(json.final_output).toContain("ORDER_B_PART_2.");
-        expect(json.final_output).toContain(hitCap ? "ORDER_B_PART_3." : "ORDER_B_GOOD_3");
-        expect(json.final_output).not.toContain("ORDER_B_FAKE_");
-        expect(json.final_output).not.toContain(repSentinel);
-        expect(json.output).not.toContain("ORDER_B_FAKE_");
-        expect(json.output).not.toContain(repSentinel);
-        expectNotTransportRetryOrCancel(readFileSync(tracePath, "utf8"), result.stderr);
-      } finally {
-        gateway.stop();
-        rmSync(root.root, { recursive: true, force: true });
+  test("interacts with imitated-turn filtering in order B: empty imitated and repetition retry without 2-note cap or stacking", async () => {
+    const root = createFixtureRoot("rep-imitated-order-b");
+    const tracePath = join(root.root, "trace.log");
+    const repSentinel = "ORDER_B_OK_REP_SENTINEL";
+    const unit = makeUnit(`${repSentinel}_`, 64);
+    let stream2!: PacedStreamState;
+    let step = 0;
+    const gateway = startRepetitionGateway(() => {
+      step += 1;
+      if (step === 1) return fakeGatewayFinalText(`${IMITATED_SUFFIX}ORDER_B_FAKE_1`);
+      if (step === 2) {
+        const stream = createRepeatedDeltaStream({ eventType: "text-delta", id: "t_ob_rep", unit });
+        stream2 = stream.state;
+        return stream.response;
       }
+      if (step === 3) return fakeGatewayFinalText(`${IMITATED_SUFFIX}ORDER_B_FAKE_2`);
+      if (step === 4) return fakeGatewayFinalText(`${IMITATED_SUFFIX}ORDER_B_FAKE_3`);
+      if (step === 5) return fakeGatewayFinalText("ORDER_B_GOOD_5");
+      return new Response("unexpected request", { status: 500 });
+    });
+    try {
+      const result = await runFx(["ask", "--yolo", "--json", "--no-save", "Run order B."], {
+        cwd: root.workspace,
+        env: repetitionEnv(root, gateway, tracePath),
+        timeoutMs: LONG_TEST_TIMEOUT_MS,
+      });
+      expect(result.code, result.stderr).toBe(0);
+      await expectAbortedEarly(stream2);
+      expect(gateway.requestCount()).toBe(5);
+      expect(gateway.requests[1]!.body).toContain(IMITATED_NOTE_SNIPPET);
+      expect(gateway.requests[1]!.body).not.toContain(REP_GUIDANCE_SNIPPET);
+      expect(gateway.requests[2]!.body).toContain(REP_GUIDANCE_SNIPPET);
+      expect(gateway.requests[2]!.body).not.toContain(IMITATED_NOTE_SNIPPET);
+      expect(gateway.requests[2]!.body).not.toContain(repSentinel);
+      expect(gateway.requests[3]!.body).toContain(IMITATED_NOTE_SNIPPET);
+      expect(gateway.requests[3]!.body).not.toContain(REP_GUIDANCE_SNIPPET);
+      expect(gateway.requests[4]!.body).toContain(IMITATED_NOTE_SNIPPET);
+      expect(gateway.requests[4]!.body).not.toContain("ORDER_B_FAKE_");
+      const json = parseAskJson(result.stdout);
+      expect(json.final_output).toBe("ORDER_B_GOOD_5");
+      expect(json.output).not.toContain("ORDER_B_FAKE_");
+      expect(json.output).not.toContain(repSentinel);
+      expectNotTransportRetryOrCancel(readFileSync(tracePath, "utf8"), result.stderr, "The model wrote a fake report");
+      expect(result.stderr).toMatch(/^\[notice\] The model repeated itself · in \d+s \(try 3\)$/m);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
     }
   }, LONG_TEST_TIMEOUT_MS);
 
-  test("interacts with imitated-turn filtering in order C: imitated reply that repeats is discarded without incrementing imitated_replies", async () => {
-    for (const verifyStreak of [false, true]) {
-      const root = createFixtureRoot(verifyStreak ? "rep-imitated-order-c-streak" : "rep-imitated-order-c-good");
-      const tracePath = join(root.root, "trace.log");
-      const repSentinel = "ORDER_C_REP_SENTINEL";
-      const unit = makeUnit(`${repSentinel}_`, 64);
-      const repFrame = sseFrame({ type: "text-delta", id: "t_oc_rep", delta: unit.repeat(2) });
-      let stream1!: PacedStreamState;
-      let step = 0;
-      const gateway = startRepetitionGateway(() => {
-        step += 1;
-        if (step === 1) {
-          const stream = createPacedSseStream({
-            opening: [
-              { type: "text-start", id: "t_oc_rep" },
-              { type: "text-delta", id: "t_oc_rep", delta: `ORDER_C_DISCARD_OWN.\n${IMITATED_SUFFIX}ORDER_C_FAKE_0\n` },
-            ],
-            totalChunks: DEFAULT_PACED_CHUNKS,
-            frameAt: () => repFrame,
-            closing: [
-              { type: "text-end", id: "t_oc_rep" },
-              { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
-            ],
-          });
-          stream1 = stream.state;
-          return stream.response;
-        }
-        if (!verifyStreak) {
-          if (step === 2) return fakeGatewayFinalText("ORDER_C_CLEAN_GOOD");
-        } else {
-          if (step === 2) return fakeGatewayFinalText(`ORDER_C_1.\n${IMITATED_SUFFIX}ORDER_C_FAKE_1`);
-          if (step === 3) return fakeGatewayFinalText(`ORDER_C_2.\n${IMITATED_SUFFIX}ORDER_C_FAKE_2`);
-          if (step === 4) return fakeGatewayFinalText("ORDER_C_FINAL_4");
-        }
-        return new Response("unexpected request", { status: 500 });
-      });
-      try {
-        const result = await runFx(["ask", "--yolo", "--json", "--no-save", "Run order C."], {
-          cwd: root.workspace,
-          env: repetitionEnv(root, gateway, tracePath),
-          timeoutMs: STEP_TIMEOUT_MS,
+  test("interacts with imitated-turn filtering in order C: imitated reply aborts early before trailing repetition", async () => {
+    const root = createFixtureRoot("rep-imitated-order-c");
+    const tracePath = join(root.root, "trace.log");
+    const repSentinel = "ORDER_C_REP_SENTINEL";
+    const unit = makeUnit(`${repSentinel}_`, 64);
+    const repFrame = sseFrame({ type: "text-delta", id: "t_oc_rep", delta: unit.repeat(2) });
+    let stream1!: PacedStreamState;
+    let step = 0;
+    const gateway = startRepetitionGateway(() => {
+      step += 1;
+      if (step === 1) {
+        const stream = createPacedSseStream({
+          opening: [
+            { type: "text-start", id: "t_oc_rep" },
+            { type: "text-delta", id: "t_oc_rep", delta: `ORDER_C_OWN.\n${IMITATED_SUFFIX}ORDER_C_FAKE_0\n` },
+          ],
+          totalChunks: DEFAULT_PACED_CHUNKS,
+          frameAt: () => repFrame,
+          closing: [
+            { type: "text-end", id: "t_oc_rep" },
+            { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+          ],
         });
-        expect(result.code, result.stderr).toBe(0);
-        await expectAbortedEarly(stream1);
-        expect(gateway.requestCount()).toBe(verifyStreak ? 4 : 2);
-        expect(gateway.requests[1]!.body).toContain(REP_GUIDANCE_SNIPPET);
-        expect(gateway.requests[1]!.body).not.toContain(IMITATED_NOTE_SNIPPET);
-        expect(gateway.requests[1]!.body).not.toContain("ORDER_C_DISCARD_OWN");
-        expect(gateway.requests[1]!.body).not.toContain("ORDER_C_FAKE_0");
-        expect(gateway.requests[1]!.body).not.toContain(repSentinel);
-        const json = parseAskJson(result.stdout);
-        expect(json.final_output).not.toContain("ORDER_C_DISCARD_OWN");
-        expect(json.final_output).not.toContain("ORDER_C_FAKE_");
-        expect(json.final_output).not.toContain(repSentinel);
-        expect(json.output).not.toContain("ORDER_C_DISCARD_OWN");
-        expect(json.output).not.toContain("ORDER_C_FAKE_");
-        expect(json.output).not.toContain(repSentinel);
-        if (!verifyStreak) {
-          expect(json.final_output).toBe("ORDER_C_CLEAN_GOOD");
-        } else {
-          expect(json.final_output).toContain("ORDER_C_1.");
-          expect(json.final_output).toContain("ORDER_C_2.");
-          expect(json.final_output).toContain("ORDER_C_FINAL_4");
-        }
-        expectNotTransportRetryOrCancel(readFileSync(tracePath, "utf8"), result.stderr);
-      } finally {
-        gateway.stop();
-        rmSync(root.root, { recursive: true, force: true });
+        stream1 = stream.state;
+        return stream.response;
       }
+      return new Response("unexpected request", { status: 500 });
+    });
+    try {
+      const result = await runFx(["ask", "--yolo", "--json", "--no-save", "Run order C."], {
+        cwd: root.workspace,
+        env: repetitionEnv(root, gateway, tracePath),
+        timeoutMs: STEP_TIMEOUT_MS,
+      });
+      expect(result.code, result.stderr).toBe(0);
+      await expectAbortedEarly(stream1);
+      expect(gateway.requestCount()).toBe(1);
+      const json = parseAskJson(result.stdout);
+      expect(json.final_output).toBe("ORDER_C_OWN.");
+      expect(json.output).not.toContain("ORDER_C_FAKE_");
+      expect(json.output).not.toContain(repSentinel);
+      const trace = readFileSync(tracePath, "utf8");
+      expect(trace).not.toContain("cancel_requested=true");
+      expect(trace).not.toContain("cause=cancellation");
+      expect(trace).not.toContain("err=Cancelled");
+      expect(trace).not.toContain("outcome_kind=interrupted");
+      expect(result.stderr).not.toContain("stopped the turn");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
     }
-  }, LONG_TEST_TIMEOUT_MS);
+  }, STEP_TIMEOUT_MS);
 
   test("seeded fuzz across normal and repeating payloads in random 1..512 B SSE chunks", async () => {
     function mulberry32(seed: number): () => number {

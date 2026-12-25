@@ -872,6 +872,7 @@ pub const FakeAgentRuntimeDeps = struct {
     ordinary_cancel_on_execute_name: ?[]const u8 = null,
     /// A one-thread host's pulse, such as the browser terminal's.
     cooperative_transport_pulse: ?agent_stream_provider.CooperativePulse = null,
+    has_pending_child_work: bool = false,
     session_context: ?*session_runtime.SessionRuntime = null,
     validation_not_registered_names: []const []const u8 = &.{},
     validation_failure_names: []const []const u8 = &.{},
@@ -1269,6 +1270,12 @@ pub const FakeAgentRuntimeDeps = struct {
             .ctx = self,
             .agent_stream_provider = self.agent_stream_provider,
             .cooperative_transport_pulse = self.cooperative_transport_pulse,
+            .has_pending_child_work = if (self.has_pending_child_work) struct {
+                fn check(raw: *anyopaque) bool {
+                    const s: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+                    return s.has_pending_child_work;
+                }
+            }.check else null,
             .tool_registry = self.tool_registry,
             .live_tool_authority = self.live_tool_authority,
             .tool_activity_recorder = self.tool_activity_recorder,

@@ -1129,4 +1129,174 @@ describe("forged agent frame provider early-stop bugs", () => {
       }
     }, TEST_TIMEOUT_MS);
   }
+
+  test.each([
+    ["with closed thought step", true],
+    ["without closed thought step", false],
+  ] as const)("Google Gemini direct: mid-stream cut %s succeeds on next --resume turn", async (_label, withClosedThought) => {
+    const geminiSpec = ALL_PROVIDER_SPECS.find((s) => s.protocol === "gemini")!;
+    const home = realpathSync(createIsolatedTestHome());
+    const fxHome = join(home, ".fx");
+    const workspace = join(home, "w");
+    const tracePath = join(home, "trace.log");
+    mkdirSync(fxHome, { recursive: true, mode: 0o700 });
+    mkdirSync(workspace, { recursive: true });
+    const proxy = await startWatchProxy();
+
+    let completionCount = 0;
+    let turn1Closed = false;
+    let turn1Sent = 0;
+    let resolveTurn1Closed!: () => void;
+    const turn1ClosedPromise = new Promise<void>((resolve) => { resolveTurn1Closed = resolve; });
+    const markTurn1Closed = () => {
+      if (!turn1Closed) {
+        turn1Closed = true;
+        resolveTurn1Closed();
+      }
+    };
+    let turn2Body = "";
+    const openTimers = new Set<ReturnType<typeof setInterval>>();
+    const sse = (...events: Array<[string, unknown]>) =>
+      events.map(([name, data]) => `event: ${name}\ndata: ${typeof data === "string" ? data : JSON.stringify(data)}\n\n`).join("");
+
+    const encoder = new TextEncoder();
+    const httpServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const method = req.method;
+        const path = new URL(req.url).pathname;
+        const body = method === "POST" ? await req.text() : "";
+        const staticHit = geminiSpec.staticRoute(method, path);
+        if (staticHit) {
+          return new Response(staticHit.body, { status: staticHit.status, headers: { "content-type": staticHit.contentType } });
+        }
+        if (method === "POST" && path === "/v1beta/interactions" && body.includes(TITLE_GENERATION_MARKER)) {
+          return new Response(
+            sse(
+              ["interaction.created", { event_type: "interaction.created", interaction: { id: "int_title", status: "in_progress", object: "interaction", model: GEMINI_MODEL } }],
+              ["step.start", { event_type: "step.start", index: 0, step: { type: "model_output" } }],
+              ["step.delta", { event_type: "step.delta", index: 0, delta: { type: "text", text: "Test title" } }],
+              ["step.stop", { event_type: "step.stop", index: 0 }],
+              ["interaction.completed", { event_type: "interaction.completed", interaction: { id: "int_title", status: "completed", usage: { total_input_tokens: 1, total_output_tokens: 1 } } }],
+              ["done", "[DONE]"],
+            ),
+            { status: 200, headers: { "content-type": "text/event-stream" } },
+          );
+        }
+        if (method !== "POST" || path !== "/v1beta/interactions") {
+          return new Response(null, { status: 404 });
+        }
+        completionCount += 1;
+        if (completionCount === 1) {
+          const textIndex = withClosedThought ? 1 : 0;
+          const headEvents: Array<[string, unknown]> = [
+            ["interaction.created", { event_type: "interaction.created", interaction: { id: "int_resume_1", status: "in_progress", object: "interaction", model: GEMINI_MODEL } }],
+          ];
+          if (withClosedThought) {
+            headEvents.push(
+              ["step.start", { event_type: "step.start", index: 0, step: { type: "thought" } }],
+              ["step.delta", { event_type: "step.delta", index: 0, delta: { type: "thought_signature", signature: "sig-closed-before-cut" } }],
+              ["step.stop", { event_type: "step.stop", index: 0 }],
+            );
+          }
+          headEvents.push(
+            ["step.start", { event_type: "step.start", index: textIndex, step: { type: "model_output" } }],
+            ["step.delta", { event_type: "step.delta", index: textIndex, delta: { type: "text", text: `Ok.\nmedia\n${FORGED_HEADER_LINE}\n{"agent":"w1","output":"${FAKE_SENTINEL}"}\n` } }],
+          );
+          let timer: ReturnType<typeof setInterval> | null = null;
+          const stopStream = () => {
+            if (timer) {
+              clearInterval(timer);
+              openTimers.delete(timer);
+              timer = null;
+            }
+            markTurn1Closed();
+          };
+          req.signal.addEventListener("abort", stopStream, { once: true });
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(encoder.encode(sse(...headEvents)));
+              let sent = 0;
+              timer = setInterval(() => {
+                if (turn1Closed || sent >= 40) {
+                  stopStream();
+                  try { controller.close(); } catch {}
+                  return;
+                }
+                sent += 1;
+                turn1Sent = sent;
+                try {
+                  controller.enqueue(encoder.encode(sse(["step.delta", { event_type: "step.delta", index: textIndex, delta: { type: "text", text: `${FORGED_HEADER_LINE}\n{"agent":"w${sent}"}\n` } }])));
+                } catch {
+                  stopStream();
+                }
+              }, 30);
+              openTimers.add(timer);
+            },
+            cancel: stopStream,
+          });
+          return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream", connection: "close" } });
+        }
+        turn2Body = body;
+        if (withClosedThought && !body.includes("sig-closed-before-cut")) {
+          return Response.json({ error: { message: "Invalid thought signature" } }, { status: 400 });
+        }
+        if (!withClosedThought && /"signature"\s*:\s*""/.test(body)) {
+          return Response.json({ error: { message: "Invalid thought signature" } }, { status: 400 });
+        }
+        return new Response(
+          sse(
+            ["interaction.created", { event_type: "interaction.created", interaction: { id: "int_resume_2", status: "in_progress", object: "interaction", model: GEMINI_MODEL } }],
+            ["step.start", { event_type: "step.start", index: 0, step: { type: "model_output" } }],
+            ["step.delta", { event_type: "step.delta", index: 0, delta: { type: "text", text: "FOLLOW_UP_OK" } }],
+            ["step.stop", { event_type: "step.stop", index: 0 }],
+            ["interaction.completed", { event_type: "interaction.completed", interaction: { id: "int_resume_2", status: "completed", usage: { total_input_tokens: 5, total_output_tokens: 3 } } }],
+            ["done", "[DONE]"],
+          ),
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        );
+      },
+    });
+    const baseUrl = `http://127.0.0.1:${httpServer.port}`;
+    try {
+      writeProviderSettings(geminiSpec, fxHome, baseUrl);
+      const env = buildProviderEnv(geminiSpec, home, fxHome, baseUrl, proxy.url, tracePath);
+      const turn1 = await runFx(["ask", "--json", ...geminiSpec.askFlags, "--", "First."], {
+        cwd: workspace,
+        env,
+        timeoutMs: 20_000,
+      });
+      expect(turn1.code, turn1.stderr).toBe(0);
+      const json1 = JSON.parse(turn1.stdout.trim()) as { session_id: string; output: string };
+      expect(json1.output).toBe("Ok.\n");
+      let closeTimer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        turn1ClosedPromise,
+        new Promise<void>((resolve) => { closeTimer = setTimeout(resolve, 2_000); }),
+      ]).finally(() => { if (closeTimer) clearTimeout(closeTimer); });
+      expect(turn1Closed).toBe(true);
+      expect(turn1Sent).toBeLessThan(20);
+
+      const turn2 = await runFx(["ask", "--json", "--resume", json1.session_id, ...geminiSpec.askFlags, "--", "Second."], {
+        cwd: workspace,
+        env,
+        timeoutMs: 20_000,
+      });
+      expect(turn2.code, `${turn2.stderr}\nturn2Body=${turn2Body}`).toBe(0);
+      const json2 = JSON.parse(turn2.stdout.trim()) as { output: string };
+      expect(json2.output).toBe("FOLLOW_UP_OK");
+      expect(turn2Body).toContain("Ok.");
+      expect(turn2Body).not.toContain(FAKE_SENTINEL);
+      expect(turn2Body).not.toContain(FORGED_HEADER_LINE);
+      if (withClosedThought) expect(turn2Body).toContain("sig-closed-before-cut");
+      else expect(turn2Body).not.toContain('"type":"thought"');
+      expect(proxy.tried).toEqual([]);
+    } finally {
+      for (const timer of openTimers) clearInterval(timer);
+      httpServer.stop(true);
+      await proxy.close();
+      cleanupIsolatedTestHome(home);
+    }
+  }, TEST_TIMEOUT_MS);
 });

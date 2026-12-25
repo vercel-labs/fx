@@ -3500,6 +3500,12 @@ fn appendFinalToolResult(ctx: *AskContext, call_id: []const u8, output: []const 
     try ctx.final_tool_results.append(ctx.alloc, .{ .call_id = owned_id, .hook_replaced = hook_replaced, .preview = preview });
 }
 
+fn hasPendingChildWork(raw: *anyopaque) bool {
+    const ctx: *AskContext = @ptrCast(@alignCast(raw));
+    if (ctx.subagent_host) |tree| return tree.hasPendingWork(&ctx.worker);
+    return ctx.worker.queuedPromptCount() > 0;
+}
+
 fn agentRuntimeDeps(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
     return .{
         .ctx = @ptrCast(ctx),
@@ -3512,6 +3518,7 @@ fn agentRuntimeDeps(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
         .image_folder_rules = true,
         .finalize_turn = finalizeTurn,
         .take_steering_boundary = takeSteeringBoundary,
+        .has_pending_child_work = hasPendingChildWork,
         .release_agent_terminal_lease = releaseAgentTerminalLease,
         .append_runtime_context = appendRuntimeContext,
         .append_static_context = appendStaticContext,

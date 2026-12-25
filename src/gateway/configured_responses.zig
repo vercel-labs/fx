@@ -185,7 +185,8 @@ pub fn consume(alloc: Allocator, reader: *std.Io.Reader, request: stream_provide
     defer reducer.deinit(alloc);
     reducer.requested_model = request.model;
     reducer.secrets = secrets;
-    var lines: sse.Reader = .{ .max_event_bytes = max_event_bytes, .max_total_bytes = max_stream_bytes, .progress = progress };
+    reducer.stop_flag = request.stop_flag;
+    var lines: sse.Reader = .{ .max_event_bytes = max_event_bytes, .max_total_bytes = max_stream_bytes, .progress = progress, .stop_flag = request.stop_flag };
     defer lines.deinit(alloc);
     const callbacks = responses_protocol.StreamCallbacks{
         .context = &events,

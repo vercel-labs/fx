@@ -1616,12 +1616,17 @@ fn append_bounded(alloc: Allocator, destination: *std.ArrayList(u8), text: []con
 /// ignored fields/comments); total_wire_bytes bounds the entire consumed stream.
 /// `progress`, when set, is told about each data event.
 pub fn consume_stream(alloc: Allocator, source: *std.Io.Reader, request: stream_provider.RequestData, limits: Limits, events: ?stream_provider.EventSink, cancel_flag: *const std.atomic.Value(bool), progress: ?sse.Progress) Error!stream_provider.Result {
-    if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+    return consume_stream_stoppable(alloc, source, request, limits, events, cancel_flag, null, progress);
+}
+
+pub fn consume_stream_stoppable(alloc: Allocator, source: *std.Io.Reader, request: stream_provider.RequestData, limits: Limits, events: ?stream_provider.EventSink, cancel_flag: *const std.atomic.Value(bool), stop_flag: ?*const std.atomic.Value(bool), progress: ?sse.Progress) Error!stream_provider.Result {
+    if (stream_provider.isStopped(cancel_flag, stop_flag)) return error.Cancelled;
     var reducer = try Reducer.init(alloc, request, limits);
     defer reducer.deinit();
-    var framing = sse.Reader{ .max_event_bytes = limits.event_bytes, .progress = progress };
+    var framing = sse.Reader{ .max_event_bytes = limits.event_bytes, .progress = progress, .stop_flag = stop_flag };
     defer framing.deinit(alloc);
     while (true) {
+        if (stream_provider.isStopped(cancel_flag, stop_flag)) return error.Cancelled;
         const remaining = limits.total_wire_bytes - framing.total_bytes;
         const event_limited = limits.event_bytes < remaining;
         framing.max_total_bytes = framing.total_bytes + @min(limits.event_bytes, remaining);
@@ -1634,24 +1639,24 @@ pub fn consume_stream(alloc: Allocator, source: *std.Io.Reader, request: stream_
             // [DONE]. That reply is whole; one that ends before it is not.
             if (reducer.phase != .finished) return error.IncompleteStream;
             reducer.phase = .done;
-            return reducer.finish(cancel_flag.load(.seq_cst));
+            return reducer.finish(stream_provider.isStopped(cancel_flag, stop_flag));
         };
-        const deltas = try reducer.accept(chunk, cancel_flag.load(.seq_cst));
+        const deltas = try reducer.accept(chunk, stream_provider.isStopped(cancel_flag, stop_flag));
         if (events) |sink| {
             if (deltas.reasoning_started) {
-                if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+                if (stream_provider.isStopped(cancel_flag, stop_flag)) return error.Cancelled;
                 sink.emit(.reasoning_started);
             }
             for (deltas.reasoning) |delta| if (delta) |text| {
-                if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+                if (stream_provider.isStopped(cancel_flag, stop_flag)) return error.Cancelled;
                 sink.emit(.{ .reasoning_delta = text });
             };
             if (deltas.content) |text| {
-                if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+                if (stream_provider.isStopped(cancel_flag, stop_flag)) return error.Cancelled;
                 sink.emit(.{ .content_delta = text });
             }
             for (deltas.tool_events) |event| {
-                if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+                if (stream_provider.isStopped(cancel_flag, stop_flag)) return error.Cancelled;
                 switch (event) {
                     .started => |started| {
                         const tool = &reducer.tools.items[started.index];
@@ -1676,7 +1681,8 @@ pub fn consume_stream(alloc: Allocator, source: *std.Io.Reader, request: stream_
                 }
             }
         }
-        if (reducer.phase == .done) return reducer.finish(cancel_flag.load(.seq_cst));
+        if (stream_provider.isStopped(cancel_flag, stop_flag)) return error.Cancelled;
+        if (reducer.phase == .done) return reducer.finish(stream_provider.isStopped(cancel_flag, stop_flag));
     }
 }
 

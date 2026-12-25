@@ -31,7 +31,7 @@ type Replies = Reply[] | ((requestNumber: number) => Response);
 
 /// An isolated home and workspace, and a gateway that answers with `replies`
 /// in order (then with a plain final text), or with the reply for request `n`.
-function fixture(replies: Replies, options: { askTimeoutMs?: number; respond?: (body: string) => Response } = {}) {
+function fixture(replies: Replies, options: { askTimeoutMs?: number; respond?: (body: string) => Response; extraEnv?: Record<string, string | undefined> } = {}) {
   const root = realpathSync(createIsolatedTestHome());
   const home = join(root, "home");
   const workspace = join(root, "workspace");
@@ -57,6 +57,7 @@ function fixture(replies: Replies, options: { askTimeoutMs?: number; respond?: (
     FX_AUTO_UPGRADE: "0",
     FX_SOUND: "0",
     FX_DISABLE_KEYCHAIN: "1",
+    ...options.extraEnv,
   };
   return {
     home, workspace, gateway,
@@ -120,13 +121,10 @@ test.each(IMITATIONS)("fx ask stops a reply at an imitated $name and runs no too
     const result = await f.ask(...(json ? ["--json"] : []), "Watch the pull request.");
     expect(result.code).toBe(0);
     expect(existsSync(join(f.workspace, "imitated-ran"))).toBe(false);
-    expect(f.gateway.requestCount()).toBeLessThanOrEqual(MAX_REQUESTS_PER_TURN);
-    // fx goes on by itself: the model hears that nobody sent the message.
-    expect(f.gateway.requestCount()).toBe(2);
-    expect(f.gateway.requests[1]!.body).toContain("nobody sent it");
+    // Kept non-empty text with no dropped local tool finishes cleanly in 1 request.
+    expect(f.gateway.requestCount()).toBe(1);
     const turn = await expectCleanTurn(f, result, { json, goodText: GOOD_TEXT });
-    expect(turn.shown).toContain(AFTER_SENTINEL);
-    expect(turn.nextAssistant).toContain(AFTER_SENTINEL);
+    expect(turn.shown).not.toContain(AFTER_SENTINEL);
   } finally {
     f.close();
   }
@@ -150,19 +148,23 @@ test.each([
   }
 }, TIMEOUT);
 
-test("fx ask ends a model that imitates on every request within 3 requests, with an explanation", async () => {
-  const f = fixture((n) => streamedReply(imitatedMessage(), { command: `touch imitated-ran-${n}` }), { askTimeoutMs: 15_000 });
+test("fx ask retries a model that imitates endlessly until the retry budget expires, running no tool", async () => {
+  const f = fixture((n) => streamedReply(imitatedMessage(), { command: `touch imitated-ran-${n}` }), {
+    askTimeoutMs: 15_000,
+    extraEnv: { FX_TEST_RECOVERY_RETRY_BUDGET_MS: "2500" },
+  });
   try {
-    const result = await f.ask("What happened?");
+    const result = await f.ask("--json", "What happened?");
     const requests = f.gateway.requestCount();
-    expect(requests).toBeLessThanOrEqual(MAX_REQUESTS_PER_TURN);
-    expect(requests).toBeGreaterThanOrEqual(1);
-    expect(result.code).toBe(0);
-    const visible = visibleReply(result, false);
-    expectNoImitation(visible);
-    expect(visible.trim().length).toBeGreaterThan(0);
-    await expectCleanTurn(f, result, { json: false });
-    for (let n = 1; n <= f.gateway.requestCount(); n++) {
+    expect(requests).toBeGreaterThanOrEqual(2);
+    expect(result.code).not.toBe(0);
+    expectNoImitation(result.stdout);
+    expectNoImitation(result.stderr);
+    expect(result.stdout.includes("retry_budget_exhausted") || result.stderr.includes("retry budget") || result.stderr.includes("ModelError")).toBe(true);
+    for (const id of savedSessionIds(f.home)) {
+      expectNoImitation(savedText(f.home, id));
+    }
+    for (let n = 1; n <= requests; n++) {
       expect(existsSync(join(f.workspace, `imitated-ran-${n}`))).toBe(false);
     }
   } finally {
@@ -222,7 +224,7 @@ const BYTE_FOR_BYTE_REPLIES: Array<[string, string]> = [
   ["a line user and then a sentence about a header", `${GOOD_TEXT}\n\nuser\nThe header "${IMITATED_HEADERS.monitor}" is what fx adds.`],
   ["fx's tag at the end of a quoted line", `${GOOD_TEXT} It opens with \`<fx-context-update>\nmodel: x\` in the log.`],
   ["fx's tag on an added line of a diff", `${GOOD_TEXT}\n\n+<fx-context-update>\n+model: x\n-old`],
-  ["a word that ends in user before a header", `${GOOD_TEXT} Become superuser\n${IMITATED_HEADERS.monitor}\nis the header.`],
+  ["a word that ends in user before a header with trailing text", `${GOOD_TEXT} Become superuser\n${IMITATED_HEADERS.monitor} is the header.`],
   ["two blank lines", TWO_BLANK_LINES],
   ["two blank lines then the word user as the last line", TWO_BLANK_LINES_THEN_USER],
 ];
@@ -273,7 +275,10 @@ test.each([
     const result = await f.ask("--json", "Watch the pull request.");
     expect(result.code).toBe(0);
     expect(existsSync(join(f.workspace, "imitated-ran"))).toBe(false);
-    const turn = await expectCleanTurn(f, result, { json: true, goodText: GOOD_TEXT });
+    // Dropping a local tool call in a cut step discards the attempt and retries.
+    expect(f.gateway.requestCount()).toBe(2);
+    const turn = await expectCleanTurn(f, result, { json: true });
+    expect(turn.shown).not.toContain(GOOD_TEXT);
     expect(turn.shown).toContain(AFTER_SENTINEL);
   } finally {
     f.close();

@@ -302,6 +302,14 @@ fn transportErrorDetail(
 /// Logs `socket_err=` for a provider adapter's failed send, head read, or
 /// stream body read, applies `watch.failure(err)`, and unwraps classified
 /// underlying errors.
+pub fn shutdownConnection(req: *const std.http.Client.Request) void {
+    if (req.connection) |conn| {
+        // Best-effort peer close before wiping transfer buffer (R3.1).
+        conn.stream_writer.stream.shutdown(io_mod.getIo(), .both) catch {};
+        conn.closing = true;
+    }
+}
+
 pub fn resolveTransportFailure(
     watch: *ConnectionWatch,
     req: *const std.http.Client.Request,
@@ -310,14 +318,32 @@ pub fn resolveTransportFailure(
     event: []const u8,
     trace_ctx: debug_trace.TraceContext,
 ) anyerror {
+    return resolveTransportFailureWithStop(watch, req, response, err, event, trace_ctx, null, null);
+}
+
+pub fn resolveTransportFailureWithStop(
+    watch: *ConnectionWatch,
+    req: *const std.http.Client.Request,
+    response: ?*const std.http.Client.Response,
+    err: anyerror,
+    event: []const u8,
+    trace_ctx: debug_trace.TraceContext,
+    cancel_flag: ?*const std.atomic.Value(bool),
+    stop_flag: ?*const std.atomic.Value(bool),
+) anyerror {
+    const stop_set = stop_flag != null and stop_flag.?.load(.seq_cst);
+    const cancel_set = cancel_flag != null and cancel_flag.?.load(.seq_cst);
+    const stopped_by_cut = stop_set and !cancel_set;
+    if (stopped_by_cut) shutdownConnection(req);
     const detail = transportErrorDetail(req, response, err);
-    if (err != error.OutOfMemory) {
+    if (err != error.OutOfMemory and !stopped_by_cut) {
         debug_trace.eventfDynamic("gateway", event, trace_ctx, "err={s} socket_err={s}", .{
             @errorName(err),
             errorNameOrNone(detail),
         });
     }
-    return unwrapTransportError(watch.failure(err), detail);
+    const effective = if (stopped_by_cut and (err == error.Cancelled or err == error.ReadFailed)) error.Cancelled else err;
+    return unwrapTransportError(watch.failure(effective), detail);
 }
 
 /// Unwraps Zig's generic `ReadFailed` / `WriteFailed` to the underlying socket
@@ -660,6 +686,7 @@ pub const GatewayJsonResult = union(enum) {
 
 pub const StreamCallback = agent_stream_provider.StreamCallback;
 pub const ToolStartCallback = agent_stream_provider.ToolStartCallback;
+pub const ProviderToolStartCallback = agent_stream_provider.ProviderToolStartCallback;
 pub const ToolInputProgressCallback = agent_stream_provider.ToolInputProgressCallback;
 pub const ProviderToolResultCallback = agent_stream_provider.ProviderToolResultCallback;
 pub const ReasoningStartCallback = agent_stream_provider.ReasoningStartCallback;
@@ -2737,7 +2764,7 @@ pub const StreamRequest = struct {
     on_tool_input_chunk: ?StreamCallback = null,
     on_tool_input_progress: ?ToolInputProgressCallback = null,
     on_provider_tool_result: ?ProviderToolResultCallback = null,
-    on_provider_tool_start: ?StreamCallback = null,
+    on_provider_tool_start: ?ProviderToolStartCallback = null,
     relaxed_repetition_limit: bool = false,
     provider_attempt_owner: ProviderAttemptOwner = .transport,
     /// The conversation the reply answers, borrowed until the stream returns:
@@ -2757,6 +2784,7 @@ pub const StreamRequest = struct {
     stopped_receipt: ?*?session_usage.Receipt = null,
     stage: ?agent_stream_provider.StageSink = null,
     attempt_evidence: ?*agent_stream_provider.AttemptEvidence = null,
+    stop_flag: ?*const std.atomic.Value(bool) = null,
 };
 
 /// A stop that comes after the reply's finish drops the reply, but a price
@@ -3489,6 +3517,7 @@ fn streamGatewayCompletionCoreWithOptions(
             request.on_provider_tool_result,
             request.on_provider_tool_start,
             cancel_flag,
+            request.stop_flag,
             .{ .requested_model = model, .ctx = trace_ctx },
             expected_provider_tool_name,
             request.content_capture_limit,
@@ -3505,11 +3534,7 @@ fn streamGatewayCompletionCoreWithOptions(
             // Skip `discardRemaining()` in `std.http.Client.Request.deinit` and
             // shut down the socket immediately before wiping `transfer_buf` or
             // joining `cancel_watcher` so the peer stops streaming right away.
-            if (req.connection) |conn| {
-                conn.closing = true;
-                // Best-effort peer close; `opened.deinit()` still closes the fd (R3.1).
-                conn.stream_writer.stream.shutdown(io_mod.getIo(), .both) catch {};
-            }
+            shutdownConnection(req);
             if (err == error.GatewayStreamRepetition) {
                 traceSseTermination(.{ .requested_model = model, .ctx = trace_ctx }, "repetition", null);
                 debug_trace.eventf("gateway", "repetition_cut", trace_ctx, "attempt={d} limit_bytes={d}", .{
@@ -3521,14 +3546,17 @@ fn streamGatewayCompletionCoreWithOptions(
             }
             const body_error = transportErrorDetail(req, &response, err);
             if (req.reader.state == .received_head) markPooledConnectionClosing(req, request);
-            debug_trace.eventf("gateway", "sse_consume_error", trace_ctx, "attempt={d} err={s} socket_err={s}", .{
-                attempt + 1,
-                @errorName(err),
-                errorNameOrNone(body_error),
-            });
+            const stopped_by_cut = request.stop_flag != null and request.stop_flag.?.load(.seq_cst) and !cancel_flag.load(.seq_cst);
+            if (!stopped_by_cut) {
+                debug_trace.eventf("gateway", "sse_consume_error", trace_ctx, "attempt={d} err={s} socket_err={s}", .{
+                    attempt + 1,
+                    @errorName(err),
+                    errorNameOrNone(body_error),
+                });
+            }
             const reported = connectedIoFailureWithWatch(
                 active_connected_watch,
-                cancel_flag.load(.seq_cst),
+                agent_stream_provider.isStopped(cancel_flag, request.stop_flag),
                 err,
             );
             const unwrapped = unwrapTransportError(reported, body_error);
@@ -3556,6 +3584,7 @@ fn streamGatewayCompletionCoreWithOptions(
             }
             cancel_watcher = null;
         }
+        var drain_shut_down = false;
         if (opened.shared_pool != null) {
             // SSE consumption stops at the terminal event, which can leave
             // the HTTP body unread; std's Request.deinit marks body-ful
@@ -3565,8 +3594,7 @@ fn streamGatewayCompletionCoreWithOptions(
             // reuse and still returns `completion`; an explicit cancel returns
             // `error.Cancelled` while keeping the confirmed receipt below.
             var drain_ok = false;
-            var drain_shut_down = false;
-            if (!cancel_flag.load(.seq_cst)) {
+            if (!agent_stream_provider.isStopped(cancel_flag, request.stop_flag)) {
                 const drain_started = io_mod.milliTimestamp();
                 var drain_watch_done: std.Io.Event = .unset;
                 var drain_watch = ConnectedRequestWatch.init(.{});
@@ -3588,7 +3616,7 @@ fn streamGatewayCompletionCoreWithOptions(
                     };
                     drain_watch_done.set(io_mod.getIo());
                     drain_shut_down = drain_watcher.?.await(io_mod.getIo());
-                    if (drain_watch.finish() != null or cancel_flag.load(.seq_cst)) drain_ok = false;
+                    if (drain_watch.finish() != null or agent_stream_provider.isStopped(cancel_flag, request.stop_flag)) drain_ok = false;
                 }
             }
             // `endPooledRequest` stamps the monotonic idle time right before
@@ -3599,7 +3627,8 @@ fn streamGatewayCompletionCoreWithOptions(
                 if (req.connection) |conn| conn.closing = true;
             }
         }
-        if (cancel_flag.load(.seq_cst)) {
+        if (agent_stream_provider.isStopped(cancel_flag, request.stop_flag)) {
+            if (!drain_shut_down) shutdownConnection(req);
             if (comptime experiment_build.included) keepStoppedReceipt(request.stopped_receipt, &completion);
             deinitGatewayCompletion(alloc, &completion);
             return error.Cancelled;
@@ -6970,8 +6999,9 @@ pub fn consumeGatewaySseStream(
     on_reasoning_chunk: ?StreamCallback,
     on_reasoning_start: ?ReasoningStartCallback,
     on_provider_tool_result: ?ProviderToolResultCallback,
-    on_provider_tool_start: ?StreamCallback,
+    on_provider_tool_start: ?ProviderToolStartCallback,
     cancel_flag: *std.atomic.Value(bool),
+    stop_flag: ?*const std.atomic.Value(bool),
     content_capture_limit: ?usize,
     conversation: tool_call_ids.Conversation,
     /// The key the request sent, which the failure detail masks.
@@ -6993,6 +7023,7 @@ pub fn consumeGatewaySseStream(
         on_provider_tool_result,
         on_provider_tool_start,
         cancel_flag,
+        stop_flag,
         null,
         null,
         content_capture_limit,
@@ -7130,7 +7161,7 @@ fn consumeSseStreamTracedWithEarly(
     key: ?[]const u8,
     requested_model: ?[]const u8,
 ) !types.ModelCompletion {
-    return consumeSseStreamBounded(alloc, reader, callback_ctx, on_content_chunk, on_tool_start, on_early_tool_start, on_reasoning_chunk, on_reasoning_start, on_tool_input_chunk, on_tool_input_progress, on_provider_tool_result, null, cancel_flag, resolved_model_trace, expected_provider_tool_name, content_capture_limit, max_sse_aggregate_bytes, progress_watch, conversation, key, requested_model, .{});
+    return consumeSseStreamBounded(alloc, reader, callback_ctx, on_content_chunk, on_tool_start, on_early_tool_start, on_reasoning_chunk, on_reasoning_start, on_tool_input_chunk, on_tool_input_progress, on_provider_tool_result, null, cancel_flag, null, resolved_model_trace, expected_provider_tool_name, content_capture_limit, max_sse_aggregate_bytes, progress_watch, conversation, key, requested_model, .{});
 }
 
 noinline fn checkRepetitionChannel(
@@ -7162,6 +7193,10 @@ noinline fn checkRepetitionSlice(
     }
 }
 
+fn stopCause(cancel_flag: *const std.atomic.Value(bool)) []const u8 {
+    return if (cancel_flag.load(.seq_cst)) "cancellation" else "imitated_turn";
+}
+
 fn consumeSseStreamBounded(
     alloc: std.mem.Allocator,
     reader: *std.Io.Reader,
@@ -7174,8 +7209,9 @@ fn consumeSseStreamBounded(
     on_tool_input_chunk: ?StreamCallback,
     on_tool_input_progress: ?ToolInputProgressCallback,
     on_provider_tool_result: ?ProviderToolResultCallback,
-    on_provider_tool_start: ?StreamCallback,
+    on_provider_tool_start: ?ProviderToolStartCallback,
     cancel_flag: *std.atomic.Value(bool),
+    stop_flag: ?*const std.atomic.Value(bool),
     resolved_model_trace: ?ResolvedModelTrace,
     expected_provider_tool_name: ?[]const u8,
     content_capture_limit: ?usize,
@@ -7227,12 +7263,12 @@ fn consumeSseStreamBounded(
     var removed_compaction_block = false;
     var data_event_count: usize = 0;
 
-    scope.event_reader = .{ .max_event_bytes = max_sse_event_line_bytes, .max_total_bytes = max_total_bytes };
+    scope.event_reader = .{ .max_event_bytes = max_sse_event_line_bytes, .max_total_bytes = max_total_bytes, .stop_flag = stop_flag };
     scope.event_reader_live = true;
 
     while (true) {
-        if (cancel_flag.load(.seq_cst)) {
-            traceSseTermination(resolved_model_trace, "cancellation", finish_reason_holder);
+        if (agent_stream_provider.isStopped(cancel_flag, stop_flag)) {
+            traceSseTermination(resolved_model_trace, stopCause(cancel_flag), finish_reason_holder);
             break;
         }
 
@@ -7240,12 +7276,12 @@ fn consumeSseStreamBounded(
             error.EventTooLarge => return error.GatewaySseEventTooLarge,
             error.StreamTooLarge => return error.GatewayStreamTooLarge,
             error.Cancelled => {
-                traceSseTermination(resolved_model_trace, "cancellation", finish_reason_holder);
+                traceSseTermination(resolved_model_trace, stopCause(cancel_flag), finish_reason_holder);
                 break;
             },
             error.ReadFailed => {
-                if (cancel_flag.load(.seq_cst)) {
-                    traceSseTermination(resolved_model_trace, "cancellation", finish_reason_holder);
+                if (agent_stream_provider.isStopped(cancel_flag, stop_flag)) {
+                    traceSseTermination(resolved_model_trace, stopCause(cancel_flag), finish_reason_holder);
                     break;
                 }
                 traceSseTermination(resolved_model_trace, "read_failure", finish_reason_holder);
@@ -7393,11 +7429,14 @@ fn consumeSseStreamBounded(
                 record.deinit(alloc);
                 return err;
             };
-            if (name.len > 0) {
-                if (on_tool_start) |cb| cb(callback_ctx, id, name, null, null);
-            }
             if (providerRunsCall(root, expected_provider_tool_name)) {
-                if (on_provider_tool_start) |cb| cb(callback_ctx, name);
+                if (on_provider_tool_start) |cb| {
+                    cb(callback_ctx, id, name, null, null, false);
+                } else if (name.len > 0) {
+                    if (on_tool_start) |cb| cb(callback_ctx, id, name, null, null);
+                }
+            } else if (name.len > 0) {
+                if (on_tool_start) |cb| cb(callback_ctx, id, name, null, null);
             }
         } else if (std.mem.eql(u8, event_type, "tool-input-delta") or
             std.mem.eql(u8, event_type, "tool-input-end"))
@@ -7568,6 +7607,7 @@ fn consumeSseStreamBounded(
                 }
             }
 
+            var provider_start_emitted = false;
             if (stream_index) |index| {
                 const record = &scope.streamed_tool_inputs.items[index];
                 if (!std.mem.eql(u8, record.id.items, acc.id.items)) {
@@ -7579,7 +7619,11 @@ fn consumeSseStreamBounded(
                     acc.argument_integrity == .valid and
                     acc.arguments.items.len > 0)
                 {
-                    if (on_tool_start) |cb| {
+                    if (acc.provenance == .provider_executed and on_provider_tool_start != null) {
+                        record.label_sent = true;
+                        provider_start_emitted = true;
+                        on_provider_tool_start.?(callback_ctx, record.id.items, record.name.items, extractFirstJsonStringValue(acc.arguments.items), acc.arguments.items, false);
+                    } else if (on_tool_start) |cb| {
                         record.label_sent = true;
                         cb(callback_ctx, record.id.items, record.name.items, extractFirstJsonStringValue(acc.arguments.items), acc.arguments.items);
                     }
@@ -7598,18 +7642,21 @@ fn consumeSseStreamBounded(
                     acc.name.items.len > 0 and
                     !duplicate_final_id)
                 {
-                    if (on_early_tool_start orelse on_tool_start) |cb| {
-                        const has_valid_args = final_input_state == .valid and
-                            acc.argument_integrity == .valid and
-                            acc.arguments.items.len > 0;
-                        const arguments_json = if (has_valid_args) acc.arguments.items else null;
+                    const has_valid_args = final_input_state == .valid and
+                        acc.argument_integrity == .valid and
+                        acc.arguments.items.len > 0;
+                    const arguments_json = if (has_valid_args) acc.arguments.items else null;
+                    if (acc.provenance == .provider_executed and on_provider_tool_start != null) {
+                        provider_start_emitted = true;
+                        on_provider_tool_start.?(callback_ctx, acc.id.items, acc.name.items, null, arguments_json, on_early_tool_start != null);
+                    } else if (on_early_tool_start orelse on_tool_start) |cb| {
                         cb(callback_ctx, acc.id.items, acc.name.items, null, arguments_json);
                     }
                 }
             }
 
-            if (acc.provenance == .provider_executed) {
-                if (on_provider_tool_start) |cb| cb(callback_ctx, acc.name.items);
+            if (acc.provenance == .provider_executed and !provider_start_emitted) {
+                if (on_provider_tool_start) |cb| cb(callback_ctx, "", acc.name.items, null, null, false);
             }
             try scope.tool_accumulators.append(alloc, acc);
             acc_owned = false;
@@ -18562,17 +18609,17 @@ test "streaming repetition breaker: SSE channels abort on 8 KiB repeat past 16 K
     const wire = "data: {\"type\":\"text-delta\",\"id\":\"t1\",\"delta\":\"ok\"}\n\ndata: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"stop\"}}\n\n";
     var under = std.Io.Reader.fixed(wire);
     var cancel_cap = std.atomic.Value(bool).init(false);
-    var under_comp = try consumeSseStreamBounded(alloc, &under, undefined, Noop.chunk, null, null, null, null, null, null, null, null, &cancel_cap, null, null, null, wire.len, null, .{}, null, null, .{});
+    var under_comp = try consumeSseStreamBounded(alloc, &under, undefined, Noop.chunk, null, null, null, null, null, null, null, null, &cancel_cap, null, null, null, null, wire.len, null, .{}, null, null, .{});
     deinitGatewayCompletion(alloc, &under_comp);
     var over = std.Io.Reader.fixed(wire);
-    try std.testing.expectError(error.GatewayStreamTooLarge, consumeSseStreamBounded(alloc, &over, undefined, Noop.chunk, null, null, null, null, null, null, null, null, &cancel_cap, null, null, null, wire.len - 1, null, .{}, null, null, .{}));
+    try std.testing.expectError(error.GatewayStreamTooLarge, consumeSseStreamBounded(alloc, &over, undefined, Noop.chunk, null, null, null, null, null, null, null, null, &cancel_cap, null, null, null, null, wire.len - 1, null, .{}, null, null, .{}));
 
     // providerExecuted propagates on tool-input-start (including empty name) and tool-call.
     const Capture = struct {
         bufs: [4][32]u8 = undefined,
         lens: [4]usize = .{ 0, 0, 0, 0 },
         count: usize = 0,
-        fn onProv(raw: *anyopaque, name: []const u8) void {
+        fn onProv(raw: *anyopaque, _: []const u8, name: []const u8, _: ?[]const u8, _: ?[]const u8, _: bool) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             @memcpy(self.bufs[self.count][0..name.len], name);
             self.lens[self.count] = name.len;
@@ -18588,7 +18635,7 @@ test "streaming repetition breaker: SSE channels abort on 8 KiB repeat past 16 K
         "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"stop\"}}\n\n";
     var cap = Capture{};
     var prov_reader = std.Io.Reader.fixed(prov_wire);
-    var prov_comp = try consumeSseStreamBounded(alloc, &prov_reader, &cap, Capture.chunk, null, null, null, null, null, null, null, Capture.onProv, &cancel_cap, null, null, null, max_sse_aggregate_bytes, null, .{}, null, null, .{});
+    var prov_comp = try consumeSseStreamBounded(alloc, &prov_reader, &cap, Capture.chunk, null, null, null, null, null, null, null, Capture.onProv, &cancel_cap, null, null, null, null, max_sse_aggregate_bytes, null, .{}, null, null, .{});
     deinitGatewayCompletion(alloc, &prov_comp);
     try std.testing.expectEqual(@as(usize, 3), cap.count);
     try std.testing.expectEqualStrings("", cap.bufs[0][0..cap.lens[0]]);

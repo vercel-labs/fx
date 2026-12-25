@@ -398,6 +398,11 @@ pub const AgentRuntimeDeps = struct {
     /// `bound_ms` for that mail to reach the worker's queue, so the check for
     /// mail that follows finds it.
     wait_for_handoff_mail: ?*const fn (ctx: *anyopaque, turn_id: u64, bound_ms: i64) HandoffMailWait = null,
+    /// Whether a subagent owned by this agent is still running or mail/steering
+    /// waits for this agent. Scoped strictly to this agent (a child agent never
+    /// queries its parent's tree). Used after a forged-frame cut leaves nothing
+    /// to keep so the turn waits for real work instead of retrying.
+    has_pending_child_work: ?*const fn (ctx: *anyopaque) bool = null,
     release_agent_terminal_lease: *const fn (ctx: *anyopaque, session_id: []const u8) anyerror!void = terminalLeaseCleanupUnavailable,
     /// Whether turn `turn_id`, which ends interrupted, ends because the user
     /// cancelled it rather than because steering ended it. Asked before the

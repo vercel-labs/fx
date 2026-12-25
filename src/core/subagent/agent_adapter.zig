@@ -711,6 +711,14 @@ fn listsQuestionTool(registry: tool_dispatch.Registry, names: []const []const u8
     return false;
 }
 
+fn hasPendingChildWork(raw: *anyopaque) bool {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    if (context.turn.child_id) |child_id| {
+        if (context.config.host.hasPendingWorkForOwner(child_id)) return true;
+    }
+    return context.turn.workerRuntime().queuedPromptCount() > 0;
+}
+
 fn runtimeDeps(context: *Context, turn_cancel: ?agent_runtime.AgentRuntimeDeps.TurnCancel) agent_runtime.AgentRuntimeDeps {
     return .{
         .ctx = context,
@@ -723,6 +731,7 @@ fn runtimeDeps(context: *Context, turn_cancel: ?agent_runtime.AgentRuntimeDeps.T
         .resolve_model_capabilities = resolveModelCapabilities,
         .finalize_turn = finalizeTurn,
         .take_steering_boundary = takeChildSteeringBoundary,
+        .has_pending_child_work = hasPendingChildWork,
         .admit_model_request = admitChildModelRequest,
         .deliver_model_request = deliverChildModelRequest,
         .withdraw_model_request = withdrawChildModelRequest,

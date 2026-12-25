@@ -841,15 +841,19 @@ pub fn streamPrepared(
     // Its frames, an error event's too, can quote the key.
     var transfer_buffer: [stream_transfer_buffer_bytes]u8 = undefined;
     defer std.crypto.secureZero(u8, &transfer_buffer);
-    const consumed = gemini_interactions_protocol.consume_stream(
+    const consumed = gemini_interactions_protocol.consume_stream_stoppable(
         alloc,
         response.reader(&transfer_buffer),
         request.data(),
         .{},
         request.events,
         request.cancel_flag,
+        request.stop_flag,
         watch.progress(),
-    ) catch |err| return gateway_client.resolveTransportFailure(&watch, http_request, &response, err, "sse_consume_error", request.trace_ctx);
+    ) catch |err| return gateway_client.resolveTransportFailureWithStop(&watch, http_request, &response, err, "sse_consume_error", request.trace_ctx, request.cancel_flag, request.stop_flag);
+    if (stream_provider.isStopped(request.cancel_flag, request.stop_flag)) {
+        gateway_client.shutdownConnection(http_request);
+    }
     return finishConsumedStream(alloc, consumed, watch.finish(), request.credential.secret());
 }
 

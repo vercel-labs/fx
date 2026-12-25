@@ -364,7 +364,7 @@ fn post(
     defer alloc.free(secret_list);
     const secrets = headers.secretsInto(secret_list, token);
     var result = consume(alloc, reader, request, watch.progress(), secrets) catch |err|
-        return client_mod.resolveTransportFailure(&watch, http, &response, err, "sse_consume_error", request.trace_ctx);
+        return client_mod.resolveTransportFailureWithStop(&watch, http, &response, err, "sse_consume_error", request.trace_ctx, request.cancel_flag, request.stop_flag);
     if (watch.finish()) |err| {
         result.deinit(alloc);
         return err;

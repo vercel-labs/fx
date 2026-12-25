@@ -463,6 +463,7 @@ pub fn Bindings(comptime App: type) type {
                 .withdraw_model_request = if (comptime @hasDecl(@TypeOf(agent.worker), "withdrawModelRequest")) agentWithdrawModelRequest else null,
                 .confirm_model_request = if (comptime @hasDecl(@TypeOf(agent.worker), "confirmModelRequest")) agentConfirmModelRequest else null,
                 .wait_for_handoff_mail = if (comptime @hasField(App, "child_handoffs") and @hasDecl(@TypeOf(agent.worker), "waitForJoinedMail")) agentWaitForHandoffMail else null,
+                .has_pending_child_work = agentHasPendingChildWork,
                 .append_runtime_context = agentAppendRuntimeContext,
                 .append_static_context = agentAppendStaticContext,
                 .snapshot_mcp_definition = agentSnapshotMcpDefinition,
@@ -1073,6 +1074,26 @@ pub fn Bindings(comptime App: type) type {
                 }
             }
             return if (waited) .delivered else .none;
+        }
+
+        fn agentHasPendingChildWork(ctx: *anyopaque) bool {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            if (comptime agents.hasAgentField(App, "session_persistence") and
+                @hasField(@FieldType(AppAgent, "session_persistence"), "subagent_host"))
+            {
+                if (agent.session_persistence.subagent_host) |host| {
+                    if (comptime @hasDecl(@TypeOf(agent.worker), "queuedPromptCount")) {
+                        if (host.hasPendingWork(&agent.worker)) return true;
+                    } else if (!host.quiet()) return true;
+                }
+            }
+            if (comptime @hasField(App, "child_handoffs")) {
+                if (app_agents_runtime.Runtime(App).handoffMailWaiting(appOf(agent), agent)) return true;
+            }
+            if (comptime @hasDecl(@TypeOf(agent.worker), "queuedPromptCount")) {
+                if (agent.worker.queuedPromptCount() > 0) return true;
+            }
+            return false;
         }
 
         fn agentAdmitModelRequest(ctx: *anyopaque, turn_id: u64) bool {

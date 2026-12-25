@@ -245,13 +245,12 @@ test "malformed tool call feedback names the tool, then asks for smaller calls" 
     );
 }
 
-// A reply that goes on as the next message: fx keeps the model's own part and
-// tells it in the same turn what was removed (`imitated_turn.zig`).
+// A reply that goes on as the next message: fx keeps the model's own part (or
+// discards and retries via `request_recovery` `.dropped` when empty or a local
+// tool call was dropped; `imitated_turn.zig`, `ImitatedTurn.tla`).
+const imitated_cause_text = "The model wrote a fake report";
 const imitated_message_note =
-    "Your last reply went on past its end with a message in the form fx uses for monitor events, subagent messages, and context updates. You wrote that message yourself: nobody sent it, and what it says did not happen. fx removed it and ran none of that reply's tool calls. " ++
-    "Go on from what really happened. If you only wait for an event, end your reply now: fx sends each real event as its own message.";
-const imitated_message_end =
-    "The model kept answering messages that nobody sent, so fx removed them and ended this reply. Nothing in them was run.";
+    "Last reply contained a fake report and was removed. Continue the task without writing fake reports. To quote a real report, put it in a code box.";
 
 // A reply cut off at its output limit: fx runs the calls the provider
 // finished, keeps text the reply wrote before any call, and tells the model in
@@ -8349,42 +8348,92 @@ fn retainCompletedResultInTurnArena(result: *runtime_gateway_step.StreamResult) 
 /// goes on with an imitated message ends where the stream found it, since only
 /// the stream knows where a text part starts, and no call in it runs. Returns
 /// whether it was cut.
+const OwnReplyOutcome = struct {
+    cut: bool,
+    dropped_local_tools: bool = false,
+};
+
+fn isCleanEofFinishReason(reason: ?types.ProviderFinishReason) bool {
+    return switch (reason orelse .provider_error) {
+        .stop, .length, .tool_calls, .other => true,
+        .provider_error, .content_filter => false,
+    };
+}
+
 fn keepOwnReply(
     arena: Allocator,
     provider: agent_stream_provider.Provider,
     source: model_provider.ProviderSelection,
     completed: *agent_stream_provider.Completed,
     stream: *const imitated_turn.Filter,
-) !bool {
-    const content = completed.completion.content orelse "";
-    const own = try imitated_turn.ownText(arena, if (stream.cut) content[0..@min(stream.cut_at, content.len)] else content);
+    streamed_text: []const u8,
+    stopped_before_finish: bool,
+    clean_eof: bool,
+) !OwnReplyOutcome {
+    const raw_content = completed.completion.content orelse "";
+    const use_streamed = stopped_before_finish or (stream.had_tool_flush and stream.seen >= raw_content.len);
+    const own: imitated_turn.Own = if (use_streamed)
+        .{ .text = streamed_text, .cut = stream.cut }
+    else blk: {
+        const slice = if (stream.cut) raw_content[0..@min(stream.cut_at, raw_content.len)] else raw_content;
+        break :blk try imitated_turn.ownTextWithEof(arena, slice, clean_eof);
+    };
     const cut = own.cut or stream.cut;
-    if (!cut and own.text.ptr == content.ptr) return false;
-    if (cut) {
-        completed.completion.tool_calls = &.{};
-        switch (completed.completion.finish_reason orelse .provider_error) {
-            .stop, .length, .tool_calls, .other => completed.completion.finish_reason = .stop,
-            .content_filter, .provider_error => {},
-        }
+    if (!cut and (own.text.ptr == raw_content.ptr or (use_streamed and std.mem.eql(u8, own.text, raw_content)))) {
+        return .{ .cut = false };
     }
-    const text = if (own.text.ptr == content.ptr) try arena.dupe(u8, own.text) else own.text;
-    try discardCompletionProse(arena, provider, source, completed);
+    var dropped_local_tools = false;
+    if (cut) {
+        if (completed.completion.tool_calls.len > 0) {
+            const filtered = try agent_stream_provider.filterKeptProviderToolCalls(arena, completed.completion.tool_calls, stopped_before_finish);
+            dropped_local_tools = filtered.dropped_local;
+            completed.completion.tool_calls = filtered.calls;
+        }
+        completed.completion.finish_reason = .stop;
+        completed.completion.finish_reason_raw = .{};
+        completed.completion.provider_failure_cause = null;
+        if (completed.ownership == .owned) {
+            if (completed.completion.provider_failure_detail) |detail| secret.zeroAndFree(arena, @constCast(detail));
+        }
+        completed.completion.provider_failure_detail = null;
+    }
+    const text = if (own.text.ptr == raw_content.ptr or use_streamed) try arena.dupe(u8, own.text) else own.text;
+    try discardCompletionReplay(arena, provider, source, completed, !cut, cut);
     completed.completion.content = text;
-    return cut;
+    return .{ .cut = cut, .dropped_local_tools = dropped_local_tools };
 }
 
-fn discardCompletionProse(
+fn projectReplayDroppingErrors(
+    arena: Allocator,
+    provider: agent_stream_provider.Provider,
+    replay: ?types.ProviderReplay,
+    calls: []const ToolCall,
+    include_text: bool,
+    include_reasoning: bool,
+) Allocator.Error!?types.ProviderReplay {
+    return provider.projectReplay(arena, replay, calls, include_text, include_reasoning) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => null,
+    };
+}
+
+fn discardCompletionReplay(
     arena: Allocator,
     provider: agent_stream_provider.Provider,
     source: model_provider.ProviderSelection,
     completed: *agent_stream_provider.Completed,
+    include_reasoning: bool,
+    drop_on_error: bool,
 ) !void {
     const prior = completed.completion;
     const replay: ?types.ProviderReplay = if (prior.provider_state_json) |parts|
         .{ .source = source, .parts_json = parts }
     else
         null;
-    const selected = try provider.projectReplay(arena, replay, prior.tool_calls, false, true);
+    const selected = if (drop_on_error)
+        try projectReplayDroppingErrors(arena, provider, replay, prior.tool_calls, false, include_reasoning)
+    else
+        try provider.projectReplay(arena, replay, prior.tool_calls, false, include_reasoning);
     if (completed.ownership == .owned) {
         if (prior.content) |content| arena.free(@constCast(content));
         if (prior.provider_state_json) |parts| {
@@ -8393,6 +8442,15 @@ fn discardCompletionProse(
     }
     completed.completion.content = null;
     completed.completion.provider_state_json = if (selected) |value| value.parts_json else null;
+}
+
+fn discardCompletionProse(
+    arena: Allocator,
+    provider: agent_stream_provider.Provider,
+    source: model_provider.ProviderSelection,
+    completed: *agent_stream_provider.Completed,
+) !void {
+    try discardCompletionReplay(arena, provider, source, completed, true, false);
 }
 
 /// A request that resumes the one a previous fx process left unfinished, as
@@ -9908,8 +9966,10 @@ fn replayForProviderReply(
     replay: ?types.ProviderReplay,
     reply: []const u8,
     provider_content: []const u8,
+    imitated: bool,
 ) !?types.ProviderReplay {
     if (std.mem.eql(u8, reply, provider_content)) return replay;
+    if (imitated) return projectReplayDroppingErrors(arena, deps.agent_stream_provider, replay, &.{}, false, false);
     return try deps.agent_stream_provider.projectReplay(arena, replay, &.{}, false, true);
 }
 
@@ -10053,6 +10113,8 @@ fn onRequiredVisionStreamToolStart(
 const ProviderEventContext = struct {
     saved_search_text_len: usize = 0,
     saved_running_search: bool = false,
+    saw_local_tool_start: bool = false,
+    stop_flag: *std.atomic.Value(bool),
     finalization: *TurnFinalizationGuard,
     job: *const QueuedPrompt,
     messages: []const ChatMessage,
@@ -10064,10 +10126,65 @@ const ProviderEventContext = struct {
     advertised_dynamic_tool_names: []const []const u8,
 };
 
+noinline fn discardAttemptStream(
+    deps: *const AgentRuntimeDeps,
+    finalization: *TurnFinalizationGuard,
+    job: QueuedPrompt,
+    within_turn_messages: []const ChatMessage,
+    stream_ctx: *runtime_assistant_stream.StreamChunkContext,
+    provider_events: *ProviderEventContext,
+    step_saved_running_search: *bool,
+) !void {
+    try stream_ctx.discardRepetitiveAttempt();
+    runtime_assistant_stream.endToolsPhase(stream_ctx);
+    provider_events.saved_search_text_len = 0;
+    if (comptime !build_options.libfx) {
+        if (step_saved_running_search.*) {
+            try discardRunningCalls(deps, finalization, job, within_turn_messages);
+            provider_events.saved_running_search = false;
+            step_saved_running_search.* = false;
+        }
+    }
+}
+
 /// A call the provider ran streamed its final result, so its row ends now,
 /// as it would when the reply ends. Until a row ends, the rows after it stay
 /// out of terminal history, and the reply often streams its whole answer
 /// after its searches. The step's end skips a row ended here.
+const DiscardedCutWait = enum { retry, steered_retry, yielded, switched, cancelled, budget_exhausted };
+
+noinline fn awaitDiscardedCutRetry(
+    request_recovery: *runtime_request_recovery.RequestRecovery,
+    step_cancel: *const StepCancel,
+    stream_ctx: *runtime_assistant_stream.StreamChunkContext,
+    cancel_flag: *const std.atomic.Value(bool),
+    route_model: []const u8,
+    requested_fast_mode: bool,
+    fast_mode: bool,
+) !DiscardedCutWait {
+    var delay_completed = true;
+    var steered_during_wait = false;
+    const resend_now = try request_recovery.failed(.{
+        .kind = .dropped,
+        .cause_text = imitated_cause_text,
+    }) != null;
+    if (!resend_now and !request_recovery.budgetExhausted()) {
+        var partial_empty: []const u8 = "";
+        const wait = try step_cancel.waitForResend(request_recovery, stream_ctx, &partial_empty, .{
+            .route_model = route_model,
+            .requested_fast_mode = requested_fast_mode,
+            .fast_mode = fast_mode,
+        });
+        if (wait == .yielded) return .yielded;
+        delay_completed = wait != .stopped and wait != .yield_cancelled;
+        steered_during_wait = wait == .steered_resend;
+    }
+    if (request_recovery.endedForSwitch()) return .switched;
+    if (cancel_flag.load(.seq_cst) or (!request_recovery.budgetExhausted() and !delay_completed)) return .cancelled;
+    if (request_recovery.budgetExhausted()) return .budget_exhausted;
+    return if (steered_during_wait) .steered_retry else .retry;
+}
+
 fn finishStreamedProviderCall(ctx: *ProviderEventContext, call: ToolCall) void {
     const stream = ctx.stream;
     const visible = stream.provisional_statuses.visibleId(call) != null;
@@ -10125,10 +10242,15 @@ fn onProviderEvent(raw: *anyopaque, event: agent_stream_provider.Event) void {
     const ctx: *ProviderEventContext = @ptrCast(@alignCast(raw));
     // The first output of a send clears any recovery status before it
     // reaches the screen (`tests/tla/recovery/Recovery.tla` StatusHonest).
-    if (event != .content_delta or event.content_delta.len > 0) ctx.recovery.responding();
+    if (event != .content_delta or event.content_delta.len > 0) {
+        if (!ctx.stream.own_reply.cut) ctx.recovery.responding();
+    }
     switch (event) {
         .content_delta => {},
-        .reasoning_delta, .reasoning_started => ctx.stream.own_reply.partEnded(),
+        .reasoning_delta, .reasoning_started => {
+            if (ctx.stream.own_reply.cut) return;
+            ctx.stream.own_reply.partEnded();
+        },
         .tool_input_delta, .tool_input_progress, .tool_started, .provider_tool_result => {
             if (ctx.stream.own_reply.cut) {
                 // Keep `.uncertain` provider-tool evidence even after hiding an
@@ -10144,14 +10266,19 @@ fn onProviderEvent(raw: *anyopaque, event: agent_stream_provider.Event) void {
         },
     }
     switch (event) {
-        .content_delta => |chunk| runtime_assistant_stream.onStreamContentChunk(ctx.stream, chunk),
+        .content_delta => |chunk| {
+            runtime_assistant_stream.onStreamContentChunk(ctx.stream, chunk);
+            if (ctx.stream.own_reply.cut) ctx.stop_flag.store(true, .seq_cst);
+        },
         .reasoning_delta => |chunk| runtime_assistant_stream.onStreamReasoningChunk(ctx.stream, chunk),
         .tool_input_delta => |chunk| runtime_assistant_stream.onStreamToolInputChunk(ctx.stream, chunk),
         .tool_input_progress => |progress| runtime_assistant_stream.onStreamToolInputProgress(ctx.stream, progress.id, progress.arguments),
         .tool_started => |tool| {
             if (tool.provider_executed) {
                 runtime_assistant_stream.noteProviderToolStart(ctx.stream, tool.name);
-                if (tool.id.len == 0) return;
+                if (tool.id.len == 0 or tool.name.len == 0) return;
+            } else if (!runtime_tool_presentation.streamStartMayHaveExecutedAtProvider(ctx.stream.hooks.tool_registry, tool.name)) {
+                ctx.saw_local_tool_start = true;
             }
             if (tool.early_request and !ctx.stream.hooks.early_tool_request_notices) return;
             if (ctx.required_vision)
@@ -14210,8 +14337,6 @@ fn processQueuedPromptLoop(
     // a cut starts the count again
     // (`tests/tla/agent_runtime/OutputLimit.tla` EveryCutGetsNote).
     var output_limit_cuts: usize = 0;
-    // Replies in a row that went on past their end with a message nobody sent.
-    var imitated_replies: usize = 0;
     // The text of replies cut before any tool call, which the reply that
     // finishes the answer completes.
     var continued_answer: ContinuedAnswer = .{};
@@ -14579,6 +14704,8 @@ fn processQueuedPromptLoop(
         var recovery_has_unexecuted_tool_start = false;
         var successful_recovery_strategy: ?resend_strategy.Strategy = null;
         var repetition_retry: RepetitionRetryState = .{};
+        var attempt_reply_cut = false;
+        var attempt_stopped_before_finish = false;
         // Whether any attempt in this step saved a streamed provider search as
         // `tool_running`, so a stream-guard discard clears it even across retries.
         var step_saved_running_search = false;
@@ -15600,7 +15727,9 @@ fn processQueuedPromptLoop(
             var request_started_ms = gateway_wait_started_ms;
             var gateway_delivery = runtime_gateway_step.DeliveryCertainty.init();
             var gateway_attempt_evidence: runtime_gateway_step.AttemptEvidence = .{};
+            var cut_stop_flag = std.atomic.Value(bool).init(false);
             var provider_events = ProviderEventContext{
+                .stop_flag = &cut_stop_flag,
                 .finalization = finalization,
                 .job = &job,
                 .messages = within_turn_suffix.items,
@@ -15653,6 +15782,7 @@ fn processQueuedPromptLoop(
                 .stage = request_recovery.stageSink(),
                 .admission = .{ .context = &provider_admission, .admit_fn = ProviderAdmission.admit },
                 .cancel_flag = config.cancel_flag,
+                .stop_flag = &cut_stop_flag,
                 .provider_attempt_owner = .agent,
                 .relaxed_repetition_limit = repetition_retry.relaxed,
             };
@@ -15675,7 +15805,13 @@ fn processQueuedPromptLoop(
                 // Skip flushing bytes held by `own_reply` when discarding the
                 // attempt for repetition or aggregate size (`discardRepetitiveAttempt`).
                 const is_stream_guard_err = if (streamed) |_| false else |err| err == error.GatewayStreamRepetition or err == error.GatewayStreamTooLarge;
-                if (!is_stream_guard_err) runtime_assistant_stream.finishStreamContent(&stream_ctx);
+                const clean_eof = if (streamed) |res|
+                    res == .completed and !gateway_attempt_evidence.stopped_before_finish and
+                        !config.cancel_flag.load(.seq_cst) and
+                        isCleanEofFinishReason(res.completed.completion.finish_reason)
+                else |_|
+                    false;
+                if (!is_stream_guard_err and !stream_ctx.own_reply.cut) runtime_assistant_stream.finishStreamContent(&stream_ctx, clean_eof);
                 stream_result = streamed catch |err| {
                     runtime_assistant_stream.pushTokenProgressUpdate(&stream_ctx, summary_accumulator.finishTokenRequestWithoutUsage(gateway_delivery.load() == .possibly_sent)) catch |progress_err| {
                         debug_trace.logf("agent", "token progress publication failed source=gateway_error err={s}", .{@errorName(progress_err)});
@@ -15825,16 +15961,7 @@ fn processQueuedPromptLoop(
                         if (provider_events.saved_running_search) step_saved_running_search = true;
                     }
                     if (stream_guard_abort) {
-                        try stream_ctx.discardRepetitiveAttempt();
-                        runtime_assistant_stream.endToolsPhase(&stream_ctx);
-                        provider_events.saved_search_text_len = 0;
-                        if (comptime !build_options.libfx) {
-                            if (step_saved_running_search) {
-                                try discardRunningCalls(deps, finalization, job, within_turn_suffix.items);
-                                provider_events.saved_running_search = false;
-                                step_saved_running_search = false;
-                            }
-                        }
+                        try discardAttemptStream(deps, finalization, job, within_turn_suffix.items, &stream_ctx, &provider_events, &step_saved_running_search);
                     }
                     if (stop_state.retained_candidate != null) {
                         try copyLatestStopPartial(
@@ -15993,7 +16120,9 @@ fn processQueuedPromptLoop(
                     return err;
                 };
                 stream_result_set = true;
-                noteSettledCall(deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(settledCallRecord(arena, model_request.credential.secret(), &job.provider, gateway_model, gateway_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history, stream_ctx.saw_provider_tool_start), &request_recovery));
+                if (stream_result == .failed) {
+                    noteSettledCall(deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(settledCallRecord(arena, model_request.credential.secret(), &job.provider, gateway_model, gateway_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history, stream_ctx.saw_provider_tool_start), &request_recovery));
+                }
                 const first_failure = streamFailure(stream_result);
                 const renews_on_replay = first_failure != null and first_failure.?.renews_credential_on_replay;
                 const auth_replay = auth_transition.decideAuthReplay(.{
@@ -16031,6 +16160,7 @@ fn processQueuedPromptLoop(
                         gateway_delivery = runtime_gateway_step.DeliveryCertainty.init();
                         gateway_delivery.gate = gate;
                         gateway_attempt_evidence = .{};
+                        cut_stop_flag.store(false, .seq_cst);
                         model_request.delivery = &gateway_delivery;
                         model_request.attempt_evidence = &gateway_attempt_evidence;
                         const replay_wait_started_ms = io_mod.milliTimestamp();
@@ -16051,15 +16181,56 @@ fn processQueuedPromptLoop(
             if (comptime !build_options.libfx) {
                 if (provider_events.saved_running_search) step_saved_running_search = true;
             }
+            attempt_reply_cut = false;
+            attempt_stopped_before_finish = gateway_attempt_evidence.stopped_before_finish;
             // A stream that returned without a stream-guard abort ends any active
             // repetition streak, relaxation, and ephemeral guidance before later
             // in-step retries (language mismatch, 413, overflow, 5xx, content filter).
             repetition_retry.reset();
+            var reply_dropped_local_tools = gateway_attempt_evidence.dropped_local_tool_calls;
             switch (stream_result) {
-                .completed => |*completed| stream_ctx.own_reply.cut = try keepOwnReply(arena, deps.agent_stream_provider, .{ .provider = job.provider, .model = gateway_model }, completed, &stream_ctx.own_reply),
+                .completed => |*completed| {
+                    const clean_eof = !attempt_stopped_before_finish and
+                        !config.cancel_flag.load(.seq_cst) and
+                        isCleanEofFinishReason(completed.completion.finish_reason);
+                    const own_outcome = try keepOwnReply(
+                        arena,
+                        deps.agent_stream_provider,
+                        .{ .provider = job.provider, .model = gateway_model },
+                        completed,
+                        &stream_ctx.own_reply,
+                        stream_ctx.raw_text.items,
+                        attempt_stopped_before_finish,
+                        clean_eof,
+                    );
+                    stream_ctx.own_reply.cut = own_outcome.cut;
+                    attempt_reply_cut = own_outcome.cut;
+                    if (own_outcome.dropped_local_tools) reply_dropped_local_tools = true;
+                    if (own_outcome.cut and provider_events.saw_local_tool_start) reply_dropped_local_tools = true;
+                },
                 .failed => {},
             }
-            if (stream_ctx.own_reply.cut) debug_trace.eventf("agent", "imitated_message_removed", step_ctx, "model={s} own_bytes={d}", .{ gateway_model, stream_ctx.raw_text.items.len });
+            if (stream_result == .completed and (gateway_attempt_evidence.stopped_by_cut or attempt_reply_cut)) {
+                if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
+                    if (attempt_stopped_before_finish) recordStoppedReply(deps, &job, &gateway_attempt_evidence);
+                    if (stream_result_set) {
+                        stream_result.deinit(arena);
+                        stream_result_set = false;
+                    }
+                    const interruption_source = try step_cancel.stopRequest(&request_recovery, &stream_ctx);
+                    switch (try step_cancel.end(interruption_source, .turn)) {
+                        .steered => {
+                            steering_joins_step = true;
+                            continue :agent_steps_loop;
+                        },
+                        .interrupted => return,
+                    }
+                }
+            }
+            if (stream_result == .completed) {
+                noteSettledCall(deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(settledCallRecord(arena, model_request.credential.secret(), &job.provider, gateway_model, gateway_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history, stream_ctx.saw_provider_tool_start), &request_recovery));
+            }
+            if (attempt_reply_cut) debug_trace.eventf("agent", "imitated_message_removed", step_ctx, "model={s} own_bytes={d}", .{ gateway_model, stream_ctx.raw_text.items.len });
             if (streamCompletionPtr(&stream_result)) |completion| {
                 if (job.agent_settings.ultrafast_mode) {
                     debug_trace.eventf("gateway", "ultrafast_served_tier", step_ctx, "requested=ultrafast served={s}", .{if (completion.service_tier) |tier| @tagName(tier) else "unconfirmed"});
@@ -16069,28 +16240,12 @@ fn processQueuedPromptLoop(
                     }
                 }
                 if (completion.token_pass_used_up) reply_notices.token_pass_used_up = true;
-                agent.observeUsage(completion.usage);
-                recordReply(deps, &job, &completion.receipt());
-                armCacheWarming(deps, .{
-                    .candidate = .{
-                        .gateway_with_direct_credential = job.provider == .gateway and
-                            job.credential_source != .host_managed and active_api_key.len > 0,
-                        .model = gateway_model,
-                        .prompt_caching = request_data.provider_options.prompt_caching,
-                        .reasoning = request_data.provider_options.reasoning != null,
-                        .model_has_efforts = request_capabilities.reasoning_efforts.len > 0,
-                    },
-                    .provider = deps.agent_stream_provider,
-                    .body = prepared_request_body,
-                    .session_id = lifecycle.scope.session_id,
-                    .agent_trace = lifecycle.agentTrace(),
-                    .trace_chat = config.trace_chat,
-                    .api_key = active_api_key,
-                    .credential_source = job.credential_source,
-                    .account_id = job.account_id,
-                    .gateway_team = job.gateway_team,
-                    .started_ms = request_started_ms,
-                });
+                if (attempt_stopped_before_finish) {
+                    recordStoppedReply(deps, &job, &gateway_attempt_evidence);
+                } else {
+                    agent.observeUsage(completion.usage);
+                    recordReply(deps, &job, &completion.receipt());
+                }
                 // The completion buffer is step-scoped, so no cross-step
                 // dedupe: each completion reports its serving provider once.
                 // The push_event callback takes ownership of the payload on
@@ -16130,14 +16285,23 @@ fn processQueuedPromptLoop(
             if (recovery_strategy == .reconcile_tool and
                 streamSucceeded(stream_result) and
                 (streamCompletion(stream_result).tool_calls.len > 0 or
-                    stream_ctx.saw_tool_start))
+                    stream_ctx.saw_tool_start or
+                    reply_dropped_local_tools))
             {
+                if (attempt_reply_cut) {
+                    try stream_ctx.provisional_statuses.finishImitatedStarts(deps, stream_ctx.alloc, arena, turn_id);
+                    try discardAttemptStream(deps, finalization, job, within_turn_suffix.items, &stream_ctx, &provider_events, &step_saved_running_search);
+                    if (stream_result_set) {
+                        stream_result.deinit(arena);
+                        stream_result_set = false;
+                    }
+                }
                 debug_trace.eventf(
                     "agent",
                     "uncertain_provider_tool_rejected",
                     step_ctx,
                     "tool_call_count={d} tool_choice=none",
-                    .{streamCompletion(stream_result).tool_calls.len},
+                    .{if (stream_result_set) streamCompletion(stream_result).tool_calls.len else 0},
                 );
                 try persistRecoveryCheckpoint(
                     deps,
@@ -16168,6 +16332,145 @@ fn processQueuedPromptLoop(
                     types.ModelFailureDiagnostic.init("UnexpectedToolCallDuringReconciliation"),
                 );
                 return;
+            }
+            if (attempt_reply_cut and streamSucceeded(stream_result)) {
+                const cut_comp = streamCompletion(stream_result);
+                const kept_text = if (stream_ctx.raw_text.items.len > 0) stream_ctx.raw_text.items else (cut_comp.content orelse "");
+                const has_kept_text = std.mem.trim(u8, kept_text, &std.ascii.whitespace).len > 0;
+                const has_kept_provider_tool = !attempt_stopped_before_finish and !reply_dropped_local_tools and
+                    cut_comp.tool_calls.len > 0 and types.allToolCallsProviderExecuted(cut_comp.tool_calls);
+                const has_kept_work = has_kept_text or has_kept_provider_tool;
+                const pending_child = if (!has_kept_work or reply_dropped_local_tools) blk: {
+                    awaitHandoffMail(deps, turn_id, step_ctx);
+                    break :blk if (deps.has_pending_child_work) |check| check(deps.ctx) else false;
+                } else false;
+                switch (imitated_turn.decide(has_kept_work, reply_dropped_local_tools, pending_child)) {
+                    .finish_clean => {
+                        try stream_ctx.accept_staged_response_language();
+                        try stream_ctx.provisional_statuses.finishImitatedStarts(deps, stream_ctx.alloc, arena, turn_id);
+                    },
+                    .wait_for_child => {
+                        try stream_ctx.provisional_statuses.finishImitatedStarts(deps, stream_ctx.alloc, arena, turn_id);
+                        if (reply_dropped_local_tools) {
+                            try stream_ctx.discardRepetitiveAttempt();
+                        } else {
+                            stream_ctx.drop_staged_response_language_candidate();
+                        }
+                        runtime_assistant_stream.endToolsPhase(&stream_ctx);
+                        stream_result.completed.completion.content = "";
+                        stream_result.completed.completion.tool_calls = &.{};
+                    },
+                    .retry_discarded => {
+                        // A completed response with only local tool calls dropped never ran them,
+                        // whereas a mid-stream cut or provider tool keeps `settledAttemptToolEvidence`.
+                        const cut_tool_evidence: resend_strategy.ToolEvidence = if (preserved_tool_evidence == .uncertain)
+                            .uncertain
+                        else if (!attempt_stopped_before_finish and reply_dropped_local_tools and
+                            !stream_ctx.saw_provider_tool_start and !types.hasProviderExecutedCall(cut_comp.tool_calls))
+                            .proven_unexecuted
+                        else
+                            settledAttemptToolEvidence(deps.tool_registry, preserved_tool_evidence, cut_comp, .interrupted, &stream_ctx);
+                        const next_strategy = resend_strategy.select(.possibly_sent, cut_tool_evidence);
+                        try stream_ctx.provisional_statuses.finishImitatedStarts(deps, stream_ctx.alloc, arena, turn_id);
+                        try discardAttemptStream(deps, finalization, job, within_turn_suffix.items, &stream_ctx, &provider_events, &step_saved_running_search);
+                        runtime_assistant_stream.pushTokenProgressUpdate(&stream_ctx, summary_accumulator.finishTokenRequestWithoutUsage(true)) catch |progress_err| {
+                            debug_trace.logf("agent", "token progress publication failed source=imitated_cut err={s}", .{@errorName(progress_err)});
+                        };
+                        if (stop_state.retained_candidate != null) {
+                            try copyLatestStopPartial(arena, stop_state, "");
+                        }
+                        if (stream_result_set) {
+                            stream_result.deinit(arena);
+                            stream_result_set = false;
+                        }
+                        try persistRecoveryCheckpoint(
+                            deps,
+                            finalization,
+                            job,
+                            within_turn_suffix.items,
+                            "",
+                            gateway_model,
+                            selected_fast_mode,
+                            attempt_fast_mode,
+                            request_recovery.attempt(),
+                            false,
+                            .network_interrupted,
+                            next_strategy,
+                            cut_tool_evidence,
+                            step_ctx,
+                            .keep,
+                        );
+                        switch (try awaitDiscardedCutRetry(&request_recovery, &step_cancel, &stream_ctx, config.cancel_flag, gateway_model, selected_fast_mode, attempt_fast_mode)) {
+                            .yielded => return error.TurnYielded,
+                            .switched => {
+                                try step_cancel.endTurnForSwitch(&request_recovery, &stream_ctx);
+                                return;
+                            },
+                            .cancelled => {
+                                const interruption_source = try step_cancel.stopRequest(&request_recovery, &stream_ctx);
+                                switch (try step_cancel.end(interruption_source, .turn)) {
+                                    .steered => {
+                                        steering_joins_step = true;
+                                        continue :agent_steps_loop;
+                                    },
+                                    .interrupted => return,
+                                }
+                            },
+                            .retry, .steered_retry => |outcome| {
+                                if (outcome == .retry) {
+                                    preserved_tool_evidence = cut_tool_evidence;
+                                    recovery_strategy = next_strategy;
+                                    recovery_cause = .network_interrupted;
+                                    if (resendFollowsUnexecutedCalls(recovery_strategy)) {
+                                        recovery_has_unexecuted_tool_start = true;
+                                    }
+                                    repetition_retry.guidance = imitated_message_note;
+                                }
+                                reset_stream_for_next_attempt = false;
+                                call_rows.beginAttempt(&request_recovery);
+                                continue :attempt;
+                            },
+                            .budget_exhausted => {
+                                if (request_recovery.attempt() > 1) {
+                                    try request_recovery.replaceStatus(.{
+                                        .kind = .terminal_provider_error,
+                                        .attempt = request_recovery.attempt(),
+                                        .cause = .network_interrupted,
+                                        .diagnostic = types.ModelFailureDiagnostic.init("ImitatedTurnRetryBudgetExhausted"),
+                                    });
+                                    _ = prompt_return.giveBack(job, step_cancel.answeredNothing(&stream_ctx), .failure);
+                                }
+                                try runtime_assistant_stream.flushAssistantStream(&stream_ctx);
+                                try showPendingReplyNotices(deps, &stream_ctx, &reply_notices);
+                                if (config.recovery_retry_budget_exhausted) |out| out.* = true;
+                                finish_trace.finish("retry_budget_exhausted");
+                                return error.ModelError;
+                            },
+                        }
+                    },
+                }
+            }
+            if (streamSucceeded(stream_result) and !attempt_stopped_before_finish) {
+                armCacheWarming(deps, .{
+                    .candidate = .{
+                        .gateway_with_direct_credential = job.provider == .gateway and
+                            job.credential_source != .host_managed and active_api_key.len > 0,
+                        .model = gateway_model,
+                        .prompt_caching = request_data.provider_options.prompt_caching,
+                        .reasoning = request_data.provider_options.reasoning != null,
+                        .model_has_efforts = request_capabilities.reasoning_efforts.len > 0,
+                    },
+                    .provider = deps.agent_stream_provider,
+                    .body = prepared_request_body,
+                    .session_id = lifecycle.scope.session_id,
+                    .agent_trace = lifecycle.agentTrace(),
+                    .trace_chat = config.trace_chat,
+                    .api_key = active_api_key,
+                    .credential_source = job.credential_source,
+                    .account_id = job.account_id,
+                    .gateway_team = job.gateway_team,
+                    .started_ms = request_started_ms,
+                });
             }
             if (streamFailure(stream_result)) |failure| {
                 if (try missingModelAdvice(arena, deps, failure, gateway_model)) |detail| stream_result.failed.detail = detail;
@@ -16271,12 +16574,16 @@ fn processQueuedPromptLoop(
             if (job.provider == .gateway or
                 response_failure == null or response_failure.?.kind != .unauthorized)
             {
+                const checkpoint_text = if (attempt_reply_cut)
+                    (response_completion.content orelse "")
+                else
+                    stream_ctx.interruption_source_or(response_completion.content orelse "");
                 try persistRecoveryCheckpoint(
                     deps,
                     finalization,
                     job,
                     within_turn_suffix.items,
-                    stream_ctx.interruption_source_or(response_completion.content orelse ""),
+                    checkpoint_text,
                     gateway_model,
                     selected_fast_mode,
                     attempt_fast_mode,
@@ -16295,7 +16602,10 @@ fn processQueuedPromptLoop(
                     request_recovery.responseRecord(response_failure == null),
                 );
             }
-            runtime_assistant_stream.pushTokenProgressUpdate(&stream_ctx, summary_accumulator.reconcileTokenRequest(response_completion.usage, response_completion.delivery_ambiguous)) catch |progress_err| {
+            runtime_assistant_stream.pushTokenProgressUpdate(&stream_ctx, if (attempt_stopped_before_finish)
+                summary_accumulator.finishTokenRequestWithoutUsage(true)
+            else
+                summary_accumulator.reconcileTokenRequest(response_completion.usage, response_completion.delivery_ambiguous)) catch |progress_err| {
                 debug_trace.logf("agent", "token progress publication failed source=gateway_usage err={s}", .{@errorName(progress_err)});
             };
             const gateway_wait_finished_ms = io_mod.milliTimestamp();
@@ -16720,7 +17030,8 @@ fn processQueuedPromptLoop(
 
             const attempt_disposition = settled_disposition;
             if (streamSucceeded(stream_result) and
-                attempt_disposition == .completed)
+                attempt_disposition == .completed and
+                !attempt_reply_cut)
             {
                 const candidate_language = response_language.evidence(response_language_candidate);
                 const language_decision = response_language.decide(.{
@@ -17408,7 +17719,7 @@ fn processQueuedPromptLoop(
             // Only a finish passes these; a completion never has them.
             .step_limited, .kept_failure => unreachable,
         }
-        const reply_imitated = stream_ctx.own_reply.cut;
+        const reply_imitated = attempt_reply_cut;
         if (successful_vision_mode == .required and completion.tool_calls.len == 0 and !reply_imitated) {
             try pushTerminalAutoRetryStatusIfNeeded(
                 &request_recovery,
@@ -17451,24 +17762,8 @@ fn processQueuedPromptLoop(
             }
         }
 
-        imitated_replies = if (reply_imitated) imitated_replies + 1 else 0;
         if (reply_imitated) {
             try stream_ctx.provisional_statuses.finishImitatedStarts(deps, stream_ctx.alloc, arena, turn_id);
-            const step_left = agent_steps.allowsStep(config.agent_step_limit, step + 1);
-            if (imitated_turn.decide(imitated_replies - 1, step_left) == .continue_turn) {
-                output_limit_cuts = 0;
-                if (std.mem.trim(u8, partial_assistant, " \t\r\n").len > 0) {
-                    try continued_answer.begin(arena, within_turn_suffix.items.len, partial_assistant);
-                    try within_turn_suffix.append(arena, .{
-                        .role = .assistant,
-                        .content = try arena.dupe(u8, partial_assistant),
-                        .provider_replay = try replayForProviderReply(deps, arena, provider_replay, partial_assistant, completion.content orelse ""),
-                    });
-                }
-                try within_turn_suffix.append(arena, .{ .role = .user, .content = imitated_message_note, .recovery_prompt = true });
-                continued_answer.noteEnd(within_turn_suffix.items.len);
-                continue :agent_steps_loop;
-            }
         }
 
         if (disposition == .completed and completion.tool_calls.len > 0) {
@@ -17761,9 +18056,10 @@ fn processQueuedPromptLoop(
         // Tool calls run in this step: an answer the model was continuing
         // ends here, and its text stays a reply of its own.
         if (completion.tool_calls.len > 0) continued_answer.endAtToolActivity("tool calls");
-        const terminal_provider_completion = isTerminalProviderExecutedCompletion(completion);
+        const terminal_provider_completion = isTerminalProviderExecutedCompletion(completion) or
+            (reply_imitated and completion.tool_calls.len > 0 and completion.finish_reason == .stop and types.allToolCallsProviderExecuted(completion.tool_calls));
         const terminal_split = split: {
-            if (!terminal_provider_completion or filtered_provider_calls.removed != 0) break :split null;
+            if (!terminal_provider_completion or filtered_provider_calls.removed != 0 or reply_imitated) break :split null;
             const split_replay = deps.agent_stream_provider.split_terminal_replay_fn orelse break :split null;
             const replay = provider_replay orelse break :split null;
             if (!std.mem.eql(u8, partial_assistant, completion.content.?)) break :split null;
@@ -17771,6 +18067,8 @@ fn processQueuedPromptLoop(
         };
         const final_provider_replay = if (terminal_split) |split|
             split.reply
+        else if (reply_imitated)
+            try projectReplayDroppingErrors(arena, deps.agent_stream_provider, provider_replay, &.{}, false, false)
         else if (terminal_provider_completion or filtered_provider_calls.removed > 0)
             try deps.agent_stream_provider.projectReplay(arena, provider_replay, &.{}, true, !terminal_provider_completion)
         else
@@ -17888,18 +18186,20 @@ fn processQueuedPromptLoop(
 
             // A reply cut at its output limit never ends the turn here: fx
             // asks the model to go on, or ends the turn above.
-            const empty_final: []const u8 = if (reply_imitated) imitated_message_end else "Done.";
+            const empty_final: []const u8 = if (reply_imitated) "" else "Done.";
             // A stalled reply keeps no stand-in text, so steering or a subagent's
             // report that continues the turn below never saves "Done." for it
             // (`tests/e2e/gateway-stream-lifecycle.test.ts` "an empty reply that
             // stops for another reason gives way to a subagent's report, with no
             // Done.").
-            const raw_final = if (has_content) answer else if (empty_other) "" else empty_final;
+            const raw_final = if (has_content) answer else if (empty_other or reply_imitated) "" else empty_final;
             const final_text = try runtime_assistant_stream.normalizeAssistantTextForDisplay(arena, raw_final);
             const rendered = if (final_text.len > 0) final_text else empty_final;
             const history_text = try arena.dupe(u8, raw_final);
             const history_replay = if (has_content)
-                try replayForProviderReply(deps, arena, final_provider_replay, history_text, completion.content orelse "")
+                try replayForProviderReply(deps, arena, final_provider_replay, history_text, completion.content orelse "", reply_imitated)
+            else if (reply_imitated)
+                try projectReplayDroppingErrors(arena, deps.agent_stream_provider, final_provider_replay, &.{}, false, false)
             else
                 try deps.agent_stream_provider.projectReplay(arena, final_provider_replay, &.{}, false, true);
             if (try settleSteeringAfterReply(deps, arena, &within_turn_suffix, finalization, turn_id, config.cancel_flag, history_text, history_replay, agent_steps.allowsStep(config.agent_step_limit, step + 1))) {
@@ -17915,7 +18215,7 @@ fn processQueuedPromptLoop(
             {
                 // A stalled empty reply never reaches Stop: it nudges or fails below. The hooks are not asked,
                 // and marking the reply done gives the steering boundary the value a turn without hooks gets.
-                if (agent_steps.allowsStep(config.agent_step_limit, step + 1) and !empty_other)
+                if (agent_steps.allowsStep(config.agent_step_limit, step + 1) and !empty_other and !(reply_imitated and !has_content))
                     user_stop_message = user_hooks.stop(arena, rendered, stop_state.user_stop_continuations);
                 if (user_stop_message == null) stop_state.user_stop_done = true;
             }
@@ -17971,8 +18271,8 @@ fn processQueuedPromptLoop(
                 return;
             }
 
-            if (stopGateClosed(lifecycle, stop_state, &user_hooks)) {
-                if (!has_content) {
+            if (stopGateClosed(lifecycle, stop_state, &user_hooks) or (reply_imitated and !has_content)) {
+                if (!has_content and rendered.len > 0) {
                     try deps.push_text(deps.ctx, .{ .saved_reply = rendered });
                 }
                 try endReply(deps);
@@ -18553,6 +18853,8 @@ fn processQueuedPromptLoop(
             effective_tool_calls,
             if (terminal_split) |split|
                 split.step
+            else if (reply_imitated)
+                try projectReplayDroppingErrors(arena, deps.agent_stream_provider, provider_replay, effective_tool_calls, false, false)
             else if (terminal_provider_completion or filtered_provider_calls.removed > 0)
                 try deps.agent_stream_provider.projectReplay(arena, provider_replay, effective_tool_calls, !terminal_provider_completion, true)
             else
@@ -20958,12 +21260,12 @@ fn processQueuedPromptLoop(
         const terminal_reply: ?[]const u8 = if (!terminal_provider_completion)
             null
         else
-            try arena.dupe(u8, if (std.mem.trim(u8, partial_assistant, " \t\r\n").len > 0) partial_assistant else completion.content.?);
+            try arena.dupe(u8, if (std.mem.trim(u8, partial_assistant, " \t\r\n").len > 0) partial_assistant else completion.content orelse "");
         const terminal_history = if (terminal_split) |split| terminal_reply.?[split.reply_start..] else terminal_reply;
         const terminal_replay = if (terminal_split != null)
             final_provider_replay
         else if (terminal_reply) |reply|
-            try replayForProviderReply(deps, arena, final_provider_replay, reply, completion.content.?)
+            try replayForProviderReply(deps, arena, final_provider_replay, reply, completion.content orelse "", reply_imitated)
         else
             null;
         const retry_limit = runtime_tool_admission.finishRetryBatches(
@@ -21085,7 +21387,7 @@ fn processQueuedPromptLoop(
             // after any reply.
             runtime_assistant_stream.endToolsPhase(&stream_ctx);
             const final_text = try runtime_assistant_stream.normalizeAssistantTextForDisplay(arena, raw_final);
-            const rendered = if (final_text.len > 0) final_text else "Done.";
+            const rendered = if (final_text.len > 0) final_text else if (reply_imitated) "" else "Done.";
             if (try settleSteeringAfterReply(deps, arena, &within_turn_suffix, finalization, turn_id, config.cancel_flag, terminal_history.?, terminal_replay, agent_steps.allowsStep(config.agent_step_limit, step + 1))) {
                 try endReply(deps);
                 continue;
@@ -21097,7 +21399,7 @@ fn processQueuedPromptLoop(
             if (!(lifecycle.view.hasStop() and !stop_state.dispatched) and
                 user_hooks.stopPending(stop_state.user_stop_continuations, stop_state.user_stop_done))
             {
-                if (agent_steps.allowsStep(config.agent_step_limit, step + 1))
+                if (agent_steps.allowsStep(config.agent_step_limit, step + 1) and !(reply_imitated and final_text.len == 0))
                     user_stop_message = user_hooks.stop(arena, rendered, stop_state.user_stop_continuations);
                 if (user_stop_message == null) stop_state.user_stop_done = true;
             }
@@ -21113,7 +21415,7 @@ fn processQueuedPromptLoop(
                 }
             }
 
-            if (stopGateClosed(lifecycle, stop_state, &user_hooks)) {
+            if (stopGateClosed(lifecycle, stop_state, &user_hooks) or (reply_imitated and final_text.len == 0)) {
                 try endReply(deps);
 
                 const history_text = terminal_history.?;
@@ -21121,7 +21423,7 @@ fn processQueuedPromptLoop(
                 persisted_text.history = history_text;
                 stop_state.terminal_materializing =
                     stop_state.retained_candidate != null;
-                try persistFinalReplyCheckpoint(
+                if (final_text.len > 0) try persistFinalReplyCheckpoint(
                     deps,
                     finalization,
                     job,

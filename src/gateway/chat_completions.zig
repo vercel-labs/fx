@@ -253,7 +253,7 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: streams.ModelRequest) !st
 pub fn consume(alloc: Allocator, reader: *std.Io.Reader, request: streams.ModelRequest, progress: ?sse.Progress, _: []const []const u8) !streams.Result {
     var limits: codec.Limits = .{};
     if (request.content_capture_limit) |limit| limits.content_bytes = @min(limit, limits.content_bytes);
-    return codec.consume_stream(alloc, reader, request.data(), limits, request.events, request.cancel_flag, progress);
+    return codec.consume_stream_stoppable(alloc, reader, request.data(), limits, request.events, request.cancel_flag, request.stop_flag, progress);
 }
 
 /// The same for an Anthropic Messages reply. Its failures do carry detail:
@@ -263,7 +263,7 @@ pub fn consume(alloc: Allocator, reader: *std.Io.Reader, request: streams.ModelR
 fn consume_messages(alloc: Allocator, reader: *std.Io.Reader, request: streams.ModelRequest, progress: ?sse.Progress, _: []const []const u8) !streams.Result {
     var limits: anthropic_messages.Limits = .{};
     if (request.content_capture_limit) |limit| limits.content_bytes = @min(limit, limits.content_bytes);
-    return anthropic_messages.consume_stream(alloc, reader, request.data(), limits, request.events, request.cancel_flag, progress);
+    return anthropic_messages.consume_stream_stoppable(alloc, reader, request.data(), limits, request.events, request.cancel_flag, request.stop_flag, progress);
 }
 
 /// The returned entry borrows its strings and lists no effort levels;

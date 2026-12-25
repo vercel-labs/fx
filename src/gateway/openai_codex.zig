@@ -376,7 +376,7 @@ pub fn streamPrepared(
     var transfer_buffer: [transfer_buffer_bytes]u8 = undefined;
     defer std.crypto.secureZero(u8, &transfer_buffer);
     var result = completeFromStream(alloc, request, response.reader(&transfer_buffer), watch.progress()) catch |err|
-        return gateway_client.resolveTransportFailure(&watch, http_request, &response, err, "sse_consume_error", request.trace_ctx);
+        return gateway_client.resolveTransportFailureWithStop(&watch, http_request, &response, err, "sse_consume_error", request.trace_ctx, request.cancel_flag, request.stop_flag);
     if (watch.finish()) |err| {
         result.deinit(alloc);
         return err;
@@ -407,6 +407,7 @@ pub fn completeFromStream(
             .on_tool_input_progress = stream_provider.EventSink.onToolInputProgress,
         },
         request.cancel_flag,
+        request.stop_flag,
         request.content_capture_limit,
         .{},
         progress,
@@ -457,6 +458,7 @@ fn consumeSse(
             .on_tool_input = on_tool_input_chunk,
         },
         cancel_flag,
+        null,
         content_capture_limit,
         limits,
         progress,
@@ -470,6 +472,7 @@ fn consumeSseCallbacks(
     reader: *std.Io.Reader,
     callbacks: responses_protocol.StreamCallbacks,
     cancel_flag: *std.atomic.Value(bool),
+    stop_flag: ?*const std.atomic.Value(bool),
     content_capture_limit: ?usize,
     limits: CodexLimits,
     progress: ?sse_stream.Progress,
@@ -480,7 +483,8 @@ fn consumeSseCallbacks(
     var reducer = try responses_protocol.Reducer.init(alloc, conversation);
     defer reducer.deinit(alloc);
     reducer.secrets = secrets;
-    var sse: sse_stream.Reader = .{ .max_event_bytes = max_sse_line_bytes, .progress = progress };
+    reducer.stop_flag = stop_flag;
+    var sse: sse_stream.Reader = .{ .max_event_bytes = max_sse_line_bytes, .progress = progress, .stop_flag = stop_flag };
     defer sse.deinit(alloc);
     const stream_limits = responses_protocol.StreamLimits{
         .aggregate_bytes = limits.aggregate_bytes,
