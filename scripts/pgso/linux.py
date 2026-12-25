@@ -569,6 +569,16 @@ def unnamed_function_sections(link_map: str, obj: pathlib.Path) -> list[str]:
 _CRT1_ADDRSIG_WARNING = re.compile(
     r".*warning: .*/crt1\.o: --icf=safe conservatively ignores SHT_LLVM_ADDRSIG \[index \d+\] with sh_link=0.*"
 )
+# With `-z noseparate-code`, lld advances the file offset across `.tbss` to
+# satisfy its alignment (16 bytes for `fx`), while TLS `SHT_NOBITS` does not
+# advance the next non-TLS section's virtual address. When `.got` starts the
+# RELRO `PT_LOAD` with a smaller alignment (8 bytes), its offset modulo
+# `max-page-size` can fall below the post-`.tbss` offset and wrap by a full
+# page (64 KiB on AArch64, 4 KiB on x86_64). Aligning `.got` to at least
+# `.tbss`'s alignment avoids the wrap without altering `.text`, segment flags,
+# RELRO, or `max-page-size`. In lld, `ALIGNOF(.tbss)` evaluates to 0 when
+# `.tbss` is absent.
+_GOT_ALIGN_SCRIPT = "OVERWRITE_SECTIONS { .got : ALIGN(MAX(8, ALIGNOF(.tbss))) { *(.got) } }\n"
 
 
 def check_candidate_link_stderr(stderr: str) -> None:
@@ -648,6 +658,8 @@ def _link_ordered_candidate(toolchain: Toolchain, paths: PipelinePaths) -> None:
     ordered, helpers = append_outlined_helpers(ordered, functions, paths.profile_use_ir, seen)
     order_file = paths.logs / "candidate-order.txt"
     write_text(order_file, "".join(f"{name}\n" for name in ordered), "candidate order")
+    align_script = paths.logs / "candidate-got-align.ld"
+    write_text(align_script, _GOT_ALIGN_SCRIPT, "candidate GOT alignment script")
 
     link_map = paths.logs / "candidate-link.map"
     argv = relink_argv(
@@ -658,6 +670,7 @@ def _link_ordered_candidate(toolchain: Toolchain, paths: PipelinePaths) -> None:
         flags=(
             f"--symbol-ordering-file={order_file}",
             "--icf=safe",
+            f"--script={align_script}",
             f"-Map={link_map}",
             # lld warns about every ordered symbol it removed; the map check
             # below accounts for each one instead.

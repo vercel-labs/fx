@@ -2554,3 +2554,45 @@ export function lastComposerLine(pane: string): string | undefined {
     .filter((line) => line.startsWith("┃"));
   return barLines.at(-1);
 }
+
+const NON_REPEATING_PAD = "abcdefghijklmnopqrstuvwxyz0123456789".repeat(7);
+
+// Base-20 lowercase letters ('g'..'z') avoid digits, hex, and punctuation so
+// compaction fact verifiers and URL/Markdown assertions treat tags as prose.
+function nonRepeatingTag(n: number): string {
+  let v = n >>> 0;
+  let out = "";
+  for (let k = 0; k < 7; k++) {
+    out = String.fromCharCode(103 + (v % 20)) + out;
+    v = Math.floor(v / 20);
+  }
+  return out;
+}
+
+/**
+ * Deterministic, non-repeating ASCII filler of exact byte length `bytes` for
+ * fake-gateway fixtures that need large output without tripping the streaming
+ * repetition breaker.
+ */
+export function nonRepeatingText(bytes: number, seed = 0, unit = ""): string {
+  if (bytes <= 0) return "";
+  const body = unit ? unit.repeat(Math.max(1, Math.floor(240 / unit.length))) : NON_REPEATING_PAD;
+  const suffix = unit.endsWith("\n") ? "\n" : unit.endsWith(" ") ? " " : "";
+  const parts: string[] = [];
+  let remaining = bytes;
+  for (let i = 0; remaining > 0; i++) {
+    const tag = `${nonRepeatingTag(seed + i)}${suffix}`;
+    const block = `${body}${tag}`;
+    if (remaining >= block.length) {
+      parts.push(block);
+      remaining -= block.length;
+    } else if (suffix === "\n") {
+      parts.push(block.slice(0, remaining - 1) + "\n");
+      break;
+    } else {
+      parts.push(block.slice(0, remaining));
+      break;
+    }
+  }
+  return parts.join("");
+}
