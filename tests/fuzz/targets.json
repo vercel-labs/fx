@@ -1775,6 +1775,12 @@
       "module": "fx",
       "test": "pty_partial_write_outcome: writeNonblocking stops on WouldBlock with exact prefix and bounds calls on fuzzed input",
       "iterations": 200000
+    },
+    {
+      "name": "terminal_checkpoint_restore",
+      "module": "fx",
+      "test": "terminal checkpoint restore and replay stay bounded on fuzzed bytes",
+      "iterations": 100000
     }
   ]
 }
