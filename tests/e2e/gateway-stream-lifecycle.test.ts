@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { processAlive as isProcessAlive } from "./process-alive";
 import { parseToolResultJson } from "./tool-result-json";
 import { createServer, type AddressInfo, type Socket } from "node:net";
@@ -15,6 +16,7 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  statSync,
   symlinkSync,
   truncateSync,
   watch,
@@ -74,6 +76,7 @@ import {
   fakeGatewayToolCall,
   hasEmptyComposer,
   heldFakeGatewayFinalText,
+  nonRepeatingText,
   paneExitMatches,
   startDynamicFakeGateway,
   TITLE_GENERATION_MARKER,
@@ -4540,6 +4543,315 @@ describe("gateway stream lifecycle", () => {
       rmSync(root.root, { recursive: true, force: true });
     }
   });
+
+  const WRITE_PREPARATION_LIMIT_BYTES = 4 * 1024 * 1024;
+  // Large enough that auto-compaction does not hide the replayed tool-call input on req 2.
+  const OVERSIZED_REPLAY_CONTEXT_WINDOW = 10_000_000;
+  const MAX_REPLAY_PLACEHOLDER_BYTES = 1_024;
+  const MAX_BOUNDED_REPLAY_BYTES = 256 * 1024;
+
+  function chunkedWriteToolCallEvents(
+    id: string,
+    path: string,
+    content: string,
+  ): Array<Record<string, unknown>> {
+    const argumentsJson = JSON.stringify({ path, content });
+    const chunkBytes = 32 * 1024;
+    const events: Array<Record<string, unknown>> = [
+      { type: "tool-input-start", id, toolName: "write_file" },
+    ];
+    for (let offset = 0; offset < argumentsJson.length; offset += chunkBytes) {
+      events.push({
+        type: "tool-input-delta",
+        id,
+        delta: argumentsJson.slice(offset, offset + chunkBytes),
+      });
+    }
+    events.push({ type: "tool-input-end", id });
+    events.push({ type: "tool-call", toolCallId: id, toolName: "write_file" });
+    return events;
+  }
+
+  test("rejected oversized write_file call replays a bounded placeholder across follow-up and resume while preserving sibling arguments", async () => {
+    const root = createFixtureRoot("oversized-write-replay");
+    const tracePath = join(root.root, "trace.log");
+    writeFileSync(join(root.workspace, "note.txt"), "SIBLING_NOTE_CONTENT\n");
+    const content = nonRepeatingText(WRITE_PREPARATION_LIMIT_BYTES + 1, 2);
+    const middleSlice = content.slice(2 * 1024 * 1024, 2 * 1024 * 1024 + 256);
+    const responses = [
+      fakeGatewaySse([
+        ...chunkedWriteToolCallEvents("oversized_write", "oversized.txt", content),
+        {
+          type: "tool-call",
+          toolCallId: "sibling_read",
+          toolName: "read_file",
+          input: { path: "note.txt" },
+        },
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]),
+      fakeGatewayFinalText("Rejected the oversized write and read note.txt."),
+      fakeGatewayFinalText("Resumed with bounded history."),
+    ];
+    const gateway = startDynamicFakeGateway(
+      () => responses.shift() ?? new Response("unexpected request", { status: 500 }),
+      {
+        classifierDecision: "clear",
+        models: [
+          {
+            id: MODEL,
+            type: "language",
+            tags: ["tool-use"],
+            context_window: OVERSIZED_REPLAY_CONTEXT_WINDOW,
+            max_tokens: 8192,
+          },
+        ],
+      },
+    );
+    try {
+      const first = await runFx(
+        ["ask", "--json", "--auto", "Write oversized.txt and read note.txt."],
+        {
+          cwd: root.workspace,
+          env: fixtureEnv(root, gateway, tracePath),
+          timeoutMs: 30_000,
+        },
+      );
+      expect(first.code, first.stderr).toBe(0);
+      const firstJson = parseAskJson(first.stdout);
+      expect(firstJson.exit_code).toBe(0);
+      expect(firstJson.final_output).toBe("Rejected the oversized write and read note.txt.");
+      expect(existsSync(join(root.workspace, "oversized.txt"))).toBe(false);
+      const toolCalls = withoutCallDetails(firstJson.tool_calls);
+      expect(toolCalls).toHaveLength(2);
+      expect(toolCalls).toContainEqual({ name: "write_file", status: "error" });
+      expect(toolCalls).toContainEqual({ name: "read_file", status: "success" });
+      expect(gateway.requests).toHaveLength(2);
+
+      const resumed = await runFx(
+        [
+          "ask",
+          "--json",
+          "--auto",
+          "--resume",
+          firstJson.session_id,
+          "Continue after reviewing the note.",
+        ],
+        {
+          cwd: root.workspace,
+          env: fixtureEnv(root, gateway, join(root.root, "resume.log")),
+          timeoutMs: 30_000,
+        },
+      );
+      expect(resumed.code, resumed.stderr).toBe(0);
+      const resumedJson = parseAskJson(resumed.stdout);
+      expect(resumedJson.exit_code).toBe(0);
+      expect(resumedJson.final_output).toBe("Resumed with bounded history.");
+      expect(resumedJson.tool_calls).toEqual([]);
+      expect(gateway.requests).toHaveLength(3);
+
+      for (const [label, request] of [
+        ["follow-up request", gateway.requests[1]!],
+        ["resume request", gateway.requests[2]!],
+      ] as const) {
+        const parts = parseGatewayRequest(request.body).prompt.flatMap((message) =>
+          Array.isArray(message.content) ? message.content : []
+        ) as Array<Record<string, unknown>>;
+        const oversizedCall = parts.find(
+          (part) => part.type === "tool-call" && part.toolCallId === "oversized_write",
+        );
+        expect(oversizedCall, `${label}: missing oversized_write tool-call`).toBeDefined();
+        expect(oversizedCall!.toolName, label).toBe("write_file");
+        const input = oversizedCall!.input;
+        expect(
+          typeof input === "object" && input !== null && !Array.isArray(input),
+          `${label}: oversized_write input must be a JSON object`,
+        ).toBe(true);
+        const serializedInput = JSON.stringify(input);
+        expect(() => JSON.parse(serializedInput), label).not.toThrow();
+        expect(
+          Buffer.byteLength(serializedInput),
+          `${label}: oversized_write input bytes`,
+        ).toBeLessThanOrEqual(MAX_REPLAY_PLACEHOLDER_BYTES);
+        expect(
+          Buffer.byteLength(request.body),
+          `${label}: request body bytes`,
+        ).toBeLessThan(MAX_BOUNDED_REPLAY_BYTES);
+        expect(request.body, `${label}: body leaked oversized payload`).not.toContain(middleSlice);
+        expect(parts, label).toContainEqual(
+          expect.objectContaining({
+            type: "tool-result",
+            toolCallId: "oversized_write",
+            toolName: "write_file",
+            output: expect.objectContaining({
+              type: "error-text",
+              value: expect.stringMatching(/4 MiB|exceeds|limit|too large|oversized/i),
+            }),
+          }),
+        );
+        expect(parts, label).toContainEqual({
+          type: "tool-call",
+          toolCallId: "sibling_read",
+          toolName: "read_file",
+          input: { path: "note.txt" },
+        });
+        expect(parts, label).toContainEqual(
+          expect.objectContaining({
+            type: "tool-result",
+            toolCallId: "sibling_read",
+            toolName: "read_file",
+            output: expect.objectContaining({
+              type: "text",
+              value: expect.stringContaining("SIBLING_NOTE_CONTENT"),
+            }),
+          }),
+        );
+      }
+
+      const dir = sessionDir(root.home, firstJson.session_id);
+      const logBytes = statSync(join(dir, "log.jsonl")).size;
+      const blobsDir = join(dir, "blobs");
+      const blobSizes = existsSync(blobsDir)
+        ? readdirSync(blobsDir)
+            .map((name) => `${name.slice(0, 12)}=${statSync(join(blobsDir, name)).size}`)
+            .sort()
+        : [];
+      const saved = savedText(root.home, firstJson.session_id);
+      const savedBytes = Buffer.byteLength(saved);
+      expect(logBytes, `log.jsonl=${logBytes}B`).toBeLessThan(MAX_BOUNDED_REPLAY_BYTES);
+      expect(
+        savedBytes,
+        `saved session=${savedBytes}B log=${logBytes}B blobs=[${blobSizes.join(", ")}]`,
+      ).toBeLessThan(MAX_BOUNDED_REPLAY_BYTES);
+      expect(saved).not.toContain(middleSlice);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("at-cap write_file call executes and replays exact arguments across follow-up and resume", async () => {
+    const root = createFixtureRoot("at-cap-write-replay");
+    const tracePath = join(root.root, "trace.log");
+    writeFileSync(join(root.workspace, "note.txt"), "SIBLING_NOTE_CONTENT\n");
+    const content = nonRepeatingText(WRITE_PREPARATION_LIMIT_BYTES, 1);
+    const expectedHash = createHash("sha256").update(content).digest("hex");
+    const responses = [
+      fakeGatewaySse([
+        ...chunkedWriteToolCallEvents("maximum_write", "maximum.txt", content),
+        {
+          type: "tool-call",
+          toolCallId: "sibling_read",
+          toolName: "read_file",
+          input: { path: "note.txt" },
+        },
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]),
+      fakeGatewayFinalText("Wrote maximum.txt and read note.txt."),
+      fakeGatewayFinalText("Resumed with exact history."),
+    ];
+    const gateway = startDynamicFakeGateway(
+      () => responses.shift() ?? new Response("unexpected request", { status: 500 }),
+      {
+        classifierDecision: "clear",
+        models: [
+          {
+            id: MODEL,
+            type: "language",
+            tags: ["tool-use"],
+            context_window: OVERSIZED_REPLAY_CONTEXT_WINDOW,
+            max_tokens: 8192,
+          },
+        ],
+      },
+    );
+    try {
+      const first = await runFx(
+        ["ask", "--json", "--auto", "Write maximum.txt and read note.txt."],
+        {
+          cwd: root.workspace,
+          env: fixtureEnv(root, gateway, tracePath),
+          timeoutMs: 30_000,
+        },
+      );
+      expect(first.code, first.stderr).toBe(0);
+      const firstJson = parseAskJson(first.stdout);
+      expect(firstJson.exit_code).toBe(0);
+      expect(firstJson.final_output).toBe("Wrote maximum.txt and read note.txt.");
+      const target = join(root.workspace, "maximum.txt");
+      expect(existsSync(target)).toBe(true);
+      expect(statSync(target).size).toBe(WRITE_PREPARATION_LIMIT_BYTES);
+      expect(createHash("sha256").update(readFileSync(target)).digest("hex")).toBe(expectedHash);
+      const toolCalls = withoutCallDetails(firstJson.tool_calls);
+      expect(toolCalls).toHaveLength(2);
+      expect(toolCalls).toContainEqual({ name: "write_file", status: "success" });
+      expect(toolCalls).toContainEqual({ name: "read_file", status: "success" });
+      expect(gateway.requests).toHaveLength(2);
+
+      const resumed = await runFx(
+        [
+          "ask",
+          "--json",
+          "--auto",
+          "--resume",
+          firstJson.session_id,
+          "Continue after reviewing the note.",
+        ],
+        {
+          cwd: root.workspace,
+          env: fixtureEnv(root, gateway, join(root.root, "resume.log")),
+          timeoutMs: 30_000,
+        },
+      );
+      expect(resumed.code, resumed.stderr).toBe(0);
+      const resumedJson = parseAskJson(resumed.stdout);
+      expect(resumedJson.exit_code).toBe(0);
+      expect(resumedJson.final_output).toBe("Resumed with exact history.");
+      expect(resumedJson.tool_calls).toEqual([]);
+      expect(gateway.requests).toHaveLength(3);
+
+      for (const [label, request] of [
+        ["follow-up request", gateway.requests[1]!],
+        ["resume request", gateway.requests[2]!],
+      ] as const) {
+        const parts = parseGatewayRequest(request.body).prompt.flatMap((message) =>
+          Array.isArray(message.content) ? message.content : []
+        ) as Array<Record<string, unknown>>;
+        const writeCall = parts.find(
+          (part) => part.type === "tool-call" && part.toolCallId === "maximum_write",
+        );
+        expect(writeCall, `${label}: missing maximum_write tool-call`).toBeDefined();
+        expect(writeCall!.toolName, label).toBe("write_file");
+        const input = writeCall!.input as Record<string, unknown>;
+        expect(Object.keys(input).sort(), label).toEqual(["content", "path"]);
+        expect(input.path, label).toBe("maximum.txt");
+        expect(typeof input.content, label).toBe("string");
+        expect(Buffer.byteLength(input.content as string), label).toBe(WRITE_PREPARATION_LIMIT_BYTES);
+        expect(createHash("sha256").update(input.content as string).digest("hex"), label).toBe(
+          expectedHash,
+        );
+        expect(parts, label).toContainEqual(
+          expect.objectContaining({
+            type: "tool-result",
+            toolCallId: "maximum_write",
+            toolName: "write_file",
+            output: expect.objectContaining({
+              type: "text",
+              value: expect.stringContaining("wrote maximum.txt"),
+            }),
+          }),
+        );
+        expect(parts, label).toContainEqual({
+          type: "tool-call",
+          toolCallId: "sibling_read",
+          toolName: "read_file",
+          input: { path: "note.txt" },
+        });
+      }
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 60_000);
 
   test("default ask stops a consecutive malformed argument loop", async () => {
     const root = createFixtureRoot("repeated-malformed-arguments");
@@ -14642,22 +14954,27 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       }
       // After a restart the turn starts with both, idle, each with its
       // purpose: the first line of its instructions, or else of its task.
+      // Both started in one parallel step, so either creation order is valid;
+      // the team note, status output, and new-child handoff must agree on it.
       const opening = promptText(secondRun[0]!);
+      const purposes = {
+        builder: "You build the parser fix for issue 12.",
+        reviewer: "Review src/stats.js and report every bug.",
+      } as const;
+      const order: ReadonlyArray<keyof typeof purposes> =
+        statusText?.startsWith("reviewer:") ? ["reviewer", "builder"] : ["builder", "reviewer"];
       expect(opening).toContain([
         teamHead,
-        "- builder: idle, last work completed. For: You build the parser fix for issue 12.",
-        "- reviewer: idle, last work completed. For: Review src/stats.js and report every bug.",
+        ...order.map((name) => `- ${name}: idle, last work completed. For: ${purposes[name]}`),
       ].join("\n"));
       expect(opening).toContain("ask the user");
       expect(opening).not.toContain("Do not close one only to shorten this list.");
-      expect(statusText).toBe([
-        "builder: idle, last work completed, reports final. For: You build the parser fix for issue 12.",
-        "reviewer: idle, last work completed, reports final. For: Review src/stats.js and report every bug.",
-      ].join("\n"));
+      expect(statusText).toBe(
+        order.map((name) => `${name}: idle, last work completed, reports final. For: ${purposes[name]}`).join("\n"),
+      );
       expect(fixerText).toContain([
         "fixer is new and starts with no history. Idle subagents, each with its own context:",
-        "- builder: You build the parser fix for issue 12.",
-        "- reviewer: Review src/stats.js and report every bug.",
+        ...order.map((name) => `- ${name}: ${purposes[name]}`),
       ].join("\n"));
       // The new subagent joins the list at the next turn's start, not in
       // this one.
@@ -25405,4 +25722,1617 @@ describe("streaming repetition breaker", () => {
       }
     }
   }, LONG_TEST_TIMEOUT_MS);
+});
+
+describe("parallel tool batch execution", () => {
+  const CREDITS_DISCARD_URL = "http://127.0.0.1:9/coding-agent/v1/credits";
+  const TRACE_SCOPES = "tool,permission,subagent,worker";
+
+  type ParallelTraceEvent = {
+    index: number;
+    phase: "start" | "finish";
+    kind: string;
+    count: number;
+    turnId: string | null;
+    stepId: string | null;
+    line: string;
+  };
+
+  function parallelEnv(
+    root: FixtureRoot,
+    gateway: GatewayFixture,
+    tracePath: string,
+  ): Record<string, string | undefined> {
+    return {
+      ...fixtureEnv(root, gateway, tracePath),
+      FX_HOME: join(root.home, ".fx"),
+      FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_TEST_GEMINI_BASE_URL: gateway.baseUrl,
+      FX_TEST_GATEWAY_CREDITS_URL: CREDITS_DISCARD_URL,
+      FX_TRACE_SCOPES: TRACE_SCOPES,
+    };
+  }
+
+  function startToolGateway(respond: (body: string) => Response | Promise<Response>): GatewayFixture {
+    return startDynamicFakeGateway(respond, {
+      classifierDecision: "clear",
+      models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+    });
+  }
+
+  function toolCallsReply(calls: Array<{ id: string; name: string; input: unknown }>): Response {
+    return fakeGatewaySse([
+      ...calls.map((call) => ({
+        type: "tool-call",
+        toolCallId: call.id,
+        toolName: call.name,
+        input: call.input,
+      })),
+      { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+    ]);
+  }
+
+  function isChildRequest(body: string): boolean {
+    return !gatewayRequest(body).tools.some((tool) => tool.name === "subagent");
+  }
+
+  function rawToolResult(body: string, callId: string): Record<string, unknown> {
+    const parts = gatewayRequest(body).prompt.flatMap((message) =>
+      Array.isArray(message.content) ? message.content : []
+    ) as Array<Record<string, unknown>>;
+    const result = parts.find((part) => part.type === "tool-result" && part.toolCallId === callId);
+    if (!result) throw new Error(`Missing tool result for ${callId}`);
+    return result;
+  }
+
+  function toolResultType(body: string, callId: string): unknown {
+    const output = rawToolResult(body, callId).output;
+    return output && typeof output === "object" ? (output as Record<string, unknown>).type : undefined;
+  }
+
+  function readTrace(tracePath: string): string {
+    return existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+  }
+
+  function readParallelEvents(tracePath: string): ParallelTraceEvent[] {
+    const events: ParallelTraceEvent[] = [];
+    const lines = readTrace(tracePath).split("\n");
+    for (let index = 0; index < lines.length; index += 1) {
+      const line = lines[index]!;
+      const match = /\[tool\] event=parallel_tool_group_(start|finish)\b[^\n]*\bkind=(\S+) count=(\d+)\b/.exec(line);
+      if (!match) continue;
+      events.push({
+        index,
+        phase: match[1] as "start" | "finish",
+        kind: match[2]!,
+        count: Number(match[3]),
+        turnId: /\bturn_id=(\S+)/.exec(line)?.[1] ?? null,
+        stepId: /\bstep_id=(\S+)/.exec(line)?.[1] ?? null,
+        line,
+      });
+    }
+    return events;
+  }
+
+  function expectOrderedGroupPair(events: ParallelTraceEvent[], kind: string): { starts: number[]; finishes: number[] } {
+    const starts = events.filter((event) => event.phase === "start" && event.kind === kind);
+    const finishes = events.filter((event) => event.phase === "finish" && event.kind === kind);
+    if (starts.length === 1 && finishes.length === 1) {
+      const start = starts[0]!;
+      const finish = finishes[0]!;
+      expect(start.index).toBeLessThan(finish.index);
+      if (start.turnId !== null && finish.turnId !== null) {
+        expect(finish.turnId).toBe(start.turnId);
+      }
+      if (start.stepId !== null && finish.stepId !== null) {
+        expect(finish.stepId).toBe(start.stepId);
+      }
+    }
+    return {
+      starts: starts.map((event) => event.count),
+      finishes: finishes.map((event) => event.count),
+    };
+  }
+
+  function expectSingleParallelGroup(tracePath: string, kind: string, count: number): void {
+    const events = readParallelEvents(tracePath);
+    const { starts, finishes } = expectOrderedGroupPair(events, kind);
+    expect(starts).toEqual([count]);
+    expect(finishes).toEqual([count]);
+    expect(events).toHaveLength(2);
+  }
+
+  function expectLiveAuthorityDenied(body: string, traceText: string, callId: string, secret: string): void {
+    const result = rawToolResult(body, callId);
+    expect(result.output).toEqual({ type: "error-text", value: "Not executed" });
+    expect(JSON.stringify(result)).not.toContain(secret);
+    const lines = traceText.split("\n");
+    expect(
+      lines.some((line) =>
+        line.includes("[subagent] event=live_authority_rejected") &&
+        line.includes(`call_id=${callId}`) &&
+        line.includes("outcome=denied")
+      ),
+    ).toBe(true);
+    expect(
+      lines.some((line) => line.includes("event=execution_start") && line.includes(`call_id=${callId}`)),
+    ).toBe(false);
+  }
+
+  async function runFlattenedSubagentBatch(
+    mode: "yolo" | "auto" | "ask",
+    label: string,
+    calls: Array<{ id: string; input: Record<string, unknown> }>,
+  ): Promise<ParallelTraceEvent[]> {
+    const root = createFixtureRoot(`flat-sub-${label}-${mode}`);
+    const tracePath = join(root.root, "trace.log");
+    let step2Body: string | null = null;
+    const gateway = startToolGateway((body) => {
+      if (hasCurrentToolResult(body, calls[0]!.id)) {
+        step2Body = body;
+        return fakeGatewayFinalText(`FLAT_SUBAGENT_DONE_${mode}`);
+      }
+      return toolCallsReply(calls.map((call) => ({ id: call.id, name: "subagent", input: call.input })));
+    });
+
+    try {
+      const result = await runFx(["ask", "--json", `--${mode}`, "--", "Run subagent calls."], {
+        cwd: root.workspace,
+        env: parallelEnv(root, gateway, tracePath),
+        timeoutMs: 20_000,
+      });
+      expect(result.code).toBe(0);
+      expect(step2Body).not.toBeNull();
+      const traceLines = readTrace(tracePath).split("\n");
+      for (const call of calls) {
+        const agent = typeof call.input.agent === "string" ? call.input.agent : null;
+        expect(toolResultType(step2Body!, call.id)).toBe(agent ? "error-text" : "text");
+        if (agent) {
+          expect(toolResultOutput(step2Body!, call.id)).toContain(agent);
+        } else {
+          expect(toolResultOutput(step2Body!, call.id)).toContain("No subagents yet.");
+        }
+        expect(
+          traceLines.some((line) => line.includes("event=execution_start") && line.includes(`call_id=${call.id}`)),
+        ).toBe(true);
+      }
+      return readParallelEvents(tracePath);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }
+
+  test("root executes clean read-only batch in parallel in auto and yolo modes", async () => {
+    for (const mode of ["auto", "yolo"] as const) {
+      const root = createFixtureRoot(`root-ro-${mode}`);
+      const tracePath = join(root.root, "trace.log");
+      const files = [
+        ["r1", "a.txt", `ROOT_${mode.toUpperCase()}_ALPHA`],
+        ["r2", "b.txt", `ROOT_${mode.toUpperCase()}_BRAVO`],
+        ["r3", "c.txt", `ROOT_${mode.toUpperCase()}_CHARLIE`],
+        ["r4", "d.txt", `ROOT_${mode.toUpperCase()}_DELTA`],
+      ] as const;
+      for (const [, name, content] of files) {
+        writeFileSync(join(root.workspace, name), `${content}\n`);
+      }
+
+      let step2Body: string | null = null;
+      const gateway = startToolGateway((body) => {
+        if (hasCurrentToolResult(body, "r1")) {
+          step2Body = body;
+          return fakeGatewayFinalText(`ROOT_OK_${mode}`);
+        }
+        return toolCallsReply(files.map(([id, name]) => ({ id, name: "read_file", input: { path: name } })));
+      });
+
+      try {
+        const result = await runFx(["ask", "--json", "--no-save", `--${mode}`, "--", "Read all four files."], {
+          cwd: root.workspace,
+          env: parallelEnv(root, gateway, tracePath),
+          timeoutMs: 20_000,
+        });
+        expect(result.code).toBe(0);
+        expect(gateway.requests).toHaveLength(2);
+        expect(step2Body).not.toBeNull();
+        expectSingleParallelGroup(tracePath, "read_only", 4);
+        for (const [id, , content] of files) {
+          expect(toolResultType(step2Body!, id)).toBe("text");
+          expect(toolResultOutput(step2Body!, id)).toContain(content);
+        }
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+  }, 45_000);
+
+  test("ask mode keeps root read-only batch serial", async () => {
+    const root = createFixtureRoot("root-ask-serial");
+    const tracePath = join(root.root, "trace.log");
+    const files = [
+      ["a1", "a.txt", "ASK_SERIAL_ALPHA"],
+      ["a2", "b.txt", "ASK_SERIAL_BRAVO"],
+      ["a3", "c.txt", "ASK_SERIAL_CHARLIE"],
+      ["a4", "d.txt", "ASK_SERIAL_DELTA"],
+    ] as const;
+    for (const [, name, content] of files) {
+      writeFileSync(join(root.workspace, name), `${content}\n`);
+    }
+
+    let step2Body: string | null = null;
+    const gateway = startToolGateway((body) => {
+      if (hasCurrentToolResult(body, "a1")) {
+        step2Body = body;
+        return fakeGatewayFinalText("ASK_SERIAL_DONE");
+      }
+      return toolCallsReply(files.map(([id, name]) => ({ id, name: "read_file", input: { path: name } })));
+    });
+
+    try {
+      const result = await runFx(["ask", "--json", "--no-save", "--ask", "--", "Read all four files."], {
+        cwd: root.workspace,
+        env: parallelEnv(root, gateway, tracePath),
+        timeoutMs: 20_000,
+      });
+      expect(result.code).toBe(0);
+      expect(step2Body).not.toBeNull();
+      expect(readParallelEvents(tracePath)).toHaveLength(0);
+      for (const [id, , content] of files) {
+        expect(toolResultType(step2Body!, id)).toBe("text");
+        expect(toolResultOutput(step2Body!, id)).toContain(content);
+      }
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("ask mode keeps child subagent read-only batch serial", async () => {
+    const root = createFixtureRoot("child-ask-serial");
+    const tracePath = join(root.root, "trace.log");
+    const files = [
+      ["ca_ask_1", "a.txt", "CHILD_ASK_ALPHA"],
+      ["ca_ask_2", "b.txt", "CHILD_ASK_BRAVO"],
+      ["ca_ask_3", "c.txt", "CHILD_ASK_CHARLIE"],
+      ["ca_ask_4", "d.txt", "CHILD_ASK_DELTA"],
+    ] as const;
+    for (const [, name, content] of files) {
+      writeFileSync(join(root.workspace, name), `${content}\n`);
+    }
+
+    let childStep2Body: string | null = null;
+    let reportSeen = false;
+    const gateway = startToolGateway((body) => {
+      if (isChildRequest(body)) {
+        if (hasCurrentToolResult(body, "ca_ask_1")) {
+          childStep2Body = body;
+          return fakeGatewayFinalText("CHILD_ASK_SERIAL_DONE");
+        }
+        return toolCallsReply(files.map(([id, name]) => ({ id, name: "read_file", input: { path: name } })));
+      }
+      if (allReports(body).length > 0) {
+        reportSeen = true;
+        return fakeGatewayFinalText("ROOT_ASK_SERIAL_DONE");
+      }
+      if (hasCurrentToolResult(body, "spawn_ask_child")) {
+        return fakeGatewayFinalText("ROOT_ASK_SERIAL_WAIT");
+      }
+      return toolCallsReply([
+        {
+          id: "spawn_ask_child",
+          name: "subagent",
+          input: { action: "message", agent: "worker", message: "Read a.txt through d.txt." },
+        },
+      ]);
+    });
+
+    try {
+      const result = await runFx(["ask", "--json", "--ask", "--", "Delegate reading four files."], {
+        cwd: root.workspace,
+        env: parallelEnv(root, gateway, tracePath),
+        timeoutMs: 30_000,
+      });
+      expect(result.code).toBe(0);
+      expect(reportSeen).toBe(true);
+      expect(childStep2Body).not.toBeNull();
+      expect(parseAskJson(result.stdout).tool_calls.map((call) => call.name)).toEqual(["subagent"]);
+      for (const [id, , content] of files) {
+        expect(toolResultType(childStep2Body!, id)).toBe("text");
+        expect(toolResultOutput(childStep2Body!, id)).toContain(content);
+      }
+      expect(readParallelEvents(tracePath)).toHaveLength(0);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 45_000);
+
+  test("legacy request-wrapped subagent status calls run in parallel", async () => {
+    for (const mode of ["ask", "auto", "yolo"] as const) {
+      const root = createFixtureRoot(`legacy-sub-${mode}`);
+      const tracePath = join(root.root, "trace.log");
+      let step2Body: string | null = null;
+      const gateway = startToolGateway((body) => {
+        if (hasCurrentToolResult(body, "legacy_s1")) {
+          step2Body = body;
+          return fakeGatewayFinalText(`LEGACY_STATUS_DONE_${mode}`);
+        }
+        return toolCallsReply([
+          { id: "legacy_s1", name: "subagent", input: { request: { action: "status" } } },
+          { id: "legacy_s2", name: "subagent", input: { request: { action: "status" } } },
+        ]);
+      });
+
+      try {
+        const result = await runFx(["ask", "--json", `--${mode}`, "--", "Check subagent status twice."], {
+          cwd: root.workspace,
+          env: parallelEnv(root, gateway, tracePath),
+          timeoutMs: 20_000,
+        });
+        expect(result.code).toBe(0);
+        expect(step2Body).not.toBeNull();
+        expect(toolResultType(step2Body!, "legacy_s1")).toBe("text");
+        expect(toolResultType(step2Body!, "legacy_s2")).toBe("text");
+        expectSingleParallelGroup(tracePath, "subagent", 2);
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+  }, 60_000);
+
+  test("subagent obeys configured read deny rule inside a batch", async () => {
+    for (const mode of ["auto", "ask"] as const) {
+      const root = createFixtureRoot(`child-deny-${mode}`);
+      const tracePath = join(root.root, "trace.log");
+      const okContent = `CHILD_DENY_OK_${mode.toUpperCase()}`;
+      const secret = `CHILD_DENY_SECRET_${mode.toUpperCase()}_DO_NOT_LEAK`;
+      writeFileSync(join(root.workspace, "ok.txt"), `${okContent}\n`);
+      writeFileSync(join(root.workspace, "blocked.txt"), `${secret}\n`);
+      writeFileSync(
+        join(root.home, ".fx", "settings.json"),
+        JSON.stringify({ permission: { read: { "blocked.txt": "deny" } } }),
+      );
+
+      let childStep2Body: string | null = null;
+      let reportSeen = false;
+      const gateway = startToolGateway((body) => {
+        if (isChildRequest(body)) {
+          if (hasCurrentToolResult(body, "child_ok")) {
+            childStep2Body = body;
+            return fakeGatewayFinalText("CHILD_DENY_DONE");
+          }
+          return toolCallsReply([
+            { id: "child_ok", name: "read_file", input: { path: "ok.txt" } },
+            { id: "child_blocked", name: "read_file", input: { path: "blocked.txt" } },
+          ]);
+        }
+        if (allReports(body).length > 0) {
+          reportSeen = true;
+          return fakeGatewayFinalText("ROOT_DENY_DONE");
+        }
+        if (hasCurrentToolResult(body, "spawn_deny_child")) {
+          return fakeGatewayFinalText("ROOT_DENY_WAIT");
+        }
+        return toolCallsReply([
+          {
+            id: "spawn_deny_child",
+            name: "subagent",
+            input: { action: "message", agent: "worker", message: "Read ok.txt and blocked.txt." },
+          },
+        ]);
+      });
+
+      try {
+        const result = await runFx(["ask", "--json", `--${mode}`, "--", "Delegate reading ok.txt and blocked.txt."], {
+          cwd: root.workspace,
+          env: parallelEnv(root, gateway, tracePath),
+          timeoutMs: 30_000,
+        });
+        expect(result.code).toBe(0);
+        expect(reportSeen).toBe(true);
+        expect(childStep2Body).not.toBeNull();
+        expect(toolResultType(childStep2Body!, "child_ok")).toBe("text");
+        expect(toolResultOutput(childStep2Body!, "child_ok")).toContain(okContent);
+        const traceText = readTrace(tracePath);
+        expectLiveAuthorityDenied(childStep2Body!, traceText, "child_blocked", secret);
+        for (const request of [
+          ...gateway.requests,
+          ...gateway.classifierRequests,
+          ...gateway.confirmationRequests,
+          ...gateway.evaluationRequests,
+          ...gateway.titleRequests,
+        ]) {
+          expect(request.body).not.toContain(secret);
+        }
+        if (mode === "ask") {
+          expect(readParallelEvents(tracePath)).toHaveLength(0);
+        }
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+  }, 60_000);
+
+  test("mixed read-only and shell subagent batch executes cleanly", async () => {
+    for (const mode of ["auto", "yolo"] as const) {
+      const root = createFixtureRoot(`child-trailing-${mode}`);
+      const tracePath = join(root.root, "trace.log");
+      const content = `TRAILING_READ_${mode.toUpperCase()}`;
+      writeFileSync(join(root.workspace, "a.txt"), `${content}\n`);
+
+      let childStep2Body: string | null = null;
+      let reportSeen = false;
+      const gateway = startToolGateway((body) => {
+        if (isChildRequest(body)) {
+          if (hasCurrentToolResult(body, "trail_read")) {
+            childStep2Body = body;
+            return fakeGatewayFinalText("CHILD_TRAILING_DONE");
+          }
+          return toolCallsReply([
+            { id: "trail_read", name: "read_file", input: { path: "a.txt" } },
+            { id: "trail_shell", name: "shell", input: { action: "run", command: "echo hi" } },
+          ]);
+        }
+        if (allReports(body).length > 0) {
+          reportSeen = true;
+          return fakeGatewayFinalText("ROOT_TRAILING_DONE");
+        }
+        if (hasCurrentToolResult(body, "spawn_trailing_child")) {
+          return fakeGatewayFinalText("ROOT_TRAILING_WAIT");
+        }
+        return toolCallsReply([
+          {
+            id: "spawn_trailing_child",
+            name: "subagent",
+            input: { action: "message", agent: "worker", message: "Read a.txt and echo hi." },
+          },
+        ]);
+      });
+
+      try {
+        const result = await runFx(["ask", "--json", `--${mode}`, "--", "Delegate read plus shell."], {
+          cwd: root.workspace,
+          env: parallelEnv(root, gateway, tracePath),
+          timeoutMs: 30_000,
+        });
+        expect(result.code).toBe(0);
+        expect(reportSeen).toBe(true);
+        expect(childStep2Body).not.toBeNull();
+        expect(toolResultType(childStep2Body!, "trail_read")).toBe("text");
+        expect(toolResultOutput(childStep2Body!, "trail_read")).toContain(content);
+        const shellOut = shellResult(childStep2Body!, "trail_shell");
+        expect(shellOut.exit_code).toBe(0);
+        expect(shellOut.output_delta).toContain("hi");
+        expect(readParallelEvents(tracePath)).toHaveLength(0);
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+  }, 60_000);
+
+  test("flattened subagent calls targeting the same agent stay serial", async () => {
+    for (const mode of ["yolo", "auto", "ask"] as const) {
+      const events = await runFlattenedSubagentBatch(mode, "same-target", [
+        { id: "same_s1", input: { action: "status", agent: "worker-a" } },
+        { id: "same_s2", input: { action: "status", agent: "worker-a" } },
+      ]);
+      expect(events).toHaveLength(0);
+    }
+  }, 60_000);
+
+  test("child subagent runs read-only batch in parallel in yolo mode", async () => {
+    const root = createFixtureRoot("child-yolo-ro");
+    const tracePath = join(root.root, "trace.log");
+    const files = [
+      ["cr1", "a.txt", "CHILD_YOLO_ALPHA"],
+      ["cr2", "b.txt", "CHILD_YOLO_BRAVO"],
+      ["cr3", "c.txt", "CHILD_YOLO_CHARLIE"],
+      ["cr4", "d.txt", "CHILD_YOLO_DELTA"],
+    ] as const;
+    for (const [, name, content] of files) {
+      writeFileSync(join(root.workspace, name), `${content}\n`);
+    }
+
+    let childStep2Body: string | null = null;
+    let reportSeen = false;
+    const gateway = startToolGateway((body) => {
+      if (isChildRequest(body)) {
+        if (hasCurrentToolResult(body, "cr1")) {
+          childStep2Body = body;
+          return fakeGatewayFinalText("CHILD_YOLO_DONE");
+        }
+        return toolCallsReply(files.map(([id, name]) => ({ id, name: "read_file", input: { path: name } })));
+      }
+      if (allReports(body).length > 0) {
+        reportSeen = true;
+        return fakeGatewayFinalText("ROOT_YOLO_DONE");
+      }
+      if (hasCurrentToolResult(body, "spawn_yolo_child")) {
+        return fakeGatewayFinalText("ROOT_YOLO_WAIT");
+      }
+      return toolCallsReply([
+        {
+          id: "spawn_yolo_child",
+          name: "subagent",
+          input: { action: "message", agent: "worker", message: "Read a.txt through d.txt." },
+        },
+      ]);
+    });
+
+    try {
+      const result = await runFx(["ask", "--json", "--yolo", "--", "Delegate reading four files."], {
+        cwd: root.workspace,
+        env: parallelEnv(root, gateway, tracePath),
+        timeoutMs: 30_000,
+      });
+      expect(result.code).toBe(0);
+      expect(reportSeen).toBe(true);
+      expect(childStep2Body).not.toBeNull();
+      expect(parseAskJson(result.stdout).tool_calls.map((call) => call.name)).toEqual(["subagent"]);
+      for (const [id, , content] of files) {
+        expect(toolResultType(childStep2Body!, id)).toBe("text");
+        expect(toolResultOutput(childStep2Body!, id)).toContain(content);
+      }
+      expectSingleParallelGroup(tracePath, "read_only", 4);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 45_000);
+
+  test("child subagent runs read-only batch in parallel in auto mode while enforcing live authority", async () => {
+    const root = createFixtureRoot("child-auto-auth");
+    const tracePath = join(root.root, "trace.log");
+    const secret = "CHILD_AUTO_SECRET_MUST_NOT_LEAK";
+    const allowed = [
+      ["ca1", "a.txt", "CHILD_AUTO_ALPHA"],
+      ["ca2", "b.txt", "CHILD_AUTO_BRAVO"],
+      ["ca3", "c.txt", "CHILD_AUTO_CHARLIE"],
+    ] as const;
+    for (const [, name, content] of allowed) {
+      writeFileSync(join(root.workspace, name), `${content}\n`);
+    }
+    writeFileSync(join(root.workspace, "blocked.txt"), `${secret}\n`);
+    writeFileSync(
+      join(root.home, ".fx", "settings.json"),
+      JSON.stringify({ permission: { read: { "blocked.txt": "deny" } } }),
+    );
+
+    let childStep2Body: string | null = null;
+    let reportSeen = false;
+    const gateway = startToolGateway((body) => {
+      if (isChildRequest(body)) {
+        if (hasCurrentToolResult(body, "ca1")) {
+          childStep2Body = body;
+          return fakeGatewayFinalText("CHILD_AUTO_AUTH_DONE");
+        }
+        return toolCallsReply([
+          { id: "ca1", name: "read_file", input: { path: "a.txt" } },
+          { id: "ca_blocked", name: "read_file", input: { path: "blocked.txt" } },
+          { id: "ca2", name: "read_file", input: { path: "b.txt" } },
+          { id: "ca3", name: "read_file", input: { path: "c.txt" } },
+        ]);
+      }
+      if (allReports(body).length > 0) {
+        reportSeen = true;
+        return fakeGatewayFinalText("ROOT_AUTO_AUTH_DONE");
+      }
+      if (hasCurrentToolResult(body, "spawn_auto_auth_child")) {
+        return fakeGatewayFinalText("ROOT_AUTO_AUTH_WAIT");
+      }
+      return toolCallsReply([
+        {
+          id: "spawn_auto_auth_child",
+          name: "subagent",
+          input: { action: "message", agent: "worker", message: "Read three files and blocked.txt." },
+        },
+      ]);
+    });
+
+    try {
+      const result = await runFx(["ask", "--json", "--auto", "--", "Delegate reading files with deny rule."], {
+        cwd: root.workspace,
+        env: parallelEnv(root, gateway, tracePath),
+        timeoutMs: 30_000,
+      });
+      expect(result.code).toBe(0);
+      expect(reportSeen).toBe(true);
+      expect(childStep2Body).not.toBeNull();
+      expect(parseAskJson(result.stdout).tool_calls.map((call) => call.name)).toEqual(["subagent"]);
+      for (const [id, , content] of allowed) {
+        expect(toolResultType(childStep2Body!, id)).toBe("text");
+        expect(toolResultOutput(childStep2Body!, id)).toContain(content);
+      }
+      const traceText = readTrace(tracePath);
+      expectLiveAuthorityDenied(childStep2Body!, traceText, "ca_blocked", secret);
+      for (const request of [
+        ...gateway.requests,
+        ...gateway.classifierRequests,
+        ...gateway.confirmationRequests,
+        ...gateway.evaluationRequests,
+        ...gateway.titleRequests,
+      ]) {
+        expect(request.body).not.toContain(secret);
+      }
+      expectSingleParallelGroup(tracePath, "read_only", 3);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 45_000);
+
+  test("first-touch scoped rules do not serialize a pure read-only batch", async () => {
+    const root = createFixtureRoot("scoped-agents-parallel");
+    const tracePath = join(root.root, "trace.log");
+    const scopedRule = "SCOPED_RULE_PARALLEL_SENTINEL";
+    mkdirSync(join(root.workspace, "sub"), { recursive: true });
+    writeFileSync(join(root.workspace, "sub", "AGENTS.md"), `${scopedRule}\n`);
+    const files = [
+      ["sc1", "root_a.txt", "SCOPED_ROOT_ALPHA"],
+      ["sc2", "root_b.txt", "SCOPED_ROOT_BRAVO"],
+      ["sc3", "sub/c.txt", "SCOPED_SUB_CHARLIE"],
+      ["sc4", "sub/d.txt", "SCOPED_SUB_DELTA"],
+    ] as const;
+    for (const [, relPath, content] of files) {
+      writeFileSync(join(root.workspace, relPath), `${content}\n`);
+    }
+
+    let step2Body: string | null = null;
+    const gateway = startToolGateway((body) => {
+      if (hasCurrentToolResult(body, "sc1")) {
+        step2Body = body;
+        return fakeGatewayFinalText("SCOPED_BATCH_DONE");
+      }
+      return toolCallsReply(files.map(([id, relPath]) => ({ id, name: "read_file", input: { path: relPath } })));
+    });
+
+    try {
+      const result = await runFx(["ask", "--json", "--no-save", "--yolo", "--", "Read root and sub files."], {
+        cwd: root.workspace,
+        env: parallelEnv(root, gateway, tracePath),
+        timeoutMs: 20_000,
+      });
+      expect(result.code).toBe(0);
+      expect(step2Body).not.toBeNull();
+      for (const [id, , content] of files) {
+        expect(toolResultType(step2Body!, id)).toBe("text");
+        expect(toolResultOutput(step2Body!, id)).toContain(content);
+      }
+      for (const id of ["sc1", "sc2", "sc3"] as const) {
+        expect(toolResultOutput(step2Body!, id)).not.toContain("<scoped-rules");
+      }
+      const lastResult = toolResultOutput(step2Body!, "sc4");
+      expect(lastResult).toContain('<scoped-rules from="sub/AGENTS.md" scope="sub">');
+      expect(lastResult).toContain(scopedRule);
+      expectSingleParallelGroup(tracePath, "read_only", 4);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("all-failing pre-execution read-only batch does not emit unpaired finish trace", async () => {
+    const root = createFixtureRoot("all-fail-preexec");
+    const tracePath = join(root.root, "trace.log");
+    const urls = [
+      ["wf1", "http://127.0.0.1:9/blocked-1"],
+      ["wf2", "http://127.0.0.1:9/blocked-2"],
+      ["wf3", "http://127.0.0.1:9/blocked-3"],
+      ["wf4", "http://127.0.0.1:9/blocked-4"],
+    ] as const;
+
+    let step2Body: string | null = null;
+    const gateway = startToolGateway((body) => {
+      if (hasCurrentToolResult(body, "wf1")) {
+        step2Body = body;
+        return fakeGatewayFinalText("ALL_FAIL_PREEXEC_DONE");
+      }
+      return toolCallsReply(urls.map(([id, url]) => ({ id, name: "web_fetch", input: { url } })));
+    });
+
+    try {
+      const result = await runFx(["ask", "--json", "--no-save", "--yolo", "--", "Fetch loopback URLs."], {
+        cwd: root.workspace,
+        env: parallelEnv(root, gateway, tracePath),
+        timeoutMs: 20_000,
+      });
+      expect(result.code).toBe(0);
+      expect(step2Body).not.toBeNull();
+      const traceText = readTrace(tracePath);
+      const traceLines = traceText.split("\n");
+      for (const [id] of urls) {
+        expect(toolResultType(step2Body!, id)).toBe("error-text");
+        expect(traceLines.some((line) => line.includes("event=execution_start") && line.includes(`call_id=${id}`))).toBe(false);
+      }
+      const events = readParallelEvents(tracePath);
+      const starts = events.filter((event) => event.phase === "start");
+      const finishes = events.filter((event) => event.phase === "finish");
+      expect(starts).toHaveLength(0);
+      expect(finishes).toHaveLength(starts.length);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("flattened subagent calls run in parallel only for unconflicting targets", async () => {
+    const modes = ["yolo", "auto", "ask"] as const;
+    const cases = [
+      {
+        label: "same",
+        calls: [
+          { id: "flat_m1", input: { action: "status", agent: "worker-a" } },
+          { id: "flat_m2", input: { action: "status", agent: "worker-a" } },
+        ],
+        expected: { starts: [] as number[], finishes: [] as number[], total: 0 },
+      },
+      {
+        label: "unaddressed",
+        calls: [
+          { id: "flat_u1", input: { action: "status" } },
+          { id: "flat_u2", input: { action: "status" } },
+        ],
+        expected: { starts: [2], finishes: [2], total: 2 },
+      },
+      {
+        label: "distinct",
+        calls: [
+          { id: "flat_d1", input: { action: "status", agent: "worker-a" } },
+          { id: "flat_d2", input: { action: "status", agent: "worker-b" } },
+        ],
+        expected: { starts: [2], finishes: [2], total: 2 },
+      },
+    ] as const;
+    const observed: Record<string, { starts: number[]; finishes: number[]; total: number }> = {};
+    const expected: Record<string, { starts: number[]; finishes: number[]; total: number }> = {};
+    for (const mode of modes) {
+      for (const entry of cases) {
+        const events = await runFlattenedSubagentBatch(mode, entry.label, [...entry.calls]);
+        const key = `${mode}:${entry.label}`;
+        observed[key] = { ...expectOrderedGroupPair(events, "subagent"), total: events.length };
+        expected[key] = {
+          starts: [...entry.expected.starts],
+          finishes: [...entry.expected.finishes],
+          total: entry.expected.total,
+        };
+      }
+    }
+    expect(observed).toEqual(expected);
+  }, 90_000);
+
+  test("fuzzes seeded mixed parallel batches across modes and chunked SSE (0x5eed7401)", async () => {
+    const SEED = 0x5eed7401;
+    let state = SEED >>> 0;
+    const nextUint32 = (): number => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return (t ^ (t >>> 14)) >>> 0;
+    };
+    const nextInt = (bound: number): number => nextUint32() % bound;
+    const encoder = new TextEncoder();
+
+    const chunkedToolCallsReply = (
+      calls: Array<{ id: string; name: string; input: Record<string, unknown> }>,
+    ): Response => {
+      const events: object[] = [];
+      for (const call of calls) {
+        if (nextInt(2) === 0) {
+          events.push({
+            type: "tool-call",
+            toolCallId: call.id,
+            toolName: call.name,
+            input: call.input,
+          });
+        } else {
+          const json = JSON.stringify(call.input);
+          const parts = 1 + nextInt(Math.min(4, Math.max(1, json.length)));
+          const cuts = new Set<number>([0, json.length]);
+          while (cuts.size < parts + 1 && json.length > 1) {
+            cuts.add(1 + nextInt(json.length - 1));
+          }
+          const sorted = [...cuts].sort((a, b) => a - b);
+          events.push({ type: "tool-input-start", id: call.id, toolName: call.name });
+          for (let i = 0; i < sorted.length - 1; i += 1) {
+            events.push({
+              type: "tool-input-delta",
+              id: call.id,
+              delta: json.slice(sorted[i]!, sorted[i + 1]!),
+            });
+          }
+          events.push({ type: "tool-input-end", id: call.id });
+          events.push({
+            type: "tool-call",
+            toolCallId: call.id,
+            toolName: call.name,
+            input: call.input,
+          });
+        }
+      }
+      events.push({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } });
+      const payload = encoder.encode(
+        `${events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("")}data: [DONE]\n\n`,
+      );
+      const chunks: Uint8Array[] = [];
+      for (let offset = 0; offset < payload.length; ) {
+        const size = 1 + nextInt(29);
+        chunks.push(payload.subarray(offset, Math.min(payload.length, offset + size)));
+        offset += size;
+      }
+      let cursor = 0;
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (cursor >= chunks.length) {
+              controller.close();
+              return;
+            }
+            controller.enqueue(chunks[cursor++]!);
+          },
+        }),
+        { headers: { "content-type": "text/event-stream" } },
+      );
+    };
+
+    type PlannedCall = {
+      id: string;
+      name: string;
+      input: Record<string, unknown>;
+      mutating: boolean;
+      expectedType: "text" | "error-text";
+      expectedSubstrings: string[];
+      writeFile?: { path: string; content: string };
+      editFile?: { path: string; before: string; after: string };
+    };
+    type ToolKind = "read_file" | "glob_files" | "grep_files" | "write_file" | "edit_file" | "subagent";
+    const allKinds: readonly ToolKind[] = [
+      "read_file",
+      "glob_files",
+      "grep_files",
+      "write_file",
+      "edit_file",
+      "subagent",
+    ];
+    const readOnlyKinds: readonly ToolKind[] = ["read_file", "glob_files", "grep_files", "subagent"];
+    const mutatingKinds: readonly ToolKind[] = ["write_file", "edit_file"];
+    // `--no-save` runs without a saved-session subagent host, so subagent calls still traverse
+    // `leadingParallelGroup` and `subagent.decode` before failing with `host_unavailable`.
+    const subagentShapes: ReadonlyArray<Record<string, unknown>> = [
+      { action: "status" },
+      { action: "status", agent: "worker-a" },
+      { action: "status", agent: "worker-b" },
+      { request: { action: "status" } },
+      { request: { action: "status", agent: "worker-a" } },
+    ];
+
+    const plan: ReadonlyArray<{ mode: "auto" | "yolo" | "ask"; mutations: "mixed" | "none" | "require" }> = [
+      { mode: "auto", mutations: "mixed" },
+      { mode: "yolo", mutations: "mixed" },
+      { mode: "ask", mutations: "none" },
+      { mode: "auto", mutations: "mixed" },
+      { mode: "yolo", mutations: "mixed" },
+      { mode: "ask", mutations: "require" },
+      { mode: "auto", mutations: "mixed" },
+      { mode: "yolo", mutations: "mixed" },
+      { mode: "ask", mutations: "none" },
+      { mode: "auto", mutations: "mixed" },
+      { mode: "yolo", mutations: "mixed" },
+      { mode: "ask", mutations: "require" },
+    ];
+
+    const makeCall = (batchIndex: number, callIndex: number, kind: ToolKind): PlannedCall => {
+      const id = `b${batchIndex}_c${callIndex}`;
+      switch (kind) {
+        case "read_file": {
+          const slot = nextInt(3);
+          return {
+            id,
+            name: "read_file",
+            input: { path: `seed-${slot}.txt` },
+            mutating: false,
+            expectedType: "text",
+            expectedSubstrings: [`SEED_NEEDLE_${slot}`],
+          };
+        }
+        case "glob_files": {
+          if (nextInt(2) === 0) {
+            return {
+              id,
+              name: "glob_files",
+              input: { pattern: "seed-*.txt" },
+              mutating: false,
+              expectedType: "text",
+              expectedSubstrings: ["seed-0.txt", "seed-1.txt", "seed-2.txt"],
+            };
+          }
+          return {
+            id,
+            name: "glob_files",
+            input: { pattern: "seed-1.txt" },
+            mutating: false,
+            expectedType: "text",
+            expectedSubstrings: ["seed-1.txt"],
+          };
+        }
+        case "grep_files": {
+          const slot = nextInt(3);
+          return {
+            id,
+            name: "grep_files",
+            input: { pattern: `SEED_NEEDLE_${slot}` },
+            mutating: false,
+            expectedType: "text",
+            expectedSubstrings: [`seed-${slot}.txt`, `SEED_NEEDLE_${slot}`],
+          };
+        }
+        case "write_file": {
+          const path = `w_${batchIndex}_${callIndex}.txt`;
+          const content = `WRITTEN_${batchIndex}_${callIndex}\n`;
+          return {
+            id,
+            name: "write_file",
+            input: { path, content },
+            mutating: true,
+            expectedType: "text",
+            expectedSubstrings: [],
+            writeFile: { path, content },
+          };
+        }
+        case "edit_file": {
+          const path = `e_${batchIndex}_${callIndex}.txt`;
+          const before = `BEFORE_${batchIndex}_${callIndex}\n`;
+          const after = `AFTER_${batchIndex}_${callIndex}\n`;
+          return {
+            id,
+            name: "edit_file",
+            input: {
+              path,
+              old_string: `BEFORE_${batchIndex}_${callIndex}`,
+              new_string: `AFTER_${batchIndex}_${callIndex}`,
+            },
+            mutating: true,
+            expectedType: "text",
+            expectedSubstrings: [],
+            editFile: { path, before, after },
+          };
+        }
+        case "subagent": {
+          const input = subagentShapes[nextInt(subagentShapes.length)]!;
+          return {
+            id,
+            name: "subagent",
+            input,
+            mutating: false,
+            expectedType: "error-text",
+            expectedSubstrings: ['"error_code":"host_unavailable"'],
+          };
+        }
+      }
+    };
+
+    const seenKinds = new Set<string>();
+    let askBlockedCount = 0;
+    let askCleanCount = 0;
+    let parallelGroupStarts = 0;
+
+    for (let batchIndex = 0; batchIndex < plan.length; batchIndex += 1) {
+      const { mode, mutations } = plan[batchIndex]!;
+      const count = 2 + nextInt(4);
+      const pool = mutations === "none" ? readOnlyKinds : allKinds;
+      const kinds: ToolKind[] = Array.from({ length: count }, () => pool[nextInt(pool.length)]!);
+      if (mutations === "require" && !kinds.some((kind) => kind === "write_file" || kind === "edit_file")) {
+        kinds[nextInt(count)] = mutatingKinds[nextInt(mutatingKinds.length)]!;
+      }
+      const calls = kinds.map((kind, callIndex) => makeCall(batchIndex, callIndex, kind));
+      for (const call of calls) seenKinds.add(call.name);
+      const hasMutation = calls.some((call) => call.mutating);
+
+      const root = createFixtureRoot(`fuzz-par-${batchIndex}-${mode}`);
+      const tracePath = join(root.root, "trace.log");
+      for (let slot = 0; slot < 3; slot += 1) {
+        writeFileSync(join(root.workspace, `seed-${slot}.txt`), `SEED_NEEDLE_${slot}\n`);
+      }
+      for (const call of calls) {
+        if (call.editFile) {
+          writeFileSync(join(root.workspace, call.editFile.path), call.editFile.before);
+        }
+      }
+
+      let step2Body: string | null = null;
+      const gateway = startToolGateway((body) => {
+        if (hasCurrentToolResult(body, calls[0]!.id)) {
+          step2Body = body;
+          return fakeGatewayFinalText(`FUZZ_BATCH_DONE_${batchIndex}_${mode}`);
+        }
+        return chunkedToolCallsReply(
+          calls.map((call) => ({ id: call.id, name: call.name, input: call.input })),
+        );
+      });
+
+      try {
+        const result = await runFx(
+          ["ask", "--json", "--no-save", `--${mode}`, "--", `Run seeded batch ${batchIndex}.`],
+          {
+            cwd: root.workspace,
+            env: parallelEnv(root, gateway, tracePath),
+            timeoutMs: 20_000,
+          },
+        );
+        expect(result.timedOut, `batch ${batchIndex} (${mode}) timed out`).toBe(false);
+        expect(result.signal, `batch ${batchIndex} (${mode}) signal`).toBeNull();
+        const parsed = parseAskJson(result.stdout);
+        const traceText = readTrace(tracePath);
+        const traceLines = traceText.split("\n");
+        const parallelEvents = readParallelEvents(tracePath);
+
+        if (mode === "ask") {
+          expect(
+            parallelEvents.filter((event) => event.kind === "read_only"),
+            `batch ${batchIndex} (ask) ran read_only in parallel`,
+          ).toHaveLength(0);
+        }
+
+        const activeGroups: Array<{ kind: string; count: number }> = [];
+        for (const event of parallelEvents) {
+          if (event.phase === "start") {
+            parallelGroupStarts += 1;
+            activeGroups.push({ kind: event.kind, count: event.count });
+          } else {
+            expect(activeGroups.pop(), `batch ${batchIndex} unpaired finish`).toEqual({
+              kind: event.kind,
+              count: event.count,
+            });
+          }
+        }
+        expect(activeGroups, `batch ${batchIndex} unclosed start`).toEqual([]);
+
+        if (mode === "ask" && hasMutation) {
+          askBlockedCount += 1;
+          expect(result.code, `batch ${batchIndex} (ask blocked)`).toBe(1);
+          expect(parsed.exit_code).toBe(1);
+          expect(parsed.error).toBe("NonInteractivePermissionRequired");
+          expect(step2Body).toBeNull();
+          expect(gateway.requests).toHaveLength(1);
+          for (const call of calls) {
+            if (call.writeFile) {
+              expect(existsSync(join(root.workspace, call.writeFile.path))).toBe(false);
+            }
+            if (call.editFile) {
+              expect(readFileSync(join(root.workspace, call.editFile.path), "utf8")).toBe(call.editFile.before);
+            }
+            if (call.mutating) {
+              expect(
+                traceLines.some(
+                  (line) => line.includes("event=execution_start") && line.includes(`call_id=${call.id}`),
+                ),
+              ).toBe(false);
+            }
+          }
+        } else {
+          if (mode === "ask") askCleanCount += 1;
+          expect(result.code, `batch ${batchIndex} (${mode}) stderr=${result.stderr}`).toBe(0);
+          expect(parsed.exit_code).toBe(0);
+          expect(gateway.requests).toHaveLength(2);
+          expect(step2Body).not.toBeNull();
+          const toolResults = gatewayRequest(step2Body!).prompt
+            .flatMap((message) => (Array.isArray(message.content) ? message.content : []))
+            .filter(
+              (part): part is Record<string, unknown> =>
+                typeof part === "object" && part !== null && (part as Record<string, unknown>).type === "tool-result",
+            );
+          expect(toolResults.map((part) => [part.toolCallId, part.toolName])).toEqual(
+            calls.map((call) => [call.id, call.name]),
+          );
+          for (const call of calls) {
+            expect(toolResultType(step2Body!, call.id), `batch ${batchIndex} ${call.id}`).toBe(call.expectedType);
+            const output = toolResultOutput(step2Body!, call.id);
+            for (const needle of call.expectedSubstrings) {
+              expect(output, `batch ${batchIndex} ${call.id}`).toContain(needle);
+            }
+            if (call.writeFile) {
+              expect(readFileSync(join(root.workspace, call.writeFile.path), "utf8")).toBe(call.writeFile.content);
+            }
+            if (call.editFile) {
+              expect(readFileSync(join(root.workspace, call.editFile.path), "utf8")).toBe(call.editFile.after);
+            }
+          }
+        }
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+
+    expect(seenKinds.size).toBe(allKinds.length);
+    expect(askBlockedCount).toBeGreaterThanOrEqual(2);
+    expect(askCleanCount).toBeGreaterThanOrEqual(2);
+    expect(parallelGroupStarts).toBeGreaterThan(0);
+  }, 40_000);
+});
+
+describe("identical failure escalation", () => {
+  const ESCALATION_NEEDLE = "already failed";
+  const SHELL_STOP_NOTICE = "Repeated identical shell failures stopped the tool loop.";
+  const STEP_TIMEOUT_MS = 20_000;
+
+  function escalationSuffix(count: number): string {
+    return `\n\nThis exact call has already failed ${count} times this turn with the same arguments. Do not retry it unchanged.`;
+  }
+
+  function escalationEnv(
+    root: FixtureRoot,
+    gateway: GatewayFixture,
+    tracePath: string,
+  ): Record<string, string | undefined> {
+    return {
+      ...fixtureEnv(root, gateway, tracePath),
+      FX_HOME: join(root.home, ".fx"),
+      FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_TEST_GEMINI_BASE_URL: gateway.baseUrl,
+      FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/coding-agent/v1/credits",
+      FX_TRACE_SCOPES: "agent,tool,permission",
+    };
+  }
+
+  function startScriptedGateway(steps: Array<(body: string) => Response>) {
+    const bodies: string[] = [];
+    const gateway = startDynamicFakeGateway(
+      (body) => {
+        bodies.push(body);
+        const step = steps[bodies.length - 1];
+        return step ? step(body) : fakeGatewayFinalText("UNEXPECTED_EXTRA_STEP");
+      },
+      { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] },
+    );
+    return { gateway, bodies };
+  }
+
+  function batchCallStep(...calls: Array<[id: string, name: string, input: unknown]>): Response {
+    return fakeGatewaySse([
+      ...calls.map(([toolCallId, toolName, input]) => ({
+        type: "tool-call",
+        toolCallId,
+        toolName,
+        input,
+      })),
+      { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+    ]);
+  }
+
+  type ShellProbeOutcome = {
+    code: number;
+    stream: "out" | "err";
+    body: string;
+    spin: number;
+  };
+
+  function writeProbeScript(workspace: string): void {
+    writeFileSync(
+      join(workspace, "probe.sh"),
+      [
+        "#!/bin/sh",
+        'slot="$1"',
+        '. "./state-${slot}.env"',
+        'if [ "$SPIN" -gt 0 ]; then awk -v n="$SPIN" \'BEGIN{for(i=0;i<n;i++);}\'; fi',
+        'if [ "$STREAM" = "err" ]; then printf \'%s\\n\' "$BODY" >&2; else printf \'%s\\n\' "$BODY"; fi',
+        'exit "$CODE"',
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+  }
+
+  function stageProbe(workspace: string, slot: string, outcome: ShellProbeOutcome): void {
+    writeFileSync(
+      join(workspace, `state-${slot}.env`),
+      `CODE=${outcome.code}\nSTREAM=${outcome.stream}\nBODY='${outcome.body}'\nSPIN=${outcome.spin}\n`,
+    );
+  }
+
+  function serializeProbeCall(slot: string, reversed: boolean): string {
+    const command = `sh ./probe.sh ${slot}`;
+    return reversed
+      ? JSON.stringify({ command, action: "run" })
+      : JSON.stringify({ action: "run", command });
+  }
+
+  test("unchanged repeated shell failures escalate on 2nd and stop on 3rd despite duration jitter", async () => {
+    const root = createFixtureRoot("esc-shell-repeat");
+    const tracePath = join(root.root, "trace.log");
+    writeProbeScript(root.workspace);
+    const { gateway, bodies } = startScriptedGateway([
+      () => {
+        stageProbe(root.workspace, "s0", { code: 7, stream: "err", body: "SAME_ERR", spin: 0 });
+        return fakeGatewaySerializedToolCall("sh_1", "shell", serializeProbeCall("s0", false));
+      },
+      () => {
+        stageProbe(root.workspace, "s0", { code: 7, stream: "err", body: "SAME_ERR", spin: 60_000 });
+        return fakeGatewaySerializedToolCall("sh_2", "shell", serializeProbeCall("s0", true));
+      },
+      () => {
+        stageProbe(root.workspace, "s0", { code: 7, stream: "err", body: "SAME_ERR", spin: 0 });
+        return fakeGatewaySerializedToolCall("sh_3", "shell", serializeProbeCall("s0", false));
+      },
+    ]);
+    try {
+      const result = await runFx(["ask", "--yolo", "--json", "--no-save", "Run probe."], {
+        cwd: root.workspace,
+        env: escalationEnv(root, gateway, tracePath),
+        timeoutMs: STEP_TIMEOUT_MS,
+      });
+      expect(result.code).toBe(1);
+      expect(bodies).toHaveLength(3);
+      expect(toolResultOutput(bodies[1]!, "sh_1")).not.toContain(ESCALATION_NEEDLE);
+      const out2 = toolResultOutput(bodies[2]!, "sh_2");
+      expect(out2.endsWith(escalationSuffix(2))).toBe(true);
+      const parsed1 = JSON.parse(toolResultOutput(bodies[1]!, "sh_1")) as { exit_code: number; output_delta: string };
+      const parsed2 = JSON.parse(out2.slice(0, -escalationSuffix(2).length)) as { exit_code: number; output_delta: string };
+      expect(parsed1).toMatchObject({ exit_code: 7, output_delta: "SAME_ERR\n" });
+      expect(parsed2).toMatchObject({ exit_code: 7, output_delta: "SAME_ERR\n" });
+      expect(result.stderr).toContain(SHELL_STOP_NOTICE);
+      expect(result.stdout).not.toContain("UNEXPECTED_EXTRA_STEP");
+      expect(readFileSync(tracePath, "utf8")).toContain("repeated_shell_execution_failure");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  });
+
+  test("different failure output or exit code resets the escalation count", async () => {
+    const root = createFixtureRoot("esc-diff-reset");
+    const tracePath = join(root.root, "trace.log");
+    writeProbeScript(root.workspace);
+    writeFileSync(join(root.workspace, "ok.txt"), "OK\n");
+    const { gateway, bodies } = startScriptedGateway([
+      () => {
+        stageProbe(root.workspace, "s0", { code: 1, stream: "err", body: "ERR_ONE", spin: 0 });
+        return fakeGatewaySerializedToolCall("sh_1", "shell", serializeProbeCall("s0", false));
+      },
+      () => {
+        stageProbe(root.workspace, "s0", { code: 1, stream: "err", body: "ERR_TWO", spin: 0 });
+        return fakeGatewaySerializedToolCall("sh_2", "shell", serializeProbeCall("s0", false));
+      },
+      () => fakeGatewayToolCall("rd_1", "read_file", { path: "ok.txt" }),
+      () => {
+        stageProbe(root.workspace, "s0", { code: 1, stream: "err", body: "ERR_TWO", spin: 40_000 });
+        return fakeGatewaySerializedToolCall("sh_3", "shell", serializeProbeCall("s0", true));
+      },
+      () => {
+        stageProbe(root.workspace, "s0", { code: 2, stream: "err", body: "ERR_TWO", spin: 0 });
+        return fakeGatewaySerializedToolCall("sh_4", "shell", serializeProbeCall("s0", false));
+      },
+      () => fakeGatewayFinalText("DONE"),
+    ]);
+    try {
+      const result = await runFx(["ask", "--yolo", "--json", "--no-save", "Run probe."], {
+        cwd: root.workspace,
+        env: escalationEnv(root, gateway, tracePath),
+        timeoutMs: STEP_TIMEOUT_MS,
+      });
+      expect(result.code, result.stderr).toBe(0);
+      expect(bodies).toHaveLength(6);
+      expect(toolResultOutput(bodies[1]!, "sh_1")).not.toContain(ESCALATION_NEEDLE);
+      expect(toolResultOutput(bodies[2]!, "sh_2")).not.toContain(ESCALATION_NEEDLE);
+      expect(toolResultOutput(bodies[4]!, "sh_3").endsWith(escalationSuffix(2))).toBe(true);
+      expect(toolResultOutput(bodies[5]!, "sh_4")).not.toContain(ESCALATION_NEEDLE);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  });
+
+  test("success resets the escalation count for the same call", async () => {
+    const root = createFixtureRoot("esc-success-reset");
+    const tracePath = join(root.root, "trace.log");
+    writeProbeScript(root.workspace);
+    const { gateway, bodies } = startScriptedGateway([
+      () => {
+        stageProbe(root.workspace, "s0", { code: 3, stream: "out", body: "FLAKY", spin: 0 });
+        return fakeGatewaySerializedToolCall("sh_1", "shell", serializeProbeCall("s0", false));
+      },
+      () => {
+        stageProbe(root.workspace, "s0", { code: 3, stream: "out", body: "FLAKY", spin: 0 });
+        return fakeGatewaySerializedToolCall("sh_2", "shell", serializeProbeCall("s0", false));
+      },
+      () => {
+        stageProbe(root.workspace, "s0", { code: 0, stream: "out", body: "RECOVERED", spin: 0 });
+        return fakeGatewaySerializedToolCall("sh_3", "shell", serializeProbeCall("s0", false));
+      },
+      () => {
+        stageProbe(root.workspace, "s0", { code: 3, stream: "out", body: "FLAKY", spin: 0 });
+        return fakeGatewaySerializedToolCall("sh_4", "shell", serializeProbeCall("s0", false));
+      },
+      () => fakeGatewayFinalText("DONE"),
+    ]);
+    try {
+      const result = await runFx(["ask", "--yolo", "--json", "--no-save", "Run probe."], {
+        cwd: root.workspace,
+        env: escalationEnv(root, gateway, tracePath),
+        timeoutMs: STEP_TIMEOUT_MS,
+      });
+      expect(result.code, result.stderr).toBe(0);
+      expect(bodies).toHaveLength(5);
+      expect(toolResultOutput(bodies[1]!, "sh_1")).not.toContain(ESCALATION_NEEDLE);
+      expect(toolResultOutput(bodies[2]!, "sh_2").endsWith(escalationSuffix(2))).toBe(true);
+      expect(toolResultOutput(bodies[3]!, "sh_3")).not.toContain(ESCALATION_NEEDLE);
+      expect(toolResultOutput(bodies[4]!, "sh_4")).not.toContain(ESCALATION_NEEDLE);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  });
+
+  test("parallel and serial schema-invalid calls do not escalate", async () => {
+    const root = createFixtureRoot("esc-schema-invalid");
+    const tracePath = join(root.root, "trace.log");
+    writeFileSync(join(root.workspace, "ok.txt"), "OK_SIBLING\n");
+    const { gateway, bodies } = startScriptedGateway([
+      () =>
+        batchCallStep(
+          ["r_ok_1", "read_file", { path: "ok.txt" }],
+          ["r_bad_1", "read_file", { bogus: 1 }],
+          ["g_bad_1", "glob_files", { nope: 1 }],
+        ),
+      () =>
+        batchCallStep(
+          ["r_ok_2", "read_file", { path: "ok.txt" }],
+          ["r_bad_2", "read_file", { bogus: 1 }],
+          ["g_bad_2", "glob_files", { nope: 1 }],
+        ),
+      () => fakeGatewayToolCall("r_bad_3", "read_file", { bogus: 1 }),
+      () => fakeGatewayFinalText("DONE"),
+    ]);
+    try {
+      const result = await runFx(["ask", "--yolo", "--json", "--no-save", "Run invalid calls."], {
+        cwd: root.workspace,
+        env: escalationEnv(root, gateway, tracePath),
+        timeoutMs: STEP_TIMEOUT_MS,
+      });
+      expect(result.code, result.stderr).toBe(0);
+      expect(bodies).toHaveLength(4);
+      expect(readFileSync(tracePath, "utf8")).toContain("parallel_tool_group_start");
+      const r1 = toolResultOutput(bodies[1]!, "r_bad_1");
+      const r2 = toolResultOutput(bodies[2]!, "r_bad_2");
+      const r3 = toolResultOutput(bodies[3]!, "r_bad_3");
+      const g1 = toolResultOutput(bodies[1]!, "g_bad_1");
+      const g2 = toolResultOutput(bodies[2]!, "g_bad_2");
+      for (const out of [r1, r2, r3, g1, g2]) {
+        expect(out).not.toContain(ESCALATION_NEEDLE);
+      }
+      expect(r2).toBe(r1);
+      expect(r3).toBe(r1);
+      expect(g2).toBe(g1);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  });
+
+  test("seeded outside fuzz (0x5eed7432) matches escalation oracle across randomized turns", async () => {
+    let state = 0x5eed7432 >>> 0;
+    const nextU32 = (): number => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return (t ^ (t >>> 14)) >>> 0;
+    };
+    const pick = <T>(items: readonly T[]): T => items[nextU32() % items.length]!;
+
+    type FuzzStep =
+      | { id: string; slot: "s0" | "s1"; kind: "shell"; outcome: ShellProbeOutcome; reversed: boolean }
+      | { id: string; slot: "r0"; kind: "read_file"; missing: boolean };
+
+    const coverage = {
+      escalated2: 0,
+      shellStopped: 0,
+      resetBySuccess: 0,
+      resetByDiffOutput: 0,
+      resetByDiffExit: 0,
+      reorderedKeys: 0,
+      readEscalated: 0,
+      stdoutFailure: 0,
+      stderrFailure: 0,
+      durationJitterSameStreak: 0,
+    };
+    const mismatches: string[] = [];
+
+    const makeSteps = (turnIdx: number): FuzzStep[] => {
+      const steps: FuzzStep[] = [];
+      const prefix = `t${turnIdx}`;
+      if (turnIdx === 0) {
+        // Seed a guaranteed reset-by-diff, reset-by-exit, reset-by-success, and 3-step shell stop.
+        steps.push(
+          { id: `${prefix}_0`, slot: "s0", kind: "shell", outcome: { code: 1, stream: "err", body: "A", spin: 0 }, reversed: false },
+          { id: `${prefix}_1`, slot: "s0", kind: "shell", outcome: { code: 1, stream: "err", body: "B", spin: 0 }, reversed: true },
+          { id: `${prefix}_2`, slot: "s0", kind: "shell", outcome: { code: 0, stream: "out", body: "OK", spin: 0 }, reversed: false },
+          { id: `${prefix}_3`, slot: "s0", kind: "shell", outcome: { code: 2, stream: "out", body: "B", spin: 0 }, reversed: false },
+          { id: `${prefix}_4`, slot: "s0", kind: "shell", outcome: { code: 2, stream: "out", body: "B", spin: 60_000 }, reversed: true },
+          { id: `${prefix}_5`, slot: "s0", kind: "shell", outcome: { code: 2, stream: "out", body: "B", spin: 0 }, reversed: false },
+        );
+        return steps;
+      }
+      const prevOutcome = new Map<string, ShellProbeOutcome>();
+      for (let i = 0; i < 7; i++) {
+        const id = `${prefix}_${i}`;
+        const slotRoll = nextU32() % 5;
+        if (slotRoll === 4) {
+          steps.push({ id, slot: "r0", kind: "read_file", missing: (nextU32() % 3) !== 0 });
+          continue;
+        }
+        const slot: "s0" | "s1" = slotRoll < 3 ? "s0" : "s1";
+        const prev = prevOutcome.get(slot);
+        let outcome: ShellProbeOutcome;
+        const mode = nextU32() % 6;
+        if (prev && prev.code !== 0 && mode < 2) {
+          outcome = { ...prev, spin: prev.spin === 0 ? 50_000 : 0 };
+        } else if (prev && prev.code !== 0 && mode === 2) {
+          outcome = { ...prev, code: prev.code === 1 ? 2 : 1, spin: 0 };
+        } else if (prev && prev.code !== 0 && mode === 3) {
+          outcome = { ...prev, body: prev.body === "ALPHA" ? "BETA" : "ALPHA", spin: 0 };
+        } else if (mode === 4) {
+          outcome = { code: 0, stream: pick(["out", "err"] as const), body: "OK", spin: 0 };
+        } else {
+          outcome = {
+            code: pick([0, 1, 2, 3] as const),
+            stream: pick(["out", "err"] as const),
+            body: pick(["ALPHA", "BETA", "GAMMA"] as const),
+            spin: pick([0, 40_000] as const),
+          };
+        }
+        prevOutcome.set(slot, outcome);
+        steps.push({ id, slot, kind: "shell", outcome, reversed: (nextU32() & 1) === 1 });
+      }
+      return steps;
+    };
+
+    for (let turnIdx = 0; turnIdx < 4; turnIdx++) {
+      const label = `fuzz-${turnIdx}`;
+      const steps = makeSteps(turnIdx);
+      const esc = new Map<string, { sig: string; code?: number; body?: string; count: number; lastDuration?: number }>();
+      let shellStreak: { slot: string; steps: number } | null = null;
+      const preds = steps.map((step) => {
+        const prev = esc.get(step.slot);
+        const failed = step.kind === "shell" ? step.outcome.code !== 0 : step.missing;
+        let expectedCount = 0;
+        if (failed) {
+          const sig = step.kind === "shell" ? `${step.outcome.code}:${step.outcome.body}` : "missing";
+          if (prev && prev.sig === sig) {
+            expectedCount = prev.count + 1;
+            esc.set(step.slot, { ...prev, count: expectedCount });
+          } else {
+            expectedCount = 1;
+            esc.set(step.slot, {
+              sig,
+              code: step.kind === "shell" ? step.outcome.code : undefined,
+              body: step.kind === "shell" ? step.outcome.body : undefined,
+              count: 1,
+            });
+          }
+        } else {
+          esc.delete(step.slot);
+        }
+        let shouldStop = false;
+        if (step.kind === "shell" && failed) {
+          const nextSteps = shellStreak && shellStreak.slot === step.slot ? shellStreak.steps + 1 : 1;
+          shellStreak = { slot: step.slot, steps: nextSteps };
+          shouldStop = nextSteps >= 3;
+        } else {
+          shellStreak = null;
+        }
+        return { expectedCount, shouldStop, prev: prev ? { ...prev } : undefined };
+      });
+      const stopIdx = preds.findIndex((p) => p.shouldStop);
+      const executed = stopIdx >= 0 ? steps.slice(0, stopIdx + 1) : steps;
+
+      const root = createFixtureRoot(`esc-${label}`);
+      const tracePath = join(root.root, "trace.log");
+      writeProbeScript(root.workspace);
+      const readPath = join(root.workspace, "slot.txt");
+      const handlers: Array<(body: string) => Response> = executed.map((step) => () => {
+        if (step.kind === "shell") {
+          stageProbe(root.workspace, step.slot, step.outcome);
+          return fakeGatewaySerializedToolCall(step.id, "shell", serializeProbeCall(step.slot, step.reversed));
+        }
+        if (step.missing) rmSync(readPath, { force: true });
+        else writeFileSync(readPath, "PRESENT\n");
+        return fakeGatewayToolCall(step.id, "read_file", { path: "slot.txt" });
+      });
+      if (stopIdx < 0) handlers.push(() => fakeGatewayFinalText(`DONE_${label}`));
+      const { gateway, bodies } = startScriptedGateway(handlers);
+      try {
+        const result = await runFx(["ask", "--yolo", "--json", "--no-save", `Run ${label}.`], {
+          cwd: root.workspace,
+          env: escalationEnv(root, gateway, tracePath),
+          timeoutMs: STEP_TIMEOUT_MS,
+        });
+        if (/panic/i.test(result.stderr)) mismatches.push(`${label}: panic in stderr`);
+        const expectedReqs = stopIdx >= 0 ? executed.length : executed.length + 1;
+        if (bodies.length !== expectedReqs) {
+          mismatches.push(`${label}: requests ${bodies.length} != ${expectedReqs}`);
+        }
+        const prevDuration = new Map<string, number>();
+        const observable = stopIdx >= 0 ? executed.length - 1 : executed.length;
+        for (let i = 0; i < observable; i++) {
+          const step = executed[i]!;
+          const pred = preds[i]!;
+          const observed = toolResultOutput(bodies[i + 1]!, step.id);
+          let payload = observed;
+          if (pred.expectedCount >= 2) {
+            const want = escalationSuffix(pred.expectedCount);
+            if (!observed.endsWith(want)) {
+              mismatches.push(`${label}/${step.id}: missing suffix for count ${pred.expectedCount}: ${observed}`);
+            } else {
+              payload = observed.slice(0, -want.length);
+            }
+            if (pred.expectedCount === 2) coverage.escalated2 += 1;
+            if (step.kind === "read_file") coverage.readEscalated += 1;
+          } else if (observed.includes(ESCALATION_NEEDLE)) {
+            mismatches.push(`${label}/${step.id}: unexpected escalation (expected ${pred.expectedCount}): ${observed}`);
+            continue;
+          }
+          if (step.kind === "shell") {
+            if (step.reversed) coverage.reorderedKeys += 1;
+            const parsed = JSON.parse(payload) as { exit_code: number; output_delta: string; duration_ms: number };
+            if (parsed.exit_code !== step.outcome.code || parsed.output_delta !== `${step.outcome.body}\n`) {
+              mismatches.push(`${label}/${step.id}: shell payload mismatch ${payload}`);
+            }
+            if (step.outcome.code !== 0) {
+              if (step.outcome.stream === "out") coverage.stdoutFailure += 1;
+              else coverage.stderrFailure += 1;
+              const lastDur = prevDuration.get(step.slot);
+              if (pred.expectedCount >= 2 && lastDur !== undefined && parsed.duration_ms !== lastDur) {
+                coverage.durationJitterSameStreak += 1;
+              }
+              prevDuration.set(step.slot, parsed.duration_ms);
+              if (pred.prev && pred.expectedCount === 1) {
+                if (pred.prev.body !== step.outcome.body) coverage.resetByDiffOutput += 1;
+                if (pred.prev.code !== step.outcome.code) coverage.resetByDiffExit += 1;
+              }
+            } else {
+              prevDuration.delete(step.slot);
+              if (pred.prev) coverage.resetBySuccess += 1;
+            }
+          } else if (!step.missing && pred.prev) {
+            coverage.resetBySuccess += 1;
+          }
+        }
+        if (stopIdx >= 0) {
+          coverage.shellStopped += 1;
+          if (result.code !== 1) mismatches.push(`${label}: expected exit 1, got ${result.code}`);
+          if (!result.stderr.includes(SHELL_STOP_NOTICE)) mismatches.push(`${label}: missing stop notice`);
+          if (!readFileSync(tracePath, "utf8").includes("repeated_shell_execution_failure")) {
+            mismatches.push(`${label}: missing trace marker`);
+          }
+        } else {
+          if (result.code !== 0) mismatches.push(`${label}: expected exit 0, got ${result.code}`);
+          const parsed = parseAskJson(result.stdout);
+          if (!parsed.final_output.includes(`DONE_${label}`)) mismatches.push(`${label}: missing final output`);
+          const v2 = join(root.home, ".fx", "sessions", "v2");
+          if (existsSync(v2) && readdirSync(v2).length > 0) mismatches.push(`${label}: --no-save created session`);
+        }
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+
+    expect(mismatches).toEqual([]);
+    expect(coverage.escalated2).toBeGreaterThan(0);
+    expect(coverage.shellStopped).toBeGreaterThan(0);
+    expect(coverage.resetBySuccess).toBeGreaterThan(0);
+    expect(coverage.resetByDiffOutput).toBeGreaterThan(0);
+    expect(coverage.resetByDiffExit).toBeGreaterThan(0);
+    expect(coverage.reorderedKeys).toBeGreaterThan(0);
+    expect(coverage.stdoutFailure).toBeGreaterThan(0);
+    expect(coverage.stderrFailure).toBeGreaterThan(0);
+    expect(coverage.durationJitterSameStreak).toBeGreaterThan(0);
+  }, 40_000);
 });

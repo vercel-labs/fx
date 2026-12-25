@@ -22395,3 +22395,889 @@ test "streaming repetition breaker: resets streak, relaxation, and guidance afte
         try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
     }
 }
+
+fn buildRepeatedContent(alloc: Allocator, byte_len: usize, seed: u8) ![]u8 {
+    const buf = try alloc.alloc(u8, byte_len);
+    for (buf, 0..) |*slot, i| {
+        const mixed = (i *% 131 +% @as(usize, seed)) % 62;
+        slot.* = if (mixed < 26)
+            @intCast('a' + mixed)
+        else if (mixed < 52)
+            @intCast('A' + (mixed - 26))
+        else
+            @intCast('0' + (mixed - 52));
+    }
+    return buf;
+}
+
+const CapturedToolPieces = struct {
+    var max_running_bytes: usize = 0;
+    var max_step_call_bytes: usize = 0;
+    var running_count: usize = 0;
+
+    fn reset() void {
+        max_running_bytes = 0;
+        max_step_call_bytes = 0;
+        running_count = 0;
+    }
+
+    fn observe(progress: runtime_deps.TurnProgress) !void {
+        for (progress.running_calls) |call| {
+            running_count += 1;
+            max_running_bytes = @max(max_running_bytes, call.arguments_json.len);
+        }
+        for (progress.execution.tool_steps) |step| {
+            for (step.tool_calls) |call| {
+                max_step_call_bytes = @max(max_step_call_bytes, call.arguments_json.len);
+            }
+        }
+    }
+};
+
+fn expectValidPlaceholderObject(alloc: Allocator, raw: []const u8, expected_path: ?[]const u8, expected_bytes: usize) !void {
+    try std.testing.expect(raw.len <= 1024);
+    try std.testing.expectEqual(types.ToolArgumentIntegrity.valid, try types.ToolArgumentIntegrity.classifyFunctionInput(alloc, raw));
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try std.testing.expectEqual(true, obj.get("omitted").?.bool);
+    try std.testing.expectEqualStrings("arguments exceeded size limit", obj.get("reason").?.string);
+    try std.testing.expectEqual(@as(i64, @intCast(expected_bytes)), obj.get("original_bytes").?.integer);
+    if (expected_path) |path| {
+        try std.testing.expectEqualStrings(path, obj.get("path").?.string);
+    } else {
+        try std.testing.expect(obj.get("path") == null);
+    }
+}
+
+test "oversized rejected tool arguments: write_file over cap uses bounded placeholder while sibling stays intact" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    const content = try buildRepeatedContent(alloc, 4 * 1024 * 1024 + 1, 3);
+    defer alloc.free(content);
+    const write_args = try alloc.print("{{\"path\":\"notes.txt\",\"content\":\"{s}\"}}", .{content});
+    defer alloc.free(write_args);
+    const read_args = "{\"path\":\"sibling.txt\"}";
+    const calls = [_]ToolCall{
+        .{ .id = "call_write", .name = "write_file", .arguments_json = write_args },
+        .{ .id = "call_read", .name = "read_file", .arguments_json = read_args },
+    };
+    const replay_state =
+        "[{\"type\":\"tool-call\",\"toolCallId\":\"call_write\",\"providerOptions\":{\"google\":{\"thoughtSignature\":\"sig_oversized\"}}}]";
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls, .provider_state_json = replay_state },
+        .{ .content = "Done." },
+    };
+    for ([_]bool{ true, false }) |context_enabled| {
+        CapturedToolPieces.reset();
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.default_model_capabilities = .{ .context_window = 10_000_000 };
+        hooks.context_enabled = context_enabled;
+        if (context_enabled) hooks.context_registry = .{ .default_provider = builtin_context.provider };
+        hooks.enable_session_log = true;
+        hooks.on_turn_piece = CapturedToolPieces.observe;
+        var fixture = PromptFixture{ .workspace_root = workspace };
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+        try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+        try std.testing.expect(gateway.request_bodies.items[1].len < 256 * 1024);
+        try expectBodyContains(&gateway, 1, "sig_oversized");
+        try std.testing.expect(CapturedToolPieces.running_count >= 2);
+        try std.testing.expect(CapturedToolPieces.max_running_bytes <= 1024);
+        try std.testing.expect(CapturedToolPieces.max_step_call_bytes <= 1024);
+
+        const step = hooks.history_turns.items[0].assistant.execution.tool_steps[0];
+        try std.testing.expectEqual(@as(usize, 2), step.tool_calls.len);
+        try expectValidPlaceholderObject(alloc, step.tool_calls[0].arguments_json, "notes.txt", write_args.len);
+        try std.testing.expectEqual(types.ToolArgumentIntegrity.valid, step.tool_calls[0].argument_integrity);
+        try std.testing.expectEqualStrings(read_args, step.tool_calls[1].arguments_json);
+        try std.testing.expect(std.mem.find(u8, step.tool_results[0].output, "4 MiB preparation limit") != null);
+    }
+}
+
+test "oversized rejected tool arguments: edit_file over cap replaces new_string and old_string arguments" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    const big = try buildRepeatedContent(alloc, 4 * 1024 * 1024 + 1, 7);
+    defer alloc.free(big);
+    const cases = [_]struct { field: []const u8, needle: []const u8 }{
+        .{ .field = "new_string", .needle = "new_string exceeds the 4 MiB preparation limit" },
+        .{ .field = "old_string", .needle = "old_string exceeds the 4 MiB preparation limit" },
+    };
+    for (cases) |case| {
+        const edit_args = if (std.mem.eql(u8, case.field, "new_string"))
+            try alloc.print("{{\"path\":\"app.zig\",\"old_string\":\"old\",\"new_string\":\"{s}\"}}", .{big})
+        else
+            try alloc.print("{{\"path\":\"app.zig\",\"old_string\":\"{s}\",\"new_string\":\"new\"}}", .{big});
+        defer alloc.free(edit_args);
+        const calls = [_]ToolCall{.{ .id = "call_edit", .name = "edit_file", .arguments_json = edit_args }};
+        const completions = [_]FakeCompletion{
+            .{ .tool_calls = &calls },
+            .{ .content = "Done." },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.default_model_capabilities = .{ .context_window = 10_000_000 };
+        hooks.context_enabled = true;
+        hooks.context_registry = .{ .default_provider = builtin_context.provider };
+        var fixture = PromptFixture{ .workspace_root = workspace };
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+        const step = hooks.history_turns.items[0].assistant.execution.tool_steps[0];
+        try expectValidPlaceholderObject(alloc, step.tool_calls[0].arguments_json, "app.zig", edit_args.len);
+        try std.testing.expect(std.mem.find(u8, step.tool_results[0].output, case.needle) != null);
+    }
+}
+
+test "oversized rejected tool arguments: exact 4 MiB write_file stays untouched" {
+    const command_admission = @import("../../../permissions/command_admission.zig");
+    const permission_auto_classifier = @import("../../../permissions/auto_classifier.zig");
+    const tooling_tool_admission = @import("../../../tooling/tool_admission.zig");
+    const Allow = struct {
+        fn request(
+            raw_ctx: *anyopaque,
+            arena: Allocator,
+            call: ToolCall,
+            _: *tooling_tool_admission.PreparedFileMutationCall,
+            review_turn: permission_auto_classifier.ReviewTurnContext,
+            permission_mode: types.PermissionMode,
+            local_grants: []const PermissionGrant,
+            live_authority: ?runtime_tool_contracts.LiveToolAuthority,
+            advertised_dynamic_tool_names: []const []const u8,
+        ) anyerror!command_admission.PermissionOutcome {
+            const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw_ctx));
+            return self.deps().request_tool_permission(
+                raw_ctx,
+                arena,
+                call,
+                review_turn,
+                permission_mode,
+                local_grants,
+                live_authority,
+                null,
+                advertised_dynamic_tool_names,
+                null,
+            );
+        }
+    };
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    const content = try buildRepeatedContent(alloc, 4 * 1024 * 1024, 11);
+    defer alloc.free(content);
+    const write_args = try alloc.print("{{\"path\":\"exact.txt\",\"content\":\"{s}\"}}", .{content});
+    defer alloc.free(write_args);
+    const calls = [_]ToolCall{.{ .id = "call_exact", .name = "write_file", .arguments_json = write_args }};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "Done." },
+    };
+    for ([_]bool{ true, false }) |context_enabled| {
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var fake_hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer fake_hooks.deinit();
+        fake_hooks.default_model_capabilities = .{ .context_window = 10_000_000 };
+        fake_hooks.workspace_root = workspace;
+        fake_hooks.context_enabled = context_enabled;
+        if (context_enabled) fake_hooks.context_registry = .{ .default_provider = builtin_context.provider };
+        var fixture = PromptFixture{ .workspace_root = workspace };
+        var deps = fake_hooks.deps();
+        deps.agent_stream_provider = gateway.provider();
+        deps.request_prepared_file_mutation_permission = Allow.request;
+        var agent: runtime_agent.Agent = .{};
+        defer agent.deinit(alloc);
+        try runtime_orchestrator.processAgentPrompt(
+            &agent,
+            &deps,
+            null,
+            test_support.testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, workspace),
+            fixture.config(),
+            fixture.job(),
+        );
+
+        const step = fake_hooks.history_turns.items[0].assistant.execution.tool_steps[0];
+        try std.testing.expectEqualStrings(write_args, step.tool_calls[0].arguments_json);
+        try std.testing.expectEqual(@as(usize, 1), fake_hooks.executed_names.items.len);
+    }
+}
+
+test "oversized rejected tool arguments: write_file path over max_path_bytes is bounded" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    const huge_path = try alloc.alloc(u8, std.Io.Dir.max_path_bytes + 16);
+    defer alloc.free(huge_path);
+    @memset(huge_path, 'd');
+    const write_args = try alloc.print("{{\"path\":\"{s}\",\"content\":\"hi\"}}", .{huge_path});
+    defer alloc.free(write_args);
+    const calls = [_]ToolCall{.{ .id = "call_path_cap", .name = "write_file", .arguments_json = write_args }};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "Done." },
+    };
+    for ([_]bool{ true, false }) |context_enabled| {
+        CapturedToolPieces.reset();
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.default_model_capabilities = .{ .context_window = 10_000_000 };
+        hooks.context_enabled = context_enabled;
+        if (context_enabled) hooks.context_registry = .{ .default_provider = builtin_context.provider };
+        hooks.enable_session_log = true;
+        hooks.on_turn_piece = CapturedToolPieces.observe;
+        var fixture = PromptFixture{ .workspace_root = workspace };
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+        try std.testing.expect(CapturedToolPieces.max_running_bytes <= 1024);
+        const step = hooks.history_turns.items[0].assistant.execution.tool_steps[0];
+        try expectValidPlaceholderObject(alloc, step.tool_calls[0].arguments_json, null, write_args.len);
+        try std.testing.expect(std.mem.find(u8, step.tool_results[0].output, "path exceeds the preparation limit") != null);
+    }
+}
+
+test "oversized rejected tool arguments: adversarial path over 512 encoded bytes is omitted" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    const long_path = try alloc.alloc(u8, 520);
+    defer alloc.free(long_path);
+    @memset(long_path, 'p');
+    const content = try buildRepeatedContent(alloc, 4 * 1024 * 1024 + 1, 13);
+    defer alloc.free(content);
+    const write_args = try alloc.print("{{\"path\":\"{s}\",\"content\":\"{s}\"}}", .{ long_path, content });
+    defer alloc.free(write_args);
+    const calls = [_]ToolCall{.{ .id = "call_long_path", .name = "write_file", .arguments_json = write_args }};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "Done." },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.default_model_capabilities = .{ .context_window = 10_000_000 };
+    hooks.context_enabled = true;
+    hooks.context_registry = .{ .default_provider = builtin_context.provider };
+    var fixture = PromptFixture{ .workspace_root = workspace };
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    const step = hooks.history_turns.items[0].assistant.execution.tool_steps[0];
+    try expectValidPlaceholderObject(alloc, step.tool_calls[0].arguments_json, null, write_args.len);
+}
+
+test "oversized rejected tool arguments: toolbox-wrapped write_file preserves run and bounded path" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    const content = try buildRepeatedContent(alloc, 4 * 1024 * 1024 + 1, 17);
+    defer alloc.free(content);
+    const inner_args = try alloc.print("{{\"path\":\"boxed.txt\",\"content\":\"{s}\"}}", .{content});
+    defer alloc.free(inner_args);
+    const outer_args = try alloc.print("{{\"run\":\"write_file\",\"arguments\":{s}}}", .{inner_args});
+    defer alloc.free(outer_args);
+    const calls = [_]ToolCall{.{ .id = "call_box", .name = "toolbox", .arguments_json = outer_args }};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "Done." },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.default_model_capabilities = .{ .context_window = 10_000_000 };
+    hooks.context_enabled = true;
+    hooks.context_registry = .{ .default_provider = builtin_context.provider };
+    var fixture = PromptFixture{ .workspace_root = workspace };
+    var config = fixture.config();
+    config.advertised_tool_names = &.{"toolbox"};
+    config.advertised_functions = &.{builtin_tools.toolbox.model_schema};
+    try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+    const stored = hooks.history_turns.items[0].assistant.execution.tool_steps[0].tool_calls[0].arguments_json;
+    try std.testing.expect(stored.len <= 1024);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, stored, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("write_file", parsed.value.object.get("run").?.string);
+    const nested = parsed.value.object.get("arguments").?.object;
+    try std.testing.expectEqualStrings("boxed.txt", nested.get("path").?.string);
+    try std.testing.expectEqual(true, nested.get("omitted").?.bool);
+    try std.testing.expectEqualStrings("arguments exceeded size limit", nested.get("reason").?.string);
+    try std.testing.expectEqual(@as(i64, @intCast(inner_args.len)), nested.get("original_bytes").?.integer);
+}
+
+test "oversized rejected tool arguments: non-file validation failure over 4 MiB uses bounded placeholder" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    const command = try buildRepeatedContent(alloc, 4 * 1024 * 1024 + 64, 19);
+    defer alloc.free(command);
+    const shell_args = try alloc.print("{{\"action\":\"run\",\"command\":\"{s}\"}}", .{command});
+    defer alloc.free(shell_args);
+    const calls = [_]ToolCall{.{ .id = "call_shell", .name = "shell", .arguments_json = shell_args }};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "Done." },
+    };
+    for ([_]bool{ true, false }) |context_enabled| {
+        CapturedToolPieces.reset();
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.default_model_capabilities = .{ .context_window = 10_000_000 };
+        hooks.context_enabled = context_enabled;
+        if (context_enabled) hooks.context_registry = .{ .default_provider = builtin_context.provider };
+        hooks.validation_failure_names = &.{"shell"};
+        hooks.enable_session_log = true;
+        hooks.on_turn_piece = CapturedToolPieces.observe;
+        var fixture = PromptFixture{ .workspace_root = workspace };
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+        try std.testing.expect(CapturedToolPieces.max_running_bytes <= 1024);
+        const step = hooks.history_turns.items[0].assistant.execution.tool_steps[0];
+        try expectValidPlaceholderObject(alloc, step.tool_calls[0].arguments_json, null, shell_args.len);
+    }
+}
+test "interrupted provider search parity across cancel, retry, steering, handoff, step limit, and running command" {
+    const session_adapter = @import("../../../session/session_adapter.zig");
+    const alloc = std.testing.allocator;
+    const e1: ToolCall = .{
+        .id = "search_1",
+        .name = "exa_search",
+        .arguments_json = "{\"query\":\"alpha\"}",
+        .provider_result = "{\"results\":[\"ALPHA_HIT\"]}",
+        .provenance = .provider_executed,
+    };
+    const e2: ToolCall = .{
+        .id = "search_2",
+        .name = "exa_search",
+        .arguments_json = "{\"query\":\"beta\"}",
+        .provider_result = "{\"results\":[\"BETA_HIT\"]}",
+        .provenance = .provider_executed,
+    };
+    const sh: ToolCall = .{
+        .id = "shell_1",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 10\"}",
+    };
+
+    // 1. Saved session cancel keeps e1 with split prefix and trailing text; unsaved session and failed saveRunningCalls do not.
+    {
+        const FailRunning = struct {
+            fn append(_: *anyopaque, progress: runtime_deps.TurnProgress) anyerror!void {
+                if (progress.running_calls.len > 0) return error.SessionCommitFailed;
+            }
+        };
+        for ([_]struct { saved: bool, fail_running: bool, want_steps: usize, want_assistant: []const u8 }{
+            .{ .saved = true, .fail_running = false, .want_steps = 1, .want_assistant = "After." },
+            .{ .saved = false, .fail_running = false, .want_steps = 0, .want_assistant = "Before.After." },
+            .{ .saved = true, .fail_running = true, .want_steps = 0, .want_assistant = "Before.After." },
+        }) |case| {
+            const completions = [_]FakeCompletion{.{
+                .chunks = &.{"Before."},
+                .streamed_tool_starts = &.{e1},
+                .streamed_provider_results = &.{e1},
+                .chunks_after_tool_starts = &.{"After."},
+                .cancel_during_tool_stream = true,
+            }};
+            var gateway = FakeGateway.init(alloc, &completions);
+            defer gateway.deinit();
+            var hooks = FakeAgentRuntimeDeps.init(alloc);
+            defer hooks.deinit();
+            hooks.enable_session_log = case.saved;
+            var fixture = PromptFixture{};
+            var agent: runtime_agent.Agent = .{};
+            defer agent.deinit(alloc);
+            const cfg = fixture.config();
+            hooks.workspace_root = cfg.workspace_root;
+            var deps = hooks.deps();
+            deps.agent_stream_provider = gateway.provider();
+            if (case.fail_running) deps.append_turn_piece = FailRunning.append;
+            try runtime_orchestrator.processAgentPrompt(
+                &agent,
+                &deps,
+                null,
+                test_support.testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, cfg.workspace_root),
+                cfg,
+                fixture.job(),
+            );
+            const turn = hooks.history_turns.items[0].interrupted;
+            try std.testing.expectEqual(case.want_steps, turn.execution.tool_steps.len);
+            if (case.want_steps == 1) {
+                try std.testing.expectEqualStrings("Before.", turn.execution.tool_steps[0].assistant.?);
+                try std.testing.expectEqualStrings("search_1", turn.execution.tool_steps[0].tool_calls[0].id);
+            }
+            try std.testing.expectEqualStrings(case.want_assistant, turn.assistant.?);
+        }
+    }
+
+    // 2. Round-trip saved session (including pre-fix R3.5 log without tool_call) matches live with zero synthesis.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(root_dir);
+        const completions = [_]FakeCompletion{.{
+            .chunks = &.{"Intro."},
+            .streamed_tool_starts = &.{e1},
+            .streamed_provider_results = &.{e1},
+            .chunks_after_tool_starts = &.{"Tail."},
+            .cancel_during_tool_stream = true,
+        }};
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.enable_session_log = true;
+        var fixture = PromptFixture{};
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+        const live = hooks.history_turns.items[0];
+
+        var store = try session_adapter.Store.open(alloc, root_dir);
+        defer store.deinit(alloc);
+        var model = "test-model".*;
+        const saved = try session_adapter.Session.create(alloc, &store, fixture.workspace_root, .ask, .{
+            .preferences = .{ .model = &model, .effort = .auto, .fast_mode = false },
+            .language = types.ConversationLanguage.default(),
+            .permission_state = .{},
+        });
+        var saved_open = true;
+        defer if (saved_open) saved.close();
+        try saved.appendProgress(live.interrupted.user, .{}, .{ .calls = &.{e1}, .assistant = "Intro." });
+        var prepared = try types.dupeHistoryTurn(alloc, live);
+        defer types.freeHistoryTurn(alloc, prepared);
+        try saved.prepareTurnOf(0, &prepared);
+        try saved.commitTurn(prepared, types.ConversationLanguage.default());
+        const id = try alloc.dupe(u8, saved.id());
+        defer alloc.free(id);
+        saved.close();
+        saved_open = false;
+        {
+            var page = try store.manager.read(alloc, id, .start, .forward, 1000);
+            defer page.deinit();
+            var tool_calls: usize = 0;
+            var tool_results: usize = 0;
+            var superseded: usize = 0;
+            for (page.entries) |entry| {
+                const body = entry.body orelse continue;
+                if (body != .item) continue;
+                if (std.mem.eql(u8, body.item.type, "tool_call")) {
+                    try std.testing.expect(std.mem.find(u8, body.item.data, "search_1") != null);
+                    tool_calls += 1;
+                } else if (std.mem.eql(u8, body.item.type, "tool_result")) {
+                    try std.testing.expect(std.mem.find(u8, body.item.data, "search_1") != null);
+                    tool_results += 1;
+                } else if (std.mem.eql(u8, body.item.type, "superseded")) {
+                    superseded += 1;
+                }
+            }
+            try std.testing.expectEqual(@as(usize, 1), tool_calls);
+            try std.testing.expectEqual(@as(usize, 1), tool_results);
+            try std.testing.expectEqual(@as(usize, 0), superseded);
+        }
+        const resumed = try session_adapter.Session.resumeSession(alloc, &store, .{ .id = id }, fixture.workspace_root, .ask);
+        defer resumed.close();
+        var restored = try resumed.restore(alloc);
+        defer restored.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), restored.history[0].interrupted.execution.tool_steps.len);
+        try std.testing.expectEqualStrings("Intro.", restored.history[0].interrupted.execution.tool_steps[0].assistant.?);
+        try std.testing.expectEqualStrings("search_1", restored.history[0].interrupted.execution.tool_steps[0].tool_calls[0].id);
+        try std.testing.expectEqualStrings("Tail.", restored.history[0].interrupted.assistant.?);
+
+        // Pre-fix log (no tool_call committed) still recovers e1 on resume via .recorded_only.
+        const legacy = try session_adapter.Session.create(alloc, &store, fixture.workspace_root, .ask, .{
+            .preferences = .{ .model = &model, .effort = .auto, .fast_mode = false },
+            .language = types.ConversationLanguage.default(),
+            .permission_state = .{},
+        });
+        var legacy_open = true;
+        defer if (legacy_open) legacy.close();
+        try legacy.appendProgress(live.interrupted.user, .{}, .{ .calls = &.{e1}, .assistant = "Intro." });
+        var bare = live;
+        bare.interrupted.execution = .{};
+        bare.interrupted.assistant = @constCast("Intro.Tail.");
+        try legacy.commitTurn(bare, types.ConversationLanguage.default());
+        const legacy_id = try alloc.dupe(u8, legacy.id());
+        defer alloc.free(legacy_id);
+        legacy.close();
+        legacy_open = false;
+        const legacy_resumed = try session_adapter.Session.resumeSession(alloc, &store, .{ .id = legacy_id }, fixture.workspace_root, .ask);
+        defer legacy_resumed.close();
+        var legacy_restored = try legacy_resumed.restore(alloc);
+        defer legacy_restored.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), legacy_restored.history[0].interrupted.execution.tool_steps.len);
+        try std.testing.expectEqualStrings("Tail.", legacy_restored.history[0].interrupted.assistant.?);
+    }
+
+    // 3. Steering join (.steered) materializes e1 before trailing text and steering;
+    //    subsequent completion keeps e1 once (no duplicate).
+    {
+        const completions = [_]FakeCompletion{
+            .{
+                .chunks = &.{"Pre."},
+                .streamed_tool_starts = &.{e1},
+                .streamed_provider_results = &.{e1},
+                .chunks_after_tool_starts = &.{"Post."},
+                .cancel_during_tool_stream = true,
+            },
+            .{ .content = "FINAL_AFTER_STEER", .finish_reason = .stop },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.enable_session_log = true;
+        hooks.immediate_steering_messages = &.{"PIVOT_NOW"};
+        var fixture = PromptFixture{};
+        hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+        try test_support.expectBodyContainsInOrder(&gateway, 1, &.{ "ALPHA_HIT", "Post.", "PIVOT_NOW" });
+        const turn = hooks.history_turns.items[0].assistant;
+        try std.testing.expectEqual(@as(usize, 1), turn.execution.tool_steps.len);
+        try std.testing.expectEqualStrings("Pre.", turn.execution.tool_steps[0].assistant.?);
+        try std.testing.expectEqualStrings("search_1", turn.execution.tool_steps[0].tool_calls[0].id);
+        try std.testing.expectEqual(@as(usize, 1), turn.execution.steering.len);
+        try std.testing.expectEqualStrings("Post.", turn.execution.steering[0].assistant_prefix.?);
+    }
+
+    // 4. Steered turn followed by a second search and explicit cancel deduplicates e1 and preserves e2's identical prefix.
+    {
+        const completions = [_]FakeCompletion{
+            .{
+                .chunks = &.{"Same."},
+                .streamed_tool_starts = &.{e1},
+                .streamed_provider_results = &.{e1},
+                .cancel_during_tool_stream = true,
+            },
+            .{
+                .chunks = &.{"Same."},
+                .streamed_tool_starts = &.{e2},
+                .streamed_provider_results = &.{e2},
+                .cancel_during_tool_stream = true,
+            },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.enable_session_log = true;
+        hooks.immediate_steering_messages = &.{"CONTINUE_WITH_E2"};
+        var fixture = PromptFixture{};
+        hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+        const turn = hooks.history_turns.items[0].interrupted;
+        try std.testing.expectEqual(@as(usize, 2), turn.execution.tool_steps.len);
+        try std.testing.expectEqualStrings("search_1", turn.execution.tool_steps[0].tool_calls[0].id);
+        try std.testing.expectEqualStrings("Same.", turn.execution.tool_steps[0].assistant.?);
+        try std.testing.expectEqualStrings("search_2", turn.execution.tool_steps[1].tool_calls[0].id);
+        try std.testing.expectEqualStrings("Same.", turn.execution.tool_steps[1].assistant.?);
+        try std.testing.expect(turn.assistant == null);
+    }
+
+    // 5. Step-limit steering (steering_allowed == false) keeps e1 in interrupted history.
+    {
+        const completions = [_]FakeCompletion{.{
+            .chunks = &.{"Done."},
+            .streamed_tool_starts = &.{e1},
+            .streamed_provider_results = &.{e1},
+            .content = "Done.",
+            .cancel_after_chunks = true,
+            .finish_reason = .stop,
+        }};
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.enable_session_log = true;
+        hooks.immediate_steering_messages = &.{"PAST_LIMIT"};
+        var fixture = PromptFixture{};
+        var cfg = fixture.config();
+        cfg.agent_step_limit = 1;
+        hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+        try runFakePrompt(&gateway, &hooks, cfg, fixture.job());
+        const turn = hooks.history_turns.items[0].interrupted;
+        try std.testing.expectEqual(@as(usize, 1), turn.execution.tool_steps.len);
+        try std.testing.expectEqualStrings("search_1", turn.execution.tool_steps[0].tool_calls[0].id);
+    }
+
+    // 6. Retry across continue :attempt preserves e1 when attempt 2 is cancelled.
+    {
+        const completions = [_]FakeCompletion{
+            .{
+                .chunks = &.{"Try1."},
+                .streamed_tool_starts = &.{e1},
+                .streamed_provider_results = &.{e1},
+                .stream_error_after_tool_starts = error.ReadFailed,
+            },
+            .{
+                .chunks = &.{"Try2."},
+                .cancel_during_tool_stream = true,
+            },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.enable_session_log = true;
+        var fixture = PromptFixture{};
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+        const turn = hooks.history_turns.items[0].interrupted;
+        try std.testing.expectEqual(@as(usize, 1), turn.execution.tool_steps.len);
+        try std.testing.expectEqualStrings("search_1", turn.execution.tool_steps[0].tool_calls[0].id);
+    }
+
+    // 7. Cancelling while a shell command is running keeps e1 in both [shell, e1] and [e1, shell] orders without duplication.
+    const CancelExec = struct {
+        cancel_flag: *std.atomic.Value(bool),
+        fn run(raw: *anyopaque, _: ToolExecutionRequest) anyerror!ToolExecutionResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.cancel_flag.store(true, .seq_cst);
+            return .{ .status = .failure, .model_output = "", .cancelled = true };
+        }
+    };
+    for ([_][]const ToolCall{ &.{ sh, e1 }, &.{ e1, sh } }) |ordered_calls| {
+        const completions = [_]FakeCompletion{.{
+            .chunks = &.{"Working."},
+            .streamed_tool_starts = ordered_calls,
+            .streamed_provider_results = &.{e1},
+            .content = "Working.",
+            .tool_calls = ordered_calls,
+            .finish_reason = .tool_calls,
+        }};
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.enable_session_log = true;
+        hooks.permission_decisions = &.{.once};
+        var fixture = PromptFixture{};
+        var exec_ctx: CancelExec = .{ .cancel_flag = &fixture.cancel_flag };
+        hooks.execute_delegate = .{ .ctx = &exec_ctx, .run = CancelExec.run };
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+        const turn = hooks.history_turns.items[0].interrupted;
+        try std.testing.expectEqual(@as(usize, 1), turn.execution.tool_steps.len);
+        try std.testing.expectEqualStrings("search_1", turn.execution.tool_steps[0].tool_calls[0].id);
+    }
+    // Mixed batch [e1, shell, e2]: cancelling shell clears stale "Working." prefix so e2 gets assistant == null.
+    {
+        const mixed = [_]ToolCall{ e1, sh, e2 };
+        const completions = [_]FakeCompletion{.{
+            .chunks = &.{"Working."},
+            .streamed_tool_starts = &mixed,
+            .streamed_provider_results = &.{ e1, e2 },
+            .content = "Working.",
+            .tool_calls = &mixed,
+            .finish_reason = .tool_calls,
+        }};
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.enable_session_log = true;
+        hooks.permission_decisions = &.{.once};
+        var fixture = PromptFixture{};
+        var exec_ctx: CancelExec = .{ .cancel_flag = &fixture.cancel_flag };
+        hooks.execute_delegate = .{ .ctx = &exec_ctx, .run = CancelExec.run };
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+        const turn = hooks.history_turns.items[0].interrupted;
+        try std.testing.expectEqual(@as(usize, 2), turn.execution.tool_steps.len);
+        try std.testing.expectEqualStrings("Working.", turn.execution.tool_steps[0].assistant.?);
+        try std.testing.expectEqualStrings("search_1", turn.execution.tool_steps[0].tool_calls[0].id);
+        try std.testing.expect(turn.execution.tool_steps[1].assistant == null);
+        try std.testing.expectEqualStrings("search_2", turn.execution.tool_steps[1].tool_calls[0].id);
+        try std.testing.expect(turn.assistant == null);
+    }
+}
+
+test "stream-guard discard clears recorded searches, preserves attempt-2 prefix and reused call id, and keeps state on discard failure" {
+    const runtime_finalization = @import("../finalization.zig");
+    const alloc = std.testing.allocator;
+    const e1_a1: ToolCall = .{
+        .id = "search_1",
+        .name = "exa_search",
+        .arguments_json = "{\"query\":\"discarded\"}",
+        .provider_result = "{\"results\":[\"DISCARDED_E1_A1\"]}",
+        .provenance = .provider_executed,
+    };
+    const e1_a2: ToolCall = .{
+        .id = "search_1",
+        .name = "exa_search",
+        .arguments_json = "{\"query\":\"kept\"}",
+        .provider_result = "{\"results\":[\"KEPT_E1_A2\"]}",
+        .provenance = .provider_executed,
+    };
+
+    // 1. Both stream-guard errors clear recorded_searches so attempt 2 can reuse the same call id
+    //    with a shorter prefix and never resurrect DISCARDED_E1_A1 when steered.
+    for ([_]anyerror{ error.GatewayStreamRepetition, error.GatewayStreamTooLarge }) |guard_err| {
+        const completions = [_]FakeCompletion{
+            .{
+                .chunks = &.{"P1_LONG_DISCARDED_PREFIX "},
+                .streamed_tool_starts = &.{e1_a1},
+                .streamed_provider_results = &.{e1_a1},
+                .stream_error_after_tool_starts = guard_err,
+            },
+            .{
+                .chunks = &.{"P2 "},
+                .streamed_tool_starts = &.{e1_a2},
+                .streamed_provider_results = &.{e1_a2},
+                .chunks_after_tool_starts = &.{"Tail."},
+                .cancel_during_tool_stream = true,
+            },
+            .{ .content = "DONE_AFTER_STEER", .finish_reason = .stop },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.enable_session_log = true;
+        hooks.immediate_steering_messages = &.{"STEER_AFTER_RETRY"};
+        var fixture = PromptFixture{};
+        hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+        try expectBodyNotContains(&gateway, 2, "DISCARDED_E1_A1");
+        try expectBodyNotContains(&gateway, 2, "P1_LONG_DISCARDED_PREFIX");
+        try expectBodyContainsInOrder(&gateway, 2, &.{ "P2 ", "KEPT_E1_A2", "Tail.", "STEER_AFTER_RETRY" });
+        const turn = hooks.history_turns.items[0].assistant;
+        try std.testing.expectEqual(@as(usize, 1), turn.execution.tool_steps.len);
+        try std.testing.expectEqualStrings("P2 ", turn.execution.tool_steps[0].assistant.?);
+        try std.testing.expectEqualStrings("{\"results\":[\"KEPT_E1_A2\"]}", turn.execution.tool_steps[0].tool_results[0].output);
+    }
+
+    // 2. Attempt 2 sharing attempt 1's discarded prefix text without a search is not stripped on cancel.
+    {
+        const completions = [_]FakeCompletion{
+            .{
+                .chunks = &.{"P1_SHARED "},
+                .streamed_tool_starts = &.{e1_a1},
+                .streamed_provider_results = &.{e1_a1},
+                .stream_error_after_tool_starts = error.GatewayStreamRepetition,
+            },
+            .{
+                .chunks = &.{"P1_SHARED KEEP_ME"},
+                .cancel_during_tool_stream = true,
+            },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.enable_session_log = true;
+        var fixture = PromptFixture{};
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+        const turn = hooks.history_turns.items[0].interrupted;
+        try std.testing.expectEqual(@as(usize, 0), turn.execution.tool_steps.len);
+        try std.testing.expectEqualStrings("P1_SHARED KEEP_ME", turn.assistant.?);
+    }
+
+    // 3. Failed discardRunningCalls surfaces the error instead of silently advancing past the discard.
+    {
+        const FailDiscard = struct {
+            fn onPiece(progress: runtime_deps.TurnProgress) anyerror!void {
+                if (progress.discard_running) return error.SessionCommitFailed;
+            }
+        };
+        const completions = [_]FakeCompletion{.{
+            .chunks = &.{"P1 "},
+            .streamed_tool_starts = &.{e1_a1},
+            .streamed_provider_results = &.{e1_a1},
+            .stream_error_after_tool_starts = error.GatewayStreamRepetition,
+        }};
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.enable_session_log = true;
+        hooks.on_turn_piece = FailDiscard.onPiece;
+        var fixture = PromptFixture{};
+        try std.testing.expectError(error.SessionCommitFailed, runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job()));
+    }
+
+    // 4. clearRecordedSearches frees calls/prefixes cleanly while preserving emitted_assistants.
+    {
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        const deps = hooks.deps();
+        var guard = runtime_finalization.TurnFinalizationGuard.init(
+            &deps,
+            1,
+            test_support.testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, "/tmp"),
+        );
+        guard.lease_allocator = alloc;
+        defer guard.deinit();
+        var one_step = [_]types.ToolExecutionStep{.{ .assistant = @constCast("Committed.") }};
+        guard.noteEmittedAssistants(.{ .tool_steps = &one_step });
+        var p1 = (try guard.prepareRecordedSearch(e1_a1, "Discarded.")).?;
+        guard.commitRecordedSearch(&p1);
+        try std.testing.expect(guard.hasRecordedSearches());
+        guard.clearRecordedSearches();
+        try std.testing.expect(!guard.hasRecordedSearches());
+        // Same call id can be recorded again, and re-notifying the same 1 emitted assistant keeps its prefix.
+        var p2 = (try guard.prepareRecordedSearch(e1_a2, "Kept.")).?;
+        guard.noteEmittedAssistants(.{ .tool_steps = &one_step });
+        guard.commitRecordedSearch(&p2);
+        var out: types.ExecutionMemory = .{};
+        defer types.freeExecutionMemory(alloc, out);
+        const folded = try guard.foldRecordedSearches(alloc, &out, .{ .tool_steps = &one_step });
+        try std.testing.expectEqual(@as(usize, 1), folded.count);
+        try std.testing.expectEqualStrings("Kept.", out.tool_steps[0].assistant.?);
+    }
+
+    // 5. Duplicate call id across attempts does not advance saved_search_text_len past an unsaved prefix.
+    {
+        const e2: ToolCall = .{
+            .id = "search_2",
+            .name = "exa_search",
+            .arguments_json = "{\"query\":\"two\"}",
+            .provider_result = "{\"results\":[\"TWO_HIT\"]}",
+            .provenance = .provider_executed,
+        };
+        const completions = [_]FakeCompletion{
+            .{
+                .chunks = &.{"A"},
+                .streamed_provider_results = &.{e1_a1},
+                .stream_error_after_tool_starts = error.ReadFailed,
+            },
+            .{
+                .chunks = &.{"A_LONGER_PREFIX "},
+                .streamed_provider_results = &.{ e1_a1, e2 },
+                .cancel_during_tool_stream = true,
+            },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.enable_session_log = true;
+        var fixture = PromptFixture{};
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+        const turn = hooks.history_turns.items[0].interrupted;
+        try std.testing.expectEqual(@as(usize, 2), turn.execution.tool_steps.len);
+        try std.testing.expectEqualStrings("A", turn.execution.tool_steps[0].assistant.?);
+        try std.testing.expectEqualStrings("_LONGER_PREFIX ", turn.execution.tool_steps[1].assistant.?);
+        try std.testing.expect(turn.assistant == null);
+    }
+}

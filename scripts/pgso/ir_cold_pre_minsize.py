@@ -67,6 +67,7 @@ from scripts.pgso.runner import PipelineCancelled
 from scripts.zig_imports import display, show_error
 
 MAX_SMALL_CALLEE_INSNS = 150
+MAX_HOT_DIFF_PIN_INSNS = 1000
 PROFILE_SUMMARY_CUTOFF_COLD = 600_000
 ATTR_INDEX_FUNCTION = 0xFFFFFFFF
 
@@ -95,10 +96,15 @@ def extract_hash_mismatch_functions(stderr: str) -> set[str]:
     return found
 
 
+_RETURN_PATH_SUFFIX = " partially ignored, possibly due to the lack of a return path."
+
+
 def extract_return_path_warning_functions(stderr: str) -> set[str]:
     """Return function names mentioned in LLVM PGO lack-of-return-path warnings."""
     found: set[str] = set()
     for line in stderr.splitlines():
+        if _RETURN_PATH_SUFFIX not in line:
+            continue
         match = _RETURN_PATH_RE.search(line)
         if match is not None and match.group(1).strip():
             found.add(match.group(1).strip())
@@ -587,34 +593,39 @@ def select_hot_diff_unmark_targets(
     affected = (*hot_called_extra, *missing_hot)
     targets: set[str] = set()
     for fn in affected:
-        targets |= (cand_callers_of.get(fn, set()) | {fn}) & unmarkable_cold
-        targets |= nearest_cold_callers(fn, prep_callers_of, unmarkable_cold, max_hops=6)
-        targets |= (
+        fn_targets: set[str] = set()
+        fn_targets |= (cand_callers_of.get(fn, set()) | {fn}) & unmarkable_cold
+        fn_targets |= nearest_cold_callers(fn, prep_callers_of, unmarkable_cold, max_hops=6)
+        fn_targets |= (
             expand_hash_warning_cone(fn, prep_callees, prep_insns, hops=callee_hops)
             & unmarkable_cold
         )
-    if targets:
-        return targets
-    for fn in affected:
-        ancestors: set[str] = set()
-        frontier = cand_callers_of.get(fn, set()) | prep_callers_of.get(fn, set())
-        for _ in range(3):
-            nxt = frontier - ancestors
-            if not nxt:
-                break
-            ancestors |= nxt
-            next_frontier: set[str] = set()
-            fn_targets: set[str] = set()
-            for anc in nxt:
-                fn_targets |= (
-                    expand_hash_warning_cone(anc, prep_callees, prep_insns, hops=1)
-                    & unmarkable_cold
-                )
-                next_frontier |= prep_callers_of.get(anc, set())
-            if fn_targets:
-                targets |= fn_targets
-                break
-            frontier = next_frontier
+        if not fn_targets:
+            for caller_map in (prep_callers_of, cand_callers_of):
+                ancestors: set[str] = set()
+                frontier = set(caller_map.get(fn, set()))
+                for _ in range(3):
+                    nxt = frontier - ancestors
+                    if not nxt:
+                        break
+                    ancestors |= nxt
+                    next_frontier: set[str] = set()
+                    direct_cold: set[str] = set()
+                    for anc in nxt:
+                        direct_cold |= set(prep_callees.get(anc, ())) & unmarkable_cold
+                        next_frontier |= prep_callers_of.get(anc, set())
+                    if direct_cold:
+                        small_direct = {
+                            c
+                            for c in direct_cold
+                            if prep_insns.get(c, 0) <= MAX_SMALL_CALLEE_INSNS
+                        }
+                        fn_targets |= small_direct or direct_cold
+                        break
+                    frontier = next_frontier
+                if fn_targets:
+                    break
+        targets |= fn_targets
     return targets
 
 

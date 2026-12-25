@@ -147,6 +147,40 @@ class DifferentialTests(unittest.TestCase):
         self.assertEqual(1, len(mismatches))
         self.assertIn("sessions[0].files.log.jsonl[0].text", mismatches[0].path)
 
+    def test_workload_snapshot_normalizes_root_paths_in_json_object_keys(self) -> None:
+        def snap(root: str, model: str) -> dict[str, object]:
+            return {
+                "workload": "tui-first-frame",
+                "error": None,
+                "invocations": [],
+                "events": [],
+                "roots": [
+                    {
+                        "prefix": "tui-first-frame-pop",
+                        "root_path": root,
+                        "settings": json.dumps({
+                            "auto_upgrade": False,
+                            "workspaces": {
+                                f"{root}/workspace": {"effort": "medium", "model": model},
+                            },
+                        }) + "\n",
+                        "sessions": [],
+                        "workspace_files": {},
+                    }
+                ],
+            }
+
+        norm_a = differential.normalize_workload_snapshot(snap("/tmp/fx-pgso-tui-first-frame-pop-Aa11Bb", "openai/gpt-5.4"))
+        norm_b = differential.normalize_workload_snapshot(snap("/tmp/fx-pgso-tui-first-frame-pop-Zz99Yy", "openai/gpt-5.4"))
+        self.assertEqual([], differential.diff_values(norm_a, norm_b))
+        self.assertIn("<ROOT_0>/workspace", norm_a["roots"][0]["settings"]["json"]["workspaces"])
+
+        # Real differences under the normalized workspace key must still fail.
+        norm_diff = differential.normalize_workload_snapshot(snap("/tmp/fx-pgso-tui-first-frame-pop-Zz99Yy", "openai/gpt-5.3"))
+        mismatches = differential.diff_values(norm_a, norm_diff)
+        self.assertEqual(1, len(mismatches))
+        self.assertIn("<ROOT_0>/workspace.model", mismatches[0].path)
+
     def test_corpus_differential_passes_when_control_and_candidate_match(self) -> None:
         corpus = _make_fake_corpus(self.root)
         body = (
