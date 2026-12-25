@@ -3264,30 +3264,35 @@ fn formatSnapshotWithLimitTracked(
         alloc.free(full.body);
     }
 
+    const has_handle = snapshot.output_file != null;
     var minimum: usize = 0;
-    var maximum: usize = @min(snapshot.output_delta.len, inline_max_bytes);
+    var maximum: usize = inline_max_bytes;
     var best: ?[]u8 = null;
     errdefer if (best) |value| alloc.free(value);
     while (minimum <= maximum) {
         const content_budget = minimum + (maximum - minimum) / 2;
-        const marker = "\n... bytes omitted; use full_output_handle for exact output ...\n";
-        var projected_writer: std.Io.Writer.Allocating = .init(alloc);
-        defer projected_writer.deinit();
-        try text_utils.writeHeadTailBounded(
-            &projected_writer.writer,
-            snapshot.output_delta,
-            content_budget,
-            marker,
-            .up,
-        );
-        const projected = try projected_writer.toOwnedSlice();
-        defer alloc.free(projected);
-        const candidate = (try formatModelSafeSnapshotRaw(
+        var marker_buf: [truncation_marker_max_bytes]u8 = undefined;
+        var marker_len = formatTruncationMarker(&marker_buf, 0, has_handle).len;
+        var split: HeadTailSplit = undefined;
+        var marker: []const u8 = &.{};
+        for (0..3) |_| {
+            split = splitOutputForBudget(snapshot, content_budget -| marker_len);
+            marker = formatTruncationMarker(&marker_buf, split.omitted_bytes, has_handle);
+            if (marker.len == marker_len) break;
+            marker_len = marker.len;
+        }
+        if (split.omitted_bytes == 0 and snapshot.output_gap == null) {
+            if (content_budget == 0) break;
+            maximum = content_budget - 1;
+            continue;
+        }
+        const candidate = (try formatModelSafeSplitSnapshotRaw(
             alloc,
             snapshot,
             accepted_bytes,
-            projected,
-            true,
+            split.head,
+            marker,
+            split.tail,
             inline_max_bytes,
         )) orelse {
             if (content_budget == 0) break;
@@ -3305,16 +3310,109 @@ fn formatSnapshotWithLimitTracked(
         }
     }
     if (best) |value| return .{ .body = value, .inexact = true };
+    const truncated = snapshot.output_truncated or snapshot.output_delta.len > 0;
     return .{
         .body = try formatSnapshotRaw(
             alloc,
             snapshot,
             accepted_bytes,
             "",
-            true,
+            truncated,
             false,
         ),
-        .inexact = true,
+        .inexact = truncated or snapshot.output_incomplete,
+    };
+}
+
+const truncation_marker_max_bytes = 96;
+
+const HeadTailSplit = struct {
+    head: []const u8,
+    tail: []const u8,
+    omitted_bytes: u64,
+};
+
+fn formatTruncationMarker(buf: *[truncation_marker_max_bytes]u8, omitted_bytes: u64, has_handle: bool) []const u8 {
+    const with_handle = " bytes omitted; use full_output_handle for exact output ...\n";
+    const without_handle = " bytes omitted ...\n";
+    comptime std.debug.assert(truncation_marker_max_bytes >= "\n... ".len + 20 + with_handle.len);
+    const suffix = if (has_handle) with_handle else without_handle;
+    return std.mem.print(buf, "\n... {d}{s}", .{ omitted_bytes, suffix }) catch "";
+}
+
+fn splitOutputForBudget(snapshot: managed_execution.Snapshot, retained_bytes: usize) HeadTailSplit {
+    const delta = snapshot.output_delta;
+    if (snapshot.output_gap) |gap| {
+        const gap_head_len = @min(gap.head_len, delta.len);
+        const gap_tail_start = @min(@max(gap.tail_start, gap_head_len), delta.len);
+        const raw_head = delta[0..gap_head_len];
+        const raw_tail = delta[gap_tail_start..];
+        const head_bytes = (retained_bytes +| 1) / 2;
+        const tail_bytes = retained_bytes -| head_bytes;
+        const head_end = text_utils.utf8BackwardBoundary(raw_head, @min(head_bytes, raw_head.len));
+        const tail_drop = text_utils.utf8ForwardBoundary(raw_tail, raw_tail.len -| tail_bytes);
+        const tail_start = gap_tail_start + tail_drop;
+        return .{
+            .head = raw_head[0..head_end],
+            .tail = delta[tail_start..],
+            .omitted_bytes = @as(u64, gap_head_len - head_end) +| gap.omitted_bytes +| @as(u64, tail_start - gap_tail_start),
+        };
+    }
+    if (retained_bytes >= delta.len) {
+        return .{ .head = delta, .tail = &.{}, .omitted_bytes = 0 };
+    }
+    const head_bytes = (retained_bytes +| 1) / 2;
+    const tail_bytes = retained_bytes - head_bytes;
+    const head_end = text_utils.utf8BackwardBoundary(delta, head_bytes);
+    const tail_start = text_utils.utf8ForwardBoundary(delta, delta.len - tail_bytes);
+    return .{
+        .head = delta[0..head_end],
+        .tail = delta[tail_start..],
+        .omitted_bytes = @as(u64, tail_start -| head_end),
+    };
+}
+
+fn formatModelSafeSplitSnapshotRaw(
+    alloc: Allocator,
+    snapshot: managed_execution.Snapshot,
+    accepted_bytes: ?u32,
+    head: []const u8,
+    marker: []const u8,
+    tail: []const u8,
+    max_encoded_bytes: usize,
+) !?ModelSafeSnapshot {
+    if (marker.len > max_encoded_bytes) return null;
+    const needs_escape = !text_utils.isModelSafeText(head) or !text_utils.isModelSafeText(tail);
+    var combined: std.ArrayList(u8) = .empty;
+    defer combined.deinit(alloc);
+    if (!needs_escape) {
+        const head_and_marker = std.math.add(usize, head.len, marker.len) catch return null;
+        const total = std.math.add(usize, head_and_marker, tail.len) catch return null;
+        if (total > max_encoded_bytes) return null;
+        try combined.ensureTotalCapacity(alloc, total);
+        combined.appendSliceAssumeCapacity(head);
+        combined.appendSliceAssumeCapacity(marker);
+        combined.appendSliceAssumeCapacity(tail);
+        return .{
+            .body = try formatSnapshotRaw(alloc, snapshot, accepted_bytes, combined.items, true, false),
+            .escaped = false,
+        };
+    }
+    const slice_budget = max_encoded_bytes - marker.len;
+    var encoded_head = try text_utils.encodeTerminalSafePreservingWhitespace(alloc, head, slice_budget);
+    defer encoded_head.deinit(alloc);
+    if (encoded_head.truncated) return null;
+    const tail_budget = slice_budget -| encoded_head.bytes.len;
+    var encoded_tail = try text_utils.encodeTerminalSafePreservingWhitespace(alloc, tail, tail_budget);
+    defer encoded_tail.deinit(alloc);
+    if (encoded_tail.truncated) return null;
+    try combined.ensureTotalCapacity(alloc, encoded_head.bytes.len + marker.len + encoded_tail.bytes.len);
+    combined.appendSliceAssumeCapacity(encoded_head.bytes);
+    combined.appendSliceAssumeCapacity(marker);
+    combined.appendSliceAssumeCapacity(encoded_tail.bytes);
+    return .{
+        .body = try formatSnapshotRaw(alloc, snapshot, accepted_bytes, combined.items, true, true),
+        .escaped = true,
     };
 }
 
@@ -3339,7 +3437,7 @@ fn formatModelSafeSnapshotRaw(
             .escaped = false,
         };
     }
-    var encoded = try text_utils.encodeTerminalSafe(
+    var encoded = try text_utils.encodeTerminalSafePreservingWhitespace(
         alloc,
         output_delta,
         max_encoded_bytes,
@@ -6206,6 +6304,156 @@ test "a shell result clipped only by the result limit keeps its handle" {
     try std.testing.expect(object.get("output_truncated").?.bool);
     try std.testing.expectEqualStrings(test_replay_handle, object.get("full_output_handle").?.string);
     try std.testing.expect(std.mem.find(u8, object.get("output_delta").?.string, "use full_output_handle") != null);
+}
+
+fn parseOmittedMarker(delta: []const u8) !struct { head: []const u8, marker: []const u8, tail: []const u8, count: u64 } {
+    const tag = " bytes omitted";
+    const tag_pos = std.mem.find(u8, delta, tag) orelse return error.TestExpectedEqual;
+    const line_start = std.mem.findScalarLast(u8, delta[0..tag_pos], '\n') orelse return error.TestExpectedEqual;
+    const line_end_rel = std.mem.findScalar(u8, delta[tag_pos..], '\n') orelse return error.TestExpectedEqual;
+    const line_end = tag_pos + line_end_rel;
+    const prefix = "\n... ";
+    try std.testing.expect(std.mem.startsWith(u8, delta[line_start..], prefix));
+    if (tag_pos <= line_start + prefix.len) return error.TestExpectedEqual;
+    const count_slice = delta[line_start + prefix.len .. tag_pos];
+    const count = try std.fmt.parseInt(u64, count_slice, 10);
+    return .{
+        .head = delta[0..line_start],
+        .marker = delta[line_start + 1 .. line_end],
+        .tail = delta[line_end + 1 ..],
+        .count = count,
+    };
+}
+
+test "truncated shell snapshot without output_file omits the full_output_handle hint" {
+    const alloc = std.testing.allocator;
+    const output = "HEAD\n" ++ text_utils.repeat("r", 4 * 1024) ++ "\nTAIL";
+    const body = try formatSnapshotWithLimit(alloc, testReplaySnapshot(.running, output, false, false, null), null, 1024);
+    defer alloc.free(body);
+    try std.testing.expect(body.len <= 1024);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try std.testing.expect(obj.get("full_output_handle") == null);
+    try std.testing.expect(obj.get("output_truncated").?.bool);
+    const delta = obj.get("output_delta").?.string;
+    try std.testing.expect(std.mem.find(u8, delta, "use full_output_handle") == null);
+    try std.testing.expect(std.mem.find(u8, delta, "full_output_handle") == null);
+    const parts = try parseOmittedMarker(delta);
+    try std.testing.expectEqual(@as(u64, output.len), parts.head.len + parts.count + parts.tail.len);
+    try std.testing.expect(std.mem.startsWith(u8, output, parts.head));
+    try std.testing.expect(std.mem.endsWith(u8, output, parts.tail));
+
+    // Tiny budget fallback with an empty delta must not flip output_truncated true.
+    const empty_body = try formatSnapshotWithLimit(alloc, testReplaySnapshot(.{ .completed = .{ .exit_code = 0 } }, "", false, false, null), null, 16);
+    defer alloc.free(empty_body);
+    var empty_parsed = try std.json.parseFromSlice(std.json.Value, alloc, empty_body, .{});
+    defer empty_parsed.deinit();
+    try std.testing.expect(empty_parsed.value.object.get("output_truncated") == null);
+}
+
+test "truncated shell snapshot reports exact omitted byte counts across digit boundary and output_gap" {
+    const alloc = std.testing.allocator;
+    const completed: managed_execution.SnapshotState = .{ .completed = .{ .exit_code = 0 } };
+
+    // Sweep limits around the 99 -> 100 omitted-byte digit-width transition.
+    // Mark prior_output_truncated so the exact envelope already carries full_output_handle,
+    // allowing omitted counts below 100 before the untruncated payload fits.
+    const small = text_utils.repeat("a", 500);
+    for ([_]?[]const u8{ test_replay_handle, null }) |maybe_handle| {
+        var saw_two_digit = false;
+        var saw_three_digit = false;
+        var small_snap = testReplaySnapshot(completed, small, false, false, maybe_handle);
+        small_snap.prior_output_truncated = true;
+        for (450..650) |limit| {
+            const body = try formatSnapshotWithLimit(alloc, small_snap, null, limit);
+            defer alloc.free(body);
+            try std.testing.expect(body.len <= limit);
+            var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+            defer parsed.deinit();
+            const obj = parsed.value.object;
+            if (obj.get("output_truncated")) |flag| {
+                try std.testing.expectEqual(true, flag.bool);
+                const parts = try parseOmittedMarker(obj.get("output_delta").?.string);
+                try std.testing.expect(parts.count > 0);
+                try std.testing.expectEqual(@as(u64, small.len), parts.head.len + parts.count + parts.tail.len);
+                const has_hint = std.mem.find(u8, parts.marker, "use full_output_handle") != null;
+                try std.testing.expectEqual(maybe_handle != null, has_hint);
+                if (parts.count < 100) saw_two_digit = true;
+                if (parts.count >= 100) saw_three_digit = true;
+            }
+        }
+        try std.testing.expectEqual(true, saw_two_digit);
+        try std.testing.expectEqual(true, saw_three_digit);
+    }
+
+    // UTF-8 multi-byte boundaries keep exact byte counts.
+    const utf8 = text_utils.repeat("h\xc3\xa9llo\n", 400);
+    const utf8_body = try formatSnapshotWithLimit(alloc, testReplaySnapshot(completed, utf8, false, false, test_replay_handle), null, 1024);
+    defer alloc.free(utf8_body);
+    var utf8_parsed = try std.json.parseFromSlice(std.json.Value, alloc, utf8_body, .{});
+    defer utf8_parsed.deinit();
+    const utf8_parts = try parseOmittedMarker(utf8_parsed.value.object.get("output_delta").?.string);
+    try std.testing.expectEqual(@as(u64, utf8.len), utf8_parts.head.len + utf8_parts.count + utf8_parts.tail.len);
+    try std.testing.expect(std.mem.startsWith(u8, utf8, utf8_parts.head));
+    try std.testing.expect(std.mem.endsWith(u8, utf8, utf8_parts.tail));
+
+    // Pre-truncated snapshot with output_gap reports combined omitted bytes and drops the inner marker.
+    const kept_head = "HEAD_" ++ text_utils.repeat("a", 32 * 1024 - 5);
+    const kept_tail = text_utils.repeat("a", 32 * 1024 - 5) ++ "_TAIL";
+    const gap_omitted: u64 = 14_464;
+    const inner = "\n[... 14464 bytes truncated ...]\n";
+    const delta = try std.mem.concat(alloc, u8, &.{ kept_head, inner, kept_tail });
+    defer alloc.free(delta);
+    var snap = testReplaySnapshot(completed, delta, true, false, test_replay_handle);
+    snap.output_gap = .{
+        .head_len = kept_head.len,
+        .tail_start = kept_head.len + inner.len,
+        .tail_starts_line = false,
+        .omitted_bytes = gap_omitted,
+    };
+    const gap_body = try formatSnapshotWithLimit(alloc, snap, null, 64 * 1024);
+    defer alloc.free(gap_body);
+    var gap_parsed = try std.json.parseFromSlice(std.json.Value, alloc, gap_body, .{});
+    defer gap_parsed.deinit();
+    const gap_delta = gap_parsed.value.object.get("output_delta").?.string;
+    try std.testing.expect(std.mem.find(u8, gap_delta, "bytes truncated") == null);
+    const gap_parts = try parseOmittedMarker(gap_delta);
+    const expected_total: u64 = kept_head.len + gap_omitted + kept_tail.len;
+    try std.testing.expectEqual(expected_total, gap_parts.head.len + gap_parts.count + gap_parts.tail.len);
+}
+
+test "truncated shell snapshot preserves CR LF TAB and marker newlines while escaping head and tail hazards" {
+    const alloc = std.testing.allocator;
+    const completed: managed_execution.SnapshotState = .{ .completed = .{ .exit_code = 0 } };
+    const head_raw = "H1\r\nH2\t\x1b[31mRED\x1b[0m\x00AFTER\n";
+    const tail_raw = "\nT1\t\x1b[32mGRN\x1b[0m\xc2\x9b\u{202e}\xffTAIL\r\n";
+    const raw = head_raw ++ text_utils.repeat("m", 4 * 1024) ++ tail_raw;
+    const body = try formatSnapshotWithLimit(alloc, testReplaySnapshot(completed, raw, false, false, test_replay_handle), null, 1024);
+    defer alloc.free(body);
+    try std.testing.expect(body.len <= 1024);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try std.testing.expect(obj.get("output_terminal_safe").?.bool);
+    const delta = obj.get("output_delta").?.string;
+    try std.testing.expect(std.mem.find(u8, delta, "\\x0a") == null);
+    try std.testing.expect(std.mem.find(u8, delta, "\\x0d") == null);
+    try std.testing.expect(std.mem.find(u8, delta, "\\x09") == null);
+    try std.testing.expect(std.mem.startsWith(u8, delta, "H1\r\nH2\t\\x1b[31mRED\\x1b[0m\\x00AFTER\n"));
+    try std.testing.expect(std.mem.endsWith(u8, delta, "\nT1\t\\x1b[32mGRN\\x1b[0m\\u{009b}\\u{202e}\\xffTAIL\r\n"));
+    const parts = try parseOmittedMarker(delta);
+    try std.testing.expect(std.mem.find(u8, parts.marker, "use full_output_handle") != null);
+
+    // When only head contains NUL, tail's raw ESC is still escaped because output_terminal_safe is true.
+    const one_side = "A\x00B\n" ++ text_utils.repeat("z", 4 * 1024) ++ "\n\x1b[32mOK\n";
+    const one_body = try formatSnapshotWithLimit(alloc, testReplaySnapshot(completed, one_side, false, false, test_replay_handle), null, 1024);
+    defer alloc.free(one_body);
+    var one_parsed = try std.json.parseFromSlice(std.json.Value, alloc, one_body, .{});
+    defer one_parsed.deinit();
+    const one_delta = one_parsed.value.object.get("output_delta").?.string;
+    try std.testing.expect(std.mem.findScalar(u8, one_delta, 0x1b) == null);
+    try std.testing.expect(std.mem.endsWith(u8, one_delta, "\n\\x1b[32mOK\n"));
 }
 
 test "running shell snapshot leaves continuation intent to the caller" {

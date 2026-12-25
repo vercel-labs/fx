@@ -194,7 +194,8 @@ jobs:
             --target aarch64-linux \
             --commit "$(git rev-parse HEAD)" \
             --version-file src/version.zig \
-            --bun "${{ steps.setup.outputs.bun-bin }}"
+            --bun "${{ steps.setup.outputs.bun-bin }}" \
+            --hyperfine "${{ steps.setup.outputs.hyperfine-bin }}"
 
       - name: Upload fast PGSO evidence
         id: upload
@@ -204,6 +205,15 @@ jobs:
           path: ${{ runner.temp }}/fx-pgso-fast-evidence
           retention-days: 7
           if-no-files-found: error
+
+      - name: Upload failed fast-verify evidence
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pgso-aarch64-linux-fast-failure-evidence
+          path: ${{ runner.temp }}/fx-pgso-fast-evidence/manifest.json
+          retention-days: 7
+          if-no-files-found: ignore
 
   build-linux-x86_64-fast:
     needs: select
@@ -273,7 +283,8 @@ jobs:
             --target x86_64-linux \
             --commit "$(git rev-parse HEAD)" \
             --version-file src/version.zig \
-            --bun "${{ steps.setup.outputs.bun-bin }}"
+            --bun "${{ steps.setup.outputs.bun-bin }}" \
+            --hyperfine "${{ steps.setup.outputs.hyperfine-bin }}"
 
       - name: Upload fast PGSO evidence
         id: upload
@@ -283,6 +294,15 @@ jobs:
           path: ${{ runner.temp }}/fx-pgso-fast-evidence
           retention-days: 7
           if-no-files-found: error
+
+      - name: Upload failed fast-verify evidence
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pgso-x86_64-linux-fast-failure-evidence
+          path: ${{ runner.temp }}/fx-pgso-fast-evidence/manifest.json
+          retention-days: 7
+          if-no-files-found: ignore
 
   build-macos-arm64-fast:
     needs: select
@@ -354,7 +374,8 @@ jobs:
             --target aarch64-macos \
             --commit "$(git rev-parse HEAD)" \
             --version-file src/version.zig \
-            --bun "${{ steps.setup.outputs.bun-bin }}"
+            --bun "${{ steps.setup.outputs.bun-bin }}" \
+            --hyperfine "${{ steps.setup.outputs.hyperfine-bin }}"
 
       - name: Upload fast PGSO evidence
         id: upload
@@ -364,6 +385,15 @@ jobs:
           path: ${{ runner.temp }}/fx-pgso-fast-evidence
           retention-days: 7
           if-no-files-found: error
+
+      - name: Upload failed fast-verify evidence
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pgso-aarch64-macos-fast-failure-evidence
+          path: ${{ runner.temp }}/fx-pgso-fast-evidence/manifest.json
+          retention-days: 7
+          if-no-files-found: ignore
 
   # Keep the packaging steps in sync with Release after choosing the source.
   # scripts/tests/test_release_dry_run.py keeps the two the same.
