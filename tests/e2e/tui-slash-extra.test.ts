@@ -34,6 +34,7 @@ import {
   startDynamicFakeGateway,
   startFakeGateway,
   TITLE_GENERATION_MARKER,
+  nonRepeatingText,
   TmuxSession,
   tmuxAvailable,
 } from "./tmux-helpers";
@@ -1834,7 +1835,7 @@ describe.skipIf(!tmuxAvailable() || CLIPBOARD_PROGRAM === null)("tui: clipboard 
       );
       chmodSync(clipboardPath, 0o755);
 
-      const reply = `${"copy stall line\n".repeat(COPY_STALL_REPLY_BYTES / 16)}${COPY_STALL_END}`;
+      const reply = `${nonRepeatingText(COPY_STALL_REPLY_BYTES, 0, "copy stall line\n")}${COPY_STALL_END}`;
       const replyBytes = Buffer.byteLength(reply);
       const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText(reply));
       try {

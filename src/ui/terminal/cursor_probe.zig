@@ -29,6 +29,7 @@ pub const response_idle_timeout_ms: i64 = 100;
 /// so they wait 400 ms of silence to keep external-clear detection alive across
 /// 120-300 ms SSH links and split CPR reads without leaking fragments.
 pub const native_clear_idle_timeout_ms: i64 = 400;
+const min_resumed_late_window_ms: i64 = 50;
 /// Late-discard window used ONLY after a partial CSI introducer or col-1 half
 /// was already observed before timeout, so slow links with 1000–2000 ms chunk
 /// gaps still discard the late CPR tail cleanly without affecting silent
@@ -360,10 +361,15 @@ pub const Parser = struct {
     /// Refreshes the late-response discard window after a job-control resume so
     /// an unread pre-suspend CPR reply waiting in the PTY buffer is discarded
     /// safely instead of leaking bytes into user input (`RULES.md` R2.1).
-    pub fn refreshLateWindow(self: *Parser, now_ms: i64) void {
+    /// A terminal with a known answer time keeps the window only that long, as
+    /// an external clear stays unseen while it is open. A half-read reply keeps
+    /// the full window, so its held bytes never take the next typed key.
+    pub fn refreshLateWindow(self: *Parser, now_ms: i64, known_rtt_ms: ?i64) void {
         if (self.mode != .discarding_late) return;
         const window_ms = if (self.abandoned_tail_len > 0 or self.abandoned_col1_row != null)
             late_csi_discard_timeout_ms
+        else if (known_rtt_ms) |rtt_ms|
+            @min(self.idle_timeout_ms, @max(min_resumed_late_window_ms, rtt_ms *| 2))
         else
             self.idle_timeout_ms;
         self.deadline_ms = addMillis(now_ms, window_ms);
