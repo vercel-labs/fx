@@ -97,6 +97,12 @@
       "iterations": 100000
     },
     {
+      "name": "oauth_signin_url_validation",
+      "module": "fx",
+      "test": "OAuth sign-in URL validation enforces scheme, authority, and control-byte invariants on fuzzed bytes",
+      "iterations": 100000
+    },
+    {
       "name": "acp_mcp_servers",
       "module": "fx",
       "test": "ACP MCP parser handles fuzzed request bytes",

@@ -3526,3 +3526,306 @@ describe("legacy auth.json concurrent second-process swaps", () => {
     expect(seenKinds.size).toBe(kinds.length);
   }, 60_000);
 });
+
+describe("OAuth sign-in URL safety", () => {
+  function mulberry32(seed: number): () => number {
+    let state = seed >>> 0;
+    return () => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = state;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function pick<T>(rng: () => number, items: readonly T[]): T {
+    return items[Math.floor(rng() * items.length)]!;
+  }
+
+  function loginEnv(home: string, issuerUrl: string) {
+    return {
+      HOME: home,
+      AI_GATEWAY_API_KEY: undefined,
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_AUTO_UPGRADE: "0",
+      FX_NO_OPEN_BROWSER: "1",
+      FX_SOUND: "0",
+      FX_OAUTH_CLIENT_ID: "test-client",
+      FX_TEST_OAUTH_ISSUER_URL: issuerUrl,
+    };
+  }
+
+  function startHostileOAuthServers() {
+    let forbiddenHits = 0;
+    const forbidden = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        forbiddenHits += 1;
+        return Response.json({ error: "access_denied" }, { status: 400 });
+      },
+    });
+    afterTest.push(() => forbidden.stop(true));
+
+    let mode: {
+      discovery?: (issuerUrl: string, forbiddenUrl: string) => Record<string, unknown>;
+      device?: (issuerUrl: string) => Record<string, unknown>;
+    } = {};
+    let tokenHits = 0;
+    const issuer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        const issuerUrl = `http://127.0.0.1:${issuer.port}`;
+        const forbiddenUrl = `http://127.0.0.1:${forbidden.port}`;
+        const path = new URL(request.url).pathname;
+        if (path === "/.well-known/openid-configuration") {
+          const body = mode.discovery
+            ? mode.discovery(issuerUrl, forbiddenUrl)
+            : {
+                issuer: issuerUrl,
+                device_authorization_endpoint: `${issuerUrl}/oauth/device`,
+                token_endpoint: `${forbiddenUrl}/oauth/token`,
+              };
+          return Response.json(body);
+        }
+        if (path === "/oauth/device") {
+          const body = mode.device
+            ? mode.device(issuerUrl)
+            : {
+                device_code: "dev-code",
+                user_code: "ABCD-EFGH",
+                verification_uri: `${issuerUrl}/verify`,
+                expires_in: 60,
+                interval: 1,
+              };
+          return Response.json(body);
+        }
+        if (path === "/oauth/token") {
+          tokenHits += 1;
+          return Response.json({ error: "access_denied" }, { status: 400 });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    afterTest.push(() => issuer.stop(true));
+
+    return {
+      issuerUrl: `http://127.0.0.1:${issuer.port}`,
+      forbiddenUrl: `http://127.0.0.1:${forbidden.port}`,
+      setMode(next: typeof mode) {
+        mode = next;
+        forbiddenHits = 0;
+        tokenHits = 0;
+      },
+      hits: () => ({ forbiddenHits, tokenHits }),
+    };
+  }
+
+  test("fx login rejects invalid OAuth sign-in URLs and control bytes without printing or polling", async () => {
+    const servers = startHostileOAuthServers();
+    const cases: Array<{
+      label: string;
+      needle: string;
+      discovery?: (issuerUrl: string, forbiddenUrl: string) => Record<string, unknown>;
+      device?: (issuerUrl: string) => Record<string, unknown>;
+    }> = [
+      {
+        label: "file verification_uri",
+        needle: "file:///tmp/probe",
+        device: () => ({
+          device_code: "d",
+          user_code: "ABCD-EFGH",
+          verification_uri: "file:///tmp/probe",
+          expires_in: 60,
+          interval: 1,
+        }),
+      },
+      {
+        label: "flag-like verification_uri",
+        needle: "-xFLAG",
+        device: () => ({
+          device_code: "d",
+          user_code: "ABCD-EFGH",
+          verification_uri: "-xFLAG",
+          expires_in: 60,
+          interval: 1,
+        }),
+      },
+      {
+        label: "control sequence in verification_uri",
+        needle: "dGVzdA==",
+        device: (issuerUrl) => ({
+          device_code: "d",
+          user_code: "ABCD-EFGH",
+          verification_uri: `${issuerUrl}/verify\x1b]52;c;dGVzdA==\x07`,
+          expires_in: 60,
+          interval: 1,
+        }),
+      },
+      {
+        label: "control sequence in user_code",
+        needle: "AB\x1b[31mCD",
+        device: (issuerUrl) => ({
+          device_code: "d",
+          user_code: "AB\x1b[31mCD",
+          verification_uri: `${issuerUrl}/verify`,
+          expires_in: 60,
+          interval: 1,
+        }),
+      },
+      {
+        label: "non-loopback http token_endpoint",
+        needle: "example.invalid",
+        discovery: (issuerUrl) => ({
+          issuer: issuerUrl,
+          device_authorization_endpoint: `${issuerUrl}/oauth/device`,
+          token_endpoint: "http://example.invalid/tok",
+        }),
+      },
+      {
+        label: "userinfo in verification_uri_complete",
+        needle: "user:pass@example.invalid",
+        device: (issuerUrl) => ({
+          device_code: "d",
+          user_code: "ABCD-EFGH",
+          verification_uri: `${issuerUrl}/verify`,
+          verification_uri_complete: "https://user:pass@example.invalid/verify",
+          expires_in: 60,
+          interval: 1,
+        }),
+      },
+    ];
+
+    for (const row of cases) {
+      const home = createIsolatedTestHome();
+      try {
+        servers.setMode({ discovery: row.discovery, device: row.device });
+        const result = await runFx(["login", "vercel"], {
+          env: loginEnv(home, servers.issuerUrl),
+          timeoutMs: 10_000,
+        });
+        const output = `${result.stdout}${result.stderr}`;
+        const diag = `${row.label}: code=${result.code} signal=${result.signal} timedOut=${result.timedOut} hits=${JSON.stringify(servers.hits())}\nstdout=${JSON.stringify(result.stdout)}\nstderr=${JSON.stringify(result.stderr)}`;
+        expect(result.timedOut, diag).toBe(false);
+        expect(result.signal, diag).toBeNull();
+        expect(result.code, diag).not.toBe(0);
+        expect(output, diag).not.toContain(row.needle);
+        expect(output, diag).not.toContain("\x1b");
+        expect(output, diag).not.toContain("\x07");
+        expect(servers.hits().forbiddenHits, diag).toBe(0);
+        expect(servers.hits().tokenHits, diag).toBe(0);
+      } finally {
+        cleanupIsolatedTestHome(home);
+      }
+    }
+
+    // Valid loopback device response still prints cleanly and proceeds to token polling.
+    const validHome = createIsolatedTestHome();
+    try {
+      servers.setMode({
+        discovery: (issuerUrl) => ({
+          issuer: issuerUrl,
+          device_authorization_endpoint: `${issuerUrl}/oauth/device`,
+          token_endpoint: `${issuerUrl}/oauth/token`,
+        }),
+      });
+      const valid = await runFx(["login", "vercel"], {
+        env: loginEnv(validHome, servers.issuerUrl),
+        timeoutMs: 10_000,
+      });
+      expect(valid.timedOut).toBe(false);
+      expect(valid.stdout).toContain(`Open ${servers.issuerUrl}/verify\nCode: ABCD-EFGH\n`);
+      expect(servers.hits().tokenHits).toBe(1);
+    } finally {
+      cleanupIsolatedTestHome(validHome);
+    }
+  }, 60_000);
+
+  test("fx login handles randomized hostile OAuth URLs and user codes safely (seed 20261225)", async () => {
+    const SEED = 20261225;
+    const ITERATIONS = 20;
+    const rng = mulberry32(SEED);
+    const servers = startHostileOAuthServers();
+    const port = new URL(servers.forbiddenUrl).port;
+
+    const hostileUrls = [
+      "file:///tmp/probe-rand",
+      "javascript:alert(1)",
+      "data:text/plain,probe",
+      "-xFLAG-RAND",
+      "http://example.invalid/tok",
+      `https://user:pass@127.0.0.1:${port}/tok`,
+      `http://127.0.0.1:${port}\\@example.invalid/tok`,
+      "https://example.invalid:0/tok",
+      "http://127.0.0.1:0/tok",
+      "http://127.0.0.1/tok",
+      `http://127.0.0.1:${port}/p\x1b]52;c;dGVzdA==\x07`,
+      `http://127.0.0.1:${port}/p\r\nX-Injected: 1`,
+      `http://example.invalid/${"a".repeat(2048)}`,
+      "",
+    ] as const;
+
+    const hostileCodes = [
+      "AB\x1b[31mCD",
+      "CD\x07EF",
+      "EF\r\nGH",
+      "GH\x00IJ",
+      "IJ\tKL",
+      "KL\x7fMN",
+      "MN\x1b]52;c;dGVzdA==\x07OP",
+    ] as const;
+
+    const fields = [
+      "verification_uri",
+      "verification_uri_complete",
+      "user_code",
+      "token_endpoint",
+      "device_authorization_endpoint",
+    ] as const;
+
+    for (let i = 0; i < ITERATIONS; i += 1) {
+      const field = pick(rng, fields);
+      const value = field === "user_code" ? pick(rng, hostileCodes) : pick(rng, hostileUrls);
+      const home = createIsolatedTestHome();
+      try {
+        servers.setMode({
+          discovery: (issuerUrl, forbiddenUrl) => ({
+            issuer: issuerUrl,
+            device_authorization_endpoint: field === "device_authorization_endpoint" ? value : `${issuerUrl}/oauth/device`,
+            token_endpoint: field === "token_endpoint" ? value : `${forbiddenUrl}/oauth/token`,
+          }),
+          device: (issuerUrl) => ({
+            device_code: "dev-rand",
+            user_code: field === "user_code" ? value : "ABCD-EFGH",
+            verification_uri: field === "verification_uri" ? value : `${issuerUrl}/verify`,
+            ...(field === "verification_uri_complete" ? { verification_uri_complete: value } : {}),
+            expires_in: 60,
+            interval: 1,
+          }),
+        });
+        const result = await runFx(["login", "vercel"], {
+          env: loginEnv(home, servers.issuerUrl),
+          timeoutMs: 10_000,
+        });
+        const output = `${result.stdout}${result.stderr}`;
+        const diag = `seed=${SEED} iter=${i} field=${field} value=${JSON.stringify(value.slice(0, 80))} code=${result.code} signal=${result.signal} timedOut=${result.timedOut} hits=${JSON.stringify(servers.hits())}`;
+        expect(result.timedOut, diag).toBe(false);
+        expect(result.signal, diag).toBeNull();
+        expect(result.code, diag).not.toBe(0);
+        expect(result.stderr, diag).not.toContain("panic:");
+        expect(result.stderr, diag).not.toContain("reached unreachable");
+        expect(output, diag).not.toContain("\x1b");
+        expect(output, diag).not.toContain("\x07");
+        if (value.length >= 4) {
+          expect(output, diag).not.toContain(value.slice(0, 80));
+        }
+        expect(servers.hits().forbiddenHits, diag).toBe(0);
+      } finally {
+        cleanupIsolatedTestHome(home);
+      }
+    }
+  }, 60_000);
+});
