@@ -19,7 +19,7 @@ from scripts.pgso.pipeline import (
     ArtifactSpec,
     PipelinePaths,
     apply_profile,
-    build_control,
+    build_control_and_bitcode,
     build_instrumented,
     collect_cold_rodata_exclude_functions,
     collect_no_merge_functions,
@@ -369,29 +369,7 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
         )
         stage = "control"
         recorder.stage(stage, "running")
-        if workers > 1:
-            bitcode_failure: BaseException | None = None
-
-            def run_bitcode_step() -> str:
-                nonlocal bitcode_failure
-                try:
-                    return emit_bitcode(toolchain, spec, paths)
-                except BaseException as error:
-                    bitcode_failure = error
-                    raise
-
-            try:
-                control, bitcode_sha256 = run_build_steps(
-                    (lambda: build_control(toolchain, spec, paths), run_bitcode_step),
-                    workers=workers,
-                )
-            except BaseException as error:
-                # Both steps can fail. Name the one whose error the runner raised.
-                if error is bitcode_failure:
-                    stage = "bitcode"
-                raise
-        else:
-            control = build_control(toolchain, spec, paths)
+        control, bitcode_sha256 = build_control_and_bitcode(toolchain, spec, paths)
         control_identity = toolchain.platform.read_control_identity(
             toolchain,
             control,
@@ -412,8 +390,6 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
 
         stage = "bitcode"
         recorder.stage(stage, "running")
-        if workers == 1:
-            bitcode_sha256 = emit_bitcode(toolchain, spec, paths)
         identity = BuildIdentity(
             source_sha=source_sha,
             target=toolchain.target,
