@@ -217,6 +217,12 @@
       "iterations": 20000
     },
     {
+      "name": "fx_login_failure_no_fallback",
+      "module": "fx",
+      "test": "fx_login_failure_no_fallback: failed fx login never falls back to stored_key across fuzzed errors, modes, and preferences",
+      "iterations": 20000
+    },
+    {
       "name": "subscription_replace_rejected",
       "module": "fx",
       "test": "a forced Codex or Grok refresh rotates only a rejected or expired saved login on fuzzed tokens and deadlines",
