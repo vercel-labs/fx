@@ -2749,6 +2749,63 @@ test "selected dynamic MCP execution carries its validation generation" {
     );
 }
 
+test "selected dynamic MCP execution refuses missing validation generation when binding is present" {
+    const alloc = std.testing.allocator;
+    const select_calls = [_]ToolCall{toolCall("select", "read_file", "{\"path\":\"README.md\"}")};
+    const dynamic_calls = [_]ToolCall{toolCall("dynamic", "mcp_fixture_echo", "{}")};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &select_calls },
+        .{ .tool_calls = &dynamic_calls },
+        .{ .content = "Final" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.permission_decisions = &.{ .once, .once };
+    hooks.validation_not_registered_names = &.{"mcp_fixture_echo"};
+    hooks.exec_plans = &.{
+        .{ .result = .{
+            .model_output = "selected",
+            .selected_dynamic_tools = &.{.{
+                .name = "mcp_fixture_echo",
+                .schema_json = "{\"type\":\"function\",\"name\":\"mcp_fixture_echo\",\"description\":\"Echo\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}",
+                .mcp_binding = .{
+                    .runtime_generation = 1,
+                    .connection_generation = 1,
+                    .catalog_generation = 1,
+                    .auth_generation = 0,
+                },
+            }},
+        } },
+    };
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.permission_mode = .auto;
+    const Snapshot = struct {
+        fn current(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: types.McpToolBinding) anyerror!@import("../../../tooling/tool_mcp_runtime.zig").DefinitionSnapshot {
+            return .current;
+        }
+    };
+    const config = fixture.config();
+    hooks.workspace_root = config.workspace_root;
+    var deps = hooks.deps();
+    deps.agent_stream_provider = gateway.provider();
+    deps.snapshot_mcp_definition = Snapshot.current;
+    var agent: @import("../agent.zig").Agent = .{};
+    defer agent.deinit(alloc);
+    try runtime_orchestrator.processAgentPrompt(&agent, &deps, null, testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, config.workspace_root), config, job);
+
+    // Admission still ran (single owner of hidden/availability/cancel), but execution was blocked.
+    try std.testing.expectEqual(@as(usize, 2), hooks.permission_names.items.len);
+    try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
+    try std.testing.expectEqualStrings("read_file", hooks.executed_names.items[0]);
+    const steps = hooks.history_turns.items[0].assistant.execution.tool_steps;
+    try std.testing.expectEqual(@as(usize, 2), steps.len);
+    try std.testing.expectEqual(types.PersistedToolStatus.failure, steps[1].tool_results[0].status);
+    try std.testing.expect(std.mem.find(u8, steps[1].tool_results[0].output, "no longer available") != null);
+}
+
 test "with toolbox sent, a schema a call loads never joins the tools" {
     const alloc = std.testing.allocator;
     const calls = [_]ToolCall{toolCall("search", "toolbox", "{\"search\":\"echo\"}")};
@@ -9432,9 +9489,15 @@ test "a question's result is the user's answer, also when toolbox ran it" {
     const direct: ToolCall = .{ .id = "direct", .name = "ask_user_question", .arguments_json = "{}" };
     // The call fx runs for a toolbox run, whose result goes back as toolbox's.
     const carried: ToolCall = .{ .id = "carried", .name = "ask_user_question", .arguments_json = "{}", .carried_by = "toolbox" };
+    const provider_direct: ToolCall = .{ .id = "prov-direct", .name = "ask_user_question", .arguments_json = "{}", .provenance = .provider_executed };
+    const provider_carried: ToolCall = .{ .id = "prov-carried", .name = "ask_user_question", .arguments_json = "{}", .carried_by = "toolbox", .provenance = .provider_executed };
+    const provider_payload: ToolCall = .{ .id = "prov-payload", .name = "ask_user_question", .arguments_json = "{}", .provider_result = answered };
     const cases = [_]struct { call: ToolCall, output: ?[]const u8 = null, failed: bool = false, user_answer: bool }{
         .{ .call = direct, .user_answer = true },
         .{ .call = carried, .user_answer = true },
+        .{ .call = provider_direct, .user_answer = false },
+        .{ .call = provider_carried, .user_answer = false },
+        .{ .call = provider_payload, .user_answer = false },
         .{ .call = direct, .failed = true, .user_answer = false },
         .{ .call = .{ .id = "search", .name = "toolbox", .arguments_json = "{\"search\":\"files\"}" }, .user_answer = false },
         .{ .call = .{ .id = "read", .name = "read_file", .arguments_json = "{}" }, .user_answer = false },
@@ -9497,6 +9560,9 @@ test "a question's answers stored behind a preview are marked for the review onl
     }{
         .{ .call = direct, .output = preview, .memory = stored, .expected = .stored },
         .{ .call = carried, .output = preview, .memory = stored, .expected = .stored },
+        .{ .call = .{ .id = "prov-stored", .name = "ask_user_question", .arguments_json = "{}", .provenance = .provider_executed }, .output = preview, .memory = stored, .expected = null },
+        .{ .call = .{ .id = "prov-uncut", .name = "ask_user_question", .arguments_json = "{}", .provenance = .provider_executed }, .output = preview, .memory = uncut_nosave, .expected = null },
+        .{ .call = .{ .id = "prov-payload-stored", .name = "ask_user_question", .arguments_json = "{}", .provider_result = answered }, .output = preview, .memory = stored, .expected = null },
         .{ .call = direct, .output = preview, .memory = stored, .status = .failure, .expected = null },
         .{ .call = read, .output = preview, .memory = stored, .expected = null },
         .{ .call = direct, .output = answered, .memory = kept_whole, .expected = .text },
@@ -14338,6 +14404,142 @@ test "disarmCacheWarming records ping usage before syncBefore(.send) across hold
         try std.testing.expectEqual(@as(usize, 2), ping_count);
         try std.testing.expectEqualSlices(u64, &.{ 321, 654 }, &ping_reads);
     }
+}
+
+test "scoped rules gate: shell commands defer on unseen scoped rules" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "workspace/ro");
+    try tmp.dir.createDirPath(std.testing.io, "workspace/rw");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/ro/AGENTS.md", .data = "RO_SHELL_RULE\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/rw/AGENTS.md", .data = "RW_SHELL_RULE\n" });
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    const calls = [_]ToolCall{
+        toolCall("ro_pwd", "shell", "{\"action\":\"run\",\"cwd\":\"ro\",\"command\":\"pwd\"}"),
+        toolCall("rw_touch", "shell", "{\"action\":\"run\",\"cwd\":\"rw\",\"command\":\"touch x\"}"),
+    };
+    const completions = [_]FakeCompletion{ .{ .tool_calls = &calls }, .{ .content = "Done" } };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.context_enabled = true;
+    hooks.context_registry = .{ .default_provider = builtin_context.provider };
+    var fixture = PromptFixture{ .workspace_root = workspace };
+    var job = fixture.job();
+    job.permission_mode = .auto;
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+    try std.testing.expectEqual(@as(usize, 0), hooks.executed_call_ids.items.len);
+    try expectBodyContains(&gateway, 1, "RO_SHELL_RULE");
+    try expectBodyContains(&gateway, 1, "RW_SHELL_RULE");
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, gateway.request_bodies.items[1], types.context_deferred_tool_result_output));
+}
+
+test "scoped rules gate: exact root-identical rules allow mutation while distinct defers" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "workspace/same");
+    try tmp.dir.createDirPath(std.testing.io, "workspace/unseen");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/AGENTS.md", .data = "SHARED_ROOT_RULE\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/same/AGENTS.md", .data = "SHARED_ROOT_RULE\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/unseen/AGENTS.md", .data = "UNSEEN_SUB_RULE\n" });
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    const calls = [_]ToolCall{
+        toolCall("m_same", "shell", "{\"action\":\"run\",\"cwd\":\"same\",\"command\":\"touch x\"}"),
+        toolCall("m_unseen", "shell", "{\"action\":\"run\",\"cwd\":\"unseen\",\"command\":\"touch y\"}"),
+    };
+    var gateway = FakeGateway.init(alloc, &.{ .{ .tool_calls = &calls }, .{ .content = "Done" } });
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.exec_plans = &.{.{ .result = .{ .model_output = "touched" } }};
+    var agent: runtime_agent.Agent = .{};
+    defer agent.deinit(alloc);
+    const registry = context_contract.Registry{ .default_provider = builtin_context.provider };
+    var fixture = PromptFixture{ .workspace_root = workspace };
+    var job = fixture.job();
+    job.permission_mode = .auto;
+
+    try runInProcessRuleTurn(alloc, &agent, registry, &gateway, &hooks, fixture.config(), job);
+    try std.testing.expectEqual(@as(usize, 1), hooks.executed_call_ids.items.len);
+    try std.testing.expectEqualStrings("m_same", hooks.executed_call_ids.items[0]);
+    try std.testing.expect(std.mem.find(u8, hooks.history_turns.items[0].assistant.execution.context_notes[0].text, "same-as=\"AGENTS.md\"") != null);
+    try expectBodyContains(&gateway, 1, "UNSEEN_SUB_RULE");
+    try expectBodyContains(&gateway, 1, types.context_deferred_tool_result_output);
+}
+
+test "scoped rules gate: toolbox run exempts read-only file tool while deferring shell and dynamic" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "workspace/r", "workspace/s", "workspace/m" }) |dir| {
+        try tmp.dir.createDirPath(std.testing.io, dir);
+    }
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/root.txt", .data = "root\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/r/AGENTS.md", .data = "TB_READ_RULE\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/r/a.txt", .data = "a\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/s/AGENTS.md", .data = "TB_SHELL_RULE\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/m/AGENTS.md", .data = "TB_MUT_RULE\n" });
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    const calls = [_]ToolCall{
+        toolCall("tb_read", "toolbox", "{\"run\":\"read_file\",\"arguments\":{\"path\":\"r/a.txt\"}}"),
+        toolCall("tb_pwd", "toolbox", "{\"run\":\"shell\",\"arguments\":{\"action\":\"run\",\"cwd\":\"s\",\"command\":\"pwd\"}}"),
+        toolCall("tb_mut", "toolbox", "{\"run\":\"shell\",\"arguments\":{\"action\":\"run\",\"cwd\":\"m\",\"command\":\"touch x\"}}"),
+        toolCall("tb_dyn", "toolbox", "{\"run\":\"mcp_fixture_echo\",\"arguments\":{}}"),
+    };
+    var gateway = FakeGateway.init(alloc, &.{
+        .{ .tool_calls = &calls },
+        .{ .content = "Done" },
+    });
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.context_enabled = true;
+    hooks.context_registry = .{ .default_provider = builtin_context.provider };
+    hooks.exec_plans = &.{.{ .result = .{ .model_output = "a" } }};
+    var schema = try std.json.parseFromSlice(std.json.Value, alloc, "{\"type\":\"object\",\"properties\":{}}", .{});
+    defer schema.deinit();
+    var fixture = PromptFixture{ .workspace_root = workspace };
+    var config = fixture.config();
+    config.advertised_tool_names = &.{ "read_file", "shell", "toolbox" };
+    config.advertised_functions = &.{ builtin_tools.read_file.model_schema, builtin_tools.shell.model_schema, builtin_tools.toolbox.model_schema };
+    config.initial_dynamic_tools = &.{.{
+        .name = "mcp_fixture_echo",
+        .description = "Echo",
+        .input_schema = schema.value,
+        .mcp_binding = .{ .runtime_generation = 1, .connection_generation = 1, .catalog_generation = 1, .auth_generation = 1 },
+    }};
+    var job = fixture.job();
+    job.permission_mode = .auto;
+    const McpSnapshot = @import("../../../tooling/tool_mcp_runtime.zig").DefinitionSnapshot;
+    const Snapshot = struct {
+        fn current(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: types.McpToolBinding) anyerror!McpSnapshot {
+            return .current;
+        }
+    };
+    var agent: runtime_agent.Agent = .{};
+    defer agent.deinit(alloc);
+    const lifecycle = test_support.testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, workspace);
+    var deps = hooks.deps();
+    deps.agent_stream_provider = gateway.provider();
+    deps.snapshot_mcp_definition = Snapshot.current;
+
+    try runtime_orchestrator.processAgentPrompt(&agent, &deps, null, lifecycle, config, job);
+    try std.testing.expectEqual(@as(usize, 1), hooks.executed_call_ids.items.len);
+    try std.testing.expectEqualStrings("tb_read", hooks.executed_call_ids.items[0]);
+    try expectBodyContains(&gateway, 1, "TB_READ_RULE");
+    try expectBodyContains(&gateway, 1, "TB_SHELL_RULE");
+    try expectBodyContains(&gateway, 1, "TB_MUT_RULE");
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, gateway.request_bodies.items[1], types.context_deferred_tool_result_output));
 }
 
 fn makeParallelTestAuthority(

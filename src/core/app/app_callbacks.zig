@@ -42,6 +42,7 @@ const gateway_error_format = @import("../shared/gateway_error_format.zig");
 const execution_memory = @import("../agent/execution_memory.zig");
 const io_mod = @import("../shared/io.zig");
 const session_runtime = @import("../session/session.zig");
+const subagent_execution = @import("../subagent/execution.zig");
 const subagent_tool_host = @import("../subagent/tool_host.zig");
 const subagent_model_contract = @import("../subagent/model_contract.zig");
 const types = @import("../shared/types.zig");
@@ -1939,11 +1940,16 @@ pub fn Bindings(comptime App: type) type {
             // the subagent's worker before its turn finishes, and the slot
             // thread reads it only after the main loop ends the run.
             if (comptime agents.hasAgentField(App, "child_run")) {
-                if (agent.child_run) |*run| if (run.turn) |turn| {
+                if (agent.child_run) |*run| {
                     const masked = try execution_memory.maskTextForDisplay(std.heap.c_allocator, message);
                     defer std.heap.c_allocator.free(masked);
-                    turn.setFailureDiagnostic("provider_http_error", masked);
-                };
+                    if (run.turn) |turn| {
+                        turn.setFailureDiagnostic("provider_http_error", masked);
+                    } else {
+                        const diagnostic = subagent_execution.failureDiagnosticValue("provider_http_error", masked);
+                        try app_worker_runtime.Runtime(App).pushEvent(app, agent, .{ .child_failure = &diagnostic });
+                    }
+                }
             }
             const label = if (auth_failure) |failure|
                 try std.heap.c_allocator.print(

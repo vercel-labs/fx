@@ -285,6 +285,8 @@ pub const TurnFinished = struct {
     /// as `cyber_policy: This content was flagged...`, masked and cut as a
     /// status line shows them. Null when no provider error ended it.
     failure: ?ModelFailureDiagnostic = null,
+    /// True when a completed turn recovered from at least one automatic retry.
+    recovered_from_retry: bool = false,
 };
 
 /// Why a turn failed when its reply was cut off at the output limit, in the
@@ -687,7 +689,9 @@ pub const ModelFailureDiagnostic = struct {
 
     pub fn init(text: []const u8) ModelFailureDiagnostic {
         var diagnostic: ModelFailureDiagnostic = .{};
-        const kept = text_utils.cutOutsideLinks(&diagnostic.bytes, text);
+        var masked_buf: [max_bytes * 2]u8 = undefined;
+        const masked = text_utils.maskSecretsCutShortInto(masked_buf.len, &masked_buf, text);
+        const kept = text_utils.cutOutsideLinks(&diagnostic.bytes, masked);
         if (kept.ptr != @as([*]const u8, &diagnostic.bytes)) @memcpy(diagnostic.bytes[0..kept.len], kept);
         diagnostic.len = @intCast(kept.len);
         return diagnostic;
@@ -1396,6 +1400,29 @@ test "model failure diagnostic truncation is bounded and utf8 safe" {
     try std.testing.expect(std.mem.endsWith(u8, diagnostic.view(), "..."));
 }
 
+test "model failure diagnostic masks secrets while keeping normal text byte-for-byte identical" {
+    const normal_cases = [_][]const u8{
+        "no profile named 'reviewer'",
+        "HTTP 401 Unauthorized",
+        "/Users/example/src/main.zig:12:3",
+        "step_limit",
+        "Tool state needs review: UnexpectedToolCallDuringReconciliation",
+        "Provider returned invalid JSON",
+    };
+    for (normal_cases) |case| {
+        try std.testing.expectEqualStrings(case, ModelFailureDiagnostic.init(case).view());
+    }
+    const sk = ModelFailureDiagnostic.init("HTTP 401 Bearer sk-proj-SyntheticFixtureSecret9876543210abcdef");
+    try std.testing.expect(std.mem.find(u8, sk.view(), "SyntheticFixture") == null);
+    try std.testing.expect(std.mem.find(u8, sk.view(), "HTTP 401") != null);
+    const bearer = ModelFailureDiagnostic.init("HTTP 401 Authorization: Bearer my-synthetic-bearer-token-1234567890");
+    try std.testing.expect(std.mem.find(u8, bearer.view(), "my-synthetic-bearer-token") == null);
+    const with_link = text_utils.repeat("a", 240) ++ " https://example.com/docs/path/that/crosses/the/limit";
+    const cut = ModelFailureDiagnostic.init(with_link);
+    try std.testing.expect(cut.view().len <= ModelFailureDiagnostic.max_bytes);
+    try std.testing.expect(std.mem.endsWith(u8, cut.view(), "..."));
+}
+
 pub const ChatRole = enum {
     system,
     user,
@@ -1532,13 +1559,6 @@ pub const McpToolBinding = struct {
     auth_generation: u64,
     authority_id: u64 = 0,
     definition_digest: [32]u8 = @splat(0),
-
-    /// Transport renewal may change epochs without changing the advertised action.
-    pub fn sameDefinition(self: McpToolBinding, other: McpToolBinding) bool {
-        return self.runtime_generation == other.runtime_generation and
-            self.authority_id == other.authority_id and
-            std.mem.eql(u8, &self.definition_digest, &other.definition_digest);
-    }
 };
 
 /// A `toolbox` open or search as the tool it replaced: `skill` with the
@@ -1602,6 +1622,13 @@ pub const ToolCall = struct {
     /// The name the model called, which this call's result goes back under.
     pub fn calledName(self: ToolCall) []const u8 {
         return self.carried_by orelse self.name;
+    }
+
+    /// Effective execution provenance for trust decisions. Older session
+    /// formats omit `provenance` and keep only `provider_result`, so a call
+    /// carrying a `provider_result` also counts as provider-executed.
+    pub fn executionProvenance(self: ToolCall) ToolExecutionProvenance {
+        return if (self.provenance != .fx_local or self.provider_result != null) .provider_executed else .fx_local;
     }
 };
 
@@ -3087,32 +3114,40 @@ pub fn questionAnswers(arena: std.mem.Allocator, output: []const u8) std.mem.All
     return answers;
 }
 
-/// Whether a result with `status` and `output` is the user's own answer to a
-/// question fx asked: one that lists the user's answers (`questionAnswers`).
+/// Whether a result with `provenance`, `status`, and `output` is the user's own
+/// answer to a question fx asked: one that lists the user's answers
+/// (`questionAnswers`) from a local execution (`provenance == .fx_local`).
 /// `ran_tool` is the tool that ran: for a toolbox run, the one it carries,
 /// not `toolbox`, the name its result goes back under.
-pub fn isUserAnswer(alloc: std.mem.Allocator, ran_tool: []const u8, status: ?PersistedToolStatus, output: []const u8) std.mem.Allocator.Error!bool {
-    if (!std.mem.eql(u8, ran_tool, user_question_tool_name) or status == .failure) return false;
+pub fn isUserAnswer(
+    alloc: std.mem.Allocator,
+    ran_tool: []const u8,
+    provenance: ToolExecutionProvenance,
+    status: ?PersistedToolStatus,
+    output: []const u8,
+) std.mem.Allocator.Error!bool {
+    if (provenance != .fx_local or !std.mem.eql(u8, ran_tool, user_question_tool_name) or status == .failure) return false;
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();
     return try answeredQuestions(scratch.allocator(), output) != null;
 }
 
 /// Resolves the reviewer's authoritative source for an `ask_user_question`
-/// result without coupling trust to model-view truncation. Borrows `content`
-/// or `memory`.
+/// result executed locally by fx without coupling trust to model-view
+/// truncation. Borrows `content` or `memory`.
 pub fn userAnswerSource(
     alloc: std.mem.Allocator,
     ran_tool: []const u8,
+    provenance: ToolExecutionProvenance,
     status: ?PersistedToolStatus,
     content: []const u8,
     memory: ?ToolResultMemory,
 ) std.mem.Allocator.Error!?UserAnswerSource {
-    if (!std.mem.eql(u8, ran_tool, user_question_tool_name) or status == .failure) return null;
+    if (provenance != .fx_local or !std.mem.eql(u8, ran_tool, user_question_tool_name) or status == .failure) return null;
     if (memory) |info| {
         if (info.user_answer_text) |raw| return .{ .text = raw };
     }
-    if (try isUserAnswer(alloc, ran_tool, status, content)) return .{ .text = content };
+    if (try isUserAnswer(alloc, ran_tool, provenance, status, content)) return .{ .text = content };
     if (memory) |info| {
         if (info.truncated) {
             if (info.output_handle) |handle| {
@@ -3126,18 +3161,58 @@ pub fn userAnswerSource(
 test "only a question's listed answers are the user's answer" {
     const alloc = std.testing.allocator;
     const answered = "[{\"question\":\"Choose next step?\",\"answer\":\"Run tests\"}]";
-    try std.testing.expect(try isUserAnswer(alloc, "ask_user_question", .success, answered));
-    try std.testing.expect(try isUserAnswer(alloc, "ask_user_question", null, answered));
-    try std.testing.expect(!try isUserAnswer(alloc, "ask_user_question", .failure, answered));
-    try std.testing.expect(!try isUserAnswer(alloc, "toolbox", .success, answered));
-    try std.testing.expect(!try isUserAnswer(alloc, "shell", .success, answered));
+    try std.testing.expect(try isUserAnswer(alloc, "ask_user_question", .fx_local, .success, answered));
+    try std.testing.expect(try isUserAnswer(alloc, "ask_user_question", .fx_local, null, answered));
+    try std.testing.expect(!try isUserAnswer(alloc, "ask_user_question", .provider_executed, .success, answered));
+    try std.testing.expect(!try isUserAnswer(alloc, "ask_user_question", .provider_executed, null, answered));
+    try std.testing.expect(!try isUserAnswer(alloc, "ask_user_question", .fx_local, .failure, answered));
+    try std.testing.expect(!try isUserAnswer(alloc, "toolbox", .fx_local, .success, answered));
+    try std.testing.expect(!try isUserAnswer(alloc, "shell", .fx_local, .success, answered));
+    const stored_memory: ToolResultMemory = .{ .output_handle = "answers-1", .stored_output_bytes = answered.len, .truncated = true, .user_answer_text = answered };
+    try std.testing.expect(try userAnswerSource(alloc, "ask_user_question", .provider_executed, .success, answered, stored_memory) == null);
+    try std.testing.expectEqual(ToolExecutionProvenance.fx_local, (ToolCall{ .id = "1", .name = "ask_user_question", .arguments_json = "{}" }).executionProvenance());
+    try std.testing.expectEqual(ToolExecutionProvenance.provider_executed, (ToolCall{ .id = "2", .name = "ask_user_question", .arguments_json = "{}", .provenance = .provider_executed }).executionProvenance());
+    try std.testing.expectEqual(ToolExecutionProvenance.provider_executed, (ToolCall{ .id = "3", .name = "ask_user_question", .arguments_json = "{}", .provider_result = answered }).executionProvenance());
     // fx's own notes, which the question tool returns as a success.
     for ([_][]const u8{
         "(user cancelled the question)",
         "(ask_user_question is only available in the interactive shell; ask the user freeform instead)",
         "(ask_user_question: invalid arguments; provide {questions})",
         "[{\"question\":\"Choose next step?\"}]",
-    }) |note| try std.testing.expect(!try isUserAnswer(alloc, "ask_user_question", .success, note));
+    }) |note| try std.testing.expect(!try isUserAnswer(alloc, "ask_user_question", .fx_local, .success, note));
+}
+
+test "seeded fuzz: provider-executed provenance never yields a user answer or source" {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x5f201225);
+    const rand = prng.random();
+    const names = [_][]const u8{ user_question_tool_name, "toolbox", "exa_search", "" };
+    const statuses = [_]?PersistedToolStatus{ .success, .failure, null };
+    const samples = [_][]const u8{
+        "[{\"question\":\"Q?\",\"answer\":\"A\"}]",
+        "[{\"answer\":\"A\"}]",
+        "[]",
+        "not json",
+        "[{\"question\":\"Q?\",\"answer\":\"",
+    };
+    for (0..500) |_| {
+        var buf: [256]u8 = undefined;
+        const output = if (rand.boolean()) samples[rand.uintLessThan(usize, samples.len)] else blk: {
+            const len = rand.intRangeAtMost(usize, 0, buf.len);
+            rand.bytes(buf[0..len]);
+            break :blk buf[0..len];
+        };
+        const name = names[rand.uintLessThan(usize, names.len)];
+        const status = statuses[rand.uintLessThan(usize, statuses.len)];
+        const memory: ?ToolResultMemory = if (rand.boolean()) .{
+            .output_handle = if (rand.boolean()) "h-1" else null,
+            .stored_output_bytes = output.len,
+            .truncated = rand.boolean(),
+            .user_answer_text = if (rand.boolean()) output else null,
+        } else null;
+        try std.testing.expect(!try isUserAnswer(alloc, name, .provider_executed, status, output));
+        try std.testing.expect(try userAnswerSource(alloc, name, .provider_executed, status, output, memory) == null);
+    }
 }
 
 /// The most bytes of an input that `fuzzAnsweredQuestions` reads. A saved input past it
@@ -3150,8 +3225,17 @@ fn fuzzAnsweredQuestions(_: void, smith: *std.testing.Smith) !void {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const pairs = try answeredQuestions(arena_state.allocator(), output);
-    // A result is the user's answer exactly when it lists answers.
-    try std.testing.expectEqual(pairs != null, try isUserAnswer(std.testing.allocator, user_question_tool_name, .success, output));
+    // A local result is the user's answer exactly when it lists answers.
+    try std.testing.expectEqual(pairs != null, try isUserAnswer(std.testing.allocator, user_question_tool_name, .fx_local, .success, output));
+    // A provider-executed result never counts as the user's answer or source.
+    try std.testing.expect(!try isUserAnswer(std.testing.allocator, user_question_tool_name, .provider_executed, .success, output));
+    try std.testing.expect(!try isUserAnswer(std.testing.allocator, user_question_tool_name, .provider_executed, null, output));
+    try std.testing.expect(try userAnswerSource(std.testing.allocator, user_question_tool_name, .provider_executed, .success, output, .{
+        .output_handle = "answers-1",
+        .stored_output_bytes = output.len,
+        .truncated = true,
+        .user_answer_text = output,
+    }) == null);
     // What lists answers holds text, as fx writes it.
     for (pairs orelse &.{}) |pair| {
         try std.testing.expect(std.unicode.utf8ValidateSlice(pair.question));
@@ -3203,7 +3287,7 @@ test "a question's result gives each question with its answer, in order" {
     }) |text| {
         try std.testing.expect(try answeredQuestions(arena, text) == null);
         try std.testing.expect(try questionAnswers(arena, text) == null);
-        try std.testing.expect(!try isUserAnswer(std.testing.allocator, "ask_user_question", .success, text));
+        try std.testing.expect(!try isUserAnswer(std.testing.allocator, "ask_user_question", .fx_local, .success, text));
     }
     // An empty list is a list of no answers.
     try std.testing.expectEqual(@as(usize, 0), (try answeredQuestions(arena, "[]")).?.len);
@@ -4581,6 +4665,16 @@ pub const PermissionRuleSet = struct {
     pub fn deinit(self: *PermissionRuleSet, alloc: std.mem.Allocator) void {
         freePermissionRuleSlice(alloc, self.rules);
         self.* = .{};
+    }
+
+    pub fn eql(self: PermissionRuleSet, other: PermissionRuleSet) bool {
+        if (self.rules.len != other.rules.len) return false;
+        for (self.rules, other.rules) |a, b| {
+            if (a.action != b.action) return false;
+            if (!std.mem.eql(u8, a.permission, b.permission)) return false;
+            if (!std.mem.eql(u8, a.pattern, b.pattern)) return false;
+        }
+        return true;
     }
 };
 
@@ -6241,6 +6335,30 @@ test "Permission helpers duplicate and free grants rules and rule sets" {
     var empty_ruleset = PermissionRuleSet{};
     empty_ruleset.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), empty_ruleset.rules.len);
+}
+
+test "PermissionRuleSet.eql compares rules in order" {
+    const r_edit_deny = PermissionRule{ .permission = @constCast("edit"), .pattern = @constCast("*"), .action = .deny };
+    const r_bash_allow = PermissionRule{ .permission = @constCast("bash"), .pattern = @constCast("echo ok"), .action = .allow };
+    const r_bash_ask = PermissionRule{ .permission = @constCast("bash"), .pattern = @constCast("echo ok"), .action = .ask };
+    const r_bash_other = PermissionRule{ .permission = @constCast("bash"), .pattern = @constCast("echo no"), .action = .allow };
+    const r_read_allow = PermissionRule{ .permission = @constCast("read"), .pattern = @constCast("echo ok"), .action = .allow };
+
+    var a_items = [_]PermissionRule{ r_edit_deny, r_bash_allow };
+    var b_items = [_]PermissionRule{ r_edit_deny, r_bash_allow };
+    var reordered = [_]PermissionRule{ r_bash_allow, r_edit_deny };
+    var shorter = [_]PermissionRule{r_edit_deny};
+    var diff_action = [_]PermissionRule{ r_edit_deny, r_bash_ask };
+    var diff_pattern = [_]PermissionRule{ r_edit_deny, r_bash_other };
+    var diff_perm = [_]PermissionRule{ r_edit_deny, r_read_allow };
+
+    try std.testing.expect((PermissionRuleSet{}).eql(.{}));
+    try std.testing.expect((PermissionRuleSet{ .rules = &a_items }).eql(.{ .rules = &b_items }));
+    try std.testing.expect(!(PermissionRuleSet{ .rules = &a_items }).eql(.{ .rules = &reordered }));
+    try std.testing.expect(!(PermissionRuleSet{ .rules = &a_items }).eql(.{ .rules = &shorter }));
+    try std.testing.expect(!(PermissionRuleSet{ .rules = &a_items }).eql(.{ .rules = &diff_action }));
+    try std.testing.expect(!(PermissionRuleSet{ .rules = &a_items }).eql(.{ .rules = &diff_pattern }));
+    try std.testing.expect(!(PermissionRuleSet{ .rules = &a_items }).eql(.{ .rules = &diff_perm }));
 }
 
 test "public types remain constructible" {

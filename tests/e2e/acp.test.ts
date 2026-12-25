@@ -19125,6 +19125,69 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "ACP sends 21 large tool images on OpenAI without applying the 20-image cliff",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-openai-21-images-");
+      const baseFrame = solidPng(2500, 2500);
+      const names: string[] = [];
+      const expectedData: string[] = [];
+      for (let index = 1; index <= 21; index++) {
+        const name = `acp-frame-${String(index).padStart(2, "0")}.png`;
+        const bytes = paddedPng(baseFrame, index);
+        writeFileSync(join(root.workspace, name), bytes);
+        names.push(name);
+        expectedData.push(bytes.toString("base64"));
+      }
+      const gateway = startFakeGateway(
+        [
+          fakeGatewaySse([
+            ...names.map((path, index) => ({
+              type: "tool-call",
+              toolCallId: `acp_img_${index + 1}`,
+              toolName: "read_file",
+              input: { path },
+            })),
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]),
+          finalText("21 large images seen"),
+        ],
+        {
+          models: [{
+            id: FAKE_GATEWAY_MODEL,
+            type: "language",
+            tags: ["vision", "file-input", "tool-use"],
+            context_window: 400_000,
+          }],
+        },
+      );
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0", FX_DISABLE_KEYCHAIN: "1" },
+        });
+        await startAutoSession(client);
+        const prompted = await runPrompt(client, "Read all 21 images in the workspace.", TIMEOUT);
+        expect(prompted.promptResult.result.stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(2);
+        const body = gateway.requests[1]!.body;
+        const files = acpGatewayRequest(body).prompt
+          .flatMap((message) => (Array.isArray(message.content) ? message.content as Array<Record<string, any>> : []))
+          .filter((part) => part.type === "file");
+        const sent = files.map((part) => String(part.data?.data ?? part.data));
+        expect(sent, "ACP OpenAI 21 large image count").toHaveLength(21);
+        expect(sent, "ACP OpenAI 21 large images").toEqual(expectedData);
+        expect(body).not.toMatch(/this request permits at most \d+ per side/);
+        expect(body).not.toContain("not sent");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
     "image-only prompt publishes and reloads the shared image title",
     async () => {
       const root = createIsolatedRoot("fx-acp-image-only-title-");
@@ -32221,6 +32284,66 @@ test(
   },
   TIMEOUT,
 );
+
+for (const clear of [true, false]) {
+  test(
+    `ACP Google leaves an image out of later turns only after a refusal that names it (${clear ? "named" : "unclear"})`,
+    async () => {
+      const root = createIsolatedRoot("fx-acp-google-image-");
+      const sent: boolean[] = [];
+      const google = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(request) {
+          if (request.method === "GET") return new Response("list down", { status: 500 });
+          const body = await request.text();
+          if (body.includes("Generate a short title")) return geminiText("gemini-3.5-flash-lite", "int_title", "Image chat");
+          const image = body.includes('"type":"image"');
+          sent.push(image);
+          if (!image) return geminiText("gemini-4-hydrogen", `int_${sent.length}`, `IMAGE_TURN_${sent.length}`);
+          const message = clear ? "Image input modality is not enabled for this model." : "Request contains an invalid argument.";
+          return Response.json({ error: { code: "invalid_request", message } }, { status: 400 });
+        },
+      });
+      let client: AcpClient | undefined;
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          args: ["acp", "--provider", "google", "--model", "gemini-4-hydrogen"],
+          env: {
+            HOME: root.home,
+            GEMINI_API_KEY: "AIza-acp-image-test",
+            FX_TEST_GEMINI_BASE_URL: `http://127.0.0.1:${google.port}`,
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_E2E_DISABLE_DOTENV: "1",
+            FX_AUTO_UPGRADE: "0",
+            FX_SOUND: "0",
+            AI_GATEWAY_API_KEY: undefined,
+            VERCEL_OIDC_TOKEN: undefined,
+          },
+        });
+        await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} }, 1);
+        const created = await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2) as any;
+        const data = readFileSync(join(import.meta.dir, "fixtures/placeholder-logo.png")).toString("base64");
+        const first = await client.request("session/prompt", {
+          sessionId: created.result.sessionId,
+          prompt: [{ type: "text", text: "What is this?" }, { type: "image", data, mimeType: "image/png" }],
+        }, 3) as any;
+        expect(first.result.stopReason).toBe("end_turn");
+        expect(sent).toEqual([true, false]);
+        const second = await runPrompt(client, "And now?", TIMEOUT);
+        expect(second.promptResult.result.stopReason).toBe("end_turn");
+        // A named refusal keeps the image out; an unclear one tries it again.
+        expect(sent.slice(2)).toEqual(clear ? [false] : [true, false]);
+      } finally {
+        await client?.close();
+        google.stop(true);
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+}
 
 test(
   "ACP Google direct provider switch preserves saved alias and rejects models absent from live catalog",

@@ -1076,6 +1076,9 @@ fn optionalCredentialFieldEqual(left: ?[]const u8, right: ?[]const u8) bool {
 fn finalizeTurn(raw: *anyopaque, finished: types.TurnFinished) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
     context.turn_outcome = finished.outcome;
+    if (finished.outcome == .completed and finished.recovered_from_retry) {
+        context.turn.recovered_from_retry = true;
+    }
     // The parent hears why, such as the provider's refusal or a reply cut off
     // at the output limit, in place of `agent_turn_failed`; a failure set
     // earlier stays first.
