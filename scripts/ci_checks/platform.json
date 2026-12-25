@@ -1231,6 +1231,19 @@
       },
       "why": "Fuzz target fuzzy_match covering src/core/shared/fuzzy_match.zig."
     },
+    "fuzz:fx_login_failure_no_fallback": {
+      "covers": [
+        "src/core/auth/credentials.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/fx_login_failure_no_fallback/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "fx_login_failure_no_fallback"
+      },
+      "why": "Fuzz target fx_login_failure_no_fallback covering src/core/auth/credentials.zig."
+    },
     "fuzz:fx_login_replace_rejected": {
       "covers": [
         "src/core/auth/credentials.zig"
