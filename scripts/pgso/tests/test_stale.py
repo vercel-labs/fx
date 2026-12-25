@@ -850,8 +850,7 @@ class RunCandidateTests(unittest.TestCase):
         with contextlib.ExitStack() as stack:
             for name, value in {
                 "load_night_profile": mock.Mock(return_value=night),
-                "build_control": mock.Mock(),
-                "emit_bitcode": mock.Mock(return_value="b" * 64),
+                "build_control_and_bitcode": mock.Mock(return_value=(root / "fx", "b" * 64)),
                 "copy_file": mock.Mock(),
                 "profiled_function_count": mock.Mock(return_value=profiled_functions),
                 "read_text": self.read_text,
@@ -1538,8 +1537,7 @@ class ProfileStaleRefreshDesignTests(unittest.TestCase):
                 stack.enter_context(contextlib.redirect_stderr(stderr))
                 for name, value in {
                     "load_night_profile": mock.Mock(return_value=night),
-                    "build_control": mock.Mock(),
-                    "emit_bitcode": mock.Mock(return_value="b" * 64),
+                    "build_control_and_bitcode": mock.Mock(return_value=(root / "fx", "b" * 64)),
                     "copy_file": mock.Mock(),
                     "profiled_function_count": mock.Mock(return_value=100),
                     "read_text": mock.Mock(return_value=""),
@@ -2124,8 +2122,7 @@ class ProfileStaleRefreshDesignTests(unittest.TestCase):
                         mock.patch.object(stale, "resolve_executable", autospec=True, wraps=stale.resolve_executable)
                     )
                     stack.enter_context(mock.patch.object(stale, "load_corpus", return_value=object()))
-                    stack.enter_context(mock.patch.object(stale, "build_control", return_value=root / "fx"))
-                    stack.enter_context(mock.patch.object(stale, "emit_bitcode", return_value="b" * 64))
+                    stack.enter_context(mock.patch.object(stale, "build_control_and_bitcode", return_value=(root / "fx", "b" * 64)))
                     stack.enter_context(mock.patch.object(stale, "build_instrumented", return_value=[root / "smoke.profraw"]))
                     stack.enter_context(mock.patch.object(stale, "merge_profile_batch", side_effect=fake_merge))
                     run_corpus_mock = stack.enter_context(mock.patch.object(stale, "run_corpus", return_value=training_result))
