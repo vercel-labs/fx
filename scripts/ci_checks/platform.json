@@ -454,6 +454,7 @@
         "src/tools/agent/ask_user_question.zig",
         "src/tools/capabilities/toolbox.zig",
         "src/tools/session/read_tool_result.zig",
+        "src/tools/shell/shell.zig",
         "src/tools/web/http_fetch.zig",
         "src/tools/web/url_policy.zig",
         "src/ui/assistant/pacer.zig",
@@ -3064,6 +3065,19 @@
         "zig-test": "sgr_state"
       },
       "why": "Fuzz target sgr_state covering src/ui/assistant/pacer.zig."
+    },
+    "fuzz:shell_action_repair": {
+      "covers": [
+        "src/tools/shell/shell.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/shell_action_repair/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "shell_action_repair"
+      },
+      "why": "Fuzz target shell_action_repair covering src/tools/shell/shell.zig."
     },
     "fuzz:shell_parity": {
       "covers": [

@@ -1582,6 +1582,15 @@ pub fn suspendTerminalForJobControl(
     shell: *TranscriptRuntime,
     metrics: *Metrics,
 ) SuspendedAlternateScreen {
+    return suspendTerminalForJobControlWithInput(terminal, shell, metrics, true);
+}
+
+fn suspendTerminalForJobControlWithInput(
+    terminal: *TerminalState,
+    shell: *TranscriptRuntime,
+    metrics: *Metrics,
+    keep_input: bool,
+) SuspendedAlternateScreen {
     const suspended: SuspendedAlternateScreen = .{
         .owner = terminal.alternate_screen_owner,
         .mouse_tracking = terminal.alternate_mouse_tracking_active,
@@ -1603,7 +1612,7 @@ pub fn suspendTerminalForJobControl(
         metrics,
         normalExitRestoreSequenceWithProgress(io_mod.getenv("TMUX"), terminal_progress.supported()),
     );
-    finishLeavingInteractiveModeForSuspend(terminal, shell, metrics, suspend_cleanup);
+    finishLeavingInteractiveModeForSuspend(terminal, shell, metrics, suspend_cleanup, keep_input);
     return suspended;
 }
 
@@ -1620,9 +1629,21 @@ pub fn suspendToJobControl(
     paste_events_enabled: bool,
     resume_cursor: ?*LaunchCursor,
 ) !void {
+    return suspendToJobControlWithInput(terminal, shell, metrics, footer_rows, paste_events_enabled, resume_cursor, true);
+}
+
+pub fn suspendToJobControlWithInput(
+    terminal: *TerminalState,
+    shell: *TranscriptRuntime,
+    metrics: *Metrics,
+    footer_rows: u16,
+    paste_events_enabled: bool,
+    resume_cursor: ?*LaunchCursor,
+    keep_input: bool,
+) !void {
     if (!shell_runtime.supports_resize_signal) return;
 
-    const suspended_screen = suspendTerminalForJobControl(terminal, shell, metrics);
+    const suspended_screen = suspendTerminalForJobControlWithInput(terminal, shell, metrics, keep_input);
     stopForJobControl();
     try resumeTerminalAfterJobControl(
         terminal,
@@ -1664,16 +1685,21 @@ fn finishLeavingInteractiveModeForSuspend(
     shell: *TranscriptRuntime,
     metrics: *Metrics,
     suspend_cleanup: transcript_runtime.SuspendPrimaryCleanup,
+    keep_input: bool,
 ) void {
     const erase_top = switch (suspend_cleanup) {
         .keep_committed => {
-            finishLeavingInteractiveMode(terminal, shell, metrics);
+            // Best-effort footer erase on suspend; if the terminal already closed,
+            // we still restore cooked mode and emit cleanup bytes.
+            shell.footer_viewport.eraseCurrentFrame(shell, metrics) catch {};
+            if (keep_input) terminal.disableRawModeKeepingInput() else terminal.disableRawMode();
+            emitShutdownCleanupAndResume(shell, metrics);
             return;
         },
         .erase_from_row => |row| row,
     };
     shell.footer_viewport.eraseCurrentFrame(shell, metrics) catch {};
-    terminal.disableRawMode();
+    if (keep_input) terminal.disableRawModeKeepingInput() else terminal.disableRawMode();
     if (shell.sync_updates_enabled) {
         _ = writeLifecycleTerminalBytes(shell, metrics, "\x1b[?2026l") catch {};
     }
