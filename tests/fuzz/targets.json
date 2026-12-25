@@ -1727,6 +1727,12 @@
       "module": "fx",
       "test": "shell action repair and rejection stay safe, bounded, and consistent on fuzzed bytes",
       "iterations": 200000
+    },
+    {
+      "name": "pty_partial_write_outcome",
+      "module": "fx",
+      "test": "pty_partial_write_outcome: writeNonblocking stops on WouldBlock with exact prefix and bounds calls on fuzzed input",
+      "iterations": 200000
     }
   ]
 }
