@@ -9691,7 +9691,7 @@ fn projectAttemptMessages(
     const materialized_messages = if (image_choice.route == .native) native: {
         const loaded_messages = try runtime_execution_memory.materializeToolImages(attempt_arena, config, job.agent_settings.max_tool_result_bytes, result_request_messages);
         const max_dimension = image_data.requestMaxDimension(image_data.countRequestImages(loaded_messages));
-        const safe_tool_messages = try runtime_execution_memory.withholdRequestToolImages(attempt_arena, loaded_messages, max_dimension, job.agent_settings.max_tool_result_bytes);
+        const safe_tool_messages = try runtime_execution_memory.withholdRequestToolImages(attempt_arena, loaded_messages, max_dimension, deps.agent_stream_provider.takes_tool_gifs, job.agent_settings.max_tool_result_bytes);
         const projection = try image_attachments.withholdOversizedAttachments(
             attempt_arena,
             attachment_cache_alloc,
@@ -9733,13 +9733,6 @@ fn fitAndBuildRequest(
     max_tool_result_bytes: usize,
     step_ctx: TraceContext,
 ) !?[]const u8 {
-    if (provider.tool_image_types) |taken| {
-        const typed = try request_image_budget.withholdToolImageTypes(attempt_arena, request_data.messages, taken, max_tool_result_bytes);
-        if (typed.withheld > 0) {
-            debug_trace.eventf("images", "tool_image_types_withheld", step_ctx, "withheld={d}", .{typed.withheld});
-            request_data.messages = typed.messages;
-        }
-    }
     // Images a provider refused stay out of every later request.
     const refused = try request_image_budget.withholdRefused(
         attempt_arena,

@@ -64,7 +64,8 @@ pub const agent_stream_provider = stream_provider.Provider{
     .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
     .fixed_efforts_fn = fixedEfforts,
     .max_request_bytes = gemini_interactions_protocol.max_request_bytes,
-    .tool_image_types = &gemini_interactions_protocol.tool_image_types,
+    // PNG, JPEG, and WebP only (aistudio.google.com/docs/function-calling).
+    .takes_tool_gifs = false,
     .fallback_models = &google_gemini_models.fallback_models,
 };
 

@@ -532,7 +532,7 @@ describe("Google provider (Gemini API key)", () => {
       expect(f.requests).toHaveLength(2);
       expect(f.requests[1]!.rawBody).not.toContain('"type":"image"');
       expect(results(f.requests[1])[0].result.content).toStartWith(
-        "[1 image/gif image named in this result not sent: this provider takes only image/png, image/jpeg, image/webp from a tool.",
+        "[Image not sent: this provider takes no image/gif from a tool.",
       );
     }, TIMEOUT);
 

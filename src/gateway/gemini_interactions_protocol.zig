@@ -5,7 +5,6 @@
 const std = @import("std");
 const collections = @import("../core/shared/collections.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
-const request_image_budget = @import("../core/agent/runtime/request_image_budget.zig");
 const stream_provider = @import("../core/agent/stream_provider.zig");
 const types = @import("../core/shared/types.zig");
 const error_codes = @import("error_codes.zig");
@@ -374,10 +373,6 @@ fn write_assistant(
     }
 }
 
-/// The image types Google takes inside a function result
-/// (aistudio.google.com/docs/function-calling, "Multimodal function responses").
-pub const tool_image_types = [_][]const u8{ "image/png", "image/jpeg", "image/webp" };
-
 /// Google's limit for a request with inline images, prompt included
 /// (aistudio.google.com/docs/image-understanding).
 pub const max_request_bytes: usize = 20 * 1000 * 1000;
@@ -444,7 +439,7 @@ fn write_comma(writer: *std.Io.Writer, first: *bool) !void {
     first.* = false;
 }
 
-fn write_json_string(writer: *std.Io.Writer, prefix: []const u8, value: []const u8) !void {
+noinline fn write_json_string(writer: *std.Io.Writer, prefix: []const u8, value: []const u8) !void {
     try writer.writeAll(prefix);
     try text_utils.writeJsonCompact(value, writer);
 }
@@ -1529,8 +1524,8 @@ test "gemini interactions puts a tool's images in its result, after the text, un
 const gemini_tool_images_buffer_bytes = 512;
 
 /// Random results of parallel calls, each with random images, go through the
-/// type check and into a request. Each result keeps its call, its text, and in
-/// order the images of a type Google takes, and a denied call keeps none.
+/// image check and into a request. Each result keeps its call, its text, and in
+/// order the images Google takes, and a denied call keeps none.
 fn fuzzToolImages(_: void, smith: *std.testing.Smith) !void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -1538,7 +1533,11 @@ fn fuzzToolImages(_: void, smith: *std.testing.Smith) !void {
     var raw_buf: [gemini_tool_images_buffer_bytes]u8 = undefined;
     const raw = raw_buf[0..smith.slice(&raw_buf)];
     const denial = "{\"error\":{\"type\":\"tool_permission_denied\",\"reason\":\"user_denied\"}}";
-    const known = [_][]const u8{ "image/png", "IMAGE/JPEG", "image/webp", "image/gif", "", "image/png; q=1" };
+    const execution_memory = @import("../core/agent/runtime/execution_memory.zig");
+    const image_data = @import("../core/images/image_data.zig");
+    const known = [_][]const u8{ "image/png", "image/jpeg", "image/webp", "image/gif", "IMAGE/PNG", "" };
+    const png = image_data.testPngHeader(2, 3);
+    const headers = [_][]const u8{ &png, "GIF89a\x01\x00\x01\x00", "" };
 
     const Result = struct { text: []const u8, denied: bool, taken: []const types.ToolImage };
     var results: [3]Result = undefined;
@@ -1552,15 +1551,19 @@ fn fuzzToolImages(_: void, smith: *std.testing.Smith) !void {
         for (images) |*image| {
             const from = smith.valueRangeAtMost(u16, 0, @intCast(raw.len));
             const pick = smith.valueRangeAtMost(u8, 0, known.len);
+            const header = headers[smith.valueRangeLessThan(u8, 0, headers.len)];
+            const bytes = try std.mem.concat(arena, u8, &.{ header, raw[from..] });
             const encoder = std.base64.standard.Encoder;
-            const data = try arena.alloc(u8, encoder.calcSize(raw[from..].len));
-            _ = encoder.encode(data, raw[from..]);
+            const data = try arena.alloc(u8, encoder.calcSize(bytes.len));
+            _ = encoder.encode(data, bytes);
             image.* = .{
                 .data = data,
                 // Another tool's server names the type, so it can be any text.
                 .mime_type = try arena.dupe(u8, if (pick < known.len) known[pick] else try arena.print("{f}", .{std.unicode.fmtUtf8(raw[from..])})),
             };
-            for (tool_image_types) |name| if (std.ascii.eqlIgnoreCase(name, image.mime_type)) try taken.append(arena, image.*);
+            const dimensions = image_data.encodedImageDimensions(data) orelse continue;
+            if (dimensions.exceeds(8000)) continue;
+            for (known[0..3]) |name| if (std.mem.eql(u8, name, image.mime_type)) try taken.append(arena, image.*);
         }
         const failed = smith.boolWeighted(1, 1);
         // A tool that worked can return a denial's text too.
@@ -1581,8 +1584,7 @@ fn fuzzToolImages(_: void, smith: *std.testing.Smith) !void {
     messages[1] = .{ .role = .assistant, .tool_calls = calls[0..count] };
 
     var request = test_tool_request();
-    const checked = try request_image_budget.withholdToolImageTypes(arena, messages[0 .. count + 2], &tool_image_types, 4096);
-    request.messages = checked.messages;
+    request.messages = try execution_memory.withholdRequestToolImages(arena, messages[0 .. count + 2], 8000, false, 4096);
     var body = try build_parsed(std.testing.allocator, request, .{ .provider = .google });
     defer body.deinit();
     const steps = body.parsed.value.object.get("input").?.array.items;
@@ -1605,22 +1607,32 @@ fn fuzzToolImages(_: void, smith: *std.testing.Smith) !void {
 }
 
 test "a tool's images reach a Gemini request whole, in order, and only of a type Google takes" {
-    // Two calls: one with a PNG and a GIF, and one that failed with a denial's text and a WebP.
-    const reads: []const []const @import("fuzz_seed").Read = &.{ &.{}, &.{
-        .{ .int = 2 },
-        .{ .int = 2 },
-        .{ .int = 0 },
-        .{ .int = 0 },
-        .{ .int = 0 },
-        .{ .int = 3 },
-        .{ .int = 0 },
-        .{ .int = 0 },
-        .{ .int = 1 },
-        .{ .int = 0 },
-        .{ .int = 2 },
-        .{ .int = 1 },
-        .{ .int = 1 },
-    } };
+    // Two calls: one with a PNG and a GIF, and one that failed with a denial's text, a GIF, and a PNG.
+    const reads: []const []const @import("fuzz_seed").Read = &.{
+        &.{},
+        &.{
+            .{ .int = 2 },
+            // Each image: where its bytes start, its type, and its header.
+            .{ .int = 2 },
+            .{ .int = 0 },
+            .{ .int = 0 },
+            .{ .int = 0 },
+            .{ .int = 0 },
+            .{ .int = 3 },
+            .{ .int = 1 },
+            .{ .int = 0 },
+            .{ .int = 0 },
+            .{ .int = 2 },
+            .{ .int = 0 },
+            .{ .int = 3 },
+            .{ .int = 1 },
+            .{ .int = 0 },
+            .{ .int = 0 },
+            .{ .int = 0 },
+            .{ .int = 1 },
+            .{ .int = 1 },
+        },
+    };
     const seeds = @import("fuzz_seed").slicesThen(.{ "", "an image", "\xff\"\\\n\x00" }, reads);
     try std.testing.fuzz({}, fuzzToolImages, .{ .corpus = &(seeds ++ @import("fuzz_corpus").gemini_tool_images.*) });
 }

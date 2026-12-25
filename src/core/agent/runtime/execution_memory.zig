@@ -1391,27 +1391,37 @@ pub fn materializeToolImages(arena: Allocator, config: Config, max_tool_result_b
     return materialized;
 }
 
-fn requestToolImageFits(image: types.ToolImage, max_dimension: u32) bool {
+fn requestToolImageFits(image: types.ToolImage, max_dimension: u32, takes_gifs: bool) bool {
     const dimensions = image_data.encodedImageDimensions(image.data) orelse return false;
     return !dimensions.exceeds(max_dimension) and
         image.data.len <= image_data.max_encoded_image_bytes and
-        image_data.supportedMediaType(image.mime_type);
+        image_data.supportedMediaType(image.mime_type) and
+        (takes_gifs or !isGif(image));
+}
+
+fn isGif(image: types.ToolImage) bool {
+    return std.mem.eql(u8, image.mime_type, "image/gif");
 }
 
 /// Builds a safe request view without changing the tool images saved in history.
-pub fn withholdRequestToolImages(arena: Allocator, messages: []const ChatMessage, max_dimension: u32, text_limit: usize) ![]const ChatMessage {
+/// `takes_gifs` is `stream_provider.Provider.takes_tool_gifs`.
+pub fn withholdRequestToolImages(arena: Allocator, messages: []const ChatMessage, max_dimension: u32, takes_gifs: bool, text_limit: usize) ![]const ChatMessage {
     var projected: ?[]ChatMessage = null;
     for (messages, 0..) |message, index| {
         const memory = message.tool_result_memory orelse continue;
         const has_unsafe = for (memory.tool_images) |image| {
-            if (!requestToolImageFits(image, max_dimension)) break true;
+            if (!requestToolImageFits(image, max_dimension, takes_gifs)) break true;
         } else false;
         if (!has_unsafe) continue;
         var kept: std.ArrayList(types.ToolImage) = try .initCapacity(arena, memory.tool_images.len);
         var notice: std.Io.Writer.Allocating = .init(arena);
         for (memory.tool_images) |image| {
-            if (requestToolImageFits(image, max_dimension)) {
+            if (requestToolImageFits(image, max_dimension, takes_gifs)) {
                 kept.appendAssumeCapacity(image);
+                continue;
+            }
+            if (!takes_gifs and isGif(image)) {
+                try notice.writer.writeAll("[Image not sent: this provider takes no image/gif from a tool. To see it, save it as PNG and read that file.]\n");
                 continue;
             }
             const dimensions = image_data.encodedImageDimensions(image.data);
@@ -1431,8 +1441,14 @@ pub fn withholdRequestToolImages(arena: Allocator, messages: []const ChatMessage
         if (kept.items.len == memory.tool_images.len) continue;
         const output = projected orelse try arena.dupe(ChatMessage, messages);
         projected = output;
+        const content = message.content orelse "";
+        // A denied call sends no image, and a note would hide the denial.
+        if (message.tool_result_status == .failure and tool_result_errors.toolPermissionDenialReason(content) != null) {
+            output[index].tool_result_memory.?.tool_images = &.{};
+            continue;
+        }
         output[index].tool_result_memory.?.tool_images = kept.items;
-        output[index].content = try prependImageNotice(arena, notice.written(), message.content orelse "", text_limit);
+        output[index].content = try prependImageNotice(arena, notice.written(), content, text_limit);
     }
     return projected orelse messages;
 }
@@ -1479,12 +1495,35 @@ test "request projection withholds unsafe tool images without changing history" 
         try testPngHeaderToolImage(arena, 1, 1),
     };
     const messages = [_]ChatMessage{.{ .role = .tool, .content = "<path>frame.png</path>", .tool_result_memory = .{ .tool_images = &images } }};
-    const normal = try withholdRequestToolImages(arena, &messages, 8000, 4096);
+    const normal = try withholdRequestToolImages(arena, &messages, 8000, true, 4096);
     try std.testing.expectEqual(@as(usize, 2), normal[0].tool_result_memory.?.tool_images.len);
-    const strict = try withholdRequestToolImages(arena, &messages, 2000, 4096);
+    const strict = try withholdRequestToolImages(arena, &messages, 2000, true, 4096);
     try std.testing.expectEqual(@as(usize, 1), strict[0].tool_result_memory.?.tool_images.len);
     try std.testing.expect(std.mem.find(u8, strict[0].content.?, "<path>frame.png</path>") != null);
     try std.testing.expectEqual(@as(usize, 3), messages[0].tool_result_memory.?.tool_images.len);
+}
+
+test "a GIF from a tool leaves the request with a note when the provider takes none, and a denied call keeps no image" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const denial = "{\"error\":{\"type\":\"tool_permission_denied\",\"reason\":\"user_denied\"}}";
+    const images = [_]types.ToolImage{
+        try testEncodedToolImage(arena, "GIF89a\x01\x00\x01\x00", "image/gif"),
+        try testPngHeaderToolImage(arena, 1, 1),
+    };
+    const messages = [_]ChatMessage{
+        .{ .role = .tool, .content = "two images", .tool_result_memory = .{ .tool_images = &images } },
+        .{ .role = .tool, .content = denial, .tool_result_status = .failure, .tool_result_memory = .{ .tool_images = &images } },
+    };
+    const sent = try withholdRequestToolImages(arena, &messages, 8000, false, 4096);
+    try std.testing.expectEqual(@as(usize, 1), sent[0].tool_result_memory.?.tool_images.len);
+    try std.testing.expectEqualStrings("image/png", sent[0].tool_result_memory.?.tool_images[0].mime_type);
+    try std.testing.expectEqualStrings("[Image not sent: this provider takes no image/gif from a tool. To see it, save it as PNG and read that file.]\ntwo images", sent[0].content.?);
+    try std.testing.expectEqual(@as(usize, 0), sent[1].tool_result_memory.?.tool_images.len);
+    try std.testing.expectEqualStrings(denial, sent[1].content.?);
+    // A provider that takes GIFs gets both.
+    try std.testing.expectEqual(@as([*]const ChatMessage, &messages), (try withholdRequestToolImages(arena, &messages, 8000, true, 4096)).ptr);
 }
 
 test "retaining tool results leaves original images in history" {
@@ -1629,7 +1668,7 @@ test "request image notices remain bounded without mutating retained text" {
     const content = try arena.alloc(u8, 2048);
     @memset(content, 'x');
     const messages = [_]ChatMessage{.{ .role = .tool, .content = content, .tool_result_memory = .{ .tool_images = &images } }};
-    const projected = try withholdRequestToolImages(arena, &messages, 8000, 512);
+    const projected = try withholdRequestToolImages(arena, &messages, 8000, true, 512);
     try std.testing.expect(projected[0].content.?.len <= 512);
     try std.testing.expect(std.mem.startsWith(u8, projected[0].content.?, "[Image not sent:"));
     try std.testing.expectEqual(@as(usize, 0), projected[0].tool_result_memory.?.tool_images.len);
@@ -1662,7 +1701,7 @@ test "request image notices keep clipped source references as JSON text" {
     const images = [_]types.ToolImage{ image, image };
     const content = "original tool output";
     const messages = [_]ChatMessage{.{ .role = .tool, .content = content, .tool_result_memory = .{ .tool_images = &images } }};
-    const projected = try withholdRequestToolImages(arena, &messages, 8000, 1079);
+    const projected = try withholdRequestToolImages(arena, &messages, 8000, true, 1079);
     const output = projected[0].content.?;
     try std.testing.expect(output.len <= 1079);
     try std.testing.expect(std.unicode.utf8ValidateSlice(output));

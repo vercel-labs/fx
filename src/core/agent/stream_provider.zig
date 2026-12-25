@@ -1302,9 +1302,8 @@ pub const Provider = struct {
     /// The largest request body this provider or its transport takes, when it
     /// has its own limit.
     max_request_bytes: ?usize = null,
-    /// The image types the provider takes inside a tool result; null when it
-    /// takes every type fx sends. Static data.
-    tool_image_types: ?[]const []const u8 = null,
+    /// Whether the provider takes a GIF inside a tool result.
+    takes_tool_gifs: bool = true,
     /// Models to name when the account cannot use the request's model, best
     /// first. Static data; empty names none.
     fallback_models: []const []const u8 = &.{},
