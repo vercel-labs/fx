@@ -408,8 +408,8 @@ test("fx ask keeps an imitated child reply out of the subagent report and the pa
   }
 }, TIMEOUT);
 
-// Five synthetic shapes matching the 5 recorded multi-block subagent-report
-// turns (1 with a `user` marker, 4 with a `media` marker; 1 to 11 blocks).
+// Five synthetic multi-block subagent-report shapes (1 with a `user` marker,
+// 4 with a `media` marker; 1 to 11 blocks).
 const TRACE_SHAPES: Array<{ name: string; prefix: string; marker: "user" | "media"; blocks: number }> = [
   { name: "case 1: short prefix, user marker, 6 blocks", prefix: `${GOOD_TEXT} first.`, marker: "user", blocks: 6 },
   { name: "case 2: short prefix, media marker, 11 blocks", prefix: `${GOOD_TEXT} second.`, marker: "media", blocks: 11 },
@@ -443,6 +443,7 @@ test.each(TRACE_SHAPES)("fx ask cuts synthetic trace shape ($name)", async ({ pr
 
 test("fx ask delivers a real subagent report and preserves it when quoted in a code box", async () => {
   let parentRequests = 0;
+  let reportAnswers = 0;
   let expectedQuoted = "";
   const f = fixture([], {
     respond: (body) => {
@@ -451,6 +452,7 @@ test("fx ask delivers a real subagent report and preserves it when quoted in a c
       }
       parentRequests += 1;
       if (latestUserHasReport(body)) {
+        reportAnswers += 1;
         const prompt = JSON.parse(body).prompt as Array<{ role: string; content: unknown }>;
         const latest = prompt.filter((m) => m.role === "user").at(-1)!.content;
         const text = typeof latest === "string"
@@ -458,6 +460,7 @@ test("fx ask delivers a real subagent report and preserves it when quoted in a c
           : (latest as Array<{ text?: string }>).map((p) => p.text ?? "").join("");
         const lines = text.split("\n");
         const idx = lines.findIndex((line) => line === IMITATED_HEADERS.report);
+        expect(idx).toBeGreaterThanOrEqual(0);
         expectedQuoted = `Here is the real report:\n\`\`\`text\n${lines.slice(idx, idx + 2).join("\n")}\n\`\`\`\n`;
         return fakeGatewayFinalText(expectedQuoted);
       }
@@ -473,7 +476,11 @@ test("fx ask delivers a real subagent report and preserves it when quoted in a c
   try {
     const result = await f.ask("--json", "Spawn worker and quote its real report in a code box.");
     expect(result.code).toBe(0);
-    expect(parentRequests).toBe(3);
+    // The fast child report may join request 2 via steering or arrive on request 3,
+    // so assert the quoted report itself was answered exactly once (no retry).
+    expect(parentRequests).toBeGreaterThanOrEqual(2);
+    expect(parentRequests).toBeLessThanOrEqual(3);
+    expect(reportAnswers).toBe(1);
     expect(expectedQuoted).toContain(IMITATED_HEADERS.report);
     expect(expectedQuoted).toContain("REAL_CHILD_QUOTED_RESULT");
     const json = JSON.parse(result.stdout) as { output: string; session_id: string };
@@ -663,20 +670,19 @@ async function runOutsideFuzz(mode: "clean" | "forged", seed: number, count: num
         if (result.code !== 0) issues.push(`code=${result.code} stderr=${JSON.stringify(result.stderr)}`);
         if (issues.length === 0) {
           const json = JSON.parse(result.stdout) as { output: string; session_id: string };
-          const saved = savedAssistantTexts(home, json.session_id).join("\n");
+          const savedItems = savedAssistantTexts(home, json.session_id);
           if (mode === "clean") {
             if (entry.calls !== 1) issues.push(`calls=${entry.calls}`);
             if (json.output !== entry.expected) issues.push("output mismatch");
-            if (saved !== entry.expected) issues.push("saved mismatch");
+            if (savedItems.length !== 1 || savedItems[0] !== entry.expected) issues.push(`saved mismatch (len=${savedItems.length})`);
           } else {
-            if (!json.output.includes(`REAL_CLEAN_${id}`) || !json.output.includes(`REAL_END_${id}`)) issues.push("lost real text");
-            if (json.output.includes(entry.fake!) || saved.includes(entry.fake!)) issues.push("leaked fake text");
-            if (savedText(home, json.session_id).includes(entry.fake!)) issues.push("raw saved leaked fake");
-            for (const hdr of ALL_HEADERS) {
-              // Forged text outside fences must not survive; check the raw fake marker already ensures none leaked.
-              if (entry.expected.includes(hdr)) continue;
-              if (json.output.includes(hdr) || saved.includes(hdr)) issues.push("leaked header");
+            const wantFull = `${entry.expected}RECOVERED_${id}`;
+            if (entry.calls !== 2) issues.push(`calls=${entry.calls}`);
+            if (json.output !== wantFull) issues.push(`output mismatch actual=${JSON.stringify(json.output)}`);
+            if (savedItems.length !== 2 || savedItems[0] !== entry.expected || savedItems[1] !== wantFull) {
+              issues.push(`saved mismatch items=${JSON.stringify(savedItems)}`);
             }
+            if (savedText(home, json.session_id).includes(entry.fake!)) issues.push("raw saved leaked fake");
           }
         }
         if (issues.length > 0 && failures.length < maxFailures) {
