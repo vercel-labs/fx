@@ -3096,12 +3096,18 @@ fn streamGatewayCompletionCore(
 /// Mid-stream stall patience on the agent streaming path. The gateway sends no
 /// heartbeat while a model thinks, so silence is ambiguous for every model,
 /// not just known long-thinking classes: any model can go quiet for minutes on
-/// a hard prompt. Treat all models with the same ten-minute window instead of
+/// a hard prompt. Treat all models with the same one-hour window instead of
 /// classifying by name.
-const agent_stream_stall_timeout_ms: i64 = 600_000;
+const agent_stream_stall_timeout_ms: i64 = 3_600_000;
 
-test "agent stream stall window gives every model ten minutes of silence" {
-    try std.testing.expectEqual(@as(i64, 600_000), agent_stream_stall_timeout_ms);
+test "agent stream stall window gives every model one hour of silence" {
+    try std.testing.expectEqual(@as(i64, 3_600_000), agent_stream_stall_timeout_ms);
+    try std.testing.expectEqual(@as(i64, 3_600_000), ConnectionWatch.bodyStallTimeoutMs(null));
+    const deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{
+        .clock = .awake,
+        .raw = .fromMilliseconds(1_000),
+    });
+    try std.testing.expectEqual(std.math.maxInt(i64), ConnectionWatch.bodyStallTimeoutMs(deadline));
 }
 
 fn streamGatewayCompletionCoreWithOptions(
@@ -4887,8 +4893,8 @@ test "a request whose local address leaves the machine fails at once as a lost c
 
 /// TCP keepalive for every watched connection. The gateway sends nothing while
 /// a model thinks, so silence alone cannot tell a thinking model from a
-/// connection whose server end is gone, and the stall window waits ten
-/// minutes. A live peer's kernel answers keepalive probes, so they leave a
+/// connection whose server end is gone, and the stall window waits one
+/// hour. A live peer's kernel answers keepalive probes, so they leave a
 /// thinking model alone and turn a dead connection into a failed read: a reset
 /// at the first probe after the network returns, or `ConnectionTimedOut` once
 /// every probe goes unanswered. Both are retried like any dropped stream.
@@ -5122,6 +5128,36 @@ test "stream stall watchdog fires with production clocks" {
         .raw = t0.raw.addDuration(.fromMilliseconds(100)),
     };
     try std.testing.expect(watch.stream_stall_expired(past_expiry));
+    try std.testing.expect(watch.win_stall_timeout());
+    try std.testing.expectEqual(error.StreamStalled, watch.finish().?);
+}
+
+test "production agent stall window keeps a silent stream open past ten minutes and stalls at one hour" {
+    const zio = io_mod.getIo();
+    var watch = ConnectedRequestWatch.init(.{
+        .patient = true,
+        .stall_timeout_ms = ConnectionWatch.bodyStallTimeoutMs(null),
+    });
+    try std.testing.expect(watch.arm_response_head() == null);
+    const t_before = std.Io.Clock.Timestamp.now(zio, .awake);
+    try std.testing.expect(watch.commit_response_head() == null);
+    const t_after = std.Io.Clock.Timestamp.now(zio, .awake);
+
+    const at_ten_minutes = std.Io.Clock.Timestamp{
+        .clock = .awake,
+        .raw = t_after.raw.addDuration(.fromMilliseconds(600_000)),
+    };
+    const just_before_one_hour = std.Io.Clock.Timestamp{
+        .clock = .awake,
+        .raw = t_before.raw.addDuration(.fromMilliseconds(3_599_999)),
+    };
+    const at_one_hour = std.Io.Clock.Timestamp{
+        .clock = .awake,
+        .raw = t_after.raw.addDuration(.fromMilliseconds(3_600_000)),
+    };
+    try std.testing.expect(!watch.stream_stall_expired(at_ten_minutes));
+    try std.testing.expect(!watch.stream_stall_expired(just_before_one_hour));
+    try std.testing.expect(watch.stream_stall_expired(at_one_hour));
     try std.testing.expect(watch.win_stall_timeout());
     try std.testing.expectEqual(error.StreamStalled, watch.finish().?);
 }
