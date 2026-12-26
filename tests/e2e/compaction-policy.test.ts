@@ -1814,3 +1814,138 @@ test("mid-turn automatic compaction keeps a bounded suffix of recent tool steps 
 test("mid-turn automatic compaction keeps a bounded suffix of recent tool steps when a later turn outgrows the kept budget", async () => {
   await runMidTurnStepTail(true);
 }, 30_000);
+
+async function runCompactionWithMalformedEarlierEntries(
+  cases: Array<{ id: string; text: string; replyId: string }>,
+): Promise<void> {
+  const root = mkdtempSync(join(tmpdir(), "fx-policy-earlier-prefix-"));
+  const home = join(root, "home");
+  const cwd = join(root, "workspace");
+  mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+  mkdirSync(cwd, { mode: 0o700 });
+  const model = "fixture/compaction";
+  writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({ model, auto_upgrade: false }), { mode: 0o600 });
+  let phase = "seed";
+  let turnToolCalls = 0;
+  let summaryCalls = 0;
+  let activeReplyId = "R10";
+  const gateway = startDynamicFakeGateway((body: string) => {
+    const request = JSON.parse(body);
+    if (request.tools?.length === 0 && request.toolChoice?.type === "none") {
+      summaryCalls += 1;
+      return fakeGatewayFinalText(
+        `Turn 1\nIn between: checked status.\nT1: checked status\n\nRules:\n- ${activeReplyId}: keep`,
+      );
+    }
+    if (phase === "seed" || phase === "grow") {
+      if (turnToolCalls === 0) {
+        turnToolCalls += 1;
+        return fakeGatewayToolCall(`call_${phase}`, "ask_user_question", {
+          questions: [{ question: "Continue?", options: [{ label: "yes" }, { label: "no" }] }],
+        });
+      }
+      return finalTextWithoutUsage(BIG_REPLY);
+    }
+    return fakeGatewayFinalText("AFTER_REWRITE_OK");
+  }, { models: [{ id: model, type: "language", tags: ["tool-use"], context_window: 128000, max_tokens: 8192 }] });
+  const traceLog = join(root, "trace.log");
+  const env = {
+    PATH: process.env.PATH ?? "/usr/bin:/bin",
+    HOME: home,
+    TMPDIR: root,
+    AI_GATEWAY_API_KEY: "synthetic-compaction-prefix",
+    FX_DISABLE_KEYCHAIN: "1",
+    FX_E2E_DISABLE_DOTENV: "1",
+    FX_AUTO_UPGRADE: "0",
+    FX_SOUND: "0",
+    FX_MODEL: model,
+    FX_TRACE_LOG: traceLog,
+    FX_GATEWAY_BASE_URL: gateway.baseUrl,
+    FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+  };
+  async function askRaw(args: string[], label: string) {
+    const stdout = join(root, `${label}.stdout`);
+    const stderr = join(root, `${label}.stderr`);
+    const child = bunSpawnFx(["ask", "--json", ...args], {
+      cwd,
+      env,
+      stdin: "ignore",
+      stdout: Bun.file(stdout),
+      stderr: Bun.file(stderr),
+    });
+    const timer = setTimeout(() => child.kill("SIGKILL"), 30_000);
+    try {
+      const code = await child.exited;
+      return { code, stdout: readFileSync(stdout, "utf8"), stderr: readFileSync(stderr, "utf8") };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  try {
+    turnToolCalls = 0;
+    phase = "seed";
+    const seed = await askRaw(["First large turn."], "seed");
+    expect(seed.code, `seed failed trace=${traceLog}\n${seed.stderr}`).toBe(0);
+    const id = (JSON.parse(seed.stdout) as { session_id: string }).session_id;
+
+    // Second turn triggers the first compaction and appends another large turn with a tool call.
+    turnToolCalls = 0;
+    phase = "grow";
+    const grow = await askRaw(["--resume", id, "Second large turn."], "grow");
+    expect(grow.code, `grow failed trace=${traceLog}\n${grow.stderr}`).toBe(0);
+    const beforeLog = readFileSync(join(sessionDir(home, id), "log.jsonl"));
+
+    for (let i = 0; i < cases.length; i += 1) {
+      const c = cases[i]!;
+      writeFileSync(join(sessionDir(home, id), "log.jsonl"), beforeLog);
+      let rewritten = 0;
+      rebuildLog(home, id, (line) => {
+        if (line.kind !== "compacted" || typeof line.data?.summary !== "string") return line;
+        const summary: string = line.data.summary;
+        if (!summary.startsWith(checkpointMarker)) return line;
+        const payload = JSON.parse(summary.slice(checkpointMarker.length));
+        payload.entries = [{ id: c.id, text: c.text }];
+        rewritten += 1;
+        return { ...line, data: { ...line.data, summary: `${checkpointMarker}${JSON.stringify(payload)}` } };
+      });
+      expect(rewritten).toBeGreaterThanOrEqual(1);
+      activeReplyId = c.replyId;
+      phase = "after";
+      const summaryBefore = summaryCalls;
+      const res = await askRaw(["--resume", id, `Continue case ${i}.`], `after_${i}`);
+      expect(res.stderr, `case=${i} (${JSON.stringify(c)}) trace=${traceLog}`).not.toContain("panic:");
+      expect(res.code, `case=${i} (${JSON.stringify(c)}) trace=${traceLog}\n${res.stderr}`).toBe(1);
+      expect((JSON.parse(res.stdout) as { error?: string }).error, `case=${i}`).toBe("InvalidCheckpoint");
+      expect(summaryCalls, `case=${i} did not run second compaction`).toBeGreaterThan(summaryBefore);
+      expect(existsSync(join(home, ".fx", "diagnostics", "last-crash.jsonl"))).toBe(false);
+    }
+  } finally {
+    gateway.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test("automatic compaction does not crash when an earlier checkpoint entry is shorter than its ID", async () => {
+  await runCompactionWithMalformedEarlierEntries([{ id: "R10", text: "x", replyId: "R10" }]);
+}, 120_000);
+
+test("outside fuzz (fixed seed): compaction tolerates earlier checkpoint entries whose text lacks their ID prefix", async () => {
+  const SEED = 14162026;
+  let state = SEED;
+  const next = (): number => {
+    state = (state + 0x6d2b79f5) | 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const texts = ["", "x", "Z", "XX: keep", "short"] as const;
+  const cases = Array.from({ length: 4 }, (_, i) => {
+    const num = 10 + Math.floor(next() * 90);
+    const id = i === 0 ? "R10" : `R${num}`;
+    const text = i === 0 ? "x" : texts[Math.floor(next() * texts.length)]!;
+    return { id, text, replyId: id };
+  });
+  await runCompactionWithMalformedEarlierEntries(cases);
+}, 180_000);
