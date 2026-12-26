@@ -1691,7 +1691,10 @@ pub fn Runtime(comptime App: type) type {
             const run = if (child.agent.child_run) |*value| value else return;
             if (run.inFlight() or run.turn_work_id.len > 0) return;
             const host = hostOf(app, child) orelse return;
-            if (host.beginUserWork(app.alloc, child.id, &child.agent.worker, prompt_turn_id)) |work_id| run.turn_work_id = work_id;
+            if (host.beginUserWork(app.alloc, child.id, &child.agent.worker, prompt_turn_id)) |work_id| {
+                run.turn_work_id = work_id;
+                run.turn_work_turn_id = prompt_turn_id orelse 0;
+            }
         }
 
         /// Installs a run admitted for a turn the user starts on `child`'s
@@ -1706,7 +1709,7 @@ pub fn Runtime(comptime App: type) type {
             var run = try app_agent_runtime.Runtime(App).prepareOwnTurnRun(app, child.id, host.authorityResolver(), admitted.instructions, admitted.admission);
             errdefer run.deinit(app.alloc);
             // A user turn the last run opened and never saw end ends now.
-            if (child.agent.child_run) |*previous| endUserWork(app.alloc, host, previous, .cancelled, "");
+            if (child.agent.child_run) |*previous| endUserWork(app.alloc, host, previous, &child.agent.worker, .cancelled, "");
             try installChildRun(app, child, run);
             debug_trace.eventf("host", "own_turn_admitted", .{}, "agent={s} model={s} permission_mode={s}", .{
                 child.id,
@@ -4093,7 +4096,7 @@ pub fn Runtime(comptime App: type) type {
                 if (entry.agent.child_run) |*run| {
                     finishRun(run, .cancelled);
                     // A turn the user started ends with the close, owing nothing.
-                    if (hostOf(app, entry)) |host| endUserWork(app.alloc, host, run, .cancelled, "");
+                    if (hostOf(app, entry)) |host| endUserWork(app.alloc, host, run, &entry.agent.worker, .cancelled, "");
                 }
             }
         }
@@ -5170,8 +5173,9 @@ pub fn Runtime(comptime App: type) type {
                     .dropped = post.dropped,
                     .end = post.end,
                     .idle = post.idle,
+                    .peer_tainted = post.peer_tainted,
                 }, limit),
-                .message => subagent_reports.messageText(app.alloc, sender, post.child_id, post.text, limit, post.started_by, post.typed_lines) catch |err| {
+                .message => subagent_reports.messageTextWithTaint(app.alloc, sender, post.child_id, post.text, limit, post.started_by, post.typed_lines, post.peer_tainted) catch |err| {
                     target.worker.releaseAgentMessage();
                     return err;
                 },
@@ -5356,6 +5360,7 @@ pub fn Runtime(comptime App: type) type {
                 finishRun(&child.agent.child_run.?, .failed);
                 return err;
             };
+            child.agent.child_run.?.prompt_turn_id = child.agent.last_prompt_turn_id;
             // Only now has the turn begun: a start that failed stays in
             // flight until its slot saves that end, so an upgrade's restart
             // cannot exit first and save it as the quit's
@@ -5895,7 +5900,7 @@ pub fn Runtime(comptime App: type) type {
             if (!std.mem.eql(u8, saved_work orelse return, run.work_id)) return;
             const outcome = finished.terminal_outcome orelse .completed;
             debug_trace.eventf("host", "child_turn_committed", .{}, "agent={s} work_id={s} outcome={s}", .{ run.child_id, run.work_id, @tagName(outcome) });
-            endRun(run, outcome);
+            endRun(app, agent, run, outcome);
         }
 
         /// The user stops a turn on its screen (Esc, cancelling its approval
@@ -5939,9 +5944,28 @@ pub fn Runtime(comptime App: type) type {
             // begins no next turn before the loop saves this one's end, so the
             // turn that runs now is this one, or none once it ended.
             const turn_id = child.agent.worker.activeTurnId();
-            const peer_tainted = started_by != .user and (run.peer_tainted or child.agent.worker.lastTurnIsPeerTainted());
+            const turn_tainted = if (turn_id != 0) child.agent.worker.turnWasPeerTainted(turn_id) else child.agent.worker.lastTurnIsPeerTainted();
+            const inherited_tainted = started_by != .user and run.isPeerTainted();
+            const peer_tainted = inherited_tainted or turn_tainted;
             const permission_mode: types.PermissionMode = if (peer_tainted) run.admission.permission_mode else .ask;
-            if (host.beginTurnWork(app.alloc, child.id, started_by, &child.agent.worker, if (turn_id != 0) turn_id else null, peer_tainted, permission_mode)) |work_id| run.turn_work_id = work_id;
+            if (host.beginTurnWork(app.alloc, child.id, started_by, &child.agent.worker, if (turn_id != 0) turn_id else null, peer_tainted, permission_mode)) |work_id| {
+                run.turn_work_id = work_id;
+                run.turn_work_turn_id = turn_id;
+                if (started_by == .user and !turn_tainted) run.acquired_peer_taint.store(false, .release);
+                if (peer_tainted) run.markPeerTainted();
+            }
+        }
+
+        /// Promotes peer taint acquired during `agent`'s active turn into both
+        /// its `ChildRun` and its parent host's active or waiting work.
+        pub fn promoteChildPeerTaint(app: *App, agent: *AppAgent) void {
+            if (comptime !@hasField(App, "child_agents")) return;
+            const run = runInFlight(app, agent) orelse userWorkRun(app, agent) orelse return;
+            run.markPeerTainted();
+            const child = hostedOf(app, agent) orelse return;
+            const host = hostOf(app, child) orelse return;
+            const work_id = if (run.inFlight()) run.work_id else run.turn_work_id;
+            _ = host.promotePeerTaint(child.id, if (work_id.len > 0) work_id else null);
         }
 
         /// Records how a child's turn ended. The finished turn can still be
@@ -5950,6 +5974,9 @@ pub fn Runtime(comptime App: type) type {
         pub fn noteChildTurnFinished(app: *App, agent: *AppAgent, finished: types.TurnFinished) void {
             noteLastEnd(app, agent, finished);
             const run = runInFlight(app, agent) orelse userWorkRun(app, agent) orelse return;
+            if (agent.worker.turnWasPeerTainted(finished.turn_id)) {
+                promoteChildPeerTaint(app, agent);
+            }
             run.ended_as = finished.outcome;
             // The parent hears why, such as a reply cut off at the output
             // limit, in place of `agent_turn_failed`. A provider's own error
@@ -5976,7 +6003,7 @@ pub fn Runtime(comptime App: type) type {
                     continue;
                 }
                 if (!run.inFlight()) continue;
-                endRun(run, outcome);
+                endRun(app, &child.agent, run, outcome);
             }
         }
 
@@ -6007,23 +6034,29 @@ pub fn Runtime(comptime App: type) type {
         /// so it opens the next work.
         fn endAndFollowUserWork(alloc: std.mem.Allocator, host: *subagent_tool_host.Runtime, run: *agents.ChildRun, worker: *worker_runtime.WorkerRuntime, outcome: subagent_child_state.Outcome, reply: []const u8) void {
             const handed_off = run.handed_off;
-            endUserWork(alloc, host, run, outcome, reply);
+            endUserWork(alloc, host, run, worker, outcome, reply);
             const next_turn_id = worker.handOffPromptTurnId();
             if (handed_off) if (host.beginUserWork(alloc, run.child_id, worker, if (next_turn_id != 0) next_turn_id else null)) |work_id| {
                 run.turn_work_id = work_id;
+                run.turn_work_turn_id = next_turn_id;
+                run.acquired_peer_taint.store(next_turn_id != 0 and worker.turnWasPeerTainted(next_turn_id), .release);
             };
         }
 
         /// Ends the work a user's turn opened, once.
-        fn endUserWork(alloc: std.mem.Allocator, host: *subagent_tool_host.Runtime, run: *agents.ChildRun, outcome: subagent_child_state.Outcome, reply: []const u8) void {
+        fn endUserWork(alloc: std.mem.Allocator, host: *subagent_tool_host.Runtime, run: *agents.ChildRun, worker: *worker_runtime.WorkerRuntime, outcome: subagent_child_state.Outcome, reply: []const u8) void {
             if (run.turn_work_id.len == 0) return;
             const work_id = run.turn_work_id;
+            const turn_id = run.turn_work_turn_id;
+            const peer_tainted = run.acquired_peer_taint.load(.acquire) or
+                (if (turn_id != 0) worker.turnWasPeerTainted(turn_id) else (run.ended_as != null and worker.lastTurnIsPeerTainted()));
             run.turn_work_id = &.{};
+            run.turn_work_turn_id = 0;
             run.ended_as = null;
             run.handed_off = false;
             defer alloc.free(work_id);
             debug_trace.eventf("host", "user_work_ended", .{}, "agent={s} work_id={s} outcome={s}", .{ run.child_id, work_id, @tagName(outcome) });
-            host.endUserWork(run.child_id, work_id, outcome, reply);
+            host.endUserWorkWithTaint(run.child_id, work_id, outcome, reply, peer_tainted);
         }
 
         /// A subagent's request that starts waiting for the user waits for
@@ -6127,7 +6160,14 @@ pub fn Runtime(comptime App: type) type {
             run.finish(outcome);
         }
 
-        fn endRun(run: *agents.ChildRun, outcome: types.TurnPresentationOutcome) void {
+        fn endRun(app: *App, agent: *AppAgent, run: *agents.ChildRun, outcome: types.TurnPresentationOutcome) void {
+            const turn_tainted = if (run.prompt_turn_id != 0)
+                agent.worker.turnWasPeerTainted(run.prompt_turn_id)
+            else
+                agent.worker.lastTurnIsPeerTainted();
+            if (run.isPeerTainted() or turn_tainted) {
+                promoteChildPeerTaint(app, agent);
+            }
             const ended = workOutcome(run.handed_off, outcome);
             if (ended == .failed) {
                 // Keeps the provider's own error when the worker set one.

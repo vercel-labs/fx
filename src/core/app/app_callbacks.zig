@@ -1118,8 +1118,16 @@ pub fn Bindings(comptime App: type) type {
                 kind,
             );
             return switch (result) {
-                .continue_turn => |owned| .{
-                    .continue_turn = try copyOwnedSteering(arena, owned),
+                .continue_turn => |owned| blk: {
+                    if (comptime agents.hasAgentField(App, "child_run")) {
+                        if (agent.worker.turnWasPeerTainted(turn_id)) {
+                            if (agent.child_run) |*run| {
+                                run.markPeerTainted();
+                                _ = run.authority_resolver.markRunningPeerTainted(run.child_id, null);
+                            }
+                        }
+                    }
+                    break :blk .{ .continue_turn = try copyOwnedSteering(arena, owned) };
                 },
                 .none => .none,
                 .handoff => .handoff,
