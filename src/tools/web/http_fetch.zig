@@ -203,8 +203,8 @@ pub fn fetch(alloc: Allocator, initial: url_policy.ValidatedUrl, options: FetchO
             if (response.status.class() != .success)
                 return unexpectedContentEncoding(alloc, response.status, response.content_encoding.?);
 
-            const decoded_body = decodeContentEncoding(alloc, content_encoding, response.body, options.max_body_bytes) catch |err| switch (err) {
-                error.OutOfMemory, error.BodyTooLarge => return err,
+            const decoded_body = decodeContentEncoding(alloc, content_encoding, response.body, hop_options) catch |err| switch (err) {
+                error.OutOfMemory, error.BodyTooLarge, error.Canceled, error.Timeout => return err,
                 else => return unexpectedContentEncoding(alloc, response.status, response.content_encoding.?),
             };
             errdefer alloc.free(decoded_body);
@@ -259,12 +259,48 @@ fn parseContentEncoding(encoding: []const u8) ?std.http.ContentEncoding {
     return null;
 }
 
+const ControlSliceReader = struct {
+    src: []const u8,
+    pos: usize = 0,
+    options: FetchOptions,
+    err: ?anyerror = null,
+    interface: std.Io.Reader,
+
+    const vtable: std.Io.Reader.VTable = .{
+        .stream = stream,
+    };
+
+    fn init(src: []const u8, options: FetchOptions, buf: []u8) ControlSliceReader {
+        return .{
+            .src = src,
+            .options = options,
+            .interface = .{ .vtable = &vtable, .buffer = buf, .seek = 0, .end = 0 },
+        };
+    }
+
+    fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const self: *ControlSliceReader = @fieldParentPtr("interface", r);
+        checkControl(self.options) catch |err| {
+            self.err = err;
+            return error.ReadFailed;
+        };
+        const rest = self.src[self.pos..];
+        if (rest.len == 0) return error.EndOfStream;
+        const chunk = limit.sliceConst(rest[0..@min(rest.len, plain_transport_buffer_len)]);
+        const n = try w.write(chunk);
+        self.pos += n;
+        return n;
+    }
+};
+
 fn decodeContentEncoding(
     alloc: Allocator,
     content_encoding: std.http.ContentEncoding,
     encoded: []const u8,
-    cap: usize,
+    options: FetchOptions,
 ) ![]u8 {
+    try checkControl(options);
+    const cap = options.max_body_bytes;
     const scratch_len: usize = switch (content_encoding) {
         .gzip, .deflate => std.compress.flate.max_window_len,
         .zstd => http_decompress.zstd_decompress_buffer_bytes,
@@ -273,17 +309,21 @@ fn decodeContentEncoding(
     const scratch = try alloc.alloc(u8, scratch_len);
     defer alloc.free(scratch);
 
-    var encoded_reader: std.Io.Reader = .fixed(encoded);
+    var input_buf: [plain_transport_buffer_len]u8 = undefined;
+    var encoded_reader = ControlSliceReader.init(encoded, options, &input_buf);
     var decompressor: http_decompress.Decompress = undefined;
-    const decoded_reader = http_decompress.Decompress.init(&decompressor, &encoded_reader, scratch, content_encoding);
+    const decoded_reader = http_decompress.Decompress.init(&decompressor, &encoded_reader.interface, scratch, content_encoding);
     var decoded: std.ArrayList(u8) = .empty;
     errdefer decoded.deinit(alloc);
-    const overflow_limit = std.math.add(usize, cap, 1) catch return error.BodyTooLarge;
-    decoded_reader.appendRemaining(alloc, &decoded, .limited(overflow_limit)) catch |err| switch (err) {
-        error.StreamTooLong => return error.BodyTooLarge,
-        else => return err,
-    };
-    if (decoded.items.len > cap) return error.BodyTooLarge;
+    var chunk: [plain_transport_buffer_len]u8 = undefined;
+    while (true) {
+        const n = readSome(decoded_reader, &chunk, options) catch |err| {
+            if (encoded_reader.err) |control_err| return control_err;
+            return err;
+        };
+        if (n == 0) break;
+        try appendCapped(&decoded, alloc, chunk[0..n], cap);
+    }
     return decoded.toOwnedSlice(alloc);
 }
 
@@ -4676,5 +4716,81 @@ test "web_fetch ResolveJob enforces deadline without cancel and resolveDefault r
     try std.testing.expectError(error.Canceled, resolveDefault(&ctx, alloc, "example.com", 443, .{
         .deadline = null,
         .cancel_flag = &cancel_flag,
+    }));
+}
+
+test "decodeContentEncoding and fetch propagate cancel and timeout instead of unexpected_content_encoding" {
+    const alloc = std.testing.allocator;
+    // Valid small zstd frame ("hello").
+    const hello_zst = "\x28\xb5\x2f\xfd\x04\x58\x29\x00\x00\x68\x65\x6c\x6c\x6f\xa3\x6d\x9f\x88";
+
+    // Pre-cancelled decode returns error.Canceled.
+    var cancel_flag: std.atomic.Value(bool) = .init(true);
+    try std.testing.expectError(error.Canceled, decodeContentEncoding(alloc, .zstd, hello_zst, .{
+        .cancel_flag = &cancel_flag,
+    }));
+
+    // Expired deadline returns error.Timeout.
+    try std.testing.expectError(error.Timeout, decodeContentEncoding(alloc, .zstd, hello_zst, .{
+        .deadline = .{ .deadline_ms = monotonicMillis() - 1 },
+    }));
+
+    // Mid-stream cancellation across ControlSliceReader chunks (4 KiB each).
+    cancel_flag.store(false, .seq_cst);
+    const big = try alloc.alloc(u8, plain_transport_buffer_len * 3);
+    defer alloc.free(big);
+    @memset(big, 'x');
+    var input_buf: [plain_transport_buffer_len]u8 = undefined;
+    var csr = ControlSliceReader.init(big, .{ .cancel_flag = &cancel_flag }, &input_buf);
+    var first_chunk: [plain_transport_buffer_len]u8 = undefined;
+    try std.testing.expectEqual(plain_transport_buffer_len, try csr.interface.readSliceShort(&first_chunk));
+    cancel_flag.store(true, .seq_cst);
+    try std.testing.expectError(error.ReadFailed, csr.interface.readSliceShort(&first_chunk));
+    try std.testing.expectEqual(@as(?anyerror, error.Canceled), csr.err);
+
+    // Valid zstd decode with plenty of budget succeeds.
+    const decoded = try decodeContentEncoding(alloc, .zstd, hello_zst, .{});
+    defer alloc.free(decoded);
+    try std.testing.expectEqualStrings("hello", decoded);
+
+    // Cap enforcement still returns error.BodyTooLarge.
+    try std.testing.expectError(error.BodyTooLarge, decodeContentEncoding(alloc, .zstd, hello_zst, .{
+        .max_body_bytes = 4,
+    }));
+
+    // fetch() propagates error.Canceled when cancel_flag flips right before decoding.
+    const CancelOnGet = struct {
+        flag: *std.atomic.Value(bool),
+        body: []const u8,
+        fn resolve(_: *anyopaque, a: Allocator, _: []const u8, port: u16, _: FetchOptions) anyerror![]IpAddress {
+            const out = try a.alloc(IpAddress, 1);
+            out[0] = .{ .ip4 = .{ .bytes = .{ 93, 184, 216, 34 }, .port = port } };
+            return out;
+        }
+        fn get(ctx: *anyopaque, a: Allocator, _: PinnedTarget, _: FetchOptions) anyerror!ConnectorResponse {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.flag.store(true, .seq_cst);
+            return .{
+                .status = .ok,
+                .body = try a.dupe(u8, self.body),
+                .content_encoding = try a.dupe(u8, "zstd"),
+                .content_encoding_count = 1,
+            };
+        }
+    };
+    cancel_flag.store(false, .seq_cst);
+    var cancel_conn: CancelOnGet = .{ .flag = &cancel_flag, .body = hello_zst };
+    var url = try url_policy.normalize(alloc, "https://example.com/z");
+    defer url.deinit(alloc);
+    try std.testing.expectError(error.Canceled, fetch(alloc, url, .{ .cancel_flag = &cancel_flag }, .{
+        .resolver = .{ .ctx = @ptrCast(&cancel_conn), .resolve = CancelOnGet.resolve },
+        .connector = .{ .ctx = @ptrCast(&cancel_conn), .get = CancelOnGet.get },
+    }));
+
+    // fetch() also propagates error.Timeout when deadline expires before decoding.
+    cancel_flag.store(false, .seq_cst);
+    try std.testing.expectError(error.Timeout, fetch(alloc, url, .{ .deadline = .{ .deadline_ms = monotonicMillis() - 1 } }, .{
+        .resolver = .{ .ctx = @ptrCast(&cancel_conn), .resolve = CancelOnGet.resolve },
+        .connector = .{ .ctx = @ptrCast(&cancel_conn), .get = CancelOnGet.get },
     }));
 }
