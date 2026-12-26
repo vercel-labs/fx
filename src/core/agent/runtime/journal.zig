@@ -2383,6 +2383,70 @@ test "a turn with context notes or a saved runtime context is a version 4 event 
     try std.testing.expectEqualStrings("{}", (try parseSnapshot(snapshot)).open_turn.?);
 }
 
+test "tool call provenance survives journal events, compaction replacement, and checkpoints" {
+    const alloc = std.testing.allocator;
+    const prov_call: types.ToolCall = .{ .id = "p1", .name = "ask_user_question", .arguments_json = "{}", .provenance = .provider_executed };
+    const local_call: types.ToolCall = .{ .id = "l1", .name = "ask_user_question", .arguments_json = "{}", .provenance = .fx_local };
+    const answers = "[{\"question\":\"Q?\",\"answer\":\"A\"}]";
+    var calls = [_]types.ToolCall{ prov_call, local_call };
+    var results = [_]types.PersistedToolResult{
+        .{ .tool_call_id = @constCast("p1"), .tool_name = @constCast("ask_user_question"), .status = .success, .output = @constCast(answers), .output_bytes = answers.len, .stored_output_bytes = answers.len },
+        .{ .tool_call_id = @constCast("l1"), .tool_name = @constCast("ask_user_question"), .status = .success, .output = @constCast(answers), .output_bytes = answers.len, .stored_output_bytes = answers.len },
+    };
+    var steps = [_]types.ToolExecutionStep{.{ .tool_calls = &calls, .tool_results = &results }};
+    const turn: types.HistoryTurn = .{ .assistant = .{
+        .user = .{ .text = @constCast("ask") },
+        .assistant = @constCast("done"),
+        .execution = .{ .tool_steps = &steps },
+    } };
+    const summary: types.HistoryTurn = .{ .compacted_summary = .{
+        .summary = @constCast("sum"),
+        .removed_turn_count = 1,
+        .compaction_count = 1,
+    } };
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    var cursor: Cursor = .{};
+    try out.writer.writeByte('[');
+    cursor = try cursor.write(&out.writer, .{ .turn_committed = turn });
+    try out.writer.writeByte(',');
+    cursor = try cursor.write(&out.writer, .{ .history_replaced = &.{ summary, turn } });
+    try out.writer.writeByte(',');
+    cursor = try cursor.write(&out.writer, .{ .turn_progress = .{ .checkpoint = .{
+        .turn_id = 2,
+        .user = .{ .text = @constCast("open") },
+        .assistant_source = @constCast(""),
+        .execution = .{ .tool_steps = &steps },
+        .cause = .response_interrupted,
+        .action = .continuing_response,
+        .authority = .{ .provider = .gateway, .model = @constCast("test/model") },
+        .requested_fast_mode = false,
+        .fast_mode = false,
+        .max_provider_attempts = 2,
+        .consumed_provider_attempts = 1,
+    } } });
+    try out.writer.writeByte(',');
+    const pending_prov: types.ToolCall = .{ .id = "p2", .name = "ask_user_question", .arguments_json = "{}", .provenance = .provider_executed };
+    const pending_local: types.ToolCall = .{ .id = "l2", .name = "ask_user_question", .arguments_json = "{}", .provenance = .fx_local };
+    _ = try cursor.write(&out.writer, .{ .tool_intent = &.{ pending_prov, pending_local } });
+    try out.writer.writeByte(']');
+
+    var folded = try fold(alloc, out.written());
+    defer folded.deinit(alloc);
+    try std.testing.expectEqual(types.ToolExecutionProvenance.provider_executed, folded.history[1].assistant.execution.tool_steps[0].tool_calls[0].provenance);
+    try std.testing.expectEqual(types.ToolExecutionProvenance.fx_local, folded.history[1].assistant.execution.tool_steps[0].tool_calls[1].provenance);
+    try std.testing.expectEqual(types.ToolExecutionProvenance.provider_executed, folded.open_turn.?.execution.tool_steps[0].tool_calls[0].provenance);
+    try std.testing.expectEqual(types.ToolExecutionProvenance.provider_executed, folded.running_calls[0].provenance);
+    try std.testing.expectEqual(types.ToolExecutionProvenance.fx_local, folded.running_calls[1].provenance);
+
+    const cp = try checkpoint_codec.encode(alloc, folded.history, .{}, .{});
+    defer alloc.free(cp);
+    var decoded = try checkpoint_codec.decode(alloc, cp);
+    defer decoded.deinit(alloc);
+    try std.testing.expectEqual(types.ToolExecutionProvenance.provider_executed, decoded.history[1].assistant.execution.tool_steps[0].tool_calls[0].provenance);
+    try std.testing.expectEqual(types.ToolExecutionProvenance.fx_local, decoded.history[1].assistant.execution.tool_steps[0].tool_calls[1].provenance);
+}
+
 test "a turn with a saved effort and a tool result folds back from a version 4 event and checkpoint (D106)" {
     // The codec writes this turn's execution as schema 14, and the journal
     // and checkpoint read it back through the codec.
