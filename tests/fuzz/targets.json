@@ -181,6 +181,12 @@
       "iterations": 100000
     },
     {
+      "name": "permission_merge_rules",
+      "module": "fx",
+      "test": "permission_merge_rules keeps global deny and ask rules across fuzzed settings",
+      "iterations": 100000
+    },
+    {
       "name": "token_pass_memory",
       "module": "fx",
       "test": "token pass memory: a saved-answers file reads and rewrites on fuzzed bytes",
@@ -1561,6 +1567,12 @@
       "iterations": 100000
     },
     {
+      "name": "cert_chain_check",
+      "module": "fx",
+      "test": "cert_chain_check: decoders accept or refuse arbitrary bytes without crashing",
+      "iterations": 200000
+    },
+    {
       "name": "cert_der_check",
       "module": "fx",
       "test": "certificateFits accepts only DER that std parses without a panic, for fuzzed bytes",
@@ -1819,10 +1831,10 @@
       "iterations": 200000
     },
     {
-      "name": "permission_merge_rules",
+      "name": "compactor_ledger_read",
       "module": "fx",
-      "test": "permission_merge_rules keeps global deny and ask rules across fuzzed settings",
-      "iterations": 100000
+      "test": "compactor ledger read handles malformed earlier entries and fuzzed replies without panicking",
+      "iterations": 200000
     }
   ]
 }

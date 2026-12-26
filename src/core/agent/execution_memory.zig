@@ -669,6 +669,7 @@ pub fn dupePersistedToolCall(alloc: Allocator, call: ToolCall) !ToolCall {
         .provider_result = provider_result,
         .final_identity = call.final_identity,
         .provenance = call.provenance,
+        .provenance_known = call.provenance_known,
     };
 }
 

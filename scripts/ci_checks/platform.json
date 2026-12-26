@@ -393,6 +393,7 @@
         "src/core/session_manager/storage.zig",
         "src/core/session_usage/session_usage.zig",
         "src/core/shared/base64_decode.zig",
+        "src/core/shared/cert_chain_check.zig",
         "src/core/shared/cert_der_check.zig",
         "src/core/shared/debug_trace.zig",
         "src/core/shared/display_width.zig",
@@ -685,6 +686,19 @@
         "zig-test": "capture_retention_parse"
       },
       "why": "Fuzz target capture_retention_parse covering src/core/workspace/capture_retention.zig."
+    },
+    "fuzz:cert_chain_check": {
+      "covers": [
+        "src/core/shared/cert_chain_check.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/cert_chain_check/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "cert_chain_check"
+      },
+      "why": "Fuzz target cert_chain_check covering src/core/shared/cert_chain_check.zig."
     },
     "fuzz:cert_der_check": {
       "covers": [

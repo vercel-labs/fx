@@ -69,6 +69,7 @@ test {
     _ = @import("core/app/copy_targets.zig");
     _ = @import("core/app/trace_report.zig");
     _ = @import("core/compactor/compactor.zig");
+    _ = @import("core/compactor/ledger.zig");
     _ = @import("core/app/host_record.zig");
     _ = @import("core/intercom/contact.zig");
     _ = @import("core/app/app_control_runtime.zig");
@@ -121,6 +122,7 @@ test {
     _ = @import("core/session/session_event.zig");
     _ = @import("core/session/session_summary_codec.zig");
     _ = @import("core/shell_command/safe_git.zig");
+    _ = @import("core/shared/cert_chain_check.zig");
     _ = @import("core/shared/cert_der_check.zig");
     _ = @import("core/shared/debug_trace.zig");
     _ = @import("core/shared/display_width.zig");
