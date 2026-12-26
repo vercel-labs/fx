@@ -809,7 +809,7 @@ pub const Decompress = struct {
                     if (6 + sum123 > streams.len) return error.MalformedLiteralsSection;
                     const chunk = (regen_size + 3) / 4;
                     if (chunk * 3 > regen_size) return error.MalformedLiteralsSection;
-                    const p1 = 6;
+                    const p1: usize = 6;
                     const p2 = p1 + s1;
                     const p3 = p2 + s2;
                     const p4 = p3 + s3;
@@ -1128,6 +1128,78 @@ test "decodes RFC 8878 raw, RLE, skippable, checksum, and multi-block FSE vector
         defer out.deinit();
         try testing.expectError(error.ReadFailed, dec.reader.streamRemaining(&out.writer));
         try testing.expectEqual(@as(?Error, error.WindowOversize), dec.err);
+    }
+}
+
+test "decodes a block whose first three literal streams pass 64 KiB" {
+    // 128 KiB of random base64 letters: the literals stay Huffman-coded in
+    // four streams, about 96 KiB in all.
+    const alloc = testing.allocator;
+    const vec = @embedFile("testdata/large_literals.zst");
+    const expected = try decodeStd(alloc, vec);
+    defer alloc.free(expected);
+    const actual = try decodeCompact(alloc, vec);
+    defer alloc.free(actual);
+    try testing.expectEqual(@as(usize, 128 * 1024), actual.len);
+    try testing.expectEqualSlices(u8, expected, actual);
+}
+
+test "four-stream literal offsets past u16 max return clean errors across fixed-seed sizes" {
+    const alloc = testing.allocator;
+    const frame_buf = try alloc.alloc(u8, block_size_max + 64);
+    defer alloc.free(frame_buf);
+    const dec_buf = try alloc.alloc(u8, block_size_max * 4);
+    defer alloc.free(dec_buf);
+    var out_buf: [1024]u8 = undefined;
+
+    const fixed_cases = [_][3]u16{
+        .{ 65530, 0, 0 }, // p2 == 65536
+        .{ 32765, 32765, 0 }, // p3 == 65536
+        .{ 21843, 21843, 21844 }, // p4 == 65536
+        .{ 21843, 21843, 21843 }, // p4 == 65535
+    };
+    var prng = std.Random.DefaultPrng.init(0x7096_2026);
+    const rng = prng.random();
+
+    for (0..fixed_cases.len + 32) |i| {
+        const sizes: [3]u16 = if (i < fixed_cases.len) fixed_cases[i] else blk: {
+            const budget = rng.intRangeAtMost(usize, 65520, block_size_max - 16);
+            const s1 = rng.intRangeAtMost(u16, 0, @intCast(@min(budget, std.math.maxInt(u16))));
+            const rem1 = budget - s1;
+            const s2 = rng.intRangeAtMost(u16, 0, @intCast(@min(rem1, std.math.maxInt(u16))));
+            const rem2 = rem1 - s2;
+            const s3 = rng.intRangeAtMost(u16, 0, @intCast(@min(rem2, std.math.maxInt(u16))));
+            break :blk .{ s1, s2, s3 };
+        };
+        const sum: usize = @as(usize, sizes[0]) + sizes[1] + sizes[2];
+        const streams_len = 6 + sum + 1;
+        const comp_lit_size = 2 + streams_len; // 1-byte direct header + 1 weight byte + streams
+        const comp_size = 5 + comp_lit_size + 1; // 5-byte lit hdr + payload + 0 sequences byte
+        if (comp_size > block_size_max) continue;
+
+        @memset(frame_buf[0 .. 9 + comp_size], 0);
+        // Magic + FHD (single_segment=0) + Window_Descriptor (128 KiB).
+        std.mem.writeInt(u32, frame_buf[0..4], zstd_magic, .little);
+        frame_buf[4] = 0x00;
+        frame_buf[5] = 0x38;
+        // Last compressed block header.
+        const hdr: u24 = (@as(u24, @intCast(comp_size)) << 3) | (2 << 1) | 1;
+        std.mem.writeInt(u24, frame_buf[6..9], hdr, .little);
+        // Compressed literals header (lit_type=2, size_fmt=3), regen_size=128.
+        const lit_hdr: u40 = 2 | (3 << 2) | (@as(u40, 128) << 4) | (@as(u40, @intCast(comp_lit_size)) << 22);
+        std.mem.writeInt(u40, frame_buf[9..14], lit_hdr, .little);
+        // Direct Huffman tree: 1 explicit weight (sym 0 -> weight 1, implicit sym 1 -> weight 1).
+        frame_buf[14] = 128;
+        frame_buf[15] = 0x10;
+        std.mem.writeInt(u16, frame_buf[16..18], sizes[0], .little);
+        std.mem.writeInt(u16, frame_buf[18..20], sizes[1], .little);
+        std.mem.writeInt(u16, frame_buf[20..22], sizes[2], .little);
+
+        var in_r: Reader = .fixed(frame_buf[0 .. 9 + comp_size]);
+        var dec = Decompress.init(&in_r, dec_buf, .{ .window_len = block_size_max });
+        var out_w: Writer = .fixed(&out_buf);
+        _ = dec.reader.streamRemaining(&out_w) catch {};
+        try testing.expect(dec.err != null);
     }
 }
 

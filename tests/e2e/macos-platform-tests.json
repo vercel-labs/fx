@@ -24,5 +24,6 @@
   "tui-tool-story.test.ts",
   "tui-wait-wakeups.test.ts",
   "vision-route-fake-gateway.test.ts",
+  "web-fetch-fake-network.test.ts",
   "yolo-permission-mode.test.ts"
 ]
