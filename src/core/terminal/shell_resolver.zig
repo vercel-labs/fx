@@ -163,10 +163,19 @@ pub fn resolve(
     return result;
 }
 
-pub fn configuredLoginShellInto(buffer: []u8) ?[]const u8 {
-    if (comptime !builtin.link_libc or builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
-        return null;
-    }
+/// The login shell fx runs commands in: the passwd record when it names one,
+/// else an absolute `$SHELL`. The static musl build reads `/etc/passwd`
+/// without NSS, so the record of an SSSD or LDAP account is missing there and
+/// `$SHELL` from the session that started fx is the only shell left to name
+/// (`RULES.md` R6.6).
+fn loginShellPreference(passwd_shell: ?[]const u8, environment_shell: ?[]const u8) ?[]const u8 {
+    if (passwd_shell) |shell| return shell;
+    return io_mod.absolutePath(environment_shell);
+}
+
+/// The shell field of the current user's passwd record, copied into `buffer`.
+/// A static musl build answers it from `/etc/passwd` alone.
+fn passwdLoginShellInto(buffer: []u8) ?[]const u8 {
     var entry: std.c.passwd = undefined;
     var scratch: [4096]u8 = undefined;
     var found: ?*std.c.passwd = null;
@@ -181,6 +190,20 @@ pub fn configuredLoginShellInto(buffer: []u8) ?[]const u8 {
     const shell_ptr = record.shell orelse return null;
     const shell = std.mem.span(shell_ptr);
     if (shell.len == 0 or shell.len > buffer.len) return null;
+    @memcpy(buffer[0..shell.len], shell);
+    return buffer[0..shell.len];
+}
+
+pub fn configuredLoginShellInto(buffer: []u8) ?[]const u8 {
+    if (comptime !builtin.link_libc or builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
+        return null;
+    }
+    var passwd_buffer: [4096]u8 = undefined;
+    const shell = loginShellPreference(
+        passwdLoginShellInto(&passwd_buffer),
+        io_mod.getenv("SHELL"),
+    ) orelse return null;
+    if (shell.len > buffer.len) return null;
     @memcpy(buffer[0..shell.len], shell);
     return buffer[0..shell.len];
 }
@@ -1088,6 +1111,59 @@ test "login shell resolution falls back without accepting explicit unsupported s
         error.UnsupportedShell,
         resolve(null, .{ .executable = .{ .path = "/opt/homebrew/bin/fish" } }),
     );
+}
+
+test "the passwd record names the login shell before SHELL" {
+    try std.testing.expectEqualStrings(
+        "/bin/zsh",
+        loginShellPreference("/bin/zsh", "/bin/bash").?,
+    );
+}
+
+test "a login shell missing from passwd comes from an absolute SHELL" {
+    try std.testing.expectEqualStrings(
+        "/usr/bin/zsh",
+        loginShellPreference(null, "/usr/bin/zsh").?,
+    );
+}
+
+test "a relative or empty SHELL is not a login shell" {
+    try std.testing.expect(loginShellPreference(null, "zsh") == null);
+    try std.testing.expect(loginShellPreference(null, "") == null);
+}
+
+test "the login shell stays missing when passwd and SHELL are both silent" {
+    try std.testing.expect(loginShellPreference(null, null) == null);
+}
+
+test "an SSSD account resolves its login shell on the tty and captured paths" {
+    const configured = loginShellPreference(null, "/bin/zsh") orelse
+        return error.TestUnexpectedResult;
+    const alloc = std.testing.allocator;
+
+    const tty_shell = try profileShell(alloc, configured, .user);
+    const tty = try environmentForShellSpec(alloc, configured, tty_shell);
+    const tty_path = switch (tty) {
+        .user => |path| path,
+        else => return error.TestUnexpectedResult,
+    };
+    defer alloc.free(@constCast(tty_path));
+    try std.testing.expectEqualStrings("/bin/zsh", tty_path);
+
+    const captured = try environment(alloc, configured, .user);
+    const captured_path = switch (captured) {
+        .user => |path| path,
+        else => return error.TestUnexpectedResult,
+    };
+    defer alloc.free(@constCast(captured_path));
+    try std.testing.expectEqualStrings("/bin/zsh", captured_path);
+}
+
+test "a SHELL that is not bash or zsh uses the fixed fallback login shell" {
+    const configured = loginShellPreference(null, "/opt/homebrew/bin/fish") orelse
+        return error.TestUnexpectedResult;
+    const fallback = try resolve(configured, .user_login);
+    try std.testing.expectEqualStrings(fallbackLoginShell(), fallback.path);
 }
 
 test "captured profiles use exact non-PTY argv" {
