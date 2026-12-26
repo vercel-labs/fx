@@ -1,4 +1,4 @@
-//! A change that waits for its hooks (R2.1, R4.2): a permission-mode change, a setting change, a model change, or the
+//! A change that waits for its hooks (RULES H3, RULES S1): a permission-mode change, a setting change, a model change, or the
 //! observe-only check after a model change. The change is held here while a `HookGate` (user_hooks.zig) runs the check on
 //! its thread, and the tick applies the answer or shows it (`app_commands.collectHookGateFacts`). One check runs at a time,
 //! and Esc twice stops it. The App owns this runtime: it starts a change, takes its answer, and cancels and joins the check on
@@ -66,7 +66,7 @@ pub const Change = union(enum) {
     /// Whose change this is when its check ends.
     pub const Owner = enum {
         /// The screen and the session it was made on: a typed command, a setting, or a permission mode. It is dropped when
-        /// either changed (R2.1).
+        /// either changed (RULES H3).
         screen,
         /// A pick the person submitted in a model picker. It belongs to the agent it was made for, wherever the screen is.
         pick,
@@ -84,35 +84,35 @@ pub const Change = union(enum) {
         };
     }
 
-    /// A copy of this change whose strings `alloc` owns. The pending change dupes into its own arena.
-    fn dupe(self: Change, alloc: std.mem.Allocator) !Change {
+    /// A copy of this change allocated from `arena`, which is owned by `Pending` / `Taken`.
+    fn dupe(self: Change, arena: std.mem.Allocator) !Change {
         return switch (self) {
             .permission_mode => |mode| .{ .permission_mode = mode },
-            .setting => |setting| .{ .setting = try dupeSetting(alloc, setting) },
+            .setting => |setting| .{ .setting = try dupeSetting(arena, setting) },
             .model => |change| .{ .model = .{
-                .from = try alloc.dupe(u8, change.from),
-                .to = try alloc.dupe(u8, change.to),
+                .from = try arena.dupe(u8, change.from),
+                .to = try arena.dupe(u8, change.to),
                 .announce = change.announce,
                 .picker = change.picker,
                 .expected_missing_model_wait_gen = change.expected_missing_model_wait_gen,
             } },
             .model_switched => |switched| .{ .model_switched = .{
-                .from = try alloc.dupe(u8, switched.from),
-                .to = try alloc.dupe(u8, switched.to),
+                .from = try arena.dupe(u8, switched.from),
+                .to = try arena.dupe(u8, switched.to),
             } },
         };
     }
 };
 
-fn dupeSetting(alloc: std.mem.Allocator, setting: setting_change.SettingChange) !setting_change.SettingChange {
+fn dupeSetting(arena: std.mem.Allocator, setting: setting_change.SettingChange) !setting_change.SettingChange {
     var copy = setting;
-    copy.source = try alloc.dupe(u8, setting.source);
-    copy.old_value = try alloc.dupe(u8, setting.old_value);
-    copy.new_value = try alloc.dupe(u8, setting.new_value);
-    copy.value = try alloc.dupe(u8, setting.value);
+    copy.source = try arena.dupe(u8, setting.source);
+    copy.old_value = try arena.dupe(u8, setting.old_value);
+    copy.new_value = try arena.dupe(u8, setting.new_value);
+    copy.value = try arena.dupe(u8, setting.value);
     if (setting.picked) |picked| {
         copy.picked = .{
-            .model = try alloc.dupe(u8, picked.model),
+            .model = try arena.dupe(u8, picked.model),
             .fast_mode = picked.fast_mode,
             .ultrafast_mode = picked.ultrafast_mode,
             .effort_stands = picked.effort_stands,
@@ -241,7 +241,7 @@ pub const State = struct {
     }
 
     /// The agent at `agent_key` left. A change it started can no longer reach it, so its hooks are asked to stop, and
-    /// the change keeps no owner: its answer is dropped as one whose agent is gone (R2.1), and an agent that takes the
+    /// the change keeps no owner: its answer is dropped as one whose agent is gone (RULES H3), and an agent that takes the
     /// same address later is never taken for it.
     pub fn forgetAgent(self: *State, agent_key: usize) void {
         if (comptime !experiment_build.included) return;
@@ -290,7 +290,7 @@ pub const State = struct {
     }
 };
 
-/// Why a finished change did not reach the agent it was made for (R2.1). A change that reaches it is
+/// Why a finished change did not reach the agent it was made for (RULES H3). A change that reaches it is
 /// `GatedTarget.agent` (`app_agent_runtime.gatedTarget`), so it has no reason here.
 pub const Reach = enum {
     /// The agent or the instance that started the change closed while its hooks ran.

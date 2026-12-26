@@ -37,6 +37,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const recovery = @import("../../recovery/recovery.zig");
+const network_watch = @import("../../network_watch/network_watch.zig");
 const types = @import("../../shared/types.zig");
 const io_mod = @import("../../shared/io.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
@@ -158,6 +159,13 @@ pub const RequestRecovery = struct {
     registered: bool = false,
     /// Set by `start` when the request ends at the crash-loop guard.
     stopped_by_crash_loop: bool = false,
+    /// Set by the host when it asks this turn to yield for a restart (Ctrl+G).
+    yield_flag: ?*const std.atomic.Value(bool) = null,
+    /// Whether this request may yield while waiting between retries.
+    can_yield_for_restart: bool = false,
+    /// `waitForSend` returned null because `yield_flag` was set while waiting
+    /// for time with a saved record. Touched only by the request's own thread.
+    yield_requested: bool = false,
 
     mutex: std.Io.Mutex = .init,
     // Everything below is guarded by `mutex`.
@@ -189,6 +197,8 @@ pub const RequestRecovery = struct {
     /// fx's own inside it, such as after a compaction, is none, and the
     /// send's failure, answer or cancel drops one no send took.
     own_resend: ?types.OwnResend = null,
+    /// True once this request issued at least one automatic retry send.
+    auto_retried: bool = false,
     /// The kind of this request's last failed send (`failed`), reported with every status after it.
     last_failure: ?Failure.Kind = null,
     /// The module took a model the person picked, so the request's next send
@@ -286,6 +296,7 @@ pub const RequestRecovery = struct {
             .crashes = from.crashes,
             .continues = from.continues,
             .retry_budget_ms = self.retry_budget_ms,
+            .seed_salt = if (builtin.is_test) 0 else nextSeedSalt(self),
         } });
     }
 
@@ -690,20 +701,53 @@ pub const RequestRecovery = struct {
         return self.budget_exhausted;
     }
 
+    /// Configures whether `waitForSend` yields early when `flag` is set.
+    pub fn setYieldControl(self: *RequestRecovery, flag: ?*const std.atomic.Value(bool), can_yield: bool) void {
+        self.yield_flag = flag;
+        self.can_yield_for_restart = can_yield;
+    }
+
+    /// Returns and clears whether the last `waitForSend` returned for a yield.
+    pub fn takeYieldRequested(self: *RequestRecovery) bool {
+        const requested = self.yield_requested;
+        self.yield_requested = false;
+        return requested;
+    }
+
+    fn shouldYieldForRestart(self: *RequestRecovery) bool {
+        if (!self.can_yield_for_restart) return false;
+        const flag = self.yield_flag orelse return false;
+        if (!flag.load(.seq_cst)) return false;
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return !recovery.waitsForUser(&self.state) and !self.closed and self.record_live;
+    }
+
     /// Waits for the module's next send, delivering `tick` every
     /// `wait_tick_ms`, `user_continue` when the continue flag is set or
     /// `sign_in_renewed` finds a new login, and `sign_in_closed` when the
     /// sign-in closed flag is set. Returns null when the cancel flag is set,
-    /// the retry budget already ended the request, or the person switched
-    /// provider while it waited for them; the caller checks
-    /// `budgetExhausted` and `endedForSwitch` before running its cancel path.
+    /// the retry budget already ended the request, a restart yield was
+    /// requested, or the person switched provider while it waited for them; the
+    /// caller checks `budgetExhausted`, `takeYieldRequested`, and
+    /// `endedForSwitch` before running its cancel path.
     pub fn waitForSend(self: *RequestRecovery) !?Send {
+        var seen_net = network_watch.poll();
         var next_tick_ms = self.nowMs() +| wait_tick_ms;
         var next_sign_in_check_ms = self.nowMs() +| sign_in_check_ms;
         while (true) {
             if (self.cancel_flag.load(.seq_cst)) return null;
             if (self.budgetExhausted()) return null;
             if (self.takeEndForSwitch()) return null;
+            if (self.shouldYieldForRestart()) {
+                self.yield_requested = true;
+                return null;
+            }
+            if (network_watch.changedUp(seen_net)) |next| {
+                seen_net = next;
+                if (try self.event(.network_up)) |send| return send;
+            }
             if (self.model_pick_flag) |flag| if (flag.swap(false, .seq_cst)) {
                 if (try self.deliverAnswer(.model_picked, "wait")) |send| return send;
             };
@@ -724,6 +768,10 @@ pub const RequestRecovery = struct {
                 }
             };
             if (now_ms < next_tick_ms) {
+                if (self.shouldYieldForRestart()) {
+                    self.yield_requested = true;
+                    return null;
+                }
                 self.sleepMs(@min(cancel_poll_ms, next_tick_ms - now_ms));
                 continue;
             }
@@ -765,6 +813,14 @@ pub const RequestRecovery = struct {
         };
         defer self.saveStatusLocked(recovered);
         try self.deps.push_route_recovery_status(self.deps.ctx, recovered);
+    }
+
+    /// Whether this request issued at least one automatic retry send.
+    pub fn hasAutoRetried(self: *RequestRecovery) bool {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.auto_retried;
     }
 
     /// Esc or quitting: ends the request and clears its status.
@@ -917,13 +973,48 @@ pub const RequestRecovery = struct {
         return self.attempts;
     }
 
-    /// Starts the ticker that keeps a sign-in wait's status counting while
-    /// its resend is on the wire.
+    /// Returns the module's current transient and offline backoff steps.
+    pub fn backoffSteps(self: *RequestRecovery) struct { backoff: u8, offline: u8 } {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const steps = recovery.backoffSteps(&self.state);
+        return .{ .backoff = steps.backoff, .offline = steps.offline };
+    }
+
+    /// Reports the transport stage of the in-flight send and publishes an
+    /// updated retry status when its formatted text changes.
+    pub fn setStage(self: *RequestRecovery, stage: agent_stream_provider.TransportStage) void {
+        const mapped: recovery.SendStage = switch (stage) {
+            .connecting => .connecting,
+            .sending => .sending,
+            .waiting_for_reply => .waiting_for_reply,
+        };
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        _ = self.stepLocked(.{ .stage_changed = mapped }) catch |err| {
+            debug_trace.logf("recovery", "stage status publication failed err={s}", .{@errorName(err)});
+        };
+    }
+
+    pub fn stageSink(self: *RequestRecovery) agent_stream_provider.StageSink {
+        return .{ .context = self, .emit_fn = emitStage };
+    }
+
+    fn emitStage(raw: *anyopaque, stage: agent_stream_provider.TransportStage) void {
+        const self: *RequestRecovery = @ptrCast(@alignCast(raw));
+        self.setStage(stage);
+    }
+
+    /// Starts the ticker that keeps a sign-in wait's status or an active retry
+    /// stage's elapsed time counting while a send is on the wire.
     ///
     /// Why calling the host from this second thread is safe. The ticker only
     /// steps `tick` under `mutex`, and while a send is out `tick` can only
-    /// refresh the sign-in status the turn loop already published for it
-    /// (`recovery.zig` `onTick`, phase `sending`): no clear, no send. Until
+    /// refresh the sign-in or active retry stage status the turn loop already
+    /// published for it (`recovery.zig` `onTick`, phase `sending`): no clear,
+    /// no send. Until
     /// `endSend`, every other route status for the request also comes from
     /// this file under `mutex` (`responding`'s clear), and fx's terminal
     /// statuses go through `replaceStatus` only after the stream returns.
@@ -955,7 +1046,7 @@ pub const RequestRecovery = struct {
         if (!self.ticker_enabled or self.ticker != null) return;
         self.ticker_stop = false;
         // An Io task reuses a worker of the process Io instead of starting a
-        // thread for each send (R3.9).
+        // thread for each send (RULES D7).
         self.ticker = io_mod.getIo().concurrent(tickerMain, .{self}) catch |err| {
             // The status then refreshes at the next event instead.
             debug_trace.logf("recovery", "status ticker unavailable err={s}", .{@errorName(err)});
@@ -1056,7 +1147,10 @@ pub const RequestRecovery = struct {
     /// the plan's send, which the caller carries out.
     fn stepLocked(self: *RequestRecovery, value: recovery.Event) !?Send {
         switch (value) {
-            .start => self.budget_exhausted = false,
+            .start => {
+                self.budget_exhausted = false;
+                self.auto_retried = false;
+            },
             .failed => |failure| self.last_failure = failure.kind,
             else => {},
         }
@@ -1084,6 +1178,7 @@ pub const RequestRecovery = struct {
                 .tick, .failed => types.OwnResend.of(&self.state),
                 else => null,
             };
+            if (self.own_resend != null) self.auto_retried = true;
         }
         if (plan.send != null or plan.status != null or plan.finish != null) {
             // `attempt` counts this process's sends; `try` is the try of the
@@ -1210,9 +1305,19 @@ pub const RequestRecovery = struct {
                 debug_trace.logf("recovery", "wait pulse failed err={s}", .{@errorName(err)});
             };
         }
+        // An early wakeup (such as task cancellation) simply returns to the loop, which rechecks cancellation and the clock.
         io_mod.getIo().sleep(.fromNanoseconds(@as(i96, ms) * std.time.ns_per_ms), .awake) catch {};
     }
 };
+
+var instance_counter: std.atomic.Value(u32) = .init(0);
+
+fn nextSeedSalt(self: *const RequestRecovery) u64 {
+    const seq: u64 = instance_counter.fetchAdd(1, .monotonic);
+    const now_ns: u64 = @truncate(@as(u128, @bitCast(io_mod.nanoTimestamp())));
+    const ptr: u64 = @intCast(@intFromPtr(self));
+    return seq ^ now_ns ^ (ptr *% 0x9e3779b97f4a7c15);
+}
 
 var reopen_locks_for_test = std.atomic.Value(u32).init(0);
 
@@ -1281,7 +1386,7 @@ test "a transient failure waits with the module's status, then resends" {
     _ = try request.failed(.{ .kind = .dropped });
     const waiting = fake.route_recovery_statuses.items[0];
     try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.waiting, waiting.kind);
-    try std.testing.expectEqualStrings("Connection lost · retrying in 1s (try 2)", waiting.text.slice());
+    try std.testing.expectEqualStrings("Connection lost · in 1s (try 2)", waiting.text.slice());
     try std.testing.expectEqual(@as(usize, 1), waiting.attempt);
 
     const send = (try request.waitForSend()).?;
@@ -1765,13 +1870,13 @@ test "a server's Retry-After is honored up to the 30 second ceiling" {
 
     _ = try request.start(false, null);
     _ = try request.failed(.{ .kind = .server, .retry_after_ms = 3_000 });
-    try std.testing.expectEqualStrings("Gateway error · retrying in 3s (try 2)", fake.route_recovery_statuses.items[0].text.slice());
+    try std.testing.expectEqualStrings("Gateway error · in 3s (try 2)", fake.route_recovery_statuses.items[0].text.slice());
     var started_ms = request.nowMs();
     _ = (try request.waitForSend()).?;
     try std.testing.expectEqual(@as(u64, 3_000), request.nowMs() - started_ms);
 
     _ = try request.failed(.{ .kind = .server, .retry_after_ms = 120_000 });
-    try std.testing.expect(std.mem.startsWith(u8, fake.route_recovery_statuses.items[fake.route_recovery_statuses.items.len - 1].text.slice(), "Gateway error · retrying in 30s (try 3)"));
+    try std.testing.expect(std.mem.startsWith(u8, fake.route_recovery_statuses.items[fake.route_recovery_statuses.items.len - 1].text.slice(), "Gateway error · in 30s (try 3)"));
     started_ms = request.nowMs();
     _ = (try request.waitForSend()).?;
     try std.testing.expectEqual(@as(u64, 30_000), request.nowMs() - started_ms);
@@ -1791,9 +1896,9 @@ test "the countdown refreshes once a second while waiting" {
     var buf: [8][]const u8 = undefined;
     const texts = statusTexts(&fake, &buf);
     try std.testing.expectEqual(@as(usize, 4), texts.len);
-    try std.testing.expectEqualStrings("Rate limited · retrying in 3s (try 2)", texts[0]);
-    try std.testing.expectEqualStrings("Rate limited · retrying in 2s (try 2)", texts[1]);
-    try std.testing.expectEqualStrings("Rate limited · retrying in 1s (try 2)", texts[2]);
+    try std.testing.expectEqualStrings("Rate limited · in 3s (try 2)", texts[0]);
+    try std.testing.expectEqualStrings("Rate limited · in 2s (try 2)", texts[1]);
+    try std.testing.expectEqualStrings("Rate limited · in 1s (try 2)", texts[2]);
     try std.testing.expectEqualStrings("Rate limited · retrying (try 2)", texts[3]);
 }
 
@@ -1881,7 +1986,7 @@ test "Esc and then the request's close while a resend is on the wire stop the ti
     var closed_flag = std.atomic.Value(bool).init(false);
     var request = RequestRecovery.init(&deps, &cancel_flag, .{});
     // An error before the timed close below still ends the ticker, which
-    // holds `request` (R3.9).
+    // holds `request` (RULES D7).
     var closed = false;
     defer if (!closed) request.deinit();
     try startSignInResend(&request, &closed_flag);
@@ -3058,4 +3163,95 @@ test "a retry budget ends transient retries and emits failed status even on the 
     try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.failed, ended.kind);
     try std.testing.expectEqual(@as(?Failure.Kind, .rate_limited), ended.failure);
     try std.testing.expectEqual(@as(usize, 1), ended.attempt);
+}
+
+test "waitForSend yields early when yield_flag is set with a saved record, and ignores it when waiting for user" {
+    var fake = recordingFake();
+    defer fake.deinit();
+    const deps = fake.deps();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var yield_flag = std.atomic.Value(bool).init(true);
+    var continue_flag = std.atomic.Value(bool).init(false);
+
+    var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+    defer request.deinit();
+    request.setYieldControl(&yield_flag, true);
+
+    _ = (try request.start(false, null)).?;
+    try std.testing.expect(request.sendRecord() == .save);
+    _ = try request.failed(.{ .kind = .server, .retry_after_ms = 10_000 });
+    const started_ms = request.nowMs();
+    try std.testing.expectEqual(@as(?Send, null), try request.waitForSend());
+    try std.testing.expect(request.takeYieldRequested());
+    try std.testing.expect(!request.takeYieldRequested());
+    try std.testing.expectEqual(started_ms, request.nowMs());
+
+    // Without a saved record, waitForSend does not yield.
+    var no_record = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer no_record.deinit();
+    const no_record_deps = no_record.deps();
+    var plain = RequestRecovery.init(&no_record_deps, &cancel_flag, .{});
+    defer plain.deinit();
+    plain.setYieldControl(&yield_flag, true);
+    _ = (try plain.start(false, null)).?;
+    _ = try plain.failed(.{ .kind = .server, .retry_after_ms = 1_000 });
+    try std.testing.expect((try plain.waitForSend()) != null);
+    try std.testing.expect(!plain.takeYieldRequested());
+
+    // While waiting for the user, waitForSend does not yield for a restart.
+    var asking_fake = recordingFake();
+    defer asking_fake.deinit();
+    const asking_deps = asking_fake.deps();
+    var asking = RequestRecovery.init(&asking_deps, &cancel_flag, .{});
+    defer asking.deinit();
+    asking.continue_flag = &continue_flag;
+    asking.setYieldControl(&yield_flag, true);
+    _ = (try asking.start(false, null)).?;
+    try std.testing.expect(asking.sendRecord() == .save);
+    _ = try asking.failed(.{ .kind = .quota });
+    continue_flag.store(true, .seq_cst);
+    try std.testing.expect((try asking.waitForSend()) != null);
+    try std.testing.expect(!asking.takeYieldRequested());
+}
+
+test "stageSink updates retry status and backoffSteps reflects module counters" {
+    var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer fake.deinit();
+    const deps = fake.deps();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+    defer request.deinit();
+
+    const sink = request.stageSink();
+    _ = (try request.start(false, null)).?;
+    // Attempt 1 stays silent.
+    sink.emit_fn(sink.context, .connecting);
+    try std.testing.expectEqual(@as(usize, 0), fake.route_recovery_statuses.items.len);
+
+    _ = try request.failed(.{ .kind = .dropped });
+    try std.testing.expectEqual(@as(u8, 1), request.backoffSteps().backoff);
+    try std.testing.expectEqual(@as(u8, 0), request.backoffSteps().offline);
+    _ = (try request.waitForSend()).?;
+
+    sink.emit_fn(sink.context, .connecting);
+    try std.testing.expectEqualStrings("Connecting (0s) · try 2", fake.route_recovery_statuses.items[fake.route_recovery_statuses.items.len - 1].text.slice());
+    sink.emit_fn(sink.context, .waiting_for_reply);
+    try std.testing.expectEqualStrings("Waiting for reply (0s) · try 2", fake.route_recovery_statuses.items[fake.route_recovery_statuses.items.len - 1].text.slice());
+}
+
+test "RequestRecovery hasAutoRetried tracks only automatic retries and survives succeeded" {
+    var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer fake.deinit();
+    const deps = fake.deps();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+    defer request.deinit();
+
+    _ = (try request.start(false, null)).?;
+    try std.testing.expect(!request.hasAutoRetried());
+    _ = try request.failed(.{ .kind = .dropped });
+    _ = (try request.waitForSend()).?;
+    try std.testing.expect(request.hasAutoRetried());
+    try request.succeeded();
+    try std.testing.expect(request.hasAutoRetried());
 }

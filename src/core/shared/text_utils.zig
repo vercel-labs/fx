@@ -491,6 +491,146 @@ pub fn encodeTerminalSafeInline(
     return encodeTerminalSafe(alloc, flattened.items, max_encoded_bytes);
 }
 
+/// Like `encodeTerminalSafe`, except raw `\n`, `\r`, and `\t` stay literal so
+/// multi-line tool output remains readable while NUL, other C0 controls, ESC,
+/// DEL, C1 controls, non-printing/BIDI code points, and invalid UTF-8 still
+/// become the exact escapes `terminalSafeToken` writes (RULES S8, RULES A7).
+/// Caller owns `EncodedText.bytes`.
+pub fn encodeTerminalSafePreservingWhitespace(
+    alloc: std.mem.Allocator,
+    raw: []const u8,
+    max_encoded_bytes: usize,
+) error{OutOfMemory}!EncodedText {
+    const marker = "...";
+    const marker_len = @min(marker.len, max_encoded_bytes);
+    const content_limit = max_encoded_bytes - marker_len;
+    var bytes: std.ArrayList(u8) = .empty;
+    errdefer bytes.deinit(alloc);
+
+    var marker_boundary: usize = 0;
+    var truncated = false;
+    var index: usize = 0;
+    while (index < raw.len) {
+        var token_buf: [12]u8 = undefined;
+        const token: TerminalSafeToken = switch (raw[index]) {
+            '\n', '\r', '\t' => .{ .source_len = 1, .bytes = raw[index .. index + 1] },
+            else => terminalSafeToken(raw, index, &token_buf),
+        };
+        const next_len = std.math.add(usize, bytes.items.len, token.bytes.len) catch {
+            truncated = true;
+            break;
+        };
+        if (next_len > max_encoded_bytes) {
+            truncated = true;
+            break;
+        }
+        try bytes.appendSlice(alloc, token.bytes);
+        index += token.source_len;
+        if (next_len <= content_limit) marker_boundary = next_len;
+    }
+    if (truncated) {
+        bytes.items.len = marker_boundary;
+        try bytes.appendSlice(alloc, marker[0..marker_len]);
+    }
+    return .{
+        .bytes = try bytes.toOwnedSlice(alloc),
+        .truncated = truncated,
+    };
+}
+
+test "encodeTerminalSafePreservingWhitespace preserves CR LF TAB while matching encodeTerminalSafe on controls and invalid UTF-8" {
+    const alloc = std.testing.allocator;
+    const raw = "line1\n\tcol\r\n\x00\x01\x1b[31m\x7f\xc2\x9b\u{061c}\u{202e}\u{feff}\u{e0041}\u{e0100}\xff\xc3caf\xc3\xa9";
+    var encoded = try encodeTerminalSafePreservingWhitespace(alloc, raw, std.math.maxInt(usize));
+    defer encoded.deinit(alloc);
+    try std.testing.expect(!encoded.truncated);
+    try std.testing.expectEqualStrings(
+        "line1\n\tcol\r\n\\x00\\x01\\x1b[31m\\x7f\\u{009b}\\u{061c}\\u{202e}\\u{feff}\\u{e0041}\\u{e0100}\\xff\\xc3caf\xc3\xa9",
+        encoded.bytes,
+    );
+
+    const no_ws = "\x00\x07\x1b]0;title\x07\x7f\xc2\x85\u{200b}\u{202e}\u{2066}\xff\xfeok";
+    var a = try encodeTerminalSafePreservingWhitespace(alloc, no_ws, std.math.maxInt(usize));
+    defer a.deinit(alloc);
+    var b = try encodeTerminalSafe(alloc, no_ws, std.math.maxInt(usize));
+    defer b.deinit(alloc);
+    try std.testing.expectEqualStrings(b.bytes, a.bytes);
+
+    var tight = try encodeTerminalSafePreservingWhitespace(alloc, "a\n\x1bb", 6);
+    defer tight.deinit(alloc);
+    try std.testing.expectEqualStrings("a\n...", tight.bytes);
+    try std.testing.expect(tight.truncated);
+
+    var exact = try encodeTerminalSafePreservingWhitespace(alloc, "a\n\x1b", 6);
+    defer exact.deinit(alloc);
+    try std.testing.expectEqualStrings("a\n\\x1b", exact.bytes);
+    try std.testing.expect(!exact.truncated);
+}
+
+const terminal_safe_whitespace_fuzz_bytes = 600;
+
+test "encodeTerminalSafePreservingWhitespace stays bounded, valid UTF-8, and terminal-safe except for CR LF TAB on fuzzed bytes" {
+    const fuzz_seed = @import("fuzz_seed");
+    try std.testing.fuzz({}, fuzzEncodeTerminalSafeWhitespace, .{
+        .corpus = &(fuzz_seed.slicesThen(.{
+            "",
+            "a\nb\tc\r\n\x00\x1b\xff",
+            "\xc2\x9b\u{202e}\u{e0041}\u{e0100}",
+        }, &.{
+            &.{.{ .int = 0 }},
+            &.{.{ .int = 5 }},
+            &.{.{ .int = terminal_safe_whitespace_fuzz_bytes * 2 }},
+        }) ++ @import("fuzz_corpus").encode_terminal_safe_whitespace.*),
+    });
+}
+
+test "every saved input of the encode_terminal_safe_whitespace fuzz target is a valid slice followed by a read bound" {
+    const fuzz_seed = @import("fuzz_seed");
+    const saved = @import("fuzz_corpus").encode_terminal_safe_whitespace;
+    try fuzz_seed.expectSavedSlicesWithin(saved, terminal_safe_whitespace_fuzz_bytes);
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzEncodeTerminalSafeWhitespace, saved);
+}
+
+fn fuzzEncodeTerminalSafeWhitespace(_: void, smith: *std.testing.Smith) !void {
+    var input_buffer: [terminal_safe_whitespace_fuzz_bytes]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&input_buffer));
+    const raw = input_buffer[0..len];
+    const max_bytes: usize = @intCast(smith.valueRangeAtMost(u16, 0, terminal_safe_whitespace_fuzz_bytes * 2));
+
+    var encoded = try encodeTerminalSafePreservingWhitespace(std.testing.allocator, raw, max_bytes);
+    defer encoded.deinit(std.testing.allocator);
+
+    try std.testing.expect(encoded.bytes.len <= max_bytes);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(encoded.bytes));
+    var index: usize = 0;
+    while (index < encoded.bytes.len) {
+        switch (encoded.bytes[index]) {
+            '\n', '\r', '\t' => {
+                index += 1;
+                continue;
+            },
+            else => {},
+        }
+        var token_buf: [12]u8 = undefined;
+        const token = terminalSafeToken(encoded.bytes, index, &token_buf);
+        try std.testing.expectEqual(token.source_len, token.bytes.len);
+        try std.testing.expect(std.mem.eql(u8, encoded.bytes[index .. index + token.source_len], token.bytes));
+        index += token.source_len;
+    }
+
+    if (std.mem.findAny(u8, raw, "\n\r\t") == null) {
+        var baseline = try encodeTerminalSafe(std.testing.allocator, raw, max_bytes);
+        defer baseline.deinit(std.testing.allocator);
+        try std.testing.expectEqual(baseline.truncated, encoded.truncated);
+        try std.testing.expectEqualStrings(baseline.bytes, encoded.bytes);
+    }
+
+    var twice = try encodeTerminalSafePreservingWhitespace(std.testing.allocator, encoded.bytes, max_bytes);
+    defer twice.deinit(std.testing.allocator);
+    try std.testing.expect(!twice.truncated);
+    try std.testing.expectEqualStrings(encoded.bytes, twice.bytes);
+}
+
 /// `raw` as a `{f}` format argument, written with the visible escapes
 /// `encodeTerminalSafe` uses, without allocating or shortening it. Messages
 /// use it to quote a word from the command line, the environment, or a file,
@@ -1041,18 +1181,65 @@ fn maskSecretsInto(out: []u8, text: []const u8) []const u8 {
 /// may start inside a marker or a UTF-8 sequence, and it holds no secret
 /// byte. It allocates nothing, takes no lock, and logs nothing.
 fn maskSecretsTailInto(out: []u8, text: []const u8, from: usize) []const u8 {
+    return maskSecretsTailIntoScan(out, text, from, null).masked;
+}
+
+/// What `maskSecretsTailIntoScan` wrote, how many masked bytes it streamed
+/// before trimming to the ring, whether any `SecretSpan` matched (including
+/// one skipped before `from`), and the recorded unmasked gaps covering the
+/// kept tail.
+const TailScan = struct { masked: []const u8, total: usize, saw_span: bool = false, gaps: []const MaskedGap = &.{} };
+
+/// Fixed-capacity ring of `MaskedGap` entries (`.masked` stores the stream
+/// offset before `TailKeeper` trims to its window) for `maskSecretsTailIntoScan`.
+const TailGapRing = struct {
+    buf: []MaskedGap,
+    head: usize = 0,
+    len: usize = 0,
+
+    fn push(self: *TailGapRing, gap: MaskedGap) void {
+        if (self.buf.len == 0) return;
+        if (self.len < self.buf.len) {
+            self.buf[(self.head + self.len) % self.buf.len] = gap;
+            self.len += 1;
+        } else {
+            self.buf[self.head] = gap;
+            self.head = (self.head + 1) % self.buf.len;
+        }
+    }
+
+    fn finish(self: *TailGapRing) []const MaskedGap {
+        if (self.len < self.buf.len or self.head == 0) return self.buf[0..self.len];
+        std.mem.rotate(MaskedGap, self.buf, self.head);
+        self.head = 0;
+        return self.buf;
+    }
+};
+
+fn maskSecretsTailIntoScan(out: []u8, text: []const u8, from: usize, gap_buf: ?[]MaskedGap) TailScan {
     var tail: TailKeeper = .{ .out = out };
+    var ring: TailGapRing = .{ .buf = gap_buf orelse &.{} };
     var spans: SecretSpans = .{ .text = text };
     var written: usize = 0;
+    var saw_span = false;
     while (spans.next()) |span| {
+        saw_span = true;
         if (span.prefix_end >= from) {
-            tail.write(text[@max(written, from)..span.prefix_end]);
+            const gap_start = @max(written, from);
+            if (span.prefix_end > gap_start) {
+                ring.push(.{ .masked = tail.total, .text = gap_start });
+                tail.write(text[gap_start..span.prefix_end]);
+            }
             tail.write(redaction_marker);
         }
         written = span.prefix_end + span.value_len;
     }
-    tail.write(text[@min(@max(written, from), text.len)..]);
-    return tail.finish();
+    const tail_start = @min(@max(written, from), text.len);
+    if (tail_start < text.len) {
+        ring.push(.{ .masked = tail.total, .text = tail_start });
+        tail.write(text[tail_start..]);
+    }
+    return .{ .masked = tail.finish(), .total = tail.total, .saw_span = saw_span, .gaps = ring.finish() };
 }
 
 /// Keeps the last `out.len` bytes written to it, in a ring.
@@ -1076,29 +1263,55 @@ const TailKeeper = struct {
 };
 
 /// What `maskSecretsIntoScan` wrote, how far its span search read in `text`,
-/// and whether what it wrote is all of what `maskSecrets` returns.
-const IntoScan = struct { masked: []const u8, searched_to: usize, whole: bool = false };
+/// whether what it wrote is all of what `maskSecrets` returns, whether it
+/// emitted at least one `redaction_marker`, and the unmasked gaps recorded.
+const IntoScan = struct { masked: []const u8, searched_to: usize, whole: bool = false, redacted: bool = false, gaps_len: usize = 0 };
 
 /// `maskSecretsInto`, which also reports how far the span search read. A test
 /// uses `searched_to` to pin the bound: the search never reads past the room
 /// left in `out` for a new secret.
 fn maskSecretsIntoScan(out: []u8, text: []const u8) IntoScan {
+    return maskSecretsIntoScanWithGaps(out, text, null);
+}
+
+fn maskSecretsIntoScanWithGaps(out: []u8, text: []const u8, gap_buf: ?[]MaskedGap) IntoScan {
     var spans: SecretSpans = .{ .text = text };
     var used: usize = 0;
     var written: usize = 0;
+    var redacted = false;
+    var gaps_len: usize = 0;
     while (out.len > used) {
         const limit = written + (out.len - used);
         const span = spans.nextBefore(limit) orelse {
+            if (written < text.len) {
+                if (gap_buf) |buf| {
+                    std.debug.assert(gaps_len < buf.len);
+                    if (gaps_len < buf.len) {
+                        buf[gaps_len] = .{ .masked = used, .text = written };
+                        gaps_len += 1;
+                    }
+                }
+            }
             const whole = copyPrefixInto(out, &used, text[written..]);
-            return .{ .masked = out[0..used], .searched_to = spans.at, .whole = whole };
+            return .{ .masked = out[0..used], .searched_to = spans.at, .whole = whole, .redacted = redacted, .gaps_len = gaps_len };
         };
+        if (span.prefix_end > written) {
+            if (gap_buf) |buf| {
+                std.debug.assert(gaps_len < buf.len);
+                if (gaps_len < buf.len) {
+                    buf[gaps_len] = .{ .masked = used, .text = written };
+                    gaps_len += 1;
+                }
+            }
+        }
         if (!copyPrefixInto(out, &used, text[written..span.prefix_end])) break;
         if (out.len - used < redaction_marker.len) break;
         @memcpy(out[used..][0..redaction_marker.len], redaction_marker);
         used += redaction_marker.len;
+        redacted = true;
         written = span.prefix_end + span.value_len;
     }
-    return .{ .masked = out[0..used], .searched_to = spans.at };
+    return .{ .masked = out[0..used], .searched_to = spans.at, .redacted = redacted, .gaps_len = gaps_len };
 }
 
 /// Copies as much of `bytes` as fits in `out` after `used`, and returns whether
@@ -1528,16 +1741,20 @@ pub fn maskSecretsAndPieces(arena: std.mem.Allocator, text: []const u8, values: 
         }
     }
     const masked = marks orelse return maskCutShortMarkers(arena, text);
-    var out: std.ArrayList(u8) = .empty;
+    var writer: CutShortWriter = .{ .orig = text };
     var index: usize = 0;
     while (index < text.len) {
         const is_masked = masked[index];
         var end = index + 1;
         while (end < text.len and masked[end] == is_masked) end += 1;
-        try out.appendSlice(arena, if (is_masked) redaction_marker else text[index..end]);
+        if (is_masked) {
+            try writer.appendRedaction(arena);
+        } else {
+            try writer.appendUnmasked(arena, index, end);
+        }
         index = end;
     }
-    return maskCutShortMarkers(arena, out.items);
+    return writer.out.items;
 }
 
 /// Marks in `marks`, which covers `text`, each secret span that masking finds
@@ -2296,7 +2513,7 @@ pub fn maskToolSecrets(arena: std.mem.Allocator, text: []const u8) std.mem.Alloc
     var spans: SecretSpans = .{ .text = text };
     var next_span = spans.next();
     var t: usize = 0;
-    var out: std.ArrayList(u8) = .empty;
+    var writer: CutShortWriter = .{ .orig = text };
     var written: usize = 0;
     while (true) {
         const span_range: ?MaskRange = if (next_span) |span| .{ .start = span.prefix_end, .end = span.prefix_end + span.value_len } else null;
@@ -2321,14 +2538,14 @@ pub fn maskToolSecrets(arena: std.mem.Allocator, text: []const u8) std.mem.Alloc
         if (range.start < written) range.start = written;
         if (range.end <= range.start) continue;
         const start = range.start;
-        try out.appendSlice(arena, text[written..start]);
-        try out.appendSlice(arena, redaction_marker);
-        if (range.closes_quote and !(range.end < text.len and text[range.end] == '\'')) try out.append(arena, '\'');
+        try writer.appendUnmasked(arena, written, start);
+        try writer.appendRedaction(arena);
+        if (range.closes_quote and !(range.end < text.len and text[range.end] == '\'')) try writer.out.append(arena, '\'');
         written = @max(range.end, start);
     }
-    if (out.items.len == 0) return maskCutShortMarkers(arena, text);
-    try out.appendSlice(arena, text[written..]);
-    return maskCutShortMarkers(arena, out.items);
+    if (writer.out.items.len == 0) return maskCutShortMarkers(arena, text);
+    try writer.appendUnmasked(arena, written, text.len);
+    return writer.out.items;
 }
 
 /// Writes `[redacted]` to `out` for `text[from..to]`, and after it one `'`
@@ -3029,13 +3246,47 @@ const max_cut_short_secret_len = 512;
 /// shortened unmasked. Returns `text` when nothing is masked; otherwise the
 /// result is allocated in `arena`.
 pub fn maskSecretsCutShort(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
-    return maskCutShortMarkers(arena, try maskSecrets(arena, text));
+    return maskSecretsCutShortWith(arena, text, null);
 }
 
 /// `maskSecretsCutShort`, and each whole secret value it masks is put in
 /// `values`, for `maskSecretPieces` to find the pieces a wrap leaves of them.
 fn maskSecretsCutShortCollect(arena: std.mem.Allocator, text: []const u8, values: *SecretValues) std.mem.Allocator.Error![]const u8 {
-    return maskCutShortMarkers(arena, try maskSecretsWith(arena, text, values));
+    return maskSecretsCutShortWith(arena, text, values);
+}
+
+fn maskSecretsCutShortWith(arena: std.mem.Allocator, text: []const u8, values: ?*SecretValues) std.mem.Allocator.Error![]const u8 {
+    var spans: SecretSpans = .{ .text = text };
+    var writer: CutShortWriter = .{ .orig = text };
+    var written: usize = 0;
+    var modified = false;
+    while (spans.next()) |span| {
+        modified = true;
+        if (values) |collected| try collected.putSpan(arena, text, span);
+        try writer.appendUnmasked(arena, written, span.prefix_end);
+        try writer.appendRedaction(arena);
+        debug_trace.logf("core", "secret redacted kind={s} bytes={d}", .{ span.kind, span.value_len });
+        written = span.prefix_end + span.value_len;
+    }
+    if (!modified) return maskCutShortMarkers(arena, text);
+    try writer.appendUnmasked(arena, written, text.len);
+    return writer.out.items;
+}
+
+/// Next cut marker (`...` or UTF-8 `…`, `E2 80 A6`) in `text[from..]`, or null.
+fn findCutMarkerPos(text: []const u8, from: usize) ?usize {
+    var pos = from;
+    while (pos + cut_marker_bytes <= text.len) {
+        const hit = std.mem.findAnyPos(u8, text, pos, &.{ '.', 0xe2 }) orelse return null;
+        if (hit + cut_marker_bytes > text.len) return null;
+        if (text[hit] == '.') {
+            if (text[hit + 1] == '.' and text[hit + 2] == '.') return hit;
+        } else {
+            if (text[hit + 1] == 0x80 and text[hit + 2] == 0xa6) return hit;
+        }
+        pos = hit + 1;
+    }
+    return null;
 }
 
 /// The cut-marker pass of `maskSecretsCutShort`, over text that `maskSecrets`
@@ -3065,6 +3316,77 @@ const cut_marker_bytes = 3;
 /// can end: `CutShortSpans` looks no further back than this from a marker.
 const cut_short_reach_bytes = max_cut_short_secret_len + cut_marker_bytes;
 
+/// Starting byte offsets of one non-empty unmasked slice from the original
+/// text inside a masked buffer (or masked stream for `TailGapRing`).
+const MaskedGap = struct { masked: usize, text: usize };
+
+/// Streams unmasked slices from `orig` and `[redacted]` markers into `out`,
+/// masking cut-short secrets inline as each cut marker (`...` / `…`) arrives.
+/// Every cut marker lies inside one unmasked slice, and neither `]` nor `'` is
+/// in `inSecretRun`, so a cut-short token run stays inside the current slice
+/// where `orig` offsets map in O(1) without a gap array, a second output
+/// buffer, or replaying `SecretSpans`.
+const CutShortWriter = struct {
+    orig: []const u8,
+    out: std.ArrayList(u8) = .empty,
+    last_marker_end: usize = 0,
+
+    fn appendUnmasked(self: *CutShortWriter, arena: std.mem.Allocator, orig_start: usize, orig_end: usize) std.mem.Allocator.Error!void {
+        if (orig_start >= orig_end) return;
+        const slice = self.orig[orig_start..orig_end];
+        var copied: usize = 0;
+        while (findCutMarkerPos(slice, copied)) |rel| {
+            const seg_orig_start = orig_start + copied;
+            const seg_masked_start = self.out.items.len;
+            try self.out.appendSlice(arena, slice[copied..rel]);
+            const marker = self.out.items.len;
+            const floor = @max(self.last_marker_end, marker -| max_cut_short_secret_len);
+            var orig_map: OrigMap = .{ .gap = .{ .masked = seg_masked_start, .text = seg_orig_start } };
+            if (cutShortSecretStart(self.out.items, self.orig, &orig_map, floor, marker)) |start| {
+                self.out.shrinkRetainingCapacity(start);
+                try self.out.appendSlice(arena, redaction_marker);
+            }
+            var marker_end = rel + cut_marker_bytes;
+            while (marker_end < slice.len and slice[marker_end] == '.') marker_end += 1;
+            try self.out.appendSlice(arena, slice[rel..marker_end]);
+            self.last_marker_end = self.out.items.len;
+            copied = marker_end;
+        }
+        try self.out.appendSlice(arena, slice[copied..]);
+    }
+
+    fn appendRedaction(self: *CutShortWriter, arena: std.mem.Allocator) std.mem.Allocator.Error!void {
+        try self.out.appendSlice(arena, redaction_marker);
+    }
+};
+
+/// Maps monotonically non-decreasing byte positions in the masked slice
+/// scanned by `CutShortSpans` back to the original unmasked text so
+/// `startsToken` still sees terminal escape sequences split or trimmed away by
+/// an earlier pass and never treats a half-trimmed UTF-8 sequence as C1 CSI.
+const OrigMap = union(enum) {
+    offset: usize,
+    gap: MaskedGap,
+    gaps: struct { items: []const MaskedGap, at: usize = 0, stream_offset: usize = 0 },
+
+    fn origIndex(self: *OrigMap, masked_pos: usize) ?usize {
+        switch (self.*) {
+            .offset => |base| return base +| masked_pos,
+            .gap => |g| {
+                if (masked_pos < g.masked) return null;
+                return g.text +| (masked_pos - g.masked);
+            },
+            .gaps => |*g| {
+                const stream_pos = g.stream_offset +| masked_pos;
+                if (g.items.len == 0 or g.items[g.at].masked > stream_pos) return null;
+                while (g.at + 1 < g.items.len and g.items[g.at + 1].masked <= stream_pos) : (g.at += 1) {}
+                const gap = g.items[g.at];
+                return gap.text +| (stream_pos - gap.masked);
+            },
+        }
+    }
+};
+
 /// `maskSecretsCutShort` for the crash handler and the task board: the start
 /// of what it returns for `text`, at most `len` bytes, in `out`. It allocates
 /// nothing, takes no lock, and logs nothing. A marker is written whole or not
@@ -3073,10 +3395,16 @@ const cut_short_reach_bytes = max_cut_short_secret_len + cut_marker_bytes;
 /// `cut_short_reach_bytes` bytes more, and of a start that it did not mask
 /// whole it writes only the bytes that it read that far past.
 pub fn maskSecretsCutShortInto(comptime len: usize, out: *[len]u8, text: []const u8) []const u8 {
-    var masked_buf: [len + cut_short_reach_bytes]u8 = undefined;
-    const scan = maskSecretsIntoScan(&masked_buf, text);
+    const masked_buf_len = len + cut_short_reach_bytes;
+    const max_gaps = masked_buf_len / (redaction_marker.len + 1) + 3;
+    var masked_buf: [masked_buf_len]u8 = undefined;
+    var gaps_buf: [max_gaps]MaskedGap = undefined;
+    const scan = maskSecretsIntoScanWithGaps(&masked_buf, text, &gaps_buf);
     const readable_end = if (scan.whole) scan.masked.len else scan.masked.len -| cut_short_reach_bytes;
-    var spans: CutShortSpans = .{ .text = scan.masked };
+    var spans: CutShortSpans = if (scan.redacted)
+        .{ .text = scan.masked, .orig = text, .orig_map = .{ .gaps = .{ .items = gaps_buf[0..scan.gaps_len] } } }
+    else
+        .{ .text = scan.masked };
     var used: usize = 0;
     var copied: usize = 0;
     while (spans.next()) |span| {
@@ -3100,11 +3428,21 @@ pub fn maskSecretsCutShortInto(comptime len: usize, out: *[len]u8, text: []const
 /// marker that ends one within `cut_short_reach_bytes` bytes of that start
 /// keeps only its `[redacted]`.
 pub fn maskSecretsCutShortTailInto(comptime len: usize, out: *[len]u8, text: []const u8, from: usize) []const u8 {
-    var masked_buf: [len + cut_short_reach_bytes]u8 = undefined;
-    const masked = maskSecretsTailInto(&masked_buf, text, from);
+    const masked_buf_len = len + cut_short_reach_bytes;
+    const max_gaps = masked_buf_len / (redaction_marker.len + 1) + 3;
+    var masked_buf: [masked_buf_len]u8 = undefined;
+    var gaps_buf: [max_gaps]MaskedGap = undefined;
+    const scan = maskSecretsTailIntoScan(&masked_buf, text, from, &gaps_buf);
+    const masked = scan.masked;
+    const drop = scan.total -| masked.len;
     const readable_start: usize = if (masked.len < masked_buf.len) 0 else cut_short_reach_bytes;
     var tail: TailKeeper = .{ .out = out };
-    var spans: CutShortSpans = .{ .text = masked };
+    var spans: CutShortSpans = if (scan.saw_span)
+        .{ .text = masked, .orig = text, .orig_map = .{ .gaps = .{ .items = scan.gaps, .stream_offset = drop } } }
+    else blk: {
+        const offset = @min(from, text.len) +| drop;
+        break :blk if (offset > 0) .{ .text = masked, .orig = text, .orig_map = .{ .offset = offset } } else .{ .text = masked };
+    };
     var copied = readable_start;
     while (spans.next()) |span| {
         if (span.end <= copied) continue;
@@ -3120,31 +3458,29 @@ pub fn maskSecretsCutShortTailInto(comptime len: usize, out: *[len]u8, text: []c
 /// each from the start of a secret that a cut marker cut short to the marker.
 const CutShortSpans = struct {
     text: []const u8,
+    orig: ?[]const u8 = null,
+    orig_map: OrigMap = .{ .offset = 0 },
     at: usize = 0,
     last_marker_end: usize = 0,
 
     fn next(self: *CutShortSpans) ?struct { start: usize, end: usize } {
         const text = self.text;
-        while (self.at < text.len) {
-            const marker = self.at;
-            if (!std.mem.startsWith(u8, text[marker..], "...") and !std.mem.startsWith(u8, text[marker..], "\u{2026}")) {
-                self.at += 1;
-                continue;
-            }
+        while (findCutMarkerPos(text, self.at)) |marker| {
             const floor = @max(self.last_marker_end, marker -| max_cut_short_secret_len);
-            const found = cutShortSecretStart(text, floor, marker);
+            const found = cutShortSecretStart(text, self.orig, &self.orig_map, floor, marker);
             self.at = marker + cut_marker_bytes;
             while (self.at < text.len and text[self.at] == '.') self.at += 1;
             self.last_marker_end = self.at;
             if (found) |start| return .{ .start = start, .end = marker };
         }
+        self.at = text.len;
         return null;
     }
 };
 
 /// Where a secret that a cut marker at `end` cut short starts, or null. It
 /// looks no further back than `floor`.
-fn cutShortSecretStart(text: []const u8, floor: usize, end: usize) ?usize {
+fn cutShortSecretStart(text: []const u8, orig: ?[]const u8, orig_map: *OrigMap, floor: usize, end: usize) ?usize {
     var word_start = end;
     while (word_start > floor and !std.ascii.isWhitespace(text[word_start - 1])) word_start -= 1;
     if (std.mem.findLast(u8, text[word_start..end], "://")) |relative| {
@@ -3157,12 +3493,29 @@ fn cutShortSecretStart(text: []const u8, floor: usize, end: usize) ?usize {
     if (run_start == end) return null;
     const bearer = "Bearer ";
     if (run_start >= floor + bearer.len and std.mem.eql(u8, text[run_start - bearer.len .. run_start], bearer)) return run_start;
+    // `]` ends `redaction_marker` and `'` closes a masked quote; neither is in
+    // `inSecretRun`, so `text[run_start..end]` stays verbatim inside one
+    // unmasked gap of `orig`.
+    comptime std.debug.assert(!inSecretRun(redaction_marker[redaction_marker.len - 1]) and !inSecretRun('\''));
+    var orig_base_resolved = false;
+    var orig_base: ?usize = null;
     var earliest: ?usize = null;
     for (token_prefixes) |prefix| {
         var search = run_start;
         while (std.mem.find(u8, text[search..end], prefix)) |relative| {
             const at = search + relative;
-            if (at == run_start or startsToken(text, at)) {
+            const is_start = if (at == run_start or !isTokenChar(text[at - 1]))
+                true
+            else if (orig) |orig_text| blk: {
+                if (!orig_base_resolved) {
+                    orig_base_resolved = true;
+                    orig_base = orig_map.origIndex(run_start);
+                }
+                const base = orig_base orelse break :blk startsToken(text, at);
+                const orig_at = base +| (at - run_start);
+                break :blk if (orig_at <= orig_text.len) startsToken(orig_text, orig_at) else startsToken(text, at);
+            } else startsToken(text, at);
+            if (is_start) {
                 if (earliest == null or at < earliest.?) earliest = at;
                 break;
             }
@@ -3328,41 +3681,9 @@ fn isNonPrintingCodepoint(codepoint: u21) bool {
         (codepoint >= 0xe0100 and codepoint <= 0xe01ef);
 }
 
-/// The format characters, general category Cf in Unicode 17.0's
-/// DerivedGeneralCategory.txt, such as the soft hyphen (U+00AD) and the
-/// Mongolian vowel separator (U+180E). Most draw nothing. Some, such as the
-/// right-to-left override, also turn text around.
-fn isFormatCodepoint(codepoint: u21) bool {
-    return switch (codepoint) {
-        0x00ad,
-        0x0600...0x0605,
-        0x061c,
-        0x06dd,
-        0x070f,
-        0x0890...0x0891,
-        0x08e2,
-        0x180e,
-        0x200b...0x200f,
-        0x202a...0x202e,
-        0x2060...0x2064,
-        0x2066...0x206f,
-        0xfeff,
-        0xfff9...0xfffb,
-        0x110bd,
-        0x110cd,
-        0x13430...0x1343f,
-        0x1bca0...0x1bca3,
-        0x1d173...0x1d17a,
-        0xe0001,
-        0xe0020...0xe007f,
-        => true,
-        else => false,
-    };
-}
-
 /// Whether `text` can be a link's address as fx writes it: UTF-8 with no
 /// control byte, no code point that `isNonPrintingCodepoint` names, and no
-/// format character (`isFormatCodepoint`), such as a right-to-left override,
+/// format character (`display_width.isFormatCodepoint`), such as a right-to-left override,
 /// a zero-width space, or a soft hyphen. The reader sees only a link's text,
 /// so no part of its address may turn around or hide. The markdown
 /// parser makes a link only of such an address, and a table keeps only such
@@ -3381,7 +3702,7 @@ pub fn isLinkAddressText(text: []const u8) bool {
         const sequence_len = std.unicode.utf8ByteSequenceLength(byte) catch return false;
         if (index + sequence_len > text.len) return false;
         const codepoint = display_width.decodeUtf8Sequence(text[index .. index + sequence_len]) catch return false;
-        if (isNonPrintingCodepoint(codepoint) or isFormatCodepoint(codepoint)) return false;
+        if (isNonPrintingCodepoint(codepoint) or display_width.isFormatCodepoint(codepoint)) return false;
         index += sequence_len;
     }
     return true;
@@ -3696,6 +4017,72 @@ pub fn hostHoldsKey(host: []const u8) bool {
     return hostLabelHoldsKey(host[start..]);
 }
 
+/// Whether `value` holds a credential token on its own, a cut-short secret, a
+/// case-insensitive `bearer` scheme followed by whitespace and a token, or a
+/// key-bearing segment starting at byte 0 or immediately after a common
+/// delimiter (`.`, `-`, `_`, `:`, `/`, `=`, `?`, `&`, `,`, or whitespace).
+/// Reuses `hasSecretTokenCutShort` and `hostHoldsKey` so token shapes live in
+/// one place (RULES A4, RULES S3).
+pub fn textHoldsDelimitedKey(value: []const u8) bool {
+    if (value.len == 0) return false;
+    if (hasSecretTokenCutShort(value)) return true;
+    if (hostHoldsKey(value)) return true;
+    for (value, 0..) |byte, at| {
+        if (at == 0 or !std.ascii.isAlphanumeric(value[at - 1])) {
+            const scheme_len: ?usize = if (std.ascii.startsWithIgnoreCase(value[at..], "bearer"))
+                "bearer".len
+            else if (std.ascii.startsWithIgnoreCase(value[at..], "basic"))
+                "basic".len
+            else
+                null;
+            if (scheme_len) |slen| {
+                var pos = at + slen;
+                const ws_start = pos;
+                while (pos < value.len and (value[pos] == ' ' or value[pos] == '\t' or value[pos] < 0x20 or value[pos] == 0x7f)) : (pos += 1) {}
+                if (pos > ws_start and pos < value.len) {
+                    var tok_len: usize = 0;
+                    while (pos + tok_len < value.len and !std.ascii.isWhitespace(value[pos + tok_len]) and value[pos + tok_len] >= 0x20 and value[pos + tok_len] != 0x7f) : (tok_len += 1) {}
+                    if (tok_len >= 1) return true;
+                }
+            }
+        }
+        if (at + 1 >= value.len) break;
+        const is_delim = switch (byte) {
+            '-', '_', ':', '/', '=', '?', '&', ',', ' ', '\t', '\r', '\n' => true,
+            else => false,
+        };
+        if (!is_delim) continue;
+        const slice = value[at + 1 .. @min(at + 1 + 256, value.len)];
+        if (hostHoldsKey(slice)) return true;
+    }
+    return false;
+}
+
+fn copyRedacted(out: []u8) []const u8 {
+    const kept = utf8PrefixByBytes("[redacted]", out.len);
+    @memcpy(out[0..kept.len], kept);
+    return out[0..kept.len];
+}
+
+/// Sanitizes an edge/request ID header (such as `x-vercel-id`) for `/trace`
+/// using a strict printable-ASCII token allowlist (`[A-Za-z0-9:._-]`, at most
+/// 4096 bytes) and checking the full value for embedded secrets *before*
+/// truncating to `out.len` (RULES A4, RULES S3). Any whitespace, ASCII/C1 control
+/// byte, ANSI escape, non-ASCII byte (including `U+00A0` and `U+200B`),
+/// punctuation outside `:._-`, or secret-shaped value fails closed to
+/// `[redacted]`.
+pub fn sanitizeHeaderForTrace(out: []u8, value: []const u8) []const u8 {
+    if (value.len > 4096) return copyRedacted(out);
+    for (value) |byte| {
+        const allowed = std.ascii.isAlphanumeric(byte) or byte == ':' or byte == '.' or byte == '_' or byte == '-';
+        if (!allowed) return copyRedacted(out);
+    }
+    if (textHoldsDelimitedKey(value)) return copyRedacted(out);
+    const len = @min(value.len, out.len);
+    @memcpy(out[0..len], value[0..len]);
+    return out[0..len];
+}
+
 /// The host of the authority that starts at `start`, right after a `//`, when
 /// it holds a key (`hostHoldsKey`): a URL's own, one nested in a URL, or a
 /// path's `//` authority. The rules for keys read none right after a `.`,
@@ -3798,7 +4185,7 @@ pub fn hasSecretTokenCutShort(text: []const u8) bool {
 /// own, with no key in front: an AWS access key ID, an API key with a known
 /// prefix, a Slack, GitHub, Vercel, or Google token, or a `Bearer ` token. It uses the
 /// matchers and prefix lists that `findSecretSpan` uses, so the token shapes
-/// live in one place (R1.8).
+/// live in one place (RULES A4).
 fn hasSecretToken(text: []const u8) bool {
     for (0..text.len) |start| {
         if (matchesAwsAccessKey(text, start) != null) return true;
@@ -3836,7 +4223,7 @@ const TokenShape = struct {
 };
 
 /// Every key and token `matchesInlineKey` finds by its start, the one list of
-/// them (R1.8). Each rule keeps ordinary words that share the start unmasked.
+/// them (RULES A4). Each rule keeps ordinary words that share the start unmasked.
 const inline_token_shapes = [_]TokenShape{
     .{ .prefix = "sk-", .body = .undotted, .min_bytes = 16 },
     .{ .prefix = "sk_live_", .body = .undotted, .min_bytes = 16 },
@@ -3853,6 +4240,10 @@ const inline_token_shapes = [_]TokenShape{
     // `vca_` and `ya29.` start the access tokens of fx's sign-ins with Vercel
     // and Google.
     .{ .prefix = "vca_", .body = .random, .min_bytes = 16 },
+    // Vercel personal access, refresh, and integration tokens (`vcp_`, `vcr_`, `vci_`).
+    .{ .prefix = "vcp_", .body = .random, .min_bytes = 16 },
+    .{ .prefix = "vcr_", .body = .random, .min_bytes = 16 },
+    .{ .prefix = "vci_", .body = .random, .min_bytes = 16 },
     // Google API keys: `AIza` and 35 bytes, or fewer when a provider quotes
     // part of one. A longer run is masked whole, since a key that more token
     // bytes follow is still a key.
@@ -5455,7 +5846,7 @@ fn beforeQuoteEscape(text: []const u8, start: usize, end: usize) usize {
 }
 
 /// Whether `key`, the name before an `=`, names a secret value: the one key
-/// rule that `maskSecrets` and `url_reader` share (R1.8). Compared in any
+/// rule that `maskSecrets` and `url_reader` share (RULES A4). Compared in any
 /// case: the key is one of `secret_key_names`, or holds one of
 /// `secret_key_parts`.
 pub fn isSecretKey(key: []const u8) bool {
@@ -5997,7 +6388,7 @@ test "maskSecrets masks a whole key of every shape that more token bytes follow"
     const arena = arena_state.allocator();
     const keys = [_][]const u8{
         "vck_" ++ repeat("Fk0", 18) ++ "ab",
-        "vca_WE6v05tg7Z5jXlNPAK_XEPcHzfjsqrpsQE-BdrxHCH92lITZzOK8pMcG",
+        "vca_" ++ repeat("Fk0_Fk1-", 7),
         "AIzaSyD-fake0fake1fake2fake3fake4fake56",
         "ya29.a0AfB_fakeAccessToken0123456789abcdefghijklmnop",
         "1//0gFakeRefreshToken0123456789-abcdefghijklmnopqrstuvwxyz",
@@ -6037,7 +6428,7 @@ test "maskSecrets masks Vercel and Google tokens in their real formats, and keep
         // A Vercel token is its start and 56 letters and digits; some
         // scanners also let its body hold `_` and `-`.
         .{ .input = "key vck_" ++ repeat("Ab3", 18) ++ "Xy ok", .masked = "key [redacted] ok" },
-        .{ .input = "key vca_WE6v05tg7Z5jXlNPAK_XEPcHzfjsqrpsQE-BdrxHCH92lITZzOK8pMcG ok", .masked = "key [redacted] ok" },
+        .{ .input = "key vca_" ++ repeat("Fk0_Fk1-", 7) ++ " ok", .masked = "key [redacted] ok" },
         // A Google API key is `AIza` and 35 bytes.
         .{ .input = "load AIzaSyD-fake0fake1fake2fake3fake4fake56 now", .masked = "load [redacted] now" },
         // A shorter run with a capital or a digit is part of a key, as a
@@ -6215,6 +6606,46 @@ test "hostHoldsKey finds a key in any label of a host, in any case, and leaves n
     try std.testing.expect(!hostHoldsKey(many.items));
 }
 
+test "textHoldsDelimitedKey catches secrets after hyphens, underscores, and colons while preserving clean IDs" {
+    for ([_][]const u8{
+        "prefix-AKIAIOSFODNN7EXAMPLE.invalid",
+        "cle1::12345-vck_SecretToken0123456789abcdef",
+        "cle1::12345_vck_SecretToken0123456789abcdef",
+        "cle1::12345.vck_SecretToken0123456789abcdef",
+        "cle1::" ++ repeat("a", 38) ++ "::AKIAIOSFODNN7EXAMPLE",
+        "cle1::" ++ repeat("a", 44) ++ "::vck_SecretToken0123456789abcdef",
+        "cle1::" ++ repeat("a", 38) ++ "::ghp_" ++ repeat("A", 36),
+        "cle1::Bearer " ++ repeat("t", 32),
+        "cle1::bearer " ++ repeat("t", 32),
+        "cle1::BEARER  " ++ repeat("t", 32),
+        "cle1::BeArEr\t" ++ repeat("t", 32),
+        "cle1::Bearer short",
+        "cle1::Basic dXNlcjpwYXNzMTIzNDU2Nzg5MA==",
+        "cle1::vcp_SecretToken0123456789abcdef",
+        "cle1::vcr_SecretToken0123456789abcdef",
+        "cle1::vci_SecretToken0123456789abcdef",
+        "prefix-sk-proj-abcdefghijklmnopqrstuvwxyz0123456789.invalid",
+    }) |sample| {
+        if (!textHoldsDelimitedKey(sample)) {
+            std.debug.print("expected secret: {s}\n", .{sample});
+            return error.TestUnexpectedResult;
+        }
+    }
+    for ([_][]const u8{
+        "",
+        "127.0.0.1",
+        "ai-gateway.vercel.sh",
+        "sk-docs.example.com",
+        "iad1::cle1::abcde-1234567890-abcdef012345",
+        "cle1::badid",
+    }) |clean| {
+        if (textHoldsDelimitedKey(clean)) {
+            std.debug.print("expected clean: {s}\n", .{clean});
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
 test "maskSecretsCutShortInto writes a start and maskSecretsCutShortTailInto an end of what maskSecretsCutShort returns" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -6272,8 +6703,11 @@ const max_planted_escape_run = 8;
 /// token's shape, length, and bytes, as `fuzzMaskSecrets` reads them, what is
 /// planted (`PlantedSecret`), an assignment's name, where a cut marker ends a
 /// cut token, the length of the text before the escape, and the rest as the
-/// text around it. A line break stands before the escape, so the text before
-/// it cannot make the escape part of an assignment's value. A whole token is
+/// text around it. A line break stands before the escape to separate it from
+/// single-line assignments; multi-line spans (`quotedValueEnd`,
+/// `shellEscapeEnd`, `escapedQuoteAt`, `memberValueSpan`) may still reach into
+/// the escape, and the cut-short pass checks `startsToken` against the original text so a
+/// split escape still exposes a cut token after it. A whole token is
 /// masked whole, and `hasSecretToken` finds it after its escape; a cut token
 /// is the end of the text, and `maskSecretsCutShort` leaves no byte of it,
 /// nor do its fixed-buffer versions (`expectCutShortIntoWithin`); an
@@ -6358,6 +6792,102 @@ test "maskSecretsCutShort masks a whole or cut token right after a fuzzed termin
 
 test "every saved input of the mask_after_escape fuzz target starts with the length of the bytes it holds, within its buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").mask_after_escape, mask_input_capacity);
+}
+
+test "cut-short masking inspects original text when an earlier span splits or trims an escape sequence" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Split-escape cases (spelled CSI, raw CSI, quote-free line continuation,
+    // bare/escaped quotes, same-line, and 2-byte ESC) must all mask the cut token.
+    const split_cases = [_]struct { text: []const u8, want: []const u8 }{
+        .{ .text = "TOKEN=\"a\"'b\n\\x1b['&Vsk_live_H...", .want = "TOKEN=\"[redacted]&V[redacted]..." },
+        .{ .text = "TOKEN=\"a\"'b\n\x1b['&Vsk_live_H...", .want = "TOKEN=\"[redacted]&V[redacted]..." },
+        .{ .text = "mysql -pa\\\n\x1b[1;msk_live_H...", .want = "mysql -p[redacted];m[redacted]..." },
+        .{ .text = "password: 'a\n\x1b['Vsk_live_H...", .want = "password: '[redacted]'V[redacted]..." },
+        .{ .text = "TOKEN=\"a\x1b\"Vsk_live_H...", .want = "TOKEN=\"[redacted]\"V[redacted]..." },
+        .{ .text = "TOKEN=\\\"a\n\x1b[\"&Vsk_live_H...", .want = "TOKEN=\\\"[redacted]\"&V[redacted]..." },
+        .{ .text = "TOKEN=\"a\"'b\n\x1b'&0sk_live_H...", .want = "TOKEN=\"[redacted]&0[redacted]..." },
+        .{ .text = "{\"password\":\"x\n\x1b[1\"&Vsk_live_H...", .want = "{\"password\":\"[redacted]\"&V[redacted]..." },
+        // Same shape as saved corpus file mask_after_escape-ab9a1452cd6c.
+        .{ .text = "fake0token1body2b=\"C\"'JF\n\\x1b[93;2#',&//Vsk_live_H...", .want = "fake0token1body2b=\"[redacted]&//V[redacted]..." },
+    };
+    for (split_cases) |case| {
+        try std.testing.expectEqualStrings(case.want, try maskSecretsCutShort(arena, case.text));
+        var collected: SecretValues = .{};
+        try std.testing.expectEqualStrings(case.want, try maskSecretsCutShortCollect(arena, case.text, &collected));
+        try std.testing.expectEqualStrings(case.want, try maskToolSecrets(arena, case.text));
+        var budget: usize = 1024;
+        try std.testing.expectEqualStrings(case.want, try maskSecretsAndPieces(arena, case.text, &.{}, &budget, null));
+        try expectCutShortIntoWithin(arena, case.text);
+        var full_buf: [128]u8 = undefined;
+        try std.testing.expectEqualStrings(case.want, maskSecretsCutShortInto(full_buf.len, &full_buf, case.text));
+        try std.testing.expectEqualStrings(case.want, maskSecretsCutShortTailInto(full_buf.len, &full_buf, case.text, 0));
+    }
+
+    // `maskSecretsCutShortInto` prefix parity across tiny buffer sizes cutting across the gap/marker.
+    const small_text = "TOKEN=\"a\"'b\n\x1b['&Vsk_live_H...";
+    const small_want = "TOKEN=\"[redacted]&V[redacted]...";
+    inline for (.{ 0, 1, 7, 16, 17, 18, 19, 20, 29, 32 }) |n| {
+        var buf: [n]u8 = undefined;
+        try std.testing.expect(std.mem.startsWith(u8, small_want, maskSecretsCutShortInto(n, &buf, small_text)));
+    }
+
+    // `maskSecretsCutShortTailInto` with `from > 0` right after a skipped split-escape span,
+    // and with a long CSI sequence or split UTF-8 `ś` (C5 9B) trimmed at the ring edge.
+    const tail_from_amp = std.mem.findScalar(u8, small_text, '&').?;
+    var tail_buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("&V[redacted]...", maskSecretsCutShortTailInto(tail_buf.len, &tail_buf, small_text, tail_from_amp));
+
+    // `maskSecretsCutShortTailInto` with `from > 0` and no `SecretSpan` (`OrigMap.offset` path).
+    try std.testing.expectEqualStrings("m[redacted]...", maskSecretsCutShortTailInto(tail_buf.len, &tail_buf, "\x1b[1;msk_live_H...", 4));
+
+    const long_csi = "\x1b[" ++ repeat("1", 600) ++ "msk_live_H...";
+    try expectCutShortIntoWithin(arena, long_csi);
+    try std.testing.expect(std.mem.endsWith(u8, maskSecretsCutShortTailInto(tail_buf.len, &tail_buf, long_csi, 0), "m[redacted]..."));
+
+    const split_utf8 = repeat("a", 50) ++ "\xc5\x9b" ++ repeat("1", 565) ++ "msk_live_H...";
+    const split_utf8_want = try maskSecretsCutShort(arena, split_utf8);
+    try std.testing.expect(std.mem.endsWith(u8, split_utf8_want, "msk_live_H..."));
+    try std.testing.expectEqualStrings(split_utf8_want[split_utf8_want.len - tail_buf.len ..], maskSecretsCutShortTailInto(tail_buf.len, &tail_buf, split_utf8, 0));
+
+    // `maskSecretsAndPieces` when a collected secret piece (`u001b`, len 5) slices `\\u001b[31m`.
+    var piece_budget: usize = 1024;
+    const piece_masked = try maskSecretsAndPieces(arena, "\\u001b[31msk_live_H...", &.{"secret_u001b"}, &piece_budget, null);
+    try std.testing.expectEqualStrings("\\[redacted][31m[redacted]...", piece_masked);
+
+    // JSON-mode-inert assignments stay at returned_end=0 until `BAD`, then fall back to plain
+    // text and expand past `masked_buf.len` so `searched_to < bad_pos`; `SecretGapCursor` must
+    // replay with `search_cap = masked_buf.len` (not `searched_to`) to stay synced.
+    const json_fallback = "{\"TOKEN=\":\"1\",\"\\u001b[\":\"1\",\"1\":\"Vsk_live_H...\"," ++ repeat("\"TOKEN=\":\"1\",", 28) ++ "\"1\":\"1\"} BAD";
+    var probe_buf: [cut_short_into_fuzz_bytes + cut_short_reach_bytes]u8 = undefined;
+    const probe_scan = maskSecretsIntoScan(&probe_buf, json_fallback);
+    try std.testing.expect(probe_scan.redacted);
+    try std.testing.expect(probe_scan.searched_to < std.mem.find(u8, json_fallback, "BAD").?);
+    try expectCutShortIntoWithin(arena, json_fallback);
+    var json_out: [cut_short_into_fuzz_bytes]u8 = undefined;
+    try std.testing.expect(std.mem.find(u8, maskSecretsCutShortInto(json_out.len, &json_out, json_fallback), "V[redacted]...") != null);
+
+    // Cross-gap URL credentials, JSON structure, trailing undotted suffix, and non-cut escapes stay unchanged.
+    try std.testing.expectEqualStrings("https://[redacted]...", try maskSecretsCutShort(arena, "https://user:sk-proj-0123456789abcdef+suffix..."));
+    try std.testing.expectEqualStrings("https://[redacted]...", try maskSecretsCutShort(arena, "https://u:TOKEN=\"x\"p..."));
+    try std.testing.expectEqualStrings("{\"password\":\"[redacted]\",\"note\":\"wait...\"}", try maskSecretsCutShort(arena, "{\"password\":\"https://u:p\",\"note\":\"wait...\"}"));
+    try std.testing.expectEqualStrings("[redacted].more...", try maskSecretsCutShort(arena, "sk-0123456789abcdef.more..."));
+    try std.testing.expectEqualStrings("TOKEN=\"[redacted]\" echo hi", try maskSecretsCutShort(arena, "TOKEN=\"a\x1b[\" echo hi"));
+
+    // Unchanged inputs preserve pointer identity (`durableIdentifier`), and many short secrets
+    // plus `...` still fit inside `live_metrics.zig`'s 6,144-byte stack `FixedBufferAllocator`.
+    for ([_][]const u8{ "plain identifier", "plain... identifier" }) |plain| {
+        const same = try maskSecretsCutShort(arena, plain);
+        try std.testing.expectEqual(plain.ptr, same.ptr);
+    }
+    var tight_storage: [6 * 1024]u8 = undefined;
+    var tight_fba: std.heap.FixedBufferAllocator = .init(&tight_storage);
+    const many = repeat("TOKEN=1 ", 127) ++ "...";
+    const many_masked = try maskSecretsCutShort(tight_fba.allocator(), many);
+    try std.testing.expect(std.mem.endsWith(u8, many_masked, "[redacted] ..."));
+    try std.testing.expect(tight_fba.end_index < tight_storage.len);
 }
 
 test "maskSecrets masks the keys of fx's own providers, whole or cut short" {

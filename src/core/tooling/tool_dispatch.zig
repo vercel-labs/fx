@@ -15,7 +15,6 @@ const file_mutation_contract = @import("file_mutation_contract.zig");
 const io_mod = @import("../shared/io.zig");
 const message = @import("../shared/message.zig");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
-const mod_registry = @import("../mods/registry.zig");
 const permission_gate = @import("../permissions/permission_gate.zig");
 const change_tracker = @import("../workspace/change_tracker.zig");
 const read_tracker_mod = @import("../workspace/read_tracker.zig");
@@ -66,10 +65,12 @@ const default_ignored_list_entries = [_][]const u8{
     "dist",
     "build",
     "coverage",
+    "target",
 };
 pub const default_max_list_entries: usize = 100;
 const default_max_read_file_bytes: usize = 50 * 1024;
-pub const default_max_read_file_lines: usize = 400;
+pub const default_read_file_lines: usize = 400;
+pub const default_max_read_file_lines: usize = 1000;
 pub const default_max_read_file_line_len: usize = 2000;
 
 pub const web_search_unavailable_message = "web_search is unavailable: no local runtime with a configured Gateway transport policy is installed";
@@ -245,7 +246,7 @@ pub const DispatchError = std.json.ParseError(std.json.Scanner) || error{
     PathOutsideWorkspace,
     WorkspaceUnavailable,
     Cancelled,
-    /// The terminal hung up at an MCP question the call asked (R2.5). The turn ends.
+    /// The terminal hung up at an MCP question the call asked (RULES P2). The turn ends.
     TerminalHungUp,
 };
 
@@ -313,6 +314,9 @@ pub const DispatchContext = struct {
     /// (`WorkerRuntime.tool_yield_requested`). The shell tool then stops
     /// waiting and returns its command running; it never stops the command.
     tool_yield_flag: ?*const std.atomic.Value(bool) = null,
+    /// Set when a later ready call in the same assistant batch is still slated
+    /// to execute, so a short captured `run` yield keeps its requested duration.
+    has_trailing_ready_call: bool = false,
     output_chunk_lifecycle_id: ?core_types.ToolLifecycleId = null,
     output_chunk_ctx: ?*anyopaque = null,
     on_output_chunk: ?command_runner.CommandOutputCallback = null,
@@ -410,6 +414,7 @@ pub const DispatchContext = struct {
     result_commit_sink: ?*?result_commit.Token = null,
     display_output_sink: ?*?[]u8 = null,
     status_detail_sink: ?*?[]u8 = null,
+    yielded_for_steering_sink: ?*bool = null,
 };
 
 /// Function pointer used by ask_user_question to request live user answers.
@@ -669,7 +674,24 @@ pub const Tool = struct {
     irreversible_fn: IrreversibleFn,
 };
 
-pub const Registry = mod_registry.ToolRegistry(Tool);
+/// Registry for tool-like capabilities keyed by stable public name.
+fn ToolRegistry(comptime Entry: type) type {
+    return struct {
+        const Self = @This();
+
+        tools: []const Entry = &.{},
+
+        /// Looks up a tool by name. Duplicate registry names are a programmer bug.
+        pub fn lookup(self: Self, name: []const u8) ?*const Entry {
+            for (self.tools) |*tool| {
+                if (std.mem.eql(u8, tool.name, name)) return tool;
+            }
+            return null;
+        }
+    };
+}
+
+pub const Registry = ToolRegistry(Tool);
 
 /// Returns the registered name of the visible shell tool, if one is present.
 fn registeredShellToolName(registry: Registry) ?[]const u8 {
@@ -719,25 +741,32 @@ pub const OfferedTools = struct {
     dynamic: []const []const u8 = &.{},
 };
 
+fn isShellAlias(name: []const u8) bool {
+    return std.mem.eql(u8, name, "bash") or
+        std.mem.eql(u8, name, "interact") or
+        std.mem.eql(u8, name, "stop");
+}
+
 /// Formats the model-facing and plain display text for an unsupported tool
-/// call. A call to `bash` when no `bash` tool is registered and a visible
-/// shell tool exists adds a hint naming that shell tool. Otherwise the one
-/// offered tool closest to the name, if any, is suggested; fx never runs it.
+/// call. A call to `bash`, `interact`, or `stop` when no tool with that name
+/// is registered and a visible shell tool exists adds a hint naming that shell
+/// tool. Otherwise the one offered tool closest to the name, if any, is
+/// suggested; fx never runs it.
 pub fn unsupportedToolOutputTexts(
     alloc: Allocator,
     registry: Registry,
     offered: OfferedTools,
     name: []const u8,
 ) Allocator.Error!model_context_encoding.ModelAndDisplay {
-    const shell_name = if (std.mem.eql(u8, name, "bash") and registry.lookup("bash") == null)
+    const shell_name = if (isShellAlias(name) and registry.lookup(name) == null)
         registeredShellToolName(registry)
     else
         null;
     if (shell_name) |hint| {
         return model_context_encoding.formatModelAndDisplay(
             alloc,
-            "Unsupported tool: bash. Use {f} instead.",
-            .{model_context_encoding.scalar(hint)},
+            "Unsupported tool: {f}. Use {f} instead.",
+            .{ model_context_encoding.scalar(name), model_context_encoding.scalar(hint) },
         );
     }
     const texts = if (closestOfferedTool(offered, name)) |suggestion|
@@ -1377,6 +1406,14 @@ pub fn reportCommandResultJson(ctx: DispatchContext, json: []const u8) void {
 pub fn reportResultCommit(ctx: DispatchContext, token: result_commit.Token) void {
     const sink = ctx.result_commit_sink orelse return;
     sink.* = token;
+}
+
+/// Records that the tool returned early for queued steering (with
+/// `steering_notice` committed in its result), so later unexecuted calls in the
+/// same tool batch are deferred until the model reads the steering.
+pub fn reportYieldedForSteering(ctx: DispatchContext) void {
+    const sink = ctx.yielded_for_steering_sink orelse return;
+    sink.* = true;
 }
 
 pub fn reportContextNotice(ctx: DispatchContext, notice: []const u8) error{OutOfMemory}!void {
@@ -2081,7 +2118,7 @@ test "terminal tool capability facts follow the host support matrix" {
     }
 }
 
-test "unsupportedToolOutputTexts hints only bash using the visible shell tool name" {
+test "unsupportedToolOutputTexts hints bash using the visible shell tool name" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -2119,6 +2156,40 @@ test "unsupportedToolOutputTexts hints only bash using the visible shell tool na
     try std.testing.expectEqualStrings("Unsupported tool: mcp_fixture_nosuch", mcp.model);
     try std.testing.expectEqualStrings("fx can't find Fixture to nosuch.", mcp.display.?);
     try std.testing.expectEqualStrings("Unsupported tool: bash", no_shell);
+}
+
+test "unsupportedToolOutputTexts hints the visible shell tool for interact and stop aliases" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var shell_tool = mock_tool;
+    shell_tool.name = "shell";
+    shell_tool.executor_kind = .terminal;
+    var renamed_shell = mock_tool;
+    renamed_shell.name = "terminal";
+    renamed_shell.executor_kind = .run_command;
+    var hidden_shell = shell_tool;
+    hidden_shell.model_visible = false;
+    var interact_tool = mock_tool;
+    interact_tool.name = "interact";
+    var stop_tool = mock_tool;
+    stop_tool.name = "stop";
+
+    const with_shell = Registry{ .tools = &.{ mock_tool, shell_tool } };
+    const with_renamed_shell = Registry{ .tools = &.{renamed_shell} };
+    const without_shell = Registry{ .tools = &.{ mock_tool, hidden_shell } };
+    const with_actions = Registry{ .tools = &.{ shell_tool, interact_tool, stop_tool } };
+
+    for ([_][]const u8{ "interact", "stop" }) |alias| {
+        const expected_shell = try arena.print("Unsupported tool: {s}. Use shell instead.", .{alias});
+        const expected_renamed = try arena.print("Unsupported tool: {s}. Use terminal instead.", .{alias});
+        const expected_plain = try arena.print("Unsupported tool: {s}", .{alias});
+        try std.testing.expectEqualStrings(expected_shell, (try unsupportedToolOutputTexts(arena, with_shell, .{}, alias)).model);
+        try std.testing.expectEqualStrings(expected_renamed, (try unsupportedToolOutputTexts(arena, with_renamed_shell, .{}, alias)).model);
+        try std.testing.expectEqualStrings(expected_plain, (try unsupportedToolOutputTexts(arena, without_shell, .{}, alias)).model);
+        try std.testing.expectEqualStrings(expected_plain, (try unsupportedToolOutputTexts(arena, with_actions, .{}, alias)).model);
+    }
 }
 
 test "an unknown tool name gets the one offered tool closest to it" {
@@ -2223,4 +2294,19 @@ test "dispatchToolCall and dispatchAuthorizedToolCall encode control bytes in un
     });
     defer plain_authorized.deinit(alloc);
     try std.testing.expectEqualStrings("unknown tool: plain_missing_tool", plain_authorized.body);
+}
+
+test "ToolRegistry lookup returns hit and miss" {
+    const TestTool = struct {
+        name: []const u8,
+    };
+    const tools = [_]TestTool{
+        .{ .name = "read_file" },
+        .{ .name = "run_command" },
+    };
+    const registry = ToolRegistry(TestTool){ .tools = tools[0..] };
+
+    const found = registry.lookup("run_command") orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings("run_command", found.name);
+    try std.testing.expect(registry.lookup("missing") == null);
 }

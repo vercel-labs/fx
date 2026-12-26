@@ -1,6 +1,6 @@
 //! Pure refresh and token-response rules for Google DPoP-bound plan logins.
 //!
-//! No I/O, no clock, and no allocation (`RULES.md` R1.5). The caller takes the
+//! No I/O, no clock, and no allocation (`RULES.md` A2). The caller takes the
 //! cross-process lock, reads the saved login inside the lock, asks `decide`,
 //! and runs the plan (`tests/tla/gemini_auth/GeminiDpopRefresh.tla`).
 

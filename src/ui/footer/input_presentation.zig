@@ -812,7 +812,11 @@ pub fn addStatusNote(alloc: Allocator, row: *std.ArrayList(u8), ctx: RenderConte
     const used = display_width.visibleWidthIgnoringAnsi(row.items);
     const style = if (ctx.status_note_warns) ui_render.red_style else ui_render.dim_style;
     var note_buf: [max_status_line_len]u8 = undefined;
-    if (used + note_gap_columns + min_note_columns <= width_usize) {
+    const needed_side_columns = if (ctx.status_note_replaces_hint)
+        display_width.visibleWidth(ctx.status_note)
+    else
+        min_note_columns;
+    if (used + note_gap_columns + needed_side_columns <= width_usize) {
         const note = cutNote(ctx.status_note, width_usize - used - note_gap_columns, &note_buf);
         try row_text.appendAbsoluteColumn(alloc, row, @intCast(width_usize - display_width.visibleWidth(note) + 1));
         try row.appendSlice(alloc, style);
@@ -1907,7 +1911,7 @@ test "footer suppresses slash rows for streaming model-shaped input" {
 }
 
 // The hint row reads its left text only up to its columns to see whether it
-// fits, so a long hint costs a frame no more than a short one (R2.1).
+// fits, so a long hint costs a frame no more than a short one (RULES H3).
 test "the hint row reads its left text only up to the columns it has" {
     const alloc = std.testing.allocator;
     var reads: [2][2]usize = undefined;

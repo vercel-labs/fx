@@ -3,11 +3,13 @@ const experiment_build = @import("../../config/experiment_build.zig");
 const agent_frame = @import("../../shared/agent_frame.zig");
 const recovery_prompt = @import("../../shared/recovery_prompt.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
+const fmt_rt = @import("../../shared/fmt_rt.zig");
 const types = @import("../../shared/types.zig");
 const image_data = @import("../../images/image_data.zig");
 const tool_image_display = @import("../../images/tool_image_display.zig");
 const execution_memory_helpers = @import("../execution_memory.zig");
 const result_store = @import("../../session/result_store.zig");
+const session_runtime = @import("../../session/session.zig");
 const command_replay_store = @import("../../session/command_replay_store.zig");
 const session_child_store = @import("../../session/session_child_store.zig");
 const command_output_content = @import("../../tooling/command_output_content.zig");
@@ -28,6 +30,7 @@ const Allocator = std.mem.Allocator;
 
 comptime {
     std.debug.assert(command_replay_store.model_handle_notice_reserve_bytes < tool_result_limits.min_configured_tool_result_bytes);
+    std.debug.assert(result_store.saved_image_notice_reserve_bytes < tool_result_limits.min_configured_tool_result_bytes);
 }
 const ChatMessage = types.ChatMessage;
 const ToolCall = types.ToolCall;
@@ -921,6 +924,44 @@ pub fn buildInterruptedExecutionMemory(
     return buildExecutionMemory(alloc, filtered.items);
 }
 
+/// Whether `buildInterruptedExecutionMemory` already emitted the interrupted
+/// step's assistant message carrying `partial_assistant` into
+/// `execution.tool_steps` (because at least one sibling call in that step
+/// completed). When true, saving `partial_assistant` again on
+/// `HistoryTurn.interrupted.assistant` would duplicate that prose and split
+/// the resumed tool group.
+pub fn interruptedStepPersistedAssistant(
+    current_turn_messages: []const ChatMessage,
+    active_tool_call: ?ToolCall,
+    partial_assistant: ?[]const u8,
+) bool {
+    const text = partial_assistant orelse return false;
+    if (text.len == 0) return false;
+    const active = active_tool_call orelse return false;
+    var active_group_index: ?usize = null;
+    for (current_turn_messages, 0..) |message, index| {
+        for (message.tool_calls) |call| {
+            if (std.mem.eql(u8, call.id, active.id)) active_group_index = index;
+        }
+    }
+    const group_index = active_group_index orelse return false;
+    const item = current_turn_messages[group_index];
+    if (item.role != .assistant or item.tool_calls.len == 0) return false;
+    const content = item.content orelse return false;
+    if (!std.mem.eql(u8, content, text)) return false;
+
+    var result_end = group_index + 1;
+    while (result_end < current_turn_messages.len and
+        current_turn_messages[result_end].role == .tool) : (result_end += 1)
+    {}
+    const result_messages = current_turn_messages[group_index + 1 .. result_end];
+    for (item.tool_calls) |call| {
+        if (std.mem.eql(u8, call.id, active.id)) continue;
+        if (hasToolResultForCall(result_messages, call.id)) return true;
+    }
+    return false;
+}
+
 pub fn retainCancelledCommandReplay(
     arena: Allocator,
     result_memory: ?types.ToolResultMemory,
@@ -1125,14 +1166,18 @@ fn prepareExecutionOutputIn(
     execution: runtime_tool_contracts.ToolExecutionResult,
     capture: ?*command_replay_store.Capture,
 ) !result_store.PreparedResult {
+    // Match `retainToolImages`: only reserve when images are still inline and a
+    // `session_child_capability` exists to persist them (never `tool_result_dir`).
+    const reserve_saved_images = storage.session_child_capability != null and
+        if (execution.tool_result_memory) |memory| memory.tool_images.len > 0 and memory.tool_image_handle == null else false;
     var prepared = if (execution.model_content_kind != .complete_skill or execution.status != .success)
-        try prepareCapturedOutputIn(arena, storage, max_tool_result_bytes, tool_call, execution.model_output, capture)
+        try prepareCapturedOutputIn(arena, storage, max_tool_result_bytes, tool_call, execution.model_output, capture, reserve_saved_images)
     else blk: {
         if (capture != null) return error.InvalidSkillContentResult;
         const full = try text_utils.sanitizeModelText(arena, execution.model_output);
         defer if (full.ptr != execution.model_output.ptr) arena.free(full);
         if (full.len > max_tool_result_bytes) return error.SkillContentLimitExceeded;
-        var skill_prepared = try prepareCapturedOutputIn(arena, storage, max_tool_result_bytes, tool_call, full, null);
+        var skill_prepared = try prepareCapturedOutputIn(arena, storage, max_tool_result_bytes, tool_call, full, null, false);
         if (!std.mem.eql(u8, skill_prepared.model_output, full)) {
             const whole = try arena.dupe(u8, full);
             arena.free(skill_prepared.model_output);
@@ -1141,9 +1186,12 @@ fn prepareExecutionOutputIn(
         skill_prepared.memory.truncated = false;
         break :blk skill_prepared;
     };
-    if (execution.status == .success and std.mem.eql(u8, tool_call.name, types.user_question_tool_name)) {
+    if (execution.status == .success and
+        tool_call.executionProvenance() == .fx_local and
+        std.mem.eql(u8, tool_call.name, types.user_question_tool_name))
+    {
         const clean_answer = try tool_result_limits.prepareSanitizedOutput(arena, execution.model_output);
-        if (try types.isUserAnswer(arena, tool_call.name, .success, clean_answer)) {
+        if (try types.isUserAnswer(arena, tool_call.name, .fx_local, .success, clean_answer)) {
             prepared.memory.user_answer_text = clean_answer;
         } else {
             arena.free(clean_answer);
@@ -1187,7 +1235,7 @@ pub fn prepareCapturedToolModelOutput(
     raw_output: []const u8,
     capture: ?*command_replay_store.Capture,
 ) !result_store.PreparedResult {
-    return prepareCapturedOutputIn(arena, .of(config), max_tool_result_bytes, tool_call, raw_output, capture);
+    return prepareCapturedOutputIn(arena, .of(config), max_tool_result_bytes, tool_call, raw_output, capture, false);
 }
 
 fn prepareCapturedOutputIn(
@@ -1197,13 +1245,15 @@ fn prepareCapturedOutputIn(
     tool_call: ToolCall,
     raw_output: []const u8,
     capture: ?*command_replay_store.Capture,
+    reserve_saved_images: bool,
 ) !result_store.PreparedResult {
+    const saved_images_reserve: usize = if (reserve_saved_images) result_store.saved_image_notice_reserve_bytes else 0;
     if (std.mem.eql(u8, tool_call.name, "read_tool_result")) {
         const prepared = try tool_result_limits.prepareModelOutputWithTruncation(
             arena,
             tool_call.name,
             raw_output,
-            max_tool_result_bytes,
+            max_tool_result_bytes -| saved_images_reserve,
         );
         errdefer arena.free(prepared.model_output);
         var memory: types.ToolResultMemory = .{
@@ -1227,7 +1277,7 @@ fn prepareCapturedOutputIn(
             .memory = memory,
         };
     }
-    const effective_cap = tool_result_limits.effectiveInlineCapForTool(tool_call.name, max_tool_result_bytes);
+    const effective_cap = tool_result_limits.effectiveInlineCapForTool(tool_call.name, max_tool_result_bytes) -| saved_images_reserve;
     const required_command_replay = if (capture) |candidate|
         candidate.policy() == .required
     else
@@ -1293,6 +1343,7 @@ fn prepareCapturedOutputIn(
 /// reloading and re-parsing from disk on every remaining step of the turn, and
 /// `makePersistedToolResult` drops inline copies once the turn persists.
 pub fn retainToolImages(arena: Allocator, config: Config, max_tool_result_bytes: usize, call: ToolCall, prepared: *result_store.PreparedResult) !void {
+    _ = max_tool_result_bytes;
     const memory = &prepared.memory;
     if (memory.tool_images.len == 0 or memory.tool_image_handle != null) return;
     // A host whose terminal draws images shows them whether or not the
@@ -1309,13 +1360,60 @@ pub fn retainToolImages(arena: Allocator, config: Config, max_tool_result_bytes:
     };
     defer scratch.free(stored_handle);
     const handle = try arena.dupe(u8, stored_handle);
-    const notice = try arena.print("Saved images: {s}. Use read_tool_result with this handle to load them again.\n", .{handle});
-    const limit = max_tool_result_bytes -| notice.len;
-    const keep = @import("../../config/context_limits.zig").utf8PrefixLength(prepared.model_output, limit);
-    const model_output = try std.mem.concat(arena, u8, &.{ notice, prepared.model_output[0..keep] });
-    if (keep < prepared.model_output.len) memory.truncated = true;
+    // Keep `model_output` and `truncated` clean; `projectSavedImagesNotice`
+    // synthesizes the `Saved images:` line once at request projection time.
     memory.tool_image_handle = handle;
-    prepared.model_output = model_output;
+}
+
+fn hasSavedImagesNotice(content: []const u8, handle: []const u8) bool {
+    if (!std.mem.startsWith(u8, content, result_store.saved_images_prefix)) return false;
+    if (handle.len == 0) return true;
+    const rest = content[result_store.saved_images_prefix.len..];
+    return std.mem.startsWith(u8, rest, handle) and rest.len > handle.len and rest[handle.len] == '.';
+}
+
+fn savedImagesNoticeHandle(message: ChatMessage) ?[]const u8 {
+    if (message.role != .tool) return null;
+    const memory = message.tool_result_memory orelse return null;
+    const handle = memory.tool_image_handle orelse return null;
+    if (hasSavedImagesNotice(message.content orelse "", handle)) return null;
+    return handle;
+}
+
+fn applySavedImagesNotice(arena: Allocator, message: *ChatMessage) Allocator.Error!void {
+    const handle = savedImagesNoticeHandle(message.*) orelse return;
+    const notice = try result_store.formatSavedImagesNotice(arena, handle);
+    message.content = try std.mem.concat(arena, u8, &.{ notice, message.content orelse "" });
+}
+
+/// Prepends `Saved images:` once per tool message carrying `tool_image_handle`
+/// whose content does not already start with the exact `Saved images: <handle>.`
+/// prefix (or `Saved images: ` when `handle` is empty). Never re-slices against
+/// `max_tool_result_bytes` so live and resumed requests match across cap changes.
+pub noinline fn projectSavedImagesNotice(arena: Allocator, messages: []const ChatMessage) Allocator.Error![]const ChatMessage {
+    var projected: ?[]ChatMessage = null;
+    for (messages, 0..) |message, index| {
+        if (savedImagesNoticeHandle(message) == null) continue;
+        const out = projected orelse try arena.dupe(ChatMessage, messages);
+        projected = out;
+        try applySavedImagesNotice(arena, &out[index]);
+    }
+    return projected orelse messages;
+}
+
+/// Appends saved history as chat messages and injects `Saved images:` on each
+/// appended tool message carrying `tool_image_handle`, so compaction (`turnsFrom`,
+/// `T<n>` records, summaries, and `compactWithProvider`) preserves reload handles.
+pub noinline fn appendCompactionHistoryMessages(
+    alloc: Allocator,
+    messages: *std.ArrayList(ChatMessage),
+    history: []const types.HistoryTurn,
+) (Allocator.Error || error{InvalidReplayHandle})!void {
+    const start = messages.items.len;
+    try session_runtime.appendHistoryChatMessages(alloc, messages, history);
+    for (messages.items[start..]) |*message| {
+        try applySavedImagesNotice(alloc, message);
+    }
 }
 
 fn needsImageMaterialization(messages: []const ChatMessage) bool {
@@ -1350,15 +1448,31 @@ pub fn materializeToolImages(arena: Allocator, config: Config, max_tool_result_b
     return materialized;
 }
 
-fn requestToolImageFits(image: types.ToolImage, max_dimension: u32) bool {
+pub fn requestToolImageFits(image: types.ToolImage, max_dimension: u32) bool {
     const dimensions = image_data.encodedImageDimensions(image.data) orelse return false;
     return !dimensions.exceeds(max_dimension) and
         image.data.len <= image_data.max_encoded_image_bytes and
         image_data.supportedMediaType(image.mime_type);
 }
 
+pub noinline fn writeWithheldToolImageNotice(writer: *std.Io.Writer, image: types.ToolImage, max_dimension: u32) std.Io.Writer.Error!void {
+    const dimensions = image_data.encodedImageDimensions(image.data);
+    if (dimensions) |size| {
+        try fmt_rt.print(writer, "[Image not sent: {s} is {d}x{d} pixels; this request permits at most {d} per side and 5 MiB encoded per image. ", .{ image.mime_type, size.width, size.height, max_dimension });
+    } else if (image.source_ref != null and image.data.len == 0) {
+        try fmt_rt.print(writer, "[Image not sent: only a host source reference was supplied; this request permits at most {d} per side and 5 MiB encoded per image. ", .{max_dimension});
+    } else {
+        try writer.writeAll("[Image not sent: its dimensions could not be verified. ");
+    }
+    if (image.source_ref) |source_ref| {
+        try image_data.writeHostImageRecoveryNotice(writer, source_ref, max_dimension);
+    } else {
+        try writer.writeAll("If this tool result names a local file, use an available image tool to save a smaller copy, then read_file the copy. If no tool or path is available, ask the user; ask before installing software.]\n");
+    }
+}
+
 /// Builds a safe request view without changing the tool images saved in history.
-pub fn withholdRequestToolImages(arena: Allocator, messages: []const ChatMessage, max_dimension: u32, text_limit: usize) ![]const ChatMessage {
+fn withholdRequestToolImages(arena: Allocator, messages: []const ChatMessage, max_dimension: u32, text_limit: usize) ![]const ChatMessage {
     var projected: ?[]ChatMessage = null;
     for (messages, 0..) |message, index| {
         const memory = message.tool_result_memory orelse continue;
@@ -1373,21 +1487,11 @@ pub fn withholdRequestToolImages(arena: Allocator, messages: []const ChatMessage
                 kept.appendAssumeCapacity(image);
                 continue;
             }
-            const dimensions = image_data.encodedImageDimensions(image.data);
-            if (dimensions) |size| {
-                try notice.writer.print("[Image not sent: {s} is {d}x{d} pixels; this request permits at most {d} per side and 5 MiB encoded per image. ", .{ image.mime_type, size.width, size.height, max_dimension });
-            } else if (image.source_ref != null and image.data.len == 0) {
-                try notice.writer.print("[Image not sent: only a host source reference was supplied; this request permits at most {d} per side and 5 MiB encoded per image. ", .{max_dimension});
-            } else {
-                try notice.writer.writeAll("[Image not sent: its dimensions could not be verified. ");
-            }
-            if (image.source_ref) |source_ref| {
-                try image_data.writeHostImageRecoveryNotice(&notice.writer, source_ref, max_dimension);
-            } else {
-                try notice.writer.writeAll("If this tool result names a local file, use an available image tool to save a smaller copy, then read_file the copy. If no tool or path is available, ask the user; ask before installing software.]\n");
-            }
+            try writeWithheldToolImageNotice(&notice.writer, image, max_dimension);
         }
-        if (kept.items.len == memory.tool_images.len) continue;
+        const dropped = memory.tool_images.len - kept.items.len;
+        if (dropped == 0) continue;
+        debug_trace.logf("images", "event=tool_images_withheld reason=dimensions_exceed_limit count={d}", .{dropped});
         const output = projected orelse try arena.dupe(ChatMessage, messages);
         projected = output;
         output[index].tool_result_memory.?.tool_images = kept.items;
@@ -1396,7 +1500,7 @@ pub fn withholdRequestToolImages(arena: Allocator, messages: []const ChatMessage
     return projected orelse messages;
 }
 
-fn prependImageNotice(alloc: Allocator, notice: []const u8, content: []const u8, limit: usize) Allocator.Error![]u8 {
+pub fn prependImageNotice(alloc: Allocator, notice: []const u8, content: []const u8, limit: usize) Allocator.Error![]u8 {
     const utf8_prefix_length = @import("../../config/context_limits.zig").utf8PrefixLength;
     const notice_keep = utf8_prefix_length(notice, limit);
     const keep = utf8_prefix_length(content, limit -| notice.len);
@@ -1424,6 +1528,7 @@ fn testImageConfig(cancel: *std.atomic.Value(bool)) Config {
         .gateway_chat_url = "",
         .agent_step_limit = 1,
         .cancel_flag = cancel,
+        .recovery_retry_budget_ms = null,
     };
 }
 
@@ -1577,6 +1682,215 @@ test "retainToolImages keeps store scratch off the turn arena and leaves images 
     try std.testing.expect(failed_prepared.memory.tool_image_handle == null);
     try std.testing.expectEqual(@as(usize, 1), failed_prepared.memory.tool_images.len);
     try std.testing.expect(failed_turn.requested_bytes < encoded.len / 2);
+}
+
+test "retainToolImages leaves model_output clean and does not flip truncated" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    var capability = try session_child_store.SessionChildCapability.initLegacyRoute(alloc, root, .tool_results, .writable);
+    defer capability.deinit();
+    var cancel = std.atomic.Value(bool).init(false);
+    var config = testImageConfig(&cancel);
+    config.session_child_capability = &capability;
+    const images = [_]types.ToolImage{try testPngHeaderToolImage(arena, 10, 10)};
+    const body = try arena.alloc(u8, tool_result_limits.min_configured_tool_result_bytes);
+    @memset(body, 'a');
+    var prepared = result_store.PreparedResult{ .model_output = body, .memory = .{ .tool_images = &images } };
+    try retainToolImages(arena, config, tool_result_limits.min_configured_tool_result_bytes, toolCall("call_1", "read_file", "{}"), &prepared);
+    try std.testing.expect(prepared.memory.tool_image_handle != null);
+    try std.testing.expectEqualStrings(body, prepared.model_output);
+    try std.testing.expect(!prepared.memory.truncated);
+}
+
+test "Saved images reserve applies on capability only for read_tool_result and effective_cap and projection is idempotent" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    var capability = try session_child_store.SessionChildCapability.initLegacyRoute(alloc, root, .tool_results, .writable);
+    defer capability.deinit();
+    const images = [_]types.ToolImage{try testPngHeaderToolImage(arena, 10, 10)};
+    const cap = tool_result_limits.min_configured_tool_result_bytes; // 1024
+    const big = try arena.alloc(u8, cap * 3);
+    @memset(big, 'z');
+    const exec = runtime_tool_contracts.ToolExecutionResult{
+        .status = .success,
+        .model_output = big,
+        .tool_result_memory = .{ .tool_images = &images },
+    };
+
+    // With capability: both effective_cap and read_tool_result reserve 256 B, keeping </tool_result> intact.
+    const with_cap = try prepareExecutionOutputIn(arena, .{ .session_child_capability = &capability }, cap, toolCall("c1", "mcp_x_shot", "{}"), exec, null);
+    try std.testing.expect(with_cap.model_output.len <= cap - result_store.saved_image_notice_reserve_bytes);
+    try std.testing.expect(result_store.storedPreview(with_cap.model_output) != null);
+    try std.testing.expect(std.mem.find(u8, with_cap.model_output, "</tool_result_handle>") != null);
+    try std.testing.expect(std.mem.endsWith(u8, with_cap.model_output, "literal query."));
+    try std.testing.expect(with_cap.memory.preview.?.len <= result_store.summary_preview_bytes);
+    try std.testing.expect(std.mem.find(u8, with_cap.memory.preview.?, result_store.saved_images_prefix) == null);
+
+    const rtr_cap = try prepareExecutionOutputIn(arena, .{ .session_child_capability = &capability }, cap, toolCall("c2", "read_tool_result", "{}"), exec, null);
+    try std.testing.expect(rtr_cap.model_output.len <= cap - result_store.saved_image_notice_reserve_bytes);
+
+    // tool_result_dir-only skips reserve (retainToolImages requires session_child_capability).
+    const narrow = try arena.alloc(u8, cap - 100);
+    @memset(narrow, 'n');
+    const narrow_exec = runtime_tool_contracts.ToolExecutionResult{
+        .status = .success,
+        .model_output = narrow,
+        .tool_result_memory = .{ .tool_images = &images },
+    };
+    const dir_only = try prepareExecutionOutputIn(arena, .{ .tool_result_dir = root }, cap, toolCall("c3", "read_file", "{}"), narrow_exec, null);
+    try std.testing.expect(!dir_only.memory.truncated);
+    try std.testing.expectEqualStrings(narrow, dir_only.model_output);
+    const cap_narrow = try prepareExecutionOutputIn(arena, .{ .session_child_capability = &capability }, cap, toolCall("c4", "read_file", "{}"), narrow_exec, null);
+    try std.testing.expect(cap_narrow.memory.truncated);
+
+    // projectSavedImagesNotice is idempotent, handles empty content, skips user role, never re-slices.
+    const long_content = try arena.alloc(u8, 2000);
+    @memset(long_content, 'q');
+    const msgs = [_]ChatMessage{
+        .{ .role = .user, .content = "hi" },
+        .{ .role = .tool, .content = long_content, .tool_result_memory = .{ .tool_image_handle = "image-result-abc.txt" } },
+        .{ .role = .tool, .content = null, .tool_result_memory = .{ .tool_image_handle = "image-result-empty.txt" } },
+    };
+    const once = try projectSavedImagesNotice(arena, &msgs);
+    try std.testing.expect(std.mem.startsWith(u8, once[1].content.?, "Saved images: image-result-abc.txt."));
+    try std.testing.expect(std.mem.endsWith(u8, once[1].content.?, long_content));
+    try std.testing.expect(std.mem.startsWith(u8, once[2].content.?, "Saved images: image-result-empty.txt."));
+    const twice = try projectSavedImagesNotice(arena, once);
+    try std.testing.expectEqual(once.ptr, twice.ptr);
+
+    // Prefix-only spoof ("Saved images: fake", prefix+suffix without '.', or handle later in body)
+    // still gets the real notice prepended; empty handle skips on prefix alone.
+    const spoofs = [_]ChatMessage{
+        .{ .role = .tool, .content = "Saved images: fake", .tool_result_memory = .{ .tool_image_handle = "image-result-abc.txt" } },
+        .{ .role = .tool, .content = "Saved images: image-result-abc.txt2", .tool_result_memory = .{ .tool_image_handle = "image-result-abc.txt" } },
+        .{ .role = .tool, .content = "Saved images: fake\nimage-result-abc.txt", .tool_result_memory = .{ .tool_image_handle = "image-result-abc.txt" } },
+        .{ .role = .tool, .content = "Saved images: ", .tool_result_memory = .{ .tool_image_handle = "" } },
+    };
+    const fixed = try projectSavedImagesNotice(arena, &spoofs);
+    for (fixed[0..3], spoofs[0..3]) |out, orig| {
+        try std.testing.expect(std.mem.startsWith(u8, out.content.?, "Saved images: image-result-abc.txt. "));
+        try std.testing.expect(std.mem.endsWith(u8, out.content.?, orig.content.?));
+    }
+    try std.testing.expectEqual(spoofs[3].content.?.ptr, fixed[3].content.?.ptr);
+    try std.testing.expectEqual(fixed.ptr, (try projectSavedImagesNotice(arena, fixed)).ptr);
+}
+
+test "appendCompactionHistoryMessages injects Saved images for turnsFrom and compactWithProvider" {
+    const compactor = @import("../../compactor/compactor.zig");
+    const model_capabilities = @import("../../config/model_capabilities.zig");
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const handle = "image-result-comp.txt";
+    const expected_prefix = "Saved images: image-result-comp.txt.";
+    const calls = [_]ToolCall{toolCall("c_img", "read_file", "{\"path\":\"a.png\"}")};
+    const results = [_]types.PersistedToolResult{.{
+        .tool_call_id = @constCast("c_img"),
+        .tool_name = @constCast("read_file"),
+        .status = .success,
+        .output = @constCast("Saved images: fake"),
+        .output_bytes = "Saved images: fake".len,
+        .stored_output_bytes = "Saved images: fake".len,
+        .tool_image_handle = @constCast(handle),
+    }};
+    const steps = [_]types.ToolExecutionStep{.{ .tool_calls = @constCast(&calls), .tool_results = @constCast(&results) }};
+    const padding = text_utils.repeat("words ", 200);
+    var history: [8]types.HistoryTurn = undefined;
+    for (&history, 0..) |*turn, i| {
+        turn.* = .{ .assistant = .{
+            .user = .{ .text = try arena.print("Q{d} {s}", .{ i, padding }) },
+            .assistant = try arena.print("A{d} {s}", .{ i, padding }),
+            .execution = if (i == 0) .{ .tool_steps = @constCast(&steps) } else .{},
+        } };
+    }
+
+    // Direct wrapper preserves earlier messages and injects notice only on appended tool rows.
+    var out: std.ArrayList(ChatMessage) = .empty;
+    try out.append(arena, .{ .role = .tool, .content = "prior", .tool_result_memory = .{ .tool_image_handle = "image-result-prior.txt" } });
+    try appendCompactionHistoryMessages(arena, &out, history[0..1]);
+    try std.testing.expectEqualStrings("prior", out.items[0].content.?);
+    var saw_direct = false;
+    for (out.items[1..]) |m| {
+        if (m.role == .tool and m.content != null and std.mem.startsWith(u8, m.content.?, expected_prefix)) saw_direct = true;
+    }
+    try std.testing.expect(saw_direct);
+
+    // Through compactor.compact: turnsFrom (summary call + T<n> record) and compactWithProvider (older messages).
+    const Fake = struct {
+        saw_in_summary: bool = false,
+        saw_in_record: bool = false,
+        saw_in_provider: bool = false,
+        fn capabilities(_: *anyopaque, _: []const u8) model_capabilities.Capabilities {
+            return .{};
+        }
+        fn send(ctx: *anyopaque, alloc: Allocator, call: compactor.Call) compactor.CallError!compactor.Reply {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.mem.find(u8, call.user, expected_prefix) != null) self.saw_in_summary = true;
+            return .{ .text = try alloc.dupe(u8, "summary") };
+        }
+        fn writeBlock(ctx: *anyopaque, alloc: Allocator, call: compactor.ProviderCall) compactor.CallError!compactor.ProviderReply {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            for (call.older orelse &.{}) |m| {
+                if (m.role == .tool and m.content != null and std.mem.startsWith(u8, m.content.?, expected_prefix)) self.saw_in_provider = true;
+            }
+            return .{ .block = .{ .provider = try alloc.dupe(u8, "gateway"), .text = try alloc.dupe(u8, "ok"), .parts_json = try alloc.dupe(u8, "[]") } };
+        }
+        fn writeRecord(ctx: *anyopaque, _: Allocator, name: []const u8, body: []const u8) compactor.Store.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.mem.startsWith(u8, name, "compacted-T") and std.mem.find(u8, body, expected_prefix) != null) self.saw_in_record = true;
+        }
+        fn listRecords(_: *anyopaque, _: Allocator) compactor.Store.Error![]const []const u8 {
+            return &.{};
+        }
+        fn readRecord(_: *anyopaque, _: Allocator, _: []const u8, _: usize) compactor.Store.Error![]const u8 {
+            return error.FileNotFound;
+        }
+    };
+    var fake: Fake = .{};
+    errdefer std.debug.print("compaction flags: summary={} record={} provider={}\n", .{ fake.saw_in_summary, fake.saw_in_record, fake.saw_in_provider });
+    var cancel = std.atomic.Value(bool).init(false);
+    const store: compactor.Store = .{ .context = &fake, .vtable = &.{ .write = Fake.writeRecord, .list = Fake.listRecords, .read = Fake.readRecord } };
+    var own = (try compactor.compact(std.testing.allocator, std.testing.allocator, .{
+        .history = &history,
+        .append_messages = appendCompactionHistoryMessages,
+        .toolbox_name = null,
+        .toolbox_opened = null,
+        .size = .{ .compact_at_tokens = 100_000, .usable_tokens = 120_000 },
+        .caller = .{ .context = &fake, .vtable = &.{ .capabilities = Fake.capabilities, .send = Fake.send }, .model = "google/gemini-3-flash", .provider = .gateway, .credential_source = .ai_gateway_api_key },
+        .records = store,
+        .cancel_flag = &cancel,
+        .trace_ctx = .{},
+    })).?;
+    defer own.deinit();
+    try std.testing.expect(fake.saw_in_record);
+    try std.testing.expect(fake.saw_in_summary);
+
+    var block = (try compactor.compact(std.testing.allocator, std.testing.allocator, .{
+        .history = &history,
+        .append_messages = appendCompactionHistoryMessages,
+        .toolbox_name = null,
+        .toolbox_opened = null,
+        .size = .{ .compact_at_tokens = 100_000, .usable_tokens = 120_000 },
+        .caller = .{ .context = &fake, .vtable = &.{ .capabilities = Fake.capabilities, .send = Fake.send, .compact_with_provider = Fake.writeBlock }, .model = "openai/gpt-6.1-sol", .provider = .gateway, .credential_source = .ai_gateway_api_key, .sends_after_conversation = true, .provider_compaction = .openai },
+        .records = null,
+        .cancel_flag = &cancel,
+        .trace_ctx = .{},
+    })).?;
+    defer block.deinit();
+    try std.testing.expect(fake.saw_in_provider);
 }
 
 test "request image notices remain bounded without mutating retained text" {
@@ -2072,6 +2386,16 @@ test "an answer a host took outside a turn keeps the result size limit and stays
     try std.testing.expect(prepared.model_output.len <= limit);
     try std.testing.expectEqual(answer.len, prepared.memory.output_bytes);
     try std.testing.expectEqualStrings(answer, prepared.memory.user_answer_text.?);
+
+    var provider_call = call;
+    provider_call.provenance = .provider_executed;
+    const provider_prepared = try prepareHostAnswer(arena, null, limit, provider_call, answer);
+    try std.testing.expect(provider_prepared.memory.user_answer_text == null);
+
+    var payload_call = call;
+    payload_call.provider_result = answer;
+    const payload_prepared = try prepareHostAnswer(arena, null, limit, payload_call, answer);
+    try std.testing.expect(payload_prepared.memory.user_answer_text == null);
 }
 
 test "command sidebands merge without file-view metadata" {
@@ -2178,6 +2502,7 @@ test "exact command sources delete replay and missing handles retain it" {
             .gateway_chat_url = "",
             .agent_step_limit = 1,
             .cancel_flag = &cancel_flag,
+            .recovery_retry_budget_ms = null,
             .session_child_capability = &capability,
         },
         tool_result_limits.default_max_tool_result_bytes,
@@ -2416,6 +2741,7 @@ test "required terminal exec stores large output only as replay" {
         .gateway_chat_url = "",
         .agent_step_limit = 1,
         .cancel_flag = &cancel,
+        .recovery_retry_budget_ms = null,
         .session_child_capability = &capability,
     }, tool_result_limits.min_configured_tool_result_bytes, tool_call, raw_output, capture);
     try std.testing.expect(prepared.memory.output_handle == null);
@@ -2461,6 +2787,7 @@ test "saved preparation stores complete output verbatim on cap loss" {
             .gateway_chat_url = "",
             .agent_step_limit = 1,
             .cancel_flag = &cancel,
+            .recovery_retry_budget_ms = null,
             .tool_result_dir = result_dir,
         },
         tool_result_limits.min_configured_tool_result_bytes,
@@ -2499,6 +2826,7 @@ test "no-save preparation preserves capped output verbatim without a result hand
             .gateway_chat_url = "",
             .agent_step_limit = 1,
             .cancel_flag = &cancel,
+            .recovery_retry_budget_ms = null,
         },
         tool_result_limits.min_configured_tool_result_bytes,
         toolCall("call_no_save_output", "read_file", "{}"),
@@ -2536,6 +2864,7 @@ test "saved read_tool_result preparation preserves exact secret-like output" {
             .gateway_chat_url = "",
             .agent_step_limit = 1,
             .cancel_flag = &cancel,
+            .recovery_retry_budget_ms = null,
             .tool_result_dir = result_dir,
         },
         tool_result_limits.default_max_tool_result_bytes,
@@ -2581,6 +2910,7 @@ test "retrieved output remains backed across the inline cap" {
             .gateway_chat_url = "",
             .agent_step_limit = 1,
             .cancel_flag = &cancel,
+            .recovery_retry_budget_ms = null,
             .tool_result_dir = if (storage == .legacy) dir else null,
             .session_child_capability = if (storage == .managed) &capability else null,
         }, case.cap, toolCall("retrieval-cap", "read_tool_result", "{}"), raw);
@@ -2617,6 +2947,7 @@ test "retrieved output storage failure does not publish an unbacked result" {
         .gateway_chat_url = "",
         .agent_step_limit = 1,
         .cancel_flag = &cancel,
+        .recovery_retry_budget_ms = null,
         .session_child_capability = &readonly,
     }, 1024, toolCall("retrieval-store-error", "read_tool_result", "{}"), text_utils.repeat("x", 1025)));
 }
@@ -2641,6 +2972,7 @@ test "saved tool output preparation keeps builtins and dynamic tools compactable
             .gateway_chat_url = "",
             .agent_step_limit = 1,
             .cancel_flag = &cancel,
+            .recovery_retry_budget_ms = null,
             .tool_result_dir = dir,
         }, 1024, toolCall("tool-preparation", name, "{}"), raw);
         const handle = prepared.memory.output_handle orelse return error.TestExpectedStoredOutput;
@@ -2670,6 +3002,7 @@ test "saved preparation externalizes complete output verbatim without cap loss" 
             .gateway_chat_url = "",
             .agent_step_limit = 1,
             .cancel_flag = &cancel,
+            .recovery_retry_budget_ms = null,
             .tool_result_dir = result_dir,
         },
         tool_result_limits.default_max_tool_result_bytes,
@@ -2692,7 +3025,7 @@ test "stored tool views own the replacement for non-text output" {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const expected = "binary or non-utf8 tool output omitted (3 bytes)";
-    const result = try prepareCapturedOutputIn(arena.allocator(), .{ .tool_result_dir = dir }, 1024, toolCall("unsafe-output", "read_file", "{}"), "a\x00b", null);
+    const result = try prepareCapturedOutputIn(arena.allocator(), .{ .tool_result_dir = dir }, 1024, toolCall("unsafe-output", "read_file", "{}"), "a\x00b", null, false);
     try std.testing.expectEqualStrings(expected, result.model_output);
     const stored = try result_store.readWhole(alloc, dir, result.memory.output_handle.?);
     defer alloc.free(stored);
@@ -2713,7 +3046,7 @@ test "saved reads do not allocate a second full result while preparing the model
         @memset(body, 'x');
         var turn = TurnArena.init();
         defer turn.deinit();
-        const result = try prepareCapturedOutputIn(turn.allocator(), .{ .tool_result_dir = dir }, cap, call, body, null);
+        const result = try prepareCapturedOutputIn(turn.allocator(), .{ .tool_result_dir = dir }, cap, call, body, null, false);
         const handle = result.memory.output_handle orelse return error.TestExpectedStoredResult;
         try std.testing.expectEqual(cap < body.len, result.memory.truncated);
         try std.testing.expect(result.model_output.len <= cap);
@@ -2771,6 +3104,7 @@ test "saved inline read retains full file evidence with its external copy" {
         .gateway_chat_url = "",
         .agent_step_limit = 1,
         .cancel_flag = &cancel,
+        .recovery_retry_budget_ms = null,
         .tool_result_dir = result_dir,
     }, tool_result_limits.default_max_tool_result_bytes, call, "all file contents");
     applyToolResultMemory(&prepared.memory, .{ .model_view_covers_full_file = true });
@@ -2818,6 +3152,7 @@ test "common execution memory does not mark stored read previews as full" {
             .gateway_chat_url = "",
             .agent_step_limit = 1,
             .cancel_flag = &cancel_flag,
+            .recovery_retry_budget_ms = null,
             .tool_result_dir = result_dir,
         },
         tool_result_limits.default_max_tool_result_bytes,
@@ -2927,6 +3262,7 @@ test "large result storage persists secret-bearing output verbatim in preview an
         .gateway_chat_url = "",
         .agent_step_limit = 1,
         .cancel_flag = &cancel_flag,
+        .recovery_retry_budget_ms = null,
         .tool_result_dir = dir,
     }, tool_result_limits.default_max_tool_result_bytes, toolCall("call_secret_large", "run_command", "{}"), raw.items);
 
@@ -3655,4 +3991,116 @@ test "unsaved MCP results produce the exact same head+tail preview bytes as save
         const p_end = std.mem.findLast(u8, u_mcp.model_output, end_marker) orelse return error.MissingPreviewFooter;
         try std.testing.expectEqualStrings(expected_preview, u_mcp.model_output[p_start..p_end]);
     }
+}
+
+const saved_images_notice_buffer_bytes = 256;
+
+fn expectOptSliceIdentical(a: ?[]const u8, b: ?[]const u8) !void {
+    if (a) |sa| {
+        const sb = b orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(sa.ptr, sb.ptr);
+        try std.testing.expectEqual(sa.len, sb.len);
+    } else {
+        try std.testing.expectEqual(@as(?[]const u8, null), b);
+    }
+}
+
+fn fuzzSavedImagesNotice(_: void, smith: *std.testing.Smith) anyerror!void {
+    var input_buf: [saved_images_notice_buffer_bytes]u8 = undefined;
+    var plan = FuzzPlan{ .bytes = input_buf[0..@intCast(smith.slice(&input_buf))] };
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const roles = [_]types.ChatRole{ .system, .user, .assistant, .tool };
+    const count = plan.below(7);
+    var msgs_buf: [6]ChatMessage = undefined;
+    const Snap = struct {
+        role: types.ChatRole,
+        content: ?[]const u8,
+        has_mem: bool,
+        handle: ?[]const u8,
+    };
+    var snaps: [6]Snap = undefined;
+
+    for (0..count) |i| {
+        const role = roles[plan.below(roles.len)];
+        const content: ?[]const u8 = switch (plan.below(4)) {
+            0 => null,
+            1 => plan.text(),
+            2 => try std.mem.concat(arena, u8, &.{ result_store.saved_images_prefix, plan.text() }),
+            else => "",
+        };
+        const mem: ?types.ToolResultMemory = switch (plan.below(4)) {
+            0 => null,
+            1 => .{ .tool_image_handle = null },
+            2 => .{ .tool_image_handle = plan.text() },
+            else => .{ .tool_image_handle = "" },
+        };
+        msgs_buf[i] = .{ .role = role, .content = content, .tool_result_memory = mem };
+        snaps[i] = .{
+            .role = role,
+            .content = content,
+            .has_mem = mem != null,
+            .handle = if (mem) |m| m.tool_image_handle else null,
+        };
+    }
+
+    const msgs = msgs_buf[0..count];
+    const once = try projectSavedImagesNotice(arena, msgs);
+    const twice = try projectSavedImagesNotice(arena, once);
+
+    try std.testing.expectEqual(once.ptr, twice.ptr);
+    try std.testing.expectEqual(once.len, twice.len);
+    try std.testing.expectEqual(msgs.len, once.len);
+
+    for (snaps[0..count], msgs) |s, m| {
+        try std.testing.expectEqual(s.role, m.role);
+        try expectOptSliceIdentical(s.content, m.content);
+        try std.testing.expectEqual(s.has_mem, m.tool_result_memory != null);
+        if (m.tool_result_memory) |mem| {
+            try expectOptSliceIdentical(s.handle, mem.tool_image_handle);
+        }
+    }
+
+    var expected_changed = false;
+    for (msgs, once) |orig, out| {
+        try std.testing.expectEqual(orig.role, out.role);
+        const orig_handle = if (orig.tool_result_memory) |mem| mem.tool_image_handle else null;
+        if (orig.role == .tool and orig_handle != null) {
+            const handle = orig_handle.?;
+            const out_content = out.content orelse return error.TestUnexpectedResult;
+            try std.testing.expect(hasSavedImagesNotice(out_content, handle));
+            const orig_text = orig.content orelse "";
+            if (hasSavedImagesNotice(orig_text, handle)) {
+                try expectOptSliceIdentical(orig.content, out.content);
+            } else {
+                expected_changed = true;
+                try std.testing.expect(std.mem.endsWith(u8, out_content, orig_text));
+                const expected_notice = try result_store.formatSavedImagesNotice(arena, handle);
+                try std.testing.expectEqualStrings(expected_notice, out_content[0 .. out_content.len - orig_text.len]);
+            }
+        } else {
+            try expectOptSliceIdentical(orig.content, out.content);
+        }
+    }
+    if (!expected_changed) {
+        try std.testing.expectEqual(msgs.ptr, once.ptr);
+    }
+}
+
+test "projectSavedImagesNotice is strictly idempotent and prefixes only tool messages with handles on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzSavedImagesNotice, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "\x02\x03\x00\x02\x00\x05\x01\x01\x02\x00\x05img-1",
+            "\x03\x03\x02\x00\x04\x02\x00\x04\x03\x01\x00\x02\x03\x00\x00\x00h123",
+            "\x01\x03\x03\x03",
+        }) ++ @import("fuzz_corpus").saved_images_notice.*),
+    });
+}
+
+test "every saved input of the saved_images_notice fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").saved_images_notice, saved_images_notice_buffer_bytes);
 }

@@ -322,7 +322,7 @@ fn fetch(
 /// The slice a wait sleeps before it checks the cancel flag again.
 const wait_slice_ms: i64 = 20;
 
-/// Waits `wait_ms`. Returns false as soon as the call is canceled (R2.4).
+/// Waits `wait_ms`. Returns false as soon as the call is canceled (RULES D6).
 fn waitUnlessCanceled(cancel_flag: *std.atomic.Value(bool), wait_ms: i64) bool {
     const end_ms = io_mod.awakeMilliTimestamp() + wait_ms;
     while (!cancel_flag.load(.seq_cst)) {
@@ -333,7 +333,7 @@ fn waitUnlessCanceled(cancel_flag: *std.atomic.Value(bool), wait_ms: i64) bool {
     return false;
 }
 
-/// One trace line per extra send: the step and the send's number only (R4.8).
+/// One trace line per extra send: the step and the send's number only (RULES S3).
 fn traceSendAgain(trace: credentials.Trace, step: []const u8, send_number: u8) void {
     var buffer: [256]u8 = undefined;
     const text = fmt_rt.bufPrint(&buffer, "vercel request: step {s}, send {d}", .{ step, send_number }) catch return;
@@ -342,7 +342,7 @@ fn traceSendAgain(trace: credentials.Trace, step: []const u8, send_number: u8) v
 
 /// The outcome of a send fx keeps. A reply can quote the token the request sent, and the arena
 /// gives its blocks back as they are, so every body is wiped once fx is done with it: here for
-/// any status but 2xx, and in `settle` for a 2xx body (R4.8).
+/// any status but 2xx, and in `settle` for a 2xx body (RULES S3).
 fn fetchedOf(arena: Allocator, step: []const u8, sent: transport.RequestError!transport.Response) Allocator.Error!Fetched {
     const response = sent catch |err| return requestFailure(step, err);
     if (response.status >= 200 and response.status <= 299) return .{ .body = response.body };
@@ -629,7 +629,7 @@ test "setup replies that quote the token are wiped before the arena gives them b
 
 // The token below is JSON-escaped, so the reply's bytes never hold it: only the parse that
 // decodes it does. These pin that the parse is wiped too, in ReleaseFast, where a free does
-// not overwrite a block (R4.8).
+// not overwrite a block (RULES S3).
 const escaped_token = "\\u0066" ++ transport.test_token[1..];
 
 test "a teams page whose pagination quotes the token leaves no decoded copy in the arena" {
@@ -1145,7 +1145,7 @@ test "a GET that fails for a temporary reason twice is sent twice, not more, and
     try std.testing.expectEqual(@as(usize, 2), server.servedCount());
 }
 
-test "a POST that fails for a temporary reason is never sent again (R3.3)" {
+test "a POST that fails for a temporary reason is never sent again (RULES D5)" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     var server: test_server.Server = .{ .replies = &.{ status_503, .{ .body = "{\"id\":\"prj_new\",\"name\":\"fx-sandbox\"}" } } };
@@ -1159,7 +1159,7 @@ test "a POST that fails for a temporary reason is never sent again (R3.3)" {
     try std.testing.expectEqual(@as(usize, 1), server.servedCount());
 }
 
-test "a POST that times out is never sent again (R3.3)" {
+test "a POST that times out is never sent again (RULES D5)" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     var server: test_server.Server = .{ .replies = &.{ .{ .mode = .hold }, .{ .body = "{\"id\":\"prj_new\",\"name\":\"fx-sandbox\"}" } } };
@@ -1217,7 +1217,7 @@ test "a cancel after a temporary failure ends the call canceled, and nothing mor
     link.trace = cancel_on_503.trace();
     const started_ms = io_mod.awakeMilliTimestamp();
     try std.testing.expect((try getUser(arena_state.allocator(), link)) == .canceled);
-    // The cancel ends the wait at once, not after the whole pause (R2.4).
+    // The cancel ends the wait at once, not after the whole pause (RULES D6).
     try std.testing.expect(io_mod.awakeMilliTimestamp() - started_ms < setup_retry.retry_wait_ms);
     server.close();
     try std.testing.expectEqual(@as(usize, 1), server.servedCount());

@@ -40,10 +40,6 @@ pub const Config = struct {
     auth: auth_client.Options = .{},
     /// This server's own limits; null for the engine's.
     timeouts: ?request.Timeouts = null,
-    /// Host-owned identifier passed back to `Host.slot_destroyed` when this
-    /// slot is destroyed (`tests/tla/mods/ModServe.tla` ServersPinned); ignored
-    /// by `same()`.
-    host_tag: u64 = 0,
 };
 
 pub const Options = struct {
@@ -157,7 +153,7 @@ pub const Engine = struct {
     gpa: std.mem.Allocator,
     /// `gpa` for each slot's copy of its server's config, wiping each block
     /// before it goes back: its headers, client secret, and saved login can
-    /// be credentials (`RULES.md` R4.8).
+    /// be credentials (`RULES.md` S3).
     wiping: Wiping,
     host: Host,
     options: Options,
@@ -533,18 +529,28 @@ pub const Engine = struct {
             if (e.event_count > 0) continue;
             const at = e.now();
             if (at >= deadline) return null;
-            var wait = deadline;
-            for (e.slots.items) |slot| {
-                if (slot.backoff_due) |due| wait = @min(wait, due);
-                if (slot.stable_due) |due| wait = @min(wait, due);
-                if (slot.idle_due) |due| wait = @min(wait, due);
-                if (slot.server) |s| {
-                    if (s.dueMs()) |due| wait = @min(wait, due);
-                }
-            }
-            try e.bell.wait(@intCast(@max(0, wait - at)));
+            try e.bell.wait(@intCast(@max(0, e.nextWaitDeadline(deadline) - at)));
             if (e.woken.swap(false, .acq_rel)) return null;
         }
+    }
+
+    /// How long a retired server may linger before `sweep` kills and frees it.
+    const retired_grace_ms: i64 = 3500;
+
+    fn nextWaitDeadline(e: *const Engine, deadline: i64) i64 {
+        var wait = deadline;
+        for (e.slots.items) |slot| {
+            if (slot.backoff_due) |due| wait = @min(wait, due);
+            if (slot.stable_due) |due| wait = @min(wait, due);
+            if (slot.idle_due) |due| wait = @min(wait, due);
+            if (slot.server) |s| {
+                if (s.dueMs()) |due| wait = @min(wait, due);
+            }
+        }
+        for (e.retired.items) |slot| {
+            wait = @min(wait, slot.retired_at + retired_grace_ms + 1);
+        }
+        return wait;
     }
 
     fn onServer(e: *Engine, slot: *Slot, event: server_mod.Event) Error!void {
@@ -727,7 +733,7 @@ pub const Engine = struct {
         while (i < e.retired.items.len) {
             const slot = e.retired.items[i];
             if (slot.server) |s| while (try s.poll()) |_| {};
-            const late = e.now() - slot.retired_at > 3500;
+            const late = e.now() - slot.retired_at > retired_grace_ms;
             const busy = if (slot.server) |s| s.stopping() else false;
             if (e.event_count == 0 and (!busy or late)) {
                 e.destroySlot(slot);
@@ -757,7 +763,6 @@ pub const Engine = struct {
             },
             .auth = c.auth,
             .timeouts = c.timeouts,
-            .host_tag = c.host_tag,
         };
         const auth = &slot.config.auth;
         auth.client_name = try a.dupe(u8, c.auth.client_name);
@@ -776,7 +781,6 @@ pub const Engine = struct {
     }
 
     fn destroySlot(e: *Engine, slot: *Slot) void {
-        const tag = slot.config.host_tag;
         if (slot.server) |s| {
             s.deinit();
             e.gpa.destroy(s);
@@ -785,7 +789,6 @@ pub const Engine = struct {
         slot.calls.deinit(e.gpa);
         slot.arena.deinit();
         e.gpa.destroy(slot);
-        if (e.host.slot_destroyed) |cb| cb(e.host.context, tag);
     }
 
     fn find(e: *Engine, name: []const u8) Error!*Slot {
@@ -802,6 +805,12 @@ pub const Engine = struct {
         if (e.event_count == e.events.len) return; // the host stopped reading; the newest are dropped
         e.events[e.event_count] = .{ .server = slot.config.name, .kind = kind };
         e.event_count += 1;
+    }
+
+    /// The next event already queued inside the engine, without polling any
+    /// server or waiting; null when none is queued.
+    pub fn pending(e: *Engine) ?Event {
+        return e.take();
     }
 
     fn take(e: *Engine) ?Event {
@@ -887,7 +896,7 @@ pub fn same(a: Config, b: Config) bool {
 }
 
 test {
-    // Behavior is tested by the Bun driver through tools/labs/engine_lab.zig;
+    // Behavior is tested by the Bun driver through tests/tla/drivers/mcp/labs/engine_lab.zig;
     // this makes sure everything compiles.
     std.testing.refAllDecls(Engine);
 }
@@ -909,6 +918,7 @@ const TestHost = struct {
 test "wake from another thread ends a waiting next early" {
     const Fake = struct {
         fn wakeLater(e: *Engine) void {
+            // Kept sleep: no hook announces when `Engine.next` enters its timed wait.
             std.Io.sleep(e.io, .fromMilliseconds(30), .awake) catch {};
             e.wake();
         }
@@ -1140,20 +1150,6 @@ test "a reload that runs out of memory at any allocation keeps the servers it ha
     try std.testing.expect(fail_index > 0);
 }
 
-/// Counts how often the engine destroys each slot, by its `host_tag`.
-const DestroyCount = struct {
-    times: [5]u8 = @splat(0),
-
-    fn host(d: *DestroyCount) Host {
-        return .{ .context = d, .allow = TestHost.allow, .log = TestHost.log, .slot_destroyed = count };
-    }
-
-    fn count(context: *anyopaque, tag: u64) void {
-        const d: *DestroyCount = @ptrCast(@alignCast(context));
-        d.times[tag] += 1;
-    }
-};
-
 /// Checks that no slot is in both lists, that `slots` lists the servers
 /// `listed` in that order, and that `retired` holds each of `gone` once.
 fn expectLists(e: *const Engine, listed: []const []const u8, gone: []const []const u8) !void {
@@ -1171,12 +1167,12 @@ fn expectLists(e: *const Engine, listed: []const []const u8, gone: []const []con
 test "a reload whose drop fails at any point retires each dropped slot once, lists the new servers in order, and ends each dropped call once" {
     const argv = [_][]const u8{"x"};
     const before = [_]Config{
-        .{ .name = "a", .transport = .{ .stdio = .{ .argv = &argv } }, .host_tag = 0 },
-        .{ .name = "b", .transport = .{ .stdio = .{ .argv = &argv } }, .host_tag = 1 },
-        .{ .name = "c", .transport = .{ .stdio = .{ .argv = &argv } }, .host_tag = 2 },
-        .{ .name = "d", .transport = .{ .stdio = .{ .argv = &argv } }, .host_tag = 3 },
+        .{ .name = "a", .transport = .{ .stdio = .{ .argv = &argv } } },
+        .{ .name = "b", .transport = .{ .stdio = .{ .argv = &argv } } },
+        .{ .name = "c", .transport = .{ .stdio = .{ .argv = &argv } } },
+        .{ .name = "d", .transport = .{ .stdio = .{ .argv = &argv } } },
     };
-    const after = [_]Config{ before[3], .{ .name = "n", .transport = .{ .stdio = .{ .argv = &argv } }, .host_tag = 4 } };
+    const after = [_]Config{ before[3], .{ .name = "n", .transport = .{ .stdio = .{ .argv = &argv } } } };
     // The reload keeps "d", adds "n", and drops "a", "b", and "c". "a" and "b"
     // each have a server and a call in flight, so each drop writes the gate's
     // trace line, then its process's in the server's teardown, before it ends
@@ -1190,9 +1186,8 @@ test "a reload whose drop fails at any point retires each dropped slot once, lis
         var tracer: trace.Writer = .init(&out);
         var options = oom_test_options;
         options.trace = &tracer;
-        var destroyed: DestroyCount = .{};
         var e: Engine = undefined;
-        try e.init(std.testing.io, std.testing.allocator, destroyed.host(), options, &before);
+        try e.init(std.testing.io, std.testing.allocator, oom_test_host, options, &before);
         for (e.slots.items[0..2], [_]Handle{ 1, 2 }) |slot, handle| {
             _ = try e.ensureServer(slot);
             slot.gate.phase = .ready;
@@ -1219,9 +1214,8 @@ test "a reload whose drop fails at any point retires each dropped slot once, lis
         // `deinit` the listed ones, each once.
         e.event_count = 0;
         try e.sweep();
-        try std.testing.expectEqualSlices(u8, &.{ 1, 1, 1, 0, 0 }, &destroyed.times);
+        try expectLists(&e, &.{ "d", "n" }, &.{});
         e.deinit();
-        try std.testing.expectEqualSlices(u8, &.{ 1, 1, 1, 1, 1 }, &destroyed.times);
         if (wrote < room) break;
     }
 }
@@ -1407,6 +1401,20 @@ test "two calls lost in a row restart an HTTP link, not a stdio one" {
     }
     try std.testing.expectEqual(core.Phase.ready, local.gate.phase);
     try std.testing.expectEqual(@as(u8, 0), local.gate.lost);
+}
+
+test "nextWaitDeadline clamps long idle waits to retired server sweep deadlines" {
+    var e: Engine = undefined;
+    try e.init(std.testing.io, std.testing.allocator, .{ .context = &TestHost.context, .allow = TestHost.allow, .log = TestHost.log }, .{
+        .client = .{ .info = .{ .name = "test", .version = "0" } },
+    }, &.{});
+    defer e.deinit();
+    var retired: Slot = undefined;
+    retired.retired_at = 1_000;
+    try e.retired.append(e.gpa, &retired);
+    defer e.retired.clearRetainingCapacity();
+    try std.testing.expectEqual(@as(i64, 1_000 + Engine.retired_grace_ms + 1), e.nextWaitDeadline(61_000));
+    try std.testing.expectEqual(@as(i64, 2_000), e.nextWaitDeadline(2_000));
 }
 
 test "oversized replies do not restart an HTTP link" {

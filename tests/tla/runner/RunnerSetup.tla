@@ -730,7 +730,7 @@ SetupGetCapped == \A c \in Calls : getRetries[c] <= SetupGetResends
 \* A setup GET that got a sign-in failure is never sent again.
 NoResendAfterSignInFailure == "resend_after_rejected" \notin bad
 
-\* The create POST goes out at most once in an attempt (R3.3).
+\* The create POST goes out at most once in an attempt (RULES D5).
 NoSetupPostResent == \A c \in Calls : createSends[c] <= 1
 
 \* Every call ends: it runs or is refused.

@@ -49,7 +49,7 @@ pub const Column = struct {
 
     /// `cell` starts a new line at each `line_break`. The bytes each step of
     /// its passes over the cell reads, and each line, count as work for
-    /// `checkpoint`, so a pending key stops a huge cell (R2.1).
+    /// `checkpoint`, so a pending key stops a huge cell (RULES H3).
     pub fn addCell(column: *Column, cell: []const u8, is_body: bool, checkpoint: ?*build_checkpoint.BuildCheckpoint) !void {
         const words = try countedCellWords(cell, checkpoint);
         var lines = std.mem.splitScalar(u8, cell, line_break);
@@ -554,7 +554,7 @@ test "leftover cells go to the open prose column, not to a settled token-heavy c
 }
 
 // The pass for a cell's widest line counts each empty line too, so a huge
-// cell of line breaks does not run that pass between two polls (R2.1).
+// cell of line breaks does not run that pass between two polls (RULES H3).
 test "a column counts each line of a cell as it measures the cell's widest line" {
     const Probe = struct {
         polls: usize = 0,
@@ -574,4 +574,25 @@ test "a column counts each line of a cell as it measures the cell's widest line"
     // The pass for the cell's words reads each line break too, and counts it.
     const passes = 2;
     try std.testing.expect(probe.polls >= passes * cell.len / quota);
+}
+
+test "table column measurement matches terminal widths for combining marks, Hangul jamo, and format chars" {
+    const cases = [_]struct { text: []const u8, width: usize }{
+        .{ .text = "か\u{3099}き\u{3099}く\u{3099}け\u{3099}", .width = 8 },
+        .{ .text = "\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}", .width = 4 },
+        .{ .text = "\u{1100}\u{d7b0}\u{d7cb}\u{a960}\u{d7b0}\u{d7cb}", .width = 4 },
+        .{ .text = "\u{ac00}\u{d7cb}\u{ac00}\u{d7fb}", .width = 4 },
+        .{ .text = "م\u{064e}ر\u{0652}ح\u{064e}ب\u{064b}ا", .width = 5 },
+        .{ .text = "a\u{0600}\u{06dd}\u{0890}\u{08e2}b", .width = 2 },
+        .{ .text = "ש\u{05b8}\u{05c1}לו\u{05b9}ם", .width = 4 },
+        .{ .text = "ผ\u{0e39}\u{0e49}หญ\u{0e34}ง", .width = 4 },
+        .{ .text = "a\u{180e}\u{fff9}\u{fffb}b", .width = 2 },
+        .{ .text = "\u{1f3fb}\u{1f3fc}", .width = 4 },
+        .{ .text = "\u{1f44d}\u{1f3fb}\u{1f44d}\u{1f3fc}", .width = 4 },
+    };
+    for (cases) |case| {
+        var col: Column = .{};
+        try col.addCell(case.text, true, null);
+        try std.testing.expectEqual(case.width, col.natural);
+    }
 }

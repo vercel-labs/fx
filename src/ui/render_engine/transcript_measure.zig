@@ -6,8 +6,12 @@ const text_utils = @import("../../core/shared/text_utils.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
 
 /// How many steps the measuring loops have taken in tests, so a test can pin
-/// how much work a measure does without reading a clock (`RULES.md` R7.3).
+/// how much work a measure does without reading a clock (`RULES.md` V6).
 threadlocal var test_measure_steps: usize = 0;
+
+pub fn measureStepsForTest() usize {
+    return test_measure_steps;
+}
 
 /// Tests turn this off to measure a run of tabs at the row's last column one
 /// tab at a time, so a test can compare the two.
@@ -199,6 +203,25 @@ pub fn visualRowsForLine(text: []const u8, cols: u16) u16 {
     while (i < text.len) {
         if (builtin.is_test) test_measure_steps += 1;
         const ch = text[i];
+        if (ch >= 0x20 and ch <= 0x7e) {
+            const end = asciiRunEnd(text, i);
+            if (end > i) {
+                var remaining = end - i;
+                while (remaining > 0) {
+                    if (display_width.shouldWrapAt(col, 1, cols)) {
+                        col = 1;
+                        rows += 1;
+                    }
+                    const room: usize = @as(usize, cols) + 1 - col;
+                    const take = @min(remaining, room);
+                    col += @intCast(take);
+                    remaining -= take;
+                }
+                wrote_on_current_row = true;
+                i = end;
+                continue;
+            }
+        }
         if (ch == 0x1b) {
             i = display_width.ansiSequenceEnd(text, i);
             continue;
@@ -570,4 +593,33 @@ test "seeded texts with tab runs measure the same with the tab-run skip as one t
         errdefer std.debug.print("{d} columns: {f}\n", .{ cols, std.zig.fmtString(text.items) });
         try expectTabRunSkipKeepsMeasures(text.items, cols);
     }
+}
+
+test "long reply burst: visualRowsForLine steps over printable ASCII runs in O(runs)" {
+    const alloc = std.testing.allocator;
+    const plain = try alloc.alloc(u8, 1000);
+    defer alloc.free(plain);
+    @memset(plain, 'a');
+
+    const before_plain = test_measure_steps;
+    const plain_rows = visualRowsForLine(plain, 80);
+    const plain_steps = test_measure_steps - before_plain;
+    try std.testing.expectEqual(@as(u16, 13), plain_rows);
+    try std.testing.expect(plain_steps < 16);
+
+    const styled = "\x1b[32m" ++ text_utils.repeat("x", 120) ++ "\x1b[0m" ++ text_utils.repeat("y", 120);
+    const before_styled = test_measure_steps;
+    const styled_rows = visualRowsForLine(styled, 80);
+    const styled_steps = test_measure_steps - before_styled;
+    try std.testing.expectEqual(@as(u16, 3), styled_rows);
+    try std.testing.expect(styled_steps < 16);
+
+    // Keycap sequences, wide runes, combining marks, and exact-margin wraps
+    // keep exact column geometry.
+    try std.testing.expectEqual(@as(u16, 1), visualRowsForLine(text_utils.repeat("a", 80), 80));
+    try std.testing.expectEqual(@as(u16, 2), visualRowsForLine(text_utils.repeat("a", 81), 80));
+    try std.testing.expectEqual(@as(u16, 2), visualRowsForLine("aaa#\u{fe0f}\u{20e3}", 4));
+    try std.testing.expectEqual(@as(u16, 1), visualRowsForLine("aa#\u{fe0f}\u{20e3}", 4));
+    try std.testing.expectEqual(@as(u16, 1), visualRowsForLine("ab\u{301}cd", 4));
+    try std.testing.expectEqual(@as(u16, 2), visualRowsForLine("abc\u{65e5}", 4));
 }

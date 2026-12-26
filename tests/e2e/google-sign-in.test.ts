@@ -478,7 +478,7 @@ test("Google editor offers terminal sign-in only to a capable client and reads t
   const session = await editor.call("session/new", open);
   expect(session.error).toBeUndefined();
   expect(session.result.configOptions).toContainEqual(expect.objectContaining({ id: "provider", currentValue: "google" }));
-  expect(session.result.configOptions).toContainEqual(expect.objectContaining({ id: "model", currentValue: "gemini-4-hydrogen" }));
+  expect(session.result.configOptions).toContainEqual(expect.objectContaining({ id: "model", currentValue: "gemini-helium" }));
   const authed = await metaEditor.call("authenticate", { methodId: "google" });
   expect(authed.error).toBeUndefined();
   expect(authed.result).toEqual({});
@@ -570,7 +570,7 @@ test("fx login google completes via loopback callback, verifies PKCE and code-ha
     models: { google: string };
   };
   expect(settings.provider).toBe("google");
-  expect(settings.models.google).toBe("gemini-4-hydrogen");
+  expect(settings.models.google).toBe("gemini-helium");
 }, TIMEOUT);
 
 tmuxTest(
@@ -871,8 +871,8 @@ test("fx login google accepts manual paste of the full callback URL on stdin", a
 }, TIMEOUT);
 
 // On a terminal, fx login google holds
-// bracketed paste mode from the sign-in's start to its end, as fx mod add
-// does, so a paste during the sign-in has markers. What the sign-in reads
+// bracketed paste mode from the sign-in's start to its end,
+// so a paste during the sign-in has markers. What the sign-in reads
 // goes through the same paste tracker, so fx never ends with a paste half
 // read, and a pasted callback URL loses its markers before it is read.
 const GOOGLE_AUTH_URL = /http:\/\/127\.0\.0\.1:\d+\/o\/oauth2\/v2\/auth\?[^\s\x1b]+/;
@@ -1223,7 +1223,7 @@ tmuxTest(
     await session.waitForPane(
       (pane) =>
         pane.includes("Google AI Ultra plan connected (tui-ultra@example.com).") &&
-        pane.includes("Switched to Google with gemini-4-hydrogen."),
+        pane.includes("Switched to Google with gemini-helium."),
       TIMEOUT,
     );
     await session.waitForComposer(TIMEOUT);
@@ -1509,6 +1509,76 @@ test("fx usage and /usage on the Google plan read the monthly allowance and mode
     expect(gatewayHits).toEqual([]);
   }
 }, TIMEOUT * 2);
+
+test("the Google plan runs gemini-helium by default, at a named effort and with an image", async () => {
+  const home = createIsolatedTestHome("fx-google-plan-helium-");
+  cleanups.push(() => cleanupIsolatedTestHome(home));
+  const google = startFakeGoogleOAuth({ email: "helium@example.com", sub: "sub-helium-1" });
+  cleanups.push(() => google.stop());
+  const turns: Array<{ path: string; authorization: string | null; body: any }> = [];
+  const geminiServer = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    async fetch(request) {
+      const body = await request.json();
+      turns.push({ path: new URL(request.url).pathname, authorization: request.headers.get("authorization"), body });
+      return textReply(body.model, "int_plan_helium", "PLAN_HELIUM_OK");
+    },
+  });
+  cleanups.push(() => geminiServer.stop(true));
+
+  const login = spawnFxLoginGoogle({ HOME: home, ...google.env });
+  expect((await fetch(await login.urlPromise, { redirect: "follow" })).status).toBe(200);
+  expect((await login.closePromise).code).toBe(0);
+
+  const png = readFileSync(join(import.meta.dir, "fixtures/placeholder-logo.png"));
+  writeFileSync(join(home, "logo.png"), png);
+  const result = await runFx(["ask", "--effort", "minimal", "--image", "logo.png", "--no-save", "whats this ?"], {
+    cwd: home,
+    env: { HOME: home, FX_TEST_GEMINI_BASE_URL: `http://127.0.0.1:${geminiServer.port}`, ...google.env },
+    timeoutMs: TIMEOUT,
+  });
+
+  if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+  expect(result.stdout).toContain("PLAN_HELIUM_OK");
+  expect(turns).toHaveLength(1);
+  expect(turns[0]!.path).toBe("/v1beta/interactions:createPerUserQuota");
+  expect(turns[0]!.authorization?.startsWith("Bearer ")).toBe(true);
+  expect(turns[0]!.body.model).toBe("gemini-helium");
+  expect(turns[0]!.body.generation_config.thinking_level).toBe("minimal");
+  expect(turns[0]!.body.input.at(-1).content).toContainEqual({ type: "image", mime_type: "image/png", data: png.toString("base64") });
+}, TIMEOUT);
+
+test("a Google plan without gemini-helium gets an error that names a model it has and how to switch", async () => {
+  const home = createIsolatedTestHome("fx-google-plan-no-helium-");
+  cleanups.push(() => cleanupIsolatedTestHome(home));
+  const google = startFakeGoogleOAuth({ email: "nohelium@example.com", sub: "sub-no-helium-1" });
+  cleanups.push(() => google.stop());
+  const turns: Array<{ path: string; authorization: string | null; body: any }> = [];
+  const geminiServer = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    async fetch(request) {
+      const body = await request.json();
+      turns.push({ path: new URL(request.url).pathname, authorization: request.headers.get("authorization"), body });
+      return Response.json({ error: { code: "model_not_found", message: "The specified model was not found." } }, { status: 404 });
+    },
+  });
+  cleanups.push(() => geminiServer.stop(true));
+
+  const login = spawnFxLoginGoogle({ HOME: home, ...google.env });
+  expect((await fetch(await login.urlPromise, { redirect: "follow" })).status).toBe(200);
+  expect((await login.closePromise).code).toBe(0);
+
+  const result = await runFx(["ask", "--no-save", "hello"], {
+    cwd: home,
+    env: { HOME: home, FX_TEST_GEMINI_BASE_URL: `http://127.0.0.1:${geminiServer.port}`, ...google.env },
+    timeoutMs: TIMEOUT,
+  });
+  expect(result.code).toBe(1);
+  expect(turns.map((turn) => turn.body.model)).toEqual(["gemini-helium"]);
+  expect(result.stderr).toContain("The model gemini-helium is not available on this Google account (HTTP 404). Use gemini-4-hydrogen instead: type /model gemini-4-hydrogen,");
+}, TIMEOUT);
 
 test("auto-mode safety review on the Google plan route asks gemini-4-hydrogen with the skip thought step", async () => {
   const home = createIsolatedTestHome("fx-google-plan-review-");
@@ -2535,7 +2605,7 @@ const KEY_FIELD_PASTE_NOTE = "paste not added while a sign-in field is open; pas
 
 // The full transcript hides a key field whose line holds the composer, so
 // fx drops what is typed or pasted there and says so on the transcript's
-// footer (R3.8), never with the key's text (R4.8).
+// footer (RULES D9), never with the key's text (RULES S3).
 tmuxTest(
   "TUI: keys and pastes a subagent's Gemini key field drops under the full transcript show their note on its footer",
   async () => {
@@ -3005,7 +3075,7 @@ test("fx login google announces provider switch when changing from gateway and s
   expect(firstResult.stdout).toContain(
     "Google AI Ultra plan connected (ultra@example.com).\n" +
       "Requests follow the Gemini API Unpaid Services Terms: https://ai.google.dev/gemini-api/terms#unpaid-services\n" +
-      "New chats now use Google with gemini-4-hydrogen. To go back, run fx provider gateway.\n",
+      "New chats now use Google with gemini-helium. To go back, run fx provider gateway.\n",
   );
 
   // Re-running while settings.provider is already google prints nothing extra.

@@ -41,11 +41,15 @@ pub fn bundle(definition: *const definitions.Definition) provider_set.Bundle {
             .project_replay_fn = replay_projection(definition.protocol),
             .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
             .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
+            .image_limits_fn = switch (definition.protocol) {
+                .@"anthropic-messages" => vercel_model_policy.configuredAnthropicImageLimits,
+                .@"openai-chat-completions", .@"openai-responses" => vercel_model_policy.configuredOpenAIImageLimits,
+            },
             .fixed_efforts_fn = declared_efforts,
         },
         .model_catalog = model_catalog_provider(definition),
         .cli_model_catalog = .{ .context = context, .fetch_fn = fetch_cli_catalog },
-        .permission_reviewer = .{ .context = context, .review_fn = review },
+        .permission_reviewer = .{ .context = context, .review_fn = review, .records_network_calls = true },
     };
 }
 
@@ -99,23 +103,27 @@ pub fn build_for(definition: *const definitions.Definition, alloc: Allocator, re
     }
     const metadata = definition.metadata_for(request.model);
     const request_fields: request_fragment.Fragment = if (metadata) |known| known.request orelse .{} else .{};
-    const level = effort_fields(metadata, request.provider_options.reasoning);
+    var outbound = request;
+    if (outbound.provider_options.reasoning) |effort| {
+        if (effort.isDefault()) outbound.provider_options.reasoning = null;
+    }
+    const level = effort_fields(metadata, outbound.provider_options.reasoning);
     return switch (definition.protocol) {
-        .@"openai-chat-completions" => codec.build_request(alloc, request, .{
+        .@"openai-chat-completions" => codec.build_request(alloc, outbound, .{
             .tool_choice_mode = definition.tool_choice_mode,
             .provider = &identity,
             .output_limit_field = if (metadata) |known| known.output_limit_field orelse .max_tokens else .max_tokens,
             .request_fields = request_fields,
             .effort_fields = level,
         }),
-        .@"openai-responses" => responses.build_request(alloc, request, .{
+        .@"openai-responses" => responses.build_request(alloc, outbound, .{
             .tool_choice_mode = definition.tool_choice_mode,
             .provider = &identity,
             .request_fields = request_fields,
             .effort_fields = level,
             .include_reasoning = declares_efforts(metadata),
         }),
-        .@"anthropic-messages" => anthropic_messages.build_request(alloc, request, .{
+        .@"anthropic-messages" => anthropic_messages.build_request(alloc, outbound, .{
             .tool_choice_mode = definition.tool_choice_mode,
             .provider = &identity,
             .request_fields = request_fields,
@@ -154,7 +162,7 @@ fn declares_efforts(metadata: ?definitions.ModelMetadata) bool {
 fn effort_fields(metadata: ?definitions.ModelMetadata, effort: ?types.ReasoningEffort) ?request_fragment.Fragment {
     const known = metadata orelse return null;
     const chosen = effort orelse return null;
-    const level = known.effort(chosen.label()) orelse return null;
+    const level = known.effort(chosen.gatewayValue() orelse return null) orelse return null;
     return level.fields;
 }
 
@@ -202,6 +210,36 @@ test "chat completions adapter binds replay to endpoint authority and wires proj
     defer alloc.free(stripped);
     try std.testing.expect(std.mem.find(u8, stripped, "reasoning_details") == null);
     try std.testing.expect(request.messages[0].provider_replay.?.parts_json.ptr == replay.parts_json.ptr);
+}
+
+test "chat completions adapter clears auto reasoning across all protocols" {
+    const alloc = std.testing.allocator;
+    var registry = try definitions.Registry.parse_json(alloc,
+        \\{
+        \\  "chat":{"protocol":"openai-chat-completions","base_url":"http://localhost:1234/v1","auth":{"type":"none"}},
+        \\  "chathi":{"protocol":"openai-chat-completions","base_url":"http://localhost:1234/v1","auth":{"type":"none"},"model_metadata":{"model":{"reasoning_efforts":{"high":{"reasoning_effort":"high"}}}}},
+        \\  "resp":{"protocol":"openai-responses","base_url":"http://localhost:1234/v1","auth":{"type":"none"}},
+        \\  "anth":{"protocol":"anthropic-messages","base_url":"http://localhost:1234/v1","auth":{"type":"none"}}
+        \\}
+    );
+    defer registry.deinit(alloc);
+    const base: streams.RequestData = .{
+        .model = "model",
+        .messages = &.{.{ .role = .user, .content = "hello" }},
+        .tool_choice = .none,
+        .provider_options = .{},
+    };
+    var auto_req = base;
+    auto_req.provider_options.reasoning = types.ReasoningEffort.auto;
+    for ([_][]const u8{ "chat", "chathi", "resp", "anth" }) |name| {
+        const def = registry.get(name).?;
+        const omitted = try build_for(def, alloc, base);
+        defer alloc.free(omitted);
+        const with_auto = try build_for(def, alloc, auto_req);
+        defer alloc.free(with_auto);
+        try std.testing.expectEqualStrings(omitted, with_auto);
+    }
+    try std.testing.expect(effort_fields(registry.get("chathi").?.metadata_for("model"), types.ReasoningEffort.auto) == null);
 }
 
 fn stream(raw: ?*anyopaque, alloc: Allocator, request: streams.ModelRequest) !streams.Result {
@@ -343,6 +381,26 @@ fn append_entry(alloc: Allocator, entries: *std.ArrayList(catalog.ModelCatalogEn
     errdefer entry.reasoning_efforts.deinit(alloc);
     try entry.reasoning_efforts.appendSlice(alloc, effort_options(metadata).slice());
     try entries.append(alloc, entry);
+}
+
+test "a custom connection never asks its provider for a compaction block, on every protocol, though its Claude and GPT replies still bind" {
+    const alloc = std.testing.allocator;
+    var registry = try definitions.Registry.parse_json(alloc,
+        \\{"chat":{"protocol":"openai-chat-completions","base_url":"http://localhost:1234/v1","auth":{"type":"none"}},
+        \\ "responses":{"protocol":"openai-responses","base_url":"http://localhost:1234/v1","auth":{"type":"none"}},
+        \\ "messages":{"protocol":"anthropic-messages","base_url":"http://localhost:1234/v1","auth":{"type":"none"}}}
+    );
+    defer registry.deinit(alloc);
+    for ([_][]const u8{ "chat", "responses", "messages" }) |id| {
+        errdefer std.debug.print("failed connection: {s}\n", .{id});
+        const adapter = bundle(registry.get(id).?).agent_stream.?;
+        try std.testing.expect(adapter.provider_compaction_fn == null);
+        for ([_][]const u8{ "claude-opus-4-6", "anthropic/claude-opus-5.5", "gpt-6.1-sol", "openai/gpt-6.3-astra" }) |model| {
+            try std.testing.expect(adapter.providerCompaction(model) == null);
+            // fx's own summary keeps no turn of these, as on any route.
+            try std.testing.expect(adapter.bindsReasoning(model));
+        }
+    }
 }
 
 test "configured connections never claim an authoritative model catalog" {
@@ -507,16 +565,23 @@ fn send_review(raw: *anyopaque, alloc: Allocator, model: []const u8, payload: []
         .events = .{ .context = &event_context, .emit_fn = ignore_event },
         .cancel_flag = cancel,
     });
-    return reviewSendOutcome(alloc, sent, cancel.load(.seq_cst));
+    return reviewSendOutcome(alloc, sent, delivery.load(), cancel.load(.seq_cst));
 }
 
-/// How a review send ends, from what its stream returned and whether the
-/// review was cancelled by then. It takes ownership of `sent`.
-fn reviewSendOutcome(alloc: Allocator, sent: anyerror!streams.Result, cancelled: bool) !classifier.TransportOutcome {
+/// How a review send ends, from what its stream returned, whether the request
+/// may have left, and whether the review was cancelled by then. Takes ownership
+/// of `sent`.
+fn reviewSendOutcome(
+    alloc: Allocator,
+    sent: anyerror!streams.Result,
+    delivery: streams.DeliveryCertainty.State,
+    cancelled: bool,
+) !classifier.TransportOutcome {
     var result = sent catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         if (err == error.RequiredToolMissing and !cancelled) return .{ .completion = .{ .completion = .{} } };
-        return classifier.TransportOutcome.ofSendError(err, cancelled, gateway_client.networkFailureCause(err));
+        const cause = if (gateway_client.networkFailureEvidence(err, delivery)) |evidence| evidence.cause else null;
+        return classifier.TransportOutcome.ofSendError(err, cancelled, cause);
     };
     errdefer result.deinit(alloc);
     if (cancelled) {
@@ -553,6 +618,7 @@ test "a custom connection's review send ends like the other reviewers' sends" {
     const cases = [_]struct {
         name: []const u8,
         sent: anyerror!streams.Result,
+        delivery: streams.DeliveryCertainty.State = .definitely_unsent,
         cancelled: bool = false,
         outcome: Tag,
         kind: ?classifier.TransportFailure.Kind = null,
@@ -569,13 +635,15 @@ test "a custom connection's review send ends like the other reviewers' sends" {
         .{ .name = "a reply cut at its limit", .sent = finished(.length), .outcome = .failed, .kind = .rejected },
         .{ .name = "a proxy that refuses the sign-in", .sent = error.ProxyAuthenticationRequired, .outcome = .failed, .kind = .rejected },
         .{ .name = "no connection", .sent = error.ConnectionRefused, .outcome = .failed, .kind = .offline },
+        .{ .name = "timeout after send", .sent = error.ConnectionTimedOut, .delivery = .possibly_sent, .outcome = .failed, .kind = .dropped },
+        .{ .name = "network down after send", .sent = error.NetworkDown, .delivery = .possibly_sent, .outcome = .failed, .kind = .dropped },
         .{ .name = "a rate limit", .sent = .{ .failed = .{ .kind = .rate_limited } }, .outcome = .failed, .kind = .rate_limited },
         .{ .name = "tool calls", .sent = finished(.tool_calls), .outcome = .completion },
         .{ .name = "no finish reason", .sent = finished(null), .outcome = .completion },
     };
     for (cases) |case| {
         errdefer std.debug.print("failed case: {s}\n", .{case.name});
-        var outcome = try reviewSendOutcome(std.testing.allocator, case.sent, case.cancelled);
+        var outcome = try reviewSendOutcome(std.testing.allocator, case.sent, case.delivery, case.cancelled);
         defer if (outcome == .completion) outcome.completion.deinit(std.testing.allocator);
         try std.testing.expectEqual(case.outcome, std.meta.activeTag(outcome));
         if (case.kind) |kind| try std.testing.expectEqual(kind, outcome.failed.kind);

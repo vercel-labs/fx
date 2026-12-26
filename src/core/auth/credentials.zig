@@ -478,8 +478,9 @@ pub const Resolution = struct {
     failure: ?LoadFailure = null,
 };
 
-/// The single credential resolution method. Walks source precedence, then falls back to
-/// the stored key, reporting why that store was silent when it produced nothing.
+/// The single credential resolution method. Walks source precedence, using the
+/// stored key only when no fx login is present, and reports why a store was
+/// silent when it produced nothing.
 pub fn resolve(
     alloc: std.mem.Allocator,
     transport: oauth_transport.Provider,
@@ -506,7 +507,7 @@ pub fn resolveForProvider(
             .none => .{ .credential = .{ .token = try alloc.dupe(u8, ""), .source = .configured } },
             .bearer => |env| .{ .credential = try loadEnvCredential(alloc, env, .configured) },
             .bearer_file => |name| .{ .credential = .{ .token = try gateway_endpoint.loadKeyFile(alloc, name), .source = .configured } },
-            // Startup never runs the helper (RULES.md R2.2); the transport asks
+            // Startup never runs the helper (RULES.md P1); the transport asks
             // `command_auth` at request time.
             .command => .{ .credential = .{ .token = try alloc.dupe(u8, ""), .source = .configured } },
         };
@@ -610,23 +611,18 @@ pub fn resolvePreferring(
     if (try loadSource(alloc, transport, secret_store, .vercel_oidc_token)) |credential| return .{ .credential = credential };
     if (try loadSource(alloc, transport, secret_store, .ai_gateway_api_key)) |credential| return .{ .credential = credential };
 
-    // A login that cannot be loaded or refreshed is one silent source, not a
-    // reason to abandon resolution: the sources on either side of it already
-    // fall through on failure, and a rejected refresh token must not hide a
-    // stored key that works. OutOfMemory stays fatal, as it does for them,
-    // and a cancel ends resolution, so a stopped fx reads no stored key.
-    var fx_login_status: FxLoginReadStatus = .absent;
-    var failure: ?LoadFailure = null;
-    const fx_login = loadFxLoginForPrecedence(alloc, transport, mode) catch |err| blk: {
+    // Fail closed when the fx login cannot be loaded or refreshed: never fall
+    // back to the stored API key across credential boundaries. OutOfMemory and
+    // Cancelled still propagate so neither reads the stored key.
+    const fx_login = loadFxLoginForPrecedence(alloc, transport, mode) catch |err| {
         if (err == error.OutOfMemory or err == error.Cancelled) return err;
-        fx_login_status = .unavailable;
-        failure = .{ .source = .fx_login, .err = err };
-        debug_trace.logf("auth", "fx login load failed mode={t} err={t}; using precedence", .{ mode, err });
-        break :blk null;
+        debug_trace.logf("auth", "fx login load failed mode={t} err={t}; failing closed", .{ mode, err });
+        return unavailableExplicitResolution(.fx_login, err);
     };
     if (fx_login) |credential| return .{ .credential = credential };
 
     var status: StoredKeyReadStatus = .not_found;
+    var failure: ?LoadFailure = null;
     const stored = loadSource(alloc, transport, secret_store, .stored_key) catch |err| blk: {
         if (err == error.OutOfMemory) return err;
         status = .unavailable;
@@ -634,8 +630,8 @@ pub fn resolvePreferring(
         debug_trace.logf("auth", "stored key load failed err={t} status={t}", .{ err, status });
         break :blk null;
     };
-    if (stored) |credential| return .{ .credential = credential, .fx_login_status = fx_login_status };
-    return .{ .stored_key_status = status, .fx_login_status = fx_login_status, .failure = failure };
+    if (stored) |credential| return .{ .credential = credential, .fx_login_status = .absent };
+    return .{ .stored_key_status = status, .fx_login_status = .absent, .failure = failure };
 }
 
 fn missingExplicitResolution(source: Source) Resolution {
@@ -1301,13 +1297,30 @@ fn refreshFxLoginCredentialSteps(
                 step.* = .account;
             }
             try checkOldLoginAccount(alloc, transport, &mutation, &session, old_login);
+        } else if (mode == .replace_rejected and !std.mem.eql(u8, session.access_token, mode.replace_rejected)) {
+            sign_in_trace.record(.refresh, true, "mode={t} outcome=old_login_changed step=account", .{mode});
+            return error.OldFxLoginChanged;
         },
     }
     const saved_expired = session.expired(io_mod.milliTimestamp());
     if (refreshed_at_ms == null and fxLoginNeedsRotation(mode, session.access_token, saved_expired)) {
+        const reverify_rotated = mutation.holdsOldRecord() and ((old_login.use == .verify and !old_login.learn) or (old_login.expected != null and old_login.tokens_changed));
+        if (reverify_rotated) {
+            // `checkOldLoginAccount` only checked the pre-rotation access token;
+            // drop any temporary `fx_account` before saving a rotated token from
+            // a previously unverified record, then verify the rotated token.
+            if (session.fx_account) |acct| {
+                alloc.free(acct);
+                session.fx_account = null;
+            }
+        }
         step.* = .issuer;
         try refreshFxSessionKeepingUserInfo(alloc, transport, &mutation, &session, &userinfo);
         refreshed_at_ms = io_mod.milliTimestamp();
+        if (reverify_rotated) {
+            step.* = .account;
+            try checkOldLoginAccount(alloc, transport, &mutation, &session, old_login);
+        }
     } else if (refreshed_at_ms == null and mode == .replace_rejected) {
         debug_trace.logf("auth", "fx login refresh skipped reason=saved_login_replaced", .{});
     }
@@ -1362,6 +1375,7 @@ fn checkOldLoginAccount(
     };
     defer alloc.free(account);
     try mutation.saveOldAccount(alloc, session, account);
+    if (!renewed) oauth_session.noteProcessOldRtUnverified();
     if (check.expectedAccount()) |expected| if (!std.mem.eql(u8, expected, account)) {
         debug_trace.logf("auth", "old login withheld reason=another_account", .{});
         return error.OldFxLoginChanged;
@@ -1421,6 +1435,19 @@ pub const TurnAccountProof = enum {
     unproven,
 };
 
+/// Result of comparing a turn's live token with an unlearned old login that
+/// another process rewrote (`proveChangedFxLogin`).
+pub const ChangedFxLoginProof = union(enum) {
+    /// Both tokens belong to the same account; the caller owns the credential.
+    same: Credential,
+    /// Only the turn's token could be named and is now the process's expected
+    /// account; keep the turn's token.
+    turn_bound,
+    /// Neither condition holds, or the saved login cannot be reused safely
+    /// without rotating it.
+    unproven,
+};
+
 /// Whether `new_token`, a login read after a turn began, such as one an older
 /// fx renewed, may replace `turn_token`, the fx login access token the turn
 /// sends (`TurnAccountProof`). Userinfo spends no refresh token, and the
@@ -1441,6 +1468,43 @@ pub fn sameFxLoginAccount(
     defer mutation.deinit();
     var session = (try mutation.load(alloc)) orelse return .unproven;
     defer session.deinit(alloc);
+    return compareFxLoginAccount(alloc, transport, &mutation, session, mutation.oldLoginCheck(session), turn_token, new_token);
+}
+
+/// Compares `turn_token` against the currently saved old login after an
+/// unlearned rewrite triggered `error.OldFxLoginChanged` during a model pick.
+/// Returns null when the process already has a checked account or the record
+/// moved teams, leaving the caller's existing `OldFxLoginChanged` path intact.
+pub fn proveChangedFxLogin(
+    alloc: std.mem.Allocator,
+    transport: oauth_transport.Provider,
+    turn_token: []const u8,
+) !?ChangedFxLoginProof {
+    try requireSourceStorage(.fx_login);
+    var mutation = (try oauth_session.beginExistingMutation(alloc)) orelse return null;
+    defer mutation.deinit();
+    var session = (try mutation.load(alloc)) orelse return null;
+    defer session.deinit(alloc);
+    const check = mutation.oldLoginCheck(session);
+    if (!check.learn) return null;
+    if (session.expired(io_mod.milliTimestamp())) return .unproven;
+    if (std.mem.eql(u8, session.access_token, turn_token)) return .unproven;
+    return switch (try compareFxLoginAccount(alloc, transport, &mutation, session, check, turn_token, session.access_token)) {
+        .same => .{ .same = takeCredentialFromSession(&session, null) },
+        .turn_bound => .turn_bound,
+        .unproven => .unproven,
+    };
+}
+
+fn compareFxLoginAccount(
+    alloc: std.mem.Allocator,
+    transport: oauth_transport.Provider,
+    mutation: *oauth_session.Mutation,
+    session: oauth_session.Session,
+    check: oauth_session.OldLoginCheck,
+    turn_token: []const u8,
+    new_token: []const u8,
+) !TurnAccountProof {
     mutation.restamp();
     var metadata = try oauth.discover(alloc, transport, session.issuer);
     defer metadata.deinit(alloc);
@@ -1449,7 +1513,7 @@ pub fn sameFxLoginAccount(
     mutation.restamp();
     const turn_account = (try namedAccount(alloc, transport, metadata, turn_token)) orelse return .unproven;
     defer alloc.free(turn_account);
-    mutation.noteTurnAccount(mutation.oldLoginCheck(session), turn_account);
+    mutation.noteTurnAccount(check, turn_account);
     mutation.restamp();
     const new_account = namedAccount(alloc, transport, metadata, new_token) catch |err| switch (err) {
         error.UserInfoUnavailable => null,
@@ -2277,7 +2341,11 @@ test "stored key resolution reads ~/.fx/api-key when FX_DISABLE_KEYCHAIN=1" {
 
 test "credential resolution loads a stored key only through the injected host port" {
     const alloc = std.testing.allocator;
-    const env = try CredentialTestEnv.install(alloc, &.{});
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "");
+    defer alloc.free(home);
+    const env = try CredentialTestEnv.install(alloc, &.{ .{ "HOME", home }, .{ "FX_DISABLE_KEYCHAIN", "1" } });
     defer env.deinit();
     var store_fixture = SecretStoreFixture{ .value = "injected-test-value" };
 
@@ -2359,7 +2427,11 @@ test "credential source presence reads metadata without parsing session secrets"
 
 test "credential resolution preserves unreadable store classification" {
     const alloc = std.testing.allocator;
-    const env = try CredentialTestEnv.install(alloc, &.{});
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "");
+    defer alloc.free(home);
+    const env = try CredentialTestEnv.install(alloc, &.{ .{ "HOME", home }, .{ "FX_DISABLE_KEYCHAIN", "1" } });
     defer env.deinit();
     var store_fixture = SecretStoreFixture{ .unreadable = true };
 
@@ -2375,36 +2447,13 @@ test "credential resolution preserves unreadable store classification" {
     try std.testing.expectEqual(StoredKeyReadStatus.unavailable, resolution.stored_key_status);
 }
 
-test "a failed fx-login refresh falls through to the stored key" {
+test "a failed fx-login refresh fails closed without falling back to the stored key" {
     const alloc = std.testing.allocator;
     var fixture = try ExpiredFxLoginFixture.install(alloc);
     defer fixture.deinit();
     var store_fixture = SecretStoreFixture{ .value = "stored-key-that-works" };
 
-    // The refresh cannot succeed, but a working stored key is right behind it.
-    var resolution = try resolve(
-        alloc,
-        oauth_transport.unavailable_provider,
-        store_fixture.provider(),
-        .refresh_if_needed,
-    );
-    defer if (resolution.credential) |*credential| credential.deinit(alloc);
-
-    const credential = resolution.credential orelse return error.TestExpectedCredential;
-    try std.testing.expectEqual(Source.stored_key, credential.source);
-    try std.testing.expectEqualStrings("stored-key-that-works", credential.token);
-    try std.testing.expectEqual(FxLoginReadStatus.unavailable, resolution.fx_login_status);
-    try std.testing.expectEqual(@as(usize, 1), store_fixture.load_calls);
-}
-
-test "a failed fx-login refresh is still reported when nothing else resolves" {
-    const alloc = std.testing.allocator;
-    var fixture = try ExpiredFxLoginFixture.install(alloc);
-    defer fixture.deinit();
-    var store_fixture = SecretStoreFixture{};
-
-    // Falling through must not erase why the login was silent: an unrepairable
-    // session is a different problem from never having logged in.
+    // A failed fx login must fail closed and never cross to the stored API key.
     var resolution = try resolve(
         alloc,
         oauth_transport.unavailable_provider,
@@ -2415,7 +2464,31 @@ test "a failed fx-login refresh is still reported when nothing else resolves" {
 
     try std.testing.expect(resolution.credential == null);
     try std.testing.expectEqual(FxLoginReadStatus.unavailable, resolution.fx_login_status);
-    try std.testing.expectEqual(StoredKeyReadStatus.not_found, resolution.stored_key_status);
+    try std.testing.expectEqual(StoredKeyReadStatus.not_attempted, resolution.stored_key_status);
+    try std.testing.expect(resolution.failure != null);
+    try std.testing.expectEqual(Source.fx_login, resolution.failure.?.source);
+    try std.testing.expectEqual(@as(usize, 0), store_fixture.load_calls);
+}
+
+test "a failed fx-login refresh is still reported when nothing else resolves" {
+    const alloc = std.testing.allocator;
+    var fixture = try ExpiredFxLoginFixture.install(alloc);
+    defer fixture.deinit();
+    var store_fixture = SecretStoreFixture{};
+
+    // Resolution stops at the failed fx login without probing the stored key.
+    var resolution = try resolve(
+        alloc,
+        oauth_transport.unavailable_provider,
+        store_fixture.provider(),
+        .refresh_if_needed,
+    );
+    defer if (resolution.credential) |*credential| credential.deinit(alloc);
+
+    try std.testing.expect(resolution.credential == null);
+    try std.testing.expectEqual(FxLoginReadStatus.unavailable, resolution.fx_login_status);
+    try std.testing.expectEqual(StoredKeyReadStatus.not_attempted, resolution.stored_key_status);
+    try std.testing.expectEqual(@as(usize, 0), store_fixture.load_calls);
 }
 
 /// A HOME holding an fx login whose session is expired and whose refresh token
@@ -2755,6 +2828,197 @@ test "a forced fx login refresh rotates only a rejected or expired saved login o
     try std.testing.fuzz({}, fuzzFxLoginReplaceRejected, .{
         .corpus = &(fxLoginSeeds() ++ @import("fuzz_corpus").fx_login_replace_rejected.*),
     });
+}
+
+const max_fx_login_failure_fuzz_bytes: usize = 64;
+
+const FuzzFxLoginErrorTransport = struct {
+    err: anyerror,
+
+    fn provider(self: *FuzzFxLoginErrorTransport) oauth_transport.Provider {
+        return .{ .context = self, .execute_fn = execute };
+    }
+
+    fn execute(
+        raw: ?*anyopaque,
+        _: std.mem.Allocator,
+        _: oauth_transport.Request,
+    ) anyerror!oauth_transport.Response {
+        const self: *FuzzFxLoginErrorTransport = @ptrCast(@alignCast(raw.?));
+        return self.err;
+    }
+};
+
+fn fuzzFxLoginFailureNoFallback(_: void, smith: *std.testing.Smith) !void {
+    if (comptime host_target.is_wasm) return;
+    const alloc = std.testing.allocator;
+    var raw_buf: [max_fx_login_failure_fuzz_bytes]u8 = undefined;
+    const raw_len: usize = @intCast(smith.slice(&raw_buf));
+    const raw = raw_buf[0..raw_len];
+
+    const b0: u8 = if (raw.len > 0) raw[0] else 0;
+    const b1: u8 = if (raw.len > 1) raw[1] else 0;
+    const b2: u8 = if (raw.len > 2) raw[2] else 0;
+    const b3: u8 = if (raw.len > 3) raw[3] else 0;
+
+    const FxState = enum { absent, fresh, expired_error, corrupt, insecure };
+    const fx_state: FxState = switch (b0 % 5) {
+        0 => .absent,
+        1 => .fresh,
+        2 => .expired_error,
+        3 => .corrupt,
+        else => .insecure,
+    };
+    const mode: LoadMode = if ((b1 & 1) == 0) .refresh_if_needed else .stored;
+    const preferred: ?Source = switch ((b1 >> 1) % 3) {
+        0 => null,
+        1 => .stored_key,
+        else => .fx_login,
+    };
+    const StoreState = enum { present, absent, unreadable };
+    const store_state: StoreState = switch (b2 % 3) {
+        0 => .present,
+        1 => .absent,
+        else => .unreadable,
+    };
+    const fx_errors = [_]anyerror{
+        error.OutOfMemory,
+        error.Cancelled,
+        error.InvalidGrant,
+        error.AccessDenied,
+        error.ExpiredToken,
+        error.InvalidClient,
+        error.OAuthRequestFailed,
+        error.InvalidOAuthResponse,
+        error.InvalidAuthSession,
+        error.OldFxLoginChanged,
+        error.InsecureAuthFile,
+        error.CredentialStorageUnavailable,
+        error.SessionChanged,
+        error.UserInfoUnavailable,
+        error.ConnectionRefused,
+        error.TimedOut,
+    };
+    const chosen_err = fx_errors[b3 % fx_errors.len];
+
+    var store_fixture: SecretStoreFixture = switch (store_state) {
+        .present => .{ .value = "fuzz-stored-key-canary" },
+        .absent => .{},
+        .unreadable => .{ .unreadable = true },
+    };
+    var transport_fixture: FuzzFxLoginErrorTransport = .{ .err = chosen_err };
+
+    var empty_tmp: ?std.testing.TmpDir = null;
+    defer if (empty_tmp) |*t| t.cleanup();
+    var empty_home: ?[]u8 = null;
+    defer if (empty_home) |h| alloc.free(h);
+    var empty_env: ?*CredentialTestEnv = null;
+    defer if (empty_env) |e| e.deinit();
+    var fixture: ?SavedLoginFixture = null;
+    defer if (fixture) |*f| f.deinit();
+
+    if (fx_state == .absent) {
+        empty_tmp = std.testing.tmpDir(.{});
+        empty_home = try io_mod.dirRealpathAlloc(alloc, empty_tmp.?.dir, "");
+        empty_env = try CredentialTestEnv.install(alloc, &.{.{ "HOME", empty_home.? }});
+    } else {
+        const expiry: i64 = if (fx_state == .expired_error) 1 else io_mod.milliTimestamp() + hour_ms;
+        fixture = try savedFxLogin(alloc, "fuzz-fx-access", "fuzz-fx-refresh", expiry);
+        if (fx_state == .corrupt) {
+            try fixture.?.writeProfileFile("credentials/cfixture.json", "{not json");
+        } else if (fx_state == .insecure) {
+            var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), fixture.?.auth_path, .{ .mode = .read_write });
+            defer file.close(io_mod.getIo());
+            try file.setPermissions(io_mod.getIo(), std.Io.File.Permissions.fromMode(0o644));
+        }
+    }
+
+    const result = resolvePreferring(
+        alloc,
+        transport_fixture.provider(),
+        store_fixture.provider(),
+        mode,
+        preferred,
+    );
+
+    const expects_fx_fatal = preferred != .stored_key and
+        fx_state == .expired_error and
+        mode == .refresh_if_needed and
+        (chosen_err == error.OutOfMemory or chosen_err == error.Cancelled);
+    if (expects_fx_fatal) {
+        try std.testing.expectError(chosen_err, result);
+        try std.testing.expectEqual(@as(usize, 0), store_fixture.load_calls);
+        return;
+    }
+
+    var resolution = try result;
+    defer if (resolution.credential) |*credential| credential.deinit(alloc);
+
+    if (preferred == .stored_key or (preferred == null and fx_state == .absent)) {
+        try std.testing.expectEqual(@as(usize, 1), store_fixture.load_calls);
+        switch (store_state) {
+            .present => {
+                try std.testing.expectEqual(Source.stored_key, resolution.credential.?.source);
+                try std.testing.expectEqualStrings("fuzz-stored-key-canary", resolution.credential.?.token);
+            },
+            .absent => {
+                try std.testing.expect(resolution.credential == null);
+                try std.testing.expectEqual(StoredKeyReadStatus.not_found, resolution.stored_key_status);
+            },
+            .unreadable => {
+                try std.testing.expect(resolution.credential == null);
+                try std.testing.expectEqual(StoredKeyReadStatus.unavailable, resolution.stored_key_status);
+                try std.testing.expectEqual(Source.stored_key, resolution.failure.?.source);
+            },
+        }
+        return;
+    }
+
+    try std.testing.expectEqual(@as(usize, 0), store_fixture.load_calls);
+    const expects_fx_failure = fx_state == .corrupt or
+        fx_state == .insecure or
+        (fx_state == .expired_error and mode == .refresh_if_needed);
+    if (expects_fx_failure) {
+        try std.testing.expect(resolution.credential == null);
+        try std.testing.expectEqual(FxLoginReadStatus.unavailable, resolution.fx_login_status);
+        try std.testing.expectEqual(StoredKeyReadStatus.not_attempted, resolution.stored_key_status);
+        try std.testing.expect(resolution.failure != null);
+        try std.testing.expectEqual(Source.fx_login, resolution.failure.?.source);
+        if (fx_state == .expired_error) {
+            try std.testing.expectEqual(chosen_err, resolution.failure.?.err);
+        }
+        return;
+    }
+
+    if (fx_state == .absent) {
+        try std.testing.expect(resolution.credential == null);
+        try std.testing.expectEqual(FxLoginReadStatus.absent, resolution.fx_login_status);
+        return;
+    }
+
+    try std.testing.expectEqual(Source.fx_login, resolution.credential.?.source);
+    try std.testing.expectEqualStrings("fuzz-fx-access", resolution.credential.?.token);
+}
+
+test "fx_login_failure_no_fallback: failed fx login never falls back to stored_key across fuzzed errors, modes, and preferences" {
+    const seeds = @import("fuzz_seed").slices(.{
+        "\x02\x00\x00\x02",
+        "\x02\x00\x00\x06",
+        "\x02\x00\x00\x00",
+        "\x02\x00\x00\x01",
+        "\x03\x02\x00\x00",
+        "\x04\x01\x00\x00",
+        "\x02\x04\x00\x02",
+        "\x00\x00\x00\x00",
+        "\x01\x00\x00\x00",
+    });
+    try std.testing.fuzz({}, fuzzFxLoginFailureNoFallback, .{
+        .corpus = &(seeds ++ @import("fuzz_corpus").fx_login_failure_no_fallback.*),
+    });
+}
+
+test "every saved input of the fx_login_failure_no_fallback fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").fx_login_failure_no_fallback, max_fx_login_failure_fuzz_bytes);
 }
 
 const Subscription = enum { codex, grok };
@@ -3158,8 +3422,7 @@ test "an empty stored key store still reports why the fx login was silent" {
     defer fixture.deinit();
     var store_fixture = SecretStoreFixture{};
 
-    // No stored key exists, so resolution ends after probing it. The login failure
-    // is still the useful diagnostic and must survive.
+    // No stored key is probed once the fx login fails; the login failure is preserved.
     var resolution = try resolve(
         alloc,
         oauth_transport.unavailable_provider,
@@ -3170,7 +3433,7 @@ test "an empty stored key store still reports why the fx login was silent" {
 
     try std.testing.expect(resolution.credential == null);
     try std.testing.expectEqual(FxLoginReadStatus.unavailable, resolution.fx_login_status);
-    try std.testing.expectEqual(StoredKeyReadStatus.not_found, resolution.stored_key_status);
+    try std.testing.expectEqual(StoredKeyReadStatus.not_attempted, resolution.stored_key_status);
     try std.testing.expect(resolution.failure != null);
     try std.testing.expectEqual(Source.fx_login, resolution.failure.?.source);
 }
@@ -3895,12 +4158,153 @@ test "a model pick's account check proves nothing when the issuer is down or wil
     try std.testing.expectEqual(TurnAccountProof.unproven, try sameFxLoginAccount(alloc, no_userinfo.provider(), "turn-access", "renewed-access"));
     try std.testing.expectEqual(@as(usize, 0), down.token_calls + refusing.token_calls + no_userinfo.token_calls);
 
-    // Nothing was learned: the next read of an older fx's renewal is used
-    // as it is, with no check.
+    // Nothing was learned: another process's rewrite fails closed without
+    // account proof instead of silently adopting the new tokens.
     try writeOldFxRecord(&fixture, "renewed-access", "renewed-refresh", "team_a");
-    var renewed = (try loadFxLoginCredential(alloc, oauth_transport.unavailable_provider)).?;
-    defer renewed.deinit(alloc);
-    try std.testing.expectEqualStrings("renewed-access", renewed.token);
+    try std.testing.expectError(error.OldFxLoginChanged, loadFxLoginCredential(alloc, oauth_transport.unavailable_provider));
+}
+
+test "an unlearned old login still loads and refreshes its own refresh token in place" {
+    const alloc = std.testing.allocator;
+    var fixture = try SavedLoginFixture.install(alloc, "auth.json", .{ .version = 1 });
+    defer fixture.deinit();
+    try writeOldFxRecord(&fixture, "at_1", "rt_1", "team_a");
+    var initial = (try loadFxLoginCredential(alloc, oauth_transport.unavailable_provider)).?;
+    defer initial.deinit(alloc);
+    try std.testing.expectEqualStrings("at_1", initial.token);
+
+    var issuer: OldLoginIssuer = .{ .userinfo = false };
+    var refreshed = (try refreshFxLoginCredential(alloc, issuer.provider(), "at_1")).?;
+    defer refreshed.deinit(alloc);
+    try std.testing.expectEqualStrings("rotated-access", refreshed.token);
+    try std.testing.expectEqual(@as(usize, 1), issuer.token_calls);
+    try expectRecordHas(&fixture, "\"refresh_token\":\"rotated-refresh\"");
+
+    var again = (try loadFxLoginCredential(alloc, oauth_transport.unavailable_provider)).?;
+    defer again.deinit(alloc);
+    try std.testing.expectEqualStrings("rotated-access", again.token);
+}
+
+test "an unlearned old login rewritten by another process fails closed without redeeming its refresh token" {
+    const alloc = std.testing.allocator;
+    {
+        var fixture = try installUnlearnedOldRecord(alloc);
+        defer fixture.deinit();
+        var issuer: OldLoginIssuer = .{};
+        try writeOldFxRecord(&fixture, "tok_b1", "rt_b1", "team_a");
+        try std.testing.expectError(error.OldFxLoginChanged, loadFxLoginCredential(alloc, issuer.provider()));
+        try std.testing.expectError(error.OldFxLoginChanged, loadStoredSource(alloc, .fx_login));
+        const stamped = try alloc.print("{{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\",\"access_token\":\"tok_b1\",\"refresh_token\":\"rt_b1\",\"expires_at_ms\":{d},\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\",\"team_id\":\"team_a\",\"fx_account\":\"user_y\"}}\n", .{io_mod.milliTimestamp() + hour_ms});
+        defer alloc.free(stamped);
+        try fixture.writeProfileFile("auth.json", stamped);
+        try std.testing.expectError(error.OldFxLoginChanged, loadFxLoginCredential(alloc, issuer.provider()));
+        try std.testing.expectEqual(@as(usize, 0), issuer.token_calls);
+        try std.testing.expectEqual(@as(usize, 0), issuer.userinfo_calls);
+    }
+    {
+        var fixture = try installUnlearnedOldRecord(alloc);
+        defer fixture.deinit();
+        var issuer: OldLoginIssuer = .{};
+        const expired = try oldFxRecordJson(alloc, "tok_b1", "rt_b1", "team_a", 1);
+        defer alloc.free(expired);
+        try fixture.writeProfileFile("auth.json", expired);
+        try std.testing.expectError(error.OldFxLoginChanged, refreshFxLoginCredential(alloc, issuer.provider(), "turn-access"));
+        try std.testing.expectEqual(@as(usize, 0), issuer.token_calls);
+        try expectRecordHas(&fixture, "\"refresh_token\":\"rt_b1\"");
+    }
+    {
+        var fixture = try installUnlearnedOldRecord(alloc);
+        defer fixture.deinit();
+        var issuer: OldLoginIssuer = .{};
+        try writeOldFxRecord(&fixture, "turn-access", "rt_b1", "team_a");
+        try std.testing.expectError(error.OldFxLoginChanged, refreshFxLoginCredential(alloc, issuer.provider(), "turn-access"));
+        try std.testing.expectEqual(@as(usize, 0), issuer.token_calls);
+        try expectRecordHas(&fixture, "\"refresh_token\":\"rt_b1\"");
+        try std.testing.expect((try proveChangedFxLogin(alloc, issuer.provider(), "turn-access")).? == .unproven);
+        try std.testing.expectEqual(@as(usize, 0), issuer.token_calls);
+    }
+}
+
+test "an unlearned entry naming the old record fails closed when another process moves its team or rewrites it" {
+    const alloc = std.testing.allocator;
+    var fixture = try SavedLoginFixture.install(alloc, "auth.json", .{ .version = 1 });
+    defer fixture.deinit();
+    try writeOldFxRecord(&fixture, "tok_a1", "rt_a1", "team_a");
+    try fixture.tmp.dir.createDirPath(io_mod.getIo(), ".fx/credentials");
+    try fixture.writeProfileFile("logins/team_a.json", "{\"version\":2,\"team_id\":\"team_a\",\"credential\":\"_auth\"}\n");
+    try fixture.writeProfileFile("logins.json", "{\"version\":2,\"last\":\"team_a\",\"keys\":[\"team_a\"]}\n");
+    var initial = (try loadFxLoginCredential(alloc, oauth_transport.unavailable_provider)).?;
+    defer initial.deinit(alloc);
+    try std.testing.expectEqualStrings("tok_a1", initial.token);
+
+    var issuer: OldLoginIssuer = .{};
+    try writeOldFxRecord(&fixture, "tok_a1", "rt_a1", "team_b");
+    try std.testing.expectError(error.OldFxLoginChanged, loadFxLoginCredential(alloc, issuer.provider()));
+
+    try writeOldFxRecord(&fixture, "tok_b1", "rt_b1", "team_b");
+    try std.testing.expectError(error.OldFxLoginChanged, loadFxLoginCredential(alloc, issuer.provider()));
+
+    const expired = try oldFxRecordJson(alloc, "tok_b1", "rt_b1", "team_b", 1);
+    defer alloc.free(expired);
+    try fixture.writeProfileFile("auth.json", expired);
+    try std.testing.expectError(error.OldFxLoginChanged, refreshFxLoginCredential(alloc, issuer.provider(), "tok_a1"));
+    try std.testing.expectEqual(@as(usize, 0), issuer.token_calls);
+    try expectRecordHas(&fixture, "\"refresh_token\":\"rt_b1\"");
+}
+
+test "a learned old login with matching fx_account still adopts another process's same-account refresh" {
+    const alloc = std.testing.allocator;
+    var fixture = try SavedLoginFixture.install(alloc, "auth.json", .{ .version = 1 });
+    defer fixture.deinit();
+    const first_json = try alloc.print("{{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\",\"access_token\":\"tok_a1\",\"refresh_token\":\"rt_a1\",\"expires_at_ms\":{d},\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\",\"team_id\":\"team_a\",\"fx_account\":\"user_x\"}}\n", .{io_mod.milliTimestamp() + hour_ms});
+    defer alloc.free(first_json);
+    try fixture.writeProfileFile("auth.json", first_json);
+    var first = (try loadFxLoginCredential(alloc, oauth_transport.unavailable_provider)).?;
+    defer first.deinit(alloc);
+    try std.testing.expectEqualStrings("tok_a1", first.token);
+
+    const next_json = try alloc.print("{{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\",\"access_token\":\"tok_a2\",\"refresh_token\":\"rt_a2\",\"expires_at_ms\":{d},\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\",\"team_id\":\"team_a\",\"fx_account\":\"user_x\"}}\n", .{io_mod.milliTimestamp() + hour_ms});
+    defer alloc.free(next_json);
+    try fixture.writeProfileFile("auth.json", next_json);
+    var next = (try loadFxLoginCredential(alloc, oauth_transport.unavailable_provider)).?;
+    defer next.deinit(alloc);
+    try std.testing.expectEqualStrings("tok_a2", next.token);
+}
+
+test "proveChangedFxLogin adopts a same-account rewrite, binds the turn on another account, and returns null once learned" {
+    const alloc = std.testing.allocator;
+    {
+        var fixture = try installUnlearnedOldRecord(alloc);
+        defer fixture.deinit();
+        var issuer: OldLoginIssuer = .{};
+        try writeOldFxRecord(&fixture, "renewed-access", "renewed-refresh", "team_a");
+        try std.testing.expectError(error.OldFxLoginChanged, loadFxLoginCredential(alloc, issuer.provider()));
+        var proof = (try proveChangedFxLogin(alloc, issuer.provider(), "turn-access")).?;
+        switch (proof) {
+            .same => |*credential| {
+                defer credential.deinit(alloc);
+                try std.testing.expectEqualStrings("renewed-access", credential.token);
+            },
+            else => return error.TestUnexpectedResult,
+        }
+        try std.testing.expectEqual(@as(usize, 2), issuer.userinfo_calls);
+        try std.testing.expectEqual(@as(usize, 0), issuer.token_calls);
+        const saved = try fixture.readSaved();
+        defer alloc.free(saved);
+        try std.testing.expect(std.mem.find(u8, saved, "fx_account") == null);
+        // Once the process learned the account, proveChangedFxLogin defers to
+        // the standard checked-account flow.
+        try std.testing.expect((try proveChangedFxLogin(alloc, issuer.provider(), "turn-access")) == null);
+    }
+    {
+        var fixture = try installUnlearnedOldRecord(alloc);
+        defer fixture.deinit();
+        var issuer: OldLoginIssuer = .{ .other_token = "y-access" };
+        try writeOldFxRecord(&fixture, "y-access", "y-refresh", "team_a");
+        try std.testing.expect((try proveChangedFxLogin(alloc, issuer.provider(), "turn-access")).? == .turn_bound);
+        try std.testing.expectError(error.OldFxLoginChanged, loadFxLoginCredential(alloc, issuer.provider()));
+        try std.testing.expectEqual(@as(usize, 0), issuer.token_calls);
+    }
 }
 
 test "a check the issuer keeps refusing renews once, then pauses the chat" {
@@ -4055,4 +4459,44 @@ test "an issuer outage during an account check spends no refresh token and pause
     var credential = (try loadFxLoginCredential(alloc, issuer.provider())).?;
     defer credential.deinit(alloc);
     try std.testing.expectEqualStrings("team_a", credential.gatewayTeam().?);
+}
+
+test "loadStoredSource and sourceExists resolve a bound team-slug login after another fx signs in by team id" {
+    const alloc = std.testing.allocator;
+    var fixture = try SavedLoginFixture.install(alloc, "credentials/cold.json", .{
+        .version = 2,
+        .issuer = "https://vercel.com",
+        .client_id = "client",
+        .access_token = "old-slug-token",
+        .refresh_token = "old-slug-refresh",
+        .expires_at_ms = io_mod.milliTimestamp() + hour_ms,
+        .scope = "openid offline_access",
+        .token_type = "Bearer",
+    });
+    defer fixture.deinit();
+    try fixture.writeProfileFile("logins/example-team.json", "{\"version\":2,\"team_slug\":\"example-team\",\"credential\":\"cold\"}\n");
+    try fixture.writeProfileFile("logins.json", "{\"version\":2,\"last\":\"example-team\",\"keys\":[\"example-team\"]}\n");
+
+    // First read binds this process to the slug-only key `example-team`.
+    {
+        var initial = (try loadStoredSource(alloc, .fx_login)) orelse return error.TestExpectedCredential;
+        defer initial.deinit(alloc);
+        try std.testing.expectEqualStrings("old-slug-token", initial.token);
+    }
+
+    // Retire the slug-only entry and file a new login for the same team under its team id.
+    try fixture.tmp.dir.deleteFile(io_mod.getIo(), ".fx/logins/example-team.json");
+    const new_cred = try alloc.print(
+        "{{\"version\":2,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\",\"access_token\":\"new-id-token\",\"refresh_token\":\"new-id-refresh\",\"expires_at_ms\":{d},\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\"}}\n",
+        .{io_mod.milliTimestamp() + hour_ms},
+    );
+    defer alloc.free(new_cred);
+    try fixture.writeProfileFile("credentials/cnew.json", new_cred);
+    try fixture.writeProfileFile("logins/team_fixture.json", "{\"version\":2,\"team_id\":\"team_fixture\",\"team_slug\":\"example-team\",\"credential\":\"cnew\"}\n");
+    try fixture.writeProfileFile("logins.json", "{\"version\":2,\"last\":\"team_fixture\",\"keys\":[\"team_fixture\"]}\n");
+
+    try std.testing.expect(try sourceExists(alloc, host.unavailable_secret_store, .fx_login));
+    var resolved = (try loadStoredSource(alloc, .fx_login)) orelse return error.TestExpectedCredential;
+    defer resolved.deinit(alloc);
+    try std.testing.expectEqualStrings("new-id-token", resolved.token);
 }

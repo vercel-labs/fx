@@ -28,6 +28,7 @@ import {
   startDynamicFakeGateway,
   startFakeGateway as startGateway,
   TmuxSession,
+  nonRepeatingText,
   tmuxAvailable,
   shellQuote,
 } from "./tmux-helpers";
@@ -267,6 +268,37 @@ function sessionIdFromHome(root: IsolatedRoot): string {
 
 type ApprovalIntent = "apply" | "reveal";
 
+// The hint row ("esc cancel") is the approval paint's last row: a large screen
+// that a busy terminal cuts after the question has not committed in fx yet, and
+// key 1 is blocked (`approval_answer_blocked reason=not_shown`) until the rest
+// of the paint lands.
+function fileApprovalPaneComplete(
+  pane: string,
+  question: string,
+  required: readonly string[] = [],
+): boolean {
+  return (
+    pane.includes(question) &&
+    pane.includes("esc cancel") &&
+    required.every((token) => pane.includes(token))
+  );
+}
+
+test("fileApprovalPaneComplete waits for the approval paint's last row after the question", () => {
+  const cutPane = [
+    "  Permission needed · Review change   Write · +100  -0",
+    "  big.ts  ·  Apply this change?",
+    "  ❯ 1  Apply once",
+    "    2  Apply + allow workspace file access for this session",
+    "    3  Don't apply",
+  ].join("\n");
+  expect(fileApprovalPaneComplete(cutPane, APPLY_QUESTION)).toBe(false);
+  const fullPane = `${cutPane}\n────────────────────────────────────────\n  1–3 choose now    enter confirm    esc cancel`;
+  expect(fileApprovalPaneComplete(fullPane, APPLY_QUESTION)).toBe(true);
+  expect(fileApprovalPaneComplete(fullPane, APPLY_QUESTION, ["big.ts"])).toBe(true);
+  expect(fileApprovalPaneComplete(fullPane, APPLY_QUESTION, ["missing.ts"])).toBe(false);
+});
+
 async function waitForFileApproval(
   session: TmuxSession,
   opts: {
@@ -279,9 +311,7 @@ async function waitForFileApproval(
   const question = intent === "apply" ? APPLY_QUESTION : REVEAL_QUESTION;
   const required = opts.required ?? [];
   await session.waitForPane(
-    (pane) =>
-      pane.includes(question) &&
-      required.every((token) => pane.includes(token)),
+    (pane) => fileApprovalPaneComplete(pane, question, required),
     opts.timeoutMs ?? TIMEOUT,
   );
   const block = findActiveFileApprovalBlock(await session.capturePaneGrid());
@@ -2380,7 +2410,7 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
     async () => {
       const root = createIsolatedRoot();
       const target = join(root.workspace, "maximum.txt");
-      const content = "x".repeat(4 * 1024 * 1024);
+      const content = nonRepeatingText(4 * 1024 * 1024, 1);
       const expectedHash = createHash("sha256").update(content).digest("hex");
       const gateway = startFakeGateway([
         chunkedWriteToolCall("maximum_write", "maximum.txt", content),
@@ -2414,25 +2444,27 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
     async () => {
       const root = createIsolatedRoot();
       const target = join(root.workspace, "oversized.txt");
-      const content = "x".repeat(4 * 1024 * 1024 + 1);
+      const content = nonRepeatingText(4 * 1024 * 1024 + 1, 2);
       const gateway = startFakeGateway([
         chunkedWriteToolCall("oversized_write", "oversized.txt", content),
         finalText("The oversized write was rejected before execution."),
-        finalText("oversized write complete"),
       ]);
       const { session, stderrPath } = await launch(root, gateway);
 
       await session.sendText("Create the oversized fixture.");
       const settled = await session.waitForText(
-        "oversized write complete",
+        "The oversized write was rejected before execution.",
         60_000,
       );
 
       expect(settled).not.toContain(APPLY_QUESTION);
       expect(existsSync(target)).toBe(false);
-      expect(gateway.requests).toHaveLength(3);
-      expect(gateway.requests[1]!.body).toContain("[Tool result T1: write_file]");
-      expect(gateway.requests[2]!.body).toContain("compacted_conversation");
+      expect(gateway.requests).toHaveLength(2);
+      const followUpBody = gateway.requests[1]!.body;
+      expect(Buffer.byteLength(followUpBody)).toBeLessThan(256 * 1024);
+      expect(followUpBody).toContain("oversized.txt");
+      expect(followUpBody).toContain("omitted");
+      expect(followUpBody).not.toContain("compacted_conversation");
       expectCleanStderr(stderrPath);
     },
     90_000,
@@ -2924,8 +2956,8 @@ describe.skipIf(!tmuxAvailable())("TUI file approval on a large or busy terminal
         filled();
         process.kill(serverPid, "SIGCONT");
       }
-      // The question is the paint's last row: once it shows, the paint is
-      // whole, and every row it painted must be on screen.
+      // The hint row ("esc cancel") is the paint's last row: once it shows,
+      // the paint is whole, and every row it painted must be on screen.
       await waitForFileApproval(session, { timeoutMs: TIMEOUT });
       // Key 1 is refused while a resize still settles
       // (`approval_answer_blocked`), so wait for the last one's
@@ -3338,8 +3370,9 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
-// A file approval asked while the pane is below fx's 5-row minimum is never on
-// screen, so no yes key may answer it until a frame shows it.
+// A file approval asked while the pane is below the file review screen's
+// minimum height cannot show the path or diff, so no yes key may answer it
+// until a frame shows it.
 describe.skipIf(!tmuxAvailable())("tui: unseen file approval", () => {
   for (const key of ["Enter", "1"] as const) {
     test(`a file approval asked while the pane is too small takes no ${key}, then answers once it shows`, async () => {
@@ -3373,7 +3406,7 @@ describe.skipIf(!tmuxAvailable())("tui: unseen file approval", () => {
       await session.sendText("Create the unseen fixture.");
       await wasRequested;
       await session.resizeWindow(120, 4, 0);
-      await waitTrace("invalid_dimensions err=TerminalTooSmall");
+      await waitTrace("[resize] settled_reset_committed");
       release();
       await waitTrace("event=permission_requested");
       expect((await session.capturePaneGrid()).join("\n")).not.toContain(APPLY_QUESTION);
@@ -3385,7 +3418,13 @@ describe.skipIf(!tmuxAvailable())("tui: unseen file approval", () => {
       expect(existsSync(target)).toBe(false);
       expect(traceHas("event=permission_decision")).toBe(false);
 
+      const beforeGrow = readFileSync(tracePath, "utf8").length;
       await session.resizeWindow(120, 40, 0);
+      const growDeadline = Date.now() + TIMEOUT;
+      while (!readFileSync(tracePath, "utf8").slice(beforeGrow).includes("[resize] settled_reset_committed")) {
+        if (Date.now() > growDeadline) throw new Error("timed out waiting for settled resize at 120x40");
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
       await waitForFileApproval(session, { required: ["unseen.txt"] });
       expect(existsSync(target)).toBe(false);
       await decide(session, 1);

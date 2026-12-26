@@ -5,8 +5,10 @@
 //! search still starts the server and reads its own list.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const json_decode = @import("../shared/json_decode.zig");
+const sort_utils = @import("../shared/sort_utils.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const share_key = @import("share_key.zig");
 const tools_feature = @import("../mcp/features/tools.zig");
@@ -54,21 +56,26 @@ fn keeps(name: []const u8) bool {
     return text_utils.isTerminalSafe(name);
 }
 
-/// The bytes of a file that holds `names`, owned by the caller. A name fx
-/// does not keep is left out, and names past the limit are dropped.
+/// The bytes of a file that holds `names` in deterministic byte order, owned
+/// by the caller. A name fx does not keep is left out, and names past the
+/// limit are dropped after sorting.
 pub fn encodeAlloc(alloc: Allocator, names: []const []const u8) Allocator.Error![]u8 {
     var kept: std.ArrayList([]const u8) = .empty;
     defer kept.deinit(alloc);
-    var bytes: usize = 0;
     for (names) |name| {
-        if (!keeps(name)) continue;
-        if (kept.items.len == max_names or bytes + name.len + 3 > max_file_bytes / 2) break;
-        try kept.append(alloc, name);
+        if (keeps(name)) try kept.append(alloc, name);
+    }
+    sort_utils.sort([]const u8, kept.items, {}, sort_utils.lessThanBytes);
+    var bytes: usize = 0;
+    var count: usize = 0;
+    for (kept.items) |name| {
+        if (count == max_names or bytes + name.len + 3 > max_file_bytes / 2) break;
         bytes += name.len + 3;
+        count += 1;
     }
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    std.json.Stringify.value(StoredFile{ .version = format_version, .names = kept.items }, .{}, &out.writer) catch return error.OutOfMemory;
+    std.json.Stringify.value(StoredFile{ .version = format_version, .names = kept.items[0..count] }, .{}, &out.writer) catch return error.OutOfMemory;
     return out.toOwnedSlice();
 }
 
@@ -138,13 +145,56 @@ pub fn read(alloc: Allocator, dir: []const u8, key: Key) !?[][]u8 {
     return try decode(alloc, bytes);
 }
 
+fn ownedByCurrentUser(fd: std.posix.fd_t) bool {
+    if (comptime builtin.target.os.tag == .linux) {
+        const linux = std.os.linux;
+        var buf = std.mem.zeroes(linux.Statx);
+        if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, linux.STATX.BASIC_STATS, &buf)) != .SUCCESS) return false;
+        return buf.uid == linux.geteuid();
+    }
+    var buf = std.mem.zeroes(std.c.Stat);
+    if (std.c.fstat(fd, &buf) != 0) return false;
+    return buf.uid == std.c.geteuid();
+}
+
+/// Whether `dir` is a private real directory (not a symlink) owned by the
+/// current user and `name` inside it (opened relative to the directory fd with
+/// `O_NOFOLLOW`) is a private regular file (no symlink, hardlink, or FIFO)
+/// owned by the current user whose bytes equal `expected`.
+fn matchesExistingPrivateFile(alloc: Allocator, dir: []const u8, name: []const u8, expected: []const u8) bool {
+    const io = io_mod.getIo();
+    var folder = std.Io.Dir.openDirAbsolute(io, dir, .{ .follow_symlinks = false, .iterate = true }) catch return false;
+    defer folder.close(io);
+    const dir_stat = folder.stat(io) catch return false;
+    if (dir_stat.kind != .directory or (dir_stat.permissions.toMode() & 0o077) != 0) return false;
+    if (comptime builtin.target.os.tag != .windows and builtin.target.os.tag != .wasi) {
+        if (!ownedByCurrentUser(folder.handle)) return false;
+    }
+    var file = io_mod.openExistingRegularFile(folder, name, .read_only) catch return false;
+    defer file.close(io);
+    const stat = file.stat(io) catch return false;
+    if (stat.kind != .file or stat.nlink != 1 or (stat.permissions.toMode() & 0o077) != 0) return false;
+    if (comptime builtin.target.os.tag != .windows and builtin.target.os.tag != .wasi) {
+        if (!ownedByCurrentUser(file.handle)) return false;
+    }
+    if (stat.size != expected.len) return false;
+    const existing = io_mod.readFileToEnd(alloc, &file, max_file_bytes) catch return false;
+    defer alloc.free(existing);
+    return std.mem.eql(u8, existing, expected);
+}
+
 /// Replaces the names kept in the absolute folder `dir` for `key` with
-/// `names`, in a private folder. It renames a synced file into place, so a
-/// crash leaves the old names or the new ones, never part of them
-/// (`RULES.md` R3.4).
+/// `names`, in a private folder. Returns without touching the folder or writing
+/// when the existing private folder and file already hold the exact encoded
+/// bytes (so a read-only `0500` folder succeeds with zero writes or `fsync`s).
+/// Otherwise it renames a synced file into place, so a crash leaves the old
+/// names or the new ones, never part of them (`RULES.md` H1).
 pub fn write(alloc: Allocator, dir: []const u8, key: Key, names: []const []const u8) !void {
     const bytes = try encodeAlloc(alloc, names);
     defer alloc.free(bytes);
+    var name_buf: [@typeInfo(Key).array.len + ".json".len]u8 = undefined;
+    const name = std.mem.print(&name_buf, "{s}.json", .{key}) catch unreachable;
+    if (matchesExistingPrivateFile(alloc, dir, name, bytes)) return;
     const io = io_mod.getIo();
     try io_mod.makeDirRecursive(dir);
     // `.iterate` matters on Linux: without it the descriptor is O_PATH and
@@ -152,10 +202,97 @@ pub fn write(alloc: Allocator, dir: []const u8, key: Key, names: []const []const
     var folder = try std.Io.Dir.openDirAbsolute(io, dir, .{ .follow_symlinks = false, .iterate = true });
     defer folder.close(io);
     try folder.setPermissions(io, .fromMode(0o700));
-    var name_buf: [@typeInfo(Key).array.len + ".json".len]u8 = undefined;
-    const name = std.mem.print(&name_buf, "{s}.json", .{key}) catch unreachable;
     var verified: io_mod.VerifiedDir = .{ .dir = folder };
     try io_mod.durableReplaceVerified(alloc, &verified, name, bytes);
+}
+
+test "encodeAlloc sorts deterministically while decode still accepts unsorted v1 files" {
+    const alloc = testing.allocator;
+    const first = try encodeAlloc(alloc, &.{ "zeta", "alpha", "mid" });
+    defer alloc.free(first);
+    const second = try encodeAlloc(alloc, &.{ "mid", "zeta", "alpha" });
+    defer alloc.free(second);
+    try testing.expectEqualStrings("{\"version\":1,\"names\":[\"alpha\",\"mid\",\"zeta\"]}", first);
+    try testing.expectEqualStrings(first, second);
+
+    // Unsorted v1 files written by earlier releases remain readable (RULES H2).
+    const legacy = try decode(alloc, "{\"version\":1,\"names\":[\"b\",\"a\"]}");
+    defer freeNames(alloc, legacy);
+    try testing.expectEqual(@as(usize, 2), legacy.len);
+    try testing.expectEqualStrings("b", legacy[0]);
+    try testing.expectEqualStrings("a", legacy[1]);
+}
+
+test "write skips byte-identical private files even in a read-only folder, and never skips unsafe targets" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const key = keyOf(@splat('s'), "/w");
+    const saved = try savedForTest(alloc, &tmp, key);
+    defer alloc.free(saved.dir);
+    defer alloc.free(saved.file);
+
+    try write(alloc, saved.dir, key, &.{ "beta", "alpha" });
+    const before = try std.Io.Dir.cwd().statFile(io, saved.file, .{ .follow_symlinks = false });
+
+    // Lock the folder to 0500: rewriting the same set (even in a different order)
+    // must return before `setPermissions(0o700)` or temp-file creation.
+    var folder = try std.Io.Dir.openDirAbsolute(io, saved.dir, .{ .iterate = true });
+    defer folder.close(io);
+    try folder.setPermissions(io, .fromMode(0o500));
+    defer folder.setPermissions(io, .fromMode(0o700)) catch {}; // Restore so tmpDir cleanup can delete it.
+    try write(alloc, saved.dir, key, &.{ "alpha", "beta" });
+    const after = try std.Io.Dir.cwd().statFile(io, saved.file, .{ .follow_symlinks = false });
+    try testing.expectEqual(before.inode, after.inode);
+    try testing.expectEqual(@as(u32, 0o500), (try folder.stat(io)).permissions.toMode() & 0o777);
+
+    // A 0755 folder with a byte-identical 0600 file must not be skipped; `write`
+    // must tighten it back to 0700.
+    try folder.setPermissions(io, .fromMode(0o755));
+    try write(alloc, saved.dir, key, &.{ "alpha", "beta" });
+    try testing.expectEqual(@as(u32, 0o700), (try folder.stat(io)).permissions.toMode() & 0o777);
+
+    // A symlinked folder pointing at a 0700 folder with a byte-identical 0600
+    // file must not be skipped; it fails closed instead.
+    const parent = std.Io.Dir.path.dirname(saved.dir).?;
+    const dir_link = try std.Io.Dir.path.join(alloc, &.{ parent, "mcp-tools-link" });
+    defer alloc.free(dir_link);
+    try std.Io.Dir.symLinkAbsolute(io, saved.dir, dir_link, .{ .is_directory = true });
+    if (write(alloc, dir_link, key, &.{ "alpha", "beta" })) |_| {
+        return error.TestExpectedError;
+    } else |err| switch (err) {
+        error.NotDir, error.SymLinkLoop => {},
+        else => return err,
+    }
+
+    // Confirm 0644, symlink, hardlink, and FIFO file targets are not skipped.
+    {
+        var file = try std.Io.Dir.openFileAbsolute(io, saved.file, .{});
+        defer file.close(io);
+        try file.setPermissions(io, .fromMode(0o644));
+    }
+    try write(alloc, saved.dir, key, &.{ "alpha", "beta" });
+    const tightened = try std.Io.Dir.cwd().statFile(io, saved.file, .{ .follow_symlinks = false });
+    try testing.expectEqual(@as(u32, 0), tightened.permissions.toMode() & 0o077);
+
+    const other = try std.Io.Dir.path.join(alloc, &.{ saved.dir, "other.json" });
+    defer alloc.free(other);
+    try std.Io.Dir.renameAbsolute(saved.file, other, io);
+    try std.Io.Dir.symLinkAbsolute(io, other, saved.file, .{});
+    try testing.expectError(error.DurablePathUnsafe, write(alloc, saved.dir, key, &.{ "alpha", "beta" }));
+
+    try std.Io.Dir.deleteFileAbsolute(io, saved.file);
+    try std.Io.Dir.hardLink(.cwd(), other, .cwd(), saved.file, io, .{});
+    try testing.expectError(error.DurablePathUnsafe, write(alloc, saved.dir, key, &.{ "alpha", "beta" }));
+
+    try std.Io.Dir.deleteFileAbsolute(io, saved.file);
+    const fifo = try alloc.dupeSentinel(u8, saved.file, 0);
+    defer alloc.free(fifo);
+    if (mkfifo(fifo, 0o600) == 0) {
+        try testing.expectError(error.DurablePathUnsafe, write(alloc, saved.dir, key, &.{ "alpha", "beta" }));
+    }
 }
 
 const testing = std.testing;
@@ -322,13 +459,19 @@ fn fuzzDecode(_: void, smith: *testing.Smith) anyerror!void {
     defer freeNames(alloc, names);
     try testing.expect(names.len <= max_names);
     for (names) |name| try testing.expect(keeps(name));
-    // What reads writes back the same.
+    // What reads writes back canonically sorted and idempotently.
     const bytes = try encodeAlloc(alloc, names);
     defer alloc.free(bytes);
     const again = try decode(alloc, bytes);
     defer freeNames(alloc, again);
-    try testing.expectEqual(names.len, again.len);
-    for (names, again) |x, y| try testing.expectEqualStrings(x, y);
+    const sorted = try alloc.dupe([]u8, names);
+    defer alloc.free(sorted);
+    sort_utils.sort([]u8, sorted, {}, sort_utils.lessThanOwnedBytes);
+    try testing.expectEqual(sorted.len, again.len);
+    for (sorted, again) |x, y| try testing.expectEqualStrings(x, y);
+    const again_bytes = try encodeAlloc(alloc, again);
+    defer alloc.free(again_bytes);
+    try testing.expectEqualStrings(bytes, again_bytes);
 }
 
 test "saved MCP tool names decode or are refused on fuzzed bytes, and what decodes writes back the same" {

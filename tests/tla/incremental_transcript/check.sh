@@ -4,9 +4,13 @@
 # require each config's expected verdict.
 #
 # design-ashadow.cfg is design a's floor and memo with today's shadow copies
-# and frozen prefix key; command output writes already apply in
-# place, as design a's do. It must pass, while limit-ashadow-scan
-# and limit-ashadow-copy show the hashing and the copies it still pays.
+# and frozen prefix key; command output writes apply in place, as design a's
+# do, while other mutations still use a shadow copy. It must pass, while
+# limit-ashadow-scan and limit-ashadow-copy show the hashing and the copies
+# it still pays. design-ashadow-append.cfg models plain clean recorded appends
+# applying in place over a non-empty session, and
+# mutant-append-writes-before-reserve.cfg applies an append before its
+# reservation, which Atomic must catch.
 #
 # design-c.cfg is the code now: design ashadow with a row floor beside the
 # group floor, so a command output write rebuilds only its rows. It must pass its
@@ -40,6 +44,8 @@ CDPATH='' cd -- "$(dirname -- "$0")/."
 sim="-simulate num=${SIM_RUNS:-20000} -depth 20 -seed 1"
 tlc_verdicts "$@" <<EOT
 IncrementalTranscript design-ashadow -
+IncrementalTranscript design-ashadow-append -
+IncrementalTranscript mutant-append-writes-before-reserve Atomic
 IncrementalTranscript limit-ashadow-scan BoundedScan
 IncrementalTranscript limit-ashadow-copy BoundedCopy
 IncrementalTranscript mutant-ashadow-missed-bump ShownMatchesFull
@@ -77,4 +83,9 @@ CommitRebase rebase-mutant-flow-only AnchorEntriesExist
 CommitRebase rebase-mutant-no-order AnchorInOrder
 IncrementalTranscript simulate-ideal simulate $sim
 IncrementalTranscript simulate-nonideal simulate $sim
+ViewportRules shell-rules -
+ViewportRules mutant-ignores-queued ShownMatchesFull
+ViewportRules mutant-only-new-queued ShownMatchesFull
+ViewportRules mutant-note-first-diff ShownMatchesFull
+ViewportRules mutant-hidden-marks-count ShownMatchesFull
 EOT

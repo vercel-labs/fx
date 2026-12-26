@@ -11,14 +11,15 @@ from collections.abc import Mapping, Sequence
 from scripts import child_process
 from scripts.clean_git import clean_git_environment, git_command
 from scripts.pgso.corpus import load_corpus, run_behavior_corpus, run_corpus
-from scripts.pgso.model import BuildIdentity, PgsoError, checked_is_file, hash_and_size, present, profile_evidence, read_sha256, read_text, resolve_executable, resolved
-from scripts.pgso.ir_cold_pre_minsize import summarize_cold_pre_minsize_evidence
+from scripts.pgso.differential import run_differential_corpus
+from scripts.pgso.model import BuildIdentity, PgsoError, checked_is_file, entry_present, hash_and_size, present, profile_evidence, read_sha256, read_text, resolve_executable, resolved
+from scripts.pgso.ir_cold_pre_minsize import profiled_function_names, summarize_cold_pre_minsize_evidence
 from scripts.pgso.pipeline import (
     GENERATION_FLAGS,
     ArtifactSpec,
     PipelinePaths,
     apply_profile,
-    build_control,
+    build_control_and_bitcode,
     build_instrumented,
     collect_cold_rodata_exclude_functions,
     collect_no_merge_functions,
@@ -37,6 +38,7 @@ from scripts.pgso.qualify import (
     REQUIRED_EVIDENCE,
     build_profile_linked_benchmarks,
     measure_heavy_workloads,
+    measure_interactive_workloads,
     measure_startup,
     measurement_payload,
     profile_linked_benchmark_evidence,
@@ -45,6 +47,7 @@ from scripts.pgso.qualify import (
 )
 from scripts.pgso.runner import (
     BUILD_WORKERS_ENV,
+    PipelineCancelled,
     build_workers,
     cancellation_guard,
     entry_text,
@@ -165,6 +168,16 @@ def _parser() -> argparse.ArgumentParser:
     unit_tests_parser.add_argument("--shard", default=None, help="1-based shard spec such as 1/3")
     unit_tests_parser.add_argument("--update-channel", choices=("stable", "dev"), default="stable")
     unit_tests_parser.add_argument("--zig", default="zig")
+    diff_parser = subparsers.add_parser(
+        "differential",
+        help="Run corpus scenarios on both ReleaseSafe control and PGSO candidate and compare outputs and sessions",
+    )
+    diff_parser.add_argument("--control", required=True, type=pathlib.Path)
+    diff_parser.add_argument("--candidate", required=True, type=pathlib.Path)
+    diff_parser.add_argument("--output-dir", required=True, type=pathlib.Path)
+    diff_parser.add_argument("--corpus", type=pathlib.Path, default=DEFAULT_CORPUS)
+    diff_parser.add_argument("--bun", default="bun")
+    diff_parser.add_argument("--scenarios", default="")
     return parser
 
 
@@ -178,7 +191,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             except PgsoError as error:
                 parser.error(str(error))
         return arguments
-    if arguments.command == "report":
+    if arguments.command in ("report", "differential"):
         return arguments
     if arguments.command == "all" and arguments.samples < 50:
         parser.error("--samples must be at least 50 for qualification")
@@ -357,29 +370,7 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
         )
         stage = "control"
         recorder.stage(stage, "running")
-        if workers > 1:
-            bitcode_failure: BaseException | None = None
-
-            def run_bitcode_step() -> str:
-                nonlocal bitcode_failure
-                try:
-                    return emit_bitcode(toolchain, spec, paths)
-                except BaseException as error:
-                    bitcode_failure = error
-                    raise
-
-            try:
-                control, bitcode_sha256 = run_build_steps(
-                    (lambda: build_control(toolchain, spec, paths), run_bitcode_step),
-                    workers=workers,
-                )
-            except BaseException as error:
-                # Both steps can fail. Name the one whose error the runner raised.
-                if error is bitcode_failure:
-                    stage = "bitcode"
-                raise
-        else:
-            control = build_control(toolchain, spec, paths)
+        control, bitcode_sha256 = build_control_and_bitcode(toolchain, spec, paths)
         control_identity = toolchain.platform.read_control_identity(
             toolchain,
             control,
@@ -400,8 +391,6 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
 
         stage = "bitcode"
         recorder.stage(stage, "running")
-        if workers == 1:
-            bitcode_sha256 = emit_bitcode(toolchain, spec, paths)
         identity = BuildIdentity(
             source_sha=source_sha,
             target=toolchain.target,
@@ -515,11 +504,18 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
                 startup_scenarios,
                 benchmark_profiles=benchmark_profiles,
             )
+        production_proftext = paths.logs / "production.proftext"
+        no_merge_kwargs: dict[str, object] = (
+            {"allowed_functions": profiled_function_names(read_text(production_proftext, "production text profile"))}
+            if entry_present(production_proftext)
+            else {}
+        )
         no_merge_functions = collect_no_merge_functions(
             toolchain,
             paths,
             benchmark_profiles=benchmark_profiles,
             startup_scenarios=startup_exclude_scenarios,
+            **no_merge_kwargs,
         )
         cold_rodata_exclude = collect_cold_rodata_exclude_functions(
             toolchain,
@@ -640,6 +636,37 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
             {"corpus": corpus_evidence},
         )
 
+        stage = "differential"
+        recorder.stage(stage, "running")
+        diff_result = run_differential_corpus(
+            corpus,
+            control,
+            paths.candidate_binary,
+            paths.root / "differential",
+            bun=bun,
+        )
+        recorder.stage(
+            stage,
+            "passed",
+            {
+                "differential": {
+                    "status": diff_result.status,
+                    "passed": diff_result.passed,
+                    "failed": diff_result.failed,
+                    "results": [
+                        {
+                            "name": item.name,
+                            "status": item.status,
+                            "control_elapsed_seconds": item.control_elapsed_seconds,
+                            "candidate_elapsed_seconds": item.candidate_elapsed_seconds,
+                            "mismatches": len(item.mismatches),
+                        }
+                        for item in diff_result.results
+                    ],
+                }
+            },
+        )
+
         stage = "startup"
         recorder.stage(stage, "running")
         startup_results = measure_startup(
@@ -679,6 +706,30 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
         )
         require_measurements_passed("heavy workload", heavy_results)
 
+        stage = "interactive-workloads"
+        recorder.stage(stage, "running")
+        interactive_results, interactive_aa = measure_interactive_workloads(
+            repo_root=REPO_ROOT,
+            control_binary=control,
+            candidate_binary=paths.candidate_binary,
+            output_dir=paths.root / "measurements" / "interactive",
+            bun=arguments.bun,
+        )
+        interactive_payload = measurement_payload(interactive_results)
+        for item in interactive_payload:
+            item_name = str(item.get("name"))
+            if item_name in interactive_aa:
+                item["aa_noise"] = interactive_aa[item_name]
+        recorder.stage(
+            stage,
+            "passed" if all(r.passed for r in interactive_results) else "failed",
+            {
+                "interactive_workloads": interactive_payload,
+                "aa_noise": {"interactive": interactive_aa},
+            },
+        )
+        require_measurements_passed("interactive", interactive_results)
+
         recorder.complete()
         return recorder.path
     except BaseException as error:
@@ -711,10 +762,24 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
                 show_result(json_result(summary, indent=2, sort_keys=True))
                 return 0
+            if arguments.command == "differential":
+                output_dir = ensure_fresh_output(arguments.output_dir)
+                corpus = load_corpus(arguments.corpus, repo_root=REPO_ROOT)
+                names = tuple(n for n in arguments.scenarios.split(",") if n.strip()) if arguments.scenarios else None
+                result = run_differential_corpus(
+                    corpus,
+                    resolved(arguments.control, "control binary"),
+                    resolved(arguments.candidate, "candidate binary"),
+                    output_dir,
+                    bun=arguments.bun,
+                    scenario_names=names,
+                )
+                show_result(json_result(dataclasses.asdict(result), indent=2, sort_keys=True))
+                return 0
             manifest_path = run_command(arguments)
             show_result(f"{manifest_path}\n")
             return 0
-    except (PgsoError, OSError) as error:
+    except (PgsoError, PipelineCancelled, OSError) as error:
         # An OSError that no step turned into a PgsoError, such as a path a
         # caller gave in a folder fx cannot search, ends the run the same
         # way: one escaped entry, not a traceback.

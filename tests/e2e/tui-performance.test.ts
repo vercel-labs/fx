@@ -14,10 +14,11 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN } from "../evals/eval-helpers";
+import { FX_BIN, makeSkillFixtureRoot } from "../evals/eval-helpers";
 import { MAX_TAPE_FRAME_BYTES, readTapeFrames, readWholeStdoutFrames, readWholeTape, type TapeFrame } from "./render-lab/tape";
 import { tapeHoldsText, writtenBytes, writtenBytesHolding } from "./tape-writes";
 import { tapeBytes } from "./render-lab/joined-stdout";
+import { parseToolResultJson } from "./tool-result-json";
 import {
   composerContains,
   FAKE_GATEWAY_MODEL,
@@ -96,7 +97,7 @@ type ResourceSnapshot = {
 function findSessionId(value: unknown): string | undefined {
   if (typeof value === "string") {
     try {
-      return findSessionId(JSON.parse(value));
+      return findSessionId(parseToolResultJson(value));
     } catch {
       return undefined;
     }
@@ -405,7 +406,7 @@ function longTranscript(): string {
 }
 
 function createFixture() {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-performance-")));
+  const root = makeSkillFixtureRoot();
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   const skillsRoot = join(workspace, ".agents", "skills");
@@ -537,7 +538,7 @@ test.skipIf(!tmuxAvailable())(
       await active.sendText("Submit without an optional home directory.");
       const pane = await active.waitForText("MISSING_HOME_PROMPT_OK", 5_000);
       expect(pane).not.toContain("HomeNotSet");
-      // With no HOME the chat cannot be saved, and fx says so in words (RULES R3.8).
+      // With no HOME the chat cannot be saved, and fx says so in words (RULES D9).
       expect(pane).toContain("Sessions are not saved: HOME is not set");
       expect(noHomeGateway.requestCount()).toBe(1);
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");

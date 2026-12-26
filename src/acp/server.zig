@@ -698,6 +698,23 @@ fn credentialReadyAt(
     return true;
 }
 
+fn optionalBytesEqual(a: ?[]const u8, b: ?[]const u8) bool {
+    const left = a orelse return b == null;
+    const right = b orelse return false;
+    return std.mem.eql(u8, left, right);
+}
+
+fn sameCredentialAuthority(
+    source_a: ?types.CredentialSource,
+    account_a: ?[]const u8,
+    team_a: ?[]const u8,
+    source_b: types.CredentialSource,
+    account_b: ?[]const u8,
+    team_b: ?[]const u8,
+) bool {
+    return source_a == source_b and optionalBytesEqual(account_a, account_b) and optionalBytesEqual(team_a, team_b);
+}
+
 /// Transfers credential storage after the caller has stopped its prior borrowers.
 /// Makes `credential` the server's and the active session's. It frees the
 /// credential it replaces, which a subagent's turn reads from its own copy
@@ -706,6 +723,18 @@ pub fn adoptServerCredential(state: *ServerState, credential: *credentials.Crede
     const previous_key = state.api_key;
     const previous_team = state.gateway_team;
     const previous_account = state.account_id;
+    const next_team = if (credential.team_id) |team| team else credential.team_slug;
+    const authority_changed = if (state.active_session) |*active|
+        !sameCredentialAuthority(
+            active.credential_source,
+            active.account_id,
+            previous_team,
+            credential.source,
+            credential.account_id,
+            next_team,
+        )
+    else
+        false;
     if (state.active_session) |*active| active.api_key = &.{};
 
     state.api_key = credential.token;
@@ -727,6 +756,7 @@ pub fn adoptServerCredential(state: *ServerState, credential: *credentials.Crede
         active.credential_source = state.credential_source;
         active.credential_refresh_after_ms = state.credential_refresh_after_ms;
         active.account_id = state.account_id;
+        if (authority_changed) active.session_rt.invalidateCacheWarming("credential_changed", true);
     }
     // The web search runtime borrows the key and the team, so it points at the new ones first.
     pointWebSearchAtSession(state);
@@ -765,10 +795,12 @@ pub fn selectCredentialForProvider(
         state.account_id = null;
         state.gateway_team = null;
         if (state.active_session) |*active| {
+            const changed = active.credential_source != .host_managed;
             active.credential_source = .host_managed;
             active.credential_refresh_after_ms = null;
             active.api_key = &.{};
             active.account_id = null;
+            if (changed) active.session_rt.invalidateCacheWarming("credential_changed", true);
         }
         return true;
     }
@@ -1224,6 +1256,10 @@ fn destroyActiveSession(state: *ServerState) void {
         debug_trace.logf("session", "event=title_generation_dropped reason=session_release", .{});
         task.destroy();
     }
+    // `forgetSession` reads `active.session_id`, so clear its remote mark before freeing it.
+    if (comptime experiment_build.included and !host_target.is_wasm) {
+        if (state.sandbox_policy) |policy| policy.remote.forgetSession(active.session_id);
+    }
     state.alloc.free(active.session_id);
     state.alloc.free(active.model);
     if (active.client_system_prompt.len > 0) state.alloc.free(active.client_system_prompt);
@@ -1233,9 +1269,6 @@ fn destroyActiveSession(state: *ServerState) void {
     types.freePermissionGrantSlice(state.alloc, active.session_grants);
     if (comptime !host_target.is_wasm) {
         if (state.cfg.allowsAcpMcp()) if (active.mcp_host) |h| h.destroy();
-        if (comptime experiment_build.included) {
-            if (state.sandbox_policy) |policy| policy.remote.forgetSession(active.session_id);
-        }
     }
     active.session_rt.deinit(state.alloc);
     // Before the session closes: a start capture still running uses it.
@@ -1404,13 +1437,212 @@ const ReportCall = struct {
     }
 };
 
-/// What the oldest queued report answers, owned by the caller. Null when
-/// the queue holds none.
-pub fn takeReportCall(state: *ServerState) ?ReportCall {
+/// One queued ACP report paired with the subagent call it answers. Both fields
+/// are owned by the caller and freed with `std.heap.c_allocator`.
+pub const QueuedReport = struct {
+    prompt: worker_runtime.QueuedPrompt,
+    call: ?ReportCall,
+
+    pub fn deinit(self: *QueuedReport, alloc: Allocator) void {
+        worker_runtime.freeQueuedPrompt(alloc, self.prompt);
+        if (self.call) |*call| call.deinit(alloc);
+    }
+};
+
+/// Fixed-capacity batch of trailing queued ACP reports returned by
+/// `takeQueuedReportContinuations` without heap allocation, so popping after
+/// copying can never fail mid-batch (`RULES.md` D9).
+pub const QueuedReportBatch = struct {
+    items: [worker_runtime.max_absorbed_continuations]QueuedReport = undefined,
+    len: usize = 0,
+
+    pub fn slice(self: *const QueuedReportBatch) []const QueuedReport {
+        return self.items[0..self.len];
+    }
+
+    pub fn deinit(self: *QueuedReportBatch, alloc: Allocator) void {
+        for (self.items[0..self.len]) |*entry| entry.deinit(alloc);
+        self.len = 0;
+    }
+};
+
+/// Trailing matching `.report` continuations copied into the turn's arena for
+/// step-0 steering alongside their popped queue entries (released via
+/// `batch.deinit(std.heap.c_allocator)`).
+pub const DrainedReportContinuations = struct {
+    messages: []worker_runtime.SteeringMessage = &.{},
+    batch: QueuedReportBatch = .{},
+};
+
+/// Takes the oldest queued entry paired with its `ReportCall` atomically under
+/// `state.report_mutex` (matching `postAcpReport`'s lock order
+/// `report_mutex -> worker_mutex`). Returns null when no prompt waits.
+/// Infallible: the caller owns the entry's fields and releases them via
+/// `deinit(std.heap.c_allocator)`.
+pub fn takeQueuedReport(state: *ServerState) ?QueuedReport {
+    const prompt_alloc = std.heap.c_allocator;
     state.report_mutex.lockUncancelable(io_mod.getIo());
     defer state.report_mutex.unlock(io_mod.getIo());
-    if (state.report_calls.items.len == 0) return null;
-    return state.report_calls.orderedRemove(0);
+    const lead = state.worker.takeQueuedPrompt(prompt_alloc) orelse return null;
+    const lead_call: ?ReportCall = if (state.report_calls.items.len > 0) state.report_calls.orderedRemove(0) else null;
+    return .{ .prompt = lead, .call = lead_call };
+}
+
+/// Copies up to `worker_runtime.max_absorbed_continuations` contiguous trailing
+/// `.continuation` `.report` entries matching `lead_author` (within
+/// `worker_runtime.max_absorbed_bytes`) into `arena`, then pops them together
+/// with their `ReportCall` entries atomically under `state.report_mutex`
+/// (matching `postAcpReport`'s lock order `report_mutex -> worker_mutex`).
+/// Queued `.message` entries never coalesce with `.report` entries so each
+/// message keeps its own ACP turn. An allocation failure in `arena` leaves both
+/// the worker queue and `report_calls` untouched (`RULES.md` D9).
+pub fn takeQueuedReportContinuations(
+    state: *ServerState,
+    arena: Allocator,
+    lead_author: worker_runtime.MessageAuthor,
+) Allocator.Error!DrainedReportContinuations {
+    const prompt_alloc = std.heap.c_allocator;
+    state.report_mutex.lockUncancelable(io_mod.getIo());
+    defer state.report_mutex.unlock(io_mod.getIo());
+    var popped: [worker_runtime.max_absorbed_continuations]worker_runtime.QueuedPrompt = undefined;
+    const messages = try state.worker.takeMatchingContinuations(
+        prompt_alloc,
+        arena,
+        lead_author,
+        .report,
+        worker_runtime.max_absorbed_bytes,
+        &popped,
+    );
+    // Avoid default-initializing `DrainedReportContinuations` /
+    // `QueuedReportBatch` with `.{}` so Zig does not emit a ~41.5 KiB (wasm32)
+    // zeroed `.rodata` template or copy an extra `batch` on the stack.
+    var drained: DrainedReportContinuations = undefined;
+    drained.messages = messages;
+    drained.batch.len = messages.len;
+    for (popped[0..messages.len], 0..) |prompt, i| {
+        const call: ?ReportCall = if (state.report_calls.items.len > 0) state.report_calls.orderedRemove(0) else null;
+        drained.batch.items[i] = .{ .prompt = prompt, .call = call };
+    }
+    return drained;
+}
+
+test "takeQueuedReport and takeQueuedReportContinuations pair atomically, honor caps, and preserve queue on OOM" {
+    const agent_frame = @import("../core/shared/agent_frame.zig");
+    const alloc = std.testing.allocator;
+    const prompt_alloc = std.heap.c_allocator;
+    var state: ServerState = undefined;
+    state.worker = .{};
+    state.report_calls = .empty;
+    state.report_mutex = .init;
+    state.turn_settings = .{};
+    defer {
+        state.worker.deinit(prompt_alloc);
+        for (state.report_calls.items) |*call| call.deinit(prompt_alloc);
+        state.report_calls.deinit(prompt_alloc);
+    }
+    var host: subagent_tool_host.Runtime = undefined;
+
+    try std.testing.expect(takeQueuedReport(&state) == null);
+
+    const call_ids = [_][]const u8{ "call-1", "call-2", "call-3" };
+    for (call_ids) |cid| {
+        try postAcpReport(&state, &host, .{ .report = .{ .agent = "reviewer", .child_id = "c1", .work_id = cid, .call_id = cid, .outcome = .completed, .output = cid } });
+    }
+    var lead = takeQueuedReport(&state) orelse return error.TestExpectedQueuedReport;
+    defer lead.deinit(prompt_alloc);
+    try std.testing.expectEqualStrings("call-1", lead.call.?.call_id);
+    try std.testing.expectEqual(@as(usize, 2), state.worker.queuedPromptCount());
+    try std.testing.expectEqual(@as(usize, 2), state.report_calls.items.len);
+
+    // Allocation failures while copying trailing reports must leave both queues untouched.
+    for ([_]usize{ 0, 1, 2 }) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        try std.testing.expectError(error.OutOfMemory, takeQueuedReportContinuations(&state, failing.allocator(), lead.prompt.author));
+        try std.testing.expectEqual(@as(usize, 2), state.worker.queuedPromptCount());
+        try std.testing.expectEqual(@as(usize, 2), state.report_calls.items.len);
+        try std.testing.expectEqualStrings("call-2", state.report_calls.items[0].call_id);
+        try std.testing.expectEqualStrings("call-3", state.report_calls.items[1].call_id);
+    }
+
+    var drained = try takeQueuedReportContinuations(&state, alloc, lead.prompt.author);
+    defer worker_runtime.freeSteeringMessages(alloc, drained.messages);
+    defer drained.batch.deinit(prompt_alloc);
+    const entries = drained.batch.slice();
+    try std.testing.expectEqual(@as(usize, 2), entries.len);
+    try std.testing.expectEqual(@as(usize, 2), drained.messages.len);
+    for (call_ids[1..], 0..) |cid, i| {
+        try std.testing.expectEqualStrings(cid, entries[i].call.?.call_id);
+        const sender = (try agent_frame.reportSender(alloc, drained.messages[i].text)) orelse return error.TestExpectedReportSender;
+        defer sender.deinit();
+        try std.testing.expectEqualStrings("c1", sender.value.child_id);
+        try std.testing.expectEqualStrings(cid, sender.value.work_id);
+    }
+    const joined = try std.mem.join(alloc, "\n\n", &.{ lead.prompt.prompt, drained.messages[0].text });
+    defer alloc.free(joined);
+    try std.testing.expect((try agent_frame.reportSender(alloc, joined)) == null);
+    try std.testing.expectEqual(@as(usize, 0), state.worker.queuedPromptCount());
+    try std.testing.expectEqual(@as(usize, 0), state.report_calls.items.len);
+    try std.testing.expect(!state.worker.isProcessing());
+
+    const total = worker_runtime.max_absorbed_continuations + 5;
+    for (0..total) |i| {
+        var buf: [16]u8 = undefined;
+        const cid = try std.mem.print(&buf, "burst-{d}", .{i});
+        try postAcpReport(&state, &host, .{ .report = .{ .agent = "reviewer", .child_id = "c1", .work_id = cid, .call_id = cid, .outcome = .completed, .output = "ok" } });
+    }
+    var burst_lead = takeQueuedReport(&state) orelse return error.TestExpectedQueuedReport;
+    defer burst_lead.deinit(prompt_alloc);
+    var capped = try takeQueuedReportContinuations(&state, alloc, burst_lead.prompt.author);
+    defer worker_runtime.freeSteeringMessages(alloc, capped.messages);
+    defer capped.batch.deinit(prompt_alloc);
+    try std.testing.expectEqual(worker_runtime.max_absorbed_continuations, capped.batch.slice().len);
+    try std.testing.expectEqual(@as(usize, 4), state.worker.queuedPromptCount());
+    try std.testing.expectEqual(@as(usize, 4), state.report_calls.items.len);
+    try std.testing.expectEqualStrings("burst-33", state.report_calls.items[0].call_id);
+}
+
+test "takeQueuedReportContinuations keeps queued child messages separate from reports while coalescing reports" {
+    const alloc = std.testing.allocator;
+    const prompt_alloc = std.heap.c_allocator;
+    var state: ServerState = undefined;
+    state.worker = .{};
+    state.report_calls = .empty;
+    state.report_mutex = .init;
+    state.turn_settings = .{};
+    defer {
+        state.worker.deinit(prompt_alloc);
+        for (state.report_calls.items) |*call| call.deinit(prompt_alloc);
+        state.report_calls.deinit(prompt_alloc);
+    }
+    var host: subagent_tool_host.Runtime = undefined;
+
+    try postAcpReport(&state, &host, .{ .message = .{ .to = .owner, .agent = "mailer", .child_id = "c1", .text = "note-1" } });
+    try postAcpReport(&state, &host, .{ .report = .{ .agent = "mailer", .child_id = "c1", .work_id = "w1", .call_id = "call-1", .outcome = .completed, .output = "done-1" } });
+    try postAcpReport(&state, &host, .{ .report = .{ .agent = "mailer", .child_id = "c1", .work_id = "w2", .call_id = "call-2", .outcome = .completed, .output = "done-2" } });
+    try postAcpReport(&state, &host, .{ .message = .{ .to = .owner, .agent = "mailer", .child_id = "c1", .text = "note-2" } });
+
+    var first = takeQueuedReport(&state) orelse return error.TestExpectedQueuedReport;
+    defer first.deinit(prompt_alloc);
+    try std.testing.expect(first.prompt.mail == .message);
+    try std.testing.expectEqualStrings("", first.call.?.call_id);
+    try std.testing.expect(first.call.?.outcome == null);
+
+    var second = takeQueuedReport(&state) orelse return error.TestExpectedQueuedReport;
+    defer second.deinit(prompt_alloc);
+    try std.testing.expect(second.prompt.mail == .report);
+    try std.testing.expectEqualStrings("call-1", second.call.?.call_id);
+    var second_tail = try takeQueuedReportContinuations(&state, alloc, second.prompt.author);
+    defer worker_runtime.freeSteeringMessages(alloc, second_tail.messages);
+    defer second_tail.batch.deinit(prompt_alloc);
+    try std.testing.expectEqual(@as(usize, 1), second_tail.batch.slice().len);
+    try std.testing.expect(second_tail.batch.slice()[0].prompt.mail == .report);
+    try std.testing.expectEqualStrings("call-2", second_tail.batch.slice()[0].call.?.call_id);
+
+    var third = takeQueuedReport(&state) orelse return error.TestExpectedQueuedReport;
+    defer third.deinit(prompt_alloc);
+    try std.testing.expect(third.prompt.mail == .message);
+    try std.testing.expectEqual(@as(usize, 0), state.worker.queuedPromptCount());
+    try std.testing.expectEqual(@as(usize, 0), state.report_calls.items.len);
 }
 
 /// The permission mode session `session_id` runs in now, as its client last
@@ -1598,6 +1830,7 @@ fn serve(
         }
 
         if (!shouldRespondToMessage(&msg)) {
+            // JSON-RPC notifications have no id to reply to; ignore dispatch errors.
             dispatchNotification(&state, alloc, &msg) catch {};
             if (state.terminate_connection) break;
             continue;
@@ -2085,6 +2318,7 @@ fn publishLegacyUrlCompletion(state: *ServerState, id: []u8) void {
     params.writer.writeAll("{\"elicitationId\":") catch return;
     text_utils.writeJsonCompact(id, &params.writer) catch return;
     params.writer.writeByte('}') catch return;
+    // Best-effort completion notification on a void callback.
     state.writer.writeNotification(
         state.alloc,
         "elicitation/complete",
@@ -3435,7 +3669,10 @@ fn startPromptWithInputId(
         jsonrpc.freeMessage(active.alloc, &active.msg);
         active.alloc.destroy(active);
     } else {
-        active.thread = try std.Thread.spawn(.{}, promptWorkerMain, .{active});
+        active.thread = std.Thread.spawn(.{}, promptWorkerMain, .{active}) catch |err| {
+            if (accepts_steering) session.steering.close(state.alloc, "spawn_failed");
+            return err;
+        };
         unused_v2_input_id = null;
         state.active_prompt = active;
     }
@@ -3566,6 +3803,7 @@ fn promptWorkerMain(active: *ActivePrompt) void {
     } else null;
     defer if (finished_steering) |finished| finished.deinit(active.alloc);
     active.reapable.store(true, .seq_cst);
+    // The turn is already reapable; a write error means the client transport is gone.
     publishPromptOutcome(active, outcome) catch {};
     if (finished_steering) |finished| publishSteeringOutcomes(active, outcome, finished) catch {};
     catalog_update.wakeReader(active.state);
@@ -3937,7 +4175,7 @@ fn launchStartModel(state: *const ServerState) bool {
 /// Before a new session replaces the active one: settles the launch
 /// credential that `awaitTokenPassForSessionStart` will wait for, so a read
 /// that fails, EOF, or a cancel refuses the request while the active prompt
-/// still runs (R2.4, R3.8). A start model that nothing chose follows the
+/// still runs (RULES D6, RULES D9). A start model that nothing chose follows the
 /// team's Token Pass check, and a client that reads the models only from the
 /// reply waits for the catalog; both need the credential.
 pub fn settleStartupCredentialForSessionStart(state: *ServerState, start_model: bool) !void {
@@ -3963,14 +4201,28 @@ pub fn awaitTokenPassForSessionStart(state: *ServerState, start_model: bool, cre
     // follow the catalog (`catalog_update`).
     if (state.client_config_option_updates and !start_model) return settleTokenPassAnswer(state, .take);
     try awaitFirstCatalogLoad(state, credential);
-    settleTokenPassAnswer(state, if (start_model) .wait else .take);
+    if (start_model) {
+        if (state.token_pass_run) |*check| {
+            var watch = inputWatch(state);
+            watch.start();
+            defer watch.stop();
+            check.awaitAnswer(state.alloc, &watch.cancelled);
+            try stopWatchAfterWait(&watch);
+        }
+    }
+    settleTokenPassAnswer(state, .take);
 }
 
 fn settleTokenPassAnswer(state: *ServerState, need: TokenPassNeed) void {
     const check = if (state.token_pass_run) |*value| value else return;
     switch (need) {
         .take => check.takeAnswer(state.alloc),
-        .wait => check.awaitAnswer(state.alloc, null),
+        .wait => {
+            var watch = inputWatch(state);
+            watch.start();
+            defer watch.stop();
+            check.awaitAnswer(state.alloc, &watch.cancelled);
+        },
     }
     // A prompt's thread can take the answer too; new sessions follow it here.
     const start = state.token_pass_start orelse return;
@@ -4579,6 +4831,10 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
             const copy = try state.alloc.dupe(u8, text);
             errdefer state.alloc.free(copy);
             try state.startup_notes.append(state.alloc, .{ .text = copy, .warning = diagnostic.isWarning() });
+        } else if (diagnostic.reportAtStartup() and diagnostic.isVisibleWarning()) {
+            const copy = try config_runtime.allocDiagnosticLine(state.alloc, diagnostic);
+            errdefer state.alloc.free(copy);
+            try state.startup_notes.append(state.alloc, .{ .text = copy, .warning = true });
         }
         if (diagnostic.recovery_path != null) {
             debug_trace.logf("config", "acp startup diagnostic layer={s} cause={s} recovery_available=true", .{
@@ -5230,7 +5486,7 @@ fn awaitSkills(state: *ServerState) !void {
     var loaded = try skill_loading.loadSkills(alloc, state.workspace_root, builtin_skills.root_policy);
     errdefer loaded.deinit(alloc);
     skill_runtime.traceDiagnostics("acp_skills", loaded.diagnostics);
-    try state.skills.replaceLoadedWithMods(alloc, loaded.dir, loaded.skills, loaded.diagnostics, loaded.mod_pins);
+    try state.skills.replaceLoaded(alloc, loaded.dir, loaded.skills, loaded.diagnostics);
     loaded = .{};
     state.skills_load_failed = false;
 }
@@ -5464,7 +5720,7 @@ fn awaitFirstCatalogLoad(state: *ServerState, credential: ?*const credentials.Cr
     );
     // A catalog loaded for another provider or access, such as a saved
     // chat's, does not answer for the server's own.
-    if (state.capability_resolver.holdsCatalogFor(provider, input.access)) return;
+    if (state.capability_resolver.holdsCatalogFor(provider, input.access, .any)) return;
     watch.start();
     defer watch.stop();
     try state.capability_resolver.refreshWithin(state.alloc, provider, input, gateway_provider.catalog_connect_wait_ms);
@@ -5475,7 +5731,7 @@ fn awaitFirstCatalogLoad(state: *ServerState, credential: ?*const credentials.Cr
 /// loaded for another provider or access, such as a saved chat's, does not
 /// answer for the server's model.
 fn holdsServerCatalog(state: *const ServerState, provider: model_catalog.Provider) bool {
-    return state.capability_resolver.holdsCatalogFor(provider, serverCatalogInput(state, null).access);
+    return state.capability_resolver.holdsCatalogFor(provider, serverCatalogInput(state, null).access, .any);
 }
 
 /// Applies a host-supplied reasoning effort override to sessions created after
@@ -5691,18 +5947,15 @@ test "ultrafastOverrideRejection accepts only Gateway models with the catalog ca
 
 test "ACP answers an ultrafast override without waiting out a model catalog that cannot connect" {
     // A Gateway catalog on a dead network: its request never connects, and
-    // it fails only when cancelled or once a stalled DNS lookup would give up.
+    // it fails only when released at teardown or once a stalled DNS lookup would give up.
     const UnconnectableCatalog = struct {
-        give_up_ms: i64 = 6_000,
+        give_up_ms: u32 = 6_000,
+        release: std.Io.Event = .unset,
 
-        fn fetch(raw: ?*anyopaque, _: Allocator, input: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
+        fn fetch(raw: ?*anyopaque, _: Allocator, _: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
-            const started_ms = model_catalog.clockMs();
-            while (model_catalog.clockMs() - started_ms < self.give_up_ms) {
-                if (input.cancel_flag) |flag| if (flag.load(.seq_cst)) {
-                    return .{ .failure = .{ .category = .cancellation } };
-                };
-                io_mod.sleep(std.time.ns_per_ms);
+            if (@import("../core/shared/testing_event.zig").setWithin(&self.release, self.give_up_ms)) {
+                return .{ .failure = .{ .category = .cancellation } };
             }
             return .{ .failure = .{ .category = .transport } };
         }
@@ -5727,6 +5980,8 @@ test "ACP answers an ultrafast override without waiting out a model catalog that
         .selected_model = &model,
     };
     defer state.capability_resolver.deinit(state.alloc);
+    // Unblock `fetch` before `capability_resolver.deinit` joins its abandoned thread.
+    defer catalog.release.set(io_mod.getIo());
     state.cfg.auth_mode = .host_managed;
     state.cfg.gateway_models_path = "/v1/models";
     state.cfg.provider_set = @import("../core/gateway/provider_set.zig").gateway_only(.{
@@ -5747,11 +6002,12 @@ test "ACP answers an ultrafast override without waiting out a model catalog that
 
 test "ACP keeps its model catalog when a due refresh cannot connect" {
     // A Gateway catalog that answers, then goes behind a dead network: its
-    // request never connects, and it fails only when cancelled or once a
-    // stalled DNS lookup would give up.
+    // request never connects, and it fails only when released at teardown or
+    // once a stalled DNS lookup would give up.
     const RefreshingCatalog = struct {
         answers: std.atomic.Value(bool) = .init(true),
-        give_up_ms: i64 = 6_000,
+        give_up_ms: u32 = 6_000,
+        release: std.Io.Event = .unset,
 
         fn fetch(raw: ?*anyopaque, alloc: Allocator, input: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
@@ -5766,12 +6022,8 @@ test "ACP keeps its model catalog when a due refresh cannot connect" {
                 try entries.append(alloc, .{ .id = id, .model_type = model_type });
                 return .{ .catalog = entries };
             }
-            const started_ms = model_catalog.clockMs();
-            while (model_catalog.clockMs() - started_ms < self.give_up_ms) {
-                if (input.cancel_flag) |flag| if (flag.load(.seq_cst)) {
-                    return .{ .failure = .{ .category = .cancellation } };
-                };
-                io_mod.sleep(std.time.ns_per_ms);
+            if (@import("../core/shared/testing_event.zig").setWithin(&self.release, self.give_up_ms)) {
+                return .{ .failure = .{ .category = .cancellation } };
             }
             return .{ .failure = .{ .category = .transport } };
         }
@@ -5785,6 +6037,8 @@ test "ACP keeps its model catalog when a due refresh cannot connect" {
         .selected_model = &model,
     };
     defer state.capability_resolver.deinit(state.alloc);
+    // Unblock `fetch` before `capability_resolver.deinit` joins its abandoned thread.
+    defer catalog.release.set(io_mod.getIo());
     state.cfg.minimal_kernel = false;
     state.cfg.auth_mode = .host_managed;
     state.cfg.gateway_models_path = "/v1/models";
@@ -5826,7 +6080,7 @@ const cancel_not_taken_closing: jsonrpc.RpcError = .{
 
 /// The client cancelled the running turn: the session's cancel marker writes
 /// the turn's durable cancel mark, off this reader thread, so the next
-/// launch never continues it (D108, `RULES.md` R2.1), and the turn stops.
+/// launch never continues it (D108, `RULES.md` H3), and the turn stops.
 /// Returns whether fx took the cancel.
 fn handleUserCancel(state: *ServerState) bool {
     // After a close signal or the end of input, the closer saves the turn
@@ -6395,11 +6649,13 @@ fn commitActiveSessionProvider(
     const staged_model = try alloc.dupe(u8, model);
     errdefer alloc.free(staged_model);
     try session.sink.preferenceChosen(alloc, &session.session_rt, sessions.liveSession(session), .{ .provider = .{ .id = provider, .model = model } });
+    const changed = !session.provider.eql(provider) or !std.mem.eql(u8, session.model, model);
     alloc.free(session.model);
     session.model = staged_model;
     session.provider = provider;
     session.run_sources.provider = .flag;
     session.run_sources.model = .flag;
+    if (changed) session.session_rt.invalidateCacheWarming("provider", true);
 }
 
 fn commitActiveSessionModel(
@@ -6412,9 +6668,11 @@ fn commitActiveSessionModel(
     const staged_model = try alloc.dupe(u8, value);
     errdefer alloc.free(staged_model);
     try session.sink.preferenceChosen(alloc, &session.session_rt, sessions.liveSession(session), .{ .model = value });
+    const changed = !std.mem.eql(u8, session.model, value);
     alloc.free(session.model);
     session.model = staged_model;
     session.run_sources.model = .flag;
+    if (changed) session.session_rt.invalidateCacheWarming("model", false);
 }
 
 fn commitActiveSessionEffort(
@@ -6425,8 +6683,10 @@ fn commitActiveSessionEffort(
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
     try session.sink.preferenceChosen(alloc, &session.session_rt, sessions.liveSession(session), .{ .effort = effort });
+    const changed = !std.mem.eql(u8, session.turn_settings.effort.label(), effort.label());
     session.turn_settings.effort = effort;
     session.run_sources.effort = .flag;
+    if (changed) session.session_rt.invalidateCacheWarming("effort", false);
 }
 
 fn parseConfigBool(value: []const u8) ?bool {
@@ -6570,8 +6830,10 @@ fn commitActiveSessionFast(alloc: Allocator, session: *ActiveSessionState, fast:
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
     try session.sink.preferenceChosen(alloc, &session.session_rt, sessions.liveSession(session), .{ .fast_mode = fast });
+    const changed = session.turn_settings.fast_mode != fast;
     session.turn_settings.fast_mode = fast;
     session.run_sources.fast_mode = .flag;
+    if (changed) session.session_rt.invalidateCacheWarming("fast", false);
 }
 
 fn activeSessionCapabilities(state: *ServerState, session: *const ActiveSessionState) model_capabilities.Capabilities {
@@ -6692,8 +6954,10 @@ pub fn commitActiveSessionUltrafast(
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
     try session.sink.preferenceChosen(alloc, &session.session_rt, sessions.liveSession(session), .{ .ultrafast_mode = ultrafast });
+    const changed = session.turn_settings.ultrafast_mode != ultrafast;
     session.turn_settings.ultrafast_mode = ultrafast;
     session.run_sources.ultrafast_mode = .flag;
+    if (changed) session.session_rt.invalidateCacheWarming("ultrafast", false);
 }
 
 /// Handles the older `session/set_mode`, modeled with the `mode` option in
@@ -7876,17 +8140,19 @@ test "a catalog load that ends between the ACP loop's send and its wait still wa
     try fixture.request(new_session_line_2);
     try fixture.expectResultReply(2);
     fixture.awaitReadEnded();
-    // The loop's wait read the read's wake, and its take starts the load
-    // the catalog holds.
-    catalog_update.drainWakeForTest(&fixture.state);
+    // `takeEndedStartupRead` joins the startup read worker so its wake byte
+    // has already landed before we drain the pipe while the catalog is held.
     takeEndedStartupRead(&fixture.state);
+    catalog_update.drainWakeForTest(&fixture.state);
     try std.testing.expect(fixture.state.capability_resolver.loadRunning());
     catalog_update.sendLanded(&fixture.state, std.testing.allocator);
 
     // The load ends now, before the loop decides how to wait: its wake byte
     // shows it ended.
-    catalog.released.set(io);
     var wake = [_]std.posix.pollfd{.{ .fd = fixture.state.catalog_wake.fds[0], .events = std.posix.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(@as(usize, 0), try std.posix.poll(&wake, 0));
+    catalog.released.set(io);
+    wake[0].revents = 0;
     try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&wake, @intCast(HeldKeychainFixture.oauth_session.FakeOAuthKeychain.hold_limit_ms)));
     try std.testing.expect(fixture.state.capability_resolver.loadEnded());
     // Its byte is gone, as when the loop's last wait read it.
@@ -8058,9 +8324,9 @@ test "a catalog update that waits for working subagents goes out when they go qu
         try fixture.request(new_session_line_2);
         try fixture.expectResultReply(2);
         fixture.awaitReadEnded();
-        catalog_update.drainWakeForTest(&fixture.state);
         // The loop takes the read, which starts the load the catalog holds.
         takeEndedStartupRead(&fixture.state);
+        catalog_update.drainWakeForTest(&fixture.state);
 
         // A subagent works, as after its parent's prompt ended.
         var held: subagent_test_host.HeldWorksForTest = undefined;
@@ -8132,9 +8398,9 @@ test "a catalog update that waits for working subagents goes out when they go qu
         try fixture.request(new_session_line_2);
         try fixture.expectResultReply(2);
         fixture.awaitReadEnded();
-        catalog_update.drainWakeForTest(&fixture.state);
         // The loop takes the read, which starts the load the catalog holds.
         takeEndedStartupRead(&fixture.state);
+        catalog_update.drainWakeForTest(&fixture.state);
 
         // A subagent works, so the prompt sent now skips the catalog wait.
         var held: subagent_test_host.HeldWorksForTest = undefined;
@@ -8218,9 +8484,9 @@ test "a session/load while subagents work keeps the catalog update for a load th
     const session_id = try fixture.sessionIdOf(2);
     defer alloc.free(session_id);
     fixture.awaitReadEnded();
-    catalog_update.drainWakeForTest(&fixture.state);
     // The loop takes the read, which starts the load the catalog holds.
     takeEndedStartupRead(&fixture.state);
+    catalog_update.drainWakeForTest(&fixture.state);
 
     var held: subagent_test_host.HeldWorksForTest = undefined;
     try held.init(false);
@@ -9746,6 +10012,8 @@ test "ACP ultrafast writes preserve v2 baselines across other preference changes
     defer v2.close();
     var active: ActiveSessionState = undefined;
     active.session_write_mutex = .init;
+    active.session_rt.initInto(4);
+    defer active.session_rt.deinit(alloc);
     active.sink = .{ .v2 = v2 };
     active.run_sources = .{};
     active.model = try alloc.dupe(u8, "old-model");
@@ -9799,6 +10067,8 @@ test "ACP keeps a model the client picks on FX_PROVIDER's provider only once the
     defer v2.close();
     var active: ActiveSessionState = undefined;
     active.session_write_mutex = .init;
+    active.session_rt.initInto(4);
+    defer active.session_rt.deinit(alloc);
     active.sink = .{ .v2 = v2 };
     // The session runs on FX_PROVIDER's provider.
     active.run_sources = .{ .provider = .env };
@@ -9832,6 +10102,8 @@ test "ACP model commits honor the active session write boundary" {
     var active: ActiveSessionState = undefined;
     active.sink = .none;
     active.session_write_mutex = .init;
+    active.session_rt.initInto(4);
+    defer active.session_rt.deinit(alloc);
     active.model = try alloc.dupe(u8, "old-model");
     defer alloc.free(active.model);
 
@@ -10584,4 +10856,415 @@ test "ACP answers every missing or expired sign-in with auth_required, and no ot
     }
     try std.testing.expect(signInRequiredError(std.testing.allocator, error.CredentialStorageUnavailable, .gateway) == null);
     try std.testing.expect(signInRequiredError(std.testing.allocator, error.OutOfMemory, .gateway) == null);
+}
+
+test "cache warming stop: ACP credential and config commits stop stale warming" {
+    const alloc = std.testing.allocator;
+    const armBody =
+        \\{"prompt":[],"maxOutputTokens":64}
+    ;
+    const IdleProvider = struct {
+        fn stream(_: ?*anyopaque, _: Allocator, _: @import("../core/agent/stream_provider.zig").ModelRequest) anyerror!@import("../core/agent/stream_provider.zig").Result {
+            return error.TestUnexpectedResult;
+        }
+    };
+    const rearm = struct {
+        fn run(session: *ActiveSessionState, warmer: *@import("../core/agent/runtime/cache_warmer.zig").Warmer) void {
+            warmer.arm(.{
+                .provider = .{ .context = null, .stream_fn = IdleProvider.stream },
+                .model = "anthropic/claude-opus-5.5",
+                .session_id = "s-warm",
+                .agent_trace = .{ .kind = .main },
+                .body = armBody,
+                .api_key = "tok-old",
+                .credential_source = .fx_login,
+                .account_id = "acct-1",
+                .gateway_team = "team-1",
+                .started_ms = io_mod.milliTimestamp(),
+                .epoch = session.session_rt.warmingEpoch(),
+            });
+        }
+    }.run;
+    const Capture = struct {
+        fn write(_: ?*anyopaque, _: []const u8) anyerror!void {}
+    };
+    var cap: u8 = 0;
+    var state = ServerState{
+        .alloc = alloc,
+        .cfg = prompt_handler.testServerConfig(),
+        .writer = jsonrpc.Writer.initCallback(&cap, Capture.write),
+    };
+    defer state.capability_resolver.deinit(alloc);
+    state.api_key = try alloc.dupe(u8, "tok-old");
+    defer if (state.api_key.len > 0) secret.zeroAndFree(alloc, state.api_key);
+    state.credential_source = .fx_login;
+    state.account_id = try alloc.dupe(u8, "acct-1");
+    defer if (state.account_id) |v| alloc.free(v);
+    state.gateway_team = try alloc.dupe(u8, "team-1");
+    defer if (state.gateway_team) |v| alloc.free(v);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var store = try session_adapter.Store.open(alloc, home);
+    defer store.deinit(alloc);
+    const v2 = try session_adapter.Session.create(alloc, &store, home, .acp, .{
+        .preferences = .{ .model = @constCast("anthropic/claude-opus-5.5"), .effort = .auto, .fast_mode = false },
+        .language = types.ConversationLanguage.default(),
+        .permission_state = .{},
+    });
+    state.active_session = .{
+        .session_id = try alloc.dupe(u8, "s-warm"),
+        .sink = .{ .v2 = v2 },
+        .model = try alloc.dupe(u8, "anthropic/claude-opus-5.5"),
+        .provider = .gateway,
+        .mode = "default",
+        .workspace_root = "/tmp",
+        .api_key = state.api_key,
+        .credential_source = .fx_login,
+        .account_id = state.account_id,
+        .agent_step_limit = 1,
+        .turn_settings = .{ .max_tool_result_bytes = 1024 },
+        .permission_mode = .ask,
+        .permission_rules = .{},
+        .session_rt = session_runtime.SessionRuntime.init(4),
+        .cancel_flag = std.atomic.Value(bool).init(false),
+        .pending_prompt_id = null,
+    };
+    defer destroyActiveSession(&state);
+    const active = &state.active_session.?;
+    const warmer = active.session_rt.cacheWarmer().?;
+
+    // Same authority token refresh preserves warming and epoch.
+    rearm(active, warmer);
+    const epoch0 = active.session_rt.warmingEpoch();
+    var same_auth: credentials.Credential = .{
+        .token = try alloc.dupe(u8, "tok-refreshed"),
+        .source = .fx_login,
+        .account_id = try alloc.dupe(u8, "acct-1"),
+        .team_id = try alloc.dupe(u8, "team-1"),
+    };
+    adoptServerCredential(&state, &same_auth);
+    same_auth.deinit(alloc);
+    try std.testing.expect(warmer.state.armed);
+    try std.testing.expectEqual(epoch0, active.session_rt.warmingEpoch());
+
+    // Different team cancels warming and advances epoch.
+    var other_team: credentials.Credential = .{
+        .token = try alloc.dupe(u8, "tok-team2"),
+        .source = .fx_login,
+        .account_id = try alloc.dupe(u8, "acct-1"),
+        .team_id = try alloc.dupe(u8, "team-2"),
+    };
+    adoptServerCredential(&state, &other_team);
+    other_team.deinit(alloc);
+    try std.testing.expect(!warmer.state.armed);
+    try std.testing.expectEqual(epoch0 + 1, active.session_rt.warmingEpoch());
+
+    // Different account and different source also cancel warming.
+    rearm(active, warmer);
+    var other_acct: credentials.Credential = .{
+        .token = try alloc.dupe(u8, "tok-acct2"),
+        .source = .fx_login,
+        .account_id = try alloc.dupe(u8, "acct-2"),
+        .team_id = try alloc.dupe(u8, "team-2"),
+    };
+    adoptServerCredential(&state, &other_acct);
+    other_acct.deinit(alloc);
+    try std.testing.expect(!warmer.state.armed);
+
+    rearm(active, warmer);
+    var other_source: credentials.Credential = .{
+        .token = try alloc.dupe(u8, "tok-env"),
+        .source = .ai_gateway_api_key,
+    };
+    adoptServerCredential(&state, &other_source);
+    other_source.deinit(alloc);
+    try std.testing.expect(!warmer.state.armed);
+
+    // Switching to host_managed cancels warming; repeating it is a no-op.
+    const prev_acct = state.account_id;
+    const prev_team = state.gateway_team;
+    defer if (prev_acct) |v| alloc.free(v);
+    defer if (prev_team) |v| alloc.free(v);
+    rearm(active, warmer);
+    state.cfg.auth_mode = .host_managed;
+    try std.testing.expect(try selectCredentialForProvider(&state, .gateway));
+    try std.testing.expect(!warmer.state.armed);
+    const epoch_hm = active.session_rt.warmingEpoch();
+    rearm(active, warmer);
+    try std.testing.expect(try selectCredentialForProvider(&state, .gateway));
+    try std.testing.expect(warmer.state.armed);
+    try std.testing.expectEqual(epoch_hm, active.session_rt.warmingEpoch());
+
+    // Config commits disarm only on actual change.
+    rearm(active, warmer);
+    try commitActiveSessionModel(alloc, active, "anthropic/claude-opus-5.5");
+    try std.testing.expect(warmer.state.armed);
+    try commitActiveSessionModel(alloc, active, "anthropic/claude-sonnet-5.5");
+    try std.testing.expect(!warmer.state.armed);
+
+    rearm(active, warmer);
+    try commitActiveSessionEffort(alloc, active, .auto);
+    try std.testing.expect(warmer.state.armed);
+    try commitActiveSessionEffort(alloc, active, .literal("high"));
+    try std.testing.expect(!warmer.state.armed);
+
+    rearm(active, warmer);
+    try commitActiveSessionFast(alloc, active, false);
+    try std.testing.expect(warmer.state.armed);
+    try commitActiveSessionFast(alloc, active, true);
+    try std.testing.expect(!warmer.state.armed);
+
+    rearm(active, warmer);
+    try commitActiveSessionUltrafast(alloc, active, false);
+    try std.testing.expect(warmer.state.armed);
+    try commitActiveSessionUltrafast(alloc, active, true);
+    try std.testing.expect(!warmer.state.armed);
+
+    rearm(active, warmer);
+    try commitActiveSessionProvider(alloc, active, .gateway, "anthropic/claude-sonnet-5.5");
+    try std.testing.expect(warmer.state.armed);
+    try commitActiveSessionProvider(alloc, active, .codex, "openai/gpt-5");
+    try std.testing.expect(!warmer.state.armed);
+}
+
+/// Builds a minimal `ServerState` carrying an active session and a caller-owned
+/// `policy`. Call `destroyActiveSession` (or clear `sandbox_policy` before
+/// `deinit`) so `policy` is destroyed once by its owner.
+fn testServerStateWithActiveSession(
+    alloc: Allocator,
+    session_id: []const u8,
+    policy: if (host_target.is_wasm) void else *sandbox_policy.Policy,
+) Allocator.Error!ServerState {
+    const owned_id = try alloc.dupe(u8, session_id);
+    errdefer alloc.free(owned_id);
+    const owned_model = try alloc.dupe(u8, "test-model");
+    errdefer alloc.free(owned_model);
+    return .{
+        .alloc = alloc,
+        .cfg = prompt_handler.testServerConfig(),
+        .writer = jsonrpc.Writer.initCallback(null, discardReply),
+        .sandbox_policy = policy,
+        .active_session = .{
+            .session_id = owned_id,
+            .sink = .none,
+            .model = owned_model,
+            .mode = "default",
+            .workspace_root = "/Users/example",
+            .api_key = &.{},
+            .agent_step_limit = 1,
+            .turn_settings = .{},
+            .permission_mode = .ask,
+            .permission_rules = .{},
+            .session_rt = session_runtime.SessionRuntime.init(4),
+            .cancel_flag = std.atomic.Value(bool).init(false),
+            .pending_prompt_id = null,
+        },
+    };
+}
+
+test "destroyActiveSession forgets the active session's remote mark before freeing its id" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const fx_home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(fx_home);
+    const policy = try sandbox_policy.load(alloc, fx_home, "/Users/example", null);
+    defer policy.destroy();
+
+    const active_id = "sid-active";
+    const poison_survivor: [active_id.len]u8 = @splat(0xaa);
+    const other_survivor = "other-session";
+
+    var state = try testServerStateWithActiveSession(alloc, active_id, policy);
+    defer destroyActiveSession(&state);
+
+    const active = &state.active_session.?;
+    try policy.remote.recordMark(active.session_id, 1, .declined);
+    try policy.remote.recordMark(other_survivor, 1, .declined);
+    try policy.remote.recordMark(&poison_survivor, 1, .declined);
+
+    destroyActiveSession(&state);
+
+    try std.testing.expect(state.active_session == null);
+    try std.testing.expect(policy.remote.markFor(active_id, 1) == .none);
+    try std.testing.expect(policy.remote.markFor(other_survivor, 1) == .declined);
+    try std.testing.expect(policy.remote.markFor(&poison_survivor, 1) == .declined);
+    try std.testing.expectEqual(@as(usize, 2), policy.remote.marks.items.len);
+}
+
+const acp_destroy_session_remote_marks_buffer_bytes = 512;
+const max_fuzzed_session_id_bytes: usize = 64;
+const max_fuzzed_victim_writes: usize = 8;
+const max_fuzzed_survivors: usize = 8;
+
+const RemoteMarkFuzzContext = struct {
+    policy: if (host_target.is_wasm) void else *sandbox_policy.Policy,
+};
+
+fn decodeFuzzedTurnId(raw: u8) u64 {
+    return if (raw == 0xff) std.math.maxInt(u64) else 1 + @as(u64, raw);
+}
+
+fn fuzzDestroyActiveSessionRemoteMarks(ctx: RemoteMarkFuzzContext, smith: *std.testing.Smith) !void {
+    if (comptime host_target.is_wasm) return;
+    const alloc = std.testing.allocator;
+    const policy = ctx.policy;
+    var buffer: [acp_destroy_session_remote_marks_buffer_bytes]u8 = undefined;
+    const raw = buffer[0..smith.slice(&buffer)];
+    const Cursor = struct {
+        bytes: []const u8,
+        pos: usize = 0,
+
+        fn byte(self: *@This()) u8 {
+            if (self.pos >= self.bytes.len) return 0;
+            const value = self.bytes[self.pos];
+            self.pos += 1;
+            return value;
+        }
+
+        fn take(self: *@This(), len: usize) []const u8 {
+            const avail = self.bytes.len -| self.pos;
+            const count = @min(avail, len);
+            const slice = self.bytes[self.pos .. self.pos + count];
+            self.pos += count;
+            return slice;
+        }
+    };
+    const VictimWrite = struct {
+        turn_id: u64,
+        no_answer: bool,
+    };
+    const Survivor = struct {
+        id: []const u8,
+        turn_id: u64,
+        no_answer: bool,
+    };
+
+    var cursor: Cursor = .{ .bytes = raw };
+    const flags = cursor.byte();
+    const survivors_first = (flags & 1) != 0;
+    const victim_len = cursor.byte() % (max_fuzzed_session_id_bytes + 1);
+    const victim = cursor.take(victim_len);
+
+    var victim_copy_buf: [max_fuzzed_session_id_bytes]u8 = undefined;
+    @memcpy(victim_copy_buf[0..victim.len], victim);
+    const victim_copy = victim_copy_buf[0..victim.len];
+
+    const write_count = cursor.byte() % (max_fuzzed_victim_writes + 1);
+    var writes: [max_fuzzed_victim_writes]VictimWrite = undefined;
+    for (0..write_count) |i| {
+        writes[i] = .{
+            .turn_id = decodeFuzzedTurnId(cursor.byte()),
+            .no_answer = (cursor.byte() & 1) != 0,
+        };
+    }
+
+    var poison_buf: [max_fuzzed_session_id_bytes]u8 = @splat(0xaa);
+    const poison_id = poison_buf[0..victim.len];
+    const poison_turn = decodeFuzzedTurnId(cursor.byte());
+    const poison_no_answer = (cursor.byte() & 1) != 0;
+
+    var survivors: [max_fuzzed_survivors + 1]Survivor = undefined;
+    var survivor_count: usize = 0;
+    if (!std.mem.eql(u8, poison_id, victim_copy)) {
+        survivors[survivor_count] = .{
+            .id = poison_id,
+            .turn_id = poison_turn,
+            .no_answer = poison_no_answer,
+        };
+        survivor_count += 1;
+    }
+
+    const extra_count = cursor.byte() % (max_fuzzed_survivors + 1);
+    for (0..extra_count) |_| {
+        const slen = cursor.byte() % (max_fuzzed_session_id_bytes + 1);
+        const cand = cursor.take(slen);
+        const turn_id = decodeFuzzedTurnId(cursor.byte());
+        const no_answer = (cursor.byte() & 1) != 0;
+        if (std.mem.eql(u8, cand, victim_copy)) continue;
+        var duplicate = false;
+        for (survivors[0..survivor_count]) |entry| {
+            if (std.mem.eql(u8, entry.id, cand)) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) continue;
+        survivors[survivor_count] = .{
+            .id = cand,
+            .turn_id = turn_id,
+            .no_answer = no_answer,
+        };
+        survivor_count += 1;
+    }
+
+    try std.testing.expectEqual(@as(usize, 0), policy.remote.marks.items.len);
+    var recorded_survivors: usize = 0;
+    defer {
+        policy.remote.forgetSession(victim_copy);
+        for (survivors[0..recorded_survivors]) |entry| policy.remote.forgetSession(entry.id);
+        // Release the reused backing buffer each iteration so the fuzz runner's per-iteration leak check passes.
+        policy.remote.marks.clearAndFree(alloc);
+    }
+
+    var state = try testServerStateWithActiveSession(alloc, victim_copy, policy);
+    defer destroyActiveSession(&state);
+    const active = &state.active_session.?;
+
+    if (survivors_first) {
+        for (survivors[0..survivor_count]) |entry| {
+            recorded_survivors += 1;
+            try policy.remote.recordMark(entry.id, entry.turn_id, if (entry.no_answer) .no_answer else .declined);
+        }
+    }
+    for (writes[0..write_count]) |write| {
+        try policy.remote.recordMark(active.session_id, write.turn_id, if (write.no_answer) .no_answer else .declined);
+    }
+    if (!survivors_first) {
+        for (survivors[0..survivor_count]) |entry| {
+            recorded_survivors += 1;
+            try policy.remote.recordMark(entry.id, entry.turn_id, if (entry.no_answer) .no_answer else .declined);
+        }
+    }
+
+    destroyActiveSession(&state);
+
+    try std.testing.expect(state.active_session == null);
+    try std.testing.expect(policy.remote.markFor(victim_copy, 0) == .none);
+    for (writes[0..write_count]) |write| {
+        try std.testing.expect(policy.remote.markFor(victim_copy, write.turn_id) == .none);
+    }
+    try std.testing.expectEqual(survivor_count, policy.remote.marks.items.len);
+    for (survivors[0..survivor_count]) |entry| {
+        const mark = policy.remote.markFor(entry.id, entry.turn_id);
+        try std.testing.expect(if (entry.no_answer) mark == .no_answer else mark == .declined);
+    }
+}
+
+test "destroyActiveSession forgets fuzzed active session remote marks while keeping survivors" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const fuzz_seed = @import("fuzz_seed");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const fx_home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(fx_home);
+    const policy = try sandbox_policy.load(alloc, fx_home, "/Users/example", null);
+    defer policy.destroy();
+
+    const ctx: RemoteMarkFuzzContext = .{ .policy = policy };
+    try std.testing.fuzz(ctx, fuzzDestroyActiveSessionRemoteMarks, .{
+        .corpus = &(fuzz_seed.slices(.{
+            "",
+            "\x00\x0asid-active\x01\x00\x00\x00\x00\x00",
+            "\x01\x04\xaa\xaa\xaa\xaa\x02\x00\x00\x01\x01\x00\x00\x00",
+        }) ++ @import("fuzz_corpus").acp_destroy_session_forgets_remote_marks.*),
+    });
+}
+
+test "every saved input of the acp_destroy_session_forgets_remote_marks fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").acp_destroy_session_forgets_remote_marks, acp_destroy_session_remote_marks_buffer_bytes);
 }

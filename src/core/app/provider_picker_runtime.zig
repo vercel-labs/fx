@@ -17,12 +17,12 @@ const agents = @import("../agents/agents.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const configured_provider = @import("../config/configured_provider.zig");
 const credentials = @import("../auth/credentials.zig");
-const mod_manifest = @import("../mods/manifest.zig");
 const provider_catalog = @import("../auth/provider_catalog.zig");
 const provider_picker_catalog = @import("../auth/provider_picker_catalog.zig");
 const model_provider = @import("../config/model_provider.zig");
 const picker_state = @import("../input/picker_state.zig");
 const picker_columns = @import("../input/picker_columns.zig");
+const paste_blocks = @import("../input/pasted_blocks.zig");
 const list_window = @import("../shared/list_window.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const app_auth_runtime = @import("app_auth_runtime.zig");
@@ -36,7 +36,6 @@ pub const LateComposerWrite = enum { lands, entry_holds_composer, entry_opened_s
 
 const ProviderPickerStage = picker_state.ProviderPickerStage;
 const max_options = provider_picker_catalog.max_column_options;
-const max_configured_annotation_bytes = "mod ".len + mod_manifest.max_name_bytes + " · current".len;
 
 /// What a provider-stage row is. A connection named like a built-in (`vercel`,
 /// `ai-gateway`) is still a connection, so the row kind decides what Enter does.
@@ -59,8 +58,6 @@ pub const ColumnBuffer = struct {
     /// Backing bytes for the API key column, whose single row is composed per
     /// frame rather than picked from a list.
     field: [provider_picker_catalog.max_key_field_bytes]u8 = undefined,
-    /// Backing bytes for configured connection annotations (`mod <name>`).
-    configured_annotations: [configured_provider.max_providers][max_configured_annotation_bytes]u8 = undefined,
 };
 
 /// Hosts without a composer, an auth runtime, a provider selection, or native
@@ -144,6 +141,10 @@ pub fn Runtime(comptime App: type) type {
         pub fn columnQuery(app: *App) ?Query {
             if (comptime !supported(App)) return null;
             const editor = &app.input_runtime.edit_state;
+            if (paste_blocks.hasRegisteredBlock(
+                editor.input.items,
+                app.input_runtime.entities.pasted_blocks.items,
+            )) return null;
             const command = app.input_runtime.picker.activeProviderCommand(editor) orelse return null;
             return queryOf(app, command);
         }
@@ -261,16 +262,12 @@ pub fn Runtime(comptime App: type) type {
                     }
                     if (comptime @hasField(App, "provider_selection")) {
                         for (app.provider_selection.definitions.definitions, 0..) |definition, def_index| {
-                            if (count >= max_options or def_index >= column.configured_annotations.len) break;
+                            if (count >= max_options) break;
                             column.labels[count] = definition.id;
                             column.provider_rows[count] = .{ .configured = def_index };
                             const is_current = active_provider == .configured and
                                 std.mem.eql(u8, active_provider.label(), definition.id);
-                            const annotation = configuredProviderAnnotation(
-                                &column.configured_annotations[def_index],
-                                definition.mod_name,
-                                is_current,
-                            );
+                            const annotation = configuredProviderAnnotation(is_current);
                             column.annotations[count] = if (model_provider.parse(definition.id)) |id|
                                 pendingOr(preparation, .{ .provider = id }, annotation)
                             else
@@ -745,7 +742,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// The one rule for a write that reaches the composer after the act
         /// that asked for it: a paste's end, a terminal's reply, or a
-        /// clipboard read (`RULES.md` R1.8, R4.8). It lands only when no key
+        /// clipboard read (`RULES.md` A4, RULES S3). It lands only when no key
         /// entry holds the composer now and no key field opened since the
         /// act began. A paste or Ctrl+V the person makes while a turn hides
         /// a staged key field so lands in the composer they see, as typed
@@ -965,7 +962,7 @@ pub fn Runtime(comptime App: type) type {
             switch (choice) {
                 .switched => {},
                 // The refusal said why. A sign-in would change the credential
-                // just as the choice would, so none opens (R4.8).
+                // just as the choice would, so none opens (RULES S3).
                 .busy => {
                     app.shell.render_requests.request(.footer);
                     return .done;
@@ -1163,20 +1160,7 @@ fn providerAnnotation(
     return "current";
 }
 
-fn configuredProviderAnnotation(
-    buf: *[max_configured_annotation_bytes]u8,
-    mod_name: ?[]const u8,
-    is_current: bool,
-) []const u8 {
-    if (mod_name) |name| {
-        var writer = std.Io.Writer.fixed(buf);
-        const printed = if (is_current)
-            writer.print("mod {s} · current", .{name})
-        else
-            writer.print("mod {s}", .{name});
-        printed catch return if (is_current) "mod · current" else "mod";
-        return writer.buffered();
-    }
+fn configuredProviderAnnotation(is_current: bool) []const u8 {
     return if (is_current) "settings · current" else "settings";
 }
 
@@ -1522,10 +1506,10 @@ fn methodColumnFor(app: *ColumnTestApp, provider: model_provider.ProviderId) Col
     return column;
 }
 
-/// Returns a copy of the column, so it serves only stages whose labels and
-/// annotations do not point into the buffer's own `field` or
-/// `configured_annotations`. Use `fillColumn` with a caller-owned buffer for
-/// `.api_key` and for `.provider` when configured connections are loaded.
+/// Returns a copy of the column, so it serves only stages whose labels do not
+/// point into the buffer's own `field`. The key stage writes its row there, and
+/// a copy's label would still point at this function's dead stack frame; use
+/// `fillColumn` with a caller-owned buffer for it.
 fn columnFor(app: *ColumnTestApp, stage: ProviderPickerStage, query: []const u8) ColumnBuffer {
     std.debug.assert(stage != .api_key);
     var column: ColumnBuffer = .{};
@@ -1783,14 +1767,12 @@ test "provider column lists configured connections after built-ins with source a
         .protocol = .@"openai-chat-completions",
         .base_url = "http://127.0.0.1:11434/v1",
         .auth = .none,
-        .mod_name = null,
     };
     defs[1] = .{
         .id = "gw-demo",
         .protocol = .@"openai-chat-completions",
         .base_url = "http://127.0.0.1:11435/v1",
         .auth = .none,
-        .mod_name = "demo-kit",
     };
     app.provider_selection.definitions = .{ .definitions = defs, .arena = arena };
 
@@ -1801,24 +1783,24 @@ test "provider column lists configured connections after built-ins with source a
     try std.testing.expectEqualStrings("local", column.labels[4]);
     try std.testing.expectEqualStrings("settings", column.annotations[4]);
     try std.testing.expectEqualStrings("gw-demo", column.labels[5]);
-    try std.testing.expectEqualStrings("mod demo-kit", column.annotations[5]);
+    try std.testing.expectEqualStrings("settings", column.annotations[5]);
 
     const demo_id = try model_provider.parse("gw-demo").?.bind(app.provider_selection.definitions);
     try app.provider_selection.replaceSelection(demo_id, "openai/gpt-4.1-mini");
     fillColumn(&app, .provider, "", &column);
     try std.testing.expectEqualStrings("settings", column.annotations[4]);
-    try std.testing.expectEqualStrings("mod demo-kit \u{00b7} current", column.annotations[5]);
+    try std.testing.expectEqualStrings("settings \u{00b7} current", column.annotations[5]);
 
     const local_id = try model_provider.parse("local").?.bind(app.provider_selection.definitions);
     try app.provider_selection.replaceSelection(local_id, "local-model");
     fillColumn(&app, .provider, "", &column);
     try std.testing.expectEqualStrings("settings \u{00b7} current", column.annotations[4]);
-    try std.testing.expectEqualStrings("mod demo-kit", column.annotations[5]);
+    try std.testing.expectEqualStrings("settings", column.annotations[5]);
 
     fillColumn(&app, .provider, "gw-", &column);
     try std.testing.expectEqual(@as(usize, 1), column.count);
     try std.testing.expectEqualStrings("gw-demo", column.labels[0]);
-    try std.testing.expectEqualStrings("mod demo-kit", column.annotations[0]);
+    try std.testing.expectEqualStrings("settings", column.annotations[0]);
 }
 
 test "provider column fits all built-ins plus max configured connections" {
@@ -1836,7 +1818,6 @@ test "provider column fits all built-ins plus max configured connections" {
             .protocol = .@"openai-chat-completions",
             .base_url = "http://127.0.0.1:11434/v1",
             .auth = .none,
-            .mod_name = "pack",
         };
     }
     app.provider_selection.definitions = .{ .definitions = defs, .arena = arena };
@@ -1845,7 +1826,7 @@ test "provider column fits all built-ins plus max configured connections" {
     fillColumn(&app, .provider, "", &column);
     try std.testing.expectEqual(@as(usize, 4 + configured_provider.max_providers), column.count);
     try std.testing.expectEqualStrings("conn-31", column.labels[column.count - 1]);
-    try std.testing.expectEqualStrings("mod pack", column.annotations[column.count - 1]);
+    try std.testing.expectEqualStrings("settings", column.annotations[column.count - 1]);
 }
 
 test "configured rows keep their kind when a connection shares a built-in's name" {
@@ -1862,14 +1843,12 @@ test "configured rows keep their kind when a connection shares a built-in's name
         .protocol = .@"openai-chat-completions",
         .base_url = "http://127.0.0.1:11434/v1",
         .auth = .none,
-        .mod_name = null,
     };
     defs[1] = .{
         .id = "vercel",
         .protocol = .@"openai-chat-completions",
         .base_url = "http://127.0.0.1:11435/v1",
         .auth = .none,
-        .mod_name = null,
     };
     app.provider_selection.definitions = .{ .definitions = defs, .arena = arena };
 
@@ -1919,14 +1898,12 @@ test "the highlighted row wins when it has the typed label, else the first exact
         .protocol = .@"openai-chat-completions",
         .base_url = "http://127.0.0.1:11434/v1",
         .auth = .none,
-        .mod_name = null,
     };
     defs[1] = .{
         .id = "my-vercel",
         .protocol = .@"openai-chat-completions",
         .base_url = "http://127.0.0.1:11435/v1",
         .auth = .none,
-        .mod_name = null,
     };
     app.provider_selection.definitions = .{ .definitions = defs, .arena = arena };
 
@@ -2018,7 +1995,6 @@ test "Space on a highlighted connection named vercel is consumed and keeps the t
         .protocol = .@"openai-chat-completions",
         .base_url = "http://127.0.0.1:11434/v1",
         .auth = .none,
-        .mod_name = null,
     };
     app.provider_selection.definitions = .{ .definitions = defs, .arena = arena };
 
@@ -2046,7 +2022,6 @@ test "Tab on a highlighted connection named vercel keeps that connection highlig
         .protocol = .@"openai-chat-completions",
         .base_url = "http://127.0.0.1:11434/v1",
         .auth = .none,
-        .mod_name = null,
     };
     app.provider_selection.definitions = .{ .definitions = defs, .arena = arena };
 
@@ -2098,6 +2073,29 @@ test "a host without native sign-in shows no provider column for typed text" {
         try wasm_app.input_runtime.textReplacementState().replace(alloc, text);
         try std.testing.expect(Runtime(WasmColumnTestApp).columnQuery(&wasm_app) == null);
     }
+}
+
+test "provider picker hasQuery returns false when composer contains a collapsed paste" {
+    const alloc = std.testing.allocator;
+    const rt = Runtime(ColumnTestApp);
+    var app = ColumnTestApp.init(alloc);
+    defer app.deinit();
+
+    const placeholder = "[Pasted text #1, 1 line]";
+    const raw = "/provider " ++ placeholder;
+    try app.input_runtime.textReplacementState().replace(alloc, raw);
+    // Without a registered block, a literal placeholder string is ordinary text.
+    try std.testing.expect(rt.hasQuery(&app));
+
+    try app.input_runtime.entities.pasted_blocks.append(alloc, .{
+        .id = 1,
+        .text = try alloc.dupe(u8, "vercel"),
+        .line_count = 1,
+        .span = .{ .raw_start = "/provider ".len, .raw_end = raw.len },
+    });
+    try std.testing.expect(rt.columnQuery(&app) == null);
+    try std.testing.expect(!rt.hasQuery(&app));
+    try std.testing.expect(!try rt.submit(&app));
 }
 
 fn expectColumnForTest(app: *ColumnTestApp, text: []const u8, stage: ProviderPickerStage, query: []const u8) !void {

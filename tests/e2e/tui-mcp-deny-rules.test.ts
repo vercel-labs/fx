@@ -127,12 +127,12 @@ test.skipIf(!tmuxAvailable())("in the TUI a mode change takes effect at the next
   const got: Record<string, string> = {};
   await launch("full-access", { permission: { [SMALL_TOOL]: "deny" } }, [...turn(1, "TURN_ONE_DONE", got), ...turn(2, "TURN_TWO_DONE", got), ...turn(3, "TURN_THREE_DONE", got)]);
   await tui!.sendText("First turn, in full access.");
-  await tui!.waitForText("TURN_ONE_DONE", 45_000);
+  await tui!.waitForReplyAndTurnEnd("TURN_ONE_DONE", 45_000);
   await tui!.waitForStableComposer(STEP);
   await tui!.sendText("/permissions auto");
   await tui!.waitForText("mode set to auto", STEP);
   await tui!.sendText("Second turn, in auto.");
-  await tui!.waitForText("TURN_TWO_DONE", 45_000);
+  await tui!.waitForReplyAndTurnEnd("TURN_TWO_DONE", 45_000);
   await tui!.waitForStableComposer(STEP);
   await tui!.sendText("/permissions full-access");
   await tui!.waitForText("mode set to full access", STEP);
@@ -183,7 +183,7 @@ test.skipIf(!tmuxAvailable())("in the TUI the menu leaves out a tool a deny rule
   expect(prompt).not.toContain("- fixture (1 tool)");
 }, 120_000);
 
-// A subagent works under its own admission, not main's mode (RULES.md R4.3):
+// A subagent works under its own admission, not main's mode (RULES.md S7):
 // its menu names only the servers its profile gives it, and its own mode's
 // deny rule hides a tool there though main, in full access, reads no rule.
 test.skipIf(!tmuxAvailable())("in the TUI a subagent's menu names only its profile's servers and leaves out a tool its own mode's deny rule hides, while main runs in full access", async () => {

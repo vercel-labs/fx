@@ -1501,9 +1501,13 @@ fn collectShellIdsWithKey(alloc: Allocator, text: []const u8, key: []const u8, o
 
 pub const SessionRuntime = struct {
     agent: kernel_agent.Agent = .{},
-    /// Keeps this conversation's Claude prompt cache warm while it waits;
-    /// created by its first use. Every history rewrite disarms it, since
-    /// the next request no longer starts with the armed one.
+    /// The conversation's cache warmer, created on first use. Every history
+    /// rewrite disarms it, since the next request no longer starts with the
+    /// armed one. Guarded by `cache_warmer_mutex` (lock order:
+    /// `cache_warmer_mutex -> Warmer.mutex`; always released before `destroy`
+    /// or `leave`).
+    cache_warmer_mutex: std.Io.Mutex = .init,
+    warming_epoch: std.atomic.Value(u64) = .init(0),
     cache_warmer: ?*cache_warmer.Warmer = null,
     context_notice_hashes: std.AutoHashMapUnmanaged(u64, void) = .empty,
     context_notice_lock: std.Io.Mutex = .init,
@@ -1566,8 +1570,11 @@ pub const SessionRuntime = struct {
     /// WebAssembly, which has no threads, or when it cannot be created.
     pub fn cacheWarmer(self: *SessionRuntime) ?*cache_warmer.Warmer {
         if (comptime host_target.is_wasm) return null;
+        const io = io_mod.getIo();
+        self.cache_warmer_mutex.lockUncancelable(io);
+        defer self.cache_warmer_mutex.unlock(io);
         if (self.cache_warmer == null) {
-            self.cache_warmer = cache_warmer.Warmer.create() catch |err| {
+            self.cache_warmer = cache_warmer.Warmer.createWithEpoch(self.warming_epoch.load(.monotonic)) catch |err| {
                 debug_trace.logf("cache_warming", "event=unavailable err={s}", .{@errorName(err)});
                 return null;
             };
@@ -1575,13 +1582,37 @@ pub const SessionRuntime = struct {
         return self.cache_warmer;
     }
 
+    /// Current cache-warming epoch for this session. Stamped once when a turn
+    /// is queued so completions from before an invalidation cannot arm.
+    pub fn warmingEpoch(self: *const SessionRuntime) u64 {
+        if (comptime host_target.is_wasm) return 0;
+        return self.warming_epoch.load(.acquire);
+    }
+
+    /// Advances `warming_epoch` and disarms (or cancels when `cancel_in_flight`
+    /// is true) the session's warmer in place without freeing it while a worker
+    /// may still hold a borrowed pointer (`RULES.md` A4, RULES H3).
+    pub fn invalidateCacheWarming(self: *SessionRuntime, why: []const u8, cancel_in_flight: bool) void {
+        if (comptime host_target.is_wasm) return;
+        const io = io_mod.getIo();
+        self.cache_warmer_mutex.lockUncancelable(io);
+        defer self.cache_warmer_mutex.unlock(io);
+        const next_epoch = self.warming_epoch.load(.monotonic) +% 1;
+        self.warming_epoch.store(next_epoch, .release);
+        if (self.cache_warmer) |warmer| warmer.invalidate(why, cancel_in_flight);
+    }
+
     /// Stops the warmer and its pings. The warmer is created again if the
-    /// conversation is used after this.
+    /// conversation is used after this. Call only after the agent's worker
+    /// has been joined (or on an idle ACP session).
     pub fn closeCacheWarmer(self: *SessionRuntime) void {
         if (comptime host_target.is_wasm) return;
-        const warmer = self.cache_warmer orelse return;
+        const io = io_mod.getIo();
+        self.cache_warmer_mutex.lockUncancelable(io);
+        const warmer = self.cache_warmer;
         self.cache_warmer = null;
-        warmer.destroy();
+        self.cache_warmer_mutex.unlock(io);
+        if (warmer) |owned| owned.destroy();
     }
 
     /// `closeCacheWarmer` for an agent's close on the input loop: warming
@@ -1589,13 +1620,19 @@ pub const SessionRuntime = struct {
     /// (`cache_warmer.Warmer.leave`).
     pub fn leaveCacheWarmer(self: *SessionRuntime) void {
         if (comptime host_target.is_wasm) return;
-        const warmer = self.cache_warmer orelse return;
+        const io = io_mod.getIo();
+        self.cache_warmer_mutex.lockUncancelable(io);
+        const warmer = self.cache_warmer;
         self.cache_warmer = null;
-        warmer.leave();
+        self.cache_warmer_mutex.unlock(io);
+        if (warmer) |owned| owned.leave();
     }
 
     fn disarmCacheWarming(self: *SessionRuntime, why: []const u8) void {
         if (comptime host_target.is_wasm) return;
+        const io = io_mod.getIo();
+        self.cache_warmer_mutex.lockUncancelable(io);
+        defer self.cache_warmer_mutex.unlock(io);
         if (self.cache_warmer) |warmer| warmer.disarm(why);
     }
 
@@ -1887,9 +1924,6 @@ pub const SessionRuntime = struct {
         core_types.dropSavedExecution(alloc, &turn);
         if (isCurrentCompactionCheckpoint(turn)) {
             self.disarmCacheWarming("history_compacted");
-            // This compaction did what a pending `/compact` asked for, as in
-            // `commitCompactedHistory`, so the next turn does not compact again.
-            self.agent.requested_compaction = null;
             // The conversation goes on after compacting: it keeps its toolbox
             // menu (`tests/tla/toolbox/Toolbox.tla` MenuFixed).
             self.agent.dropHistory(alloc);
@@ -1906,9 +1940,6 @@ pub const SessionRuntime = struct {
     pub fn commitCompactedHistory(self: *SessionRuntime, alloc: Allocator, history: []HistoryTurn) void {
         const uncertain = self.unversioned_history_len != 0;
         self.disarmCacheWarming("history_compacted");
-        // This compaction did what a pending `/compact` asked for, so the
-        // next turn does not compact again.
-        self.agent.requested_compaction = null;
         self.agent.dropHistory(alloc);
         self.agent.history.deinit(alloc);
         self.agent.history = std.ArrayList(HistoryTurn).fromOwnedSlice(history);
@@ -2031,7 +2062,10 @@ pub fn prepareCompactedHistory(
 ) ![]HistoryTurn {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    const retained = try history_range.contextHistoryRange(arena_state.allocator(), history, cut, null);
+    const kept = try history_range.contextHistoryRange(arena_state.allocator(), history, cut, null);
+    // The same turns the compaction kept, and without their reasoning when
+    // it says so, as every later request sends them.
+    const retained = if (summary.kept_without_reasoning) try compactor.withoutReasoning(arena_state.allocator(), kept) else kept;
     var next: std.ArrayList(HistoryTurn) = .empty;
     errdefer {
         for (next.items) |turn| freeHistoryTurn(alloc, turn);
@@ -2041,6 +2075,39 @@ pub fn prepareCompactedHistory(
     next.appendAssumeCapacity(try dupeHistoryTurn(alloc, .{ .compacted_summary = summary }));
     for (retained) |turn| next.appendAssumeCapacity(try dupeHistoryTurn(alloc, turn));
     return next.toOwnedSlice(alloc);
+}
+
+test "the session's history after fx's own summary drops the kept turns' reasoning only when the summary says so" {
+    const alloc = std.testing.allocator;
+    const replay = core_types.ProviderReplay{ .source = .{ .provider = .gateway, .model = "anthropic/claude-sonnet-5" }, .parts_json = "[{\"type\":\"reasoning\",\"text\":\"signed\"}]" };
+    var steps = [_]core_types.ToolExecutionStep{.{ .assistant = @constCast("reading"), .provider_replay = replay }};
+    const source = [_]HistoryTurn{
+        .{ .assistant = .{ .user = .{ .text = @constCast("older request") }, .assistant = @constCast("older reply"), .provider_replay = replay } },
+        .{ .assistant = .{ .user = .{ .text = @constCast("recent request") }, .assistant = @constCast("recent reply"), .provider_replay = replay, .execution = .{ .tool_steps = &steps } } },
+    };
+    for ([_]bool{ true, false }) |drop| {
+        const prepared = try prepareCompactedHistory(alloc, &source, .{
+            .summary = @constCast("summary"),
+            .removed_turn_count = 1,
+            .compaction_count = 1,
+            .kept_turns = 1,
+            .kept_without_reasoning = drop,
+        }, .{ .turns = 1 });
+        defer freeHistoryTurnSlice(alloc, prepared);
+        try std.testing.expectEqual(@as(usize, 2), prepared.len);
+        const kept = prepared[1].assistant;
+        try std.testing.expectEqualStrings("recent reply", kept.assistant);
+        try std.testing.expectEqualStrings("reading", kept.execution.tool_steps[0].assistant.?);
+        try std.testing.expectEqual(drop, kept.provider_replay == null);
+        try std.testing.expectEqual(drop, kept.execution.tool_steps[0].provider_replay == null);
+    }
+    // The history it was built from keeps its reasoning.
+    try std.testing.expect(source[1].assistant.provider_replay != null);
+    // A copy of the summary keeps saying so, as the worker's copy of a
+    // compaction it hands the main thread does.
+    const copy = try core_types.dupeHistoryTurn(alloc, .{ .compacted_summary = .{ .summary = @constCast("summary"), .removed_turn_count = 1, .compaction_count = 1, .kept_turns = 1, .kept_without_reasoning = true } });
+    defer freeHistoryTurn(alloc, copy);
+    try std.testing.expect(copy.compacted_summary.kept_without_reasoning);
 }
 
 test "retained context history replacement is allocation-failure atomic" {
@@ -2681,6 +2748,18 @@ fn savedRanToolName(arena: Allocator, calls: []const core_types.ToolCall, result
     return result.tool_name;
 }
 
+/// Effective provenance of a saved result: provider-executed if marked
+/// `provider_native` or if any matching call in `calls` was provider-executed.
+fn savedResultProvenance(calls: []const core_types.ToolCall, result: core_types.PersistedToolResult) core_types.ToolExecutionProvenance {
+    if (result.provider_native) return .provider_executed;
+    for (calls) |call| {
+        if (std.mem.eql(u8, call.id, result.tool_call_id) and call.executionProvenance() != .fx_local) {
+            return .provider_executed;
+        }
+    }
+    return .fx_local;
+}
+
 /// The tool message a saved result of a step whose calls are `calls` gives
 /// the model when a turn is rebuilt. It borrows `result`; `scratch` holds
 /// only what deciding the user's answer needed.
@@ -2690,6 +2769,7 @@ fn savedResultChatMessage(
     result: core_types.PersistedToolResult,
 ) Allocator.Error!core_types.ChatMessage {
     const ran_tool = try savedRanToolName(scratch, calls, result);
+    const provenance = savedResultProvenance(calls, result);
     const memory = toolResultMemory(result);
     return .{
         .role = .tool,
@@ -2700,8 +2780,8 @@ fn savedResultChatMessage(
         .tool_result_memory = memory,
         // A turn resumed from its checkpoint keeps each result's time.
         .tool_result_created_at_ms = if (result.created_at_ms > 0) result.created_at_ms else null,
-        .user_answer = try core_types.isUserAnswer(scratch, ran_tool, result.status, result.output),
-        .user_answer_source = try core_types.userAnswerSource(scratch, ran_tool, result.status, result.output, memory),
+        .user_answer = try core_types.isUserAnswer(scratch, ran_tool, provenance, result.status, result.output),
+        .user_answer_source = try core_types.userAnswerSource(scratch, ran_tool, provenance, result.status, result.output, memory),
     };
 }
 
@@ -2890,6 +2970,115 @@ test "a rebuilt turn marks stored answers by the call that ran, as the live turn
             },
             .text => |text| try std.testing.expectEqualStrings(result.output, text),
         };
+    }
+}
+
+test "a rebuilt turn never marks provider-executed or provider-native results as user answers" {
+    const alloc = std.testing.allocator;
+    const answers = "[{\"question\":\"Choose next step?\",\"answer\":\"Run tests\"}]";
+    const preview = "[{\"question\":\"Choose next step?\",\"answer\":\"Run";
+    const direct_args = "{\"questions\":[]}";
+    const toolbox_args = "{\"run\":\"ask_user_question\",\"arguments\":{\"questions\":[]}}";
+    var calls = [_]core_types.ToolCall{
+        .{ .id = "prov-direct", .name = "ask_user_question", .arguments_json = direct_args, .provenance = .provider_executed, .provider_result = answers },
+        .{ .id = "prov-toolbox", .name = "toolbox", .arguments_json = toolbox_args, .provenance = .provider_executed, .provider_result = answers },
+        .{ .id = "v1-direct", .name = "ask_user_question", .arguments_json = direct_args, .provider_result = answers },
+        .{ .id = "v1-toolbox", .name = "toolbox", .arguments_json = toolbox_args, .provider_result = answers },
+        .{ .id = "native-paired", .name = "ask_user_question", .arguments_json = direct_args },
+        .{ .id = "dup", .name = "ask_user_question", .arguments_json = direct_args },
+        .{ .id = "dup", .name = "ask_user_question", .arguments_json = direct_args, .provenance = .provider_executed },
+    };
+    const mk = struct {
+        fn res(id: []const u8, name: []const u8, out: []const u8, handle: ?[]const u8, trunc: bool, native: bool) core_types.PersistedToolResult {
+            return .{
+                .tool_call_id = @constCast(id),
+                .tool_name = @constCast(name),
+                .status = .success,
+                .output = @constCast(out),
+                .output_bytes = 20_000,
+                .stored_output_bytes = 20_000,
+                .output_handle = if (handle) |h| @constCast(h) else null,
+                .truncated = trunc,
+                .provider_native = native,
+            };
+        }
+    }.res;
+    var results = [_]core_types.PersistedToolResult{
+        mk("prov-direct", "ask_user_question", answers, null, false, false),
+        mk("prov-direct", "ask_user_question", preview, "answers-1", true, false),
+        mk("prov-toolbox", "toolbox", answers, null, false, false),
+        mk("prov-toolbox", "toolbox", preview, "answers-2", true, false),
+        mk("v1-direct", "ask_user_question", answers, null, false, false),
+        mk("v1-toolbox", "toolbox", answers, null, false, false),
+        mk("native-paired", "ask_user_question", answers, null, false, true),
+        mk("native-unpaired", "ask_user_question", answers, "answers-3", true, true),
+        mk("dup", "ask_user_question", answers, null, false, false),
+    };
+    var steps = [_]core_types.ToolExecutionStep{.{ .tool_calls = &calls, .tool_results = &results }};
+    var messages: std.ArrayList(core_types.ChatMessage) = .empty;
+    defer messages.deinit(alloc);
+
+    try appendExecutionMemoryChatMessages(alloc, &messages, .{ .tool_steps = &steps });
+
+    for (messages.items[1..]) |rebuilt| {
+        try std.testing.expect(!rebuilt.user_answer);
+        try std.testing.expect(rebuilt.user_answer_source == null);
+    }
+}
+
+test "seeded fuzz: savedResultChatMessage never trusts provider-executed or provider-native question results" {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x5f201225);
+    const rand = prng.random();
+    const answers = "[{\"question\":\"Q?\",\"answer\":\"A\"}]";
+    const names = [_][]const u8{ "ask_user_question", "toolbox", "exa_search", "read_file" };
+    const args_list = [_][]const u8{
+        "{}",
+        "{\"questions\":[]}",
+        "{\"run\":\"ask_user_question\",\"arguments\":{\"questions\":[]}}",
+        "{\"search\":\"ask_user_question\"}",
+    };
+    var scratch_state = std.heap.ArenaAllocator.init(alloc);
+    defer scratch_state.deinit();
+
+    for (0..500) |_| {
+        _ = scratch_state.reset(.retain_capacity);
+        const call_count = rand.intRangeAtMost(usize, 0, 4);
+        var calls_buf: [4]core_types.ToolCall = undefined;
+        for (0..call_count) |i| {
+            calls_buf[i] = .{
+                .id = if (rand.boolean()) "target" else "other",
+                .name = names[rand.uintLessThan(usize, names.len)],
+                .arguments_json = args_list[rand.uintLessThan(usize, args_list.len)],
+                .provenance = if (rand.boolean()) .provider_executed else .fx_local,
+                .provider_result = if (rand.boolean()) answers else null,
+            };
+        }
+        const calls = calls_buf[0..call_count];
+        const provider_native = rand.boolean();
+        const truncated = rand.boolean();
+        const result: core_types.PersistedToolResult = .{
+            .tool_call_id = @constCast("target"),
+            .tool_name = @constCast(names[rand.uintLessThan(usize, names.len)]),
+            .status = if (rand.boolean()) .success else .failure,
+            .output = @constCast(if (truncated) answers[0..10] else answers),
+            .output_bytes = answers.len,
+            .stored_output_bytes = answers.len,
+            .output_handle = if (truncated and rand.boolean()) @constCast("h-1") else null,
+            .truncated = truncated,
+            .provider_native = provider_native,
+        };
+        const rebuilt = try savedResultChatMessage(scratch_state.allocator(), calls, result);
+        var any_provider = provider_native;
+        for (calls) |call| {
+            if (std.mem.eql(u8, call.id, "target") and (call.provenance != .fx_local or call.provider_result != null)) {
+                any_provider = true;
+            }
+        }
+        if (any_provider) {
+            try std.testing.expect(!rebuilt.user_answer);
+            try std.testing.expect(rebuilt.user_answer_source == null);
+        }
     }
 }
 
@@ -3098,6 +3287,7 @@ fn appendHistoryRangeChatMessages(
                     .role = .user,
                     .content = resume_note orelse entry.user.text,
                     .human_prompt = resume_note == null and entry.user.author == .user,
+                    .author = if (resume_note == null) entry.user.author else .user,
                     .images = entry.user.images,
                     .context_origin = .user_turn,
                     .effort_update = entry.execution.effort_update,
@@ -3112,6 +3302,7 @@ fn appendHistoryRangeChatMessages(
                     .role = .user,
                     .content = resume_note orelse entry.user.text,
                     .human_prompt = resume_note == null and entry.user.author == .user,
+                    .author = if (resume_note == null) entry.user.author else .user,
                     .images = entry.user.images,
                     .context_origin = .user_turn,
                     .effort_update = entry.execution.effort_update,
@@ -3273,7 +3464,7 @@ fn appendCompactedSummaryChatMessage(alloc: Allocator, messages: *std.ArrayList(
 }
 
 pub fn formatCompactedContinuationMessage(alloc: Allocator, summary: []const u8) ![]u8 {
-    if (try compactor.modelText(alloc, summary)) |text| return text;
+    if (try compactor.modelText(alloc, summary, toolbox.call_name)) |text| return text;
     return alloc.print(
         "{s}{s}\n\n{s}\n{s}",
         .{ compact_continuation_preamble, summary, compact_recent_messages_note, compact_direct_resume_instruction },
@@ -4589,30 +4780,6 @@ test "SessionRuntime context snapshot preserves the active history exactly" {
     try std.testing.expectEqualStrings("five", context[4].assistant.user.text);
 }
 
-test "a committed compaction checkpoint finishes a pending /compact, and another entry leaves it pending" {
-    const alloc = std.testing.allocator;
-    var runtime: SessionRuntime = .{ .max_history_turns = 8 };
-    defer runtime.deinit(alloc);
-
-    try runtime.appendAssistantHistoryTurn(alloc, "first exact prompt", "first exact reply");
-    runtime.agent.requestCompaction("fixture/model");
-    try runtime.appendHistoryEntry(alloc, .{ .assistant = .{
-        .user = .{ .text = @constCast("second exact prompt") },
-        .assistant = @constCast("second exact reply"),
-    } });
-    try std.testing.expect(runtime.agent.requested_compaction != null);
-
-    // The checkpoint does what the pending `/compact` asked for, as
-    // `commitCompactedHistory` does, so the next turn does not compact again.
-    try runtime.appendHistoryEntry(alloc, .{ .compacted_summary = .{
-        .summary = @constCast("<context_handoff>\n# Objective\nContinue exact work.\n</context_handoff>"),
-        .removed_turn_count = 2,
-        .compaction_count = 1,
-    } });
-    try std.testing.expectEqual(@as(usize, 1), runtime.historyLen());
-    try std.testing.expect(runtime.agent.requested_compaction == null);
-}
-
 test "accepted semantic checkpoint releases summarized model memory" {
     const alloc = std.testing.allocator;
     var runtime: SessionRuntime = .{ .max_history_turns = 8 };
@@ -5763,4 +5930,186 @@ test "a taken turn goes back after a compaction replaced the history with no roo
     try std.testing.expect(runtime.agent.history.items[0] == .compacted_summary);
     try std.testing.expectEqualStrings("stopped", runtime.agent.history.items[1].assistant.user.text);
     try std.testing.expectEqual(@as(usize, 2), runtime.unversionedHistoryEnd());
+}
+
+/// A compaction of a conversation that `history` holds, as a turn runs it:
+/// the session's own projection, a model that writes `notes`, and records
+/// saved nowhere. Returns the compacted text the model reads next.
+fn compactedTextForTest(alloc: Allocator, history: []const HistoryTurn, notes: []const u8) ![]u8 {
+    const Fake = struct {
+        notes: []const u8,
+        fn capabilities(_: *anyopaque, _: []const u8) @import("../config/model_capabilities.zig").Capabilities {
+            return .{};
+        }
+        fn send(context: *anyopaque, a: Allocator, _: compactor.Call) compactor.CallError!compactor.Reply {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            return .{ .text = try a.dupe(u8, self.notes) };
+        }
+        fn write(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8) compactor.Store.Error!void {}
+        fn list(_: *anyopaque, _: Allocator) compactor.Store.Error![]const []const u8 {
+            return &.{};
+        }
+        fn read(_: *anyopaque, _: Allocator, _: []const u8, _: usize) compactor.Store.Error![]const u8 {
+            return error.FileNotFound;
+        }
+    };
+    var fake: Fake = .{ .notes = notes };
+    var cancel = std.atomic.Value(bool).init(false);
+    var result = (try compactor.compact(alloc, alloc, .{
+        .history = history,
+        .append_messages = appendHistoryChatMessages,
+        .toolbox_name = null,
+        .toolbox_opened = null,
+        .size = .{ .compact_at_tokens = 100_000, .usable_tokens = 120_000 },
+        .caller = .{
+            .context = &fake,
+            .vtable = &.{ .capabilities = Fake.capabilities, .send = Fake.send },
+            .model = "google/gemini-3-flash",
+            .provider = .gateway,
+            .credential_source = .ai_gateway_api_key,
+        },
+        .records = .{ .context = &fake, .vtable = &.{ .write = Fake.write, .list = Fake.list, .read = Fake.read } },
+        .cancel_flag = &cancel,
+        .trace_ctx = .{},
+    })) orelse return error.TestUnexpectedResult;
+    defer result.deinit();
+    return (try compactor.modelText(alloc, result.checkpoint.summary, null)) orelse error.TestUnexpectedResult;
+}
+
+test "a subagent report that opened a turn is summarized after a compaction, not kept as the user's words" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const output = "REPORT_BODY " ++ text_utils.repeat("the build passes on every target and no test failed. ", 220);
+    const report = agent_frame.report_header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"work_id\":\"w1\",\"outcome\":\"completed\",\"output\":\"" ++ output ++ "\"}\n";
+    const human = "Review the build with a subagent. Never push to main.";
+    var history: [6]HistoryTurn = undefined;
+    history[0] = .{ .assistant = .{ .user = .{ .text = @constCast(human) }, .assistant = @constCast("Started the reviewer.") } };
+    for (history[1..5]) |*turn| turn.* = .{ .assistant = .{ .user = .{ .text = @constCast(report), .author = .child }, .assistant = @constCast("Noted the report.") } };
+    history[5] = .{ .assistant = .{ .user = .{ .text = @constCast("And now?") }, .assistant = @constCast("Done.") } };
+    const notes = "Turn 1\nIn between: none\n\nTurn 2\nIn between: The reviewer reported the build passes on every target.\n\n" ++
+        "Turn 3\nIn between: The reviewer reported the build passes on every target.\n\nTurn 4\nIn between: The reviewer reported the build passes on every target.\n\n" ++
+        "Turn 5\nIn between: The reviewer reported the build passes on every target.\n\nRules:\nR1 (M1): \"Never push to main.\"\n";
+    const text = try compactedTextForTest(arena, &history, notes);
+    // The person's own words stay exact.
+    try std.testing.expect(std.mem.find(u8, text, "User 1:\n" ++ human ++ "\n") != null);
+    // No report is the user's, and none is kept whole: each is saved in its
+    // turn's record.
+    try std.testing.expect(std.mem.find(u8, text, ":\n" ++ agent_frame.report_header) != null);
+    for (1..6) |number| {
+        const label = try arena.print("User {d}:\n" ++ agent_frame.report_header, .{number});
+        try std.testing.expect(std.mem.find(u8, text, label) == null);
+    }
+    try std.testing.expect(std.mem.count(u8, text, output) == 0);
+    try std.testing.expect(text.len < 4 * 2_048 + 4_096);
+}
+
+test "a compacted turn's image leaves a note naming its saved file" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // As the terminal sends one, with its placeholder, and saved as a blob.
+    var pasted = [_]core_types.ImageAttachment{.{ .id = 1, .path = @constCast("/Users/example/logo.png"), .media_type = @constCast("image/png"), .blob_path = @constCast("/Users/example/.fx/sessions/v2/s/blobs/ab") }};
+    // As `fx ask --image` sends one in a session that keeps no file of it.
+    var attached = [_]core_types.ImageAttachment{.{ .id = 2, .path = @constCast("/Users/example/chart.png"), .media_type = @constCast("image/png"), .inline_data = @constCast("iVBORw0K") }};
+    var history: [6]HistoryTurn = undefined;
+    history[0] = .{ .assistant = .{ .user = .{ .text = @constCast("What does [Image #1] say?"), .images = &pasted }, .assistant = @constCast("It says FX.") } };
+    history[1] = .{ .assistant = .{ .user = .{ .text = @constCast("Describe the chart."), .images = &attached }, .assistant = @constCast("It rises.") } };
+    for (history[2..]) |*turn| turn.* = .{ .assistant = .{ .user = .{ .text = @constCast("question") }, .assistant = @constCast("answer") } };
+    const text = try compactedTextForTest(arena, &history, "");
+    try std.testing.expect(std.mem.find(u8, text, "User 1:\n[There was an image here (Image #1), saved at \"/Users/example/.fx/sessions/v2/s/blobs/ab\"; read_file it to see it again.]\nWhat does [Image #1] say?\n") != null);
+    try std.testing.expect(std.mem.find(u8, text, "User 2:\n[There was an image here (Image #2), not saved.]\nDescribe the chart.\n") != null);
+}
+
+test "cache warming stop: SessionRuntime preserves epoch across lazy creation and compaction disarm" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var rt = SessionRuntime.init(4);
+    defer rt.deinit(alloc);
+
+    // Invalidations before first cacheWarmer() are retained via createWithEpoch.
+    try std.testing.expectEqual(@as(u64, 0), rt.warmingEpoch());
+    rt.invalidateCacheWarming("logout", true);
+    rt.invalidateCacheWarming("model", false);
+    try std.testing.expectEqual(@as(u64, 2), rt.warmingEpoch());
+    try std.testing.expect(rt.cache_warmer == null);
+
+    const warmer = rt.cacheWarmer().?;
+    try std.testing.expectEqual(@as(u64, 2), warmer.state.epoch);
+
+    const IdleProvider = struct {
+        fn stream(_: ?*anyopaque, _: Allocator, _: @import("../agent/stream_provider.zig").ModelRequest) anyerror!@import("../agent/stream_provider.zig").Result {
+            return error.TestUnexpectedResult;
+        }
+    };
+    const body =
+        \\{"prompt":[],"maxOutputTokens":64}
+    ;
+    // Stale epoch 0 is ignored; current epoch 2 arms.
+    warmer.arm(.{
+        .provider = .{ .context = null, .stream_fn = IdleProvider.stream },
+        .model = "anthropic/claude-opus-5.5",
+        .session_id = "s",
+        .agent_trace = .{ .kind = .main },
+        .body = body,
+        .api_key = "k",
+        .credential_source = .ai_gateway_api_key,
+        .account_id = null,
+        .gateway_team = null,
+        .started_ms = io_mod.milliTimestamp(),
+        .epoch = 0,
+    });
+    try std.testing.expect(!warmer.state.armed);
+    warmer.arm(.{
+        .provider = .{ .context = null, .stream_fn = IdleProvider.stream },
+        .model = "anthropic/claude-opus-5.5",
+        .session_id = "s",
+        .agent_trace = .{ .kind = .main },
+        .body = body,
+        .api_key = "k",
+        .credential_source = .ai_gateway_api_key,
+        .account_id = null,
+        .gateway_team = null,
+        .started_ms = io_mod.milliTimestamp(),
+        .epoch = 2,
+    });
+    try std.testing.expect(warmer.state.armed);
+
+    // History rewrite disarm preserves epoch 2 so a subsequent step can re-arm.
+    rt.disarmCacheWarming("history_compacted");
+    try std.testing.expect(!warmer.state.armed);
+    try std.testing.expectEqual(@as(u64, 2), rt.warmingEpoch());
+    try std.testing.expectEqual(@as(u64, 2), warmer.state.epoch);
+
+    // leaveCacheWarmer clears pointer and unlocks before leaving the warmer.
+    rt.leaveCacheWarmer();
+    try std.testing.expect(rt.cache_warmer == null);
+    cache_warmer.awaitLeft();
+}
+
+test "cache warming stop: SessionRuntime concurrent cacheWarmer and invalidate keep epoch consistent" {
+    if (comptime host_target.is_wasm or @import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    for (0..32) |_| {
+        var rt = SessionRuntime.init(4);
+        defer rt.deinit(alloc);
+        const Worker = struct {
+            fn open(session: *SessionRuntime) void {
+                _ = session.cacheWarmer();
+            }
+            fn inv(session: *SessionRuntime) void {
+                for (0..8) |_| session.invalidateCacheWarming("logout", true);
+            }
+        };
+        var f1 = try std.Io.concurrent(io, Worker.open, .{&rt});
+        var f2 = try std.Io.concurrent(io, Worker.inv, .{&rt});
+        f1.await(io);
+        f2.await(io);
+        const warmer = rt.cacheWarmer().?;
+        try std.testing.expectEqual(@as(u64, 8), rt.warmingEpoch());
+        try std.testing.expectEqual(@as(u64, 8), warmer.state.epoch);
+        rt.closeCacheWarmer();
+        try std.testing.expect(rt.cache_warmer == null);
+    }
 }

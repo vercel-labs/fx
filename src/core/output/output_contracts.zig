@@ -18,6 +18,7 @@ const permissions = @import("../permissions/permissions.zig");
 const tool_names = @import("../mcp/tool_names.zig");
 const control_names = @import("../tooling/control_names.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
+const toolbox = @import("../tooling/toolbox.zig");
 const session_codec = @import("../session/session_codec.zig");
 const session_display_metadata = @import("../session/session_display_metadata.zig");
 const session_json = @import("../session/session_json.zig");
@@ -500,7 +501,7 @@ pub const usage_exit_code: u8 = 2;
 
 /// Whether a hook runs. `trusted` runs, `waiting` needs the person's trust (of its folder, or of their own file),
 /// `changed` comes from a hook file whose hooks changed since the person trusted them, so it does not run until they
-/// trust it again, and `disabled` is switched off by the person. The JSON names stay as they are (R5.2); text says
+/// trust it again, and `disabled` is switched off by the person. The JSON names stay as they are (RULES H2); text says
 /// `runs`, `waits for trust`, `changed`, and `disabled`.
 pub const HookStatus = enum { trusted, waiting, changed, disabled };
 
@@ -643,7 +644,7 @@ pub const HookShowSnapshot = struct {
         try j.beginObj();
         try writeHookRowFields(&j, self.hook);
         // Trust no longer covers the files a command names, so these fields are always empty. They stay because
-        // `--json` fields are only added (R5.2).
+        // `--json` fields are only added (RULES H2).
         try j.fields(.{
             .type = self.hook_type,
             .timeout_seconds = secondsMs(self.timeout_ms),
@@ -1589,8 +1590,7 @@ fn writeTokenPassJson(j: *JsonOut, shown: ?usage.token_pass.Usage) !void {
     try j.endObj();
 }
 
-/// Tokens by period, then records, habits and the most used plugins and
-/// skills. Missing numbers read `-`.
+/// Tokens by period, then records and habits. Missing numbers read `-`.
 fn writeCodexProfileText(writer: *std.Io.Writer, alloc: Allocator, s: *const usage.Snapshot, p: usage.codex.Profile) !void {
     try writer.writeAll("Tokens        ");
     const periods = [_]struct { value: ?u64, label: []const u8 }{
@@ -1881,14 +1881,13 @@ fn writeConfigValue(writer: *std.Io.Writer, alloc: Allocator, value: std.json.Va
 /// One theme `fx theme list` shows.
 pub const ThemeEntrySnapshot = struct {
     name: []const u8,
-    /// `reserved`, `shipped`, `file`, or `mod`.
+    /// `reserved`, `shipped`, or `file`.
     source: []const u8,
     /// `light`, `dark`, `both`, or null for a file that does not load.
     mode: ?[]const u8,
     /// What `/theme` says about it.
     about: []const u8,
     file: ?[]const u8 = null,
-    mod: ?[]const u8 = null,
     problem: ?[]const u8 = null,
     current: bool = false,
 };
@@ -1948,7 +1947,6 @@ pub const ThemeListSnapshot = struct {
                 .mode = theme.mode,
                 .about = theme.about,
                 .file = theme.file,
-                .mod = theme.mod,
                 .problem = theme.problem,
                 .current = theme.current,
             });
@@ -2019,8 +2017,6 @@ pub const ThemeProblemSnapshot = struct {
 /// One file `fx theme check` read.
 pub const ThemeFileCheckSnapshot = struct {
     file: []const u8,
-    /// The mod that has the file, or null.
-    mod: ?[]const u8 = null,
     /// `light` or `dark`; null when it does not load.
     mode: ?[]const u8,
     problems: []const ThemeProblemSnapshot = &.{},
@@ -2031,7 +2027,7 @@ pub const ThemeFileCheckSnapshot = struct {
 pub const ThemeCheckSnapshot = struct {
     /// The name or path checked.
     target: []const u8,
-    /// `loads`, `broken`, `missing`, `shipped`, `reserved`, or `in_two_mods`.
+    /// `loads`, `broken`, `missing`, `shipped`, or `reserved`.
     outcome: []const u8,
     /// The last line of text output, which says the outcome.
     summary: []const u8,
@@ -2087,7 +2083,7 @@ pub const ThemeCheckSnapshot = struct {
         try j.beginArrayField("files");
         for (self.files, 0..) |file, i| {
             if (i > 0) try j.w.writeByte(',');
-            try j.obj(.{ .file = file.file, .mod = file.mod, .mode = file.mode, .left_out = file.left_out });
+            try j.obj(.{ .file = file.file, .mode = file.mode, .left_out = file.left_out });
         }
         try j.endArray();
         try j.beginArrayField("problems");
@@ -2120,10 +2116,9 @@ pub const ThemeShowSnapshot = struct {
     variable: ?[]const u8 = null,
     /// The value whose colors show: `value`, or `fx` when it does not load.
     shown: []const u8,
-    /// `reserved`, `shipped`, `file`, or `mod`, for `shown`.
+    /// `reserved`, `shipped`, or `file`, for `shown`.
     source: []const u8,
     file: ?[]const u8 = null,
-    mod: ?[]const u8 = null,
     /// `light` or `dark`: the mode of the colors fx shows.
     mode: []const u8,
     /// The `#rrggbb` background the theme that shows gives the terminal, or
@@ -2166,9 +2161,6 @@ pub const ThemeShowSnapshot = struct {
         if (self.file) |file| {
             try w.writeAll(", ");
             try writeThemeText(w, arena, file, theme_text_max_bytes);
-        } else if (self.mod) |mod| {
-            try w.writeAll(", from mod ");
-            try writeThemeText(w, arena, mod, 128);
         }
         try w.writeAll("\nmode      ");
         try w.writeAll(self.mode);
@@ -2208,7 +2200,6 @@ pub const ThemeShowSnapshot = struct {
             .shown = self.shown,
             .source = self.source,
             .file = self.file,
-            .mod = self.mod,
             .mode = self.mode,
             .background = self.background,
             .terminal_mode = self.terminal_mode,
@@ -2575,283 +2566,6 @@ noinline fn writeHooksText(writer: *std.Io.Writer, hooks: HooksStatus) !void {
     }
 }
 
-pub const ModProviderView = struct {
-    name: []const u8,
-    protocol: []const u8,
-    base_url: []const u8,
-    command: ?[]const []const u8 = null,
-    /// Each environment variable whose value the connection sends to
-    /// `base_url`, so the person sees which secrets a mod's provider reads.
-    sends: []const ModProviderSend = &.{},
-};
-
-pub const ModProviderSend = struct {
-    env: []const u8,
-    header: []const u8,
-};
-
-pub const ModProfileView = struct {
-    name: []const u8,
-    permission_mode_ignored: bool = false,
-};
-
-pub const ModMcpHeader = struct {
-    name: []const u8,
-    /// The environment variable the header's value comes from, or null for a fixed value.
-    env: ?[]const u8 = null,
-};
-
-pub const ModMcpView = struct {
-    name: []const u8,
-    transport: []const u8,
-    /// A stdio server's program as the mod wrote it, relative to the mod folder.
-    command: ?[]const u8 = null,
-    args: []const []const u8 = &.{},
-    url: ?[]const u8 = null,
-    /// Each environment variable the server reads, once.
-    variables: []const []const u8 = &.{},
-    headers: []const ModMcpHeader = &.{},
-};
-
-pub const ModAssetsView = struct {
-    skills: []const []const u8 = &.{},
-    /// Valid skills past the listed ones; the list holds at most the scanner's cap.
-    skills_more: usize = 0,
-    profiles: []const ModProfileView = &.{},
-    profiles_more: usize = 0,
-    themes: []const []const u8 = &.{},
-    themes_more: usize = 0,
-    mcp: []const ModMcpView = &.{},
-};
-
-const max_mod_preview_assets: usize = 32;
-
-pub const ModEntrySnapshot = struct {
-    name: []const u8,
-    version: ?[]const u8 = null,
-    status: []const u8,
-    on: bool,
-    source: ?[]const u8 = null,
-    ref: ?[]const u8 = null,
-    commit: ?[]const u8 = null,
-    pinned: bool = false,
-    path: ?[]const u8 = null,
-    err: ?[]const u8 = null,
-};
-
-pub const ModListSnapshot = struct {
-    mods: []const ModEntrySnapshot,
-    over_limit: bool = false,
-    empty_hint: []const u8 = "fx mod",
-
-    pub fn render(self: ModListSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
-        return switch (format) {
-            .text => self.renderText(alloc),
-            .json => self.renderJson(alloc),
-        };
-    }
-
-    pub fn renderText(self: ModListSnapshot, alloc: Allocator) ![]u8 {
-        var out: std.Io.Writer.Allocating = .init(alloc);
-        defer out.deinit();
-
-        if (self.mods.len == 0) {
-            try out.writer.print("No mods installed. Add one with: {s} add <folder|url>\n", .{self.empty_hint});
-            return try out.toOwnedSlice();
-        }
-
-        const headers = [_][]const u8{ "NAME", "VERSION", "STATUS", "SOURCE" };
-        const rows = try alloc.alloc([4][]const u8, self.mods.len);
-        defer alloc.free(rows);
-        var widths: [3]usize = .{ headers[0].len, headers[1].len, headers[2].len };
-
-        var arena_state = std.heap.ArenaAllocator.init(alloc);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-
-        for (self.mods, rows) |entry, *row| {
-            const safe_name = (try text_utils.encodeTerminalSafeInline(arena, entry.name, 128)).bytes;
-            const safe_ver = if (entry.version) |v| (try text_utils.encodeTerminalSafeInline(arena, v, 64)).bytes else "-";
-            const safe_src = if (entry.source) |s| (try text_utils.encodeTerminalSafeInline(arena, s, 240)).bytes else "-";
-            row.* = .{ safe_name, safe_ver, entry.status, safe_src };
-            for (0..3) |k| widths[k] = @max(widths[k], text_utils.terminalSafeVisibleWidth(row[k]));
-        }
-
-        try writeAlignedRow(&out.writer, headers, widths);
-        for (rows, self.mods) |row, entry| {
-            try writeAlignedRow(&out.writer, row, widths);
-            if (entry.err) |msg| {
-                const safe_msg = (try text_utils.encodeTerminalSafeInline(arena, msg, 240)).bytes;
-                try out.writer.print("  error: {s}\n", .{safe_msg});
-            }
-        }
-        if (self.over_limit) {
-            try out.writer.writeAll("More than 32 mods are installed; extra mods were skipped.\n");
-        }
-        return try out.toOwnedSlice();
-    }
-
-    pub fn renderJson(self: ModListSnapshot, alloc: Allocator) ![]u8 {
-        var out: std.Io.Writer.Allocating = .init(alloc);
-        defer out.deinit();
-        var j: JsonOut = .{ .w = &out.writer, .stringify_strings = true };
-        try j.beginObj();
-        try j.fields(.{
-            .kind = strVal("mod_list"),
-            .count = self.mods.len,
-            .over_limit = self.over_limit,
-        });
-        try j.beginArrayField("mods");
-        for (self.mods, 0..) |entry, i| {
-            if (i > 0) try j.w.writeByte(',');
-            try j.obj(.{
-                .name = entry.name,
-                .version = entry.version,
-                .status = entry.status,
-                .on = entry.on,
-                .source = entry.source,
-                .ref = entry.ref,
-                .commit = entry.commit,
-                .pinned = entry.pinned,
-                .path = entry.path,
-                .@"error" = entry.err,
-            });
-        }
-        try j.endArray();
-        try j.endObj();
-        return try out.toOwnedSlice();
-    }
-};
-
-pub const ModShowSnapshot = struct {
-    name: []const u8,
-    version: ?[]const u8 = null,
-    status: []const u8,
-    on: bool,
-    description: []const u8 = "",
-    source: ?[]const u8 = null,
-    ref: ?[]const u8 = null,
-    commit: ?[]const u8 = null,
-    pinned: bool = false,
-    path: ?[]const u8 = null,
-    err: ?[]const u8 = null,
-    providers: []const ModProviderView = &.{},
-    assets: ModAssetsView = .{},
-
-    pub fn render(self: ModShowSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
-        return switch (format) {
-            .text => self.renderText(alloc),
-            .json => self.renderJson(alloc),
-        };
-    }
-
-    pub fn renderText(self: ModShowSnapshot, alloc: Allocator) ![]u8 {
-        var out: std.Io.Writer.Allocating = .init(alloc);
-        defer out.deinit();
-        var arena_state = std.heap.ArenaAllocator.init(alloc);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-        const w = &out.writer;
-
-        try writeSafeInline(w, arena, self.name, 128);
-        try w.writeAll("\n  status       ");
-        try w.writeAll(self.status);
-        try w.writeByte('\n');
-        if (self.version) |v| try writeModKvLine(w, arena, "  version      ", v, 128);
-        if (std.mem.trim(u8, self.description, &std.ascii.whitespace).len > 0) try writeModKvLine(w, arena, "  description  ", self.description, 512);
-        if (self.source) |s| try writeModKvLine(w, arena, "  source       ", s, 1024);
-        if (self.ref) |r| try writeModKvLine(w, arena, "  ref          ", r, 256);
-        if (self.commit) |c| try writeModKvLine(w, arena, "  commit       ", c, 64);
-        if (self.path) |p| try writeModKvLine(w, arena, "  path         ", p, 1024);
-        if (self.err) |e| try writeModKvLine(w, arena, "  error        ", e, 256);
-        try writeModProvidersText(w, arena, self.providers);
-        try writeModAssetsText(w, arena, self.assets);
-        return try out.toOwnedSlice();
-    }
-
-    pub fn renderJson(self: ModShowSnapshot, alloc: Allocator) ![]u8 {
-        var out: std.Io.Writer.Allocating = .init(alloc);
-        defer out.deinit();
-        var j: JsonOut = .{ .w = &out.writer, .stringify_strings = true };
-        try j.beginObj();
-        try j.fields(.{
-            .kind = strVal("mod_show"),
-            .name = self.name,
-            .version = self.version,
-            .status = self.status,
-            .on = self.on,
-            .description = self.description,
-            .source = self.source,
-            .ref = self.ref,
-            .commit = self.commit,
-            .pinned = self.pinned,
-            .path = self.path,
-            .@"error" = self.err,
-        });
-        try writeModProvidersJson(&j, self.providers);
-        try writeModAssetsJson(&j, self.assets);
-        try j.endObj();
-        return try out.toOwnedSlice();
-    }
-};
-
-pub const ModInstallPreviewSnapshot = struct {
-    name: []const u8,
-    version: []const u8,
-    description: []const u8 = "",
-    source: []const u8,
-    commit: ?[]const u8 = null,
-    providers: []const ModProviderView = &.{},
-    assets: ModAssetsView = .{},
-
-    pub fn render(self: ModInstallPreviewSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
-        return switch (format) {
-            .text => self.renderText(alloc),
-            .json => self.renderJson(alloc),
-        };
-    }
-
-    pub fn renderText(self: ModInstallPreviewSnapshot, alloc: Allocator) ![]u8 {
-        var out: std.Io.Writer.Allocating = .init(alloc);
-        defer out.deinit();
-        var arena_state = std.heap.ArenaAllocator.init(alloc);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-        const w = &out.writer;
-
-        try w.writeAll("Mod: ");
-        try writeSafeInline(w, arena, self.name, 128);
-        try w.writeAll(" (");
-        try writeSafeInline(w, arena, self.version, 64);
-        try w.writeAll(")\n");
-        try writeModKvLine(w, arena, "  source       ", self.source, 1024);
-        if (self.commit) |c| try writeModKvLine(w, arena, "  commit       ", c, 64);
-        if (std.mem.trim(u8, self.description, &std.ascii.whitespace).len > 0) try writeModKvLine(w, arena, "  description  ", self.description, 512);
-        try writeModProvidersText(w, arena, self.providers);
-        try writeModAssetsText(w, arena, self.assets);
-        return try out.toOwnedSlice();
-    }
-
-    pub fn renderJson(self: ModInstallPreviewSnapshot, alloc: Allocator) ![]u8 {
-        var out: std.Io.Writer.Allocating = .init(alloc);
-        defer out.deinit();
-        var j: JsonOut = .{ .w = &out.writer, .stringify_strings = true };
-        try j.beginObj();
-        try j.fields(.{
-            .kind = strVal("mod_preview"),
-            .name = self.name,
-            .version = self.version,
-            .description = self.description,
-            .source = self.source,
-            .commit = self.commit,
-        });
-        try writeModProvidersJson(&j, self.providers);
-        try writeModAssetsJson(&j, self.assets);
-        try j.endObj();
-        return try out.toOwnedSlice();
-    }
-};
-
 /// Theme names, paths, and sentences as `fx theme --json` gives them: escaped,
 /// with each space kept.
 noinline fn writeThemeText(w: *std.Io.Writer, arena: Allocator, value: []const u8, max_len: usize) !void {
@@ -2860,206 +2574,6 @@ noinline fn writeThemeText(w: *std.Io.Writer, arena: Allocator, value: []const u
 
 noinline fn writeSafeInline(w: *std.Io.Writer, arena: Allocator, value: []const u8, max_len: usize) !void {
     try w.writeAll((try text_utils.encodeTerminalSafeInline(arena, value, max_len)).bytes);
-}
-
-noinline fn writeModKvLine(w: *std.Io.Writer, arena: Allocator, label: []const u8, value: []const u8, max_len: usize) !void {
-    try w.writeAll(label);
-    try writeSafeInline(w, arena, value, max_len);
-    try w.writeByte('\n');
-}
-
-noinline fn writeModCountHeader(w: *std.Io.Writer, label: []const u8, count: usize) !void {
-    try w.writeAll(label);
-    try writeDecU64(w, count);
-    try w.writeByte('\n');
-}
-
-noinline fn writeAndMoreLine(w: *std.Io.Writer, prefix: []const u8, count: usize, suffix: []const u8) !void {
-    try w.writeAll(prefix);
-    try writeDecU64(w, count);
-    try w.writeAll(suffix);
-}
-
-fn writeAlignedRow(w: *std.Io.Writer, row: [4][]const u8, widths: [3]usize) !void {
-    for (0..3) |k| {
-        try w.writeAll(row[k]);
-        try w.splatByteAll(' ', widths[k] - text_utils.terminalSafeVisibleWidth(row[k]) + 2);
-    }
-    try w.writeAll(row[3]);
-    try w.writeByte('\n');
-}
-
-fn writeModProvidersText(w: *std.Io.Writer, arena: Allocator, providers: []const ModProviderView) !void {
-    if (providers.len == 0) return;
-    try writeModCountHeader(w, "  providers    ", providers.len);
-    for (providers) |p| {
-        try w.writeAll("    ");
-        try writeSafeInline(w, arena, p.name, 128);
-        try w.writeAll("  ");
-        try w.writeAll(p.protocol);
-        try w.writeAll("  ");
-        try writeSafeInline(w, arena, p.base_url, 1024);
-        try w.writeByte('\n');
-        if (p.command) |argv| {
-            try w.writeAll("      runs");
-            for (argv) |arg| {
-                try w.writeByte(' ');
-                try writeSafeInline(w, arena, arg, 1024);
-            }
-            try w.writeByte('\n');
-        }
-        for (p.sends) |send| {
-            try w.writeAll("      sends $");
-            try writeSafeInline(w, arena, send.env, 128);
-            try w.writeAll(" in header ");
-            try writeSafeInline(w, arena, send.header, 128);
-            try w.writeByte('\n');
-        }
-    }
-}
-
-noinline fn writeModProvidersJson(j: *JsonOut, providers: []const ModProviderView) !void {
-    try j.beginArrayField("providers");
-    for (providers, 0..) |p, i| {
-        if (i > 0) try j.w.writeByte(',');
-        try j.beginObj();
-        try j.fields(.{
-            .name = p.name,
-            .protocol = p.protocol,
-            .base_url = p.base_url,
-            .command = p.command,
-        });
-        try j.beginArrayField("sends");
-        for (p.sends, 0..) |send, si| {
-            if (si > 0) try j.w.writeByte(',');
-            try j.obj(send);
-        }
-        try j.endArray();
-        try j.endObj();
-    }
-    try j.endArray();
-}
-
-fn writeModAssetsText(w: *std.Io.Writer, arena: Allocator, assets: ModAssetsView) !void {
-    try writeModAssetNameList(w, arena, "  skills       ", assets.skills, assets.skills_more);
-    const profile_total = assets.profiles.len + assets.profiles_more;
-    if (profile_total > 0) {
-        try writeModCountHeader(w, "  profiles     ", profile_total);
-        const shown = @min(assets.profiles.len, max_mod_preview_assets);
-        for (assets.profiles[0..shown]) |profile| {
-            try w.writeAll("    ");
-            try writeSafeInline(w, arena, profile.name, 128);
-            if (profile.permission_mode_ignored) try w.writeAll("  (fx ignores its permission_mode)");
-            try w.writeByte('\n');
-        }
-        if (profile_total > shown) try writeAndMoreLine(w, "    and ", profile_total - shown, " more\n");
-    }
-    try writeModAssetNameList(w, arena, "  themes       ", assets.themes, assets.themes_more);
-    try writeModMcpText(w, arena, assets.mcp);
-}
-
-fn writeModMcpText(w: *std.Io.Writer, arena: Allocator, servers: []const ModMcpView) !void {
-    if (servers.len == 0) return;
-    try writeModCountHeader(w, "  mcp          ", servers.len);
-    const shown = @min(servers.len, max_mod_preview_assets);
-    for (servers[0..shown]) |server| {
-        try w.writeAll("    ");
-        try writeSafeInline(w, arena, server.name, 128);
-        try w.writeAll("  ");
-        try w.writeAll(server.transport);
-        try w.writeAll("  ");
-        if (server.command) |command| {
-            try writeSafeInline(w, arena, command, 1024);
-            for (server.args) |arg| {
-                try w.writeByte(' ');
-                try writeSafeInline(w, arena, arg, 1024);
-            }
-        } else if (server.url) |url| {
-            try writeSafeInline(w, arena, url, 1024);
-        }
-        try w.writeByte('\n');
-        if (server.variables.len > 0) {
-            try w.writeAll("      uses ");
-            const names = @min(server.variables.len, max_mod_preview_assets);
-            for (server.variables[0..names], 0..) |name, index| {
-                if (index > 0) try w.writeAll(", ");
-                try w.writeByte('$');
-                try writeSafeInline(w, arena, name, 128);
-            }
-            if (server.variables.len > names) try writeAndMoreLine(w, ", and ", server.variables.len - names, " more");
-            try w.writeByte('\n');
-        }
-        const headers = @min(server.headers.len, max_mod_preview_assets);
-        for (server.headers[0..headers]) |header| {
-            try w.writeAll("      header ");
-            try writeSafeInline(w, arena, header.name, 128);
-            if (header.env) |env| {
-                try w.writeAll(" from $");
-                try writeSafeInline(w, arena, env, 128);
-            }
-            try w.writeByte('\n');
-        }
-        if (server.headers.len > headers) try writeAndMoreLine(w, "      and ", server.headers.len - headers, " more headers\n");
-    }
-    if (servers.len > shown) try writeAndMoreLine(w, "    and ", servers.len - shown, " more\n");
-}
-
-/// Writes the header with every valid entry counted, the first listed entries,
-/// and "and N more" for the rest, listed or not.
-fn writeModAssetNameList(w: *std.Io.Writer, arena: Allocator, label: []const u8, items: []const []const u8, more: usize) !void {
-    const total = items.len + more;
-    if (total == 0) return;
-    try writeModCountHeader(w, label, total);
-    const shown = @min(items.len, max_mod_preview_assets);
-    for (items[0..shown]) |item| {
-        try writeModKvLine(w, arena, "    ", item, 128);
-    }
-    if (total > shown) try writeAndMoreLine(w, "    and ", total - shown, " more\n");
-}
-
-/// Each list holds the first listed entries; `<list>_more_count` counts the
-/// valid entries past them, so a list's full size is its length plus that count.
-noinline fn writeModAssetsJson(j: *JsonOut, assets: ModAssetsView) !void {
-    try j.fields(.{
-        .skills = assets.skills,
-        .skills_more_count = assets.skills_more,
-    });
-    try j.beginArrayField("profiles");
-    for (assets.profiles, 0..) |profile, i| {
-        if (i > 0) try j.w.writeByte(',');
-        try j.obj(profile);
-    }
-    try j.endArray();
-    try j.fields(.{
-        .profiles_more_count = assets.profiles_more,
-        .themes = assets.themes,
-        .themes_more_count = assets.themes_more,
-    });
-    try writeModMcpJson(j, assets.mcp);
-}
-
-noinline fn writeModMcpJson(j: *JsonOut, servers: []const ModMcpView) !void {
-    try j.beginArrayField("mcp");
-    for (servers, 0..) |server, i| {
-        if (i > 0) try j.w.writeByte(',');
-        try j.beginObj();
-        try j.fields(.{
-            .name = server.name,
-            .transport = server.transport,
-            .command = server.command,
-            .args = server.args,
-            .url = server.url,
-            .variables = server.variables,
-        });
-        try j.beginArrayField("headers");
-        for (server.headers, 0..) |header, hi| {
-            if (hi > 0) try j.w.writeByte(',');
-            try j.obj(header);
-        }
-        try j.endArray();
-        try j.endObj();
-    }
-    try j.endArray();
 }
 
 pub const StatusSnapshot = struct {
@@ -3205,7 +2719,7 @@ pub const StatusSnapshot = struct {
         const w = &out.writer;
 
         // Ids, names, and paths are outside text, so their escapes show as
-        // text, as in the `/status` panel (R4.6).
+        // text, as in the `/status` panel (RULES S8).
         try writeKv(w, alloc, "[status] ", "=", .{
             .model = safeStr(self.model),
             .model_origin = omitStr(self.model_origin),
@@ -3588,8 +3102,6 @@ pub const ModelDetail = struct {
 /// Another connection and the models it declares. fx sends no request to it.
 pub const ConnectionModels = struct {
     name: []const u8,
-    /// The mod that declared the connection; null for settings.json.
-    mod_name: ?[]const u8,
     ids: []const []const u8,
 };
 
@@ -3612,7 +3124,7 @@ pub const ModelListSnapshot = struct {
     }
 
     /// Ids and names come from catalogs and settings, so their escapes show
-    /// as text (R4.6); the JSON keeps them as they are.
+    /// as text (RULES S8); the JSON keeps them as they are.
     pub fn renderText(self: ModelListSnapshot, alloc: Allocator) ![]u8 {
         if (self.connections.len == 0) return self.renderActiveText(alloc);
 
@@ -3629,13 +3141,7 @@ pub const ModelListSnapshot = struct {
     fn writeConnectionText(w: *std.Io.Writer, connection: ConnectionModels) !void {
         try w.writeAll("[models] ");
         try writeSafe(w, connection.name);
-        if (connection.mod_name) |mod| {
-            try w.writeAll(" (mod ");
-            try writeSafe(w, mod);
-            try w.writeAll("): ");
-        } else {
-            try w.writeAll(" (settings): ");
-        }
+        try w.writeAll(" (settings): ");
         if (connection.ids.len == 0) {
             try w.writeAll("no models declared\n");
         } else {
@@ -3742,8 +3248,7 @@ pub const ModelListSnapshot = struct {
             if (i > 0) try j.w.writeByte(',');
             try j.obj(.{
                 .name = connection.name,
-                .source = strVal(if (connection.mod_name == null) "settings" else "mod"),
-                .mod = connection.mod_name,
+                .source = strVal("settings"),
                 .ids = connection.ids,
             });
         }
@@ -4370,7 +3875,7 @@ pub const SessionConvertSnapshot = struct {
         defer out.deinit();
         try out.writer.print("converted {d}, busy {d}, unreadable {d}\n", .{ self.converted, self.busy, self.unreadable });
         // Ids, file names, and reasons come from v1 session folders, which
-        // are outside text: each field shows as one terminal-safe line (R4.6).
+        // are outside text: each field shows as one terminal-safe line (RULES S8).
         const safe = text_utils.terminalSafeTextLine;
         for (self.skipped) |skipped| {
             if (skipped.reason) |reason| {
@@ -4734,8 +4239,14 @@ pub const DoctorAreaUsageSnapshot = struct {
     /// The word that names no area, from the command line; null when no area
     /// was named at all.
     unknown: ?[]const u8 = null,
+    /// True when `unknown` was passed as a flag (such as `--install`) matching an area.
+    unknown_is_flag: bool = false,
     /// The area closest to `unknown`, if one is close.
     suggestion: ?doctor_runtime.Area = null,
+    /// Shared probe deadline in milliseconds.
+    deadline_ms: i64 = doctor_runtime.default_deadline_ms,
+    /// Configured MCP server count when the local MCP config was readable.
+    mcp_servers: ?usize = null,
 
     const Area = doctor_runtime.Area;
     const example = "fx doctor mcp sessions";
@@ -4751,13 +4262,15 @@ pub const DoctorAreaUsageSnapshot = struct {
     };
 
     pub fn code(self: DoctorAreaUsageSnapshot) []const u8 {
-        return if (self.unknown == null) "DoctorAreaMissing" else "DoctorAreaUnknown";
+        if (self.unknown == null) return "DoctorAreaMissing";
+        return if (self.unknown_is_flag) "DoctorAreaFlag" else "DoctorAreaUnknown";
     }
 
     fn writeProblem(self: DoctorAreaUsageSnapshot, w: *std.Io.Writer, alloc: Allocator, terminal_safe: bool) !void {
         const word = self.unknown orelse return w.writeAll("name what to check, or use --all");
-        try w.writeAll("unknown area ");
+        try w.writeAll(if (self.unknown_is_flag) "unknown flag " else "unknown area ");
         if (terminal_safe) try writeTerminalSafe(w, alloc, word) else try w.writeAll(word);
+        if (self.unknown_is_flag) try w.writeAll("; areas are not flags");
         if (self.suggestion) |area| try w.print(" (did you mean {s}?)", .{@tagName(area)});
     }
 
@@ -4777,6 +4290,10 @@ pub const DoctorAreaUsageSnapshot = struct {
             try w.splatByteAll(' ', summary_width - area.summary().len);
             try w.writeAll(area.reach().label());
             try w.writeByte('\n');
+        }
+        try w.print("\nChecks share a {d} s time limit (except --deep).", .{doctor_runtime.deadlineSeconds(self.deadline_ms)});
+        if (self.mcp_servers) |count| {
+            try w.print(" {d} MCP server{s} configured.", .{ count, if (count == 1) "" else "s" });
         }
         try w.writeAll("\nExample: " ++ example ++ "\n");
         return try out.toOwnedSlice();
@@ -4800,6 +4317,12 @@ pub const DoctorAreaUsageSnapshot = struct {
             try j.obj(Entry{ .name = @tagName(area), .summary = area.summary(), .reaches = @tagName(area.reach()) });
         }
         try j.endArray();
+        try j.key("deadline_ms");
+        try out.writer.print("{d}", .{self.deadline_ms});
+        if (self.mcp_servers) |count| {
+            try j.key("mcp_servers");
+            try out.writer.print("{d}", .{count});
+        }
         try j.endObj();
         return try out.toOwnedSlice();
     }
@@ -4807,17 +4330,25 @@ pub const DoctorAreaUsageSnapshot = struct {
 
 test "doctor's area usage error lists every area in text and JSON" {
     const alloc = std.testing.allocator;
-    const missing: DoctorAreaUsageSnapshot = .{};
+    const missing: DoctorAreaUsageSnapshot = .{ .mcp_servers = 13 };
     const text = try missing.renderText(alloc);
     defer alloc.free(text);
     try std.testing.expect(std.mem.startsWith(u8, text, "fx doctor: name what to check, or use --all\n\n  install    this fx and any other fx on PATH"));
     try std.testing.expect(std.mem.find(u8, text, "  mcp        MCP config, and each approved server's tools     starts servers\n") != null);
-    try std.testing.expect(std.mem.endsWith(u8, text, "\nExample: fx doctor mcp sessions\n"));
+    try std.testing.expect(std.mem.endsWith(u8, text, "\nChecks share a 5 s time limit (except --deep). 13 MCP servers configured.\nExample: fx doctor mcp sessions\n"));
+
+    const missing_json = try missing.renderJson(alloc);
+    defer alloc.free(missing_json);
+    var parsed_missing = try std.json.parseFromSlice(std.json.Value, alloc, missing_json, .{});
+    defer parsed_missing.deinit();
+    try std.testing.expectEqual(@as(i64, 5_000), parsed_missing.value.object.get("deadline_ms").?.integer);
+    try std.testing.expectEqual(@as(i64, 13), parsed_missing.value.object.get("mcp_servers").?.integer);
 
     const unknown: DoctorAreaUsageSnapshot = .{ .unknown = "m\x1b[31mpc", .suggestion = .mcp };
     const unknown_text = try unknown.renderText(alloc);
     defer alloc.free(unknown_text);
     try std.testing.expect(std.mem.findScalar(u8, unknown_text, 0x1b) == null);
+    try std.testing.expect(std.mem.endsWith(u8, unknown_text, "\nChecks share a 5 s time limit (except --deep).\nExample: fx doctor mcp sessions\n"));
     const json = try unknown.renderJson(alloc);
     defer alloc.free(json);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
@@ -4825,10 +4356,23 @@ test "doctor's area usage error lists every area in text and JSON" {
     const root = parsed.value.object;
     try std.testing.expectEqualStrings("DoctorAreaUnknown", root.get("code").?.string);
     try std.testing.expectEqualStrings("unknown area m\x1b[31mpc (did you mean mcp?)", root.get("error").?.string);
+    try std.testing.expect(root.get("mcp_servers") == null);
     const areas = root.get("areas").?.array.items;
     try std.testing.expectEqual(std.enums.values(doctor_runtime.Area).len, areas.len);
     try std.testing.expectEqualStrings("mcp", areas[3].object.get("name").?.string);
     try std.testing.expectEqualStrings("servers", areas[3].object.get("reaches").?.string);
+
+    const flag_err: DoctorAreaUsageSnapshot = .{ .unknown = "--mcps", .unknown_is_flag = true, .suggestion = .mcp, .mcp_servers = 1 };
+    const flag_text = try flag_err.renderText(alloc);
+    defer alloc.free(flag_text);
+    try std.testing.expect(std.mem.startsWith(u8, flag_text, "fx doctor: unknown flag --mcps; areas are not flags (did you mean mcp?)\n\n"));
+    try std.testing.expect(std.mem.endsWith(u8, flag_text, "\nChecks share a 5 s time limit (except --deep). 1 MCP server configured.\nExample: fx doctor mcp sessions\n"));
+    const flag_json = try flag_err.renderJson(alloc);
+    defer alloc.free(flag_json);
+    var parsed_flag = try std.json.parseFromSlice(std.json.Value, alloc, flag_json, .{});
+    defer parsed_flag.deinit();
+    try std.testing.expectEqualStrings("DoctorAreaFlag", parsed_flag.value.object.get("code").?.string);
+    try std.testing.expectEqualStrings("unknown flag --mcps; areas are not flags (did you mean mcp?)", parsed_flag.value.object.get("error").?.string);
 }
 
 pub const CreditsSnapshot = struct {
@@ -5308,7 +4852,7 @@ fn writeSessionHistoryTurnText(writer: *std.Io.Writer, alloc: Allocator, turn: t
             try writer.print("[compacted] removed_turns={d} compactions={d}\n", .{ entry.removed_turn_count, entry.compaction_count });
             var arena_state = std.heap.ArenaAllocator.init(alloc);
             defer arena_state.deinit();
-            const rendered = compactor.modelText(arena_state.allocator(), entry.summary) catch null;
+            const rendered = compactor.modelText(arena_state.allocator(), entry.summary, toolbox.call_name) catch null;
             try writeTextBlock(writer, alloc, rendered orelse entry.summary);
         },
         .assistant => |entry| {
@@ -6365,14 +5909,14 @@ test "model list text draws escapes in model ids and connection names as text, a
     const alloc = std.testing.allocator;
     const ids = [_][]const u8{"acme/\x1b[31mred\x1b]0;owned\x07"};
     const other_ids = [_][]const u8{"local\xc2\x9b31m"};
-    const connections = [_]ConnectionModels{.{ .name = "conn\x1b[2J", .mod_name = "kit\x07", .ids = &other_ids }};
+    const connections = [_]ConnectionModels{.{ .name = "conn\x1b[2J", .ids = &other_ids }};
     const snapshot = ModelListSnapshot{ .ids = &ids, .connections = &connections };
 
     const text = try snapshot.renderText(alloc);
     defer alloc.free(text);
     try std.testing.expectEqualStrings(
         "[models] 1 available\n - acme/\\x1b[31mred\\x1b]0;owned\\x07\n" ++
-            "[models] conn\\x1b[2J (mod kit\\x07): 1 declared\n - local\\u{009b}31m\n" ++
+            "[models] conn\\x1b[2J (settings): 1 declared\n - local\\u{009b}31m\n" ++
             "[models] use one with fx provider <name> or /provider\n",
         text,
     );
@@ -6392,9 +5936,9 @@ test "model list adds one section per other connection in text and json" {
     const demo_ids = [_][]const u8{"openai/gpt-4.1-mini"};
     const remote_ids = [_][]const u8{ "remote-a", "remote-b" };
     const connections = [_]ConnectionModels{
-        .{ .name = "gw-demo", .mod_name = "demo-kit", .ids = &demo_ids },
-        .{ .name = "remote", .mod_name = null, .ids = &remote_ids },
-        .{ .name = "quiet", .mod_name = "quiet-kit", .ids = &.{} },
+        .{ .name = "gw-demo", .ids = &demo_ids },
+        .{ .name = "remote", .ids = &remote_ids },
+        .{ .name = "quiet", .ids = &.{} },
     };
     const snapshot = ModelListSnapshot{ .ids = &ids, .connections = &connections };
 
@@ -6402,9 +5946,9 @@ test "model list adds one section per other connection in text and json" {
     defer alloc.free(text);
     try std.testing.expectEqualStrings(
         "[models] 1 available\n - local-model\n" ++
-            "[models] gw-demo (mod demo-kit): 1 declared\n - openai/gpt-4.1-mini\n" ++
+            "[models] gw-demo (settings): 1 declared\n - openai/gpt-4.1-mini\n" ++
             "[models] remote (settings): 2 declared\n - remote-a\n - remote-b\n" ++
-            "[models] quiet (mod quiet-kit): no models declared\n" ++
+            "[models] quiet (settings): no models declared\n" ++
             "[models] use one with fx provider <name> or /provider\n",
         text,
     );
@@ -6414,9 +5958,9 @@ test "model list adds one section per other connection in text and json" {
     try std.testing.expectEqualStrings(
         "{\"kind\":\"models\",\"count\":1,\"shown_count\":1,\"more_count\":0,\"private_models_hidden\":false,\"ids\":[\"local-model\"]," ++
             "\"connections\":[" ++
-            "{\"name\":\"gw-demo\",\"source\":\"mod\",\"mod\":\"demo-kit\",\"ids\":[\"openai/gpt-4.1-mini\"]}," ++
-            "{\"name\":\"remote\",\"source\":\"settings\",\"mod\":null,\"ids\":[\"remote-a\",\"remote-b\"]}," ++
-            "{\"name\":\"quiet\",\"source\":\"mod\",\"mod\":\"quiet-kit\",\"ids\":[]}]}",
+            "{\"name\":\"gw-demo\",\"source\":\"settings\",\"ids\":[\"openai/gpt-4.1-mini\"]}," ++
+            "{\"name\":\"remote\",\"source\":\"settings\",\"ids\":[\"remote-a\",\"remote-b\"]}," ++
+            "{\"name\":\"quiet\",\"source\":\"settings\",\"ids\":[]}]}",
         json,
     );
 
@@ -8731,177 +8275,6 @@ test "1874_U4: failed unarrived month with no cache renders no updated timestamp
     try std.testing.expectEqual(@as(usize, 0), root.get("models").?.array.items.len);
 }
 
-test "ModListSnapshot, ModShowSnapshot, and ModInstallPreviewSnapshot render terminal-safe text and json" {
-    const alloc = std.testing.allocator;
-    const empty_text = try (ModListSnapshot{ .mods = &.{} }).render(alloc, .text);
-    defer alloc.free(empty_text);
-    try std.testing.expectEqualStrings("No mods installed. Add one with: fx mod add <folder|url>\n", empty_text);
-
-    const entries = [_]ModEntrySnapshot{.{
-        .name = "glm",
-        .version = "1.0.0",
-        .status = "on",
-        .on = true,
-        .source = "https://example.com/glm",
-        .commit = "0123456789abcdef0123456789abcdef01234567",
-        .path = "/tmp/.fx/mods/glm",
-    }};
-    const list_json = try (ModListSnapshot{ .mods = &entries }).render(alloc, .json);
-    defer alloc.free(list_json);
-    try std.testing.expect(std.mem.find(u8, list_json, "\"kind\":\"mod_list\"") != null);
-    try std.testing.expect(std.mem.find(u8, list_json, "\"count\":1") != null);
-    try std.testing.expect(std.mem.find(u8, list_json, "\"status\":\"on\"") != null);
-
-    const cmd = [_][]const u8{ "/tmp/.fx/mods/glm/bin/auth\x1b[31m", "--ok" };
-    const sends = [_]ModProviderSend{.{ .env = "GLM_TEAM", .header = "X-Team" }};
-    const providers = [_]ModProviderView{.{
-        .name = "glm",
-        .protocol = "openai-chat-completions",
-        .base_url = "https://example.com/v1",
-        .command = &cmd,
-        .sends = &sends,
-    }};
-    const preview = try (ModInstallPreviewSnapshot{
-        .name = "glm",
-        .version = "1.0.0",
-        .description = "Coding plan",
-        .source = "/tmp/glm",
-        .providers = &providers,
-    }).renderText(alloc);
-    defer alloc.free(preview);
-    try std.testing.expect(std.mem.findScalar(u8, preview, '\x1b') == null);
-    try std.testing.expect(std.mem.find(u8, preview, "Coding plan") != null);
-    try std.testing.expect(std.mem.find(u8, preview, "runs /tmp/.fx/mods/glm/bin/auth\\x1b[31m --ok") != null);
-    try std.testing.expect(std.mem.find(u8, preview, "sends $GLM_TEAM in header X-Team\n") != null);
-
-    const show_json = try (ModShowSnapshot{
-        .name = "glm",
-        .version = "1.0.0",
-        .status = "on",
-        .on = true,
-        .description = "Coding plan",
-        .source = "/tmp/glm",
-        .path = "/tmp/.fx/mods/glm",
-        .providers = &providers,
-        .assets = .{
-            .skills = &.{"review"},
-            .profiles = &.{.{ .name = "helper", .permission_mode_ignored = true }},
-            .themes = &.{"nord"},
-        },
-    }).render(alloc, .json);
-    defer alloc.free(show_json);
-    try std.testing.expect(std.mem.find(u8, show_json, "\"kind\":\"mod_show\"") != null);
-    try std.testing.expect(std.mem.find(u8, show_json, "\"providers\":[{") != null);
-    try std.testing.expect(std.mem.find(u8, show_json, "\"sends\":[{\"env\":\"GLM_TEAM\",\"header\":\"X-Team\"}]") != null);
-    try std.testing.expect(std.mem.find(u8, show_json, "\"skills\":[\"review\"]") != null);
-    try std.testing.expect(std.mem.find(u8, show_json, "\"profiles\":[{\"name\":\"helper\",\"permission_mode_ignored\":true}]") != null);
-    try std.testing.expect(std.mem.find(u8, show_json, "\"themes\":[\"nord\"]") != null);
-
-    var many_skills: [max_mod_preview_assets + 2][]const u8 = undefined;
-    for (&many_skills) |*slot| slot.* = "skill";
-    const bounded_preview = try (ModInstallPreviewSnapshot{
-        .name = "glm",
-        .version = "1.0.0",
-        .source = "/tmp/glm",
-        .assets = .{
-            .skills = &many_skills,
-            .profiles = &.{.{ .name = "helper", .permission_mode_ignored = true }},
-            .themes = &.{"nord"},
-        },
-    }).renderText(alloc);
-    defer alloc.free(bounded_preview);
-    try std.testing.expect(std.mem.find(u8, bounded_preview, "skills       34\n") != null);
-    try std.testing.expect(std.mem.find(u8, bounded_preview, "and 2 more\n") != null);
-    try std.testing.expect(std.mem.find(u8, bounded_preview, "helper  (fx ignores its permission_mode)\n") != null);
-    try std.testing.expect(std.mem.find(u8, bounded_preview, "themes       1\n") != null);
-}
-
-test "a mod description of only spaces gets no description row in show or the install preview" {
-    const alloc = std.testing.allocator;
-    const preview = try (ModInstallPreviewSnapshot{ .name = "glm", .version = "1.0.0", .description = "   ", .source = "/tmp/glm" }).renderText(alloc);
-    defer alloc.free(preview);
-    try std.testing.expect(std.mem.find(u8, preview, "Mod: glm (1.0.0)\n") != null);
-    try std.testing.expect(std.mem.find(u8, preview, "description") == null);
-    try std.testing.expectEqualStrings("Mod: glm (1.0.0)\n  source       /tmp/glm\n", preview);
-    const show = try (ModShowSnapshot{ .name = "glm", .status = "on", .on = true, .description = "   ", .path = "/tmp/.fx/mods/glm" }).render(alloc, .text);
-    defer alloc.free(show);
-    try std.testing.expect(std.mem.find(u8, show, "glm\n  status       on\n") != null);
-    try std.testing.expect(std.mem.find(u8, show, "description") == null);
-    try std.testing.expectEqualStrings("glm\n  status       on\n  path         /tmp/.fx/mods/glm\n", show);
-    // A description with words keeps its row, in the install preview and in show.
-    const worded_preview = try (ModInstallPreviewSnapshot{ .name = "glm", .version = "1.0.0", .description = " Coding plan", .source = "/tmp/glm" }).renderText(alloc);
-    defer alloc.free(worded_preview);
-    try std.testing.expect(std.mem.find(u8, worded_preview, "  description  Coding plan\n") != null);
-    const worded = try (ModShowSnapshot{ .name = "glm", .status = "on", .on = true, .description = " Coding plan", .path = "/tmp/.fx/mods/glm" }).render(alloc, .text);
-    defer alloc.free(worded);
-    try std.testing.expect(std.mem.find(u8, worded, "  description  Coding plan\n") != null);
-}
-
-test "ModAssetsView counts the entries past the listed ones in text and json" {
-    const alloc = std.testing.allocator;
-    var many_skills: [max_mod_preview_assets + 2][]const u8 = undefined;
-    for (&many_skills) |*slot| slot.* = "skill";
-    const preview = try (ModInstallPreviewSnapshot{
-        .name = "glm",
-        .version = "1.0.0",
-        .source = "/tmp/glm",
-        .assets = .{ .skills = &many_skills, .skills_more = 3 },
-    }).renderText(alloc);
-    defer alloc.free(preview);
-    try std.testing.expect(std.mem.find(u8, preview, "  skills       37\n") != null);
-    try std.testing.expect(std.mem.find(u8, preview, "    and 5 more\n") != null);
-
-    const json = try (ModShowSnapshot{
-        .name = "glm",
-        .status = "on",
-        .on = true,
-        .assets = .{ .skills = &many_skills, .skills_more = 3, .profiles_more = 0, .themes_more = 2 },
-    }).render(alloc, .json);
-    defer alloc.free(json);
-    try std.testing.expect(std.mem.find(u8, json, "\"skills_more_count\":3") != null);
-    try std.testing.expect(std.mem.find(u8, json, "\"profiles_more_count\":0") != null);
-    try std.testing.expect(std.mem.find(u8, json, "\"themes_more_count\":2") != null);
-}
-
-test "ModAssetsView lists mod MCP servers after the other assets, in text and json" {
-    const alloc = std.testing.allocator;
-    const no_servers_text = try (ModInstallPreviewSnapshot{ .name = "glm", .version = "1.0.0", .source = "/tmp/glm" }).renderText(alloc);
-    defer alloc.free(no_servers_text);
-    try std.testing.expect(std.mem.find(u8, no_servers_text, "mcp") == null);
-    try std.testing.expectEqualStrings("Mod: glm (1.0.0)\n  source       /tmp/glm\n", no_servers_text);
-
-    const args = [_][]const u8{"--stdio"};
-    const variables = [_][]const u8{"GLM_TOKEN"};
-    const headers = [_]ModMcpHeader{ .{ .name = "X-Static" }, .{ .name = "X-Team", .env = "GLM_TEAM" } };
-    const servers = [_]ModMcpView{
-        .{ .name = "glm-tools", .transport = "stdio", .command = "bin/glm\x1b[31m", .args = &args, .variables = &variables },
-        .{ .name = "remote", .transport = "http", .url = "https://mcp.example.com/mcp", .headers = &headers },
-    };
-    const preview = try (ModInstallPreviewSnapshot{
-        .name = "glm",
-        .version = "1.0.0",
-        .source = "/tmp/glm",
-        .assets = .{ .skills = &.{"review"}, .mcp = &servers },
-    }).renderText(alloc);
-    defer alloc.free(preview);
-    try std.testing.expect(std.mem.findScalar(u8, preview, '\x1b') == null);
-    try std.testing.expect(std.mem.find(u8, preview, "  mcp          2\n") != null);
-    try std.testing.expect(std.mem.find(u8, preview, "    glm-tools  stdio  bin/glm\\x1b[31m --stdio\n      uses $GLM_TOKEN\n") != null);
-    try std.testing.expect(std.mem.find(u8, preview, "    remote  http  https://mcp.example.com/mcp\n      header X-Static\n      header X-Team from $GLM_TEAM\n") != null);
-    try std.testing.expect(std.mem.find(u8, preview, "  skills       1\n") != null);
-    try std.testing.expect(std.mem.find(u8, preview, "review\n  mcp") != null);
-
-    const remote_only = [_]ModMcpView{servers[1]};
-    const show_json = try (ModShowSnapshot{
-        .name = "glm",
-        .status = "on",
-        .on = true,
-        .assets = .{ .mcp = &remote_only },
-    }).render(alloc, .json);
-    defer alloc.free(show_json);
-    try std.testing.expect(std.mem.find(u8, show_json, "\"mcp\":[{\"name\":\"remote\",\"transport\":\"http\",\"command\":null,\"args\":[],\"url\":\"https://mcp.example.com/mcp\",\"variables\":[],\"headers\":[{\"name\":\"X-Static\",\"env\":null},{\"name\":\"X-Team\",\"env\":\"GLM_TEAM\"}]}]") != null);
-}
-
 test "golden byte-exact text and JSON for output_contracts snapshots" {
     const alloc = std.testing.allocator;
     const expect = struct {
@@ -9025,43 +8398,7 @@ test "golden byte-exact text and JSON for output_contracts snapshots" {
         "{\"kind\":\"config\",\"action\":\"set\",\"key\":\"model\",\"value\":\"openai/gpt-5\",\"changed\":true,\"file\":\"~/.fx/settings.json\"}",
     );
 
-    // 8. ModListSnapshot + ModShowSnapshot + ModInstallPreviewSnapshot
-    const mods = [_]ModEntrySnapshot{.{
-        .name = "demo",
-        .version = "1.2.3",
-        .status = "on",
-        .on = true,
-        .source = "/tmp/demo",
-        .pinned = true,
-        .path = "/tmp/demo",
-    }};
-    try expect.pair(
-        ModListSnapshot{ .mods = &mods, .over_limit = false },
-        "NAME  VERSION  STATUS  SOURCE\ndemo  1.2.3    on      /tmp/demo\n",
-        "{\"kind\":\"mod_list\",\"count\":1,\"over_limit\":false,\"mods\":[{\"name\":\"demo\",\"version\":\"1.2.3\",\"status\":\"on\",\"on\":true,\"source\":\"/tmp/demo\",\"ref\":null,\"commit\":null,\"pinned\":true,\"path\":\"/tmp/demo\",\"error\":null}]}",
-    );
-    const provs = [_]ModProviderView{.{
-        .name = "local",
-        .protocol = "openai-responses",
-        .base_url = "http://127.0.0.1:8080",
-        .sends = &.{.{ .env = "MY_KEY", .header = "Authorization" }},
-    }};
-    try expect.pair(
-        ModShowSnapshot{
-            .name = "demo",
-            .version = "1.2.3",
-            .status = "on",
-            .on = true,
-            .description = "example mod",
-            .source = "/tmp/demo",
-            .providers = &provs,
-            .assets = .{ .skills = &.{"s1"}, .themes = &.{"t1"} },
-        },
-        "demo\n  status       on\n  version      1.2.3\n  description  example mod\n  source       /tmp/demo\n  providers    1\n    local  openai-responses  http://127.0.0.1:8080\n      sends $MY_KEY in header Authorization\n  skills       1\n    s1\n  themes       1\n    t1\n",
-        "{\"kind\":\"mod_show\",\"name\":\"demo\",\"version\":\"1.2.3\",\"status\":\"on\",\"on\":true,\"description\":\"example mod\",\"source\":\"/tmp/demo\",\"ref\":null,\"commit\":null,\"pinned\":false,\"path\":null,\"error\":null,\"providers\":[{\"name\":\"local\",\"protocol\":\"openai-responses\",\"base_url\":\"http://127.0.0.1:8080\",\"command\":null,\"sends\":[{\"env\":\"MY_KEY\",\"header\":\"Authorization\"}]}],\"skills\":[\"s1\"],\"skills_more_count\":0,\"profiles\":[],\"profiles_more_count\":0,\"themes\":[\"t1\"],\"themes_more_count\":0,\"mcp\":[]}",
-    );
-
-    // 9. PermissionsSnapshot
+    // 8. PermissionsSnapshot
     const pgrants = [_]types.PermissionGrant{.{
         .tool_name = @constCast("edit_file"),
         .target_path = @constCast("/Users/example/w/a.zig"),
@@ -9073,7 +8410,7 @@ test "golden byte-exact text and JSON for output_contracts snapshots" {
         "{\"kind\":\"permissions\",\"mode\":\"auto\",\"grant_count\":1,\"grant_scope\":\"session\",\"runtime_grants_available\":true,\"rules_scope\":\"persistent_config\",\"rules\":[],\"grants\":[{\"tool_name\":\"edit_file\",\"target_path\":\"/Users/example/w/a.zig\",\"display_target\":\"a.zig\"}]}",
     );
 
-    // 10. StatusSnapshot + SessionSummarySnapshot
+    // 9. StatusSnapshot + SessionSummarySnapshot
     try expect.pair(
         StatusSnapshot{
             .model = "anthropic/claude-opus-5.5",
@@ -9110,14 +8447,5 @@ test "golden byte-exact text and JSON for output_contracts snapshots" {
         } },
         "[session] sess-42\ncreated_at_ms: 1000\nupdated_at_ms: 2000\nlanguage: en\nhistory_len: 3\n",
         "{\"kind\":\"session_summary\",\"id\":\"sess-42\",\"title\":\"hello\",\"preview\":\"world\",\"workspace_root\":\"/Users/example/w\",\"origin_workspace_root\":\"/Users/example/w\",\"created_at_ms\":1000,\"updated_at_ms\":2000,\"history_len\":3,\"conversation_language\":\"en\"}",
-    );
-
-    const invalid_mod_json = try (ModListSnapshot{
-        .mods = &.{.{ .name = "bad\xff", .status = "broken", .on = false, .err = "e\x80" }},
-    }).renderJson(std.testing.allocator);
-    defer std.testing.allocator.free(invalid_mod_json);
-    try std.testing.expectEqualStrings(
-        "{\"kind\":\"mod_list\",\"count\":1,\"over_limit\":false,\"mods\":[{\"name\":[98,97,100,255],\"version\":null,\"status\":\"broken\",\"on\":false,\"source\":null,\"ref\":null,\"commit\":null,\"pinned\":false,\"path\":null,\"error\":[101,128]}]}",
-        invalid_mod_json,
     );
 }

@@ -17,6 +17,7 @@ const core_types = @import("../../core/shared/types.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
 const tool_args = @import("../../core/tooling/tool_args.zig");
 const mcp_call_capability = @import("../../core/tool_bridge/tool_bridge.zig").capability;
+const mcp_tool_search = @import("../../core/mcp/tool_search.zig");
 const capability_retrieval = @import("../../core/tooling/capability_retrieval.zig");
 const tool_mcp_runtime = @import("../../core/tooling/tool_mcp_runtime.zig");
 const lexical_relevance = @import("../../core/shared/lexical_relevance.zig");
@@ -247,29 +248,35 @@ fn open(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_dispatch.D
     return openSkillOrNothing(ctx, input);
 }
 
+/// Whether `name` appears in the toolbox menu's MCP server list.
+fn isListedServer(ctx: tool_dispatch.DispatchContext, name: []const u8) bool {
+    for (ctx.toolbox_mcp_servers) |server| if (std.mem.eql(u8, server, name)) return true;
+    return false;
+}
+
 /// The other heading the menu lists skill `name` under, if any. A location
 /// names one skill only.
 fn alsoListedAs(ctx: tool_dispatch.DispatchContext, name: []const u8) ?toolbox_core.Kind {
     if (isSkillLocation(name)) return null;
-    for (ctx.toolbox_mcp_servers) |server| if (std.mem.eql(u8, server, name)) return .mcp_server;
+    if (isListedServer(ctx, name)) return .mcp_server;
     for (ctx.toolbox_behind) |tool| if (std.mem.eql(u8, tool, name)) return .tool;
     return null;
+}
+
+fn serverChangedFailure(ctx: tool_dispatch.DispatchContext, name: []const u8) Allocator.Error!tool_dispatch.ToolResult {
+    return tool_dispatch.failureWithScalar(
+        ctx,
+        "MCP server {f} is not available to this work: {s}",
+        .{ model_context_encoding.scalar(name), tool_mcp_runtime.servers_changed_reason },
+    );
 }
 
 /// What `toolbox {open}` says of a server its menu lists when a subagent's
 /// view of the session's servers has changed under it: that, and not that no
 /// such server is in the menu. Null for any other name, or any other view.
 fn changedServer(ctx: tool_dispatch.DispatchContext, name: []const u8) Allocator.Error!?tool_dispatch.ToolResult {
-    if (!tool_dispatch.mcpViewChanged(ctx)) return null;
-    const listed = for (ctx.toolbox_mcp_servers) |server| {
-        if (std.mem.eql(u8, server, name)) break true;
-    } else false;
-    if (!listed) return null;
-    return try tool_dispatch.failureWithScalar(
-        ctx,
-        "MCP server {f} is not available to this work: {s}",
-        .{ model_context_encoding.scalar(name), tool_mcp_runtime.servers_changed_reason },
-    );
+    if (!tool_dispatch.mcpViewChanged(ctx) or !isListedServer(ctx, name)) return null;
+    return try serverChangedFailure(ctx, name);
 }
 
 fn nothingNamed(ctx: tool_dispatch.DispatchContext, noun: []const u8, name: []const u8) Allocator.Error!tool_dispatch.ToolResult {
@@ -309,28 +316,55 @@ fn openTool(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_dispat
     }
 }
 
+const SmallServerPage = union(enum) {
+    /// Whole search page owned by `ctx.allocator`.
+    whole: []u8,
+    /// Structured server-level failure owned by `ctx.allocator`.
+    failure: tool_dispatch.ToolResult,
+    /// Server is absent or did not match the requested name; skip `lookup`.
+    not_found,
+    /// Fall back to `capability.lookup(.{ .list = ... })` when `search_tools`
+    /// did not run or did not return a tool page.
+    list_instead,
+    /// Fall back to `capability.lookup(.{ .list_cached = ... })` after
+    /// `search_tools` already succeeded and returned tools that did not fit.
+    list_cached,
+};
+
 /// An MCP server's tools, or null when no server has `name`. A small server
 /// gives every tool with its arguments, so the model can run one next; a
 /// bigger one gives its list, and the model searches it for the tools it
 /// needs rather than loading every schema.
 fn openServer(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_dispatch.DispatchError!?tool_dispatch.ToolResult {
     const capability = ctx.mcp_call_capability orelse return null;
-    if (try smallServerTools(ctx, input.target)) |page| {
-        defer ctx.allocator.free(page);
-        return .{ .success = try fmt_rt.allocPrint(
-            ctx.allocator,
-            toolbox_core.server_result_prefix ++ "{s}, each with its arguments:\n{s}\n" ++
-                "Run one with toolbox run: its name and arguments matching its schema.",
-            .{ input.target, page },
-        ) };
-    }
+    var cancel = std.atomic.Value(bool).init(false);
+    const flag = ctx.cancel_flag orelse &cancel;
+    if (flag.load(.acquire)) return error.Cancelled;
+    const use_cached = switch (try smallServerTools(ctx, input.target)) {
+        .whole => |page| {
+            defer ctx.allocator.free(page);
+            return .{ .success = try fmt_rt.allocPrint(
+                ctx.allocator,
+                toolbox_core.server_result_prefix ++ "{s}, each with its arguments:\n{s}\n" ++
+                    "Run one with toolbox run: its name and arguments matching its schema.",
+                .{ input.target, page },
+            ) };
+        },
+        .failure => |result| return result,
+        .not_found => return null,
+        .list_instead => false,
+        .list_cached => true,
+    };
+    if (flag.load(.acquire)) return error.Cancelled;
     var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var cancel = std.atomic.Value(bool).init(false);
-    const flag = ctx.cancel_flag orelse &cancel;
-    const listed = capability.lookup(arena, .{ .list = input.target }, flag) catch |err| return try lookupError(ctx, input.target, err);
-    if (listed.status != .ok) return null;
+    const question: mcp_call_capability.Lookup = if (use_cached) .{ .list_cached = input.target } else .{ .list = input.target };
+    const listed = capability.lookup(arena, question, flag) catch |err| return try lookupError(ctx, input.target, err);
+    if (listed.status != .ok) {
+        if (flag.load(.acquire)) return error.Cancelled;
+        return null;
+    }
     return .{ .success = try fmt_rt.allocPrint(
         ctx.allocator,
         toolbox_core.server_result_prefix ++ "{s}, one per line with what it does:\n{s}\n" ++
@@ -340,21 +374,19 @@ fn openServer(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_disp
     ) };
 }
 
-/// The search page of every tool of menu server `server`, each with its
-/// arguments, or null when the server isn't in the menu, has more than
-/// `small_server_tools` tools, or they and their arguments don't fit in
-/// `small_server_bytes`. The caller owns the page.
-fn smallServerTools(ctx: tool_dispatch.DispatchContext, server: []const u8) tool_dispatch.DispatchError!?[]u8 {
-    const listed = for (ctx.toolbox_mcp_servers) |name| {
-        if (std.mem.eql(u8, name, server)) break true;
-    } else false;
-    if (!listed) return null;
-    const runtime_context = ctx.mcp_ctx orelse return null;
-    const search_tools = ctx.mcp_search_tools orelse return null;
-    const everything = lexical_relevance.prepare("") catch return null;
+/// Opens menu server `server` from one `mcp_search_tools` page: returns the
+/// whole page when all tools fit with their arguments, a scalar-encoded failure
+/// when the server needs login, is missing an environment variable, failed to
+/// start, or belongs to a stale view, `.not_found` when absent or mismatched,
+/// and `.list_instead` when a caller must paginate through `capability.lookup`.
+fn smallServerTools(ctx: tool_dispatch.DispatchContext, server: []const u8) tool_dispatch.DispatchError!SmallServerPage {
+    if (!isListedServer(ctx, server)) return .list_instead;
+    const runtime_context = ctx.mcp_ctx orelse return .list_instead;
+    const search_tools = ctx.mcp_search_tools orelse return .list_instead;
+    const everything = lexical_relevance.prepare("") catch return .list_instead;
     var limits = ctx.context_limits;
     limits.mcp_search_result_bytes.value = .{ .bytes = @min(small_server_bytes, limits.mcp_search_result_bytes.effectiveBytes()) };
-    var result = search_tools(runtime_context, ctx.allocator, .{
+    var result = search_tools(runtime_context, ctx.scratch_allocator, .{
         .query = &everything,
         .kind = .mcp,
         .server = server,
@@ -362,17 +394,76 @@ fn smallServerTools(ctx: tool_dispatch.DispatchContext, server: []const u8) tool
         .limit = small_server_tools + 1,
         .load_schemas = false,
         .schemas_in_result = true,
+        .login_sentence = true,
     }, ctx.mcp_permission_rules, limits, ctx.mcp_access, ctx.cancel_flag) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Cancelled => return error.Cancelled,
-        else => return null,
+        else => return .list_instead,
     };
-    defer result.deinit(ctx.allocator);
+    defer result.deinit(ctx.scratch_allocator);
     var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer arena_state.deinit();
-    if (!try wholeWithArguments(arena_state.allocator(), result.model_output)) return null;
-    if (result.notice) |notice| try tool_dispatch.reportContextNotice(ctx, notice);
-    return try ctx.allocator.dupe(u8, result.model_output);
+    const arena = arena_state.allocator();
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, result.model_output, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .list_instead,
+    };
+    if (parsed != .object) return .list_instead;
+    if (wholeWithArgumentsObject(parsed.object)) {
+        if (result.notice) |notice| try tool_dispatch.reportContextNotice(ctx, notice);
+        return .{ .whole = try ctx.allocator.dupe(u8, result.model_output) };
+    }
+    return unavailableServerPage(ctx, arena, parsed.object, server);
+}
+
+fn unavailableServerPage(
+    ctx: tool_dispatch.DispatchContext,
+    arena: Allocator,
+    page: std.json.ObjectMap,
+    server: []const u8,
+) Allocator.Error!SmallServerPage {
+    if (page.get("tools")) |tools| if (tools == .array and tools.array.items.len > 0) return .list_cached;
+    if (tool_args.optionalStringArg(page, "state")) |state| {
+        if (std.mem.eql(u8, state, "servers_changed")) {
+            return .{ .failure = try serverChangedFailure(ctx, server) };
+        }
+        if (std.mem.eql(u8, state, "server_not_found")) return .not_found;
+        if (std.mem.eql(u8, state, "server_failed")) {
+            const raw_error = tool_args.optionalStringArg(page, "error") orelse return .not_found;
+            const decoded_error = try model_context_encoding.decodeScalarAlloc(arena, raw_error);
+            const trimmed_error = std.mem.trim(u8, decoded_error, &std.ascii.whitespace);
+            if (trimmed_error.len == 0) return .not_found;
+            return .{ .failure = try tool_dispatch.failureWithScalar(ctx, "{f}", .{model_context_encoding.scalar(trimmed_error)}) };
+        }
+    }
+    if (page.get("authentication_required")) |required_value| if (required_value == .object) {
+        const required = required_value.object;
+        const raw_server = tool_args.optionalStringArg(required, "server") orelse return .not_found;
+        const decoded_server = try model_context_encoding.decodeScalarAlloc(arena, raw_server);
+        // `Catalog.renderUnavailable` matches `request.server` by whole-word
+        // identity, so ignore an auth page naming another server.
+        if (!std.mem.eql(u8, decoded_server, server)) return .not_found;
+        const non_interactive = if (required.get("interactive")) |interactive|
+            interactive == .bool and !interactive.bool
+        else
+            false;
+        if (non_interactive) if (tool_args.optionalStringArg(required, "environment")) |raw_env| {
+            const decoded_env = try model_context_encoding.decodeScalarAlloc(arena, raw_env);
+            const trimmed_env = std.mem.trim(u8, decoded_env, &std.ascii.whitespace);
+            const variable = if (trimmed_env.len > 0) trimmed_env else "a variable";
+            const text = try mcp_tool_search.missingEnvironmentText(arena, decoded_server, variable);
+            return .{ .failure = try tool_dispatch.failureWithScalar(ctx, "{f}", .{model_context_encoding.scalar(text)}) };
+        };
+        if (tool_args.optionalStringArg(required, "message")) |raw_message| {
+            const decoded_message = try model_context_encoding.decodeScalarAlloc(arena, raw_message);
+            const trimmed_message = std.mem.trim(u8, decoded_message, &std.ascii.whitespace);
+            if (trimmed_message.len > 0) {
+                return .{ .failure = try tool_dispatch.failureWithScalar(ctx, "{f}", .{model_context_encoding.scalar(trimmed_message)}) };
+            }
+        }
+        return .{ .failure = try tool_dispatch.failureWithScalar(ctx, "MCP server '{f}' needs a login.", .{model_context_encoding.scalar(decoded_server)}) };
+    };
+    return .list_instead;
 }
 
 /// Whether search page `page` holds every tool it found, no more than
@@ -383,9 +474,13 @@ fn wholeWithArguments(arena: Allocator, page: []const u8) Allocator.Error!bool {
         else => return false,
     };
     if (parsed != .object) return false;
-    if (parsed.object.get("state") != null or parsed.object.get("context_limit") != null) return false;
-    const tools = parsed.object.get("tools") orelse return false;
-    const total = parsed.object.get("total_matches") orelse return false;
+    return wholeWithArgumentsObject(parsed.object);
+}
+
+fn wholeWithArgumentsObject(page: std.json.ObjectMap) bool {
+    if (page.get("state") != null or page.get("context_limit") != null) return false;
+    const tools = page.get("tools") orelse return false;
+    const total = page.get("total_matches") orelse return false;
     if (tools != .array or total != .integer) return false;
     if (tools.array.items.len == 0 or tools.array.items.len > small_server_tools) return false;
     if (total.integer != @as(i64, @intCast(tools.array.items.len))) return false;
@@ -1222,4 +1317,320 @@ test "toolbox decode parses its arguments in the scratch allocator and leaves on
     // The turn keeps the input's copy. The parse, another copy, went back
     // when decode returned.
     try std.testing.expect(turn.requested_bytes < input.target.len + 4096);
+}
+
+test "opening a listed MCP server surfaces auth and startup failures without a second lookup" {
+    const FakeMcp = struct {
+        page: []const u8 = "",
+        search_calls: usize = 0,
+        saw_login_sentence: bool = false,
+        lookup_calls: usize = 0,
+        last_lookup_tag: ?std.meta.Tag(mcp_call_capability.Lookup) = null,
+        lookup_outcome: mcp_call_capability.CallOutcome = .{ .status = .failed, .bytes = "stale bridge failure" },
+        search_error: ?anyerror = null,
+        cancel_on_lookup: bool = false,
+
+        fn search(
+            raw: *anyopaque,
+            alloc: Allocator,
+            request: tool_mcp_runtime.SearchRequest,
+            _: core_types.PermissionRuleSet,
+            _: @import("../../core/config/context_limits.zig").Values,
+            _: tool_mcp_runtime.Access,
+            _: ?*std.atomic.Value(bool),
+        ) anyerror!tool_mcp_runtime.SearchResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.search_calls += 1;
+            self.saw_login_sentence = request.login_sentence;
+            if (self.search_error) |err| return err;
+            return .{ .model_output = try alloc.dupe(u8, self.page) };
+        }
+
+        fn lookup(
+            raw: *anyopaque,
+            _: Allocator,
+            question: mcp_call_capability.Lookup,
+            cancel: *std.atomic.Value(bool),
+        ) anyerror!mcp_call_capability.CallOutcome {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.lookup_calls += 1;
+            self.last_lookup_tag = std.meta.activeTag(question);
+            if (self.cancel_on_lookup) {
+                cancel.store(true, .release);
+                return .{ .status = .failed, .bytes = "The lookup was cancelled." };
+            }
+            return self.lookup_outcome;
+        }
+
+        fn authorize(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8, _: []const u8) anyerror!mcp_call_capability.Authorization {
+            return error.TestUnexpectedCall;
+        }
+
+        fn callTool(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8, _: []const u8, _: @FieldType(mcp_call_capability.Authorization, "allow"), _: *std.atomic.Value(bool)) anyerror!mcp_call_capability.CallOutcome {
+            return error.TestUnexpectedCall;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+
+    const RunResult = struct {
+        text: []u8,
+        display: ?[]u8,
+        ok: bool,
+        fn deinit(self: @This(), a: Allocator) void {
+            a.free(self.text);
+            if (self.display) |d| a.free(d);
+        }
+    };
+    const openCase = struct {
+        fn exec(
+            a: Allocator,
+            fake: *FakeMcp,
+            servers: []const []const u8,
+            args_json: []const u8,
+            skills_dir: ?[]const u8,
+            cancel: *std.atomic.Value(bool),
+        ) !RunResult {
+            var display: ?[]u8 = null;
+            errdefer if (display) |d| a.free(d);
+            const ctx: tool_dispatch.DispatchContext = .{
+                .allocator = a,
+                .scratch_allocator = a,
+                .skills_dir = skills_dir orelse "",
+                .mcp_call_capability = .{
+                    .context = fake,
+                    .authorize_fn = FakeMcp.authorize,
+                    .call_fn = FakeMcp.callTool,
+                    .lookup_fn = FakeMcp.lookup,
+                },
+                .toolbox_mcp_servers = servers,
+                .mcp_ctx = fake,
+                .mcp_search_tools = FakeMcp.search,
+                .display_output_sink = &display,
+                .cancel_flag = cancel,
+            };
+            const decoded = (try decodeForTest(args_json)).input;
+            defer decoded.deinit(a);
+            const result = try open(ctx, decoded.as(Input));
+            return switch (result) {
+                .success => |text| .{ .text = text, .display = display, .ok = true },
+                .failure => |text| .{ .text = text, .display = display, .ok = false },
+                .rich => {
+                    result.deinit(a);
+                    return error.TestUnexpectedResult;
+                },
+            };
+        }
+    }.exec;
+
+    // 1. OAuth needs_login returns the login sentence with login_sentence=true and zero bridge lookups.
+    {
+        var fake: FakeMcp = .{};
+        const page = try mcp_tool_search.writeAuthenticationRequired(alloc, "notion", .{
+            .oauth = "MCP server 'notion' needs a login. Ask the user to run /mcp login notion, then try again.",
+        });
+        defer alloc.free(page);
+        fake.page = page;
+        var cancel = std.atomic.Value(bool).init(false);
+        const res = try openCase(alloc, &fake, &.{"notion"}, "{\"open\":\"notion\"}", null, &cancel);
+        defer res.deinit(alloc);
+        try std.testing.expect(!res.ok);
+        try std.testing.expectEqualStrings("MCP server 'notion' needs a login. Ask the user to run /mcp login notion, then try again.", res.text);
+        try std.testing.expect(fake.saw_login_sentence);
+        try std.testing.expectEqual(@as(usize, 1), fake.search_calls);
+        try std.testing.expectEqual(@as(usize, 0), fake.lookup_calls);
+        try std.testing.expect(res.display == null);
+    }
+
+    // 2. OAuth with empty message falls back to the short login sentence.
+    {
+        var fake: FakeMcp = .{ .page = "{\"tools\":[],\"count\":0,\"authentication_required\":{\"server\":\"notion\",\"interactive\":true,\"message\":\"  \"}}" };
+        var cancel = std.atomic.Value(bool).init(false);
+        const res = try openCase(alloc, &fake, &.{"notion"}, "{\"open\":\"notion\"}", null, &cancel);
+        defer res.deinit(alloc);
+        try std.testing.expect(!res.ok);
+        try std.testing.expectEqualStrings("MCP server 'notion' needs a login.", res.text);
+        try std.testing.expectEqual(@as(usize, 0), fake.lookup_calls);
+    }
+
+    // 3. missing_env (named and empty variable) uses missingEnvironmentText instead of generic message.
+    {
+        var fake: FakeMcp = .{};
+        const page = try mcp_tool_search.writeAuthenticationRequired(alloc, "keyed", .{ .bearer_environment = "API_TOKEN" });
+        defer alloc.free(page);
+        fake.page = page;
+        var cancel = std.atomic.Value(bool).init(false);
+        const res = try openCase(alloc, &fake, &.{"keyed"}, "{\"open\":\"keyed\"}", null, &cancel);
+        defer res.deinit(alloc);
+        try std.testing.expect(!res.ok);
+        try std.testing.expectEqualStrings("MCP server 'keyed' needs API_TOKEN set before fx starts.", res.text);
+        try std.testing.expectEqual(@as(usize, 0), fake.lookup_calls);
+    }
+    {
+        var fake: FakeMcp = .{};
+        const page = try mcp_tool_search.writeAuthenticationRequired(alloc, "keyed", .{ .bearer_environment = "" });
+        defer alloc.free(page);
+        fake.page = page;
+        var cancel = std.atomic.Value(bool).init(false);
+        const res = try openCase(alloc, &fake, &.{"keyed"}, "{\"open\":\"keyed\"}", null, &cancel);
+        defer res.deinit(alloc);
+        try std.testing.expect(!res.ok);
+        try std.testing.expectEqualStrings("MCP server 'keyed' needs a variable set before fx starts.", res.text);
+        try std.testing.expectEqual(@as(usize, 0), fake.lookup_calls);
+    }
+
+    // 4. server_failed preserves single scalar encoding in model output and terminal-safe display output.
+    {
+        var fake: FakeMcp = .{};
+        const page = try mcp_tool_search.writeServerFailure(alloc, "a\"b", "boom <tag>\x1b");
+        defer alloc.free(page);
+        fake.page = page;
+        var cancel = std.atomic.Value(bool).init(false);
+        const res = try openCase(alloc, &fake, &.{"a\"b"}, "{\"open\":\"a\\\"b\"}", null, &cancel);
+        defer res.deinit(alloc);
+        try std.testing.expect(!res.ok);
+        try std.testing.expectEqualStrings("MCP server 'a&quot;b' is unavailable: boom &lt;tag&gt;&#x1b;", res.text);
+        try std.testing.expectEqualStrings("MCP server 'a\"b' is unavailable: boom <tag>\\x1b", res.display.?);
+        try std.testing.expectEqual(@as(usize, 0), fake.lookup_calls);
+    }
+
+    // 5. servers_changed reports the server-specific refusal directly without calling lookup.
+    {
+        var fake: FakeMcp = .{};
+        const page = try mcp_tool_search.writeServersChanged(alloc, tool_mcp_runtime.servers_changed_reason);
+        defer alloc.free(page);
+        fake.page = page;
+        var cancel = std.atomic.Value(bool).init(false);
+        const res = try openCase(alloc, &fake, &.{"fixture"}, "{\"open\":\"fixture\",\"kind\":\"mcp_server\"}", null, &cancel);
+        defer res.deinit(alloc);
+        try std.testing.expect(!res.ok);
+        try std.testing.expectEqualStrings(
+            "MCP server fixture is not available to this work: " ++ tool_mcp_runtime.servers_changed_reason,
+            res.text,
+        );
+        try std.testing.expectEqual(@as(usize, 0), fake.lookup_calls);
+    }
+
+    // 6. server_not_found falls through to nothingNamed with the server name.
+    {
+        var fake: FakeMcp = .{};
+        const page = try mcp_tool_search.renderServerNotFound(alloc);
+        defer alloc.free(page);
+        fake.page = page;
+        var cancel = std.atomic.Value(bool).init(false);
+        const res = try openCase(alloc, &fake, &.{"gone"}, "{\"open\":\"gone\",\"kind\":\"mcp_server\"}", null, &cancel);
+        defer res.deinit(alloc);
+        try std.testing.expect(!res.ok);
+        try std.testing.expectEqualStrings("No MCP server named gone is in the toolbox menu. Use toolbox search to find it.", res.text);
+        try std.testing.expectEqual(@as(usize, 0), fake.lookup_calls);
+    }
+
+    // 7. authentication_required for a different server (e.g. "db" vs "db.docs" or "DB") does not leak.
+    for ([_][]const u8{ "db.docs", "DB" }) |target| {
+        var fake: FakeMcp = .{};
+        const page = try mcp_tool_search.writeAuthenticationRequired(alloc, "db", .{ .bearer_environment = "PROD_DB_SECRET" });
+        defer alloc.free(page);
+        fake.page = page;
+        var cancel = std.atomic.Value(bool).init(false);
+        const args = try alloc.print("{{\"open\":\"{s}\"}}", .{target});
+        defer alloc.free(args);
+        const res = try openCase(alloc, &fake, &.{target}, args, null, &cancel);
+        defer res.deinit(alloc);
+        try std.testing.expect(!res.ok);
+        try std.testing.expect(std.mem.find(u8, res.text, "PROD_DB_SECRET") == null);
+        try std.testing.expect(std.mem.find(u8, res.text, "Nothing named") != null);
+        try std.testing.expectEqual(@as(usize, 0), fake.lookup_calls);
+    }
+
+    // 8. A newly installed skill not in toolbox_mcp_servers still opens.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(std.testing.io, "skills/fresh");
+        try tmp.dir.writeFile(std.testing.io, .{
+            .sub_path = "skills/fresh/SKILL.md",
+            .data = "---\nname: fresh\ndescription: fresh skill\n---\nFRESH_SKILL_BODY\n",
+        });
+        const skills_dir = try @import("../../core/shared/io.zig").dirRealpathAlloc(alloc, tmp.dir, "skills");
+        defer alloc.free(skills_dir);
+        var fake: FakeMcp = .{};
+        var cancel = std.atomic.Value(bool).init(false);
+        const res = try openCase(alloc, &fake, &.{"notion"}, "{\"open\":\"fresh\"}", skills_dir, &cancel);
+        defer res.deinit(alloc);
+        try std.testing.expect(res.ok);
+        try std.testing.expect(std.mem.find(u8, res.text, "FRESH_SKILL_BODY") != null);
+        try std.testing.expectEqual(@as(usize, 0), fake.search_calls);
+    }
+
+    // 9. Cancellation before openServer and during bridge lookup returns error.Cancelled.
+    {
+        var fake: FakeMcp = .{ .page = "{\"tools\":[],\"count\":0}" };
+        var cancel = std.atomic.Value(bool).init(true);
+        try std.testing.expectError(error.Cancelled, openCase(alloc, &fake, &.{"notion"}, "{\"open\":\"notion\"}", null, &cancel));
+        try std.testing.expectEqual(@as(usize, 0), fake.search_calls);
+        try std.testing.expectEqual(@as(usize, 0), fake.lookup_calls);
+    }
+    {
+        var fake: FakeMcp = .{ .page = "{\"tools\":[],\"count\":0}", .cancel_on_lookup = true };
+        var cancel = std.atomic.Value(bool).init(false);
+        try std.testing.expectError(error.Cancelled, openCase(alloc, &fake, &.{"notion"}, "{\"open\":\"notion\"}", null, &cancel));
+        try std.testing.expectEqual(@as(usize, 1), fake.lookup_calls);
+    }
+
+    // 10. A server whose tools do not fit in smallServerTools still falls back to lookup and succeeds.
+    {
+        var fake: FakeMcp = .{
+            .page = "{\"tools\":[{\"name\":\"mcp_big_a\",\"open_for_arguments\":true}],\"count\":1,\"total_matches\":1}",
+            .lookup_outcome = .{ .status = .ok, .bytes = "mcp_big_a\tDoes A\n" },
+        };
+        var cancel = std.atomic.Value(bool).init(false);
+        const res = try openCase(alloc, &fake, &.{"big"}, "{\"open\":\"big\"}", null, &cancel);
+        defer res.deinit(alloc);
+        try std.testing.expect(res.ok);
+        try std.testing.expectEqual(@as(usize, 1), fake.lookup_calls);
+        try std.testing.expectEqual(@as(?std.meta.Tag(mcp_call_capability.Lookup), .list_cached), fake.last_lookup_tag);
+        try std.testing.expect(std.mem.find(u8, res.text, "mcp_big_a\tDoes A") != null);
+    }
+    // 10b. When smallServerTools fails with a non-cancel error, fallback stays `.list` (fresh).
+    {
+        var fake: FakeMcp = .{
+            .search_error = error.TransientFailure,
+            .lookup_outcome = .{ .status = .ok, .bytes = "mcp_big_a\tDoes A\n" },
+        };
+        var cancel = std.atomic.Value(bool).init(false);
+        const res = try openCase(alloc, &fake, &.{"big"}, "{\"open\":\"big\"}", null, &cancel);
+        defer res.deinit(alloc);
+        try std.testing.expect(res.ok);
+        try std.testing.expectEqual(@as(usize, 1), fake.lookup_calls);
+        try std.testing.expectEqual(@as(?std.meta.Tag(mcp_call_capability.Lookup), .list), fake.last_lookup_tag);
+    }
+
+    // 11. Missing server in authentication_required and blank error in server_failed fall through without lookup.
+    for ([_][]const u8{
+        "{\"tools\":[],\"count\":0,\"authentication_required\":{\"interactive\":true,\"message\":\"login\"}}",
+        "{\"tools\":[],\"count\":0,\"state\":\"server_failed\",\"error\":\"   \"}",
+    }) |page| {
+        var fake: FakeMcp = .{ .page = page };
+        var cancel = std.atomic.Value(bool).init(false);
+        const res = try openCase(alloc, &fake, &.{"notion"}, "{\"open\":\"notion\",\"kind\":\"mcp_server\"}", null, &cancel);
+        defer res.deinit(alloc);
+        try std.testing.expect(!res.ok);
+        try std.testing.expectEqualStrings("No MCP server named notion is in the toolbox menu. Use toolbox search to find it.", res.text);
+        try std.testing.expectEqual(@as(usize, 0), fake.lookup_calls);
+    }
+
+    // 12. Scalar-encoded server name in authentication_required matches target and round-trips literal entities.
+    {
+        var fake: FakeMcp = .{};
+        const page = try mcp_tool_search.writeAuthenticationRequired(alloc, "a\"b", .{ .oauth = "literal &lt;ok&gt;" });
+        defer alloc.free(page);
+        fake.page = page;
+        var cancel = std.atomic.Value(bool).init(false);
+        const res = try openCase(alloc, &fake, &.{"a\"b"}, "{\"open\":\"a\\\"b\"}", null, &cancel);
+        defer res.deinit(alloc);
+        try std.testing.expect(!res.ok);
+        try std.testing.expectEqualStrings("literal &amp;lt;ok&amp;gt;", res.text);
+        try std.testing.expectEqualStrings("literal &lt;ok&gt;", res.display.?);
+        try std.testing.expectEqual(@as(usize, 0), fake.lookup_calls);
+    }
 }

@@ -341,6 +341,14 @@ pub const Auth = struct {
             a.refresh_due = false;
             try a.actions.append(a.gpa, .refresh_ended);
         }
+        // Or the one already on its way: it was for the login before, so it is
+        // cancelled and its answer, if one still comes, is not read
+        // (`tests/tla/mcp/AuthGate.tla` SignedIn, SignOut).
+        if (a.refresh_key != 0 and !a.gate.refreshing) {
+            a.client.cancel(a.refresh_key);
+            a.refresh_key = 0;
+            if (a.options.refresh_via_host) try a.actions.append(a.gpa, .refresh_ended);
+        }
     }
 
     const Announced = enum { none, step_up, gone };
@@ -937,7 +945,7 @@ pub const Auth = struct {
 
     /// Forgets what a refresh and a revocation need, the client secret among
     /// it: the credential's arena goes back wiped, none of it kept to be
-    /// written over (`RULES.md` R4.8).
+    /// written over (`RULES.md` S3).
     fn clearCredential(a: *Auth) void {
         a.cred = null;
         _ = a.cred_arena.reset(.free_all);
@@ -1001,7 +1009,7 @@ fn free(gpa: Allocator, slot: *?[]u8) void {
 }
 
 /// Zeroes a block that holds a token or its header before it goes back
-/// (`RULES.md` R4.8).
+/// (`RULES.md` S3).
 fn wipeAndFree(gpa: Allocator, s: []u8) void {
     std.crypto.secureZero(u8, s);
     gpa.free(s);
@@ -1386,6 +1394,65 @@ test "a refresh the host decides waits for it, and ends however it does: replace
         try testing.expectEqual(@as(u64, 0), a.refresh_key);
         try testing.expectEqual(@as(usize, 0), actions.len);
     }
+}
+
+test "a refresh on its way ends when a sign-in or sign-out replaces it, and a late answer to it keeps the login that replaced it" {
+    const testing = std.testing;
+    var client: http.Client = undefined;
+    // No request may start, so the refresh waits for a slot and nothing reaches the network.
+    try client.init(testing.io, testing.allocator, .{ .url = "http://127.0.0.1:9/mcp", .max_in_flight = 0 });
+    defer client.deinit();
+    var a: Auth = .init(testing.io, testing.allocator, &client, "http://127.0.0.1:9/mcp", .{ .refresh_via_host = true }, null);
+    defer a.deinit();
+    const saved = "{{\"access\":\"{s}\",\"refresh\":\"rt-{s}\",\"expires_at_ms\":4102444800000,\"skew_ms\":30000,\"token_endpoint\":\"http://127.0.0.1:9/token\"," ++
+        "\"revocation_endpoint\":null,\"resource\":\"http://127.0.0.1:9/mcp\",\"client_id\":\"c1\",\"client_secret\":null,\"method\":\"none\"}}";
+    var buffer: [512]u8 = undefined;
+    const actions = &a.actions.items;
+    const Replacement = enum { restored, signed_out, discarded };
+    const Answer = enum { tokens, refusal };
+    var key: u64 = 0;
+    for ([_]Replacement{ .restored, .signed_out, .discarded }) |replacement| for ([_]Answer{ .tokens, .refusal }) |answer| {
+        key += 1;
+        try testing.expect(try a.restore(try std.mem.print(&buffer, saved, .{ "at1", "at1" })));
+        try a.beforeSend(key);
+        _ = try a.ended(key, .{ .rejected = .{ .status = 401, .challenge = "" } });
+        // The host sends the refresh, and it is on its way.
+        try a.refreshNow();
+        const sent = a.refresh_key;
+        try testing.expect(sent != 0);
+        a.actions.clearRetainingCapacity();
+        switch (replacement) {
+            .restored => try testing.expect(try a.restore(try std.mem.print(&buffer, saved, .{ "at2", "at2" }))),
+            .signed_out => try a.signOut(),
+            .discarded => try a.discardLogin(),
+        }
+        // The refresh is over, and the host hears so (`tests/tla/mcp/AuthGate.tla` SignedIn, SignOut).
+        try testing.expectEqual(@as(u64, 0), a.refresh_key);
+        var ended_count: usize = 0;
+        for (actions.*) |x| ended_count += @intFromBool(x == .refresh_ended);
+        try testing.expectEqual(@as(usize, 1), ended_count);
+
+        // Its answer comes anyway: it changes no token, saves nothing, and names no refusal.
+        a.actions.clearRetainingCapacity();
+        switch (answer) {
+            .tokens => _ = try a.fetched(sent, 200, "application/json", null, "{\"access_token\":\"at3\",\"token_type\":\"Bearer\",\"refresh_token\":\"rt-at3\",\"expires_in\":3600}"),
+            .refusal => _ = try a.fetched(sent, 400, "application/json", null, "{\"error\":\"invalid_grant\"}"),
+        }
+        try testing.expectEqual(@as(usize, 0), actions.len);
+        try testing.expectEqual(@as(?oauth.Refusal, null), a.lastRefusal());
+        switch (replacement) {
+            .restored => {
+                try testing.expectEqualStrings("Bearer at2", a.authorization(a.gate.gen).?);
+                try testing.expectEqualStrings("rt-at2", a.refresh_token.?);
+                _ = try a.ended(key, .answered);
+            },
+            .signed_out, .discarded => {
+                try testing.expectEqual(@as(?[]u8, null), a.access);
+                try testing.expectEqual(@as(?[]u8, null), a.refresh_token);
+            },
+        }
+        a.actions.clearRetainingCapacity();
+    };
 }
 
 test "a refused refresh asks for a sign-in naming the refusal, and so does a login taken since when it is refused too" {

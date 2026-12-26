@@ -74,9 +74,9 @@ pub fn rowsOf(a: std.mem.Allocator, statuses: []const runtime.Status) std.mem.Al
 }
 
 /// The words of the `/mcp` command a choice runs on a server, after `/mcp`:
-/// the verb, for Remove the file it edits, and the server's name. The
-/// server's screen shows them and the menu runs them (`commandOf`), so the
-/// two never differ.
+/// the verb, for Remove the file it edits, and the server's name. Used only
+/// for display hints shown on the server's screen (`commandOf`); dispatch
+/// passes `Run` without re-parsing words.
 pub const Command = struct {
     buf: [3][]const u8 = undefined,
     len: usize = 0,
@@ -100,7 +100,7 @@ pub fn commandOf(choice: Choice, row: Row) Command {
     if (choice == .remove) switch (row.status.source) {
         .profile => c.add("--global"),
         .workspace => c.add("--project"),
-        .acp, .mod => {},
+        .acp => {},
     };
     c.add(row.status.name);
     return c;
@@ -128,10 +128,8 @@ pub fn choices(row: Row, out: *[max_choices]Choice) []const Choice {
         out[n] = .reject;
         n += 1;
     }
-    if (s.source != .mod) {
-        out[n] = .remove;
-        n += 1;
-    }
+    out[n] = .remove;
+    n += 1;
     return out[0..n];
 }
 
@@ -345,6 +343,13 @@ pub const State = struct {
 /// ← and → only choose between yes and no on a question asked on its row.
 pub const Key = enum { up, down, left, right, enter, escape };
 
+/// A confirmed menu choice on one server, dispatched as typed data.
+pub const Run = struct {
+    choice: Choice,
+    server: []const u8,
+    source: @FieldType(runtime.Status, "source"),
+};
+
 pub const Effect = union(enum) {
     none,
     close,
@@ -352,9 +357,9 @@ pub const Effect = union(enum) {
     open: []const u8,
     /// Back to the list: its tools aren't needed any more.
     back,
-    /// A choice ran: `command` holds its words, the ones the server's
-    /// screen shows beside it.
-    run: struct { choice: Choice, server: []const u8, command: Command },
+    /// A choice ran on the open server. Dispatched as typed data without
+    /// re-parsing words.
+    run: Run,
 };
 
 pub const View = struct {
@@ -489,7 +494,7 @@ pub fn press(s: *State, view: View, key: Key) Effect {
                         .choice => |i| cs[i],
                         .tool => return .none,
                     };
-                    if (!chosen.asks()) return .{ .run = .{ .choice = chosen, .server = r.status.name, .command = commandOf(chosen, r) } };
+                    if (!chosen.asks()) return .{ .run = .{ .choice = chosen, .server = r.status.name, .source = r.status.source } };
                     s.screen = .confirm;
                     s.confirm = chosen;
                     s.answer_no = false;
@@ -529,7 +534,7 @@ pub fn press(s: *State, view: View, key: Key) Effect {
                         s.selection = .{};
                         s.top = 0;
                     }
-                    return .{ .run = .{ .choice = c, .server = r.status.name, .command = commandOf(c, r) } };
+                    return .{ .run = .{ .choice = c, .server = r.status.name, .source = r.status.source } };
                 },
                 .escape => {
                     s.screen = .server;
@@ -834,7 +839,6 @@ test "the status line keeps names inert and never ends inside a character" {
 
 fn testRow(name: []const u8, state: runtime.State, extra: struct {
     source: @FieldType(runtime.Status, "source") = .profile,
-    mod_name: ?[]const u8 = null,
     transport: @FieldType(runtime.Status, "transport") = .http,
     needs_login: bool = false,
     signed_in: bool = false,
@@ -842,7 +846,6 @@ fn testRow(name: []const u8, state: runtime.State, extra: struct {
     return .{ .status = .{
         .name = name,
         .source = extra.source,
-        .mod_name = extra.mod_name,
         .transport = extra.transport,
         .state = state,
         .needs_login = extra.needs_login,
@@ -863,9 +866,6 @@ test "a server's choices start with its next step and end with Remove" {
     try testing.expectEqualSlices(Choice, &.{ .approve, .remove }, choiceList(testRow("a", .rejected, .{ .source = .workspace }), &b));
     try testing.expectEqualSlices(Choice, &.{ .reject, .remove }, choiceList(testRow("a", .idle, .{ .source = .workspace, .transport = .stdio }), &b));
     try testing.expectEqualSlices(Choice, &.{ .login, .logout, .reject, .remove }, choiceList(testRow("a", .retrying, .{ .source = .workspace, .needs_login = true, .signed_in = true }), &b));
-    try testing.expectEqualSlices(Choice, &.{}, choiceList(testRow("a", .idle, .{ .source = .mod, .mod_name = "alpha", .transport = .stdio }), &b));
-    try testing.expectEqualSlices(Choice, &.{.login}, choiceList(testRow("a", .failed, .{ .source = .mod, .mod_name = "alpha", .needs_login = true }), &b));
-    try testing.expectEqualSlices(Choice, &.{.logout}, choiceList(testRow("a", .ready, .{ .source = .mod, .mod_name = "alpha", .signed_in = true }), &b));
     try testing.expect(Choice.remove.asks() and Choice.approve.asks() and Choice.reject.asks());
     try testing.expect(!Choice.login.asks() and !Choice.logout.asks());
 }
@@ -1058,18 +1058,60 @@ test "Remove runs on the file its server comes from, so a name in both files sti
         const view: View = .{ .rows = &.{}, .open = case.row, .layout = serverLayout(case.row, .loading, "", 9) };
         const run = press(&s, view, .enter).run;
         try testing.expectEqual(Choice.remove, run.choice);
-        const words = run.command.words();
+        try testing.expectEqualStrings("dup", run.server);
+        try testing.expectEqual(case.row.status.source, run.source);
+        const hint = commandOf(.remove, case.row);
+        const words = hint.words();
         try testing.expectEqual(case.words.len, words.len);
         for (case.words, words) |want, got| try testing.expectEqualStrings(want, got);
     }
-    // Every other choice runs its verb on the name alone.
+    // Every other choice emits its typed run on the name alone and keeps its display hint.
     const r = testRow("linear", .failed, .{ .needs_login = true });
     var s: State = .{ .active = true, .screen = .server };
     const run = press(&s, .{ .rows = &.{}, .open = r, .layout = serverLayout(r, .needs_login, "", 9) }, .enter).run;
-    const words = run.command.words();
+    try testing.expectEqual(Choice.login, run.choice);
+    try testing.expectEqualStrings("linear", run.server);
+    try testing.expectEqual(r.status.source, run.source);
+    const hint = commandOf(.login, r);
+    const words = hint.words();
     try testing.expectEqual(@as(usize, 2), words.len);
     try testing.expectEqualStrings("login", words[0]);
     try testing.expectEqualStrings("linear", words[1]);
+}
+
+test "menu Run emits typed server identity for leading-dash names across all five choices" {
+    const names = [_][]const u8{ "--all", "-h", "--help", "--no-browser", "--global", "--project", "--json" };
+    const Source = @FieldType(runtime.Status, "source");
+    for (names) |name| {
+        const immediate = [_]struct { choice: Choice, row: Row }{
+            .{ .choice = .login, .row = testRow(name, .failed, .{ .source = .profile, .needs_login = true }) },
+            .{ .choice = .logout, .row = testRow(name, .ready, .{ .source = .workspace, .signed_in = true }) },
+        };
+        for (immediate) |case| {
+            var s: State = .{ .active = true, .screen = .server };
+            const view: View = .{ .rows = &.{}, .open = case.row, .layout = serverLayout(case.row, .loading, "", 9) };
+            const run = press(&s, view, .enter).run;
+            try testing.expectEqual(case.choice, run.choice);
+            try testing.expectEqualStrings(name, run.server);
+            try testing.expectEqual(case.row.status.source, run.source);
+        }
+        const confirmed = [_]struct { choice: Choice, source: Source }{
+            .{ .choice = .approve, .source = .workspace },
+            .{ .choice = .reject, .source = .workspace },
+            .{ .choice = .remove, .source = .profile },
+            .{ .choice = .remove, .source = .workspace },
+            .{ .choice = .remove, .source = .acp },
+        };
+        for (confirmed) |case| {
+            const row = testRow(name, .waiting_for_approval, .{ .source = case.source });
+            var s: State = .{ .active = true, .screen = .confirm, .confirm = case.choice };
+            const view: View = .{ .rows = &.{}, .open = row, .layout = serverLayout(row, .loading, "", 9) };
+            const run = press(&s, view, .enter).run;
+            try testing.expectEqual(case.choice, run.choice);
+            try testing.expectEqualStrings(name, run.server);
+            try testing.expectEqual(case.source, run.source);
+        }
+    }
 }
 
 test "the selection moves on from the choices through the tools, and the screen scrolls" {
@@ -1131,24 +1173,6 @@ test "a move on a short panel starts from the lines it draws" {
     try testing.expectEqual(@as(usize, 7), f.top);
     _ = press(&f, viewOf(&f, &rows, "", few, &.{}), .up);
     try testing.expectEqual(@as(usize, 7), f.top);
-}
-
-test "on a short panel, a tool filter on a server with no choice keeps why or the tool it keeps in view" {
-    const tools = [_]Tool{.{ .name = "echo", .description = "Echo text" }};
-    const r = testRow("modsrv", .ready, .{ .source = .mod });
-    for ([_][]const u8{ "zzz", "echo" }) |filter| {
-        for (1..6) |window| {
-            var s: State = .{ .active = true, .screen = .server, .window = window };
-            const l = serverLayout(r, .{ .ready = &tools }, filter, window);
-            try testing.expectEqual(@as(usize, 0), l.choices);
-            try testing.expect(l.lines() > l.window);
-            filterChanged(&s, .{ .rows = &.{}, .open = r, .layout = l });
-            // The line after the blank says no tool matches, or the tool
-            // that does is on the line after the heading.
-            const must_show = if (l.tools == 0) l.lead + 1 else l.line(0);
-            try testing.expect(must_show >= s.top and must_show < s.top + l.shown());
-        }
-    }
 }
 
 test "on a short panel, Up onto the first choice keeps it in view" {

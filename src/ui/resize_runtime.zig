@@ -1537,7 +1537,7 @@ test "a size read on a host with no resize signal records each new size on the t
 // A terminal can grow past the cells fx's grids hold
 // (`contracts.max_render_cells`). The next frame builds a grid at fx's layout
 // (`terminal_diff.cloneAuthoritativeShadow`), so a layout past the cap would end
-// fx with `error.InvalidGridSize`, and a resize must never end fx (R3.1).
+// fx with `error.InvalidGridSize`, and a resize must never end fx (RULES S6).
 test "a live resize past the render cell cap keeps a layout the frame grids can hold" {
     if (!supports_resize_signal) return error.SkipZigTest;
     const alloc = std.testing.allocator;
@@ -2027,7 +2027,7 @@ test "invalid resize query after committed frame records state without painting"
     try std.testing.expect(shell.render_requests.hasReason(.resize));
 }
 
-test "TerminalTooSmall after committed frame records resize invalidation and recovers same layout" {
+test "TerminalTooLarge after committed frame records resize invalidation and recovers same layout" {
     var shell = TranscriptRuntime{
         .layout = launchTestLayout(),
         .owned_top_row = 5,
@@ -2036,7 +2036,7 @@ test "TerminalTooSmall after committed frame records resize invalidation and rec
     defer shell.deinit(std.testing.allocator);
     shell.footer_viewport.has_frame = true;
 
-    try handleInvalidResize(&shell, error.TerminalTooSmall);
+    try handleInvalidResize(&shell, error.TerminalTooLarge);
 
     try std.testing.expect(shell.terminal_dimensions_invalid);
     try std.testing.expect(shell.has_committed_frame);

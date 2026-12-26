@@ -20,7 +20,6 @@ const std = @import("std");
 const builtin = @import("builtin");
 const schema = @import("schema.zig");
 const storage = @import("storage.zig");
-const lock_wait = @import("lock_wait.zig");
 const fold = @import("fold.zig");
 const log_mod = @import("log.zig");
 const session_mod = @import("session.zig");
@@ -494,7 +493,7 @@ pub const Manager = struct {
 
     /// `lastOpened`, from only the newest entries of the index, for a check
     /// that runs at every start: its cost does not grow with saved sessions
-    /// (R2.2). A session `host` last worked in long ago is not found, and no
+    /// (RULES P1). A session `host` last worked in long ago is not found, and no
     /// log is read to check an entry (`Catalog.resolveRecent`). The caller
     /// frees the id.
     pub fn lastOpenedRecently(m: *Manager, gpa: std.mem.Allocator, workspace: []const u8, host: Host) OpenError!?[]u8 {
@@ -655,7 +654,7 @@ pub const Session = struct {
         const result = try s.inner.appendReport(events, ts_ms);
         // A turn's start is written at once, one index line per turn, so `-c`
         // finds the session a host worked in last even when fx dies before
-        // the close and another window worked meanwhile (D104, R3.7). Its end
+        // the close and another window worked meanwhile (D104, RULES D8). Its end
         // is written at once too, so the list's time and turn count are final
         // without waiting for a close that a crash or a closed tab never
         // reaches (D107). A turn whose first message comes after its start
@@ -1016,7 +1015,7 @@ const boundary_tests = struct {
     }
 
     fn allowed(name: []const u8) bool {
-        const packages = [_][]const u8{ "std", "builtin", "build_options" };
+        const packages = [_][]const u8{ "std", "builtin", "build_options", "testing_permissions" };
         for (packages) |package| {
             if (std.mem.eql(u8, name, package)) return true;
         }
@@ -1031,6 +1030,7 @@ const boundary_tests = struct {
             \\const std = @import("std");
             \\const log = @import("log.zig");
             \\const options = @import("build_options");
+            \\const perms = @import("testing_permissions");
         ));
     }
 
@@ -1241,6 +1241,8 @@ const api_tests = struct {
     }
 
     test "a read-only session folder fails with AccessDenied, not Io (D29)" {
+        const testing_permissions = @import("testing_permissions");
+        try testing_permissions.skipIfWritePermissionsBypassed();
         var f: Fixture = undefined;
         try f.init();
         defer f.deinit();
@@ -1454,7 +1456,7 @@ const api_tests = struct {
         try testing.expectEqualStrings(a_id, continued);
     }
 
-    test "a long turn writes the index at its start and its end, and at nothing else (D104, D107, R3.7)" {
+    test "a long turn writes the index at its start and its end, and at nothing else (D104, D107, RULES D8)" {
         var f: Fixture = undefined;
         try f.init();
         defer f.deinit();
@@ -2440,13 +2442,19 @@ const api_tests = struct {
         m.env.s.closeFile(file);
     }
 
-    test "a listing pays the store's lock wait once, however many entries need a write (D107, R2.3)" {
+    test "a listing pays the store's lock wait once, however many entries need a write (D107, RULES D10)" {
+        const Marks = struct {
+            waits: usize = 0,
+
+            fn note(context: *anyopaque, name: []const u8) void {
+                const self: *@This() = @ptrCast(@alignCast(context));
+                if (std.mem.eql(u8, name, "index_lock_wait")) self.waits += 1;
+            }
+        };
         var f: Fixture = undefined;
         try f.init();
         defer f.deinit();
         const m = f.manager;
-        // A wait long enough to measure, and short enough for a test.
-        m.env.options.lock_wait_ms = 100;
 
         const first = try m.openNew(.{ .workspace = "/w", .host = .app });
         _ = try first.append(&.{ .turn_started, piece, .turn_committed });
@@ -2475,38 +2483,56 @@ const api_tests = struct {
         var held = true;
         defer if (held) releaseIndexLockOfTest(m, lock);
 
+        var recorder: Recorder = .{};
+        defer recorder.kinds.deinit(gpa);
+        const wait_ms: u64 = 100;
+        const lister = try api.Manager.init(gpa, SlowSleeps.wrap(1), .{
+            .root = f.root,
+            .lock_wait_ms = wait_ms,
+            .diagnostics = recorder.sink(),
+        });
+        defer lister.deinit();
+
         // One refusal for the damaged line, then the same listing again with
         // three more sessions whose folders are gone. The pass pays the wait
-        // once, so the second costs one wait, not one wait per entry that
-        // wanted a write. A bound tied to the wait itself, not to what the
-        // first listing happened to cost, so a slow machine cannot pass it
-        // for the wrong reason.
-        const one = try timeList(m, &.{ kept, gone[0], gone[1], gone[2] }, &.{});
+        // once, so the second costs one lock wait and one budget on the fake
+        // monotonic clock, not one wait per entry that wanted a write.
+        var marks: Marks = .{};
+        const scope = api.CloseTrace.start(.{ .context = &marks, .begin_fn = Marks.note });
+        defer scope.end();
+
+        SlowSleeps.restart();
+        try expectList(lister, &.{ kept, gone[0], gone[1], gone[2] }, &.{});
+        try testing.expectEqual(@as(usize, 1), marks.waits);
+        try testing.expectEqual(@as(usize, 1), recorder.count(.index_stale));
+        try expectWaitEndsAtBudget(wait_ms, 5);
+
         for (gone) |id| {
             const path = try std.Io.Dir.path.join(gpa, &.{ "sessions", "v2", id });
             defer gpa.free(path);
             try f.tmp.dir.deleteTree(io, path);
         }
-        const many = try timeList(m, &.{kept}, &.{ gone[0], gone[1], gone[2] });
+        marks = .{};
+        recorder.kinds.clearRetainingCapacity();
+        SlowSleeps.restart();
+        try expectList(lister, &.{kept}, &.{ gone[0], gone[1], gone[2] });
         releaseIndexLockOfTest(m, lock);
         held = false;
 
-        try testing.expect(one >= m.env.options.lock_wait_ms / 2);
-        try testing.expect(many < one + m.env.options.lock_wait_ms / 2);
+        try testing.expectEqual(@as(usize, 1), marks.waits);
+        try testing.expectEqual(@as(usize, 4), recorder.count(.index_stale));
+        try expectWaitEndsAtBudget(wait_ms, 5);
     }
 
-    /// Times one listing and holds it to what it must answer: exactly these
+    /// Runs one listing and holds it to what it must answer: exactly these
     /// sessions, once each, and none of `gone`.
-    fn timeList(m: *api.Manager, expected: []const []const u8, gone: []const []const u8) !u64 {
-        const started = std.Io.Timestamp.now(io, .awake);
+    fn expectList(m: *api.Manager, expected: []const []const u8, gone: []const []const u8) !void {
         var page = try m.list(gpa, .all, null, 10);
         defer page.deinit();
-        const elapsed = lock_wait.elapsedMs(started, std.Io.Timestamp.now(io, .awake));
         try expectListedSet(page.items, expected);
         for (page.items) |item| {
             for (gone) |id| try testing.expect(!std.mem.eql(u8, item.id, id));
         }
-        return elapsed;
     }
 
     test "a converted session with no turn lists at its created time and stamps no host (D104)" {
@@ -3360,39 +3386,42 @@ const api_tests = struct {
         var f: Fixture = undefined;
         try f.init();
         defer f.deinit();
-        const m = f.manager;
-        const held = try m.openNew(.{ .workspace = "/w", .host = .app });
+        const held = try f.manager.openNew(.{ .workspace = "/w", .host = .app });
         _ = try held.append(&.{ .turn_started, piece, .turn_committed });
         const id = try gpa.dupe(u8, held.id());
         defer gpa.free(id);
         var released = false;
         defer if (!released) held.release();
 
+        const contender = try api.Manager.init(gpa, SlowSleeps.wrap(1), .{ .root = f.root, .lock_wait_ms = 50 });
+        defer contender.deinit();
+
         const Timed = struct {
-            fn busyAfterMs(manager: *api.Manager, session_id: []const u8, wait: ?u64) !i64 {
-                const started = std.Io.Timestamp.now(io, .awake).toMilliseconds();
+            fn expectBusyAfter(manager: *api.Manager, session_id: []const u8, wait: ?u64) !void {
+                SlowSleeps.restart();
                 try testing.expectError(error.Busy, manager.openResume(.{ .target = .{ .id = session_id }, .workspace = "/w", .host = .app, .lock_wait_ms = wait }));
-                return std.Io.Timestamp.now(io, .awake).toMilliseconds() - started;
             }
         };
-        // The fixture's manager waits 50 ms; each open's own wait wins.
-        try testing.expect(try Timed.busyAfterMs(m, id, 400) >= 400);
-        try testing.expect(try Timed.busyAfterMs(m, id, 0) < 400);
+        // The contender waits 50 ms by default; each open's own wait wins.
+        try Timed.expectBusyAfter(contender, id, 400);
+        try expectWaitEndsAtBudget(400, 10);
+        try Timed.expectBusyAfter(contender, id, 0);
+        try testing.expectEqual(@as(u64, 0), SlowSleeps.sleeps);
+        try testing.expectEqual(@as(i96, 0), SlowSleeps.elapsedMs());
         // No wait of its own still waits out the manager's.
-        const default_ms = try Timed.busyAfterMs(m, id, null);
-        try testing.expect(default_ms >= @as(i64, @intCast(m.env.options.lock_wait_ms)));
-        try testing.expect(default_ms < 400);
+        try Timed.expectBusyAfter(contender, id, null);
+        try expectWaitEndsAtBudget(50, 10);
 
         held.release();
         released = true;
-        const reopened = try m.openResume(.{ .target = .{ .id = id }, .workspace = "/w", .host = .app, .lock_wait_ms = 0 });
+        const reopened = try contender.openResume(.{ .target = .{ .id = id }, .workspace = "/w", .host = .app, .lock_wait_ms = 0 });
         reopened.release();
     }
 
     /// `io` with sleeps that return at once and move a fake monotonic clock
     /// `factor` times as far as they asked, as a loaded machine or a
     /// background process stretches every sleep. It never waits in real time
-    /// (`RULES.md` R7.3). The copied vtable and the clock are process
+    /// (`RULES.md` V6). The copied vtable and the clock are process
     /// storage, so one test uses it at a time.
     const SlowSleeps = struct {
         var vtable: std.Io.VTable = undefined;
@@ -3569,9 +3598,12 @@ const api_tests = struct {
             const path = try gpa.print("{s}/blobs/{s}", .{ id, &hash });
             defer gpa.free(path);
             if (overwrite) {
+                const testing_permissions = @import("testing_permissions");
                 // A blob is read-only (D49), so damage replaces the file, as
                 // an editor that renames over it would.
-                try testing.expectError(error.AccessDenied, root.writeFile(io, .{ .sub_path = path, .data = "x" }));
+                if (!testing_permissions.canBypassWritePermissions()) {
+                    try testing.expectError(error.AccessDenied, root.writeFile(io, .{ .sub_path = path, .data = "x" }));
+                }
                 try root.deleteFile(io, path);
                 try root.writeFile(io, .{ .sub_path = path, .data = "the body of a long ANSWER" });
             } else {
@@ -3760,6 +3792,8 @@ const api_tests = struct {
     }
 
     test "a blob is read-only and its path opens to its bytes, in the session and in a fork (D49)" {
+        const testing_permissions = @import("testing_permissions");
+        try testing_permissions.skipIfWritePermissionsBypassed();
         var f: Fixture = undefined;
         try f.init();
         defer f.deinit();

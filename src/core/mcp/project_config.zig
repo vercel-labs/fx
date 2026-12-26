@@ -80,8 +80,6 @@ const WorkspaceDiagnosticCause = enum {
     ignored_key,
     /// A profile key that looks like a misspelling of its servers key.
     misspelled_key,
-    /// Two or more enabled mods define the same MCP server name.
-    mod_clash,
 };
 
 /// The keys fx reads but doesn't act on.
@@ -136,8 +134,15 @@ pub const EntryProblem = enum {
     variable,
     /// A name with a control character, or another a terminal can't show as is.
     name,
+    name_empty,
+    name_leading_dash,
     other,
 };
+
+/// Whether an MCP server name starts with `-`, so `fx mcp` would parse it as a flag.
+pub fn serverNameReadsAsOption(name: []const u8) bool {
+    return name.len > 0 and name[0] == '-';
+}
 
 /// Notes `name` as skipped because fx can't read it.
 fn noteInvalidEntry(alloc: Allocator, notes: *std.ArrayList(WorkspaceDiagnostic), profile: bool, name: []const u8, err: anyerror, value: std.json.Value) Allocator.Error!void {
@@ -172,6 +177,8 @@ fn urlProblem(value: std.json.Value) ?EntryProblem {
 
 fn entryProblem(err: anyerror) EntryProblem {
     return switch (err) {
+        error.McpConfigEmptyName => .name_empty,
+        error.McpConfigLeadingDashName => .name_leading_dash,
         error.McpConfigServerMustBeObject => .not_object,
         error.McpConfigUrlWithoutType => .url_without_type,
         error.McpConfigInvalidCommand => .command,
@@ -195,8 +202,6 @@ fn entryProblem(err: anyerror) EntryProblem {
 pub const WorkspaceDiagnostic = struct {
     /// About `~/.fx/mcp.json` rather than `.mcp.json`.
     profile: bool = false,
-    mod_name: ?[]u8 = null,
-    mod_list: ?[]u8 = null,
     server_name: ?[]u8 = null,
     environment_variable: ?[]u8 = null,
     environment_field: ?WorkspaceEnvironmentField = null,
@@ -211,8 +216,6 @@ pub const WorkspaceDiagnostic = struct {
     cause: WorkspaceDiagnosticCause,
 
     pub fn deinit(self: *WorkspaceDiagnostic, alloc: Allocator) void {
-        if (self.mod_name) |mod_name| alloc.free(mod_name);
-        if (self.mod_list) |mod_list| alloc.free(mod_list);
         if (self.server_name) |name| alloc.free(name);
         if (self.environment_variable) |name| alloc.free(name);
         self.* = undefined;
@@ -229,8 +232,6 @@ pub fn renderWorkspaceDiagnostic(
         160,
     );
     defer encoded_server.deinit(alloc);
-    const file = try diagnosticFileAlloc(alloc, diagnostic);
-    defer alloc.free(file);
     if (diagnostic.cause == .missing_environment_variable) {
         var encoded_variable = try text_utils.encodeTerminalSafe(
             alloc,
@@ -246,7 +247,7 @@ pub fn renderWorkspaceDiagnostic(
             alloc,
             "{s} server '{s}' field {s} requires environment variable '{s}'; set it or use ${{{s}:-default}}.",
             .{
-                file,
+                diagnosticFile(diagnostic),
                 encoded_server.bytes,
                 field,
                 encoded_variable.bytes,
@@ -257,23 +258,18 @@ pub fn renderWorkspaceDiagnostic(
     if (diagnostic.cause == .ignored_key) return fmt_rt.allocPrint(
         alloc,
         "{s} server '{s}' sets \"{s}\", which fx ignores; remove it.",
-        .{ file, encoded_server.bytes, @tagName(diagnostic.ignored_key orelse .required) },
+        .{ diagnosticFile(diagnostic), encoded_server.bytes, @tagName(diagnostic.ignored_key orelse .required) },
     );
     if (diagnostic.cause == .misspelled_key) {
         const misspelled = diagnostic.misspelled orelse return alloc.dupe(u8, "the profile has a key that looks like a misspelling of its servers key.");
         const words = try misspelledWords(alloc, misspelled);
         defer alloc.free(words);
-        return fmt_rt.allocPrint(alloc, "{s}: {s}.", .{ file, words });
+        return fmt_rt.allocPrint(alloc, "{s}: {s}.", .{ diagnosticFile(diagnostic), words });
     }
     if (diagnostic.server_name == null) if (wholeFileWords(diagnostic)) |why| return fmt_rt.allocPrint(
         alloc,
         "{s} was skipped: {s}, so fx loads none of its servers.",
-        .{ file, why },
-    );
-    if (diagnostic.cause == .mod_clash) return fmt_rt.allocPrint(
-        alloc,
-        "MCP server '{s}' is defined by multiple mods ({s}), so neither loads.",
-        .{ encoded_server.bytes, diagnostic.mod_list orelse "multiple mods" },
+        .{ diagnosticFile(diagnostic), why },
     );
     // Every reason is a constant, so this is the one `print` there is.
     const why: []const u8 = if (diagnostic.cause == .invalid_entry) entryProblemWords(diagnostic.problem orelse .other) else if (diagnostic.cause == .ignored_alias)
@@ -283,7 +279,7 @@ pub fn renderWorkspaceDiagnostic(
     return fmt_rt.allocPrint(
         alloc,
         "{s} server '{s}' was skipped: {s}.",
-        .{ file, encoded_server.bytes, why },
+        .{ diagnosticFile(diagnostic), encoded_server.bytes, why },
     );
 }
 
@@ -311,6 +307,8 @@ pub fn entryProblemWords(problem: EntryProblem) []const u8 {
         .command => "it needs a \"command\", with any \"args\" as strings",
         .variable => "a ${...} in it isn't valid",
         .name => "its name has a character fx won't print",
+        .name_empty => "its name is empty",
+        .name_leading_dash => "its name starts with \"-\"",
         .authorization => "fx won't send its Authorization header; put the token in \"bearer_token_env\", or sign in with login",
         .url_insecure => "fx uses plain http only for localhost, 127.0.0.1 and [::1]; use https",
         .url_credentials => "its \"url\" has a user name or password in it; remove it",
@@ -338,20 +336,13 @@ pub fn noteIgnoredKeys(
         for (keys) |maybe| if (maybe) |key| {
             const owned = try alloc.dupe(u8, c.name);
             errdefer alloc.free(owned);
-            const owned_mod = if (c.mod_name) |m| try alloc.dupe(u8, m) else null;
-            errdefer if (owned_mod) |m| alloc.free(m);
-            try notes.append(alloc, .{ .profile = c.source != .workspace, .mod_name = owned_mod, .server_name = owned, .cause = .ignored_key, .ignored_key = key });
+            try notes.append(alloc, .{ .profile = c.source != .workspace, .server_name = owned, .cause = .ignored_key, .ignored_key = key });
         };
     }
 }
 
-fn diagnosticFileAlloc(alloc: Allocator, diagnostic: WorkspaceDiagnostic) Allocator.Error![]u8 {
-    if (diagnostic.mod_name) |mod_name| {
-        var encoded_mod = try text_utils.encodeTerminalSafe(alloc, mod_name, 160);
-        defer encoded_mod.deinit(alloc);
-        return fmt_rt.allocPrint(alloc, "{s}/mods/{s}/mod.json", .{ profile_paths.displayRoot(), encoded_mod.bytes });
-    }
-    return alloc.dupe(u8, if (diagnostic.profile) profile_paths.displayText("~/.fx/mcp.json") else ".mcp.json");
+fn diagnosticFile(diagnostic: WorkspaceDiagnostic) []const u8 {
+    return if (diagnostic.profile) profile_paths.displayText("~/.fx/mcp.json") else ".mcp.json";
 }
 
 pub const WorkspaceParseResult = struct {
@@ -493,11 +484,7 @@ pub fn parseProfileDocument(alloc: Allocator, json_text: []const u8, skipped: ?*
     // keep working, and the ones under the misspelled key are not read.
     const real_is_mcp = canonical != null;
     if (canonical orelse alias) |servers| {
-        var result = ProfileParseResult{ .configs = try parseProfileServerMap(alloc, servers, .{
-            .source = .profile,
-            .scope = .profile,
-            .allow_stored_credentials = true,
-        }, skipped) };
+        var result = ProfileParseResult{ .configs = try parseProfileServerMap(alloc, servers, skipped) };
         errdefer result.deinit(alloc);
         switch (scanSuspiciousProfileKeys(object)) {
             .clear => if (canonical != null and alias != null and profileAliasIsNonEmpty(alias.?)) {
@@ -549,10 +536,9 @@ pub fn parseProfileDocument(alloc: Allocator, json_text: []const u8, skipped: ?*
     };
 }
 
-pub fn parseProfileServerMap(
+fn parseProfileServerMap(
     alloc: Allocator,
     servers: std.json.Value,
-    policy: ParsePolicy,
     skipped: ?*std.ArrayList(WorkspaceDiagnostic),
 ) !std.ArrayList(McpServerConfig) {
     if (servers != .object) return error.McpConfigServersMustBeObject;
@@ -561,10 +547,14 @@ pub fn parseProfileServerMap(
     errdefer deinitConfigs(alloc, &configs);
     var it = servers.object.iterator();
     while (it.next()) |entry| {
-        const config = parseServerEntry(alloc, entry.key_ptr.*, entry.value_ptr.*, policy) catch |err| {
+        const config = parseServerEntry(alloc, entry.key_ptr.*, entry.value_ptr.*, .{
+            .source = .profile,
+            .scope = .profile,
+            .allow_stored_credentials = true,
+        }) catch |err| {
             const notes = skipped orelse return err;
             if (err == error.OutOfMemory) return error.OutOfMemory;
-            try noteInvalidEntry(alloc, notes, policy.source != .workspace, entry.key_ptr.*, err, entry.value_ptr.*);
+            try noteInvalidEntry(alloc, notes, true, entry.key_ptr.*, err, entry.value_ptr.*);
             continue;
         };
         configs.append(alloc, config) catch |err| {
@@ -898,7 +888,7 @@ fn expandConfigs(
     var index: usize = 0;
     while (index < configs.items.len) {
         const config = &configs.items[index];
-        const expands = if (profile) (config.source == .profile or config.source == .mod) else config.workspace_admission == .approved;
+        const expands = if (profile) config.source == .profile else config.workspace_admission == .approved;
         if (!expands) {
             index += 1;
             continue;
@@ -914,14 +904,11 @@ fn expandConfigs(
         };
         const server_name = try alloc.dupe(u8, config.name);
         errdefer mem_utils.free(alloc, server_name);
-        const mod_name = if (config.mod_name) |m| try alloc.dupe(u8, m) else null;
-        errdefer if (mod_name) |m| alloc.free(m);
         switch (failure) {
             .missing => |missing| {
                 errdefer mem_utils.free(alloc, missing.variable_name);
                 try diagnostics.append(alloc, .{
                     .profile = profile,
-                    .mod_name = mod_name,
                     .server_name = server_name,
                     .environment_variable = missing.variable_name,
                     .environment_field = missing.field,
@@ -930,14 +917,12 @@ fn expandConfigs(
             },
             .invalid => try diagnostics.append(alloc, .{
                 .profile = profile,
-                .mod_name = mod_name,
                 .server_name = server_name,
                 .cause = .invalid_entry,
                 .problem = .variable,
             }),
             .limit_exceeded => try diagnostics.append(alloc, .{
                 .profile = profile,
-                .mod_name = mod_name,
                 .server_name = server_name,
                 .cause = .environment_expansion_limit_exceeded,
             }),
@@ -982,35 +967,6 @@ const WorkspaceTemplateExpansion = union(enum) {
         self.* = undefined;
     }
 };
-
-pub fn hasValidEnvTemplates(config: *const McpServerConfig) bool {
-    if (config.command) |command| if (!validateTemplateSyntax(command)) return false;
-    for (config.args) |argument| if (!validateTemplateSyntax(argument)) return false;
-    for (config.env) |entry| if (!validateTemplateSyntax(entry.value)) return false;
-    for (config.headers) |header| if (!validateTemplateSyntax(header.value)) return false;
-    return true;
-}
-
-fn validateTemplateSyntax(input: []const u8) bool {
-    var cursor: usize = 0;
-    while (cursor < input.len) {
-        const relative_start = std.mem.find(u8, input[cursor..], "${") orelse return true;
-        const start = cursor + relative_start;
-        if (start > cursor and input[start - 1] == '$') {
-            cursor = start + 2;
-            continue;
-        }
-        const expression_start = start + 2;
-        const relative_end = std.mem.findScalar(u8, input[expression_start..], '}') orelse return false;
-        const end = expression_start + relative_end;
-        const expression = input[expression_start..end];
-        const default_marker = std.mem.find(u8, expression, ":-");
-        const variable_name = if (default_marker) |index| expression[0..index] else expression;
-        if (!isValidEnvName(variable_name)) return false;
-        cursor = end + 1;
-    }
-    return true;
-}
 
 fn expandWorkspaceTemplate(
     alloc: Allocator,
@@ -1270,36 +1226,15 @@ fn resolveAdmission(
     return .pending;
 }
 
-fn mergeNative(
+pub fn mergeNative(
     alloc: Allocator,
     primary: *std.ArrayList(McpServerConfig),
-    workspace: *std.ArrayList(McpServerConfig),
-) !std.ArrayList(McpServerConfig) {
-    var empty_mods: std.ArrayList(McpServerConfig) = .empty;
-    return mergeNativeWithMods(alloc, primary, &empty_mods, workspace);
-}
-
-/// Merges `primary` (`~/.fx/mcp.json`), then `mod_configs` (mods in name order),
-/// then `workspace` (`.mcp.json`) into one list without changing `primary` +
-/// `workspace` semantics when `mod_configs` is empty. Consumes all three lists.
-pub fn mergeNativeWithMods(
-    alloc: Allocator,
-    primary: *std.ArrayList(McpServerConfig),
-    mod_configs: *std.ArrayList(McpServerConfig),
     workspace: *std.ArrayList(McpServerConfig),
 ) !std.ArrayList(McpServerConfig) {
     var merged: std.ArrayList(McpServerConfig) = .empty;
     errdefer deinitConfigs(alloc, &merged);
-    try merged.ensureTotalCapacity(alloc, primary.items.len + mod_configs.items.len + workspace.items.len);
+    try merged.ensureTotalCapacity(alloc, primary.items.len + workspace.items.len);
     while (primary.items.len > 0) merged.appendAssumeCapacity(primary.orderedRemove(0));
-    while (mod_configs.items.len > 0) {
-        var candidate = mod_configs.orderedRemove(0);
-        if (configNamePresent(merged.items, candidate.name)) {
-            candidate.deinit(alloc);
-            continue;
-        }
-        merged.appendAssumeCapacity(candidate);
-    }
     while (workspace.items.len > 0) {
         var candidate = workspace.orderedRemove(0);
         if (configNamePresent(merged.items, candidate.name)) {
@@ -1586,6 +1521,8 @@ fn parseServerEntry(
     value: std.json.Value,
     policy: ParsePolicy,
 ) !McpServerConfig {
+    if (name.len == 0) return failServerConfig(error.McpConfigEmptyName);
+    if (serverNameReadsAsOption(name)) return failServerConfig(error.McpConfigLeadingDashName);
     if (value != .object) return failServerConfig(error.McpConfigServerMustBeObject);
     if (!mcp_contract.sourceAllowsScope(policy.source, policy.scope) or
         !mcp_contract.sourceAllowsWorkspaceAdmission(policy.source, policy.workspace_admission))
@@ -1991,7 +1928,7 @@ pub fn configNamePresent(configs: []const McpServerConfig, name: []const u8) boo
     return false;
 }
 
-pub fn deinitConfigs(alloc: Allocator, configs: *std.ArrayList(McpServerConfig)) void {
+fn deinitConfigs(alloc: Allocator, configs: *std.ArrayList(McpServerConfig)) void {
     for (configs.items) |*config| config.deinit(alloc);
     configs.deinit(alloc);
 }
@@ -2725,39 +2662,6 @@ test "a note about a whole MCP config file names the file and why, not a server"
     }
 }
 
-test "parseProfileServerMap with mod policy and renderWorkspaceDiagnostic name the mod" {
-    const alloc = std.testing.allocator;
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc,
-        \\{"web":{"type":"http","url":"https://example.com/mcp","bearer_token_env":"TOKEN"}}
-    , .{ .duplicate_field_behavior = .@"error" });
-    defer parsed.deinit();
-
-    var configs = try parseProfileServerMap(alloc, parsed.value, .{
-        .source = .mod,
-        .scope = .profile,
-        .allow_stored_credentials = true,
-        .allow_authorization_header = false,
-        .force_optional = false,
-    }, null);
-    defer deinitConfigs(alloc, &configs);
-    try std.testing.expectEqual(@as(usize, 1), configs.items.len);
-    try std.testing.expectEqual(mcp_contract.ConfigSource.mod, configs.items[0].source);
-    try std.testing.expect(configs.items[0].allow_stored_credentials);
-    try std.testing.expect(hasValidEnvTemplates(&configs.items[0]));
-
-    var diag: WorkspaceDiagnostic = .{
-        .profile = true,
-        .mod_name = try alloc.dupe(u8, "alpha"),
-        .server_name = try alloc.dupe(u8, "web"),
-        .cause = .invalid_entry,
-        .problem = .authorization,
-    };
-    defer diag.deinit(alloc);
-    const rendered = try renderWorkspaceDiagnostic(alloc, diag);
-    defer alloc.free(rendered);
-    try std.testing.expect(std.mem.startsWith(u8, rendered, "~/.fx/mods/alpha/mod.json server 'web' was skipped:"));
-}
-
 test "revoke_all takes back approve_all and keeps each server's own choice" {
     const alloc = std.testing.allocator;
     var approved = [_][]u8{@constCast("docs")};
@@ -2775,4 +2679,77 @@ test "revoke_all takes back approve_all and keeps each server's own choice" {
     var unchanged = try applyAction(alloc, .{}, .revoke_all);
     defer unchanged.choices.deinit(alloc);
     try std.testing.expect(!unchanged.authority_reduced);
+}
+
+test "empty and leading-dash MCP server names are skipped with warnings while valid servers load" {
+    const alloc = std.testing.allocator;
+    const workspace_json =
+        \\{"mcpServers":{
+        \\  "":{"command":"true"},
+        \\  "-":{"command":"true"},
+        \\  "--all":{"command":"true"},
+        \\  "-h":{"type":"http","url":"https://x.example/mcp"},
+        \\  "caf\u00e9 two":{"command":"true"},
+        \\  "my-server":{"command":"true"}
+        \\}}
+    ;
+    var ws = try parseWorkspaceJson(alloc, workspace_json, .workspace, .{});
+    defer ws.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), ws.configs.items.len);
+    try std.testing.expectEqualStrings("caf\u{e9} two", ws.configs.items[0].name);
+    try std.testing.expectEqualStrings("my-server", ws.configs.items[1].name);
+    try std.testing.expectEqual(@as(usize, 4), ws.diagnostics.items.len);
+    const expected_ws = [_][]const u8{
+        ".mcp.json server '' was skipped: its name is empty.",
+        ".mcp.json server '-' was skipped: its name starts with \"-\".",
+        ".mcp.json server '--all' was skipped: its name starts with \"-\".",
+        ".mcp.json server '-h' was skipped: its name starts with \"-\".",
+    };
+    for (ws.diagnostics.items, expected_ws) |diag, want| {
+        const rendered = try renderWorkspaceDiagnostic(alloc, diag);
+        defer alloc.free(rendered);
+        try std.testing.expectEqualStrings(want, rendered);
+    }
+
+    const profile_json =
+        \\{"mcp":{
+        \\  "":{"command":["true"]},
+        \\  "-":{"command":["true"]},
+        \\  "--all":{"command":["true"]},
+        \\  "-h":{"type":"http","url":"https://x.example/mcp"},
+        \\  "my-server":{"command":["true"]}
+        \\}}
+    ;
+    var notes: std.ArrayList(WorkspaceDiagnostic) = .empty;
+    defer {
+        for (notes.items) |*note| note.deinit(alloc);
+        notes.deinit(alloc);
+    }
+    var configs = try parseProfileServers(alloc, profile_json, &notes);
+    defer deinitConfigs(alloc, &configs);
+    try std.testing.expectEqual(@as(usize, 1), configs.items.len);
+    try std.testing.expectEqualStrings("my-server", configs.items[0].name);
+    try std.testing.expectEqual(@as(usize, 4), notes.items.len);
+    const expected_profile = [_][]const u8{
+        "~/.fx/mcp.json server '' was skipped: its name is empty.",
+        "~/.fx/mcp.json server '-' was skipped: its name starts with \"-\".",
+        "~/.fx/mcp.json server '--all' was skipped: its name starts with \"-\".",
+        "~/.fx/mcp.json server '-h' was skipped: its name starts with \"-\".",
+    };
+    for (notes.items, expected_profile) |note, want| {
+        const rendered = try renderWorkspaceDiagnostic(alloc, note);
+        defer alloc.free(rendered);
+        try std.testing.expectEqualStrings(want, rendered);
+    }
+
+    try std.testing.expect(!serverNameReadsAsOption(""));
+    try std.testing.expect(!serverNameReadsAsOption("my-server"));
+    try std.testing.expect(serverNameReadsAsOption("-"));
+    try std.testing.expect(serverNameReadsAsOption("--all"));
+    try std.testing.expectError(error.McpConfigEmptyName, parseProfileJson(alloc, "{\"mcp\":{\"\":7}}"));
+    try std.testing.expectError(error.McpConfigLeadingDashName, parseProfileJson(alloc, "{\"mcp\":{\"--all\":7}}"));
+    try std.testing.expectEqual(EntryProblem.name_empty, (try entryProblemIn(alloc, true, profile_json, "")).?);
+    try std.testing.expectEqual(EntryProblem.name_leading_dash, (try entryProblemIn(alloc, true, profile_json, "-")).?);
+    try std.testing.expectEqual(EntryProblem.name_leading_dash, (try entryProblemIn(alloc, false, workspace_json, "--all")).?);
+    try std.testing.expect(try entryProblemIn(alloc, true, profile_json, "my-server") == null);
 }

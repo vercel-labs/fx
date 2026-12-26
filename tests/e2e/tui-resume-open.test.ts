@@ -17,6 +17,7 @@ import { waitForCondition, waitForPath, withoutEscapes as stripAnsi } from "./fi
 import { readWholeStdoutFrames } from "./render-lab/tape";
 import { largeSessionQuestion, saveLargeSession } from "./large-session";
 import { copyV1Fixture, rootSessionIds } from "./saved-sessions";
+import { parseToolResultJson } from "./tool-result-json";
 import {
   composerContains,
   FAKE_GATEWAY_MODEL,
@@ -29,6 +30,7 @@ import {
   startDynamicFakeGateway,
   startFakeGateway,
   TmuxSession,
+  nonRepeatingText,
   tmuxAvailable,
   tmuxRawPasteFlags,
 } from "./tmux-helpers";
@@ -248,7 +250,7 @@ test.skipIf(!tmuxAvailable())(
       expect(fixture.gateway.requestCount()).toBe(0);
       expect(stripAnsi(typed)).not.toContain("world");
       expect(stripAnsi(typed)).not.toContain("hello");
-      // The person is told its rest was dropped (R3.8).
+      // The person is told its rest was dropped (RULES D9).
       expect(stripAnsi(typed)).toContain("Input that arrived right after the paste was ignored.");
 
       await active.sendKeys("C-u");
@@ -664,7 +666,7 @@ test.skipIf(!tmuxAvailable())(
     await withWaitCardOverOpeningRow(refused, "Open payer's screen", async ({ active, fixture, finalizeRelease }) => {
       await waitForTrace(fixture.tracePath, "agent_switched");
       // Leaving main closes its picker and drops the open, as Ctrl+X does,
-      // and the search typed in it never becomes main's draft (R3.8).
+      // and the search typed in it never becomes main's draft (RULES D9).
       await waitForTrace(fixture.tracePath, "event=picker_open_cancelled reason=picker_closed stage=finalize");
       await waitForTrace(fixture.tracePath, `menu closed and its query cleared reason=agent_switched menu=sessions query_bytes=${NEWER.length}`);
 
@@ -1336,7 +1338,7 @@ function pwdFolder(fixture: TwoFolders): string {
   for (const message of JSON.parse(request.body).prompt as Array<{ content: unknown }>) {
     if (!Array.isArray(message.content)) continue;
     for (const part of message.content as Array<{ type?: string; toolCallId?: string; output?: { value: string } }>) {
-      if (part.type === "tool-result" && part.toolCallId === "pwd_1") return JSON.parse(part.output!.value).output_delta.trim();
+      if (part.type === "tool-result" && part.toolCallId === "pwd_1") return parseToolResultJson(part.output).output_delta.trim();
     }
   }
   throw new Error("the request holds no pwd result");
@@ -1694,7 +1696,7 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
-  "closing the first instance while its launch prompt waits says on the instance that takes over that it was not sent (R3.8)",
+  "closing the first instance while its launch prompt waits says on the instance that takes over that it was not sent (RULES D9)",
   async () => {
     const fixture = await setupTwoFolders();
     const tracePath = join(fixture.root, "trace.log");
@@ -1780,7 +1782,7 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
-  "a launch prompt that meets text typed before fx started is not sent, and a notice says so (R3.8)",
+  "a launch prompt that meets text typed before fx started is not sent, and a notice says so (RULES D9)",
   async () => {
     const fixture = await setupTwoFolders();
     let active: TmuxSession | null = null;
@@ -1891,7 +1893,7 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
-  "a plain launch prompt that waits behind an early picker is printed, not sent, when the restart opens another folder's session (D112, R3.8)",
+  "a plain launch prompt that waits behind an early picker is printed, not sent, when the restart opens another folder's session (D112, RULES D9)",
   async () => {
     const fixture = await setupTwoFolders();
     let active: TmuxSession | null = null;
@@ -2177,13 +2179,13 @@ function shLimitBlockBytes(): number {
 }
 
 test.skipIf(!tmuxAvailable())(
-  "a folder restart that a failed save stops says so, and how to resume the session from its folder, and harms no saved session (R3.8, D112)",
+  "a folder restart that a failed save stops says so, and how to resume the session from its folder, and harms no saved session (RULES D9; D112)",
   async () => {
     // The file-size limit, in bytes on every shell: many times what fx writes
     // before the reply, where each line repeats the workspace path, so a long
     // temp folder still fits. The reply alone is longer, so its save cannot fit.
     const limitBytes = 64 * 1024;
-    const bigReply = `BIG_REPLY_DONE ${"x".repeat(limitBytes)}`;
+    const bigReply = `BIG_REPLY_DONE ${nonRepeatingText(limitBytes)}`;
     const fixture = await setupTwoFolders((body) =>
       body.includes("BIG_REPLY_PLEASE") && !body.includes("AFTER_THE_SKIP") ? fakeGatewayFinalText(bigReply) : undefined,
     );
@@ -2439,7 +2441,10 @@ test.skipIf(!tmuxAvailable())(
       });
       await session.waitForComposer(LARGE_OPEN_TIMEOUT_MS);
       await session.sendText("/resume");
-      await session.waitForPane((pane) => stripAnsi(pane).includes("enter resume"), LARGE_OPEN_TIMEOUT_MS);
+      await session.waitForPane((pane) => {
+        const text = stripAnsi(pane);
+        return text.includes("Sessions 1") && text.includes("enter resume");
+      }, LARGE_OPEN_TIMEOUT_MS);
       await session.sendKeys("Enter");
 
       // The screen shows the newest turns first; fx then writes the loaded

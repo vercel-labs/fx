@@ -30,7 +30,7 @@ import { checkTrace, type TraceRecord, type Verdict } from "./trace";
 
 const SERVICE = "FX_MCP_OAUTH_CREDENTIALS_V3";
 const ACCOUNT_PREFIX = "fx-tla-mcp-lock-";
-/** credentials.zig hold_budget_ms and hold_slack_ms. */
+/** credentials.zig call_budget_ms and hold_slack_ms. */
 const BUDGET = 10_000;
 const SLACK = 2_000;
 /** Scheduling noise allowed around every deadline. */
@@ -67,7 +67,7 @@ function executable(pid: number): string | null {
  * a stopped process cannot exit, so each pid there is still that call.
  * `halts` stops the scene's slowReads loops.
  */
-interface Scene { f: Fixture; account: string; lock: string; t0: number; records: TraceRecord[]; procs: Proc[]; paused: Set<number>; timers: ReturnType<typeof setTimeout>[]; halts: Array<() => void>; seeded?: boolean; cleaned?: boolean }
+interface Scene { f: Fixture; account: string; lock: string; t0: number; records: TraceRecord[]; procs: Proc[]; paused: Set<number>; holders?: ReturnType<typeof Bun.spawn>[]; timers: ReturnType<typeof setTimeout>[]; halts: Array<() => void>; seeded?: boolean; cleaned?: boolean }
 interface Proc { label: string; child: ReturnType<typeof Bun.spawn>; started: number; trace: string; done: Promise<{ code: number; out: string; err: string; ended: number }> }
 
 function scene(name: string): Scene {
@@ -76,7 +76,7 @@ function scene(name: string): Scene {
   mkdirSync(join(f.home, "Library"), { recursive: true });
   symlinkSync(join(homedir(), "Library", "Keychains"), join(f.home, "Library", "Keychains"), "dir");
   const account = `${ACCOUNT_PREFIX}${process.pid}-${randomUUID()}`;
-  const s: Scene = { f, account, lock: join(f.home, ".fx", "mcp-credentials", "credentials-v3.lock"), t0: awakeMs(), records: [], procs: [], paused: new Set(), timers: [], halts: [] };
+  const s: Scene = { f, account, lock: join(f.home, ".fx", "mcp-credentials", "credentials-v3.lock"), t0: awakeMs(), records: [], procs: [], paused: new Set(), holders: [], timers: [], halts: [] };
   openScenes.add(s);
   return s;
 }
@@ -84,7 +84,7 @@ function scene(name: string): Scene {
 /**
  * The scenes that cleanup has not cleaned yet. A test that times out never
  * reaches its `finally`, so afterEach cleans its scene: no Keychain call is
- * left stopped, and no slowReads loop runs on (RULES.md R3.9).
+ * left stopped, and no slowReads loop runs on (RULES.md D7).
  */
 const openScenes = new Set<Scene>();
 function cleanupOpenScenes() {
@@ -408,6 +408,7 @@ const webSaved = (s: Scene) => keychainItem(s, "load").includes('"name":"web"');
 async function holdWithoutStamp(s: Scene, seconds: number) {
   mkdirSync(join(s.f.home, ".fx", "mcp-credentials"), { recursive: true, mode: 0o700 });
   const holder = Bun.spawn(["perl", "-e", 'use Fcntl qw(:flock); open(my $f, ">>", $ARGV[0]) or die; flock($f, LOCK_EX) or die; $| = 1; print "held\\n"; sleep $ARGV[1];', s.lock, String(seconds)], { stdout: "pipe" });
+  (s.holders ??= []).push(holder);
   const { value } = await holder.stdout.getReader().read();
   expect(new TextDecoder().decode(value)).toBe("held\n");
   return holder;
@@ -478,9 +479,10 @@ function cleanup(s: Scene) {
   // catch: a call that SIGKILL cannot reach (ESRCH) has ended already.
   for (const pid of s.paused) try { process.kill(pid, "SIGKILL"); } catch {}
   s.paused.clear();
-  // The empty catch: an fx that has exited already gives ESRCH, and there is
-  // nothing left to continue or end.
+  // The empty catches: an fx or foreign holder that has exited already gives
+  // ESRCH, and there is nothing left to continue or end.
   for (const p of s.procs) try { process.kill(p.child.pid, "SIGCONT"); p.child.kill("SIGKILL"); } catch {}
+  for (const h of s.holders ?? []) try { h.kill("SIGKILL"); } catch {}
   // The empty catch: a scene whose Keychains link was not made, or is gone
   // already, gives ENOENT, and there is nothing to remove.
   try { unlinkSync(join(s.f.home, "Library", "Keychains")); } catch {}

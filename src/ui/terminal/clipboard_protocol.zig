@@ -75,6 +75,37 @@ const ReplyStart = union(enum) {
     mode: ModeSupport,
 };
 
+/// Exact DECRPM (`CSI ? 5522 ; Ps $ y`) status value for mode 5522.
+const ModeReport = enum {
+    unrecognized, // Ps = 0
+    set, // Ps = 1
+    reset, // Ps = 2
+    permanently_set, // Ps = 3
+    permanently_reset, // Ps = 4
+
+    /// True when the report proves DEC mode 5522 is not active (`Ps = 2` reset
+    /// or `Ps = 0` not recognized) so unsolicited OSC 5522 paste events cannot
+    /// be generated after this point (RULES S1).
+    pub fn confirmsDisabled(self: ModeReport) bool {
+        return self == .reset or self == .unrecognized;
+    }
+};
+
+/// Parses the exact `Ps` status of a complete `CSI ? 5522 ; Ps $ y` DECRPM.
+pub fn classifyModeReport(candidate: []const u8) ?ModeReport {
+    if (!std.mem.startsWith(u8, candidate, mode_report_prefix)) return null;
+    const rest = candidate[mode_report_prefix.len..];
+    if (rest.len != 3 or rest[1] != '$' or rest[2] != 'y') return null;
+    return switch (rest[0]) {
+        '0' => .unrecognized,
+        '1' => .set,
+        '2' => .reset,
+        '3' => .permanently_set,
+        '4' => .permanently_reset,
+        else => null,
+    };
+}
+
 /// Classifies terminal input that starts with ESC, as it grows one byte at a
 /// time.
 pub fn classifyReplyStart(candidate: []const u8) ReplyStart {
@@ -438,6 +469,10 @@ pub const Reader = struct {
     owner_deadline_ms: i64 = 0,
     packet_escape: bool = false,
     packet_invalid: bool = false,
+    /// Set when an open OSC 5522 packet is aborted mid-body by an unexpected
+    /// ESC byte (`escape_inside_packet`) so a focused decision/auth surface can
+    /// enter orphan OSC discard for any remaining tail bytes (RULES S1).
+    abandoned_osc: bool = false,
     resync_dropped_bytes: usize = 0,
     outcome: ?Outcome = null,
     text_outcome: ?TextOutcome = null,
@@ -689,6 +724,12 @@ pub const Reader = struct {
         return null;
     }
 
+    pub fn takeAbandonedOsc(self: *Reader) bool {
+        const abandoned = self.abandoned_osc;
+        self.abandoned_osc = false;
+        return abandoned;
+    }
+
     /// Takes one byte of the current packet. BEL or `ESC \` ends it.
     fn feedPacketByte(self: *Reader, alloc: Allocator, byte: u8, now_ms: i64) void {
         self.owner_deadline_ms = io_mod.addMillis(now_ms, packet_idle_timeout_ms);
@@ -701,6 +742,7 @@ pub const Reader = struct {
                     .{byte},
                 );
                 self.packet_invalid = true;
+                self.abandoned_osc = true;
             }
             return self.endPacket(alloc, now_ms);
         }
@@ -942,7 +984,7 @@ pub const Reader = struct {
         }
         if (!self.listing_saw_mime_list) {
             // Nothing confirms the open listing, so its OK was a stray. The new
-            // listing starts from idle and is not dropped with the stray (RULES R3.8).
+            // listing starts from idle and is not dropped with the stray (RULES D9).
             debug_trace.logf("clipboard", "clipboard packet dropped status=OK reason=no_request", .{});
             self.phase = .idle;
             self.startListingFromIdle(alloc, packet, now_ms);
@@ -1062,7 +1104,7 @@ pub const Reader = struct {
         const decoder = @import("../../core/shared/base64_decode.zig").standard;
         const size = decoder.calcSizeForSlice(payload) catch return self.failRequest(alloc, .malformed, now_ms);
         if (size > self.max_payload_bytes - self.payload.items.len) return self.failRequest(alloc, .too_large, now_ms);
-        // Copied text may be a key (`RULES.md` R4.8), so its buffer grows
+        // Copied text may be a key (`RULES.md` S3), so its buffer grows
         // through `secret.Wiping`: each block the growth gives back is wiped.
         var wiping: secret.Wiping = .init(alloc);
         const grow_alloc = switch (self.request_kind) {
@@ -1203,7 +1245,7 @@ pub const Reader = struct {
 
     /// A confirmed busy notice ends when the open listing ends, and it settles
     /// as `.busy`. The listing's own outcome then takes the slot, so it shows
-    /// first and the busy notice follows (`finishPasteEvent`, RULES R3.8).
+    /// first and the busy notice follows (`finishPasteEvent`, RULES D9).
     fn settleConfirmedBusy(self: *Reader, alloc: Allocator) void {
         const confirmed = self.busy_listing == .confirmed;
         self.busy_listing = .none;

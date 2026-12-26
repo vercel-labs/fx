@@ -240,7 +240,7 @@ pub const ConversationToolResult = struct {
     display_output: ?[]const u8 = null,
     /// Never in the piece either: a v2 session saves it as a
     /// `tool_result_view_cap` item right after a truncated `tool_result` whose
-    /// live model view exceeded the 4 KiB saved preview (RULES R3.5).
+    /// live model view exceeded the 4 KiB saved preview (RULES H2).
     view_cap_bytes: ?usize = null,
 
     /// The fields only their own items carry. The piece never holds one, and
@@ -312,6 +312,11 @@ pub const ConversationInterruption = struct {
     cancel_question: types.CancelQuestion = .ask,
     /// Kept as a separate v2 item so older readers can skip it.
     steering_handoff: bool = false,
+    /// Remaining calls of the cancelled step that never ran because the user
+    /// cancelled the turn. The piece never holds them: `commitTurn` writes any
+    /// unlogged ones as `tool_running` items before the piece so forks and
+    /// restarts recover them without changing the piece schema.
+    cancelled_pending_calls: []const types.ToolCall = &.{},
 
     pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !ConversationInterruption {
         const Wire = struct {
@@ -867,6 +872,7 @@ pub fn appendHistoryTurnConversationEvents(
                 .cancelled_wait_subagents = if (entry.cancelled_wait) |wait| wait.waited_for else null,
                 .cancel_question = entry.cancel_question,
                 .steering_handoff = entry.steering_handoff,
+                .cancelled_pending_calls = entry.cancelled_pending_calls,
             } });
         },
         .compacted_summary => return error.ConversationCheckpointRequiresSequence,

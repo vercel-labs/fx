@@ -891,7 +891,7 @@ fn writeMaskedJsonString(
 
 /// Whether an argument's value hides by its key: a credential name fx lists,
 /// such as `authorization` or `cookie`, or a key that fx's one key rule names
-/// with any separator (`text_utils.hasSecretKeyPart`, R1.8), such as
+/// with any separator (`text_utils.hasSecretKeyPart`, RULES A4), such as
 /// `api_token` or `AWS_SECRET_ACCESS_KEY`. Under the key rule a flag or null
 /// holds no secret and the number of a count (`text_utils.isCountKey`)
 /// stays, as `fx ask --json` shows them.

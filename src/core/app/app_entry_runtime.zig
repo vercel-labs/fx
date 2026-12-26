@@ -228,10 +228,6 @@ fn initFailure(deps: RunDeps, launch: *cli_surface.InteractiveLaunch, alloc: All
             writeStderr(deps, "fx: TERM=dumb can't show the interactive session; use fx ask, or run fx in a terminal that supports cursor movement\n");
             return .{ .exit = 1 };
         },
-        error.TerminalTooSmall => {
-            writeStderr(deps, "fx needs at least 5 terminal rows.\n");
-            return .returned;
-        },
         error.TerminalTooLarge => {
             writeStderr(deps, ui_terminal.too_large_message);
             return .returned;
@@ -326,6 +322,15 @@ fn initFailure(deps: RunDeps, launch: *cli_surface.InteractiveLaunch, alloc: All
     }
 }
 
+fn firstFrameCommitted(comptime App: type, app: *const App) bool {
+    if (comptime @hasField(App, "shell")) {
+        if (comptime @hasField(@TypeOf(app.shell), "has_committed_frame")) {
+            return app.shell.has_committed_frame;
+        }
+    }
+    return true;
+}
+
 fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *App, alloc: Allocator, launch: *cli_surface.InteractiveLaunch, auth_mode: credentials.AuthMode, deps: RunDeps) !RunOutcome {
     var resume_requested = launch.requested_resume != null;
     // NO_COLOR keeps the session and removes its colors. Set before
@@ -370,13 +375,17 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         // first work (`app_process_runtime.startWorkerForWork`).
         if (@hasDecl(App, "launchStartupInstances")) app.launchStartupInstances();
         app.startModelCacheWarmup();
-        if (resume_requested and @hasDecl(App, "startPendingResume")) app.startPendingResume(&app.main_agent);
+        if (resume_requested and @hasDecl(App, "startPendingResume") and firstFrameCommitted(App, app)) {
+            app.startPendingResume(&app.main_agent);
+        }
     }
     // A cooperative host paints the resumed session's first frame during the
     // resume (`commitStartupResumeReplayAnchor`), so the resend queued here
     // waits for it, as the native branch's call does.
     if (comptime cooperative) {
-        if (resume_requested and @hasDecl(App, "startPendingResume")) app.startPendingResume(&app.main_agent);
+        if (resume_requested and @hasDecl(App, "startPendingResume") and firstFrameCommitted(App, app)) {
+            app.startPendingResume(&app.main_agent);
+        }
     }
 
     app.run() catch |err| {
@@ -414,6 +423,13 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         reportCrashReport(deps, report);
         return err;
     };
+    if (comptime !cooperative and @hasDecl(App, "hasPendingCloseSignal") and @hasDecl(App, "presentCloseSignalExit")) {
+        if (app.hasPendingCloseSignal()) {
+            app_needs_deinit = false;
+            app.presentCloseSignalExit();
+            return .returned;
+        }
+    }
     var relaunch_request: ?auto_upgrade.RelaunchRequest = if (comptime cooperative)
         null
     else if (comptime @hasDecl(App, "takeUpgradeRelaunchRequest"))
@@ -539,7 +555,7 @@ fn writeLastWords(deps: RunDeps, prompts: app_lifecycle.ExitPrompts) void {
 }
 
 /// Says which prompts the exit dropped, on the resume line's stream and
-/// before it, so none is dropped in silence (R3.8).
+/// before it, so none is dropped in silence (RULES D9).
 fn writeUnsentPrompts(deps: RunDeps, prompts: app_lifecycle.ExitPrompts) void {
     var buffer: [app_lifecycle.exit_prompts_line_max_bytes]u8 = undefined;
     const text = app_lifecycle.unsentPromptsLine(&buffer, prompts) orelse return;
@@ -732,7 +748,7 @@ test "a relaunch keeps only the key pipe's read end across the exec" {
 /// permission mode in use (`FolderRelaunch.restartArgs`). Returns only when
 /// the start failed, after it says how to resume by hand.
 fn relaunchInSessionFolder(comptime App: type, alloc: Allocator, deps: RunDeps, relaunch: *const app_session_runtime.FolderRelaunch) void {
-    // First, so every way the restart can fail prints it too (R3.8).
+    // First, so every way the restart can fail prints it too (RULES D9).
     writeUnsentLaunchPrompt(alloc, deps, relaunch);
     const zio = io_mod.getIo();
     var exe_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -760,7 +776,7 @@ fn relaunchInSessionFolder(comptime App: type, alloc: Allocator, deps: RunDeps, 
 /// The launch's first prompt was for another session than the one the
 /// restart opens, or for none (D112), so the restart does not send it. It
 /// goes to stderr, which stays in the terminal's scrollback, so it is not
-/// lost (R3.8).
+/// lost (RULES D9).
 fn writeUnsentLaunchPrompt(alloc: Allocator, deps: RunDeps, relaunch: *const app_session_runtime.FolderRelaunch) void {
     const prompt = relaunch.unsent_prompt orelse return;
     debug_trace.logf("input", "event=launch_prompt_unsent_on_restart named_session={} prompt_bytes={d}", .{ relaunch.unsent_named_session, prompt.len });
@@ -777,7 +793,7 @@ fn writeUnsentLaunchPrompt(alloc: Allocator, deps: RunDeps, relaunch: *const app
 /// The exit does not run the folder restart the question asked for (D112),
 /// for `reason`, so it says what a failed restart says: the launch prompt it
 /// would not have sent, how to resume the session from its folder, and that
-/// the prompt it would have sent was not sent (R3.8).
+/// the prompt it would have sent was not sent (RULES D9).
 fn writeFolderRelaunchSkipped(alloc: Allocator, deps: RunDeps, relaunch: *const app_session_runtime.FolderRelaunch, reason: anyerror) void {
     writeUnsentLaunchPrompt(alloc, deps, relaunch);
     writeFolderRelaunchFailure(deps, reason, relaunch);
@@ -1783,7 +1799,7 @@ fn folderRestartSkippedText(comptime kind: FolderRestartPrompt, comptime reason:
     };
 }
 
-test "a save failure that stops the folder restart says what became of the launch prompt, and how to resume (R3.8, D112)" {
+test "a save failure that stops the folder restart says what became of the launch prompt, and how to resume (RULES D9; D112)" {
     const alloc = std.testing.allocator;
     inline for (.{ FolderRestartPrompt.prints, FolderRestartPrompt.sends }) |kind| {
         var capture = TestCapture.init(.{ .interactive = .{} });
@@ -1802,7 +1818,7 @@ test "a save failure that stops the folder restart says what became of the launc
     }
 }
 
-test "an update relaunch that goes ahead of a folder restart says first what became of the launch prompt (R3.8, D112)" {
+test "an update relaunch that goes ahead of a folder restart says first what became of the launch prompt (RULES D9; D112)" {
     const alloc = std.testing.allocator;
     inline for (.{ FolderRestartPrompt.prints, FolderRestartPrompt.sends }) |kind| {
         var capture = TestCapture.init(.{ .interactive = .{} });
@@ -1824,7 +1840,7 @@ test "an update relaunch that goes ahead of a folder restart says first what bec
     }
 }
 
-test "an update relaunch with no handoff that goes ahead of a folder restart says first what became of the launch prompt (R3.8, D112)" {
+test "an update relaunch with no handoff that goes ahead of a folder restart says first what became of the launch prompt (RULES D9; D112)" {
     const alloc = std.testing.allocator;
     inline for (.{ FolderRestartPrompt.prints, FolderRestartPrompt.sends }) |kind| {
         var capture = TestCapture.init(.{ .interactive = .{} });
@@ -1879,7 +1895,7 @@ test "a folder restart the exit never takes, because the run failed, is freed wi
     try std.testing.expect(capture.folder_relaunch != null);
 }
 
-test "a folder restart that fails to start prints the launch prompt it would not have sent once (R3.8)" {
+test "a folder restart that fails to start prints the launch prompt it would not have sent once (RULES D9)" {
     const alloc = std.testing.allocator;
     var capture = TestCapture.init(.{ .interactive = .{} });
     defer capture.deinit();
@@ -2317,13 +2333,12 @@ test "app entry reports an error that ends startup in plain words, not its name"
     capture.init_error = error.UnknownHostName;
 
     try std.testing.expectError(error.UnknownHostName, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
-    try std.testing.expectEqualStrings("fx: cannot resolve host\n", capture.stderr.written());
+    try std.testing.expectEqualStrings("fx: cannot resolve host (check network)\n", capture.stderr.written());
 }
 
-test "a launch in a terminal fx cannot draw says what fits and ends as the too-short one does, with no crash report" {
+test "a launch in a terminal fx cannot draw says what fits and ends cleanly, with no crash report" {
     const alloc = std.testing.allocator;
     const cases = [_]struct { err: anyerror, stderr: []const u8 }{
-        .{ .err = error.TerminalTooSmall, .stderr = "fx needs at least 5 terminal rows.\n" },
         .{
             .err = error.TerminalTooLarge,
             .stderr = "fx needs a smaller terminal: at most 262144 cells, rows times columns, and at most 65534 rows or columns.\n",

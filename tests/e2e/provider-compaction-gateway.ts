@@ -34,7 +34,7 @@ export type Family = {
   /** The block key of a part fx sends back, or null for any other part. */
   blockKey: (part: any) => string | null;
   /** A recorded compaction reply whose block carries `key`. */
-  compactionReply: (key: string) => string;
+  compactionReply: (key: string, content?: string) => string;
 };
 
 function frames(sse: string): any[] {
@@ -44,6 +44,7 @@ function frames(sse: string): any[] {
 const anthropicSse = readFileSync(join(FIXTURES, "anthropic-compaction.sse"), "utf8");
 const openaiSse = readFileSync(join(FIXTURES, "openai-compaction.sse"), "utf8");
 const anthropicSignature: string = frames(anthropicSse).find((frame) => frame.type === "text-start")!.providerMetadata.anthropic.signature;
+const anthropicText: string = frames(anthropicSse).find((frame) => frame.type === "text-delta")!.delta;
 const openaiBlock = frames(openaiSse).find((frame) => frame.kind === "openai.compaction")!.providerMetadata.openai;
 
 export const FAMILIES: Record<FamilyName, Family> = {
@@ -52,14 +53,17 @@ export const FAMILIES: Record<FamilyName, Family> = {
     model: "anthropic/claude-fable-5.2",
     signed: (signature) => ({ anthropic: { signature } }),
     blockKey: (part) => (part?.type === "text" && part?.providerOptions?.anthropic?.type === "compaction" ? part.providerOptions.anthropic.signature ?? null : null),
-    compactionReply: (key) => anthropicSse.split(anthropicSignature).join(key),
+    compactionReply: (key, content) => {
+      const signed = anthropicSse.split(anthropicSignature).join(key);
+      return content === undefined ? signed : signed.split(JSON.stringify(anthropicText)).join(JSON.stringify(content));
+    },
   },
   openai: {
     name: "openai",
     model: "openai/gpt-6.1-sol",
     signed: (signature) => ({ openai: { reasoningEncryptedContent: signature } }),
     blockKey: (part) => (part?.type === "custom" && part?.kind === "openai.compaction" ? part.providerOptions?.openai?.itemId ?? null : null),
-    compactionReply: (key) => openaiSse.split(openaiBlock.itemId).join(key).split(openaiBlock.encryptedContent).join(`sealed-${key}`),
+    compactionReply: (key, content) => openaiSse.split(openaiBlock.itemId).join(key).split(JSON.stringify(openaiBlock.encryptedContent)).join(JSON.stringify(content ?? `sealed-${key}`)),
   },
 };
 
@@ -142,10 +146,11 @@ function signedReasoning(family: Family | null, label: string, text: string): ob
 
 /** A reply: a shell call that echoes, or the turn's final answer. `hold`
  * never answers; `overflow` refuses the request for its size; `refused`
- * refuses it with a 400 that fx does not send again; `length` spends its
- * output limit reasoning, with nothing to run or show, and reports
+ * refuses it with a 400 that fx does not send again; `forbidden` refuses it
+ * with a 403, which fx neither sends again nor drops a block for; `length`
+ * spends its output limit reasoning, with nothing to run or show, and reports
  * `inputTokens` as the request's size. */
-export type StepReply = { kind: "tool"; text?: string } | { kind: "read"; path: string } | { kind: "final"; text: string } | { kind: "hold" } | { kind: "overflow" } | { kind: "refused" } | { kind: "refuses_updates" } | { kind: "length"; inputTokens: number };
+export type StepReply = { kind: "tool"; text?: string } | { kind: "read"; path: string } | { kind: "final"; text: string } | { kind: "hold" } | { kind: "overflow" } | { kind: "refused" } | { kind: "forbidden" } | { kind: "refuses_updates" } | { kind: "length"; inputTokens: number };
 
 /** The 400 the AI Gateway returns when the model's own provider fails and
  * a fallback that takes no effort update messages refuses the request. */
@@ -176,7 +181,7 @@ function contextOverflow(): Response {
 }
 
 export type CompactionReply =
-  | { kind: "block" }
+  | { kind: "block"; content?: string }
   | { kind: "status"; status: number }
   | { kind: "no_block" }
   | { kind: "answer" }
@@ -204,6 +209,10 @@ export type Observed = {
   body: Body;
   /** For a compaction answered with a block, its key. */
   block?: string;
+  /** For a request refused for the block it carries, that block's key. */
+  refused?: string;
+  /** For a request served without the block it carries, that block's key. */
+  dropped?: string;
   /** Signatures the reply carried. */
   signatures: string[];
 };
@@ -220,7 +229,43 @@ export type ProviderGatewayOptions = {
    * unset. A test that makes a log as an older fx saved it turns the checks
    * off while it does: replies are still signed and recorded. */
   checksSignatures?: () => boolean;
+  /** Whether a request that carries the block with this key is now served
+   * by a provider that cannot read it, as when AI Gateway falls back from
+   * Anthropic to Bedrock for a model whose on-demand compaction Bedrock does
+   * not offer. Such a request gets `unreadableBlockRefusal(family)`. */
+  refusesBlock?: (key: string) => boolean;
+  /** Whether a request that carries the block with this key is now served
+   * by a provider that removes it and answers anyway, as AI Gateway's
+   * Bedrock fallback does with an `openai.compaction` part. Such a request
+   * gets `removedBlockWarning(family)` in its `stream-start`, then a reply
+   * written without the block, `REPLY WITHOUT ITS BLOCK`. */
+  dropsBlock?: (key: string) => boolean;
 };
+
+/** The warning the AI SDK's Bedrock provider gives when it removes a custom
+ * part it cannot send (vercel/ai#26605), which AI Gateway passes on in the
+ * stream's `stream-start` event. */
+export function removedBlockWarning(family: FamilyName): object {
+  const kind = `${family}.compaction`;
+  return {
+    type: "unsupported",
+    feature: `custom content part '${kind}'`,
+    details: `Amazon Bedrock cannot replay custom content of kind '${kind}'. It was removed from the assistant message.`,
+  };
+}
+
+/** The 400 a provider without on-demand compaction returns for a request
+ * that carries a compaction block: Anthropic's validation error that
+ * `compaction` is not an expected content block type
+ * (platform.claude.com compaction-on-demand, "When no summary comes back",
+ * December 2026), wrapped as AI Gateway wraps a provider's error. */
+export function unreadableBlockRefusal(family: FamilyName): Response {
+  const message = family === "anthropic"
+    ? "messages.0.content.0: Input tag 'compaction' found using 'type' does not match any of the expected tags: 'text', 'image', 'document', 'thinking', 'redacted_thinking', 'tool_use', 'tool_result'"
+    : "Invalid value: 'compaction'. Supported values are: 'message', 'reasoning', 'function_call', 'function_call_output'.";
+  const type = "AI_APICallError";
+  return Response.json({ error: { message, type, param: { error: message, statusCode: 400, name: type, message, isRetryable: false, type } } }, { status: 400 });
+}
 
 export function startProviderGateway(options: ProviderGatewayOptions) {
   const origins = new Map<string, { family: FamilyName; prompt: unknown[]; tools: unknown }>();
@@ -255,6 +300,21 @@ export function startProviderGateway(options: ProviderGatewayOptions) {
     const kind: Observed["kind"] = isCompactionRequest(body) ? "compaction" : isFxSummaryRequest(body) ? "fx_summary" : "agent";
     const request: Observed = { index: observed.length, model, kind, body, signatures: [] };
     observed.push(request);
+    for (const message of body.prompt) {
+      const key = blockKeyOf(message);
+      if (key !== null && options.refusesBlock?.(key)) {
+        request.refused = key;
+        return unreadableBlockRefusal(family.name);
+      }
+      if (key !== null && options.dropsBlock?.(key)) {
+        request.dropped = key;
+        return fakeGatewaySse([
+          { type: "stream-start", warnings: [removedBlockWarning(family.name)] },
+          { type: "text-delta", id: `dropped_${request.index}`, delta: "REPLY WITHOUT ITS BLOCK" },
+          { type: "finish", finishReason: { unified: "stop", raw: "end_turn" }, usage: usage(raw) },
+        ]);
+      }
+    }
     for (const [index, message] of binds && (options.checksSignatures?.() ?? true) ? body.prompt.entries() : []) {
       const key = blockKeyOf(message);
       if (key !== null && blocks.get(key)?.family !== family.name) {
@@ -293,7 +353,7 @@ export function startProviderGateway(options: ProviderGatewayOptions) {
           // instructions that stay in front of it.
           blocks.set(key, { family: family.name, covers: canonical(family, body.prompt).slice(leadingSystem(body.prompt)) });
           request.block = key;
-          return new Response(family.compactionReply(key), { headers: { "content-type": "text/event-stream" } });
+          return new Response(family.compactionReply(key, answer.content), { headers: { "content-type": "text/event-stream" } });
         }
         case "status":
           return new Response(JSON.stringify({ error: { type: "overloaded_error", message: "Overloaded" } }), { status: answer.status, headers: { "content-type": "application/json" } });
@@ -360,6 +420,7 @@ export function startProviderGateway(options: ProviderGatewayOptions) {
     }
     if (answer.kind === "refuses_updates") return updateRefusal(model);
     if (answer.kind === "refused") return reject("The request was refused.");
+    if (answer.kind === "forbidden") return new Response(JSON.stringify({ error: { type: "permission_error", message: "The request was refused." } }), { status: 403, headers: { "content-type": "application/json" } });
     if (answer.kind === "overflow") return contextOverflow();
     if (answer.kind === "length") {
       return fakeGatewaySse([

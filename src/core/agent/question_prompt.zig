@@ -229,7 +229,7 @@ pub const QuestionPrompt = struct {
         self.discard(alloc, "prompt_replaced");
         try self.entries.ensureTotalCapacity(alloc, entries.len);
         // The panel draws these copies, so each is terminal-safe as streamed
-        // text is (R4.6): an asker other than `ask_user_question`, such as
+        // text is (RULES S8): an asker other than `ask_user_question`, such as
         // fx's own daily-limit question with its model name, can hold outside
         // text. A label is also the answer, so the asker gets it as shown.
         for (entries) |incoming| {

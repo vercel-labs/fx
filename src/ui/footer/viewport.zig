@@ -158,6 +158,26 @@ pub const FooterViewport = struct {
         if (self.has_frame) self.externally_invalidated = true;
     }
 
+    /// Shifts all committed footer row coordinates down by `shift` rows
+    /// (clamped to `max_row`) when a provisional relative launch settles onto
+    /// its true physical `owned_top_row`, keeping `geometry`, `cursor.row`
+    /// (used by `native_clear_probe`), and cached row numbers aligned (RULES A4).
+    pub fn shiftRowsDown(self: *FooterViewport, shift: u16, max_row: u16) void {
+        if (shift == 0 or max_row == 0) return;
+        const g = &self.geometry;
+        g.top = @min(max_row, g.top +| shift);
+        g.top_divider = @min(max_row, g.top_divider +| shift);
+        g.input_base = @min(max_row, g.input_base +| shift);
+        if (g.input_first > 0) g.input_first = @min(max_row, g.input_first +| shift);
+        g.bottom_divider = @min(max_row, g.bottom_divider +| shift);
+        g.hint = @min(max_row, g.hint +| shift);
+        if (g.activity_row) |act| g.activity_row = @min(max_row, act +| shift);
+        if (self.cursor.row > 0) self.cursor.row = @min(max_row, self.cursor.row +| shift);
+        for (self.rows.items) |*row| {
+            row.row = @min(max_row, row.row +| shift);
+        }
+    }
+
     pub fn clearExternalInvalidation(self: *FooterViewport) void {
         self.externally_invalidated = false;
     }

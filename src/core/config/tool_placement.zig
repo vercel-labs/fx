@@ -5,7 +5,7 @@
 //! it once at startup, so a conversation's tools never change while it runs.
 //!
 //! `toolbox` and `direct` are the older words for `on_demand` and `always`.
-//! A settings file may keep them forever (RULES.md R3.5); the command line
+//! A settings file may keep them forever (RULES.md H2); the command line
 //! takes them with a warning until the release its caller names.
 const std = @import("std");
 const experiment_build = @import("experiment_build.zig");
@@ -396,7 +396,7 @@ test "the older words toolbox and direct still read as on_demand and always, and
     try std.testing.expectEqual(Override{ .tool = .web_search, .placement = .on_demand, .older = true }, try parseOverride(" web_search = Toolbox "));
     try std.testing.expectEqual(Override{ .tool = .install_skill, .placement = .always, .older = true }, try parseOverride("install_skill=direct"));
 
-    // A settings file may keep the older words forever (RULES.md R3.5).
+    // A settings file may keep the older words forever (RULES.md H2).
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"web_fetch\":\"toolbox\",\"install_skill\":\"DIRECT\"}", .{});
     defer parsed.deinit();
     const overrides = try parseJsonObject(parsed.value);

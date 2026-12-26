@@ -62,7 +62,9 @@ pub const agent_stream_provider = stream_provider.Provider{
     // GPT's from before a switch, and fx's own summary here keeps none of them.
     .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
     .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
+    .image_limits_fn = vercel_model_policy.geminiStudioImageLimits,
     .fixed_efforts_fn = fixedEfforts,
+    .fallback_models = &google_gemini_models.fallback_models,
 };
 
 /// The thinking levels Google's table fixes for `model`
@@ -323,6 +325,8 @@ const HttpFailurePlan = struct {
     daily_limit: bool = false,
     needs_account_change: bool = false,
     message: []u8,
+    /// Every class but `.other` names its own cause.
+    image_refusal: stream_provider.ImageRefusal = .other_cause,
     interactive_message: ?[]u8 = null,
     retry_after_seconds: ?u64,
     resend_waits_ms: ?[]const u32 = null,
@@ -345,6 +349,7 @@ fn resendWaitsForServerError(route: Route, status: std.http.Status) ?[]const u32
 pub fn classifyHttpFailure(
     alloc: Allocator,
     route: Route,
+    model: []const u8,
     status: std.http.Status,
     raw_body: []const u8,
     retry_after_header: ?[]const u8,
@@ -358,7 +363,7 @@ pub fn classifyHttpFailure(
     // The classify cuts the body's message at spaces and can quote a model
     // name from it, so the held key is masked over the whole body first: a
     // cut of a key that holds a space would leave a half no mask finds
-    // (RULES.md R4.8). Every step below reads this copy.
+    // (RULES.md S3). Every step below reads this copy.
     var key_slot: [1][]const u8 = undefined;
     const masked_body = try chat_completions_protocol.maskedForCut(alloc, raw_body, chat_completions_protocol.secretList(&key_slot, credential_secret));
     defer secret.zeroAndFree(alloc, masked_body);
@@ -390,8 +395,8 @@ pub fn classifyHttpFailure(
         },
         .model_unavailable => |unavail| .{
             .kind = .invalid_request,
-            .message = if (unavail.model) |model|
-                try secret.allocPrint(alloc, "Gemini model {s} is unavailable on this route. Switch to a supported Gemini model.", .{model})
+            .message = if (unavail.model) |named|
+                try secret.allocPrint(alloc, "Gemini model {s} is unavailable on this route. Switch to a supported Gemini model.", .{named})
             else
                 try alloc.dupe(u8, "This Gemini model is unavailable on this route. Switch to a supported Gemini model."),
             .retry_after_seconds = parsed_retry_after,
@@ -416,18 +421,36 @@ pub fn classifyHttpFailure(
             .retry_after_seconds = parsed_retry_after,
             .resend_waits_ms = resendWaitsForServerError(route, status),
         },
+        .context_overflow => .{
+            .kind = .invalid_request,
+            .message = try alloc.dupe(u8, gemini_interactions_protocol.context_overflow_message),
+            .retry_after_seconds = parsed_retry_after,
+        },
+        .request_too_large => .{
+            .kind = .request_too_large,
+            .message = try alloc.dupe(u8, "Gemini request is too large."),
+            .retry_after_seconds = parsed_retry_after,
+        },
         .other => |other| blk: {
             const kind = stream_provider.FailureKind.fromHttpStatus(status);
             const message = if (kind == .invalid_request and
                 stream_provider.isContextOverflow(.{ .kind = .invalid_request, .detail = @constCast(body) }))
-                try alloc.dupe(u8, "Gemini request exceeds the context window.")
+                try alloc.dupe(u8, gemini_interactions_protocol.context_overflow_message)
             else
                 try alloc.print("Gemini request failed (HTTP {d}).", .{other.status});
             break :blk .{
                 .kind = kind,
                 .message = message,
+                .image_refusal = other.image,
                 .retry_after_seconds = parsed_retry_after,
             };
+        },
+        // Worded as `gateway_error_format.namesModelNotFound` reads it, so a
+        // waiting chat goes on with the model the person picks.
+        .model_not_found => .{
+            .kind = .provider_error,
+            .message = try alloc.print("The model {s} is not available on this Google account (HTTP {d}).", .{ model, status_code }),
+            .retry_after_seconds = parsed_retry_after,
         },
         .scope_missing,
         .unauthenticated,
@@ -537,7 +560,7 @@ fn extractRedactedRefusalDetail(
     const masked_body = try chat_completions_protocol.maskedForCut(alloc, body, secrets);
     defer secret.zeroAndFree(alloc, masked_body);
     // The bound keeps no start of a key fx does not hold, which only a mask
-    // of the shown text can find, and only whole (R4.8). The cut below adds
+    // of the shown text can find, and only whole (RULES S3). The cut below adds
     // a `...` marker, by which that mask finds a key the cut splits.
     const bounded = masked_body[0..text_utils.secretSafePrefixLen(masked_body, max_refusal_parse_bytes)];
     // The parse decodes escapes, so it and the message it copies out can
@@ -677,7 +700,7 @@ fn streamCompletion(
 
 fn requestDeadlineExpired(request: stream_provider.ModelRequest) bool {
     const deadline = request.deadline orelse return false;
-    const now = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
+    const now = std.Io.Clock.Timestamp.now(io_mod.getIo(), deadline.clock);
     return !std.Io.Clock.Timestamp.compare(now, .lt, deadline);
 }
 
@@ -726,8 +749,9 @@ pub fn streamPrepared(
         }
     }
 
+    const connect_clock: std.Io.Clock = if (request.deadline) |deadline| deadline.clock else .awake;
     var connect_deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{
-        .clock = .awake,
+        .clock = connect_clock,
         .raw = .fromMilliseconds(connect_timeout_ms),
     });
     if (request.deadline) |deadline| {
@@ -756,14 +780,13 @@ pub fn streamPrepared(
     http_request.transfer_encoding = .{ .content_length = payload.len };
     var send_buffer: [send_buffer_bytes]u8 = undefined;
     if (!request.delivery.beginDelivery()) return error.Cancelled;
-    var body_writer = try http_request.sendBodyUnflushed(&send_buffer);
-    try body_writer.writer.writeAll(payload);
-    try body_writer.end();
-    if (http_request.connection) |connection| try connection.flush();
+    gateway_client.sendRequestBody(http_request, payload, &send_buffer) catch |err|
+        return gateway_client.resolveTransportFailure(&watch, http_request, null, err, "request_send_error", request.trace_ctx);
     if (request.cancel_flag.load(.seq_cst)) return error.Cancelled;
 
     if (watch.armHead()) |err| return err;
-    var response = http_request.receiveHead(&.{}) catch |err| return watch.failure(err);
+    var response = http_request.receiveHead(&.{}) catch |err|
+        return gateway_client.resolveTransportFailure(&watch, http_request, null, err, "receive_head_error", request.trace_ctx);
     request.delivery.confirmDelivery();
     if (watch.commitHead()) |err| return err;
 
@@ -786,6 +809,7 @@ pub fn streamPrepared(
         const plan = try classifyHttpFailure(
             alloc,
             route,
+            request.model,
             response.head.status,
             body orelse "",
             retry_after_str,
@@ -821,6 +845,7 @@ pub fn streamPrepared(
                 .interactive_detail = interactive_detail,
                 .retry_after_seconds = plan.retry_after_seconds,
                 .resend_waits_ms = plan.resend_waits_ms,
+                .image_refusal = plan.image_refusal,
                 .ownership = .owned,
             },
         };
@@ -839,7 +864,7 @@ pub fn streamPrepared(
         request.events,
         request.cancel_flag,
         watch.progress(),
-    ) catch |err| return watch.failure(err);
+    ) catch |err| return gateway_client.resolveTransportFailure(&watch, http_request, &response, err, "sse_consume_error", request.trace_ctx);
     return finishConsumedStream(alloc, consumed, watch.finish(), request.credential.secret());
 }
 
@@ -920,6 +945,7 @@ const TestRequestState = struct {
 const TestResponseMode = union(enum) {
     ok_sse: []const u8,
     stalled_sse,
+    truncated_chunked_sse,
     http_error: struct {
         status_line: []const u8,
         retry_after: ?[]const u8 = null,
@@ -1034,6 +1060,13 @@ const TestResponseFixture = struct {
                 try writer.interface.flush();
                 self.reached_stage.store(true, .seq_cst);
                 self.stage_reached_event.set(io_mod.getIo());
+                return;
+            },
+            .truncated_chunked_sse => {
+                try writer.interface.writeAll(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n20\r\ndata: {\"a\":",
+                );
+                try writer.interface.flush();
                 return;
             },
             .stalled_sse => {
@@ -1663,6 +1696,12 @@ test "Google Gemini classifyHttpFailure covers every gemini_errors Classificatio
         },
         .{
             .status = .bad_request,
+            .body = "{\"error\":{\"code\":\"invalid_request\",\"message\":\"The input token count (1200000) exceeds the maximum number of tokens allowed (1048576).\"}}",
+            .kind = .invalid_request,
+            .needle = "exceeds the context window",
+        },
+        .{
+            .status = .bad_request,
             .body = "{\"error\":{\"message\":\"Input exceeds the context window.\"}}",
             .kind = .invalid_request,
             .needle = "exceeds the context window",
@@ -1690,7 +1729,7 @@ test "Google Gemini classifyHttpFailure covers every gemini_errors Classificatio
 
     for (cases) |case| {
         errdefer std.debug.print("failed case: {s} route, {s}, {s}\n", .{ @tagName(case.route), @tagName(case.status), case.body });
-        const plan = try classifyHttpFailure(alloc, case.route, case.status, case.body, case.retry_after, case.secret_value);
+        const plan = try classifyHttpFailure(alloc, case.route, "gemini-4-hydrogen", case.status, case.body, case.retry_after, case.secret_value);
         defer alloc.free(plan.message);
         defer if (plan.interactive_message) |msg| alloc.free(msg);
         try std.testing.expectEqual(case.kind, plan.kind);
@@ -1710,7 +1749,7 @@ test "Google Gemini classifyHttpFailure covers every gemini_errors Classificatio
             try std.testing.expect(plan.interactive_message == null);
         }
     }
-    const plan_not_entitled = try classifyHttpFailure(alloc, .plan, .forbidden, "{\"error\":{\"message\":\"Plan required.\"}}", null, null);
+    const plan_not_entitled = try classifyHttpFailure(alloc, .plan, "gemini-4-hydrogen", .forbidden, "{\"error\":{\"message\":\"Plan required.\"}}", null, null);
     defer alloc.free(plan_not_entitled.message);
     defer if (plan_not_entitled.interactive_message) |msg| alloc.free(msg);
     try std.testing.expect(std.mem.endsWith(u8, plan_not_entitled.message, "Or use a Gemini API key: fx login google --api-key."));
@@ -1873,7 +1912,7 @@ test "a Gemini 429 allowance message shows no piece of a key with a space that i
         "{\"error\":{\"message\":\"You've reached today's limit for \\u0041Iza-hostile kqx-0123456789abcdef\"}}",
     };
     for (bodies) |body| for ([_]Route{ .api_key, .plan }) |route| {
-        const plan = try classifyHttpFailure(alloc, route, .too_many_requests, body, null, key);
+        const plan = try classifyHttpFailure(alloc, route, "gemini-4-hydrogen", .too_many_requests, body, null, key);
         defer secret.zeroAndFree(alloc, plan.message);
         defer if (plan.interactive_message) |text| secret.zeroAndFree(alloc, text);
         try std.testing.expect(plan.daily_limit);
@@ -2202,6 +2241,12 @@ const plan_allowance_429_body =
     \\{"error":{"code":"too_many_requests","message":"You've reached your monthly Google AI Ultra allowance in third-party apps. Switch to a Gemini API key (https://aistudio.google.com/apikey) or wait for it to reset."}}
 ;
 
+test "Google Gemini unwraps truncated chunked SSE to HttpChunkTruncated" {
+    const run = try TestServerRun.start(std.testing.allocator, .truncated_chunked_sse);
+    defer run.deinit();
+    try std.testing.expectError(error.HttpChunkTruncated, run.stream("ya29.plan-access-token", .google_subscription));
+}
+
 test "after the plan's monthly allowance 429, every request fx sends on its own fails with the allowance message and sends nothing" {
     const alloc = std.testing.allocator;
     defer google_plan_pause.clear();
@@ -2283,7 +2328,7 @@ test "the plan's 503 and 504 carry Google's 2 s and 4 s waits, and every other f
     };
     for (cases) |case| {
         errdefer std.debug.print("failed case: route={s} status={d}\n", .{ @tagName(case.route), @backingInt(case.status) });
-        const plan = try classifyHttpFailure(alloc, case.route, case.status, unavailable_body, "30", null);
+        const plan = try classifyHttpFailure(alloc, case.route, "gemini-4-hydrogen", case.status, unavailable_body, "30", null);
         defer alloc.free(plan.message);
         try std.testing.expectEqual(case.waits == null, plan.resend_waits_ms == null);
         try std.testing.expectEqualSlices(u32, case.waits orelse &.{}, plan.resend_waits_ms orelse &.{});
@@ -2309,7 +2354,7 @@ test "a project permission 403 on the plan route says Google is still setting up
     const body =
         \\{"error":{"message":"Caller does not have required permission to use project example-project-123. Grant the caller the roles/serviceusage.serviceUsageConsumer role, or a custom role with the serviceusage.services.use permission, by visiting https://console.developers.google.com/iam-admin/iam?project=example-project-123 and then retry. Propagation of the new permission may take a few minutes.","code":"permission_denied"}}
     ;
-    const plan = try classifyHttpFailure(alloc, .plan, .forbidden, body, null, null);
+    const plan = try classifyHttpFailure(alloc, .plan, "gemini-4-hydrogen", .forbidden, body, null, null);
     defer alloc.free(plan.message);
     defer if (plan.interactive_message) |msg| alloc.free(msg);
     try std.testing.expectEqualStrings("Google is still setting up your plan for fx. Try again in a few minutes.", plan.message);
@@ -2420,7 +2465,7 @@ fn expectThinkingLevel(body: []const u8, want: ?[]const u8) !void {
     try std.testing.expectEqualDeep(want, level);
 }
 
-test "a Gemini API key Fast Talker request keeps the key, sends Hydrogen at low before any catalog answers, and never reaches AI Gateway" {
+test "a Gemini API key Fast Talker request keeps the key, sends Helium at minimal before any catalog answers, and never reaches AI Gateway" {
     const alloc = std.testing.allocator;
     const harness = try talker_route.Harness.start(alloc, std.testing.io, talker_google_route, &.{.{ .events = talker_replies.status }});
     defer harness.stop();
@@ -2437,8 +2482,8 @@ test "a Gemini API key Fast Talker request keeps the key, sends Hydrogen at low 
     try std.testing.expectEqualStrings("gemini-key-1", request.header("x-goog-api-key").?);
     try std.testing.expectEqual(null, request.header("authorization"));
     const body = request.body;
-    try std.testing.expect(std.mem.find(u8, body, "\"model\":\"gemini-4-hydrogen\"") != null);
-    try expectThinkingLevel(body, "low");
+    try std.testing.expect(std.mem.find(u8, body, "\"model\":\"gemini-helium\"") != null);
+    try expectThinkingLevel(body, "minimal");
     // A fresh interaction: nothing stored, no earlier one, one user input.
     try std.testing.expect(std.mem.find(u8, body, "\"store\":false") != null);
     try std.testing.expect(std.mem.find(u8, body, "previous_interaction_id") == null);
@@ -2462,12 +2507,12 @@ test "a Gemini plan Fast Talker request goes to the plan with its token, at the 
     const cases = [_]Case{
         // Flash-Lite takes minimal, so its default is minimal.
         .{ .settings = "{\"google\":{\"model\":\"gemini-3.5-flash-lite\"}}", .model = "gemini-3.5-flash-lite", .level = "minimal" },
-        .{ .settings = "{\"google\":{\"effort\":\"high\"}}", .model = "gemini-4-hydrogen", .level = "high" },
+        .{ .settings = "{\"google\":{\"effort\":\"high\"}}", .model = "gemini-helium", .level = "high" },
         // A fixed minimal would fail on Hydrogen: it gets its lowest level.
-        .{ .settings = "{\"google\":{\"effort\":\"minimal\"}}", .model = "gemini-4-hydrogen", .level = "low" },
+        .{ .settings = "{\"google\":{\"model\":\"gemini-4-hydrogen\",\"effort\":\"minimal\"}}", .model = "gemini-4-hydrogen", .level = "low" },
         .{ .settings = "{\"google\":{\"model\":\"gemini-4-carbon\",\"effort\":\"medium\"}}", .model = "gemini-4-carbon", .level = "medium" },
         // auto names no level, so Google picks the model's own.
-        .{ .settings = "{\"google\":{\"effort\":\"auto\"}}", .model = "gemini-4-hydrogen", .level = null },
+        .{ .settings = "{\"google\":{\"effort\":\"auto\"}}", .model = "gemini-helium", .level = null },
     };
     for (cases, 1..) |case, input| {
         errdefer std.debug.print("failed case: {s}\n", .{case.settings});

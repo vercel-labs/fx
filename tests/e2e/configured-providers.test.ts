@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, connect as netConnect, type AddressInfo, type Socket } from "node:net";
+import { createServer as createTlsServer, type TLSSocket } from "node:tls";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, fxChildEnv, REPO_ROOT, runFx } from "../evals/eval-helpers";
@@ -13,9 +14,10 @@ import { endedLogLines, holdChildAnswerInOrder, rebuildLog, rootSessionIds, save
 import { TmuxSession, processRuns, reviewedActionEvidence, tmuxAvailable, shellQuote } from "./tmux-helpers";
 import { collectFiles, installCommandHelper, ipv6LoopbackAvailable, waitForCondition } from "./fixtures/shared-helpers";
 import { waitForNewTraceReport } from "./trace-report";
-import { solidPng } from "./fixtures/image-encoding";
+import { paddedPng, solidPng } from "./fixtures/image-encoding";
 import { bunSpawnFx } from "./fx-spawn";
 import { pidWrittenTo, processAlive, signalProcess } from "./process-alive";
+import { parseToolResultJson } from "./tool-result-json";
 
 describe("bearer token file", () => {
   function useFile(f: ReturnType<typeof fixture>, token = "first-file-token") {
@@ -620,13 +622,13 @@ describe("configured providers", () => {
       expect(selection.code).toBe(2);
       expect(selection.stdout).toBe("");
       expect(selection.stderr).toBe(
-        'fx provider: unknown provider remte; expected gateway, google, codex, grok, or a name under "providers" in ~/.fx/settings.json' + (process.env.FX_E2E_BUILD_CHANNEL === "dev" ? " or an installed mod" : "") + "\n",
+        'fx provider: unknown provider remte; expected gateway, google, codex, grok, or a name under "providers" in ~/.fx/settings.json\n',
       );
       // fx ask --provider names it the same way.
       const ask = await runFx(["ask", "--provider", "remte", "hi"], { cwd: f.workspace, env: f.env });
       expect(ask.code).toBe(2);
       expect(ask.stderr).toBe(
-        'fx ask: unknown provider remte; expected gateway, google, codex, grok, or a name under "providers" in ~/.fx/settings.json' + (process.env.FX_E2E_BUILD_CHANNEL === "dev" ? " or an installed mod" : "") + "\n",
+        'fx ask: unknown provider remte; expected gateway, google, codex, grok, or a name under "providers" in ~/.fx/settings.json\n',
       );
       expect(readFileSync(f.settingsPath, "utf8")).toBe(before);
       expect(f.requests).toHaveLength(0);
@@ -813,7 +815,7 @@ describe("configured providers", () => {
       if (resumed.code !== 0) throw new Error(resumed.stdout + resumed.stderr);
       const resumedRequests = f.requests.slice(4);
       const resumedResult = resumedRequests.find(request => request.body.messages.at(-1)?.role === "tool")!.body.messages.at(-1).content;
-      if (!JSON.parse(resumedResult).ok) throw new Error(resumedResult);
+      if (!parseToolResultJson(resumedResult).ok) throw new Error(resumedResult);
       expect(resumedRequests).toHaveLength(4);
       // The child keeps the connection it was made with; the parent uses its new one.
       const resumedChild = resumedRequests.filter(request => isChildRequest(request.body));
@@ -856,8 +858,8 @@ describe("configured providers", () => {
         if (result.code !== 0) throw new Error(result.stdout + result.stderr);
         id = JSON.parse(result.stdout).session_id;
         const returned = f.requests.filter(request => request.body.model === "local-model" && request.body.messages.at(-1)?.role === "tool").at(-1)!.body.messages.at(-1).content;
-        if (!JSON.parse(returned).ok) throw new Error(returned);
-        expect(JSON.parse(returned).ok).toBe(true);
+        if (!parseToolResultJson(returned).ok) throw new Error(returned);
+        expect(parseToolResultJson(returned).ok).toBe(true);
       }
       const childRequests = f.requests.filter(request => request.body.model === "child-model");
       // Only the child model's own small context window makes the child compact.
@@ -2025,7 +2027,7 @@ describe("automatic permission review on a custom connection", () => {
   }, 45000);
 
   // The trace's error message is the provider's words with the held key masked
-  // over the whole body before it is decoded and cut (RULES.md R4.8). The key's
+  // over the whole body before it is decoded and cut (RULES.md S3). The key's
   // first byte is a JSON escape, so only the decoded message spells it: once
   // across the 200 bytes a trace keeps of the message, once across the 600 the
   // message is clipped to.
@@ -2175,12 +2177,12 @@ describe("custom connection errors name the setting", () => {
       f.save();
       const result = await runFx(["ask", "--no-save", "hello"], { cwd: f.workspace, env: { ...f.env, FX_PROBE_ORG: undefined, FX_PROBE_TEAM: "" }, timeoutMs: 10000 });
       expect(result.code).toBe(1);
-      expect(result.stderr).toBe("fx: 2 headers can't be sent: X-Org of connection local reads FX_PROBE_ORG, which is not set; X-Team of connection remote reads FX_PROBE_TEAM, which is empty. Set or fix each variable, or remove its header from ~/.fx/settings.json or its mod\n");
+      expect(result.stderr).toBe("fx: 2 headers can't be sent: X-Org of connection local reads FX_PROBE_ORG, which is not set; X-Team of connection remote reads FX_PROBE_TEAM, which is empty. Set or fix each variable, or remove its header from ~/.fx/settings.json\n");
       expect(f.requests).toHaveLength(0);
     } finally { f.close(); }
   }, 15000);
 
-  const changed = "fx ask: This session's custom connection changed in ~/.fx/settings.json or its mod after the session was saved: its protocol, base_url, or auth. Change it back, or start a new session.\n";
+  const changed = "fx ask: This session's custom connection changed in ~/.fx/settings.json after the session was saved: its protocol, base_url, or auth. Change it back, or start a new session.\n";
   test.each([
     ["its protocol", (f: ReturnType<typeof fixture>) => { connection(f).protocol = "anthropic-messages"; }],
     ["its base_url", (f: ReturnType<typeof fixture>) => { connection(f).base_url = connection(f).base_url.replace("127.0.0.1", "localhost"); }],
@@ -2211,7 +2213,7 @@ describe("custom connection errors name the setting", () => {
       f.save();
       const resumed = await runFx(["ask", "--resume", session, "second turn"], { cwd: f.workspace, env: f.env, timeoutMs: 15000 });
       expect(resumed.code).toBe(1);
-      expect(resumed.stderr).toBe("fx ask: This session's custom connection is no longer in ~/.fx/settings.json or an installed mod. Add it back, or start a new session.\n");
+      expect(resumed.stderr).toBe("fx ask: This session's custom connection is no longer in ~/.fx/settings.json. Add it back, or start a new session.\n");
       expect(f.requests).toHaveLength(1);
     } finally { f.close(); }
   }, 30000);
@@ -2313,6 +2315,116 @@ describe("custom connection behind a private CA", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   }, 150000);
+
+  test("unwraps a mid-record TLS truncation to TlsConnectionTruncated and recovers", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fx-tls-truncation-"));
+    const tracePath = join(dir, "trace.log");
+    const sockets = new Set<Socket>();
+    const tlsSockets = new Set<TLSSocket>();
+    let tlsServer: ReturnType<typeof createTlsServer> | undefined;
+    let proxy: ReturnType<typeof createServer> | undefined;
+    const f = fixture();
+    let postAttempts = 0;
+    let cutActiveUpstream = false;
+    try {
+      const pki = makePrivateCa(dir, "IP:127.0.0.1");
+      tlsServer = createTlsServer({ key: pki.key, cert: pki.cert }, (tlsSocket) => {
+        tlsSockets.add(tlsSocket);
+        tlsSocket.on("close", () => tlsSockets.delete(tlsSocket));
+        tlsSocket.on("error", () => {});
+
+        let request = Buffer.alloc(0);
+        let handled = false;
+        tlsSocket.on("data", async (chunk) => {
+          if (handled) return;
+          request = Buffer.concat([request, chunk]);
+          const headerEnd = request.indexOf("\r\n\r\n");
+          if (headerEnd < 0) return;
+          const headers = request.subarray(0, headerEnd).toString("utf8");
+          const lengthMatch = /\r\ncontent-length:\s*(\d+)/i.exec(`\r\n${headers}`);
+          const contentLength = lengthMatch ? Number.parseInt(lengthMatch[1]!, 10) : 0;
+          if (request.length < headerEnd + 4 + contentLength) return;
+          handled = true;
+
+          const requestLine = headers.split("\r\n", 1)[0] ?? "";
+          if (!requestLine.startsWith("POST /v1/chat/completions ")) {
+            tlsSocket.end("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return;
+          }
+          const attempt = ++postAttempts;
+          if (attempt === 1) {
+            cutActiveUpstream = true;
+            tlsSocket.write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n");
+            return;
+          }
+          const body = JSON.parse(request.subarray(headerEnd + 4, headerEnd + 4 + contentLength).toString("utf8"));
+          const sseBody = await completion(body.model, "Recovered after TLS truncation.").text();
+          tlsSocket.end(
+            "HTTP/1.1 200 OK\r\n" +
+              "Content-Type: text/event-stream\r\n" +
+              `Content-Length: ${Buffer.byteLength(sseBody)}\r\n` +
+              "Connection: close\r\n\r\n" +
+              sseBody,
+          );
+        });
+      });
+      await new Promise<void>((resolve, reject) => {
+        tlsServer!.once("error", reject);
+        tlsServer!.listen(0, "127.0.0.1", resolve);
+      });
+      const tlsPort = (tlsServer.address() as AddressInfo).port;
+
+      proxy = createServer((clientSocket) => {
+        const upstream = netConnect(tlsPort, "127.0.0.1");
+        sockets.add(clientSocket);
+        sockets.add(upstream);
+        clientSocket.on("close", () => { sockets.delete(clientSocket); upstream.destroy(); });
+        upstream.on("close", () => { sockets.delete(upstream); clientSocket.end(); });
+        clientSocket.on("error", () => {});
+        upstream.on("error", () => {});
+        clientSocket.on("data", (chunk) => upstream.write(chunk));
+        upstream.on("data", (chunk) => {
+          clientSocket.write(chunk);
+          if (cutActiveUpstream) {
+            cutActiveUpstream = false;
+            // Append a 5-byte TLS record header claiming 32 bytes, then only 4 bytes and FIN.
+            clientSocket.write(Buffer.from([0x17, 0x03, 0x03, 0x00, 0x20, 0xaa, 0xbb, 0xcc, 0xdd]));
+            clientSocket.end();
+            upstream.destroy();
+          }
+        });
+      });
+      await new Promise<void>((resolve, reject) => {
+        proxy!.once("error", reject);
+        proxy!.listen(0, "127.0.0.1", resolve);
+      });
+      const proxyPort = (proxy.address() as AddressInfo).port;
+
+      f.settings.providers.local.base_url = `https://127.0.0.1:${proxyPort}/v1`;
+      f.save();
+      const result = await runFx(["ask", "--json", "--no-save", "say hello"], {
+        cwd: f.workspace,
+        env: { ...f.env, SSL_CERT_FILE: pki.caPath, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "agent,gateway,stream" },
+        timeoutMs: 30_000,
+      });
+      const trace = readFileSync(tracePath, "utf8");
+      if (result.code !== 0) {
+        throw new Error(`code=${result.code}\nstdout:\n${result.stdout}\nstderr:\n${result.stderr}\ntrace:\n${trace}`);
+      }
+      const json = JSON.parse(result.stdout);
+      expect(json.output).toBe("Recovered after TLS truncation.");
+      expect(json.recovery).toEqual({ state: "recovered", attempt: 2, cause: "dropped" });
+      expect(result.stderr).toMatch(/^\[notice\] Secure connection ended early · in 1s \(try 2\)$/m);
+      expect(trace).toContain("err=ReadFailed socket_err=TlsConnectionTruncated");
+    } finally {
+      for (const socket of tlsSockets) socket.destroy();
+      for (const socket of sockets) socket.destroy();
+      if (proxy?.listening) await new Promise<void>((resolve) => proxy!.close(() => resolve()));
+      if (tlsServer?.listening) await new Promise<void>((resolve) => tlsServer!.close(() => resolve()));
+      f.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
 
   test.each([
     ["is missing", (dir: string) => join(dir, "missing.pem")],
@@ -3913,7 +4025,7 @@ describe("a custom connection as a run's choice", () => {
 
   // `--provider local` wins over an inherited FX_PROVIDER, and a `/model`
   // choice since then is the person's own: FX_PROVIDER never moves a session
-  // this launch resumes to its provider (R4.7).
+  // this launch resumes to its provider (RULES H7).
   test.skipIf(!tmuxAvailable())("under FX_PROVIDER=remote, after --provider local and /model, or /provider local, an in-app /resume of a local session sends nothing to remote", async () => {
     const f = fixture();
     let tui: TmuxSession | null = null;
@@ -3941,7 +4053,7 @@ describe("a custom connection as a run's choice", () => {
       await tui.waitForText("local-model", 10000);
       // This launch saved no turn yet, so the picker lists the local session only.
       await tui.sendText("/resume");
-      await tui.waitForPane((pane) => pane.includes("enter resume"), 15000);
+      await tui.waitForPane((pane) => pane.includes("Sessions 1") && pane.includes("enter resume"), 15000);
       await tui.sendKeys("Enter");
       await tui.waitForText("session resumed", 15000);
       await tui.waitForComposer(10000);
@@ -3957,7 +4069,7 @@ describe("a custom connection as a run's choice", () => {
       await tui.sendText("/provider local");
       await tui.waitForText("Switched to local", 10000);
       await tui.sendText("/resume");
-      await tui.waitForPane((pane) => pane.includes("enter resume"), 15000);
+      await tui.waitForPane((pane) => pane.includes("Sessions 1") && pane.includes("enter resume"), 15000);
       await tui.sendKeys("Enter");
       await tui.waitForText("session resumed", 15000);
       await tui.waitForComposer(10000);
@@ -4053,7 +4165,7 @@ describe("a custom connection as a run's choice", () => {
 
   // A new session keeps the settings' provider with no model when the
   // settings name no model for it: never this run's FX_MODEL, and never AI
-  // Gateway (R4.7). A resume then acts as a new run with the same settings.
+  // Gateway (RULES H7). A resume then acts as a new run with the same settings.
   test("FX_MODEL under a settings provider with no saved model leaves a new session on that provider with no model, and a resume takes the model a new run takes for that provider", async () => {
     const f = fixture();
     try {
@@ -4112,5 +4224,127 @@ describe("a custom connection as a run's choice", () => {
       expect(f.requests.filter((request) => request.body?.model === "local-model")).toEqual([]);
       expect(f.requests.filter((request) => request.path.includes("unexpected-gateway"))).toEqual([]);
     } finally { f.close(); }
+  }, 60_000);
+
+  test("fx models ls labels a settings.json connection (settings) and leaves out the active one", async () => {
+    const f = fixture(() => completion("local-model", "unused"));
+    try {
+      const text = await runFx(["models", "ls"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      expect(text.code, text.stdout + text.stderr).toBe(0);
+      expect(text.stdout).toContain("[models] remote (settings): 1 declared\n - remote-model\n");
+      expect(text.stdout).not.toContain("[models] local (");
+      expect(f.requests).toHaveLength(0);
+    } finally { f.close(); }
+  }, 60_000);
+
+  test("openai-chat-completions sends 21 oversized and 101 small attached images without the 20-image cliff or 100-image cap", async () => {
+    const f = fixture((body) => completion(body.model, "ALL_SEEN"));
+    try {
+      const model = "gpt-5";
+      f.settings.providers.local.model_metadata = {
+        [model]: { context_window: 262144, max_output_tokens: 8192, supports_tool_use: true, supports_vision: true },
+      } as typeof f.settings.providers.local.model_metadata;
+      f.settings.models.local = model;
+      f.save();
+      const wideBase = solidPng(3420, 2224);
+      const widePaths = Array.from({ length: 21 }, (_, index) => {
+        const path = join(f.workspace, `wide-${index + 1}.png`);
+        writeFileSync(path, paddedPng(wideBase, index + 1));
+        return path;
+      });
+      const tinyBase = solidPng(64, 64);
+      const tinyPaths = Array.from({ length: 101 }, (_, index) => {
+        const path = join(f.workspace, `tiny-${index + 1}.png`);
+        writeFileSync(path, paddedPng(tinyBase, index + 1));
+        return path;
+      });
+      const imagesIn = (body: { messages: Array<{ content?: unknown }> }) =>
+        body.messages
+          .flatMap((message) => (Array.isArray(message.content) ? message.content : []) as Array<{ type?: string }>)
+          .filter((part) => part.type === "image_url").length;
+
+      const env = { ...f.env, FX_DISABLE_KEYCHAIN: "1", FX_SOUND: "0", FX_AUTO_UPGRADE: "0" };
+      const wide = await runFx(
+        ["ask", "--json", "--no-save", ...widePaths.flatMap((p) => ["--image", p]), "Count these wide images."],
+        { cwd: f.workspace, env, timeoutMs: 30_000 },
+      );
+      expect(wide.code, wide.stdout + wide.stderr).toBe(0);
+
+      const tiny = await runFx(
+        ["ask", "--json", "--no-save", ...tinyPaths.flatMap((p) => ["--image", p]), "Count these small images."],
+        { cwd: f.workspace, env, timeoutMs: 30_000 },
+      );
+      expect(tiny.code, tiny.stdout + tiny.stderr).toBe(0);
+      expect(f.requests).toHaveLength(2);
+      const wideRaw = JSON.stringify(f.requests[0]!.body);
+      const tinyRaw = JSON.stringify(f.requests[1]!.body);
+      expect({
+        model: f.requests[0]!.body.model,
+        wide: imagesIn(f.requests[0]!.body),
+        wideCliffNotice: /(?:2000|3000) per side/.test(wideRaw),
+        tiny: imagesIn(f.requests[1]!.body),
+        tinyNotSent: tinyRaw.includes("not sent"),
+      }).toEqual({
+        model,
+        wide: 21,
+        wideCliffNotice: false,
+        tiny: 101,
+        tinyNotSent: false,
+      });
+    } finally { f.close(); }
+  }, 60_000);
+
+  test("DeepSeek flash sends 21 oversized 2500x2500 images over anthropic-messages and openai-responses", async () => {
+    const model = "deepseek-v4.1-flash";
+    const base = solidPng(2500, 2500);
+    const protocols = [
+      {
+        protocol: "anthropic-messages" as const,
+        fake: messagesFake,
+        countImages: (body: { messages: Array<{ content?: unknown }> }) =>
+          body.messages
+            .flatMap((m) => (Array.isArray(m.content) ? m.content : []) as Array<{ type?: string }>)
+            .filter((p) => p.type === "image").length,
+      },
+      {
+        protocol: "openai-responses" as const,
+        fake: responsesFake,
+        countImages: (body: { input: Array<{ content?: unknown }> }) =>
+          body.input
+            .flatMap((m) => (Array.isArray(m.content) ? m.content : []) as Array<{ type?: string }>)
+            .filter((p) => p.type === "input_image").length,
+      },
+    ];
+    const results: Record<string, { count: number; notSent: boolean }> = {};
+    for (const { protocol, fake, countImages } of protocols) {
+      const f = fixture(undefined, { [fake.path]: (body) => fake.completion(body.model, "ALL_SEEN") });
+      try {
+        f.settings.providers.local.protocol = protocol;
+        f.settings.providers.local.model_metadata = {
+          [model]: { context_window: 200_000, max_output_tokens: 8192, supports_tool_use: true, supports_vision: true },
+        } as typeof f.settings.providers.local.model_metadata;
+        f.settings.models.local = model;
+        f.save();
+        const paths = Array.from({ length: 21 }, (_, index) => {
+          const p = join(f.workspace, `ds-${index + 1}.png`);
+          writeFileSync(p, paddedPng(base, index + 1));
+          return p;
+        });
+        const env = { ...f.env, FX_DISABLE_KEYCHAIN: "1", FX_SOUND: "0", FX_AUTO_UPGRADE: "0" };
+        const res = await runFx(
+          ["ask", "--json", "--no-save", ...paths.flatMap((p) => ["--image", p]), "Count these DeepSeek images."],
+          { cwd: f.workspace, env, timeoutMs: 30_000 },
+        );
+        expect(res.code, `${protocol}: ${res.stdout}${res.stderr}`).toBe(0);
+        const sent = f.requests.filter((r) => r.path === fake.path);
+        expect(sent, protocol).toHaveLength(1);
+        const raw = JSON.stringify(sent[0]!.body);
+        results[protocol] = { count: countImages(sent[0]!.body), notSent: raw.includes("not sent") };
+      } finally { f.close(); }
+    }
+    expect(results).toEqual({
+      "anthropic-messages": { count: 21, notSent: false },
+      "openai-responses": { count: 21, notSent: false },
+    });
   }, 60_000);
 });

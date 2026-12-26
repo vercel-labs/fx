@@ -1691,7 +1691,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
       async () => {
         // The first /close closes the launched instance and owes the notice for its queued prompt. The second closes
         // the last instance and ends fx. Right after the first, fx ends before a frame paints that notice, so the
-        // exit writes it among its last words; once a frame showed it, the exit does not write it again (R3.8).
+        // exit writes it among its last words; once a frame showed it, the exit does not write it again (RULES D9).
         await withHost(holdBOnCommand, { env: { FX_PERMISSION_MODE: "full-access", FX_TEST_STEER_YIELD_GRACE_MS: "600000" }, remainOnExit: true }, async ({ session, workspace }) => {
           await session.sendText("/launch");
           await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
@@ -1735,7 +1735,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
     async () => {
       // On the launched instance, /theme writes its notice into that instance's transcript, which the person is
       // looking at, and /close in the same burst closes the instance before a frame shows it. A session keeps no such
-      // notice, so the exit writes it, once, before the resume line (R3.8).
+      // notice, so the exit writes it, once, before the resume line (RULES D9).
       await withHost(answerByLetter, { remainOnExit: true }, async ({ session }) => {
         await session.sendText("/launch");
         await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
@@ -1768,7 +1768,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
         // The provider refuses alpha's request while main is on screen: the error goes to alpha's own transcript, and
         // a card on main's screen names it. The person never opens alpha's screen, so the exit owes that notice to no
         // one, whether Esc on the card ended alpha's wait or the card stopped alpha, and its last words must not write
-        // it (R8.4). The card holds what the person types, so it goes before `/quit`.
+        // it (RULES REL1). The card holds what the person types, so it goes before `/quit`.
         const marker = "HIDDEN_SUBAGENT_ERROR_5783";
         const respond = (body: string): Response => {
           const texts = userTexts(body);
@@ -1818,7 +1818,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
         // Two subagents: alpha's command ignores SIGTERM, so stopping its commands waits until the stop kills it;
         // beta has a prompt queued behind its own command. The test lets beta's command end once alpha got
         // SIGTERM, which is when the stop waits for alpha. A worker the stop has not reached by then starts beta's
-        // queued prompt (R3.8). Alpha's command would run for 30 s, so it still runs when the command is typed on a
+        // queued prompt (RULES D9). Alpha's command would run for 30 s, so it still runs when the command is typed on a
         // slow runner.
         const markers = mkdtempSync(join(tmpdir(), "fx-host-stop-set-"));
         const alphaStarted = join(markers, "alpha-started");
@@ -1895,7 +1895,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
         // The person steers beta on its own screen while its command runs. When the command ends, beta's next
         // request carries the steer, and the gateway reads it but never answers. The command then stops beta, so the
         // provider may or may not have the steer: the notice names it once with that doubt, and the exit does not
-        // name it again (R3.8).
+        // name it again (RULES D9).
         const markers = mkdtempSync(join(tmpdir(), "fx-host-stranded-steer-"));
         const betaStarted = join(markers, "beta-started");
         const betaRelease = join(markers, "beta-release");
@@ -1975,7 +1975,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
       async () => {
         // Main runs a command that ignores SIGTERM, so the switch waits for main's turn until it kills the command.
         // Beta has a prompt queued behind its own command, which the test ends once main got SIGTERM: beta's turn
-        // then goes on in that wait, and a subagent the switch has not held starts its queued prompt (R3.8). Main's
+        // then goes on in that wait, and a subagent the switch has not held starts its queued prompt (RULES D9). Main's
         // command would run for 30 s, so it still runs when the command is typed on a slow runner. Beta then calls
         // `wait`, which must say the held message starts its next turn and must not hand it over.
         const markers = mkdtempSync(join(tmpdir(), "fx-host-switch-wait-"));
@@ -2074,7 +2074,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
     async () => {
       // The subagent's command ignores SIGTERM, so the close waits for its thread for a while. The instance's own
       // command ends just after /close begins, and its turn would then go on to the queued prompt unless the close
-      // stopped the instance's worker first (R3.8).
+      // stopped the instance's worker first (RULES D9).
       const markers = mkdtempSync(join(tmpdir(), "fx-host-close-race-"));
       const marker = join(markers, "release");
       let instanceWaits = false;
@@ -2170,7 +2170,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
   );
 
   // The exit's last words for an unsaved session whose launched instance holds a queued prompt behind its running
-  // turn. No session log keeps that prompt, so the exit says it was not sent and cannot come back, once (R3.8).
+  // turn. No session log keeps that prompt, so the exit says it was not sent and cannot come back, once (RULES D9).
   const UNSAVED_QUEUED_EXIT_LINE = "1 queued prompt was not sent. It was not saved, so it cannot come back.";
 
   async function withUnsavedQueuedInstance(env: Record<string, string>, run: (host: Host) => Promise<void>): Promise<void> {
@@ -2237,7 +2237,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
       async () => {
         // The exit holds while it gives the terminal back. A signal cuts it there, as a third Ctrl+C sends SIGINT
         // once the terminal is back; with no signal, the closer cuts it at its deadline. The cut writes the line the
-        // exit kept when it began (R3.8).
+        // exit kept when it began (RULES D9).
         const markers = mkdtempSync(join(tmpdir(), "fx-host-exit-cut-"));
         const heldPath = join(markers, "shutdown.held");
         const releasePath = join(markers, "shutdown.release");
@@ -3319,7 +3319,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         let printed = "";
         await withHost(answerByLetter, { instances: 3, remainOnExit: true, reuse: { home, workspace } }, async ({ session }) => {
           await session.sendText("HOST_A only");
-          await session.waitForText("HOST_ANSWER_A", 30_000);
+          await session.waitForReplyAndTurnEnd("HOST_ANSWER_A", 30_000);
           await session.waitForComposer(15_000);
           await Bun.sleep(500);
           // Only fx 1 saved a session, so there is no group to record.

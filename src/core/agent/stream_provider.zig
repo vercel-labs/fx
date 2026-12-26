@@ -4,6 +4,7 @@ const observation = @import("runtime/observation.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const image_attachments = @import("../images/image_attachments.zig");
+const image_data = @import("../images/image_data.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
@@ -30,10 +31,22 @@ pub const ToolStartCallback = *const fn (
     label_value: ?[]const u8,
     arguments_json: ?[]const u8,
 ) void;
+/// `ToolStartCallback` carrying `early_request` and wire `provider_executed` provenance atomically.
+pub const StreamToolStartCallback = *const fn (
+    ctx: *anyopaque,
+    tool_id: []const u8,
+    tool_name: []const u8,
+    label_value: ?[]const u8,
+    arguments_json: ?[]const u8,
+    early_request: bool,
+    provider_executed: ?bool,
+) void;
 /// A provider-run call with its final result, borrowed for the call only.
 pub const ProviderToolResultCallback = *const fn (ctx: *anyopaque, call: types.ToolCall) void;
 
 pub const Event = union(enum) {
+    /// A piece of the reply's text. An empty one says that a text part starts,
+    /// where the provider marks it.
     content_delta: []const u8,
     reasoning_delta: []const u8,
     tool_started: struct {
@@ -46,6 +59,8 @@ pub const Event = union(enum) {
         /// separate wire start event (standalone AI Gateway `tool-call` or
         /// Chat Completions tool deltas).
         early_request: bool = false,
+        /// Wire-reported provider execution flag, or null when omitted by the adapter (`RULES.md` D5).
+        provider_executed: ?bool = null,
     },
     tool_input_delta: []const u8,
     /// The arguments a streamed tool call has so far, by its id, so a row
@@ -115,12 +130,39 @@ pub const EventSink = struct {
         fromContext(context).emit(.{ .tool_started = .{ .id = id, .name = name, .label = label, .arguments_json = arguments_json, .early_request = true } });
     }
 
+    pub fn onStreamToolStart(
+        context: *anyopaque,
+        id: []const u8,
+        name: []const u8,
+        label: ?[]const u8,
+        arguments_json: ?[]const u8,
+        early_request: bool,
+        provider_executed: ?bool,
+    ) void {
+        fromContext(context).emit(.{ .tool_started = .{ .id = id, .name = name, .label = label, .arguments_json = arguments_json, .early_request = early_request, .provider_executed = provider_executed } });
+    }
+
     pub fn onProviderToolResult(context: *anyopaque, call: types.ToolCall) void {
         fromContext(context).emit(.{ .provider_tool_result = call });
     }
 
+    pub fn onProviderToolStart(context: *anyopaque, name: []const u8) void {
+        fromContext(context).emit(.{ .tool_started = .{ .id = "", .name = name, .provider_executed = true } });
+    }
+
     fn fromContext(context: *anyopaque) *EventSink {
         return @ptrCast(@alignCast(context));
+    }
+};
+
+pub const TransportStage = enum(u8) { connecting, sending, waiting_for_reply };
+
+pub const StageSink = struct {
+    context: *anyopaque,
+    emit_fn: *const fn (context: *anyopaque, stage: TransportStage) void,
+
+    pub fn emit(self: StageSink, stage: TransportStage) void {
+        self.emit_fn(self.context, stage);
     }
 };
 
@@ -245,11 +287,99 @@ pub const AttemptEvidence = struct {
     /// told that the network is down. Borrowed until the attempt's failure is
     /// handled.
     unreachable_text: ?[]const u8 = null,
-    /// A request that a stop ended after its reply's finish, with the price
-    /// that reply confirmed, so fx can still record it. Only AI Gateway's
-    /// native transport sets it; the host transport returns such a reply.
+    /// Confirmed price receipt kept when a stop ended the reply after finish.
+    /// Only AI Gateway's native transport sets it; the host transport returns such a reply.
     stopped_receipt: ?session_usage.Receipt = null,
+    /// SHA-256 fingerprint of the cut stream when `GatewayStreamRepetition`
+    /// fires, used to relax the third identical retry to 64 KiB.
+    repetition_fingerprint: ?[32]u8 = null,
+    host_buf: [255]u8 = undefined,
+    host_len: u8 = 0,
+    dns_error_buf: [24]u8 = undefined,
+    dns_error_len: u8 = 0,
+    so_error_buf: [24]u8 = undefined,
+    so_error_len: u8 = 0,
+    x_vercel_id_buf: [64]u8 = undefined,
+    x_vercel_id_len: u8 = 0,
+    request_bytes: u32 = 0,
+
+    fn copyInline(buf: []u8, value: []const u8) u8 {
+        const len = @min(value.len, buf.len);
+        @memcpy(buf[0..len], value[0..len]);
+        return @intCast(len);
+    }
+
+    pub fn setHost(self: *AttemptEvidence, value: []const u8) void {
+        const safe = if (text_utils.textHoldsDelimitedKey(value)) "[redacted]" else value;
+        self.host_len = copyInline(&self.host_buf, safe);
+    }
+
+    pub fn host(self: *const AttemptEvidence) []const u8 {
+        return self.host_buf[0..self.host_len];
+    }
+
+    pub fn setDnsError(self: *AttemptEvidence, value: []const u8) void {
+        self.dns_error_len = copyInline(&self.dns_error_buf, value);
+    }
+
+    pub fn dnsError(self: *const AttemptEvidence) []const u8 {
+        return self.dns_error_buf[0..self.dns_error_len];
+    }
+
+    pub fn setSoError(self: *AttemptEvidence, value: []const u8) void {
+        self.so_error_len = copyInline(&self.so_error_buf, value);
+    }
+
+    pub fn soError(self: *const AttemptEvidence) []const u8 {
+        return self.so_error_buf[0..self.so_error_len];
+    }
+
+    pub fn setXVercelId(self: *AttemptEvidence, value: []const u8) void {
+        self.x_vercel_id_len = @intCast(text_utils.sanitizeHeaderForTrace(&self.x_vercel_id_buf, value).len);
+    }
+
+    pub fn xVercelId(self: *const AttemptEvidence) []const u8 {
+        return self.x_vercel_id_buf[0..self.x_vercel_id_len];
+    }
 };
+
+test "AttemptEvidence stores inline fields with truncation and copies by value" {
+    var ev: AttemptEvidence = .{};
+    try std.testing.expectEqualStrings("", ev.host());
+    try std.testing.expectEqualStrings("", ev.dnsError());
+    try std.testing.expectEqualStrings("", ev.soError());
+    try std.testing.expectEqualStrings("", ev.xVercelId());
+
+    ev.setHost("ai-gateway.vercel.sh");
+    ev.setDnsError("EAI_NONAME");
+    ev.setSoError("ECONNRESET");
+    ev.setXVercelId("sfo1::abc-123");
+    ev.request_bytes = 4096;
+
+    const copy = ev;
+    ev.setHost("changed.example");
+    try std.testing.expectEqualStrings("ai-gateway.vercel.sh", copy.host());
+    try std.testing.expectEqualStrings("EAI_NONAME", copy.dnsError());
+    try std.testing.expectEqualStrings("ECONNRESET", copy.soError());
+    try std.testing.expectEqualStrings("sfo1::abc-123", copy.xVercelId());
+    try std.testing.expectEqual(@as(u32, 4096), copy.request_bytes);
+
+    const long_id: [80]u8 = @splat('x');
+    ev.setXVercelId(&long_id);
+    try std.testing.expectEqual(@as(usize, 64), ev.xVercelId().len);
+
+    const Capture = struct {
+        last: ?TransportStage = null,
+        fn emit(raw: *anyopaque, stage: TransportStage) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.last = stage;
+        }
+    };
+    var cap: Capture = .{};
+    const sink: StageSink = .{ .context = &cap, .emit_fn = Capture.emit };
+    sink.emit(.waiting_for_reply);
+    try std.testing.expectEqual(@as(?TransportStage, .waiting_for_reply), cap.last);
+}
 
 /// The words that name the connection, the bound, and the setting to raise,
 /// written to `buf`: the retry status shows them, and the failure text
@@ -676,9 +806,13 @@ pub const ModelRequest = struct {
     delivery: *DeliveryCertainty,
     attempt_evidence: *AttemptEvidence,
     events: EventSink,
+    stage: ?StageSink = null,
     admission: Admission = .{},
     cancel_flag: *std.atomic.Value(bool),
     provider_attempt_owner: ProviderAttemptOwner = .transport,
+    /// When true, raise the gateway repetition cut threshold from 8 KiB to
+    /// 64 KiB for this single attempt after two identical repetition cuts.
+    relaxed_repetition_limit: bool = false,
 
     pub fn data(self: ModelRequest) RequestData {
         return .{
@@ -754,8 +888,22 @@ pub const Completed = struct {
     ownership: ResultOwnership = .borrowed,
 };
 
+/// What a refusal says about the images of its request, as the provider's
+/// adapter reads it.
+pub const ImageRefusal = enum {
+    /// The adapter does not read it.
+    not_judged,
+    /// The provider refused an image or its type.
+    named,
+    /// The provider named another cause, such as a safety block.
+    other_cause,
+    /// The refusal names no cause fx knows, or an image and another cause.
+    unclear,
+};
+
 pub const Failure = struct {
     kind: FailureKind,
+    image_refusal: ImageRefusal = .not_judged,
     daily_limit: bool = false,
     /// No request on this credential can work until the person changes the
     /// account or credential, as `detail` says, such as a plan the account
@@ -884,6 +1032,27 @@ test "a context overflow is recognized in each family's words, and nothing else 
     try std.testing.expect(!isContextOverflow(.{ .kind = .rate_limited, .detail = @constCast("context_length_exceeded") }));
 }
 
+test "a reply whose provider removed the compaction block comes back as a refusal of it, with the provider's words" {
+    const alloc = std.testing.allocator;
+    const words = "provider_error: Amazon Bedrock cannot replay custom content of kind 'openai.compaction'.";
+    const removed: Result = .{ .completed = .{
+        .completion = .{ .finish_reason = .provider_error, .provider_failure_cause = .removed_compaction_block, .provider_failure_detail = try alloc.dupe(u8, words) },
+        .ownership = .owned,
+    } };
+    var refusal = removed.removedBlockAsRefusal(alloc);
+    defer refusal.deinit(alloc);
+    try std.testing.expectEqual(FailureKind.invalid_request, refusal.failed.kind);
+    try std.testing.expectEqualStrings(words, refusal.failed.detail.?);
+
+    // Any other reply, failed or not, stays as it is.
+    const served: Result = .{ .completed = .{ .completion = .{ .content = "ok", .finish_reason = .stop } } };
+    try std.testing.expectEqualStrings("ok", served.removedBlockAsRefusal(alloc).completed.completion.content.?);
+    const timed_out: Result = .{ .completed = .{ .completion = .{ .finish_reason = .provider_error, .provider_failure_cause = .gateway_stream_timeout } } };
+    try std.testing.expectEqual(types.ProviderFailureCause.gateway_stream_timeout, timed_out.removedBlockAsRefusal(alloc).completed.completion.provider_failure_cause.?);
+    const refused: Result = .{ .failed = .{ .kind = .forbidden } };
+    try std.testing.expectEqual(FailureKind.forbidden, refused.removedBlockAsRefusal(alloc).failed.kind);
+}
+
 pub const Result = union(enum) {
     completed: Completed,
     failed: Failure,
@@ -920,6 +1089,27 @@ pub const Result = union(enum) {
                 dst.tool_calls = try types.dupeToolCallSlice(alloc, src.tool_calls);
                 return copy;
             },
+        }
+    }
+
+    /// A reply whose provider removed the request's compaction block, which
+    /// it cannot send (`types.ProviderFailureCause.removed_compaction_block`),
+    /// as the refusal of that block it stands for: an `invalid_request` with
+    /// the provider's words, which the turn answers by dropping the block
+    /// (`compactor.Request.drop_block`). Any other result comes back as it
+    /// is. Takes `self`, which must be owned when it changes.
+    pub fn removedBlockAsRefusal(self: Result, alloc: Allocator) Result {
+        var result = self;
+        switch (result) {
+            .completed => |*completed| {
+                if (completed.completion.provider_failure_cause != .removed_compaction_block) return result;
+                std.debug.assert(completed.ownership == .owned);
+                const detail = completed.completion.provider_failure_detail;
+                completed.completion.provider_failure_detail = null;
+                result.deinit(alloc);
+                return .{ .failed = .{ .kind = .invalid_request, .detail = if (detail) |text| @constCast(text) else null, .ownership = .owned } };
+            },
+            .failed => return result,
         }
     }
 
@@ -1113,9 +1303,16 @@ pub const Provider = struct {
     /// The largest request body this provider's transport can carry, when it
     /// has its own limit below any provider's.
     max_request_bytes: ?usize = null,
+    /// Models to name when the account cannot use the request's model, best
+    /// first. Static data; empty names none.
+    fallback_models: []const []const u8 = &.{},
     /// Whose own on-demand compaction writes `model`'s compaction block
-    /// through this provider; null when none does.
+    /// through this provider; null when none does. The only answer to
+    /// whether a compaction asks the provider for its block: callers ask
+    /// `providerCompaction` and never check the provider id themselves. Only
+    /// the AI Gateway stream sets it (`vercel_model_policy.providerCompaction`).
     provider_compaction_fn: ?*const fn (model: []const u8) ?model_capabilities.ProviderCompaction = null,
+    keeps_turns_after_block_fn: ?*const fn (model: []const u8) bool = null,
     /// A reply `model` wrote keeps its reasoning only after the exact
     /// messages it was written after, for any model whose replies a session
     /// on this provider may hold. A provider that also sets
@@ -1131,6 +1328,9 @@ pub const Provider = struct {
     /// OpenAI or Anthropic made `model`, in any form this provider names it
     /// (`vercel_model_policy.fromOpenAIOrAnthropic`).
     from_openai_or_anthropic_fn: ?*const fn (model: []const u8) bool = null,
+    /// Per-provider image count and dimension limits for `model`. Context-free
+    /// so wrappers that replace `context` (such as `WebModelStream`) preserve it.
+    image_limits_fn: ?*const fn (model: []const u8) image_data.ImageLimits = null,
     /// The only effort levels this provider sends for `model`, known without
     /// a model catalog, in the provider's order; none for a model that takes
     /// none. Google's adapter fixes them in its code, and a custom
@@ -1150,6 +1350,11 @@ pub const Provider = struct {
         return made(model);
     }
 
+    pub fn imageLimits(self: Provider, model: []const u8) image_data.ImageLimits {
+        const lookup = self.image_limits_fn orelse return .conservative;
+        return lookup(model);
+    }
+
     pub fn effortUpdates(self: Provider, model: []const u8) bool {
         const takes = self.effort_updates_fn orelse return false;
         return takes(model);
@@ -1158,6 +1363,12 @@ pub const Provider = struct {
     pub fn providerCompaction(self: Provider, model: []const u8) ?model_capabilities.ProviderCompaction {
         const find = self.provider_compaction_fn orelse return null;
         return find(model);
+    }
+
+    /// Whether turns stay unchanged after `model`'s own compaction block.
+    pub fn keepsTurnsAfterBlock(self: Provider, model: []const u8) bool {
+        const keeps = self.keeps_turns_after_block_fn orelse return true;
+        return keeps(model);
     }
 
     /// A reply `model` wrote keeps its reasoning only after the exact
@@ -1572,4 +1783,25 @@ test "a provider says which models OpenAI or Anthropic made, and one that does n
     try std.testing.expect(!said.fromOpenAIOrAnthropic("google/gemini-3-flash"));
     const silent: Provider = .{ .stream_fn = Policy.stream };
     try std.testing.expect(!silent.fromOpenAIOrAnthropic("anthropic/claude-sonnet-4.5"));
+}
+
+test "imageLimits defaults to conservative and survives context and transport-bound wrapping" {
+    const Policy = struct {
+        fn stream(_: ?*anyopaque, _: Allocator, _: ModelRequest) anyerror!Result {
+            return error.UnexpectedRequest;
+        }
+        fn limits(_: []const u8) image_data.ImageLimits {
+            return .{ .max_images = 1500, .cliff = null };
+        }
+    };
+    const silent: Provider = .{ .stream_fn = Policy.stream };
+    try std.testing.expectEqual(image_data.ImageLimits.conservative, silent.imageLimits("openai/gpt-5"));
+    var inner_ctx: u8 = 0;
+    var wrapper_ctx: u8 = 1;
+    const inner: Provider = .{ .context = &inner_ctx, .stream_fn = Policy.stream, .image_limits_fn = Policy.limits };
+    var wrapped = inner;
+    wrapped.context = &wrapper_ctx; // mirrors WebModelStream.provider
+    wrapped.max_request_bytes = 4 * 1024 * 1024; // mirrors napi bridgeBound
+    try std.testing.expectEqual(@as(usize, 1500), wrapped.imageLimits("openai/gpt-5").max_images);
+    try std.testing.expect(wrapped.imageLimits("openai/gpt-5").cliff == null);
 }

@@ -56,7 +56,15 @@ from scripts.pgso.qualify import percentile
 from scripts import zig_verbose
 from scripts.zig_imports import display
 from scripts.pgso.repository_copy import repository_copy
-from scripts.pgso.runner import cancellation_guard, emit_progress, error_with_notes, hermetic_environment, run_checked
+from scripts.pgso.runner import (
+    LARGE_OUTPUT_CHARS,
+    PipelineCancelled,
+    cancellation_guard,
+    emit_progress,
+    error_with_notes,
+    hermetic_environment,
+    run_checked,
+)
 from scripts.pgso.toolchain import llvm_profile_runtime, require_llvm_version
 
 
@@ -316,6 +324,14 @@ def exported_symbols(nm_output: str) -> list[str]:
     return sorted(line.split()[-1] for line in nm_output.splitlines() if line.strip())
 
 
+# Matches sdk/tests/test-package-size.mjs: an addon built with frame pointers
+# sets up thousands of frame records, while one compiled without them sets up
+# only a few hundred. Checking this floor instead of the control's exact count
+# lets ICF, function merging, and outlining remove duplicate functions without
+# rejecting a valid candidate.
+MIN_FRAME_RECORDS = 1000
+
+
 def candidate_problems(control: Mapping[str, object], candidate: Mapping[str, object]) -> list[str]:
     """What makes the candidate unlike the control in a way the host can see."""
     problems = []
@@ -324,8 +340,12 @@ def candidate_problems(control: Mapping[str, object], candidate: Mapping[str, ob
     for key in ("profile_sections", "unwind_sections"):
         if candidate[key]:
             problems.append(f"candidate has {key}: {candidate[key]}")
-    if candidate["frame_records"] < control["frame_records"]:
-        problems.append(f"candidate sets up {candidate['frame_records']} frame records, the control {control['frame_records']}")
+    frames = candidate["frame_records"]
+    if not isinstance(frames, int) or isinstance(frames, bool) or frames < MIN_FRAME_RECORDS:
+        problems.append(
+            f"candidate sets up {frames} frame records, minimum is {MIN_FRAME_RECORDS} "
+            f"(control {control['frame_records']})"
+        )
     return problems
 
 
@@ -562,8 +582,17 @@ def apply_profile(tools: Tools, paths: AddonPaths, profile: pathlib.Path) -> tup
     used = paths.root / "profile-use.bc"
     result = run_checked(
         tuple(map(str, (tools.llvm("opt"), *USE_FLAGS, f"-profile-file={profile}", paths.bitcode, "-o", used))),
-        cwd=REPO_ROOT, env=os.environ.copy(), timeout_s=LLVM_STEP_TIMEOUT_S, log_path=paths.logs / "profile-use.json",
+        cwd=REPO_ROOT,
+        env=os.environ.copy(),
+        timeout_s=LLVM_STEP_TIMEOUT_S,
+        log_path=paths.logs / "profile-use.json",
+        max_capture_chars=LARGE_OUTPUT_CHARS,
     )
+    if getattr(result, "stderr_truncated", False):
+        raise PgsoError(
+            f"addon profile use stderr exceeded the {LARGE_OUTPUT_CHARS} character capture limit "
+            f"({result.stderr_total_chars} characters)"
+        )
     mismatched = hash_mismatches(result.stderr)
     unexplained = [line for line in result.stderr.splitlines() if line.strip() and "hash mismatch" not in line]
     if unexplained:
@@ -821,7 +850,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         with cancellation_guard():
             return _run_command(arguments)
-    except (PgsoError, OSError) as error:
+    except (PgsoError, PipelineCancelled, OSError) as error:
         # An OSError that no step turned into a PgsoError, such as a path a
         # caller gave in a folder fx cannot search, ends the run the same
         # way: one escaped line on stderr, not a traceback.

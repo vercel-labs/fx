@@ -1,4 +1,5 @@
 const std = @import("std");
+const file_links = @import("../../file_links/file_links.zig");
 const builtin = @import("builtin");
 const display_width = @import("../../shared/display_width.zig");
 const Allocator = std.mem.Allocator;
@@ -107,6 +108,7 @@ const LinkAround = struct {
 };
 
 const InlineOptions = struct {
+    file_targets: ?*const file_links.Targets = null,
     suppress_bold: bool = false,
     /// The attributes the line is drawn in, such as a heading level's bold
     /// and underline. A close of a code span, a link, or a footnote marker
@@ -150,7 +152,9 @@ fn renderInline(
     if (scan.rule_fired or end_closes.items.len > 0 or finalRunLeftLiteral(tokens.items, scan.end)) options.mode.noteFired();
 
     const matched: Matched = .{ .matches = matches.items, .end_closes = end_closes.items, .end = scan.end };
-    try emitTokens(alloc, text, tokens.items, matched, out, options, .{ 0, 0, 0 }, link_id);
+    var drawing = options;
+    if (footnotes) |context| drawing.file_targets = context.file_links;
+    try emitTokens(alloc, text, tokens.items, matched, out, drawing, .{ 0, 0, 0 }, link_id);
 }
 
 const label_scratch_bytes = 4096;
@@ -333,16 +337,28 @@ fn tokenize(
             if (mode.isOpenEnd()) {
                 // An unpartnered run opens a code span that runs to the end
                 // of the text. In a table cell, a shorter run that ends the
-                // text may still grow into its closer, so it shows nothing
-                // yet: a cell that got narrower could bring back a layout
-                // the table had left (`expectOpenCellNeverNarrows`).
+                // text may still grow into its closer, and once it closes
+                // `codeSpanAt` strips one leading and one trailing space when
+                // the content is not all spaces. Hide both while open so a
+                // cell never gets narrower and brings back a layout the table
+                // had left (`expectOpenCellNeverNarrows`).
+                var content_start = i + run;
                 var content_end = limit;
                 if (table_cell) {
-                    while (content_end > i + run and text[content_end - 1] == '`') content_end -= 1;
+                    while (content_end > content_start and text[content_end - 1] == '`') content_end -= 1;
                     if (limit - content_end >= run) content_end = limit;
+                    const tentative = text[content_start..content_end];
+                    if (tentative.len >= 1 and tentative[0] == ' ' and
+                        std.mem.trim(u8, tentative, " ").len > 0)
+                    {
+                        content_start += 1;
+                        if (tentative.len >= 2 and tentative[tentative.len - 1] == ' ') {
+                            content_end -= 1;
+                        }
+                    }
                 }
                 try flushLiteral(alloc, text, tokens, literal_start, i);
-                try tokens.append(alloc, .{ .code = text[i + run .. content_end] });
+                try tokens.append(alloc, .{ .code = text[content_start..content_end] });
                 literal_start = limit;
                 i = limit;
                 rule_fired = true;
@@ -503,6 +519,17 @@ fn tokenize(
                 try tokens.append(alloc, .{ .link = .{ .link = link, .visible_prefix = null } });
                 i = link.end;
                 literal_start = i;
+                continue;
+            }
+            // In a table cell, an unfinished angle autolink that already has
+            // its `:` or `@` would drop `<` when `>` arrives, narrowing the
+            // cell (`expectOpenCellNeverNarrows`). Skip `<` now, just as
+            // `openEndLinkOpener` skips `[`.
+            if (mode.isOpenEnd() and table_cell and limit == text.len and angleAutolinkHasDelimiter(text[0..limit], i)) {
+                try flushLiteral(alloc, text, tokens, literal_start, i);
+                i += 1;
+                literal_start = i;
+                rule_fired = true;
                 continue;
             }
             if (first_unfinished == null and angleBracketStillOpen(text, i)) first_unfinished = i;
@@ -1467,6 +1494,36 @@ const InlineLink = struct {
     label_mode: enum { markdown, escaped, literal } = .escaped,
 };
 
+fn needsFileTarget(link: InlineLink) bool {
+    if (link.label_mode == .markdown) return !file_links.web(link.url) and !std.ascii.startsWithIgnoreCase(link.url, "mailto:");
+    return std.ascii.startsWithIgnoreCase(link.url, "file:");
+}
+
+/// Only the stream worker and session loaders resolve files. A closing byte
+/// can finish a destination that started in a previous chunk.
+pub fn prepareFileLinks(targets: *file_links.Targets, alloc: Allocator, root: []const u8, text: []const u8, start: usize) void {
+    if (root.len == 0 or std.mem.findAny(u8, text[start..], ")>") == null) return;
+    const window = ansi.max_link_url_bytes + 2;
+    var i = start -| window;
+    if (std.mem.findScalarLast(u8, text[i..start], '\n')) |lf| i += lf + 1;
+    while (std.mem.findAny(u8, text[i..], "]<")) |offset| {
+        i += offset;
+        const candidate = text[i..][0..@min(window + 2, text.len - i)];
+        if (std.mem.startsWith(u8, candidate, "](")) {
+            if (parseLinkDestination(candidate, 2)) |dest| {
+                if (i + dest.end > start and isValidLinkUrl(dest.url)) targets.prepare(alloc, root, dest.url);
+                i += dest.end;
+                continue;
+            }
+        } else if (std.ascii.startsWithIgnoreCase(candidate, "<file:")) {
+            if (parseAngleAutolink(candidate, 0)) |link| {
+                if (i + link.end > start) targets.prepare(alloc, root, link.url);
+            }
+        }
+        i += 1;
+    }
+}
+
 /// `outer_depth` is the styles open around the link.
 fn emitInlineLink(
     alloc: Allocator,
@@ -1481,9 +1538,24 @@ fn emitInlineLink(
     link_id.* +%= 1;
     var id_buf: [32]u8 = undefined;
     const open = try std.mem.print(&id_buf, "\x1b]8;id=fx-{d};", .{id});
+    var uri_buf: file_links.AddressBuffer = undefined;
+    var destination = link.url;
+    if (needsFileTarget(link)) {
+        const params = open["\x1b]8;".len .. open.len - 1];
+        const uri = if (around.options.file_targets) |targets| targets.get(link.url, params, &uri_buf) else null;
+        destination = uri orelse {
+            if (visible_prefix != null) try out.append(alloc, '!');
+            if (link.label_mode == .literal) return out.appendSlice(alloc, link.text);
+            try out.append(alloc, '[');
+            try out.appendSlice(alloc, link.text);
+            try out.appendSlice(alloc, "](");
+            try out.appendSlice(alloc, link.url);
+            return out.append(alloc, ')');
+        };
+    }
     try out.appendSlice(alloc, open);
     try out.appendSlice(alloc, link.destination_prefix);
-    try out.appendSlice(alloc, link.url);
+    try out.appendSlice(alloc, destination);
     try out.appendSlice(alloc, "\x1b\\");
     const link_style = shared_theme.current().link_style;
     try openLinkStyle(alloc, out, link_style);
@@ -1823,6 +1895,70 @@ fn isValidAngleAutolinkEmailDomainLabel(label: []const u8) bool {
     return true;
 }
 
+const AngleAutolinkUriPrefix = enum { invalid, ascii, non_ascii };
+
+/// True when `text[i..]` starts with `<`, already holds its URI `:` or email
+/// `@`, and can still finish as a valid angle autolink (`parseAngleAutolink`)
+/// once a closing `>` arrives.
+fn angleAutolinkHasDelimiter(text: []const u8, i: usize) bool {
+    if (i >= text.len or text[i] != '<') return false;
+    const value = text[i + 1 ..];
+    if (value.len == 0 or value.len > ansi.max_link_url_bytes) return false;
+    return switch (isValidAngleAutolinkUriPrefixWithColon(value)) {
+        .ascii => true,
+        .non_ascii => text_utils.isLinkAddressText(value),
+        .invalid => value.len + "mailto:".len <= ansi.max_link_url_bytes and isValidAngleAutolinkEmailPrefixWithAt(value),
+    };
+}
+
+fn isValidAngleAutolinkUriPrefixWithColon(value: []const u8) AngleAutolinkUriPrefix {
+    if (value.len < 3 or !tu.isAsciiAlpha(value[0])) return .invalid;
+    const max_colon = @min(value.len, 33);
+    var colon: usize = 1;
+    while (colon < max_colon) : (colon += 1) {
+        const byte = value[colon];
+        if (byte == ':') break;
+        if (!tu.isAsciiAlphaNumeric(byte) and byte != '+' and byte != '-' and byte != '.') return .invalid;
+    }
+    if (colon < 2 or colon == max_colon or value[colon] != ':') return .invalid;
+    var non_ascii = false;
+    for (value[colon + 1 ..]) |byte| {
+        if (byte <= ' ' or byte == '<' or byte == '>' or byte == 0x7f) return .invalid;
+        if (byte >= 0x80) non_ascii = true;
+    }
+    return if (non_ascii) .non_ascii else .ascii;
+}
+
+fn isValidAngleAutolinkEmailPrefixWithAt(value: []const u8) bool {
+    var index: usize = 0;
+    while (index < value.len) : (index += 1) {
+        const byte = value[index];
+        if (byte == '@') break;
+        if (!isAngleAutolinkEmailLocalByte(byte)) return false;
+    }
+    if (index == 0 or index == value.len) return false;
+
+    var label_len: usize = 0;
+    var prev_byte: u8 = 0;
+    for (value[index + 1 ..]) |byte| {
+        if (byte == '.') {
+            if (label_len == 0 or prev_byte == '-') return false;
+            label_len = 0;
+            prev_byte = '.';
+            continue;
+        }
+        if (label_len == 0) {
+            if (!tu.isAsciiAlphaNumeric(byte)) return false;
+        } else if (!tu.isAsciiAlphaNumeric(byte) and byte != '-') {
+            return false;
+        }
+        label_len += 1;
+        if (label_len > 63) return false;
+        prev_byte = byte;
+    }
+    return true;
+}
+
 fn codeSpanUrlEnd(content: []const u8) ?usize {
     const scheme_len: usize = if (std.mem.startsWith(u8, content, "https://"))
         "https://".len
@@ -2034,6 +2170,12 @@ test "an open table cell holds what the next bytes can still turn into narrower 
         .{ .in = "a ``b`", .prose = "a b`", .cell = "a b" },
         .{ .in = "a ``b``", .prose = "a b", .cell = "a b" },
         .{ .in = "a ``b```", .prose = "a b```", .cell = "a b```" },
+        .{ .in = "see <https://fx.sh", .prose = "see <https://fx.sh", .cell = "see https://fx.sh" },
+        .{ .in = "see <https://fx.sh>", .prose = "see https://fx.sh", .cell = "see https://fx.sh" },
+        .{ .in = "see <user@example.com", .prose = "see <user@example.com", .cell = "see user@example.com" },
+        .{ .in = "see <user@example.com>", .prose = "see user@example.com", .cell = "see user@example.com" },
+        .{ .in = "x < y", .prose = "x < y", .cell = "x < y" },
+        .{ .in = "x <a:b", .prose = "x <a:b", .cell = "x <a:b" },
     };
     for (cases) |case| for ([_]bool{ false, true }) |table_cell| {
         const out = if (table_cell) try renderCellMode(alloc, case.in, true) else try renderMode(alloc, case.in, true);
@@ -2045,6 +2187,177 @@ test "an open table cell holds what the next bytes can still turn into narrower 
             return err;
         };
     };
+}
+
+test "open table cell never narrows when a closing angle bracket finishes an autolink" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{
+        "see <https://fx.sh>",
+        "see <user@example.com>",
+        "<ab:cd>",
+        "<TW:x>",
+    }) |cell| {
+        try expectOpenCellNeverNarrows(alloc, cell);
+    }
+}
+
+test "optimized angle autolink prefix check matches legacy multi-pass logic" {
+    const Legacy = struct {
+        fn hasDelimiter(text: []const u8, i: usize) bool {
+            if (i >= text.len or text[i] != '<') return false;
+            const value = text[i + 1 ..];
+            if (value.len == 0 or value.len > ansi.max_link_url_bytes) return false;
+            const uri_ok = uriPrefix(value);
+            const email_ok = value.len + "mailto:".len <= ansi.max_link_url_bytes and emailPrefix(value);
+            if (!uri_ok and !email_ok) return false;
+            return text_utils.isLinkAddressText(value);
+        }
+
+        fn uriPrefix(value: []const u8) bool {
+            var colon: usize = 0;
+            while (colon < value.len and value[colon] != ':') : (colon += 1) {}
+            if (colon < 2 or colon > 32 or colon == value.len or !tu.isAsciiAlpha(value[0])) return false;
+            for (value[1..colon]) |byte| {
+                if (!tu.isAsciiAlphaNumeric(byte) and byte != '+' and byte != '-' and byte != '.') return false;
+            }
+            for (value[colon + 1 ..]) |byte| {
+                if (byte <= ' ' or byte == '<' or byte == '>') return false;
+            }
+            return true;
+        }
+
+        fn emailPrefix(value: []const u8) bool {
+            var at_index: ?usize = null;
+            for (value, 0..) |byte, index| {
+                if (byte == '@') {
+                    if (at_index != null) return false;
+                    at_index = index;
+                }
+            }
+            const at = at_index orelse return false;
+            if (at == 0) return false;
+            for (value[0..at]) |byte| if (!isAngleAutolinkEmailLocalByte(byte)) return false;
+
+            const domain = value[at + 1 ..];
+            var label_start: usize = 0;
+            for (domain, 0..) |byte, index| {
+                if (byte == '.') {
+                    if (!isValidAngleAutolinkEmailDomainLabel(domain[label_start..index])) return false;
+                    label_start = index + 1;
+                }
+            }
+            const tail = domain[label_start..];
+            if (tail.len == 0) return true;
+            if (tail.len > 63 or !tu.isAsciiAlphaNumeric(tail[0])) return false;
+            for (tail[1..]) |byte| {
+                if (!tu.isAsciiAlphaNumeric(byte) and byte != '-') return false;
+            }
+            return true;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    const cases = [_][]const u8{
+        "",
+        "<",
+        "<a",
+        "<a:",
+        "<ab:",
+        "<ab:cd",
+        "<ab:cd>",
+        "<ab:cd ",
+        "<ab:cd<x",
+        "<ab:cd\x7f",
+        "<ab:cd\x00",
+        "<ab:cd\u{200b}",
+        "<ab:cd\u{00ad}",
+        "<ab:cd/例え",
+        "<ab:cd\xff",
+        "<a+b-c.1:x/y?z=1#f",
+        "<1b:cd",
+        "<a_b:cd",
+        "<" ++ text_utils.repeat("a", 32) ++ ":ok",
+        "<" ++ text_utils.repeat("a", 33) ++ ":too-long",
+        "<@example.com",
+        "<user@",
+        "<user@example",
+        "<user@example.",
+        "<user@example..",
+        "<user@example-",
+        "<user@example-.com",
+        "<user@-example.com",
+        "<user@@example.com",
+        "<user!#$%&'*+/=?^_`{|}~.-@a-b.example.com",
+        "<a:b@example.com",
+        "<user@a" ++ text_utils.repeat("b", 62) ++ ".com",
+        "<user@a" ++ text_utils.repeat("b", 63) ++ ".com",
+        "<user@example.com\x7f",
+        "<user@example.com\u{200b}",
+        "<user@例え.jp",
+        "< https://fx.sh",
+        "x < y",
+        "<a:<a:<a:",
+    };
+    for (cases) |case| {
+        for (0..case.len + 1) |prefix_len| {
+            const prefix = case[0..prefix_len];
+            try std.testing.expectEqual(
+                Legacy.hasDelimiter(prefix, 0),
+                angleAutolinkHasDelimiter(prefix, 0),
+            );
+        }
+    }
+
+    // Boundary lengths around `ansi.max_link_url_bytes` for both URI and mailto:.
+    const long_uri = try alloc.alloc(u8, 1 + ansi.max_link_url_bytes + 2);
+    defer alloc.free(long_uri);
+    long_uri[0] = '<';
+    @memcpy(long_uri[1..10], "https://a");
+    @memset(long_uri[10..], 'x');
+    for ([_]usize{
+        1 + ansi.max_link_url_bytes - 1,
+        1 + ansi.max_link_url_bytes,
+        1 + ansi.max_link_url_bytes + 1,
+    }) |len| {
+        try std.testing.expectEqual(
+            Legacy.hasDelimiter(long_uri[0..len], 0),
+            angleAutolinkHasDelimiter(long_uri[0..len], 0),
+        );
+    }
+
+    const mailto_cap = ansi.max_link_url_bytes - "mailto:".len;
+    const long_email = try alloc.alloc(u8, 1 + mailto_cap + 2);
+    defer alloc.free(long_email);
+    long_email[0] = '<';
+    @memset(long_email[1 .. 1 + mailto_cap - 4], 'a');
+    @memcpy(long_email[1 + mailto_cap - 4 .. 1 + mailto_cap + 2], "@b.com");
+    for ([_]usize{
+        1 + mailto_cap - 1,
+        1 + mailto_cap,
+        1 + mailto_cap + 1,
+    }) |len| {
+        try std.testing.expectEqual(
+            Legacy.hasDelimiter(long_email[0..len], 0),
+            angleAutolinkHasDelimiter(long_email[0..len], 0),
+        );
+    }
+
+    // Generated prefixes over a representative byte alphabet (all 1..3-byte values after `<`).
+    const alphabet = [_]u8{ 'a', '1', ':', '@', '.', '-', '+', ' ', '<', '>', '\x7f', 0xc3 };
+    var buf: [4]u8 = undefined;
+    buf[0] = '<';
+    for (alphabet) |b1| {
+        buf[1] = b1;
+        try std.testing.expectEqual(Legacy.hasDelimiter(buf[0..2], 0), angleAutolinkHasDelimiter(buf[0..2], 0));
+        for (alphabet) |b2| {
+            buf[2] = b2;
+            try std.testing.expectEqual(Legacy.hasDelimiter(buf[0..3], 0), angleAutolinkHasDelimiter(buf[0..3], 0));
+            for (alphabet) |b3| {
+                buf[3] = b3;
+                try std.testing.expectEqual(Legacy.hasDelimiter(buf[0..4], 0), angleAutolinkHasDelimiter(buf[0..4], 0));
+            }
+        }
+    }
 }
 
 test "committed mode keeps unclosed marks, brackets, and backticks as text" {
@@ -2443,6 +2756,26 @@ fn widestOpenCellLine(alloc: Allocator, cell: []const u8) !usize {
     var lines = std.mem.splitScalar(u8, out, payload.table_cell_line_break);
     while (lines.next()) |line| widest = @max(widest, display_width.visibleWidthIgnoringAnsi(line));
     return widest;
+}
+
+test "open table cell never narrows when a space-padded code span closes" {
+    const cases = [_][]const u8{
+        "` a `",
+        "prefix ` a `",
+        "`` a ``",
+        "`` a  ``",
+        "``  ` ``",
+        "```  ` ` ```",
+    };
+    for (cases) |full| {
+        var prev: usize = 0;
+        for (1..full.len + 1) |prefix_len| {
+            try expectOpenCellNeverNarrows(std.testing.allocator, full[0..prefix_len]);
+            const width = try widestOpenCellLine(std.testing.allocator, full[0..prefix_len]);
+            try std.testing.expect(width >= prev);
+            prev = width;
+        }
+    }
 }
 
 test "the decided part of an open line shows as the line does when it ends there" {

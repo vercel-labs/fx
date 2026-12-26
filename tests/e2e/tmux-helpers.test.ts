@@ -5,6 +5,7 @@ import {
   mkdtempSync,
   mkdirSync,
   readdirSync,
+  readlinkSync,
   realpathSync,
   readFileSync,
   rmSync,
@@ -80,7 +81,7 @@ const tmuxTest = test.skipIf(!tmuxAvailable());
 
 /// Kills each of `sessions`, then the test's own tmux server `socketName`,
 /// and then throws the first kill's error, if one threw: a failing kill skips
-/// no later session's kill and leaves no server behind (R3.9). A server that
+/// no later session's kill and leaves no server behind (RULES D7). A server that
 /// is gone already fails kill-server, which leaves nothing to stop. A caller puts the rest of its cleanup in a finally around
 /// this call, so it runs too.
 async function stopSessionsAndServer(socketName: string, ...sessions: (TmuxSession | null | undefined)[]): Promise<void> {
@@ -105,12 +106,7 @@ const UNIT_ONLY_TEST_ENV_KEYS = new Set<string>([
   "FX_TEST_AI_GATEWAY_API_KEY",
   "FX_TEST_DECISION_RUNS",
   "FX_TEST_DECISION_SEED",
-  "FX_TEST_DOCTOR_BEARER_UNSET",
-  "FX_TEST_HDR_MOD_UNSET",
-  "FX_TEST_HDR_SETTINGS_UNSET",
   "FX_TEST_MCP_OAUTH_CREDENTIALS_V1",
-  "FX_TEST_MOD_HEADER_UNSET",
-  "FX_TEST_MOD_VAULT_UNSET",
   // The Keychain service prefix of the login store's items in unit tests
   // (`native_keychain.zig` `test_login_entry_service_prefix`), not a switch.
   "FX_TEST_OAUTH_LOGIN_V2",
@@ -176,6 +172,321 @@ tmuxTest("a session that ended while its server still runs reads as dead with it
     await stopSessionsAndServer(socketName, ended, keeper);
   }
 });
+
+// Killing or quitting the last session on a shared server must not tear down
+// the server out from under the next TmuxSession.create (server exited
+// unexpectedly).
+tmuxTest("starting a session on a shared server does not race with the last session ending", async () => {
+  const socketName = `fx-last-session-race-${process.pid}-${Date.now().toString(36)}`;
+  let first: TmuxSession | undefined;
+  let second: TmuxSession | undefined;
+  try {
+    // Path 1: kill-session on the last session concurrent with new-session.
+    for (let i = 0; i < 40; i++) {
+      first = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+      const killer = Bun.spawn(tmuxArgv(["kill-session", "-t", first.name], socketName), {
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      second = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+      await killer.exited;
+      expect(second.isAlive()).toBe(true);
+      await first.kill();
+      first = undefined;
+      await second.kill();
+      second = undefined;
+    }
+
+    // Path 2: last session exits on its own (as /quit does) as new-session runs.
+    for (let i = 0; i < 20; i++) {
+      const gate = `fx-race-go-${process.pid}-${i}`;
+      first = await TmuxSession.create({
+        cmd: `printf READY && exec ${tmuxShellCommand(["wait-for", gate], socketName)}`,
+        startupWaitMs: 0,
+        socketName,
+      });
+      await first.waitForText("READY", 5_000);
+      const releaser = Bun.spawn(tmuxArgv(["wait-for", "-S", gate], socketName), {
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      second = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+      await releaser.exited;
+      expect(second.isAlive()).toBe(true);
+      await first.kill();
+      first = undefined;
+      await second.kill();
+      second = undefined;
+    }
+
+    // The server stayed alive across empty gaps; run-end cleanup stops it.
+    await killLiveTmuxSessions();
+    expect(() => tmux(["list-sessions"], { stdio: "pipe", server: socketName })).toThrow();
+  } finally {
+    await stopSessionsAndServer(socketName, second, first);
+  }
+}, 30_000);
+
+// When every session on a kept-alive shared server has already ended on its
+// own, killLiveTmuxSessions confirms the server is empty once instead of
+// running kill-session per session, removes their files, and stops the server.
+tmuxTest("killLiveTmuxSessions skips kill-session for ended sessions on an empty kept-alive server and stops it", async () => {
+  const socketName = `fx-empty-keepalive-${process.pid}-${Date.now().toString(36)}`;
+  let first: TmuxSession | undefined;
+  let second: TmuxSession | undefined;
+  let secondRun: TmuxSession["run"] | undefined;
+  try {
+    first = await TmuxSession.create({ cmd: "sh -c 'exit 0'", startupWaitMs: 0, socketName });
+    second = await TmuxSession.create({ cmd: "sh -c 'exit 0'", startupWaitMs: 0, socketName });
+    expect(await first.waitForSessionEnd()).toBe(true);
+    expect(await second.waitForSessionEnd()).toBe(true);
+    // Server stays alive with 0 sessions until run-end cleanup.
+    expect(tmux(["list-sessions", "-F", "#{session_name}"], { encoding: "utf8", stdio: "pipe", server: socketName }).trim()).toBe("");
+    const files = [
+      first["launchScriptPath"],
+      first["exitStatusPath"],
+      second["launchScriptPath"],
+      second["exitStatusPath"],
+    ];
+    expect(files.every((path) => existsSync(path))).toBe(true);
+
+    const calls: string[] = [];
+    const run = (secondRun = second["run"].bind(second));
+    second["run"] = ((args: string[], options: object) => {
+      calls.push(args[0]);
+      return run(args, options);
+    }) as typeof run;
+    await killLiveTmuxSessions();
+    expect(calls).toEqual([]);
+    expect(files.filter((path) => existsSync(path))).toEqual([]);
+    expect(() => tmux(["list-sessions"], { stdio: "pipe", server: socketName })).toThrow();
+  } finally {
+    if (second && secondRun) second["run"] = secondRun;
+    await stopSessionsAndServer(socketName, second, first);
+  }
+});
+
+// SIGTERM and SIGINT do not fire Node/Bun's "exit" event, so kept-alive shared
+// servers must re-arm exit-empty on those signals and preserve the default
+// signal termination when no other listener handles the signal (RULES D7).
+tmuxTest("a process terminated by SIGTERM or SIGINT stops its idle kept-alive tmux server", async () => {
+  const helperUrl = pathToFileURL(join(import.meta.dir, "tmux-helpers.ts")).href;
+  const runChild = async (socketName: string, extraAfterCreate: string, signal: "SIGTERM" | "SIGINT") => {
+    const script = [
+      `import { TmuxSession } from ${JSON.stringify(helperUrl)};`,
+      `const session = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName: ${JSON.stringify(socketName)} });`,
+      "await session.kill();",
+      extraAfterCreate,
+      'process.stdout.write("READY\\n");',
+      "process.stdin.resume();",
+    ].join("\n");
+    const child = Bun.spawn([process.execPath, "-e", script], {
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    try {
+      const reader = child.stdout.getReader();
+      const decoder = new TextDecoder();
+      let stdout = "";
+      while (!stdout.includes("READY\n")) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        stdout += decoder.decode(value, { stream: true });
+      }
+      expect(stdout).toContain("READY\n");
+      expect(tmuxStatus(["list-sessions"], { stdio: "pipe", server: socketName })).toBe(0);
+      child.kill(signal);
+      const exitCode = await child.exited;
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        stdout += decoder.decode(value, { stream: true });
+      }
+      const stderr = await new Response(child.stderr).text();
+      return { exitCode, signalCode: child.signalCode, stdout, stderr };
+    } finally {
+      try { child.kill("SIGKILL"); } catch {}
+    }
+  };
+
+  for (const signal of ["SIGTERM", "SIGINT"] as const) {
+    const socketName = `fx-sig-${signal.toLowerCase()}-${process.pid}-${Date.now().toString(36)}`;
+    try {
+      const result = await runChild(socketName, "", signal);
+      expect(result.signalCode, result.stderr).toBe(signal);
+      expect(await waitForCondition(() => tmuxStatus(["list-sessions"], { stdio: "pipe", server: socketName }) !== 0, 5_000)).toBe(true);
+    } finally {
+      try {
+        tmux(["kill-server"], { stdio: "pipe", server: socketName });
+      } catch {}
+    }
+  }
+
+  // When another listener handles SIGTERM, cleanup still re-arms exit-empty
+  // without overriding the caller's signal handler.
+  const handledSocket = `fx-sig-handled-${process.pid}-${Date.now().toString(36)}`;
+  try {
+    const result = await runChild(
+      handledSocket,
+      'process.on("SIGTERM", () => { process.stdout.write("CALLER_HANDLED\\n"); process.exit(42); });',
+      "SIGTERM",
+    );
+    expect(result.exitCode, result.stderr).toBe(42);
+    expect(result.signalCode).toBeNull();
+    expect(result.stdout).toContain("CALLER_HANDLED\n");
+    expect(await waitForCondition(() => tmuxStatus(["list-sessions"], { stdio: "pipe", server: handledSocket }) !== 0, 5_000)).toBe(true);
+  } finally {
+    try {
+      tmux(["kill-server"], { stdio: "pipe", server: handledSocket });
+    } catch {}
+  }
+}, 30_000);
+
+// On tmux >= 3.7 (tmux/tmux#5473), once a kept-alive server's own cwd is
+// unlinked, every later pane ignores `-c` and starts in the dead directory,
+// printing the 115-char `/bin/sh` `shell-init: ... getcwd` error into the pane.
+// Running the tmux CLI from `REPO_ROOT` and passing `-c <cwd>` to `new-session`
+// keeps the server's cwd on a directory that outlives every test.
+tmuxTest("shared tmux server keeps REPO_ROOT as its cwd after a session's temp workspace is deleted", async () => {
+  const readProcessCwd = (pid: string): string => {
+    if (process.platform === "linux") return readlinkSync(`/proc/${pid}/cwd`);
+    const out = execFileSync("lsof", ["-a", "-p", pid, "-d", "cwd", "-Fn"], { encoding: "utf8", timeout: 10_000 });
+    const line = out.split("\n").find((entry) => entry.startsWith("n"));
+    if (!line) throw new Error(`could not read cwd for pid ${pid}: ${out}`);
+    return line.slice(1);
+  };
+
+  const repoReal = realpathSync(REPO_ROOT);
+  for (const minimumHistoryLines of [undefined, 5000]) {
+    const socketName = `fx-cwd-${minimumHistoryLines ?? "std"}-${process.pid}-${Date.now().toString(36)}`;
+    const firstDir = realpathSync(mkdtempSync(join(tmpdir(), "fx-tmux-cwd-first-")));
+    const secondDir = realpathSync(mkdtempSync(join(tmpdir(), "fx-tmux-cwd-second-")));
+    let first: TmuxSession | undefined;
+    let second: TmuxSession | undefined;
+    try {
+      first = await TmuxSession.create({
+        cmd: "sleep 30",
+        cwd: firstDir,
+        startupWaitMs: 0,
+        socketName,
+        minimumHistoryLines,
+      });
+      const serverPid = tmux(["display-message", "-p", "#{pid}"], {
+        encoding: "utf8",
+        stdio: "pipe",
+        server: socketName,
+      }).trim();
+      await first.kill();
+      rmSync(firstDir, { recursive: true, force: true });
+
+      const serverCwd = readProcessCwd(serverPid);
+      expect(serverCwd).toBe(repoReal);
+      expect(serverCwd).not.toContain("deleted");
+
+      second = await TmuxSession.create({
+        cmd: `/bin/sh -c 'printf "PANE_CWD=%s SECOND_CWD_OK\\n" "$(pwd)"; exec sleep 30'`,
+        cwd: secondDir,
+        startupWaitMs: 0,
+        socketName,
+      });
+      const pane = await second.waitForText("SECOND_CWD_OK", 5_000);
+      expect(pane).toContain(`PANE_CWD=${secondDir} SECOND_CWD_OK`);
+      expect(pane).not.toContain("shell-init");
+      expect(pane).not.toContain("getcwd");
+    } finally {
+      await stopSessionsAndServer(socketName, second, first);
+      rmSync(firstDir, { recursive: true, force: true });
+      rmSync(secondDir, { recursive: true, force: true });
+    }
+  }
+}, 20_000);
+
+// A process.once SIGTERM handler registered before the first shared
+// TmuxSession.create must keep the process alive when it handles the signal
+// without exiting, run once, and still stop the idle kept-alive server (RULES D7).
+tmuxTest("a process.once SIGTERM handler registered before TmuxSession.create stays alive and stops the idle server", async () => {
+  const helperUrl = pathToFileURL(join(import.meta.dir, "tmux-helpers.ts")).href;
+  const socketName = `fx-sig-once-before-${process.pid}-${Date.now().toString(36)}`;
+  const script = [
+    `import { TmuxSession } from ${JSON.stringify(helperUrl)};`,
+    "let handled = 0;",
+    'process.once("SIGTERM", () => {',
+    "  handled += 1;",
+    '  process.stdout.write(`HANDLED:${handled}\\n`);',
+    "});",
+    `const session = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName: ${JSON.stringify(socketName)} });`,
+    "await session.kill();",
+    'process.stdin.setEncoding("utf8");',
+    'let input = "";',
+    'process.stdin.on("data", (chunk) => {',
+    "  input += chunk;",
+    '  if (input.includes("PING\\n")) {',
+    '    process.stdout.write(`ALIVE:${handled}\\n`);',
+    "    process.exit(0);",
+    "  }",
+    "});",
+    'process.stdout.write("READY\\n");',
+    "process.stdin.resume();",
+  ].join("\n");
+  const child = Bun.spawn([process.execPath, "-e", script], {
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  try {
+    const reader = child.stdout.getReader();
+    const decoder = new TextDecoder();
+    let stdout = "";
+    const readUntil = async (marker: string) => {
+      while (!stdout.includes(marker)) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        stdout += decoder.decode(value, { stream: true });
+      }
+    };
+    await readUntil("READY\n");
+    expect(stdout).toContain("READY\n");
+    expect(tmuxStatus(["list-sessions"], { stdio: "pipe", server: socketName })).toBe(0);
+
+    child.kill("SIGTERM");
+    await readUntil("HANDLED:1\n");
+    expect(stdout).toContain("HANDLED:1\n");
+    expect(
+      await waitForCondition(
+        () => tmuxStatus(["list-sessions"], { stdio: "pipe", server: socketName }) !== 0,
+        5_000,
+      ),
+    ).toBe(true);
+
+    try {
+      child.stdin.write("PING\n");
+      await child.stdin.end();
+    } catch {
+      // Child may already have exited if SIGTERM terminated it.
+    }
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      stdout += decoder.decode(value, { stream: true });
+    }
+    const exitCode = await child.exited;
+    const stderr = await new Response(child.stderr).text();
+    expect(child.signalCode, stderr).toBeNull();
+    expect(exitCode, stderr).toBe(0);
+    expect(stdout).toContain("ALIVE:1\n");
+    expect(stdout).not.toContain("HANDLED:2");
+  } finally {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // Child already exited.
+    }
+    try {
+      tmux(["kill-server"], { stdio: "pipe", server: socketName });
+    } catch {
+      // Idle server already stopped.
+    }
+  }
+}, 30_000);
 
 // A kill that throws skips no later kill, the server still goes,
 // and the caller gets the first kill's own error.
@@ -997,7 +1308,10 @@ tmuxTest("reading the remain-on-exit format throws when tmux has no such pane or
     // The server still runs, and tmux exits 0 for a target it cannot find.
     await one.kill();
     expect(() => one.remainOnExitFormat()).toThrow(`tmux found no pane ${one.name}:0.0`);
+    // A shared server stays alive after its last session ends until stopped.
     await two.kill();
+    expect(() => two.remainOnExitFormat()).toThrow(`tmux found no pane ${two.name}:0.0`);
+    tmux(["kill-server"], { stdio: "pipe", server: socketName });
     expect(() => two.remainOnExitFormat()).toThrow(/no server running|error connecting/);
   } finally {
     await stopSessionsAndServer(socketName, second, first);
@@ -2034,6 +2348,11 @@ test("fxChildEnv drops every name on the unset list and keeps the caller's own",
   expect(fxChildEnv({ FX_TEST_RECOVERY_RETRY_BUDGET_MS: "1500" }, { inherited }).FX_TEST_RECOVERY_RETRY_BUDGET_MS).toBe("1500");
   // A developer's routing and reviewer model stay out of a test's fx.
   expect(DEFAULT_UNSET_ENV_KEYS).toEqual(expect.arrayContaining(["FX_PROVIDER_ORDER", "FX_PROVIDER_STRICT", "FX_REVIEW_MODEL"]));
+  // SSH session variables stay out unless a test sets them on purpose.
+  expect(DEFAULT_UNSET_ENV_KEYS).toEqual(expect.arrayContaining(["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]));
+  expect(
+    fxChildEnv({ SSH_CONNECTION: "203.0.113.7 52144 198.51.100.9 22" }, { inherited }).SSH_CONNECTION,
+  ).toBe("203.0.113.7 52144 198.51.100.9 22");
   expect(inherited.FX_TEST_SHELL_YIELD_HELD).toBe("stale-fx_test_shell_yield_held");
 });
 
@@ -2193,7 +2512,11 @@ test("turnSettled is false for every live turn row and true once settled or on p
     "• Gateway error · retrying (try 2) · 3s\n\n┃",
     "  Gateway error · retrying (try 2) · 3s\n\n┃",
     "• Gateway error · retrying (try 4) · 1m 20s\n\n┃",
-    "⚠ Connection lost · retrying in 4s (try 2) · 3s\n\n┃",
+    "⚠ Connection lost · in 4s (try 2) · 3s\n\n┃",
+    "• Connecting (0s) · try 2\n\n┃",
+    "• Sending (1s) · try 2\n\n┃",
+    "• Waiting for reply (0s) · try 2\n\n┃",
+    "  Waiting for reply (0s) · try 2\n\n┃",
     "• Working (0s)\n\n┃",
     "  Working (12s)\n\n┃",
     "• Working (1m5s)\n\n┃",
@@ -2317,11 +2640,11 @@ test("turnSettled is false for every recovery.zig live row across blink forms an
   const clocks = ["1s", "1m 12s", "1h 02m"];
 
   const warningRows: Array<{ name: string; label: string; shortLabel?: string }> = [
-    { name: "waiting Offline", label: "⚠ Offline · retrying in 12s (try 2)" },
+    { name: "waiting Offline", label: "⚠ Offline · in 12s (try 2)" },
     ...reasons.flatMap((reason) =>
       clocks.map((clock) => ({
         name: `waiting ${reason} (${clock})`,
-        label: `⚠ ${reason} · retrying in ${clock} (try 3)`,
+        label: `⚠ ${reason} · in ${clock} (try 3)`,
       }))
     ),
     {
@@ -2347,6 +2670,12 @@ test("turnSettled is false for every recovery.zig live row across blink forms an
       name: `retrying ${reason}`,
       label: `• ${reason} · retrying (try 2)`,
     })),
+    ...["Connecting", "Sending", "Waiting for reply"].flatMap((stage) =>
+      ["0s", ...clocks].map((clock) => ({
+        name: `retrying stage ${stage} (${clock})`,
+        label: `• ${stage} (${clock}) · try 2`,
+      }))
+    ),
   ];
 
   const failures: Array<{ name: string; cols: number; blinkOff: boolean; rendered: string }> = [];
@@ -2367,7 +2696,7 @@ test("turnSettled is false for every recovery.zig live row across blink forms an
     for (const cols of [80, 40, 32]) {
       for (const blinkOff of [false, true]) {
         const rendered = wrapStaticActivityRow(row.label, cols, {
-          preserveTrailingContext: false,
+          preserveTrailingContext: true,
           blinkOff,
         });
         if (turnSettled(`${rendered}\n\n┃`)) {
@@ -2568,7 +2897,7 @@ test("turnSettled keeps without_effort_updates and cause_text live rows unsettle
   for (const cols of widths) {
     for (const blinkOff of [false, true]) {
       const noEffort = wrapStaticActivityRow("• Retrying without the effort change", cols, {
-        preserveTrailingContext: false,
+        preserveTrailingContext: true,
         blinkOff,
       });
       if (turnSettled(`${noEffort}\n\n┃`)) {
@@ -2576,7 +2905,7 @@ test("turnSettled keeps without_effort_updates and cause_text live rows unsettle
       }
 
       const causeRetry = wrapStaticActivityRow(`• ${causeText} · retrying (try 1)`, cols, {
-        preserveTrailingContext: false,
+        preserveTrailingContext: true,
         blinkOff,
       });
       if (turnSettled(`${causeRetry}\n\n┃`)) {
@@ -2585,7 +2914,7 @@ test("turnSettled keeps without_effort_updates and cause_text live rows unsettle
     }
 
     for (const clock of clocks) {
-      const causeWait = wrapStaticActivityRow(`⚠ ${causeText} · retrying in ${clock} (try 2)`, cols, {
+      const causeWait = wrapStaticActivityRow(`⚠ ${causeText} · in ${clock} (try 2)`, cols, {
         preserveTrailingContext: true,
       });
       if (turnSettled(`${causeWait}\n\n┃`)) {
@@ -2631,14 +2960,14 @@ test.skipIf(!tmuxAvailable())(
       await tui.sendKeys("Enter");
 
       const widePane = await tui.waitForPane(
-        (pane) => /⚠ local did not send a first response within 500 ms; raise timeouts\.first_response_ms · retrying in \d+s \(try \d+\)/.test(pane),
+        (pane) => /⚠ local did not send a first response within 500 ms; raise timeouts\.first_response_ms · in \d+s \(try \d+\)/.test(pane),
         20_000,
       );
       expect(turnSettled(widePane)).toBe(false);
 
       await tui.resizeWindow(60, 30);
       const narrowPane = await tui.waitForPane(
-        (pane) => /⚠ local did not send a first response within 500 ms; raise\s*\n\s*timeouts\.first_response_ms · retrying in \d+s \(try \d+\)/.test(pane),
+        (pane) => /⚠ local did not send a first response within 500 ms; raise\s*\n\s*timeouts\.first_response_ms · in \d+s \(try \d+\)/.test(pane),
         20_000,
       );
       expect(turnSettled(narrowPane)).toBe(false);
@@ -2670,7 +2999,7 @@ test("turnSettled stays true when a finished reply quotes live waiting or retryi
     "  • ollama did not send a first response within 120 s; raise timeouts.first_response_ms for this connection in settings",
     "",
     "  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
-    "  local did not send a first response within 500 ms; raise timeouts.first_response_ms · retrying in 1s (try 2)",
+    "  local did not send a first response within 500 ms; raise timeouts.first_response_ms · in 1s (try 2)",
     "",
     "  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
     "",
@@ -2699,8 +3028,8 @@ test("turnSettled stays true when a finished reply quotes live waiting or retryi
     "  ──────────────────────────────",
     "  local did not send a first res",
     "  ponse within 500 ms; raise tim",
-    "  eouts.first_response_ms · retr",
-    "  ying in 1s (try 2)",
+    "  eouts.first_response_ms · in 1",
+    "  s (try 2)",
     "",
     "  ──────────────────────────────",
     "",
@@ -2751,10 +3080,10 @@ test("turnSettled stays false on live cause_text rows for every connection name 
       for (const cols of CAUSE_ROW_WIDTHS) {
         const rows = [
           ...["1s", "1m 12s", "1h 02m"].map((clock) =>
-            wrapStaticActivityRow(`⚠ ${cause} · retrying in ${clock} (try 2)`, cols, { preserveTrailingContext: true })
+            wrapStaticActivityRow(`⚠ ${cause} · in ${clock} (try 2)`, cols, { preserveTrailingContext: true })
           ),
           ...[false, true].map((blinkOff) =>
-            wrapStaticActivityRow(`• ${cause} · retrying (try 2)`, cols, { preserveTrailingContext: false, blinkOff })
+            wrapStaticActivityRow(`• ${cause} · retrying (try 2)`, cols, { preserveTrailingContext: true, blinkOff })
           ),
         ];
         for (const row of rows) {
@@ -2805,7 +3134,7 @@ test.skipIf(!tmuxAvailable())(
     const cases = [
       // Each width breaks the cause row inside its words. A word that ends
       // right at the width stays on its row.
-      { name: "local-test-proxy", firstResponseMs: 1234, width: 60, row: /⚠ local-test-proxy did not send a first response within[\s\S]*· retrying in\s+\d+s\s+\(try \d+\)/ },
+      { name: "local-test-proxy", firstResponseMs: 1234, width: 60, row: /⚠ local-test-proxy did not send a first response within[\s\S]*· in\s+\d+s\s+\(try \d+\)/ },
       { name: "localhost", firstResponseMs: 2000, width: 32, row: /^(?:• |  )localhost did not send a first\s*$/m },
       { name: "local-ollama-node", firstResponseMs: 2000, width: 40, row: /^(?:• |  )local-ollama-node did not send a first\s*$/m },
     ];
@@ -3767,7 +4096,7 @@ test("heldReplyProblems fails a call whose set it cannot read and an import unde
 
 // Every test server that holds its replies through `untilStopped` must end them
 // with `endPending` once it stops, or a reply a failed test held stays parked
-// (RULES.md R3.9). Most such servers live inside one test, where no runtime
+// (RULES.md D7). Most such servers live inside one test, where no runtime
 // test reaches them, so this checks their wiring in the source with
 // heldReplyProblems. A call through a name that does not say untilStopped,
 // such as a local alias, is not checked.
@@ -3995,7 +4324,7 @@ test("no file under tests/ or benchmarks/ runs tmux except through tmux-helpers.
   // loaded runner can pass Bun's 5 s default.
 }, 30_000);
 
-// The cleanup rule of this file (R3.9): once a test makes a folder with
+// The cleanup rule of this file (RULES D7): once a test makes a folder with
 // mkdtempSync, it writes no file, starts no process, session, or gateway before the try whose finally removes
 // the folder, outside a catch there; and it kills each session it makes in a
 // finally after that line, outside a catch there, with kill() or
@@ -4493,4 +4822,66 @@ test("terminalModeWithoutPendin clears only Darwin PENDIN (0x20000000) and keeps
   const linux = "4500:5:bf:8a3b:3:1c:7f:15:4:0:1:0:11:13:1a:0:12:f:17:16:0:0:0:0:0:0:0:0:0:0:0:0:0:0:0:0";
   expect(terminalModeWithoutPendin(linux)).toBe(linux);
   expect(terminalModeWithoutPendin("4500:5:bf:200005cf:3")).toBe("4500:5:bf:200005cf:3");
+});
+
+test("sendInterruptEscapePair does not send a third Escape when the confirm repaint takes 350ms", async () => {
+  const sent: string[] = [];
+  let secondSentAt = 0;
+  const fake = {
+    async sendKeys(keys: string) {
+      sent.push(keys);
+      if (sent.length === 2) secondSentAt = Date.now();
+    },
+    async waitForText() {
+      return "esc again to interrupt";
+    },
+    async waitForPane(predicate: (pane: string) => boolean) {
+      const pane = await this.capturePane();
+      if (!predicate(pane)) throw new Error("unexpected pane state");
+      return pane;
+    },
+    async capturePane() {
+      return secondSentAt > 0 && Date.now() - secondSentAt >= 350
+        ? "Cancelled"
+        : "esc again to interrupt";
+    },
+  };
+  await TmuxSession.prototype.sendInterruptEscapePair.call(fake as unknown as TmuxSession, 2_000);
+  expect(sent).toEqual(["Escape", "Escape"]);
+});
+
+test("sendInterruptEscapePair retries once when the second Escape re-arms and waits for the hint to clear", async () => {
+  const sent: string[] = [];
+  let pollsAfterThird = 0;
+  let cleared = false;
+  const fake = {
+    async sendKeys(keys: string) {
+      sent.push(keys);
+    },
+    async waitForText() {
+      return "esc again to interrupt";
+    },
+    async waitForPane(predicate: (pane: string) => boolean) {
+      for (let attempt = 0; attempt < 10; attempt += 1) {
+        const pane = await this.capturePane();
+        if (predicate(pane)) return pane;
+        await Promise.resolve();
+      }
+      throw new Error("timed out waiting for pane");
+    },
+    async capturePane() {
+      if (sent.length >= 3) {
+        pollsAfterThird += 1;
+        if (pollsAfterThird >= 3) {
+          cleared = true;
+          return "Cancelled";
+        }
+      }
+      return "esc again to interrupt";
+    },
+  };
+  await TmuxSession.prototype.sendInterruptEscapePair.call(fake as unknown as TmuxSession, 2_000);
+  expect(sent).toEqual(["Escape", "Escape", "Escape"]);
+  expect(pollsAfterThird).toBe(3);
+  expect(cleared).toBe(true);
 });

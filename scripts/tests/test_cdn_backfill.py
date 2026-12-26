@@ -10,11 +10,15 @@ import unittest
 
 from scripts.tests.sigterm import default_sigterm_in_child
 from scripts.tests.test_ci_modules import ci_runs_module
+from scripts.tests.workflow_text import has_line, workflow_files, workflow_jobs
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "cdn-backfill.yml"
+RELEASE_DRAFT_PATH = REPO_ROOT / ".github" / "release-draft" / "release.yml"
 STEP = "Backfill versions to CDN"
+RESOLVE_STEP = "Resolve versions"
+CDN_KEY = "BLOB_READ_WRITE_TOKEN"
 VERSIONS = ("v0.0.1", "v0.0.2", "v0.0.3")
 PLATFORMS = ("linux-x86_64", "linux-aarch64", "macos-x86_64", "macos-aarch64")
 
@@ -59,8 +63,9 @@ import sys
 
 sys.stdin.read()
 if os.environ.get("FAKE_CURL_CANCEL"):
-    # A cancelled run: the runner sends SIGTERM to the step's shell.
-    os.kill(os.getppid(), signal.SIGTERM)
+    # A cancelled run: the runner sends SIGTERM to the step's shell (not the
+    # command-substitution subshell, which os.getppid() returns on Bash 3.2).
+    os.kill(int(os.environ["FAKE_STEP_PID"]), signal.SIGTERM)
     raise SystemExit(1)
 args = sys.argv[1:]
 url = args[args.index("-X") + 2]
@@ -70,17 +75,15 @@ print("200", end="")
 '''
 
 
-def step_script() -> str:
-    workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
+def step_script(name: str = STEP, path: pathlib.Path = WORKFLOW_PATH) -> str:
+    workflow = path.read_text(encoding="utf-8")
     match = re.search(
-        rf"\n      - name: {re.escape(STEP)}\n(?:        .*\n)*?        run: \|\n((?:          .*\n|\n)+)",
+        rf"\n      - name: {re.escape(name)}\n(?:        .*\n)*?        run: \|\n((?:          .*\n|\n)+)",
         workflow,
     )
     if match is None:
-        raise AssertionError(f"cdn-backfill.yml has no '{STEP}' step")
+        raise AssertionError(f"{path.name} has no '{name}' step")
     script = textwrap.dedent(match.group(1))
-    script = script.replace("${{ inputs.dry-run }}", "false")
-    script = script.replace("${{ steps.versions.outputs.list }}", "\n".join(VERSIONS))
     if "${{" in script:
         raise AssertionError(f"unexpected expression left in the step: {script}")
     return script
@@ -95,7 +98,7 @@ class BackfillLoopTests(unittest.TestCase):
             (tools / name).chmod(0o755)
         log = root / "curl.log"
         result = subprocess.run(
-            ["bash", "-c", step_script()],
+            ["bash", "-c", 'FAKE_STEP_PID=$$ exec bash -c "$1"', "bash", step_script()],
             env={
                 **os.environ,
                 "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}",
@@ -103,6 +106,8 @@ class BackfillLoopTests(unittest.TestCase):
                 "CDN_BASE": "cli",
                 "GITHUB_REPOSITORY": "vercel-labs/fx",
                 "BLOB_READ_WRITE_TOKEN": "token",
+                "DRY_RUN": "false",
+                "VERSIONS": "\n".join(VERSIONS),
                 "FAKE_CURL_LOG": str(log),
                 **env,
             },
@@ -176,8 +181,89 @@ class BackfillLoopTests(unittest.TestCase):
             self.assertTrue((sibling / "keep").exists(), "the cleanup removed a folder the step does not own")
             self.assertEqual(list(tmp.iterdir()), [], "the cancelled step left its version folder behind")
 
+    def test_no_backfill_script_holds_a_workflow_expression(self) -> None:
+        # GitHub pastes an expression into the script as text, so an input
+        # could run as shell beside the CDN key.
+        for path in (WORKFLOW_PATH, RELEASE_DRAFT_PATH):
+            for name in (RESOLVE_STEP, STEP, "Update latest.txt"):
+                with self.subTest(path=path.name, step=name):
+                    step_script(name, path)
+
+    def resolve(self, root: pathlib.Path, path: pathlib.Path, requested: str) -> tuple[subprocess.CompletedProcess[str], str]:
+        tools = root / "tools"
+        tools.mkdir()
+        (tools / "gh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (tools / "gh").chmod(0o755)
+        output = root / "output"
+        output.touch()
+        result = subprocess.run(
+            ["bash", "-e", "-c", step_script(RESOLVE_STEP, path)],
+            cwd=root,
+            env={
+                **os.environ,
+                "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}",
+                "GITHUB_REPOSITORY": "vercel-labs/fx",
+                "GITHUB_OUTPUT": str(output),
+                "REQUESTED": requested,
+            },
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        return result, output.read_text(encoding="utf-8")
+
+    def test_only_a_release_tag_is_backfilled_by_name(self) -> None:
+        refused = ('$(touch ran)', '"; touch ran; "', "v1.2.3\nEOF\nlist=v9.9.9", "../v1.2.3", "v1.2", "")
+        for path in (WORKFLOW_PATH, RELEASE_DRAFT_PATH):
+            with self.subTest(path=path.name), tempfile.TemporaryDirectory() as temp:
+                result, output = self.resolve(pathlib.Path(temp), path, "v0.0.21")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(output, "list<<EOF\nv0.0.21\nEOF\n")
+            for requested in refused:
+                with self.subTest(path=path.name, requested=requested), tempfile.TemporaryDirectory() as temp:
+                    root = pathlib.Path(temp)
+                    result, output = self.resolve(root, path, requested)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(output, "")
+                    self.assertFalse((root / "ran").exists(), "the input ran as shell")
+
     def test_ci_runs_this_test(self) -> None:
-        self.assertTrue(ci_runs_module("scripts.tests.test_cdn_backfill"), "ci.yml must run this test")
+        self.assertTrue(ci_runs_module("scripts.tests.test_cdn_backfill"), "pr.yml must run this test")
+
+
+class CdnKeyTests(unittest.TestCase):
+    """Whoever holds the CDN key can replace what fx installs, so it lives in
+    an environment that only main can use, never as a repository secret."""
+
+    def test_every_job_that_uses_the_cdn_key_runs_in_its_environment(self) -> None:
+        found = {}
+        for path in (*workflow_files(), RELEASE_DRAFT_PATH):
+            for job, body in workflow_jobs(path.read_text(encoding="utf-8")).items():
+                if CDN_KEY not in body:
+                    continue
+                where = f"{path.parent.name}/{path.name}:{job}"
+                environments = [name for name in ("release", "release-dev") if has_line(body, f"environment: {name}")]
+                self.assertEqual(1, len(environments), f"{where} uses {CDN_KEY} outside its environment")
+                found[where] = environments[0]
+                # A key in the job's own env reaches every action the job runs.
+                self.assertNotRegex(body, rf"(?m)^      {CDN_KEY}:", f"{where} gives {CDN_KEY} to the whole job")
+        self.assertEqual(
+            found,
+            {
+                "workflows/cdn-backfill.yml:backfill": "release",
+                "workflows/dev.yml:publish": "release-dev",
+                "workflows/release.yml:release": "release",
+                "release-draft/release.yml:release": "release",
+                "release-draft/release.yml:cdn-backfill": "release",
+            },
+        )
+
+    def test_a_workflow_does_not_give_the_cdn_key_to_every_job(self) -> None:
+        for path in (*workflow_files(), RELEASE_DRAFT_PATH):
+            workflow = path.read_text(encoding="utf-8")
+            in_jobs = sum(body.count(CDN_KEY) for body in workflow_jobs(workflow).values())
+            self.assertEqual(workflow.count(CDN_KEY), in_jobs, path.name)
 
 
 if __name__ == "__main__":

@@ -340,9 +340,11 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        /// Records skill discovery issues in the full transcript only. Most
-        /// roots belong to other agent tools, so the inline transcript stays
-        /// quiet. Claiming the body keeps later skill calls from repeating it.
+        /// Records skill discovery issues. Unreadable roots and unreadable skill
+        /// entries are shown inline as warnings so the user knows what was
+        /// skipped and why (RULES D10); metadata and link diagnostics stay in the
+        /// full transcript because most roots belong to other agent tools.
+        /// Claiming the body keeps later refreshes and skill calls from repeating it.
         pub fn writeSkillDiagnosticsNotice(app: *App, agent: *AppAgent) !void {
             if (app.skills.diagnostics.len == 0) return;
             var notice_writer: std.Io.Writer.Allocating = .init(app.alloc);
@@ -351,9 +353,15 @@ pub fn Runtime(comptime App: type) type {
             const skills_body = notice_writer.toOwnedSlice() catch return error.OutOfMemory;
             defer app.alloc.free(skills_body);
             if (comptime agents.hasAgentField(App, "session") and @hasDecl(@TypeOf(agent.session), "claimContextNotice")) {
-                _ = try agent.session.claimContextNotice(app.alloc, skills_body);
+                if (!try agent.session.claimContextNotice(app.alloc, skills_body)) return;
             }
-            try app.writeDomainNotice(.{ .topic = "skills", .tone = .neutral, .body = skills_body, .visibility = .full_only }, true);
+            const inline_notice = skill_runtime.hasUnreadableDiagnostic(app.skills.diagnostics);
+            try app.writeDomainNotice(.{
+                .topic = "skills",
+                .tone = if (inline_notice) .warning else .neutral,
+                .body = skills_body,
+                .visibility = if (inline_notice) .compact_and_full else .full_only,
+            }, true);
         }
 
         /// Hands a Keychain-backed launch credential to an auth worker so the
@@ -543,6 +551,15 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasField(App, "terminal_input_runtime") and @hasField(App, "terminal")) {
                 // Own theme protocol bytes even under FX_THEME; probing stays gated.
                 app.terminal_input_runtime.terminal_theme_monitor.start();
+                if (startup.theme_background_probe_write_uncertain or
+                    app.terminal_input_runtime.terminal_launch_cursor.startup_da1_write_uncertain)
+                {
+                    app.terminal_input_runtime.terminal_theme_monitor.noteDa1WriteUncertain();
+                } else if (startup.theme_background_probe_asked) {
+                    app.terminal_input_runtime.terminal_theme_monitor.noteLaunchBackgroundQuerySent(null, shared_io.milliTimestamp());
+                } else if (app.terminal_input_runtime.terminal_launch_cursor.startup_da1_outstanding) {
+                    app.terminal_input_runtime.terminal_theme_monitor.noteDa1Sent();
+                }
                 // tmux answers the color-scheme report from its pane's
                 // background, which fx's own OSC 11 sets.
                 app.terminal_input_runtime.terminal_theme_monitor.report_follows_background = shared_io.getenv("TMUX") != null;
@@ -557,12 +574,20 @@ pub fn Runtime(comptime App: type) type {
                     }
                 }
                 if (startup.theme_monitor_enabled) {
-                    app.terminal.enableThemeNotifications() catch |err| {
-                        debug_trace.logf("theme", "theme_notification_enable_failed err={s}", .{@errorName(err)});
-                    };
-                    app.terminal.requestThemeColorScheme() catch |err| {
-                        debug_trace.logf("theme", "theme_color_scheme_query_failed err={s}", .{@errorName(err)});
-                    };
+                    if (startup.theme_background_probe_asked) {
+                        // Send mode 2031 and the color-scheme query once the
+                        // launch background probe's DA1 fence (or deadline)
+                        // finishes, keeping the terminal's launch replies in
+                        // order without blocking the first frame.
+                        app.terminal_input_runtime.terminal_theme_monitor.holdSchemeRequest();
+                    } else {
+                        app.terminal.enableThemeNotifications() catch |err| {
+                            debug_trace.logf("theme", "theme_notification_enable_failed err={s}", .{@errorName(err)});
+                        };
+                        app.terminal.requestThemeColorScheme() catch |err| {
+                            debug_trace.logf("theme", "theme_color_scheme_query_failed err={s}", .{@errorName(err)});
+                        };
+                    }
                 }
             }
             var prompt_history_unavailable = false;
@@ -701,7 +726,7 @@ pub fn Runtime(comptime App: type) type {
             app.statusline_session = startup.statusline_session;
             if (comptime @hasField(App, "session_title_generation")) {
                 app.session_title_generation = startup.session_title_generation;
-                if (comptime @hasField(App, "cache_warming")) app.cache_warming = startup.cache_warming;
+                if (comptime @hasField(App, "cache_warming")) app.cache_warming.store(startup.cache_warming, .release);
                 if (comptime @hasField(App, "rex_session_rename_enabled")) app.rex_session_rename_enabled = startup.rex_session_rename;
             }
             if (comptime @hasField(App, "workspace_identity")) {
@@ -741,7 +766,7 @@ pub fn Runtime(comptime App: type) type {
                 );
                 errdefer loaded.deinit(std.heap.c_allocator);
                 skill_runtime.traceDiagnostics("interactive_startup", loaded.diagnostics);
-                try app.skills.replaceLoadedWithMods(std.heap.c_allocator, loaded.dir, loaded.skills, loaded.diagnostics, loaded.mod_pins);
+                try app.skills.replaceLoaded(std.heap.c_allocator, loaded.dir, loaded.skills, loaded.diagnostics);
                 loaded = .{};
             }
 
@@ -808,12 +833,24 @@ pub fn Runtime(comptime App: type) type {
             {
                 var detail_writer: std.Io.Writer.Allocating = .init(app.alloc);
                 defer detail_writer.deinit();
+                var warnings: std.Io.Writer.Allocating = .init(app.alloc);
+                defer warnings.deinit();
                 var reported: usize = 0;
                 for (startup.config_diagnostics) |diagnostic| {
                     if (!diagnostic.reportAtStartup()) continue;
+                    if (diagnostic.isVisibleWarning()) {
+                        if (warnings.written().len > 0) try warnings.writer.writeByte('\n');
+                        const start = warnings.written().len;
+                        try config_runtime.writeDiagnosticLine(&warnings.writer, diagnostic);
+                        try app.writeDomainNotice(.{ .topic = "config", .tone = .warning, .body = warnings.written()[start..] }, true);
+                        continue;
+                    }
                     if (reported > 0) try detail_writer.writer.writeByte('\n');
                     try config_runtime.writeDiagnosticLine(&detail_writer.writer, diagnostic);
                     reported += 1;
+                }
+                if (comptime agents.hasAgentField(App, "session_persistence")) {
+                    if (warnings.written().len > 0) agent.session_persistence.startup_config_warnings = try warnings.toOwnedSlice();
                 }
                 if (reported > 0) {
                     const summary = try app.alloc.print("{d} configuration issue{s}", .{
@@ -942,6 +979,7 @@ const TestCapture = struct {
     load_skills_error: ?skill_loading.LoadSkillsError = null,
     emit_skill_diagnostic: bool = false,
     emit_config_diagnostics: bool = false,
+    emit_visible_config_warnings: bool = false,
     startup_with_credential: bool = true,
     startup_theme: ?[]const u8 = null,
     initial_model_source: config_runtime.ModelSource = .process_override,
@@ -1177,10 +1215,18 @@ fn makeStartupState(alloc: Allocator) !startup_state.StartupState {
     state.effort = types.ReasoningEffort.literal("high");
     state.statusline_workspace = true;
     if (active_capture.?.emit_config_diagnostics) {
+        const key = try alloc.dupe(u8, "model");
+        errdefer alloc.free(key);
+        const backup = try alloc.dupe(u8, "/Users/example/.fx/settings.json.bak");
+        errdefer alloc.free(backup);
         const diagnostics = try alloc.alloc(config_runtime.ConfigDiagnostic, 2);
-        errdefer alloc.free(diagnostics);
-        diagnostics[0] = .{ .layer = .user, .cause = .malformed_settings };
-        diagnostics[1] = .{ .layer = .project, .cause = .settings_too_large };
+        diagnostics[0] = .{ .layer = .project, .cause = .ignored_project_user_only_setting, .setting_key = key };
+        diagnostics[1] = .{ .layer = .user, .cause = .manual_backup_available, .recovery_path = backup };
+        state.config_diagnostics = diagnostics;
+    } else if (active_capture.?.emit_visible_config_warnings) {
+        const diagnostics = try alloc.alloc(config_runtime.ConfigDiagnostic, 2);
+        diagnostics[0] = .{ .layer = .user, .cause = .invalid_tool_placement };
+        diagnostics[1] = .{ .layer = .user, .cause = .malformed_settings };
         state.config_diagnostics = diagnostics;
     }
     // Startup showing a theme from its file.
@@ -1679,6 +1725,36 @@ test "app_bootstrap_runtime keeps skill discovery warnings in the full transcrip
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.transcript.items, "» skills:"));
 }
 
+test "app_bootstrap_runtime shows unreadable skill root diagnostics inline as a warning" {
+    const alloc = std.testing.allocator;
+    var app = TestApp.init(alloc);
+    defer app.deinit();
+
+    const dir = try std.heap.c_allocator.dupe(u8, "/skills");
+    const diagnostics = try std.heap.c_allocator.alloc(skill_runtime.SkillDiagnostic, 1);
+    diagnostics[0] = .{
+        .path = try std.heap.c_allocator.dupe(u8, "/Users/example/.fx/skills"),
+        .source = .global_fx,
+        .scope = .root,
+        .cause = .unreadable,
+        .reason = "permission denied",
+    };
+    try app.skills.replaceLoaded(std.heap.c_allocator, dir, &.{}, diagnostics);
+
+    var capture = TestCapture.init(alloc);
+    active_capture = &capture;
+    defer active_capture = null;
+
+    try Runtime(TestApp).writeSkillDiagnosticsNotice(&app, app.agent());
+    // Repeating the same unreadable diagnostic in the same session does not spam a second notice.
+    try Runtime(TestApp).writeSkillDiagnosticsNotice(&app, app.agent());
+
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.transcript.items, "! skills: skill discovery warning:"));
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "/Users/example/.fx/skills") != null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "permission denied") != null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, " [full-only]") == null);
+}
+
 test "app_bootstrap_runtime collapses config diagnostics into one neutral summary" {
     const alloc = std.testing.allocator;
     var capture = TestCapture.init(alloc);
@@ -1689,7 +1765,24 @@ test "app_bootstrap_runtime collapses config diagnostics into one neutral summar
     try runBootstrapForTest(&app, &capture);
 
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "» config: 2 configuration issues (ctrl+o to view)\n") != null);
-    try std.testing.expect(std.mem.find(u8, app.transcript.items, "~/.fx/settings.json is ignored: fx can't read it as settings\n.fx.json is ignored: it is too large to read [full-only]\n") != null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, ".fx.json: model is ignored, since only ~/.fx/settings.json can set it\n~/.fx/settings.json: a backup you can restore is at /Users/example/.fx/settings.json.bak [full-only]\n") != null);
+    try std.testing.expectEqual(@as(usize, 0), app.agent().session_persistence.startup_config_warnings.len);
+}
+
+test "app_bootstrap_runtime renders visible config warnings inline and stores them for resume" {
+    const alloc = std.testing.allocator;
+    var capture = TestCapture.init(alloc);
+    capture.emit_visible_config_warnings = true;
+    var app = TestApp.init(alloc);
+    defer app.deinit();
+
+    try runBootstrapForTest(&app, &capture);
+
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "configuration issue") == null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "! config: ~/.fx/settings.json: tool_placement is ignored, and other settings still load;") != null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "! config: ~/.fx/settings.json is ignored: fx can't read it as settings\n") != null);
+    try std.testing.expect(std.mem.find(u8, app.agent().session_persistence.startup_config_warnings, "tool_placement") != null);
+    try std.testing.expect(std.mem.find(u8, app.agent().session_persistence.startup_config_warnings, "fx can't read it as settings") != null);
 }
 
 test "writeSessionAssemblyBody renders bounded facts" {

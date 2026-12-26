@@ -420,8 +420,8 @@ const LIVE_TURN_STATUS_ROW =
 const LIVE_WAIT_ROW = /^(?:•\s+|\s*)Working \((?:\d+h)?(?:\d+m)?\d+s\)[ \t]*$/m;
 // Fixed-prefix recovery statuses from `src/core/recovery/recovery.zig`.
 const LIVE_TURN_RECOVERY_ROWS = [
-  /^(?:•\s+|\s*)(?:Conversation too long ·(?:\s+(?:compacting|retrying)|[ \t]*$)|Resuming the interrupted\b|Signed in · retrying\b|Retrying (?:· retrying\b|\(try \d+\))|Retrying without the effort\b|Blocked by the content filter(?:\s+·|[ \t]*$)|(?:Offline|Connection lost|Unreadable reply|Gateway error|Rate limited) · retrying\b|Gateway refused the login ·(?:\s+retrying|[ \t]*$))/m,
-  /^⚠ (?:(?:Offline|Connection lost|Unreadable reply|Gateway error|Rate limited|Conversation too long|Retrying) · retrying\b|Gateway refused the login ·(?: retrying\b|[ \t]*$)|Sign-in expired · waiting\b)/m,
+  /^(?:•\s+|\s*)(?:Conversation too long ·(?:\s+(?:compacting|retrying)|[ \t]*$)|Resuming the interrupted\b|Signed in · retrying\b|Retrying (?:· retrying\b|\(try \d+\))|Retrying without the effort\b|Blocked by the content filter(?:\s+·|[ \t]*$)|(?:Offline|Connection lost|Unreadable reply|Gateway error|Rate limited) · retrying\b|Gateway refused the login ·(?:\s+retrying|[ \t]*$)|(?:Connecting|Sending|Waiting for reply) \(\d+(?:s|m(?: \d+s)?|h(?: \d+m)?)\)(?:\s+·(?:\s+try\b|[ \t]*$)|[ \t]*$))/m,
+  /^⚠ (?:(?:Offline|Connection lost|Unreadable reply|Gateway error|Rate limited|Conversation too long|Retrying) · in(?:\s+\d+|[ \t]*$)|Gateway refused the login ·(?: in(?:\s+\d+|[ \t]*$)|[ \t]*$)|Sign-in expired · waiting\b)/m,
 ];
 
 // The cause-text rules read only the status row just above the composer box, never transcript reply text. fx wraps that row to at most `max_static_status_activity_rows` lines (src/ui/footer/render_input.zig).
@@ -430,11 +430,12 @@ const MAX_STATUS_ROW_LINES = 3;
 const STEERING_BANNER_LINE = /^┋(?: |$)/;
 // Live endings of a `Failure.cause_text` row, from `waitingStatus` and `retryingStatus` in src/core/recovery/recovery.zig.
 const LIVE_CAUSE_ROW_ENDINGS = [
-  /· retrying in \d+/,
+  /· in \d+/,
   /\bin \d+(?:s|m(?: \d+s)?|h(?: \d+m)?) \(try \d+\)/,
   /· retrying \(try \d+\)/,
+  /· try \d+/,
 ];
-// A retrying row clips its end, so only the start of the expired-wait cause shows (`expiredWaitCause` in src/core/agent/stream_provider.zig).
+// A single-row retrying clip drops its end, so only the start of the expired-wait cause shows (`expiredWaitCause` in src/core/agent/stream_provider.zig).
 const LIVE_EXPIRED_WAIT_START = /^(?:• |  )[A-Za-z][A-Za-z0-9_-]* did not send a(?:\s*first|\.\.\.|\s*$)/;
 // Rows that end the turn: the expired-wait diagnostic and the stopped row.
 const TERMINAL_CAUSE_ROW = /\bin settings\b|stopped after \d+ attempt/;
@@ -718,7 +719,21 @@ export function heldFakeGatewayFinalText() {
     if (closed) return;
     closed = true;
     stopTimer();
-    controller?.close();
+    try {
+      controller?.close();
+    } catch {
+      // Stream already closed concurrently (for example when the server stops).
+    }
+  };
+  const enqueue = (target: ReadableStreamDefaultController<Uint8Array>, chunk: Uint8Array) => {
+    if (closed) return;
+    try {
+      target.enqueue(chunk);
+    } catch {
+      // Stream closed concurrently; stop the keep-alive timer so it cannot leak.
+      closed = true;
+      stopTimer();
+    }
   };
   const finish = (text: string) => {
     if (closed) return;
@@ -727,7 +742,7 @@ export function heldFakeGatewayFinalText() {
       return;
     }
     stopTimer();
-    controller.enqueue(encoder.encode(
+    enqueue(controller, encoder.encode(
       `data: ${JSON.stringify({ type: "text-delta", id: "answer_1", delta: text })}\n\n` +
         `data: ${JSON.stringify({
           type: "finish",
@@ -748,7 +763,7 @@ export function heldFakeGatewayFinalText() {
       pendingParts.push(frame);
       return;
     }
-    controller.enqueue(encoder.encode(frame));
+    enqueue(controller, encoder.encode(frame));
   };
   const createResponse = () => new Response(
     new ReadableStream<Uint8Array>({
@@ -759,11 +774,11 @@ export function heldFakeGatewayFinalText() {
           return;
         }
         const keepAlive = () => {
-          if (!closed) value.enqueue(encoder.encode(": hold-response\n\n"));
+          enqueue(value, encoder.encode(": hold-response\n\n"));
         };
         keepAlive();
-        timer = setInterval(keepAlive, 50);
-        for (const frame of pendingParts.splice(0)) value.enqueue(encoder.encode(frame));
+        if (!closed) timer = setInterval(keepAlive, 50);
+        for (const frame of pendingParts.splice(0)) enqueue(value, encoder.encode(frame));
         if (pendingText !== undefined) finish(pendingText);
       },
       cancel() {
@@ -888,7 +903,7 @@ function serveFakeGateway(
   // that carried completions.
   const completionPorts = new Set<number>();
   // The replies still out, each with a way to end it. `stop()` ends them, so a
-  // reply the test held and never released does not stay parked (RULES.md R3.9).
+  // reply the test held and never released does not stay parked (RULES.md D7).
   // A reply leaves the set as soon as it settles, so finished replies are not kept.
   const pending = new Set<() => void>();
   const handle = async (req: Request): Promise<Response> => {
@@ -1148,6 +1163,93 @@ ${relaunchExports}exec ${shellQuote(FX_BIN)} "$@"
 // Sessions that have not been killed. killLiveTmuxSessions ends them when the
 // test run ends, even when a timed-out test's body is still waiting.
 const liveSessions = new Set<TmuxSession>();
+// Shared servers where TmuxSession.create disabled `exit-empty` so ending the
+// last session never tears down the server out from under the next new-session.
+// Re-armed in killLiveTmuxSessions, on process exit, and on SIGINT/SIGTERM so
+// no idle server outlives the process (RULES D7).
+const keepAliveServers = new Set<string>();
+const TERMINATION_SIGNALS = ["SIGINT", "SIGTERM"] as const;
+type TerminationSignal = (typeof TERMINATION_SIGNALS)[number];
+let keepAliveExitHookRegistered = false;
+let keepAliveSignalHooksRegistered = false;
+
+function unregisterTerminationSignalHooks(): void {
+  if (!keepAliveSignalHooksRegistered) return;
+  keepAliveSignalHooksRegistered = false;
+  for (const signal of TERMINATION_SIGNALS) {
+    process.off(signal, onTerminationSignal);
+  }
+}
+
+function rearmAllKeepAliveServers(): void {
+  for (const name of [...keepAliveServers]) {
+    rearmServerExitEmpty(name);
+  }
+  unregisterTerminationSignalHooks();
+}
+
+function onTerminationSignal(signal: TerminationSignal): void {
+  rearmAllKeepAliveServers();
+  if (process.listenerCount(signal) === 0) {
+    process.kill(process.pid, signal);
+  }
+}
+
+function trackKeepAliveServer(server: string): void {
+  keepAliveServers.add(server);
+  if (!keepAliveExitHookRegistered) {
+    keepAliveExitHookRegistered = true;
+    process.once("exit", rearmAllKeepAliveServers);
+  }
+  if (!keepAliveSignalHooksRegistered) {
+    keepAliveSignalHooksRegistered = true;
+    for (const signal of TERMINATION_SIGNALS) {
+      // Prepend so onTerminationSignal runs while any caller process.once
+      // listener is still registered and listenerCount(signal) sees it.
+      process.prependListener(signal, onTerminationSignal);
+    }
+  }
+}
+
+function rearmServerExitEmpty(server: string): boolean {
+  keepAliveServers.delete(server);
+  let stillRunning = false;
+  try {
+    tmux(["set-option", "-s", "exit-empty", "on"], { ...TMUX_STOP_CALL_OPTIONS, server });
+    stillRunning = true;
+  } catch (err) {
+    const stderr = String((err as { stderr?: unknown }).stderr ?? "");
+    stillRunning = !tmuxReportsServerGone(stderr);
+  }
+  if (keepAliveServers.size === 0) {
+    unregisterTerminationSignalHooks();
+  }
+  return stillRunning;
+}
+
+async function waitForServerExitOrSession(server: string): Promise<void> {
+  const deadline = Date.now() + TMUX_SERVER_EXIT_WAIT_MS;
+  while (Date.now() < deadline) {
+    try {
+      const listed = tmux(["list-sessions", "-F", "#{session_name}"], {
+        ...TMUX_STOP_CALL_OPTIONS,
+        encoding: "utf8",
+        server,
+      });
+      if (listed.trim() !== "") return;
+    } catch (err) {
+      const stderr = String((err as { stderr?: unknown }).stderr ?? "");
+      if (tmuxReportsServerGone(stderr)) return;
+    }
+    // tmux daemonizes its server and emits no exit event, so poll until its socket is gone or another session is listed.
+    await sleep(10);
+  }
+}
+
+async function releaseKeepAliveServer(server: string): Promise<void> {
+  if (!rearmServerExitEmpty(server)) return;
+  await waitForServerExitOrSession(server);
+}
 
 /// Builds the `tmux new-session` command, credential `-e` flags, and private
 /// launcher script for a pane. Non-credential env overrides and unsets live in
@@ -1356,6 +1458,7 @@ export class TmuxSession {
     const processEnv = plainEnv(fxChildEnv({ FX_DISABLE_KEYCHAIN: "1" }));
 
     const tmuxPrefix = tmuxServerArgs(TMUX_NO_CONFIG, resolvedSocketName);
+    const keepServerAlive = !isolated;
     const setupSessionName = `${name}-setup`;
     const killSetupSession = () => {
       try {
@@ -1378,7 +1481,7 @@ export class TmuxSession {
           setupSessionName,
           "sleep 60",
         ],
-        { env: processEnv, stdio: "pipe" },
+        { cwd: REPO_ROOT, env: processEnv, stdio: "pipe" },
       );
       try {
         const value = execFileSync(
@@ -1411,28 +1514,36 @@ export class TmuxSession {
         String(Math.max(serverHistoryLines!, minimumHistoryLines)),
         ";",
       ];
-    const launchSuffix = minimumHistoryLines === undefined
-      ? []
-      : [
-        ";",
-        "set-option",
-        "-w",
-        "-t",
-        `${name}:0`,
-        "history-limit",
-        String(Math.max(serverHistoryLines!, minimumHistoryLines)),
-        ";",
-        "set-option",
-        "-g",
-        "history-limit",
-        String(serverHistoryLines!),
-        ";",
-        "kill-session",
-        "-t",
-        setupSessionName,
-      ];
+    const launchSuffix = [
+      ...(keepServerAlive ? [";", "set-option", "-s", "exit-empty", "off"] : []),
+      ...(minimumHistoryLines === undefined
+        ? []
+        : [
+          ";",
+          "set-option",
+          "-w",
+          "-t",
+          `${name}:0`,
+          "history-limit",
+          String(Math.max(serverHistoryLines!, minimumHistoryLines)),
+          ";",
+          "set-option",
+          "-g",
+          "history-limit",
+          String(serverHistoryLines!),
+          ";",
+          "kill-session",
+          "-t",
+          setupSessionName,
+        ]),
+    ];
     writeFileSync(launchScriptPath, launchScript, { mode: 0o600 });
     try {
+      // Run the tmux client from REPO_ROOT and pass the pane's workspace via
+      // `-c`: on tmux >= 3.7 (tmux/tmux#5473), starting the server or calling
+      // `new-session` from a temp workspace that is later deleted leaves the
+      // kept-alive server on a dead cwd and poisons every subsequent pane with
+      // `/bin/sh`'s `shell-init: ... getcwd` error.
       execFileSync(
         "tmux",
         [
@@ -1441,6 +1552,8 @@ export class TmuxSession {
           "-d",
           "-s",
           name,
+          "-c",
+          resolve(cwd),
           "-x",
           String(width),
           "-y",
@@ -1449,7 +1562,7 @@ export class TmuxSession {
           tmuxCommand,
           ...launchSuffix,
         ],
-        { cwd, stdio: "pipe", env: processEnv },
+        { cwd: REPO_ROOT, stdio: "pipe", env: processEnv },
       );
     } catch (err) {
       if (minimumHistoryLines !== undefined) {
@@ -1473,7 +1586,12 @@ export class TmuxSession {
           });
         } catch {}
         killSetupSession();
+        if (keepServerAlive && !keepAliveServers.has(resolvedSocketName)) {
+          rearmServerExitEmpty(resolvedSocketName);
+        }
         if (String(err).includes("value is")) {
+          rmSync(exitStatusPath, { force: true });
+          rmSync(launchScriptPath, { force: true });
           throw new Error(
             `tmux history limit ${serverHistoryLines} is below required minimum ${minimumHistoryLines}`,
             { cause: err },
@@ -1484,6 +1602,7 @@ export class TmuxSession {
       rmSync(launchScriptPath, { force: true });
       throw err;
     }
+    if (keepServerAlive) trackKeepAliveServer(resolvedSocketName);
     const session = new TmuxSession(
       name,
       exitStatusPath,
@@ -1556,22 +1675,32 @@ export class TmuxSession {
   }
 
   // Interrupt active work: the first Escape arms the interrupt gesture, and a
-  // confirming press within the one-second window cancels. The confirm press
-  // is retried once when a runner stall let the arm expire between presses
-  // (the hint reappearing means the second press re-armed instead of firing).
+  // confirming press within the one-second window cancels. Poll for the armed
+  // hint to clear before retrying so a slow repaint never emits a spurious
+  // third Escape whose 0x1b byte can pair with a following key (such as the
+  // slash in /quit) as a Meta sequence. When a runner stall let the arm expire
+  // and the second press re-armed, retry once inside the new 1000ms window and
+  // wait for the hint to clear before returning.
   async sendInterruptEscapePair(hintTimeoutMs = 15_000): Promise<void> {
-    await this.sendKeys("Escape");
-    await this.waitForText("esc again to interrupt", hintTimeoutMs);
-    await sleep(150);
-    await this.sendKeys("Escape");
-    await sleep(250);
-    const pane = await this.capturePane();
-    if (
+    const hasInterruptHint = (pane: string): boolean =>
       pane.includes("esc again to interrupt") ||
       pane.includes("esc esc interrupt") ||
-      pane.includes("esc esc to interrupt")
-    ) {
+      pane.includes("esc esc to interrupt");
+    const confirmSettleMs = 600;
+    const pollMs = 40;
+    await this.sendKeys("Escape");
+    await this.waitForPane(hasInterruptHint, hintTimeoutMs);
+    await sleep(150);
+    const confirmSentAt = Date.now();
+    await this.sendKeys("Escape");
+    let pane = await this.capturePane();
+    while (hasInterruptHint(pane) && Date.now() - confirmSentAt < confirmSettleMs) {
+      await sleep(pollMs);
+      pane = await this.capturePane();
+    }
+    if (hasInterruptHint(pane)) {
       await this.sendKeys("Escape");
+      await this.waitForPane((current) => !hasInterruptHint(current), hintTimeoutMs);
     }
   }
 
@@ -1799,8 +1928,7 @@ export class TmuxSession {
 
   /**
    * Grid snapshot of the pane as an array of row strings (ANSI stripped).
-   * Rows are right-padded to the pane width so positional assertions are
-   * stable.
+   * `tmux capture-pane -p` trims trailing spaces on each row.
    */
   async capturePaneGrid(): Promise<string[]> {
     const raw = await this.capturePane();
@@ -2241,21 +2369,8 @@ export class TmuxSession {
     liveSessions.delete(this);
     this.killed = true;
 
-    const deadline = Date.now() + 1_000;
-    let missingServerChecks = 0;
-    while (Date.now() < deadline) {
-      try {
-        execFileSync(
-          "tmux",
-          this.tmuxArgs(["list-sessions", "-F", "#{session_name}"]),
-          TMUX_STOP_CALL_OPTIONS,
-        );
-        break;
-      } catch {
-        missingServerChecks += 1;
-        if (missingServerChecks === 2) break;
-        await sleep(25);
-      }
+    if (!keepAliveServers.has(this.server)) {
+      await waitForServerExitOrSession(this.server);
     }
     rmSync(this.exitStatusPath, { force: true });
     rmSync(this.launchScriptPath, { force: true });
@@ -2293,13 +2408,25 @@ export class TmuxSession {
   }
 
   /// The names of the sessions the server runs: none when the server is
-  /// gone, and null when tmux failed for another reason or listed nothing,
-  /// which say nothing about them: a server that runs no session exits.
+  /// gone or empty (with `exit-empty off`), and null when tmux failed for
+  /// another reason or listed nothing while a session still runs.
   private listedSessionNames(): ReadonlySet<string> | null {
     try {
       const listed = this.run(["list-sessions", "-F", "#{session_name}"], { ...TMUX_STOP_CALL_OPTIONS, encoding: "utf8" });
-      if (listed.trim() === "") return null;
-      return new Set(listed.split("\n").filter((name) => name !== ""));
+      if (listed.trim() !== "") {
+        return new Set(listed.split("\n").filter((name) => name !== ""));
+      }
+      // With `exit-empty off`, an empty running server exits 0 with empty
+      // stdout. Confirm with `has-session` (no target): an empty server exits
+      // 1 with "no current target", whereas a live session exits 0 so a broken
+      // empty list still falls back to kill().
+      try {
+        this.run(["has-session"], TMUX_STOP_CALL_OPTIONS);
+        return null;
+      } catch (err) {
+        const stderr = String((err as { stderr?: unknown }).stderr ?? "");
+        return tmuxReportsServerGone(stderr) || /^no current target$/m.test(stderr) ? new Set() : null;
+      }
     } catch (err) {
       const stderr = String((err as { stderr?: unknown }).stderr ?? "");
       return tmuxReportsServerGone(stderr) ? new Set() : null;
@@ -2354,6 +2481,9 @@ export async function killLiveTmuxSessions(): Promise<void> {
       failures.push(error);
     }
   }
+  for (const server of [...keepAliveServers]) {
+    await releaseKeepAliveServer(server);
+  }
   if (failures.length > 0) throw new AggregateError(failures, `${failures.length} tmux session(s) failed to stop`);
 }
 
@@ -2363,6 +2493,7 @@ export async function killLiveTmuxSessions(): Promise<void> {
 /// only the kill's waits: each of its tmux calls is synchronous and blocks the
 /// test process, so each has its own limit, `TMUX_STOP_CALL_LIMIT_MS`.
 const RUN_END_KILL_LIMIT_MS = 2_000;
+const TMUX_SERVER_EXIT_WAIT_MS = 1_000;
 
 /// The longest one tmux call that stops a session may take. These calls are
 /// synchronous, so a tmux that hangs would block the whole test process and
@@ -2422,4 +2553,46 @@ export function lastComposerLine(pane: string): string | undefined {
     .map((line) => line.trimEnd())
     .filter((line) => line.startsWith("┃"));
   return barLines.at(-1);
+}
+
+const NON_REPEATING_PAD = "abcdefghijklmnopqrstuvwxyz0123456789".repeat(7);
+
+// Base-20 lowercase letters ('g'..'z') avoid digits, hex, and punctuation so
+// compaction fact verifiers and URL/Markdown assertions treat tags as prose.
+function nonRepeatingTag(n: number): string {
+  let v = n >>> 0;
+  let out = "";
+  for (let k = 0; k < 7; k++) {
+    out = String.fromCharCode(103 + (v % 20)) + out;
+    v = Math.floor(v / 20);
+  }
+  return out;
+}
+
+/**
+ * Deterministic, non-repeating ASCII filler of exact byte length `bytes` for
+ * fake-gateway fixtures that need large output without tripping the streaming
+ * repetition breaker.
+ */
+export function nonRepeatingText(bytes: number, seed = 0, unit = ""): string {
+  if (bytes <= 0) return "";
+  const body = unit ? unit.repeat(Math.max(1, Math.floor(240 / unit.length))) : NON_REPEATING_PAD;
+  const suffix = unit.endsWith("\n") ? "\n" : unit.endsWith(" ") ? " " : "";
+  const parts: string[] = [];
+  let remaining = bytes;
+  for (let i = 0; remaining > 0; i++) {
+    const tag = `${nonRepeatingTag(seed + i)}${suffix}`;
+    const block = `${body}${tag}`;
+    if (remaining >= block.length) {
+      parts.push(block);
+      remaining -= block.length;
+    } else if (suffix === "\n") {
+      parts.push(block.slice(0, remaining - 1) + "\n");
+      break;
+    } else {
+      parts.push(block.slice(0, remaining));
+      break;
+    }
+  }
+  return parts.join("");
 }

@@ -1,4 +1,5 @@
 const std = @import("std");
+const file_links = @import("../file_links/file_links.zig");
 const collections = @import("../shared/collections.zig");
 const agents = @import("../agents/agents.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
@@ -712,10 +713,15 @@ pub fn captureInlineImageBytes(
 
     const source_path = try std.Io.Dir.path.join(alloc, &.{ snapshot_dir, source_name });
     defer alloc.free(source_path);
-    var attachment = types.ImageAttachment{
-        .id = image_id,
-        .path = try alloc.dupe(u8, source_path),
-        .media_type = try alloc.dupe(u8, declared_media_type),
+    var attachment = blk: {
+        const path = try alloc.dupe(u8, source_path);
+        errdefer alloc.free(path);
+        const media_type = try alloc.dupe(u8, declared_media_type);
+        break :blk types.ImageAttachment{
+            .id = image_id,
+            .path = path,
+            .media_type = media_type,
+        };
     };
     errdefer discardImageAttachment(alloc, attachment);
     try captureImageSnapshot(alloc, &attachment, snapshot_dir);
@@ -1079,7 +1085,7 @@ pub const AttachmentDimensionCache = collections.StringArrayMap(?image_data.Dime
 
 /// Pixel size of an attachment, or null when it cannot be read. Unreadable
 /// snapshots are reported where the request loads them.
-fn attachmentDimensions(
+pub fn attachmentDimensions(
     cache_alloc: std.mem.Allocator,
     cache: *AttachmentDimensionCache,
     attachment: types.ImageAttachment,
@@ -1112,7 +1118,7 @@ fn attachmentRawBytes(attachment: types.ImageAttachment) ?usize {
     return std.math.cast(usize, stat.size);
 }
 
-fn attachmentFitsEncodedLimit(attachment: types.ImageAttachment) bool {
+pub fn attachmentFitsEncodedLimit(attachment: types.ImageAttachment) bool {
     const size = attachmentRawBytes(attachment) orelse return false;
     return image_data.fitsEncodedImageLimit(size);
 }
@@ -1225,7 +1231,7 @@ pub fn withholdEarlierImages(
     return result orelse messages;
 }
 
-fn writeWithheldAttachmentNotice(
+pub fn writeWithheldAttachmentNotice(
     writer: *std.Io.Writer,
     attachment: types.ImageAttachment,
     dimensions: ?image_data.Dimensions,
@@ -1242,7 +1248,7 @@ fn writeWithheldAttachmentNotice(
         try image_data.writeHostImageRecoveryNotice(writer, source_ref, max_dimension);
         return;
     }
-    if (savedImagePath(attachment)) |path| {
+    if (attachment.savedPath()) |path| {
         try writer.print("The original is saved at {s}. Use an available image tool to save a smaller copy to a new file", .{path});
         // Saved files are named .bin or by their hash, which hides the type
         // from tools that choose a decoder by file name.
@@ -1273,10 +1279,10 @@ const AttachmentProjection = struct {
 };
 
 /// Leaves unsafe attachments out of the request and gives the model the
-/// path of each one's saved copy (`savedImagePath`) when it has one.
-/// History is not modified. `cache` and its keys use `cache_alloc` and
+/// path of each one's saved copy (`types.ImageAttachment.savedPath`) when
+/// it has one. History is not modified. `cache` and its keys use `cache_alloc` and
 /// should outlive the requests of one turn.
-pub fn withholdOversizedAttachments(
+fn withholdOversizedAttachments(
     arena: std.mem.Allocator,
     cache_alloc: std.mem.Allocator,
     cache: *AttachmentDimensionCache,
@@ -1311,29 +1317,19 @@ pub fn withholdOversizedAttachments(
     return .{ .messages = result orelse messages };
 }
 
-/// The file the model may open for `image`, or null: a session's blob
-/// (D89), otherwise the snapshot of an image not held inline. Inline bytes
-/// without a blob own the image, and a snapshot beside them lasts only as
-/// long as the process.
-pub fn savedImagePath(image: types.ImageAttachment) ?[]const u8 {
-    if (image.blob_path) |path| return path;
-    if (image.inline_data != null) return null;
-    return image.snapshot_path;
-}
-
 /// Names the saved file behind each image a request sends, so the model can
 /// open the image it sees with tools instead of searching the disk for it.
 /// Only the session's own copy is named, never the path the user attached
 /// from: that file can change after it was attached, and the copy holds
-/// the bytes the model sees (`savedImagePath`). Returns `messages` itself
-/// when no image has a saved file, otherwise a copy allocated in `arena`.
-/// History is not modified.
+/// the bytes the model sees (`types.ImageAttachment.savedPath`). Returns
+/// `messages` itself when no image has a saved file, otherwise a copy
+/// allocated in `arena`. History is not modified.
 pub fn noteAttachmentLocations(arena: std.mem.Allocator, messages: []const types.ChatMessage) ![]const types.ChatMessage {
     var result: ?[]types.ChatMessage = null;
     for (messages, 0..) |message, index| {
         var notes: std.Io.Writer.Allocating = .init(arena);
         for (message.images) |image| {
-            const path = savedImagePath(image) orelse continue;
+            const path = image.savedPath() orelse continue;
             writeSavedImageNote(&notes.writer, image, path) catch return error.OutOfMemory;
             notes.writer.writeAll("\n") catch return error.OutOfMemory;
         }
@@ -1345,7 +1341,7 @@ pub fn noteAttachmentLocations(arena: std.mem.Allocator, messages: []const types
     return result orelse messages;
 }
 
-fn writeSavedImageNote(writer: *std.Io.Writer, image: types.ImageAttachment, path: []const u8) std.Io.Writer.Error!void {
+pub fn writeSavedImageNote(writer: *std.Io.Writer, image: types.ImageAttachment, path: []const u8) std.Io.Writer.Error!void {
     // Quoted, because a home folder can hold spaces or brackets.
     try writer.print("[Image #{d} ({s}) is saved at ", .{ image.id, image.media_type });
     try text_utils.writeJsonCompact(path, writer);
@@ -1388,7 +1384,7 @@ test "a catalog takes the saved file of each prompt image, by id, and keeps the 
     try std.testing.expect(named.ptr != &catalog);
     try std.testing.expectEqualStrings("/s/blobs/old", named[0].blob_path.?);
     try std.testing.expectEqualStrings("/s/blobs/new", named[1].blob_path.?);
-    try std.testing.expectEqualStrings("/s/blobs/new", savedImagePath(named[1]).?);
+    try std.testing.expectEqualStrings("/s/blobs/new", named[1].savedPath().?);
     try std.testing.expect(catalog[1].blob_path == null);
     // Nothing saved, or nothing new: the catalog itself comes back.
     try std.testing.expectEqual(@as([*]types.ImageAttachment, &catalog), (try withSavedFiles(arena, &catalog, &.{})).ptr);
@@ -1415,7 +1411,7 @@ pub fn nameSavedImages(arena: std.mem.Allocator, text: []const u8, catalog: []co
         if (end == digits_start or end >= text.len or text[end] != ']') continue;
         const id = std.fmt.parseInt(usize, text[digits_start..end], 10) catch continue;
         const image = findById(catalog, id) orelse continue;
-        const path = savedImagePath(image) orelse continue;
+        const path = image.savedPath() orelse continue;
         out.writer.writeAll(text[copied..start]) catch return error.OutOfMemory;
         writeSavedImageNote(&out.writer, image, path) catch return error.OutOfMemory;
         copied = end + 1;
@@ -2087,17 +2083,6 @@ pub fn discardImageAttachmentSlice(alloc: std.mem.Allocator, attachments: []type
     types.freeImageAttachmentSlice(alloc, attachments);
 }
 
-/// The image's `file://` address, percent-encoded, in `buf`. Null when its
-/// link would not fit the terminal engine (`vt_emulator.linkFits`), so the
-/// badge draws unlinked: every grid that reads the badge's bytes keeps them.
-fn imageLinkAddress(buf: *[vt_emulator.max_string_bytes]u8, abs_path: []const u8) ?[]const u8 {
-    var out: std.Io.Writer = .fixed(buf);
-    out.writeAll("file://") catch return null;
-    writePercentEncodedPath(&out, abs_path) catch return null;
-    const address = out.buffered();
-    return if (vt_emulator.linkFits("", address)) address else null;
-}
-
 fn writeImageBadge(writer: *std.Io.Writer, image_id: usize, abs_path: []const u8) !void {
     try writeImageBadgeLabel(writer, image_id, abs_path, std.math.maxInt(usize));
 }
@@ -2111,7 +2096,7 @@ fn writeImageBadgeLabel(writer: *std.Io.Writer, image_id: usize, abs_path: []con
     var label_buf: [64]u8 = undefined;
     const label = try std.mem.print(&label_buf, "[Image {d}]", .{image_id});
     var address_buf: [vt_emulator.max_string_bytes]u8 = undefined;
-    const address = imageLinkAddress(&address_buf, abs_path);
+    const address = file_links.address(&address_buf, abs_path);
     if (address) |linked| try writer.print("\x1b]8;;{s}\x1b\\", .{linked});
     try writer.writeAll(display_width.prefixByWidth(label, max_cells));
     if (address != null) try writer.writeAll("\x1b]8;;\x1b\\");
@@ -2391,27 +2376,6 @@ fn findImageById(images: []const types.ImageAttachment, id: usize) ?types.ImageA
         if (img.id == id) return img;
     }
     return null;
-}
-
-fn writePercentEncodedPath(writer: *std.Io.Writer, path: []const u8) !void {
-    for (path) |byte| {
-        if (isUriPathSafe(byte)) {
-            try writer.writeByte(byte);
-        } else {
-            try writer.print("%{X:0>2}", .{byte});
-        }
-    }
-}
-
-fn isUriPathSafe(byte: u8) bool {
-    return (byte >= 'A' and byte <= 'Z') or
-        (byte >= 'a' and byte <= 'z') or
-        (byte >= '0' and byte <= '9') or
-        byte == '-' or
-        byte == '.' or
-        byte == '_' or
-        byte == '~' or
-        byte == '/';
 }
 
 pub fn writeImageFilePartJson(

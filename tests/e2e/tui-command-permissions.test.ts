@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import { processAlive } from "./process-alive";
+import { parseToolResultJson } from "./tool-result-json";
 import {
   execFileSync,
   spawnSync,
@@ -11,7 +12,6 @@ import {
   chmodSync,
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readFileSync,
   readdirSync,
   realpathSync,
@@ -21,7 +21,7 @@ import {
 } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
-import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv, makeSkillFixtureRoot, runFx } from "../evals/eval-helpers";
 import { createHeldSseStream, sseData } from "./fixtures/tool-stream-parity";
 import { endPending, untilStopped } from "./fixtures/held-replies";
 import { waitForCondition, waitForFileState, waitForPath } from "./fixtures/shared-helpers";
@@ -30,7 +30,6 @@ import { LineQueue } from "./line-queue";
 import { commandReplays, onlySessionId, parseCompleteJsonlLines, savedSessionIds, savedText, storeRoot } from "./saved-sessions";
 import { latestTraceReportPath, readTraceReport, runFailingTrace, runTrace, traceReportNames, type TraceReport, waitForNewTraceReport } from "./trace-report";
 import {
-  canonicalSubagentIdForStore,
   confirmationReplay,
   fakeGatewayHeldDecision,
   fakeGatewayPermissionDecision,
@@ -245,7 +244,7 @@ function expectOrdinaryToolResults(body: string, callIds: string[]) {
   for (const result of results) {
     const output = result.output as Record<string, unknown> | undefined;
     expect(output?.type).toBe("text");
-    const snapshot = JSON.parse(output?.value as string);
+    const snapshot = parseToolResultJson(output);
     expect(snapshot).toMatchObject({ state: "completed", exit_code: 0 });
     expect(snapshot).not.toHaveProperty("error");
   }
@@ -585,7 +584,7 @@ function expectTraceOrder(trace: string, markers: string[]) {
 }
 
 function createIsolatedRoot(baseDir = tmpdir()): IsolatedRoot {
-  const root = realpathSync(mkdtempSync(join(baseDir, "fx-command-permissions-e2e-")));
+  const root = makeSkillFixtureRoot("0-", baseDir);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   const hostileBin = join(root, "hostile-bin");
@@ -918,9 +917,13 @@ describe("effect-aware command permissions", () => {
       const scrollback = await activeSession.captureFullScrollback();
       const expectBatchBeforeFeedback = (text: string) => {
         const lines = text.split("\n");
-        const batch = "● Ran touch, printf · 2 calls ✓";
-        expect(lines.filter((line) => /^[●├└] Ran /.test(line))).toEqual([batch]);
-        expect(lines.findIndex((line) => line.includes(feedback))).toBeGreaterThan(lines.indexOf(batch));
+        const header = "● Ran commands ✓";
+        expect(lines.filter((line) => /^[●├└] Ran /.test(line))).toEqual([
+          header,
+          "├ Ran touch, printf",
+          "└ Ran touch, printf",
+        ]);
+        expect(lines.findIndex((line) => line.includes(feedback))).toBeGreaterThan(lines.indexOf(header));
       };
       expectBatchBeforeFeedback(scrollback);
       const rawAnsiScrollback = await activeSession.captureFullScrollbackEscapes();
@@ -1196,12 +1199,13 @@ describe("effect-aware command permissions", () => {
       await activeSession.waitForReplyAndTurnEnd("direct auto complete", TIMEOUT);
 
       const scrollback = await activeSession.captureFullScrollback();
-      // The group's only call is its header.
+      // The provisional tool row was drawn before the streamed text; per UI-4.13
+      // a drawn group never moves below prose that arrives later in the step.
       const completedIndex = scrollback.indexOf("● Ran pwd");
       const streamTextIndex = scrollback.indexOf(streamText);
       expect(completedIndex).toBeGreaterThanOrEqual(0);
       expect(streamTextIndex).toBeGreaterThanOrEqual(0);
-      expect(completedIndex).toBeGreaterThan(streamTextIndex);
+      expect(completedIndex).toBeLessThan(streamTextIndex);
       expect(scrollback).not.toContain("Preparing command");
       expect(scrollback).not.toContain("Auto agent approved this request");
       expect(gateway.requests).toHaveLength(2);
@@ -1321,20 +1325,31 @@ describe("effect-aware command permissions", () => {
       } finally {
         batch.close();
       }
-      const runningRow = "● Running ./tst110-fast.sh, ./tst110-stream.sh · 2 calls";
+      const runningRow = "├ Running ./tst110-stream.sh";
       await activeSession.waitForText(runningRow, TIMEOUT);
       const running = await activeSession.captureFullScrollback();
-      expect(running).toContain(runningRow);
-      expect(running).not.toContain("└ Writing a command");
+      // While command 2 runs and command 3 awaits serial execution, command 3
+      // is shown once as its pending row (not double-counted as `· preparing 1 call`
+      // in the header, UI-4.1 / UI-4.14).
+      expect(running).toContain([
+        "● Ran commands",
+        "├ Ran ./tst110-fast.sh",
+        runningRow,
+        "└ Writing a command: ./tst110-failed.sh",
+      ].join("\n"));
+      expect(running).not.toContain("· preparing ");
       expectNoOutputRows(running);
 
-      // The last command failed, so the group ends in ✗, and its row shows
-      // one line of the error after the command while the full output stays
-      // in Ctrl-O.
-      const header = "● Ran commands ✗";
+      // The last command failed, so the group ends in ✗ · 1 failed, and each
+      // command keeps its own row in call order while full output stays in Ctrl-O.
+      const header = "● Ran commands ✗ · 1 failed";
       await activeSession.waitForText(header, TIMEOUT);
       const completed = await activeSession.captureFullScrollback();
-      expect(completed).toContain("├ Ran ./tst110-fast.sh, ./tst110-stream.sh · 2 calls\n└ Exited 7 ./tst110-failed.sh · TST110_FAILED_STDERR");
+      expect(completed).toContain([
+        "├ Ran ./tst110-fast.sh",
+        "├ Ran ./tst110-stream.sh",
+        "└ Exited 7 ./tst110-failed.sh · TST110_FAILED_STDERR",
+      ].join("\n"));
       expect(completed).not.toContain("✗ exit 7");
       for (const script of scripts) expect(completed).toContain(script.name);
       expectNoOutputRows(completed);
@@ -1374,7 +1389,8 @@ describe("effect-aware command permissions", () => {
       const resumedCompact = await activeSession.captureFullScrollback();
       expect(resumedCompact).toContain([
         header,
-        "├ Ran ./tst110-fast.sh, ./tst110-stream.sh · 2 calls",
+        "├ Ran ./tst110-fast.sh",
+        "├ Ran ./tst110-stream.sh",
         "└ Exited 7 ./tst110-failed.sh · TST110_FAILED_STDERR",
       ].join("\n"));
       expectNoOutputRows(resumedCompact);
@@ -1384,8 +1400,18 @@ describe("effect-aware command permissions", () => {
       await activeSession.waitForText("TST110_FAILED_STDERR", TIMEOUT);
       let resumedFull = await activeSession.capturePane();
       await activeSession.sendHexBytes(["1b", "5b", "35", "7e"]);
-      await Bun.sleep(100);
-      resumedFull += `\n${await activeSession.capturePane()}`;
+      const scrolledPane = await activeSession.waitForPane(
+        (pane) => {
+          const combined = `${resumedFull}\n${pane}`;
+          return (
+            combined.includes("TST110_FAST_STDOUT") &&
+            combined.includes("TST110_STREAM_STDOUT") &&
+            combined.includes("TST110_STREAM_STDERR")
+          );
+        },
+        TIMEOUT,
+      );
+      resumedFull += `\n${scrolledPane}`;
       expect(resumedFull).toContain("TST110_FAST_STDOUT");
       expect(resumedFull).toContain("TST110_STREAM_STDOUT");
       expect(resumedFull).toContain("TST110_STREAM_STDERR");
@@ -1446,7 +1472,7 @@ describe("effect-aware command permissions", () => {
       await activeSession.sendText("Run the long build.");
       await activeSession.waitForText("LONG_BUILD_REPORTED", TIMEOUT);
 
-      const result = JSON.parse(shellResult) as {
+      const result = parseToolResultJson(shellResult) as {
         exit_code?: number;
         output_truncated?: boolean;
         output_delta: string;
@@ -1658,8 +1684,8 @@ describe("effect-aware command permissions", () => {
       expect(lossyModelResult).not.toContain("command_output_replay");
       // Both results hold their exact output, so neither repeats the replay
       // handle that Ctrl-O reads.
-      expect(JSON.parse(losslessModelResult)).not.toHaveProperty("full_output_handle");
-      expect(JSON.parse(lossyModelResult)).not.toHaveProperty("full_output_handle");
+      expect(parseToolResultJson(losslessModelResult)).not.toHaveProperty("full_output_handle");
+      expect(parseToolResultJson(lossyModelResult)).not.toHaveProperty("full_output_handle");
       expectUserProfileTrace(tracePath);
       expect(existsSync(root.profileMarker)).toBe(true);
       expectNoHostileExecutables(root);
@@ -3497,8 +3523,8 @@ describe("effect-aware command permissions", () => {
       installClipboardFixture(root, "#!/bin/sh\nexit 1\n");
       const failPrompt = "Trigger the kept network failure.";
       const fillPrompt = "Fill the network call window.";
-      // More successful model calls than the 32-call window holds.
-      const fills = 40;
+      // More successful model calls than the 128-call window holds.
+      const fills = 135;
       let catalogFetches = 0;
       const gateway = startDynamicFakeGateway(async (body) => {
         // The fill turn's history holds the failed prompt too, so it is checked first.
@@ -3551,10 +3577,10 @@ describe("effect-aware command permissions", () => {
       // The window has moved past the failed call, and the kept failures hold it.
       const network = report.one("network");
       expect(network.complete).toBe(false);
-      expect(network.retained).toBe(32);
+      expect(network.retained).toBe(128);
       expect((network.session as { errors?: number }).errors).toBe(1);
       const windowCalls = report.all("network_call");
-      expect(windowCalls).toHaveLength(32);
+      expect(windowCalls).toHaveLength(128);
       expect(windowCalls.filter((call) => call.status === 400)).toEqual([]);
       const networkFailures = report.all("failed_network_call");
       expect(networkFailures).toHaveLength(1);
@@ -4859,7 +4885,7 @@ describe("effect-aware command permissions", () => {
           gateway.requests[1]!.body,
           "terminal_session_command",
         );
-        const commandSnapshot = JSON.parse(commandResult);
+        const commandSnapshot = parseToolResultJson(commandResult);
         expect(commandSnapshot).toMatchObject({ state: "completed", exit_code: 0 });
         // A finished command that was not kept as a session reports no
         // backend: it ran captured, without the terminal.
@@ -4879,7 +4905,7 @@ describe("effect-aware command permissions", () => {
           gateway.requests[3]!.body,
           "terminal_session_pwd",
         );
-        expect(JSON.parse(pwdResult).output_delta).toContain(root.workspace);
+        expect(parseToolResultJson(pwdResult).output_delta).toContain(root.workspace);
 
         const scrollback = await activeSession.captureFullScrollback();
         const completedIndex = scrollback.indexOf("Ran python3 terminal-session-fixture.py");
@@ -5654,7 +5680,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         // task on the child's own screen.
         if (currentUserText(body).includes(readyToken)) return finalText("HELPER_CHILD_READY");
         if (body.includes(createId)) {
-          const created = JSON.parse(toolResultText(body, createId)) as {
+          const created = parseToolResultJson(toolResultText(body, createId)) as {
             ok: boolean;
             result?: string;
           };
@@ -5753,7 +5779,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
           return finalText("CHILD_PERMISSION_DENIED");
         }
         if (body.includes(createId)) {
-          const created = JSON.parse(toolResultText(body, createId)) as {
+          const created = parseToolResultJson(toolResultText(body, createId)) as {
             ok: boolean;
             result?: string;
           };
@@ -6095,7 +6121,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         expect(result.code).toBe(0);
         expect(result.stderr.toLowerCase()).not.toContain("error");
         JSON.parse(result.stdout.trim());
-        const toolResult = JSON.parse(toolResultText(gateway.requests[1].body, "command_1"));
+        const toolResult = parseToolResultJson(toolResultText(gateway.requests[1].body, "command_1"));
         expect(toolResult).toMatchObject({ state: "completed", exit_code: 0 });
         expect(toolResult.output_delta).toContain("agent=fx");
         if (options.profile === "user") {
@@ -6128,7 +6154,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(result.code).toBe(0);
       expect(result.stderr).toContain("Running pwd");
       expect(result.stderr.toLowerCase()).not.toContain("error");
-      expect(JSON.parse(toolResultText(gateway.requests[1].body, "command_1"))).toMatchObject({
+      expect(parseToolResultJson(toolResultText(gateway.requests[1].body, "command_1"))).toMatchObject({
         state: "completed",
         output_delta: `${root.workspace}\n`,
         exit_code: 0,
@@ -6764,7 +6790,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(result.code).toBe(0);
       expect(result.stderr).toContain("Running printf '%s' '<'");
       expect(gateway.requests).toHaveLength(2);
-      expect(JSON.parse(toolResultText(gateway.requests[1].body, "command_1"))).toMatchObject({
+      expect(parseToolResultJson(toolResultText(gateway.requests[1].body, "command_1"))).toMatchObject({
         state: "completed",
         output_delta: "<",
         exit_code: 0,
@@ -7194,7 +7220,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         await session.sendText("/trace");
         await waitForHeldGitStatus(session);
 
-        // Each key shows in the next frame while git waits (RULES.md R2.1).
+        // Each key shows in the next frame while git waits (RULES.md H3).
         const typedAt = Date.now();
         await session.sendLiteralText("typed while tracing");
         await session.waitForText("typed while tracing", 1_000);
@@ -7239,7 +7265,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         const heldGit = safeGitChildren(fx, "no-optional-locks.* status ");
 
         // Exit cancels the trace, which ends the git that waits, and awaits it,
-        // so fx does not wait for git's 3 s limit (RULES.md R2.5). A cancelled
+        // so fx does not wait for git's 3 s limit (RULES.md P2). A cancelled
         // trace writes no file.
         const quitAt = Date.now();
         await session.sendText("/quit");
