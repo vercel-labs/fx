@@ -5713,6 +5713,38 @@ def _encode_chunk_relocs(
     return bases, bytes(stream), len(resolved)
 
 
+LIVE_STARTUP_RODATA_EXCLUDE_PREFIXES: tuple[str, ...] = (
+    "crypto.tls.",
+    "crypto.25519.",
+    "crypto.Certificate.",
+    "crypto.ff.",
+    "crypto.pcurves.",
+    "crypto.chacha20.",
+    "crypto.poly1305.",
+    "crypto.ml_kem.",
+    "crypto.keccak_p.",
+    "crypto.sha3.",
+    "crypto.aead.",
+    "crypto.ecdsa.",
+    "crypto.hash.",
+    "crypto.hmac.",
+    "crypto.kdf.",
+    "core.gateway.model_catalog.",
+    "core.shared.ascii_case.",
+    "core.shared.http_pool.",
+    "core.shared.tls_roots.",
+    "core.shared.gateway_error_format.",
+    "core.output.diff.",
+    "gateway.vercel_model_policy.",
+    "http.Client.",
+    "http.Reader.",
+    "http.ChunkParser.",
+    "http.ContentEncoding.",
+    "fmt.parse_float.",
+    "mem.print__func_",
+)
+
+
 def compress_cold_rodata(
     llvm: Llvm,
     source: pathlib.Path,
@@ -5728,10 +5760,12 @@ def compress_cold_rodata(
     state.
 
     Excludes hot/non-`minsize` functions, `--exclude-functions` (same-build
-    startup, CLI probe, TUI first-frame, and benchmark profiles), `naked`
-    functions, functions with `catchswitch`, and the IR-derived transitive call
-    graph of crash/panic handlers, `sigaction`/`signal`/`atexit` handlers,
-    post-fork pre-exec paths, and the inflater/patcher itself."""
+    startup, CLI probe, TUI first-frame, and benchmark profiles),
+    `LIVE_STARTUP_RODATA_EXCLUDE_PREFIXES` (live network TLS/model-catalog and
+    `fx ask` paths not exercised by offline probes), `naked` functions,
+    functions with `catchswitch`, and the IR-derived transitive call graph of
+    crash/panic handlers, `sigaction`/`signal`/`atexit` handlers, post-fork
+    pre-exec paths, and the inflater/patcher itself."""
     ctx, mod = llvm.load(source)
     inflate_ro = _find_inflate_once_ro(llvm, ctx, mod)
     if inflate_ro is None:
@@ -5750,17 +5784,22 @@ def compress_cold_rodata(
 
     fn_map: dict[str, object] = {}
     protected: set[str] = set()
+    live_startup_excluded: set[str] = set()
     fn = llvm.FirstFunction(mod)
     while fn:
         if not llvm.IsDeclaration(fn):
             fn_name = llvm.name(fn)
             fn_map[fn_name] = fn
+            is_live_startup = fn_name.startswith(LIVE_STARTUP_RODATA_EXCLUDE_PREFIXES)
+            if is_live_startup:
+                live_startup_excluded.add(fn_name)
             has_catchswitch = any(llvm.IsACatchSwitchInst(inst) for inst in _instructions(llvm, fn))
             if (
                 not llvm.GetEnumAttrAt(fn, FUNCTION_INDEX, minsize_kind)
                 or llvm.GetEnumAttrAt(fn, FUNCTION_INDEX, naked_kind)
                 or has_catchswitch
                 or fn_name in explicit_excluded
+                or is_live_startup
             ):
                 protected.add(fn_name)
         fn = llvm.NextFunction(fn)
@@ -6157,6 +6196,7 @@ def compress_cold_rodata(
         "max_chunk_raw_bytes": max_chunk_raw,
         "guard_calls": total_calls,
         "excluded_explicit": len(explicit_excluded),
+        "excluded_live_startup": len(live_startup_excluded),
         "excluded_auto_crash": len(auto_roots["crash"]),
         "excluded_auto_signal": len(auto_roots["signal"]),
         "excluded_auto_fork": len(auto_roots["fork"]),

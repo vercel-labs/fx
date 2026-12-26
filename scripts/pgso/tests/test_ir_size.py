@@ -8734,6 +8734,37 @@ class LazyInflateSideEffectStrippingTests(LlvmCase):
                 else:
                     self.assertIn("!invariant.load", body)
 
+    def test_compress_cold_rodata_excludes_live_startup_network_prefixes(self) -> None:
+        live_fns = (
+            ("s_tls", "crypto.tls.Client.init", "tls_handshake_payload_"),
+            ("s_25519", "crypto.25519.curve25519.Curve25519.clampedMul", "curve25519_payload_"),
+            ("s_cat", "core.gateway.model_catalog.modelTierRank", "model_catalog_payload_"),
+            ("s_gwerr", "core.shared.gateway_error_format.formatFallbackBounded", "gateway_err_payload_"),
+            ("s_diff", "core.output.diff.reviewElisionText", "diff_elision_payload_"),
+            ("s_http", "http.Client.connect", "http_client_payload_"),
+            ("s_float", "fmt.parse_float.parseFloat__func_1", "parse_float_payload_"),
+            ("s_print", "mem.print__func_1", "mem_print_payload_"),
+        )
+        globals_ir = "".join(
+            self.CLI._cold_cstr(sym, text * 16) for sym, _, text in live_fns
+        ) + self.CLI._cold_cstr("s_cold", "unrelated_cold_payload_" * 16)
+        fns_ir = "".join(
+            f'define internal ptr @"{fn_name}"() cold minsize noinline {{\n  ret ptr @{sym}\n}}\n'
+            for sym, fn_name, _ in live_fns
+        ) + 'define internal ptr @"cold.unrelated.helper"() cold minsize noinline {\n  ret ptr @s_cold\n}\n'
+        ir = self.CLI.INFLATE_RO_STUB + globals_ir + fns_ir
+        _, summary, dis = self._run_checked(
+            "live_startup_rodata_exclude", "compress-cold-rodata", ir
+        )
+        self.assertEqual(1, summary["chunks"], summary)
+        self.assertEqual(1, summary["items"], summary)
+        self.assertEqual(1, summary["guard_calls"], summary)
+        self.assertEqual(len(live_fns), summary.get("excluded_live_startup"), summary)
+        parsed = self.CLI._parse_functions(dis)
+        for _, fn_name, _ in live_fns:
+            self.assertNotIn("pgso.ensure_cold_rodata", parsed[fn_name][2], fn_name)
+        self.assertIn("pgso.ensure_cold_rodata", parsed["cold.unrelated.helper"][2])
+
 
 class _FakeStripLlvm:
     """Minimal in-memory LLVM-C double using integer handles for unconditional fuzzing."""
