@@ -4657,6 +4657,8 @@ pub const PermissionRule = struct {
     permission: []u8,
     pattern: []u8,
     action: PermissionAction,
+    /// True for trailing `deny`/`ask` rules carried from an earlier layer (uses tail padding).
+    inherited: bool = false,
 };
 
 pub const PermissionRuleSet = struct {
@@ -4667,10 +4669,15 @@ pub const PermissionRuleSet = struct {
         self.* = .{};
     }
 
+    pub fn inheritedStart(self: PermissionRuleSet) usize {
+        for (self.rules, 0..) |rule, i| if (rule.inherited) return i;
+        return self.rules.len;
+    }
+
     pub fn eql(self: PermissionRuleSet, other: PermissionRuleSet) bool {
         if (self.rules.len != other.rules.len) return false;
         for (self.rules, other.rules) |a, b| {
-            if (a.action != b.action) return false;
+            if (a.action != b.action or a.inherited != b.inherited) return false;
             if (!std.mem.eql(u8, a.permission, b.permission)) return false;
             if (!std.mem.eql(u8, a.pattern, b.pattern)) return false;
         }
@@ -5993,6 +6000,7 @@ fn dupePermissionRuleSlice(alloc: std.mem.Allocator, rules: []const PermissionRu
             .permission = permission,
             .pattern = pattern,
             .action = rule.action,
+            .inherited = rule.inherited,
         };
         copied += 1;
     }
