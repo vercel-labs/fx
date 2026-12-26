@@ -3263,6 +3263,19 @@
       },
       "why": "Fuzz target stable_tool_result_stamps covering src/core/agent/runtime/execution_memory.zig."
     },
+    "fuzz:std_cert_der_bounds": {
+      "covers": [
+        "src/core/shared/cert_der_check.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/std_cert_der_bounds/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "std_cert_der_bounds"
+      },
+      "why": "Fuzz target std_cert_der_bounds covering src/core/shared/cert_der_check.zig."
+    },
     "fuzz:still_image_first_frame": {
       "covers": [
         "src/core/images/still_image.zig"

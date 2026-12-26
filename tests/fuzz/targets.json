@@ -1813,6 +1813,12 @@
       "iterations": 200000
     },
     {
+      "name": "std_cert_der_bounds",
+      "module": "fx",
+      "test": "std_cert_der_bounds: std Certificate parsers handle arbitrary bytes without crashing",
+      "iterations": 200000
+    },
+    {
       "name": "terminal_checkpoint_restore",
       "module": "fx",
       "test": "terminal checkpoint restore and replay stay bounded on fuzzed bytes",
