@@ -1813,6 +1813,12 @@
       "iterations": 100000
     },
     {
+      "name": "cli_acp_launch_modifiers",
+      "module": "fx",
+      "test": "cli_acp_launch_modifiers: hasOnlyUltrafastOverride never allows permission or other agent-run overrides on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
       "name": "upgrade_relaunch_args",
       "module": "fx",
       "test": "upgrade_relaunch_args: UpgradeArgs.build preserves launch flags and round-trips through parseInteractiveLaunch on fuzzed bytes",

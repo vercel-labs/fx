@@ -28894,6 +28894,122 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "fx acp rejects pre-command permission flags paired with ultrafast",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-pre-cmd-perm-");
+      const tracePath = join(root.root, "trace.log");
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ permission_mode: "auto", auto_upgrade: false }));
+      const gateway = startDynamicFakeGateway(async () => finalText("ok"), {
+        models: [{
+          id: FAKE_GATEWAY_MODEL,
+          type: "language",
+          tags: ["tool-use"],
+          owned_by: "openai",
+          pricing: { service_tiers: { ultrafast: { input: "0.1", output: "0.2" } } },
+        }],
+      } as any);
+      try {
+        const env = { ...fakeGatewayEnv(root, gateway), FX_TRACE_LOG: tracePath };
+        const cases: string[][] = [
+          ["--ask", "--ultrafast", "acp"],
+          ["--ultrafast", "--ask", "acp"],
+          ["--ask", "--no-ultrafast", "acp"],
+          ["--no-ultrafast", "--ask", "acp"],
+          ["--permission-mode", "ask", "--ultrafast", "acp"],
+          ["--permission-mode=ask", "--ultrafast", "acp"],
+          ["--auto", "--ultrafast", "acp"],
+          ["--full-access", "--ultrafast", "acp"],
+          ["--yolo", "--ultrafast", "acp"],
+          ["--ask", "--ultrafast", "acp", "--full-access"],
+        ];
+        for (const args of cases) {
+          const res = await runFx(args, { cwd: root.workspace, env, stdin: "", timeoutMs: TIMEOUT });
+          expect([args.join(" "), res.code, res.stdout, res.stderr]).toEqual([
+            args.join(" "),
+            2,
+            "",
+            "fx: put agent-run flags after the command, as in fx acp --permission-mode <mode>\n",
+          ]);
+        }
+
+        // Control: ultrafast before acp with --ask after acp still works and applies ask mode.
+        const acpClient = await AcpClient.create({ cwd: root.workspace, env, args: ["--ultrafast", "acp", "--ask"] });
+        try {
+          await acpClient.request("initialize", { protocolVersion: 1 }, 1);
+          const created = await acpClient.request("session/new", { mcpServers: [] }, 2) as any;
+          expect(created.result.modes.currentModeId).toBe("ask");
+        } finally {
+          await acpClient.close();
+        }
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx acp rejects random pre-command permission and ultrafast flag combinations (fixed seed)",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-pre-cmd-fuzz-");
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ permission_mode: "auto", auto_upgrade: false }));
+      const gateway = startFakeGateway([]);
+      // Deterministic Mulberry32 PRNG (fixed seed 0x4a7c91d3).
+      let state = 0x4a7c91d3;
+      const next = () => {
+        state = (state + 0x6d2b79f5) | 0;
+        let t = Math.imul(state ^ (state >>> 15), 1 | state);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 0x100000000;
+      };
+      const pick = <T>(items: readonly T[]): T => items[Math.floor(next() * items.length)]!;
+      const permFlags: readonly string[][] = [
+        ["--ask"],
+        ["--auto"],
+        ["--full-access"],
+        ["--yolo"],
+        ["--permission-mode", "ask"],
+        ["--permission-mode=ask"],
+        ["--permission-mode=auto"],
+      ];
+      const ultraFlags: readonly string[][] = [["--ultrafast"], ["--no-ultrafast"]];
+      const extras: readonly string[][] = [
+        ["--no-additional-dirs"],
+        ["--context-limit", "skill_file_bytes=256"],
+        ["--model", "openai/gpt-5"],
+        ["--effort", "low"],
+        ["--fast"],
+        ["--no-fast"],
+        ["--provider-strict"],
+      ];
+      try {
+        const env = fakeGatewayEnv(root, gateway);
+        for (let i = 0; i < 24; i++) {
+          const groups: string[][] = [pick(permFlags), pick(ultraFlags)];
+          const extraCount = Math.floor(next() * 3);
+          for (let j = 0; j < extraCount; j++) groups.push(pick(extras));
+          for (let j = groups.length - 1; j > 0; j--) {
+            const k = Math.floor(next() * (j + 1));
+            [groups[j], groups[k]] = [groups[k]!, groups[j]!];
+          }
+          const args = [...groups.flat(), "acp", ...(next() < 0.4 ? ["--full-access"] : [])];
+          const res = await runFx(args, { cwd: root.workspace, env, stdin: "", timeoutMs: TIMEOUT });
+          expect([i, args.join(" "), res.code, res.stdout]).toEqual([i, args.join(" "), 2, ""]);
+          expect(
+            res.stderr.startsWith("fx: put agent-run flags after the command") ||
+              res.stderr.startsWith("fx: agent-run flags such as "),
+          ).toBe(true);
+        }
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "fx status --json lists the modes and the one a new ACP session starts in",
     async () => {
       for (const [saved, expected] of [[undefined, "auto"], ["ask", "ask"], ["yolo", "full-access"]] as const) {

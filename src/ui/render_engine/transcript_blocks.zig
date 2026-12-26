@@ -11303,39 +11303,39 @@ fn expectPlainTable(source: []const u8, cols: u16, expected: []const u8) !void {
 }
 
 const risk_table_source =
-    "| Rank | Sev | Failure Mode (Source-Verified on 48785e1) | Exact Gap in vpg Today | Prior Art Parallel |\n" ++
+    "| Rank | Sev | Failure Mode (Sample-Reviewed on 1a2b3c4) | Exact Gap in kvs Today | Prior Art Parallel |\n" ++
     "|---:|---|---|---|---|\n" ++
-    "| 1 | P0 | **GET /v1/pg Describe can execute mutations** | crates/pg-gateway/src/http/pg.rs:290 calls live query during Describe for row-returning SQL, including INSERT/UPDATE/DELETE ... RETURNING, *before* Execute or wire Sync | PG extended-protocol contract / Supabase PostgREST dry-run |\n" ++
-    "| 2 | P0 | **Snapshot pin leaks across pooled sessions** | crates/vpage/src/snapshot.rs:118 keeps the pinned version in a thread-local that survives connection reuse | Neon compute pinning / PgBouncer transaction mode |\n";
+    "| 1 | P0 | **GET /v1/kv Prefetch can trigger refreshes** | crates/kv-replica/src/http/kv.rs:142 opens warm fetch during Prefetch for key-reloading ops, including APPEND/RENAME/EXPIRE ... BROADCAST, *before* Confirm or tail Mark | KV deferred-response contract / Upstream CacheNode dry-run |\n" ++
+    "| 2 | P0 | **Manifest tag stays across pooled requests** | crates/store/src/revision.rs:204 holds the cached counter in a worker-local that outlasts connection reuse | Edge replica tagging / PoolProxy transaction mode |\n";
 
 test "renderTableForTranscript shows a five-column table on a phone as cards with whole words" {
     try expectPlainTable(risk_table_source, 42,
         \\Rank: 1
         \\Sev: P0
-        \\Failure Mode (Source-Verified on 48785e1)
-        \\  GET /v1/pg Describe can execute
-        \\  mutations
-        \\Exact Gap in vpg Today
-        \\  crates/pg-gateway/src/http/pg.rs:290
-        \\  calls live query during Describe for
-        \\  row-returning SQL, including
-        \\  INSERT/UPDATE/DELETE ... RETURNING,
-        \\  before Execute or wire Sync
+        \\Failure Mode (Sample-Reviewed on 1a2b3c4)
+        \\  GET /v1/kv Prefetch can trigger
+        \\  refreshes
+        \\Exact Gap in kvs Today
+        \\  crates/kv-replica/src/http/kv.rs:142
+        \\  opens warm fetch during Prefetch for
+        \\  key-reloading ops, including
+        \\  APPEND/RENAME/EXPIRE ... BROADCAST,
+        \\  before Confirm or tail Mark
         \\Prior Art Parallel
-        \\  PG extended-protocol contract / Supabase
-        \\  PostgREST dry-run
+        \\  KV deferred-response contract / Upstream
+        \\  CacheNode dry-run
         \\──────────────────────────────────────────
         \\Rank: 2
         \\Sev: P0
-        \\Failure Mode (Source-Verified on 48785e1)
-        \\  Snapshot pin leaks across pooled
-        \\  sessions
-        \\Exact Gap in vpg Today
-        \\  crates/vpage/src/snapshot.rs:118 keeps
-        \\  the pinned version in a thread-local
-        \\  that survives connection reuse
+        \\Failure Mode (Sample-Reviewed on 1a2b3c4)
+        \\  Manifest tag stays across pooled
+        \\  requests
+        \\Exact Gap in kvs Today
+        \\  crates/store/src/revision.rs:204 holds
+        \\  the cached counter in a worker-local
+        \\  that outlasts connection reuse
         \\Prior Art Parallel
-        \\  Neon compute pinning / PgBouncer
+        \\  Edge replica tagging / PoolProxy
         \\  transaction mode
         \\
     );
@@ -11344,25 +11344,25 @@ test "renderTableForTranscript shows a five-column table on a phone as cards wit
 test "renderTableForTranscript keeps the five-column table a boxed grid when its words fit" {
     try expectPlainTable(risk_table_source, 78,
         \\┌──────┬─────┬──────────────────┬────────────────────────┬───────────────────┐
-        \\│ Rank │ Sev │ Failure Mode     │ Exact Gap in vpg Today │ Prior Art         │
-        \\│      │     │ (Source-Verified │                        │ Parallel          │
-        \\│      │     │ on 48785e1)      │                        │                   │
+        \\│ Rank │ Sev │ Failure Mode     │ Exact Gap in kvs Today │ Prior Art         │
+        \\│      │     │ (Sample-Reviewed │                        │ Parallel          │
+        \\│      │     │ on 1a2b3c4)      │                        │                   │
         \\├──────┼─────┼──────────────────┼────────────────────────┼───────────────────┤
-        \\│    1 │ P0  │ GET /v1/pg       │ crates/pg-gateway/src/ │ PG                │
-        \\│      │     │ Describe can     │ http/pg.rs:290 calls   │ extended-protocol │
-        \\│      │     │ execute          │ live query during      │ contract /        │
-        \\│      │     │ mutations        │ Describe for           │ Supabase          │
-        \\│      │     │                  │ row-returning SQL,     │ PostgREST dry-run │
+        \\│    1 │ P0  │ GET /v1/kv       │ crates/kv-replica/src/ │ KV                │
+        \\│      │     │ Prefetch can     │ http/kv.rs:142 opens   │ deferred-response │
+        \\│      │     │ trigger          │ warm fetch during      │ contract /        │
+        \\│      │     │ refreshes        │ Prefetch for           │ Upstream          │
+        \\│      │     │                  │ key-reloading ops,     │ CacheNode dry-run │
         \\│      │     │                  │ including              │                   │
-        \\│      │     │                  │ INSERT/UPDATE/DELETE   │                   │
-        \\│      │     │                  │ ... RETURNING, before  │                   │
-        \\│      │     │                  │ Execute or wire Sync   │                   │
+        \\│      │     │                  │ APPEND/RENAME/EXPIRE   │                   │
+        \\│      │     │                  │ ... BROADCAST, before  │                   │
+        \\│      │     │                  │ Confirm or tail Mark   │                   │
         \\├──────┼─────┼──────────────────┼────────────────────────┼───────────────────┤
-        \\│    2 │ P0  │ Snapshot pin     │ crates/vpage/src/      │ Neon compute      │
-        \\│      │     │ leaks across     │ snapshot.rs:118 keeps  │ pinning /         │
-        \\│      │     │ pooled sessions  │ the pinned version in  │ PgBouncer         │
-        \\│      │     │                  │ a thread-local that    │ transaction mode  │
-        \\│      │     │                  │ survives connection    │                   │
+        \\│    2 │ P0  │ Manifest tag     │ crates/store/src/      │ Edge replica      │
+        \\│      │     │ stays across     │ revision.rs:204 holds  │ tagging /         │
+        \\│      │     │ pooled requests  │ the cached counter in  │ PoolProxy         │
+        \\│      │     │                  │ a worker-local that    │ transaction mode  │
+        \\│      │     │                  │ outlasts connection    │                   │
         \\│      │     │                  │ reuse                  │                   │
         \\└──────┴─────┴──────────────────┴────────────────────────┴───────────────────┘
         \\
