@@ -1811,6 +1811,12 @@
       "module": "fx",
       "test": "terminal checkpoint restore and replay stay bounded on fuzzed bytes",
       "iterations": 100000
+    },
+    {
+      "name": "shells_file_contains",
+      "module": "fx",
+      "test": "shells_file_contains: shellsFileContains parses fuzzed entries safely",
+      "iterations": 400000
     }
   ]
 }
