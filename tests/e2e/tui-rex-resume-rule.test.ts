@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, lstatSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
@@ -20,10 +20,12 @@ const TIMEOUT = 30_000;
 const TEST_TIMEOUT = 90_000;
 const THREE_RUNS_TEST_TIMEOUT = 150_000;
 
-const REQUIRE_LINE = 'require("fx") -- fx resume rule; turn it off with the rex_resume_rule setting';
+const REQUIRE_LINE = 'pcall(require, "fx") -- fx resume rule; turn it off with the rex_resume_rule setting';
 const REQUIRE_TEXT = `${REQUIRE_LINE}\n`;
 const FX_LUA_FIRST_LINE = "-- Written by fx. fx owns this file and its Rex resume rule.";
 const NOTICE = "fx added its Rex resume rule";
+const READ_ONLY_NOTICE = "Rex's init.lua is read-only";
+const LINKED_NOTICE = "Rex's config is a link that fx does not follow";
 const TRACE_OUTCOME = "[rex_rule] outcome=";
 const ADDED_TRACE = "[rex_rule] outcome=added reason=rule added";
 const EXISTING_INIT = 'rex.set("resume.trust.claude.dir", "~/code")\nrex.bind("cmd+d", "pane.split", { direction = "right" })\n';
@@ -64,13 +66,13 @@ function fakeRexScript(dir: string): string {
     `echo "$*" >> ${calls}`,
     'case "$1" in',
     "  block)",
-    `    if [ -e ${reloaded} ] && grep -qF 'require("fx")' "$XDG_CONFIG_HOME/rex/init.lua" 2>/dev/null && [ -e "$XDG_CONFIG_HOME/rex/fx.lua" ]; then tail='"trusted":true,"rule":"fx"'; else tail='"untrusted_reason":"no_rule"'; fi`,
+    `    if [ -e ${reloaded} ] && grep -qF '${REQUIRE_LINE}' "$XDG_CONFIG_HOME/rex/init.lua" 2>/dev/null && [ -e "$XDG_CONFIG_HOME/rex/fx.lua" ]; then tail='"trusted":true,"rule":"fx"'; else tail='"untrusted_reason":"no_rule"'; fi`,
     `    printf '{"records":[{"owner":{"pid":%s,"name":"fx"},"program":"fx","reported_at":"2026-11-27T12:00:00Z","command":["fx"],%s}]}' "$PPID" "$tail"`,
     "    exit 0",
     "    ;;",
     "  config)",
     '    case "$2" in',
-    `      check) if grep -q BROKEN "$3"; then exit 1; fi; if [ -e ${rejectMarker} ] && grep -qF 'require("fx")' "$3"; then exit 1; fi; exit 0 ;;`,
+    `      check) if grep -q BROKEN "$3"; then exit 1; fi; if [ -e ${rejectMarker} ] && grep -qF '${REQUIRE_LINE}' "$3"; then exit 1; fi; exit 0 ;;`,
     `      reload) : > ${reloaded}; exit 0 ;;`,
     "    esac",
     "    ;;",
@@ -363,12 +365,92 @@ test.skipIf(!tmuxAvailable())(
       session = await launchFx(fixture, gateway, files, fixture.rexBin);
       await sendPrompt(session, fixture.home, FIRST_PROMPT, FIRST_ANSWER, 0);
       await waitForTrace(files.trace, "[rex_rule] outcome=skipped reason=init_read_only");
-      await waitForTrace(files.trace, `${TRACE_OUTCOME}skipped\n`);
+      await session.waitForText(READ_ONLY_NOTICE, TIMEOUT);
       expect(countOf(await session.captureFullScrollback(), NOTICE)).toBe(0);
       await quit(session);
 
       expect(readFileSync(initPath(fixture), "utf8")).toBe(EXISTING_INIT);
       expect(existsSync(fxLuaPath(fixture))).toBe(false);
+    } finally {
+      await session?.kill();
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  },
+  TEST_TIMEOUT,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "adds the rule to the file a linked init.lua points at, and takes it out again",
+  async () => {
+    const fixture = createFixtureRoot("linked");
+    const dotfiles = join(fixture.root, "dotfiles");
+    const target = join(dotfiles, "rex.lua");
+    const first = runFiles(fixture, "first");
+    const second = runFiles(fixture, "second");
+    const gateway = answerGateway([
+      [FIRST_PROMPT, FIRST_ANSWER],
+      [SECOND_PROMPT, SECOND_ANSWER],
+    ]);
+    let session: TmuxSession | undefined;
+    try {
+      mkdirSync(fixture.configRex, { recursive: true });
+      mkdirSync(dotfiles);
+      writeFileSync(target, EXISTING_INIT);
+      symlinkSync(target, initPath(fixture));
+
+      await addRuleOnFirstRun(fixture, gateway, first);
+      expect(lstatSync(initPath(fixture)).isSymbolicLink()).toBe(true);
+      expect(readFileSync(target, "utf8")).toBe(EXISTING_INIT + REQUIRE_TEXT);
+      expect(existsSync(fxLuaPath(fixture))).toBe(true);
+      expect(filesUnder(dotfiles)).toEqual([target]);
+
+      writeFileSync(join(fixture.home, ".fx", "settings.json"), JSON.stringify({ rex_resume_rule: false }));
+      session = await launchFx(fixture, gateway, second, fixture.rexBin);
+      await sendPrompt(session, fixture.home, SECOND_PROMPT, SECOND_ANSWER, 1);
+      await waitForTrace(second.trace, `${TRACE_OUTCOME}removed reason=rule removed`);
+      await quit(session);
+      expect(lstatSync(initPath(fixture)).isSymbolicLink()).toBe(true);
+      expect(readFileSync(target, "utf8")).toBe(EXISTING_INIT);
+    } finally {
+      await session?.kill();
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  },
+  TEST_TIMEOUT,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "shows the line to add once when Rex's config folder is a link",
+  async () => {
+    const fixture = createFixtureRoot("linked-folder");
+    const dotfiles = join(fixture.root, "dotfiles");
+    const first = runFiles(fixture, "first");
+    const second = runFiles(fixture, "second");
+    const gateway = answerGateway([
+      [FIRST_PROMPT, FIRST_ANSWER],
+      [SECOND_PROMPT, SECOND_ANSWER],
+    ]);
+    let session: TmuxSession | undefined;
+    try {
+      mkdirSync(dotfiles);
+      writeFileSync(join(dotfiles, "init.lua"), EXISTING_INIT);
+      symlinkSync(dotfiles, fixture.configRex);
+
+      session = await launchFx(fixture, gateway, first, fixture.rexBin);
+      await sendPrompt(session, fixture.home, FIRST_PROMPT, FIRST_ANSWER, 0);
+      await session.waitForText(LINKED_NOTICE, TIMEOUT);
+      expect(await session.captureFullScrollback()).toContain('rex.set("resume.trust.fx"');
+      await quit(session);
+
+      session = await launchFx(fixture, gateway, second, fixture.rexBin);
+      await sendPrompt(session, fixture.home, SECOND_PROMPT, SECOND_ANSWER, 1);
+      await waitForTrace(second.trace, `${TRACE_OUTCOME}skipped\n`);
+      expect(countOf(await session.captureFullScrollback(), LINKED_NOTICE)).toBe(0);
+      await quit(session);
+      expect(readFileSync(join(dotfiles, "init.lua"), "utf8")).toBe(EXISTING_INIT);
+      expect(filesUnder(dotfiles)).toEqual([join(dotfiles, "init.lua")]);
     } finally {
       await session?.kill();
       gateway.stop();

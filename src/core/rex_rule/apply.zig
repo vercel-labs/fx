@@ -10,7 +10,18 @@ const testing_fifo = @import("../shared/testing_fifo.zig");
 const plan = @import("plan.zig");
 const records = @import("records.zig");
 
-pub const Outcome = enum { none, added, verified, removed, skipped, rolled_back };
+pub const Outcome = enum {
+    none,
+    added,
+    verified,
+    removed,
+    skipped,
+    rolled_back,
+    /// The person has to add the rule: fx cannot write init.lua.
+    blocked_read_only,
+    /// The person has to add the rule: a link leads to no file that fx edits.
+    blocked_link,
+};
 
 /// Talks to Rex. Block 2b gives the real one (it runs the `rex` command); tests pass a fake.
 pub const Rex = struct {
@@ -46,6 +57,7 @@ const backup_name_prefix = "init.lua.backup-";
 const added_key = "added";
 const gave_up_key = "gave_up";
 const created_init_key = "created_init";
+const told_key = "told";
 const owner_write_mode = 0o200;
 const private_file_mode = std.Io.File.Permissions.fromMode(0o600);
 const private_dir_mode = std.Io.File.Permissions.fromMode(0o700);
@@ -94,25 +106,60 @@ fn runInArena(a: std.mem.Allocator, rex: Rex, paths: Paths, pid: u32, setting_on
         .check_ok = observed.check_ok,
     });
     return switch (step) {
-        .skip => |reason| traced(.skipped, @tagName(reason)),
+        .skip => |reason| skipRule(a, files, state, reason),
         .add => addRule(a, rex, files, paths, pid, observed, state),
         .remove => removeRule(a, rex, files, observed, state),
+    };
+}
+
+/// Skips the run. The person hears once per config folder that only they can add the rule.
+fn skipRule(a: std.mem.Allocator, files: Files, state: State, reason: plan.Skip) !Outcome {
+    const skipped = traced(.skipped, @tagName(reason));
+    const blocked: Outcome = switch (reason) {
+        .init_read_only => .blocked_read_only,
+        .init_not_plain => .blocked_link,
+        else => return skipped,
+    };
+    if (contains(state.told, files.config_dir)) return skipped;
+    var next_state = state;
+    next_state.told = try withEntry(a, state.told, files.config_dir);
+    // An unsaved state would repeat the notice at every start.
+    saveState(a, files.state_path, next_state) catch |err| {
+        traceStep("save state.json", err);
+        return skipped;
+    };
+    return blocked;
+}
+
+/// The file that a linked init.lua leads to, or `init_path` itself when it is no
+/// link or leads nowhere. fx edits that file, so the link stays.
+fn editableInitPath(a: std.mem.Allocator, init_path: []const u8) ![]const u8 {
+    const stat = io_mod.statFile(std.Io.Dir.cwd(), init_path, .{ .follow_symlinks = false }) catch return init_path;
+    if (stat.kind != .sym_link) return init_path;
+    return io_mod.realpathAlloc(a, init_path) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => init_path,
     };
 }
 
 /// The file paths fx touches, all absolute and owned by the run's arena.
 const Files = struct {
     config_dir: []const u8,
+    /// The path Rex loads. Rex finds fx.lua next to it, so checks use this path.
     init_path: []const u8,
+    /// The file fx reads and writes: `init_path`, or the file it links to.
+    init_file_path: []const u8,
     fx_lua_path: []const u8,
     state_dir: []const u8,
     lock_path: []const u8,
     state_path: []const u8,
 
     fn init(a: std.mem.Allocator, paths: Paths) !Files {
+        const init_path = try std.Io.Dir.path.join(a, &.{ paths.config_dir, init_name });
         return .{
             .config_dir = paths.config_dir,
-            .init_path = try std.Io.Dir.path.join(a, &.{ paths.config_dir, init_name }),
+            .init_path = init_path,
+            .init_file_path = try editableInitPath(a, init_path),
             .fx_lua_path = try std.Io.Dir.path.join(a, &.{ paths.config_dir, fx_lua_name }),
             .state_dir = paths.state_dir,
             .lock_path = try std.Io.Dir.path.join(a, &.{ paths.state_dir, lock_name }),
@@ -126,6 +173,8 @@ const State = struct {
     gave_up: []const []const u8 = &.{},
     /// Config folders whose init.lua fx created, so removing the rule may delete it.
     created_init: []const []const u8 = &.{},
+    /// Config folders whose person fx told to add the rule by hand.
+    told: []const []const u8 = &.{},
 };
 
 fn readState(a: std.mem.Allocator, path: []const u8) !State {
@@ -149,7 +198,8 @@ fn parseState(a: std.mem.Allocator, bytes: []const u8) !State {
     const added = (try stringList(a, object, added_key)) orelse return .{};
     const gave_up = (try stringList(a, object, gave_up_key)) orelse return .{};
     const created_init = (try stringList(a, object, created_init_key)) orelse return .{};
-    return .{ .added = added, .gave_up = gave_up, .created_init = created_init };
+    const told = (try stringList(a, object, told_key)) orelse return .{};
+    return .{ .added = added, .gave_up = gave_up, .created_init = created_init, .told = told };
 }
 
 fn stringList(a: std.mem.Allocator, object: std.json.ObjectMap, key: []const u8) !?[]const []const u8 {
@@ -174,6 +224,7 @@ fn saveState(a: std.mem.Allocator, path: []const u8, state: State) !void {
         .added = state.added,
         .gave_up = state.gave_up,
         .created_init = state.created_init,
+        .told = state.told,
     }, .{}, &out.writer);
     try writeReplacingPrivate(a, path, out.written());
 }
@@ -265,16 +316,16 @@ fn observeInit(a: std.mem.Allocator, files: Files) !InitView {
         .not_folder => return .{ .state = .not_plain },
         .folder => {},
     }
-    return switch (try readPlain(a, files.init_path, plan.max_init_bytes)) {
+    return switch (try readPlain(a, files.init_file_path, plan.max_init_bytes)) {
         .missing => .{ .state = .missing },
         .not_plain => .{ .state = .not_plain },
         .too_big => .{ .state = .too_big },
-        .file => |file| plainInit(files.config_dir, file.permissions, file.bytes),
+        .file => |file| plainInit(std.Io.Dir.path.dirname(files.init_file_path) orelse "/", file.permissions, file.bytes),
     };
 }
 
-fn plainInit(config_dir: []const u8, permissions: std.Io.File.Permissions, bytes: []const u8) InitView {
-    if ((permissions.toMode() & owner_write_mode) == 0 or !writable(config_dir)) {
+fn plainInit(folder: []const u8, permissions: std.Io.File.Permissions, bytes: []const u8) InitView {
+    if ((permissions.toMode() & owner_write_mode) == 0 or !writable(folder)) {
         return .{ .state = .read_only };
     }
     if (!plan.isText(bytes)) return .{ .state = .not_text };
@@ -425,7 +476,7 @@ fn addRuleEdits(edit: *Edit, paths: Paths, pid: u32, observed: Observed, state: 
     }
     if (edit.original) |bytes| edit.backup_path = try writeBackup(a, files.state_dir, bytes);
 
-    const unchanged = try initUnchanged(a, files.init_path, edit.original);
+    const unchanged = try initUnchanged(a, files.init_file_path, edit.original);
     if (!unchanged) {
         if (edit.fx_lua_created) _ = deleteOwnFxLua(a, files.fx_lua_path, "undo fx.lua");
         _ = restoreFxLua(edit);
@@ -436,7 +487,7 @@ fn addRuleEdits(edit: *Edit, paths: Paths, pid: u32, observed: Observed, state: 
 
     const next = try withRuleLine(a, edit.original);
     if (!std.mem.eql(u8, next, edit.original orelse "")) {
-        try io_mod.writeFileAtomic(a, files.init_path, next);
+        try io_mod.writeFileAtomic(a, files.init_file_path, next);
         edit.init_written = true;
     }
 
@@ -493,7 +544,7 @@ fn rollback(edit: *Edit) void {
     var files_restored = true;
     if (edit.init_written) {
         const fx_created_init = edit.original == null;
-        removeOwnLine(edit.alloc, edit.files.init_path, fx_created_init) catch |err| {
+        removeOwnLine(edit.alloc, edit.files.init_file_path, fx_created_init) catch |err| {
             traceStep("remove our line", err);
             files_restored = false;
         };
@@ -548,17 +599,18 @@ fn removeRuleEdits(
 ) !Outcome {
     // The removal keeps its backup: only a rollback deletes one.
     _ = try writeBackup(a, files.state_dir, original);
-    const unchanged = try initUnchanged(a, files.init_path, original);
+    const unchanged = try initUnchanged(a, files.init_file_path, original);
     if (!unchanged) return traced(.skipped, "init.lua changed while fx worked");
 
     const buf = try a.alloc(u8, original.len);
     const removed = plan.removeLine(original, buf);
-    if (removed.len == 0 and contains(state.created_init, files.config_dir)) {
+    const is_link = !std.mem.eql(u8, files.init_path, files.init_file_path);
+    if (removed.len == 0 and !is_link and contains(state.created_init, files.config_dir)) {
         // fx created the file and our line was all of it, so the file goes back to
         // missing. There is no file left to check.
         try deleteIfPresent(files.init_path);
     } else {
-        try io_mod.writeFileAtomic(a, files.init_path, removed);
+        try io_mod.writeFileAtomic(a, files.init_file_path, removed);
         if (!rex.check(rex.ctx, files.init_path)) {
             debug_trace.logf(trace_scope, "rex config check failed after the removal, fx's line stays removed", .{});
         }
@@ -1087,7 +1139,7 @@ test "rex apply: turning the setting off does not wait for Rex's record" {
     try testing.expect(!fileExists(fx_lua));
 }
 
-test "rex apply: a read-only init.lua is skipped" {
+test "rex apply: a read-only init.lua is told once and stays" {
     var fx = try Fixture.create();
     defer fx.deinit();
     const a = fx.alloc();
@@ -1100,12 +1152,12 @@ test "rex apply: a read-only init.lua is skipped" {
     file.close(io_mod.getIo());
     var rex_state: FakeRex = .{ .pid = test_pid, .before = .no_rule, .after = .trusted };
 
-    try testing.expectEqual(Outcome.skipped, run(a, rex_state.rex(), p, test_pid, true));
+    try testing.expectEqual(Outcome.blocked_read_only, run(a, rex_state.rex(), p, test_pid, true));
     try expectFile(a, init, original_text);
     try testing.expect(!fileExists(fx_lua));
 }
 
-test "rex apply: a symlinked init.lua is skipped and its target stays" {
+test "rex apply: a linked init.lua keeps its link, and fx edits the file it leads to" {
     var fx = try Fixture.create();
     defer fx.deinit();
     const a = fx.alloc();
@@ -1117,9 +1169,67 @@ test "rex apply: a symlinked init.lua is skipped and its target stays" {
     try std.Io.Dir.cwd().symLink(io_mod.getIo(), target, init, .{});
     var rex_state: FakeRex = .{ .pid = test_pid, .before = .no_rule, .after = .trusted };
 
-    try testing.expectEqual(Outcome.skipped, run(a, rex_state.rex(), p, test_pid, true));
+    try testing.expectEqual(Outcome.added, run(a, rex_state.rex(), p, test_pid, true));
+    try expectFile(a, target, original_text ++ plan.require_line ++ "\n");
+    try expectLink(init);
+    try testing.expectEqual(Outcome.removed, run(a, rex_state.rex(), p, test_pid, false));
     try expectFile(a, target, original_text);
+    try expectLink(init);
+}
+
+test "rex apply: a rollback puts the file behind a linked init.lua back" {
+    var fx = try Fixture.create();
+    defer fx.deinit();
+    const a = fx.alloc();
+    const p = fx.paths;
+    const init = try pathIn(a, p.config_dir, init_name);
+    const target = try pathIn(a, p.config_dir, "target.lua");
+    try makeDir(p.config_dir);
+    try writeTestFile(target, original_text);
+    try std.Io.Dir.cwd().symLink(io_mod.getIo(), target, init, .{});
+    var rex_state: FakeRex = .{ .pid = test_pid, .before = .no_rule, .after = .trusted, .check_mode = .fail_on_our_line };
+
+    try testing.expectEqual(Outcome.rolled_back, run(a, rex_state.rex(), p, test_pid, true));
+    try expectFile(a, target, original_text);
+    try expectLink(init);
+}
+
+test "rex apply: a file fx created stays when the person moved it behind a link" {
+    var fx = try Fixture.create();
+    defer fx.deinit();
+    const a = fx.alloc();
+    const p = fx.paths;
+    const init = try pathIn(a, p.config_dir, init_name);
+    const target = try pathIn(a, p.config_dir, "target.lua");
+    var rex_state: FakeRex = .{ .pid = test_pid, .before = .no_rule, .after = .trusted };
+    try testing.expectEqual(Outcome.added, run(a, rex_state.rex(), p, test_pid, true));
+    try std.Io.Dir.renameAbsolute(init, target, io_mod.getIo());
+    try std.Io.Dir.cwd().symLink(io_mod.getIo(), target, init, .{});
+
+    try testing.expectEqual(Outcome.removed, run(a, rex_state.rex(), p, test_pid, false));
+    try expectFile(a, target, "");
+}
+
+test "rex apply: a dangling init.lua link is told once and creates nothing" {
+    var fx = try Fixture.create();
+    defer fx.deinit();
+    const a = fx.alloc();
+    const p = fx.paths;
+    const init = try pathIn(a, p.config_dir, init_name);
+    const target = try pathIn(a, p.config_dir, "missing.lua");
+    try makeDir(p.config_dir);
+    try std.Io.Dir.cwd().symLink(io_mod.getIo(), target, init, .{});
+    var rex_state: FakeRex = .{ .pid = test_pid, .before = .no_rule, .after = .trusted };
+
+    try testing.expectEqual(Outcome.blocked_link, run(a, rex_state.rex(), p, test_pid, true));
+    try testing.expectEqual(Outcome.skipped, run(a, rex_state.rex(), p, test_pid, true));
+    try testing.expect(!fileExists(target));
     try testing.expectEqual(@as(usize, 0), rex_state.reload_calls);
+}
+
+fn expectLink(path: []const u8) !void {
+    const stat = try io_mod.statFile(std.Io.Dir.cwd(), path, .{ .follow_symlinks = false });
+    try testing.expectEqual(std.Io.File.Kind.sym_link, stat.kind);
 }
 
 test "rex apply: a foreign fx.lua is skipped" {
