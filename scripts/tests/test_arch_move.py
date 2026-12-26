@@ -220,7 +220,7 @@ class ZigPathsTest(unittest.TestCase):
 
     def test_a_quote_that_never_closes_is_scanned_in_linear_time(self) -> None:
         # A repeat inside a repeat, as in `"(?:[^"]+|\\.)*"`, tries every way
-        # to split the line when no quote closes it (RULES.md R3.1). The scan
+        # to split the line when no quote closes it (RULES.md S6). The scan
         # runs in a child, so a scan that never ends fails at the deadline.
         text = 'const s = "' + "a" * 5000 + "\nconst c = '" + "b" * 5000 + '\nconst x = @import("x.zig");\n'
         child = (
@@ -693,7 +693,7 @@ class MapTest(unittest.TestCase):
             self.assertEqual(log.read_text(encoding="utf-8").splitlines(), [f"{real}|fmt src/b/c/x.zig src/user.zig", f"{real}|build"])
 
     def test_the_report_makes_names_from_the_tree_terminal_safe(self) -> None:
-        # A tracked file's name is outside text (RULES.md R4.6).
+        # A tracked file's name is outside text (RULES.md S8).
         plan = arch_move.Plan(files={}, texts={}, kept=["docs/evil\x1b[31mred.md:1"], symbols=["a\udcff.md:2"], imports=["b\u202e.md:3"], arms_added=0)
         shown = arch_move.report(plan)
         self.assertIn("  docs/evil\\x1b[31mred.md:1\n", shown)

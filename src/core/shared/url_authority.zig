@@ -44,6 +44,44 @@ pub fn authorityPortIsBad(url: []const u8) bool {
     return !digitPort(host_port[colon + 1 ..]);
 }
 
+/// Whether `url` is a lowercase `https://` URL with a non-empty host (no
+/// userinfo, port 0, or backslash in the authority) or a lowercase `http://`
+/// URL on `127.0.0.1`, `[::1]`, or `localhost` with an explicit non-zero port,
+/// and no ASCII control bytes, DEL, or whitespace (`RULES.md` S2). Because
+/// every accepted URL begins with `https://` or `http://`, it cannot start with
+/// `-`. Pure; nothing allocates.
+pub fn isAllowedOpenUrl(url: []const u8) bool {
+    if (url.len == 0 or hasSpaceOrControl(url)) return false;
+    if (bracketedAuthorityIsBad(url) or authorityPortIsBad(url)) return false;
+    const is_https = std.mem.startsWith(u8, url, "https://");
+    const prefix_len: usize = if (is_https)
+        "https://".len
+    else if (std.mem.startsWith(u8, url, "http://"))
+        "http://".len
+    else
+        return false;
+    const after = url[prefix_len..];
+    const authority = after[0 .. std.mem.findAny(u8, after, "/?#") orelse after.len];
+    if (authority.len == 0 or std.mem.findAny(u8, authority, "@\\") != null) return false;
+    const host = if (authority[0] == '[')
+        authority[0 .. (std.mem.findScalar(u8, authority, ']') orelse return false) + 1]
+    else if (std.mem.findScalar(u8, authority, ':')) |colon|
+        authority[0..colon]
+    else
+        authority;
+    if (host.len == 0) return false;
+    if (authority[0] != '[' and host.len < authority.len and std.mem.findScalar(u8, authority[host.len + 1 ..], ':') != null) return false;
+    const uri = std.Uri.parse(url) catch return false;
+    if (uri.host == null or uri.user != null or uri.password != null) return false;
+    if (uri.port) |port| if (port == 0) return false;
+    if (is_https) return true;
+    const port_len = authority.len - host.len;
+    if (uri.port == null or port_len < 2 or port_len > 6) return false;
+    return std.mem.eql(u8, host, "127.0.0.1") or
+        std.mem.eql(u8, host, "[::1]") or
+        std.mem.eql(u8, host, "localhost");
+}
+
 /// The host and port of `url`, without any `userinfo@` before them, or null
 /// when `url` has no authority at all.
 fn hostPort(url: []const u8) ?[]const u8 {
@@ -138,5 +176,57 @@ test "the rule refuses a bracketed authority that is no IPv6 literal with at mos
             std.debug.print("url {s}\n", .{url});
             return err;
         };
+    }
+}
+
+test "isAllowedOpenUrl permits only https and loopback http with non-zero ports" {
+    for ([_][]const u8{
+        "https://vercel.test/login",
+        "https://example.test:8443/path@ok?a=1@b#frag",
+        "https://[::1]/cb",
+        "https://[::1]:443/cb",
+        "http://127.0.0.1:8080/cb",
+        "http://[::1]:8080/cb",
+        "http://localhost:8080/authorize",
+    }) |allowed| {
+        try std.testing.expect(isAllowedOpenUrl(allowed));
+    }
+    for ([_][]const u8{
+        "",
+        "-n",
+        "--flag",
+        "file:///tmp/probe",
+        "javascript:void(0)",
+        "data:text/plain,ok",
+        "http://example.test",
+        "http://127.0.0.1/cb",
+        "http://127.0.0.1:0/cb",
+        "http://127.0.0.1:000080/cb",
+        "http://127.0.0.1:65536/cb",
+        "http://localhost/authorize",
+        "http://localhost:0/authorize",
+        "http://LOCALHOST:8080/authorize",
+        "http://localhost:80@other.test/authorize",
+        "http://localhost.other.test:8080/authorize",
+        "http://[::1]/",
+        "HTTPS://example.test",
+        "HTTP://127.0.0.1:8080/cb",
+        "https://",
+        "https:///foo",
+        "https://:443",
+        "https://user:pass@example.test",
+        "https://@example.test",
+        "https://example.test\\@other.test",
+        "https://example.test:0",
+        "https://example.test:65536",
+        "https://a:b:80/x",
+        "https://[]/x",
+        "https://example.test/a b",
+        "https://example.test/a\nb",
+        "https://example.test/a\x1bb",
+        "https://example.test/a\x00b",
+        "https://example.test/a\x7fb",
+    }) |rejected| {
+        try std.testing.expect(!isAllowedOpenUrl(rejected));
     }
 }

@@ -31,7 +31,7 @@ const PreparationResume = transcript_blocks.PreparationResume;
 pub const Mode = enum { prepared, plain, compact };
 
 /// Process-wide monotonic slot identity so flows from different `FrozenPrefix`
-/// instances never collide (R1.8). Single-threaded targets (including
+/// instances never collide (RULES A4). Single-threaded targets (including
 /// `wasm32-wasi`, which lacks 64-bit atomics) use a plain `u64`.
 var next_slot_id: if (builtin.single_threaded) u64 else std.atomic.Value(u64) =
     if (builtin.single_threaded) 1 else .init(1);

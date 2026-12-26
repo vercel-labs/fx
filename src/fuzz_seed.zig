@@ -166,7 +166,7 @@ pub fn preview(input: []const u8) Preview {
 /// `std.testing.expectEqualStrings` for text that may hold control bytes or
 /// bytes that are not UTF-8: it compares with `std.mem.eql`, and on a mismatch
 /// prints both texts through `preview`, with their lengths, so no byte reaches
-/// the terminal raw (R4.6).
+/// the terminal raw (RULES S8).
 pub fn expectEqualEscaped(expected: []const u8, actual: []const u8) error{TestExpectedEqual}!void {
     if (std.mem.eql(u8, expected, actual)) return;
     std.debug.print("expected ({d} bytes): \"{f}\"\nfound ({d} bytes): \"{f}\"\n", .{ expected.len, preview(expected), actual.len, preview(actual) });

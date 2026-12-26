@@ -206,6 +206,24 @@ const CollectFileFn = *const fn (
     bool,
     ?glob_pattern.Pattern,
 ) anyerror!grep_search.Result;
+const CollectDirectoryFilesFn = *const fn (
+    Allocator,
+    Allocator,
+    []const u8,
+    []const u8,
+    []const u8,
+    bool,
+    []const []const u8,
+    ?glob_pattern.Pattern,
+) anyerror!grep_search.FilesResult;
+const CollectFileMatchFn = *const fn (
+    Allocator,
+    []const u8,
+    []const u8,
+    []const u8,
+    bool,
+    ?glob_pattern.Pattern,
+) anyerror!grep_search.FilesResult;
 const CountDirectoryFn = *const fn (
     Allocator,
     Allocator,
@@ -229,12 +247,15 @@ const CallOps = struct {
     stat_root: StatRootFn = statRoot,
     collect_directory: CollectDirectoryFn = grep_search.collectDirectoryMatchesWithIgnored,
     collect_file: CollectFileFn = grep_search.collectRegularFileRoot,
+    collect_directory_files: CollectDirectoryFilesFn = grep_search.collectDirectoryFilesWithIgnored,
+    collect_file_match: CollectFileMatchFn = grep_search.collectRegularFileRootMatch,
     count_directory: CountDirectoryFn = grep_search.countDirectoryMatchesWithIgnored,
     count_file: CountFileFn = grep_search.countRegularFileRoot,
 };
 
 const SearchOutcome = union(enum) {
     matches: grep_search.Result,
+    files: grep_search.FilesResult,
     count: grep_search.CountResult,
     failure: []u8,
 };
@@ -279,11 +300,8 @@ fn callWithOps(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInp
     return switch (try searchGrepRoot(ctx, arena, input, absolute_root, root_stat, include_pattern, ops)) {
         .failure => |body| .{ .failure = body },
         .count => |count_result| .{ .success = try formatCount(ctx.allocator, input.pattern, count_result) },
-        .matches => |search_result| switch (input.mode) {
-            .matches => .{ .success = try formatMatches(ctx.allocator, arena, ctx.workspace_root, absolute_root, input.pattern, search_result, input.head_limit, input.offset, input.context_lines, ctx.max_list_entries, ctx.max_read_file_line_len, ctx.max_tool_result_bytes) },
-            .files_with_matches => .{ .success = try formatFilesWithMatches(ctx.allocator, arena, ctx.workspace_root, input.pattern, search_result, input.head_limit, input.offset, ctx.max_list_entries) },
-            .count => unreachable,
-        },
+        .files => |files_result| .{ .success = try formatFilesWithMatches(ctx.allocator, arena, ctx.workspace_root, input.pattern, files_result, input.head_limit, input.offset, ctx.max_list_entries) },
+        .matches => |search_result| .{ .success = try formatMatches(ctx.allocator, arena, ctx.workspace_root, absolute_root, input.pattern, search_result, input.head_limit, input.offset, input.context_lines, ctx.max_list_entries, ctx.max_read_file_line_len, ctx.max_tool_result_bytes) },
     };
 }
 
@@ -301,7 +319,10 @@ fn searchGrepRoot(
             .count => .{ .count = ops.count_directory(ctx.scratch_allocator, arena, ctx.workspace_root, absolute_root, input.pattern, input.case_insensitive, ctx.ignored_list_entries, include_pattern) catch |err| {
                 return searchFailure(ctx, absolute_root, "walk grep search root", err);
             } },
-            .matches, .files_with_matches => .{ .matches = ops.collect_directory(ctx.scratch_allocator, arena, ctx.workspace_root, absolute_root, input.pattern, input.case_insensitive, ctx.ignored_list_entries, include_pattern) catch |err| {
+            .files_with_matches => .{ .files = ops.collect_directory_files(ctx.scratch_allocator, arena, ctx.workspace_root, absolute_root, input.pattern, input.case_insensitive, ctx.ignored_list_entries, include_pattern) catch |err| {
+                return searchFailure(ctx, absolute_root, "walk grep search root", err);
+            } },
+            .matches => .{ .matches = ops.collect_directory(ctx.scratch_allocator, arena, ctx.workspace_root, absolute_root, input.pattern, input.case_insensitive, ctx.ignored_list_entries, include_pattern) catch |err| {
                 return searchFailure(ctx, absolute_root, "walk grep search root", err);
             } },
         },
@@ -309,7 +330,10 @@ fn searchGrepRoot(
             .count => .{ .count = ops.count_file(arena, ctx.workspace_root, absolute_root, input.pattern, input.case_insensitive, include_pattern) catch |err| {
                 return searchFailure(ctx, absolute_root, "scan grep file root", err);
             } },
-            .matches, .files_with_matches => .{ .matches = ops.collect_file(arena, ctx.workspace_root, absolute_root, input.pattern, input.case_insensitive, include_pattern) catch |err| {
+            .files_with_matches => .{ .files = ops.collect_file_match(arena, ctx.workspace_root, absolute_root, input.pattern, input.case_insensitive, include_pattern) catch |err| {
+                return searchFailure(ctx, absolute_root, "scan grep file root", err);
+            } },
+            .matches => .{ .matches = ops.collect_file(arena, ctx.workspace_root, absolute_root, input.pattern, input.case_insensitive, include_pattern) catch |err| {
                 return searchFailure(ctx, absolute_root, "scan grep file root", err);
             } },
         },
@@ -786,7 +810,7 @@ fn writeMatchLine(
     try writeClippedLine(arena, writer, match.line, max_read_file_line_len);
 }
 
-// File text can hold escape sequences that the terminal would act on (RULES.md R4.6).
+// File text can hold escape sequences that the terminal would act on (RULES.md S8).
 fn writeClippedLine(arena: Allocator, writer: *std.Io.Writer, line: []const u8, max_read_file_line_len: usize) error{OutOfMemory}!void {
     const clipped_len = text_utils.utf8BackwardBoundary(line, max_read_file_line_len);
     var safe_line: std.ArrayList(u8) = .empty;
@@ -804,7 +828,7 @@ fn formatFilesWithMatches(
     arena: Allocator,
     workspace_root: []const u8,
     pattern: []const u8,
-    result: grep_search.Result,
+    result: grep_search.FilesResult,
     head_limit: usize,
     offset: usize,
     max_list_entries: usize,
@@ -814,12 +838,12 @@ fn formatFilesWithMatches(
     var files: std.ArrayList([]const u8) = .empty;
     defer files.deinit(arena);
 
-    for (result.matches) |match| {
-        if (seen.contains(match.absolute_path)) continue;
-        try seen.put(arena, match.absolute_path, {});
-        const display_path = displayPath(arena, workspace_root, match.absolute_path) catch |err| fallback: {
+    for (result.files) |absolute_path| {
+        if (seen.contains(absolute_path)) continue;
+        try seen.put(arena, absolute_path, {});
+        const display_path = displayPath(arena, workspace_root, absolute_path) catch |err| fallback: {
             if (err == error.OutOfMemory) return error.OutOfMemory;
-            break :fallback match.absolute_path;
+            break :fallback absolute_path;
         };
         try files.append(arena, display_path);
     }
@@ -859,11 +883,12 @@ fn formatFilesWithMatches(
 
 fn writeGrepResultNotes(
     writer: *std.Io.Writer,
-    result: grep_search.Result,
+    result: anytype,
 ) error{OutOfMemory}!void {
     if (result.truncated_reason) |reason| {
         switch (reason) {
             .collection_cap => fmt_rt.print(writer, "... match collection cap reached at {d} matches before all candidate files were scanned\n", .{grep_search.collection_cap}) catch return error.OutOfMemory,
+            .file_collection_cap => fmt_rt.print(writer, "... file collection cap reached at {d} files before all candidate files were scanned\n", .{grep_search.file_collection_cap}) catch return error.OutOfMemory,
         }
     }
     try candidateCompleteness(result).writeNotes(writer);
@@ -2213,6 +2238,33 @@ test "grep_files context_lines does not affect files_with_matches or count modes
     try std.testing.expectEqualStrings("[grep] count 1 matching lines in 1 files for needle\n", count_result.body);
 }
 
+test "grep_files files_with_matches scans past collection cap of matching lines in earlier file" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try workspaceRoot(alloc, tmp);
+    defer alloc.free(workspace);
+
+    var heavy: std.Io.Writer.Allocating = .init(alloc);
+    defer heavy.deinit();
+    for (0..grep_search.collection_cap + 200) |_| {
+        try heavy.writer.writeAll("needle line\n");
+    }
+    alloc.free(try writeTempFile(alloc, &tmp, "alpha.txt", heavy.written()));
+    alloc.free(try writeTempFile(alloc, &tmp, "beta.txt", "needle line\n"));
+    alloc.free(try writeTempFile(alloc, &tmp, "gamma.txt", "unrelated\n"));
+
+    var dir_result = try dispatchGrepFilesRaw(alloc, workspace, "{\"pattern\":\"needle\",\"mode\":\"files_with_matches\"}");
+    defer dir_result.deinit(alloc);
+    try std.testing.expectEqual(.success, dir_result.status);
+    try std.testing.expectEqualStrings("[grep] 2 files with matches for needle\n - alpha.txt\n - beta.txt\n", dir_result.body);
+
+    var file_result = try dispatchGrepFilesRaw(alloc, workspace, "{\"pattern\":\"needle\",\"path\":\"alpha.txt\",\"mode\":\"files_with_matches\"}");
+    defer file_result.deinit(alloc);
+    try std.testing.expectEqual(.success, file_result.status);
+    try std.testing.expectEqualStrings("[grep] 1 files with matches for needle\n - alpha.txt\n", file_result.body);
+}
+
 test "grep_files files_with_matches mode returns unique paginated paths" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -2301,6 +2353,14 @@ test "grep_files formatter reports collection cap separately from output truncat
     try std.testing.expectEqual(tool_dispatch.default_max_list_entries, countEmittedMatchLines(body));
     try std.testing.expect(std.mem.find(u8, body, "... more matches available; use offset 100 to continue\n") != null);
     try std.testing.expect(std.mem.find(u8, body, "match collection cap reached at 2000 matches") != null);
+
+    const capped_files = [_][]const u8{"a.txt"};
+    const files_body = try formatFilesWithMatches(alloc, arena_state.allocator(), "", "needle", .{
+        .files = &capped_files,
+        .truncated_reason = .file_collection_cap,
+    }, output_cap, 0, tool_dispatch.default_max_list_entries);
+    defer alloc.free(files_body);
+    try std.testing.expect(std.mem.find(u8, files_body, "... file collection cap reached at 2000 files before all candidate files were scanned\n") != null);
 }
 
 test "grep_files count mode reports exact matching lines beyond collection cap" {
@@ -3572,18 +3632,21 @@ test "grep_files appends regex hint only on zero matches across all modes" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const empty: grep_search.Result = .{ .matches = &.{}, .candidate_count = 1 };
+    const files_empty: grep_search.FilesResult = .{ .files = &.{}, .candidate_count = 1 };
     const single = [_]grep_search.Match{.{
         .absolute_path = "/tmp/a.txt",
         .line_number = 1,
         .line = "foo|bar",
     }};
+    const single_file = [_][]const u8{"/tmp/a.txt"};
     const one: grep_search.Result = .{ .matches = &single, .candidate_count = 1 };
+    const files_one: grep_search.FilesResult = .{ .files = &single_file, .candidate_count = 1 };
 
     const matches_miss = try formatMatches(alloc, arena, "", "", "foo|bar", empty, output_cap, 0, 0, tool_dispatch.default_max_list_entries, 2000, 0);
     defer alloc.free(matches_miss);
     try std.testing.expectEqualStrings("[grep] no matches for foo|bar\n" ++ regex_hint_line, matches_miss);
 
-    const files_miss = try formatFilesWithMatches(alloc, arena, "", "foo|bar", empty, output_cap, 0, tool_dispatch.default_max_list_entries);
+    const files_miss = try formatFilesWithMatches(alloc, arena, "", "foo|bar", files_empty, output_cap, 0, tool_dispatch.default_max_list_entries);
     defer alloc.free(files_miss);
     try std.testing.expectEqualStrings("[grep] no files with matches for foo|bar\n" ++ regex_hint_line, files_miss);
 
@@ -3603,11 +3666,11 @@ test "grep_files appends regex hint only on zero matches across all modes" {
     defer alloc.free(matches_past_offset);
     try std.testing.expectEqualStrings("[grep] no matches for foo|bar at offset 1 (1 total matches)\n", matches_past_offset);
 
-    const files_hit = try formatFilesWithMatches(alloc, arena, "", "foo|bar", one, output_cap, 0, tool_dispatch.default_max_list_entries);
+    const files_hit = try formatFilesWithMatches(alloc, arena, "", "foo|bar", files_one, output_cap, 0, tool_dispatch.default_max_list_entries);
     defer alloc.free(files_hit);
     try std.testing.expect(std.mem.find(u8, files_hit, regex_hint_line) == null);
 
-    const files_past_offset = try formatFilesWithMatches(alloc, arena, "", "foo|bar", one, output_cap, 1, tool_dispatch.default_max_list_entries);
+    const files_past_offset = try formatFilesWithMatches(alloc, arena, "", "foo|bar", files_one, output_cap, 1, tool_dispatch.default_max_list_entries);
     defer alloc.free(files_past_offset);
     try std.testing.expectEqualStrings("[grep] no files with matches for foo|bar at offset 1 (1 total files)\n", files_past_offset);
 
@@ -3619,12 +3682,13 @@ test "grep_files appends regex hint only on zero matches across all modes" {
 test "grep_files skips regex hint on zero candidates and prints hint after notes" {
     const alloc = std.testing.allocator;
     const zero: grep_search.Result = .{ .matches = &.{}, .candidate_count = 0 };
+    const files_zero_result: grep_search.FilesResult = .{ .files = &.{}, .candidate_count = 0 };
 
     const matches_zero = try formatMatches(alloc, alloc, "", "", "foo|bar", zero, output_cap, 0, 0, tool_dispatch.default_max_list_entries, 2000, 0);
     defer alloc.free(matches_zero);
     try std.testing.expectEqualStrings("[grep] no matches for foo|bar\n", matches_zero);
 
-    const files_zero = try formatFilesWithMatches(alloc, alloc, "", "foo|bar", zero, output_cap, 0, tool_dispatch.default_max_list_entries);
+    const files_zero = try formatFilesWithMatches(alloc, alloc, "", "foo|bar", files_zero_result, output_cap, 0, tool_dispatch.default_max_list_entries);
     defer alloc.free(files_zero);
     try std.testing.expectEqualStrings("[grep] no files with matches for foo|bar\n", files_zero);
 
@@ -3635,13 +3699,14 @@ test "grep_files skips regex hint on zero candidates and prints hint after notes
     const skipped_names = [_][]const u8{"build"};
     const skipped: tool_files.SkippedByName = .{ .count = 1, .names = &skipped_names };
     const with_note: grep_search.Result = .{ .matches = &.{}, .candidate_count = 1, .skipped_by_name = skipped };
+    const files_with_note: grep_search.FilesResult = .{ .files = &.{}, .candidate_count = 1, .skipped_by_name = skipped };
     const note = "... skipped 1 entry named build outside a git repository; pass path to search one\n";
 
     const matches_noted = try formatMatches(alloc, alloc, "", "", "foo|bar", with_note, output_cap, 0, 0, tool_dispatch.default_max_list_entries, 2000, 0);
     defer alloc.free(matches_noted);
     try std.testing.expectEqualStrings("[grep] no matches for foo|bar\n" ++ note ++ regex_hint_line, matches_noted);
 
-    const files_noted = try formatFilesWithMatches(alloc, alloc, "", "foo|bar", with_note, output_cap, 0, tool_dispatch.default_max_list_entries);
+    const files_noted = try formatFilesWithMatches(alloc, alloc, "", "foo|bar", files_with_note, output_cap, 0, tool_dispatch.default_max_list_entries);
     defer alloc.free(files_noted);
     try std.testing.expectEqualStrings("[grep] no files with matches for foo|bar\n" ++ note ++ regex_hint_line, files_noted);
 

@@ -444,7 +444,7 @@ fn shouldCreateResumeHandoff(state: ResumeHandoffState) bool {
 /// sends what it recalls as the person's own words. Only a prompt the person
 /// sent on the main conversation does: a parent's task and a turn a
 /// subagent's report opened are model text, and recalling them would let
-/// that text speak as the person (R4.4).
+/// that text speak as the person (RULES S2).
 fn recallsContinuedPrompt(on_main_conversation: bool, author: types.MessageAuthor) bool {
     return on_main_conversation and author == .user;
 }
@@ -594,7 +594,7 @@ pub const ShutdownOutcome = struct {
     handoff: ?ResumeHandoff = null,
     failure: ?anyerror = null,
     /// The prompts the exit dropped that no session keeps, which the exit says
-    /// were not sent (R3.8).
+    /// were not sent (RULES D9).
     dropped_prompts: app_lifecycle.ExitPrompts = .{},
 
     pub fn deinit(self: *ShutdownOutcome, alloc: Allocator) void {
@@ -1022,7 +1022,7 @@ pub fn Runtime(comptime App: type) type {
         /// kept, as fx ask does (`cli_ask.catalogListsModel`). The run uses
         /// them either way (`process_model_override`). An agent that no longer
         /// runs on the pair's provider drops it, so no session moves back to
-        /// it (R4.7). Returns whether it settled.
+        /// it (RULES H7). Returns whether it settled.
         pub fn settleLaunchPair(app: *App, agent: *AppAgent) !bool {
             if (comptime !agents.hasAgentField(App, "session_persistence")) return false;
             const persistence = &agent.session_persistence;
@@ -1156,7 +1156,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// The v2 store's notice that converting a v1 session is slow, as a
         /// dim line (D61), or what it left out. It names files of the v1
-        /// folder, which is outside text (R4.6).
+        /// folder, which is outside text (RULES S8).
         fn conversionNotice(context: ?*anyopaque, text: []const u8) void {
             if (comptime !@hasDecl(App, "writeDomainNotice")) return;
             const app: *App = @ptrCast(@alignCast(context.?));
@@ -1171,7 +1171,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// The reason a v1 session the startup resume refused with `err`
         /// can't be converted (D61), for the launch's exit message, or null.
-        /// It names a file of the v1 folder, so it is terminal-safe (R4.6).
+        /// It names a file of the v1 folder, so it is terminal-safe (RULES S8).
         /// Caller owns it.
         pub fn conversionRefusal(agent: *AppAgent, alloc: Allocator, err: anyerror) ?[]u8 {
             if (err != error.InvalidSessionFormat) return null;
@@ -1187,7 +1187,7 @@ pub fn Runtime(comptime App: type) type {
             if (err != error.InvalidSessionFormat) return;
             const problem = store.conversionProblem() orelse return;
             var buffer: [640]u8 = undefined;
-            // It names a file of the v1 folder, which is outside text (R4.6).
+            // It names a file of the v1 folder, which is outside text (RULES S8).
             const body = std.mem.print(&buffer, "This session can't be converted (InvalidSessionFormat): {f}", .{text_utils.terminalSafeText(problem)}) catch "This session can't be converted (InvalidSessionFormat).";
             app.writeDomainNotice(.{ .topic = "session", .tone = .@"error", .body = body }, true) catch |write_err|
                 debug_trace.logf("convert", "action=NoticeDropped err={s}", .{@errorName(write_err)});
@@ -1777,7 +1777,7 @@ pub fn Runtime(comptime App: type) type {
         /// Says, in the session a switch opened, in one notice, what the switch did not send: the prompts that
         /// had not started, the root agent's queued prompts the session log keeps, which the session it left gives
         /// back when it is reopened, the ones the log does not keep, and its stopped subagents' queued prompts
-        /// (R3.8).
+        /// (RULES D9).
         fn noteSwitchDroppedPrompts(app: *App, agent: *AppAgent) void {
             var notice = takeSwitchDropped(agent);
             const root = takeSwitchRootQueued(agent);
@@ -1911,7 +1911,7 @@ pub fn Runtime(comptime App: type) type {
         /// now: where the person stayed, the recorded ones are withdrawn and will not come back, and one whose
         /// withdrawal was not written comes back when this session is reopened; where the switch had closed
         /// the session, its log keeps them all, and they come back when it is reopened. The unrecorded ones
-        /// never come back (R3.8).
+        /// never come back (RULES D9).
         fn noteDroppedUnstartedPrompt(app: *App, agent: *AppAgent) void {
             var notice = takeSwitchDropped(agent);
             const root = takeSwitchRootQueued(agent);
@@ -1951,7 +1951,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// Says on the screen, in one notice, what a close dropped: the prompts the closed agents waited to send,
         /// which no session keeps, the ones their stopped workers had queued or took as steering that no request
-        /// carried, and the steering a request carried with no response byte back (R3.8).
+        /// carried, and the steering a request carried with no response byte back (RULES D9).
         pub fn noteDroppedPrompts(app: *App, dropped: DroppedPrompts) void {
             writePromptsNotice(app, .{
                 .unsent = dropped.unsent,
@@ -1979,7 +1979,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Holds the subagents of `agent`'s tree with `agent`'s own switch hold, so none sends a queued prompt
-        /// while the switch waits for `agent`'s turn (R3.8).
+        /// while the switch waits for `agent`'s turn (RULES D9).
         fn holdSubagentsForSwitch(app: *App, agent: *AppAgent) void {
             if (comptime !@hasField(App, "child_agents")) return;
             @import("app_agents_runtime.zig").Runtime(App).holdSubagentsForSwitch(app, agent);
@@ -2055,7 +2055,7 @@ pub fn Runtime(comptime App: type) type {
         /// Takes `agent`'s session switch hold and holds the subagents of its tree with it. Returns whether this
         /// call took `agent`'s hold, which was not held before. Every hold a switch takes goes through here and
         /// every release through `releaseSwitchHolds`, so no path lets go of `agent` and keeps its subagents
-        /// held (R3.8).
+        /// held (RULES D9).
         fn takeSwitchHolds(app: *App, agent: *AppAgent) bool {
             const took = if (comptime @hasDecl(@TypeOf(agent.worker), "takeSessionTransitionHold")) agent.worker.takeSessionTransitionHold() else false;
             holdSubagentsForSwitch(app, agent);
@@ -2238,7 +2238,7 @@ pub fn Runtime(comptime App: type) type {
             // `tests/tla/session_manager/Wiring.tla` SwitchEnds).
             const stopped = try stopSubagentsForSwitch(app, agent);
             agent.session_persistence.switch_stopped_tasks = stopped.working;
-            // Said in the new session with the agent's own, after the transcript below is cleared (R3.8).
+            // Said in the new session with the agent's own, after the transcript below is cleared (RULES D9).
             if (comptime @hasField(@TypeOf(agent.session_persistence), "switch_dropped_unstarted_prompts")) {
                 agent.session_persistence.switch_dropped_unstarted_prompts += stopped.dropped.unsent;
             }
@@ -2320,7 +2320,7 @@ pub fn Runtime(comptime App: type) type {
         /// A launch that names a session, such as `fx --resume <id>`, first
         /// reads the folder the session works in, without its lock, as the
         /// picker's open does (D112). One lockless peek of one session, so
-        /// the launch's cost does not grow with saved sessions (R2.2).
+        /// the launch's cost does not grow with saved sessions (RULES P1).
         fn resumeLaunchSession(app: *App, agent: *AppAgent, session_id: []const u8) !GroupRestore {
             const v2_store = agent.session_persistence.v2_store orelse return resumeRequestedSessionWithNotice(app, agent, .session);
             const saved = session_adapter.sessionFolder(v2_store, app.alloc, session_id) catch |err| switch (err) {
@@ -2997,7 +2997,7 @@ pub fn Runtime(comptime App: type) type {
             const title = for (picker.summaries.items) |summary| {
                 if (std.mem.eql(u8, summary.id, session_id)) break session_catalog.displayTitle(summary);
             } else session_id;
-            // A saved title is outside text (R4.6).
+            // A saved title is outside text (RULES S8).
             const safe_title = try text_utils.dupeTerminalSafeText(alloc, title);
             defer alloc.free(safe_title);
             return alloc.print("{s}: {s}", .{ safe_title, session_catalog.resumeFailureText(failure) });
@@ -3185,6 +3185,14 @@ pub fn Runtime(comptime App: type) type {
             // the one open before (`SessionOpen.tla` OldKeptUntilInstall). A
             // replay into a detached transcript has written it already.
             task.showNotices(.{ .context = app, .emit = conversionNotice });
+            if (comptime @hasDecl(App, "writeDomainNotice") and @hasField(App, "main_agent") and agents.hasAgentField(App, "session_persistence")) {
+                var lines = std.mem.splitScalar(u8, app.main_agent.session_persistence.startup_config_warnings, '\n');
+                while (lines.next()) |line| {
+                    if (line.len == 0) continue;
+                    // Best-effort re-display after the picked session replaces the transcript; startup already showed it.
+                    app.writeDomainNotice(.{ .topic = "config", .tone = .warning, .body = line }, true) catch {};
+                }
+            }
             // The launch's first prompt goes in the launch's own session; any
             // other session the person opened gets it in its composer, unsent
             // (D112), as a picker that opens none does. A plain launch's
@@ -3529,7 +3537,7 @@ pub fn Runtime(comptime App: type) type {
         /// Milliseconds until `collectDraft` has work to do, or null when the
         /// loop can sleep. Mirrors `collectDraft`'s guards so the loop never
         /// polls with a 0 ms timeout when no save can start, such as while a
-        /// secret entry holds the composer or after a move fails (R3.9).
+        /// secret entry holds the composer or after a move fails (RULES D7).
         pub fn draftWakeMs(app: *App, now_ms: i64) ?i32 {
             if (comptime !keepsDrafts()) return null;
             const agent = &app.main_agent;
@@ -3554,7 +3562,7 @@ pub fn Runtime(comptime App: type) type {
             const saver = &agent.session_persistence.draft;
             const was_busy = saver.busy();
             saver.collect();
-            // A task that runs ends on its own; the loop looks again soon (R2.1).
+            // A task that runs ends on its own; the loop looks again soon (RULES H3).
             if (saver.busy()) return;
             if (was_busy) withdrawHeldInputs(agent, v2, .kept);
             const now_ms = io_mod.milliTimestamp();
@@ -3718,7 +3726,7 @@ pub fn Runtime(comptime App: type) type {
         /// paste ranges are restored as `[Pasted text #N ...]` placeholders
         /// with registered pasted blocks. When both do not fit in the box, the
         /// person's typing stays and a note says the kept draft did not come
-        /// back (R3.8).
+        /// back (RULES D9).
         pub fn restoreDraft(app: *App, text: []const u8, pastes: []const entity_spans.ByteRange) !void {
             const input = &app.input_runtime;
             const existing_len = input.edit_state.input.items.len;
@@ -4209,7 +4217,7 @@ pub fn Runtime(comptime App: type) type {
             // The resume reads the project instructions and the session from
             // disk. It runs once the resumed session's first frame is on
             // screen (`commitStartupResumeReplayAnchor`), so nothing is read
-            // before the first paint (RULES.md R2.2).
+            // before the first paint (RULES.md P1).
             debug_trace.logf("recovery", "event=resume_start yielded={}", .{yielded});
             const stop: continuation.Stop = if (yielded) .yielded else .interrupted;
             continueStoppedTurn(app, agent, resumed, stop) catch |err| {
@@ -6024,7 +6032,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// Starts one background title request for `agent`'s session. The app
         /// holds one sign-in for all its instances, so the request goes out
-        /// only with a sign-in that `agent`'s provider takes (R4.8), and with
+        /// only with a sign-in that `agent`'s provider takes (RULES S3), and with
         /// the session's AI Gateway routing.
         fn spawnTitleTask(
             app: *App,
@@ -6045,6 +6053,10 @@ pub fn Runtime(comptime App: type) type {
                 const settings = agent.worker.effectiveAgentTurnSettings();
                 break :routing .on(provider, settings.provider_order, settings.provider_strict);
             } else .{};
+            const reasoning: ?types.ReasoningEffort = if (comptime @hasDecl(App, "resolvedModelCapabilitiesOf"))
+                if (provider == .gateway) session_title_generation.reasoningFor(provider, app.resolvedModelCapabilitiesOf(agent, title_model)) else null
+            else
+                null;
             const task = session_title_generation.Task.create(.{
                 .session_id = session_id,
                 .model = title_model,
@@ -6057,6 +6069,7 @@ pub fn Runtime(comptime App: type) type {
                 .reads_shared_sign_in = true,
                 .stream_provider = app.agentStreamProvider(agent),
                 .gateway_routing = routing,
+                .reasoning = reasoning,
                 .trace_chat = traceChatOf(app, agent),
             }) catch |err| return .{ .failed = err };
             task.spawn() catch |err| {
@@ -6197,7 +6210,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Says what a bare `/rename` did as it starts, so the person sees at
-        /// once that fx is working on it (R2.1).
+        /// once that fx is working on it (RULES H3).
         pub fn announceTitleRenameStart(app: *App, agent: *AppAgent, start: TitleRenameStart) !void {
             switch (start) {
                 .started => try writeTitleRenameNotice(app, agent, .neutral, "naming the session from its recent messages…"),
@@ -6426,7 +6439,7 @@ pub fn Runtime(comptime App: type) type {
             if (agent.session_persistence.v2 == null) return error.SessionPersistenceUnavailable;
         }
 
-        pub fn suspendToJobControl(app: *App, footer_rows: u16) !void {
+        pub fn suspendToJobControl(app: *App, footer_rows: u16, keep_input: bool) !void {
             const paste_events_enabled = if (comptime @hasField(App, "terminal_input_runtime"))
                 app.terminal_input_runtime.pasteEventsActiveOnTerminal()
             else
@@ -6436,13 +6449,14 @@ pub fn Runtime(comptime App: type) type {
                 &app.terminal_input_runtime.terminal_launch_cursor
             else
                 null;
-            return app_lifecycle.suspendToJobControl(
+            return app_lifecycle.suspendToJobControlWithInput(
                 &app.terminal,
                 &app.shell,
                 &app.metrics,
                 footer_rows,
                 paste_events_enabled,
                 resume_cursor,
+                keep_input,
             );
         }
 
@@ -6501,7 +6515,7 @@ pub fn Runtime(comptime App: type) type {
         /// (`turn_capture.ForkCopy.leave`) end here, for a full teardown that
         /// the process outlives, such as a host's or a test's, once every agent
         /// that could own one has closed. The process's end awaits them in
-        /// `Persistence.deinitForProcessExit` (RULES.md R3.9).
+        /// `Persistence.deinitForProcessExit` (RULES.md D7).
         pub fn finishLeftForkCopies() void {
             if (comptime !turn_capture.supported) return;
             turn_capture.finishLeftForkCopies();
@@ -7520,7 +7534,7 @@ pub fn Runtime(comptime App: type) type {
         ) !void {
             switch (notice) {
                 .session => {
-                    // A saved title is outside text (R4.6).
+                    // A saved title is outside text (RULES S8).
                     const title = try text_utils.dupeTerminalSafeText(app.alloc, display.title);
                     defer app.alloc.free(title);
                     try sink.appendNotice(.{
@@ -7796,7 +7810,7 @@ pub fn Runtime(comptime App: type) type {
         /// step's prose onto `interrupted.assistant` carry that prose twice: on
         /// the last `tool_step` and again on `interrupted.assistant` before the
         /// cancelled call. Skip the duplicate on resume without rewriting the
-        /// saved log (R3.5).
+        /// saved log (RULES H2).
         fn isDuplicatedInterruptedStepAssistant(
             entry: types.InterruptedHistoryTurn,
             final_calls: full_transcript_metadata.StepCalls,
@@ -7868,7 +7882,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Recovers the active cancelled command row for pre-fix multi-call
-        /// sessions (R3.5) where `finishPendingCancelledCalls` overwrote
+        /// sessions (RULES H2) where `finishPendingCancelledCalls` overwrote
         /// `pending_cancelled_command`, causing the active command's
         /// `cancelled_command` item to be omitted even though queued siblings
         /// were saved as `tool_running`.
@@ -8074,7 +8088,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// A saved steering entry as it was shown live: fx's resume notice as the
         /// notice a resumed request shows, and any other text as the user's own
-        /// message (RULES.md R4.4: fx's own text is never the user's words).
+        /// message (RULES.md S2: fx's own text is never the user's words).
         fn writeSavedSteering(sink: anytype, text: []u8) !void {
             if (std.mem.eql(u8, text, continuation.resume_notice)) {
                 return sink.appendNotice(session_runtime.resumed_request_notice);
@@ -8570,6 +8584,8 @@ pub fn Runtime(comptime App: type) type {
             result: types.PersistedToolResult,
         ) !bool {
             if (result.status != .success or
+                result.provider_native or
+                call.executionProvenance() != .fx_local or
                 !std.mem.eql(u8, call.name, "ask_user_question") or
                 !@hasDecl(App, "writeHistoricalQuestionResolution")) return false;
 
@@ -9421,7 +9437,7 @@ pub fn Runtime(comptime App: type) type {
         /// Whether `FX_PROVIDER` moves a session `agent` resumes to its
         /// provider: only until the person chose the provider and model in a
         /// session of this launch, after which a resumed session stays on
-        /// its own provider (R4.7).
+        /// its own provider (RULES H7).
         fn envProviderMovesResume(agent: *AppAgent) bool {
             if (config_runtime.providerEnvOverride() == null) return false;
             if (comptime agents.hasAgentField(App, "session_persistence")) {
@@ -13937,6 +13953,35 @@ test "execution replay keeps invalid question results on the generic path" {
     try std.testing.expectEqual(@as(usize, 3), app.historical_tool_detail_entry_ids.items.len);
 }
 
+test "execution replay keeps provider-executed question results on the generic path" {
+    const alloc = std.testing.allocator;
+    var app = try TestApp.init(alloc, "/workspace");
+    defer app.deinit();
+
+    const answered = "[{\"question\":\"Q\",\"answer\":\"A\"}]";
+    var calls = [_]types.ToolCall{
+        .{ .id = "prov-direct", .name = "ask_user_question", .arguments_json = "{\"questions\":[]}", .provenance = .provider_executed, .provider_result = answered },
+        .{ .id = "prov-toolbox", .name = "toolbox", .arguments_json = "{\"run\":\"ask_user_question\",\"arguments\":{\"questions\":[]}}", .provenance = .provider_executed, .provider_result = answered },
+        .{ .id = "v1-payload", .name = "ask_user_question", .arguments_json = "{\"questions\":[]}", .provider_result = answered },
+        .{ .id = "native-flag", .name = "ask_user_question", .arguments_json = "{\"questions\":[]}" },
+    };
+    var results = [_]types.PersistedToolResult{
+        .{ .tool_call_id = @constCast("prov-direct"), .tool_name = @constCast("ask_user_question"), .status = .success, .output = @constCast(answered), .output_bytes = answered.len, .stored_output_bytes = answered.len },
+        .{ .tool_call_id = @constCast("prov-toolbox"), .tool_name = @constCast("toolbox"), .status = .success, .output = @constCast(answered), .output_bytes = answered.len, .stored_output_bytes = answered.len },
+        .{ .tool_call_id = @constCast("v1-payload"), .tool_name = @constCast("ask_user_question"), .status = .success, .output = @constCast(answered), .output_bytes = answered.len, .stored_output_bytes = answered.len },
+        .{ .tool_call_id = @constCast("native-flag"), .tool_name = @constCast("ask_user_question"), .status = .success, .output = @constCast(answered), .output_bytes = answered.len, .stored_output_bytes = answered.len, .provider_native = true },
+    };
+    var steps = [_]types.ToolExecutionStep{.{
+        .tool_calls = calls[0..],
+        .tool_results = results[0..],
+    }};
+
+    try Runtime(TestApp).writeExecutionHistory(&app, (&app).agent(), .{ .tool_steps = steps[0..] });
+
+    try std.testing.expectEqual(@as(usize, 0), app.historical_question_entry_ids.items.len);
+    try std.testing.expectEqual(@as(usize, 4), app.completed_tool_statuses.items.len);
+}
+
 test "execution replay preserves paired deferred tools without command output" {
     const alloc = std.testing.allocator;
     var app = try TestApp.init(alloc, "/workspace");
@@ -15747,7 +15792,7 @@ test "pending cancelled sibling commands do not overwrite active cancelled comma
     try std.testing.expect(history[0].interrupted.cancelled_command != null);
 }
 
-test "replay renders cancelled sibling calls in call order for new and pre-fix multi-call sessions (R3.5)" {
+test "replay renders cancelled sibling calls in call order for new and pre-fix multi-call sessions (RULES H2)" {
     const alloc = std.testing.allocator;
     const c1: types.ToolCall = .{ .id = "c1", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 8\"}" };
     const c2: types.ToolCall = .{ .id = "c2", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 9\"}" };
@@ -15804,7 +15849,7 @@ test "replay renders cancelled sibling calls in call order for new and pre-fix m
         }
     }
 
-    // 2. Pre-fix R3.5 multi-call log: cancelled_command was lost to sibling overwrite,
+    // 2. Pre-fix RULES H2 multi-call log: cancelled_command was lost to sibling overwrite,
     //    yet c1, c2, r1 all recover cleanly in call order while ask_user_question stays hidden.
     {
         var app = try TestApp.init(alloc, "/workspace");
@@ -17954,6 +17999,7 @@ const TitleGenerationFakeApp = struct {
     selected_provider: model_provider.ProviderId = .gateway,
     stream_content: []const u8 = "Refactor the renderer loop",
     stream_error: ?anyerror = null,
+    last_reasoning: ?types.ReasoningEffort = null,
 
     const TitleTestAuth = struct {
         fn gatewayCredential(_: *const TitleTestAuth) ?@import("../auth/auth_runtime.zig").GatewayCredential {
@@ -17993,6 +18039,7 @@ const TitleGenerationFakeApp = struct {
 
     fn titleStream(raw: ?*anyopaque, _: Allocator, request: @import("../agent/stream_provider.zig").ModelRequest) anyerror!@import("../agent/stream_provider.zig").Result {
         const self: *TitleGenerationFakeApp = @ptrCast(@alignCast(raw.?));
+        self.last_reasoning = request.provider_options.reasoning;
         try std.testing.expectEqualStrings("test/title-model", request.model);
         try std.testing.expectEqual(@as(usize, 1), request.messages.len);
         if (self.stream_error) |err| return err;
@@ -18278,6 +18325,206 @@ test "session title generation never sends a sign-in its agent's provider does n
     Runtime(TitleGenerationFakeApp).maybeStartSessionTitleGeneration(&app, (&app).agent(), "refactor the renderer loop");
     try std.testing.expect(app.agent().session_persistence.title_generation.task != null);
     try awaitTitleTask(&app);
+}
+
+test "spawnTitleTask sends none only on AI Gateway when resolvedModelCapabilitiesOf lists none" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+
+    // TitleGenerationFakeApp omits resolvedModelCapabilitiesOf; guard keeps reasoning null.
+    try std.testing.expect(!@hasDecl(TitleGenerationFakeApp, "resolvedModelCapabilitiesOf"));
+    var fake = try TitleGenerationFakeApp.init(alloc, paths.workspace);
+    defer fake.deinit();
+    const fake_task = switch (Runtime(TitleGenerationFakeApp).spawnTitleTask(&fake, fake.agent(), "s-fake", "test/title-model", "fix the loop", .first_prompt)) {
+        .spawned => |task| task,
+        else => return error.TestUnexpectedResult,
+    };
+    fake_task.join();
+    fake_task.destroy();
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), fake.last_reasoning);
+
+    const CapableApp = struct {
+        const Agent = struct {};
+        main_agent: Agent = .{},
+        auth: struct {
+            source: types.CredentialSource = .ai_gateway_api_key,
+            fn gatewayCredential(self: *const @This()) ?@import("../auth/auth_runtime.zig").GatewayCredential {
+                return .{ .api_key = "test-key", .gateway_team = null, .source = self.source };
+            }
+            pub fn accountId(_: *const @This()) ?[]const u8 {
+                return null;
+            }
+        } = .{},
+        selected_provider: model_provider.ProviderId = .gateway,
+        caps: model_capabilities.Capabilities = .{},
+        seen_model: ?[]const u8 = null,
+        seen_reasoning: ?types.ReasoningEffort = null,
+
+        pub fn resolvedModelCapabilitiesOf(self: *@This(), _: *Agent, model: []const u8) model_capabilities.Capabilities {
+            self.seen_model = model;
+            return self.caps;
+        }
+
+        pub fn agentStreamProvider(self: *@This(), _: *Agent) @import("../agent/stream_provider.zig").Provider {
+            return .{ .context = self, .stream_fn = stream };
+        }
+
+        fn stream(raw: ?*anyopaque, _: Allocator, request: @import("../agent/stream_provider.zig").ModelRequest) anyerror!@import("../agent/stream_provider.zig").Result {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.seen_reasoning = request.provider_options.reasoning;
+            try request.admission.admit();
+            return .{ .completed = .{ .completion = .{ .content = "Short title", .finish_reason = .stop }, .ownership = .borrowed } };
+        }
+    };
+    const e = types.ReasoningEffort.literal;
+    const with_none: model_capabilities.Capabilities = .{ .reasoning_efforts = .fromSlice(&.{ e("high"), e("low"), e("none") }) };
+    const without_none: model_capabilities.Capabilities = .{ .reasoning_efforts = .fromSlice(&.{ e("low"), e("high") }) };
+    const cases = [_]struct {
+        provider: model_provider.ProviderId,
+        source: types.CredentialSource,
+        model: []const u8,
+        caps: model_capabilities.Capabilities,
+        expect_queried: bool,
+        expect_none: bool,
+    }{
+        .{ .provider = .gateway, .source = .ai_gateway_api_key, .model = "openai/gpt-5.6-luna", .caps = with_none, .expect_queried = true, .expect_none = true },
+        .{ .provider = .gateway, .source = .ai_gateway_api_key, .model = "zai/glm-5.3", .caps = without_none, .expect_queried = true, .expect_none = false },
+        .{ .provider = .google, .source = .gemini_api_key, .model = "gemini-2.5-flash", .caps = with_none, .expect_queried = false, .expect_none = false },
+    };
+    for (cases) |case| {
+        var capable: CapableApp = .{
+            .auth = .{ .source = case.source },
+            .selected_provider = case.provider,
+            .caps = case.caps,
+        };
+        const task = switch (Runtime(CapableApp).spawnTitleTask(&capable, &capable.main_agent, "s-cap", case.model, "fix the loop", .first_prompt)) {
+            .spawned => |task| task,
+            else => return error.TestUnexpectedResult,
+        };
+        task.join();
+        task.destroy();
+        if (case.expect_queried) try std.testing.expectEqualStrings(case.model, capable.seen_model.?) else try std.testing.expectEqual(@as(?[]const u8, null), capable.seen_model);
+        if (case.expect_none) try std.testing.expect(capable.seen_reasoning.?.eql(e("none"))) else try std.testing.expectEqual(@as(?types.ReasoningEffort, null), capable.seen_reasoning);
+    }
+}
+
+test "spawnTitleTask keeps captured account token after live auth switches account or logs out" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    const stored_login_testing = @import("../auth/stored_login_testing.zig");
+    const testing_event = @import("../shared/testing_event.zig");
+    const alloc = std.testing.allocator;
+
+    const SwitchingApp = struct {
+        const Agent = struct {};
+        main_agent: Agent = .{},
+        auth: struct {
+            signed_in: bool = true,
+            api_key: []const u8 = "",
+            account_id: ?[]const u8 = null,
+            team: ?[]const u8 = null,
+            fn gatewayCredential(self: *const @This()) ?@import("../auth/auth_runtime.zig").GatewayCredential {
+                if (!self.signed_in) return null;
+                return .{ .api_key = self.api_key, .gateway_team = self.team, .source = .fx_login };
+            }
+            pub fn accountId(self: *const @This()) ?[]const u8 {
+                if (!self.signed_in) return null;
+                return self.account_id;
+            }
+        } = .{},
+        selected_provider: model_provider.ProviderId = .gateway,
+        entered: *std.Io.Event,
+        release: *std.Io.Event,
+        calls: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        token_buf: [32]u8 = @splat(0),
+        token_len: usize = 0,
+        account_buf: [32]u8 = @splat(0),
+        account_len: usize = 0,
+        team_buf: [32]u8 = @splat(0),
+        team_len: usize = 0,
+
+        fn copy(buf: []u8, value: ?[]const u8) usize {
+            const bytes = value orelse return 0;
+            const n = @min(buf.len, bytes.len);
+            @memcpy(buf[0..n], bytes[0..n]);
+            return n;
+        }
+
+        pub fn agentStreamProvider(self: *@This(), _: *Agent) @import("../agent/stream_provider.zig").Provider {
+            return .{ .context = self, .stream_fn = stream };
+        }
+
+        fn stream(raw: ?*anyopaque, _: Allocator, request: @import("../agent/stream_provider.zig").ModelRequest) anyerror!@import("../agent/stream_provider.zig").Result {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            _ = self.calls.fetchAdd(1, .seq_cst);
+            self.entered.set(io_mod.getIo());
+            if (!testing_event.setInTime(self.release)) return error.TestUnexpectedResult;
+            self.token_len = copy(&self.token_buf, request.credential.secret());
+            self.account_len = copy(&self.account_buf, request.credential.accountId());
+            self.team_len = copy(&self.team_buf, request.credential.tenant());
+            try request.admission.admit();
+            return .{ .completed = .{ .completion = .{ .content = "Short title", .finish_reason = .stop }, .ownership = .borrowed } };
+        }
+    };
+
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+
+    const key_a = try alloc.dupe(u8, "tok-acct-a");
+    var key_a_freed = false;
+    defer if (!key_a_freed) alloc.free(key_a);
+    const acct_a = try alloc.dupe(u8, "acct-a");
+    var acct_a_freed = false;
+    defer if (!acct_a_freed) alloc.free(acct_a);
+    const team_a = try alloc.dupe(u8, "team-shared");
+    var team_a_freed = false;
+    defer if (!team_a_freed) alloc.free(team_a);
+
+    var entered: std.Io.Event = .unset;
+    var release: std.Io.Event = .unset;
+    var app: SwitchingApp = .{
+        .auth = .{ .api_key = key_a, .account_id = acct_a, .team = team_a },
+        .entered = &entered,
+        .release = &release,
+    };
+    const task = switch (Runtime(SwitchingApp).spawnTitleTask(&app, &app.main_agent, "s-iso", "test/title-model", "fix the loop", .first_prompt)) {
+        .spawned => |t| t,
+        else => return error.TestUnexpectedResult,
+    };
+    defer task.destroy();
+    defer release.set(io_mod.getIo());
+
+    try std.testing.expect(testing_event.setInTime(&entered));
+    @memcpy(key_a, "tok-acct-b");
+    @memcpy(acct_a, "acct-b");
+    @memcpy(team_a, "team-other0");
+    alloc.free(key_a);
+    key_a_freed = true;
+    alloc.free(acct_a);
+    acct_a_freed = true;
+    alloc.free(team_a);
+    team_a_freed = true;
+    app.auth = .{ .api_key = "tok-acct-b", .account_id = "acct-b", .team = "team-shared" };
+
+    release.set(io_mod.getIo());
+    task.join();
+    try std.testing.expectEqual(@as(usize, 1), app.calls.load(.seq_cst));
+    try std.testing.expectEqualStrings("tok-acct-a", app.token_buf[0..app.token_len]);
+    try std.testing.expectEqualStrings("acct-a", app.account_buf[0..app.account_len]);
+    try std.testing.expectEqualStrings("team-shared", app.team_buf[0..app.team_len]);
+
+    app.auth.signed_in = false;
+    try std.testing.expect(Runtime(SwitchingApp).spawnTitleTask(&app, &app.main_agent, "s-iso-2", "test/title-model", "fix the loop", .first_prompt) == .no_sign_in);
+    try std.testing.expectEqual(@as(usize, 1), app.calls.load(.seq_cst));
 }
 
 test "session title generation starts once per session, even before a stopped turn reaches the history" {
@@ -22131,7 +22378,7 @@ test "a restored MCP failure reads a 20 KiB zod cause from the full stored copy 
     try std.testing.expectEqualStrings("the server rejected the call's parameters (-32602)", fallback);
 }
 
-test "isDuplicatedInterruptedStepAssistant skips legacy duplicate prose on same step and keeps next-step prose (R3.5)" {
+test "isDuplicatedInterruptedStepAssistant skips legacy duplicate prose on same step and keeps next-step prose (RULES H2)" {
     const ToolStep = std.meta.Elem(@FieldType(types.ExecutionMemory, "tool_steps"));
     const ModelCall = std.meta.Elem(@FieldType(types.ExecutionMemory, "model_calls"));
     const c3: types.ToolCall = .{

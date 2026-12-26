@@ -42,13 +42,15 @@ pub fn QuestionRuntime(comptime App: type) type {
         ) !edit_contract.ByteResult {
             // Never let `Enter` or a digit ordinal submit a question option
             // right after an earlier byte/action was dropped by the replay
-            // guard, CPR fence, or orphan discard (`RULES.md` R4.1).
+            // guard, CPR fence, or orphan discard (`RULES.md` S1).
             if (comptime @hasField(App, "terminal_input_runtime")) {
                 const blocks_answer = switch (action) {
                     .submit, .select_ordinal => true,
                     else => false,
                 };
                 if (blocks_answer and app.terminal_input_runtime.decisionAffirmativeInputBlocked()) {
+                    app.terminal_input_runtime.decision_dropped_input_guard = true;
+                    app.terminal_input_runtime.orphan_discard_hint_shown = true;
                     debug_trace.logf("input", "question_answer_blocked reason=dropped_input_before_enter", .{});
                     try rerenderQuestionBlock(app);
                     return .consumed;

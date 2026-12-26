@@ -24,7 +24,7 @@ const default_ttl_ms: i64 = 30_000;
 const default_deinit_budget_ms: i64 = 500;
 const deinit_poll_ms: i64 = 10;
 /// `std.http.Client.ConnectionPool.free_size` defaults to 32; 64 keeps
-/// per-socket idle stamps inline with headroom and zero heap allocation (R3.7).
+/// per-socket idle stamps inline with headroom and zero heap allocation (RULES D8).
 const max_tracked_idle: usize = 64;
 const max_tls_clock_staleness_ms: i64 = 1 * 60 * 60 * 1_000;
 
@@ -47,7 +47,7 @@ pub const HttpPool = struct {
     /// head, with its `Authorization` key, until `endPooledRequest` wipes it
     /// before releasing the connection back to `pool.free`; one closed sooner
     /// still holds it, so every block is wiped before it goes back to the
-    /// allocator `init` was given (RULES.md R4.8,
+    /// allocator `init` was given (RULES.md S3,
     /// `tests/tla/secret/SecretWipe.tla` NoSecretReleased). It only reads its
     /// child after `init`, so the threads that share the pool share it safely.
     wiping: secret.Wiping,
@@ -105,7 +105,7 @@ pub const HttpPool = struct {
     /// Tears the pool down, sharing one `default_deinit_budget_ms` awake-clock
     /// deadline across `warm_done` and `open_jobs`. When a flight is still
     /// running past the deadline, abandons rather than freeing memory the
-    /// thread is using (only reachable on process-abandon paths, RULES.md R2.5).
+    /// thread is using (only reachable on process-abandon paths, RULES.md P2).
     pub fn deinit(self: *HttpPool) DestroyDisposition {
         return self.deinitByDeadline(io_mod.awakeMilliTimestamp() +| default_deinit_budget_ms);
     }
@@ -665,7 +665,7 @@ pub const HttpPool = struct {
 
 /// Separates foreground model streams from side calls (safety reviews, session
 /// titles) so side traffic never steals foreground's pre-warmed socket, while
-/// both pools share one `default_deinit_budget_ms` exit deadline (RULES.md R2.5).
+/// both pools share one `default_deinit_budget_ms` exit deadline (RULES.md P2).
 /// Like `HttpPool`, each pool holds an internal `secret.Wiping` pointer, so a
 /// `PoolPair` must stay in place after `init`.
 pub const PoolPair = struct {
@@ -715,7 +715,7 @@ pub fn endRequest(request: *std.http.Client.Request) void {
 /// `connection_pool.used` — before `connection_pool.release` exposes it on
 /// `connection_pool.free`. This closes the TOCTOU window where another thread
 /// could borrow a socket before its `Authorization` header is wiped
-/// (RULES.md R4.8, `tests/tla/secret/SecretWipe.tla` NoSecretReleased).
+/// (RULES.md S3, `tests/tla/secret/SecretWipe.tla` NoSecretReleased).
 pub fn endPooledRequest(pool: ?*HttpPool, request: *std.http.Client.Request) void {
     const client = request.client;
     const io = client.io;

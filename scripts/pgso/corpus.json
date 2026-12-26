@@ -455,6 +455,30 @@
       ],
       "test_file": "tui-terminal-replies-composer.test.ts",
       "requires_tmux": false
+    },
+    {
+      "name": "verify-session-usage-sync",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./session-usage-sync.test.ts"
+      ],
+      "test_file": "session-usage-sync.test.ts",
+      "requires_tmux": false
+    },
+    {
+      "name": "verify-model-catalog-cache",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./model-catalog-cache.test.ts"
+      ],
+      "test_file": "model-catalog-cache.test.ts",
+      "requires_tmux": false
     }
   ],
   "pr_ci_only_scenarios": [
@@ -546,6 +570,18 @@
         "./gateway-stream-lifecycle.test.ts"
       ],
       "test_file": "gateway-stream-lifecycle.test.ts"
+    },
+    {
+      "name": "verify-subagent-retry-budget",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./subagent-retry-budget.test.ts"
+      ],
+      "test_file": "subagent-retry-budget.test.ts",
+      "requires_tmux": false
     },
     {
       "name": "verify-session-title",
@@ -745,6 +781,17 @@
         "./tui-native-clear-recovery.test.ts"
       ],
       "test_file": "tui-native-clear-recovery.test.ts"
+    },
+    {
+      "name": "verify-network-chaos-sandbox",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./network-chaos-sandbox.test.ts"
+      ],
+      "test_file": "network-chaos-sandbox.test.ts"
     },
     {
       "name": "verify-network-recovery-rsi",
@@ -1092,6 +1139,17 @@
       "test_file": "tui-resume-history-fill.test.ts"
     },
     {
+      "name": "verify-tui-shell-history",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-shell-history.test.ts"
+      ],
+      "test_file": "tui-shell-history.test.ts"
+    },
+    {
       "name": "verify-tui-program-resume",
       "argv": [
         "bun",
@@ -1338,6 +1396,88 @@
         "./tui-cache-warming-stop.test.ts"
       ],
       "test_file": "tui-cache-warming-stop.test.ts"
+    },
+    {
+      "name": "verify-imitated-turn",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./imitated-turn.test.ts"
+      ],
+      "test_file": "imitated-turn.test.ts",
+      "requires_tmux": false
+    },
+    {
+      "name": "verify-imitated-turn-providers",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./imitated-turn-providers.test.ts"
+      ],
+      "test_file": "imitated-turn-providers.test.ts",
+      "requires_tmux": false
+    },
+    {
+      "name": "verify-tui-imitated-turn",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-imitated-turn.test.ts"
+      ],
+      "test_file": "tui-imitated-turn.test.ts"
+    },
+    {
+      "name": "verify-gateway-replay",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./gateway-replay.test.ts"
+      ],
+      "test_file": "gateway-replay.test.ts",
+      "requires_tmux": false
+    },
+    {
+      "name": "verify-subagent-failure-diagnostics",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./subagent-failure-diagnostics.test.ts"
+      ],
+      "test_file": "subagent-failure-diagnostics.test.ts",
+      "requires_tmux": false
+    },
+    {
+      "name": "verify-tui-subagent-failure-diagnostics",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-subagent-failure-diagnostics.test.ts"
+      ],
+      "test_file": "tui-subagent-failure-diagnostics.test.ts"
+    },
+    {
+      "name": "verify-shell-action-repair",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./shell-action-repair.test.ts"
+      ],
+      "test_file": "shell-action-repair.test.ts",
+      "requires_tmux": false
     }
   ]
 }

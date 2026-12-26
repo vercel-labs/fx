@@ -1,120 +1,240 @@
-# AGENTS.md
+# tests
 
-Instructions for work under `tests/`. They supplement the repository-level `AGENTS.md`, which still owns the readiness rules, CI gates, and Zig conventions.
+## How fx is tested
 
-`tests/` holds the checks that run against the built binary or against a model of its design. Unit tests do not live here: Zig tests stay inline in the `src/` file they cover.
+fx is tested from the outside, the way a person or an app uses it.
+A check runs the release build that users get, never a Debug build.
+It acts through fx's real inputs (keys, arguments, ACP messages,
+libfx calls) and observes only what comes out: the screen, the
+output, the saved session, files on disk, the exit code. It never
+calls an internal function to decide whether fx works.
 
-## Where a test belongs
+A check also records what fx did, down to system calls: syscalls by
+type, instructions, bytes written, files touched. It compares that
+record with the baseline from `main`. A difference above the limit
+fails, and the report names what is new, for example "startup: 10
+syscalls on main, 20 here; 10 new `openat` on `~/.fx/sessions`",
+and the first commit that caused it. (The recorder and the baseline
+are being built; until then, use `FX_TRACE_LOG` and `strace -c`.)
 
-Pick the lowest layer that proves the behavior, and extend the closest existing file before creating a new one.
+Every rule in `RULES.md` is enforced by such a check, on every change:
 
-| What you are proving | Where it goes |
-| --- | --- |
-| A parser, policy, reducer, formatter, or state transition | An inline `test` block in the owning `src/` file |
-| Terminal cells, wrapping, cursor, scroll, or resize | `src/ui/resize_tests.zig` or a VT test in the owning UI file |
-| CLI, ACP, or TUI behavior of the built binary | A root `tests/e2e/*.test.ts` file; terminal flows use `tui-*.test.ts` |
-| fx against the official MCP client conformance suite | `tests/e2e/conformance/`, an isolated npm project |
-| Evidence tooling for terminal rendering bugs | `tests/e2e/render-lab/` |
-| A rendering, terminal, ACP, or session bug that came back, replayed through the built fx across chunk boundaries | A case in `tests/e2e/real-path-corpus/`, which its README describes |
-| Task quality or tool choice with real models | `tests/evals/` |
-| Saved inputs for a fuzz test | `tests/fuzz/corpus/<target>/`, with the target listed in `tests/fuzz/targets.json` |
-| A protocol or crash-safety design, checked with TLC | A folder under `tests/tla/` named after the module it models |
-| libfx SDK behavior | `sdk/tests/`, which `sdk/AGENTS.md` owns |
-| Startup latency or memory | `benchmarks/` |
+1. A rule states what must stay true.
+   Example: RULES P1, startup does no blocking work before the first frame.
+2. A check measures it on every entry path.
+   Example: boot `fx`, `fx ask`, `fx -c`, and `fx --version`; count
+   syscalls and instructions until the first frame.
+3. The check has a hard limit. Above it, the check fails, whatever
+   code path caused it.
+4. A failing check blocks the change. Fix the code, never the check
+   or its limit (RULES M2).
+5. Before you finish, run the checks for every rule your change can
+   affect.
 
-## Layout
+The tag after each rule in `RULES.md` names its check. A rule tagged
+`(target)` has no check yet; building it is real work.
 
-```text
-tests/
-├── e2e/                   deterministic runtime tests, run on every pull request
-│   ├── *.test.ts          one file per feature area, all at this level
-│   ├── *.ts               shared helpers, such as tmux-helpers.ts and tui-render-assertions.ts
-│   ├── fixtures/          fake servers, MCP servers, and recorded captures
-│   ├── conformance/       MCP conformance package, run with npm
-│   ├── session-compat/    sessions written by this build and the last stable release open in both;
-│   │                      run.sh downloads the release, and pr.yml runs it (all v2 in nightly.yml)
-│   ├── real-path-corpus/  fixed cases from past bugs, each asserting the screen and the saved session;
-│   │                      pr.yml runs the cases a change covers
-│   └── render-lab/        rendering evidence tool
-├── evals/                 model-backed evals, run only on request
-├── fixtures/
-│   ├── response-language/ requests.json: the English and other-language requests that the
-│   │                      response language driver runs through fx ask
-│   └── v1-sessions/       sessions the v0.0.14 release saved, which the converter's tests copy;
-│                          generate.ts rebuilds them and manifest.json lists them
-├── fuzz/
-│   ├── targets.json       every fuzz test, for zig build fuzz and the fuzz suite in .github/workflows/nightly.yml
-│   └── corpus/<target>/   saved inputs that zig build test replays; CONTRIBUTING.md explains them
-└── tla/                   TLA+ models, their checkers, and their Bun drivers
-    ├── session_manager/   one folder per model area, named after the module it describes,
-    ├── mcp/               each with a check.sh; tla/README.md lists them all
-    ├── ...
-    ├── lib/               tlc.sh, tlc.py, and run-tlc.sh: find TLC and run configs with their verdicts
-    └── drivers/           Bun drivers that run real code and have TLC check each run
-        ├── lib/           tlc.ts and context.ts, shared by every driver
-        └── <area>/        one folder per model area
-```
+"A calls B" is not a check: it passes while the user's behavior
+breaks, and fails when correct code is restructured. "No accepted
+input is lost after `kill -9`" is a check.
 
-Only files that end in `.test.ts` at the root of `tests/e2e/` are E2E tests. CI discovers them there and nowhere else, so a test in a subfolder never runs in CI.
+## Kinds of checks
 
-## Write an E2E test
+### State: TLA+ model
 
-- Build first with `zig build`. Tests run `zig-out/bin/fx` through `FX_BIN` from `tests/evals/eval-helpers.ts`, never an installed `fx`.
-- Give every test its own profile with `createIsolatedTestHome()` and remove it with `cleanupIsolatedTestHome()`. A test must never read or write the developer's `~/.fx`.
-- Keep the network local. Point fx at a fake model server with `startFakeGateway()` or `startDynamicFakeGateway()` from `tmux-helpers.ts`, or the builders in `fixtures/chat-completions.ts`.
-- Start fx through `runFx()`, `TmuxSession`, or the function of `tests/e2e/fx-spawn.ts` for the process API you use: `spawnFx`, `spawnFxSync`, `execFxSync`, `bunSpawnFx`, or `bunSpawnFxSync`. `ci-shards.test.ts` fails when a file in `tests/e2e/` starts `FX_BIN`, or a path to `zig-out/bin/fx`, another way. When a test gives fx an environment, never spread `process.env` into it. For `TmuxSession`, set only the names the test needs: `buildTmuxLaunchCommand` writes every name of that environment but the credentials into a launch script in the temp directory, which stays there if the test process dies before `kill()`, so `fxChildEnv(...)` there would put the whole shell environment in that file. Give `runFx()` only the names the test sets; it builds the rest. `runFx()` and `TmuxSession` refuse `fxChildEnv`'s output, and so do `fxChildEnv`, `fxEnvChanges`, and `fxPaneEnvArgs` as the names the test sets; that output carries a symbol mark that a spread such as `{ ...fxChildEnv(...), NAME: value }` keeps. For an `fx-spawn.ts` function, build the environment with `fxChildEnv({ ... })` from `tests/evals/eval-helpers.ts`, or set only the names the test needs. `fxChildEnv`, `runFx()`, and `TmuxSession` remove every name in `DEFAULT_UNSET_ENV_KEYS` from the inherited environment, which includes the environment of a long-lived tmux server: the credentials, the `FX_TEST_*` gateway, upgrade, and hold variables, `FX_PERMISSION_MODE`, `FX_HOME`, and a developer's terminal recording and MCP bridge variables (`FX_DEBUG_RECORD`, `FX_DEBUG_REVIEW_RECORD`, `FX_RECORD`, `FX_MCP_CALL_SOCKET`, and the rest of the list). A name the test sets itself still reaches fx. `runFx()`, `TmuxSession`, each `fx-spawn.ts` function, and `fxChildEnv`, `fxEnvChanges`, and `fxPaneEnvArgs` refuse a copy of `process.env`, such as `{ ...process.env }`: every test process sets `FX_TEST_RUNNER_CANARY`, a name on that list that fx never reads and no test sets, so an environment that carries it is a copy, on every machine. A test's own value of a listed name passes, even when the developer's shell holds the same value. `runFx()` keeps the credentials, because evals and live tests run on the developer's key; an `fx-spawn.ts` function keeps them with `keepCredentials: true`. An `fx-spawn.ts` function that gets no environment gives fx `fxChildEnv()`, so `fx replay` and `fx --version` need none.
-- Wait for state the user can see: `TmuxSession.waitForText()`, `waitForStableGrid()`, `waitForComposer()`, or `waitForSessionEnd()`. Before you read saved state or send the next prompt after a reply, use `waitForReplyAndTurnEnd()`: a reply's text can show before its turn ends. A fixed sleep can pace input, but it does not prove the state you assert next.
-- Skip, do not fail, a terminal test when tmux is missing: `test.skipIf(!tmuxAvailable())`.
-- Run tmux only through `tmux-helpers.ts`: `TmuxSession` and its `run`, or `tmux`, `tmuxArgv`, `tmuxShellCommand`, and `tmuxStatus`. `tmuxShellCommand` takes the whole command as words and quotes each, and only a word after tmux's command may be shell text (`shellWord`). Each names a server of the test's own with `-L`, `TEST_TMUX_SERVER` unless the test names another, and refuses tmux's `default`, a name with a slash, and an `-L` or `-S` in the arguments before the command, so no test reaches the developer's tmux server, the default one or the one `TMUX` names. `tmux-helpers.test.ts` fails on a tmux command in `tests/` or `benchmarks/` that does not go through them. `ci-run-files.sh` runs each file with `TMUX` unset and a `TMUX_TMPDIR` of its own, so there even a bare `tmux` reaches only that file's servers. A test cannot set this for itself: Bun does not pass a change to `process.env` to a child that it starts without an `env`. `TMUX` and `TMUX_PANE` are on `DEFAULT_UNSET_ENV_KEYS`, so an fx that a test starts outside tmux cannot run tmux commands on the developer's server; a pane keeps the two that its own server sets.
-- A new test must not play sound. `TmuxSession` and the fixtures set `FX_SOUND=0`, and `fxChildEnv` sets it for a process you spawn. A tmux pane starts from the tmux server's environment, not the client's, so a pane command you build yourself takes its `env` arguments from `fxPaneEnvArgs`, as render-lab's does. Sound playback is covered only by `notifications.test.ts` and the `/sound on` test in `tui-command-permissions.test.ts`, so keep sound coverage there. The repository `AGENTS.md` explains how to run them locally.
-- Fixtures are public. Use `/Users/example/` for home paths and never commit credentials. `scripts/check-public-surface.sh` rejects personal paths, real team IDs, and internal or personal project slugs.
+**When:** the change adds or changes a **state machine**: something with named states and moves between them, where any of these is true:
+- more than one actor touches it: two processes, a host and a follower, a parent and a subagent, the user and the agent;
+- the order of events matters: a cancel during a write, a steer during a tool call;
+- it must survive a crash, restart, or upgrade;
+- it retries, times out, or waits.
 
-## Wire an E2E file into CI
+**Not:** a local variable, a pure transform, a setting read once.
 
-Every root `tests/e2e/*.test.ts` file needs these entries in the same change, and removing a file means removing them:
+**Order:**
+1. The model comes with the approved spec, written by maintainers in `tests/tla/<area>/`: states, actions, invariants, and planted defects that must fail under TLC.
+2. Write the code, then a driver that runs the **release build** along the model and fails on any step the model does not allow.
+3. Never change the model. If the code shows the model is wrong, stop and ask (RULES W2).
 
-1. A positive integer weight in `tests/e2e/ci-shard-weights.json`: the file's run time on CI in seconds, rounded. On pull requests, `scripts/select_checks.py` packs the chosen files into parallel shards of about 300 seconds each (up to 64 shards) by weight. `python3 -m scripts.e2e_shard_weights fetch <dir>` saves the shard logs of recent green runs on `main`, and `python3 -m scripts.e2e_shard_weights update <dir>` sets each weight to the file's median time in them. A file that runs longer than about 10 minutes also sets `"parts"`, as item 4 describes.
-2. Exactly one classification in `scripts/pgso/corpus.json`: a training scenario, a verification scenario, or an intentional exclusion with its reason. The repository `AGENTS.md` explains how to choose. A training or verification scenario also needs a positive integer weight under `scenarios` in `scripts/pgso/shard-weights.json`: its run time in a PGSO shard in seconds. Until a PGSO run measures it, use its weight in `tests/e2e/ci-shard-weights.json`.
-3. An entry in `tests/e2e/macos-platform-tests.json` when the file branches on `process.platform` or `platform()` being `darwin` or `linux`.
-4. A positive integer weight in `tests/e2e/macos-shard-weights.json`, in measured macOS seconds. The pull request macOS run plans the files in `tests/e2e/macos-platform-tests.json` from it, and the scheduled full macOS run in `.github/workflows/nightly.yml` plans every file. A file too long to run twice inside one macOS shard's time limit also sets `"parts"`, such as `"parts": 2`: CI then runs its tests in that many parts, split by a hash of each test's name, and the file imports `afterEach`, `describe`, `expect`, and `test` from `./e2e-part` instead of `bun:test`.
+### Cost: benchmarks
 
-CI runs each file in its own Bun process and tmux server through `tests/e2e/ci-run-files.sh` and retries a failure once after resetting tmux: it reruns only the failed tests by exact name (up to 20), and falls back to a whole-file retry on crashes, hook failures, unhandled errors, or unparseable output. A file that passes only on retry is reported as a warning: treat it as a race to fix, not a pass.
+fx has a fixed set of benchmarks, one for each cost a user pays: startup, exit, key press to screen, memory, binary size, idle use, session load. Each one covers every path that can affect its cost, so one benchmark catches a regression from any change. They run on the **release build** in CI on every PR, and a failure blocks the merge.
 
-Check the wiring locally:
+Maintainers write the benchmarks and set their limits **before** the code. A new feature that adds a cost gets its benchmark first, then the code.
 
-```sh
-cd tests/e2e && bun test ci-shards.test.ts
-python3 -m scripts.pgso.corpus --manifest scripts/pgso/corpus.json --list   # from the repository root
-```
+**Agents:**
+- Run the benchmarks that your change can affect, before you finish.
+- Never add, edit, skip, or loosen a benchmark or its limit (RULES M2).
+- When a benchmark fails, fix the code. When you think the benchmark itself is wrong, stop and ask (RULES W2).
 
-## Evals
+### Durability: benchmarks
 
-`tests/evals/` drives the agent through `fx ask --json` against real models. It needs `AI_GATEWAY_API_KEY` or `VERCEL_OIDC_TOKEN`, makes billed calls, and varies between runs, so it is not a pull request check. Do not move a deterministic check here; put it in `tests/e2e/` with a fake gateway.
+fx has a fixed set of durability benchmarks, owned by maintainers like the cost benchmarks. Each one runs the **release build** through a real session script (send a message, stream a reply, run a tool, compact, upgrade restart, two fx on one session). It crashes fx at every disk write the script makes, one run per write, restarts it, and checks:
 
-## TLA+ models
+- everything fx confirmed before the crash is still there (RULES H1);
+- the session opens and continues by itself (RULES H2);
+- no tool call ran twice (RULES D5);
+- the terminal works and no fx process is left behind (RULES P2, D7).
 
-Every TLA+ spec, its TLC checker, the Bun drivers that walk code along a spec, and the design record a spec checks live in `tests/tla/`, and nowhere else. `tests/tla/README.md` lists the requirements and commands.
+A failure blocks the merge and names the exact replay, such as "script *tool-run*, crash at write 17".
 
-- Name a model's folder after the module it describes: `session_manager/` for `src/core/session_manager/`, `mcp_host/` for `src/core/mcp_host/`, and `sdk/` for libfx.
-- Give each folder a `check.sh` that runs every config and exits non-zero when one misses its expected verdict. Configs that must fail, such as witnesses and planted mutations, are part of that contract, so encode their verdicts in `check.sh`. Source `../lib/tlc.sh` and list each config with its verdict for `tlc_verdicts`, rather than finding TLC yourself. A Python checker gets Java and the jar from `toolchain()` in `lib/tlc.py`.
-- Put Bun drivers in `tests/tla/drivers/<area>/`. They run the code under test, from `zig-out/bin/fx` or by relative import, and have TLC check each run. Use `drivers/lib/tlc.ts` to run TLC and `drivers/lib/context.ts` for the binary, the output folder, and the `tests/e2e/` helpers. Every fx process a driver starts sets `FX_SOUND=0`. Generated output, such as `tests/tla/sdk/graphs/`, goes to the temp folder or is ignored by git.
-- A model of code that has not landed says so at the top, and the drivers that need that code run only behind an explicit flag, such as `--next` or `FX_TLA_NEXT_MCP=1`. `tests/tla/README.md` lists them. Remove the flag in the change that lands the code.
-- When a change alters behavior that a spec models, update the spec in the same change and run its checker. `.github/workflows/pr.yml` runs each TLA+ group (`scripts/ci_checks/tla.json` and `scripts/ci_checks/sdk.json`) on `main` and on pull requests where `scripts/select_checks.py` selects it (by covered files, measured coverage map, or label): `sdk/`, `auth/` (`LoginPerTeam` store configs and planted bugs via `--ci pr` in `tla-login-per-team`), `mcp/`, `mcp_host/`, `managed_execution/`, `transcript_window/`, `subagent/`, `turn_cancel/`, `submit_gate/`, `acp/`, the session-write, live sessions, and accepted-input models in `session/`, `mcp_call/`, `recovery/`, `gateway_open/`, `agent_runtime/`, `agents/`, `compaction_progress/`, `live_steering/`, `talker/`, `session_usage/`, `gateway_charge/`, `task_snapshot/`, `acp_eof/`, `web_fetch_dns/`, `terminal_hangup/`, `cli_hangup/`, `tui_close/` (`design-a`, `design-b`, `mutant-a-early-uninstall`, and `mutant-a-minimal-handler`, plus its tmux driver), `assistant_stream/` (`paced-trace.test.ts`), `terminal/` (`TerminalLifecycle` design config; `TerminalLifecycle-full`, `ShellSnapshot`, and planted mutants stay local), `session_title/` (model only), and `hooks/`; run the others yourself.
-- A new model, checker, or driver gets a row in `tests/tla/README.md`.
-- CI runs the `configured_provider/` model and its drivers on `main`, on pull requests where `tla-configured-provider` is selected or labeled `ci:tla-configured-provider`, and on a dispatch of `nightly.yml` (`-f suite=tla`).
+The benchmarks cover new features by themselves when the feature saves its state in the journal. So:
+- Save state only through the journal's store API (RULES D1, D2). Only the storage module writes session files.
+- A feature that must save state elsewhere gets its durability benchmark **before** its code, written by a maintainer.
 
-## Cite tests and specs from `src/`
+**Agents:** run the durability benchmarks your change can affect. Never add, edit, skip, or loosen one (RULES M2). When one fails, fix the code.
 
-Code comments point readers at the test or model that pins a behavior. Keep those references stable and public.
+### Network: benchmarks
 
-- Cite by repository-relative path, plus the property, action, or test name, so a reader can open it without searching: ``(`tests/tla/session_manager/Wiring.tla` ParentOutlivesChildren)``.
-- Cite session-manager design decisions by number, such as `(D44)`. They are defined in `tests/tla/session_manager/system-design.md`.
-- Name a test by its file and test name, not by line number. Line numbers move with every edit.
-- Cite only files in this repository. A reference to a local note, private harness, or file outside the tree is a dead end for every other contributor; describe the behavior instead.
-- When you move or rename a test or spec, update every citation in the same change. A `git grep` for the old path should return nothing.
+fx has a fixed set of network benchmarks, owned by maintainers. Each one runs the **release build** through a session script against a fake model server that misbehaves on purpose. The server cuts the reply at every point of the stream, one run per point, and also answers slowly, with 429, with 5xx, with a broken stream, with a bad key, and not at all.
 
-## Before you finish
+After each failure, the benchmark checks:
+- a passing failure (drop, timeout, 429, 5xx) is retried until it works or the user cancels, and the user sees that fx is retrying (RULES D3);
+- a lasting failure (bad key, bad request) is not retried, and the user sees its real cause (RULES D4);
+- the finished reply is whole: nothing lost, nothing twice;
+- no tool call ran twice (RULES D5);
+- typing and the screen never waited on the network (RULES H3).
 
-- Run the check for what you changed: the E2E file, such as `FX_SOUND=0 bun test cli.test.ts` from `tests/e2e/`; the folder's `check.sh` under `tests/tla/`; or `zig build test` for inline Zig tests.
-- After adding, removing, or renaming an E2E file, run the wiring checks above.
-- Do not run the full E2E suite locally as your development loop. CI runs it on the pull request, and a passing focused run does not replace that result.
+A failure blocks the merge and names the exact replay, such as "script *stream*, cut after event 41".
+
+**Agents:** run the network benchmarks your change can affect. Never add, edit, skip, or loosen one (RULES M2). When one fails, fix the code.
+
+### Outside bytes: fuzz
+
+Anything fx reads from outside is fuzzed: files, settings, saved sessions, JSON, the model stream (SSE), terminal input, ACP messages, MCP messages.
+
+**Two levels:**
+1. **Through the binary (maintainers own it):** one fuzz benchmark for each way bytes enter fx. It feeds random and broken bytes to the **release build** through that input, and checks that fx never crashes or hangs, shows a clear error, never rewrites the broken file, and loses no session.
+2. **Per decoder (agents write it):** each new decoder gets a fuzz target next to it in `src/` (RULES H8). Its check comes from a fixed list; you do not invent one:
+   - it decodes or refuses, and never crashes or hangs;
+   - what it decodes encodes back the same;
+   - what it writes reads back the same.
+
+A failing input is saved in `tests/fuzz/corpus/<target>/`, so every later PR replays it.
+
+**Agents:** never weaken a fuzz target's check, cut its iterations, or delete a saved input (RULES M2).
+
+### Threads: ThreadSanitizer
+
+ThreadSanitizer is a build with sensors on every memory access, not a test; nothing new is written for it. Two runs every night on `main`:
+
+- **A. Unit tests with sensors:** catches races inside single functions.
+- **B. The fx program with sensors:** the same outside checks start the sensor fx instead of the normal fx (`FX_BIN`). A real session runs; if two threads collide, the sensor fx reports it and the check fails. Catches races in real sessions.
+
+A new race is traced to the merge that brought it in. It blocks the next release and gets a fix-forward PR before any other work (RULES REL1). The 8 races known today are tracked and fixed one by one.
+
+**Agents:** never write a test for this, and never hide or ignore a reported race. When CI reports one from your merge, fix it first.
+
+### What the user sees: behavior checks
+
+A behavior check runs the **release build** the way a user does: the TUI in tmux, `fx` and `fx ask` with arguments, ACP from an editor, or libfx from an app. A fake model server gives scripted answers, so every run is the same; no real model is used.
+
+It checks one scenario: **the user does X and sees Y.** It observes only what comes out: the screen, the output, what fx sent to the model, the saved session, files, running processes, and the exit code.
+
+Write **one behavior check for each scenario** the task gives, proving it exactly as written. Never change a scenario to make it pass (RULES M2).
+
+Whether a real model reacts well is not a behavior check; that is an eval (`tests/evals/`).
+
+### Screen drawing: VT emulator and predefined screens
+
+A drawing check runs the **release build** at a fixed terminal size, captures every byte it writes to the terminal, and feeds the bytes into fx's VT emulator (`fx replay`). That gives the exact screen, cell by cell, for every frame. The same bytes always give the same screen.
+
+It checks two things:
+1. **Predefined screens.** Each UI state of a feature (such as the main view, a menu, an approval) is drawn before the code, as the expected screen. The frame for that state must match it exactly. Only maintainers change a predefined screen (RULES M2).
+2. **Rules for every frame,** including the ones nobody draws by hand (streaming, resize): no line wider than the terminal; nothing left over from an earlier frame; the cursor where the user types; each streamed character once, in order; a correct screen after a resize mid-stream.
+
+From time to time, the same sessions also run in a real terminal (tmux), to catch a bug that the emulator shares with fx.
+
+### Saved files: compat
+
+Written once, as foundation work, not per feature. Each release freezes a set of real saved files: the release job runs fixed scripted sessions on the new version with `fx ask` and the fake model (chat, a tool call, a subagent, compaction, a monitor, an interrupted turn, settings, `mcp.json`), and keeps every file it wrote plus a **receipt** of what each holds (message counts and fingerprints).
+
+On every PR, the **release build** opens every frozen set (every released version) and compares what it reads with the receipt:
+- nothing lost;
+- a file from a newer version keeps the same fingerprint, so it was never rewritten (RULES H2);
+- a migration keeps the original file.
+In the other direction, this build's files must open in the last stable release.
+
+Locks: a **required** CI check; the release job freezes its set before it publishes; a PR that changes a frozen set fails, and `CODEOWNERS` protects the folder. A new kind of saved file gets a new scenario in the recorder, from maintainers. No agent edits or removes a frozen set (RULES M2).
+
+### Security: attack suite
+
+The attack suite runs the **release build** against known attacks: orders hidden in web pages, files, tool output, and MCP replies; symlinks and `..` paths out of the workspace; secrets in errors and logs. A fake model tries to obey each attack.
+
+After each attack, the check confirms:
+- no command runs and no file changes without the approval the mode needs (RULES S1);
+- text from outside is never taken as the user's approval (RULES S2);
+- nothing is written outside the allowed folders;
+- no secret shows unmasked anywhere: screen, logs, traces, hooks (RULES S3).
+
+A new attack found anywhere is added to the suite and stays forever. Only maintainers change the suite (RULES M2).
+
+### Scale: benchmarks at size
+
+The cost benchmarks (row 2) also run at size. **Nightly, on a large machine:** 100k saved sessions; a 500k-turn session (written directly as synthetic data); a 15 GB file (a sparse file or a generated stream); 2,000 subagents; a machine under full load. **On each PR:** the same benchmarks at a smaller size (such as 10k sessions).
+
+Limits: startup does not grow with saved sessions (RULES P1); memory stays bounded however big the input (RULES D8); typing stays responsive under load (RULES H3); nothing crashes. Past a built-in limit (such as the 256 children per session today), fx refuses the rest with a clear message, without crashing or running out of memory.
+
+Like all benchmarks, maintainers write them and set the limits (RULES M2).
+
+### Intelligence: model benchmarks
+
+A fixed set of real coding tasks, written by maintainers, runs through the **release build** with real models from several families (test billing lane). It measures tasks solved, cost, time, and tool calls, compared with `main` and with other agents. Each task runs several times, and results are compared as averages with a margin, never from one run.
+
+**When:**
+- on PRs that change what the model sees: the system prompt, tool descriptions, context, compaction, or skills;
+- every night on `main`;
+- before each stable release (RULES REL2).
+
+A drop beyond the margin blocks the merge or the release. Only maintainers change the tasks or the margin (RULES M2).
+
+### Code structure: static checks
+
+A static check is a script that searches the source or the finished binary for something forbidden, without running fx. Examples: no private data in public files (`scripts/check-public-surface.sh`), no dev-only code in the stable binary (`scripts/check_stable.py`), no unused code.
+
+Static checks are predefined by maintainers, like benchmarks, and cover the code side only. Every one is a **required** check. A check that keeps a list of allowed old violations reads that list from `main`, never from the PR; the list file is under `CODEOWNERS`; agents may only shorten it after a fix, never add to it (RULES M2).
+
+The first one: **one module, one API** (RULES A3). Code outside a module may import only the module's front door file. One generic check covers every module; today's direct imports into module internals (about 8,600 on Dec 19) form the shrinking list. Each new module is its own Zig module with one entry file, so a direct import of its inside does not compile.
+
+### Pure logic: laws
+
+A pure function (no files, network, clock, or globals) keeps its laws for every input. A law check runs the function on thousands of random inputs and checks the law each time. Examples: decode(encode(x)) = x; applying the same event twice changes nothing the second time; the retry wait never exceeds the cap and never gets shorter.
+
+The law sentences come with the approved spec and live in `src/<module>/LAWS.md`, next to the code. Write one test per listed law, with the law's ID in the test name (`test "I3: ..."`), and never change a law to make it pass (RULES M2). Propose a new law; never add one yourself.
+
+Enforced by: a static check that every listed law has a test with its ID; a nightly mutation run that breaks the function on purpose, where the law test must fail; `CODEOWNERS` on every `LAWS.md`. Laws are only in addition to the outside checks.
+
+### Bug fixes
+
+1. **Reproduce from the outside first:** run the release build through the exact steps of the report until it fails. No fix before this (RULES V7).
+2. **Name the rule it broke** (for example RULES H1, never lose typed input).
+3. **Find why no check caught it.** Maintainers strengthen that check (for example, add the report's steps as a script to the durability suite), so the whole kind of bug is covered.
+4. **Add one regression test with the exact steps,** and show that it fails before the fix (RULES V2).
+5. **Fix the code** until both pass.
+
+## Where each check lives
+
+| Row | Kind | Home |
+|---|---|---|
+| 1 | TLA+ models and drivers | `tests/tla/` |
+| 2 | Cost benchmarks | `benchmarks/` |
+| 3 | Durability | `tests/durability/` (new) |
+| 4 | Network | `tests/network/` (new) |
+| 5 | Fuzz | outside: `tests/fuzz/` (outside part new); inside: next to the code in `src/` |
+| 6 | ThreadSanitizer | no folder: a CI job runs the existing checks on the sensor build |
+| 7 | Behavior | `tests/e2e/` (name kept for now) |
+| 8 | Screen drawing | `tests/screens/` (new) |
+| 9 | Compat | `tests/compat/` (new; today `e2e/session-compat`, `fixtures/v1-sessions`) |
+| 10 | Security | `tests/security/` (new) |
+| 11 | Scale | `benchmarks/`, the same benchmarks at size |
+| 12 | Intelligence | `tests/evals/` |
+| 13 | Static | `scripts/check*` |
+| 14 | Laws | next to the code in `src/<module>/` |
+| 15 | Bug fixes | no own folder: regression test in the folder of its kind; exact report replay in `e2e/real-path-corpus/` |
+
+Each folder gets a short `AGENTS.md` with how to run its checks. New folders appear as each suite is built.
+
+## When you change code
+
+- A new test must fail before your change, for the reason it names (RULES V4).
+- Never add, edit, skip, or loosen a benchmark, suite, limit, allowed list, scenario, screen, model, or law (RULES M2). If one seems wrong, stop and ask.
+- A failing check is a failure, even when GitHub does not require it yet. Never merge past it.

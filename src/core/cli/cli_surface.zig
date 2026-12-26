@@ -412,7 +412,7 @@ fn parseLoginArgs(rest: []const [:0]const u8) error{ InvalidLoginProviderArgs, A
 
 /// The provider `fx login` signs in to. With none named, fx asks in a terminal,
 /// as `/login` does in the TUI. `--api-key`, pipes, and scripts keep Vercel,
-/// so a run with no terminal never waits on the question (R5.2). Null when
+/// so a run with no terminal never waits on the question (RULES H2). Null when
 /// the person leaves the question without a choice.
 fn loginProvider(alloc: Allocator, deps: RunDeps, args: LoginArgs) !?model_provider.ProviderId {
     if (args.provider) |provider| return provider;
@@ -1785,7 +1785,7 @@ const CliTeamCreditsTask = struct {
     }
 };
 
-/// Waits until `task` is done, `wait_ms` passes (`RULES.md` R2.3), or the
+/// Waits until `task` is done, `wait_ms` passes (`RULES.md` D10), or the
 /// terminal hangs up. The last two cancel the task's request.
 fn waitForTeamCredits(task: *CliTeamCreditsTask, hung_up: *const std.atomic.Value(bool), wait_ms: i64) void {
     const deadline = io_mod.awakeMilliTimestamp() + wait_ms;
@@ -4553,8 +4553,8 @@ fn printHookRun(
     defer stdout_text.deinit();
     var stderr_text: std.Io.Writer.Allocating = .init(alloc);
     defer stderr_text.deinit();
-    // A signal ends the hook group too (R3.9). Only this command-line path installs the handlers: the TUI runs the same
-    // verbs on its job thread, and a handler there would replace the TUI's own signal closer (R2.5).
+    // A signal ends the hook group too (RULES D7). Only this command-line path installs the handlers: the TUI runs the same
+    // verbs on its job thread, and a handler there would replace the TUI's own signal closer (RULES P2).
     const code = blk: {
         hooks_host.installExitSignals(&hooks_host.surface_exit_signals);
         defer hooks_host.restoreExitSignals(&hooks_host.surface_exit_signals);
@@ -4626,11 +4626,11 @@ test "a config problem names its file and says what is wrong in words, never a c
     try writeConfigDiagnostics(alloc, capture.deps(), &diagnostics);
     try std.testing.expectEqualStrings(
         "fx: ~/.fx/settings.json is ignored: fx can't read it as settings\n" ++
-            "fx: ~/.fx/settings.json is ignored: each tool_placement key must be a built-in tool that can move (" ++
+            "fx: ~/.fx/settings.json: tool_placement is ignored, and other settings still load; each key must be a built-in tool that can move (" ++
             config_runtime.tool_placement.movable_list ++ "), with the value \"always\" or \"on_demand\"\n" ++
-            "fx: ~/.fx/settings.json is ignored: it sets skill_match_fuzzy, which fx no longer reads; remove it, " ++
+            "fx: ~/.fx/settings.json: skill_match_fuzzy is ignored, and other settings still load; fx no longer reads it; remove it, " ++
             "since fx now loads a skill only when it is asked for by name\n" ++
-            "fx: ~/.fx/settings.json is ignored: each context_limits key must be one of " ++
+            "fx: ~/.fx/settings.json: context_limits is ignored, and other settings still load; each key must be one of " ++
             config_runtime.context_limits.name_list ++ ", with a whole number of bytes or \"off\"\n" ++
             "fx: .fx.json: model is ignored, since only ~/.fx/settings.json can set it\n" ++
             "fx: ~/.fx/settings.json: a backup you can restore is at /Users/example/.fx/settings.json.bak\n" ++
@@ -6183,7 +6183,7 @@ fn writeSessionDetailFailure(
 }
 
 /// `message` can name a file in a v1 session's folder, which may hold any
-/// bytes, so its line shows them as text (R4.6). JSON keeps the name as it
+/// bytes, so its line shows them as text (RULES S8). JSON keeps the name as it
 /// is: its encoder escapes the bytes below U+0020, and a reader decodes it.
 fn writeSessionReasonLine(alloc: Allocator, deps: RunDeps, message: []const u8) !void {
     const line = try alloc.print("fx session: {f}\n", .{text_utils.terminalSafeTextLine(message)});
@@ -6254,7 +6254,7 @@ test "session detail failure names an older fx's damaged file and points at doct
     try std.testing.expect(std.mem.find(u8, json.stdout.written(), "run `fx doctor sessions`") != null);
 }
 
-test "session detail failure shows a v1 file name's escape bytes as text and keeps them in JSON (R4.6)" {
+test "session detail failure shows a v1 file name's escape bytes as text and keeps them in JSON (RULES S8)" {
     const reason = "images/bad\x1b[31m\x1b]999;owned\x07img \u{1f469}\u{200d}\u{1f4bb}\n.png can't be read (DurablePathUnsafe)";
     var text = CaptureOutput.init(std.testing.allocator);
     defer text.deinit();
@@ -6273,7 +6273,7 @@ test "session detail failure shows a v1 file name's escape bytes as text and kee
     try std.testing.expect(std.mem.find(u8, message, reason) != null);
 }
 
-test "an unsafe recovery's reason shows a v1 name's escape bytes as text and keeps them in JSON (R4.6)" {
+test "an unsafe recovery's reason shows a v1 name's escape bytes as text and keeps them in JSON (RULES S8)" {
     const reason = "subagent/bad\x1b]0;owned\x07 \u{1f469}\u{200d}\u{1f4bb}\n can be written by others";
     var text = CaptureOutput.init(std.testing.allocator);
     defer text.deinit();
@@ -6723,8 +6723,9 @@ const workspace_write_message = "preferences apply to every workspace, so set an
 /// `fx theme set`, and names it in each message.
 fn runConfigWrite(alloc: Allocator, deps: RunDeps, opts: cli_config.Options, comptime command: []const u8) !RunResult {
     const message_line = "fx " ++ command ++ ": {s}\n";
+    const agent_is_fx = hooks_host.trust.refusedForAgent(io_mod.getenv("AI_AGENT"));
     var problem: cli_config.WriteProblem = .none;
-    const planned = cli_config.change(opts, &problem) catch |err| {
+    const planned = cli_config.change(opts, agent_is_fx, &problem) catch |err| {
         const message = try cli_config.formatWriteProblem(alloc, opts.key.?, opts.value, problem, "fx " ++ command);
         defer alloc.free(message);
         if (opts.format == .json) {

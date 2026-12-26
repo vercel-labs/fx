@@ -19,7 +19,17 @@ const max_frame_payload_bytes: usize = 1024 * 1024;
 const max_agent_line_bytes: usize = max_frame_payload_bytes;
 const max_public_handle_bytes: usize = 128;
 const max_query_matches: usize = 50;
+const query_header_prefix_head = "<command_output_query handle=\"";
+const query_header_prefix_tail = "\">\nquery: ";
 const query_closing_tag = "</command_output_query>";
+const page_prefix_head = "<command_output handle=\"";
+const page_prefix_start = "\" start_byte=\"";
+const page_prefix_end = "\" end_byte=\"";
+const page_prefix_total = "\" total_bytes=\"";
+const page_prefix_tail = "\">\n";
+const page_footer = "</command_output>";
+const stream_open_bytes = "[stdout]\n".len;
+const stream_close_bytes = "\n[/stdout]\n".len;
 const query_count_notice = std.fmt.comptimePrint(
     "... (stopped at {d} matches; more matches may be omitted - narrow query or use start_byte/byte_count)\n",
     .{max_query_matches},
@@ -1010,7 +1020,7 @@ pub const Frame = struct {
 
 /// How many times `Reader.peekRun` looked for the next run in tests, so a
 /// test can pin that a caller takes the replay in runs, not a byte at a time,
-/// without reading a clock (`RULES.md` R7.3).
+/// without reading a clock (`RULES.md` V6).
 threadlocal var test_run_peeks: usize = 0;
 
 /// Bytes of one frame, in the reader's page, until the reader moves on.
@@ -1366,6 +1376,90 @@ const AgentProjectionReader = struct {
     }
 };
 
+fn streamOpenTag(stream: Stream) []const u8 {
+    return switch (stream) {
+        .stdout => "[stdout]\n",
+        .stderr => "[stderr]\n",
+    };
+}
+
+fn streamCloseTag(stream: Stream) []const u8 {
+    return switch (stream) {
+        .stdout => "\n[/stdout]\n",
+        .stderr => "\n[/stderr]\n",
+    };
+}
+
+fn pageWrapperBytes(handle_len: usize, start_1based: usize, end_byte: usize, total_bytes: usize) usize {
+    return page_prefix_head.len + handle_len +
+        page_prefix_start.len + tool_result_limits.decimalDigitCount(start_1based) +
+        page_prefix_end.len + tool_result_limits.decimalDigitCount(end_byte) +
+        page_prefix_total.len + tool_result_limits.decimalDigitCount(total_bytes) +
+        page_prefix_tail.len + page_footer.len;
+}
+
+/// Returns the number of trailing bytes (0..3) forming an incomplete valid-lead
+/// UTF-8 sequence so a multi-byte codepoint split across replay frame runs is
+/// buffered and encoded whole.
+fn trailingIncompleteUtf8Len(bytes: []const u8) usize {
+    if (bytes.len == 0 or bytes[bytes.len - 1] < 0x80) return 0;
+    const max_back = @min(bytes.len, 3);
+    var back: usize = 1;
+    while (back <= max_back) : (back += 1) {
+        const b = bytes[bytes.len - back];
+        if ((b & 0b1100_0000) == 0b1000_0000) continue;
+        const expected = std.unicode.utf8ByteSequenceLength(b) catch return 0;
+        return if (expected > back) back else 0;
+    }
+    return 0;
+}
+
+const PageCollector = struct {
+    requested_start: usize,
+    limit: usize,
+    projected_offset: usize = 0,
+    page_start: ?usize = null,
+    page_closed: bool = false,
+    page: std.ArrayList(u8) = .empty,
+
+    fn deinit(self: *PageCollector, alloc: Allocator) void {
+        self.page.deinit(alloc);
+        self.* = undefined;
+    }
+
+    fn push(self: *PageCollector, alloc: Allocator, chunk: []const u8) !void {
+        if (chunk.len == 0) return;
+        const chunk_end = try std.math.add(usize, self.projected_offset, chunk.len);
+        if (!self.page_closed and chunk_end > self.requested_start and self.page.items.len < self.limit) {
+            const local_start = if (self.requested_start > self.projected_offset)
+                self.requested_start - self.projected_offset
+            else
+                0;
+            const safe_start = text_utils.utf8ForwardBoundary(chunk, local_start);
+            if (self.page_start == null) self.page_start = self.projected_offset + safe_start;
+            const available = chunk.len - safe_start;
+            const remaining = self.limit - self.page.items.len;
+            const raw_end = safe_start + @min(available, remaining);
+            const safe_end = tool_result_limits.utf8ValidBackwardBoundary(chunk, raw_end);
+            if (safe_end > safe_start) {
+                try self.page.appendSlice(alloc, chunk[safe_start..safe_end]);
+            }
+            if (safe_end < raw_end or self.page.items.len == self.limit) {
+                self.page_closed = true;
+            }
+        }
+        self.projected_offset = chunk_end;
+    }
+
+    fn pushEncoded(self: *PageCollector, page_alloc: Allocator, scratch_alloc: Allocator, raw: []const u8) !void {
+        if (raw.len == 0) return;
+        const max_encoded_bytes = std.math.mul(usize, raw.len, 12) catch return error.OutOfMemory;
+        var encoded = try text_utils.encodeTerminalSafe(scratch_alloc, raw, max_encoded_bytes);
+        defer encoded.deinit(scratch_alloc);
+        try self.push(page_alloc, encoded.bytes);
+    }
+};
+
 pub fn readAgentPageManaged(
     alloc: Allocator,
     capability: *session_child_store.SessionChildCapability,
@@ -1373,21 +1467,43 @@ pub fn readAgentPageManaged(
     start_byte: usize,
     byte_count: usize,
 ) ![]u8 {
-    var reader = try Reader.openHandle(alloc, capability, handle);
-    defer reader.deinit();
-    return readAgentPage(alloc, &reader, handle, start_byte, byte_count);
+    return readAgentPageManagedWithCap(alloc, capability, handle, start_byte, byte_count, tool_result_limits.default_max_tool_result_bytes);
 }
 
-pub fn readAgentPageEphemeral(
+pub fn readAgentPageManagedWithCap(
+    alloc: Allocator,
+    capability: *session_child_store.SessionChildCapability,
+    handle: []const u8,
+    start_byte: usize,
+    byte_count: usize,
+    max_response_bytes: usize,
+) ![]u8 {
+    var reader = try Reader.openHandle(alloc, capability, handle);
+    defer reader.deinit();
+    return readAgentPage(alloc, &reader, handle, start_byte, byte_count, max_response_bytes);
+}
+
+fn readAgentPageEphemeral(
     alloc: Allocator,
     store: *EphemeralStore,
     handle: []const u8,
     start_byte: usize,
     byte_count: usize,
 ) ![]u8 {
+    return readAgentPageEphemeralWithCap(alloc, store, handle, start_byte, byte_count, tool_result_limits.default_max_tool_result_bytes);
+}
+
+pub fn readAgentPageEphemeralWithCap(
+    alloc: Allocator,
+    store: *EphemeralStore,
+    handle: []const u8,
+    start_byte: usize,
+    byte_count: usize,
+    max_response_bytes: usize,
+) ![]u8 {
     var reader = try Reader.openEphemeralHandle(alloc, store, handle);
     defer reader.deinit();
-    return readAgentPage(alloc, &reader, handle, start_byte, byte_count);
+    return readAgentPage(alloc, &reader, handle, start_byte, byte_count, max_response_bytes);
 }
 
 fn readAgentPage(
@@ -1396,46 +1512,69 @@ fn readAgentPage(
     handle: []const u8,
     start_byte: usize,
     byte_count: usize,
+    max_response_bytes: usize,
 ) ![]u8 {
     const requested_start = if (start_byte == 0) 0 else start_byte - 1;
-    var projected_offset: usize = 0;
-    var page_start: ?usize = null;
-    var page_closed = false;
-    var page: std.ArrayList(u8) = .empty;
-    defer page.deinit(alloc);
-    var projector: AgentProjectionReader = .{ .reader = reader };
-    defer projector.deinit(alloc);
+    const response_cap = @min(max_response_bytes, tool_result_limits.default_max_tool_result_bytes);
+    const requested_count = @min(byte_count, response_cap -| pageWrapperBytes(handle.len, 1, 1, 1));
+    var collector: PageCollector = .{ .requested_start = requested_start, .limit = requested_count };
+    defer collector.deinit(alloc);
+    var chunk_arena = std.heap.ArenaAllocator.init(alloc);
+    defer chunk_arena.deinit();
+    const chunk_alloc = chunk_arena.allocator();
 
-    while (try projector.next(alloc)) |block| {
-        defer alloc.free(block);
-        const block_end = try std.math.add(usize, projected_offset, block.len);
-        if (!page_closed and block_end > requested_start and page.items.len < byte_count) {
-            const local_start = if (requested_start > projected_offset)
-                requested_start - projected_offset
-            else
-                0;
-            const safe_start = text_utils.utf8ForwardBoundary(block, local_start);
-            if (page_start == null) page_start = projected_offset + safe_start;
-            const available = block.len - safe_start;
-            const remaining = byte_count - page.items.len;
-            const raw_end = safe_start + @min(available, remaining);
-            const safe_end = text_utils.utf8BackwardBoundary(block, raw_end);
-            if (safe_end > safe_start) {
-                try page.appendSlice(alloc, block[safe_start..safe_end]);
-            }
-            if (safe_end < raw_end or page.items.len == byte_count) {
-                page_closed = true;
+    var open_stream: ?Stream = null;
+    var pending_utf8: [3]u8 = undefined;
+    var pending_len: usize = 0;
+
+    while (try reader.peekRun()) |run| {
+        defer _ = chunk_arena.reset(.retain_capacity);
+        if (open_stream) |current| {
+            if (current != run.stream) {
+                try collector.pushEncoded(alloc, chunk_alloc, pending_utf8[0..pending_len]);
+                pending_len = 0;
+                try collector.push(alloc, streamCloseTag(current));
+                open_stream = null;
             }
         }
-        projected_offset = block_end;
+        if (open_stream == null) {
+            try collector.push(alloc, streamOpenTag(run.stream));
+            open_stream = run.stream;
+        }
+
+        const data: []const u8 = if (pending_len == 0) run.bytes else blk: {
+            const combined = try chunk_alloc.alloc(u8, pending_len + run.bytes.len);
+            @memcpy(combined[0..pending_len], pending_utf8[0..pending_len]);
+            @memcpy(combined[pending_len..], run.bytes);
+            break :blk combined;
+        };
+        const tail_len = trailingIncompleteUtf8Len(data);
+        const emit_len = data.len - tail_len;
+        try collector.pushEncoded(alloc, chunk_alloc, data[0..emit_len]);
+        @memcpy(pending_utf8[0..tail_len], data[emit_len..]);
+        pending_len = tail_len;
+        reader.takeRun(run.bytes.len);
     }
 
-    const response_start = page_start orelse @min(requested_start, projected_offset);
-    const response_end = try std.math.add(usize, response_start, page.items.len);
+    if (open_stream) |current| {
+        try collector.pushEncoded(alloc, chunk_alloc, pending_utf8[0..pending_len]);
+        try collector.push(alloc, streamCloseTag(current));
+    }
+
+    const response_start = collector.page_start orelse @min(requested_start, collector.projected_offset);
+    while (collector.page.items.len > 0) {
+        const current_end = response_start + collector.page.items.len;
+        const wrapper_bytes = pageWrapperBytes(handle.len, response_start + 1, current_end, collector.projected_offset);
+        const payload_budget = response_cap -| wrapper_bytes;
+        if (collector.page.items.len <= payload_budget) break;
+        collector.page.items.len = tool_result_limits.utf8ValidBackwardBoundary(collector.page.items, payload_budget);
+    }
+    const response_end = try std.math.add(usize, response_start, collector.page.items.len);
     return fmt_rt.allocPrint(
         alloc,
-        "<command_output handle=\"{s}\" start_byte=\"{d}\" end_byte=\"{d}\" total_bytes=\"{d}\">\n{s}</command_output>",
-        .{ handle, response_start + 1, response_end, projected_offset, page.items },
+        page_prefix_head ++ "{s}" ++ page_prefix_start ++ "{d}" ++ page_prefix_end ++ "{d}" ++
+            page_prefix_total ++ "{d}" ++ page_prefix_tail ++ "{s}" ++ page_footer,
+        .{ handle, response_start + 1, response_end, collector.projected_offset, collector.page.items },
     );
 }
 
@@ -1474,18 +1613,23 @@ fn searchAgentQuery(
     trimmed_query: []const u8,
     max_response_bytes: usize,
 ) ![]u8 {
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer out.deinit();
-    try fmt_rt.print(&out.writer, "<command_output_query handle=\"{s}\">\nquery: ", .{handle});
-    try text_utils.writeJsonCompact(trimmed_query, &out.writer);
-    try out.writer.writeAll("\n");
-    const header_len = out.written().len;
-
     const max_byte_notice_bytes = 1 +
         query_byte_notice_prefix.len + tool_result_limits.decimalDigitCount(max_response_bytes) +
         query_byte_notice_mid.len + tool_result_limits.decimalDigitCount(max_query_matches) +
         query_byte_notice_suffix.len;
     const reserved_tail_bytes = @max(query_count_notice.len, max_byte_notice_bytes) + query_closing_tag.len;
+    const header_prefix_len = query_header_prefix_head.len + handle.len + query_header_prefix_tail.len;
+
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    try fmt_rt.print(&out.writer, query_header_prefix_head ++ "{s}" ++ query_header_prefix_tail, .{handle});
+    if (max_response_bytes >= header_prefix_len + 1 + reserved_tail_bytes + 2) {
+        try tool_result_limits.writeBoundedQueryJson(&out.writer, trimmed_query, max_response_bytes - header_prefix_len - 1 - reserved_tail_bytes);
+    } else {
+        try text_utils.writeJsonCompact(trimmed_query, &out.writer);
+    }
+    try out.writer.writeAll("\n");
+    const header_len = out.written().len;
     const match_limit = max_response_bytes -| reserved_tail_bytes;
 
     var match_count: usize = 0;
@@ -1496,19 +1640,41 @@ fn searchAgentQuery(
     var block_arena = std.heap.ArenaAllocator.init(alloc);
     defer block_arena.deinit();
     const block_alloc = block_arena.allocator();
+    comptime {
+        std.debug.assert("[stdout]\n".len == "[stderr]\n".len);
+        std.debug.assert("\n[/stdout]\n".len == "\n[/stderr]\n".len);
+    }
 
     while (try projector.nextInto(alloc, block_alloc)) |block| {
         defer _ = block_arena.reset(.retain_capacity);
-        if (std.mem.find(u8, block, trimmed_query) == null) continue;
+        const body = block[stream_open_bytes .. block.len - stream_close_bytes];
+        const match_idx = std.mem.find(u8, body, trimmed_query) orelse continue;
+        const line_cap = tool_result_limits.default_max_query_line_bytes;
         const remaining = match_limit -| out.written().len;
-        const end = text_utils.utf8BackwardBoundary(block, @min(block.len, remaining));
-        if (end == 0 and block.len > 0) {
+        const min_framed = stream_open_bytes +| stream_close_bytes +| trimmed_query.len +| 2 * tool_result_limits.line_clip_ellipsis.len;
+        const body_budget = if (remaining >= min_framed)
+            @min(line_cap, remaining - stream_open_bytes - stream_close_bytes)
+        else
+            line_cap;
+        const clipped = tool_result_limits.clipLineAroundMatch(body, match_idx, trimmed_query.len, body_budget);
+        const framed: []const u8 = if (clipped.start == 0 and clipped.end == body.len and !clipped.clipped_head and !clipped.clipped_tail)
+            block
+        else
+            try std.mem.concat(block_alloc, u8, &.{
+                block[0..stream_open_bytes],
+                if (clipped.clipped_head) tool_result_limits.line_clip_ellipsis else "",
+                clipped.slice(body),
+                if (clipped.clipped_tail) tool_result_limits.line_clip_ellipsis else "",
+                block[block.len - stream_close_bytes ..],
+            });
+        const end = tool_result_limits.utf8ValidBackwardBoundary(framed, @min(framed.len, remaining));
+        if (end == 0 and framed.len > 0) {
             truncated_by_bytes = true;
             break;
         }
-        try out.writer.writeAll(block[0..end]);
+        try out.writer.writeAll(framed[0..end]);
         match_count += 1;
-        if (end < block.len) {
+        if (end < framed.len or (body_budget < line_cap and body_budget < body.len)) {
             truncated_by_bytes = true;
             break;
         }
@@ -2730,14 +2896,14 @@ test "agent command replay query bounds total bytes, tail scan, arena scratch, a
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // (1) 64 KiB mid-line byte-capped response fits <= 65536 bytes, has no em dash or
-    // stray blank line, and passes prepareModelOutputWithTruncation without clipping.
+    // (1) 64 KiB byte-capped response across 40 ~1.8 KiB matching lines fits <= 65536 bytes,
+    // has no em dash or stray blank line, and passes prepareModelOutputWithTruncation without clipping.
     {
         const capture = try Capture.createEphemeral(arena, 0, &store);
-        const pad = text_utils.repeat("x", 8 * 1024);
+        const pad = text_utils.repeat("x", 1800);
         var buf: std.Io.Writer.Allocating = .init(alloc);
         defer buf.deinit();
-        for (1..11) |i| try fmt_rt.print(&buf.writer, "wide-{d}-{s}\n", .{ i, pad });
+        for (1..41) |i| try fmt_rt.print(&buf.writer, "wide-{d}-{s}\n", .{ i, pad });
         try capture.appendAcceptedRequired(arena, .stdout, buf.written());
         const descriptor = (try capture.retainRequired(arena)) orelse
             return error.TestExpectedReplay;
@@ -2941,4 +3107,85 @@ test "ephemeral replay spool resolves absolute TMPDIR and falls back to /tmp onl
         error.EphemeralReplayUnavailable,
         createSpoolWithStem(alloc, .{ .ephemeral = &strict_store }, "fx-replay-strict-fail"),
     );
+}
+
+test "w11 command_replay page clamps wrapper, coalesces same stream, and separates stderr" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const temp_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(temp_path);
+    var store = EphemeralStore.initForTesting(alloc, temp_path);
+    defer store.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // (1) Coalescing adjacent stdout chunks/lines while keeping stderr separate.
+    const mix = try Capture.createEphemeral(arena, 0, &store);
+    try mix.appendAcceptedRequired(arena, .stdout, "line1\n");
+    try mix.appendAcceptedRequired(arena, .stdout, "line2\nline3\n");
+    try mix.appendAcceptedRequired(arena, .stderr, "err1\nerr2\n");
+    try mix.appendAcceptedRequired(arena, .stdout, "line4\n");
+    const mix_desc = (try mix.retainRequired(arena)) orelse return error.TestExpectedReplay;
+    defer mix.releaseRetained(arena);
+
+    const mix_page = try readAgentPageEphemeral(alloc, &store, mix_desc.handle, 1, 4096);
+    defer alloc.free(mix_page);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, mix_page, "[stdout]"));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, mix_page, "[/stdout]"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, mix_page, "[stderr]"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, mix_page, "[/stderr]"));
+    try std.testing.expect(std.mem.find(u8, mix_page, "[stdout]\nline1\\x0aline2\\x0aline3\\x0a\n[/stdout]\n") != null);
+    try std.testing.expect(std.mem.find(u8, mix_page, "[stderr]\nerr1\\x0aerr2\\x0a\n[/stderr]\n") != null);
+
+    // (2) Wrapper-aware clamp at 64 KiB + huge query echo bound.
+    const big = try Capture.createEphemeral(arena, 0, &store);
+    const body = try arena.alloc(u8, tool_result_limits.default_max_tool_result_bytes + 4096);
+    @memset(body, 'b');
+    try big.appendAcceptedRequired(arena, .stdout, body);
+    const big_desc = (try big.retainRequired(arena)) orelse return error.TestExpectedReplay;
+    defer big.releaseRetained(arena);
+
+    const big_page = try readAgentPageEphemeral(alloc, &store, big_desc.handle, 1, tool_result_limits.default_max_tool_result_bytes);
+    defer alloc.free(big_page);
+    try std.testing.expect(big_page.len <= tool_result_limits.default_max_tool_result_bytes);
+    try std.testing.expect(big_page.len > tool_result_limits.default_max_tool_result_bytes - 512);
+    try std.testing.expect(std.mem.endsWith(u8, big_page, "</command_output>"));
+
+    const huge_query = try arena.alloc(u8, tool_result_limits.default_max_tool_result_bytes);
+    @memset(huge_query, 'b');
+    const huge_out = try searchAgentQueryEphemeral(alloc, &store, big_desc.handle, huge_query, tool_result_limits.default_max_tool_result_bytes);
+    defer alloc.free(huge_out);
+    try std.testing.expect(huge_out.len <= tool_result_limits.default_max_tool_result_bytes);
+    try std.testing.expect(std.mem.endsWith(u8, huge_out, "</command_output_query>"));
+}
+
+test "w11 command_replay query caps single long line around match" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const temp_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(temp_path);
+    var store = EphemeralStore.initForTesting(alloc, temp_path);
+    defer store.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const needle = "REPLAY_DEEP_NEEDLE";
+    const line = text_utils.repeat("p", 30_000) ++ needle ++ text_utils.repeat("q", 30_000) ++ "\n";
+    const capture = try Capture.createEphemeral(arena, 0, &store);
+    try capture.appendAcceptedRequired(arena, .stdout, line);
+    const desc = (try capture.retainRequired(arena)) orelse return error.TestExpectedReplay;
+    defer capture.releaseRetained(arena);
+
+    const queried = try searchAgentQueryEphemeral(alloc, &store, desc.handle, needle, tool_result_limits.default_max_tool_result_bytes);
+    defer alloc.free(queried);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(queried));
+    try std.testing.expect(queried.len <= 2500);
+    try std.testing.expect(std.mem.find(u8, queried, "[stdout]\n...") != null);
+    try std.testing.expect(std.mem.find(u8, queried, "...\n[/stdout]\n") != null);
+    try std.testing.expect(std.mem.find(u8, queried, text_utils.repeat("p", 100) ++ needle ++ text_utils.repeat("q", 100)) != null);
+    try std.testing.expect(std.mem.find(u8, queried, "stopped at") == null);
 }

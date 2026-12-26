@@ -48,6 +48,7 @@ pub const agent_stream_provider = stream_provider.Provider{
     // keep it only after the exact messages it was written after.
     .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
     .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
+    .image_limits_fn = vercel_model_policy.openaiImageLimits,
 };
 
 fn validateModel(model: []const u8) !void {
@@ -130,12 +131,12 @@ pub fn buildRequest(
     }
     try writer.writeByte('}');
 
-    if (request.provider_options.reasoning) |effort| {
-        const label = if (std.mem.eql(u8, effort.label(), "minimal")) "low" else effort.label();
+    if (request.provider_options.reasoning) |*effort| if (effort.gatewayValue()) |raw| {
+        const label = if (std.mem.eql(u8, raw, "minimal")) "low" else raw;
         try writer.writeAll(",\"reasoning\":{\"effort\":");
         try text_utils.writeJsonCompact(label, writer);
         try writer.writeAll(",\"summary\":\"auto\"}");
-    }
+    };
     // The ChatGPT Codex endpoint chooses the model's output limit and rejects
     // the public Responses API max_output_tokens parameter.
     try writer.writeByte('}');
@@ -565,6 +566,28 @@ test "OpenAI Codex request uses Responses input and converts AI SDK tool schemas
     try std.testing.expect(std.mem.find(u8, body, "\"reasoning\":{\"effort\":\"high\"") != null);
     try std.testing.expect(std.mem.find(u8, body, "\"service_tier\":\"priority\"") != null);
     try std.testing.expect(std.mem.find(u8, body, "\"max_output_tokens\"") == null);
+}
+
+test "OpenAI Codex omits reasoning when effort is auto" {
+    const messages = [_]types.ChatMessage{.{ .role = .user, .content = "Hello." }};
+    const omitted = try buildRequest(std.testing.allocator, .{
+        .model = "gpt-5.4",
+        .instructions = &.{},
+        .messages = &messages,
+        .tool_choice = .none,
+        .provider_options = .{},
+    });
+    defer std.testing.allocator.free(omitted);
+    const auto_body = try buildRequest(std.testing.allocator, .{
+        .model = "gpt-5.4",
+        .instructions = &.{},
+        .messages = &messages,
+        .tool_choice = .none,
+        .provider_options = .{ .reasoning = types.ReasoningEffort.auto },
+    });
+    defer std.testing.allocator.free(auto_body);
+    try std.testing.expectEqualStrings(omitted, auto_body);
+    try std.testing.expect(std.mem.find(u8, auto_body, "\"reasoning\"") == null);
 }
 
 test "OpenAI Codex sends the instructions as one developer item first in input" {

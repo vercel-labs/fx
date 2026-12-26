@@ -9,6 +9,7 @@ const host = @import("host.zig");
 const io_mod = @import("../shared/io.zig");
 const process_group = @import("../shared/process_group.zig");
 const testing_close_hold = @import("../shared/testing_close_hold.zig");
+const url_authority = @import("../shared/url_authority.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -54,6 +55,10 @@ fn launchUrl(
     os_tag: std.Target.Os.Tag,
     launcher: Launcher,
 ) LaunchOutcome {
+    if (!url_authority.isAllowedOpenUrl(url)) {
+        debug_trace.logf("core", "url opener refused disallowed url", .{});
+        return .failed;
+    }
     var macos_argv = [_][]const u8{ "open", url };
     var linux_argv = [_][]const u8{ "xdg-open", url };
     const argv: []const []const u8 = switch (os_tag) {
@@ -124,7 +129,7 @@ test "url opener reports unsupported platforms without launching" {
     const alloc = std.testing.allocator;
     var mock = MockLauncher{};
     defer mock.deinit(alloc);
-    try std.testing.expectEqual(LaunchOutcome.unsupported, launchUrl(alloc, "http://x", .windows, mock.launcher()));
+    try std.testing.expectEqual(LaunchOutcome.unsupported, launchUrl(alloc, "https://example.com", .windows, mock.launcher()));
     try std.testing.expectEqualStrings("", mock.argv_joined.items);
 }
 
@@ -133,15 +138,36 @@ test "url opener treats nonzero exit, bad terms, and launch errors as failed" {
 
     var nonzero = MockLauncher{ .result = .{ .term = .{ .exited = 3 } } };
     defer nonzero.deinit(alloc);
-    try std.testing.expectEqual(LaunchOutcome.failed, launchUrl(alloc, "http://x", .macos, nonzero.launcher()));
+    try std.testing.expectEqual(LaunchOutcome.failed, launchUrl(alloc, "https://example.com", .macos, nonzero.launcher()));
 
     var signaled = MockLauncher{ .result = .{ .term = .{ .signal = @fromBackingInt(@intCast(2)) } } };
     defer signaled.deinit(alloc);
-    try std.testing.expectEqual(LaunchOutcome.failed, launchUrl(alloc, "http://x", .macos, signaled.launcher()));
+    try std.testing.expectEqual(LaunchOutcome.failed, launchUrl(alloc, "https://example.com", .macos, signaled.launcher()));
 
     var erroring = MockLauncher{ .result = error.SpawnFailed };
     defer erroring.deinit(alloc);
-    try std.testing.expectEqual(LaunchOutcome.failed, launchUrl(alloc, "http://x", .linux, erroring.launcher()));
+    try std.testing.expectEqual(LaunchOutcome.failed, launchUrl(alloc, "https://example.com", .linux, erroring.launcher()));
+}
+
+test "url opener refuses disallowed URLs without invoking the launcher" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{
+        "",
+        "file:///tmp/probe",
+        "javascript:void(0)",
+        "-n",
+        "http://example.com",
+        "http://localhost/cb",
+        "http://127.0.0.1:0/cb",
+        "https://user:pass@example.com",
+        "https://example.com\\@other.test",
+        "https://example.com/a\x1bb",
+    }) |rejected| {
+        var mock = MockLauncher{};
+        defer mock.deinit(alloc);
+        try std.testing.expectEqual(LaunchOutcome.failed, launchUrl(alloc, rejected, .linux, mock.launcher()));
+        try std.testing.expectEqualStrings("", mock.argv_joined.items);
+    }
 }
 
 test "the browser launch holds at the process door once a close saved" {

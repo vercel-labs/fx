@@ -37,6 +37,8 @@ class ReleaseDryRunError(Exception):
 
 RESULTS = ("success", "failure", "cancelled", "skipped")
 NOT_FINISHED = ("failure", "cancelled")
+FULL_PGSO_JOBS = frozenset({"build-linux-aarch64", "build-linux-x86_64", "build-macos-arm64"})
+FAST_PGSO_JOBS = frozenset({"build-linux-aarch64-fast", "build-linux-x86_64-fast", "build-macos-arm64-fast"})
 
 
 def outcome(needs: Mapping[str, Mapping[str, object]]) -> tuple[str, list[str]]:
@@ -53,7 +55,18 @@ def outcome(needs: Mapping[str, Mapping[str, object]]) -> tuple[str, list[str]]:
     failed = sorted(job for job, result in results.items() if result in NOT_FINISHED)
     if failed:
         return "failed", failed
-    if all(result == "success" for result in results.values()):
+    inactive_jobs: frozenset[str] = frozenset()
+    select = needs.get("select")
+    outputs = select.get("outputs") if isinstance(select, Mapping) else None
+    mode = outputs.get("pgso_mode") if isinstance(outputs, Mapping) else None
+    if mode == "full" and FAST_PGSO_JOBS <= set(results):
+        inactive_jobs = FAST_PGSO_JOBS
+    elif mode == "fast" and FULL_PGSO_JOBS <= set(results):
+        inactive_jobs = FULL_PGSO_JOBS
+    if all(
+        result == ("skipped" if job in inactive_jobs else "success")
+        for job, result in results.items()
+    ):
         return "passed", []
     return "incomplete", []
 

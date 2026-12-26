@@ -20,6 +20,7 @@
     ir_size.py --libllvm <libLLVM.dylib> cold-memops [--min-bytes N] [--fixed-helpers] [--max-helper-bytes N] [--min-helper-uses N] <in.bc> <out.bc>
     ir_size.py --libllvm <libLLVM.dylib> compress-cold-rodata [--exclude-functions <names.txt>] [--max-chunk-bytes N] <in.bc> <out.bc>
     ir_size.py --libllvm <libLLVM.dylib> cold-arm64-scheduling [--exclude-functions <names.txt>] <in.bc> <out.bc>
+    ir_size.py --libllvm <libLLVM.dylib> cold-frame-pointer [--mode {non-leaf,all}] <in.bc> <out.bc>
     ir_size.py --libllvm <libLLVM.dylib> zeroext-i16 <in.bc> <out.bc>
 
 outline-helpers marks small shared std helpers as noinline: the allocator's
@@ -219,6 +220,7 @@ COLD_RODATA_MIN_CONST_BYTES = 16
 COLD_RODATA_MAX_ALIGN = 16
 COLD_RODATA_PAGE_ALIGN_DARWIN = 16384
 COLD_RODATA_PAGE_ALIGN_ELF = 65536
+COLD_RODATA_PAGE_ALIGN_ELF_X86_64 = 4096
 COLD_RODATA_SECTION_DARWIN = b"__DATA,__pgso_rodata,zerofill"
 COLD_RODATA_SECTION_ELF = b".bss.pgso_rodata"
 _I32_MIN = -(1 << 31)
@@ -238,6 +240,7 @@ COLD_MEMOP_MIN_HELPER_USES = 24
 COLD_MEMOP_HELPER_CHUNK_BYTES = 64
 COLD_MEMOP_HELPER_PREFIX = "__pgso_cold_"
 PRESERVE_ALL_CALL_CONV = 15
+COLD_FRAME_POINTER_MODES = ("non-leaf", "all")
 COLD_MEMOP_INTRINSICS = {
     "llvm.memcpy.p0.p0.i64": ("memcpy", False),
     "llvm.memmove.p0.p0.i64": ("memmove", False),
@@ -254,6 +257,7 @@ PTR_TO_INT, INT_TO_PTR = 39, 40
 GLOBAL_UNNAMED_ADDR = 2
 ATOMIC_ORDERING_ACQUIRE = 4
 INT_EQ = 32
+INT_ULT = 36
 CASTS = {30: "trunc", 39: "ptrtoint", 40: "inttoptr", 41: "bitcast", 60: "addrspacecast", 69: "ptrtoaddr"}
 EXTRACT_ELEMENT, INSERT_ELEMENT, SHUFFLE_VECTOR = 50, 51, 52
 EXTRACT_VALUE, INSERT_VALUE = 53, 54
@@ -373,6 +377,8 @@ class Llvm:
         self.AddCallSiteAttr = f("LLVMAddCallSiteAttribute", None, P, C.c_uint, P)
         self.GetEnumAttrAt = f("LLVMGetEnumAttributeAtIndex", P, P, C.c_uint, C.c_uint)
         self.CallSiteEnumAttr = f("LLVMGetCallSiteEnumAttribute", P, P, C.c_uint, C.c_uint)
+        self.RemoveEnumAttrAt = f("LLVMRemoveEnumAttributeAtIndex", None, P, C.c_uint, C.c_uint)
+        self.RemoveCallSiteEnumAttr = f("LLVMRemoveCallSiteEnumAttribute", None, P, C.c_uint, C.c_uint)
         self.EnumAttrValue = f("LLVMGetEnumAttributeValue", C.c_ulonglong, P)
         self.FirstBlock = f("LLVMGetFirstBasicBlock", P, P)
         self.NextBlock = f("LLVMGetNextBasicBlock", P, P)
@@ -487,6 +493,11 @@ class Llvm:
         self.BlockName = f("LLVMGetBasicBlockName", C.c_char_p, P)
         self.IsAArgument = f("LLVMIsAArgument", P, P)
         self.IsAStoreInst = f("LLVMIsAStoreInst", P, P)
+        self.IsASwitchInst = f("LLVMIsASwitchInst", P, P)
+        self.SwitchCaseValue = f("LLVMGetSwitchCaseValue", P, P, C.c_uint)
+        self.GetAllocatedType = f("LLVMGetAllocatedType", P, P)
+        self.StoreSize = f("LLVMStoreSizeOfType", C.c_ulonglong, P, P)
+        self.IsPoison = f("LLVMIsPoison", C.c_int, P)
         self.IsASelectInst = f("LLVMIsASelectInst", P, P)
         self.BuildSelect = f("LLVMBuildSelect", P, P, P, P, P, C.c_char_p)
         self.BuildZExt = f("LLVMBuildZExt", P, P, P, P, C.c_char_p)
@@ -522,6 +533,17 @@ class Llvm:
         self.NumOperandBundles = self._fn("LLVMGetNumOperandBundles", C.c_uint, P)
         self.CalledFunctionType = self._fn("LLVMGetCalledFunctionType", P, P)
         self.InstructionCallConv = self._fn("LLVMGetInstructionCallConv", C.c_uint, P)
+
+    def bind_debug_trace_split(self) -> None:
+        self.bind_zeroext_i16()
+        self.RemoveBlock = self._fn("LLVMRemoveBasicBlockFromParent", None, P)
+        self.AppendExistingBlock = self._fn("LLVMAppendExistingBasicBlock", None, P, P)
+        self.IsVarArg = self._fn("LLVMIsFunctionVarArg", C.c_int, P)
+        self.CountParamTypes = self._fn("LLVMCountParamTypes", C.c_uint, P)
+        self.GetParamTypes = self._fn("LLVMGetParamTypes", None, P, C.POINTER(P))
+        self.SetSubprogram = self._fn("LLVMSetSubprogram", None, P, P)
+        self.GetAttrCountAt = self._fn("LLVMGetAttributeCountAtIndex", C.c_uint, P, C.c_uint)
+        self.GetAttrsAt = self._fn("LLVMGetAttributesAtIndex", None, P, C.c_uint, C.POINTER(P))
 
     def _fn(self, name, res, *args):
         # A library that is not libLLVM, or an LLVM without this function,
@@ -1680,12 +1702,14 @@ def zero_fill_globals(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) ->
             raise PassError("main has an empty entry block")
         llvm.PositionBefore(builder, first)
         for glob, ty, size, stores in plans:
+            glob_align = llvm.GetAlignment(glob) or llvm.ABIAlign(td, ty) or 1
             llvm.SetInitializer(glob, llvm.ConstNull(ty))
-            for offset, value, width, align in stores:
+            for offset, value, width, leaf_align in stores:
                 index = (P * 1)(llvm.ConstInt(i64, offset, 0))
                 address = llvm.BuildGEP2(builder, i8, glob, index, 1, b"")
                 store = llvm.BuildStore(builder, value, address)
-                llvm.SetAlignment(store, align)
+                off_align = offset & -offset if offset else glob_align
+                llvm.SetAlignment(store, max(min(leaf_align, glob_align, off_align), 1))
                 summary["stored_bytes"] += width
             summary["zero_filled_globals"] += 1
             summary["zero_filled_bytes"] += size
@@ -1897,7 +1921,40 @@ def _entry_reads(
     )
 
 
-def _select_plan(llvm: Llvm, gep, entry_selects: list, length_selects: list):
+def _earliest_in_block(
+    llvm: Llvm,
+    block,
+    targets: set,
+    block_orders: dict[int, dict[int, int]] | None = None,
+):
+    if len(targets) == 1:
+        return next(iter(targets))
+    if not targets:
+        raise _Skip("error name entry used other than by reading it")
+    order = block_orders.get(block) if block_orders is not None else None
+    if order is None:
+        order = {}
+        pos = 0
+        inst = llvm.FirstInstruction(block)
+        while inst:
+            order[inst] = pos
+            pos += 1
+            inst = llvm.NextInstruction(inst)
+        if block_orders is not None:
+            block_orders[block] = order
+    try:
+        return min(targets, key=order.__getitem__)
+    except KeyError as error:
+        raise _Skip("error name entry used other than by reading it") from error
+
+
+def _select_plan(
+    llvm: Llvm,
+    gep,
+    entry_selects: list,
+    length_selects: list,
+    block_orders: dict[int, dict[int, int]] | None = None,
+):
     """For selects reading an error-name entry (and/or its +8 length field),
     verifies they all sit in one block under one (condition, polarity) and
     returns `(earliest_select, condition, picks_table_on_true)`."""
@@ -1914,12 +1971,7 @@ def _select_plan(llvm: Llvm, gep, entry_selects: list, length_selects: list):
         if c != cond or pt != picks_true or llvm.InstParent(sel) != block:
             raise _Skip("error name entry used other than by reading it")
         select_set.add(sel)
-    inst = llvm.FirstInstruction(block)
-    while inst:
-        if inst in select_set:
-            return inst, cond, picks_true
-        inst = llvm.NextInstruction(inst)
-    raise _Skip("error name entry used other than by reading it")
+    return _earliest_in_block(llvm, block, select_set, block_orders), cond, picks_true
 
 
 def _error_name_function(llvm: Llvm, ctx, mod, names: list[bytes]):
@@ -1982,7 +2034,7 @@ def _error_name_function(llvm: Llvm, ctx, mod, names: list[bytes]):
     fn_type = llvm.FunctionType(pair, (P * 1)(i64), 1, 0)
     fn = llvm.AddFunction(mod, b"pgso.error_name", fn_type)
     llvm.SetLinkage(fn, INTERNAL_LINKAGE)
-    for attribute in ("noinline", "minsize", "optsize", "nounwind"):
+    for attribute in ("noinline", "minsize", "optsize", "nounwind", "cold"):
         llvm.AddAttr(fn, FUNCTION_INDEX, llvm.CreateEnumAttr(ctx, llvm.kind(attribute), 0))
     builder = llvm.CreateBuilder(ctx)
     entry_bb = llvm.AppendBlock(ctx, fn, b"entry")
@@ -2005,7 +2057,9 @@ def _error_name_function(llvm: Llvm, ctx, mod, names: list[bytes]):
         )
         llvm.PositionAtEnd(builder, lookup_bb)
     index = llvm.GetParam(fn, 0)
-    start_at = llvm.BuildGEP2(builder, width, offset_table, (P * 1)(index), 1, b"")
+    in_bounds = llvm.BuildICmp(builder, INT_ULT, index, llvm.ConstInt(i64, len(names), 0), b"")
+    safe_index = llvm.BuildSelect(builder, in_bounds, index, llvm.ConstInt(i64, 0, 0), b"")
+    start_at = llvm.BuildGEP2(builder, width, offset_table, (P * 1)(safe_index), 1, b"")
     end_at = llvm.BuildGEP2(builder, width, start_at, (P * 1)(llvm.ConstInt(i64, 1, 0)), 1, b"")
     start = llvm.BuildCast(builder, ZEXT, llvm.BuildLoad2(builder, width, start_at, b""), i64, b"")
     end = llvm.BuildCast(builder, ZEXT, llvm.BuildLoad2(builder, width, end_at, b""), i64, b"")
@@ -2014,7 +2068,7 @@ def _error_name_function(llvm: Llvm, ctx, mod, names: list[bytes]):
     result = llvm.BuildInsertValue(builder, llvm.GetPoison(pair), name, 0, b"")
     result = llvm.BuildInsertValue(builder, result, length, 1, b"")
     llvm.BuildRet(builder, result)
-    return fn, fn_type, blob_info
+    return fn, fn_type, blob_info, blob_global, inflate[0] if use_compressed else None
 
 
 def _enclosing_function_name(llvm: Llvm, value, depth: int = 0) -> str | None:
@@ -2305,17 +2359,39 @@ def compact_error_names(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) 
     recognize leaves the module unchanged."""
     ctx, mod = llvm.load(source)
     td = llvm.CreateTD(llvm.GetDL(mod))
-    summary = {"pass": "compact-error-names", "rewritten_reads": 0, "spilled_reads": 0, "names": 0}
+    summary = {
+        "pass": "compact-error-names",
+        "rewritten_reads": 0,
+        "spilled_reads": 0,
+        "skipped_auto_root_reads": 0,
+        "names": 0,
+    }
     table = llvm.GetNamedGlobal(mod, ERROR_NAME_TABLE)
     try:
         if not table:
             raise _Skip("no error name table")
         names = _error_names(llvm, td, table)
         _materialize_table_const_geps(llvm, ctx, td, table, len(names))
+        fn_map: dict[str, object] = {}
+        cur_fn = llvm.FirstFunction(mod)
+        while cur_fn:
+            if not llvm.IsDeclaration(cur_fn):
+                fn_map[llvm.name(cur_fn)] = cur_fn
+            cur_fn = llvm.NextFunction(cur_fn)
+        auto_roots, _ = _detect_cold_rodata_auto_exclusions(llvm, mod, td, fn_map)
+        excluded_roots = (
+            auto_roots["crash"] | auto_roots["signal"] | auto_roots["fork"] | auto_roots["inflate"]
+        )
         plans, phis = [], {}
+        block_orders: dict[int, dict[int, int]] = {}
         for user in _users(llvm, table):
             if llvm.IsAConstantExpr(user) and not _users(llvm, user):
                 continue
+            if llvm.IsAInstruction(user):
+                enclosing = llvm.name(llvm.BlockParent(llvm.InstParent(user)))
+                if enclosing in excluded_roots:
+                    summary["skipped_auto_root_reads"] += 1
+                    continue
             if not llvm.IsAGEPInst(user) or llvm.NumOperands(user) != 2 or llvm.GetOperand(user, 0) != table:
                 fn_name, user_kind = _describe_table_user(llvm, user)
                 if fn_name:
@@ -2332,7 +2408,7 @@ def compact_error_names(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) 
                 raise _Skip("unexpected error name index")
             try:
                 reads = _entry_reads(llvm, user, allow_phi=True, allow_select=True)
-                sel_plan = _select_plan(llvm, user, reads[5], reads[6])
+                sel_plan = _select_plan(llvm, user, reads[5], reads[6], block_orders)
                 if sel_plan is not None and any(reads[i] for i in (0, 1, 3, 4, 7, 8)):
                     raise _Skip("error name entry used other than by reading it")
                 for lphi, _ in reads[7]:
@@ -2369,7 +2445,12 @@ def compact_error_names(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) 
         summary["skipped"] = str(reason)
         return summary
 
-    fn, fn_type, blob_info = _error_name_function(llvm, ctx, mod, names)
+    if not plans and summary["skipped_auto_root_reads"]:
+        _copy_unchanged(source, output)
+        summary["names"] = len(names)
+        return summary
+
+    fn, fn_type, blob_info, blob_global, inflate_fn = _error_name_function(llvm, ctx, mod, names)
     summary.update(blob_info)
     _mark_inflate_once_cold(llvm, ctx, mod)
     builder = llvm.CreateBuilder(ctx)
@@ -2431,18 +2512,73 @@ def compact_error_names(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) 
         needs_slot = bool(gep_phis or gep_calls or gep_length_phis or gep_length_calls)
         slot_align = _slot_alignment(llvm, table, gep, reads) if needs_slot else 0
         spill_slot = new_slot(gep, slot_align) if needs_slot else None
-        llvm.PositionBefore(builder, gep)
-        call = llvm.BuildCall2(builder, fn_type, fn, (P * 1)(index), 1, b"")
-        name = llvm.BuildExtractValue(builder, call, 0, b"")
-        length = llvm.BuildExtractValue(builder, call, 1, b"")
-        for load in name_loads:
-            llvm.ReplaceAllUses(load, name)
-            llvm.Erase(load)
-        for load in length_loads:
-            llvm.ReplaceAllUses(load, length)
-            llvm.Erase(load)
-        if spill_slot is not None:
+        if not gep_phis and not gep_length_phis:
+            blocks: dict[int, tuple[list, list, list, list]] = {}
+            for load in name_loads:
+                blocks.setdefault(llvm.InstParent(load), ([], [], [], []))[0].append(load)
+            for load in length_loads:
+                blocks.setdefault(llvm.InstParent(load), ([], [], [], []))[1].append(load)
+            for passing in gep_calls:
+                blocks.setdefault(llvm.InstParent(passing), ([], [], [], []))[2].append(passing)
+            for passing, lf in gep_length_calls:
+                blocks.setdefault(llvm.InstParent(passing), ([], [], [], []))[3].append((passing, lf))
+            for block, (b_names, b_lengths, b_calls, b_lcalls) in blocks.items():
+                targets = set(b_names) | set(b_lengths) | set(b_calls) | {p for p, _ in b_lcalls}
+                llvm.PositionBefore(builder, _earliest_in_block(llvm, block, targets, block_orders))
+                call = llvm.BuildCall2(builder, fn_type, fn, (P * 1)(index), 1, b"")
+                name = llvm.BuildExtractValue(builder, call, 0, b"") if (b_names or b_calls or b_lcalls) else None
+                length = llvm.BuildExtractValue(builder, call, 1, b"") if (b_lengths or b_calls or b_lcalls) else None
+                if b_calls or b_lcalls:
+                    length_at = store_pair(spill_slot, name, length, slot_align)
+                    for passing in b_calls:
+                        for k in range(llvm.NumOperands(passing) - 1):
+                            if llvm.GetOperand(passing, k) == gep:
+                                llvm.SetOperand(passing, k, spill_slot)
+                        _clear_tail_call(llvm, passing)
+                    for passing, lf in b_lcalls:
+                        for k in range(llvm.NumOperands(passing) - 1):
+                            if llvm.GetOperand(passing, k) == lf:
+                                llvm.SetOperand(passing, k, length_at)
+                        _clear_tail_call(llvm, passing)
+                for load in b_names:
+                    llvm.ReplaceAllUses(load, name)
+                    llvm.Erase(load)
+                for load in b_lengths:
+                    llvm.ReplaceAllUses(load, length)
+                    llvm.Erase(load)
+            if spill_slot is not None:
+                summary["spilled_reads"] += 1
+        else:
+            anchor = gep
+            if not name_loads and not length_loads and not gep_calls and not gep_length_calls:
+                in_blocks = {
+                    llvm.IncomingBlock(phi, k)
+                    for phi in gep_phis
+                    for k in range(llvm.CountIncoming(phi))
+                    if llvm.IncomingValue(phi, k) == gep
+                } | {
+                    llvm.IncomingBlock(lphi, k)
+                    for lphi, lf in gep_length_phis
+                    for k in range(llvm.CountIncoming(lphi))
+                    if llvm.IncomingValue(lphi, k) == lf
+                }
+                if len(in_blocks) == 1:
+                    (in_block,) = in_blocks
+                    if in_block != llvm.InstParent(gep):
+                        term = llvm.BlockTerminator(in_block)
+                        if term and not _is_eh_pad(llvm, term) and llvm.NumSuccessors(term) == 1:
+                            anchor = term
+            llvm.PositionBefore(builder, anchor)
+            call = llvm.BuildCall2(builder, fn_type, fn, (P * 1)(index), 1, b"")
+            name = llvm.BuildExtractValue(builder, call, 0, b"")
+            length = llvm.BuildExtractValue(builder, call, 1, b"")
             length_at = store_pair(spill_slot, name, length, slot_align)
+            for load in name_loads:
+                llvm.ReplaceAllUses(load, name)
+                llvm.Erase(load)
+            for load in length_loads:
+                llvm.ReplaceAllUses(load, length)
+                llvm.Erase(load)
             for phi in gep_phis:
                 for k in range(llvm.CountIncoming(phi)):
                     if llvm.IncomingValue(phi, k) == gep:
@@ -2469,6 +2605,8 @@ def compact_error_names(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) 
         llvm.Erase(gep)
     for passing in phi_calls:
         _clear_tail_call(llvm, passing)
+    if blob_info.get("compressed"):
+        _strip_inflate_side_effects(llvm, ctx, mod, [fn], [blob_global], ignore_values=(inflate_fn,) if inflate_fn else ())
     summary["names"] = len(names)
     llvm.save(mod, output)
     return summary
@@ -2724,17 +2862,126 @@ def _callers(llvm: Llvm, fn) -> list[str]:
     })
 
 
-def _dropped_outputs(llvm: Llvm, mod) -> tuple[int, list[dict]]:
-    """The number of outlined functions in `mod`, and those with a non-entry
-    block that nothing branches to.
+_OUTPUT_BLOCK_RE = re.compile(r"^output_block_(\d+)_(\d+)(?:\.\d+)?$")
 
-    The IR outliner leaves such blocks when two regions store the same
-    outputs in two different ways, which needs a switch it only builds when
-    the stored outputs differ. The blocks hold the stores of the region's
-    outputs, so those stores never run and each caller reads its output slot
-    uninitialized. Nothing else the outliner or CodeExtractor builds is
-    unreachable.
+
+def _block_stores_to_param(llvm: Llvm, block) -> bool:
+    inst = llvm.FirstInstruction(block)
+    while inst:
+        if llvm.IsAStoreInst(inst) and llvm.IsAArgument(llvm.GetOperand(inst, 1)):
+            return True
+        inst = llvm.NextInstruction(inst)
+    return False
+
+
+def _inconsistent_output_switches(llvm: Llvm, td, fn) -> tuple[list[str], bool]:
+    """Return `(blocks, stores_to_parameter)` for any output-block switch in
+    `fn` whose region-to-case mapping is inconsistent across exits, or whose
+    reachable output block stores through a null/undef/poison or too-small
+    alloca argument at a call site with that selector value."""
+    param_indices = {llvm.GetParam(fn, i): i for i in range(llvm.CountParams(fn))}
+    region_to_cases: dict[int, dict[int, set[int]]] = collections.defaultdict(lambda: collections.defaultdict(set))
+    case_to_regions: dict[int, dict[int, set[int]]] = collections.defaultdict(lambda: collections.defaultdict(set))
+    region_blocks: dict[int, dict[int, list[str]]] = collections.defaultdict(lambda: collections.defaultdict(list))
+    case_blocks: dict[int, dict[int, list[str]]] = collections.defaultdict(lambda: collections.defaultdict(list))
+    block_stores_param: dict[str, bool] = {}
+    case_stores: dict[int, dict[int, list[tuple[int, int, str]]]] = collections.defaultdict(
+        lambda: collections.defaultdict(list)
+    )
+
+    block = llvm.FirstBlock(fn)
+    while block:
+        term = llvm.BlockTerminator(block)
+        if term and llvm.IsASwitchInst(term):
+            cond = llvm.GetOperand(term, 0)
+            sel_idx = param_indices.get(cond)
+            for k in range(1, llvm.NumSuccessors(term)):
+                case_val = llvm.SwitchCaseValue(term, k)
+                if not case_val or not llvm.IsAConstantInt(case_val):
+                    continue
+                case_int = int(llvm.ConstSExt(case_val))
+                target = llvm.Successor(term, k)
+                raw_name = llvm.BlockName(target)
+                tname = raw_name.decode("utf-8", "replace") if raw_name else ""
+                match = _OUTPUT_BLOCK_RE.match(tname)
+                if match is None:
+                    continue
+                region_id = int(match.group(1))
+                region_to_cases[cond][region_id].add(case_int)
+                case_to_regions[cond][case_int].add(region_id)
+                region_blocks[cond][region_id].append(tname)
+                case_blocks[cond][case_int].append(tname)
+                if tname not in block_stores_param:
+                    block_stores_param[tname] = _block_stores_to_param(llvm, target)
+                if sel_idx is not None:
+                    inst = llvm.FirstInstruction(target)
+                    while inst:
+                        if llvm.IsAStoreInst(inst):
+                            dst = llvm.GetOperand(inst, 1)
+                            dst_idx = param_indices.get(dst)
+                            if dst_idx is not None:
+                                val = llvm.GetOperand(inst, 0)
+                                store_bytes = int(llvm.StoreSize(td, llvm.TypeOf(val))) if td else 0
+                                case_stores[sel_idx][case_int].append((dst_idx, store_bytes, tname))
+                        inst = llvm.NextInstruction(inst)
+        block = llvm.NextBlock(block)
+
+    bad_blocks: set[str] = set()
+    for cond, reg_map in region_to_cases.items():
+        for region_id, cases in reg_map.items():
+            if len(cases) > 1:
+                bad_blocks.update(region_blocks[cond][region_id])
+    for cond, case_map in case_to_regions.items():
+        for case_int, regions in case_map.items():
+            if len(regions) > 1:
+                bad_blocks.update(case_blocks[cond][case_int])
+
+    if case_stores:
+        for user in _users(llvm, fn):
+            if not (llvm.IsACallInst(user) or llvm.IsAInvoke(user)):
+                continue
+            if llvm.CalledValue(user) != fn:
+                continue
+            n_args = int(llvm.NumArgOperands(user))
+            for sel_idx, cases_for_sel in case_stores.items():
+                if sel_idx >= n_args:
+                    continue
+                sel_arg = llvm.GetOperand(user, sel_idx)
+                if not llvm.IsAConstantInt(sel_arg):
+                    continue
+                call_case = int(llvm.ConstSExt(sel_arg))
+                for dst_idx, store_bytes, blk_name in cases_for_sel.get(call_case, ()):
+                    if dst_idx >= n_args:
+                        continue
+                    ptr_arg = llvm.GetOperand(user, dst_idx)
+                    if llvm.IsNull(ptr_arg) or llvm.IsUndef(ptr_arg) or llvm.IsPoison(ptr_arg):
+                        bad_blocks.add(blk_name)
+                    elif td and store_bytes and llvm.IsAAllocaInst(ptr_arg):
+                        count_val = llvm.GetOperand(ptr_arg, 0)
+                        if llvm.IsAConstantInt(count_val):
+                            alloc_ty = llvm.GetAllocatedType(ptr_arg)
+                            alloc_bytes = int(llvm.ABISize(td, alloc_ty)) * int(llvm.ConstZExt(count_val))
+                            if store_bytes > alloc_bytes:
+                                bad_blocks.add(blk_name)
+
+    if not bad_blocks:
+        return [], False
+    ordered = sorted(bad_blocks)
+    return ordered, any(block_stores_param.get(b, False) for b in ordered)
+
+
+def _dropped_outputs(llvm: Llvm, mod) -> tuple[int, list[tuple[dict, str]]]:
+    """The number of outlined functions in `mod`, and those with unreachable
+    output-store blocks or inconsistent output-block switch cases.
+
+    The IR outliner can leave unreachable output blocks when two regions store
+    the same outputs differently without building a switch, or misnumber an
+    exit's output-block switch cases when one region has no outputs on that
+    exit (restarting case indices from 0). Either causes callers to read
+    uninitialized outputs or overwrite undersized/null slots.
     """
+    dl = llvm.GetDL(mod)
+    td = llvm.CreateTD(dl) if dl else None
     count, instances = 0, []
     fn = llvm.FirstFunction(mod)
     while fn:
@@ -2743,19 +2990,35 @@ def _dropped_outputs(llvm: Llvm, mod) -> tuple[int, list[dict]]:
             count += 1
             blocks = _unreachable_blocks(llvm, fn)
             if blocks:
-                instances.append({
-                    "function": name,
-                    "blocks": [block for block, _ in blocks],
-                    "stores_to_parameter": any(stores for _, stores in blocks),
-                    "callers": _callers(llvm, fn),
-                })
+                instances.append((
+                    {
+                        "function": name,
+                        "blocks": [block for block, _ in blocks],
+                        "stores_to_parameter": any(stores for _, stores in blocks),
+                        "callers": _callers(llvm, fn),
+                    },
+                    "unreachable",
+                ))
+            else:
+                switch_blocks, stores = _inconsistent_output_switches(llvm, td, fn)
+                if switch_blocks:
+                    instances.append((
+                        {
+                            "function": name,
+                            "blocks": switch_blocks,
+                            "stores_to_parameter": stores,
+                            "callers": _callers(llvm, fn),
+                        },
+                        "switch",
+                    ))
         fn = llvm.NextFunction(fn)
     return count, instances
 
 
 def dropped_outputs(llvm: Llvm, source: pathlib.Path) -> dict:
     _, mod = llvm.load(source)
-    count, instances = _dropped_outputs(llvm, mod)
+    count, entries = _dropped_outputs(llvm, mod)
+    instances = [instance for instance, _ in entries]
     return {
         "pass": "dropped-outputs",
         "outlined_functions": count,
@@ -2783,9 +3046,14 @@ def check_outlined(llvm: Llvm, source: pathlib.Path) -> dict:
                     if llvm.IsAConstantExpr(operand) and _holds_parameter(llvm, operand):
                         findings.append(f"{name}: constant expression with a parameter operand")
         fn = llvm.NextFunction(fn)
-    for instance in _dropped_outputs(llvm, mod)[1]:
+    for instance, kind in _dropped_outputs(llvm, mod)[1]:
+        detail = (
+            "output stores in blocks with no predecessors"
+            if kind == "unreachable"
+            else "inconsistent output-block switch cases"
+        )
         findings.append(
-            f"{instance['function']}: output stores in blocks with no predecessors "
+            f"{instance['function']}: {detail} "
             f"({', '.join(instance['blocks'])}), called from {', '.join(instance['callers']) or 'nothing'}"
         )
     if findings:
@@ -2978,6 +3246,45 @@ def cold_arm64_scheduling(
         "unchanged_minsize": unchanged_minsize,
         "skipped_non_minsize": skipped_non_minsize,
         "skipped_excluded": skipped_excluded,
+    }
+
+
+def cold_frame_pointer(
+    llvm: Llvm,
+    source: pathlib.Path,
+    output: pathlib.Path,
+    *,
+    mode: str = "non-leaf",
+) -> dict:
+    """Set the `frame-pointer` string attribute on every defined `minsize`
+    function, replacing any existing value while leaving non-`minsize`
+    functions untouched."""
+    if mode not in COLD_FRAME_POINTER_MODES:
+        raise PassError(f"unsupported frame-pointer mode: {mode}")
+    ctx, mod = llvm.load(source)
+    minsize_kind = llvm.kind("minsize")
+    key = b"frame-pointer"
+    val = mode.encode("ascii")
+    fp_attr = llvm.CreateStringAttr(ctx, key, len(key), val, len(val))
+    updated = 0
+    skipped = 0
+    fn = llvm.FirstFunction(mod)
+    while fn:
+        if not llvm.IsDeclaration(fn):
+            if not llvm.GetEnumAttrAt(fn, FUNCTION_INDEX, minsize_kind):
+                skipped += 1
+            else:
+                if llvm.GetStringAttrAt(fn, FUNCTION_INDEX, key, len(key)):
+                    llvm.RemoveStringAttrAt(fn, FUNCTION_INDEX, key, len(key))
+                llvm.AddAttr(fn, FUNCTION_INDEX, fp_attr)
+                updated += 1
+        fn = llvm.NextFunction(fn)
+    llvm.save(mod, output)
+    return {
+        "pass": "cold-frame-pointer",
+        "mode": mode,
+        "updated_functions": updated,
+        "skipped_non_minsize": skipped,
     }
 
 
@@ -3618,6 +3925,24 @@ def _is_fork_callee(name: str) -> bool:
     return "Io.Threaded.processSpawn" in name or "Io.Threaded.processReplace" in name
 
 
+def _is_memcopy_callee(name: str) -> bool:
+    return name in ("memcpy", "memmove") or name.startswith(
+        ("llvm.memcpy.", "llvm.memmove.", f"{COLD_MEMOP_HELPER_PREFIX}memcpy_")
+    )
+
+
+def _memcopy_const_bytes(llvm: Llvm, inst, callee_name: str) -> int | None:
+    prefix = f"{COLD_MEMOP_HELPER_PREFIX}memcpy_"
+    if callee_name.startswith(prefix):
+        suffix = callee_name[len(prefix) :]
+        return int(suffix) if suffix.isdigit() else None
+    if llvm.NumArgOperands(inst) >= 3:
+        length = llvm.GetOperand(inst, 2)
+        if length and llvm.IsAConstantInt(length) and llvm.IntWidth(llvm.TypeOf(length)) <= 64:
+            return int(llvm.ConstZExt(length))
+    return None
+
+
 def _is_valid_handler_fn(llvm: Llvm, fn, allowed_params: tuple[int, ...]) -> bool:
     if not fn or not llvm.IsAFunction(fn) or llvm.IsDeclaration(fn):
         return False
@@ -3637,7 +3962,7 @@ def _gep_const_byte_offset(llvm: Llvm, td, gep) -> int | None:
     off = 0
     for idx_i in range(1, n_ops):
         idx_v = llvm.GetOperand(gep, idx_i)
-        if not llvm.IsAConstantInt(idx_v):
+        if not llvm.IsAConstantInt(idx_v) or llvm.IntWidth(llvm.TypeOf(idx_v)) > 64:
             return None
         idx = int(llvm.ConstSExt(idx_v))
         if idx_i == 1:
@@ -3802,39 +4127,39 @@ def _detect_cold_rodata_auto_exclusions(
         if target:
             inflate_roots.add(llvm.name(target))
 
-    fn_stores_cache: dict[int, dict[int, list]] = {}
+    fn_stores_cache: dict[int, dict[int, list[tuple[int | None, int | None, object]]]] = {}
 
-    def get_stores(fn_obj) -> dict[int, list]:
+    def get_stores(fn_obj) -> dict[int, list[tuple[int | None, int | None, object]]]:
         cached = fn_stores_cache.get(fn_obj)
         if cached is not None:
             return cached
-        stores: dict[int, list] = collections.defaultdict(list)
+        stores: dict[int, list[tuple[int | None, int | None, object]]] = collections.defaultdict(list)
         for inst in _instructions(llvm, fn_obj):
             if llvm.IsAStoreInst(inst):
-                dst = _strip_ptr_casts(llvm, llvm.GetOperand(inst, 1))
+                dst, dst_off = _resolve_ptr_base_and_offset(llvm, td, llvm.GetOperand(inst, 1))
                 if dst:
-                    stores[dst].append(llvm.GetOperand(inst, 0))
+                    sv = llvm.GetOperand(inst, 0)
+                    stores[dst].append((dst_off, int(llvm.ABISize(td, llvm.TypeOf(sv))), sv))
             elif llvm.InstOpcode(inst) == ATOMIC_RMW:
                 if llvm.GetAtomicRMWBinOp(inst) == ATOMIC_RMW_XCHG:
-                    dst = _strip_ptr_casts(llvm, llvm.GetOperand(inst, 0))
+                    dst, dst_off = _resolve_ptr_base_and_offset(llvm, td, llvm.GetOperand(inst, 0))
                     if dst:
-                        stores[dst].append(llvm.GetOperand(inst, 1))
+                        sv = llvm.GetOperand(inst, 1)
+                        stores[dst].append((dst_off, int(llvm.ABISize(td, llvm.TypeOf(sv))), sv))
             elif llvm.InstOpcode(inst) == ATOMIC_CMP_XCHG:
-                dst = _strip_ptr_casts(llvm, llvm.GetOperand(inst, 0))
+                dst, dst_off = _resolve_ptr_base_and_offset(llvm, td, llvm.GetOperand(inst, 0))
                 if dst:
-                    stores[dst].append(llvm.GetOperand(inst, 2))
+                    sv = llvm.GetOperand(inst, 2)
+                    stores[dst].append((dst_off, int(llvm.ABISize(td, llvm.TypeOf(sv))), sv))
             elif llvm.IsACallInst(inst) or llvm.IsAInvoke(inst):
                 callee = llvm.CalledValue(inst)
-                if (
-                    callee
-                    and llvm.IsAFunction(callee)
-                    and llvm.name(callee).startswith("llvm.memcpy.")
-                    and llvm.NumArgOperands(inst) >= 2
-                ):
-                    dst = _strip_ptr_casts(llvm, llvm.GetOperand(inst, 0))
-                    src = _strip_ptr_casts(llvm, llvm.GetOperand(inst, 1))
-                    if dst and src:
-                        stores[dst].append(src)
+                if callee and llvm.IsAFunction(callee) and llvm.NumArgOperands(inst) >= 2:
+                    cname = llvm.name(callee)
+                    if _is_memcopy_callee(cname):
+                        dst, dst_off = _resolve_ptr_base_and_offset(llvm, td, llvm.GetOperand(inst, 0))
+                        src = llvm.GetOperand(inst, 1)
+                        if dst and src:
+                            stores[dst].append((dst_off, _memcopy_const_bytes(llvm, inst, cname), src))
         fn_stores_cache[fn_obj] = stores
         return stores
 
@@ -3860,16 +4185,77 @@ def _detect_cold_rodata_auto_exclusions(
                 if llvm.IsAInstruction(u):
                     u_op = llvm.InstOpcode(u)
                     u_fn = llvm.BlockParent(llvm.InstParent(u))
-                    if u_op == ATOMIC_RMW:
+                    if llvm.IsAStoreInst(u):
+                        if llvm.GetOperand(u, 1) == cur_val:
+                            stored_val = llvm.GetOperand(u, 0)
+                            if matches_offset:
+                                next_off = None if (target_offset is None or cur_offset is None) else 0
+                                trace_handler_ptrs(
+                                    stored_val, u_fn, allowed_params, out, seen, cur_depth + 1, next_off
+                                )
+                            elif (
+                                target_offset is not None
+                                and cur_offset is not None
+                                and cur_offset < target_offset < cur_offset + int(llvm.ABISize(td, llvm.TypeOf(stored_val)))
+                            ):
+                                rel_offset = target_offset - cur_offset
+                                if llvm.IsConstant(stored_val):
+                                    _collect_fn_ptrs_in_const_at_offset(
+                                        llvm, td, stored_val, rel_offset, allowed_params, out
+                                    )
+                                else:
+                                    trace_handler_ptrs(
+                                        stored_val, u_fn, allowed_params, out, seen, cur_depth + 1, rel_offset
+                                    )
+                    elif u_op == ATOMIC_RMW:
                         if (
                             matches_offset
                             and llvm.GetAtomicRMWBinOp(u) == ATOMIC_RMW_XCHG
                             and llvm.GetOperand(u, 0) == cur_val
                         ):
-                            trace_handler_ptrs(llvm.GetOperand(u, 1), u_fn, allowed_params, out, seen, cur_depth + 1)
+                            next_off = None if (target_offset is None or cur_offset is None) else 0
+                            trace_handler_ptrs(
+                                llvm.GetOperand(u, 1), u_fn, allowed_params, out, seen, cur_depth + 1, next_off
+                            )
                     elif u_op == ATOMIC_CMP_XCHG:
                         if matches_offset and llvm.GetOperand(u, 0) == cur_val:
-                            trace_handler_ptrs(llvm.GetOperand(u, 2), u_fn, allowed_params, out, seen, cur_depth + 1)
+                            next_off = None if (target_offset is None or cur_offset is None) else 0
+                            trace_handler_ptrs(
+                                llvm.GetOperand(u, 2), u_fn, allowed_params, out, seen, cur_depth + 1, next_off
+                            )
+                    elif llvm.IsACallInst(u) or llvm.IsAInvoke(u):
+                        callee = llvm.CalledValue(u)
+                        if (
+                            callee
+                            and llvm.IsAFunction(callee)
+                            and llvm.NumArgOperands(u) >= 2
+                            and llvm.GetOperand(u, 0) == cur_val
+                        ):
+                            cname = llvm.name(callee)
+                            if _is_memcopy_callee(cname):
+                                if matches_offset:
+                                    next_off = None if (target_offset is None or cur_offset is None) else 0
+                                    trace_handler_ptrs(
+                                        llvm.GetOperand(u, 1),
+                                        u_fn,
+                                        allowed_params,
+                                        out,
+                                        seen,
+                                        cur_depth + 1,
+                                        next_off,
+                                    )
+                                elif target_offset is not None and cur_offset is not None and cur_offset < target_offset:
+                                    copy_len = _memcopy_const_bytes(llvm, u, cname)
+                                    if copy_len is None or target_offset < cur_offset + copy_len:
+                                        trace_handler_ptrs(
+                                            llvm.GetOperand(u, 1),
+                                            u_fn,
+                                            allowed_params,
+                                            out,
+                                            seen,
+                                            cur_depth + 1,
+                                            target_offset - cur_offset,
+                                        )
                     elif u_op == GET_ELEMENT_PTR and llvm.GetOperand(u, 0) == cur_val:
                         step = _gep_const_byte_offset(llvm, td, u)
                         next_offset = None if (cur_offset is None or step is None) else cur_offset + step
@@ -3917,7 +4303,10 @@ def _detect_cold_rodata_auto_exclusions(
                 trace_global_atomic_writes(val, total_offset, allowed_params, out, seen, depth + 1)
             return
         if llvm.IsConstant(val):
-            _collect_fn_ptrs_in_const(llvm, val, allowed_params, out, set())
+            if total_offset:
+                _collect_fn_ptrs_in_const_at_offset(llvm, td, val, total_offset, allowed_params, out)
+            else:
+                _collect_fn_ptrs_in_const(llvm, val, allowed_params, out, set())
             return
         if llvm.IsASelectInst(val):
             trace_handler_ptrs(llvm.GetOperand(val, 1), fn_obj, allowed_params, out, seen, depth + 1, total_offset)
@@ -3929,21 +4318,37 @@ def _detect_cold_rodata_auto_exclusions(
             return
         if llvm.IsAInstruction(val):
             if llvm.IsAAllocaInst(val):
-                for sv in get_stores(fn_obj).get(val, ()):
-                    trace_handler_ptrs(sv, fn_obj, allowed_params, out, seen, depth + 1)
+                for dst_offset, write_size, sv in get_stores(fn_obj).get(val, ()):
+                    if total_offset is None or dst_offset is None:
+                        trace_handler_ptrs(sv, fn_obj, allowed_params, out, seen, depth + 1, None)
+                    elif dst_offset == total_offset:
+                        trace_handler_ptrs(sv, fn_obj, allowed_params, out, seen, depth + 1, 0)
+                    elif dst_offset < total_offset:
+                        if write_size is None or total_offset < dst_offset + write_size:
+                            trace_handler_ptrs(
+                                sv, fn_obj, allowed_params, out, seen, depth + 1, total_offset - dst_offset
+                            )
+                    elif total_offset == 0:
+                        trace_handler_ptrs(sv, fn_obj, allowed_params, out, seen, depth + 1, 0)
                 return
             if llvm.IsALoadInst(val):
-                trace_handler_ptrs(llvm.GetOperand(val, 0), fn_obj, allowed_params, out, seen, depth + 1)
+                if llvm.TypeKind(llvm.TypeOf(val)) == POINTER:
+                    next_off = None if total_offset != 0 else 0
+                else:
+                    next_off = total_offset
+                trace_handler_ptrs(llvm.GetOperand(val, 0), fn_obj, allowed_params, out, seen, depth + 1, next_off)
                 return
             op = llvm.InstOpcode(val)
             if op == ATOMIC_RMW:
                 if llvm.GetAtomicRMWBinOp(val) == ATOMIC_RMW_XCHG:
-                    trace_handler_ptrs(llvm.GetOperand(val, 0), fn_obj, allowed_params, out, seen, depth + 1)
-                    trace_handler_ptrs(llvm.GetOperand(val, 1), fn_obj, allowed_params, out, seen, depth + 1)
+                    next_off = None if total_offset != 0 else 0
+                    trace_handler_ptrs(llvm.GetOperand(val, 0), fn_obj, allowed_params, out, seen, depth + 1, next_off)
+                    trace_handler_ptrs(llvm.GetOperand(val, 1), fn_obj, allowed_params, out, seen, depth + 1, next_off)
                 return
             if op == ATOMIC_CMP_XCHG:
-                trace_handler_ptrs(llvm.GetOperand(val, 0), fn_obj, allowed_params, out, seen, depth + 1)
-                trace_handler_ptrs(llvm.GetOperand(val, 2), fn_obj, allowed_params, out, seen, depth + 1)
+                next_off = None if total_offset != 0 else 0
+                trace_handler_ptrs(llvm.GetOperand(val, 0), fn_obj, allowed_params, out, seen, depth + 1, next_off)
+                trace_handler_ptrs(llvm.GetOperand(val, 2), fn_obj, allowed_params, out, seen, depth + 1, next_off)
                 return
             if op in HANDLER_PASSTHROUGH_OPCODES or op in CASTS:
                 next_off = total_offset if op in CASTS else 0
@@ -4017,6 +4422,7 @@ def _detect_cold_rodata_auto_exclusions(
 
     all_roots = crash_roots | signal_handlers | fork_roots | inflate_roots
     visited: set[str] = set()
+    seen_const_ops: set[int] = set()
     queue = collections.deque(r for r in all_roots if r in fn_map)
     while queue:
         cur = queue.popleft()
@@ -4031,18 +4437,18 @@ def _detect_cold_rodata_auto_exclusions(
                     if cn not in visited and cn in fn_map:
                         queue.append(cn)
             # Also follow function pointers in referenced constants/vtables
-            # (for example `std.Io.Reader.VTable` in `flate.Decompress` or
-            # `std.Io.Writer.VTable` in `crash_panic`) so indirect vtable
-            # callees of excluded roots can never self-deadlock or fault.
-            if cur in inflate_roots or cur in crash_roots or cur in signal_handlers or cur in fork_roots:
-                found_indirect: set[str] = set()
-                for op_idx in range(llvm.NumOperands(inst)):
-                    op = llvm.GetOperand(inst, op_idx)
-                    if op and (llvm.IsConstant(op) or llvm.IsAGlobalVariable(op)):
-                        collect_any_fn_ptrs(op, found_indirect, set())
-                for cn in found_indirect:
-                    if cn not in visited and cn in fn_map:
-                        queue.append(cn)
+            # across all reachable functions (for example `std.Io.Reader.VTable`
+            # in `flate.Decompress` or `std.Io.Writer.VTable` in `crash_panic`
+            # helpers) so indirect vtable callees can never self-deadlock or fault.
+            found_indirect: set[str] = set()
+            for op_idx in range(llvm.NumOperands(inst)):
+                op = llvm.GetOperand(inst, op_idx)
+                if op and op not in seen_const_ops and (llvm.IsConstant(op) or llvm.IsAGlobalVariable(op)):
+                    seen_const_ops.add(op)
+                    collect_any_fn_ptrs(op, found_indirect, set())
+            for cn in found_indirect:
+                if cn not in visited and cn in fn_map:
+                    queue.append(cn)
     return roots, visited
 
 
@@ -4083,16 +4489,286 @@ def _is_constant_tbaa(llvm: Llvm, md) -> bool:
     return bool(flag and llvm.IsAConstantInt(flag) and llvm.ConstZExt(flag) != 0)
 
 
-def _strip_invariant_load_metadata(llvm: Llvm, fn, inv_load_kind: int, tbaa_kind: int) -> None:
-    """Strips `!invariant.load` and constant `!tbaa` from instructions in `fn`
-    so MachineLICM cannot hoist loads of lazily inflated cold rodata above
-    `pgso.ensure_cold_rodata.*`."""
-    for inst in _instructions(llvm, fn):
-        if llvm.GetMetadata(inst, inv_load_kind):
-            llvm.SetMetadata(inst, inv_load_kind, None)
+_INFLATE_STRIP_CALLSITE_ATTRS = ("memory", "readonly", "readnone", "writeonly", "nosync", "willreturn", "mustprogress", "speculatable")
+_INFLATE_STRIP_LOAD_MD = ("invariant.load", "tbaa.struct", "invariant.group", "noalias", "alias.scope")
+_INFLATE_STRIP_MEMOP_MD = ("tbaa.struct", "noalias", "alias.scope")
+_INFLATE_PTR_CASTS = frozenset(CASTS) - {TRUNC}
+_INFLATE_PEEL_OPCODES = frozenset((GET_ELEMENT_PTR, 41, 60, FREEZE, 69))
+_INFLATE_PTR_OR_AGG = frozenset((POINTER, STRUCT, ARRAY))
+_INFLATE_EXTRACT_OPCODES = frozenset((EXTRACT_ELEMENT, EXTRACT_VALUE))
+_INFLATE_MEMCPY = ("llvm.memcpy.", "llvm.memmove.")
+_INFLATE_NOESCAPE = ("llvm.memset.", "llvm.dbg.", "llvm.lifetime.", "llvm.assume")
+_LOCAL_LINKAGES = (INTERNAL_LINKAGE, PRIVATE_LINKAGE)
+
+
+def _peel_callable(llvm: Llvm, val):
+    seen = set()
+    while val and val not in seen:
+        seen.add(val)
+        if llvm.IsAFunction(val):
+            return val
+        if llvm.IsAGlobalAlias(val):
+            val = llvm.AliasTarget(val)
+        elif llvm.IsAConstantExpr(val) and llvm.ConstOpcode(val) in (41, 60):
+            val = llvm.GetOperand(val, 0)
+        else:
+            break
+    return None
+
+
+def _peel_ptr_base(llvm: Llvm, val):
+    seen = set()
+    while val and val not in seen:
+        seen.add(val)
+        if llvm.IsAGlobalAlias(val):
+            val = llvm.AliasTarget(val)
+        elif (llvm.IsAInstruction(val) and llvm.InstOpcode(val) in _INFLATE_PEEL_OPCODES) or (
+            llvm.IsAConstantExpr(val) and llvm.ConstOpcode(val) in _INFLATE_PEEL_OPCODES
+        ):
+            val = llvm.GetOperand(val, 0)
+        else:
+            break
+    return val
+
+
+def _is_call_or_invoke(llvm: Llvm, inst) -> bool:
+    return bool(llvm.IsACallInst(inst) or llvm.IsAInvoke(inst))
+
+
+def _is_addr_taken(llvm: Llvm, fn) -> bool:
+    stack, seen = [fn], {fn}
+    while stack:
+        cur = stack.pop()
+        for user in _users(llvm, cur):
+            if llvm.IsAGlobalAlias(user):
+                if user not in seen:
+                    seen.add(user)
+                    stack.append(user)
+            elif not (
+                _is_call_or_invoke(llvm, user)
+                and llvm.CalledValue(user) == cur
+                and all(llvm.GetOperand(user, i) != cur for i in range(llvm.NumArgOperands(user)))
+            ):
+                return True
+    return False
+
+
+def _strip_inst_md(llvm: Llvm, inst, md_kinds: tuple[int, ...], tbaa_kind: int | None) -> None:
+    for kind in md_kinds:
+        if llvm.GetMetadata(inst, kind):
+            llvm.SetMetadata(inst, kind, None)
+    if tbaa_kind is not None:
         tbaa = llvm.GetMetadata(inst, tbaa_kind)
         if tbaa and _is_constant_tbaa(llvm, tbaa):
             llvm.SetMetadata(inst, tbaa_kind, None)
+
+
+def _strip_inflate_side_effects(
+    llvm: Llvm, ctx, mod, seeded_fns, inflated_globals, *, skip_fns=(), ignore_values=(), ptr_globals=()
+) -> None:
+    """Strips stale side-effect attributes, `noalias`, and immutability/aliasing
+    metadata after inserting lazy-inflation guards into `seeded_fns`."""
+    skip_set = {p for fn in skip_fns if (p := _peel_callable(llvm, fn) or fn)}
+    ignore_set = {v for v in ignore_values if v} | {p for v in ignore_values if (p := _peel_callable(llvm, v))}
+    seeded_set = {p for fn in seeded_fns if (p := _peel_callable(llvm, fn)) and p not in skip_set}
+    ptr_global_set = {g for g in ptr_globals if g}
+    if not seeded_set and not inflated_globals:
+        return
+    cs_kinds = tuple(k for name in _INFLATE_STRIP_CALLSITE_ATTRS if (k := llvm.kind(name)))
+    noalias_kind = llvm.kind("noalias")
+    def md_id(name: str) -> int:
+        return llvm.GetMDKindIDInContext(ctx, name.encode(), len(name))
+
+    load_md_kinds = tuple(md_id(n) for n in _INFLATE_STRIP_LOAD_MD)
+    memop_md_kinds = tuple(md_id(n) for n in _INFLATE_STRIP_MEMOP_MD)
+    tbaa_kind = md_id("tbaa")
+
+    defined_fns, addr_taken_fns = [], []
+    direct_callers: dict = collections.defaultdict(set)
+    direct_call_sites: dict = collections.defaultdict(list)
+    fn = llvm.FirstFunction(mod)
+    while fn:
+        if not llvm.IsDeclaration(fn):
+            defined_fns.append(fn)
+            for inst in _instructions(llvm, fn):
+                if _is_call_or_invoke(llvm, inst) and (callee := _peel_callable(llvm, llvm.CalledValue(inst))):
+                    direct_callers[callee].add(fn)
+                    direct_call_sites[callee].append(inst)
+            if _is_addr_taken(llvm, fn):
+                addr_taken_fns.append(fn)
+        fn = llvm.NextFunction(fn)
+    addr_taken_set = set(addr_taken_fns)
+
+    mutated_fns, queue = set(seeded_set), collections.deque(seeded_set)
+    while queue:
+        for caller in direct_callers[queue.popleft()]:
+            if caller not in mutated_fns and caller not in skip_set:
+                mutated_fns.add(caller)
+                queue.append(caller)
+
+    # Depth: 0 = plain tainted bytes, 1 = holds depth-0 ptrs, 2 = holds depth-1+ ptrs.
+    tainted, tainted_params, store_seen = {}, set(), {}
+    tainted_loads, tainted_memops, inv_starts, inv_ends = set(), set(), set(), set()
+    work, heap_escaped = collections.deque(), False
+    def is_local(b) -> bool:
+        return bool(llvm.IsAAllocaInst(b) or (llvm.IsAGlobalVariable(b) and llvm.GetLinkage(b) in _LOCAL_LINKAGES))
+
+    def is_ptr_or_agg(v) -> bool:
+        return llvm.TypeKind(llvm.TypeOf(v)) in _INFLATE_PTR_OR_AGG
+
+    def enqueue(val, depth: int = 0) -> None:
+        if val and val not in ignore_set and depth > tainted.get(val, -1):
+            tainted[val] = depth
+            work.append(val)
+
+    def _taint_store_dest(dest, encl_fn, seen: dict, depth: int) -> None:
+        nonlocal heap_escaped
+        stack = [(dest, encl_fn)]
+        while stack:
+            cur_dest, cur_fn = stack.pop()
+            base = _peel_ptr_base(llvm, cur_dest)
+            if not base or seen.get(base, 0) >= depth:
+                continue
+            seen[base] = depth
+            if is_local(base):
+                enqueue(base, depth)
+                continue
+            if llvm.IsAArgument(base) and cur_fn:
+                for pi in range(llvm.CountParams(cur_fn)):
+                    if llvm.GetParam(cur_fn, pi) == base:
+                        for cs in direct_call_sites[cur_fn]:
+                            if pi < llvm.NumArgOperands(cs):
+                                stack.append((llvm.GetOperand(cs, pi), llvm.BlockParent(llvm.InstParent(cs))))
+                        if cur_fn in addr_taken_set or llvm.GetLinkage(cur_fn) not in _LOCAL_LINKAGES:
+                            heap_escaped = True
+                        break
+                else:
+                    heap_escaped = True
+                continue
+            heap_escaped = True
+
+    for glob in inflated_globals:
+        enqueue(glob, 2 if glob in ptr_global_set else 0)
+    while work:
+        val = work.popleft()
+        depth = tainted[val]
+        for user in _users(llvm, val):
+            if user in ignore_set:
+                continue
+            if not llvm.IsAInstruction(user):
+                if llvm.IsAGlobalVariable(user):
+                    enqueue(user, min(depth + 1, 2))
+                elif llvm.IsAGlobalAlias(user) or (
+                    llvm.IsConstant(user) and not (llvm.IsAConstantExpr(user) and llvm.ConstOpcode(user) == TRUNC)
+                ):
+                    enqueue(user, depth)
+                continue
+            enclosing = llvm.BlockParent(llvm.InstParent(user))
+            if enclosing in ignore_set:
+                continue
+            if llvm.IsALoadInst(user) and llvm.GetOperand(user, 0) == val:
+                tainted_loads.add(user)
+                if is_ptr_or_agg(user):
+                    enqueue(user, 2 if depth >= 2 else 0)
+            elif llvm.IsAStoreInst(user) and llvm.GetOperand(user, 0) == val:
+                _taint_store_dest(llvm.GetOperand(user, 1), enclosing, store_seen, min(depth + 1, 2))
+            elif llvm.IsAGEPInst(user) or llvm.IsAPHINode(user) or (
+                llvm.IsASelectInst(user) and val in (llvm.GetOperand(user, 1), llvm.GetOperand(user, 2))
+            ):
+                enqueue(user, depth)
+            elif llvm.IsAReturn(user) and llvm.NumOperands(user) > 0 and llvm.GetOperand(user, 0) == val:
+                for cs in direct_call_sites[enclosing]:
+                    enqueue(cs, depth)
+                heap_escaped = heap_escaped or enclosing in addr_taken_set or llvm.GetLinkage(enclosing) not in _LOCAL_LINKAGES
+            elif _is_call_or_invoke(llvm, user):
+                raw_callee = llvm.CalledValue(user)
+                callee = _peel_callable(llvm, raw_callee)
+                if callee in ignore_set:
+                    continue
+                n_args, cname = llvm.NumArgOperands(user), llvm.name(callee) if callee else ""
+                if cname.startswith("llvm.invariant.start") and n_args >= 2 and llvm.GetOperand(user, 1) == val:
+                    inv_starts.add(user)
+                elif cname.startswith("llvm.invariant.end") and (
+                    (n_args >= 3 and llvm.GetOperand(user, 2) == val) or (n_args >= 1 and llvm.GetOperand(user, 0) == val)
+                ):
+                    inv_ends.add(user)
+                elif cname.startswith(_INFLATE_MEMCPY):
+                    tainted_memops.add(user)
+                    if n_args >= 2 and llvm.GetOperand(user, 1) == val:
+                        dst = llvm.GetOperand(user, 0)
+                        if depth > 0:
+                            _taint_store_dest(dst, enclosing, store_seen, depth)
+                        elif is_local(base := _peel_ptr_base(llvm, dst)):
+                            enqueue(base, 0)
+                elif cname.startswith(_INFLATE_NOESCAPE):
+                    continue
+                elif callee and not llvm.IsDeclaration(callee):
+                    for i in range(min(n_args, llvm.CountParams(callee))):
+                        if llvm.GetOperand(user, i) == val:
+                            enqueue(llvm.GetParam(callee, i), depth)
+                            tainted_params.add((callee, i))
+                elif callee or not llvm.IsAInlineAsm(raw_callee):
+                    tainted_memops.add(user)
+                    if is_ptr_or_agg(user):
+                        enqueue(user, depth)
+                    if not callee:
+                        for i in range(n_args):
+                            if llvm.GetOperand(user, i) == val:
+                                for af in addr_taken_fns:
+                                    if af not in ignore_set and i < llvm.CountParams(af) and is_ptr_or_agg(p := llvm.GetParam(af, i)):
+                                        enqueue(p, depth)
+                                        tainted_params.add((af, i))
+            else:
+                op = llvm.InstOpcode(user)
+                if op in _INFLATE_PTR_CASTS or (op in HANDLER_PASSTHROUGH_OPCODES and (op not in _INFLATE_EXTRACT_OPCODES or is_ptr_or_agg(user))):
+                    enqueue(user, depth)
+
+    for mfn in mutated_fns:
+        for kind in cs_kinds:
+            llvm.RemoveEnumAttrAt(mfn, FUNCTION_INDEX, kind)
+        call_sites = [cs for cs in direct_call_sites[mfn] if llvm.BlockParent(llvm.InstParent(cs)) not in skip_set]
+        for cs in call_sites:
+            for kind in cs_kinds:
+                llvm.RemoveCallSiteEnumAttr(cs, FUNCTION_INDEX, kind)
+            _strip_inst_md(llvm, cs, memop_md_kinds, tbaa_kind)
+        if noalias_kind:
+            is_seed = mfn in seeded_set
+            for i in range(llvm.CountParams(mfn)):
+                if llvm.TypeKind(llvm.TypeOf(llvm.GetParam(mfn, i))) == POINTER and (is_seed or heap_escaped or (mfn, i) in tainted_params):
+                    llvm.RemoveEnumAttrAt(mfn, 1 + i, noalias_kind)
+                    for cs in call_sites:
+                        if i < llvm.NumArgOperands(cs):
+                            llvm.RemoveCallSiteEnumAttr(cs, 1 + i, noalias_kind)
+
+    if heap_escaped:
+        for dfn in (f for f in defined_fns if f not in ignore_set):
+            for inst in _instructions(llvm, dfn):
+                if llvm.IsALoadInst(inst) and not llvm.IsAAllocaInst(_peel_ptr_base(llvm, llvm.GetOperand(inst, 0))):
+                    tainted_loads.add(inst)
+                elif _is_call_or_invoke(llvm, inst):
+                    callee = _peel_callable(llvm, llvm.CalledValue(inst))
+                    cname, n_args = (llvm.name(callee) if callee else ""), llvm.NumArgOperands(inst)
+                    if cname.startswith(_INFLATE_MEMCPY):
+                        tainted_memops.add(inst)
+                    elif cname.startswith("llvm.invariant.start") and n_args >= 2 and not llvm.IsAAllocaInst(_peel_ptr_base(llvm, llvm.GetOperand(inst, 1))):
+                        inv_starts.add(inst)
+                    elif cname.startswith("llvm.invariant.end") and n_args >= 3 and not llvm.IsAAllocaInst(_peel_ptr_base(llvm, llvm.GetOperand(inst, 2))):
+                        inv_ends.add(inst)
+
+    for ld in tainted_loads:
+        _strip_inst_md(llvm, ld, load_md_kinds, tbaa_kind)
+    for mc in tainted_memops:
+        _strip_inst_md(llvm, mc, memop_md_kinds, tbaa_kind)
+    for start in inv_starts:
+        for user in _users(llvm, start):
+            if _is_call_or_invoke(llvm, user) and (callee := _peel_callable(llvm, llvm.CalledValue(user))) and llvm.name(callee).startswith("llvm.invariant.end"):
+                inv_ends.add(user)
+    for end in inv_ends:
+        llvm.Erase(end)
+    for start in inv_starts - inv_ends:
+        if llvm.FirstUse(start):
+            llvm.ReplaceAllUses(start, llvm.GetPoison(llvm.TypeOf(start)))
+        llvm.Erase(start)
 
 
 def _is_i8_array_global(llvm: Llvm, glob) -> bool:
@@ -4175,7 +4851,7 @@ def _serialize_cold_const(llvm: Llvm, td, value, base: int, image: bytearray) ->
             return
     if kind == POINTER and llvm.IsAConstantExpr(value) and llvm.ConstOpcode(value) == INT_TO_PTR:
         inner = llvm.GetOperand(value, 0)
-        if llvm.IsAConstantInt(inner):
+        if llvm.IsAConstantInt(inner) and llvm.IntWidth(llvm.TypeOf(inner)) <= 64:
             image[base:base + 8] = llvm.ConstZExt(inner).to_bytes(8, "little")
             return
     raise _Skip("relocated or unsupported constant")
@@ -4218,7 +4894,7 @@ def _parse_cold_data_ptr(llvm: Llvm, td, value):
     cur = value
     for _ in range(16):
         if llvm.IsNull(cur):
-            return ("NULL", 0)
+            return ("NULL", 0) if addend == 0 else ("INT", addend & 0xFFFFFFFFFFFFFFFF)
         if llvm.IsAGlobalVariable(cur):
             if (
                 llvm.IsDeclaration(cur)
@@ -4240,7 +4916,7 @@ def _parse_cold_data_ptr(llvm: Llvm, td, value):
                 off = 0
                 for idx_i in range(1, n_ops):
                     idx_v = llvm.GetOperand(cur, idx_i)
-                    if not llvm.IsAConstantInt(idx_v):
+                    if not llvm.IsAConstantInt(idx_v) or llvm.IntWidth(llvm.TypeOf(idx_v)) > 64:
                         return None
                     idx = llvm.ConstSExt(idx_v)
                     if idx_i == 1:
@@ -4266,8 +4942,8 @@ def _parse_cold_data_ptr(llvm: Llvm, td, value):
                 continue
             if op == INT_TO_PTR:
                 inner = llvm.GetOperand(cur, 0)
-                if llvm.IsAConstantInt(inner):
-                    return ("INT", llvm.ConstZExt(inner))
+                if llvm.IsAConstantInt(inner) and llvm.IntWidth(llvm.TypeOf(inner)) <= 64:
+                    return ("INT", (int(llvm.ConstZExt(inner)) + addend) & 0xFFFFFFFFFFFFFFFF)
                 return None
         return None
     return None
@@ -4592,6 +5268,298 @@ def _debug_trace_sink_targets(
     return sinks if sinks else None
 
 
+_DEBUG_TRACE_SINK_WRAPPERS = {
+    _DEBUG_TRACE_LOG_TARGET: _DEBUG_TRACE_LOG_SINKS,
+    _DEBUG_TRACE_EVENT_TARGET: _DEBUG_TRACE_EVENT_SINKS,
+}
+_DEBUG_TRACE_FORBIDDEN_PARAM_ATTRS = ("byval", "sret", "inalloca", "preallocated", "swiftself", "swifterror")
+
+
+def _module_symbol_exists(llvm: Llvm, mod, raw_name: bytes) -> bool:
+    return bool(
+        llvm.GetNamedFunction(mod, raw_name)
+        or llvm.GetNamedGlobal(mod, raw_name)
+        or llvm.GetNamedAlias(mod, raw_name, len(raw_name))
+        or llvm.GetNamedIFunc(mod, raw_name, len(raw_name))
+    )
+
+
+def _has_forbidden_param_attr(llvm: Llvm, fn, forbidden_kinds: tuple[int, ...]) -> bool:
+    n_params = llvm.CountParams(fn)
+    for idx in range(1, n_params + 1):
+        if any(kind and llvm.GetEnumAttrAt(fn, idx, kind) for kind in forbidden_kinds):
+            return True
+    return False
+
+
+def _copy_fn_param_and_target_attrs(llvm: Llvm, ctx, src_fn, dst_fn, n_params: int) -> None:
+    for idx in range(1, n_params + 1):
+        count = llvm.GetAttrCountAt(src_fn, idx)
+        if count:
+            buf = (P * count)()
+            llvm.GetAttrsAt(src_fn, idx, buf)
+            for i in range(count):
+                llvm.AddAttr(dst_fn, idx, buf[i])
+    for key in (b"target-cpu", b"target-features", b"frame-pointer"):
+        sattr = llvm.GetStringAttrAt(src_fn, FUNCTION_INDEX, key, len(key))
+        if sattr:
+            llvm.AddAttr(dst_fn, FUNCTION_INDEX, sattr)
+    nounwind = llvm.kind("nounwind")
+    if nounwind and llvm.GetEnumAttrAt(src_fn, FUNCTION_INDEX, nounwind):
+        llvm.AddAttr(dst_fn, FUNCTION_INDEX, llvm.CreateEnumAttr(ctx, nounwind, 0))
+
+
+def _param_types_of(llvm: Llvm, fty) -> list:
+    n = llvm.CountParamTypes(fty)
+    if n == 0:
+        return []
+    buf = (P * n)()
+    llvm.GetParamTypes(fty, buf)
+    return list(buf)
+
+
+def _iter_block_insts(llvm: Llvm, bb):
+    inst = llvm.FirstInstruction(bb)
+    while inst:
+        nxt = llvm.NextInstruction(inst)
+        yield inst
+        inst = nxt
+
+
+def _plan_debug_trace_sink_split(
+    llvm: Llvm,
+    mod,
+    sink_name: str,
+    fn_map: dict[str, object],
+    all_roots: set[str],
+    auto_reachable: set[str],
+) -> tuple[dict[str, list], list[str]] | None:
+    """When `sink_name` is in `auto_reachable` (not itself a root and not
+    address-taken), verify it can be separated so `auto_reachable` callers
+    reach an unguarded path while normal callers guard the sink via a
+    `.pgso_dispatch` helper. Returns `(tainted_wrappers, untainted_wrappers)`
+    or `None` when splitting is not provably safe."""
+    sink_fn = fn_map.get(sink_name)
+    if not sink_fn or sink_name in all_roots:
+        return None
+    wrappers = _DEBUG_TRACE_SINK_WRAPPERS.get(sink_name)
+    if not wrappers:
+        return None
+    naked_kind = llvm.kind("naked")
+    forbidden_kinds = tuple(llvm.kind(a) for a in _DEBUG_TRACE_FORBIDDEN_PARAM_ATTRS)
+    sink_fty = llvm.GlobalValueType(sink_fn)
+    if (
+        llvm.TypeKind(llvm.GetReturnType(sink_fty)) != VOID
+        or llvm.IsVarArg(sink_fty)
+        or (naked_kind and llvm.GetEnumAttrAt(sink_fn, FUNCTION_INDEX, naked_kind))
+        or _has_forbidden_param_attr(llvm, sink_fn, forbidden_kinds)
+        or _module_symbol_exists(llvm, mod, f"{sink_name}.pgso_dispatch".encode())
+    ):
+        return None
+    # Reject address-taken sinks.
+    for u in _users(llvm, sink_fn):
+        if not ((llvm.IsACallInst(u) or llvm.IsAInvoke(u)) and llvm.CalledValue(u) == sink_fn):
+            return None
+        if any(llvm.GetOperand(u, i) == sink_fn for i in range(llvm.NumArgOperands(u))):
+            return None
+    outside_auto = auto_reachable - wrappers - {sink_name}
+    tainted_wrappers: dict[str, list] = {}
+    untainted_wrappers: list[str] = []
+    for wname in sorted(wrappers):
+        wfn = fn_map.get(wname)
+        if not wfn:
+            continue
+        if wname in all_roots:
+            return None
+        wfty = llvm.GlobalValueType(wfn)
+        auto_calls: list = []
+        for u in _users(llvm, wfn):
+            if not (llvm.IsACallInst(u) and llvm.CalledValue(u) == wfn):
+                return None
+            if any(llvm.GetOperand(u, i) == wfn for i in range(llvm.NumArgOperands(u))):
+                return None
+            if llvm.CalledFunctionType(u) != wfty or llvm.InstructionCallConv(u) != llvm.FunctionCallConv(wfn):
+                return None
+            caller_name = llvm.name(llvm.BlockParent(llvm.InstParent(u)))
+            if caller_name in wrappers:
+                return None
+            if caller_name in outside_auto:
+                if llvm.TailCallKind(u) == MUST_TAIL:
+                    return None
+                auto_calls.append(u)
+        calls_sink = False
+        has_musttail = False
+        for inst in _instructions(llvm, wfn):
+            if llvm.IsACallInst(inst) and llvm.TailCallKind(inst) == MUST_TAIL:
+                has_musttail = True
+            if (llvm.IsACallInst(inst) or llvm.IsAInvoke(inst)) and llvm.CalledValue(inst) == sink_fn:
+                if (
+                    not llvm.IsACallInst(inst)
+                    or llvm.TailCallKind(inst) == MUST_TAIL
+                    or llvm.NumOperandBundles(inst)
+                    or llvm.CalledFunctionType(inst) != sink_fty
+                    or llvm.InstructionCallConv(inst) != llvm.FunctionCallConv(sink_fn)
+                ):
+                    return None
+                calls_sink = True
+        if not calls_sink:
+            continue
+        if auto_calls:
+            if (
+                has_musttail
+                or llvm.TypeKind(llvm.GetReturnType(wfty)) != VOID
+                or llvm.IsVarArg(wfty)
+                or (naked_kind and llvm.GetEnumAttrAt(wfn, FUNCTION_INDEX, naked_kind))
+                or _has_forbidden_param_attr(llvm, wfn, forbidden_kinds)
+                or _module_symbol_exists(llvm, mod, f"{wname}.pgso_impl".encode())
+                or _module_symbol_exists(llvm, mod, f"{wname}.pgso_raw".encode())
+            ):
+                return None
+            tainted_wrappers[wname] = auto_calls
+        else:
+            untainted_wrappers.append(wname)
+    return tainted_wrappers, untainted_wrappers
+
+
+def _apply_debug_trace_sink_split(
+    llvm: Llvm,
+    ctx,
+    mod,
+    builder,
+    sink_name: str,
+    fn_map: dict[str, object],
+    plan: tuple[dict[str, list], list[str]],
+    ensure_fns: list,
+    ensure_ty,
+) -> tuple[int, list, list]:
+    """Keep `sink_name` unguarded for `auto_reachable` paths and route normal
+    `emitPacked*` wrappers through a `.pgso_dispatch` helper guarded by
+    `ensure_fns`. Returns `(emitted_calls, seeded_fns, raw_fns)`."""
+    tainted_wrappers, untainted_wrappers = plan
+    sink_fn = fn_map[sink_name]
+    sink_fty = llvm.GlobalValueType(sink_fn)
+    sink_cc = llvm.FunctionCallConv(sink_fn)
+    sink_ptys = _param_types_of(llvm, sink_fty)
+    i1 = llvm.IntTy(ctx, 1)
+    void_ty = llvm.VoidTy(ctx)
+    true_val = llvm.ConstInt(i1, 1, 0)
+    false_val = llvm.ConstInt(i1, 0, 0)
+
+    disp_ptys = (P * (len(sink_ptys) + 1))(*sink_ptys, i1)
+    disp_fty = llvm.FunctionType(void_ty, disp_ptys, len(sink_ptys) + 1, 0)
+    disp_fn = llvm.AddFunction(mod, f"{sink_name}.pgso_dispatch".encode(), disp_fty)
+    llvm.SetLinkage(disp_fn, INTERNAL_LINKAGE)
+    llvm.SetFunctionCallConv(disp_fn, sink_cc)
+    for attr_name in ("noinline", "minsize", "optsize"):
+        llvm.AddAttr(disp_fn, FUNCTION_INDEX, llvm.CreateEnumAttr(ctx, llvm.kind(attr_name), 0))
+    _copy_fn_param_and_target_attrs(llvm, ctx, sink_fn, disp_fn, len(sink_ptys))
+
+    entry_bb = llvm.AppendBlock(ctx, disp_fn, b"entry")
+    guarded_bb = llvm.AppendBlock(ctx, disp_fn, b"guarded")
+    raw_bb = llvm.AppendBlock(ctx, disp_fn, b"raw")
+    llvm.PositionAtEnd(builder, entry_bb)
+    guard_param = llvm.GetParam(disp_fn, len(sink_ptys))
+    llvm.BuildCondBr(builder, guard_param, guarded_bb, raw_bb)
+
+    llvm.PositionAtEnd(builder, guarded_bb)
+    emitted_calls = 0
+    for ensure_fn in ensure_fns:
+        llvm.BuildCall2(builder, ensure_ty, ensure_fn, None, 0, b"")
+        emitted_calls += 1
+    llvm.BuildBr(builder, raw_bb)
+
+    llvm.PositionAtEnd(builder, raw_bb)
+    fwd_args = (P * len(sink_ptys))(*(llvm.GetParam(disp_fn, i) for i in range(len(sink_ptys)))) if sink_ptys else None
+    scall = llvm.BuildCall2(builder, sink_fty, sink_fn, fwd_args, len(sink_ptys), b"")
+    llvm.SetInstructionCallConv(scall, sink_cc)
+    llvm.BuildRetVoid(builder)
+
+    def rewrite_sink_calls(target_fn, flag_val) -> None:
+        for inst in _instructions(llvm, target_fn):
+            if llvm.IsACallInst(inst) and llvm.CalledValue(inst) == sink_fn:
+                n_args = llvm.NumArgOperands(inst)
+                call_args = (P * (n_args + 1))(*(llvm.GetOperand(inst, i) for i in range(n_args)), flag_val)
+                llvm.PositionBefore(builder, inst)
+                ncall = llvm.BuildCall2(builder, disp_fty, disp_fn, call_args, n_args + 1, b"")
+                llvm.SetInstructionCallConv(ncall, sink_cc)
+                loc = llvm.DebugLoc(inst)
+                if loc:
+                    llvm.SetDebugLoc(ncall, loc)
+                llvm.Erase(inst)
+
+    for wname in untainted_wrappers:
+        rewrite_sink_calls(fn_map[wname], true_val)
+
+    split_seeded = [disp_fn]
+    split_raw: list = []
+    for wname, auto_calls in tainted_wrappers.items():
+        wfn = fn_map[wname]
+        wfty = llvm.GlobalValueType(wfn)
+        wcc = llvm.FunctionCallConv(wfn)
+        w_ptys = _param_types_of(llvm, wfty)
+        w_n = len(w_ptys)
+
+        impl_ptys = (P * (w_n + 1))(*w_ptys, i1)
+        impl_fty = llvm.FunctionType(void_ty, impl_ptys, w_n + 1, 0)
+        impl_fn = llvm.AddFunction(mod, f"{wname}.pgso_impl".encode(), impl_fty)
+        llvm.SetLinkage(impl_fn, INTERNAL_LINKAGE)
+        llvm.SetFunctionCallConv(impl_fn, wcc)
+        for attr_name in ("noinline", "minsize", "optsize"):
+            llvm.AddAttr(impl_fn, FUNCTION_INDEX, llvm.CreateEnumAttr(ctx, llvm.kind(attr_name), 0))
+        _copy_fn_param_and_target_attrs(llvm, ctx, wfn, impl_fn, w_n)
+
+        for pi in range(w_n):
+            llvm.ReplaceAllUses(llvm.GetParam(wfn, pi), llvm.GetParam(impl_fn, pi))
+
+        blocks: list = []
+        bb = llvm.FirstBlock(wfn)
+        while bb:
+            blocks.append(bb)
+            bb = llvm.NextBlock(bb)
+        llvm.SetSubprogram(wfn, None)
+        for bb in blocks:
+            for inst in list(_iter_block_insts(llvm, bb)):
+                if llvm.IsAIntrinsic(inst):
+                    cal = llvm.CalledValue(inst)
+                    if cal and llvm.IsAFunction(cal) and llvm.name(cal).startswith("llvm.dbg."):
+                        llvm.Erase(inst)
+                        continue
+                llvm.SetDebugLoc(inst, None)
+            llvm.RemoveBlock(bb)
+            llvm.AppendExistingBlock(impl_fn, bb)
+
+        rewrite_sink_calls(impl_fn, llvm.GetParam(impl_fn, w_n))
+
+        w_entry = llvm.AppendBlock(ctx, wfn, b"entry")
+        llvm.PositionAtEnd(builder, w_entry)
+        w_args = (P * (w_n + 1))(*(llvm.GetParam(wfn, i) for i in range(w_n)), true_val)
+        w_call = llvm.BuildCall2(builder, impl_fty, impl_fn, w_args, w_n + 1, b"")
+        llvm.SetInstructionCallConv(w_call, wcc)
+        llvm.BuildRetVoid(builder)
+
+        raw_fn = llvm.AddFunction(mod, f"{wname}.pgso_raw".encode(), wfty)
+        llvm.SetLinkage(raw_fn, INTERNAL_LINKAGE)
+        llvm.SetFunctionCallConv(raw_fn, wcc)
+        for attr_name in ("noinline", "minsize", "optsize"):
+            llvm.AddAttr(raw_fn, FUNCTION_INDEX, llvm.CreateEnumAttr(ctx, llvm.kind(attr_name), 0))
+        _copy_fn_param_and_target_attrs(llvm, ctx, wfn, raw_fn, w_n)
+        r_entry = llvm.AppendBlock(ctx, raw_fn, b"entry")
+        llvm.PositionAtEnd(builder, r_entry)
+        r_args = (P * (w_n + 1))(*(llvm.GetParam(raw_fn, i) for i in range(w_n)), false_val)
+        r_call = llvm.BuildCall2(builder, impl_fty, impl_fn, r_args, w_n + 1, b"")
+        llvm.SetInstructionCallConv(r_call, wcc)
+        llvm.BuildRetVoid(builder)
+
+        for acall in auto_calls:
+            callee_op = llvm.NumOperands(acall) - 1
+            if llvm.GetOperand(acall, callee_op) == wfn:
+                llvm.SetOperand(acall, callee_op, raw_fn)
+        split_seeded.append(impl_fn)
+        split_raw.append(raw_fn)
+
+    return emitted_calls, split_seeded, split_raw
+
+
 def _assign_cold_rodata_chunks(candidates: list[dict], max_chunk_bytes: int) -> list[list[dict]]:
     if not candidates:
         return []
@@ -4712,6 +5680,8 @@ def _encode_chunk_relocs(
     for it, item_off in zip(items, offsets):
         for slot_rel, tgt, addend in it["relocs"]:
             slot_off = item_off + slot_rel
+            if slot_off % 8 != 0:
+                return None
             if tgt in glob_to_chunk_off:
                 tcid, toff = glob_to_chunk_off[tgt]
                 total_addend = toff + addend
@@ -4743,6 +5713,38 @@ def _encode_chunk_relocs(
     return bases, bytes(stream), len(resolved)
 
 
+LIVE_STARTUP_RODATA_EXCLUDE_PREFIXES: tuple[str, ...] = (
+    "crypto.tls.",
+    "crypto.25519.",
+    "crypto.Certificate.",
+    "crypto.ff.",
+    "crypto.pcurves.",
+    "crypto.chacha20.",
+    "crypto.poly1305.",
+    "crypto.ml_kem.",
+    "crypto.keccak_p.",
+    "crypto.sha3.",
+    "crypto.aead.",
+    "crypto.ecdsa.",
+    "crypto.hash.",
+    "crypto.hmac.",
+    "crypto.kdf.",
+    "core.gateway.model_catalog.",
+    "core.shared.ascii_case.",
+    "core.shared.http_pool.",
+    "core.shared.tls_roots.",
+    "core.shared.gateway_error_format.",
+    "core.output.diff.",
+    "gateway.vercel_model_policy.",
+    "http.Client.",
+    "http.Reader.",
+    "http.ChunkParser.",
+    "http.ContentEncoding.",
+    "fmt.parse_float.",
+    "mem.print__func_",
+)
+
+
 def compress_cold_rodata(
     llvm: Llvm,
     source: pathlib.Path,
@@ -4758,10 +5760,12 @@ def compress_cold_rodata(
     state.
 
     Excludes hot/non-`minsize` functions, `--exclude-functions` (same-build
-    startup, CLI probe, TUI first-frame, and benchmark profiles), `naked`
-    functions, functions with `catchswitch`, and the IR-derived transitive call
-    graph of crash/panic handlers, `sigaction`/`signal`/`atexit` handlers,
-    post-fork pre-exec paths, and the inflater/patcher itself."""
+    startup, CLI probe, TUI first-frame, and benchmark profiles),
+    `LIVE_STARTUP_RODATA_EXCLUDE_PREFIXES` (live network TLS/model-catalog and
+    `fx ask` paths not exercised by offline probes), `naked` functions,
+    functions with `catchswitch`, and the IR-derived transitive call graph of
+    crash/panic handlers, `sigaction`/`signal`/`atexit` handlers, post-fork
+    pre-exec paths, and the inflater/patcher itself."""
     ctx, mod = llvm.load(source)
     inflate_ro = _find_inflate_once_ro(llvm, ctx, mod)
     if inflate_ro is None:
@@ -4776,31 +5780,43 @@ def compress_cold_rodata(
 
     explicit_excluded: set[str] = set()
     if exclude_functions is not None:
-        explicit_excluded = _function_names(exclude_functions)
+        explicit_excluded = _function_names(exclude_functions, flag="--exclude-functions")
 
     fn_map: dict[str, object] = {}
     protected: set[str] = set()
+    live_startup_excluded: set[str] = set()
     fn = llvm.FirstFunction(mod)
     while fn:
         if not llvm.IsDeclaration(fn):
             fn_name = llvm.name(fn)
             fn_map[fn_name] = fn
+            is_live_startup = fn_name.startswith(LIVE_STARTUP_RODATA_EXCLUDE_PREFIXES)
+            if is_live_startup:
+                live_startup_excluded.add(fn_name)
             has_catchswitch = any(llvm.IsACatchSwitchInst(inst) for inst in _instructions(llvm, fn))
             if (
                 not llvm.GetEnumAttrAt(fn, FUNCTION_INDEX, minsize_kind)
                 or llvm.GetEnumAttrAt(fn, FUNCTION_INDEX, naked_kind)
                 or has_catchswitch
                 or fn_name in explicit_excluded
+                or is_live_startup
             ):
                 protected.add(fn_name)
         fn = llvm.NextFunction(fn)
 
     auto_roots, auto_reachable = _detect_cold_rodata_auto_exclusions(llvm, mod, td, fn_map)
+    all_auto_roots = auto_roots["crash"] | auto_roots["signal"] | auto_roots["fork"] | auto_roots["inflate"]
     protected |= auto_reachable
     protected = _propagate_outlined_protected(llvm, fn_map, protected)
 
+    # Keep debug-trace sink splitting disabled so auto-reachable trace sinks
+    # stay unsplit and templates stay uncompressed when a sink is reachable
+    # from crash, signal, fork, or inflate paths.
+    sink_split_plans: dict[str, tuple[dict[str, list], list[str]]] = {}
+
     listed_used = _listed_as_used(llvm, mod)
     candidates: list[dict] = []
+    skipped_sink_auto_reachable = 0
     glob = llvm.FirstGlobal(mod)
     while glob:
         nxt = llvm.NextGlobal(glob)
@@ -4819,8 +5835,10 @@ def compress_cold_rodata(
             init = llvm.GetInitializer(glob)
             gname = llvm.name(glob)
             if init and not gname.startswith(("pgso.", "_pgso.")):
-                align = max(llvm.GetAlignment(glob), 1)
-                size = int(llvm.ABISize(td, llvm.GlobalValueType(glob)))
+                explicit_align = llvm.GetAlignment(glob)
+                gty = llvm.GlobalValueType(glob)
+                align = max(explicit_align if explicit_align else int(llvm.ABIAlign(td, gty)), 1)
+                size = int(llvm.ABISize(td, gty))
                 is_str_arr = _is_i8_array_global(llvm, glob) and bool(llvm.IsAConstantDataSequential(init))
                 if size > 0 and align <= COLD_RODATA_MAX_ALIGN and (is_str_arr or size >= COLD_RODATA_MIN_CONST_BYTES):
                     fn_insts, unwalkable, via_g = _trace_cold_rodata_use_sites(llvm, glob)
@@ -4834,9 +5852,13 @@ def compress_cold_rodata(
                         else None
                     )
                     if sink_targets is not None:
-                        # Only require that no caller or sink is on crash/signal/fork/inflate paths;
-                        # hot/startup callers never dereference `tmpl` when `FX_TRACE` is off.
-                        if any(r in auto_reachable for r in readers) or any(t in auto_reachable for t in sink_targets):
+                        # Only require that no caller is in auto_reachable and any
+                        # auto_reachable sink was safely split; hot/startup callers
+                        # never dereference `tmpl` when `FX_TRACE` is off.
+                        if any(r in auto_reachable for r in readers) or any(
+                            t in auto_reachable and t not in sink_split_plans for t in sink_targets
+                        ):
+                            skipped_sink_auto_reachable += 1
                             glob = nxt
                             continue
                         effective_fn_insts: dict[str, list[tuple[int, int]]] = {}
@@ -4875,6 +5897,9 @@ def compress_cold_rodata(
                         except _Skip:
                             glob = nxt
                             continue
+                        if relocs and align < 8:
+                            glob = nxt
+                            continue
                         if not relocs and size >= 256 and len(zlib.compress(raw, level=9, wbits=-15)) >= size - 32:
                             glob = nxt
                             continue
@@ -4896,7 +5921,12 @@ def compress_cold_rodata(
     raw_target = llvm.GetTarget(mod)
     target_str = raw_target.decode("utf-8", errors="replace").lower() if raw_target else ""
     is_darwin = ("apple" in target_str) or ("darwin" in target_str) or ("macho" in target_str)
-    page_align = COLD_RODATA_PAGE_ALIGN_DARWIN if is_darwin else COLD_RODATA_PAGE_ALIGN_ELF
+    if is_darwin:
+        page_align = COLD_RODATA_PAGE_ALIGN_DARWIN
+    elif target_str.startswith("x86_64"):
+        page_align = COLD_RODATA_PAGE_ALIGN_ELF_X86_64
+    else:
+        page_align = COLD_RODATA_PAGE_ALIGN_ELF
     bss_section = COLD_RODATA_SECTION_DARWIN if is_darwin else COLD_RODATA_SECTION_ELF
 
     has_any_relocs = any(c["relocs"] for c in candidates)
@@ -4991,6 +6021,10 @@ def compress_cold_rodata(
     total_calls = 0
     max_chunk_raw = 0
     guarded_fns: set[str] = set()
+    ensure_fns: list = []
+    base_table_globs: list = []
+    split_seeded, split_raw = [], []
+    split_sink_ensures: dict[str, list] = collections.defaultdict(list)
 
     for cid, plan in enumerate(chunk_plans):
         items = plan["items"]
@@ -5017,6 +6051,7 @@ def compress_cold_rodata(
             n_bases = len(plan["bases"])
             ctx_ty = llvm.ArrayType2(i32, 2 + n_bases)
             ctx_glob = llvm.AddGlobal(mod, ctx_ty, f"pgso.cold_rodata.{cid}.bases".encode())
+            base_table_globs.append(ctx_glob)
             llvm.SetGlobalConstant(ctx_glob, 1)
             llvm.SetLinkage(ctx_glob, INTERNAL_LINKAGE)
             llvm.SetAlignment(ctx_glob, 4)
@@ -5038,6 +6073,7 @@ def compress_cold_rodata(
             post_ctx = ctx_glob
 
         ensure_fn = llvm.AddFunction(mod, f"pgso.ensure_cold_rodata.{cid}".encode(), ensure_ty)
+        ensure_fns.append(ensure_fn)
         llvm.SetLinkage(ensure_fn, INTERNAL_LINKAGE)
         for attribute in ("noinline", "minsize", "optsize", "nounwind"):
             llvm.AddAttr(ensure_fn, FUNCTION_INDEX, llvm.CreateEnumAttr(ctx, llvm.kind(attribute), 0))
@@ -5072,6 +6108,9 @@ def compress_cold_rodata(
             chunk_sink_entries |= it["sink_entries"]
 
         for fname in sorted(chunk_sink_entries):
+            if fname in sink_split_plans:
+                split_sink_ensures[fname].append(ensure_fn)
+                continue
             entry_bb = llvm.EntryBlock(fn_map[fname])
             ins_pt = llvm.FirstInstruction(entry_bb)
             while ins_pt and llvm.IsAAllocaInst(ins_pt):
@@ -5103,11 +6142,21 @@ def compress_cold_rodata(
         if len(full_raw) > max_chunk_raw:
             max_chunk_raw = len(full_raw)
 
-    if guarded_fns:
-        inv_load_kind = llvm.GetMDKindIDInContext(ctx, b"invariant.load", len(b"invariant.load"))
-        tbaa_kind = llvm.GetMDKindIDInContext(ctx, b"tbaa", len(b"tbaa"))
-        for fname in sorted(guarded_fns):
-            _strip_invariant_load_metadata(llvm, fn_map[fname], inv_load_kind, tbaa_kind)
+    for sink_name in sorted(split_sink_ensures):
+        calls, s_seed, s_raw = _apply_debug_trace_sink_split(
+            llvm,
+            ctx,
+            mod,
+            builder,
+            sink_name,
+            fn_map,
+            sink_split_plans[sink_name],
+            split_sink_ensures[sink_name],
+            ensure_ty,
+        )
+        total_calls += calls
+        split_seeded.extend(s_seed)
+        split_raw.extend(s_raw)
 
     # Replace and delete candidate globals after all chunks and PC-relative base
     # tables have been emitted.
@@ -5121,6 +6170,14 @@ def compress_cold_rodata(
             )
             llvm.ReplaceAllUses(it["glob"], replacement)
             llvm.DeleteGlobal(it["glob"])
+
+    seeded = [fn_map[fname] for fname in sorted(guarded_fns)] + split_seeded
+    if seeded:
+        ignore = [inflate_ro[0], *ensure_fns, *base_table_globs, *([patch_ptrs_fn] if patch_ptrs_fn is not None else ())]
+        ptr_globs = [bg for bg, plan in zip(buf_globs, chunk_plans) if plan["reloc_count"]]
+        _strip_inflate_side_effects(
+            llvm, ctx, mod, seeded, buf_globs, skip_fns=split_raw, ignore_values=ignore, ptr_globals=ptr_globs
+        )
 
     llvm.save(mod, output)
     return {
@@ -5139,11 +6196,13 @@ def compress_cold_rodata(
         "max_chunk_raw_bytes": max_chunk_raw,
         "guard_calls": total_calls,
         "excluded_explicit": len(explicit_excluded),
+        "excluded_live_startup": len(live_startup_excluded),
         "excluded_auto_crash": len(auto_roots["crash"]),
         "excluded_auto_signal": len(auto_roots["signal"]),
         "excluded_auto_fork": len(auto_roots["fork"]),
         "excluded_auto_inflate": len(auto_roots["inflate"]),
         "excluded_auto_reachable": len(auto_reachable),
+        "skipped_sink_auto_reachable": skipped_sink_auto_reachable,
     }
 
 
@@ -5198,6 +6257,7 @@ def main(argv: list[str] | None = None) -> int:
             "cold-memops",
             "compress-cold-rodata",
             "cold-arm64-scheduling",
+            "cold-frame-pointer",
             "zeroext-i16",
         ),
     )
@@ -5210,6 +6270,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-helper-bytes", type=int)
     parser.add_argument("--min-helper-uses", type=int)
     parser.add_argument("--max-chunk-bytes", type=int)
+    parser.add_argument("--mode", choices=COLD_FRAME_POINTER_MODES, metavar="MODE")
     args = parser.parse_args(argv)
     if (args.output is None) != (args.command in ("check-outlined", "dropped-outputs")):
         parser.error("check-outlined and dropped-outputs take only an input; the other commands need an output")
@@ -5230,6 +6291,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--max-helper-bytes and --min-helper-uses require cold-memops --fixed-helpers")
     if args.max_chunk_bytes is not None and args.command != "compress-cold-rodata":
         parser.error("--max-chunk-bytes goes only with compress-cold-rodata")
+    if args.mode is not None and args.command != "cold-frame-pointer":
+        parser.error("--mode goes only with cold-frame-pointer")
     try:
         llvm = Llvm(args.libllvm)
         if args.command == "check-outlined":
@@ -5273,6 +6336,9 @@ def main(argv: list[str] | None = None) -> int:
                 args.output,
                 exclude_functions=args.exclude_functions,
             )
+        elif args.command == "cold-frame-pointer":
+            mode = "non-leaf" if args.mode is None else args.mode
+            summary = cold_frame_pointer(llvm, args.source, args.output, mode=mode)
         else:
             run = {
                 "outline-helpers": outline_helpers,

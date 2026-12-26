@@ -1,7 +1,7 @@
 //! The variables fx gives a program that its agent starts.
 //!
 //! This file owns every such name and the value each program gets
-//! (`RULES.md` R1.8). Each place that starts a program for the agent takes
+//! (`RULES.md` A4). Each place that starts a program for the agent takes
 //! the list from here: a command's environment map through `apply`, and an
 //! interactive terminal's shell, which a helper process starts, through the
 //! startup text that `shell_resolver.buildBootstrapWithPathRestore` writes from `variables`.

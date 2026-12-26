@@ -16549,7 +16549,7 @@ test "a pending Ctrl+O open pauses a resumed fill after the frame it waits for, 
     // After fx reads Ctrl+O, at most one fill frame commits before the open:
     // the one already asked for, whose damage the open waits for. The page
     // the screen needs builds on its own, so more fill frames would only hold
-    // the screen back (RULES.md R2.1).
+    // the screen back (RULES.md H3).
     const alloc = std.testing.allocator;
     for ([_]PendingOpenEnd{ .cancelled, .second_ctrl_o, .failed }) |end| {
         var h = try Harness.init(alloc, 40, 12, 4);
@@ -19297,7 +19297,7 @@ test "an answered question from a saved result shows its control bytes as text, 
     // A resume decodes the saved `ask_user_question`
     // result, whose JSON can hold any control byte
     // (`app_session_runtime.zig` `writeAnsweredQuestionResult`), so the
-    // block draws its question and answer as text (R4.6).
+    // block draws its question and answer as text (RULES S8).
     const alloc = std.testing.allocator;
     const question_answer = @import("../core/agent/question_answer.zig");
     const app_lifecycle = @import("../core/app/app_lifecycle.zig");
@@ -20726,7 +20726,7 @@ test "closing Ctrl+O after job-control resume while streaming writes every line 
         // Ctrl+Z and stays readable above `SHELL_DURING_SUSPEND`, while
         // `STREAM_LINE_02..40` stream after resume and land below it so every
         // line appears once in order across scrollback and view (`RULES.md`
-        // R1.8; pinned by "job-control suspend and resume in a short session
+        // A4; pinned by "job-control suspend and resume in a short session
         // keeps rows readable without duplicating them").
         var found: usize = 0;
         for (all.items, 0..) |row, idx| {

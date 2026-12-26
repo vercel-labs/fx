@@ -454,7 +454,7 @@ pub fn spawnOutliving(io: std.Io, given: std.process.SpawnOptions, why: Outlives
 /// needs an outer fx's access; a command that the bridge registered keeps
 /// the socket and token of this fx's own bridge, which are never the outer
 /// ones. Both copies are made in `arena`. When fx's environment holds the
-/// names and cannot be read, the child does not start (`RULES.md` R4.2).
+/// names and cannot be read, the child does not start (`RULES.md` S1).
 /// When it holds none of the names, `options` is unchanged, so a start pays
 /// nothing.
 fn withoutInheritedBridgeNames(arena: std.mem.Allocator, options: std.process.SpawnOptions) error{ OutOfMemory, AccessDenied }!std.process.SpawnOptions {
@@ -527,7 +527,7 @@ var outliving: [max_outliving]std.atomic.Value(std.posix.pid_t) = @splat(.init(0
 var outliving_reaping: std.atomic.Value(bool) = .init(false);
 
 /// Reaps each child `spawnOutliving` started that has exited, so none stays
-/// a zombie while fx lives (`RULES.md` R3.9). It never blocks, so any thread
+/// a zombie while fx lives (`RULES.md` D7). It never blocks, so any thread
 /// may call it: one that finds another call running returns at once, as that
 /// call waits for every kept child.
 pub fn reapOutliving() void {

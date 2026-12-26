@@ -84,7 +84,7 @@ live session as a whole.
 - **`-c` returns to the session the interactive app last worked in (D104).**
   `fx ask` and ACP runs never change it.
 - **Portability.** Sessions are global and portable, and each tracks
-  `workspace_root` (fx `AGENTS.md`, Configuration and State).
+  `workspace_root` (fx `docs/reference.md`, Configuration and State).
 - **Children.** Child sessions stay out of discovery and cannot be resumed
   directly. The parent collects a child's result by work id.
 - **What survives resume.** Preferences, title, permissions, usage and the
@@ -431,18 +431,18 @@ reused as ideas; no v1 code is shared.
 - **Durability points** (a plain `fsync` on native; a `sessionStore` commit
   on wasm):
   - after a batch containing `turn_committed`, `turn_interrupted`,
-    `turn_cancelling` (D108), `set permissions`, `set usage`,
-    `child_spawned` or `child_finished`
-    (`set usage` since the wiring check, while fx cleared a usage-recovery
-    marker only after the usage was durable; `Wiring.tla` modeled it until
-    D85);
+    `turn_cancelling` (D108), `compacted` (D126), `set permissions`,
+    `set moved_files`, `child_spawned` or `child_finished`, or `set usage`
+    when no turn is open (`open_turn == null`, D126); in-turn `set usage`
+    rides the next durability point (the usage-recovery marker that
+    `Wiring.tla` modeled was removed in D85);
   - on `close()`;
   - on the first publish;
   - at the end of `open(.resume)` repair;
   - right before each model request of a turn leaves fx (`syncWritten`), so
     the prompt and the input lines it carries are durable before the model
     can have them, and a hard stop after the send loses nothing
-    (`RULES.md` R3.4). `input_accepted` itself stays unsynced on the input
+    (`RULES.md` H1). `input_accepted` itself stays unsynced on the input
     path;
   - right before a step's tools run, after the batch that saves its calls
     as `tool_running` (D124).
@@ -479,7 +479,7 @@ reused as ideas; no v1 code is shared.
   Readers accept every version up to their own, skip unknown kinds, and open
   newer versions read-only.
   - Every line the manager writes has `v` 1 (`schema.first_version`), so
-    every released fx reads every session it writes (R3.5). A `compacted`
+    every released fx reads every session it writes (RULES H2). A `compacted`
     line that leaves a turn in progress without its text, which the
     compactor's part records hold (`OpenTurn.last_part`), keeps a fixed
     marker as its text, so a turn an older fx saves from it says it is
@@ -1725,7 +1725,7 @@ only by quitting):
     and the totals go on counting past it. A record of another version, or
     one that breaks these rules, is a newer fx's or a damaged one: fx keeps
     its bytes as it read them, at any depth, and counts only the totals
-    (R3.5). A release from
+    (RULES H2). A release from
     before D121 reads the totals and passes over `providers`, and its next
     write drops the record, which leaves the rest unattributed again.
   - **Limits:** at most 44 rows: each built-in provider in every billing
@@ -1901,6 +1901,13 @@ permission mode does not rewrite a cached prompt prefix):
     The system prompt says what the block is and that its values replace
     the runtime context from then on (`src/builtins/system_prompt.md`);
     without that line, GPT-6.1 kept the instructions' permission mode.
+    When only the trailing subagent roster message changed, the
+    `<fx-context-update>` uses a roster-only preface stating that all other
+    runtime context values remain unchanged, carrying only the roster header
+    and bullet rows (or `"Runtime context: your subagents. None are open."`)
+    without the trailing static guidance; any non-roster change still emits
+    the full-replacement update, and state restoration tracks both the newest
+    full update and any newer compact roster update.
   - **Compaction:** fx's own summary starts a new prefix, so the first
     request after it captures the current runtime context, including the
     rest of the turn that wrote it. A turn that sent an earlier turn's copy
@@ -2722,7 +2729,7 @@ not drop the cached prompt):
     child's work) only sets the turn's cancel
     flag and wakes one thread of the session adapter's own, the cancel
     marker, which appends the line and syncs it. No input or render path
-    waits on the disk (`RULES.md` R2.1). A close (a signal, the end of
+    waits on the disk (`RULES.md` H3). A close (a signal, the end of
     input, or an exit) wakes the marker too and waits for every cancelled
     turn's mark, all of them within one shared wait of at most a second
     (`io_mod.close_wait_ms`), and it writes neither a clean record nor
@@ -2973,7 +2980,7 @@ not drop the cached prompt):
   launch prompt waits frees the prompt, and the instance that takes over
   says the prompt was not sent. A composer that already holds the person's
   own text, such as keys typed before fx started, keeps it, and a notice
-  says the prompt was not sent (R3.8). An update's restart
+  says the prompt was not sent (RULES D9). An update's restart
   (`--upgrade-relaunch`) never asks: it resumes the session it handed over.
 
   **Why:** a resume from another folder ran the conversation against the
@@ -2992,7 +2999,7 @@ not drop the cached prompt):
     so the next list reads its log again once, as D107 does for an entry
     with no stamp. An `origin` that is not text makes the line damaged, as
     a bad `parent` does. A listing reads only the index for it, so its cost
-    does not grow per row (R2.2).
+    does not grow per row (RULES P1).
   - **Older fx:** an older fx ignores the field, and its own entries and
     rewrites drop it; the next list of a newer fx reads those logs again
     once. The first list after the upgrade reads every root's log once, as
@@ -3157,7 +3164,7 @@ not drop the cached prompt):
   its turn goes on. A question is an `ask_user_question` call,
   direct or through `toolbox`, whose result was not recorded when fx
   stopped, so a resume answers it as one that may have partly run (D28).
-  Asking has no effect outside fx, so asking again is safe (RULES.md R3.3).
+  Asking has no effect outside fx, so asking again is safe (RULES.md D5).
   - **When:** a continued turn asks each such call of its newest step
     before its first model request, on every host that continues a stopped
     turn: the terminal's resume (`fx -c`, `fx -r`, the picker, after a
@@ -3349,7 +3356,7 @@ about 280 ms of CPU at 60,000 sessions and 1 s at 200,000):
   order, and `Catalog.tla` lets a
   rebuild write any order. `fx -c`, `--resume last`, `fx sessions`, and
   the picker still read the whole index as D107 says. **Why:** the check
-  runs at every launch, and R2.2 does not let its cost grow with saved
+  runs at every launch, and RULES P1 does not let its cost grow with saved
   sessions. **Alternative:** run the whole `resolve` off the UI thread,
   which keeps the input free but still costs every launch that CPU; a
   separate file of recent sessions that each index write keeps, which a
@@ -3414,6 +3421,25 @@ about 280 ms of CPU at 60,000 sessions and 1 s at 200,000):
   the summary replaced, so it must not follow the summary; before this, the
   flag lived in memory only and every resume (each `fx ask` turn) summarized
   the kept turns again.
+
+- **D126 Decision:** `set usage` no longer triggers its own `fsync` while a
+  turn is open (`open_turn != null` after `writeBodies` folds the batch). It
+  still syncs when no turn is open (between-turn usage confirmations and
+  stopped manual compactions), and three paths that previously relied on it
+  are synced directly: (1) `compacted` is added to `needsSync`; (2) CLI and
+  ACP subagents wire `sync_session_log` to `child.syncWritten()` so pre-request
+  and pre-tool syncs flush the child log too; (3) `markClosing` (when a turn is
+  open) and `recordUsage`/`recordTotals` (when `closing` or
+  `close_latch.marksBegan()`) call a best-effort `syncWritten()` because
+  shutdown exits via `_exit` without calling `close()`. **Why:** the
+  usage-recovery marker that originally required syncing every `set usage` was
+  removed in D85; in-turn `set usage` is written in one positional `write()`,
+  so `SIGKILL` keeps it, and the next turn durability point (next request,
+  tool batch, compaction, turn end, closing mark, or close) makes it durable
+  for power loss. **Tradeoff:** an abrupt power cut or OS crash mid-turn can
+  drop unsynced in-turn `set usage` lines; `SessionUsage.tla` documents that
+  its `Crash` action models `SIGKILL`, not power loss, and keeps `MaxOpen = 16`
+  for compatibility with released versions.
 
 ## Design Risks And Failure Behavior
 

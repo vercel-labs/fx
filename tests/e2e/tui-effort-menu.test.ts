@@ -730,7 +730,7 @@ async function sendAndSettle(current: Shell, prompt: string, sent: () => number)
 // The person's own choice in a session wins over a launch flag, also one
 // still waiting for its catalog: after `/provider remote`, no late catalog
 // moves the session back to the launch's provider, so no later run sends
-// the conversation there (R4.7).
+// the conversation there (RULES H7).
 test.skipIf(!tmuxAvailable())("a /provider switch before the catalog answers keeps the session on the provider the person chose", async () => {
   const remote = configuredProvider();
   try {
@@ -2457,4 +2457,188 @@ test.skipIf(!tmuxAvailable())("/help and /settings ignore Shift+Enter and Alt+En
   expect(trace).toContain("open_model_catalog ignored reason=help_menu_active");
   expect(trace).toContain("open_model_catalog ignored reason=settings_menu_active");
   expect(trace).toContain("tab ignored reason=effort_menu_active");
+}, TIMEOUT);
+
+const CACHE_RESET_HINT = "(may reset prompt cache)";
+
+function effortConfirmationLines(scrollback: string, level: string, model: string): string[] {
+  const prefix = `Reasoning effort set to ${level} for ${model}`;
+  return scrollback.split("\n").map((line) => line.trimEnd()).filter((line) => line.includes(prefix));
+}
+
+function hasAppendedCacheResetHint(line: string, level: string, model: string): boolean {
+  const escapedModel = model.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`Reasoning effort set to ${level} for ${escapedModel}\\.?\\s+\\(may reset prompt cache\\)`).test(line);
+}
+
+test.skipIf(!tmuxAvailable())("/effort appends a cache-reset hint after a completed turn on a model without effort updates, omitting it on same-level changes and keeping Ctrl+T off-transcript", async () => {
+  const sonnet = "anthropic/claude-sonnet-4.5";
+  const current = await launch({
+    model: sonnet,
+    catalog: [{ ...catalog[0]!, id: sonnet }, catalog[1]!],
+    width: 200,
+    height: 30,
+  });
+  const { session, gateway } = current;
+
+  await session.sendText("/effort low");
+  await session.waitForPane((pane) => pane.includes(`Reasoning effort set to low for ${sonnet}`) && /^┃ *$/m.test(pane), 5_000);
+  await session.sendText("first question");
+  await session.waitForReplyAndTurnEnd("ANSWER", 10_000);
+  await session.waitForComposer(10_000);
+
+  // Command change to a different effective level.
+  await session.sendText("/effort high");
+  await session.waitForPane((pane) => pane.includes(`Reasoning effort set to high for ${sonnet}`) && /^┃ *$/m.test(pane), 5_000);
+  expect(savedEffort(current)).toBe("high");
+
+  // Menu picker change to a different effective level.
+  await session.sendText("/effort");
+  await waitForEffortMenu(current, "high     current");
+  await session.sendLiteral("x");
+  await session.waitForPane((pane) => pane.includes("Effort 1") && /^┃ x$/m.test(pane), 5_000);
+  await session.sendKeys("Enter");
+  await session.waitForPane((pane) => pane.includes(`Reasoning effort set to xhigh for ${sonnet}`) && /^┃ *$/m.test(pane), 5_000);
+  expect(savedEffort(current)).toBe("xhigh");
+
+  // Running column picker change to a different effective level.
+  const statusLine = (pane: string) =>
+    pane.split("\n").map((line) => line.trimEnd()).findLast((line) => line.startsWith("auto · ")) ?? "";
+  await session.sendLiteral("/eff");
+  await session.sendKeys("Tab");
+  await session.waitForPane((pane) => /^┃ \/effort$/m.test(pane) && /^\s+default\s*$/m.test(pane), 5_000);
+  for (let step = 0; step < LEVELS.length; step++) {
+    const before = statusLine(await session.capturePane());
+    if (before === "auto · sonnet 4.5 · medium") break;
+    await session.sendKeys("Down");
+    await session.waitForPane((pane) => statusLine(pane) !== before, 5_000);
+  }
+  await session.waitForPane((pane) => statusLine(pane) === "auto · sonnet 4.5 · medium", 5_000);
+  await session.sendKeys("Enter");
+  await session.waitForPane((pane) => pane.includes(`Reasoning effort set to medium for ${sonnet}`) && /^┃ *$/m.test(pane), 5_000);
+  expect(savedEffort(current)).toBe("medium");
+
+  // Same-level command must omit the cache-reset hint while keeping the confirmation text.
+  await session.sendText("/effort medium");
+  await session.waitForPane(
+    (pane) => count(pane, `Reasoning effort set to medium for ${sonnet}`) === 2 && /^┃ *$/m.test(pane),
+    5_000,
+  );
+  expect(savedEffort(current)).toBe("medium");
+
+  // Ctrl+T stays off-transcript and writes neither a confirmation nor the hint.
+  const beforeCtrlT = await session.captureFullScrollback();
+  await session.sendKeys("C-t");
+  await session.waitForPane((pane) => statusLine(pane) === "auto · sonnet 4.5 · high" && savedEffort(current) === "high", 5_000);
+  const afterCtrlT = await session.captureFullScrollback();
+
+  expect(gateway.requests).toHaveLength(1);
+  expect((JSON.parse(gateway.requests[0]!.body) as { reasoning?: string }).reasoning).toBe("low");
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+  await quit(current);
+
+  const reasoningLines = (text: string) =>
+    text.split("\n").map((line) => line.trimEnd()).filter((line) => line.includes("Reasoning effort") || line.includes(CACHE_RESET_HINT));
+  expect(reasoningLines(afterCtrlT)).toEqual(reasoningLines(beforeCtrlT));
+
+  const lowLines = effortConfirmationLines(afterCtrlT, "low", sonnet);
+  const highLines = effortConfirmationLines(afterCtrlT, "high", sonnet);
+  const xhighLines = effortConfirmationLines(afterCtrlT, "xhigh", sonnet);
+  const mediumLines = effortConfirmationLines(afterCtrlT, "medium", sonnet);
+  expect(lowLines).toHaveLength(1);
+  expect(highLines).toHaveLength(1);
+  expect(xhighLines).toHaveLength(1);
+  expect(mediumLines).toHaveLength(2);
+
+  expect(lowLines[0]).not.toContain(CACHE_RESET_HINT);
+  expect(mediumLines[1]).not.toContain(CACHE_RESET_HINT);
+
+  expect(
+    {
+      command: hasAppendedCacheResetHint(highLines[0]!, "high", sonnet),
+      menu: hasAppendedCacheResetHint(xhighLines[0]!, "xhigh", sonnet),
+      column: hasAppendedCacheResetHint(mediumLines[0]!, "medium", sonnet),
+    },
+    `expected "${CACHE_RESET_HINT}" appended on each post-turn /effort change:\n` +
+      `  command: ${highLines[0]}\n  menu:    ${xhighLines[0]}\n  column:  ${mediumLines[0]}`,
+  ).toEqual({ command: true, menu: true, column: true });
+}, TIMEOUT);
+
+test.skipIf(!tmuxAvailable())("/effort omits the cache-reset hint on an empty session and on a GPT-6 model with effort updates", async () => {
+  const sonnet = "anthropic/claude-sonnet-4.5";
+  const empty = await launch({
+    model: sonnet,
+    catalog: [{ ...catalog[0]!, id: sonnet }, catalog[1]!],
+    width: 200,
+    height: 30,
+  });
+  await empty.session.sendText("/effort low");
+  await empty.session.waitForPane((pane) => pane.includes(`Reasoning effort set to low for ${sonnet}`) && /^┃ *$/m.test(pane), 5_000);
+  await empty.session.sendText("/effort high");
+  await empty.session.waitForPane((pane) => pane.includes(`Reasoning effort set to high for ${sonnet}`) && /^┃ *$/m.test(pane), 5_000);
+  await empty.session.sendText("/effort");
+  await waitForEffortMenu(empty, "high     current");
+  await empty.session.sendLiteral("m");
+  await empty.session.waitForPane((pane) => pane.includes("Effort 1") && /^┃ m$/m.test(pane), 5_000);
+  await empty.session.sendKeys("Enter");
+  await empty.session.waitForPane((pane) => pane.includes(`Reasoning effort set to medium for ${sonnet}`) && /^┃ *$/m.test(pane), 5_000);
+  expect(empty.gateway.requests).toHaveLength(0);
+  expect(savedEffort(empty)).toBe("medium");
+  const emptyScrollback = await empty.session.captureFullScrollback();
+  expect(readFileSync(empty.stderrPath, "utf8")).toBe("");
+  await quit(empty);
+
+  for (const level of ["low", "high", "medium"]) {
+    const lines = effortConfirmationLines(emptyScrollback, level, sonnet);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).not.toContain(CACHE_RESET_HINT);
+  }
+  expect(emptyScrollback).not.toContain(CACHE_RESET_HINT);
+
+  const gpt6 = "openai/gpt-6.1-sol";
+  const updating = await launch({
+    model: gpt6,
+    catalog: [{ ...catalog[0]!, id: gpt6 }, catalog[1]!],
+    width: 200,
+    height: 30,
+    respond: (body) => fakeGatewayFinalText(body.includes("second question") ? "ANSWER-2" : "ANSWER-1"),
+  });
+  await updating.session.sendText("/effort low");
+  await updating.session.waitForPane((pane) => pane.includes(`Reasoning effort set to low for ${gpt6}`) && /^┃ *$/m.test(pane), 5_000);
+  await updating.session.sendText("first question");
+  await updating.session.waitForReplyAndTurnEnd("ANSWER-1", 10_000);
+  await updating.session.waitForComposer(10_000);
+
+  await updating.session.sendText("/effort high");
+  await updating.session.waitForPane((pane) => pane.includes(`Reasoning effort set to high for ${gpt6}`) && /^┃ *$/m.test(pane), 5_000);
+  await updating.session.sendText("/effort");
+  await waitForEffortMenu(updating, "high     current");
+  await updating.session.sendLiteral("m");
+  await updating.session.waitForPane((pane) => pane.includes("Effort 1") && /^┃ m$/m.test(pane), 5_000);
+  await updating.session.sendKeys("Enter");
+  await updating.session.waitForPane((pane) => pane.includes(`Reasoning effort set to medium for ${gpt6}`) && /^┃ *$/m.test(pane), 5_000);
+
+  await updating.session.sendText("second question");
+  await updating.session.waitForReplyAndTurnEnd("ANSWER-2", 10_000);
+  await updating.session.waitForComposer(10_000);
+  const updatingScrollback = await updating.session.captureFullScrollback();
+  expect(readFileSync(updating.stderrPath, "utf8")).toBe("");
+  await quit(updating);
+
+  const req = (prompt: string) => updating.gateway.requests
+    .filter((request) => request.body.includes(prompt))
+    .map((request) => JSON.parse(request.body) as { prompt: unknown[]; reasoning?: string })[0]!;
+  expect(req("first question").reasoning).toBe("low");
+  expect(req("second question").reasoning).toBe("low");
+  expect(req("second question").prompt).toContainEqual({
+    role: "system",
+    content: "",
+    providerOptions: { openai: { reasoningEffortUpdate: "medium" } },
+  });
+  for (const level of ["low", "high", "medium"]) {
+    const lines = effortConfirmationLines(updatingScrollback, level, gpt6);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).not.toContain(CACHE_RESET_HINT);
+  }
+  expect(updatingScrollback).not.toContain(CACHE_RESET_HINT);
 }, TIMEOUT);

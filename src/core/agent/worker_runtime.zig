@@ -330,10 +330,10 @@ pub const PromptDelivery = union(enum) {
 };
 
 /// Maximum trailing `.continuation` prompts absorbed into a starting turn
-/// (`RULES.md` R3.7).
+/// (`RULES.md` D8).
 pub const max_absorbed_continuations: usize = 32;
 /// Maximum combined prompt bytes of trailing `.continuation` prompts absorbed
-/// into a starting turn (`RULES.md` R3.7).
+/// into a starting turn (`RULES.md` D8).
 pub const max_absorbed_bytes: usize = 256 * 1024;
 
 pub const SteeringBoundaryKind = enum {
@@ -948,6 +948,9 @@ pub const WorkerEvent = union(enum) {
     model_call: *const types.ModelCallRecord,
     route_recovery_status: *const types.RouteRecoveryStatus,
     clear_route_recovery_status,
+    /// Terminal HTTP failure for a hosted subagent turn without a slot `turn`
+    /// pointer (user- or child-initiated), delivered FIFO before `turn_finished`.
+    child_failure: *const types.ModelFailureDiagnostic,
     /// The gateway provider that served a request in this turn (display-only,
     /// last value wins). Owned by the event; the consumer frees it.
     provider_resolved: []u8,
@@ -2497,7 +2500,7 @@ pub const WorkerRuntime = struct {
     /// combined prompt bytes fit within `max_bytes` into `out_alloc` as
     /// `SteeringMessage` items. Pops them into `popped_out[0..messages.len]`
     /// only after every copy succeeds so allocation failure leaves the queue
-    /// untouched (`RULES.md` R3.8). The caller owns each popped prompt
+    /// untouched (`RULES.md` D9). The caller owns each popped prompt
     /// (`freeQueuedPrompt(prompt_alloc, ...)`) and the returned slice
     /// (`freeSteeringMessages(out_alloc, ...)`).
     pub fn takeMatchingContinuations(
@@ -2963,7 +2966,7 @@ pub const WorkerRuntime = struct {
 
         // A prompt that comes with its id was recorded before it reached the worker, such as one the submit gate
         // held (`acceptUserInput`), so its one record goes on with it, and a refusal leaves it to its caller.
-        // Recorded outside worker_mutex because the host writes to storage and must not stall UI snapshots (R2.1).
+        // Recorded outside worker_mutex because the host writes to storage and must not stall UI snapshots (RULES H3).
         var recorded_here: ?u64 = null;
         if (queued.input_id == null and
             queued.author == .user and
@@ -3085,7 +3088,7 @@ pub const WorkerRuntime = struct {
 
     /// Records a prompt the person typed that waits before this worker, such as one the submit gate holds while a
     /// hook check runs, through the same writer as the worker's own admission, so a crash during the wait keeps
-    /// it (R3.4). The caller keeps the id with the prompt, hands it on in `QueuedPrompt.input_id` so the prompt
+    /// it (RULES H1). The caller keeps the id with the prompt, hands it on in `QueuedPrompt.input_id` so the prompt
     /// gets no second record, and withdraws it if the prompt leaves first (`withdrawAcceptedInput`).
     pub fn acceptUserInput(self: *WorkerRuntime, turn_id: u64, text: []const u8, images: []const types.ImageAttachment) ?u64 {
         if (comptime !runtime_profile.host.durable_sessions) return null;
@@ -3375,7 +3378,7 @@ pub const WorkerRuntime = struct {
 
     /// Whether turn `turn_id`'s model request may go on to open its connection, asked once as the provider
     /// admits it. False once the exit closed the queue and counted steering that no request carried: the
-    /// request would carry it, so it must not leave, and no counted prompt reaches the model (R3.8). It clears
+    /// request would carry it, so it must not leave, and no counted prompt reaches the model (RULES D9). It clears
     /// nothing: a cancel before the first byte leaves the steering unsent (`deliverModelRequest`).
     pub fn admitModelRequest(self: *WorkerRuntime, turn_id: u64) bool {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
@@ -3400,7 +3403,7 @@ pub const WorkerRuntime = struct {
 
     /// Takes, for a session switch, the steering the session it leaves still owes, and clears it here: every
     /// request after the switch carries the next session's history, which holds none of it, so no count of it
-    /// may stay for those requests to drop or the exit to name in the wrong session (R3.8). Call it once the
+    /// may stay for those requests to drop or the exit to name in the wrong session (RULES D9). Call it once the
     /// worker is idle, when no request of the session it leaves can still leave.
     pub fn takeStrandedSteering(self: *WorkerRuntime) StrandedSteering {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
@@ -3429,7 +3432,7 @@ pub const WorkerRuntime = struct {
 
     /// The client judged that turn `turn_id`'s latest attempt never reached the provider, as on a pooled
     /// connection the server had closed, and sends the request again. The steering that attempt took at its
-    /// first byte is unsent again: the resend's own first byte drops it, or the exit counts it (R3.8).
+    /// first byte is unsent again: the resend's own first byte drops it, or the exit counts it (RULES D9).
     pub fn withdrawModelRequest(self: *WorkerRuntime, turn_id: u64) void {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
@@ -4298,7 +4301,7 @@ pub const WorkerRuntime = struct {
     /// (`tests/tla/turn_cancel/TurnCancel.tla` StopReachesItsTurn) so none
     /// passes it. When `bounded` is true (mail deliveries and headless turns),
     /// also stops at `max_absorbed_continuations` or `max_absorbed_bytes`
-    /// (`RULES.md` R3.7); interactive user continuations (`mail == .none`) are
+    /// (`RULES.md` D8); interactive user continuations (`mail == .none`) are
     /// already bounded by `submission_state.held_prompt_cap` (64). Matching
     /// `lead_author` stops at `prompt.author != lead_author` because
     /// `session_adapter.zig` `takenReportData` omits `author == .child` on
@@ -4529,7 +4532,11 @@ pub const WorkerRuntime = struct {
         switch (event) {
             .turn_phase_update => |update| if (update.turn_id == self.active_turn_id) {
                 switch (update.phase) {
-                    .running => self.tool_phase_step_id = update.step_id,
+                    .running => if (update.blocks_steering) {
+                        self.tool_phase_step_id = update.step_id;
+                    } else if (self.tool_phase_step_id != update.step_id) {
+                        self.endToolPhaseLocked();
+                    },
                     .waiting_for_subagent => {},
                     // Working comes before the model does anything, or once
                     // no tool call of the step runs here, whatever the step.
@@ -4661,7 +4668,7 @@ pub const WorkerRuntime = struct {
 
     /// As `snapshotState`, but never waits: null when another thread holds the
     /// worker lock, so a crash report can say so instead of blocking (`RULES.md`
-    /// R2.3).
+    /// D10).
     pub fn trySnapshotState(
         self: *WorkerRuntime,
         alloc: std.mem.Allocator,
@@ -4816,7 +4823,7 @@ pub const WorkerRuntime = struct {
     /// (`countPendingUserPrompts`) and the steering a turn took but no model request carried (`steering_unsent`),
     /// also when a cancel already ended that turn, taken in the same step that closes the queue: from here no
     /// queued prompt starts or joins the running turn, and no request with that steering leaves
-    /// (`admitModelRequest`), so none counted is sent after (R3.8). Apart from them it counts the steering a request
+    /// (`admitModelRequest`), so none counted is sent after (RULES D9). Apart from them it counts the steering a request
     /// carried with no response byte back (`steering_in_flight`, `steering_unconfirmed`), which the caller names as
     /// steering that may not have reached the model.
     pub fn closeQueueForExit(self: *WorkerRuntime) ExitQueueCount {
@@ -6150,7 +6157,7 @@ pub const WorkerRuntime = struct {
     }
 
     /// As `snapshotPendingQuestionBatch`, but never waits: `error.WorkerBusy`
-    /// when another thread holds the worker lock (`RULES.md` R2.3). A busy lock
+    /// when another thread holds the worker lock (`RULES.md` D10). A busy lock
     /// is an error here, not null, because null already means "no batch".
     pub fn trySnapshotPendingQuestionBatch(self: *WorkerRuntime, alloc: std.mem.Allocator) !?PendingQuestionBatchSnapshot {
         if (!self.worker_mutex.tryLock()) return error.WorkerBusy;
@@ -6343,7 +6350,7 @@ fn queueTestPrompt(alloc: std.mem.Allocator, runtime: *WorkerRuntime, turn_id: u
     };
 }
 
-test "a stop of a turn that has not begun stops that turn from its start, however it begins, and no other turn (R2.4, D108)" {
+test "a stop of a turn that has not begun stops that turn from its start, however it begins, and no other turn (RULES D6; D108)" {
     const alloc = std.testing.allocator;
     var runtime = WorkerRuntime{};
     defer runtime.deinit(alloc);
@@ -6382,7 +6389,7 @@ test "a stop of a turn that has not begun stops that turn from its start, howeve
     runtime.finishProcessing();
 }
 
-test "a stop of a running turn cancels it and keeps its cancel in the same locked step, and reaches no later turn (R2.4, D108)" {
+test "a stop of a running turn cancels it and keeps its cancel in the same locked step, and reaches no later turn (RULES D6; D108)" {
     // `tests/tla/subagent/TurnStop.tla` StopOnlyItsTurn: a stop that only read
     // that its turn ran, and cancelled after the lock, cancelled the turn that
     // ran by then.
@@ -6402,7 +6409,7 @@ test "a stop of a running turn cancels it and keeps its cancel in the same locke
     runtime.finishProcessing();
 }
 
-test "a ninth stop before its take never drops a stop that a take still reads (R2.4, D108)" {
+test "a ninth stop before its take never drops a stop that a take still reads (RULES D6; D108)" {
     // `tests/tla/turn_cancel/TurnCancel.tla` StopReachesItsTurn: a ninth
     // stop drops no older stop, so no turn begins as if never stopped.
     const alloc = std.testing.allocator;
@@ -6423,7 +6430,7 @@ test "a ninth stop before its take never drops a stop that a take still reads (R
     try std.testing.expectEqual(@as(usize, 0), runtime.stopped_turns.items.len);
 }
 
-test "an approval wait's cancel names the turn that waits, and reaches nothing once the request was answered (R2.4, D108)" {
+test "an approval wait's cancel names the turn that waits, and reaches nothing once the request was answered (RULES D6; D108)" {
     const alloc = std.testing.allocator;
     var runtime = WorkerRuntime{};
     defer runtime.deinit(alloc);
@@ -8736,6 +8743,7 @@ pub fn dupeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) !WorkerEven
         .model_call => |record| .{ .model_call = try boxOrFree(alloc, try types.dupeModelCallRecord(alloc, record.*), types.freeModelCallRecordStrings) },
         .route_recovery_status => |status| .{ .route_recovery_status = try boxOrFree(alloc, status.*, freeNothing(types.RouteRecoveryStatus)) },
         .clear_route_recovery_status => .clear_route_recovery_status,
+        .child_failure => |diagnostic| .{ .child_failure = try boxOrFree(alloc, diagnostic.*, freeNothing(types.ModelFailureDiagnostic)) },
         .provider_resolved => |slug| .{ .provider_resolved = try alloc.dupe(u8, slug) },
         .api_status_text => |text| .{ .api_status_text = try alloc.dupe(u8, text) },
         .credential_refreshed => |credential| .{
@@ -8811,6 +8819,7 @@ pub fn freeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) void {
         .model_call => |record| freeBox(alloc, record, types.freeModelCallRecordStrings),
         .route_recovery_status => |status| alloc.destroy(status),
         .clear_route_recovery_status => {},
+        .child_failure => |diagnostic| alloc.destroy(diagnostic),
         .provider_resolved => |slug| alloc.free(slug),
         .api_status_text => |text| alloc.free(text),
         .credential_refreshed => |credential| freeBox(alloc, credential, freeCredential),
@@ -8862,6 +8871,7 @@ pub fn dupeToolLifecycleEvent(
                 .arguments_json = arguments_json,
                 .mcp_tool = try dupeMcpToolName(alloc, started.mcp_tool),
                 .provider_executed = started.provider_executed,
+                .blocks_steering = started.blocks_steering,
                 .step_order = started.step_order,
                 .cancelled_summary = cancelled_summary,
                 .target = target,
@@ -10610,6 +10620,26 @@ test "a phase that ends the tools phase leaves mail and a step's own text after 
     try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 41, .step_id = 8, .phase = .working } });
     try std.testing.expectEqual(@as(?u64, null), runtime.tool_phase_step_id);
     try std.testing.expect(!runtime.isCancelRequested());
+}
+
+test "non-blocking running phase leaves steering open, keeps same-step lock, and clears prior step lock" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    runtime.worker_processing = true;
+    runtime.active_turn_id = 41;
+
+    try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 41, .step_id = 1, .phase = .running, .blocks_steering = false } });
+    try std.testing.expectEqual(@as(?u64, null), runtime.tool_phase_step_id);
+
+    try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 41, .step_id = 1, .phase = .running, .blocks_steering = true } });
+    try std.testing.expectEqual(@as(?u64, 1), runtime.tool_phase_step_id);
+
+    try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 41, .step_id = 1, .phase = .running, .blocks_steering = false } });
+    try std.testing.expectEqual(@as(?u64, 1), runtime.tool_phase_step_id);
+
+    try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 41, .step_id = 2, .phase = .running, .blocks_steering = false } });
+    try std.testing.expectEqual(@as(?u64, null), runtime.tool_phase_step_id);
 }
 
 test "subagent wait phase preserves steering control and existing tool boundaries" {
@@ -13534,6 +13564,9 @@ test "clear queued prompts preserves events and discard frees event payloads" {
     } }));
     freeWorkerEvent(alloc, .{ .route_recovery_status = try box(alloc, types.RouteRecoveryStatus{ .kind = .waiting, .attempt = 1 }) });
     freeWorkerEvent(alloc, .clear_route_recovery_status);
+    const child_fail = try dupeWorkerEvent(alloc, .{ .child_failure = &types.ModelFailureDiagnostic.init("HTTP 401") });
+    try std.testing.expectEqualStrings("HTTP 401", child_fail.child_failure.view());
+    freeWorkerEvent(alloc, child_fail);
     freeWorkerEvent(alloc, .{ .command_output = .{ .stream = .stdout, .text = try alloc.dupe(u8, "out") } });
     freeWorkerEvent(alloc, .{ .command_output_complete = null });
     freeWorkerEvent(alloc, .{ .command_output_complete = .{ .turn_id = 1, .call_id = try alloc.dupe(u8, "1") } });

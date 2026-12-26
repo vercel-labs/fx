@@ -1,4 +1,4 @@
-//! Parsing of the Vercel answers the built-in runner reads (spec R1.8): the one
+//! Parsing of the Vercel answers the built-in runner reads (spec RULES A4): the one
 //! place that turns outside JSON into a value, checks its shape, and bounds its
 //! text. The files of this folder import it; code outside this folder does not.
 
@@ -21,7 +21,7 @@ pub fn Parse(comptime T: type) type {
 /// Runs `parse` with a scratch arena that is wiped before it gives its blocks back, then copies
 /// its result onto `arena`. A decoded reply can hold the sent token that its bytes only quote
 /// escaped, such as in a field fx skips or one that fails its check, and the caller's arena gives
-/// its blocks back as they are (R4.8). Only a result that passed every check is copied, so a
+/// its blocks back as they are (RULES S3). Only a result that passed every check is copied, so a
 /// refused reply leaves nothing on `arena`. The result holds nothing of the scratch arena.
 pub fn parseWiped(comptime T: type, arena: Allocator, bytes: []const u8, comptime parse: Parse(T)) ParseError!T {
     var wiping: secret.Wiping = .init(arena);
@@ -84,7 +84,7 @@ pub fn requiredText(arena: Allocator, value: ?std.json.Value, max: usize) ParseE
 
 /// The first field that made a reply unreadable, and what was wrong with it (N1). `field` is a path
 /// in the reply, such as `session.startedAt`: fixed text in our code, never a value from the reply
-/// (R4.8). A parser records its problem here before it returns BadReply.
+/// (RULES S3). A parser records its problem here before it returns BadReply.
 pub const Problem = struct {
     field: []const u8 = "",
     reason: Reason = .shape,

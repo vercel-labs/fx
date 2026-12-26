@@ -105,7 +105,13 @@ async function runScenario(name) {
   const automatic = name === "auto-cancel-headers";
   const seedTurns = automatic ? 1 : 3;
   const seedRule = "Always keep the history markers.";
-  const seedReply = (turn) => `${turn === 1 ? head : `HOST_HISTORY_MIDDLE_${turn}`}\n${"history alpha beta gamma delta sample line\n".repeat(automatic ? 18_000 : 1_800)}HOST_SEED_DONE_${turn}${turn === seedTurns ? `\n${tail}` : ""}`;
+  const seedLine = "history alpha beta gamma delta sample line\n";
+  const seedLineCount = automatic ? 18_000 : 1_800;
+  const seedBody = (turn) => Array.from({ length: Math.ceil(seedLineCount / 5) }, (_, i) => {
+    const count = Math.min(5, seedLineCount - i * 5);
+    return `${seedLine.repeat(count)}${(turn * 10_000 + i).toString(36).padStart(6, "0")}\n`;
+  }).join("").slice(0, seedLine.length * seedLineCount - 1) + "\n";
+  const seedReply = (turn) => `${turn === 1 ? head : `HOST_HISTORY_MIDDLE_${turn}`}\n${seedBody(turn)}HOST_SEED_DONE_${turn}${turn === seedTurns ? `\n${tail}` : ""}`;
   const activity = /Compacting \d+% \((?:\d+h)?(?:\d+m)?\d+s\)/;
   const forbidden = /Compacting|compaction|Context compacted|No context to compact|HOST_INTERNAL_HANDOFF_268a/i;
   // Ctrl+O gives each compaction's model call its own line, as for every call;

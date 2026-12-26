@@ -33,18 +33,22 @@ from scripts.pgso.macos import (
 )
 from scripts.pgso.pipeline import (
     BENCHMARK_USE_FLAGS,
+    FX_AARCH64_CODEGEN_FLAGS,
     FX_CODEGEN_FLAGS,
     GENERATION_FLAGS,
     IR_OUTLINER_FLAGS,
     IR_OUTLINER_ROUNDS,
     OUTLINE_CLEANUP_FLAGS,
     PROFILE_PREPARATION_PASSES,
+    SPARSE_CLEANUP_FLAGS,
+    TEMPORAL_PROFILE_TRACE_RESERVOIR_FLAG,
     USE_FLAGS,
     ArtifactSpec,
     PipelinePaths,
     _outline_excluding_dropped_outputs,
     _outline_without_folded_constants,
     apply_profile,
+    build_control_and_bitcode,
     cleanup_outlined_ir_argv,
     candidate_object_argv,
     emit_bitcode,
@@ -637,22 +641,22 @@ print('{{}}')""",
         stdout_before: str = "",
         stderr_before: str = "",
     ) -> pathlib.Path:
-        """`zig build pgso-ir --verbose` installs an optimized, wrapped module
-        and prints `stdout_before` and `stderr_before`, then its compile; that
-        compile run again writes `rerun_output` to its `--verbose-llvm-bc`
-        path."""
+        """`zig build pgso-ir --verbose` checks the no-emit twin, writes its
+        cache manifest, and prints `stdout_before` and `stderr_before`, then
+        its compile; that compile run again writes `rerun_output` to its
+        `--verbose-llvm-bc` path."""
         return self.write_executable(
             "bitcode-zig",
             f"""import pathlib,sys
 with pathlib.Path({str(actions)!r}).open('a') as stream:
     stream.write('zig ' + ' '.join(sys.argv[1:]) + '\\n')
 if sys.argv[1] == 'build':
-    prefix = pathlib.Path(sys.argv[sys.argv.index('--prefix') + 1])
-    (prefix / 'pgso').mkdir(parents=True, exist_ok=True)
-    (prefix / 'pgso' / 'fx.bc').write_bytes(b'\\xde\\xc0\\x17\\x0boptimized')
+    cache = pathlib.Path(sys.argv[sys.argv.index('--cache-dir') + 1])
+    (cache / 'h').mkdir(parents=True, exist_ok=True)
+    (cache / 'h' / 'manifest').write_bytes(b'manifest-v1')
     sys.stdout.write({stdout_before!r})
     sys.stderr.write({stderr_before!r})
-    sys.stderr.write('info(verbose): ' + sys.argv[0] + ' build-exe -Osafe -Mroot=src/main.zig -femit-llvm-bc --name fx --listen=-\\n')
+    sys.stderr.write('info(verbose): ' + sys.argv[0] + ' build-exe -Osafe -Mroot=src/main.zig -fno-emit-bin --name fx --listen=-\\n')
 else:
     out = [a for a in sys.argv if a.startswith('--verbose-llvm-bc=')][0].split('=', 1)[1]
     pathlib.Path(out).write_bytes({rerun_output!r})""",
@@ -686,6 +690,54 @@ else:
         )
         self.assertFalse(self.paths.bitcode.with_name("fx.bc.staged").exists())
         emit_bitcode(toolchain, self.spec, self.paths, expected_sha256=digest)
+
+    def test_build_control_and_bitcode_emits_both_in_one_compile_pass(self) -> None:
+        actions = self.root / "combined-actions"
+        zig = self.write_executable(
+            "combined-zig",
+            f"""import pathlib, sys
+with pathlib.Path({str(actions)!r}).open('a') as stream:
+    stream.write('zig ' + ' '.join(sys.argv[1:]) + '\\n')
+if sys.argv[1] == 'build':
+    cache = pathlib.Path(sys.argv[sys.argv.index('--cache-dir') + 1])
+    (cache / 'h').mkdir(parents=True, exist_ok=True)
+    (cache / 'h' / 'manifest').write_bytes(b'hash-v1')
+    sys.stderr.write(
+        'info(verbose): ' + sys.argv[0]
+        + ' build-exe -Osafe -Mroot=src/main.zig -fno-emit-bin'
+        + ' --cache-dir ' + str(cache) + ' --name fx --listen=-\\n'
+    )
+else:
+    bin_out = [a for a in sys.argv if a.startswith('-femit-bin=')][0].split('=', 1)[1]
+    bc_out = [a for a in sys.argv if a.startswith('--verbose-llvm-bc=')][0].split('=', 1)[1]
+    pathlib.Path(bin_out).parent.mkdir(parents=True, exist_ok=True)
+    pathlib.Path(bin_out).write_bytes(b'control-bin')
+    pathlib.Path(bc_out).write_bytes(b'BC\\xc0\\xdeunoptimized')""",
+        )
+        toolchain = dataclasses.replace(
+            self.toolchain,
+            zig=zig,
+            ir_size=self.write_ir_size(actions),
+        )
+        self.spec.repo_root.mkdir(parents=True)
+
+        control, digest = build_control_and_bitcode(toolchain, self.spec, self.paths)
+
+        self.assertEqual(self.paths.control_binary, control)
+        self.assertEqual(b"control-bin", control.read_bytes())
+        self.assertEqual(b"BC\xc0\xdestaged", self.paths.bitcode.read_bytes())
+        self.assertEqual(sha256_file(self.paths.bitcode), digest)
+        lines = actions.read_text().splitlines()
+        self.assertEqual(3, len(lines))
+        self.assertTrue(lines[0].startswith("zig build pgso-ir "))
+        self.assertIn(f"-femit-bin={self.paths.control_binary}", lines[1])
+        self.assertIn(f"--verbose-llvm-bc={self.paths.bitcode}", lines[1])
+        self.assertIn(f"--cache-dir {self.paths.control_cache}", lines[1])
+        self.assertNotIn("-fno-emit-bin", lines[1])
+        # Second emit_bitcode reuses the cached unoptimized bitcode without running zig build-exe again.
+        self.assertEqual(digest, emit_bitcode(toolchain, self.spec, self.paths, expected_sha256=digest))
+        compiles = [line for line in actions.read_text().splitlines() if line.startswith("zig build-exe ")]
+        self.assertEqual(1, len(compiles))
 
     @staticmethod
     def interrupted_move(moved):
@@ -845,10 +897,13 @@ else:
 with pathlib.Path({str(actions)!r}).open('a') as stream:
     stream.write('zig ' + ' '.join(sys.argv[1:]) + '\\n')
 if sys.argv[1] == 'build':
+    cache = pathlib.Path(sys.argv[sys.argv.index('--cache-dir') + 1])
+    (cache / 'h').mkdir(parents=True, exist_ok=True)
+    (cache / 'h' / 'manifest').write_bytes(b'manifest-v1')
     prefix = pathlib.Path(sys.argv[sys.argv.index('--prefix') + 1])
     (prefix / 'pgso').mkdir(parents=True, exist_ok=True)
     (prefix / 'pgso' / 'fx.bc').write_bytes(b'BC\\xc0\\xdeoptimized')
-    sys.stderr.write('info(verbose): ' + sys.argv[0] + ' build-exe -femit-llvm-bc --listen=-\\n')""",
+    sys.stderr.write('info(verbose): ' + sys.argv[0] + ' build-exe -fno-emit-bin --listen=-\\n')""",
             ),
             ir_size=self.write_ir_size(actions),
         )
@@ -887,8 +942,8 @@ if sys.argv[1] == 'build':
 
     def write_unreproducible_zig(self, actions: pathlib.Path, *, new_result_each_build: bool = False) -> pathlib.Path:
         """Like Zig 0.17.1: the printed compile writes different bytes on every
-        run. `pgso-ir` installs the same optimized module each time, as on a
-        cache hit, unless `new_result_each_build` is set."""
+        run. `pgso-ir` keeps the same cache manifest each time, as on a cache
+        hit, unless `new_result_each_build` is set."""
         counter = self.root / "build-counter"
         return self.write_executable(
             "unreproducible-zig",
@@ -899,11 +954,11 @@ if sys.argv[1] == 'build':
     count = pathlib.Path({str(counter)!r})
     n = int(count.read_text()) + 1 if count.exists() else 1
     count.write_text(str(n))
-    prefix = pathlib.Path(sys.argv[sys.argv.index('--prefix') + 1])
-    (prefix / 'pgso').mkdir(parents=True, exist_ok=True)
+    cache = pathlib.Path(sys.argv[sys.argv.index('--cache-dir') + 1])
+    (cache / 'h').mkdir(parents=True, exist_ok=True)
     result = str(n) if {new_result_each_build!r} else 'cached'
-    (prefix / 'pgso' / 'fx.bc').write_bytes(b'\\xde\\xc0\\x17\\x0boptimized' + result.encode())
-    sys.stderr.write('info(verbose): ' + sys.argv[0] + ' build-exe -Mroot=src/main.zig -femit-llvm-bc --listen=-\\n')
+    (cache / 'h' / 'manifest').write_bytes(b'manifest-' + result.encode())
+    sys.stderr.write('info(verbose): ' + sys.argv[0] + ' build-exe -Mroot=src/main.zig -fno-emit-bin --listen=-\\n')
 else:
     out = [a for a in sys.argv if a.startswith('--verbose-llvm-bc=')][0].split('=', 1)[1]
     pathlib.Path(out).write_bytes(b'BC\\xc0\\xde' + os.urandom(16))""",
@@ -1139,7 +1194,7 @@ pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_bytes(b'bitcode')""",
         self.assertIn(f"overlay-constants {sparse} {overlaid}", lines[8])
         self.assertIn(f"zero-fill-globals {overlaid} {zero_filled}", lines[9])
         self.assertIn(f"compact-error-names {zero_filled} {compacted}", lines[10])
-        self.assertIn(f"-passes=globaldce,verify {compacted} -o {paths.profile_use_bitcode}", lines[11])
+        self.assertIn(f"-passes=globaldce {compacted} -o {paths.profile_use_bitcode}", lines[11])
 
     def test_profile_use_stops_when_the_outliner_folds_a_nested_constant(self) -> None:
         actions = self.root / "folded-actions"
@@ -1327,10 +1382,11 @@ print('{{}}')""",
         self.assertEqual(("-passes=iroutliner",), IR_OUTLINER_FLAGS)
         self.assertEqual(
             (
-                "-passes=internalize,globalopt,ipsccp,deadargelim,constmerge,globaldce,mergefunc,verify",
+                "-passes=internalize,globalopt,ipsccp,deadargelim,constmerge,globaldce,mergefunc",
             ),
             OUTLINE_CLEANUP_FLAGS,
         )
+        self.assertEqual(("-passes=globaldce",), SPARSE_CLEANUP_FLAGS)
         self.assertEqual(
             ("-internalize-public-api-list=main,_mh_execute_header,__pgso_inflate_once,__pgso_inflate_once_ro,__pgso_patch_ptrs",),
             macos.public_api_flags(self.toolchain, self.paths),
@@ -1427,7 +1483,7 @@ print('{{}}')""",
         self.assertEqual(
             (
                 str(self.toolchain.opt),
-                "-passes=internalize,globalopt,ipsccp,deadargelim,constmerge,globaldce,mergefunc,verify",
+                "-passes=internalize,globalopt,ipsccp,deadargelim,constmerge,globaldce,mergefunc",
                 "-internalize-public-api-list=main,_mh_execute_header,__pgso_inflate_once,__pgso_inflate_once_ro,__pgso_patch_ptrs",
                 str(self.paths.outlined_bitcode),
                 "-o",
@@ -1474,10 +1530,105 @@ print('{{}}')""",
             str(self.paths.global_cache),
             zig_build_env(self.paths)["ZIG_GLOBAL_CACHE_DIR"],
         )
+
+    def test_build_instrumented_splits_bitcode_and_compiles_shards_in_parallel(self) -> None:
+        from scripts.pgso.pipeline import build_instrumented
+
+        opt = self.write_executable(
+            "split-inst-opt",
+            """import pathlib, sys
+out = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])
+out.write_bytes(b'BC\\xc0\\xdeinst')""",
+        )
+        llvm_split = self.write_executable(
+            "split-inst-split",
+            """import pathlib, sys
+n = int([a for a in sys.argv if a.startswith('-j=')][0].split('=', 1)[1])
+prefix = sys.argv[sys.argv.index('-o') + 1]
+for i in range(n):
+    pathlib.Path(f'{prefix}{i}').write_bytes(f'shard-{i}'.encode())""",
+        )
+        llc = self.write_executable(
+            "split-inst-llc",
+            """import pathlib, sys
+out = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])
+out.write_bytes(b'obj:' + pathlib.Path(sys.argv[-3]).read_bytes())""",
+        )
+        linked_objects: list[tuple[pathlib.Path, ...]] = []
+
+        def fake_link(_tc, paths, _control, *, objects=None):
+            linked_objects.append(tuple(objects or ()))
+            paths.instrumented_binary.write_bytes(b"inst-bin")
+
+        platform = types.SimpleNamespace(link_instrumented=fake_link)
+        toolchain = dataclasses.replace(
+            self.toolchain,
+            opt=opt,
+            llc=llc,
+            llvm_split=llvm_split,
+            platform=platform,
+        )
+        self.paths.bitcode.write_bytes(b"BC\xc0\xdeseed")
+        raw = self.paths.raw_profiles / "help-1.profraw"
+        raw.write_bytes(b"raw")
+
+        with mock.patch("scripts.pgso.pipeline.collect_instrumented_profile", return_value=(raw,)):
+            generated = build_instrumented(toolchain, self.paths, {}, llc_shards=4)
+
+        self.assertEqual((raw,), generated)
+        self.assertEqual(1, len(linked_objects))
+        self.assertEqual(4, len(linked_objects[0]))
+        self.assertEqual(
+            [f"fx.{i}.o" for i in range(4)],
+            [obj.name for obj in linked_objects[0]],
+        )
+        self.assertTrue(all(obj.read_bytes() == f"obj:shard-{i}".encode() for i, obj in enumerate(linked_objects[0])))
         # NO_COLOR wins over CLICOLOR_FORCE, so the commands `emit_bitcode`
         # reads come without color.
         with mock.patch.dict(os.environ, {"CLICOLOR_FORCE": "1"}):
             self.assertEqual("1", zig_build_env(self.paths)["NO_COLOR"])
+
+    def test_pipeline_paths_can_share_external_zig_global_cache(self) -> None:
+        shared_global = self.root / "shared-global-cache"
+        bench_paths = PipelinePaths.create(
+            self.root / "bench-shared",
+            selector="file_index",
+            global_cache=shared_global,
+        )
+        self.assertEqual(shared_global.resolve(), bench_paths.global_cache)
+        self.assertTrue(bench_paths.global_cache.is_dir())
+        self.assertEqual(
+            str(shared_global.resolve()),
+            zig_build_env(bench_paths)["ZIG_GLOBAL_CACHE_DIR"],
+        )
+        reopened = PipelinePaths.open(
+            bench_paths.root,
+            selector="file_index",
+            global_cache=shared_global,
+        )
+        self.assertEqual(shared_global.resolve(), reopened.global_cache)
+
+    def test_pipeline_paths_bad_external_global_cache_leaves_output_retryable(self) -> None:
+        bad_cache = self.root / "not-a-directory"
+        bad_cache.write_text("file", encoding="utf-8")
+        good_cache = self.root / "good-global-cache"
+
+        # Case 1: output directory does not exist yet.
+        fresh_out = self.root / "retry-fresh"
+        with self.assertRaises(PgsoError):
+            PipelinePaths.create(fresh_out, selector="file_index", global_cache=bad_cache)
+        self.assertFalse(fresh_out.exists())
+        created = PipelinePaths.create(fresh_out, selector="file_index", global_cache=good_cache)
+        self.assertEqual(good_cache.resolve(), created.global_cache)
+
+        # Case 2: output directory already exists and is empty.
+        empty_out = self.root / "retry-empty"
+        empty_out.mkdir()
+        with self.assertRaises(PgsoError):
+            PipelinePaths.create(empty_out, selector="file_index", global_cache=bad_cache / "child")
+        self.assertEqual([], list(empty_out.iterdir()))
+        created_empty = PipelinePaths.create(empty_out, selector="file_index", global_cache=good_cache)
+        self.assertEqual(good_cache.resolve(), created_empty.global_cache)
 
     def test_benchmark_artifacts_use_their_existing_build_owners_and_names(self) -> None:
         cases = (
@@ -1556,6 +1707,7 @@ print('{{}}')""",
                 "-target",
                 "aarch64-macos",
                 "-O2",
+                "-fno-unwind-tables",
                 "-Wl,-dead_strip",
                 "-s",
                 str(self.paths.profile_use_object),
@@ -1565,10 +1717,80 @@ print('{{}}')""",
             ),
             candidate,
         )
-        for flag in FX_CODEGEN_FLAGS:
+        for flag in (*FX_CODEGEN_FLAGS, *FX_AARCH64_CODEGEN_FLAGS):
             self.assertIn(flag, candidate_object)
             self.assertNotIn(flag, benchmark_object)
             self.assertIn(flag, measured_benchmark_object)
+
+    def test_candidate_object_flags_are_target_specific(self) -> None:
+        from scripts.pgso import linux
+
+        self.assertEqual(("-aarch64-min-jump-table-entries=10",), FX_AARCH64_CODEGEN_FLAGS)
+        bench_paths = PipelinePaths.create(self.root / "target-bench", selector="file_index")
+        for target, plat in (("aarch64-macos", macos), ("aarch64-linux", linux.ARM64)):
+            with self.subTest(target=target):
+                tc = self.replace_toolchain(target=target, platform=plat)
+                self.assertIn("-aarch64-min-jump-table-entries=10", candidate_object_argv(tc, self.paths))
+                self.assertNotIn("-aarch64-min-jump-table-entries=10", candidate_object_argv(tc, bench_paths))
+                self.assertIn(
+                    "-aarch64-min-jump-table-entries=10",
+                    candidate_object_argv(tc, bench_paths, production_flags=True),
+                )
+
+        x86_tc = self.replace_toolchain(target="x86_64-linux", platform=linux.X86_64)
+        for argv in (
+            candidate_object_argv(x86_tc, self.paths),
+            candidate_object_argv(x86_tc, bench_paths),
+            candidate_object_argv(x86_tc, bench_paths, production_flags=True),
+        ):
+            self.assertNotIn("-aarch64-min-jump-table-entries=10", argv)
+
+    def test_emit_candidate_object_forwards_jump_table_flag_to_outliner_suffix_asm(self) -> None:
+        from scripts.pgso import linux
+        from scripts.pgso.pipeline import emit_candidate_object
+
+        for target, plat, triple in (
+            ("aarch64-macos", macos, "aarch64-apple-macosx15.0.0"),
+            ("aarch64-linux", linux.ARM64, "aarch64-unknown-linux-musl"),
+        ):
+            with self.subTest(target=target):
+                run_paths = PipelinePaths.create(self.root / f"osfx-jt-{target}")
+                run_paths.profile_use_bitcode.write_bytes(b"bc")
+                run_paths.profile_use_ir.write_text(f'target triple = "{triple}"\n', encoding="utf-8")
+                tc = self.replace_toolchain(
+                    target=target,
+                    platform=plat,
+                    llvm_mc=self.root / "fake-llvm-mc",
+                )
+                seen_asm_argv: list[tuple[str, ...]] = []
+                rewrite_calls: list[tuple[pathlib.Path, pathlib.Path]] = []
+
+                def fake_run(argv, **kwargs):
+                    out_path = pathlib.Path(argv[-1])
+                    if "-filetype=asm" in argv:
+                        seen_asm_argv.append(tuple(argv))
+                        out_path.write_text(".text\n", encoding="utf-8")
+                    else:
+                        out_path.write_bytes(b"obj")
+                    return types.SimpleNamespace(stdout="", stderr="")
+
+                def fake_rewrite(raw_asm, rewritten_asm, **kwargs):
+                    rewrite_calls.append((raw_asm, rewritten_asm))
+                    rewritten_asm.write_text(".text\n", encoding="utf-8")
+                    return {"rewritten_helpers": 1, "expected_cold_symbols": []}
+
+                with (
+                    mock.patch("scripts.pgso.pipeline.run_checked", side_effect=fake_run),
+                    mock.patch("scripts.pgso.outliner_suffix.rewrite_assembly", side_effect=fake_rewrite),
+                    mock.patch("scripts.pgso.outliner_suffix.verify_macho_cold_symbols"),
+                ):
+                    emit_candidate_object(tc, run_paths, enable_outliner_suffix=True)
+
+                self.assertEqual(1, len(seen_asm_argv))
+                self.assertIn("-filetype=asm", seen_asm_argv[0])
+                self.assertIn("-aarch64-min-jump-table-entries=10", seen_asm_argv[0])
+                self.assertEqual(1, len(rewrite_calls))
+                self.assertTrue(run_paths.profile_use_object.exists())
 
     def candidate_tools(self):
         actions = self.root / "candidate-actions.txt"
@@ -1676,12 +1898,13 @@ pathlib.Path(sys.argv[sys.argv.index('-map') + 1]).write_bytes({link_map!r}.enco
                 f"{self.paths.profile_use_ir}",
                 "artifact -filetype=obj -O=2 "
                 "-machine-outliner-reruns=1 -homogeneous-prolog-epilog "
+                "-aarch64-min-jump-table-entries=10 "
                 f"{self.paths.profile_use_bitcode} -o "
                 f"{self.paths.profile_use_object}",
                 "probe-stub cc -c -target aarch64-macos -O2 "
                 f"{self.paths.candidate / 'runtime-probe.c'} -o "
                 f"{self.paths.candidate / 'runtime-probe.o'}",
-                "probe cc -### -target aarch64-macos -O2 -Wl,-dead_strip -s "
+                "probe cc -### -target aarch64-macos -O2 -fno-unwind-tables -Wl,-dead_strip -s "
                 f"{self.paths.candidate / 'runtime-probe.o'} -o "
                 f"{self.paths.candidate_binary} -lc",
                 f"ar t {runtime}",
@@ -1961,7 +2184,7 @@ pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_bytes(b'artifact')""",
 
         for production_flags, use_flags, codegen_flags in (
             (False, BENCHMARK_USE_FLAGS, ()),
-            (True, USE_POST_PREP_FLAGS, FX_CODEGEN_FLAGS),
+            (True, USE_POST_PREP_FLAGS, (*FX_CODEGEN_FLAGS, *FX_AARCH64_CODEGEN_FLAGS)),
         ):
             with self.subTest(production_flags=production_flags):
                 actions = self.root / f"measured-actions-{production_flags}"
@@ -2113,6 +2336,9 @@ output.write_bytes(b'merged profile')""",
         self.assertEqual(2, count)
         self.assertEqual(b"merged profile", self.paths.merged_profile.read_bytes())
         self.assertFalse(any(raw.exists() for raw in raw_profiles))
+        merge_log = json.loads((self.paths.logs / "merge-clean.json").read_text())
+        self.assertIn("--num-threads=1", merge_log["argv"])
+        self.assertIn(TEMPORAL_PROFILE_TRACE_RESERVOIR_FLAG, merge_log["argv"])
 
     def test_startup_profile_keeps_the_raw_profiles_for_the_shared_merge(self) -> None:
         profdata = self.write_executable(
@@ -2226,7 +2452,7 @@ elif args[0] == 'order':
 elif '--text' in args:
     output.write_text({text_profile!r})
 else:
-    inputs = [pathlib.Path(arg) for arg in args if arg not in ('merge', '-o', str(output))]
+    inputs = [pathlib.Path(arg) for arg in args if arg not in ('merge', '-o', str(output)) and not arg.startswith('--')]
     output.write_bytes(b'merged:' + b'|'.join(path.read_bytes() for path in inputs))""",
         )
         opt = self.write_executable(
@@ -2286,6 +2512,10 @@ print('{{}}')""",
         self.assertEqual(sha256_file(self.paths.startup_exempt), evidence["startup_exempt_sha256"])
         probe = self.paths.candidate / f"{self.paths.binary_name}.startup-probe.bc"
         opt_lines = [line for line in actions.read_text().splitlines() if line.startswith("opt ")]
+        merge_lines = [line for line in actions.read_text().splitlines() if line.startswith("profdata merge ")]
+        self.assertEqual(3, len(merge_lines), merge_lines)
+        for merge_line in merge_lines:
+            self.assertIn(TEMPORAL_PROFILE_TRACE_RESERVOIR_FLAG, merge_line.split())
         self.assertEqual(2, len(opt_lines))
         self.assertIn(f"-passes={PROFILE_PREPARATION_PASSES}", opt_lines[0])
         opt_line = opt_lines[1]
@@ -2774,7 +3004,7 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
         )
 
         lines = actions.read_text().splitlines()
-        self.assertEqual(23, len(lines))
+        self.assertEqual(24, len(lines))
         self.assertIn(f"-passes={PROFILE_PREPARATION_PASSES}", lines[0])
         self.assertTrue(lines[1].startswith("opt "))
         self.assertEqual("nm", lines[2])
@@ -2805,7 +3035,7 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
         self.assertEqual(self.paths.profile_use_bitcode, result)
         self.assertEqual(b"bitcode", result.read_bytes())
         lines = actions.read_text().splitlines()
-        self.assertEqual(22, len(lines))
+        self.assertEqual(23, len(lines))
         self.assertIn(f"-passes={PROFILE_PREPARATION_PASSES}", lines[0])
         self.assertIn("-passes=default<O2>,mergefunc", lines[1])
         self.assertNotIn("iroutliner", lines[1])
@@ -2828,7 +3058,7 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
         rounds = json.loads((self.paths.logs / "outline-rounds-profile-use.json").read_text())
         self.assertEqual({"excluded": [], "rounds": [{"dropped_outputs": [], "excluded": [], "outlined_functions": 0, "round": 1}]}, rounds)
         self.assertIn(
-            "-passes=internalize,globalopt,ipsccp,deadargelim,constmerge,globaldce,mergefunc,verify",
+            "-passes=internalize,globalopt,ipsccp,deadargelim,constmerge,globaldce,mergefunc",
             lines[10],
         )
         self.assertIn(f"{outlined} -o {self.paths.profile_use_bitcode}", lines[10])
@@ -2842,10 +3072,12 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
         self.assertTrue(lines[17].startswith("merge-similar-cold --libllvm "))
         self.assertIn("compress-cold-rodata ", lines[18])
         self.assertIn("overlay-pointer-constants ", lines[19])
-        self.assertIn("-passes=globaldce,verify", lines[20])
-        self.assertTrue(lines[20].endswith(f"-o {self.paths.profile_use_bitcode}"))
-        self.assertEqual("nm", lines[21])
-        for suffix in (".sparse", ".overlaid", ".zero-filled", ".compacted", ".tail-merged", ".memops", ".merged-similar", ".cold-rodata", ".ptr-overlaid"):
+        self.assertIn("cold-frame-pointer ", lines[20])
+        self.assertIn("--mode non-leaf", lines[20])
+        self.assertIn("-passes=globaldce ", lines[21])
+        self.assertTrue(lines[21].endswith(f"-o {self.paths.profile_use_bitcode}"))
+        self.assertEqual("nm", lines[22])
+        for suffix in (".sparse", ".overlaid", ".zero-filled", ".compacted", ".tail-merged", ".memops", ".merged-similar", ".cold-rodata", ".ptr-overlaid", ".cold-fp"):
             self.assertFalse(
                 self.paths.profile_use_bitcode.with_name(
                     self.paths.profile_use_bitcode.name + suffix
@@ -2873,13 +3105,16 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
                     lines = actions.read_text().splitlines()
                     compress_idx = next(i for i, line in enumerate(lines) if "compress-cold-rodata " in line)
                     overlay_idx = next(i for i, line in enumerate(lines) if "overlay-pointer-constants " in line)
-                    verify_idx = next(i for i, line in enumerate(lines) if "-passes=globaldce,verify" in line)
+                    fp_idx = next(i for i, line in enumerate(lines) if "cold-frame-pointer " in line)
+                    verify_idx = next(i for i, line in enumerate(lines) if "-passes=globaldce " in line)
                     self.assertLess(compress_idx, overlay_idx, lines)
-                    self.assertLess(overlay_idx, verify_idx, lines)
+                    self.assertLess(overlay_idx, fp_idx, lines)
+                    self.assertLess(fp_idx, verify_idx, lines)
                     if target == "aarch64-linux":
                         sched_idx = next(i for i, line in enumerate(lines) if "cold-arm64-scheduling " in line)
                         self.assertLess(overlay_idx, sched_idx, lines)
-                    for suffix in (".cold-rodata", ".ptr-overlaid"):
+                        self.assertLess(sched_idx, fp_idx, lines)
+                    for suffix in (".cold-rodata", ".ptr-overlaid", ".cold-fp"):
                         self.assertFalse(
                             paths.profile_use_bitcode.with_name(
                                 paths.profile_use_bitcode.name + suffix
@@ -2945,6 +3180,41 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
                 self.assertFalse(
                     paths.profile_use_bitcode.with_name(
                         paths.profile_use_bitcode.name + ".cold-sched"
+                    ).exists()
+                )
+
+    def test_cold_frame_pointer_runs_on_all_targets_for_fx_and_unit_tests(self) -> None:
+        from scripts.pgso import linux
+        from scripts.pgso.pipeline import rewrite_sparse_constants
+
+        cases = (
+            ("x86_64-linux", linux.X86_64, "fx", True),
+            ("x86_64-linux", linux.X86_64, "unit_tests", True),
+            ("aarch64-linux", linux.ARM64, "fx", True),
+            ("aarch64-macos", macos, "fx", True),
+            ("aarch64-macos", macos, "unit_tests", True),
+            ("x86_64-linux", linux.X86_64, "ui_activity", False),
+        )
+        for target, plat, selector, expected in cases:
+            with self.subTest(target=target, selector=selector):
+                actions = self.root / f"fp-actions-{target}-{selector}"
+                paths = PipelinePaths.create(self.root / f"fp-{target}-{selector}", selector=selector)
+                paths.profile_use_bitcode.write_bytes(b"BC\xc0\xde" + b"bitcode")
+                toolchain = dataclasses.replace(
+                    self.profile_use_toolchain(actions),
+                    target=target,
+                    platform=plat,
+                )
+                rewrite_sparse_constants(toolchain, paths)
+                lines = actions.read_text().splitlines()
+                fp_lines = [line for line in lines if "cold-frame-pointer " in line]
+                self.assertEqual(1 if expected else 0, len(fp_lines), lines)
+                self.assertEqual(expected, (paths.logs / "cold-frame-pointer.json").is_file())
+                if expected:
+                    self.assertIn("--mode non-leaf", fp_lines[0])
+                self.assertFalse(
+                    paths.profile_use_bitcode.with_name(
+                        paths.profile_use_bitcode.name + ".cold-fp"
                     ).exists()
                 )
 
@@ -3140,14 +3410,21 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
 
         populated_checks_log = self.root / "populated-checks.txt"
         google_checks_log = self.root / "google-checks.txt"
+        error_checks_log = self.root / "error-checks.txt"
+        ask_checks_log = self.root / "ask-checks.txt"
+        session_fixture_args_log = self.root / "session-fixture-args.txt"
         fake_bin = self.root / "fake-instrumented-fx"
         fake_bin.write_text(
             "#!/usr/bin/env python3\n"
             "import json, os, pathlib, stat, sys\n"
             "pat = os.environ.get('LLVM_PROFILE_FILE', '')\n"
+            "rc = 0\n"
             "if 'status-google-populated-' in pat:\n"
             "    assert os.environ.get('FX_DISABLE_KEYCHAIN') == '1', os.environ\n"
             "    assert os.environ.get('FX_PROVIDER') == 'google', os.environ\n"
+            "    assert os.environ.get('HTTP_PROXY') == 'http://127.0.0.1:9', os.environ\n"
+            "    assert os.environ.get('HTTPS_PROXY') == 'http://127.0.0.1:9', os.environ\n"
+            "    assert os.environ.get('NO_PROXY') == '127.0.0.1,localhost', os.environ\n"
             "    fx_home = pathlib.Path(os.environ['FX_HOME'])\n"
             "    assert stat.S_IMODE(fx_home.stat().st_mode) == 0o700, oct(fx_home.stat().st_mode)\n"
             "    gpath = fx_home / 'google-auth.json'\n"
@@ -3159,7 +3436,27 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
             "    assert len(gdata['accounts'][sub]['dpop_private_key']) == 43, gdata\n"
             f"    with pathlib.Path({str(google_checks_log)!r}).open('a', encoding='utf-8') as f:\n"
             "        f.write(' '.join(sys.argv[1:]) + '\\n')\n"
+            "elif 'unknown-flag-' in pat:\n"
+            "    rc = 2\n"
+            f"    with pathlib.Path({str(error_checks_log)!r}).open('a', encoding='utf-8') as f:\n"
+            "        f.write(' '.join(sys.argv[1:]) + '\\n')\n"
+            "elif 'resume-missing-' in pat:\n"
+            "    rc = 1\n"
+            f"    with pathlib.Path({str(error_checks_log)!r}).open('a', encoding='utf-8') as f:\n"
+            "        f.write(' '.join(sys.argv[1:]) + '\\n')\n"
+            "elif 'ask-' in pat:\n"
+            "    assert os.environ.get('FX_GATEWAY_BASE_URL', '').startswith('http://127.0.0.1:'), os.environ\n"
+            "    assert os.environ.get('FX_GATEWAY_CHAT_URL', '').endswith('/v4/ai/language-model'), os.environ\n"
+            "    assert os.environ.get('AI_GATEWAY_API_KEY'), os.environ\n"
+            "    assert os.environ.get('HTTP_PROXY') == 'http://127.0.0.1:9', os.environ\n"
+            "    assert os.environ.get('HTTPS_PROXY') == 'http://127.0.0.1:9', os.environ\n"
+            "    assert os.environ.get('NO_PROXY') == '127.0.0.1,localhost', os.environ\n"
+            f"    with pathlib.Path({str(ask_checks_log)!r}).open('a', encoding='utf-8') as f:\n"
+            "        f.write(' '.join(sys.argv[1:]) + '\\n')\n"
             "elif '-populated-' in pat:\n"
+            "    assert os.environ.get('HTTP_PROXY') == 'http://127.0.0.1:9', os.environ\n"
+            "    assert os.environ.get('HTTPS_PROXY') == 'http://127.0.0.1:9', os.environ\n"
+            "    assert os.environ.get('NO_PROXY') == '127.0.0.1,localhost', os.environ\n"
             "    fx_home = pathlib.Path(os.environ['FX_HOME'])\n"
             "    assert (fx_home / 'sessions' / 'benchmark-session-00' / 'session.json').is_file(), fx_home\n"
             "    settings = json.loads((fx_home / 'settings.json').read_text(encoding='utf-8'))\n"
@@ -3168,12 +3465,14 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
             "    mcp = json.loads((fx_home / 'mcp.json').read_text(encoding='utf-8'))\n"
             "    assert 'sample-stdio' in mcp.get('mcpServers', {}), mcp\n"
             "    assert mcp['mcpServers'].get('sample-http', {}).get('type') == 'http', mcp\n"
-            "    assert (pathlib.Path.cwd() / '.fx.json').is_file(), pathlib.Path.cwd()\n"
+            "    project_cfg = json.loads((pathlib.Path.cwd() / '.fx.json').read_text(encoding='utf-8'))\n"
+            "    assert 'mcpServers' in project_cfg, project_cfg\n"
             f"    with pathlib.Path({str(populated_checks_log)!r}).open('a', encoding='utf-8') as f:\n"
             "        f.write(' '.join(sys.argv[1:]) + '\\n')\n"
             "if '%m-%p-%c.profraw' in pat:\n"
             "    out = pathlib.Path(pat.replace('%m', 'mod').replace('%p', str(os.getpid())).replace('%c', ''))\n"
-            "    out.write_bytes(b'raw')\n",
+            "    out.write_bytes(b'raw')\n"
+            "sys.exit(rc)\n",
             encoding="utf-8",
         )
         fake_bin.chmod(0o755)
@@ -3194,7 +3493,8 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
             "if 'tui-populated-mcp-' in pat:\n"
             "    assert '--isolated-home' not in sys.argv, sys.argv\n"
             "    cwd = pathlib.Path(sys.argv[sys.argv.index('--cwd') + 1])\n"
-            "    assert (cwd / '.fx.json').is_file(), cwd\n"
+            "    project_cfg = json.loads((cwd / '.fx.json').read_text(encoding='utf-8'))\n"
+            "    assert 'mcpServers' in project_cfg, project_cfg\n"
             "    fx_home = pathlib.Path(envs['FX_HOME'])\n"
             "    assert pathlib.Path(envs['HOME']) == fx_home.parent, envs\n"
             "    mcp = json.loads((fx_home / 'mcp.json').read_text(encoding='utf-8'))\n"
@@ -3208,6 +3508,7 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
         )
         (fake_repo / "benchmarks" / "session_list_fixture.py").write_text(
             "import pathlib, sys\n"
+            f"pathlib.Path({str(session_fixture_args_log)!r}).write_text(' '.join(sys.argv[1:]) + '\\n', encoding='utf-8')\n"
             "home = pathlib.Path(sys.argv[sys.argv.index('--home') + 1])\n"
             "s = home / '.fx' / 'sessions' / 'benchmark-session-00'\n"
             "s.mkdir(parents=True, exist_ok=True)\n"
@@ -3268,12 +3569,13 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
             out_path.read_text(encoding="utf-8"),
         )
         merged_inputs = merged_inputs_log.read_text(encoding="utf-8").splitlines()
-        self.assertEqual(15, len(merged_inputs), merged_inputs)
+        self.assertEqual(20, len(merged_inputs), merged_inputs)
         for tag in (
             "completion-zsh-",
             "mcp-help-",
             "config-help-",
             "sessions-populated-json-",
+            "sessions-populated-paginated-",
             "sessions-populated-text-",
             "status-populated-json-",
             "status-populated-text-",
@@ -3285,12 +3587,18 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
             "tui-first-frame-",
             "tui-debug-record-",
             "tui-populated-mcp-",
+            "unknown-flag-",
+            "resume-missing-",
+            "ask-file-tools-",
+            "ask-streaming-shell-",
         ):
             self.assertTrue(any(tag in item for item in merged_inputs), (tag, merged_inputs))
+        self.assertIn("--sessions 40", session_fixture_args_log.read_text(encoding="utf-8"))
         populated_ran = populated_checks_log.read_text(encoding="utf-8").splitlines()
         self.assertEqual(
             [
                 "sessions --json",
+                "sessions --json --limit 20",
                 "sessions",
                 "status --json",
                 "status",
@@ -3302,17 +3610,285 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
         )
         google_ran = google_checks_log.read_text(encoding="utf-8").splitlines()
         self.assertEqual(["status --json", "status"], google_ran)
+        error_ran = error_checks_log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(["--definitely-unknown-flag", "--resume nonexistent-id-xyz"], error_ran)
+        ask_ran = ask_checks_log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(2, len(ask_ran), ask_ran)
+        self.assertTrue(all(line.startswith("ask ") for line in ask_ran), ask_ran)
         tui_invocations = tui_invocations_log.read_text(encoding="utf-8").splitlines()
         self.assertEqual(3, len(tui_invocations), tui_invocations)
+        for line in tui_invocations:
+            self.assertIn("--env FX_GATEWAY_BASE_URL=http://127.0.0.1:9", line)
+            self.assertIn("--env FX_TEST_GATEWAY_MODELS_URL=http://127.0.0.1:9/coding-agent/v1/models", line)
+            self.assertIn("--env HTTP_PROXY=http://127.0.0.1:9", line)
+            self.assertIn("--env HTTPS_PROXY=http://127.0.0.1:9", line)
+            self.assertIn("--env NO_PROXY=127.0.0.1,localhost", line)
         self.assertIn("--isolated-home", tui_invocations[0])
         self.assertNotIn("FX_DEBUG_RECORD=1", tui_invocations[0])
         self.assertIn("--isolated-home", tui_invocations[1])
         self.assertIn("--env FX_DEBUG_RECORD=1", tui_invocations[1])
         self.assertNotIn("--isolated-home", tui_invocations[2])
         self.assertIn("--cwd ", tui_invocations[2])
+        self.assertIn("--runs 2", tui_invocations[2])
         self.assertIn("tui-populated-mcp-", tui_invocations[2])
         summary = json.loads((self.paths.logs / "cold-rodata-probes-summary.json").read_text(encoding="utf-8"))
-        self.assertEqual(15, summary["raw_profiles"])
+        self.assertEqual(20, summary["raw_profiles"])
+
+    def test_cold_rodata_exclude_fails_closed_when_error_probe_exits_zero(self) -> None:
+        from scripts.pgso.pipeline import collect_cold_rodata_exclude_functions
+
+        self.paths.no_merge_functions.parent.mkdir(parents=True, exist_ok=True)
+        self.paths.no_merge_functions.write_text("bench.executed\n", encoding="utf-8")
+
+        fake_bin = self.root / "fake-zero-error-probe-fx"
+        fake_bin.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, pathlib\n"
+            "pat = os.environ.get('LLVM_PROFILE_FILE', '')\n"
+            "if '%m-%p-%c.profraw' in pat:\n"
+            "    out = pathlib.Path(pat.replace('%m', 'mod').replace('%p', str(os.getpid())).replace('%c', ''))\n"
+            "    out.write_bytes(b'raw')\n",
+            encoding="utf-8",
+        )
+        fake_bin.chmod(0o755)
+        fake_repo = self.root / "fake-repo-zero-error-probe"
+        (fake_repo / "benchmarks").mkdir(parents=True, exist_ok=True)
+        (fake_repo / "benchmarks" / "session_list_fixture.py").write_text(
+            "import pathlib, sys\n"
+            "home = pathlib.Path(sys.argv[sys.argv.index('--home') + 1])\n"
+            "(home / '.fx' / 'sessions').mkdir(parents=True, exist_ok=True)\n",
+            encoding="utf-8",
+        )
+        (fake_repo / "benchmarks" / "first_frame.py").write_text(
+            "import os, pathlib, sys\n"
+            "for i, a in enumerate(sys.argv):\n"
+            "    if a == '--env' and i + 1 < len(sys.argv) and sys.argv[i+1].startswith('LLVM_PROFILE_FILE='):\n"
+            "        pat = sys.argv[i+1].split('=', 1)[1]\n"
+            "        if '%m-%p-%c.profraw' in pat:\n"
+            "            out = pathlib.Path(pat.replace('%m', 'mod').replace('%p', str(os.getpid())).replace('%c', ''))\n"
+            "            out.write_bytes(b'tui-raw')\n",
+            encoding="utf-8",
+        )
+
+        with self.assertRaisesRegex(PgsoError, "exit code 0"):
+            collect_cold_rodata_exclude_functions(
+                self.toolchain,
+                self.paths,
+                no_merge_functions=self.paths.no_merge_functions,
+                instrumented_binary=fake_bin,
+                repo_root=fake_repo,
+            )
+        self.assertTrue((self.paths.logs / "cold-rodata-probe-unknown-flag.json").is_file())
+
+    def test_cold_rodata_exclude_fails_closed_when_ask_probe_writes_no_profile(self) -> None:
+        from scripts.pgso.pipeline import collect_cold_rodata_exclude_functions
+
+        self.paths.no_merge_functions.parent.mkdir(parents=True, exist_ok=True)
+        self.paths.no_merge_functions.write_text("bench.executed\n", encoding="utf-8")
+
+        fake_bin = self.root / "fake-silent-ask-probe-fx"
+        fake_bin.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, pathlib, sys\n"
+            "pat = os.environ.get('LLVM_PROFILE_FILE', '')\n"
+            "if 'ask-file-tools-' in pat:\n"
+            "    sys.exit(0)\n"
+            "rc = 2 if 'unknown-flag-' in pat else (1 if 'resume-missing-' in pat else 0)\n"
+            "if '%m-%p-%c.profraw' in pat:\n"
+            "    out = pathlib.Path(pat.replace('%m', 'mod').replace('%p', str(os.getpid())).replace('%c', ''))\n"
+            "    out.write_bytes(b'raw')\n"
+            "sys.exit(rc)\n",
+            encoding="utf-8",
+        )
+        fake_bin.chmod(0o755)
+        fake_repo = self.root / "fake-repo-silent-ask-probe"
+        (fake_repo / "benchmarks").mkdir(parents=True, exist_ok=True)
+        (fake_repo / "benchmarks" / "session_list_fixture.py").write_text(
+            "import pathlib, sys\n"
+            "home = pathlib.Path(sys.argv[sys.argv.index('--home') + 1])\n"
+            "(home / '.fx' / 'sessions').mkdir(parents=True, exist_ok=True)\n",
+            encoding="utf-8",
+        )
+        (fake_repo / "benchmarks" / "first_frame.py").write_text(
+            "import os, pathlib, sys\n"
+            "for i, a in enumerate(sys.argv):\n"
+            "    if a == '--env' and i + 1 < len(sys.argv) and sys.argv[i+1].startswith('LLVM_PROFILE_FILE='):\n"
+            "        pat = sys.argv[i+1].split('=', 1)[1]\n"
+            "        if '%m-%p-%c.profraw' in pat:\n"
+            "            out = pathlib.Path(pat.replace('%m', 'mod').replace('%p', str(os.getpid())).replace('%c', ''))\n"
+            "            out.write_bytes(b'tui-raw')\n",
+            encoding="utf-8",
+        )
+
+        with self.assertRaisesRegex(PgsoError, "ask-file-tools.*raw profile"):
+            collect_cold_rodata_exclude_functions(
+                self.toolchain,
+                self.paths,
+                no_merge_functions=self.paths.no_merge_functions,
+                instrumented_binary=fake_bin,
+                repo_root=fake_repo,
+            )
+
+    def test_extract_tool_result_handle_matches_xml_and_json_formats(self) -> None:
+        from scripts.pgso.pipeline import _extract_tool_result_handle
+
+        xml_body = b'{"prompt":[{"role":"tool","content":[{"type":"tool-result","output":"<tool_result_handle>fx-xml-1</tool_result_handle>"}]}]}'
+        self.assertEqual("fx-xml-1", _extract_tool_result_handle(xml_body))
+
+        json_raw = b'{"full_output_handle":"fx-command-replay-raw-2"}'
+        self.assertEqual("fx-command-replay-raw-2", _extract_tool_result_handle(json_raw))
+
+        nested_shell = json.dumps(
+            {
+                "prompt": [
+                    {
+                        "role": "tool",
+                        "content": [
+                            {
+                                "type": "tool-result",
+                                "output": {
+                                    "type": "text",
+                                    "value": json.dumps(
+                                        {
+                                            "state": "completed",
+                                            "output_truncated": True,
+                                            "full_output_handle": "fx-command-replay-nested-3.bin",
+                                        }
+                                    ),
+                                },
+                            }
+                        ],
+                    }
+                ]
+            }
+        ).encode("utf-8")
+        self.assertEqual("fx-command-replay-nested-3.bin", _extract_tool_result_handle(nested_shell))
+        self.assertIsNone(_extract_tool_result_handle(b'{"prompt":[{"role":"tool","content":[{"type":"tool-result","output":"no handle"}]}]}'))
+
+    def test_cold_rodata_exclude_fails_closed_when_streaming_shell_emits_no_handle(self) -> None:
+        from scripts.pgso.pipeline import collect_cold_rodata_exclude_functions
+
+        self.paths.no_merge_functions.parent.mkdir(parents=True, exist_ok=True)
+        self.paths.no_merge_functions.write_text("bench.executed\n", encoding="utf-8")
+
+        fake_bin = self.root / "fake-no-handle-ask-fx"
+        fake_bin.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, pathlib, sys, urllib.request\n"
+            "pat = os.environ.get('LLVM_PROFILE_FILE', '')\n"
+            "if 'ask-streaming-shell-' in pat:\n"
+            "    url = os.environ['FX_GATEWAY_CHAT_URL']\n"
+            "    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))\n"
+            "    req0 = urllib.request.Request(url, data=json.dumps({'prompt': [{'role': 'user', 'content': 'go'}]}).encode(), method='POST')\n"
+            "    opener.open(req0, timeout=5).read()\n"
+            "    turn1 = {'prompt': [{'role': 'tool', 'content': [{'type': 'tool-result', 'output': 'short output without handle'}]}]}\n"
+            "    req1 = urllib.request.Request(url, data=json.dumps(turn1).encode(), method='POST')\n"
+            "    opener.open(req1, timeout=5).read()\n"
+            "rc = 2 if 'unknown-flag-' in pat else (1 if 'resume-missing-' in pat else 0)\n"
+            "if '%m-%p-%c.profraw' in pat:\n"
+            "    out = pathlib.Path(pat.replace('%m', 'mod').replace('%p', str(os.getpid())).replace('%c', ''))\n"
+            "    out.write_bytes(b'raw')\n"
+            "sys.exit(rc)\n",
+            encoding="utf-8",
+        )
+        fake_bin.chmod(0o755)
+        fake_repo = self.root / "fake-repo-no-handle-ask"
+        (fake_repo / "benchmarks").mkdir(parents=True, exist_ok=True)
+        (fake_repo / "benchmarks" / "session_list_fixture.py").write_text(
+            "import pathlib, sys\n"
+            "home = pathlib.Path(sys.argv[sys.argv.index('--home') + 1])\n"
+            "(home / '.fx' / 'sessions').mkdir(parents=True, exist_ok=True)\n",
+            encoding="utf-8",
+        )
+        (fake_repo / "benchmarks" / "first_frame.py").write_text(
+            "import os, pathlib, sys\n"
+            "for i, a in enumerate(sys.argv):\n"
+            "    if a == '--env' and i + 1 < len(sys.argv) and sys.argv[i+1].startswith('LLVM_PROFILE_FILE='):\n"
+            "        pat = sys.argv[i+1].split('=', 1)[1]\n"
+            "        if '%m-%p-%c.profraw' in pat:\n"
+            "            out = pathlib.Path(pat.replace('%m', 'mod').replace('%p', str(os.getpid())).replace('%c', ''))\n"
+            "            out.write_bytes(b'tui-raw')\n",
+            encoding="utf-8",
+        )
+
+        with self.assertRaisesRegex(PgsoError, "ask-streaming-shell.*read_tool_result"):
+            collect_cold_rodata_exclude_functions(
+                self.toolchain,
+                self.paths,
+                no_merge_functions=self.paths.no_merge_functions,
+                instrumented_binary=fake_bin,
+                repo_root=fake_repo,
+            )
+
+    def test_cold_rodata_exclude_streaming_shell_triggers_read_tool_result(self) -> None:
+        from scripts.pgso.pipeline import collect_cold_rodata_exclude_functions
+
+        self.paths.no_merge_functions.parent.mkdir(parents=True, exist_ok=True)
+        self.paths.no_merge_functions.write_text("bench.executed\n", encoding="utf-8")
+
+        sse_log = self.root / "streaming-shell-turn1-sse.txt"
+        fake_bin = self.root / "fake-handle-ask-fx"
+        fake_bin.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, pathlib, sys, urllib.request\n"
+            "pat = os.environ.get('LLVM_PROFILE_FILE', '')\n"
+            "if 'ask-streaming-shell-' in pat:\n"
+            "    url = os.environ['FX_GATEWAY_CHAT_URL']\n"
+            "    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))\n"
+            "    req0 = urllib.request.Request(url, data=json.dumps({'prompt': [{'role': 'user', 'content': 'go'}]}).encode(), method='POST')\n"
+            "    opener.open(req0, timeout=5).read()\n"
+            "    shell_out = json.dumps({'output_truncated': True, 'full_output_handle': 'fx-command-replay-probe-99.bin'})\n"
+            "    turn1 = {'prompt': [{'role': 'tool', 'content': [{'type': 'tool-result', 'output': {'type': 'text', 'value': shell_out}}]}]}\n"
+            "    req1 = urllib.request.Request(url, data=json.dumps(turn1).encode(), method='POST')\n"
+            "    body1 = opener.open(req1, timeout=5).read().decode('utf-8')\n"
+            f"    pathlib.Path({str(sse_log)!r}).write_text(body1, encoding='utf-8')\n"
+            "rc = 2 if 'unknown-flag-' in pat else (1 if 'resume-missing-' in pat else 0)\n"
+            "if '%m-%p-%c.profraw' in pat:\n"
+            "    out = pathlib.Path(pat.replace('%m', 'mod').replace('%p', str(os.getpid())).replace('%c', ''))\n"
+            "    out.write_bytes(b'raw')\n"
+            "sys.exit(rc)\n",
+            encoding="utf-8",
+        )
+        fake_bin.chmod(0o755)
+        fake_repo = self.root / "fake-repo-handle-ask"
+        (fake_repo / "benchmarks").mkdir(parents=True, exist_ok=True)
+        (fake_repo / "benchmarks" / "session_list_fixture.py").write_text(
+            "import pathlib, sys\n"
+            "home = pathlib.Path(sys.argv[sys.argv.index('--home') + 1])\n"
+            "(home / '.fx' / 'sessions').mkdir(parents=True, exist_ok=True)\n",
+            encoding="utf-8",
+        )
+        (fake_repo / "benchmarks" / "first_frame.py").write_text(
+            "import os, pathlib, sys\n"
+            "for i, a in enumerate(sys.argv):\n"
+            "    if a == '--env' and i + 1 < len(sys.argv) and sys.argv[i+1].startswith('LLVM_PROFILE_FILE='):\n"
+            "        pat = sys.argv[i+1].split('=', 1)[1]\n"
+            "        if '%m-%p-%c.profraw' in pat:\n"
+            "            out = pathlib.Path(pat.replace('%m', 'mod').replace('%p', str(os.getpid())).replace('%c', ''))\n"
+            "            out.write_bytes(b'tui-raw')\n",
+            encoding="utf-8",
+        )
+        llvm_profdata = self.root / "fake-profdata-handle"
+        llvm_profdata.write_text(
+            "#!/usr/bin/env python3\n"
+            "import pathlib, sys\n"
+            "if sys.argv[1] == 'merge':\n"
+            "    pathlib.Path(sys.argv[sys.argv.index('-output') + 1]).write_bytes(b'merged')\n"
+            "elif sys.argv[1] == 'show':\n"
+            "    pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_text('Counters:\\n  fx;probe.ok:\\n    Hash: 0x1\\n    Counters: 1\\n    Block counts: [1]\\n')\n",
+            encoding="utf-8",
+        )
+        llvm_profdata.chmod(0o755)
+        collect_cold_rodata_exclude_functions(
+            self.make_toolchain(llvm_profdata=llvm_profdata),
+            self.paths,
+            no_merge_functions=self.paths.no_merge_functions,
+            instrumented_binary=fake_bin,
+            repo_root=fake_repo,
+        )
+        turn1_sse = sse_log.read_text(encoding="utf-8")
+        self.assertIn('"toolName":"read_tool_result"', turn1_sse)
+        self.assertIn('"handle":"fx-command-replay-probe-99.bin"', turn1_sse)
 
     def test_cold_rodata_exclude_fails_closed_when_populated_tui_probe_writes_no_profile(self) -> None:
         from scripts.pgso.pipeline import collect_cold_rodata_exclude_functions
@@ -3526,11 +4102,13 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
         fake_bin = self.root / "fake-redundant-probe-fx"
         fake_bin.write_text(
             "#!/usr/bin/env python3\n"
-            "import os, pathlib\n"
+            "import os, pathlib, sys\n"
             "pat = os.environ.get('LLVM_PROFILE_FILE', '')\n"
+            "rc = 2 if 'unknown-flag-' in pat else (1 if 'resume-missing-' in pat else 0)\n"
             "if '%m-%p-%c.profraw' in pat:\n"
             "    out = pathlib.Path(pat.replace('%m', 'mod').replace('%p', str(os.getpid())).replace('%c', ''))\n"
-            "    out.write_bytes(b'raw')\n",
+            "    out.write_bytes(b'raw')\n"
+            "sys.exit(rc)\n",
             encoding="utf-8",
         )
         fake_bin.chmod(0o755)
@@ -4015,6 +4593,13 @@ sys.stderr.write({stderr!r})""",
 
         line = "warning: fx.bc: Profile in fn.{} partially ignored, possibly due to the lack of a return path.\n"
         check_profile_use_stderr("".join(line.format(i) for i in range(MAX_RETURN_PATH_WARNINGS)))
+        # Zig generic names and bitcode paths can contain spaces.
+        spaced = (
+            "warning: dir with space/fx.bc: Profile in "
+            "array_list.Aligned([]const u8,null).appendSlice "
+            "partially ignored, possibly due to the lack of a return path.\n"
+        )
+        check_profile_use_stderr(spaced)
         with self.assertRaisesRegex(PgsoError, "lost part of their profile"):
             check_profile_use_stderr("".join(line.format(i) for i in range(MAX_RETURN_PATH_WARNINGS + 1)))
 
@@ -4133,6 +4718,71 @@ else:
             self.paths,
             sha256_file(self.paths.bitcode),
         )
+
+    def test_discover_compiler_runtime_uses_pipeline_global_cache(self) -> None:
+        from scripts.pgso.pipeline import _discover_compiler_runtime
+
+        archive = self.root / "libcompiler_rt.a"
+        archive.write_bytes(b"archive")
+        captured: dict[str, object] = {}
+
+        def fake_run(argv, **kwargs):
+            captured["argv"] = argv
+            captured["env"] = kwargs["env"]
+            return types.SimpleNamespace(stdout=f"zig ld {archive}\n", stderr="")
+
+        with mock.patch("scripts.pgso.pipeline.run_checked", side_effect=fake_run):
+            found = _discover_compiler_runtime(self.toolchain, self.paths)
+        self.assertEqual(archive, found)
+        self.assertEqual(str(self.paths.global_cache), captured["env"]["ZIG_GLOBAL_CACHE_DIR"])
+
+    def test_discover_compiler_runtime_resolves_relative_cache_path(self) -> None:
+        from scripts.pgso.pipeline import _discover_compiler_runtime
+
+        archive = self.paths.global_cache / "o" / "abc123" / "libcompiler_rt.a"
+        archive.parent.mkdir(parents=True, exist_ok=True)
+        archive.write_bytes(b"archive")
+        relative = archive.relative_to(self.paths.root)
+
+        def fake_run(argv, **kwargs):
+            self.assertEqual(self.paths.root, kwargs["cwd"])
+            return types.SimpleNamespace(
+                stdout=f"zig ar cache/global/o/abc123/compiler_rt_zcu.o\nzig ld {relative}\n",
+                stderr="",
+            )
+
+        with mock.patch("scripts.pgso.pipeline.run_checked", side_effect=fake_run):
+            found = _discover_compiler_runtime(self.toolchain, self.paths)
+        self.assertEqual(archive.resolve(), found)
+        self.assertTrue(found.is_absolute())
+
+    def test_compiler_runtime_probe_resolves_relative_path_against_cwd(self) -> None:
+        archive = self.paths.global_cache / "o" / "deadbeef" / "libcompiler_rt.a"
+        relative = "cache/global/o/deadbeef/libcompiler_rt.a"
+
+        self.assertEqual(
+            archive.resolve(),
+            parse_compiler_runtime(f"zig ld {relative}", cwd=self.paths.root),
+        )
+        self.assertEqual(
+            archive.resolve(),
+            parse_compiler_runtime(f"zig ld '{relative}'", cwd=self.paths.root),
+        )
+        self.assertEqual(
+            archive.resolve(),
+            parse_compiler_runtime(
+                f"zig ld {relative} {archive.resolve()}",
+                cwd=self.paths.root,
+            ),
+        )
+        for output in (
+            "zig ld without a runtime",
+            f"zig ld {relative} /other/libcompiler_rt.a",
+            "zig ld cache/global/not-libcompiler_rt.a",
+        ):
+            with self.subTest(output=output):
+                with self.assertRaisesRegex(PgsoError, "exactly one absolute"):
+                    parse_compiler_runtime(output, cwd=self.paths.root)
 
     def test_compiler_runtime_probe_requires_one_absolute_archive(self) -> None:
         archive = self.root / "libcompiler_rt.a"
@@ -4514,6 +5164,118 @@ out.write_text(f'Counters:\\n  fx;{name}:\\n    Hash: 0x1\\n    Counters: 1\\n  
             "a_func\nm_func\nz_func\n",
             self.paths.no_merge_functions.read_text(encoding="utf-8"),
         )
+
+    def test_collect_no_merge_functions_filters_with_allowed_functions(self) -> None:
+        from scripts.pgso.pipeline import collect_no_merge_functions
+
+        bench = self.paths.profiles / "bench.profdata"
+        bench.write_bytes(b"b")
+        llvm_profdata = self.write_executable(
+            "fake-profdata-allow",
+            """import pathlib, sys
+out = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])
+out.write_text(
+    'Counters:\\n'
+    '  fx;shared_fn:\\n    Hash: 0x1\\n    Counters: 1\\n    Block counts: [5]\\n'
+    '  bench;bench_only_fn:\\n    Hash: 0x2\\n    Counters: 1\\n    Block counts: [9]\\n',
+    encoding='utf-8',
+)""",
+        )
+        toolchain = self.make_toolchain(llvm_profdata=llvm_profdata)
+
+        kept = collect_no_merge_functions(
+            toolchain,
+            self.paths,
+            benchmark_profiles=(bench,),
+            allowed_functions={"shared_fn", "unexecuted_fn"},
+        )
+        self.assertEqual(self.paths.no_merge_functions, kept)
+        self.assertEqual("shared_fn\n", self.paths.no_merge_functions.read_text(encoding="utf-8"))
+
+        with self.assertRaisesRegex(PgsoError, "no allowed functions"):
+            collect_no_merge_functions(
+                toolchain,
+                self.paths,
+                benchmark_profiles=(bench,),
+                allowed_functions={"absent_fn"},
+            )
+
+        bench_paths = PipelinePaths.create(self.root / "bench-filter", selector="ui_activity")
+        bench_file = bench_paths.profiles / "bench.profdata"
+        bench_file.write_bytes(b"b")
+        self.assertIsNone(
+            collect_no_merge_functions(
+                toolchain,
+                bench_paths,
+                benchmark_profiles=(bench_file,),
+                allowed_functions={"absent_fn"},
+            )
+        )
+
+    def test_refine_cold_pre_minsize_respects_stderr_policy(self) -> None:
+        from scripts.pgso import pipeline
+
+        seen: list[str] = []
+        warning_line = "warning: fx.bc: no profile data available for function stale.fn Hash = 1\n"
+
+        def allow_stale(stderr: str) -> None:
+            seen.append(stderr)
+            if "forbidden" in stderr:
+                raise PgsoError("rejected by custom checker")
+
+        stage_dir = self.root / "cpm-stage"
+        stage_dir.mkdir()
+        ctx = pipeline._ColdPreMinsizeContext(
+            base_hot={"hot.fn"},
+            base_opt=set(),
+            protected=set(),
+            k_roots=set(),
+            cold_mark={"cold.fn"},
+            baseline_symbols=(),
+            after_prep=stage_dir / "after-prep.bc",
+            prep_callees={},
+            prep_callers_of={},
+            prep_insns={},
+            orig_proftext=stage_dir / "merged.proftext",
+            orig_summary="",
+            profiled_names=set(),
+            baseline_return_path_warnings=set(),
+        )
+
+        def fake_full_use(_tc, _paths, _prof, _inp, _attempt, cand_bc):
+            cand_bc.write_bytes(b"BC\xc0\xdecand")
+            return current_stderr[0]
+
+        def fake_inspect(_tc, _paths, _bc, _out, _log):
+            return {"hot": ["hot.fn"], "optsize": [], "minsize": ["cold.fn"], "cold": ["cold.fn"], "all_defined": ["hot.fn", "cold.fn"], "callees": {}, "insns": {}}
+
+        current_stderr = [warning_line]
+        with (
+            mock.patch.object(pipeline, "_prepare_cold_pre_minsize_round_inputs", return_value=(stage_dir / "r.prof", stage_dir / "m.bc")),
+            mock.patch.object(pipeline, "_run_cold_pre_minsize_warning_probe", return_value=""),
+            mock.patch.object(pipeline, "_run_cold_pre_minsize_full_use", side_effect=fake_full_use),
+            mock.patch.object(pipeline, "_inspect_bitcode_functions", side_effect=fake_inspect),
+        ):
+            pipeline._converge_cold_pre_minsize(
+                self.toolchain, self.paths, stage_dir, ctx, [0], check_stderr=allow_stale
+            )
+            self.assertEqual([warning_line], seen)
+
+            current_stderr[0] = "warning: fx.bc: forbidden\n"
+            with self.assertRaisesRegex(PgsoError, "rejected by custom checker"):
+                pipeline._converge_cold_pre_minsize(
+                    self.toolchain, self.paths, stage_dir, ctx, [0], check_stderr=allow_stale
+                )
+
+        # Verify apply_profile forwards its stderr check argument to _refine_cold_pre_minsize.
+        actions = self.root / "forward-stderr-actions"
+        toolchain = self.profile_use_toolchain(actions)
+        self.paths.bitcode.write_bytes(b"BC\xc0\xdesame")
+        self.paths.merged_profile.write_bytes(b"profile")
+        extra_opt = {"stderr_check": allow_stale}
+        with mock.patch.object(pipeline, "_refine_cold_pre_minsize", return_value=()) as refine:
+            apply_profile(toolchain, self.paths, sha256_file(self.paths.bitcode), **extra_opt)
+        self.assertIs(allow_stale, refine.call_args.kwargs["check_stderr"])
 
 
 if __name__ == "__main__":

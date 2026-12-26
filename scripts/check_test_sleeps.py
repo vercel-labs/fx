@@ -1,6 +1,6 @@
 """Keep the sleeps in fx's Zig tests from growing.
 
-RULES.md R7.3: a test waits on a signal, never on a sleep. Tests in src/ still
+RULES.md V6: a test waits on a signal, never on a sleep. Tests in src/ still
 sleep in many places, so this check holds their number where it is and lets it
 only go down.
 
@@ -125,7 +125,7 @@ def check(root: pathlib.Path, write: bool = False) -> list[str]:
     if total > allowed:
         problems = [
             f"Zig tests sleep {total} times, and {BASELINE} allows {allowed}. "
-            "A test waits on the event the code emits, never on time (RULES.md R7.3): "
+            "A test waits on the event the code emits, never on time (RULES.md V6): "
             "wait on a signal instead of a sleep."
         ]
         for path, lines in found.items():

@@ -116,6 +116,8 @@ pub const ProvisionalToolStatuses = struct {
         shown: bool = true,
         /// Whether whole redacted arguments have already been published on the provisional detail.
         arguments_sent: bool = false,
+        /// Preserved fail-closed steering flag so argument-progress updates do not drop or weaken it.
+        blocks_steering: bool = true,
 
         fn deinit(self: *TrackedStatus, alloc: Allocator) void {
             alloc.free(self.id);
@@ -219,6 +221,7 @@ pub const ProvisionalToolStatuses = struct {
             label_value,
             arguments_json,
             null,
+            true,
         );
     }
 
@@ -234,6 +237,7 @@ pub const ProvisionalToolStatuses = struct {
         label_value: ?[]const u8,
         arguments_json: ?[]const u8,
         step_order: ?types.ToolStepOrder,
+        blocks_steering: bool,
     ) !void {
         if (tool_id.len == 0) {
             debug_trace.logf(
@@ -407,6 +411,7 @@ pub const ProvisionalToolStatuses = struct {
         const index = self.findTracked(tool_id).?;
         if (observed_label != null) self.tracked.items[index].runs_mcp = observed_kind == .mcp;
         if (step_order) |order| self.tracked.items[index].step_order = order;
+        self.tracked.items[index].blocks_steering = if (recorded) blocks_steering else self.tracked.items[index].blocks_steering or blocks_steering;
         const provisional_arguments: ?[]const u8 = if (try wholeArguments(scratch.allocator(), shown_arguments_json)) |whole|
             try execution_memory.redactToolArgumentsJson(scratch.allocator(), shown_tool_name, whole)
         else
@@ -435,6 +440,7 @@ pub const ProvisionalToolStatuses = struct {
                 .activity_kind = observed_kind,
                 .arguments_json = provisional_arguments,
                 .provider_executed = provider_executed,
+                .blocks_steering = tracked.blocks_steering,
                 .step_order = tracked.step_order,
                 .cancelled_summary = try trackedCancelledSummary(scratch.allocator(), hooks.tool_registry, tracked),
                 .target = fact_target,
@@ -497,7 +503,7 @@ pub const ProvisionalToolStatuses = struct {
         }
         const metadata = preflight(hooks.tool_registry, status.tool_name, hooks.pending_tool_headers) orelse return;
         if (!metadata.emit_provisional) return;
-        try self.publish(hooks, alloc, turn_id, status.id, status.tool_name, metadata.activity_kind, metadata.action_label, null, arguments);
+        try self.publishWithOrder(hooks, alloc, turn_id, status.id, status.tool_name, metadata.activity_kind, metadata.action_label, null, arguments, null, status.blocks_steering);
     }
 
     /// Whether a toolbox call's arguments so far say what it does: a run or
@@ -541,7 +547,7 @@ pub const ProvisionalToolStatuses = struct {
         const summary = try fmt_rt.allocPrint(
             arena,
             "{s} failed: {s}",
-            .{ try fallbackToolDisplay(arena, hooks.tool_registry, call.name), if (call.argument_integrity == .non_object_json) "non-object arguments" else "invalid JSON arguments" },
+            .{ try fallbackToolDisplay(arena, hooks.tool_registry, call.name), if (call.argument_integrity == .non_object_json) tooling_presentation.non_object_arguments_reason else tooling_presentation.malformed_arguments_reason },
         );
         try hooks.push_tool_lifecycle(hooks.ctx, .{
             .terminal = .{
@@ -829,6 +835,18 @@ pub const ProvisionalToolStatuses = struct {
         complete_calls: []const ToolCall,
     ) !void {
         try self.finishUnmatchedStarts(hooks, alloc, arena, turn_id, complete_calls, "Cut off at the output limit before {s} ran");
+    }
+
+    /// Settles the row of every streamed start: the reply went on past its end
+    /// with a message nobody sent, so none of its calls runs.
+    pub fn finishImitatedStarts(
+        self: *ProvisionalToolStatuses,
+        hooks: *const AgentRuntimeDeps,
+        alloc: Allocator,
+        arena: Allocator,
+        turn_id: u64,
+    ) !void {
+        try self.finishUnmatchedStarts(hooks, alloc, arena, turn_id, &.{}, "Dropped before {s} ran");
     }
 
     fn finishUnmatchedStarts(
@@ -2550,8 +2568,8 @@ fn failureStatusDetail(
     advertised_dynamic_tool_names: []const []const u8,
 ) !?[]const u8 {
     switch (call.argument_integrity) {
-        .malformed_json => return "invalid JSON arguments",
-        .non_object_json => return "non-object arguments",
+        .malformed_json => return tooling_presentation.malformed_arguments_reason,
+        .non_object_json => return tooling_presentation.non_object_arguments_reason,
         .valid => {},
     }
     if (result.status_detail) |detail| {
@@ -5581,7 +5599,7 @@ test "provisional publish ignores arbitrary first-string hints when arguments JS
     try std.testing.expect(std.mem.find(u8, cmd_progress, "hello world") == null);
     try std.testing.expect(std.mem.find(u8, cmd_progress, "Writing a command\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "run") == null);
 
-    // 2. Shell complete command with secret: secret and raw arguments absent from progress, tracked label, and cancelled summary; masked in provisional arguments (R4.8).
+    // 2. Shell complete command with secret: secret and raw arguments absent from progress, tracked label, and cancelled summary; masked in provisional arguments (RULES S3).
     try statuses.publish(
         &hooks,
         alloc,
@@ -5658,7 +5676,7 @@ test "provisional publish ignores arbitrary first-string hints when arguments JS
     try std.testing.expectEqualStrings("src/a.zig", statuses.trackedLabel("edit_reordered").?);
 
     // 6. web_fetch (direct and unwrapped toolbox run) with raw credentialed URL:
-    //    must redact progress, tracked label, and provisional arguments_json (R4.8).
+    //    must redact progress, tracked label, and provisional arguments_json (RULES S3).
     var fetch_capture = ProvisionalStatusTestCapture{ .alloc = alloc };
     defer fetch_capture.deinit();
     var fetch_hooks = fetch_capture.hooks();

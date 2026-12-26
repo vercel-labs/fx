@@ -588,7 +588,7 @@ const ByteWait = struct {
             var fds = [_]std.posix.pollfd{.{ .fd = w.fd, .events = std.posix.POLL.IN, .revents = 0 }};
             // A hang-up or error also wakes poll; the read after it fails.
             // `pollOnce` hands a signal back, so a storm of them cannot hold
-            // this wait past its deadline (RULES.md R2.3).
+            // this wait past its deadline (RULES.md D10).
             switch (poll_once.pollOnce(&fds, slice_ms) catch return error.ReadFailed) {
                 .ready => return,
                 .timed_out, .interrupted => {},

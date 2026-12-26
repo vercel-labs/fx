@@ -174,12 +174,12 @@ pub const Warmer = struct {
     }
 
     /// An agent's close on the input loop: stops warming as `destroy` does,
-    /// but never waits for the task (RULES.md R2.1). The ping on the wire is
+    /// but never waits for the task (RULES.md H3). The ping on the wire is
     /// cancelled, and no ping starts after this returns, since the task
     /// decides each ping under the mutex where `closing` is now set. A task
     /// that has not ended joins `left_warmers`, owned there until the next
     /// warmer's start frees it once it ended, or the process's end awaits it
-    /// (`finishLeftForExit`), so none is detached (R3.9).
+    /// (`finishLeftForExit`), so none is detached (RULES D7).
     pub fn leave(self: *Warmer) void {
         self.stop();
         if (self.task == null) return self.free();

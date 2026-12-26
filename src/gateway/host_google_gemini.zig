@@ -32,6 +32,7 @@ pub fn provider(context: *Context) stream_provider.Provider {
         .project_replay_fn = gemini_interactions_protocol.project_replay,
         .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
         .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
+        .image_limits_fn = vercel_model_policy.geminiStudioImageLimits,
         .fixed_efforts_fn = google_gemini.fixedEfforts,
     };
 }
@@ -125,6 +126,7 @@ fn mapHttpError(
     const plan = try google_gemini.classifyHttpFailure(
         alloc,
         route,
+        request.model,
         opened.status,
         if (body.len > google_gemini.max_error_body_bytes) "" else body,
         retry_after_str,
@@ -144,6 +146,7 @@ fn mapHttpError(
         .detail = detail,
         .retry_after_seconds = plan.retry_after_seconds,
         .resend_waits_ms = plan.resend_waits_ms,
+        .image_refusal = plan.image_refusal,
         .ownership = .owned,
     } };
 }
@@ -462,8 +465,8 @@ test "host Google catalog returns the fixed Google table without a host fetch" {
     var catalog = result.catalog;
     defer model_catalog.freeModelCatalog(std.testing.allocator, &catalog);
 
-    try std.testing.expectEqual(@as(usize, 4), catalog.items.len);
-    try std.testing.expectEqualStrings("gemini-4-hydrogen", catalog.items[0].id);
+    try std.testing.expectEqual(@as(usize, 5), catalog.items.len);
+    try std.testing.expectEqualStrings("gemini-helium", catalog.items[0].id);
 }
 
 test "host Google plan rejects key-only models before a host fetch" {

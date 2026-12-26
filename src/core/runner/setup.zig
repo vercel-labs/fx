@@ -1,4 +1,4 @@
-//! The in-chat setup of a remote runner, as a pure step (RULES R1.5): no I/O,
+//! The in-chat setup of a remote runner, as a pure step (RULES A2): no I/O,
 //! no clock, no allocation. The host reports what happened as an `Event`, and
 //! carries out the `Decision` that `step` returns. A state keeps only what the
 //! next step needs. Slices in states and decisions point into memory the host
@@ -232,7 +232,7 @@ pub const Decision = union(enum) {
     refuse: Refusal,
     /// The call ends canceled (U7). Nothing is written, and no mark is set.
     canceled,
-    /// The call ends because the terminal hung up at its prompt (R2.5). Nothing is written, and no mark is set.
+    /// The call ends because the terminal hung up at its prompt (RULES P2). Nothing is written, and no mark is set.
     hung_up,
 };
 

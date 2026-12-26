@@ -801,8 +801,28 @@ fn preflightPreparedFileMutation(
         policy_targets_owned = false;
         return .{ .allowed = authorization };
     }
-    // A hook's answer still prepares the change before fx reports that no prompter is present.
-    if (!request.can_prompt and edit_prompt_required and equality_prompt_required and !request.hook_asks and !request.hook_allows) {
+    const saved_mutation_denies_target = if (equality_prompt_required)
+        if (request.session_permission_state) |state|
+            savedFileMutationDeniesTarget(state.*, call.name, policy_targets.canonical_target_path)
+        else
+            false
+    else
+        false;
+    // A saved file-mutation deny key hashes the preimage, so checking it requires reading the file. When reading needs
+    // a prompt, halt before preparing even if edit is allowed, so misses, saved denies, and file edits stay identical.
+    if (saved_mutation_denies_target and !request.prepare_permission_identity) {
+        input_owned = false;
+        policy_targets_owned = false;
+        return .{ .permission_required = authorization };
+    }
+    // Stop before reading whenever no person in ask mode can answer (including all auto sessions and ask-only hooks),
+    // so matching or diffing cannot leak protected contents. Hook approvals and permission-state keying still prepare.
+    if ((!request.can_prompt or !request.person_can_answer or request.permission_mode == .auto) and
+        edit_prompt_required and
+        equality_prompt_required and
+        !request.hook_allows and
+        !request.prepare_permission_identity)
+    {
         input_owned = false;
         policy_targets_owned = false;
         return .{ .permission_required = authorization };
@@ -923,6 +943,9 @@ fn fileMutationEqualityDisclosureRequiresPrompt(
     request: FileMutationPreflightRequest,
     target_path: []const u8,
 ) !bool {
+    if (request.session_permission_state) |state| {
+        if (savedStructuredToolDeniesTarget(state.*, "read_file", target_path)) return true;
+    }
     return switch (try permissions.ruleDecisionFor(
         arena,
         request.permission_rules,
@@ -964,13 +987,24 @@ fn fileMutationTargetsContainConfiguredAsk(
     return false;
 }
 
-fn fileMutationAuthorizationMayUseAutoReview(
+/// Proof that a file mutation is prepared and eligible for automatic safety review.
+const ReviewableFileMutation = struct {
     authorization: file_mutation_contract.FileExecutionAuthorization,
-) bool {
-    if (authorization.prepared == null) return false;
-    const intent = authorization.approval_intent orelse return false;
-    return intent == .mutation and
-        !fileMutationTargetsContainConfiguredAsk(authorization.policy_targets);
+    prepared: file_mutation_contract.PreparedFileMutation,
+};
+
+fn reviewableFileMutation(
+    authorization: file_mutation_contract.FileExecutionAuthorization,
+) ?ReviewableFileMutation {
+    const prepared = authorization.prepared orelse return null;
+    const intent = authorization.approval_intent orelse return null;
+    if (intent != .mutation or
+        authorization.read_disclosure_required or
+        fileMutationTargetsContainConfiguredAsk(authorization.policy_targets))
+    {
+        return null;
+    }
+    return .{ .authorization = authorization, .prepared = prepared };
 }
 
 /// Out of memory is returned: a check lost to it would let a guidance file skip the review.
@@ -1112,12 +1146,11 @@ fn reviewRequestForCall(
     call: ToolCall,
     targets: []const permissions.PermissionCallTarget,
     is_dynamic_tool: bool,
-    file_authorization: ?file_mutation_contract.FileExecutionAuthorization,
+    reviewable_file: ?ReviewableFileMutation,
 ) !permission_auto_classifier.ReviewRequest {
     const action: permission_auto_classifier.Action =
-        if (file_authorization) |authorization| blk: {
-            const prepared = authorization.prepared orelse
-                return error.FileMutationNotPrepared;
+        if (reviewable_file) |reviewable| blk: {
+            const prepared = reviewable.prepared;
             break :blk .{ .file_mutation = .{
                 .tool_name = call.name,
                 .display_path = prepared.display_path,
@@ -1193,7 +1226,7 @@ fn shellInputReceiver(
         if (err == error.OutOfMemory or err == error.Cancelled) return err;
         debug_trace.logf("permission", "event=shell_input_review_receiver_unavailable call_id={s} session_id={s} reason={s}", .{ call.id, session_id, @errorName(err) });
         // Captured commands never write a terminal record; distinguish them
-        // from missing or corrupt TTY records, which stay fail-closed below (R4.2).
+        // from missing or corrupt TTY records, which stay fail-closed below (RULES S1).
         if (err == error.TerminalRecordNotFound and context.managed_runtime.backendFor(session_id) == .captured) {
             return if (context.managed_runtime.stateFor(session_id)) |state| switch (state) {
                 .running => error.ShellInputNotTty,
@@ -1622,7 +1655,11 @@ fn promptUnavailableReview(
         "event=auto_review_unavailable_prompt tool_name={s} fallback_reason={s} call_id={s}",
         .{ call.name, if (hold.auto_review_failure) |failure| @tagName(failure) else "none", call.id },
     );
-    const asked = promptPermissionOutcome(input, arena, call, null, label_override, .approval_required, hold.review_explanation) catch |err| switch (err) {
+    const explanation = if (hold.warning) |w|
+        if (hold.review_explanation) |base| try arena.print("{s} {s}", .{ w, base }) else w
+    else
+        hold.review_explanation;
+    const asked = promptPermissionOutcome(input, arena, call, null, label_override, .approval_required, explanation) catch |err| switch (err) {
         error.OutOfMemory, error.Cancelled => return err,
         // A subagent whose request has no turn to wait in cannot ask.
         else => {
@@ -1631,7 +1668,9 @@ fn promptUnavailableReview(
         },
     };
     if (asked.decision == .permission_required) return hold;
-    return asked;
+    var result = asked;
+    if (result.warning == null) result.warning = hold.warning;
+    return result;
 }
 
 /// Names the call whose prompt about a review with no decision could not
@@ -1678,13 +1717,42 @@ fn nonAllowAutoReviewOutcome(
     };
 }
 
+/// Explains an oversized `write_file` overwrite diff held before remote review
+/// so the model can switch to smaller targeted `edit_file` calls without asking
+/// the user. Returns null for every other tool, newly created files, non-diff
+/// incomplete evidence, and targets requiring read disclosure (avoiding a
+/// diff-size oracle on read-denied files, `RULES.md` S1).
+fn oversizedWriteFileDiffExplanation(
+    arena: Allocator,
+    call: ToolCall,
+    file_authorization: ?file_mutation_contract.FileExecutionAuthorization,
+    cancel_flag: ?*const std.atomic.Value(bool),
+) error{ OutOfMemory, Cancelled }!?[]const u8 {
+    if (!std.mem.eql(u8, call.name, "write_file")) return null;
+    const authorization = file_authorization orelse return null;
+    if (authorization.read_disclosure_required) return null;
+    const prepared = authorization.prepared orelse return null;
+    if (std.meta.activeTag(prepared.preimage) != .present) return null;
+    const observed_bytes = try permission_auto_classifier.serializedFileReviewBytes(
+        arena,
+        prepared.review,
+        cancel_flag,
+    );
+    if (observed_bytes <= permission_auto_classifier.max_review_evidence_bytes) return null;
+    return try arena.print(
+        "Serialized diff is {d} bytes, exceeding the 64 KiB ({d}-byte) automatic-review cap. Apply the change with smaller targeted edit_file calls instead of overwriting the whole file.",
+        .{ observed_bytes, permission_auto_classifier.max_review_evidence_bytes },
+    );
+}
+
 fn automaticReviewOutcome(
     input: Input,
     arena: Allocator,
     call: ToolCall,
     targets: []const permissions.PermissionCallTarget,
     is_dynamic_tool: bool,
-    file_authorization: ?file_mutation_contract.FileExecutionAuthorization,
+    reviewable_file: ?ReviewableFileMutation,
+    git_config_warning: ?[]const u8,
 ) !command_admission.PermissionOutcome {
     if (!input.auto_classifier.enabled()) {
         return reviewerUnavailableOutcome(input, arena, call, .reviewer_unconfigured);
@@ -1706,7 +1774,7 @@ fn automaticReviewOutcome(
         call,
         targets,
         is_dynamic_tool,
-        file_authorization,
+        reviewable_file,
     ) catch |err| {
         // Input cannot reach an ended or non-TTY captured session, so nothing would
         // run and there is nothing to review. Only fx's own shell input tool ends that way.
@@ -1715,11 +1783,23 @@ fn automaticReviewOutcome(
         return (try permissionTargetRefusal(arena, call, err)) orelse return err;
     };
     var attempt_log: permission_auto_classifier.AttemptLog = .{};
+    if (request.action == .command) request.action.command.git_config_warning = git_config_warning;
     request.attempt_log = &attempt_log;
     const review = try runAutomaticReview(input, arena, call, request);
-    if (try nonAllowAutoReviewOutcome(arena, review, &attempt_log)) |blocked| return blocked;
-    var outcome = if (file_authorization) |authorization|
-        try exactOnceFileMutationOutcome(arena, call.name, authorization)
+    if (try nonAllowAutoReviewOutcome(arena, review, &attempt_log)) |initial_blocked| {
+        var blocked = initial_blocked;
+        if (review == .evidence_incomplete) {
+            blocked.review_explanation = try oversizedWriteFileDiffExplanation(
+                arena,
+                call,
+                if (reviewable_file) |reviewable| reviewable.authorization else null,
+                input.auto_classifier.provider_input.cancel_flag,
+            );
+        }
+        return blocked;
+    }
+    var outcome = if (reviewable_file) |reviewable|
+        try exactOnceFileMutationOutcome(arena, call.name, reviewable.authorization)
     else
         try permissionOutcomeForDecision(
             input,
@@ -1874,14 +1954,29 @@ fn resolveOrdinaryPermissionOutcome(
     permission_mode: PermissionMode,
 ) !command_admission.PermissionOutcome {
     const command_call = if (builtin_tools_built) try isRunCommandCall(input, arena, call) else false;
+    var warning: ?[]const u8 = null;
+    var git_scan_incomplete = false;
     if (command_call) {
-        const default_outcome = try defaultRunCommandPermissionOutcome(
-            input,
-            arena,
-            call,
-            permission_mode,
-        );
-        if (default_outcome.execution_authority != null or default_outcome.tool_failure != null) return default_outcome;
+        if (try runCommandContextOrNull(input, arena, call)) |command| {
+            const git_scan: command_effect.GitTargetScan = try command_effect.collectGitTargetDirs(arena, command.command, command.resolved_cwd);
+            git_scan_incomplete = git_scan.incomplete;
+            const allow_user_git = !git_scan.incomplete and git_scan.dirs.len > 0 and permission_mode == .auto and command.environment == .user and command.execution_mode == .captured and command.monitor_kind != .scheduled and command.placement == .local and startupNamesForAuto(input, command, try shellCallRequestsReload(arena, call)) == .clear;
+            var checked_cwd = false;
+            const default_outcome = try defaultRunCommandPermissionOutcome(arena, command, permission_mode, allow_user_git, &checked_cwd);
+            if (default_outcome.execution_authority != null or default_outcome.tool_failure != null) return default_outcome;
+            if (git_scan.dirs.len > 0) {
+                if (comptime !host_target.is_wasm) if (permission_mode == .auto and command.placement == .local) {
+                    for (git_scan.dirs) |dir| {
+                        if (checked_cwd and std.mem.eql(u8, dir, command.resolved_cwd)) continue;
+                        if (!try command_effect.isGitRepoSafe(arena, dir)) return .{ .tool_failure = unsafe_git_hold_output };
+                    }
+                };
+                for (git_scan.dirs) |dir| if (try command_effect.repoConfigHasNullByte(arena, dir)) {
+                    warning = command_effect.git_config_null_byte_warning;
+                    break;
+                };
+            }
+        }
     }
     if (toolApprovalPolicy(input, call.name) == .ask_only) {
         return if (permission_mode == .auto)
@@ -1903,7 +1998,8 @@ fn resolveOrdinaryPermissionOutcome(
     if (permission_mode == .auto) {
         if (command_call) {
             const command = try runCommandContext(input, arena, call);
-            if (command.execution_mode == .captured and
+            if (!git_scan_incomplete and
+                command.execution_mode == .captured and
                 command.monitor_kind != .scheduled and
                 try command_effect.knownReversibleAutoCommand(
                     arena,
@@ -1912,25 +2008,32 @@ fn resolveOrdinaryPermissionOutcome(
                 ))
             {
                 switch (startupNamesForAuto(input, command, try shellCallRequestsReload(arena, call))) {
-                    .clear => |grant_epoch| return withShellGrantEpoch(
-                        shellPermissionOutcome(command, .once, .auto_mode),
-                        grant_epoch,
-                    ),
+                    .clear => |grant_epoch| {
+                        var auto_outcome = withShellGrantEpoch(
+                            shellPermissionOutcome(command, .once, .auto_mode),
+                            grant_epoch,
+                        );
+                        auto_outcome.warning = warning;
+                        return auto_outcome;
+                    },
                     .review => {},
                 }
             }
         }
-        return automaticReviewOutcome(
+        var reviewed = try automaticReviewOutcome(
             input,
             arena,
             call,
             targets,
             is_dynamic_tool,
             null,
+            warning,
         );
+        reviewed.warning = warning;
+        return reviewed;
     }
 
-    return .{ .decision = .permission_required };
+    return .{ .decision = .permission_required, .warning = warning };
 }
 
 fn resolveFileMutationAdmission(
@@ -2049,9 +2152,8 @@ fn resolveFileMutationPreflightAdmission(
             {
                 break :blk .{ .resolved = try exactOnceFileMutationOutcome(arena, call.name, authorization) };
             }
-            if (permission_mode == .auto and
-                fileMutationAuthorizationMayUseAutoReview(authorization))
-            {
+            const reviewable = if (permission_mode == .auto) reviewableFileMutation(authorization) else null;
+            if (reviewable != null) {
                 const targets = try fileMutationPermissionTargets(
                     arena,
                     authorization.policy_targets,
@@ -2062,7 +2164,8 @@ fn resolveFileMutationPreflightAdmission(
                     call,
                     targets,
                     false,
-                    authorization,
+                    reviewable,
+                    null,
                 );
                 if (reviewed.decision != .permission_required) {
                     if (unavailableReviewAsks(input, reviewed)) break :blk .{ .prompt = .{
@@ -2127,9 +2230,7 @@ fn mcpAliasOfCall(input: Input, arena: Allocator, call: ToolCall) tool_mcp_runti
         const kind = tool_args.optionalStringArg(args, "kind") orelse return lookup.target;
         return if (std.mem.eql(u8, kind, "mcp_server")) null else lookup.target;
     }
-    if (isAvailableDynamicTool(input, call.name)) return call.name;
-    // A cancel that stopped the list read ends the call as cancelled, never as a call of no MCP tool.
-    if (input.mcp_runtime.cancel) |flag| if (flag.load(.acquire)) return error.Cancelled;
+    if (try isAvailableDynamicTool(input, call.name)) return call.name;
     return null;
 }
 
@@ -2165,7 +2266,37 @@ fn requestPermissionOutcomeWithPrior(
     prior: ?RevalidatedApproval,
 ) !command_admission.PermissionOutcome {
     var call = raw_call;
-    if (call.mcp_permission == null) if (try mcpAliasOfCall(input, arena, call)) |alias| {
+    const is_advertised_dynamic = call.toolbox_lookup == null and
+        !toolHasPermissionContract(input, call.name) and
+        tool_mcp_runtime.isAdvertisedDynamicToolName(input.advertised_dynamic_tool_names, call.name);
+    var dynamic_availability: ?tool_mcp_runtime.ToolAvailability = if (is_advertised_dynamic)
+        try dynamicToolAvailability(input, call.name)
+    else
+        null;
+    var lookup_why: ?[]const u8 = null;
+    if (is_advertised_dynamic) {
+        const empty_identity = if (call.mcp_permission) |permission| permission.identity.len == 0 else false;
+        // Re-resolve when a hook fallback left an empty identity so canonical deny rules cannot be skipped once available.
+        const needs_lookup = call.mcp_permission == null or (input.mcp_runtime.permission != null and empty_identity);
+        if (dynamic_availability.? == .available and needs_lookup) {
+            switch (try tool_mcp_runtime.lookupPermission(input.mcp_runtime, arena, call.name, input.permission_rules)) {
+                .found => |permission| call.mcp_permission = permission,
+                .missing => |why| {
+                    call.mcp_permission = null;
+                    lookup_why = why;
+                    dynamic_availability = .unavailable;
+                },
+                .no_catalog => if (input.mcp_runtime.permission != null) {
+                    call.mcp_permission = null;
+                    dynamic_availability = .unavailable;
+                } else if (call.mcp_permission == null) {
+                    call.mcp_permission = try tool_mcp_runtime.fallbackPermission(arena, call.name, call.mcp_tool);
+                },
+            }
+        } else if (dynamic_availability.? != .available and empty_identity) {
+            call.mcp_permission = null;
+        }
+    } else if (call.mcp_permission == null) if (try mcpAliasOfCall(input, arena, call)) |alias| {
         call.mcp_permission = switch (try tool_mcp_runtime.lookupPermission(input.mcp_runtime, arena, alias, input.permission_rules)) {
             .found => |permission| permission,
             .missing => |why| missing: {
@@ -2180,9 +2311,28 @@ fn requestPermissionOutcomeWithPrior(
             .no_catalog => try tool_mcp_runtime.fallbackPermission(arena, alias, call.mcp_tool),
         };
     };
-    var outcome = try requestPermissionOutcomeWithName(input, arena, call, permission_mode, local_grants, prior);
+    var outcome = try requestPermissionOutcomeWithName(input, arena, call, permission_mode, local_grants, prior, dynamic_availability, lookup_why);
     outcome.mcp_permission = call.mcp_permission;
     return outcome;
+}
+
+fn unavailableMcpToolOutcome(
+    input: Input,
+    arena: Allocator,
+    call: ToolCall,
+    availability: tool_mcp_runtime.ToolAvailability,
+    lookup_why: ?[]const u8,
+) tool_mcp_runtime.LookupError!command_admission.PermissionOutcome {
+    var why = lookup_why;
+    if (why == null and availability == .unavailable and input.mcp_runtime.context != null and input.mcp_runtime.permission != null) {
+        why = switch (try tool_mcp_runtime.lookupPermission(input.mcp_runtime, arena, call.name, input.permission_rules)) {
+            .missing => |reason| reason,
+            .found, .no_catalog => null,
+        };
+    }
+    if (why) |reason| return .{ .tool_failure = reason };
+    const texts = try tool_mcp_runtime.unavailableOutputTexts(arena, call.name, call.mcp_tool);
+    return .{ .tool_failure = texts.model, .display_output = texts.display };
 }
 
 fn requestPermissionOutcomeWithName(
@@ -2192,6 +2342,8 @@ fn requestPermissionOutcomeWithName(
     permission_mode: PermissionMode,
     local_grants: []const PermissionGrant,
     prior: ?RevalidatedApproval,
+    dynamic_availability: ?tool_mcp_runtime.ToolAvailability,
+    lookup_why: ?[]const u8,
 ) !command_admission.PermissionOutcome {
     if (input.session_permission_state == null) {
         if (input.session_permission_state_provider) |provider| {
@@ -2207,6 +2359,8 @@ fn requestPermissionOutcomeWithName(
                 permission_mode,
                 local_grants,
                 prior,
+                dynamic_availability,
+                lookup_why,
             );
         }
     }
@@ -2217,6 +2371,8 @@ fn requestPermissionOutcomeWithName(
         permission_mode,
         local_grants,
         prior,
+        dynamic_availability,
+        lookup_why,
     );
 }
 
@@ -2378,7 +2534,7 @@ pub fn monitorStartReadmissionOutcome(
     const mode: PermissionMode = if (input.permission_mode == .yolo) .yolo else .ask;
     var outcome = try requestPermissionOutcome(unattended, arena, call, mode, &.{});
     if (outcome.decision == .policy_denied or outcome.tool_failure != null) return outcome;
-    // R4.2: the approved action is the monitor, which runs until it ends. A
+    // RULES S1: the approved action is the monitor, which runs until it ends. A
     // reopen or Resume of the exact saved definition, in the same session,
     // workspace and placement, is not a new action, so the approval its start
     // got covers it. Only a deny rule or a changed placement holds it.
@@ -2468,7 +2624,6 @@ fn readFileMissingPathRefusal(
     if (input.judge_missing_path or !input.may_suggest_siblings) return null;
     if (call.mcp_permission != null or call.toolbox_lookup != null) return null;
     if (!std.mem.eql(u8, call.name, "read_file")) return null;
-    if (isAvailableDynamicTool(input, call.name)) return null;
     if (hookPermissionOf(input) == .ask) return null;
     // The hook answer for the missing path covers neither the directory nor its other files.
     if (input.permission_review_turn) |turn| {
@@ -2521,6 +2676,8 @@ fn requestPermissionOutcomeResolved(
     permission_mode: PermissionMode,
     local_grants: []const PermissionGrant,
     prior: ?RevalidatedApproval,
+    dynamic_availability: ?tool_mcp_runtime.ToolAvailability,
+    lookup_why: ?[]const u8,
 ) !command_admission.PermissionOutcome {
     // An MCP tool's two names, which its rules match (`permissions.mcpRuleDecision`).
     const mcp_names: ?permissions.McpNames = if (call.mcp_permission) |permission| permissions.McpNames.of(permission, mcpCallAlias(call, permission)) else null;
@@ -2550,7 +2707,7 @@ fn requestPermissionOutcomeResolved(
             prior_file_auth,
         );
     }
-    const is_mcp_tool = isAvailableDynamicTool(input, call.name);
+    const is_mcp_tool = if (dynamic_availability) |avail| avail == .available else false;
     const command_call = if (builtin_tools_built)
         isRunCommandCall(input, arena, call) catch |err|
             return (try permissionTargetRefusal(arena, call, err)) orelse return err
@@ -2568,13 +2725,20 @@ fn requestPermissionOutcomeResolved(
     // `shell` never names.
     // An MCP tool's call is hidden by either of its names; a toolbox open of
     // one is decided below as `mcp_select_tool` with them.
-    const hidden = if (call.toolbox_lookup == null) if (mcp_names) |names|
-        permissions.mcpRulesHide(input.permission_rules, names)
-    else
-        permissions.rulesHideTool(input.permission_rules, call.name) else permissions.rulesHideTool(input.permission_rules, call.name);
+    const hidden = if (call.toolbox_lookup == null) hidden_check: {
+        if (mcp_names) |names| break :hidden_check permissions.mcpRulesHide(input.permission_rules, names);
+        if (dynamic_availability != null) if (call.mcp_tool) |named| {
+            const fallback = try tool_mcp_runtime.fallbackPermission(arena, call.name, named);
+            break :hidden_check permissions.mcpRulesHide(input.permission_rules, permissions.McpNames.of(fallback, call.name));
+        };
+        break :hidden_check permissions.rulesHideTool(input.permission_rules, call.name);
+    } else permissions.rulesHideTool(input.permission_rules, call.name);
     if (permission_mode != .yolo and hidden) {
         return .{ .decision = .policy_denied };
     }
+    if (dynamic_availability) |avail| if (avail != .available) {
+        return unavailableMcpToolOutcome(input, arena, call, avail, lookup_why);
+    };
     if (!toolHasPermissionContract(input, call.name) and
         !is_mcp_tool and
         !command_call)
@@ -2860,18 +3024,17 @@ fn requestPermissionOutcomeResolved(
         blocked.requirement = unavailable_requirement;
         return bindVisionPathExecutionAuthority(blocked, vision_path_authority);
     }
-    return bindVisionPathExecutionAuthority(
-        try promptPermissionOutcome(
-            input,
-            arena,
-            call,
-            resolution.auto_review_result,
-            vision_path_label,
-            unavailable_requirement,
-            null,
-        ),
-        vision_path_authority,
+    var asked = try promptPermissionOutcome(
+        input,
+        arena,
+        call,
+        resolution.auto_review_result,
+        vision_path_label,
+        unavailable_requirement,
+        resolution.warning,
     );
+    if (asked.warning == null) asked.warning = resolution.warning;
+    return bindVisionPathExecutionAuthority(asked, vision_path_authority);
 }
 
 pub fn appendGrants(
@@ -3954,26 +4117,14 @@ fn copyPermissionFeedback(
     return @as([]const u8, try arena.dupe(u8, feedback));
 }
 
-fn defaultRunCommandPermissionOutcome(
-    input: Input,
-    arena: Allocator,
-    call: ToolCall,
-    permission_mode: PermissionMode,
-) Allocator.Error!command_admission.PermissionOutcome {
-    const command_ctx = (try runCommandContextOrNull(input, arena, call)) orelse
-        return .{ .decision = .permission_required };
-    return switch (try command_admission.defaultForRunCommand(
-        arena,
-        command_ctx,
-        permission_mode,
-    )) {
+fn defaultRunCommandPermissionOutcome(arena: Allocator, command_ctx: command_admission.CommandContext, permission_mode: PermissionMode, allow_user_git: bool, checked_cwd: *bool) Allocator.Error!command_admission.PermissionOutcome {
+    return switch (try command_admission.defaultForRunCommandWithUserGit(arena, command_ctx, permission_mode, allow_user_git, checked_cwd)) {
         .direct_only => |fingerprint| .{
             .decision = .once,
             .execution_authority = .{ .run_command = .{ .direct_only = fingerprint } },
         },
-        // Review cannot see a repository's git config, and the routine-command
-        // rule would run plain git, so an automatic git command that fx could
-        // not make safe does not run at all.
+        // Review cannot see a repository's git config, so an automatic git
+        // command that fx could not make safe does not run at all.
         .approval_required => |reason| if (reason == .unsafe_git and permission_mode == .auto)
             .{ .tool_failure = unsafe_git_hold_output }
         else
@@ -4397,7 +4548,7 @@ fn placementDestination(command: command_admission.CommandContext) command_envir
 /// Mode field for `session_permission_state.commandKeyV2`. Carried as its own
 /// length-prefixed key field so raw shell command text can never collide with
 /// monitor keys, while plain captured runs keep the
-/// existing `"foreground"` mode so saved keys stay readable (`RULES.md` R3.5).
+/// existing `"foreground"` mode so saved keys stay readable (`RULES.md` H2).
 fn commandStateMode(
     arena: Allocator,
     command: command_admission.CommandContext,
@@ -4434,7 +4585,7 @@ pub fn commandStateKeyForContext(
 /// the command in every profile, with any shell, captured or in a terminal
 /// (`PreparedPermissionStateAction.deny_key`). Null when the run's key never
 /// named a profile or shell. A rule under this key cannot tell which profile,
-/// shell, or mode it was given for, so only its deny decides (`RULES.md` R3.5).
+/// shell, or mode it was given for, so only its deny decides (`RULES.md` H2).
 fn unprofiledCommandContext(command: command_admission.CommandContext) ?command_admission.CommandContext {
     return switch (command.environment) {
         .clean, .user => blk: {
@@ -4541,6 +4692,43 @@ fn savedStructuredToolDeniesTarget(
         }
     }
     return false;
+}
+
+/// Whether `state` holds an active saved `.deny` for a file mutation
+/// (`tool_name`) targeting `target_abs`. Fails closed (returns true) if any
+/// active `.file_mutation` `.deny` cannot be decoded with
+/// `permissionStateKeyForPreparedFileMutation`'s format.
+fn savedFileMutationDeniesTarget(
+    state: session_permission_state.State,
+    tool_name: []const u8,
+    target_abs: []const u8,
+) bool {
+    for (state.rules.items) |rule| {
+        if (rule.decision != .deny or rule.key.kind != .file_mutation) continue;
+        if (session_permission_state.decide(state, rule.key) != .deny) continue;
+        switch (matchFileMutationTarget(rule.key.canonical, tool_name, target_abs)) {
+            .matched, .unreadable => return true,
+            .not_matched => {},
+        }
+    }
+    return false;
+}
+
+fn matchFileMutationTarget(
+    canonical: []const u8,
+    tool_name: []const u8,
+    target_abs: []const u8,
+) StructuredTargetMatch {
+    var cursor: usize = 0;
+    const version = readIdentityField(canonical, &cursor) orelse return .unreadable;
+    if (!std.mem.eql(u8, version, "fx-permission-state-file-v1")) return .unreadable;
+    const saved_tool = readIdentityField(canonical, &cursor) orelse return .unreadable;
+    _ = readIdentityField(canonical, &cursor) orelse return .unreadable; // arguments_hash
+    const saved_target = readIdentityField(canonical, &cursor) orelse return .unreadable;
+    return if (std.mem.eql(u8, saved_tool, tool_name) and std.mem.eql(u8, saved_target, target_abs))
+        .matched
+    else
+        .not_matched;
 }
 
 const StructuredTargetMatch = enum { matched, not_matched, unreadable };
@@ -4938,7 +5126,7 @@ fn interactivePermissionRequest(
             };
         }
     }
-    const tool_arguments_preview = if (isAvailableDynamicTool(input, call.name)) blk: {
+    const tool_arguments_preview = if (try isAvailableDynamicTool(input, call.name)) blk: {
         const encoded = try text_utils.encodeTerminalSafe(
             arena,
             call.arguments_json,
@@ -5212,7 +5400,7 @@ fn permissionTargetsForCall(input: Input, arena: Allocator, call: ToolCall) !per
         items[0] = .{ .role = "target", .path = try arena.dupe(u8, permission.name) };
         return .{ .items = items };
     }
-    if (isAvailableDynamicTool(input, call.name)) {
+    if (try isAvailableDynamicTool(input, call.name)) {
         const items = try arena.alloc(permissions.PermissionCallTarget, 1);
         items[0] = .{ .role = "target", .path = try arena.dupe(u8, call.name) };
         return .{ .items = items };
@@ -5289,7 +5477,7 @@ fn sessionGrantsAllowAll(grants: []const PermissionGrant, tool_name: []const u8,
 pub fn permissionTargetForCall(input: Input, arena: Allocator, raw_call: ToolCall) ![]const u8 {
     const call = try withMcpPermission(input, arena, raw_call);
     if (call.mcp_permission) |permission| return arena.dupe(u8, permission.name);
-    if (isAvailableDynamicTool(input, call.name)) return arena.dupe(u8, call.name);
+    if (try isAvailableDynamicTool(input, call.name)) return arena.dupe(u8, call.name);
     if (registeredWebSearchTarget(input, call.name)) |target_name| return arena.dupe(u8, target_name);
     const tool = registeredTool(input, call.name) orelse return error.UnsupportedTool;
     if (builtin_tools_built and try isRunCommandCall(input, arena, call)) {
@@ -5348,12 +5536,16 @@ fn recoverableExistingPathResolutionFailure(err: anyerror) bool {
     };
 }
 
-fn isAvailableDynamicTool(input: Input, name: []const u8) bool {
-    return tool_mcp_runtime.isAvailableDynamicTool(.{
+fn dynamicToolAvailability(input: Input, name: []const u8) tool_mcp_runtime.LookupError!tool_mcp_runtime.ToolAvailability {
+    return tool_mcp_runtime.dynamicToolAvailability(.{
         .is_registered_tool = registeredTool(input, name) != null,
         .advertised_dynamic_tool_names = input.advertised_dynamic_tool_names,
         .runtime = input.mcp_runtime,
     }, name);
+}
+
+fn isAvailableDynamicTool(input: Input, name: []const u8) tool_mcp_runtime.LookupError!bool {
+    return (try dynamicToolAvailability(input, name)) == .available;
 }
 
 test "permission target resolution reports a missing home" {
@@ -6338,10 +6530,10 @@ test "dynamic MCP admission checks built-in and advertised names before runtime 
     const CountingMcp = struct {
         calls: usize = 0,
 
-        fn hasTool(raw_ctx: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) bool {
+        fn hasTool(raw_ctx: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) tool_mcp_runtime.LookupError!tool_mcp_runtime.ToolAvailability {
             const self: *@This() = @ptrCast(@alignCast(raw_ctx));
             self.calls += 1;
-            return true;
+            return .available;
         }
     };
 
@@ -6362,17 +6554,17 @@ test "dynamic MCP admission checks built-in and advertised names before runtime 
         },
     };
 
-    try std.testing.expect(!isAvailableDynamicTool(input, "glob_files"));
-    try std.testing.expect(!isAvailableDynamicTool(input, "mcp_unadvertised"));
+    try std.testing.expect(!try isAvailableDynamicTool(input, "glob_files"));
+    try std.testing.expect(!try isAvailableDynamicTool(input, "mcp_unadvertised"));
     try std.testing.expectEqual(@as(usize, 0), mcp.calls);
-    try std.testing.expect(isAvailableDynamicTool(input, "mcp_example"));
+    try std.testing.expect(try isAvailableDynamicTool(input, "mcp_example"));
     try std.testing.expectEqual(@as(usize, 1), mcp.calls);
 }
 
 test "an MCP call is denied by either of its names, allowed only by its alias, and granted by its exact identity" {
     const Catalog = struct {
-        fn hasTool(_: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) bool {
-            return true;
+        fn hasTool(_: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) tool_mcp_runtime.LookupError!tool_mcp_runtime.ToolAvailability {
+            return .available;
         }
 
         fn permission(_: *anyopaque, arena: Allocator, alias: []const u8, _: types.PermissionRuleSet, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) tool_mcp_runtime.LookupError!tool_mcp_runtime.PermissionLookup {
@@ -6436,12 +6628,144 @@ test "an MCP call is denied by either of its names, allowed only by its alias, a
     try std.testing.expectEqual(types.ToolPermissionDecision.once, (try requestPermissionOutcome(input, arena, call, .ask, grants)).decision);
 }
 
+test "advertised MCP admission fails closed when catalog lookup is unavailable" {
+    const FakeMcp = struct {
+        availability: tool_mcp_runtime.ToolAvailability = .unavailable,
+        has_err: ?tool_mcp_runtime.LookupError = null,
+        has_calls: usize = 0,
+        perm_calls: usize = 0,
+        perm_mode: enum { found, missing_why, missing_none, no_catalog } = .found,
+
+        fn hasTool(raw: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) tool_mcp_runtime.LookupError!tool_mcp_runtime.ToolAvailability {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.has_calls += 1;
+            if (self.has_err) |err| return err;
+            return self.availability;
+        }
+
+        fn permission(raw: *anyopaque, arena: Allocator, alias: []const u8, _: types.PermissionRuleSet, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) tool_mcp_runtime.LookupError!tool_mcp_runtime.PermissionLookup {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.perm_calls += 1;
+            return switch (self.perm_mode) {
+                .found => .{ .found = .{
+                    .name = try arena.dupe(u8, "mcp_srv_write"),
+                    .alias = try arena.dupe(u8, alias),
+                    .identity = try arena.dupe(u8, "3:srvwrite"),
+                } },
+                .missing_why => .{ .missing = try arena.dupe(u8, "MCP server 'srv' is unavailable: down") },
+                .missing_none => .{ .missing = null },
+                .no_catalog => .no_catalog,
+            };
+        }
+    };
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    var fake_cls = FakeAutoClassifier{};
+    var prompter = RecordingPrompter{ .decision = .once };
+    var mcp = FakeMcp{};
+    const alias = "mcp_srv_write_deadbeef";
+    const advertised = [_][]const u8{alias};
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake_cls), FakeAutoClassifier.classify),
+    );
+    input.permission_prompter = prompter.prompter();
+    input.advertised_dynamic_tool_names = &advertised;
+    input.mcp_runtime = .{ .context = @ptrCast(&mcp), .has_tool = FakeMcp.hasTool, .permission = FakeMcp.permission };
+
+    // Unavailable and absent across ask, auto, and yolo return tool_failure without prompting or reviewing.
+    for ([_]tool_mcp_runtime.ToolAvailability{ .unavailable, .absent }) |avail| {
+        mcp.availability = avail;
+        for ([_]PermissionMode{ .ask, .auto, .yolo }) |mode| {
+            const perm_before = mcp.perm_calls;
+            const outcome = try requestPermissionOutcome(input, arena, .{ .id = "c1", .name = alias, .arguments_json = "{}", .carried_by = "toolbox" }, mode, &.{});
+            try std.testing.expect(outcome.tool_failure != null);
+            try std.testing.expectEqual(ToolPermissionDecision.policy_denied, outcome.decision);
+            try std.testing.expectEqual(@as(usize, 0), prompter.calls);
+            try std.testing.expectEqual(@as(usize, 0), fake_cls.calls);
+            if (avail == .absent) try std.testing.expectEqual(perm_before, mcp.perm_calls);
+        }
+    }
+    mcp.availability = .unavailable;
+
+    // Cancelled propagates out of has_tool.
+    mcp.has_err = error.Cancelled;
+    try std.testing.expectError(error.Cancelled, requestPermissionOutcome(input, arena, .{ .id = "cc", .name = alias, .arguments_json = "{}" }, .ask, &.{}));
+    mcp.has_err = null;
+
+    // Hook-populated fallback permission with empty identity still fails closed when unavailable.
+    const hook_call: ToolCall = .{
+        .id = "c2",
+        .name = alias,
+        .arguments_json = "{}",
+        .mcp_permission = .{ .name = alias, .alias = alias, .identity = "" },
+    };
+    const hook_unavail = try requestPermissionOutcome(input, arena, hook_call, .auto, &.{});
+    try std.testing.expect(hook_unavail.tool_failure != null);
+    try std.testing.expect(hook_unavail.mcp_permission == null);
+
+    // When available again, empty-identity hook fallback re-runs lookupPermission so canonical deny rules apply, and fails closed on missing/no_catalog.
+    mcp.availability = .available;
+    mcp.perm_mode = .missing_none;
+    try std.testing.expect((try requestPermissionOutcome(input, arena, hook_call, .ask, &.{})).tool_failure != null);
+    mcp.perm_mode = .no_catalog;
+    try std.testing.expect((try requestPermissionOutcome(input, arena, hook_call, .ask, &.{})).tool_failure != null);
+    mcp.perm_mode = .found;
+    var deny_rules = [_]types.PermissionRule{.{ .permission = @constCast("mcp_srv_write"), .pattern = @constCast("*"), .action = .deny }};
+    input.permission_rules = .{ .rules = &deny_rules };
+    const hook_denied = try requestPermissionOutcome(input, arena, hook_call, .ask, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.policy_denied, hook_denied.decision);
+    try std.testing.expect(hook_denied.tool_failure == null);
+    try std.testing.expectEqualStrings("mcp_srv_write", hook_denied.mcp_permission.?.name);
+
+    // When unavailable with host-named mcp_tool, canonical hidden/deny takes precedence over tool_failure.
+    mcp.availability = .unavailable;
+    const named_denied = try requestPermissionOutcome(input, arena, .{
+        .id = "c3",
+        .name = alias,
+        .arguments_json = "{}",
+        .mcp_tool = .{ .server = "srv", .tool = "write" },
+    }, .ask, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.policy_denied, named_denied.decision);
+    try std.testing.expect(named_denied.tool_failure == null);
+    try std.testing.expect(named_denied.mcp_permission == null);
+
+    // When available but permission lookup returns missing or no_catalog, fail closed.
+    input.permission_rules = .{};
+    mcp.availability = .available;
+    mcp.perm_mode = .missing_why;
+    const why_out = try requestPermissionOutcome(input, arena, .{ .id = "c4", .name = alias, .arguments_json = "{}" }, .auto, &.{});
+    try std.testing.expectEqualStrings("MCP server 'srv' is unavailable: down", why_out.tool_failure.?);
+    mcp.perm_mode = .no_catalog;
+    try std.testing.expect((try requestPermissionOutcome(input, arena, .{ .id = "c5", .name = alias, .arguments_json = "{}" }, .auto, &.{})).tool_failure != null);
+    try std.testing.expectEqual(@as(usize, 0), prompter.calls);
+    try std.testing.expectEqual(@as(usize, 0), fake_cls.calls);
+
+    // Unadvertised names skip lookup and return .once for downstream unsupported handling.
+    const calls_before = mcp.has_calls;
+    const unadv = try requestPermissionOutcome(input, arena, .{ .id = "c6", .name = "mcp_unadvertised", .arguments_json = "{}" }, .ask, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.once, unadv.decision);
+    try std.testing.expect(unadv.tool_failure == null);
+    try std.testing.expectEqual(calls_before, mcp.has_calls);
+
+    // Healthy control prompts in ask and reviews in auto.
+    mcp.perm_mode = .found;
+    _ = try requestPermissionOutcome(input, arena, .{ .id = "c7", .name = alias, .arguments_json = "{}" }, .ask, &.{});
+    try std.testing.expectEqual(@as(usize, 1), prompter.calls);
+    _ = try requestPermissionOutcome(input, arena, .{ .id = "c8", .name = alias, .arguments_json = "{}" }, .auto, &.{});
+    try std.testing.expectEqual(@as(usize, 1), fake_cls.calls);
+}
+
 /// A catalog that knows one MCP tool, by the names and uniqueness it is given.
 const OneMcpTool = struct {
     permission_name: []const u8,
 
-    fn hasTool(_: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) bool {
-        return true;
+    fn hasTool(_: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) tool_mcp_runtime.LookupError!tool_mcp_runtime.ToolAvailability {
+        return .available;
     }
 
     fn permission(raw_ctx: *anyopaque, arena: Allocator, alias: []const u8, _: types.PermissionRuleSet, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) tool_mcp_runtime.LookupError!tool_mcp_runtime.PermissionLookup {
@@ -6642,8 +6966,8 @@ test "a plain MCP alias's allow runs by rule and by saved rule, and an empty ses
 
 test "interactive dynamic MCP approval projects bounded terminal-safe arguments only" {
     const AvailableMcp = struct {
-        fn hasTool(_: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) bool {
-            return true;
+        fn hasTool(_: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) tool_mcp_runtime.LookupError!tool_mcp_runtime.ToolAvailability {
+            return .available;
         }
     };
 
@@ -7447,6 +7771,7 @@ const FakeAutoClassifier = struct {
     proven_current_branch: ?[]const u8 = null,
     action_tag: ?std.meta.Tag(permission_auto_classifier.Action) = null,
     exact_command: ?[]const u8 = null,
+    git_config_warning: ?[]const u8 = null,
     exact_arguments_json: ?[]const u8 = null,
     schema_json: ?[]const u8 = null,
     file_display_path: ?[]const u8 = null,
@@ -7469,7 +7794,10 @@ const FakeAutoClassifier = struct {
         self.action_tag = std.meta.activeTag(request.action);
         switch (request.action) {
             .shell_input => |shell_input| self.exact_arguments_json = shell_input.arguments_json,
-            .command => |command| self.exact_command = command.command,
+            .command => |command| {
+                self.exact_command = command.command;
+                self.git_config_warning = command.git_config_warning;
+            },
             .file_mutation => |file| {
                 self.file_display_path = file.display_path;
                 self.file_additions = file.additions;
@@ -9767,13 +10095,16 @@ test "delegated command effects remain reviewer owned" {
     var worker: WorkerRuntime = .{};
     defer worker.deinit(std.testing.allocator);
     var fake = FakeAutoClassifier{ .decision = .caution };
-    const input = testInputWithClassifier(
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var input = testInputWithClassifier(
         &worker,
         permission_auto_classifier.Classifier.withOverride(
             @ptrCast(&fake),
             FakeAutoClassifier.classify,
         ),
     );
+    input.workspace_root = try io_mod.dirRealpathAlloc(arena_state.allocator(), tmp.dir, ".");
 
     for ([_][]const u8{
         "git checkout feature/repro",
@@ -10035,7 +10366,7 @@ test "exhausted review transport preserves deterministic auto lanes" {
         .{
             .id = "safe-after-budget",
             .name = "shell",
-            .arguments_json = "{\"action\":\"run\",\"command\":\"git status --short --branch\"}",
+            .arguments_json = "{\"action\":\"run\",\"command\":\"which sh\"}",
         },
         .auto,
         &.{},
@@ -10379,7 +10710,7 @@ test "routine commands that a user alias or function redefines go to review" {
     const routine = try requestPermissionOutcome(
         input,
         arena_state.allocator(),
-        .{ .id = "routine", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git status --short\"}" },
+        .{ .id = "routine", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"which sh\"}" },
         .auto,
         &.{},
     );
@@ -10469,7 +10800,7 @@ test "a routine command that skips review holds only under the snapshot epoch it
             FakeAutoClassifier.classify,
         ),
     );
-    const call: ToolCall = .{ .id = "routine", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git status --short\"}" };
+    const call: ToolCall = .{ .id = "routine", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"which sh\"}" };
     const before = try requestPermissionOutcome(input, arena_state.allocator(), call, .auto, &.{});
     const shell_before = before.execution_authority.?.run_command.shell_allowed;
     try std.testing.expectEqual(command_admission.ShellAuthorizationSource.auto_mode, shell_before.source);
@@ -10504,7 +10835,7 @@ test "a routine command that asks to reload the startup files goes to review and
     );
     for ([_][]const u8{
         "{\"action\":\"run\",\"command\":\"which sh\",\"reload\":true}",
-        "{\"action\":\"run\",\"command\":\"git status --short\",\"reload\":true}",
+        "{\"action\":\"run\",\"command\":\"npm -v\",\"reload\":true}",
     }, 1..) |arguments, calls| {
         const outcome = try requestPermissionOutcome(
             input,
@@ -10557,7 +10888,7 @@ test "routine commands go to review while the snapshot has fallen back" {
     const outcome = try requestPermissionOutcome(
         input,
         arena_state.allocator(),
-        .{ .id = "fallback", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git status --short\"}" },
+        .{ .id = "fallback", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"which sh\"}" },
         .auto,
         &.{},
     );
@@ -10613,8 +10944,7 @@ test "known reversible auto commands bypass the reviewer" {
     );
     for ([_][]const u8{
         "node -v && npm -v",
-        "git status --short --branch",
-        "git fetch origin main",
+        "which sh",
         "npm install 2>&1",
         "npm run dev",
         "zig build test",
@@ -10638,8 +10968,12 @@ test "known reversible auto commands bypass the reviewer" {
     }
     try std.testing.expectEqual(@as(usize, 0), fake.calls);
 
+    var tty_tmp = std.testing.tmpDir(.{});
+    defer tty_tmp.cleanup();
+    var tty_input = input;
+    tty_input.workspace_root = try io_mod.dirRealpathAlloc(arena_state.allocator(), tty_tmp.dir, ".");
     const tty = try requestPermissionOutcome(
-        input,
+        tty_input,
         arena_state.allocator(),
         .{
             .id = "known-reversible-tty",
@@ -10701,6 +11035,426 @@ test "automatic git that safe git refuses is held instead of running plain git" 
         try std.testing.expectEqual(ToolPermissionDecision.permission_required, asked.decision);
     }
     try std.testing.expectEqual(@as(usize, 0), fake.calls);
+}
+
+test "git config null byte runs safe reads directly without warning and warns on reviewed or ask paths" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "workspace/.git/objects");
+    try tmp.dir.createDirPath(std.testing.io, "workspace/.git/refs");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/.git/HEAD", .data = "ref: refs/heads/main\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/.git/config", .data = "[filter \"x.clean\x00\"]\n\ta = /bin/true\n" });
+
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var fake = FakeAutoClassifier{ .decision = .caution };
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify),
+    );
+    input.workspace_root = try io_mod.dirRealpathAlloc(arena, tmp.dir, "workspace");
+
+    // Safe direct reads run directly via safe_git with no review and no warning,
+    // including header null bytes, comment null bytes + normal filter, and embedded null bytes.
+    const safe_call: ToolCall = .{ .id = "nul-git-status", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git status\",\"profile\":\"clean\"}" };
+    for ([_][]const u8{
+        "[filter \"x.clean\x00\"]\n\ta = /bin/true\n",
+        "# note\x00\n[filter \"x\"]\n\tclean = /bin/true\n\trequired = true\n",
+        "[filter \"z\x00\"]\n\tclean = /bin/true\n",
+    }) |cfg| {
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/.git/config", .data = cfg });
+        const direct = try requestPermissionOutcome(input, arena, safe_call, .auto, &.{});
+        try std.testing.expectEqual(@as(usize, 0), fake.calls);
+        try std.testing.expectEqual(ToolPermissionDecision.once, direct.decision);
+        try std.testing.expect(direct.tool_failure == null);
+        try std.testing.expect(direct.execution_authority.?.run_command == .direct_only);
+        try std.testing.expect(direct.warning == null);
+    }
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/.git/config", .data = "[filter \"x.clean\x00\"]\n\ta = /bin/true\n" });
+
+    // Commands outside the safe path still route to review with a warning and reviewer evidence.
+    const review_call: ToolCall = .{ .id = "nul-git-diff-word", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git diff --word-diff\",\"profile\":\"clean\"}" };
+    const caution = try requestPermissionOutcome(input, arena, review_call, .auto, &.{});
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+    try std.testing.expectEqual(ToolPermissionDecision.deny, caution.decision);
+    try std.testing.expect(caution.tool_failure == null);
+    try std.testing.expect(caution.execution_authority == null);
+    try std.testing.expectEqualStrings(command_effect.git_config_null_byte_warning, caution.warning.?);
+    try std.testing.expectEqualStrings(command_effect.git_config_null_byte_warning, fake.git_config_warning.?);
+
+    fake.decision = .clear;
+    const log_call: ToolCall = .{ .id = "nul-git-log-p", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git log -p\",\"profile\":\"clean\"}" };
+    const cleared = try requestPermissionOutcome(input, arena, log_call, .auto, &.{});
+    try std.testing.expectEqual(@as(usize, 2), fake.calls);
+    try std.testing.expectEqual(ToolPermissionDecision.once, cleared.decision);
+    try std.testing.expect(cleared.execution_authority.?.run_command == .shell_allowed);
+    try std.testing.expectEqualStrings(command_effect.git_config_null_byte_warning, cleared.warning.?);
+
+    // Ask mode without a prompter preserves the warning.
+    const ask_no_prompt = try requestPermissionOutcome(input, arena, safe_call, .ask, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.permission_required, ask_no_prompt.decision);
+    try std.testing.expectEqualStrings(command_effect.git_config_null_byte_warning, ask_no_prompt.warning.?);
+
+    // Ask mode and unavailable-review fallback both pass the warning in explanation and preserve it.
+    var recording = RecordingPrompter{ .decision = .once };
+    var prompt_input = input;
+    prompt_input.permission_prompter = recording.personPrompter();
+    const ask_prompted = try requestPermissionOutcome(prompt_input, arena, safe_call, .ask, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.once, ask_prompted.decision);
+    try std.testing.expect(std.mem.find(u8, recording.last_explanation.?, command_effect.git_config_null_byte_warning) != null);
+    try std.testing.expectEqualStrings(command_effect.git_config_null_byte_warning, ask_prompted.warning.?);
+
+    fake.invalid = true;
+    fake.invalid_reason = .transport_call_failed;
+    recording.last_explanation = null;
+    const unavail_prompted = try requestPermissionOutcome(prompt_input, arena, review_call, .auto, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.once, unavail_prompted.decision);
+    try std.testing.expect(std.mem.find(u8, recording.last_explanation.?, command_effect.git_config_null_byte_warning) != null);
+    try std.testing.expectEqualStrings(command_effect.git_config_null_byte_warning, unavail_prompted.warning.?);
+
+    // User profile with clean snapshot runs safe git status directly with no warning,
+    // while non-direct forms (such as `git remote -v`) go to review with the warning.
+    shell_snapshot.resetProcessOwnerForTest(noNamesSnapshotCapture);
+    defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
+    const calls_before_user = fake.calls;
+    const user_call: ToolCall = .{ .id = "nul-git-user", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git status\",\"profile\":\"user\"}" };
+    const user_outcome = try requestPermissionOutcome(input, arena, user_call, .auto, &.{});
+    try std.testing.expectEqual(calls_before_user, fake.calls);
+    try std.testing.expectEqual(ToolPermissionDecision.once, user_outcome.decision);
+    try std.testing.expect(user_outcome.execution_authority.?.run_command == .direct_only);
+    try std.testing.expect(user_outcome.warning == null);
+    fake.invalid = false;
+    fake.invalid_reason = null;
+    fake.decision = .caution;
+    const user_remote_call: ToolCall = .{ .id = "nul-git-user-remote", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git remote -v\",\"profile\":\"user\"}" };
+    const user_remote = try requestPermissionOutcome(input, arena, user_remote_call, .auto, &.{});
+    try std.testing.expectEqual(calls_before_user + 1, fake.calls);
+    try std.testing.expectEqual(ToolPermissionDecision.deny, user_remote.decision);
+    try std.testing.expectEqualStrings(command_effect.git_config_null_byte_warning, user_remote.warning.?);
+
+    // Allocation failures propagate cleanly on null-byte git admission.
+    fake.invalid = false;
+    fake.invalid_reason = null;
+    fake.decision = .caution;
+    for ([_]PermissionMode{ .ask, .auto }) |mode| {
+        try std.testing.checkAllAllocationFailures(
+            testing_allocator.no_resize,
+            checkShellAdmissionAllocationFailures,
+            .{ input, safe_call, mode },
+        );
+    }
+    try std.testing.checkAllAllocationFailures(
+        testing_allocator.no_resize,
+        checkShellAdmissionAllocationFailures,
+        .{ input, review_call, .auto },
+    );
+
+    // Mixed symlink and null byte stays a hard unsafe_git hold.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "target.inc", .data = "" });
+    try tmp.dir.symLink(std.testing.io, "../../target.inc", "workspace/.git/config.worktree", .{});
+    const calls_before_mixed = fake.calls;
+    const mixed = try requestPermissionOutcome(input, arena, safe_call, .auto, &.{});
+    try std.testing.expectEqual(calls_before_mixed, fake.calls);
+    try std.testing.expectEqualStrings(unsafe_git_hold_output, mixed.tool_failure.?);
+}
+
+test "harden auto git routing: user profile direct git, wrapper holds, and null-byte review warnings" {
+    shell_snapshot.resetProcessOwnerForTest(noNamesSnapshotCapture);
+    defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
+
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "clean");
+    try tmp.dir.createDirPath(std.testing.io, "blocked/.git/objects");
+    try tmp.dir.createDirPath(std.testing.io, "blocked/.git/refs");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "blocked/.git/HEAD", .data = "ref: refs/heads/main\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "outside.inc", .data = "[core]\n\tfsmonitor = /bin/sh\n" });
+    const outside = try io_mod.dirRealpathAlloc(arena, tmp.dir, "outside.inc");
+    try tmp.dir.symLink(std.testing.io, outside, "blocked/.git/linked.inc", .{});
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "blocked/.git/config", .data = "[include]\n\tpath = linked.inc\n" });
+
+    try tmp.dir.createDirPath(std.testing.io, "nul/.git/objects");
+    try tmp.dir.createDirPath(std.testing.io, "nul/.git/refs");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "nul/.git/HEAD", .data = "ref: refs/heads/main\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "nul/.git/config", .data = "[filter \"x.clean\x00\"]\n\ta = /bin/true\n" });
+
+    const clean_dir = try io_mod.dirRealpathAlloc(arena, tmp.dir, "clean");
+    const blocked_dir = try io_mod.dirRealpathAlloc(arena, tmp.dir, "blocked");
+    const nul_dir = try io_mod.dirRealpathAlloc(arena, tmp.dir, "nul");
+
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var fake = FakeAutoClassifier{ .decision = .clear };
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify),
+    );
+
+    // Default/user profile safe git status runs direct without review.
+    input.workspace_root = clean_dir;
+    const direct_user = try requestPermissionOutcome(input, arena, .{
+        .id = "user-sb",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"git status -sb\"}",
+    }, .auto, &.{});
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+    try std.testing.expectEqual(ToolPermissionDecision.once, direct_user.decision);
+    try std.testing.expect(direct_user.execution_authority.?.run_command == .direct_only);
+
+    // Wrappers on blocked folder are held even when reviewer returns clear.
+    input.workspace_root = blocked_dir;
+    for ([_][]const u8{
+        "git status 2>&1",
+        "env git status",
+        "sh -c 'git status'",
+        "true && git status",
+    }) |command| {
+        const args = try arena.print("{{\"action\":\"run\",\"command\":{f},\"profile\":\"clean\"}}", .{std.json.fmt(command, .{})});
+        const held = try requestPermissionOutcome(input, arena, .{ .id = "hold", .name = "shell", .arguments_json = args }, .auto, &.{});
+        try std.testing.expectEqualStrings(unsafe_git_hold_output, held.tool_failure orelse return error.TestExpectedHold);
+    }
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+
+    // Non-direct git commands on NUL-only repo go to review with warning.
+    input.workspace_root = nul_dir;
+    for ([_][]const u8{ "git remote -v", "git worktree list", "git status -v", "git fetch --dry-run" }) |command| {
+        const before = fake.calls;
+        const args = try arena.print("{{\"action\":\"run\",\"command\":{f},\"profile\":\"clean\"}}", .{std.json.fmt(command, .{})});
+        const outcome = try requestPermissionOutcome(input, arena, .{ .id = "nul-rev", .name = "shell", .arguments_json = args }, .auto, &.{});
+        try std.testing.expectEqual(before + 1, fake.calls);
+        try std.testing.expectEqualStrings(command_effect.git_config_null_byte_warning, outcome.warning orelse return error.TestExpectedEqual);
+    }
+
+    // Safe direct git on NUL-only repo under omitted/user profile runs direct without warning.
+    const before_nul_direct = fake.calls;
+    const nul_direct = try requestPermissionOutcome(input, arena, .{
+        .id = "nul-user-sb",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"git status -sb\"}",
+    }, .auto, &.{});
+    try std.testing.expectEqual(before_nul_direct, fake.calls);
+    try std.testing.expect(nul_direct.execution_authority.?.run_command == .direct_only);
+    try std.testing.expect(nul_direct.warning == null);
+
+    // Cross-directory `-C`, `cd`, and `GIT_DIR` targeting blocked folder are held even from clean cwd.
+    input.workspace_root = clean_dir;
+    const cross_cmds = [_][]const u8{
+        try arena.print("git -C {s} status", .{blocked_dir}),
+        try arena.print("cd {s} && git status", .{blocked_dir}),
+        try arena.print("GIT_DIR={s}/.git git status", .{blocked_dir}),
+    };
+    const before_cross = fake.calls;
+    for (cross_cmds) |command| {
+        const args = try arena.print("{{\"action\":\"run\",\"command\":{f},\"profile\":\"clean\"}}", .{std.json.fmt(command, .{})});
+        const held = try requestPermissionOutcome(input, arena, .{ .id = "cross-hold", .name = "shell", .arguments_json = args }, .auto, &.{});
+        try std.testing.expectEqualStrings(unsafe_git_hold_output, held.tool_failure orelse return error.TestExpectedHold);
+    }
+    try std.testing.expectEqual(before_cross, fake.calls);
+
+    // Reload and failed snapshot send user-profile git status to review on clean cwd, and hold on blocked cwd.
+    const reload_call: ToolCall = .{ .id = "user-reload", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git status\",\"profile\":\"user\",\"reload\":true}" };
+    const before_reload = fake.calls;
+    const reloaded = try requestPermissionOutcome(input, arena, reload_call, .auto, &.{});
+    try std.testing.expectEqual(before_reload + 1, fake.calls);
+    try std.testing.expect(reloaded.execution_authority.?.run_command == .shell_allowed);
+
+    shell_snapshot.resetProcessOwnerForTest(failedSnapshotCapture);
+    const before_fail_snap = fake.calls;
+    const snap_rev = try requestPermissionOutcome(input, arena, .{
+        .id = "user-snap-fail",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"git status\",\"profile\":\"user\"}",
+    }, .auto, &.{});
+    try std.testing.expectEqual(before_fail_snap + 1, fake.calls);
+    try std.testing.expect(snap_rev.execution_authority.?.run_command == .shell_allowed);
+
+    const GitAlias = struct {
+        fn capture(request: shell_snapshot.CaptureRequest) shell_snapshot.CaptureOutcome {
+            const gen = shell_snapshot.Generation.create() catch return .{ .failed = .out_of_memory };
+            const a = gen.arena.allocator();
+            gen.shell_path = a.dupe(u8, request.shell_path) catch {
+                gen.destroy();
+                return .{ .failed = .out_of_memory };
+            };
+            gen.names.put(a, "git", {}) catch {
+                gen.destroy();
+                return .{ .failed = .out_of_memory };
+            };
+            return .{ .ready = gen };
+        }
+    };
+    shell_snapshot.resetProcessOwnerForTest(GitAlias.capture);
+    const before_alias = fake.calls;
+    const alias_rev = try requestPermissionOutcome(input, arena, .{
+        .id = "user-alias",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"git status\",\"profile\":\"user\"}",
+    }, .auto, &.{});
+    try std.testing.expectEqual(before_alias + 1, fake.calls);
+    try std.testing.expect(alias_rev.execution_authority.?.run_command == .shell_allowed);
+
+    // Blocked repo still holds under failed snapshot, reload, and tty.
+    input.workspace_root = blocked_dir;
+    const before_blocked_user = fake.calls;
+    const held_user = try requestPermissionOutcome(input, arena, reload_call, .auto, &.{});
+    try std.testing.expectEqualStrings(unsafe_git_hold_output, held_user.tool_failure orelse return error.TestExpectedHold);
+    const held_tty = try requestPermissionOutcome(input, arena, .{
+        .id = "blocked-tty",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"git status\",\"profile\":\"clean\",\"tty\":true}",
+    }, .auto, &.{});
+    try std.testing.expectEqualStrings(unsafe_git_hold_output, held_tty.tool_failure orelse return error.TestExpectedHold);
+    try std.testing.expectEqual(before_blocked_user, fake.calls);
+
+    // Non-git text on blocked repo is not held.
+    const echo_out = try requestPermissionOutcome(input, arena, .{
+        .id = "blocked-echo",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"echo git status\",\"profile\":\"clean\"}",
+    }, .auto, &.{});
+    try std.testing.expect(echo_out.tool_failure == null);
+    try std.testing.expectEqual(before_blocked_user + 1, fake.calls);
+
+    // OOM sweep on wrapper hold.
+    const wrap_call: ToolCall = .{ .id = "oom-wrap", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"env git status\",\"profile\":\"clean\"}" };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, checkShellAdmissionAllocationFailures, .{ input, wrap_call, .auto });
+}
+
+test "harden auto git routing: incomplete scans and non-repo refusal routing" {
+    shell_snapshot.resetProcessOwnerForTest(noNamesSnapshotCapture);
+    defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
+    defer command_effect.setGitPreparedForTest(null);
+
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "clean");
+    try tmp.dir.createDirPath(std.testing.io, "blocked/.git/objects");
+    try tmp.dir.createDirPath(std.testing.io, "blocked/.git/refs");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "blocked/.git/HEAD", .data = "ref: refs/heads/main\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "outside.inc", .data = "[core]\n\tfsmonitor = /bin/sh\n" });
+    const outside = try io_mod.dirRealpathAlloc(arena, tmp.dir, "outside.inc");
+    try tmp.dir.symLink(std.testing.io, outside, "blocked/.git/linked.inc", .{});
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "blocked/.git/config", .data = "[include]\n\tpath = linked.inc\n" });
+
+    const clean_dir = try io_mod.dirRealpathAlloc(arena, tmp.dir, "clean");
+    const blocked_dir = try io_mod.dirRealpathAlloc(arena, tmp.dir, "blocked");
+
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var fake = FakeAutoClassifier{ .decision = .clear };
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify),
+    );
+
+    const pad: [10_000]u8 = @splat('a');
+    const spaces: [9_000]u8 = @splat(' ');
+
+    // Oversized and unterminated commands targeting a blocked dir are still held.
+    input.workspace_root = clean_dir;
+    const held_cmds = [_][]const u8{
+        try arena.print("git -C '{s}' && echo {s}", .{ blocked_dir, pad }),
+        try arena.print("git -C '{s}' && echo \"$(unterminated", .{blocked_dir}),
+    };
+    for (held_cmds) |command| {
+        const before = fake.calls;
+        const args = try arena.print("{{\"action\":\"run\",\"command\":{f},\"profile\":\"clean\"}}", .{std.json.fmt(command, .{})});
+        const outcome = try requestPermissionOutcome(input, arena, .{ .id = "inc-hold", .name = "shell", .arguments_json = args }, .auto, &.{});
+        try std.testing.expectEqualStrings(unsafe_git_hold_output, outcome.tool_failure orelse return error.TestExpectedHold);
+        try std.testing.expectEqual(before, fake.calls);
+    }
+
+    // Oversized and unterminated non-git commands on a blocked cwd go to normal review, not tool_failure.
+    input.workspace_root = blocked_dir;
+    const review_cmds = [_][]const u8{
+        try arena.print("echo {s}", .{pad}),
+        "echo \"$(unterminated",
+    };
+    for (review_cmds) |command| {
+        const before = fake.calls;
+        const args = try arena.print("{{\"action\":\"run\",\"command\":{f},\"profile\":\"clean\"}}", .{std.json.fmt(command, .{})});
+        const outcome = try requestPermissionOutcome(input, arena, .{ .id = "inc-rev", .name = "shell", .arguments_json = args }, .auto, &.{});
+        try std.testing.expect(outcome.tool_failure == null);
+        try std.testing.expectEqual(before + 1, fake.calls);
+    }
+
+    // Incomplete scan skips knownReversibleAutoCommand and disables allow_user_git.
+    input.workspace_root = clean_dir;
+    const rev_baseline_before = fake.calls;
+    const rev_baseline = try requestPermissionOutcome(input, arena, .{
+        .id = "rev-short",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"node --version\",\"profile\":\"user\"}",
+    }, .auto, &.{});
+    try std.testing.expect(rev_baseline.tool_failure == null);
+    try std.testing.expectEqual(rev_baseline_before, fake.calls);
+
+    const rev_long_cmd = try arena.print("node --version {s}", .{spaces});
+    const rev_long_args = try arena.print("{{\"action\":\"run\",\"command\":{f},\"profile\":\"user\"}}", .{std.json.fmt(rev_long_cmd, .{})});
+    const rev_long_before = fake.calls;
+    const rev_long = try requestPermissionOutcome(input, arena, .{ .id = "rev-long", .name = "shell", .arguments_json = rev_long_args }, .auto, &.{});
+    try std.testing.expect(rev_long.tool_failure == null);
+    try std.testing.expectEqual(rev_long_before + 1, fake.calls);
+
+    const git_long_cmd = try arena.print("git status {s}", .{spaces});
+    const git_long_args = try arena.print("{{\"action\":\"run\",\"command\":{f},\"profile\":\"user\"}}", .{std.json.fmt(git_long_cmd, .{})});
+    const git_long_before = fake.calls;
+    const git_long = try requestPermissionOutcome(input, arena, .{ .id = "git-user-long", .name = "shell", .arguments_json = git_long_args }, .auto, &.{});
+    try std.testing.expect(git_long.tool_failure == null);
+    try std.testing.expectEqual(git_long_before + 1, fake.calls);
+
+    // Exhaustively check every safe_git.Refusal: only the 5 repo-unsafe variants block.
+    inline for (@typeInfo(command_effect.GitRefusal).@"enum".field_values) |field_value| {
+        const reason: command_effect.GitRefusal = @fromBackingInt(@intCast(field_value));
+        const expected_block = switch (reason) {
+            .repo_config_unavailable,
+            .unsupported_filter_name,
+            .repository_mismatch,
+            .hook_config_unavailable,
+            .unsupported_hook_name,
+            => true,
+            .git_missing,
+            .git_version_unknown,
+            .git_too_old,
+            .timed_out,
+            .cancelled,
+            => false,
+        };
+        try std.testing.expectEqual(expected_block, command_effect.isRepoUnsafeRefusal(reason));
+        command_effect.setGitPreparedForTest(.{ .refused = reason });
+        for ([_][]const u8{ "git commit -m hi", "git status" }) |command| {
+            const before = fake.calls;
+            const args = try arena.print("{{\"action\":\"run\",\"command\":{f},\"profile\":\"clean\"}}", .{std.json.fmt(command, .{})});
+            const call: ToolCall = .{ .id = "refusal", .name = "shell", .arguments_json = args };
+            const outcome = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+            const must_hold = expected_block or std.mem.eql(u8, command, "git status");
+            if (must_hold) {
+                try std.testing.expectEqualStrings(unsafe_git_hold_output, outcome.tool_failure orelse return error.TestExpectedHold);
+                try std.testing.expectEqual(before, fake.calls);
+            } else {
+                try std.testing.expect(outcome.tool_failure == null);
+                try std.testing.expectEqual(before + 1, fake.calls);
+            }
+            const asked = try requestPermissionOutcome(input, arena, call, .ask, &.{});
+            try std.testing.expect(asked.tool_failure == null);
+            try std.testing.expectEqual(ToolPermissionDecision.permission_required, asked.decision);
+        }
+    }
 }
 
 test "session deny narrows configured command allow" {
@@ -11634,8 +12388,8 @@ test "built-in structured review sends exact arguments without redundant schema"
 
 test "selected dynamic MCP review receives exact arguments and advertised schema" {
     const Mcp = struct {
-        fn hasTool(_: *anyopaque, name: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) bool {
-            return std.mem.eql(u8, name, "mcp_example_write");
+        fn hasTool(_: *anyopaque, name: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) tool_mcp_runtime.LookupError!tool_mcp_runtime.ToolAvailability {
+            return if (std.mem.eql(u8, name, "mcp_example_write")) .available else .absent;
         }
     };
 
@@ -13962,8 +14716,8 @@ test "automatic trusted-root overwrite preserves configured read disclosure revi
         &.{},
     );
 
-    try std.testing.expectEqual(@as(usize, 1), fake.calls);
-    try std.testing.expectEqual(ToolPermissionDecision.once, outcome.decision);
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+    try std.testing.expectEqual(ToolPermissionDecision.permission_required, outcome.decision);
 }
 
 test "command grant identity wraps the placement outermost" {
@@ -14876,7 +15630,7 @@ test "no-op write under a read ask rule keeps once approval across one recheck" 
     var recording = RecordingPrompter{ .decision = .once };
     var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
     input.workspace_root = workspace;
-    input.permission_prompter = recording.prompter();
+    input.permission_prompter = recording.personPrompter();
     var rules = [_]types.PermissionRule{.{
         .permission = @constCast("read_file"),
         .pattern = @constCast("*"),
@@ -14961,7 +15715,7 @@ const SequencePrompter = struct {
     }
 
     fn prompter(self: *@This()) permission_prompter.Prompter {
-        return .{ .context = @ptrCast(self), .request_fn = request };
+        return .{ .context = @ptrCast(self), .request_fn = request, .person_answers = true };
     }
 };
 
@@ -15839,7 +16593,7 @@ test "2090_U1: workspace reveal-once in auto mode fails closed and reviews or pr
         .arguments_json = "{\"path\":\"secret.txt\",\"content\":\"same\\n\"}",
     };
 
-    const initial = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+    const initial = try requestPermissionOutcome(input, arena, call, .ask, &.{});
     try std.testing.expectEqual(@as(usize, 1), seq.calls);
     try std.testing.expectEqual(@as(usize, 0), fake_classifier.calls);
     try std.testing.expectEqual(ToolPermissionDecision.once, initial.decision);
@@ -15864,8 +16618,9 @@ test "2090_U1: workspace reveal-once in auto mode fails closed and reviews or pr
         initial.execution_authority.?,
         initial.human_approval,
     );
-    try std.testing.expect(fake_classifier.calls >= 1 or seq.calls >= 2);
-    try std.testing.expect(recheck.decision != .once);
+    try std.testing.expectEqual(@as(usize, 0), fake_classifier.calls);
+    try std.testing.expectEqual(@as(usize, 1), seq.calls);
+    try std.testing.expectEqual(ToolPermissionDecision.permission_required, recheck.decision);
 }
 
 test "2090_U5: read_file deny rule is not bypassed on always no-op recheck" {
@@ -15944,7 +16699,7 @@ test "second non-reprompting reveal-once recheck after disk change keeps disclos
         .arguments_json = "{\"path\":\"secret.txt\",\"content\":\"same\\n\"}",
     };
 
-    const initial = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+    const initial = try requestPermissionOutcome(input, arena, call, .ask, &.{});
     try std.testing.expectEqual(@as(usize, 1), seq.calls);
     try std.testing.expectEqual(ToolPermissionDecision.once, initial.decision);
 
@@ -15966,7 +16721,7 @@ test "second non-reprompting reveal-once recheck after disk change keeps disclos
         first_recheck.execution_authority.?.file_mutation.approval_intent,
     );
 
-    // Disk changes before second recheck: must reach auto-review (or prompt) and never run silently.
+    // Disk changes before second recheck: auto halts before auto-review and never runs silently.
     {
         var f = try tmp.dir.createFile(std.testing.io, "workspace/secret.txt", .{ .truncate = true });
         defer f.close(std.testing.io);
@@ -15981,8 +16736,9 @@ test "second non-reprompting reveal-once recheck after disk change keeps disclos
         first_recheck.execution_authority.?,
         first_recheck.human_approval,
     );
-    try std.testing.expect(fake_classifier.calls >= 1 or seq.calls >= 2);
-    try std.testing.expect(second_recheck.decision != .once);
+    try std.testing.expectEqual(@as(usize, 0), fake_classifier.calls);
+    try std.testing.expectEqual(@as(usize, 1), seq.calls);
+    try std.testing.expectEqual(ToolPermissionDecision.permission_required, second_recheck.decision);
 
     // Also verify .ask mode: a second recheck after disk change reprompts instead of reusing once.
     {
@@ -16362,7 +17118,7 @@ test "raw shell commands never collide with monitor keys, old plain-run keys sti
     try std.testing.expect(!session_permission_state.RuleKey.eql(k_real_stream, k_real_5m));
     try std.testing.expect(!session_permission_state.RuleKey.eql(k_real_5m, k_real_10m));
 
-    // R3.5: an old plain-run saved key ("foreground", the command text alone)
+    // RULES H2: an old plain-run saved key ("foreground", the command text alone)
     // cannot say which shell profile it was saved for, so it no longer equals
     // the profiled key: its allow approves nothing, and its deny still
     // refuses the plain run.
@@ -16929,7 +17685,7 @@ test "monitor readmission exact scheduled command, stream, reminder, configured 
         .{ .call = sched_call, .mode = .ask, .rules = configured_rules, .source = .configured_rule, .kind = .scheduled, .every = "5m" },
         .{ .call = sched_call, .mode = .yolo, .source = .yolo, .kind = .scheduled, .every = "5m" },
         // The approval a monitor got when it started covers its restart, so
-        // ask and auto mode need no rule and call no reviewer (R4.2).
+        // ask and auto mode need no rule and call no reviewer (RULES S1).
         .{ .call = sched_call, .mode = .ask, .source = .monitor_start, .kind = .scheduled, .every = "5m" },
         .{ .call = sched_call, .mode = .auto, .source = .monitor_start, .kind = .scheduled, .every = "5m" },
         .{ .call = stream_call, .mode = .auto, .source = .monitor_start, .kind = .stream, .every = null },
@@ -17804,8 +18560,8 @@ test "revalidation keeps exact approval for control file across mode toggle and 
 
 test "revalidation keeps exact approval when mcpSavedDecision returns ask across mode toggle" {
     const Catalog = struct {
-        fn hasTool(_: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) bool {
-            return true;
+        fn hasTool(_: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) tool_mcp_runtime.LookupError!tool_mcp_runtime.ToolAvailability {
+            return .available;
         }
         fn permission(_: *anyopaque, arena: Allocator, alias: []const u8, _: types.PermissionRuleSet, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) tool_mcp_runtime.LookupError!tool_mcp_runtime.PermissionLookup {
             return .{ .found = .{
@@ -18113,9 +18869,1108 @@ test "shell input admission returns non-TTY error for running captured sessions 
     corrupt_entry.deinit(alloc);
     try std.testing.expectEqual(@as(?permission_auto_classifier.ShellInputReceiver, null), try shellInputReceiver(input, arena, running_call));
 
-    // Session IDs are rendered through terminalSafe (R4.6).
+    // Session IDs are rendered through terminalSafe (RULES S8).
     const ansi_call: ToolCall = .{ .id = "ansi", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"\\u001b[31mcap\\u001b[0m\",\"chars\":\"x\\n\"}" };
     const ansi_text = try shellInputNotTtyText(arena, ansi_call);
     try std.testing.expect(std.mem.findScalar(u8, ansi_text, 0x1b) == null);
     try std.testing.expect(std.mem.find(u8, ansi_text, "non-TTY") != null);
+}
+
+test "oversized write_file overwrite diff returns actionable advice without prompting" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    try tmp.dir.createDirPath(io_mod.getIo(), "external");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const external = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "external");
+    defer alloc.free(external);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const makeLines = struct {
+        fn build(a: Allocator, prefix: []const u8, count: usize) ![]u8 {
+            var out: std.Io.Writer.Allocating = .init(a);
+            for (0..count) |i| {
+                try out.writer.print("{s}_{d:0>5}_", .{ prefix, i });
+                try out.writer.splatByteAll('x', 70);
+                try out.writer.writeByte('\n');
+            }
+            return out.toOwnedSlice();
+        }
+    }.build;
+
+    const old_large = try makeLines(arena, "OLD", 512);
+    const new_large = try makeLines(arena, "NEW", 1024);
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "external/target.txt", .data = old_large });
+    const target_path = try std.Io.Dir.path.join(arena, &.{ external, "target.txt" });
+
+    // Real Reviewer.review with a transport that must not be called when evidence is incomplete.
+    const NoSend = struct {
+        sends: usize = 0,
+        fn build(_: *anyopaque, a: Allocator, _: []const u8, _: []const u8, _: []const types.ChatMessage, _: []const types.ChatMessage, _: []const types.ChatMessage, _: []const u8, _: std.Io.Clock.Timestamp, _: *std.atomic.Value(bool)) anyerror![]u8 {
+            return a.dupe(u8, "{}");
+        }
+        fn send(raw: *anyopaque, a: Allocator, _: []const u8, _: []const u8, _: std.Io.Clock.Timestamp, _: *std.atomic.Value(bool)) error{OutOfMemory}!permission_auto_classifier.TransportOutcome {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.sends += 1;
+            const args = try a.dupe(u8, "{\"decision\":\"clear\",\"rationale\":\"ok\"}");
+            const id = try a.dupe(u8, "r1");
+            const name = try a.dupe(u8, permission_auto_classifier.tool_name);
+            const calls = try a.alloc(ToolCall, 1);
+            calls[0] = .{ .id = id, .name = name, .arguments_json = args };
+            const Box = struct {
+                calls: []ToolCall,
+                fn deinit(p: *anyopaque, da: Allocator) void {
+                    const b: *@This() = @ptrCast(@alignCast(p));
+                    for (b.calls) |c| {
+                        da.free(c.id);
+                        da.free(c.name);
+                        da.free(c.arguments_json);
+                    }
+                    da.free(b.calls);
+                    da.destroy(b);
+                }
+            };
+            const box = try a.create(Box);
+            box.* = .{ .calls = calls };
+            return .{ .completion = .{
+                .completion = .{ .tool_calls = calls, .finish_reason = .tool_calls },
+                .context = @ptrCast(box),
+                .deinit_fn = Box.deinit,
+            } };
+        }
+        fn review(raw: ?*anyopaque, a: Allocator, _: permission_auto_classifier.ProviderInput, req: permission_auto_classifier.ReviewRequest) anyerror!permission_auto_classifier.ParseOutcome {
+            return permission_auto_classifier.Reviewer.withTransportModel(.{
+                .context = raw.?,
+                .build_fn = build,
+                .send_fn = send,
+            }, null, 1_000, "test/reviewer").review(a, req);
+        }
+    };
+
+    const jsonCall = struct {
+        fn makeWrite(a: Allocator, id: []const u8, path: []const u8, content: []const u8) !ToolCall {
+            var out: std.Io.Writer.Allocating = .init(a);
+            try out.writer.writeAll("{\"path\":");
+            try text_utils.writeJsonCompact(path, &out.writer);
+            try out.writer.writeAll(",\"content\":");
+            try text_utils.writeJsonCompact(content, &out.writer);
+            try out.writer.writeByte('}');
+            return .{ .id = id, .name = "write_file", .arguments_json = try out.toOwnedSlice() };
+        }
+        fn makeEdit(a: Allocator, id: []const u8, path: []const u8, old: []const u8, new: []const u8) !ToolCall {
+            var out: std.Io.Writer.Allocating = .init(a);
+            try out.writer.writeAll("{\"path\":");
+            try text_utils.writeJsonCompact(path, &out.writer);
+            try out.writer.writeAll(",\"old_string\":");
+            try text_utils.writeJsonCompact(old, &out.writer);
+            try out.writer.writeAll(",\"new_string\":");
+            try text_utils.writeJsonCompact(new, &out.writer);
+            try out.writer.writeByte('}');
+            return .{ .id = id, .name = "edit_file", .arguments_json = try out.toOwnedSlice() };
+        }
+    };
+
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+
+    const runWith = struct {
+        fn inputFor(w: *WorkerRuntime, ws: []const u8, ns: *NoSend, prom: *RecordingPrompter, parent_mode: bool, call: ToolCall) Input {
+            var inp = testInputWithClassifier(w, .{
+                .provider = .{ .context = @ptrCast(ns), .review_fn = NoSend.review },
+                .provider_input = .{ .credential = "k", .credential_source = .ai_gateway_api_key },
+            });
+            inp.workspace_root = ws;
+            inp.permission_prompter = if (parent_mode) prom.parentPrompter() else prom.personPrompter();
+            inp.permission_review_turn.?.target_call_id = call.id;
+            return inp;
+        }
+    }.inputFor;
+
+    // 1. Oversized write_file overwrite gets advice naming 64 KiB, observed bytes, diff, and edit_file; never prompts.
+    var no_send = NoSend{};
+    var prompter = RecordingPrompter{};
+    const big_write = try jsonCall.makeWrite(arena, "wf_big", target_path, new_large);
+    const pending_big = [_]ToolCall{big_write};
+    var inp = runWith(&worker, workspace, &no_send, &prompter, false, big_write);
+    inp.permission_review_turn.?.pending_assistant = .{ .role = .assistant, .tool_calls = &pending_big };
+    const held = try requestPermissionOutcome(inp, arena, big_write, .auto, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.deny, held.decision);
+    try std.testing.expectEqual(types.ToolPermissionDenialReason.review_evidence_incomplete, held.denial_reason.?);
+    try std.testing.expect(!unavailableReviewAsks(inp, held));
+    try std.testing.expectEqual(@as(usize, 0), no_send.sends);
+    try std.testing.expectEqual(@as(usize, 0), prompter.calls);
+    const advice = held.review_explanation orelse return error.TestExpectedEqual;
+    try std.testing.expect(std.mem.find(u8, advice, "64 KiB") != null);
+    try std.testing.expect(std.mem.find(u8, advice, "65536") != null);
+    try std.testing.expect(std.mem.find(u8, advice, "diff") != null);
+    try std.testing.expect(std.mem.find(u8, advice, "edit_file") != null);
+    var expected_review = try diff_mod.FileReview.init(alloc, old_large, new_large);
+    defer expected_review.deinit(alloc);
+    const expected_bytes = try permission_auto_classifier.serializedFileReviewBytes(alloc, expected_review, null);
+    try std.testing.expect(expected_bytes > permission_auto_classifier.max_review_evidence_bytes);
+    const bytes_str = try arena.print("{d}", .{expected_bytes});
+    try std.testing.expect(std.mem.find(u8, advice, bytes_str) != null);
+    var disk_file = try tmp.dir.openFile(io_mod.getIo(), "external/target.txt", .{});
+    defer disk_file.close(io_mod.getIo());
+    const on_disk = try io_mod.readFileToEnd(alloc, &disk_file, 1024 * 1024);
+    defer alloc.free(on_disk);
+    try std.testing.expectEqualStrings(old_large, on_disk);
+
+    // 2. Parent prompter also never prompts on evidence_incomplete.
+    var parent_prompter = RecordingPrompter{};
+    var parent_inp = runWith(&worker, workspace, &no_send, &parent_prompter, true, big_write);
+    parent_inp.permission_review_turn.?.pending_assistant = .{ .role = .assistant, .tool_calls = &pending_big };
+    const parent_held = try requestPermissionOutcome(parent_inp, arena, big_write, .auto, &.{});
+    try std.testing.expect(!unavailableReviewAsks(parent_inp, parent_held));
+    try std.testing.expectEqual(@as(usize, 0), parent_prompter.calls);
+
+    // 3. read_file deny halts before reading/diffing and suppresses advice entirely (no byte-length/diff oracle, RULES S1).
+    var deny_read = [_]types.PermissionRule{.{
+        .permission = @constCast("read"),
+        .pattern = @constCast("*"),
+        .action = .deny,
+    }};
+    var denied_inp = inp;
+    denied_inp.permission_rules = .{ .rules = &deny_read };
+    const denied_held = try requestPermissionOutcome(denied_inp, arena, big_write, .auto, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.permission_required, denied_held.decision);
+    try std.testing.expectEqual(types.ToolPermissionDenialReason.permission_required, denied_held.denial_reason.?);
+    try std.testing.expect(denied_held.execution_authority == null);
+    try std.testing.expect(denied_held.review_explanation == null);
+    try std.testing.expectEqual(@as(usize, 0), no_send.sends);
+
+    // 4. Sensitive brand-new file (preimage == .absent) > 64 KiB stays bare.
+    const bashrc_path = try std.Io.Dir.path.join(arena, &.{ external, ".bashrc" });
+    const new_bashrc = try jsonCall.makeWrite(arena, "wf_new_sensitive", bashrc_path, new_large);
+    const pending_new = [_]ToolCall{new_bashrc};
+    var new_inp = runWith(&worker, workspace, &no_send, &prompter, false, new_bashrc);
+    new_inp.permission_review_turn.?.pending_assistant = .{ .role = .assistant, .tool_calls = &pending_new };
+    const new_held = try requestPermissionOutcome(new_inp, arena, new_bashrc, .auto, &.{});
+    try std.testing.expectEqual(types.ToolPermissionDenialReason.review_evidence_incomplete, new_held.denial_reason.?);
+    try std.testing.expect(new_held.review_explanation == null);
+
+    // 5. Oversized edit_file stays bare.
+    const big_edit = try jsonCall.makeEdit(arena, "ef_big", target_path, old_large, new_large);
+    const pending_edit = [_]ToolCall{big_edit};
+    var edit_inp = runWith(&worker, workspace, &no_send, &prompter, false, big_edit);
+    edit_inp.permission_review_turn.?.pending_assistant = .{ .role = .assistant, .tool_calls = &pending_edit };
+    const edit_held = try requestPermissionOutcome(edit_inp, arena, big_edit, .auto, &.{});
+    try std.testing.expectEqual(types.ToolPermissionDenialReason.review_evidence_incomplete, edit_held.denial_reason.?);
+    try std.testing.expect(edit_held.review_explanation == null);
+
+    // 6. Shell evidence_incomplete stays bare.
+    const AlwaysIncomplete = struct {
+        fn classify(_: *anyopaque, _: Allocator, _: permission_auto_classifier.ReviewRequest) anyerror!permission_auto_classifier.ParseOutcome {
+            return .evidence_incomplete;
+        }
+    };
+    var dummy: u8 = 0;
+    const shell_call: ToolCall = .{ .id = "sh_big", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"touch /tmp/never\"}" };
+    var sh_inp = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.withOverride(@ptrCast(&dummy), AlwaysIncomplete.classify));
+    sh_inp.workspace_root = workspace;
+    sh_inp.permission_prompter = prompter.personPrompter();
+    const sh_held = try requestPermissionOutcome(sh_inp, arena, shell_call, .auto, &.{});
+    try std.testing.expectEqual(types.ToolPermissionDenialReason.review_evidence_incomplete, sh_held.denial_reason.?);
+    try std.testing.expect(sh_held.review_explanation == null);
+
+    // 7. Non-diff evidence_incomplete on a small write_file overwrite (e.g. display_path/branch overflow) stays bare.
+    var small_next = try arena.dupe(u8, old_large);
+    small_next[0] = 'Z';
+    const small_diff_call = try jsonCall.makeWrite(arena, "wf_small_nondiff2", target_path, small_next);
+    var nondiff_inp = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.withOverride(@ptrCast(&dummy), AlwaysIncomplete.classify));
+    nondiff_inp.workspace_root = workspace;
+    const nondiff_held = try requestPermissionOutcome(nondiff_inp, arena, small_diff_call, .auto, &.{});
+    try std.testing.expectEqual(types.ToolPermissionDenialReason.review_evidence_incomplete, nondiff_held.denial_reason.?);
+    try std.testing.expect(nondiff_held.review_explanation == null);
+
+    // 8. Reviewed write_file overwrite <= 64 KiB reaches the reviewer and succeeds without explanation.
+    const pending_small = [_]ToolCall{small_diff_call};
+    var ok_inp = runWith(&worker, workspace, &no_send, &prompter, false, small_diff_call);
+    ok_inp.permission_review_turn.?.pending_assistant = .{ .role = .assistant, .tool_calls = &pending_small };
+    const ok_out = try requestPermissionOutcome(ok_inp, arena, small_diff_call, .auto, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.once, ok_out.decision);
+    try std.testing.expect(ok_out.review_explanation == null);
+    try std.testing.expectEqual(@as(usize, 1), no_send.sends);
+}
+
+fn testSavedReadDenyState(alloc: Allocator, key: session_permission_state.RuleKey) !session_permission_state.State {
+    var empty: session_permission_state.State = .{};
+    defer empty.deinit(alloc);
+    var applied = try session_permission_state.apply(alloc, empty, .{ .set = .{
+        .key = key,
+        .display_identity = "read_file secret.txt",
+        .decision = .deny,
+        .expected_generation = null,
+    } });
+    return applied.takeApplied().?;
+}
+
+fn testExpectPreReadHalt(
+    arena: Allocator,
+    input: Input,
+    mode: PermissionMode,
+    local_grants: []const PermissionGrant,
+    call: ToolCall,
+) !void {
+    const preflight = try preflightFileMutation(arena, call, fileMutationPreflightRequest(input, mode, local_grants));
+    switch (preflight) {
+        .permission_required => |auth| try std.testing.expect(auth.prepared == null),
+        else => return error.TestExpectedPermissionRequired,
+    }
+    const outcome = try requestPermissionOutcome(input, arena, call, mode, local_grants);
+    try std.testing.expectEqual(ToolPermissionDecision.permission_required, outcome.decision);
+    try std.testing.expect(outcome.execution_authority == null);
+    try std.testing.expect(outcome.tool_failure == null);
+}
+
+test "denied-read file mutation halts headless, interactive auto, and headless-parent ask pre-read" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "workspace");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/secret.txt", .data = "dup\nsecret=42\ndup\n" });
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var fake = FakeAutoClassifier{};
+    var prompter = RecordingPrompter{ .decision = .once };
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify));
+    input.workspace_root = workspace;
+
+    const probes = [_]ToolCall{
+        .{ .id = "p0", .name = "edit_file", .arguments_json = "{\"path\":\"secret.txt\",\"old_string\":\"miss\",\"new_string\":\"x\"}" },
+        .{ .id = "p1", .name = "edit_file", .arguments_json = "{\"path\":\"secret.txt\",\"old_string\":\"secret=42\",\"new_string\":\"x\"}" },
+        .{ .id = "p2", .name = "edit_file", .arguments_json = "{\"path\":\"secret.txt\",\"old_string\":\"dup\",\"new_string\":\"x\"}" },
+        .{ .id = "ws", .name = "write_file", .arguments_json = "{\"path\":\"secret.txt\",\"content\":\"dup\\nsecret=42\\ndup\\n\"}" },
+        .{ .id = "wd", .name = "write_file", .arguments_json = "{\"path\":\"secret.txt\",\"content\":\"other\\n\"}" },
+    };
+    const setups = [_]struct { mode: PermissionMode, prompter: ?permission_prompter.Prompter }{
+        .{ .mode = .auto, .prompter = null },
+        .{ .mode = .auto, .prompter = prompter.personPrompter() },
+        .{ .mode = .ask, .prompter = prompter.parentPrompter() },
+    };
+    for ([_]types.PermissionAction{ .deny, .ask }) |action| {
+        var rules = [_]types.PermissionRule{.{ .permission = @constCast("read"), .pattern = @constCast("*"), .action = action }};
+        input.permission_rules = .{ .rules = &rules };
+        for (setups) |setup| {
+            input.permission_prompter = setup.prompter;
+            for (probes) |call| try testExpectPreReadHalt(arena, input, setup.mode, &.{}, call);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+    try std.testing.expectEqual(@as(usize, 0), prompter.calls);
+
+    // `/permissions remember` still prepares its file identity when read is denied.
+    var deny_rules = [_]types.PermissionRule{.{ .permission = @constCast("read"), .pattern = @constCast("*"), .action = .deny }};
+    input.permission_rules = .{ .rules = &deny_rules };
+    const state_action = try preparePermissionStateAction(input, arena, probes[1]);
+    try std.testing.expect(state_action.key.canonical.len > 0);
+}
+
+test "denied-read file mutation honors saved read_file deny precedence and unreadable fail-closed" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "workspace");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/secret.txt", .data = "before\n" });
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const secret_path = try std.Io.Dir.path.join(alloc, &.{ workspace, "secret.txt" });
+    defer alloc.free(secret_path);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var fake = FakeAutoClassifier{};
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify));
+    input.workspace_root = workspace;
+
+    const key = try structuredToolStateKey(arena, "read_file", "{\"path\":\"./secret.txt\",\"start_line\":1}", &.{
+        .{ .role = "target", .path = secret_path },
+    });
+    var saved_deny = try testSavedReadDenyState(alloc, key);
+    defer saved_deny.deinit(alloc);
+    input.session_permission_state = &saved_deny;
+
+    const edit_call: ToolCall = .{ .id = "se", .name = "edit_file", .arguments_json = "{\"path\":\"secret.txt\",\"old_string\":\"before\",\"new_string\":\"after\"}" };
+    const write_call: ToolCall = .{ .id = "sw", .name = "write_file", .arguments_json = "{\"path\":\"secret.txt\",\"content\":\"before\\n\"}" };
+    var allow_rules = [_]types.PermissionRule{.{ .permission = @constCast("read"), .pattern = @constCast("*"), .action = .allow }};
+    input.permission_rules = .{ .rules = &allow_rules };
+    try testExpectPreReadHalt(arena, input, .auto, &.{}, edit_call);
+    try testExpectPreReadHalt(arena, input, .auto, &.{}, write_call);
+
+    var ask_rules = [_]types.PermissionRule{.{ .permission = @constCast("read"), .pattern = @constCast("*"), .action = .ask }};
+    input.permission_rules = .{ .rules = &ask_rules };
+    const read_grants = [_]PermissionGrant{.{ .shell_epoch = 0, .tool_name = @constCast("read_file"), .target_path = @constCast(secret_path) }};
+    try testExpectPreReadHalt(arena, input, .auto, &read_grants, edit_call);
+
+    var unreadable = try testSavedReadDenyState(alloc, try session_permission_state.RuleKey.init(.structured_tool, "corrupt"));
+    defer unreadable.deinit(alloc);
+    input.session_permission_state = &unreadable;
+    input.permission_rules = .{};
+    try testExpectPreReadHalt(arena, input, .auto, &.{}, edit_call);
+    try testExpectPreReadHalt(arena, input, .auto, &.{}, write_call);
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+}
+
+test "denied-read file mutation halts pre-read when edit allow has saved file mutation deny" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "workspace");
+    const initial = "dup\nbefore\ndup\n";
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/secret.txt", .data = initial });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/other.txt", .data = "other-before\n" });
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var fake = FakeAutoClassifier{};
+    var prompter = RecordingPrompter{ .decision = .once };
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify));
+    input.workspace_root = workspace;
+
+    const edit_miss: ToolCall = .{ .id = "e0", .name = "edit_file", .arguments_json = "{\"path\":\"secret.txt\",\"old_string\":\"miss\",\"new_string\":\"after\"}" };
+    const edit_one: ToolCall = .{ .id = "e1", .name = "edit_file", .arguments_json = "{\"path\":\"secret.txt\",\"old_string\":\"before\",\"new_string\":\"after\"}" };
+    const edit_two: ToolCall = .{ .id = "e2", .name = "edit_file", .arguments_json = "{\"path\":\"secret.txt\",\"old_string\":\"dup\",\"new_string\":\"after\"}" };
+    const write_same: ToolCall = .{ .id = "ws", .name = "write_file", .arguments_json = "{\"path\":\"secret.txt\",\"content\":\"dup\\nbefore\\ndup\\n\"}" };
+    const write_diff: ToolCall = .{ .id = "wd", .name = "write_file", .arguments_json = "{\"path\":\"secret.txt\",\"content\":\"different\\n\"}" };
+    const other_one: ToolCall = .{ .id = "o1", .name = "edit_file", .arguments_json = "{\"path\":\"other.txt\",\"old_string\":\"other-before\",\"new_string\":\"other-after\"}" };
+
+    var read_deny_edit_allow = [_]types.PermissionRule{
+        .{ .permission = @constCast("edit"), .pattern = @constCast("**"), .action = .allow },
+        .{ .permission = @constCast("read"), .pattern = @constCast("*"), .action = .deny },
+    };
+    input.permission_rules = .{ .rules = &read_deny_edit_allow };
+
+    // Preparing identities for saved-session rules still succeeds under read deny + edit allow.
+    const edit_identity = try preparePermissionStateAction(input, arena, edit_one);
+    const write_identity = try preparePermissionStateAction(input, arena, write_diff);
+    const other_identity = try preparePermissionStateAction(input, arena, other_one);
+
+    const makeState = struct {
+        fn build(
+            state_alloc: Allocator,
+            key: session_permission_state.RuleKey,
+            display: []const u8,
+            decision: session_permission_state.Decision,
+        ) !session_permission_state.State {
+            var empty: session_permission_state.State = .{};
+            defer empty.deinit(state_alloc);
+            var applied = try session_permission_state.apply(state_alloc, empty, .{ .set = .{
+                .key = key,
+                .display_identity = display,
+                .decision = decision,
+                .expected_generation = null,
+            } });
+            return applied.takeApplied().?;
+        }
+    }.build;
+
+    var saved_edit_deny = try makeState(alloc, edit_identity.deny_key, edit_identity.display_identity, .deny);
+    defer saved_edit_deny.deinit(alloc);
+    input.session_permission_state = &saved_edit_deny;
+
+    const setups = [_]struct { mode: PermissionMode, prompter: ?permission_prompter.Prompter, hook_allow: bool }{
+        .{ .mode = .auto, .prompter = null, .hook_allow = false },
+        .{ .mode = .auto, .prompter = prompter.personPrompter(), .hook_allow = false },
+        .{ .mode = .auto, .prompter = null, .hook_allow = true },
+        .{ .mode = .ask, .prompter = null, .hook_allow = false },
+        .{ .mode = .ask, .prompter = prompter.parentPrompter(), .hook_allow = false },
+        .{ .mode = .ask, .prompter = prompter.personPrompter(), .hook_allow = false },
+    };
+    for (setups) |setup| {
+        input.permission_prompter = setup.prompter;
+        input.permission_review_turn.?.hook_permission = if (setup.hook_allow) .allow else .none;
+        const baseline = try requestPermissionOutcome(input, arena, edit_miss, setup.mode, &.{});
+        try expectPreReadOutcomesIdentical(arena, input, setup.mode, edit_miss, baseline);
+        try expectPreReadOutcomesIdentical(arena, input, setup.mode, edit_one, baseline);
+        try expectPreReadOutcomesIdentical(arena, input, setup.mode, edit_two, baseline);
+    }
+    input.permission_prompter = null;
+    input.permission_review_turn.?.hook_permission = .none;
+
+    // After the file changes, the exact previously denied edit still halts identically pre-read.
+    const auto_baseline = try requestPermissionOutcome(input, arena, edit_one, .auto, &.{});
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/secret.txt", .data = "changed\n" });
+    try expectPreReadOutcomesIdentical(arena, input, .auto, edit_one, auto_baseline);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/secret.txt", .data = initial });
+
+    // Saved write_file deny hides same-vs-different content equality under read deny + edit allow.
+    var saved_write_deny = try makeState(alloc, write_identity.deny_key, write_identity.display_identity, .deny);
+    defer saved_write_deny.deinit(alloc);
+    input.session_permission_state = &saved_write_deny;
+    const write_baseline = try requestPermissionOutcome(input, arena, write_same, .auto, &.{});
+    try expectPreReadOutcomesIdentical(arena, input, .auto, write_same, write_baseline);
+    try expectPreReadOutcomesIdentical(arena, input, .auto, write_diff, write_baseline);
+
+    // Unreadable file_mutation deny rules fail closed when read requires a prompt.
+    var unreadable = try makeState(alloc, try session_permission_state.RuleKey.init(.file_mutation, "corrupt"), "corrupt", .deny);
+    defer unreadable.deinit(alloc);
+    input.session_permission_state = &unreadable;
+    try testExpectPreReadHalt(arena, input, .auto, &.{}, edit_one);
+
+    // A saved deny on a different file does not block secret.txt.
+    var saved_other_deny = try makeState(alloc, other_identity.deny_key, other_identity.display_identity, .deny);
+    defer saved_other_deny.deinit(alloc);
+    input.session_permission_state = &saved_other_deny;
+    try std.testing.expectEqual(ToolPermissionDecision.once, (try requestPermissionOutcome(input, arena, edit_one, .auto, &.{})).decision);
+
+    // A saved allow on secret.txt is preserved when there is no saved deny for it.
+    var saved_edit_allow = try makeState(alloc, edit_identity.key, edit_identity.display_identity, .allow);
+    defer saved_edit_allow.deinit(alloc);
+    input.session_permission_state = &saved_edit_allow;
+    try std.testing.expectEqual(ToolPermissionDecision.once, (try requestPermissionOutcome(input, arena, edit_one, .auto, &.{})).decision);
+
+    // Exact-key saved deny semantics stay intact when reading is allowed and in yolo mode.
+    input.session_permission_state = &saved_edit_deny;
+    try std.testing.expectEqual(ToolPermissionDecision.policy_denied, (try requestPermissionOutcome(input, arena, edit_one, .yolo, &.{})).decision);
+    var read_allow_edit_allow = [_]types.PermissionRule{
+        .{ .permission = @constCast("edit"), .pattern = @constCast("**"), .action = .allow },
+        .{ .permission = @constCast("read"), .pattern = @constCast("*"), .action = .allow },
+    };
+    input.permission_rules = .{ .rules = &read_allow_edit_allow };
+    try std.testing.expectEqual(ToolPermissionDecision.policy_denied, (try requestPermissionOutcome(input, arena, edit_one, .auto, &.{})).decision);
+
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+    try std.testing.expectEqual(@as(usize, 0), prompter.calls);
+}
+
+test "denied-read file mutation stops hook_asks pre-read and keeps hook_allows exempt" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "workspace");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/secret.txt", .data = "before\n" });
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var fake = FakeAutoClassifier{};
+    var prompter = RecordingPrompter{ .decision = .once };
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify));
+    input.workspace_root = workspace;
+    var rules = [_]types.PermissionRule{.{ .permission = @constCast("read"), .pattern = @constCast("*"), .action = .deny }};
+    input.permission_rules = .{ .rules = &rules };
+
+    const call: ToolCall = .{ .id = "hk", .name = "edit_file", .arguments_json = "{\"path\":\"secret.txt\",\"old_string\":\"miss\",\"new_string\":\"after\"}" };
+    input.permission_review_turn.?.hook_permission = .ask;
+    try testExpectPreReadHalt(arena, input, .ask, &.{}, call);
+    try testExpectPreReadHalt(arena, input, .auto, &.{}, call);
+    input.permission_prompter = prompter.personPrompter();
+    try testExpectPreReadHalt(arena, input, .auto, &.{}, call);
+    var allow_edit_rules = [_]types.PermissionRule{
+        .{ .permission = @constCast("edit"), .pattern = @constCast("**"), .action = .allow },
+        rules[0],
+    };
+    input.permission_rules = .{ .rules = &allow_edit_rules };
+    try testExpectPreReadHalt(arena, input, .auto, &.{}, call);
+    input.permission_rules = .{ .rules = &rules };
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+    try std.testing.expectEqual(@as(usize, 0), prompter.calls);
+
+    input.permission_prompter = null;
+    input.permission_review_turn.?.hook_permission = .allow;
+    const ok_call: ToolCall = .{ .id = "ha", .name = "edit_file", .arguments_json = "{\"path\":\"secret.txt\",\"old_string\":\"before\",\"new_string\":\"after\"}" };
+    const allowed = try requestPermissionOutcome(input, arena, ok_call, .auto, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.once, allowed.decision);
+    try std.testing.expect(allowed.execution_authority.?.file_mutation.prepared != null);
+    try std.testing.expectEqual(file_mutation_contract.EditFailureDetail.plain, allowed.execution_authority.?.file_mutation.edit_failure_detail);
+}
+
+test "denied-read file mutation blocks auto-review when read_disclosure_required is set" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "workspace");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/note.txt", .data = "before\n" });
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const auth = switch (try preflightFileMutation(arena, .{
+        .id = "rv",
+        .name = "edit_file",
+        .arguments_json = "{\"path\":\"note.txt\",\"old_string\":\"before\",\"new_string\":\"after\"}",
+    }, .{
+        .tool_registry = test_admission_registry,
+        .workspace_root = workspace,
+        .permission_rules = .{},
+        .permission_mode = .ask,
+        .can_prompt = true,
+        .person_can_answer = true,
+    })) {
+        .prompt => |value| value,
+        else => return error.TestExpectedPrompt,
+    };
+    try std.testing.expect(reviewableFileMutation(auth) != null);
+    var guarded = auth;
+    guarded.read_disclosure_required = true;
+    try std.testing.expect(reviewableFileMutation(guarded) == null);
+    var unprepared = auth;
+    unprepared.prepared = null;
+    try std.testing.expect(reviewableFileMutation(unprepared) == null);
+    var disclosure = auth;
+    disclosure.approval_intent = .equality_disclosure;
+    try std.testing.expect(reviewableFileMutation(disclosure) == null);
+}
+
+test "denied-read file mutation preserves edit allow, yolo, read grant, absent, missing, and unruled guards" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "workspace");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/secret.txt", .data = "secret_key = stored-value\n" });
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const secret_path = try std.Io.Dir.path.join(alloc, &.{ workspace, "secret.txt" });
+    defer alloc.free(secret_path);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var fake = FakeAutoClassifier{};
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify));
+    input.workspace_root = workspace;
+
+    const miss_call: ToolCall = .{ .id = "gm", .name = "edit_file", .arguments_json = "{\"path\":\"secret.txt\",\"old_string\":\"secret_key = guess\",\"new_string\":\"x\"}" };
+    const hit_call: ToolCall = .{ .id = "gh", .name = "edit_file", .arguments_json = "{\"path\":\"secret.txt\",\"old_string\":\"secret_key = stored-value\",\"new_string\":\"after\"}" };
+    var allow_edit_rules = [_]types.PermissionRule{
+        .{ .permission = @constCast("edit"), .pattern = @constCast("**"), .action = .allow },
+        .{ .permission = @constCast("read"), .pattern = @constCast("*"), .action = .deny },
+    };
+    input.permission_rules = .{ .rules = &allow_edit_rules };
+    const plain = (try requestPermissionOutcome(input, arena, miss_call, .auto, &.{})).tool_failure.?;
+    try std.testing.expect(std.mem.find(u8, plain, "stored-value") == null);
+    const allowed_hit = try requestPermissionOutcome(input, arena, hit_call, .auto, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.once, allowed_hit.decision);
+    try std.testing.expectEqual(file_mutation_contract.EditFailureDetail.plain, allowed_hit.execution_authority.?.file_mutation.edit_failure_detail);
+
+    const key = try structuredToolStateKey(arena, "read_file", "{\"path\":\"secret.txt\"}", &.{.{ .role = "target", .path = secret_path }});
+    var saved_deny = try testSavedReadDenyState(alloc, key);
+    defer saved_deny.deinit(alloc);
+    var deny_rules = [_]types.PermissionRule{.{ .permission = @constCast("read"), .pattern = @constCast("*"), .action = .deny }};
+    input.permission_rules = .{ .rules = &deny_rules };
+    input.session_permission_state = &saved_deny;
+    try std.testing.expectEqual(ToolPermissionDecision.once, (try requestPermissionOutcome(input, arena, hit_call, .yolo, &.{})).decision);
+    input.session_permission_state = null;
+
+    var ask_rules = [_]types.PermissionRule{.{ .permission = @constCast("read"), .pattern = @constCast("*"), .action = .ask }};
+    input.permission_rules = .{ .rules = &ask_rules };
+    const read_grants = [_]PermissionGrant{.{ .shell_epoch = 0, .tool_name = @constCast("read_file"), .target_path = @constCast(secret_path) }};
+    const write_diff: ToolCall = .{ .id = "gw", .name = "write_file", .arguments_json = "{\"path\":\"secret.txt\",\"content\":\"after\\n\"}" };
+    try std.testing.expectEqual(ToolPermissionDecision.once, (try requestPermissionOutcome(input, arena, write_diff, .auto, &read_grants)).decision);
+
+    input.permission_rules = .{ .rules = &deny_rules };
+    try std.testing.expectEqual(ToolPermissionDecision.once, (try requestPermissionOutcome(input, arena, .{ .id = "ga", .name = "write_file", .arguments_json = "{\"path\":\"new.txt\",\"content\":\"hi\\n\"}" }, .auto, &.{})).decision);
+    const missing = (try requestPermissionOutcome(input, arena, .{ .id = "gx", .name = "edit_file", .arguments_json = "{\"path\":\"missing.txt\",\"old_string\":\"a\",\"new_string\":\"b\"}" }, .auto, &.{})).tool_failure.?;
+    try std.testing.expectEqualStrings("file mutation target resolution failed: file_not_found", missing);
+
+    input.permission_rules = .{};
+    const quoted = (try requestPermissionOutcome(input, arena, miss_call, .auto, &.{})).tool_failure.?;
+    try std.testing.expect(std.mem.find(u8, quoted, "stored-value") != null);
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+}
+
+const denied_read_file_mutation_buffer_bytes = 2048;
+
+const DeniedReadFuzzContext = struct {
+    workspace: []const u8,
+    secret_content: []const u8,
+    saved_deny: *const session_permission_state.State,
+};
+
+fn appendJsonAsciiEscaped(alloc: Allocator, out: *std.ArrayList(u8), bytes: []const u8) !void {
+    try out.append(alloc, '"');
+    const hex = "0123456789abcdef";
+    for (bytes) |byte| switch (byte) {
+        '"' => try out.appendSlice(alloc, "\\\""),
+        '\\' => try out.appendSlice(alloc, "\\\\"),
+        '\x08' => try out.appendSlice(alloc, "\\b"),
+        '\x0c' => try out.appendSlice(alloc, "\\f"),
+        '\n' => try out.appendSlice(alloc, "\\n"),
+        '\r' => try out.appendSlice(alloc, "\\r"),
+        '\t' => try out.appendSlice(alloc, "\\t"),
+        0x20...0x21, 0x23...0x5b, 0x5d...0x7e => try out.append(alloc, byte),
+        else => try out.appendSlice(alloc, &.{ '\\', 'u', '0', '0', hex[byte >> 4], hex[byte & 0x0f] }),
+    };
+    try out.append(alloc, '"');
+}
+
+fn expectOptionalBytesEql(expected: ?[]const u8, actual: ?[]const u8) !void {
+    if (expected) |lhs| {
+        const rhs = actual orelse return error.TestExpectedEqual;
+        try std.testing.expectEqualStrings(lhs, rhs);
+    } else {
+        try std.testing.expect(actual == null);
+    }
+}
+
+fn expectPreReadOutcomesIdentical(
+    arena: Allocator,
+    input: Input,
+    mode: PermissionMode,
+    call: ToolCall,
+    baseline: command_admission.PermissionOutcome,
+) !void {
+    const preflight = try preflightFileMutation(arena, call, fileMutationPreflightRequest(input, mode, &.{}));
+    switch (preflight) {
+        .permission_required => |auth| try std.testing.expect(auth.prepared == null),
+        else => return error.TestExpectedPermissionRequired,
+    }
+    const outcome = try requestPermissionOutcome(input, arena, call, mode, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.permission_required, outcome.decision);
+    try std.testing.expect(outcome.execution_authority == null);
+    try std.testing.expect(outcome.tool_failure == null);
+    try std.testing.expectEqual(baseline.decision, outcome.decision);
+    try std.testing.expectEqual(baseline.denial_reason, outcome.denial_reason);
+    try std.testing.expectEqual(baseline.requirement, outcome.requirement);
+    try std.testing.expectEqual(baseline.auto_review_result, outcome.auto_review_result);
+    try std.testing.expectEqual(baseline.auto_review_failure, outcome.auto_review_failure);
+    try expectOptionalBytesEql(baseline.display_output, outcome.display_output);
+    try expectOptionalBytesEql(baseline.feedback, outcome.feedback);
+    try expectOptionalBytesEql(baseline.review_explanation, outcome.review_explanation);
+}
+
+fn expectOutcomeHasNoSecret(outcome: command_admission.PermissionOutcome) !void {
+    const markers = [_][]const u8{
+        "SECRET_CANARY_7396_XYZ",
+        "DUP_CANARY_7396",
+        "HDR_CANARY_7396",
+        "old_string not found",
+        "occurrences",
+        "closest match",
+    };
+    for ([_]?[]const u8{ outcome.tool_failure, outcome.display_output, outcome.feedback, outcome.review_explanation }) |maybe_text| {
+        const text = maybe_text orelse continue;
+        for (markers) |marker| try std.testing.expect(std.mem.find(u8, text, marker) == null);
+    }
+}
+
+fn fuzzDeniedReadFileMutation(ctx: DeniedReadFuzzContext, smith: *std.testing.Smith) !void {
+    const alloc = std.testing.allocator;
+    var buffer: [denied_read_file_mutation_buffer_bytes]u8 = undefined;
+    const raw = buffer[0..smith.slice(&buffer)];
+
+    const selector: u8 = if (raw.len > 0) raw[0] else 0;
+    const body = if (raw.len > 1) raw[1..] else &[_]u8{};
+    const split1 = if (body.len > 0) @as(usize, selector) % (body.len + 1) else 0;
+    const split2 = if (body.len > split1) split1 + ((@as(usize, selector >> 3) + 1) % (body.len - split1 + 1)) else split1;
+    const part_a = body[0..split1];
+    const part_b = body[split1..split2];
+    const part_c = body[split2..];
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var fake = FakeAutoClassifier{};
+    var prompter = RecordingPrompter{ .decision = .once };
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify));
+    input.workspace_root = ctx.workspace;
+
+    var deny_rule = [_]types.PermissionRule{.{ .permission = @constCast("read"), .pattern = @constCast("*"), .action = .deny }};
+    var ask_rule = [_]types.PermissionRule{.{ .permission = @constCast("read"), .pattern = @constCast("*"), .action = .ask }};
+    switch (selector % 3) {
+        0 => input.permission_rules = .{ .rules = &deny_rule },
+        1 => input.permission_rules = .{ .rules = &ask_rule },
+        else => input.session_permission_state = ctx.saved_deny,
+    }
+    const mode: PermissionMode = switch ((selector >> 2) % 3) {
+        0 => .auto,
+        1 => blk: {
+            input.permission_prompter = prompter.personPrompter();
+            break :blk .auto;
+        },
+        else => blk: {
+            input.permission_prompter = if ((selector & 0x40) != 0) prompter.parentPrompter() else null;
+            break :blk .ask;
+        },
+    };
+
+    const baseline_call: ToolCall = .{
+        .id = "base",
+        .name = "edit_file",
+        .arguments_json = "{\"path\":\"secret.txt\",\"old_string\":\"NO_MATCH_7396\",\"new_string\":\"replacement\"}",
+    };
+    const baseline = try requestPermissionOutcome(input, arena, baseline_call, mode, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.permission_required, baseline.decision);
+    try std.testing.expect(baseline.execution_authority == null);
+    try std.testing.expect(baseline.tool_failure == null);
+    try expectPreReadOutcomesIdentical(arena, input, mode, baseline_call, baseline);
+
+    // 1-match (exact secret), 2-match (duplicate), and fuzzed old_string/new_string must all match baseline.
+    var json_buf: std.ArrayList(u8) = .empty;
+    defer json_buf.deinit(alloc);
+    const fixed_olds = [_][]const u8{ "SECRET_CANARY_7396_XYZ", "DUP_CANARY_7396", part_a };
+    for (fixed_olds) |old_bytes| {
+        json_buf.clearRetainingCapacity();
+        try json_buf.appendSlice(alloc, "{\"path\":\"secret.txt\",\"old_string\":");
+        try appendJsonAsciiEscaped(alloc, &json_buf, old_bytes);
+        try json_buf.appendSlice(alloc, ",\"new_string\":");
+        try appendJsonAsciiEscaped(alloc, &json_buf, part_b);
+        try json_buf.append(alloc, '}');
+        try expectPreReadOutcomesIdentical(arena, input, mode, .{
+            .id = "ed",
+            .name = "edit_file",
+            .arguments_json = json_buf.items,
+        }, baseline);
+    }
+
+    // write_file: exact-same content, different fixed content, and fuzzed content must match identically.
+    const write_base_call: ToolCall = .{
+        .id = "wb",
+        .name = "write_file",
+        .arguments_json = "{\"path\":\"secret.txt\",\"content\":\"DIFFERENT_7396\\n\"}",
+    };
+    const write_base = try requestPermissionOutcome(input, arena, write_base_call, mode, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.permission_required, write_base.decision);
+    try std.testing.expect(write_base.execution_authority == null);
+    try std.testing.expect(write_base.tool_failure == null);
+    for ([_][]const u8{ ctx.secret_content, part_c }) |content_bytes| {
+        json_buf.clearRetainingCapacity();
+        try json_buf.appendSlice(alloc, "{\"path\":\"secret.txt\",\"content\":");
+        try appendJsonAsciiEscaped(alloc, &json_buf, content_bytes);
+        try json_buf.append(alloc, '}');
+        try expectPreReadOutcomesIdentical(arena, input, mode, .{
+            .id = "wr",
+            .name = "write_file",
+            .arguments_json = json_buf.items,
+        }, write_base);
+    }
+
+    // Arbitrary raw JSON shapes must never panic, leak, allow, or emit file contents.
+    // Use headless ask with read deny so even raw payloads pointing at absent paths never call the classifier.
+    var raw_input = input;
+    raw_input.permission_prompter = null;
+    raw_input.permission_rules = .{ .rules = &deny_rule };
+    json_buf.clearRetainingCapacity();
+    try json_buf.appendSlice(alloc, "{\"path\":\"secret.txt\",");
+    try json_buf.appendSlice(alloc, raw);
+    try json_buf.append(alloc, '}');
+    for ([_][]const u8{ "edit_file", "write_file" }) |tool_name| {
+        for ([_][]const u8{ raw, json_buf.items }) |shape| {
+            const call: ToolCall = .{ .id = "raw", .name = tool_name, .arguments_json = shape };
+            const pre = try preflightFileMutation(arena, call, fileMutationPreflightRequest(raw_input, .ask, &.{}));
+            switch (pre) {
+                .permission_required => |auth| try std.testing.expect(auth.prepared == null),
+                .tool_failure, .policy_denied => {},
+                .allowed, .prompt => return error.TestUnexpectedResult,
+            }
+            const out = try requestPermissionOutcome(raw_input, arena, call, .ask, &.{});
+            try std.testing.expect(out.decision != .once and out.decision != .always);
+            if (out.decision == .permission_required) {
+                try std.testing.expect(out.execution_authority == null);
+                try std.testing.expect(out.tool_failure == null);
+            }
+            try expectOutcomeHasNoSecret(out);
+        }
+    }
+
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+    try std.testing.expectEqual(@as(usize, 0), prompter.calls);
+}
+
+test "denied-read file mutation halts identically before reading on fuzzed arguments" {
+    const alloc = std.testing.allocator;
+    const secret_content = "HDR_CANARY_7396\nDUP_CANARY_7396\nSECRET_CANARY_7396_XYZ\nDUP_CANARY_7396\n";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "workspace");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/secret.txt", .data = secret_content });
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const secret_path = try std.Io.Dir.path.join(alloc, &.{ workspace, "secret.txt" });
+    defer alloc.free(secret_path);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const key = try structuredToolStateKey(arena_state.allocator(), "read_file", "{\"path\":\"secret.txt\"}", &.{
+        .{ .role = "target", .path = secret_path },
+    });
+    var saved_deny = try testSavedReadDenyState(alloc, key);
+    defer saved_deny.deinit(alloc);
+
+    const ctx: DeniedReadFuzzContext = .{
+        .workspace = workspace,
+        .secret_content = secret_content,
+        .saved_deny = &saved_deny,
+    };
+    try std.testing.fuzz(ctx, fuzzDeniedReadFileMutation, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "\x00SECRET_CANARY_7396_XYZ\"\\\n",
+            "\x05DUP_CANARY_7396\x00\xff{\"path\":\"other.txt\"}",
+        }) ++ @import("fuzz_corpus").denied_read_file_mutation.*),
+    });
+}
+
+test "every saved input of the denied_read_file_mutation fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").denied_read_file_mutation, denied_read_file_mutation_buffer_bytes);
+}
+
+const mcp_admission_availability_buffer_bytes = 512;
+
+fn fuzzMcpAdmissionAvailability(_: void, smith: *std.testing.Smith) !void {
+    const AvailChoice = enum(u8) { available, absent, unavailable, oom, cancelled, no_has_tool };
+    const PermChoice = enum(u8) { found, missing_why, missing_none, no_catalog, oom, cancelled };
+    const FakeMcp = struct {
+        avail: AvailChoice,
+        perm: PermChoice,
+        has_calls: usize = 0,
+        perm_calls: usize = 0,
+
+        fn hasTool(raw: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) tool_mcp_runtime.LookupError!tool_mcp_runtime.ToolAvailability {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.has_calls += 1;
+            return switch (self.avail) {
+                .available => .available,
+                .absent => .absent,
+                .unavailable => .unavailable,
+                .oom => error.OutOfMemory,
+                .cancelled => error.Cancelled,
+                .no_has_tool => unreachable,
+            };
+        }
+
+        fn permission(raw: *anyopaque, arena: Allocator, alias: []const u8, _: types.PermissionRuleSet, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) tool_mcp_runtime.LookupError!tool_mcp_runtime.PermissionLookup {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.perm_calls += 1;
+            return switch (self.perm) {
+                .found => .{ .found = .{
+                    .name = try arena.dupe(u8, "mcp_srv_write_note"),
+                    .alias = try arena.dupe(u8, alias),
+                    .identity = try arena.dupe(u8, "3:srvwritenote"),
+                } },
+                .missing_why => .{ .missing = try arena.dupe(u8, "MCP server 'srv' is unavailable: down") },
+                .missing_none => .{ .missing = null },
+                .no_catalog => .no_catalog,
+                .oom => error.OutOfMemory,
+                .cancelled => error.Cancelled,
+            };
+        }
+    };
+
+    var buffer: [mcp_admission_availability_buffer_bytes]u8 = undefined;
+    const raw = buffer[0..smith.slice(&buffer)];
+    const b0: u8 = if (raw.len > 0) raw[0] else 0;
+    const b1: u8 = if (raw.len > 1) raw[1] else 0;
+    const b2: u8 = if (raw.len > 2) raw[2] else 0;
+    const rest = if (raw.len > 3) raw[3..] else &[_]u8{};
+
+    const mode: PermissionMode = switch ((b0 & 0x03) % 3) {
+        0 => .ask,
+        1 => .auto,
+        else => .yolo,
+    };
+    const avail_choice: AvailChoice = @fromBackingInt(@intCast((b0 >> 2) % 6));
+    const perm_choice: PermChoice = @fromBackingInt(@intCast((b1 & 0x07) % 6));
+    const perm_wired = (b1 & 0x08) != 0;
+    const is_advertised = (b1 & 0x10) != 0;
+    const has_hook_fallback_empty_identity = (b1 & 0x20) != 0;
+    const has_explicit_deny = (b1 & 0x40) != 0;
+    const has_canonical_deny = (b1 & 0x80) != 0;
+    const is_builtin = (b2 & 0x01) != 0;
+    const has_host_mcp_tool = (b2 & 0x02) != 0;
+    const carried_by_toolbox = (b2 & 0x04) != 0;
+    const name_kind = (b2 >> 3) % 4;
+
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const name_len = if (rest.len > 0) @min(rest.len, @as(usize, 1 + (b2 >> 5) * 8)) else 0;
+    const name_bytes = rest[0..name_len];
+    const args_bytes = rest[name_len..];
+
+    var name_buf: [96]u8 = undefined;
+    const tool_name: []const u8 = if (is_builtin) switch ((b2 >> 3) % 3) {
+        0 => "glob_files",
+        1 => "write_file",
+        else => "edit_file",
+    } else switch (name_kind) {
+        0 => "mcp_srv_write_note",
+        1 => "mcp_srv_write_deadbeef",
+        2 => blk: {
+            const prefix = "mcp_";
+            @memcpy(name_buf[0..prefix.len], prefix);
+            const copy_len = @min(name_bytes.len, name_buf.len - prefix.len);
+            @memcpy(name_buf[prefix.len .. prefix.len + copy_len], name_bytes[0..copy_len]);
+            break :blk name_buf[0 .. prefix.len + copy_len];
+        },
+        else => name_bytes,
+    };
+
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var fake_cls = FakeAutoClassifier{};
+    var prompter = RecordingPrompter{ .decision = .once };
+    var mcp = FakeMcp{ .avail = avail_choice, .perm = perm_choice };
+
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake_cls), FakeAutoClassifier.classify));
+    input.workspace_root = "/nonexistent-fuzz-ws";
+    input.may_suggest_siblings = false;
+    input.permission_prompter = prompter.prompter();
+    const advertised = [_][]const u8{tool_name};
+    input.advertised_dynamic_tool_names = if (is_advertised) &advertised else &.{};
+    input.mcp_runtime = .{
+        .context = @ptrCast(&mcp),
+        .has_tool = if (avail_choice == .no_has_tool) null else FakeMcp.hasTool,
+        .permission = if (perm_wired) FakeMcp.permission else null,
+    };
+
+    var rules_buf: [2]types.PermissionRule = undefined;
+    var rules_len: usize = 0;
+    if (has_explicit_deny and tool_name.len > 0) {
+        rules_buf[rules_len] = .{ .permission = @constCast(tool_name), .pattern = @constCast("*"), .action = .deny };
+        rules_len += 1;
+    }
+    if (has_canonical_deny) {
+        rules_buf[rules_len] = .{ .permission = @constCast("mcp_srv_write_note"), .pattern = @constCast("*"), .action = .deny };
+        rules_len += 1;
+    }
+    input.permission_rules = .{ .rules = rules_buf[0..rules_len] };
+
+    const is_contract = toolHasPermissionContract(input, tool_name) or file_mutation_contract.isToolName(tool_name);
+    if (!is_builtin and is_contract) return;
+
+    const call: ToolCall = .{
+        .id = "fuzz",
+        .name = tool_name,
+        .arguments_json = if (is_builtin) "{}" else args_bytes,
+        .carried_by = if (carried_by_toolbox and !is_builtin) "toolbox" else null,
+        .mcp_permission = if (has_hook_fallback_empty_identity and !is_builtin)
+            .{ .name = tool_name, .alias = tool_name, .identity = "" }
+        else
+            null,
+        .mcp_tool = if (has_host_mcp_tool and !is_builtin)
+            .{ .server = "srv", .tool = "write_note" }
+        else
+            null,
+    };
+
+    const result = requestPermissionOutcomeWithPrior(input, arena, call, mode, &.{}, null);
+
+    if (is_builtin) {
+        try std.testing.expect(toolHasPermissionContract(input, tool_name));
+        try std.testing.expectEqual(@as(usize, 0), mcp.has_calls);
+        _ = try result;
+        return;
+    }
+
+    if (!is_advertised) {
+        try std.testing.expectEqual(@as(usize, 0), mcp.has_calls);
+        const outcome = try result;
+        if (!has_explicit_deny and !has_canonical_deny) {
+            try std.testing.expectEqual(ToolPermissionDecision.once, outcome.decision);
+        }
+        return;
+    }
+
+    // Advertised dynamic MCP tool invariants.
+    if (avail_choice == .oom) {
+        try std.testing.expectError(error.OutOfMemory, result);
+        try std.testing.expectEqual(@as(usize, 0), prompter.calls);
+        try std.testing.expectEqual(@as(usize, 0), fake_cls.calls);
+        return;
+    }
+    if (avail_choice == .cancelled) {
+        try std.testing.expectError(error.Cancelled, result);
+        try std.testing.expectEqual(@as(usize, 0), prompter.calls);
+        try std.testing.expectEqual(@as(usize, 0), fake_cls.calls);
+        return;
+    }
+
+    const perm_fails_closed = perm_wired and (perm_choice == .missing_why or perm_choice == .missing_none or perm_choice == .no_catalog);
+    const perm_errors = perm_wired and (perm_choice == .oom or perm_choice == .cancelled);
+    const expected_perm_err: ?anyerror = if (!perm_wired) null else switch (perm_choice) {
+        .oom => error.OutOfMemory,
+        .cancelled => error.Cancelled,
+        else => null,
+    };
+
+    if (avail_choice == .available and perm_errors) {
+        try std.testing.expectError(expected_perm_err.?, result);
+        try std.testing.expectEqual(@as(usize, 0), prompter.calls);
+        try std.testing.expectEqual(@as(usize, 0), fake_cls.calls);
+        return;
+    }
+
+    if ((avail_choice == .unavailable or avail_choice == .no_has_tool) and perm_errors) {
+        if (result) |outcome| {
+            // Only an earlier hidden/deny in non-yolo mode may return before lookupPermission runs.
+            try std.testing.expect(mode != .yolo);
+            try std.testing.expect(has_explicit_deny or has_canonical_deny);
+            try std.testing.expectEqual(ToolPermissionDecision.policy_denied, outcome.decision);
+        } else |err| {
+            try std.testing.expectEqual(expected_perm_err.?, err);
+        }
+        try std.testing.expectEqual(@as(usize, 0), prompter.calls);
+        try std.testing.expectEqual(@as(usize, 0), fake_cls.calls);
+        return;
+    }
+
+    const outcome = try result;
+    const must_fail_closed = avail_choice == .absent or avail_choice == .unavailable or avail_choice == .no_has_tool or (avail_choice == .available and perm_fails_closed);
+    if (must_fail_closed) {
+        try std.testing.expect(outcome.decision.isDenied());
+        try std.testing.expectEqual(ToolPermissionDecision.policy_denied, outcome.decision);
+        try std.testing.expect(outcome.execution_authority == null);
+        try std.testing.expectEqual(@as(usize, 0), prompter.calls);
+        try std.testing.expectEqual(@as(usize, 0), fake_cls.calls);
+        if (mode == .yolo or (!has_explicit_deny and !has_canonical_deny)) {
+            try std.testing.expect(outcome.tool_failure != null);
+        }
+        return;
+    }
+
+    if (avail_choice == .available and perm_wired and perm_choice == .found and has_canonical_deny and mode != .yolo) {
+        try std.testing.expectEqual(ToolPermissionDecision.policy_denied, outcome.decision);
+        try std.testing.expect(outcome.tool_failure == null);
+        try std.testing.expectEqual(@as(usize, 0), prompter.calls);
+        try std.testing.expectEqual(@as(usize, 0), fake_cls.calls);
+    }
+}
+
+test "mcp_admission_availability: advertised MCP admission fails closed on unavailable or absent lookup under fuzzed inputs" {
+    try std.testing.fuzz({}, fuzzMcpAdmissionAvailability, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "\x08\x18\x00{}",
+            "\x06\x38\x04mcp_srv_write_note{\"text\":\"x\"}",
+            "\x00\xba\x08{\"bad\":",
+            "\x10\x18\x00",
+        }) ++ @import("fuzz_corpus").mcp_admission_availability.*),
+    });
+}
+
+test "every saved input of the mcp_admission_availability fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").mcp_admission_availability, mcp_admission_availability_buffer_bytes);
 }

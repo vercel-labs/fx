@@ -62,6 +62,7 @@
     "tla-agent-runtime": {
       "covers": [
         "src/core/agent/runtime/orchestrator.zig",
+        "src/core/agent/runtime/imitated_turn.zig",
         "src/core/agent/runtime/output_limit.zig",
         "src/core/agent/runtime/resend_strategy.zig",
         "src/core/agent/runtime/response_language.zig"
@@ -235,7 +236,8 @@
     },
     "tla-gateway-charge": {
       "covers": [
-        "src/gateway/gateway_charge.zig"
+        "src/gateway/gateway_charge.zig",
+        "src/gateway/client.zig"
       ],
       "own": [
         "tests/tla/gateway_charge/",
@@ -479,6 +481,23 @@
         "tla-session-usage"
       ],
       "why": "Session usage attribution model and Zig lab driver."
+    },
+    "tla-shell-command": {
+      "covers": [
+        "src/core/shell_command/",
+        "src/core/permissions/command_admission.zig",
+        "src/core/tooling/tool_admission.zig"
+      ],
+      "own": [
+        "tests/tla/shell_command/",
+        "tests/tla/lib/",
+        "scripts/download-tla2tools.sh",
+        "scripts/download-verified.sh"
+      ],
+      "jobs": [
+        "tla-shell-command"
+      ],
+      "why": "Shell command, git admission, and failure streak TLA+ models."
     },
     "tla-subagent": {
       "covers": [

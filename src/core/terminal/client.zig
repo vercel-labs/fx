@@ -62,11 +62,14 @@ const OwnedResponse = struct {
     value: contracts.OwnedResult,
 };
 
+pub const PartialWrite = native_session.PartialWrite;
+
 pub const Completion = struct {
     kind: CompletionKind,
     correlation_id: ?contracts.CorrelationId = null,
     /// Present only for `.response`, and owned by the completion.
     response: ?OwnedResponse = null,
+    partial_write: PartialWrite = .{},
 
     pub fn deinit(self: *Completion) void {
         if (self.response) |*response| response.value.deinit(response.alloc);
@@ -844,7 +847,8 @@ const RequestWorker = struct {
         var request = self.intent.request.value;
         operation.attachProcessOwner(&request, backend.process_owner);
         if (request == .start) ensureFileDescriptorBudget();
-        var result = execute(alloc, backend, request, &self.cancelled) catch |err| {
+        var partial_write: PartialWrite = .{};
+        var result = execute(alloc, backend, request, &self.cancelled, &partial_write) catch |err| {
             debug_trace.logf(
                 "terminal_client",
                 "request failed correlation={d} action={s} err={s}",
@@ -856,12 +860,13 @@ const RequestWorker = struct {
             closeCancelledStart(alloc, backend, request, result.view());
             result.deinit(alloc);
             persistCancellation(backend, request);
-            return .{ .kind = .cancelled, .correlation_id = correlation_id };
+            return .{ .kind = .cancelled, .correlation_id = correlation_id, .partial_write = partial_write };
         }
         return .{
             .kind = .response,
             .correlation_id = correlation_id,
             .response = .{ .alloc = alloc, .value = result },
+            .partial_write = partial_write,
         };
     }
 };
@@ -871,8 +876,9 @@ fn execute(
     backend: *Backend,
     request: contracts.ActionRequest,
     cancelled: *const std.atomic.Value(bool),
+    partial_write: *PartialWrite,
 ) !contracts.OwnedResult {
-    return operation.execute(&backend.registry, request, cancelled) catch |err| switch (err) {
+    return operation.execute(&backend.registry, request, cancelled, partial_write) catch |err| switch (err) {
         error.MissingTerminalAuthority,
         error.InvalidAuthorityClaim,
         error.InvalidAuthorityGeneration,
@@ -922,7 +928,8 @@ fn closeCancelledStart(
     operation.attachProcessOwner(&close_request, backend.process_owner);
     // The start's own flag is set, so the close gets a fresh one.
     const not_cancelled: std.atomic.Value(bool) = .init(false);
-    var closed = execute(alloc, backend, close_request, &not_cancelled) catch |err| {
+    var ignored: PartialWrite = .{};
+    var closed = execute(alloc, backend, close_request, &not_cancelled, &ignored) catch |err| {
         debug_trace.logf(
             "terminal_client",
             "cancelled start close failed session={s} err={s}",
@@ -3180,7 +3187,7 @@ const TerminalAtExit = enum { open, closed };
 /// The terminal's command leaves a process in its session and ends by itself
 /// before fx exits, so the exit close finds the terminal ended and hangs
 /// nothing up. The host kept the launcher for that process, and the close
-/// must still end it and collect the launcher (`RULES.md` R3.9;
+/// must still end it and collect the launcher (`RULES.md` D7;
 /// `tests/tla/terminal/TerminalLifecycle.tla` NoHolderAfterCleanExit).
 fn expectExitEndsWhatAnEndedTerminalLeft(left: LeftProcess, at_exit: TerminalAtExit) !void {
     var fixture: LiveTerminalFixture = undefined;

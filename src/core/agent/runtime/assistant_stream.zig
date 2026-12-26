@@ -21,6 +21,7 @@ const runtime_deps = @import("deps.zig");
 const runtime_telemetry = @import("telemetry.zig");
 const runtime_tool_contracts = @import("tool_contracts.zig");
 const runtime_tool_presentation = @import("tool_presentation.zig");
+const imitated_turn = @import("imitated_turn.zig");
 const response_language = @import("response_language.zig");
 
 const Allocator = std.mem.Allocator;
@@ -196,6 +197,8 @@ pub const StreamChunkContext = struct {
     /// A started tool may run at the provider and does more than read, so a
     /// failed attempt cannot run it again without checking.
     saw_unrepeatable_provider_tool_start: bool = false,
+    /// Monotone per-attempt latch: true once any non-interruptible tool start or orphan delta arrives.
+    saw_blocking_tool_start: bool = false,
     saw_visible_text_after_tool_start: bool = false,
     last_byte_was_newline: bool = false,
     trailing_newline_count: u8 = 0,
@@ -208,6 +211,8 @@ pub const StreamChunkContext = struct {
     file_links: assistant_presentation.FileTargets = .{},
     markdown: assistant_presentation.MarkdownProcessor = .{},
     raw_text: std.ArrayList(u8) = .empty,
+    /// Ends the reply where the model starts to write the next message itself.
+    own_reply: imitated_turn.Filter = .{},
     /// Every streamed byte counts as progress for the stall detector: text,
     /// reasoning, and tool-input chunks alike. A turn composing one large
     /// tool call must not read as zero progress.
@@ -215,6 +220,7 @@ pub const StreamChunkContext = struct {
     interrupted_source: std.ArrayList(u8) = .empty,
     response_started: bool = false,
     published_phase: ?types.TurnPhase = null,
+    published_blocks_steering: bool = false,
     published_held_block: ?types.HeldBlockProgress = null,
     held_block_sent_bytes: usize = 0,
     held_block_open_line_len: usize = 0,
@@ -321,7 +327,22 @@ pub const StreamChunkContext = struct {
         self.interrupted_source.clearRetainingCapacity();
     }
 
+    /// Discards a repetitive or oversized attempt without swapping partial text
+    /// into `interrupted_source` or printing a restart banner. When accepted
+    /// text was already emitted, signals an empty restart and fresh start so
+    /// hosts drop any streamed preview before the next attempt or terminal end.
+    pub noinline fn discardRepetitiveAttempt(self: *StreamChunkContext) !void {
+        const had_accepted = self.accepted_source().len > 0;
+        self.forgetAttemptText();
+        try self.beginRecoveryAttempt();
+        if (had_accepted) {
+            try self.hooks.push_text(self.hooks.ctx, .{ .assistant_restarted = "" });
+            try self.hooks.push_text(self.hooks.ctx, .assistant_started);
+        }
+    }
+
     pub fn beginRecoveryAttempt(self: *StreamChunkContext) !void {
+        self.own_reply = .{};
         if (self.response_language_staging()) {
             self.drop_staged_response_language_candidate();
         }
@@ -358,10 +379,12 @@ pub const StreamChunkContext = struct {
         self.tool_starts.clear();
         self.saw_provider_tool_start = false;
         self.saw_unrepeatable_provider_tool_start = false;
+        self.saw_blocking_tool_start = false;
         self.saw_visible_text_after_tool_start = false;
         self.first_model_output_at_ms = null;
         self.streamed_output_bytes = 0;
         self.published_phase = null;
+        self.published_blocks_steering = false;
         publishHeldBlockProgress(self, null);
         try sendAssistantTail(self);
     }
@@ -469,6 +492,7 @@ pub const StreamChunkContext = struct {
 
 pub fn onStreamContentChunk(ctx: *anyopaque, chunk: []const u8) void {
     const stream_ctx: *StreamChunkContext = @ptrCast(@alignCast(ctx));
+    if (chunk.len == 0) return stream_ctx.own_reply.partEnded();
     stream_ctx.markModelOutput();
     stream_ctx.streamed_output_bytes += chunk.len;
     publishTurnPhase(stream_ctx, .generating);
@@ -477,11 +501,31 @@ pub fn onStreamContentChunk(ctx: *anyopaque, chunk: []const u8) void {
             debug_trace.logf("agent", "token progress publication failed source=content err={s}", .{@errorName(err)});
         };
     }
-    streamAssistantChunk(stream_ctx, chunk) catch {};
+    stream_ctx.own_reply.push(chunk, OwnTextSink{ .stream_ctx = stream_ctx });
     if (stream_ctx.flush_assistant_stream_per_content_chunk) {
         flushAssistantStream(stream_ctx) catch {};
     }
 }
+
+/// Streams the text still held as a possible imitated message: the reply
+/// ended, so the text is the model's own.
+pub fn finishStreamContent(stream_ctx: *StreamChunkContext) void {
+    stream_ctx.own_reply.finish(OwnTextSink{ .stream_ctx = stream_ctx });
+}
+
+/// Shows the line the text left open before a tool call's row.
+pub fn onStreamToolEvent(stream_ctx: *StreamChunkContext) void {
+    stream_ctx.own_reply.toolStarted(OwnTextSink{ .stream_ctx = stream_ctx });
+}
+
+const OwnTextSink = struct {
+    stream_ctx: *StreamChunkContext,
+
+    pub fn write(self: OwnTextSink, text: []const u8) void {
+        // A chunk that cannot be shown is dropped; the finished reply still has it.
+        streamAssistantChunk(self.stream_ctx, text) catch {};
+    }
+};
 
 pub fn onStreamReasoningChunk(ctx: *anyopaque, chunk: []const u8) void {
     const stream_ctx: *StreamChunkContext = @ptrCast(@alignCast(ctx));
@@ -569,19 +613,46 @@ fn syncHeldBlockProgress(stream_ctx: *StreamChunkContext) void {
     publishHeldBlockProgress(stream_ctx, stream_ctx.markdown.heldBlockProgress());
 }
 
+fn streamToolStartIsInterruptible(
+    registry: tool_dispatch.Registry,
+    tool_name: []const u8,
+    provider_executed: ?bool,
+) bool {
+    if (tool_name.len == 0 or provider_executed == false) return false;
+    if (provider_executed == null and !runtime_tool_presentation.isProviderSearchAlias(tool_name)) return false;
+    return runtime_tool_presentation.providerToolOnlyReads(registry, tool_name);
+}
+
+/// Latches `saw_blocking_tool_start` fail-closed without mutating `saw_tool_start` or ordinals.
+pub fn noteStreamToolStartForSteering(
+    stream_ctx: *StreamChunkContext,
+    tool_name: []const u8,
+    provider_executed: ?bool,
+) bool {
+    if (!streamToolStartIsInterruptible(stream_ctx.hooks.tool_registry, tool_name, provider_executed)) {
+        stream_ctx.saw_blocking_tool_start = true;
+    }
+    return stream_ctx.saw_blocking_tool_start;
+}
+
 pub fn publishTurnPhase(stream_ctx: *StreamChunkContext, phase: types.TurnPhase) void {
-    if (stream_ctx.published_phase == phase) return;
+    const blocks_steering = (phase == .running and stream_ctx.saw_blocking_tool_start) or phase == .waiting_for_subagent;
+    if (stream_ctx.published_phase == phase and stream_ctx.published_blocks_steering == blocks_steering) return;
     stream_ctx.hooks.push_event(stream_ctx.hooks.ctx, .{ .turn_phase_update = .{
         .turn_id = stream_ctx.turn_id,
         .step_id = stream_ctx.step_id,
         .phase = phase,
+        .blocks_steering = blocks_steering,
     } }) catch |err| {
         debug_trace.logf("agent", "turn phase publication failed phase={s} err={s}", .{ @tagName(phase), @errorName(err) });
         return;
     };
     stream_ctx.published_phase = phase;
+    stream_ctx.published_blocks_steering = blocks_steering;
     switch (phase) {
-        .running => stream_ctx.holds_tools_phase = true,
+        .running => if (blocks_steering) {
+            stream_ctx.holds_tools_phase = true;
+        },
         .working => stream_ctx.holds_tools_phase = false,
         .thinking, .generating, .waiting_for_subagent => {},
     }
@@ -599,6 +670,7 @@ pub fn endToolsPhase(stream_ctx: *StreamChunkContext) void {
 pub fn onStreamToolInputChunk(ctx: *anyopaque, chunk: []const u8) void {
     const stream_ctx: *StreamChunkContext = @ptrCast(@alignCast(ctx));
     stream_ctx.streamed_output_bytes += chunk.len;
+    if (!stream_ctx.saw_tool_start) stream_ctx.saw_blocking_tool_start = true;
     publishTurnPhase(stream_ctx, .running);
     if (stream_ctx.token_progress) |progress| {
         pushTokenProgressUpdate(stream_ctx, progress.consumeToolInput(chunk)) catch |err| {
@@ -685,8 +757,13 @@ pub fn beforeToolRow(stream_ctx: *StreamChunkContext, first_tool_in_step: bool) 
 }
 
 pub fn onStreamToolStart(ctx: *anyopaque, tool_id: []const u8, tool_name: []const u8, label_value: ?[]const u8, arguments_json: ?[]const u8) void {
+    onStreamToolStartWithProvenance(ctx, tool_id, tool_name, label_value, arguments_json, null);
+}
+
+pub fn onStreamToolStartWithProvenance(ctx: *anyopaque, tool_id: []const u8, tool_name: []const u8, label_value: ?[]const u8, arguments_json: ?[]const u8, provider_executed: ?bool) void {
     const stream_ctx: *StreamChunkContext = @ptrCast(@alignCast(ctx));
     const first_tool_in_step = !stream_ctx.saw_tool_start;
+    _ = noteStreamToolStartForSteering(stream_ctx, tool_name, provider_executed);
     const ordinal = recordStreamToolStartOrdinal(ctx, tool_id, tool_name);
     const preflight = runtime_tool_presentation.ProvisionalToolStatuses.preflight(
         stream_ctx.hooks.tool_registry,
@@ -718,6 +795,7 @@ pub fn onStreamToolStart(ctx: *anyopaque, tool_id: []const u8, tool_name: []cons
             label_value,
             arguments_json,
             step_order,
+            stream_ctx.saw_blocking_tool_start,
         ) catch |err| {
             debug_trace.logf("agent", "dropped provisional tool status publish: {s}", .{@errorName(err)});
         };
@@ -728,6 +806,14 @@ pub fn recordStreamToolStart(ctx: *anyopaque, tool_id: []const u8, tool_name: []
     _ = recordStreamToolStartOrdinal(ctx, tool_id, tool_name);
 }
 
+pub fn noteProviderToolStart(stream_ctx: *StreamChunkContext, tool_name: []const u8) void {
+    stream_ctx.saw_tool_start = true;
+    stream_ctx.saw_provider_tool_start = true;
+    if (!runtime_tool_presentation.providerToolOnlyReads(stream_ctx.hooks.tool_registry, tool_name)) {
+        stream_ctx.saw_unrepeatable_provider_tool_start = true;
+    }
+}
+
 fn recordStreamToolStartOrdinal(ctx: *anyopaque, tool_id: []const u8, tool_name: []const u8) u32 {
     const stream_ctx: *StreamChunkContext = @ptrCast(@alignCast(ctx));
     stream_ctx.saw_tool_start = true;
@@ -736,10 +822,7 @@ fn recordStreamToolStartOrdinal(ctx: *anyopaque, tool_id: []const u8, tool_name:
         stream_ctx.hooks.tool_registry,
         tool_name,
     )) {
-        stream_ctx.saw_provider_tool_start = true;
-        if (!runtime_tool_presentation.providerToolOnlyReads(stream_ctx.hooks.tool_registry, tool_name)) {
-            stream_ctx.saw_unrepeatable_provider_tool_start = true;
-        }
+        noteProviderToolStart(stream_ctx, tool_name);
     }
     return ordinal;
 }
@@ -1559,7 +1642,7 @@ test "completed presentation preserves fenced code while ordinary text stays nor
 test "a cut reply that streamed no text shows the escapes it holds as text, as streamed text does" {
     // A reply cut at its output limit that streamed nothing goes to the screen
     // here and not through `MarkdownProcessor`, so an escape the model wrote,
-    // an OSC 8 link, or a C1 control would reach the terminal (RULES.md R4.6).
+    // an OSC 8 link, or a C1 control would reach the terminal (RULES.md S8).
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -4224,4 +4307,200 @@ test "streaming a code block publishes held block progress, keeps tail clear, an
         try std.testing.expectEqual(@as(usize, 1), capture.tables.items.len);
         try std.testing.expectEqual(@as(?types.HeldBlockProgress, null), stream_ctx.published_held_block);
     }
+}
+
+test "streamToolStartIsInterruptible predicate matrix and monotone steering latch" {
+    const alloc = std.testing.allocator;
+    const tools = test_tools ++ .{test_builtin_tools.web_search};
+    const registry = tool_dispatch.Registry{ .tools = &tools };
+
+    const Case = struct { name: []const u8, pe: ?bool, expected: bool };
+    const cases = [_]Case{
+        .{ .name = "", .pe = true, .expected = false },
+        .{ .name = "", .pe = null, .expected = false },
+        .{ .name = "", .pe = false, .expected = false },
+        .{ .name = "exa_search", .pe = true, .expected = true },
+        .{ .name = "exa_search", .pe = null, .expected = true },
+        .{ .name = "exa_search", .pe = false, .expected = false },
+        .{ .name = "perplexity_search", .pe = true, .expected = true },
+        .{ .name = "perplexity_search", .pe = null, .expected = true },
+        .{ .name = "perplexity_search", .pe = false, .expected = false },
+        .{ .name = "parallel_search", .pe = true, .expected = true },
+        .{ .name = "parallel_search", .pe = null, .expected = true },
+        .{ .name = "parallel_search", .pe = false, .expected = false },
+        .{ .name = "web_search", .pe = true, .expected = true },
+        .{ .name = "web_search", .pe = null, .expected = false },
+        .{ .name = "web_search", .pe = false, .expected = false },
+        .{ .name = "code_execution", .pe = true, .expected = false },
+        .{ .name = "code_execution", .pe = null, .expected = false },
+        .{ .name = "code_execution", .pe = false, .expected = false },
+        .{ .name = "write_file", .pe = true, .expected = false },
+        .{ .name = "write_file", .pe = null, .expected = false },
+        .{ .name = "read_file", .pe = null, .expected = false },
+        .{ .name = "shell", .pe = true, .expected = false },
+        .{ .name = "unknown_tool", .pe = true, .expected = false },
+    };
+    for (cases) |c| {
+        try std.testing.expectEqual(c.expected, streamToolStartIsInterruptible(registry, c.name, c.pe));
+    }
+
+    const Recorder = struct {
+        inner: StreamCapture = .{},
+        phases: std.ArrayList(types.TurnPhaseUpdate) = .empty,
+        provisional_blocks: std.ArrayList(bool) = .empty,
+
+        fn deinit(self: *@This(), a: Allocator) void {
+            self.inner.deinit(a);
+            self.phases.deinit(a);
+            self.provisional_blocks.deinit(a);
+        }
+
+        fn pushEvent(raw: *anyopaque, event: WorkerEvent) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (event == .turn_phase_update) try self.phases.append(std.testing.allocator, event.turn_phase_update);
+            worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
+        }
+
+        fn pushLifecycle(raw: *anyopaque, event: types.ToolLifecycleEvent) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (event == .provisional) try self.provisional_blocks.append(std.testing.allocator, event.provisional.blocks_steering);
+        }
+
+        fn makeHooks(self: *@This(), reg: tool_dispatch.Registry) AgentRuntimeDeps {
+            var h = self.inner.hooks();
+            h.ctx = self;
+            h.tool_registry = reg;
+            h.push_event = pushEvent;
+            h.push_tool_lifecycle = pushLifecycle;
+            return h;
+        }
+    };
+
+    // Mixed step: web_search(true) -> progress delta -> write_file -> recovery reset.
+    {
+        var rec: Recorder = .{};
+        defer rec.deinit(alloc);
+        var h = rec.makeHooks(registry);
+        var ctx = StreamChunkContext{ .hooks = &h, .turn_id = 1, .step_id = 2, .alloc = alloc };
+        defer ctx.deinit();
+
+        onStreamToolStartWithProvenance(&ctx, "ws_1", "web_search", null, null, true);
+        try std.testing.expect(!ctx.saw_blocking_tool_start);
+        try std.testing.expect(!ctx.holds_tools_phase);
+        try std.testing.expectEqual(@as(usize, 1), rec.phases.items.len);
+        try std.testing.expectEqual(types.TurnPhase.running, rec.phases.items[0].phase);
+        try std.testing.expect(!rec.phases.items[0].blocks_steering);
+        try std.testing.expectEqualSlices(bool, &.{false}, rec.provisional_blocks.items);
+
+        // Delta and argument progress keep non-blocking steering intact.
+        onStreamToolInputChunk(&ctx, "{\"query\":\"zig\"}");
+        onStreamToolInputProgress(&ctx, "ws_1", "{\"query\":\"zig\"}");
+        try std.testing.expect(!ctx.saw_blocking_tool_start);
+        try std.testing.expectEqual(@as(usize, 1), rec.phases.items.len);
+        try std.testing.expectEqualSlices(bool, &.{ false, false }, rec.provisional_blocks.items);
+
+        // Local tool in the same step re-emits (.running, true) and latches holds_tools_phase.
+        onStreamToolStartWithProvenance(&ctx, "wf_1", "write_file", null, null, false);
+        try std.testing.expect(ctx.saw_blocking_tool_start);
+        try std.testing.expect(ctx.holds_tools_phase);
+        try std.testing.expectEqual(@as(usize, 2), rec.phases.items.len);
+        try std.testing.expect(rec.phases.items[1].blocks_steering);
+        try std.testing.expect(rec.provisional_blocks.items[rec.provisional_blocks.items.len - 1]);
+
+        // Recovery resets latch and dedup state.
+        try ctx.beginRecoveryAttempt();
+        try std.testing.expect(!ctx.saw_blocking_tool_start);
+        try std.testing.expect(!ctx.published_blocks_steering);
+        onStreamToolStartWithProvenance(&ctx, "ex_1", "exa_search", null, null, null);
+        try std.testing.expectEqual(@as(usize, 3), rec.phases.items.len);
+        try std.testing.expect(!rec.phases.items[2].blocks_steering);
+    }
+
+    // Empty name latches without flipping saw_tool_start.
+    {
+        var rec: Recorder = .{};
+        defer rec.deinit(alloc);
+        var h = rec.makeHooks(registry);
+        var ctx = StreamChunkContext{ .hooks = &h, .turn_id = 1, .step_id = 1, .alloc = alloc };
+        defer ctx.deinit();
+
+        try std.testing.expect(noteStreamToolStartForSteering(&ctx, "", true));
+        try std.testing.expect(ctx.saw_blocking_tool_start);
+        try std.testing.expect(!ctx.saw_tool_start);
+    }
+
+    // Orphan tool-input delta without a prior start latches blocking.
+    {
+        var rec: Recorder = .{};
+        defer rec.deinit(alloc);
+        var h = rec.makeHooks(registry);
+        var ctx = StreamChunkContext{ .hooks = &h, .turn_id = 1, .step_id = 1, .alloc = alloc };
+        defer ctx.deinit();
+
+        onStreamToolInputChunk(&ctx, "{\"partial\":");
+        try std.testing.expect(ctx.saw_blocking_tool_start);
+        try std.testing.expectEqual(@as(usize, 1), rec.phases.items.len);
+        try std.testing.expect(rec.phases.items[0].blocks_steering);
+    }
+}
+
+test "streaming repetition breaker: discardRepetitiveAttempt clears text and emits empty restart when accepted" {
+    const alloc = std.testing.allocator;
+    const Log = struct {
+        restarts: usize = 0,
+        starts: usize = 0,
+        non_empty_restart: bool = false,
+        fn pushText(raw: *anyopaque, emission: runtime_deps.TextEmission) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            switch (emission) {
+                .assistant_restarted => |t| {
+                    self.restarts += 1;
+                    if (t.len > 0) self.non_empty_restart = true;
+                },
+                .assistant_started => self.starts += 1,
+                else => {},
+            }
+        }
+        fn pushEvent(_: *anyopaque, _: WorkerEvent) !void {}
+    };
+    var capture = StreamCapture{};
+    defer capture.deinit(alloc);
+    var hook_set = capture.hooks();
+    var log = Log{};
+    hook_set.ctx = @ptrCast(&log);
+    hook_set.push_text = Log.pushText;
+    hook_set.push_event = Log.pushEvent;
+    var stream_ctx = StreamChunkContext{
+        .hooks = &hook_set,
+        .semantic_presentation = capture.semanticPresentationSink(),
+        .turn_id = 1,
+        .alloc = alloc,
+    };
+    defer stream_ctx.deinit();
+
+    // Empty discard emits no restart or start.
+    try stream_ctx.discardRepetitiveAttempt();
+    try std.testing.expectEqual(@as(usize, 0), log.restarts);
+    try std.testing.expectEqual(@as(usize, 0), log.starts);
+
+    // Accepted text + stale interrupted_source are both cleared; emits empty restart + start.
+    try stream_ctx.interrupted_source.appendSlice(alloc, "STALE_PRIOR");
+    try streamAssistantChunk(&stream_ctx, "REPEATING_DRAFT");
+    const starts_before = log.starts;
+    try stream_ctx.discardRepetitiveAttempt();
+    try std.testing.expectEqualStrings("", stream_ctx.raw_text.items);
+    try std.testing.expectEqualStrings("", stream_ctx.interrupted_source.items);
+    try std.testing.expectEqual(@as(usize, 1), log.restarts);
+    try std.testing.expect(!log.non_empty_restart);
+    try std.testing.expectEqual(starts_before + 1, log.starts);
+
+    // noteProviderToolStart gates unrepeatable tools (including empty name) but allows exa_search.
+    noteProviderToolStart(&stream_ctx, "exa_search");
+    try std.testing.expect(stream_ctx.saw_provider_tool_start);
+    try std.testing.expect(!stream_ctx.saw_unrepeatable_provider_tool_start);
+    noteProviderToolStart(&stream_ctx, "");
+    try std.testing.expect(stream_ctx.saw_unrepeatable_provider_tool_start);
+    try stream_ctx.discardRepetitiveAttempt();
+    noteProviderToolStart(&stream_ctx, "code_execution");
+    try std.testing.expect(stream_ctx.saw_unrepeatable_provider_tool_start);
 }

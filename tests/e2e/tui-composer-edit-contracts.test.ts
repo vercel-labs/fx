@@ -682,7 +682,7 @@ tmuxTest(
 );
 
 // fx can end while it drops what a stalled paste still sends. Its exit says
-// how many bytes the drop took, never what they were (R3.8).
+// how many bytes the drop took, never what they were (RULES D9).
 
 /// Words that run fx under a wrapper that waits for it and then writes its
 /// exit status to `exitPath`, so the file's arrival is fx's exit. With
@@ -3081,7 +3081,7 @@ for (const tail of ["part2\x1b[201~", "part2\r\x1b[201~"]) {
 
 // The key a test saves with `/provider vercel api-key `, and the key the
 // person copied, which no paste that starts while the first one saves may
-// put in the composer (`RULES.md` R4.8).
+// put in the composer (`RULES.md` S3).
 const SAVE_KEY = "fxsentinel-save-key";
 const COPIED_KEY = "sk-LEAKED-WHILE-SAVING-6089";
 const SAVED_KEY_NOTICE = "Saved the API key";

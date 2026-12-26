@@ -66,7 +66,7 @@ pub fn ApprovalRuntime(comptime App: type) type {
                     return .consumed;
                 },
                 .decision => |decision| {
-                    // Safety invariant (`RULES.md` R4.1): if an earlier byte or
+                    // Safety invariant (`RULES.md` S1): if an earlier byte or
                     // action on this decision surface was dropped by the replay
                     // guard, CPR fence, or orphan discard (for example, `'3'` in
                     // `3\r`, a mangled arrow, or a timed-out CPR `ESC`), never
@@ -77,6 +77,12 @@ pub fn ApprovalRuntime(comptime App: type) type {
                         if (decision != .deny and
                             app.terminal_input_runtime.decisionAffirmativeInputBlocked())
                         {
+                            // Blocking a real affirmative attempt promotes any
+                            // transient OSC 11 guard into the sticky guard so
+                            // ST arriving later cannot silently unlock Enter
+                            // and the recovery hint is shown immediately.
+                            app.terminal_input_runtime.decision_dropped_input_guard = true;
+                            app.terminal_input_runtime.orphan_discard_hint_shown = true;
                             agent.approval_prompt.decision.choice_index = shown_choice;
                             const request_id = if (agent.approval_prompt.request) |request| request.id else 0;
                             traceBlockedAnswer(request_id, decision, "dropped_input_before_enter");
