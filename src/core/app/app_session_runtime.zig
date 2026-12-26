@@ -2876,15 +2876,28 @@ pub fn Runtime(comptime App: type) type {
         pub const UpgradeRestartArgsError = Allocator.Error || error{InstancePermissionModeConflict};
 
         /// Copies the resumed instance's restart flags, or returns `InstancePermissionModeConflict`
-        /// if the resulting permission override is looser than any open instance (RULES S1, RULES S7).
+        /// if the resulting permission override is looser than any open instance or the explicit
+        /// launch profile differs from the resumed instance's profile (RULES S1, RULES S7).
         /// Caller frees with `cli_surface.freeArgs`.
         pub fn upgradeRestartArgs(app: *App, alloc: Allocator) UpgradeRestartArgsError![][]u8 {
             const target = upgradeResumeTarget(app);
+            if (hasLaunchProfileMismatch(app, target)) return error.InstancePermissionModeConflict;
             const chosen_mode = chosenPermissionMode(app, target);
             const override_mode: ?types.PermissionMode = chosen_mode orelse
                 if (comptime @hasField(App, "launch_permission_override")) app.launch_permission_override else null;
             if (override_mode) |mode| if (hasStricterOpenInstance(app, mode)) return error.InstancePermissionModeConflict;
             return restartArgs(app, target, alloc);
+        }
+
+        fn hasLaunchProfileMismatch(app: *const App, target: *const AppAgent) bool {
+            if (comptime !@hasField(App, "instances") or !@hasField(@FieldType(App, "instances"), "seed") or
+                !agents.hasAgentField(App, "profile")) return false;
+            const launch_profile = app.instances.seed.profile_name orelse return false;
+            const owner = if (comptime agents.hasAgentField(App, "role") and agents.hasAgentField(App, "root_instance"))
+                (if (target.role == .subagent) target.root_instance orelse &app.main_agent else target)
+            else
+                target;
+            return !std.mem.eql(u8, owner.profile.profile.name, launch_profile);
         }
 
         fn chosenPermissionMode(app: *App, agent: *AppAgent) ?types.PermissionMode {

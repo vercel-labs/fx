@@ -13750,7 +13750,7 @@ test.skipIf(!tmuxAvailable())(
       await active.sendHexBytes(["07"]);
       await waitForCondition(() => active!.paneStatus().dead, "fx exits instead of relaunching", UPGRADE_TIMEOUT);
       expect(existsSync(argvLogPath)).toBe(false);
-      expect(readFileSync(stderrPath, "utf8")).toContain("another open instance runs in a stricter permission mode");
+      expect(readFileSync(stderrPath, "utf8")).toContain("open instances use a stricter permission mode or different profile");
       passed = true;
     } finally {
       await active?.kill();

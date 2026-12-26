@@ -457,7 +457,7 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
     if (relaunch_request != null) {
         upgrade_args = app_session_runtime.Runtime(App).upgradeRestartArgs(app, alloc) catch |err| blk: {
             const msg = switch (err) {
-                error.InstancePermissionModeConflict => "fx: update installed, but another open instance runs in a stricter permission mode than the restart flags, so fx quit instead of restarting.\n",
+                error.InstancePermissionModeConflict => "fx: update installed, but open instances use a stricter permission mode or different profile than the restart flags, so fx quit instead of restarting.\n",
                 error.OutOfMemory => "fx: update installed, but fx could not copy its launch flags to the new version, so it quit instead of restarting.\n",
             };
             debug_trace.logf("upgrade", "event=relaunch_skipped reason=restart_args_failed err={s}", .{@errorName(err)});
@@ -789,6 +789,7 @@ test "upgradeRestartArgs preserves chosen owner mode and refuses widening siblin
         role: enum { instance, subagent } = .instance,
         root_instance: ?*@This() = null,
         child_run: ?void = null,
+        profile: struct { profile: struct { name: []const u8 = "main" } = .{} } = .{},
     };
     const ChosenChild = struct { agent: ChosenAgent };
     const ChosenApp = struct {
@@ -798,7 +799,7 @@ test "upgradeRestartArgs preserves chosen owner mode and refuses widening siblin
         permission_state: struct {} = .{},
         launch_args: []const []const u8 = &.{},
         launch_permission_override: ?types.PermissionMode = null,
-        instances: struct { first_open: bool = true } = .{},
+        instances: struct { first_open: bool = true, seed: struct { profile_name: ?[]const u8 = null } = .{} } = .{},
         child_agents: struct { items: []const *ChosenChild = &.{} } = .{},
         main_agent: ChosenAgent = .{},
     };
@@ -858,6 +859,20 @@ test "upgradeRestartArgs preserves chosen owner mode and refuses widening siblin
     defer cli_surface.freeArgs(alloc, closed_main);
     try std.testing.expectEqual(@as(usize, 1), closed_main.len);
     try std.testing.expectEqualStrings("--full-access", closed_main[0]);
+
+    // An explicit --profile launch flag is refused when the resumed instance runs a different profile.
+    app.launch_args = &.{"--profile=writer"};
+    app.launch_permission_override = null;
+    app.instances.seed.profile_name = "writer";
+    restricted_sibling.agent.profile.profile.name = "reviewer";
+    try std.testing.expectError(error.InstancePermissionModeConflict, Session.upgradeRestartArgs(&app, alloc));
+
+    // When the resumed instance runs the same explicit profile, restart succeeds.
+    restricted_sibling.agent.profile.profile.name = "writer";
+    const same_profile = try Session.upgradeRestartArgs(&app, alloc);
+    defer cli_surface.freeArgs(alloc, same_profile);
+    try std.testing.expectEqual(@as(usize, 1), same_profile.len);
+    try std.testing.expectEqualStrings("--profile=writer", same_profile[0]);
 }
 
 test "an upgrade relaunch refuses to restart instead of dropping flags when allocation fails" {
