@@ -571,6 +571,15 @@ with pathlib.Path({str(actions)!r}).open("a") as stream:
 pathlib.Path(args[-1]).write_bytes(b"BC\\xc0\\xdemerged")
 print(json.dumps({{"pass": "merge-similar-cold"}}))""",
         )
+        ir_sret_error = self.write_executable(
+            "ir_sret_error.py",
+            f"""import json, pathlib, sys
+args = sys.argv[3:]
+with pathlib.Path({str(actions)!r}).open("a") as stream:
+    stream.write("sret-error-tag " + " ".join(args) + "\\n")
+pathlib.Path(args[-1]).write_bytes(b"BC\\xc0\\xdesret")
+print(json.dumps({{"pass": "sret-error-tag"}}))""",
+        )
         libllvm = self.root / "libLLVM.so"
         libllvm.write_bytes(b"libllvm")
         toolchain = types.SimpleNamespace(
@@ -581,6 +590,7 @@ print(json.dumps({{"pass": "merge-similar-cold"}}))""",
             llvm_nm=llvm_nm,
             ir_size=ir_size,
             ir_merge_similar=ir_merge_similar,
+            ir_sret_error=ir_sret_error,
             libllvm=libllvm,
             tools=linux.Tools(ld_lld=ld_lld, readelf=self.root / "llvm-readelf"),
             platform=linux.ARM64,
@@ -599,6 +609,7 @@ print(json.dumps({{"pass": "merge-similar-cold"}}))""",
         self.assertEqual({"pass": "merge-similar-cold"}, passes["merge-similar-cold"])
         self.assertEqual({"pass": "compress-cold-rodata"}, passes["compress-cold-rodata"])
         self.assertEqual({"pass": "overlay-pointer-constants"}, passes["overlay-pointer-constants"])
+        self.assertEqual({"pass": "sret-error-tag"}, passes["sret-error-tag"])
         self.assertEqual({"pass": "cold-frame-pointer"}, passes["cold-frame-pointer"])
         self.assertEqual({"pass": "cold-arm64-scheduling"}, passes["cold-arm64-scheduling"])
         self.assertIn("cold-frame-pointer", unit_tests.REQUIRED_PASSES)
@@ -611,6 +622,7 @@ print(json.dumps({{"pass": "merge-similar-cold"}}))""",
         self.assertTrue(any(line.startswith("ir_size cold-memops ") for line in lines), lines)
         self.assertTrue(any(line.startswith("merge-similar-cold ") for line in lines), lines)
         self.assertTrue(any(line.startswith("ir_size compress-cold-rodata ") for line in lines), lines)
+        self.assertTrue(any(line.startswith("sret-error-tag ") for line in lines), lines)
         self.assertTrue(
             any(line.startswith("ld.lld ") and "--icf=safe" in line for line in lines),
             lines,
@@ -1031,6 +1043,7 @@ print(json.dumps({{"pass": "merge-similar-cold"}}))""",
             "sparse-constants",
             "overlay-constants",
             "overlay-pointer-constants",
+            "sret-error-tag",
         ):
             self.assertIn(pass_name, unit_tests.REQUIRED_PASSES)
         self.assertIn("cold-arm64-scheduling", unit_tests.required_passes(linux.ARM64.TARGET))
