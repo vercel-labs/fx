@@ -137,6 +137,7 @@ pub const State = struct {
         self.entities.convertSkillTokenContaining(alloc, insert_start);
         self.edit.insertSliceAssumeCapacity(bytes);
         self.entities.shiftForInsert(alloc, insert_start, bytes.len);
+        self.entities.prunePeerMentions(alloc, self.edit.input.items);
         self.reconcilePickerAfterEdit();
         self.history.commit(alloc, &prepared);
     }
@@ -189,6 +190,7 @@ pub const State = struct {
         self.entities.convertSkillTokenContaining(alloc, insert_start);
         self.edit.insertSliceAssumeCapacity(bytes);
         self.entities.shiftForInsert(alloc, insert_start, bytes.len);
+        self.entities.prunePeerMentions(alloc, self.edit.input.items);
         self.reconcilePickerAfterEdit();
     }
 

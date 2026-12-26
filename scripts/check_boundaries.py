@@ -753,6 +753,26 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
             ),
         ),
     ),
+    "intercom": (
+        FrontDoor("src/core/intercom", "intercom.zig", "Only src/core/intercom/intercom.zig may be imported from outside the intercom module:"),
+        OwnImports(
+            "src/core/intercom",
+            "The intercom module may import only std, builtin, its own files, and the shared fuzz helpers:",
+            names=frozenset({"std", "builtin", "fuzz_seed", "fuzz_corpus"}),
+        ),
+        Scan(
+            "src/core/intercom",
+            (r"\bstd\.c\b",),
+            "The intercom module may not reference std.c directly, so standalone TLA+ lab drivers compile without -lc:",
+            outside_tests=False,
+        ),
+        Scan(
+            ("src/core/intercom/core.zig",),
+            ACTS,
+            "src/core/intercom/core.zig decides and never acts: no I/O, clocks, threads, allocation, or mutable globals outside its tests:",
+            globals=True,
+        ),
+    ),
     "live-steering": (
         FrontDoor("src/core/live_steering", "live_steering.zig", "Only src/core/live_steering/live_steering.zig may be imported from outside the live steering module:"),
         OwnImports("src/core/live_steering", "The live steering module may import only std and its own files:"),

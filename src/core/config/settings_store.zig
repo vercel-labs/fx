@@ -143,8 +143,6 @@ pub const UserSettingsPatch = struct {
     experimental_sandbox_execution: ?bool = null,
     /// `experimental.monitor`, the profile-only switch for the monitor tool.
     experimental_monitor: ?bool = null,
-    /// `experimental.intercom`, the profile-only switch for Intercom.
-    experimental_intercom: ?bool = null,
     /// `experimental.respond_style_short`, the profile-only switch that asks for shorter replies.
     experimental_respond_style_short: ?bool = null,
     /// `experimental.inline_tool_images`, the secret switch in `experiments.zig`.
@@ -157,6 +155,8 @@ pub const UserSettingsPatch = struct {
     experimental_provider_usage: ?bool = null,
     /// `experimental.live_steering`, the secret switch in `experiments.zig`.
     experimental_live_steering: ?bool = null,
+    /// `experimental.walkie_talkie`, the secret switch in `experiments.zig`.
+    experimental_walkie_talkie: ?bool = null,
     /// One `tool_placement.<tool>` entry.
     tool_placement: ?ToolPlacementPatch = null,
     /// One `shortcuts.<key>` entry: added, or removed when `action_json` is null.
@@ -206,13 +206,13 @@ pub const UserSettingsPatch = struct {
             self.message_background == null and
             self.experimental_sandbox_execution == null and
             self.experimental_monitor == null and
-            self.experimental_intercom == null and
             self.experimental_respond_style_short == null and
             self.experimental_inline_tool_images == null and
             self.experimental_child_cooperation == null and
             self.experimental_remove_env_secrets == null and
             self.experimental_provider_usage == null and
             self.experimental_live_steering == null and
+            self.experimental_walkie_talkie == null and
             self.tool_placement == null and
             self.shortcut == null and
             self.remove == null;
@@ -1078,13 +1078,13 @@ fn validateUserPatchFor(patch: UserSettingsPatch, comptime include_experiments: 
         patch.experimental_hooks != null or
         patch.experimental_sandbox_execution != null or
         patch.experimental_monitor != null or
-        patch.experimental_intercom != null or
         patch.experimental_respond_style_short != null or
         patch.experimental_inline_tool_images != null or
         patch.experimental_child_cooperation != null or
         patch.experimental_remove_env_secrets != null or
         patch.experimental_provider_usage != null or
-        patch.experimental_live_steering != null)
+        patch.experimental_live_steering != null or
+        patch.experimental_walkie_talkie != null)
     {
         return error.InvalidSettingsFormat;
     }
@@ -1537,7 +1537,6 @@ fn applyUserPatchToRootFor(
     if (comptime include_experiments) {
         for ([_]struct { name: []const u8, enabled: ?bool }{
             .{ .name = "hooks", .enabled = patch.experimental_hooks },
-            .{ .name = "intercom", .enabled = patch.experimental_intercom },
             .{ .name = "sandbox_execution", .enabled = patch.experimental_sandbox_execution },
             .{ .name = "respond_style_short", .enabled = patch.experimental_respond_style_short },
             .{ .name = "inline_tool_images", .enabled = patch.experimental_inline_tool_images },
@@ -1545,6 +1544,7 @@ fn applyUserPatchToRootFor(
             .{ .name = "remove_env_secrets", .enabled = patch.experimental_remove_env_secrets },
             .{ .name = "provider_usage", .enabled = patch.experimental_provider_usage },
             .{ .name = "live_steering", .enabled = patch.experimental_live_steering },
+            .{ .name = "walkie_talkie", .enabled = patch.experimental_walkie_talkie },
             .{ .name = "monitor", .enabled = if (host_target.is_wasm) null else patch.experimental_monitor },
         }) |setting| {
             const enabled = setting.enabled orelse continue;
@@ -3281,7 +3281,7 @@ test "experimental.respond_style_short user patch writes the boolean and removes
     try std.testing.expectEqual(@as(i64, 1), after_experimental.get("future").?.integer);
 }
 
-test "experimental.intercom is saved as a JSON boolean and keeps every other setting" {
+test "experimental.walkie_talkie is saved as a JSON boolean and keeps every other setting" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3294,7 +3294,7 @@ test "experimental.intercom is saved as a JSON boolean and keeps every other set
     defer store.deinit(alloc);
 
     for ([_]bool{ true, false }) |enabled| {
-        var outcome = try store.applyUserPatch(alloc, .{ .experimental_intercom = enabled });
+        var outcome = try store.applyUserPatch(alloc, .{ .experimental_walkie_talkie = enabled });
         defer outcome.deinit(alloc);
         try std.testing.expect(outcome == .committed);
 
@@ -3304,7 +3304,7 @@ test "experimental.intercom is saved as a JSON boolean and keeps every other set
         defer parsed.deinit();
         try std.testing.expectEqualStrings("light", parsed.value.object.get("theme").?.string);
         const experimental = parsed.value.object.get("experimental").?.object;
-        try std.testing.expectEqual(enabled, experimental.get("intercom").?.bool);
+        try std.testing.expectEqual(enabled, experimental.get("walkie_talkie").?.bool);
         try std.testing.expectEqual(true, experimental.get("monitor").?.bool);
     }
 }
@@ -5513,6 +5513,7 @@ test "stable patches refuse experimental writes and preserve existing dev profil
         .{ .experimental_remove_env_secrets = true },
         .{ .experimental_provider_usage = true },
         .{ .experimental_live_steering = true },
+        .{ .experimental_walkie_talkie = true },
         .{ .sandbox_team = "acme" },
         .{ .sandbox_project = "web" },
         .{ .remove = "experimental.hooks" },

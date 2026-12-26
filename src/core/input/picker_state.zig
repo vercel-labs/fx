@@ -7,9 +7,13 @@ const fuzzy_match = @import("../shared/fuzzy_match.zig");
 const types = @import("../shared/types.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const model_provider = @import("../config/model_provider.zig");
+const experiment_build = @import("../config/experiment_build.zig");
+const host_target = @import("../hosts/target.zig");
 const picker_columns = @import("picker_columns.zig");
+const mention_picker = @import("mention_picker.zig");
 
 const Allocator = std.mem.Allocator;
+const mentions_enabled = experiment_build.native and !host_target.is_wasm;
 
 pub const ModelPickerStage = picker_columns.ModelPickerStage;
 pub const ProviderPickerStage = picker_columns.ProviderPickerStage;
@@ -221,6 +225,12 @@ pub const DraftLists = struct {
     /// The files the open `@` picker lists first, taken when it opened. Held
     /// behind a pointer so this state's default value stays small. Owned.
     recent_files: ?*recent_files.RecentFiles = null,
+    /// Whether the `@` list's highlight is on a mention row, and which one.
+    mention_highlight: if (mentions_enabled) mention_picker.Highlight else void = if (mentions_enabled) .top else {},
+    /// Byte offset of the `@` of the open list, so a new `@` resets the highlight.
+    mention_at: if (mentions_enabled) ?usize else void = if (mentions_enabled) null else {},
+    /// First visible mention row when the open `@` list has zero matching files.
+    mention_window_start: if (mentions_enabled) usize else void = if (mentions_enabled) 0 else {},
 
     pub fn initInto(self: *DraftLists) void {
         const lists_info = @typeInfo(DraftLists).@"struct";
@@ -267,6 +277,12 @@ pub const State = struct {
     team_list_provider: ?model_provider.ProviderId = null,
     file_picker_episode_seen: bool = false,
     file_listing_wait: FileListingWait = .{},
+    /// Backs the mention rows collected for the open `@` list. Owned.
+    agent_rows: if (mentions_enabled) std.ArrayList(mention_picker.AgentRow) else void = if (mentions_enabled) .empty else {},
+    /// Backs the ordered indices into `agent_rows`. Owned.
+    agent_order: if (mentions_enabled) std.ArrayList(usize) else void = if (mentions_enabled) .empty else {},
+    /// Backs the mention rows the footer draws, in draw order. Owned.
+    agent_rows_shown: if (mentions_enabled) std.ArrayList(mention_picker.AgentRow) else void = if (mentions_enabled) .empty else {},
 
     pub fn initInto(self: *State) void {
         const state_info = @typeInfo(State).@"struct";
@@ -282,6 +298,11 @@ pub const State = struct {
         self.copy_completion_storage.deinit(alloc);
         self.copy_completion_all_labels.deinit(alloc);
         self.copy_completion_labels.deinit(alloc);
+        if (comptime mentions_enabled) {
+            self.agent_rows.deinit(alloc);
+            self.agent_order.deinit(alloc);
+            self.agent_rows_shown.deinit(alloc);
+        }
         const state_info = @typeInfo(State).@"struct";
         inline for (state_info.field_names, state_info.field_types, state_info.field_attrs) |field_name, field_type, field_attrs| {
             // The child's owner already restored its defaults.
@@ -313,6 +334,11 @@ pub const State = struct {
 
     pub fn resetInlinePickerEpisode(self: *State) void {
         self.draft.file_completion.invalidate();
+        if (comptime mentions_enabled) {
+            self.draft.mention_highlight = .top;
+            self.draft.mention_window_start = 0;
+            self.draft.mention_at = null;
+        }
         self.draft.slash_completion_index = 0;
         self.draft.slash_completion_window_start = 0;
         self.draft.slash_completion_moved = false;
@@ -334,7 +360,14 @@ pub const State = struct {
     /// text, whatever the edit is. The editor keeps the record, so it holds
     /// only for this text, whichever agent's composer shows it.
     pub fn dismissInlinePicker(self: *State, editor: *editor_state.State, kind: InlinePickerKind) void {
-        if (kind == .file) self.draft.file_completion.invalidate();
+        if (kind == .file) {
+            self.draft.file_completion.invalidate();
+            if (comptime mentions_enabled) {
+                self.draft.mention_highlight = .top;
+                self.draft.mention_window_start = 0;
+                self.draft.mention_at = null;
+            }
+        }
         editor.hideListUntilEdit(.escape);
     }
 
@@ -376,9 +409,20 @@ pub const State = struct {
         return storage.paths(out);
     }
 
+    /// Keeps the `@` list's mention highlight and scroll window while the same
+    /// `@` stays open, and resets them for a new one or a closed list.
+    pub fn reconcileMentionList(self: *State, at_offset: ?usize) void {
+        if (comptime !mentions_enabled) return;
+        if (self.draft.mention_at != null and self.draft.mention_at == at_offset) return;
+        self.draft.mention_highlight = .top;
+        self.draft.mention_window_start = 0;
+        self.draft.mention_at = at_offset;
+    }
+
     pub fn resetFilePickerIndex(self: *State) void {
         self.draft.file_completion_index = 0;
         self.draft.file_completion_window_start = 0;
+        if (comptime mentions_enabled) self.draft.mention_window_start = 0;
     }
 
     pub fn activeFilePickerQuery(self: *const State, editor: *const editor_state.State) ?FilePickerQuery {

@@ -1720,15 +1720,15 @@ fn namesImages(user: session.UserTurn, stored: ?*const StoredImages) bool {
     return false;
 }
 
-/// Whether `execution` is written as schema 11, 12, 13, 14 or 15, with
+/// Whether `execution` is written as schema 11, 12, 13, 14, 15 or 16, with
 /// context notes (D93), a saved runtime context (D94), a toolbox record
-/// (D103), a saved turn effort (D106) or saved rules (D93), which an fx from
-/// before them rejects. A journal event, checkpoint, or snapshot that holds
-/// one says so in its own version, so an older reader reports a newer format
-/// instead of a corrupt one. Matches the choice in
-/// `writeExecutionMemoryJsonFrom`.
+/// (D103), a saved turn effort (D106), saved rules (D93) or a peer-tainted
+/// compacted prefix, which an fx from before them rejects. A journal event,
+/// checkpoint, or snapshot that holds one says so in its own version, so an
+/// older reader reports a newer format instead of a corrupt one. Matches the
+/// choice in `writeExecutionMemoryJsonFrom`.
 pub fn executionUsesNotesSchema(execution: session.ExecutionMemory) bool {
-    return execution.runtime_context != null or execution.context_notes.len > 0 or executionHasToolbox(execution) or executionHasEffort(execution) or execution.sent_rules != null;
+    return execution.runtime_context != null or execution.context_notes.len > 0 or executionHasToolbox(execution) or executionHasEffort(execution) or execution.sent_rules != null or execution.peer_tainted_prefix;
 }
 
 pub fn turnUsesNotesSchema(turn: session.HistoryTurn) bool {
@@ -2999,7 +2999,7 @@ fn writeSnapshotLocator(writer: *std.Io.Writer, value: ?[]const u8) !void {
 /// Shared by `writeExecutionMemoryJsonFrom`, `parseExecutionMemoryWith`, and
 /// `parseToolResultWith` so a version bump cannot leave the tool-result
 /// decoder behind (D93).
-const current_execution_schema_version: u64 = 15;
+const current_execution_schema_version: u64 = 16;
 
 const ExecutionMemoryJsonFormat = enum {
     durable,
@@ -3026,11 +3026,14 @@ noinline fn writeExecutionMemoryJsonFrom(
     std.debug.assert(from.tool_steps <= execution.tool_steps.len and from.files <= execution.files.len and from.steering <= execution.steering.len);
     // Version 11 adds `context_notes` (D93), version 12 `runtime_context`
     // (D94), version 13 `toolbox_menu` and `toolbox_noted` (D103), version
-    // 14 `turn_effort` and `effort_update` (D106) and version 15
-    // `sent_rules` (D93). Only an execution that has them uses them, so one
-    // without keeps version 10 and its exact bytes; an older fx rejects each
-    // version as it rejects every newer version.
-    const with_rules = format == .durable and execution.sent_rules != null;
+    // 14 `turn_effort` and `effort_update` (D106), version 15 `sent_rules`
+    // (D93) and version 16 `peer_tainted_prefix`. Only an execution that has
+    // them uses them, so one without keeps version 10 and its exact bytes; an
+    // older fx rejects each version as it rejects every newer version.
+    const with_peer_tainted_prefix = format == .durable and execution.peer_tainted_prefix;
+    // Whether the `sent_rules` key is written: version 16 names it too, null
+    // when the turn saved none.
+    const with_rules = format == .durable and (execution.sent_rules != null or with_peer_tainted_prefix);
     // Whether the effort keys are written: version 15 names them too.
     const with_effort = format == .durable and (executionHasEffort(execution) or with_rules);
     // Whether the toolbox keys are written: version 14 names them too.
@@ -3038,8 +3041,10 @@ noinline fn writeExecutionMemoryJsonFrom(
     // Whether the `runtime_context` key is written: versions 13 and 14 name
     // it too.
     const with_runtime_context = format == .durable and (execution.runtime_context != null or with_toolbox);
-    try writer.writeAll(if (with_rules)
+    try writer.writeAll(if (with_peer_tainted_prefix)
         std.fmt.comptimePrint("{{\"schema_version\":{d},\"tool_steps\":[", .{current_execution_schema_version})
+    else if (with_rules)
+        "{\"schema_version\":15,\"tool_steps\":["
     else if (with_effort)
         "{\"schema_version\":14,\"tool_steps\":["
     else if (with_toolbox)
@@ -3092,7 +3097,14 @@ noinline fn writeExecutionMemoryJsonFrom(
         try writeToolboxRecords(writer, execution, format);
     }
     if (with_effort) try writeTurnEffort(writer, execution);
-    if (with_rules) try writeSentRules(writer, execution.sent_rules.?, format);
+    if (with_rules) {
+        if (execution.sent_rules) |saved| {
+            try writeSentRules(writer, saved, format);
+        } else {
+            try writer.writeAll(",\"sent_rules\":null");
+        }
+    }
+    if (with_peer_tainted_prefix) try writer.writeAll(",\"peer_tainted_prefix\":true");
     if (format == .durable) {
         try writer.writeAll(if (with_runtime_context) ",\"turn_summary\":" else "],\"turn_summary\":");
         if (execution.turn_summary) |summary| {
@@ -3282,7 +3294,7 @@ pub fn executionHashes(alloc: Allocator, checkpoint: RecoveryCheckpoint) !Execut
 }
 
 fn hasDurableExecutionMemory(execution: session.ExecutionMemory) bool {
-    return !execution.isEmpty() or execution.turn_summary != null or execution.runtime_context != null or executionHasToolbox(execution) or executionHasEffort(execution) or execution.sent_rules != null;
+    return !execution.isEmpty() or execution.turn_summary != null or execution.runtime_context != null or executionHasToolbox(execution) or executionHasEffort(execution) or execution.sent_rules != null or execution.peer_tainted_prefix;
 }
 
 fn writeTurnSummary(writer: *std.Io.Writer, summary: types.TurnSummary) !void {
@@ -3819,7 +3831,8 @@ fn parseExecutionMemoryWith(alloc: Allocator, value: std.json.Value, sources: Im
         12 => try exactObject(value, &.{ "schema_version", "tool_steps", "files", "steering", "context_notes", "runtime_context", "turn_summary" }),
         13 => try exactObject(value, &.{ "schema_version", "tool_steps", "files", "steering", "context_notes", "runtime_context", "toolbox_menu", "toolbox_noted", "turn_summary" }),
         14 => try exactObject(value, &.{ "schema_version", "tool_steps", "files", "steering", "context_notes", "runtime_context", "toolbox_menu", "toolbox_noted", "turn_effort", "effort_update", "turn_summary" }),
-        current_execution_schema_version => try exactObject(value, &.{ "schema_version", "tool_steps", "files", "steering", "context_notes", "runtime_context", "toolbox_menu", "toolbox_noted", "turn_effort", "effort_update", "sent_rules", "turn_summary" }),
+        15 => try exactObject(value, &.{ "schema_version", "tool_steps", "files", "steering", "context_notes", "runtime_context", "toolbox_menu", "toolbox_noted", "turn_effort", "effort_update", "sent_rules", "turn_summary" }),
+        current_execution_schema_version => try exactObject(value, &.{ "schema_version", "tool_steps", "files", "steering", "context_notes", "runtime_context", "toolbox_menu", "toolbox_noted", "turn_effort", "effort_update", "sent_rules", "peer_tainted_prefix", "turn_summary" }),
         else => return error.InvalidSessionFormat,
     };
     const tool_steps = try parseToolSteps(
@@ -3858,9 +3871,16 @@ fn parseExecutionMemoryWith(alloc: Allocator, value: std.json.Value, sources: Im
     const effort_update: ?types.ReasoningEffort = if (object.get("effort_update")) |label| try parseOptionalTurnEffort(label) else null;
     // Version 14 is written only for a turn that saved an effort.
     if (schema_version == 14 and turn_effort == null and effort_update == null) return error.InvalidSessionFormat;
-    // Version 15 is written only for a turn that saved its rules.
-    const sent_rules: ?types.SavedSentRules = if (object.get("sent_rules")) |saved| try parseSentRules(alloc, saved) else null;
+    // Version 15 is written only for a turn that saved its rules; version 16
+    // allows null when written for `peer_tainted_prefix`.
+    const sent_rules: ?types.SavedSentRules = if (object.get("sent_rules")) |saved|
+        if (schema_version >= 16 and saved == .null) null else try parseSentRules(alloc, saved)
+    else
+        null;
     errdefer if (sent_rules) |saved| types.freeSavedSentRules(alloc, saved);
+    const peer_tainted_prefix = if (object.contains("peer_tainted_prefix")) try requireBool(object, "peer_tainted_prefix") else false;
+    // Version 16 is written only for a turn with a peer-tainted compacted prefix.
+    if (schema_version == 16 and !peer_tainted_prefix) return error.InvalidSessionFormat;
     const turn_summary = if (schema_version >= 5)
         try parseOptionalTurnSummary(object.get("turn_summary").?)
     else
@@ -3869,6 +3889,7 @@ fn parseExecutionMemoryWith(alloc: Allocator, value: std.json.Value, sources: Im
         .tool_steps = tool_steps,
         .files = files,
         .steering = steering,
+        .peer_tainted_prefix = peer_tainted_prefix,
         .context_notes = context_notes,
         .runtime_context = runtime_context,
         .toolbox_menu = toolbox_menu,
@@ -4387,7 +4408,7 @@ fn parseToolResultWith(
             try exactObject(value, &(v4_keys.* ++ [_][]const u8{"tool_image_handle"}))
         else
             try exactObject(value, v4_keys), .extended = true },
-        // Versions 11 (D93), 12 (D94), 13 (D103), 14 (D106), and 15 (D93)
+        // Versions 11 (D93), 12 (D94), 13 (D103), 14 (D106), 15 (D93), and 16
         // changed only the execution's keys; track the writer's upper bound so
         // newer versions cannot drift past the tool-result decoder.
         10...current_execution_schema_version => blk: {
@@ -6967,10 +6988,11 @@ test "durable execution schema versions 10 through current all decode tool resul
         .{ .version = 13, .execution = .{ .tool_steps = &steps, .toolbox_menu = menu, .toolbox_noted = noted } },
         .{ .version = 14, .execution = .{ .tool_steps = &steps, .turn_effort = types.ReasoningEffort.literal("low"), .effort_update = types.ReasoningEffort.literal("medium") } },
         .{ .version = 15, .execution = .{ .tool_steps = &steps, .sent_rules = rules } },
+        .{ .version = 16, .execution = .{ .tool_steps = &steps, .peer_tainted_prefix = true } },
     };
     comptime std.debug.assert(cases.len == current_execution_schema_version - 10 + 1);
     const current_prefix = comptime std.fmt.comptimePrint("{{\"schema_version\":{d},\"tool_steps\":[", .{current_execution_schema_version});
-    try std.testing.expectEqualStrings("{\"schema_version\":15,\"tool_steps\":[", current_prefix);
+    try std.testing.expectEqualStrings("{\"schema_version\":16,\"tool_steps\":[", current_prefix);
 
     for (cases, 0..) |case, idx| {
         try std.testing.expectEqual(@as(u64, 10) + idx, case.version);
@@ -8895,7 +8917,7 @@ fn fuzzExecutionSchemaVersions(_: void, smith: *std.testing.Smith) !void {
     }
 
     var sent_rules: ?types.SavedSentRules = null;
-    if (target_version == current_execution_schema_version) {
+    if (target_version == 15 or (target_version > 15 and plan.flag())) {
         const workspace_root = try plan.durable(ia, 24);
         const instructions = try plan.durable(ia, 32);
         const copy_count = plan.below(3);
@@ -8927,6 +8949,7 @@ fn fuzzExecutionSchemaVersions(_: void, smith: *std.testing.Smith) !void {
         .turn_effort = turn_effort,
         .effort_update = effort_update,
         .sent_rules = sent_rules,
+        .peer_tainted_prefix = target_version == current_execution_schema_version,
     };
 
     var tag_buf: [64]u8 = undefined;
@@ -9209,5 +9232,120 @@ test "ultrafast durable preference requires a bool when present" {
         return error.TestUnexpectedResult;
     } else |err| {
         try std.testing.expect(err == error.InvalidSessionFormat or err == error.InvalidDurableField);
+    }
+}
+
+test "peer_tainted_prefix round-trips at schema version 16 and leaves clean execution at version 10" {
+    const alloc = std.testing.allocator;
+    var calls = [_]session.ToolCall{.{
+        .id = "call-1",
+        .name = "read_file",
+        .arguments_json = "{}",
+    }};
+    var results = [_]session.PersistedToolResult{.{
+        .tool_call_id = @constCast("call-1"),
+        .tool_name = @constCast("read_file"),
+        .status = .success,
+        .output = @constCast("ok"),
+        .output_bytes = "ok".len,
+        .stored_output_bytes = "ok".len,
+    }};
+    var steps = [_]session.ToolExecutionStep{.{ .tool_calls = &calls, .tool_results = &results }};
+    const rules: types.SavedSentRules = .{
+        .workspace_root = @constCast("/w"),
+        .instructions = @constCast("Use tabs."),
+        .copies = &.{},
+        .compaction_count = 1,
+    };
+
+    // Clean execution stays on schema version 10 without the new field.
+    var clean_out: std.Io.Writer.Allocating = .init(alloc);
+    defer clean_out.deinit();
+    try writeExecutionMemoryJson(&clean_out.writer, .{ .tool_steps = &steps }, .durable);
+    try std.testing.expect(std.mem.find(u8, clean_out.written(), "\"schema_version\":10") != null);
+    try std.testing.expect(std.mem.find(u8, clean_out.written(), "\"peer_tainted_prefix\"") == null);
+    try std.testing.expect(!executionUsesNotesSchema(.{ .tool_steps = &steps }));
+
+    // Presentation format ignores peer_tainted_prefix and stays on version 3.
+    var shown_out: std.Io.Writer.Allocating = .init(alloc);
+    defer shown_out.deinit();
+    try writeExecutionMemoryJson(&shown_out.writer, .{ .peer_tainted_prefix = true }, .presentation);
+    try std.testing.expect(std.mem.find(u8, shown_out.written(), "\"schema_version\":3") != null);
+    try std.testing.expect(std.mem.find(u8, shown_out.written(), "\"peer_tainted_prefix\"") == null);
+
+    // Durable execution with peer_tainted_prefix round-trips at version 16 with and without sent_rules.
+    for ([_]?types.SavedSentRules{ null, rules }) |sent| {
+        const exec: session.ExecutionMemory = .{
+            .tool_steps = &steps,
+            .sent_rules = sent,
+            .peer_tainted_prefix = true,
+        };
+        try std.testing.expect(executionUsesNotesSchema(exec));
+        var encoded: std.Io.Writer.Allocating = .init(alloc);
+        defer encoded.deinit();
+        try writeExecutionMemoryJson(&encoded.writer, exec, .durable);
+        try std.testing.expect(std.mem.find(u8, encoded.written(), "\"schema_version\":16") != null);
+        try std.testing.expect(std.mem.find(u8, encoded.written(), "\"peer_tainted_prefix\":true") != null);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, encoded.written(), .{});
+        defer parsed.deinit();
+        const decoded = try parseExecutionMemory(alloc, parsed.value);
+        defer session.freeExecutionMemory(alloc, decoded);
+        try std.testing.expect(decoded.peer_tainted_prefix);
+        try std.testing.expectEqual(@as(usize, 1), decoded.tool_steps.len);
+        try std.testing.expectEqualStrings("ok", decoded.tool_steps[0].tool_results[0].output);
+        if (sent == null) {
+            try std.testing.expect(decoded.sent_rules == null);
+        } else {
+            try std.testing.expectEqualStrings("Use tabs.", decoded.sent_rules.?.instructions);
+        }
+    }
+
+    // RecoveryCheckpoint and interrupted HistoryTurn preserve peer_tainted_prefix even when lists are empty.
+    const checkpoint: RecoveryCheckpoint = .{
+        .turn_id = 1,
+        .user = .{ .text = @constCast("go") },
+        .assistant_source = @constCast(""),
+        .execution = .{ .peer_tainted_prefix = true },
+        .cause = .network_interrupted,
+        .action = .retrying_request,
+        .authority = .{ .provider = .gateway, .model = @constCast("test/model") },
+        .requested_fast_mode = false,
+        .fast_mode = false,
+        .max_provider_attempts = 3,
+        .consumed_provider_attempts = 0,
+    };
+    const cp_bytes = try encodeRecoveryCheckpoint(alloc, checkpoint);
+    defer alloc.free(cp_bytes);
+    try std.testing.expect(std.mem.find(u8, cp_bytes, "\"schema_version\":16") != null);
+    var cp_parsed = try std.json.parseFromSlice(std.json.Value, alloc, cp_bytes, .{});
+    defer cp_parsed.deinit();
+    var cp_decoded = try parseRecoveryCheckpoint(alloc, cp_parsed.value);
+    defer cp_decoded.deinit(alloc);
+    try std.testing.expect(cp_decoded.execution.peer_tainted_prefix);
+
+    const interrupted: session.HistoryTurn = .{ .interrupted = .{
+        .user = .{ .text = @constCast("go") },
+        .execution = .{ .peer_tainted_prefix = true },
+    } };
+    var int_out: std.Io.Writer.Allocating = .init(alloc);
+    defer int_out.deinit();
+    try writeHistoryTurn(&int_out.writer, interrupted);
+    var int_parsed = try std.json.parseFromSlice(std.json.Value, alloc, int_out.written(), .{});
+    defer int_parsed.deinit();
+    const int_decoded = try parseHistoryTurn(alloc, int_parsed.value);
+    defer session.freeHistoryTurn(alloc, int_decoded);
+    try std.testing.expect(int_decoded.interrupted.execution.peer_tainted_prefix);
+
+    const keys14 = "\"tool_steps\":[],\"files\":[],\"steering\":[],\"context_notes\":[],\"runtime_context\":null,\"toolbox_menu\":null,\"toolbox_noted\":null,\"turn_effort\":null,\"effort_update\":null,";
+    const saved = "\"sent_rules\":{\"workspace_root\":\"/w\",\"instructions\":\"\",\"copies\":[],\"compaction_count\":0},";
+    for ([_][]const u8{
+        "{\"schema_version\":16," ++ keys14 ++ "\"sent_rules\":null,\"peer_tainted_prefix\":false,\"turn_summary\":null}",
+        "{\"schema_version\":16," ++ keys14 ++ "\"sent_rules\":null,\"peer_tainted_prefix\":\"true\",\"turn_summary\":null}",
+        "{\"schema_version\":16," ++ keys14 ++ "\"sent_rules\":null,\"turn_summary\":null}",
+        "{\"schema_version\":15," ++ keys14 ++ saved ++ "\"peer_tainted_prefix\":true,\"turn_summary\":null}",
+    }) |bad_json| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, bad_json, .{});
+        defer parsed.deinit();
+        try std.testing.expectError(error.InvalidSessionFormat, parseExecutionMemory(alloc, parsed.value));
     }
 }

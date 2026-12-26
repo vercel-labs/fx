@@ -1,5 +1,7 @@
 const std = @import("std");
 const experiment_build = @import("../config/experiment_build.zig");
+const experiments = @import("../config/experiments.zig");
+const intercom = @import("../intercom/intercom.zig");
 const toolbox = @import("../tooling/toolbox.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const std_builtin = @import("builtin");
@@ -661,7 +663,7 @@ fn postAskReport(
     const text = switch (delivery) {
         .report => |report| try subagent_reports.message(alloc, report, ctx.turn_settings.max_tool_result_bytes),
         // Its children share this host, so their parent is the ask's own agent.
-        .message => |message| try subagent_reports.messageText(alloc, message.agent, message.child_id, message.text, ctx.turn_settings.max_tool_result_bytes, null, message.user_typed),
+        .message => |message| try subagent_reports.messageTextWithTaint(alloc, message.agent, message.child_id, message.text, ctx.turn_settings.max_tool_result_bytes, null, message.user_typed, message.peer_tainted),
     };
     ctx.worker.postMail(alloc, .{
         .prompt = text,
@@ -673,6 +675,7 @@ fn postAskReport(
         .grants = &.{},
         .author = .child,
         .mail = if (delivery == .report) .report else .message,
+        .peer_tainted = delivery.isPeerTainted(),
     }) catch |err| {
         alloc.free(text);
         return switch (err) {
@@ -1925,6 +1928,23 @@ fn askErrorCode(err: anyerror) []const u8 {
     return @errorName(err);
 }
 
+fn writeSessionBusyHint(alloc: Allocator, deps: RunDeps, target: ?ResumeTarget) !void {
+    switch (target orelse .last) {
+        .id => |id| {
+            const line = try alloc.print(
+                "fx ask: session is busy; send it a message with `fx session send {f} \"<message>\"`\n",
+                .{text_utils.terminalSafe(id)},
+            );
+            defer alloc.free(line);
+            try deps.write_stderr(deps.stderr_ctx, line);
+        },
+        .last => try deps.write_stderr(
+            deps.stderr_ctx,
+            "fx ask: session is busy; run `fx sessions --live` to find it, or `fx session send <target> \"<message>\"`\n",
+        ),
+    }
+}
+
 fn askErrorNotice(err: anyerror) ?[]const u8 {
     if (auth_runtime.preparationFailureNotice(err)) |notice| return notice;
     if (config_runtime.modelNotSelectedMessage(err)) |message| return message;
@@ -2160,6 +2180,17 @@ fn runWithParsedOptions(
                 try writeErrorResultOutput(alloc, deps, true, @errorName(err), 1);
             }
             return 1;
+        }
+        if (err == error.SessionBusy and !options.json_output) {
+            if (comptime experiment_build.native and intercom.supported) {
+                if (experiments.on(.walkie_talkie)) {
+                    try writeSessionBusyHint(alloc, deps, options.resume_target);
+                    if (options.stream_events) {
+                        try writeErrorResultOutput(alloc, deps, true, askErrorCode(err), 1);
+                    }
+                    return 1;
+                }
+            }
         }
         if (err == error.UnavailableReasoningEffort) {
             // The reason is on stderr already (`chosenEffortRejection`).
@@ -3104,6 +3135,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         follow.turn_id = ctx.active_turn_id;
         follow.prompt = next.prompt;
         follow.author = next.author;
+        follow.peer_tainted = next.peer_tainted;
         follow.delivery = .continuation;
         follow.images = &.{};
         follow.authorized_image_catalog = image_catalog;
@@ -6989,6 +7021,10 @@ fn initializeSessionStoresDefault(ctx: *AskContext) !void {
 
 fn testInitializeSessionStoresOneOffDenied(_: *AskContext) !void {
     return error.OneOffSessionNotResumable;
+}
+
+fn testInitializeSessionStoresBusy(_: *AskContext) !void {
+    return error.SessionBusy;
 }
 
 fn processQueuedPromptDefault(agent: *agent_runtime.Agent, deps: *const agent_runtime.AgentRuntimeDeps, semantic_presentation: ?agent_runtime.SemanticPresentationSink, lifecycle: agent_runtime.LifecycleContext, config: agent_runtime.Config, job: worker_runtime.QueuedPrompt) !void {
@@ -11360,6 +11396,83 @@ const TestAskHome = struct {
         alloc.destroy(self);
     }
 };
+
+test "fx ask SessionBusy hint is text-only and gated on walkie_talkie, keeping JSON and stream output unchanged" {
+    const alloc = std.testing.allocator;
+    const prev_wt = experiments.on(.walkie_talkie);
+    defer experiments.forceForTest(.walkie_talkie, prev_wt);
+
+    // Flag off: plain text returns error.SessionBusy with no hint; JSON/stream stay unchanged.
+    experiments.forceForTest(.walkie_talkie, false);
+    {
+        var out: TestCapture = .{};
+        defer out.deinit(alloc);
+        var err_cap: TestCapture = .{};
+        defer err_cap.deinit(alloc);
+        var deps = testPromptRunDeps(&out, &err_cap, testPresentKeySavedStartup);
+        deps.initialize_session_stores = testInitializeSessionStoresBusy;
+        try std.testing.expectError(error.SessionBusy, runWithDeps(alloc, &.{ "--resume", "sess-1", "continue" }, testConfig(), deps));
+        try std.testing.expectEqualStrings("", err_cap.bytes.items);
+    }
+
+    if (comptime !experiment_build.native or !intercom.supported) return;
+    experiments.forceForTest(.walkie_talkie, true);
+
+    // Text mode with exact id: hints `fx session send <id> "<message>"`.
+    {
+        var out: TestCapture = .{};
+        defer out.deinit(alloc);
+        var err_cap: TestCapture = .{};
+        defer err_cap.deinit(alloc);
+        var deps = testPromptRunDeps(&out, &err_cap, testPresentKeySavedStartup);
+        deps.initialize_session_stores = testInitializeSessionStoresBusy;
+        try std.testing.expectEqual(@as(u8, 1), try runWithDeps(alloc, &.{ "--resume", "sess-1", "continue" }, testConfig(), deps));
+        try std.testing.expectEqualStrings("", out.bytes.items);
+        try std.testing.expect(std.mem.find(u8, err_cap.bytes.items, "fx session send sess-1 \"<message>\"") != null);
+    }
+
+    // Text mode with .last: hints `fx sessions --live`.
+    {
+        var out: TestCapture = .{};
+        defer out.deinit(alloc);
+        var err_cap: TestCapture = .{};
+        defer err_cap.deinit(alloc);
+        var deps = testPromptRunDeps(&out, &err_cap, testPresentKeySavedStartup);
+        deps.initialize_session_stores = testInitializeSessionStoresBusy;
+        try std.testing.expectEqual(@as(u8, 1), try runWithDeps(alloc, &.{ "--resume", "last", "continue" }, testConfig(), deps));
+        try std.testing.expectEqualStrings("", out.bytes.items);
+        try std.testing.expect(std.mem.find(u8, err_cap.bytes.items, "fx sessions --live") != null);
+    }
+
+    // JSON mode: stdout keeps SessionBusy and stderr stays empty.
+    {
+        var out: TestCapture = .{};
+        defer out.deinit(alloc);
+        var err_cap: TestCapture = .{};
+        defer err_cap.deinit(alloc);
+        var deps = testPromptRunDeps(&out, &err_cap, testPresentKeySavedStartup);
+        deps.initialize_session_stores = testInitializeSessionStoresBusy;
+        try std.testing.expectEqual(@as(u8, 1), try runWithDeps(alloc, &.{ "--json", "--resume", "sess-1", "continue" }, testConfig(), deps));
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.bytes.items, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("SessionBusy", parsed.value.object.get("error").?.string);
+        try std.testing.expectEqualStrings("", err_cap.bytes.items);
+    }
+
+    // Stream-events mode: stdout result event keeps SessionBusy unchanged.
+    {
+        var out: TestCapture = .{};
+        defer out.deinit(alloc);
+        var err_cap: TestCapture = .{};
+        defer err_cap.deinit(alloc);
+        var deps = testPromptRunDeps(&out, &err_cap, testPresentKeySavedStartup);
+        deps.initialize_session_stores = testInitializeSessionStoresBusy;
+        try std.testing.expectEqual(@as(u8, 1), try runWithDeps(alloc, &.{ "--stream-events", "--resume", "sess-1", "continue" }, testConfig(), deps));
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, std.mem.trimEnd(u8, out.bytes.items, "\n"), .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("SessionBusy", parsed.value.object.get("error").?.string);
+    }
+}
 
 test "fx ask renders one-off resume denial in text and JSON modes" {
     const alloc = std.testing.allocator;

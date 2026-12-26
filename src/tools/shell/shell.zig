@@ -1232,6 +1232,7 @@ fn registerWithBridge(ctx: tool_dispatch.DispatchContext) ?*mcp_call_bridge.Regi
         .workspace_root = if (ctx.workspace_root.len > 0) ctx.workspace_root else null,
         .fx_version = fx_version,
         .mcp_tools = ctx.mcp_call_capability != null,
+        .peer_tainted = ctx.mcp_call_peer_tainted,
     }) catch |err| {
         debug_trace.logf("mcp-call", "shell call not registered with the bridge err={s}", .{@errorName(err)});
         return null;

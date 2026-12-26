@@ -69,6 +69,7 @@ const CheckName = enum {
     state,
     session,
     sessions,
+    intercom,
     git,
     gh,
     skills,
@@ -80,7 +81,7 @@ const CheckName = enum {
             .config, .env, .hooks, .env_secrets, .fast_talker, .startup, .profiles => .config,
             .auth, .provider, .model => .auth,
             .mcp_config, .mcp => .mcp,
-            .state, .session, .sessions => .sessions,
+            .state, .session, .sessions, .intercom => .sessions,
             .git, .gh => .git,
             .skills => .skills,
             .themes => .themes,
@@ -660,6 +661,9 @@ fn formatConfigLoadFailure(alloc: Allocator, prefix: []const u8, err: anyerror) 
     return alloc.print("{s}: {f}", .{ prefix, error_words.of(err) });
 }
 
+/// Optional callback appending native-only Intercom checks during session doctor.
+const IntercomCheckFn = *const fn (*std.ArrayList(Check), Allocator, bool) anyerror!void;
+
 /// How `appendStateChecks` checks the saved sessions.
 pub const StateOptions = struct {
     orphans: session_adapter.OrphanSweep = .count,
@@ -672,6 +676,8 @@ pub const StateOptions = struct {
     /// The limit `stop` enforces, in milliseconds, for the report; null when
     /// there is none.
     limit_ms: ?i64 = null,
+    /// Appended after session checks when provided by the native CLI surface.
+    intercom_check: ?IntercomCheckFn = null,
 };
 
 /// Reports damaged sessions, and counts side folders whose session is gone
@@ -740,6 +746,9 @@ pub fn appendStateChecks(checks: *std.ArrayList(Check), alloc: Allocator, option
         try appendCheckOwned(checks, alloc, .sessions, .ok, detail);
     }
     try appendSessionsCountCheck(checks, alloc, report.sessions, report.latest orelse "", report.unconverted > 0);
+    if (options.intercom_check) |check_intercom| {
+        try check_intercom(checks, alloc, options.orphans == .remove);
+    }
 }
 
 fn keptFoldersDetail(alloc: Allocator, kept: usize) ![]u8 {

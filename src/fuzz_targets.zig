@@ -70,6 +70,7 @@ test {
     _ = @import("core/compactor/compactor.zig");
     _ = @import("core/app/host_record.zig");
     _ = @import("core/intercom/contact.zig");
+    _ = @import("core/intercom/spool.zig");
     _ = @import("core/app/app_control_runtime.zig");
     _ = @import("core/config/tool_placement.zig");
     _ = @import("core/gateway/token_pass_memory.zig");
@@ -212,4 +213,9 @@ test {
     _ = @import("core/regex/regex_fuzz.zig");
     _ = @import("core/mcp_host/saved_tool_names.zig");
     _ = @import("core/model_catalog_cache/model_catalog_cache.zig");
+    _ = @import("core/shared/agent_frame.zig");
+    _ = @import("core/shared/model_context_encoding.zig");
+    _ = @import("core/agent/stream_provider.zig");
+    _ = @import("core/intercom/contacts.zig");
+    _ = @import("core/intercom/core.zig");
 }

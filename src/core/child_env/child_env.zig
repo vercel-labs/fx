@@ -80,11 +80,15 @@ pub const Identity = struct {
 /// names (`givenBridgeNames`), and a person's own values of the new names
 /// pass through as they would without fx (`ownedBridgeNames`). fx removes
 /// them only when they hold an outer fx's access (`holdsAccess`).
-/// The caller decides, from the `child_cooperation` experiment
-/// (`src/core/config/experiments.zig`); this file imports only `std`, so it
-/// cannot read it.
+/// The caller decides, from the `child_cooperation` and `walkie_talkie`
+/// experiments (`src/core/config/experiments.zig`); this file imports only
+/// `std`, so it cannot read them. Setting `agent` without `identity` populates
+/// only `FX_AGENT` from `Identity.agent` (still removing an inherited value
+/// when `Identity.agent` is null or empty) so subagent child shells are marked
+/// without exposing `FX_SESSION_ID` or bridge names.
 pub const Tell = struct {
     identity: bool,
+    agent: bool = false,
 };
 
 /// One variable fx gives a program. A value replaces any value the program
@@ -174,7 +178,7 @@ pub fn variables(identity: Identity, tell: Tell) [6 + bridge_variable_names.len]
         // tell its own agent from another one (`hooks_host/trust.zig` `refusedForAgent`).
         .{ .name = "AI_AGENT", .value = "fx" },
         .{ .name = session_id_name, .value = nonEmpty(told.session_id) },
-        .{ .name = agent_name, .value = nonEmpty(told.agent) },
+        .{ .name = agent_name, .value = nonEmpty(if (tell.identity or tell.agent) identity.agent else null) },
         .{ .name = parent_session_id_name, .value = nonEmpty(told.parent_session_id) },
         .{ .name = executable_name, .value = nonEmpty(told.executable) },
         // Tells a program whether the terminal is light or dark: white text on
@@ -405,6 +409,27 @@ test "a program that is not told where it runs gets none of the chat, agent, out
     }
     // The names that are not about where it runs stay as before.
     try std.testing.expectEqualStrings("fx", environment.get("AI_AGENT").?);
+
+    // Telling only the agent marks subagents via FX_AGENT without exposing the
+    // other identity variables or a person's own bridge names.
+    try environment.put(socket_name, "/tmp/own-tool/s");
+    try environment.put(session_id_name, "outer-chat");
+    try environment.put(agent_name, "outer-agent");
+    try apply(&environment, .{
+        .session_id = "chat-1",
+        .agent = "reviewer",
+        .parent_session_id = "outer-chat",
+        .executable = "/opt/fx/bin/fx",
+    }, .{ .identity = false, .agent = true });
+    try std.testing.expectEqualStrings("reviewer", environment.get(agent_name).?);
+    try std.testing.expect(environment.get(session_id_name) == null);
+    try std.testing.expect(environment.get(parent_session_id_name) == null);
+    try std.testing.expect(environment.get(executable_name) == null);
+    try std.testing.expectEqualStrings("/tmp/own-tool/s", environment.get(socket_name).?);
+
+    // A top-level agent still clears an inherited FX_AGENT when agent is told.
+    try apply(&environment, .{ .session_id = "chat-1" }, .{ .identity = false, .agent = true });
+    try std.testing.expect(environment.get(agent_name) == null);
 }
 
 test "a program's agent marker replaces the one it would inherit" {

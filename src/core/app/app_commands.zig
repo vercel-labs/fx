@@ -977,6 +977,7 @@ pub fn Handlers(comptime App: type) type {
                         snapshot,
                         key,
                     );
+                    preemptPeerMessageIfActive(app, agent);
                     try agent.approval_prompt.syncRuleManagement(
                         app.alloc,
                         .{
@@ -1031,6 +1032,7 @@ pub fn Handlers(comptime App: type) type {
                     );
                     return true;
                 };
+                preemptPeerMessageIfActive(app, agent);
                 try agent.approval_prompt.syncRuleManagement(
                     app.alloc,
                     .{
@@ -1048,6 +1050,16 @@ pub fn Handlers(comptime App: type) type {
                 );
                 showNewApprovalPrompt(app);
                 return true;
+            }
+        }
+
+        fn preemptPeerMessageIfActive(app: *App, agent: *AppAgent) void {
+            if (comptime @hasDecl(@TypeOf(agent.approval_prompt), "isPeerMessage")) {
+                if (agent.approval_prompt.isPeerMessage()) {
+                    if (comptime @hasDecl(App, "preemptPeerMessageApproval")) {
+                        app.preemptPeerMessageApproval(agent);
+                    }
+                }
             }
         }
 

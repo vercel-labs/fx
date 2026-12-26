@@ -17,6 +17,10 @@ pub const Options = struct {
     subagent_available: bool = false,
     /// Whether this surface runs monitors: only the terminal UI does.
     monitor_available: bool = false,
+    /// Whether this agent may see `session_message` behind `toolbox`: only open
+    /// top-level TUI instances when `experimental.walkie_talkie` is active and
+    /// `peer_seen` has latched.
+    session_message_available: bool = false,
     /// Whether built-in web search is offered; false hides it even in full-access mode.
     web_search_available: bool = true,
     /// Whether this agent's questions reach someone who can answer them:
@@ -554,6 +558,9 @@ fn builtinOffered(tool: tool_dispatch.Tool, kind: BuildKind, tool_set: tool_set_
     if (!includeBuiltinForKind(tool.name, kind, tool_set)) return false;
     if (std.mem.eql(u8, tool.name, "subagent") and !options.subagent_available) return false;
     if (std.mem.eql(u8, tool.name, "monitor") and !options.monitor_available) return false;
+    if (std.mem.eql(u8, tool.name, "session_message") and
+        (!options.session_message_available or !toolNameInSet(options.behind_toolbox, tool.name)))
+        return false;
     if (tool.executor_kind == .web_search and !options.web_search_available) return false;
     if (tool.executor_kind == .ask_user_question and !options.questions_answerable) return false;
     // fx calls vision by name while attached images wait; it is never offered.
@@ -986,4 +993,51 @@ test "web_search_available false hides web_search from direct tools, guidance, a
     });
     defer disabled_toolbox.deinit(alloc);
     try expectNotContainsName(disabled_toolbox.toolbox_builtins, "web_search");
+}
+
+test "session_message stays hidden when dark or not behind toolbox, and never enters advertised_names" {
+    const alloc = std.testing.allocator;
+    var sm = test_read_file;
+    sm.name = "session_message";
+    sm.description = "Send a message to or list other live local fx sessions; use only when the user asks.";
+    sm.model_schema = .{ .name = "session_message", .description = sm.description };
+    sm.model_visible = true;
+    sm.executor_kind = .session_message;
+    sm.activity_kind = .subagent;
+    const tools = [_]tool_dispatch.Tool{ test_read_file, test_toolbox, sm };
+    const order = [_][]const u8{ "read_file", "toolbox" };
+    const set = tool_set_contract.ToolSet{
+        .registry = .{ .tools = &tools },
+        .order = &order,
+        .read_only_tool_names = test_read_only_names[0..],
+    };
+    const behind_with_sm = [_][]const u8{"session_message"};
+
+    // Dark / unavailable: omitted from both direct tools and toolbox_builtins.
+    var dark = try buildModelToolProjectionForSet(alloc, set, .{
+        .permission_mode = .yolo,
+        .session_message_available = false,
+        .behind_toolbox = &behind_with_sm,
+    });
+    defer dark.deinit(alloc);
+    try expectNotContainsName(dark.advertised_names, "session_message");
+    try expectNotContainsName(dark.toolbox_builtins, "session_message");
+
+    // Available but not in behind_toolbox: never leaks into advertised_names.
+    var not_behind = try buildModelToolProjectionForSet(alloc, set, .{
+        .session_message_available = true,
+        .behind_toolbox = &.{},
+    });
+    defer not_behind.deinit(alloc);
+    try expectNotContainsName(not_behind.advertised_names, "session_message");
+    try expectNotContainsName(not_behind.toolbox_builtins, "session_message");
+
+    // Available and behind toolbox: offered only in toolbox_builtins.
+    var offered = try buildModelToolProjectionForSet(alloc, set, .{
+        .session_message_available = true,
+        .behind_toolbox = &behind_with_sm,
+    });
+    defer offered.deinit(alloc);
+    try expectNotContainsName(offered.advertised_names, "session_message");
+    try expectContainsName(offered.toolbox_builtins, "session_message");
 }

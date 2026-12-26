@@ -549,6 +549,7 @@ pub fn run(
             .root_user_intent_context = message.root_user_intent_context,
             .root_user_messages = message.root_user_messages,
             .root_user_evidence_complete = message.root_user_evidence_complete,
+            .peer_tainted = message.peer_tainted,
             .session_child_capability = turn.childCapability() catch null,
             .subagent_id = trace_context.subagent_id,
             .subagent_name = turn.child_name orelse "",
@@ -655,6 +656,9 @@ pub const Shown = union(enum) {
 };
 
 fn childSees(registry: tool_dispatch.Registry, shown: Shown, name: []const u8) bool {
+    if (comptime @import("../config/experiment_build.zig").native and @import("build_options").builtin_tools) {
+        if (std.mem.eql(u8, name, "session_message")) return false;
+    }
     const subagent = std.mem.eql(u8, name, "subagent");
     switch (shown) {
         .profile => |profile| {
@@ -971,7 +975,13 @@ fn takeChildSteeringBoundary(
 ) !worker_runtime.SteeringBoundaryResult {
     const context: *Context = @ptrCast(@alignCast(raw));
     if (context.cancel.load(.seq_cst)) return if (kind == .cancelled) .interrupt else .none;
-    return context.turn.workerRuntime().takeSteeringBoundaryInto(context.turn.alloc, arena, turn_id, kind);
+    const result = try context.turn.workerRuntime().takeSteeringBoundaryInto(context.turn.alloc, arena, turn_id, kind);
+    if (result == .continue_turn and context.turn.workerRuntime().turnWasPeerTainted(turn_id)) {
+        if (context.turn.live_authority) |resolver| if (context.turn.child_id) |child_id| {
+            _ = resolver.markRunningPeerTainted(child_id, context.turn.active_work_id);
+        };
+    }
+    return result;
 }
 
 fn admitChildModelRequest(raw: *anyopaque, turn_id: u64) bool {

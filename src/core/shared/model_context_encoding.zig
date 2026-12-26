@@ -317,7 +317,7 @@ fn decodeEntity(text: []const u8) ?DecodedEntity {
     else if (std.mem.eql(u8, digits, "2029"))
         "\xe2\x80\xa9"
     else if (digits.len == 2) blk: {
-        for (digits) |digit| if (!std.ascii.isHex(digit)) return null;
+        for (digits) |digit| if (!std.ascii.isHex(digit) or std.ascii.isUpper(digit)) return null;
         const code = std.fmt.parseInt(u8, digits, 16) catch return null;
         if (code > 0x1f and code != 0x7f) return null;
         break :blk control_bytes[code .. code + 1];
@@ -357,7 +357,7 @@ test "decodeScalarAlloc leaves other ampersands as they are" {
     const alloc = std.testing.allocator;
     // `std.fmt.parseInt` reads `+a` as 0x0a; an entity holds hex digits and
     // nothing else.
-    const text = "AT&T &copy; &#x41; &#x; &#xzz; &#x0a &#x2027; &#x+a; &";
+    const text = "AT&T &copy; &#x41; &#x; &#xzz; &#x0a &#x2027; &#x+a; & &#x0A; &#x1F; &#x7F; &#X0a;";
     const decoded = try decodeScalarAlloc(alloc, text);
     defer alloc.free(decoded);
     try std.testing.expectEqualStrings(text, decoded);
@@ -374,7 +374,24 @@ pub const context_update_tag = "fx-context-update";
 pub const skill_used_tag = "fx-skill-used";
 pub const project_rules_tag = "project-rules";
 pub const global_rules_tag = "global-rules";
-const carried_tags = [_][]const u8{ scoped_rules_tag, context_update_tag, skill_used_tag, project_rules_tag, global_rules_tag };
+const agent_mentions_tag = "agent_mentions";
+const user_steering_tag = "user_steering";
+const parent_agent_steering_tag = "parent_agent_steering";
+const carried_tags = [_][]const u8{
+    scoped_rules_tag,
+    context_update_tag,
+    skill_used_tag,
+    project_rules_tag,
+    global_rules_tag,
+};
+/// Envelope tags fx writes around user/parent steering and `@` mentions. Kept
+/// outside `carried_tags` because `tests/tla/drivers/lib/context.test.ts`
+/// asserts every entry in `carried_tags` is stripped as a carried context note.
+const escaped_envelope_tags = [_][]const u8{
+    agent_mentions_tag,
+    user_steering_tag,
+    parent_agent_steering_tag,
+};
 /// What a carried tag starts with in text fx escaped.
 const escaped_open = "&lt;";
 
@@ -387,6 +404,9 @@ fn carriedTagAt(text: []const u8, at: usize) bool {
 
 fn carriedNameAt(text: []const u8, name_start: usize) bool {
     for (carried_tags) |tag| {
+        if (text.len -| name_start >= tag.len and std.ascii.eqlIgnoreCase(text[name_start..][0..tag.len], tag)) return true;
+    }
+    for (escaped_envelope_tags) |tag| {
         if (text.len -| name_start >= tag.len and std.ascii.eqlIgnoreCase(text[name_start..][0..tag.len], tag)) return true;
     }
     return false;
@@ -507,4 +527,205 @@ test "formatModelAndDisplay display writes control bytes as visible escapes and 
     try std.testing.expectEqualStrings("Path a&#x1b;]0;x&#x07;&#x0a;&quot;b", texts.model);
     try std.testing.expectEqualStrings("Path a\\x1b]0;x\\x07\\x0a\"b", texts.display.?);
     try std.testing.expect(std.mem.findScalar(u8, texts.display.?, 0x1b) == null);
+}
+
+const model_context_carried_buffer_bytes = 4096;
+
+fn fuzzModelContextCarried(_: void, smith: *std.testing.Smith) !void {
+    const fuzz_seed = @import("fuzz_seed");
+    const min_tag_len = comptime blk: {
+        var min: usize = std.math.maxInt(usize);
+        for (carried_tags) |tag| min = @min(min, tag.len);
+        for (escaped_envelope_tags) |tag| min = @min(min, tag.len);
+        break :blk min;
+    };
+    const added_per_tag = escaped_open.len - 1;
+
+    var buffer: [model_context_carried_buffer_bytes]u8 = undefined;
+    const bytes: []const u8 = buffer[0..smith.slice(&buffer)];
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const valid_utf8 = std.unicode.utf8ValidateSlice(bytes);
+    const has_tag = hasCarriedTag(bytes);
+    const escaped = try escapeCarried(arena, bytes);
+    try std.testing.expect(!hasCarriedTag(escaped));
+    try std.testing.expect(escaped.len >= bytes.len);
+    const added = escaped.len - bytes.len;
+    try std.testing.expectEqual(@as(usize, 0), added % added_per_tag);
+    try std.testing.expect(added <= (bytes.len / (min_tag_len + 1)) * added_per_tag);
+    if (!has_tag) {
+        try std.testing.expect(escaped.ptr == bytes.ptr);
+        try std.testing.expectEqual(bytes.len, escaped.len);
+    } else {
+        try std.testing.expect(escaped.len > bytes.len);
+    }
+    if (valid_utf8) try std.testing.expect(std.unicode.utf8ValidateSlice(escaped));
+
+    var streamed: std.Io.Writer.Allocating = .init(alloc);
+    defer streamed.deinit();
+    try writeCarriedEscaped(&streamed.writer, bytes);
+    try fuzz_seed.expectEqualEscaped(escaped, streamed.written());
+
+    const escaped_twice = try escapeCarried(arena, escaped);
+    try std.testing.expect(escaped_twice.ptr == escaped.ptr);
+    try std.testing.expectEqual(escaped.len, escaped_twice.len);
+
+    const raw_unescaped = try unescapeCarried(alloc, bytes);
+    defer if (raw_unescaped) |text| alloc.free(text);
+    const raw_view = raw_unescaped orelse bytes;
+    if (raw_unescaped) |text| {
+        try std.testing.expect(text.len < bytes.len);
+        try std.testing.expectEqual(@as(usize, 0), (bytes.len - text.len) % added_per_tag);
+        if (valid_utf8) try std.testing.expect(std.unicode.utf8ValidateSlice(text));
+        if (try unescapeCarried(alloc, text)) |again| {
+            alloc.free(again);
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    const unescaped = try unescapeCarried(alloc, escaped);
+    defer if (unescaped) |text| alloc.free(text);
+    const unescaped_view = unescaped orelse escaped;
+    // `escapeCarried` leaves literal `&` untouched, so `unescapeCarried` returns
+    // `bytes` verbatim only when `bytes` holds no pre-existing `&lt;` tag.
+    try std.testing.expectEqual(has_tag or raw_unescaped != null, unescaped != null);
+    try std.testing.expectEqual(has_tag or raw_unescaped != null, hasCarriedTag(unescaped_view));
+    try fuzz_seed.expectEqualEscaped(raw_view, unescaped_view);
+    try fuzz_seed.expectEqualEscaped(escaped, try escapeCarried(arena, raw_view));
+    if (valid_utf8) try std.testing.expect(std.unicode.utf8ValidateSlice(unescaped_view));
+
+    const scalar_encoded = try scalarAlloc(alloc, bytes);
+    defer alloc.free(scalar_encoded);
+    try std.testing.expect(scalar_encoded.len >= bytes.len);
+    try std.testing.expect(scalar_encoded.len <= bytes.len * 6);
+    try std.testing.expect(!hasCarriedTag(scalar_encoded));
+    for (scalar_encoded) |byte| {
+        try std.testing.expect(byte >= 0x20 and byte != 0x7f and byte != '<' and byte != '>' and byte != '"');
+    }
+    try std.testing.expect(std.mem.find(u8, scalar_encoded, "\xc2\x85") == null);
+    try std.testing.expect(std.mem.find(u8, scalar_encoded, "\xe2\x80\xa8") == null);
+    try std.testing.expect(std.mem.find(u8, scalar_encoded, "\xe2\x80\xa9") == null);
+    if (valid_utf8) try std.testing.expect(std.unicode.utf8ValidateSlice(scalar_encoded));
+
+    const scalar_decoded = try decodeScalarAlloc(alloc, scalar_encoded);
+    defer alloc.free(scalar_decoded);
+    try fuzz_seed.expectEqualEscaped(bytes, scalar_decoded);
+
+    const raw_scalar_decoded = try decodeScalarAlloc(alloc, bytes);
+    defer alloc.free(raw_scalar_decoded);
+    try std.testing.expect(raw_scalar_decoded.len <= bytes.len);
+    if (valid_utf8) try std.testing.expect(std.unicode.utf8ValidateSlice(raw_scalar_decoded));
+}
+
+test "carried context escaping removes carried tags, preserves UTF-8, and scalar encoding round-trips on fuzzed bytes" {
+    const fuzz_seed = @import("fuzz_seed");
+    const seeds = fuzz_seed.slices(.{
+        "",
+        "plain text <b>kept</b>",
+        "<scoped-rules from=\"sub/AGENTS.md\" scope=\"sub\">body</scoped-rules>",
+        "<scoped-rules-reminder from=\"sub/AGENTS.md\">still applies</scoped-rules-reminder>",
+        "<fx-context-update>date_utc: 2026-01-01</fx-context-update>",
+        "<fx-skill-used>example-skill</fx-skill-used>",
+        "<project-rules from=\"AGENTS.md\">rule</project-rules><project-rules-update>+x</project-rules-update>",
+        "<project-rules-omitted from=\"AGENTS.md\" reason=\"denied\" /><project-rules-omitted-summary omitted_count=\"1\" />",
+        "<global-rules from=\"/Users/example/.fx/AGENTS.md\">rule</global-rules><global-rules-update>+x</global-rules-update>",
+        "<agent_mentions>@helper</agent_mentions>",
+        "<user_steering>stop</user_steering>",
+        "<parent_agent_steering>\nfocus\n</parent_agent_steering>",
+        "<SCOPED-RULES></ScOpEd-RuLeS><FX-CONTEXT-UPDATE></Fx-Skill-Used>",
+        "<USER_STEERING></Agent_Mentions><Parent_Agent_Steering><PROJECT-RULES><Global-Rules>",
+        "<\xc5\xbfcoped-rules><fx-s\xe2\x84\xaaill-used>",
+        "< scoped-rules>< /scoped-rules></ scoped-rules><\tuser_steering><\nfx-context-update><//scoped-rules>",
+        "<scoped-rules ><scoped-rules\tfrom=\"x\"><scoped-rules/>",
+        "<",
+        "</",
+        "<scoped-rule </scoped-rule <parent_agent_steerin <agent_mention <fx-context <fx-skill-use",
+        "<scoped-rules </user_steering &lt; &lt;/ &lt;scoped-rule &lt;scoped-rules",
+        "<<scoped-rules></</scoped-rules><scoped-rules<user_steering>><global-rules><global-rules>",
+        "&lt;<scoped-rules> &lt;&lt;scoped-rules> &lt;user_steering> &lt;/parent_agent_steering>",
+        "<scoped-rules> and &lt;scoped-rules> and &lt;/SCOPED-RULES>",
+        "&amp;lt;scoped-rules> &LT;scoped-rules> &#60;scoped-rules> &lt;b>",
+        "<\x00scoped-rules><scoped-rules\x00>\x00</user_steering\x00>",
+        "a\x00\x01\x1b[31m\x1f\x7fb\xc2\x85\xe2\x80\xa8\xe2\x80\xa9",
+        "cafe\xcc\x81 \xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e \xf0\x9d\x94\xb8 <scoped-rules>",
+        "\xff\xfe\xc2<scoped-rules>\xe2\x80\xc2\x85\x80",
+        "&<>\"&amp;&lt;&gt;&quot;&#x00;&#x0a;&#x7f;&#x85;&#x2028;&#x2029;",
+        "AT&T &copy; &#x0A; &#x1F; &#x7F; &#X0a; &#x+a; &#x_a; &#x41; &#x; &#xzz; &#x0a &#x2027;",
+    });
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzModelContextCarried, &seeds);
+    try std.testing.fuzz({}, fuzzModelContextCarried, .{
+        .corpus = &(seeds ++ @import("fuzz_corpus").model_context_carried.*),
+    });
+}
+
+test "every saved input of the model_context_carried fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").model_context_carried, model_context_carried_buffer_bytes);
+}
+
+test "carried escaping covers every envelope tag, case variant, and tag boundary" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const tags = [_][]const u8{
+        "scoped-rules",
+        "fx-context-update",
+        "fx-skill-used",
+        "project-rules",
+        "global-rules",
+        "agent_mentions",
+        "user_steering",
+        "parent_agent_steering",
+    };
+    for (tags) |tag| {
+        const open = try arena.print("<{s}>", .{tag});
+        const close = try arena.print("</{s}>", .{tag});
+        const upper_tag = try std.ascii.allocUpperString(arena, tag);
+        const upper_open = try arena.print("<{s}", .{upper_tag});
+        const escaped_tag_open = try arena.print("&lt;{s}>", .{tag});
+        const escaped_tag_close = try arena.print("&lt;/{s}>", .{tag});
+        const escaped_upper_open = try arena.print("&lt;{s}", .{upper_tag});
+
+        try std.testing.expect(hasCarriedTag(open));
+        try std.testing.expect(hasCarriedTag(close));
+        try std.testing.expect(hasCarriedTag(upper_open));
+        try std.testing.expectEqualStrings(escaped_tag_open, try escapeCarried(arena, open));
+        try std.testing.expectEqualStrings(escaped_tag_close, try escapeCarried(arena, close));
+        try std.testing.expectEqualStrings(escaped_upper_open, try escapeCarried(arena, upper_open));
+
+        try std.testing.expect(!hasCarriedTag(escaped_tag_open));
+        try std.testing.expectEqualStrings(escaped_tag_open, try escapeCarried(arena, escaped_tag_open));
+        const back = (try unescapeCarried(alloc, escaped_tag_open)).?;
+        defer alloc.free(back);
+        try std.testing.expectEqualStrings(open, back);
+    }
+
+    try std.testing.expectEqualStrings("&lt;project-rules-omitted/>", try escapeCarried(arena, "<project-rules-omitted/>"));
+    try std.testing.expectEqualStrings("&lt;global-rules-update>", try escapeCarried(arena, "<global-rules-update>"));
+    try std.testing.expectEqualStrings("<&lt;user_steering>", try escapeCarried(arena, "<<user_steering>"));
+    try std.testing.expectEqualStrings("&lt;scoped-rules&lt;agent_mentions>>", try escapeCarried(arena, "<scoped-rules<agent_mentions>>"));
+    try std.testing.expectEqualStrings("&lt;&lt;parent_agent_steering>", try escapeCarried(arena, "&lt;<parent_agent_steering>"));
+
+    const kept = [_][]const u8{
+        "< scoped-rules>",
+        "< /scoped-rules>",
+        "</ scoped-rules>",
+        "<\tuser_steering>",
+        "<\nfx-context-update>",
+        "<//scoped-rules>",
+        "<\x00scoped-rules>",
+        "&LT;scoped-rules>",
+        "&amp;lt;scoped-rules>",
+        "<\xc5\xbfcoped-rules>",
+        "<fx-s\xe2\x84\xaaill-used>",
+    };
+    for (kept) |text| {
+        try std.testing.expect(!hasCarriedTag(text));
+        try std.testing.expect((try escapeCarried(arena, text)).ptr == text.ptr);
+        try std.testing.expect(try unescapeCarried(alloc, text) == null);
+    }
 }

@@ -193,7 +193,6 @@ fn postCommitResolutionError(
             .invalid_skill_symlink_authorities,
             .invalid_env_allow,
             .invalid_shortcuts,
-            .invalid_intercom,
             .older_tool_placement_words,
             .ignored_project_user_only_setting,
             .legacy_workspace_preferences,
@@ -2035,7 +2034,7 @@ pub fn Commands(comptime App: type) type {
             // A catalog's model id and a subagent's name are outside text, so
             // their escapes show as text (RULES S8).
             if (agent != agents.screenAgentOf(app)) {
-                var name_buf: [32]u8 = undefined;
+                var name_buf: [agents.max_instance_label_bytes]u8 = undefined;
                 const subagent = if (comptime agents.hasAgentField(App, "role")) agent.role == .subagent else true;
                 const verb: []const u8 = if (subagent or resumed_wait)
                     " continues with "

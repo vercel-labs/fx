@@ -3237,7 +3237,7 @@ pub fn cloneToolDetailForSnapshot(alloc: Allocator, source: ToolDetailRecord) !T
         .presentation_group_id = source.presentation_group_id,
         .command_output_entry_id = source.command_output_entry_id,
         .subagent_report = source.subagent_report,
-        .from_monitor = source.from_monitor,
+        .update_source = source.update_source,
         .check_found_command_ended = source.check_found_command_ended,
         .resolved_path = resolved_path,
         .subagent_started = source.subagent_started,
@@ -3255,21 +3255,22 @@ pub fn cloneToolDetailForSnapshot(alloc: Allocator, source: ToolDetailRecord) !T
     };
 }
 
-test "a snapshot copy of a tool detail keeps its subagent report mark and whether a monitor sent it" {
+test "a snapshot copy of a tool detail keeps its subagent report mark and update source" {
     const alloc = std.testing.allocator;
     for ([_]bool{ true, false }) |marked| {
-        for ([_]bool{ true, false }) |from_monitor| {
+        for (std.meta.tags(types.UpdateSource)) |update_source| {
+            const expected: types.UpdateSource = if (marked) update_source else .subagent;
             var copy = try cloneToolDetailForSnapshot(alloc, .{
                 .entry_id = 3,
                 .tool_name = @constCast("subagent"),
                 .activity_kind = .subagent,
                 .arguments_json = @constCast("{}"),
                 .subagent_report = marked,
-                .from_monitor = marked and from_monitor,
+                .update_source = expected,
             });
             defer copy.deinit(alloc);
             try std.testing.expectEqual(marked, copy.subagent_report);
-            try std.testing.expectEqual(marked and from_monitor, copy.from_monitor);
+            try std.testing.expectEqual(expected, copy.update_source);
         }
     }
 }
@@ -3848,6 +3849,7 @@ pub fn writeUserPromptCard(
     skill_tokens: []const SkillTokenSpan,
 ) !u32 {
     try self.assertCanMutateTranscript();
+    if (user.author == .peer) return error.InvalidPeerPromptCard;
 
     var shadow = try cloneRecordedMutationState(self, alloc);
     defer shadow.deinit(alloc);

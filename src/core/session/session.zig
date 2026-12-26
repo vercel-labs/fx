@@ -2542,6 +2542,9 @@ test "the kept turns an open loaded past its cut note send another model's reaso
                 .whole => try appendHistoryChatMessages(arena, &messages, case.history),
                 .steering => try appendSteeringActiveContextHistoryChatMessages(arena, &messages, case.history, 0),
             }
+            for (messages.items) |item| {
+                if (item.context_origin == .handoff) try std.testing.expectEqual(item.role == .assistant, item.replaces_prior_context);
+            }
             const sent = for (messages.items) |item| {
                 if (item.role == .assistant and item.content != null and std.mem.eql(u8, item.content.?, case.reply)) break item;
             } else return error.TestExpectedReply;
@@ -2805,7 +2808,9 @@ pub fn appendExecutionMemoryChatMessages(
                     try messages.append(alloc, .{ .role = .assistant, .content = prefix });
                 }
             }
-            try messages.append(alloc, restoredSteeringChatMessage(steering.text));
+            var restored = restoredSteeringChatMessage(steering.text);
+            if (steering.peer_tainted) restored.peer_tainted = true;
+            try messages.append(alloc, restored);
             steering_index += 1;
         }
         if (step.tool_calls.len == 0 and step.provider_replay == null and step.assistant == null) continue;
@@ -2840,7 +2845,9 @@ pub fn appendExecutionMemoryChatMessages(
                 try messages.append(alloc, .{ .role = .assistant, .content = prefix });
             }
         }
-        try messages.append(alloc, restoredSteeringChatMessage(steering.text));
+        var restored = restoredSteeringChatMessage(steering.text);
+        if (steering.peer_tainted) restored.peer_tainted = true;
+        try messages.append(alloc, restored);
     }
 }
 
@@ -3108,12 +3115,70 @@ fn restoredSteeringChatMessage(text: []const u8) core_types.ChatMessage {
     if (recovery_prompt.fromSaved(text)) |prompt| {
         return .{ .role = .user, .content = prompt, .recovery_prompt = true };
     }
+    const author: core_types.MessageAuthor = if (agent_frame.isPeerFrameNoAlloc(text))
+        .peer
+    else if (agent_frame.isFrame(text))
+        .child
+    else if (std.mem.startsWith(u8, text, agent_frame.parent_steering_label))
+        .parent
+    else
+        .user;
     return .{
         .role = .user,
         .content = text,
+        .author = author,
+        .peer_tainted = author == .peer or (author != .user and agent_frame.isPeerTaintedFrameNoAlloc(text)),
         .restored_steering = true,
-        .context_origin = if (text.len > 0 and !agent_frame.isFrame(text)) .user_turn else .ordinary,
+        .context_origin = if (text.len > 0 and !author.framedBySender()) .user_turn else .ordinary,
     };
+}
+
+test "restoredSteeringChatMessage restores peer, child, parent, and user authors" {
+    const peer_frame = agent_frame.message_header ++ "{\"agent\":\"@amber-otter\",\"source\":\"intercom\",\"peer_id\":\"p1\",\"message_id\":\"m1\",\"message\":\"hi\"}\n";
+    const peer = restoredSteeringChatMessage(peer_frame);
+    try std.testing.expectEqual(core_types.MessageAuthor.peer, peer.author);
+    try std.testing.expect(peer.context_origin == .ordinary);
+
+    const child = restoredSteeringChatMessage(agent_frame.report_header ++ "{\"child_id\":\"c1\"}\n");
+    try std.testing.expectEqual(core_types.MessageAuthor.child, child.author);
+    try std.testing.expect(child.context_origin == .ordinary);
+
+    const parent = restoredSteeringChatMessage(agent_frame.parent_steering_label ++ "focus");
+    try std.testing.expectEqual(core_types.MessageAuthor.parent, parent.author);
+    try std.testing.expect(parent.context_origin == .user_turn);
+
+    const user = restoredSteeringChatMessage("keep going");
+    try std.testing.expectEqual(core_types.MessageAuthor.user, user.author);
+    try std.testing.expect(user.context_origin == .user_turn);
+    try std.testing.expect(peer.peer_tainted);
+    try std.testing.expect(!child.peer_tainted);
+    try std.testing.expect(!parent.peer_tainted);
+    try std.testing.expect(!user.peer_tainted);
+}
+
+test "restoredSteeringChatMessage and appendExecutionMemoryChatMessages preserve peer taint on saved frames" {
+    const alloc = std.testing.allocator;
+    const tainted_report = agent_frame.report_header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"work_id\":\"w1\",\"outcome\":\"completed\",\"output\":\"ok\",\"peer_tainted\":true}\n";
+    const tainted_msg = agent_frame.message_header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"message\":\"hi\",\"peer_tainted\":true}\n";
+    const tainted_parent = agent_frame.message_header ++ "{\"agent\":\"parent\",\"source\":\"parent_peer_tainted\",\"message\":\"hi\"}\n";
+    const clean_report = agent_frame.report_header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"work_id\":\"w2\",\"outcome\":\"completed\",\"output\":\"ok\"}\n";
+    for ([_][]const u8{ tainted_report, tainted_msg, tainted_parent }) |frame| {
+        const restored = restoredSteeringChatMessage(frame);
+        try std.testing.expectEqual(core_types.MessageAuthor.child, restored.author);
+        try std.testing.expect(restored.peer_tainted);
+    }
+    try std.testing.expect(!restoredSteeringChatMessage(clean_report).peer_tainted);
+
+    var steering = [_]core_types.PersistedSteering{
+        .{ .text = @constCast(clean_report), .after_tool_step_count = 0, .peer_tainted = true },
+        .{ .text = @constCast(tainted_report), .after_tool_step_count = 0 },
+    };
+    var messages: std.ArrayList(core_types.ChatMessage) = .empty;
+    defer messages.deinit(alloc);
+    try appendExecutionMemoryChatMessages(alloc, &messages, .{ .steering = &steering });
+    try std.testing.expectEqual(@as(usize, 2), messages.items.len);
+    try std.testing.expect(messages.items[0].peer_tainted);
+    try std.testing.expect(messages.items[1].peer_tainted);
 }
 
 test "saved steering with a half marker comes back as the user's words, never as fx's message" {
@@ -3283,11 +3348,13 @@ fn appendHistoryRangeChatMessages(
                 kept = if (compactor.replacesPriorContext(entry.summary)) block_kept else try keptBefore(scratch.allocator(), history, index + 1);
             },
             .assistant => |entry| {
+                const author: core_types.MessageAuthor = if (resume_note == null) entry.user.author else .user;
                 try messages.append(alloc, .{
                     .role = .user,
                     .content = resume_note orelse entry.user.text,
                     .human_prompt = resume_note == null and entry.user.author == .user,
-                    .author = if (resume_note == null) entry.user.author else .user,
+                    .author = author,
+                    .peer_tainted = resume_note == null and (author == .peer or (author != .user and agent_frame.isPeerTaintedFrameNoAlloc(entry.user.text))),
                     .images = entry.user.images,
                     .context_origin = .user_turn,
                     .effort_update = entry.execution.effort_update,
@@ -3298,11 +3365,13 @@ fn appendHistoryRangeChatMessages(
                 }
             },
             .interrupted => |entry| {
+                const author: core_types.MessageAuthor = if (resume_note == null) entry.user.author else .user;
                 try messages.append(alloc, .{
                     .role = .user,
                     .content = resume_note orelse entry.user.text,
                     .human_prompt = resume_note == null and entry.user.author == .user,
-                    .author = if (resume_note == null) entry.user.author else .user,
+                    .author = author,
+                    .peer_tainted = resume_note == null and (author == .peer or (author != .user and agent_frame.isPeerTaintedFrameNoAlloc(entry.user.text))),
                     .images = entry.user.images,
                     .context_origin = .user_turn,
                     .effort_update = entry.execution.effort_update,
@@ -3439,6 +3508,7 @@ test "only the provider and model that wrote a kept block keep their reasoning a
 fn appendCompactedSummaryChatMessage(alloc: Allocator, messages: *std.ArrayList(core_types.ChatMessage), summary: []const u8) !?KeptAfterBlock {
     const text = try formatCompactedContinuationMessage(alloc, summary);
     errdefer alloc.free(text);
+    const replaces_prior = compactor.replacesPriorContext(summary);
     if (std.mem.find(u8, summary, "\"provider\":{") != null) block: {
         var scratch = std.heap.ArenaAllocator.init(alloc);
         defer scratch.deinit();
@@ -3456,10 +3526,16 @@ fn appendCompactedSummaryChatMessage(alloc: Allocator, messages: *std.ArrayList(
             .provider_replay = .{ .source = .{ .provider = provider, .model = model }, .parts_json = parts },
             .replay_fallback = text,
             .context_origin = .handoff,
+            .replaces_prior_context = replaces_prior,
         });
         return .{ .writer = .{ .provider = provider, .model = model }, .left = block.kept_turns };
     }
-    try messages.append(alloc, .{ .role = .user, .content = text, .context_origin = .handoff });
+    try messages.append(alloc, .{
+        .role = .user,
+        .content = text,
+        .context_origin = .handoff,
+        .replaces_prior_context = replaces_prior,
+    });
     return null;
 }
 

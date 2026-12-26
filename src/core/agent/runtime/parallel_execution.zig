@@ -188,6 +188,7 @@ pub const ParallelHookExecContext = struct {
     root_user_evidence_complete: bool = false,
     authorized_image_catalog: []const types.ImageAttachment = &.{},
     current_turn_messages: []const ChatMessage,
+    peer_tainted: bool = false,
     admitted_calls: []const AdmittedParallelCall,
     advertised_dynamic_tool_names: []const []const u8,
     agent_settings: AgentTurnSettings,
@@ -490,9 +491,9 @@ fn assertExhaustiveFieldGroups(comptime T: type, comptime groups: []const []cons
 }
 
 comptime {
-    // ToolExecutionRequest (31 fields): shared, per_call, worker_alloc, omitted_by_contract (parallel excludes MCP/shell/file mutations).
+    // ToolExecutionRequest (32 fields): shared, per_call, worker_alloc, omitted_by_contract (parallel excludes MCP/shell/file mutations).
     assertExhaustiveFieldGroups(ToolExecutionRequest, &.{
-        &.{ "skill_locations", "credential", "root_user_intent_context", "root_user_evidence_complete", "authorized_image_catalog", "current_turn_messages", "advertised_dynamic_tool_names", "agent_settings", "toolbox_behind", "toolbox_mcp_servers", "presentation_group_id", "trace_turn_id", "trace_step_id" },
+        &.{ "skill_locations", "credential", "root_user_intent_context", "root_user_evidence_complete", "authorized_image_catalog", "current_turn_messages", "peer_tainted", "advertised_dynamic_tool_names", "agent_settings", "toolbox_behind", "toolbox_mcp_servers", "presentation_group_id", "trace_turn_id", "trace_step_id" },
         &.{ "call", "permission_mode", "session_grants", "live_authority", "classification_complete", "lifecycle_id" },
         &.{ "call_allocator", "result_allocator" },
         &.{ "observer", "handoff_allocator", "authority", "root_user_messages", "expected_mcp_runtime_generation", "expected_mcp_binding", "command_timeout_started_ms", "command_replay_capture", "command_replay_unavailable", "has_trailing_ready_call" },
@@ -535,6 +536,7 @@ pub fn parallelHookExecute(ctx: *anyopaque, alloc: Allocator, call: ToolCall, in
         .root_user_evidence_complete = exec_ctx.root_user_evidence_complete,
         .authorized_image_catalog = exec_ctx.authorized_image_catalog,
         .current_turn_messages = exec_ctx.current_turn_messages,
+        .peer_tainted = exec_ctx.peer_tainted,
         .session_grants = admitted.session_grants,
         .live_authority = admitted.live_authority,
         .advertised_dynamic_tool_names = exec_ctx.advertised_dynamic_tool_names,

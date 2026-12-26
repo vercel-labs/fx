@@ -2,8 +2,9 @@
 
 libfx builds fx-core.wasm and the Node addon from src/wasm_core_main.zig and
 src/napi_core_main.zig. Neither may import src/ui/, which draws fx's terminal
-screen, or src/core/app/, which runs the terminal app, even through other
-files: libfx has no terminal, and a host draws its own screen.
+screen, src/core/app/, which runs the terminal app, or src/core/intercom/,
+which owns local-machine session discovery and spool I/O, even through other
+files: libfx has no terminal or local intercom, and a host draws its own screen.
 
 The check follows every @import of a .zig path from those two files, the way
 Zig reads the source: Zig's own parser finds them (scripts/zig_facts.py), so
@@ -34,7 +35,7 @@ from scripts import zig_facts
 from scripts.zig_imports import ImportPathError, display, import_path, real_path
 
 ROOTS = ("src/wasm_core_main.zig", "src/napi_core_main.zig")
-BANNED = ("src/ui/", "src/core/app/")
+BANNED = ("src/ui/", "src/core/app/", "src/core/intercom/")
 
 
 @dataclass(frozen=True)

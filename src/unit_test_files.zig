@@ -102,6 +102,7 @@ test {
     _ = @import("core/agent/tool_preparation.zig");
     _ = @import("core/agent/wait_card.zig");
     _ = @import("core/agent/worker_runtime.zig");
+    _ = @import("core/agent_mentions/agent_mentions.zig");
     _ = @import("core/agents/agent.zig");
     _ = @import("core/agents/agents.zig");
     _ = @import("core/agents/child_run.zig");
@@ -122,6 +123,7 @@ test {
     _ = @import("core/app/app_host_config_runtime.zig");
     _ = @import("core/app/app_input_runtime.zig");
     _ = @import("core/app/app_instances_runtime.zig");
+    _ = @import("core/app/app_intercom_runtime.zig");
     _ = @import("core/app/app_lifecycle.zig");
     _ = @import("core/app/app_mcp_reload_job.zig");
     _ = @import("core/app/app_mcp_runtime.zig");
@@ -133,6 +135,7 @@ test {
     _ = @import("core/app/app_process_runtime.zig");
     _ = @import("core/app/app_profile_runtime.zig");
     _ = @import("core/app/app_render_runtime.zig");
+    _ = @import("core/app/app_session_message_tool.zig");
     _ = @import("core/app/app_session_runtime.zig");
     _ = @import("core/app/app_theme_preview_runtime.zig");
     _ = @import("core/app/app_theme_runtime.zig");
@@ -213,6 +216,7 @@ test {
     _ = @import("core/cli/decision_line.zig");
     _ = @import("core/cli/doctor_areas.zig");
     _ = @import("core/cli/doctor_child_status.zig");
+    _ = @import("core/cli/doctor_intercom.zig");
     _ = @import("core/cli/doctor_probes.zig");
     _ = @import("core/cli/doctor_runtime.zig");
     _ = @import("core/cli/flag_placement.zig");
@@ -359,6 +363,7 @@ test {
     _ = @import("core/input/input_limit_rejection.zig");
     _ = @import("core/input/input_reset.zig");
     _ = @import("core/input/kill_ring.zig");
+    _ = @import("core/input/mention_picker.zig");
     _ = @import("core/input/own_draft.zig");
     _ = @import("core/input/paste_framing.zig");
     _ = @import("core/input/pasted_blocks.zig");
@@ -371,9 +376,12 @@ test {
     _ = @import("core/input/text_boundaries.zig");
     _ = @import("core/input/text_scalar.zig");
     _ = @import("core/input/vertical_navigation.zig");
-    _ = @import("core/intercom/availability.zig");
     _ = @import("core/intercom/contact.zig");
     _ = @import("core/intercom/contacts.zig");
+    _ = @import("core/intercom/core.zig");
+    _ = @import("core/intercom/doorbell.zig");
+    _ = @import("core/intercom/spool.zig");
+    _ = @import("core/intercom/sys.zig");
     _ = @import("core/live_steering/live_steering.zig");
     _ = @import("core/mcp/access_policy.zig");
     _ = @import("core/mcp/atomic_value.zig");
@@ -861,6 +869,7 @@ test {
     _ = @import("tools/filesystem/write_file.zig");
     _ = @import("tools/monitor/monitor.zig");
     _ = @import("tools/session/read_tool_result.zig");
+    _ = @import("tools/session/session_message.zig");
     _ = @import("tools/shell/browser_shell.zig");
     _ = @import("tools/shell/process_provider.zig");
     _ = @import("tools/shell/shell.zig");

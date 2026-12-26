@@ -314,6 +314,7 @@ pub fn Runtime(comptime App: type) type {
                 return;
             };
             lockAuthority(app);
+            const old_mode = if (comptime per_instance) instanceMode(app, agent) else app.permission_engine.mode;
             if (comptime per_instance) {
                 agent.permission_mode = mode;
             } else {
@@ -321,6 +322,9 @@ pub fn Runtime(comptime App: type) type {
             }
             if (comptime agents.hasAgentField(App, "permission_mode_chosen")) agent.permission_mode_chosen = true;
             unlockAuthority(app);
+            if (comptime @hasDecl(App, "noteIntercomPermissionModeChanged")) {
+                app.noteIntercomPermissionModeChanged(agent, old_mode, mode);
+            }
             updateYoloWarningForMode(app);
             syncQueuedPermissionSnapshot(app, agent);
         }
@@ -558,17 +562,20 @@ pub fn Runtime(comptime App: type) type {
 
         fn resetNow(app: *App, agent: *AppAgent) !void {
             lockAuthority(app);
+            const grant_owner = if (comptime per_instance) permissionOwner(app, agent) else agent;
             if (comptime per_instance) {
-                const owner = permissionOwner(app, agent);
-                owner.permission_mode = .ask;
-                if (comptime agents.hasAgentField(App, "permission_mode_chosen")) owner.permission_mode_chosen = true;
-                permissions.clearAllowedTools(app.alloc, &owner.session_grants);
+                grant_owner.permission_mode = .ask;
+                if (comptime agents.hasAgentField(App, "permission_mode_chosen")) grant_owner.permission_mode_chosen = true;
+                permissions.clearAllowedTools(app.alloc, &grant_owner.session_grants);
             } else {
                 app.permission_engine.mode = .ask;
                 app.permission_engine.clear(app.alloc);
             }
             updateYoloWarningForMode(app);
             unlockAuthority(app);
+            if (comptime @hasDecl(App, "clearIntercomGrants")) {
+                app.clearIntercomGrants(grant_owner);
+            }
             try app_worker_runtime.Runtime(App).syncQueuedPromptPermissionState(
                 app,
                 agent,
@@ -730,6 +737,10 @@ const PermissionCommitSnapshot = struct {
 
 const TestApp = struct {
     alloc: std.mem.Allocator,
+    intercom_mode_changes: usize = 0,
+    intercom_last_old_mode: ?types.PermissionMode = null,
+    intercom_last_new_mode: ?types.PermissionMode = null,
+    intercom_grant_clears: usize = 0,
     permission_engine: permissions.PermissionEngine = .{},
     permission_state: State = .{},
     main_agent: struct {
@@ -769,6 +780,16 @@ const TestApp = struct {
 
     pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
         return &self.main_agent;
+    }
+
+    pub fn noteIntercomPermissionModeChanged(self: *TestApp, _: anytype, old_mode: types.PermissionMode, new_mode: types.PermissionMode) void {
+        self.intercom_mode_changes += 1;
+        self.intercom_last_old_mode = old_mode;
+        self.intercom_last_new_mode = new_mode;
+    }
+
+    pub fn clearIntercomGrants(self: *TestApp, _: anytype) void {
+        self.intercom_grant_clears += 1;
     }
 };
 
@@ -936,4 +957,15 @@ test "app_permission_runtime reset clears grants before syncing permission state
     try std.testing.expectEqual(@as(?types.PermissionMode, .ask), snapshot.synced_state_mode);
     try std.testing.expectEqual(@as(usize, 0), snapshot.synced_state_grant_count);
     try std.testing.expectEqual(@as(usize, 1), snapshot.state_sync_count);
+    try std.testing.expectEqual(@as(usize, 1), app.intercom_grant_clears);
+}
+
+test "app_permission_runtime reports old and new modes to intercom hook on setMode" {
+    var app = TestApp{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    app.permission_engine.mode = .ask;
+    Runtime(TestApp).setMode(&app, (&app).agent(), .yolo);
+    try std.testing.expectEqual(@as(usize, 1), app.intercom_mode_changes);
+    try std.testing.expectEqual(@as(?types.PermissionMode, .ask), app.intercom_last_old_mode);
+    try std.testing.expectEqual(@as(?types.PermissionMode, .yolo), app.intercom_last_new_mode);
 }

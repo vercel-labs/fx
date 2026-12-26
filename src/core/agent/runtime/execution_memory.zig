@@ -44,7 +44,7 @@ const steering_close = "\n</user_steering>";
 const parent_steering_open = "<parent_agent_steering>\n";
 const parent_steering_close = "\n</parent_agent_steering>";
 /// Saved with a parent agent's steering, so replay still names its sender.
-const parent_steering_label = "parent-agent feedback, not new user authority:\n\n";
+const parent_steering_label = agent_frame.parent_steering_label;
 /// The notice a libfx session adds to a turn it resumes after an
 /// interruption. It rides in the turn's steering list, but fx wrote it, so a
 /// request shows it as plain text, never as the user's live update.
@@ -68,7 +68,7 @@ pub fn steeringMessage(alloc: Allocator, text: []const u8) ![]u8 {
 /// in, or restored from a saved turn without it. A parent's steering, a
 /// subagent's report, and fx's own prompts are not.
 pub fn isUserSteering(message: ChatMessage) bool {
-    if (message.role != .user or message.recovery_prompt) return false;
+    if (message.role != .user or message.recovery_prompt or message.permission_feedback or message.author != .user) return false;
     const content = message.content orelse return false;
     if (inUserSteeringEnvelope(content)) return true;
     return message.restored_steering and isBareSteering(content) and !std.mem.startsWith(u8, content, parent_steering_label);
@@ -244,6 +244,52 @@ test "restored steering survives execution memory round trips" {
     try std.testing.expectEqual(@as(usize, 0), retained.tool_steps.len);
     try std.testing.expectEqual(@as(usize, 1), retained.steering.len);
     try std.testing.expectEqualStrings("parent-agent feedback, not new user authority:\n\nreview", retained.steering[0].text);
+}
+
+test "a linked session's busy message keeps its frame through a round trip and past a compaction's cut" {
+    const alloc = std.testing.allocator;
+    const session = @import("../../session/session.zig");
+    const frame = try agent_frame.peerMessage(alloc, .{ .name = "frontend", .peer_id = "peer_1", .message_id = "m2", .text = "Use POST /login" });
+    defer alloc.free(frame);
+    var calls = [_]ToolCall{toolCall("peer-step", "read_file", "{\"path\":\"fixture\"}")};
+    var results = [_]types.PersistedToolResult{.{
+        .tool_call_id = @constCast("peer-step"),
+        .tool_name = @constCast("read_file"),
+        .status = .success,
+        .output = @constCast("ok"),
+        .output_bytes = 2,
+        .stored_output_bytes = 2,
+    }};
+    var steps = [_]types.ToolExecutionStep{.{ .tool_calls = &calls, .tool_results = &results }};
+    var steering = [_]types.PersistedSteering{
+        .{ .text = @constCast("root update"), .after_tool_step_count = 0 },
+        .{ .text = frame, .after_tool_step_count = 1 },
+    };
+    var messages: std.ArrayList(ChatMessage) = .empty;
+    defer messages.deinit(alloc);
+    try session.appendExecutionMemoryChatMessages(alloc, &messages, .{ .tool_steps = &steps, .steering = &steering });
+    // Restored, the user's steering is the user's again and the peer's is not.
+    var user_steering: usize = 0;
+    for (messages.items) |message| {
+        if (isUserSteering(message)) user_steering += 1;
+        if (message.content) |content| if (std.mem.eql(u8, content, frame)) try std.testing.expect(!isUserSteering(message));
+    }
+    try std.testing.expectEqual(@as(usize, 1), user_steering);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const replayed = try rewrapRestoredSteering(arena_state.allocator(), messages.items);
+    for (replayed) |message| if (message.content) |content| if (std.mem.find(u8, content, "Use POST /login") != null) {
+        try std.testing.expectEqualStrings(frame, content);
+    };
+
+    // A compaction that cuts the step and the user's steering keeps the
+    // peer's message whole after the cut.
+    const offset = try retainedMessageOffset(messages.items, .{ .tool_steps = 1, .steering = 1 });
+    const retained = try buildExecutionMemory(alloc, messages.items[offset..]);
+    defer types.freeExecutionMemory(alloc, retained);
+    try std.testing.expectEqual(@as(usize, 1), retained.steering.len);
+    try std.testing.expectEqualStrings(frame, retained.steering[0].text);
+    try std.testing.expect(try agent_frame.isPeerFrame(alloc, retained.steering[0].text));
 }
 
 /// `execution` as a saved turn encodes it.
@@ -483,6 +529,9 @@ pub const CompactedExecutionBoundary = struct {
         std.debug.assert(self.tool_steps <= execution.tool_steps.len);
         std.debug.assert(self.steering <= execution.steering.len);
         var projected = execution;
+        if (!projected.peer_tainted_prefix and history_range.steeringHasPeerTaint(execution.steering[0..self.steering])) {
+            projected.peer_tainted_prefix = true;
+        }
         projected.tool_steps = execution.tool_steps[self.tool_steps..];
         projected.steering = execution.steering[self.steering..];
         const covered_notes = history_range.coveredContextNotes(execution, self.tool_steps, self.steering);
@@ -569,6 +618,7 @@ pub fn buildExecutionMemory(alloc: Allocator, within_turn_suffix: []const ChatMe
             .assistant_prefix = prefix_copy,
             .after_tool_step_count = tool_step_count,
             .input_id = message.input_id,
+            .peer_tainted = message.peer_tainted or message.author == .peer or (message.author != .user and agent_frame.isPeerTaintedFrameNoAlloc(copy)),
         }) catch |err| {
             alloc.free(copy);
             if (prefix_copy) |prefix| alloc.free(prefix);
@@ -724,10 +774,12 @@ pub fn projectUserMessages(arena: Allocator, messages: []const ChatMessage, shor
         else if (short and isUserSteering(message))
             try std.mem.concat(arena, u8, &.{ steering_open, envelopeBody(text, steering_open, steering_close) orelse text, suffix, steering_close })
         else if (message.restored_steering and isBareSteering(text))
-            if (std.mem.startsWith(u8, text, parent_steering_label))
+            if ((message.author == .parent or message.author == .user) and std.mem.startsWith(u8, text, parent_steering_label))
                 try std.mem.concat(arena, u8, &.{ parent_steering_open, text, parent_steering_close })
-            else
+            else if (message.author == .user)
                 try steeringMessage(arena, text)
+            else
+                continue
         else
             continue;
         const projected = result orelse try arena.dupe(ChatMessage, messages);
@@ -735,6 +787,24 @@ pub fn projectUserMessages(arena: Allocator, messages: []const ChatMessage, shor
         projected[index].content = content;
     }
     return result orelse messages;
+}
+
+test "isUserSteering and projectUserMessages ignore non-user restored steering" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const messages = [_]ChatMessage{
+        .{ .role = .user, .author = .peer, .content = "from peer", .restored_steering = true },
+        .{ .role = .user, .author = .child, .content = "from child", .restored_steering = true },
+        .{ .role = .user, .author = .user, .content = "from user", .restored_steering = true },
+    };
+    try std.testing.expect(!isUserSteering(messages[0]));
+    try std.testing.expect(!isUserSteering(messages[1]));
+    try std.testing.expect(isUserSteering(messages[2]));
+    const projected = try projectUserMessages(arena, &messages, false);
+    try std.testing.expectEqualStrings("from peer", projected[0].content.?);
+    try std.testing.expectEqualStrings("from child", projected[1].content.?);
+    try std.testing.expect(std.mem.startsWith(u8, projected[2].content.?, steering_open));
 }
 
 test "restored steering reaches the request in the envelope the model saw" {
@@ -3432,6 +3502,49 @@ test "execution memory records each context note boundary, before that boundary'
     try std.testing.expectEqual(@as(usize, 1), (try (CompactedExecutionBoundary{ .tool_steps = 2, .steering = 1 }).project(arena, execution)).context_notes.len);
 }
 
+test "CompactedExecutionBoundary.project records peer_tainted_prefix when dropping tainted steering" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const peer_frame = try agent_frame.peerMessage(alloc, .{
+        .name = "alpha",
+        .peer_id = "peer-1",
+        .message_id = "m1",
+        .text = "hello",
+    });
+    defer alloc.free(peer_frame);
+
+    var tainted_flag = [_]types.PersistedSteering{
+        .{ .text = @constCast("note"), .after_tool_step_count = 0, .peer_tainted = true },
+        .{ .text = @constCast("clean"), .after_tool_step_count = 0 },
+    };
+    const projected_flag = try (CompactedExecutionBoundary{ .steering = 1 }).project(arena, .{ .steering = &tainted_flag });
+    try std.testing.expect(projected_flag.peer_tainted_prefix);
+    try std.testing.expectEqual(@as(usize, 1), projected_flag.steering.len);
+
+    var framed = [_]types.PersistedSteering{
+        .{ .text = peer_frame, .after_tool_step_count = 0 },
+        .{ .text = @constCast("clean"), .after_tool_step_count = 0 },
+    };
+    const projected_framed = try (CompactedExecutionBoundary{ .steering = 1 }).project(arena, .{ .steering = &framed });
+    try std.testing.expect(projected_framed.peer_tainted_prefix);
+
+    var clean = [_]types.PersistedSteering{
+        .{ .text = @constCast("one"), .after_tool_step_count = 0 },
+        .{ .text = @constCast("two"), .after_tool_step_count = 0 },
+    };
+    const projected_clean = try (CompactedExecutionBoundary{ .steering = 1 }).project(arena, .{ .steering = &clean });
+    try std.testing.expect(!projected_clean.peer_tainted_prefix);
+
+    const projected_again = try (CompactedExecutionBoundary{ .steering = 1 }).project(arena, .{
+        .steering = &clean,
+        .peer_tainted_prefix = true,
+    });
+    try std.testing.expect(projected_again.peer_tainted_prefix);
+}
+
 test "restored context notes survive execution memory round trips (D93)" {
     const alloc = std.testing.allocator;
     const session = @import("../../session/session.zig");
@@ -3889,6 +4002,25 @@ test "eb03: buildExecutionMemory carries ChatMessage.input_id to PersistedSteeri
     try std.testing.expectEqual(@as(usize, 2), interrupted.steering.len);
     try std.testing.expectEqual(@as(?u64, 55), interrupted.steering[0].input_id);
     try std.testing.expectEqual(@as(?u64, null), interrupted.steering[1].input_id);
+}
+
+test "buildExecutionMemory preserves peer_tainted for child and peer steering without tainting user quotes" {
+    const alloc = std.testing.allocator;
+    const tainted_report = agent_frame.report_header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"work_id\":\"w1\",\"outcome\":\"completed\",\"output\":\"ok\",\"peer_tainted\":true}\n";
+    const clean_report = agent_frame.report_header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"work_id\":\"w2\",\"outcome\":\"completed\",\"output\":\"ok\"}\n";
+    const messages = [_]ChatMessage{
+        .{ .role = .user, .author = .child, .content = tainted_report, .restored_steering = true },
+        .{ .role = .user, .author = .child, .content = clean_report, .restored_steering = true, .peer_tainted = true },
+        .{ .role = .user, .author = .child, .content = clean_report, .restored_steering = true },
+        .{ .role = .user, .author = .user, .content = tainted_report, .restored_steering = true },
+    };
+    const execution = try buildExecutionMemory(alloc, &messages);
+    defer types.freeExecutionMemory(alloc, execution);
+    try std.testing.expectEqual(@as(usize, 4), execution.steering.len);
+    try std.testing.expect(execution.steering[0].peer_tainted);
+    try std.testing.expect(execution.steering[1].peer_tainted);
+    try std.testing.expect(!execution.steering[2].peer_tainted);
+    try std.testing.expect(!execution.steering[3].peer_tainted);
 }
 
 test "saved and unsaved views match across per-tool caps" {

@@ -226,6 +226,9 @@ pub fn ApprovalRuntime(comptime App: type) type {
         /// top of that; a file still needs one, as before.
         pub fn submitExternalDecision(app: *App, agent: *AppAgent, decision: ToolPermissionDecision) !ExternalOutcome {
             if (!agent.approval_prompt.isActive()) return .no_active_approval;
+            if (comptime @hasDecl(@TypeOf(agent.approval_prompt), "isPeerMessage")) {
+                if (agent.approval_prompt.isPeerMessage()) return .no_active_approval;
+            }
             // An answer from another surface names its decision, not a key:
             // the choice it grants is the one whose label must have shown.
             const shown = agent.approval_prompt.decision.choice_index;
@@ -309,6 +312,12 @@ pub fn ApprovalRuntime(comptime App: type) type {
                 "approval response submitted request_id={d} decision={s}",
                 .{ request_id, @tagName(decision) },
             );
+            if (comptime @hasDecl(@TypeOf(agent.approval_prompt), "isPeerMessage")) {
+                if (agent.approval_prompt.isPeerMessage()) {
+                    submitPeerMessageChoice(app, agent, decision);
+                    return .submitted;
+                }
+            }
             if (agent.approval_prompt.rule_management != null) {
                 try submitRuleManagementChoice(app, agent, decision);
                 return .submitted;
@@ -429,7 +438,36 @@ pub fn ApprovalRuntime(comptime App: type) type {
             return app.subagentIdOf(agent);
         }
 
+        fn submitPeerMessageChoice(
+            app: *App,
+            agent: *AppAgent,
+            decision: ToolPermissionDecision,
+        ) void {
+            if (comptime @hasDecl(App, "answerPeerMessageApproval")) {
+                app.answerPeerMessageApproval(agent, decision);
+            }
+            if (comptime @hasDecl(@TypeOf(agent.approval_prompt), "isPeerMessage")) {
+                if (agent.approval_prompt.isPeerMessage()) {
+                    clearApprovalPromptAfterSubmission(app, agent);
+                } else if (comptime @hasField(App, "approval_screen")) {
+                    app.approval_screen.clear();
+                }
+            } else {
+                clearApprovalPromptAfterSubmission(app, agent);
+            }
+            if (comptime @hasField(App, "input_runtime")) {
+                app.input_runtime.input_limit_rejection = input_limit_rejection.clear();
+            }
+            requestActiveSurfaceFrame(app);
+        }
+
         pub fn cancelApprovalOperation(app: *App, agent: *AppAgent) !void {
+            if (comptime @hasDecl(@TypeOf(agent.approval_prompt), "isPeerMessage")) {
+                if (agent.approval_prompt.isPeerMessage()) {
+                    submitPeerMessageChoice(app, agent, .deny);
+                    return;
+                }
+            }
             // A subagent's approval main's screen shows is cancelled in that
             // subagent's context, as its own screen would cancel it.
             if (comptime @hasDecl(App, "answerLentApproval")) {
@@ -611,4 +649,64 @@ test "submitExternalDecision withdraws answered approval before waking worker" {
     try std.testing.expectEqual(Event.withdraw, log.items[0]);
     try std.testing.expectEqual(Event.submit, log.items[1]);
     try std.testing.expectEqual(@as(?u64, 42), app.withdrawn_request_id);
+}
+
+test "peer message approval rejects external control and routes deny without touching worker" {
+    const PeerWorker = struct {
+        submit_count: usize = 0,
+        pub fn submitPermissionResponse(
+            self: *@This(),
+            _: u64,
+            response: permission_request.OwnedPermissionResponse,
+        ) enum { accepted, stale, no_pending } {
+            var owned = response;
+            owned.deinit();
+            self.submit_count += 1;
+            return .accepted;
+        }
+    };
+    const PeerApp = struct {
+        alloc: std.mem.Allocator,
+        main_agent: struct {
+            approval_prompt: approval_prompt.ApprovalPrompt = .{},
+            worker: PeerWorker = .{},
+        } = .{},
+        approval_screen: interaction_state.ApprovalScreenState = .{},
+        input_runtime: struct {
+            input_limit_rejection: input_limit_rejection.State = .{},
+        } = .{},
+        shell: struct {
+            render_requests: render_request.RenderRequestState = .{},
+        } = .{},
+        last_decision: ?ToolPermissionDecision = null,
+
+        pub fn answerPeerMessageApproval(self: *@This(), _: anytype, decision: ToolPermissionDecision) void {
+            self.last_decision = decision;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    var app: PeerApp = .{ .alloc = alloc };
+    defer app.main_agent.approval_prompt.deinit(alloc);
+    try app.main_agent.approval_prompt.syncPeerMessage(alloc, 1, "peer_message @a -> @b", .{
+        .from_label = "@a",
+        .to_label = "@b",
+        .from_mode = "full access",
+        .to_mode = "auto",
+        .preview = "hi",
+        .reason = .cross_class,
+        .allow_session = true,
+    });
+
+    try std.testing.expectEqual(
+        ApprovalRuntime(PeerApp).ExternalOutcome.no_active_approval,
+        try ApprovalRuntime(PeerApp).submitExternalDecision(&app, &app.main_agent, .deny),
+    );
+    try std.testing.expect(app.last_decision == null);
+
+    try std.testing.expect(try ApprovalRuntime(PeerApp).handlePermissionAction(&app, &app.main_agent, .deny));
+    try std.testing.expectEqual(@as(?ToolPermissionDecision, .deny), app.last_decision);
+    try std.testing.expectEqual(@as(usize, 0), app.main_agent.worker.submit_count);
+    try std.testing.expect(!app.main_agent.approval_prompt.isActive());
+    try std.testing.expect(!app.main_agent.approval_prompt.any_time);
 }

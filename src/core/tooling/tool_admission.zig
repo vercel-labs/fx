@@ -15,6 +15,7 @@ const command_environment = @import("../execution/command_environment.zig");
 const command_effect = @import("../shell_command/command_effect.zig");
 const command_lex = @import("../shell_command/command_lex.zig");
 const file_mutation = @import("file_mutation.zig");
+const toolbox = @import("toolbox.zig");
 const file_mutation_contract = @import("file_mutation_contract.zig");
 const image_attachments = @import("../images/image_attachments.zig");
 const io_mod = @import("../shared/io.zig");
@@ -396,6 +397,9 @@ const FileMutationPreflightRequest = struct {
     /// A person answers this call's prompt, at once or through a subagent's parents. Without one, a change to a
     /// control file stops before fx reads the file (`control_file_targets.zig`).
     person_can_answer: bool = false,
+    /// True when the turn was opened or steered by a peer session message: grants,
+    /// saved approvals, configured allow rules, and PreToolUse allow hooks are ignored.
+    peer_tainted: bool = false,
     prior_file_auth: ?file_mutation_contract.FileExecutionAuthorization = null,
 };
 
@@ -722,6 +726,8 @@ fn preflightPreparedFileMutation(
     const control = targets.control_file;
     const whole_control_file = control == .person_only or control == .unchecked;
 
+    const session_grants: []const PermissionGrant = if (request.peer_tainted) &.{} else request.session_grants;
+    const local_grants: []const PermissionGrant = if (request.peer_tainted) &.{} else request.local_grants;
     const policy_result = if (request.permission_mode == .yolo)
         try permissions.authorizePreparedFileMutationTargets(arena, &targets)
     else
@@ -732,8 +738,8 @@ fn preflightPreparedFileMutation(
             &targets,
             request.permission_mode,
             request.permission_rules,
-            request.session_grants,
-            request.local_grants,
+            session_grants,
+            local_grants,
         );
     var policy_targets = switch (policy_result) {
         .target_resolution_failure => |failure| {
@@ -745,8 +751,9 @@ fn preflightPreparedFileMutation(
     var policy_targets_owned = true;
     defer if (policy_targets_owned) policy_targets.deinitOwned(arena);
 
+    const peer_tainted_requires_prompt = request.peer_tainted and request.permission_mode != .yolo;
     // A hook's ask makes the change need a prompt, even when the policy and grants would approve it.
-    const edit_prompt_required = policy_targets.prompt_required or request.hook_asks or whole_control_file;
+    const edit_prompt_required = policy_targets.prompt_required or request.hook_asks or whole_control_file or peer_tainted_requires_prompt;
     const read_requires_prompt =
         request.permission_mode != .yolo and
         try fileMutationEqualityDisclosureRequiresPrompt(
@@ -820,7 +827,7 @@ fn preflightPreparedFileMutation(
     if ((!request.can_prompt or !request.person_can_answer or request.permission_mode == .auto) and
         edit_prompt_required and
         equality_prompt_required and
-        !request.hook_allows and
+        !(request.hook_allows and !request.peer_tainted) and
         !request.prepare_permission_identity)
     {
         input_owned = false;
@@ -864,8 +871,8 @@ fn preflightPreparedFileMutation(
         if (key) |resolved_key| switch (session_permission_state.decide(state.*, resolved_key)) {
             .deny => return .policy_denied,
             .allow => {
-                // A hook that asks for a person does not accept a saved approval, and a control file does not.
-                if (!request.hook_asks and !control_file) {
+                // A hook that asks for a person, a control file, and a peer-tainted turn do not accept a saved approval.
+                if (!request.hook_asks and !control_file and !request.peer_tainted) {
                     input_owned = false;
                     policy_targets_owned = false;
                     return .{ .allowed = authorization };
@@ -880,13 +887,23 @@ fn preflightPreparedFileMutation(
         false;
     const hook_prompt = request.hook_asks and !matches_prior;
     const control_prompt = control_file and !(matches_prior and request.prior_file_auth.?.control_file != .none);
+    const prior_covers_mutation = matches_prior and
+        (!equality_prompt_required or request.prior_file_auth.?.read_disclosure_required);
+    const noop_prompt_required = if (request.peer_tainted)
+        equality_prompt_required and !prior_covers_mutation
+    else
+        equality_prompt_required;
+    const mutation_prompt_required = if (request.peer_tainted)
+        peer_tainted_requires_prompt and !prior_covers_mutation
+    else
+        policy_targets.prompt_required;
     // A hook's ask makes the change need a prompt, including a no-op change that would need only disclosure.
     const prompt_required = hook_prompt or control_prompt or if (file_mutation_contract.preparedMutationIsNoop(
         authorization.prepared.?,
     ))
-        equality_prompt_required
+        noop_prompt_required
     else
-        policy_targets.prompt_required;
+        mutation_prompt_required;
     if (!prompt_required or request.prepare_permission_identity) {
         input_owned = false;
         policy_targets_owned = false;
@@ -954,9 +971,10 @@ fn fileMutationEqualityDisclosureRequiresPrompt(
         target_path,
         permissionTargetKind(request.tool_registry, "read_file"),
     )) {
-        .allow, .none => false,
+        .allow => request.peer_tainted,
+        .none => false,
         .deny => true,
-        .ask => !permissions.sessionGrantAllowed(
+        .ask => request.peer_tainted or (!permissions.sessionGrantAllowed(
             request.session_grants,
             "read_file",
             target_path,
@@ -964,7 +982,7 @@ fn fileMutationEqualityDisclosureRequiresPrompt(
             request.local_grants,
             "read_file",
             target_path,
-        ),
+        )),
     };
 }
 
@@ -1007,12 +1025,26 @@ fn reviewableFileMutation(
     return .{ .authorization = authorization, .prepared = prepared };
 }
 
+fn reviewTurnIsPeerTainted(review_turn: ?permission_auto_classifier.ReviewTurnContext) bool {
+    const rt = review_turn orelse return false;
+    if (rt.peer_tainted or rt.opening_peer_message != null) return true;
+    for (rt.current_turn_untrusted_messages) |message| {
+        if (message.role == .user and message.author == .peer) return true;
+    }
+    return false;
+}
+
+fn inputIsPeerTainted(input: Input) bool {
+    return reviewTurnIsPeerTainted(input.permission_review_turn);
+}
+
 /// Out of memory is returned: a check lost to it would let a guidance file skip the review.
 fn fileMutationAuthorizationMayBypassAutoReview(
     arena: Allocator,
     input: Input,
     authorization: file_mutation_contract.FileExecutionAuthorization,
 ) !bool {
+    if (inputIsPeerTainted(input)) return false;
     const prepared = authorization.prepared orelse return false;
     const intent = authorization.approval_intent orelse return false;
     const target_path = authorization.policy_targets.canonical_target_path;
@@ -1048,6 +1080,7 @@ fn sensitiveAutoWriteTarget(path: []const u8) bool {
         pathContainsComponentSequence(path, &.{ ".config", "fish" }) or
         pathContainsComponentSequence(path, &.{ ".fx", "mcp.json" }) or
         pathContainsComponentSequence(path, &.{ ".fx", "agents" }) or
+        pathContainsComponentSequence(path, &.{ ".fx", "intercom" }) or
         name_fold.eql(std.Io.Dir.path.basename(path), ".mcp.json") or
         pathHasShellStartOrExitFileComponent(path);
 }
@@ -1189,12 +1222,23 @@ fn reviewRequestForCall(
         };
     var review_turn = input.permission_review_turn orelse
         return error.PermissionReviewContextUnavailable;
+    if (reviewTurnIsPeerTainted(review_turn)) {
+        review_turn.peer_tainted = true;
+        review_turn.trusted_root_context = "";
+    }
+    const scan_messages: []const types.ChatMessage = if (review_turn.opening_peer_message) |opening| blk: {
+        const combined = try arena.alloc(types.ChatMessage, review_turn.current_turn_untrusted_messages.len + 1);
+        combined[0] = .{ .role = .user, .author = .peer, .content = opening };
+        @memcpy(combined[1..], review_turn.current_turn_untrusted_messages);
+        break :blk combined;
+    } else review_turn.current_turn_untrusted_messages;
     const prior_tool_results = try permission_auto_classifier.selectPriorToolResults(
         arena,
-        review_turn.current_turn_untrusted_messages,
+        scan_messages,
         review_turn.target_call_id,
     );
     review_turn.current_turn_untrusted_messages = &.{};
+    review_turn.opening_peer_message = null;
     return .{
         .review_turn = review_turn,
         .proven_bindings = try provenBindingsForAction(arena, action),
@@ -1477,6 +1521,10 @@ fn reviewedActionText(action: permission_auto_classifier.Action) []const u8 {
     };
 }
 
+fn omitsPeerReviewPayload(call: ToolCall) bool {
+    return toolbox.omitsPeerPayload(call.name, call.arguments_json);
+}
+
 /// Records a review for `/trace`. With no reviewed action, as when no review
 /// could start, the call's own arguments stand in for it.
 fn recordAutoReview(
@@ -1489,6 +1537,8 @@ fn recordAutoReview(
     ended_ms: i64,
     record_network_calls: bool,
 ) void {
+    const omit = omitsPeerReviewPayload(call);
+    const tainted = reviewTurnIsPeerTainted(review_turn);
     diagnostics.recordAutoReview(.{
         .outcome = trace.outcome,
         .risk = trace.risk,
@@ -1498,9 +1548,9 @@ fn recordAutoReview(
         .call_id = call.id,
         .tool_name = call.name,
         .action_kind = if (action) |value| @tagName(std.meta.activeTag(value)) else "",
-        .action = if (action) |value| reviewedActionText(value) else call.arguments_json,
+        .action = if (omit or tainted) "" else if (action) |value| reviewedActionText(value) else call.arguments_json,
         .reason = trace.reason,
-        .rationale = trace.rationale,
+        .rationale = if (omit or tainted) "" else trace.rationale,
         .attempts = trace.attempts,
         .attempts_omitted = trace.attempts_omitted,
         .at_ms = started_ms,
@@ -1534,10 +1584,12 @@ pub fn recordReusedReviewHold(
     call: ToolCall,
     hold: command_admission.PermissionOutcome,
     from_subagent: bool,
+    peer_tainted: bool,
     chat: u64,
 ) void {
     const evidence_incomplete = hold.denial_reason == .review_evidence_incomplete;
     const caution = hold.auto_review_result;
+    const omit = omitsPeerReviewPayload(call);
     diagnostics.recordAutoReview(.{
         .outcome = if (evidence_incomplete) .held else .caution,
         .risk = if (caution) |result| traceRisk(result.risk) else .none,
@@ -1546,9 +1598,9 @@ pub fn recordReusedReviewHold(
         .chat = chat,
         .call_id = call.id,
         .tool_name = call.name,
-        .action = call.arguments_json,
+        .action = if (omit or peer_tainted) "" else call.arguments_json,
         .reason = if (evidence_incomplete) "review_evidence_incomplete" else "",
-        .rationale = if (caution) |result| result.rationale else "",
+        .rationale = if (omit or peer_tainted) "" else if (caution) |result| result.rationale else "",
         .at_ms = io_mod.milliTimestamp(),
     });
 }
@@ -1998,7 +2050,8 @@ fn resolveOrdinaryPermissionOutcome(
     if (permission_mode == .auto) {
         if (command_call) {
             const command = try runCommandContext(input, arena, call);
-            if (!git_scan_incomplete and
+            if (!inputIsPeerTainted(input) and
+                !git_scan_incomplete and
                 command.execution_mode == .captured and
                 command.monitor_kind != .scheduled and
                 try command_effect.knownReversibleAutoCommand(
@@ -2086,6 +2139,7 @@ fn fileMutationPreflightRequest(
     permission_mode: PermissionMode,
     local_grants: []const PermissionGrant,
 ) FileMutationPreflightRequest {
+    const peer_tainted = inputIsPeerTainted(input);
     return .{
         .tool_registry = input.tool_registry,
         .workspace_root = input.workspace_root,
@@ -2097,8 +2151,9 @@ fn fileMutationPreflightRequest(
         .can_prompt = input.permission_prompter != null or permission_mode == .auto,
         .session_permission_state = input.session_permission_state,
         .hook_asks = hookPermissionOf(input) == .ask,
-        .hook_allows = hookPermissionOf(input) == .allow,
+        .hook_allows = !peer_tainted and hookPermissionOf(input) == .allow,
         .person_can_answer = personCanAnswer(input),
+        .peer_tainted = peer_tainted,
     };
 }
 
@@ -2142,6 +2197,7 @@ fn resolveFileMutationPreflightAdmission(
             // A hook approval replaces the review and the prompt, but not a configured ask rule.
             // Execution refuses an unprepared change that needs a prompt, so that case keeps the normal path.
             if (hookPermissionOf(input) == .allow and
+                !inputIsPeerTainted(input) and
                 authorization.prepared != null and
                 !fileMutationTargetsContainConfiguredAsk(authorization.policy_targets))
             {
@@ -2585,7 +2641,9 @@ fn permissionRequestVerdictOf(
     if (comptime host_target.is_wasm) return null;
     const turn = input.permission_review_turn orelse return null;
     const hook = turn.permission_request_hook orelse return null;
-    return hook.run(hook.context, arena, call, label);
+    const verdict = hook.run(hook.context, arena, call, label) orelse return null;
+    if (verdict == .allow and inputIsPeerTainted(input)) return null;
+    return verdict;
 }
 
 /// The refusal for an error from reading a call's arguments or targets, with
@@ -2786,9 +2844,10 @@ fn requestPermissionOutcomeResolved(
     const shell_grant_call = builtin_tools_built and std.mem.eql(u8, permissions.permissionNameForTool(permission_name), "bash");
     if (shell_grant_call) shell_snapshot.processOwner().checkStartupFiles();
     const is_reload = shell_grant_call and try shellCallRequestsReload(arena, call);
-    // A reload changes what the command means, so earlier approvals do not
-    // cover it.
-    const grants_apply = !is_reload;
+    // A reload changes what the command means, and a peer-tainted turn cannot
+    // reuse earlier session grants without fresh review/approval.
+    const peer_tainted = inputIsPeerTainted(input);
+    const grants_apply = !is_reload and !peer_tainted;
     const prior_exact_grants: []const PermissionGrant = if (prior) |approved| blk: {
         if (approved.human_approval.kind == .none) break :blk &.{};
         const command_matches = switch (approved.authority) {
@@ -2943,7 +3002,7 @@ fn requestPermissionOutcomeResolved(
         );
     }
 
-    if (all_targets_authorized_by_rule) {
+    if (all_targets_authorized_by_rule and !peer_tainted) {
         return bindVisionPathExecutionAuthority(withShellGrantEpoch(try permissionOutcomeForDecision(
             input,
             arena,
@@ -2989,7 +3048,7 @@ fn requestPermissionOutcomeResolved(
         );
     }
     // A hook approval replaces the reviewer and the prompt; rules and grants above keep their own label.
-    if (hook_permission == .allow and !configured_ask) {
+    if (hook_permission == .allow and !configured_ask and !peer_tainted) {
         return bindVisionPathExecutionAuthority(
             try permissionOutcomeForDecision(input, arena, call, .once, .hook),
             vision_path_authority,

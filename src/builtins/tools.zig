@@ -24,6 +24,7 @@ const grep_files_impl = @import("../tools/filesystem/grep_files.zig");
 const read_file_impl = @import("../tools/filesystem/read_file.zig");
 const write_file_impl = @import("../tools/filesystem/write_file.zig");
 const read_tool_result_impl = @import("../tools/session/read_tool_result.zig");
+const session_message_impl = @import("../tools/session/session_message.zig");
 const shell_impl = @import("../tools/shell/shell.zig");
 const monitor_impl = @import("../tools/monitor/monitor.zig");
 const install_skill_impl = @import("../tools/skills/install_skill.zig");
@@ -245,6 +246,11 @@ const packed_schemas = model_tool_schema.packMany(.{
         .required = &.{"action"},
         .additional_properties = false,
     },
+    .session_message = if (experiment_build.native and !host_target.is_wasm) model_tool_schema.ObjectSchemaSpec{
+        .properties = &session_message_properties,
+        .required = &.{"action"},
+        .additional_properties = false,
+    } else model_tool_schema.ObjectSchemaSpec{},
     .ask_user_question = model_tool_schema.ObjectSchemaSpec{
         .properties = &.{
             .{ .name = "questions", .json_type = .array, .bounds = &.{ .min_items = 1, .max_items = question_answer.max_questions }, .shape = &.{ .array_objects = &ask_user_question_question_schema } },
@@ -727,6 +733,40 @@ pub const subagent = ToolSpec{
     .irreversible_fn = subagent_impl.isIrreversible,
 };
 
+const session_message_properties = [_]model_tool_schema.Property{
+    .{ .name = "action", .json_type = .string, .shape = &.{ .enum_values = &.{ "list", "send", "status" } } },
+    .{ .name = "to", .json_type = .string, .description = "For send: target session id, handle, or handle.<id4>." },
+    .{ .name = "message", .json_type = .string, .description = "For send: UTF-8 message body, up to 65536 bytes." },
+    .{ .name = "reply_to", .json_type = .string, .description = "For send: optional 1 to 128 byte correlation tag; carries no routing or authority." },
+    .{ .name = "wake", .json_type = .boolean, .description = "For send: wake an idle target session (default true)." },
+    .{ .name = "notify_when_idle", .json_type = .boolean, .description = "For send: one-shot notice when a working target goes idle; ignored while held (default false)." },
+    .{ .name = "message_id", .json_type = .string, .description = "Optional id (1 to 128 bytes of letters, digits, ., _, -). Defaults from the tool call on send; filters status to one message." },
+};
+
+const session_message = ToolSpec{
+    .name = "session_message",
+    .description = session_message_impl.description,
+    .model_schema = .{
+        .name = "session_message",
+        .description = session_message_impl.description,
+        .input_schema = packed_schemas.session_message,
+    },
+    .executor_kind = .session_message,
+    .activity_kind = .subagent,
+    .requires_approval = true,
+    .action_label = "Messaging session",
+    .completed_action_label = "Messaged session",
+    .label_arg_kind = .none,
+    .label_arg_default = "session",
+    .presentation_fn = session_message_impl.presentation,
+    .permission_target_kind = .none,
+    .decode = session_message_impl.decode,
+    .validate = session_message_impl.validate,
+    .call = session_message_impl.call,
+    .reads_only_fn = session_message_impl.readsOnly,
+    .irreversible_fn = session_message_impl.isIrreversible,
+};
+
 pub const ask_user_question = ToolSpec{
     .name = "ask_user_question",
     .description = ask_user_question_description,
@@ -832,6 +872,8 @@ pub const all = [_]tool_dispatch.Tool{
     if (host_target.is_wasm or !experiment_build.included) nameOnlyNamed("monitor") else monitor,
     install_skill,
     subagent,
+    // Dark experimental tool: stable, WASM, and libfx keep only the reserved name.
+    if (host_target.is_wasm or !experiment_build.native) nameOnlyNamed("session_message") else session_message,
     ask_user_question,
     vision,
     read_tool_result,
@@ -986,6 +1028,9 @@ test "built-in model-facing tool contract stays byte exact" {
             tool.description,
             tool.model_schema.description,
         );
+        // Dark-gated behind `experiment_build.native`; pinned separately below so
+        // the shipped tool-contract hashes stay exact across native and libfx builds.
+        if (comptime std.mem.eql(u8, tool.name, "session_message")) continue;
         const schema_json = try tool_specs.toolGatewaySchemaJson(alloc, tool);
         defer alloc.free(schema_json);
         hasher.update(schema_json);
@@ -1010,6 +1055,23 @@ test "built-in model-facing tool contract stays byte exact" {
             "5de4def37b7ac0ba57a107fcaf3c4797b057c102cf1800305a5cdee0987047bc",
         &actual_hex,
     );
+}
+
+test "session_message contract and toolbox menu lead stay exact" {
+    const toolbox_core = @import("../core/tooling/toolbox.zig");
+    try std.testing.expectEqualStrings(session_message_impl.description, session_message.description);
+    if (comptime host_target.is_wasm or !experiment_build.native) {
+        try std.testing.expect(!lookup("session_message").?.model_visible);
+        return;
+    }
+    const line = toolbox_core.shortLine(session_message.description, (toolbox_core.Limits{}).line_bytes);
+    try std.testing.expect(!line.cut);
+    try std.testing.expectEqualStrings(session_message_impl.description_lead, line.text);
+    const schema_json = try tool_specs.toolGatewaySchemaJson(std.testing.allocator, session_message);
+    defer std.testing.allocator.free(schema_json);
+    try std.testing.expect(std.mem.find(u8, schema_json, "\"required\":[\"action\"]") != null);
+    try std.testing.expect(std.mem.find(u8, schema_json, "\"additionalProperties\":false") != null);
+    try std.testing.expect(std.mem.find(u8, schema_json, "\"enum\":[\"list\",\"send\",\"status\"]") != null);
 }
 
 test "shell runner variants add exactly the runner property to their off variant" {
@@ -1118,6 +1180,7 @@ test "built-in tools register exact active local order" {
         "monitor",
         "install_skill",
         "subagent",
+        "session_message",
         "ask_user_question",
         "vision",
         "read_tool_result",
@@ -1930,7 +1993,8 @@ test "every built-in tool but toolbox, the tools it replaces, and vision can mov
     for (all) |tool| {
         const fixed = std.mem.eql(u8, tool.name, toolbox_core.tool_name) or
             toolbox_core.isReplaced(tool.name) or
-            std.mem.eql(u8, tool.name, vision.name);
+            std.mem.eql(u8, tool.name, vision.name) or
+            std.mem.eql(u8, tool.name, "session_message");
         try std.testing.expectEqual(!fixed, tool_placement.Tool.parse(tool.name) != null);
     }
     inline for (@typeInfo(tool_placement.Tool).@"enum".field_names) |name| {
@@ -2009,6 +2073,11 @@ test "each tool that lists its fields advertises exactly them, and read_file and
         try std.testing.expectEqual(pair[1].len, pair[0].properties.len);
         for (pair[1], pair[0].properties) |name, property| try std.testing.expectEqualStrings(name, property.name);
     }
+    if (comptime experiment_build.native and !host_target.is_wasm) {
+        const sm_schema = session_message.model_schema.input_schema;
+        try std.testing.expectEqual(session_message_impl.fields.len, sm_schema.propertyCount());
+        for (session_message_impl.fields, 0..) |name, index| try std.testing.expectEqualStrings(name, sm_schema.propertyName(index));
+    }
     const read_json = try tool_specs.toolGatewaySchemaJson(std.testing.allocator, read_file);
     defer std.testing.allocator.free(read_json);
     try std.testing.expect(std.mem.find(u8, read_json, "\"start_line\":{\"type\":\"integer\",\"minimum\":1,") != null);
@@ -2072,7 +2141,7 @@ test "every built-in tool refuses a field outside its schema" {
     const arena = arena_state.allocator();
     // Each call is valid; the same call with one more field must fail.
     const Case = struct { tool: ToolSpec, valid: []const u8 };
-    const cases = [_]Case{
+    const base_cases = [_]Case{
         .{ .tool = toolbox, .valid = "{\"search\":\"x\"" },
         .{ .tool = glob_files, .valid = "{\"pattern\":\"*\"" },
         .{ .tool = grep_files, .valid = "{\"pattern\":\"x\"" },
@@ -2089,7 +2158,11 @@ test "every built-in tool refuses a field outside its schema" {
         .{ .tool = read_tool_result, .valid = "{\"handle\":\"T1\"" },
         .{ .tool = ask_user_question, .valid = "{\"questions\":[{\"question\":\"Q?\",\"options\":[{\"label\":\"Y\"},{\"label\":\"N\"}]}]" },
     };
-    try std.testing.expectEqual(all.len, cases.len);
+    const cases = base_cases ++ if (experiment_build.native and !host_target.is_wasm) [_]Case{
+        .{ .tool = session_message, .valid = "{\"action\":\"list\"" },
+    } else [_]Case{};
+    const expected_len = all.len - @as(usize, @intFromBool(host_target.is_wasm or !experiment_build.native));
+    try std.testing.expectEqual(expected_len, cases.len);
     for (cases) |case| {
         const closed: ?bool = for (open_schema_tools) |name| {
             if (std.mem.eql(u8, name, case.tool.name)) break null;

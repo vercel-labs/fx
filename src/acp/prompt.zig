@@ -1,4 +1,5 @@
 const std = @import("std");
+const agent_frame = @import("../core/shared/agent_frame.zig");
 const experiment_build = @import("../core/config/experiment_build.zig");
 const collections = @import("../core/shared/collections.zig");
 const observation = @import("../core/agent/runtime/observation.zig");
@@ -3344,6 +3345,15 @@ pub fn handlePromptWithInputId(
     // trusts the user's last request when it starts, never the report, as the
     // report's own turn did (`runReportTurns`).
     const prompt_author: types.MessageAuthor = if (recovery_checkpoint) |checkpoint| checkpoint.user.author else .user;
+    const prompt_peer_tainted = prompt_author == .peer or
+        (prompt_author != .user and agent_frame.isPeerTaintedFrameNoAlloc(owned_prompt)) or
+        if (recovery_checkpoint) |checkpoint| blk: {
+            if (checkpoint.execution.peer_tainted_prefix) break :blk true;
+            for (checkpoint.execution.steering) |item| {
+                if (item.peer_tainted or agent_frame.isPeerTaintedFrameNoAlloc(item.text)) break :blk true;
+            }
+            break :blk false;
+        } else false;
 
     const current_images = if (recovery_checkpoint) |checkpoint| checkpoint.user.images else prompt_input.images;
     const authorized_image_catalog = if (recovery_checkpoint != null)
@@ -3361,6 +3371,7 @@ pub fn handlePromptWithInputId(
         .input_id = scope.unused_v2_input_id,
         .prompt = @constCast(owned_prompt),
         .author = prompt_author,
+        .peer_tainted = prompt_peer_tainted,
         .images = @constCast(current_images),
         .authorized_image_catalog = authorized_image_catalog,
         .model = session.model,
@@ -4636,7 +4647,6 @@ fn takeSteeringBoundary(
 }
 
 test "takeSteeringBoundary drains pending report continuations as intact child frames once" {
-    const agent_frame = @import("../core/shared/agent_frame.zig");
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
@@ -6124,6 +6134,7 @@ fn runReportTurns(
         job.turn_id = 0;
         job.prompt = lead.prompt.prompt;
         job.author = lead.prompt.author;
+        job.peer_tainted = lead.prompt.peer_tainted;
         job.delivery = .continuation;
         job.images = &.{};
         job.authorized_image_catalog = image_catalog;

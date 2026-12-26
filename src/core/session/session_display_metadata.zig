@@ -71,9 +71,24 @@ fn missingFallback(alloc: Allocator) !DisplayMetadata {
     };
 }
 
+/// Whether `history` contains at least one turn whose opening prompt was not
+/// authored by a peer session. Shared between `deriveFromHistory`,
+/// `maybeStartSessionTitleGeneration`, and `session_adapter.restore` so
+/// peer-only histories never freeze auto-titling on `"Untitled session"`.
+pub fn hasNonPeerTurn(history: []const session.HistoryTurn) bool {
+    for (history) |turn| {
+        switch (turn) {
+            .assistant => |entry| if (!entry.user.author.framedBySender()) return true,
+            .interrupted => |entry| if (!entry.user.author.framedBySender()) return true,
+            .compacted_summary => return true,
+        }
+    }
+    return false;
+}
+
 pub fn deriveFromHistory(alloc: Allocator, history: []const session.HistoryTurn) !DisplayMetadata {
     const candidate = firstPromptCandidate(history) orelse {
-        return if (history.len == 0) missingFallback(alloc) else missingFallbackPresent(alloc);
+        return if (!hasNonPeerTurn(history)) missingFallback(alloc) else missingFallbackPresent(alloc);
     };
     switch (candidate) {
         .text => |prompt| {
@@ -122,6 +137,7 @@ fn firstPromptCandidate(history: []const session.HistoryTurn) ?PromptCandidate {
 }
 
 fn promptCandidateFromUser(user: session.UserTurn) ?PromptCandidate {
+    if (user.author.framedBySender()) return null;
     const trimmed = std.mem.trim(u8, user.text, " \t\r\n");
     if (isCanonicalImageOnlyText(user.text, user.images)) return .image_only;
     if (trimmed.len > 0 and !isSlashCommandOnly(trimmed)) return .{ .text = user.text };
@@ -358,6 +374,14 @@ test "display metadata falls back for empty or non-text initial history" {
     var no_history = try deriveFromHistory(alloc, &.{});
     defer no_history.deinit(alloc);
     try std.testing.expect(!no_history.present);
+    try std.testing.expect(!hasNonPeerTurn(&.{}));
+    var peer_turn = makeAssistantTurn("ping from peer");
+    peer_turn.assistant.user.author = .peer;
+    const peer_only = [_]session.HistoryTurn{peer_turn};
+    var peer_meta = try deriveFromHistory(alloc, &peer_only);
+    defer peer_meta.deinit(alloc);
+    try std.testing.expect(!peer_meta.present);
+    try std.testing.expect(!hasNonPeerTurn(&peer_only));
     try std.testing.expectEqualStrings("Untitled session", no_history.title);
 
     const empty_history = [_]session.HistoryTurn{
@@ -571,4 +595,13 @@ fn fuzzSessionTitle(_: void, smith: *std.testing.Smith) !void {
         try std.testing.expectEqual(trimmed[0], trimmed[trimmed.len - 1]);
         try std.testing.expectEqualStrings(std.mem.trim(u8, trimmed[1 .. trimmed.len - 1], " \t"), title);
     }
+}
+
+test "hasNonPeerTurn treats compacted summary as non-peer and skips peer or child framed turns" {
+    const compacted = [_]session.HistoryTurn{.{ .compacted_summary = .{ .summary = @constCast("earlier"), .removed_turn_count = 1, .compaction_count = 1 } }};
+    try std.testing.expect(hasNonPeerTurn(&compacted));
+    var child_turn = makeAssistantTurn("report");
+    child_turn.assistant.user.author = .child;
+    const child_only = [_]session.HistoryTurn{child_turn};
+    try std.testing.expect(!hasNonPeerTurn(&child_only));
 }

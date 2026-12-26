@@ -862,7 +862,7 @@ describe("fx config and fx ask --config enforce authority keys for fx's own agen
       ...(dev
         ? ([
             ["experimental.hooks", "true"],
-            ["experimental.intercom", "true"],
+            ["experimental.walkie_talkie", "true"],
             ["experimental.monitor", "true"],
             ["experimental.respond_style_short", "true"],
             ["experimental.sandbox_execution", "true"],
@@ -930,7 +930,7 @@ describe("fx config and fx ask --config enforce authority keys for fx's own agen
       ...(dev
         ? [
             "experimental.hooks=true",
-            "experimental.intercom=true",
+            "experimental.walkie_talkie=true",
             "experimental.monitor=true",
             "experimental.respond_style_short=true",
             "experimental.sandbox_execution=true",
@@ -1027,7 +1027,7 @@ describe("fx config and fx ask --config enforce authority keys for fx's own agen
       ["update_channel", "dev"], ["update_channel", "stable"], ["permission_mode", "full-access"],
       ...(dev
         ? ([
-            ["experimental.hooks", "true"], ["experimental.intercom", "true"],
+            ["experimental.hooks", "true"], ["experimental.walkie_talkie", "true"],
             ["experimental.monitor", "true"], ["experimental.respond_style_short", "true"],
             ["experimental.sandbox_execution", "true"], ["experimental.remove_env_secrets", "false"],
             ["experimental.child_cooperation", "true"], ["experimental.inline_tool_images", "true"],

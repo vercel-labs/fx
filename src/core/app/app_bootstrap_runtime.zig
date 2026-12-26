@@ -1,5 +1,6 @@
 const std = @import("std");
 const experiment_build = @import("../config/experiment_build.zig");
+const experiments = @import("../config/experiments.zig");
 const agents = @import("../agents/agents.zig");
 const build_options = @import("build_options");
 const app_lifecycle = @import("app_lifecycle.zig");
@@ -693,11 +694,15 @@ pub fn Runtime(comptime App: type) type {
                 if (startup.sandbox_execution) app.sandbox_policy = sandbox_policy.loadForProcess(app.alloc);
             }
             if (comptime experiment_build.included and @hasField(App, "monitor_enabled")) app.monitor_enabled = startup.monitor;
-            // A process reads experimental.intercom once, here, so a change takes
-            // effect at its next launch (`tests/tla/intercom/IntercomSwitch.tla`
-            // RunningKeepsLaunchValue); the model's driver reads this line.
-            if (comptime experiment_build.included) debug_trace.logf("config", "experimental.intercom={} at launch", .{startup.intercom});
-            if (comptime experiment_build.included and @hasField(App, "intercom")) app.intercom.enabled = startup.intercom;
+            // `experiments.on` reads `experimental.walkie_talkie` once per process,
+            // so a change takes effect at the next launch.
+            if (comptime experiment_build.native) {
+                const walkie_talkie = experiments.on(.walkie_talkie);
+                debug_trace.logf("config", "experimental.walkie_talkie={} at launch", .{walkie_talkie});
+                if (comptime @hasField(App, "intercom")) {
+                    if (comptime @FieldType(App, "intercom") != void) app.intercom.enabled = walkie_talkie;
+                }
+            }
             app.fast_mode = startup.fast_mode;
             app.input_runtime.slash_menu_categories = startup.slash_menu_categories;
             app.shell.collapse_tool_calls = startup.collapse_tool_calls;

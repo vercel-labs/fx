@@ -1,5 +1,6 @@
 const std = @import("std");
 const experiment_build = @import("../../core/config/experiment_build.zig");
+const host_target = @import("../../core/hosts/target.zig");
 const question_state = @import("../../core/agent/question_prompt.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const doctor_areas = @import("../../core/cli/doctor_areas.zig");
@@ -975,6 +976,8 @@ pub fn composeFooterFrame(
                     }
                 }
             }
+        } else if (paints_mention_list and input.picker_kind == .file and ctx.mention.agentCount() > 0) {
+            try paintMentionList(alloc, &frame, plan, ctx, input, rows.picker_start, shell.layout.cols);
         } else if (input.picker_kind == .file and input.file_picker_items.len > 0) {
             const selected = input.picker_selection_index % input.file_picker_items.len;
             var row = rows.picker_start;
@@ -1248,6 +1251,100 @@ fn composeAndPushUsageMenuRows(
     while (menu_row_index < picker_rows) : (menu_row_index += 1) {
         var menu_row = try usage_presentation.composeRow(alloc, usage_menu, menu_row_index, picker_rows, cols);
         try pushFooterBandRow(alloc, frame, plan, picker_start + menu_row_index, &menu_row);
+    }
+}
+
+/// Composes the flat `@` list (no tabs): `agents_before`, optional status row,
+/// visible file rows, and `agents_after`. When zero files match, all mention
+/// rows scroll using the persisted `mention.window_start`. Omitted in stable,
+/// `libfx`, and browser builds for zero binary-size delta.
+const paints_mention_list = experiment_build.native and !host_target.is_wasm;
+
+fn paintMentionList(
+    alloc: Allocator,
+    frame: *footer_viewport.ComposedFooterFrame,
+    plan: PaintPlan,
+    ctx: anytype,
+    input: anytype,
+    picker_start: u16,
+    cols: u16,
+) !void {
+    const mention = ctx.mention;
+    const picker_end = picker_start + input.picker_rows;
+    const columns = picker_presentation.agentColumns(&.{ mention.agents_before, mention.agents_after });
+    const items = input.file_picker_items;
+    const status = ctx.file_completion_status;
+    const status_row: ?[]const u8 = if (picker_presentation.mentionShowsStatus(input.picker_rows, status != null)) status else null;
+
+    var row = picker_start;
+    if (items.len == 0) {
+        const start_col = picker_presentation.mentionStartColumn(
+            input.picker_start_col,
+            &.{},
+            status_row,
+            picker_presentation.agentRowCells(columns),
+            cols,
+        );
+        if (status_row) |text| {
+            if (row < picker_end) {
+                var shown_status = try picker_presentation.composePickerOptionRow(alloc, .file, start_col, text, false, cols);
+                try pushFooterBandRow(alloc, frame, plan, row, &shown_status);
+                row += 1;
+            }
+        }
+        const visible: u16 = picker_end - row;
+        const total = mention.agentCount();
+        const selected = mention.agent_selected orelse 0;
+        const window_start = picker_presentation.updateEdgeScrollPickerWindowStart(mention.window_start, total, selected, visible);
+        const window = picker_presentation.edgeScrollPickerWindowFromStart(total, window_start, visible);
+        for (window.start..window.end) |place| {
+            const agent = mention.agentAt(place);
+            var agent_row = try picker_presentation.composeAgentPickerOptionRow(alloc, start_col, agent, columns, mention.agent_selected == place, cols);
+            try pushFooterBandRow(alloc, frame, plan, row, &agent_row);
+            row += 1;
+        }
+        return;
+    }
+
+    const file_rows = picker_presentation.mentionFileRows(input.picker_rows, status != null, mention);
+    const selected_file = input.picker_selection_index % items.len;
+    const file_window = picker_presentation.edgeScrollPickerWindowFromStart(
+        items.len,
+        picker_presentation.updateEdgeScrollPickerWindowStart(input.picker_window_start, items.len, selected_file, file_rows),
+        file_rows,
+    );
+    const visible_files = items[file_window.start..file_window.end];
+    const start_col = picker_presentation.mentionStartColumn(
+        input.picker_start_col,
+        visible_files,
+        status_row,
+        picker_presentation.agentRowCells(columns),
+        cols,
+    );
+    for (mention.agents_before, 0..) |agent, place| {
+        if (row >= picker_end) return;
+        var agent_row = try picker_presentation.composeAgentPickerOptionRow(alloc, start_col, agent, columns, mention.agent_selected == place, cols);
+        try pushFooterBandRow(alloc, frame, plan, row, &agent_row);
+        row += 1;
+    }
+    if (status_row) |text| {
+        if (row < picker_end) {
+            var shown_status = try picker_presentation.composePickerOptionRow(alloc, .file, start_col, text, false, cols);
+            try pushFooterBandRow(alloc, frame, plan, row, &shown_status);
+            row += 1;
+        }
+    }
+    for (visible_files, file_window.start..) |item, i| {
+        if (row >= picker_end) break;
+        var picker_row = try picker_presentation.composeFilePickerOptionRow(alloc, start_col, item, ctx.file_completion_has_selection and i == selected_file, cols);
+        try pushFooterBandRow(alloc, frame, plan, row, &picker_row);
+        row += 1;
+    }
+    for (mention.agents_after, mention.agents_before.len..) |agent, place| {
+        if (row >= picker_end) return;
+        var agent_row = try picker_presentation.composeAgentPickerOptionRow(alloc, start_col, agent, columns, mention.agent_selected == place, cols);
+        try pushFooterBandRow(alloc, frame, plan, row, &agent_row);
+        row += 1;
     }
 }
 
@@ -2889,4 +2986,68 @@ test "session picker loading-enter hint fits 40 to 120 cols and clears as soon a
         try std.testing.expect(std.mem.find(u8, ready_hint, "loading") == null);
         try std.testing.expect(std.mem.find(u8, ready_hint, "enter") != null);
     }
+}
+
+test "flat mention list paints peers, subagents, and files with no tabs and respects persisted window_start at zero files" {
+    if (comptime !paints_mention_list) return error.SkipZigTest;
+    const mention_picker = @import("../../core/input/mention_picker.zig");
+    const alloc = std.testing.allocator;
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var shell = armedMenuShell(80);
+    defer shell.deinit(alloc);
+
+    const before = [_]mention_picker.AgentRow{
+        .{ .id = "c1", .mention = "reviewer", .kind = .child, .state = "working", .title = "Review" },
+    };
+    const after = [_]mention_picker.AgentRow{
+        .{ .id = "p1", .mention = "round-yak", .kind = .peer, .folder = "api", .state = "idle", .full_access_mismatch = true, .title = "Backend" },
+    };
+    const files = [_]file_index.SearchResult{
+        .{ .path = "src/main.zig", .kind = .file, .matched_spans = &.{} },
+    };
+    var ctx = testContext(&input);
+    ctx.mention = .{ .agents_before = &before, .agents_after = &after, .agent_selected = 0 };
+    ctx.file_completion_has_selection = false;
+    const planner_input: FooterPlannerInput = .{
+        .active_label = null,
+        .ctx = ctx,
+        .place_mid_line_active = false,
+        .input_extra = 0,
+        .input_visible = true,
+        .picker_rows = 4,
+        .picker_start_col = 1,
+        .banner_active = false,
+        .show_picker = true,
+        .picker_kind = .file,
+        .file_picker_items = &files,
+    };
+    const frame_plan = planFooterPaint(&shell, planner_input);
+    var frame = try composeFooterFrame(alloc, &shell, planner_input, frame_plan.paint);
+    defer frame.deinit(alloc);
+    const start = frame_plan.paint.footer.picker_start;
+    // Row 0 is the subagent directly (no tab header or blank row).
+    try expectFrameRowTextTrimmed(&frame, start, 80, "∴ reviewer        working               Review");
+    try expectFrameRowTextTrimmed(&frame, start + 1, 80, "src/main.zig");
+    try expectFrameRowTextTrimmed(&frame, start + 2, 80, "◇ round-yak  api  idle     full access  Backend");
+
+    // At zero files, persisted `window_start` keeps the scrolled window.
+    var many: [12]mention_picker.AgentRow = undefined;
+    var labels: [12][8]u8 = undefined;
+    for (0..12) |i| {
+        const label = try std.mem.print(&labels[i], "peer-{d:0>2}", .{i});
+        many[i] = .{ .id = label, .mention = label, .kind = .peer, .folder = "api", .state = "idle" };
+    }
+    var zero_ctx = testContext(&input);
+    zero_ctx.mention = .{ .agents_before = &many, .agent_selected = 10, .window_start = 1 };
+    var zero_input = planner_input;
+    zero_input.ctx = zero_ctx;
+    zero_input.picker_rows = 10;
+    zero_input.file_picker_items = &.{};
+    const zero_plan = planFooterPaint(&shell, zero_input);
+    var zero_frame = try composeFooterFrame(alloc, &shell, zero_input, zero_plan.paint);
+    defer zero_frame.deinit(alloc);
+    const zstart = zero_plan.paint.footer.picker_start;
+    try expectFrameRowTextTrimmed(&zero_frame, zstart, 80, "◇ peer-01  api  idle");
+    try expectFrameRowTextTrimmed(&zero_frame, zstart + 9, 80, "◇ peer-10  api  idle");
 }

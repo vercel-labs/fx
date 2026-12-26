@@ -182,6 +182,7 @@ jobs:
             scripts/check-hooks-boundary.sh
             scripts/check-image-fit-boundary.sh
             scripts/check-indexer-boundary.sh
+            scripts/check-intercom-boundary.sh
             scripts/check-libfx-boundary.sh
             scripts/check-live-steering-boundary.sh
             scripts/check-process-door-boundary.sh
@@ -230,6 +231,7 @@ jobs:
             tests/tla/gateway_charge/check.sh
             tests/tla/gateway_open/check.sh
             tests/tla/hooks/check.sh
+            tests/tla/intercom/check.sh
             tests/tla/live_steering/check.sh
             tests/tla/managed_execution/check.sh
             tests/tla/mcp_call/check.sh
@@ -365,6 +367,9 @@ jobs:
 
       - name: Check capability resolver boundary
         run: ./scripts/check-capability-resolver-boundary.sh
+
+      - name: Check intercom boundary
+        run: ./scripts/check-intercom-boundary.sh
 
       - name: Check libfx boundary
         run: ./scripts/check-libfx-boundary.sh
@@ -1353,6 +1358,22 @@ jobs:
           jar="$RUNNER_TEMP/tla2tools.jar"
           scripts/download-tla2tools.sh "$jar"
           TLA2TOOLS_JAR="$jar" tests/tla/hooks/check.sh
+
+  tla-intercom:
+    name: TLA+ intercom models
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-intercom')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Model-check Intercom discovery and spool protocols and their planted bugs
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          TLA2TOOLS_JAR="$jar" tests/tla/intercom/check.sh
 
   tla-shell-command:
     name: TLA+ shell command models
@@ -4543,6 +4564,41 @@ jobs:
           path: tsan.log
           if-no-files-found: ignore
 
+  # Blocking ThreadSanitizer unit tests for Intercom.
+  tsan-intercom:
+    name: Intercom unit tests with ThreadSanitizer
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tsan-intercom')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      TSAN_OPTIONS: halt_on_error=0:abort_on_error=0:exitcode=66:atexit_sleep_ms=0
+    steps:
+      - uses: actions/checkout@v4
+
+      # Restores main's unit-test cache for the dependencies, compiler_rt, and
+      # libc it keeps. This job never saves a cache.
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-unit-ReleaseSafe-0
+
+      - name: Run Intercom unit tests with ThreadSanitizer
+        timeout-minutes: 35
+        run: |
+          set -euo pipefail
+          python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig
+          zig build test-fx -Doptimize=ReleaseSafe -Dsanitize-thread=true -Dtest-filter='intercom' --summary all --test-timeout 300s 2>&1 | tee "$RUNNER_TEMP/tsan-intercom.log"
+
+      - name: Upload the Intercom TSan log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tsan-intercom-log-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/tsan-intercom.log
+          if-no-files-found: ignore
+
   # Verifies that a Debug fuzz search on Linux x86_64 builds with LLVM and
   # emits non-zero coverage tables.
   fuzz-debug-search:
@@ -4818,6 +4874,7 @@ jobs:
       - tla-task-snapshot-driver
       - tla-agents
       - tla-hooks
+      - tla-intercom
       - tla-shell-command
       - tla-acp-eof
       - tla-web-fetch-dns
@@ -4881,6 +4938,7 @@ jobs:
       - macos-store-lock
       - macos-sdk-native
       - tsan
+      - tsan-intercom
       - fuzz-debug-search
       - fuzz-plan
       - fuzz-search

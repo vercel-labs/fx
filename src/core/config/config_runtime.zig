@@ -138,12 +138,6 @@ pub const Settings = struct {
     experimental_sandbox_execution: ?bool = null,
     /// `experimental.monitor`, profile-only: offer the monitor tool.
     experimental_monitor: ?bool = null,
-    /// `experimental.intercom`, read only from the profile's top level, so
-    /// neither `.fx.json` nor a workspace entry changes it.
-    experimental_intercom: ?bool = null,
-    /// `experimental.intercom` held a value that isn't true or false. fx
-    /// ignores it alone and loads the rest; the detailed loader reports it.
-    intercom_ignored: ?IgnoredValue = null,
     ignored_fields: IgnoredFields = .{},
     /// `experimental.respond_style_short`, profile-only: add "simple" to each request.
     experimental_respond_style_short: ?bool = null,
@@ -356,8 +350,6 @@ pub const ConfigDiagnosticCause = enum {
     /// `toolbox`. fx reads it as the new word forever; `message` is the note.
     older_tool_placement_words,
     invalid_shortcuts,
-    /// `experimental.intercom` isn't true or false; fx ignores it alone.
-    invalid_intercom,
     invalid_additional_directories,
     invalid_skill_symlink_authorities,
     invalid_env_allow,
@@ -402,7 +394,6 @@ pub const ConfigDiagnostic = struct {
             .invalid_env_allow,
             .invalid_additional_directories,
             .invalid_shortcuts,
-            .invalid_intercom,
             .older_tool_placement_words,
             .ignored_project_user_only_setting,
             .legacy_workspace_preferences,
@@ -523,8 +514,6 @@ fn writeDiagnosticProblem(writer: *std.Io.Writer, diagnostic: ConfigDiagnostic) 
             if (diagnostic.setting_key) |problem| if (!std.mem.eql(u8, problem, "shortcuts")) try writer.print("{f}; ", .{key});
             try writer.print("bind each key to a command or a model preset (see fx config schema), at most {d} shortcuts", .{shortcut_rules.max_entries});
         },
-        .invalid_intercom => if (comptime experiment_build.included)
-            try writer.print("experimental.intercom is ignored, since {f} isn't true or false, so Intercom stays off; other settings still load", .{key}),
         .invalid_additional_directories => try writer.print(
             "additional_directories is ignored: it must be a list of at most {d} different absolute folder paths for this workspace",
             .{workspace_access.max_additional_directories},
@@ -1759,13 +1748,6 @@ fn mergeDetailedSettingsLayer(
                 .setting_key = key,
             });
         }
-        if (comptime experiment_build.included) {
-            if (incoming.intercom_ignored) |ignored| {
-                const shown = try alloc.dupe(u8, ignored.text());
-                errdefer alloc.free(shown);
-                try state.diagnostics.append(alloc, .{ .layer = diagnostic_layer, .cause = .invalid_intercom, .setting_key = shown });
-            }
-        }
         inline for (@typeInfo(IgnoredFields).@"struct".field_names, @typeInfo(IgnoredFields).@"struct".field_types) |name, T| {
             if (T == bool and @field(incoming.ignored_fields, name)) {
                 try state.diagnostics.append(alloc, .{ .layer = diagnostic_layer, .cause = @field(ConfigDiagnosticCause, name) });
@@ -2311,16 +2293,12 @@ fn mergeStartupStatusSettings(target: *StartupStatusSettings, incoming: *Startup
 }
 
 /// The settings a profile's workspace entry may hold but never sets: the
-/// update channel is fx's own, for every folder, the status line's
-/// workspace switch says whether to show the folder at all, and Intercom
-/// links sessions across folders, so one folder's entry cannot turn it on or
-/// off. The merge drops them (`dropWorkspaceEntryUnread`, and the workspace
-/// parse leaves out `status_line.workspace`), so `fx config` names no
-/// workspace entry as their origin.
-const workspace_entry_unread_keys = if (experiment_build.included)
-    [_][]const u8{ "update_channel", "status_line.workspace", "experimental.intercom" }
-else
-    [_][]const u8{ "update_channel", "status_line.workspace" };
+/// update channel is fx's own, for every folder, and the status line's
+/// workspace switch says whether to show the folder at all. The merge drops
+/// them (`dropWorkspaceEntryUnread`, and the workspace parse leaves out
+/// `status_line.workspace`), so `fx config` names no workspace entry as their
+/// origin.
+const workspace_entry_unread_keys = [_][]const u8{ "update_channel", "status_line.workspace" };
 
 /// Whether a profile's workspace entry sets `key`, as the merge reads it.
 fn workspaceEntrySets(key: []const u8) bool {
@@ -2333,10 +2311,6 @@ fn workspaceEntrySets(key: []const u8) bool {
 fn dropWorkspaceEntryUnread(settings: *Settings) void {
     settings.update_channel = null;
     settings.statusline_workspace = null;
-    if (comptime experiment_build.included) {
-        settings.experimental_intercom = null;
-        settings.intercom_ignored = null;
-    }
 }
 
 fn mergeWorkspaceOverridesFromValue(target: *Settings, alloc: Allocator, root_value: std.json.Value, workspace_root: []const u8) !void {
@@ -3023,12 +2997,6 @@ fn parseProfileOnlyFields(
                     if (value != .bool) return error.InvalidExperimentalSandboxExecutionType;
                     settings.experimental_sandbox_execution = value.bool;
                 }
-                if (experimental_value.object.get("intercom")) |value| switch (value) {
-                    .bool => |enabled| settings.experimental_intercom = enabled,
-                    // Ignored alone, so fx still starts, with Intercom off
-                    // (`tests/tla/intercom/IntercomSwitch.tla` InvalidValueStillStarts).
-                    else => settings.intercom_ignored = .of(value),
-                };
                 if (experimental_value.object.get("respond_style_short")) |value| {
                     if (value != .bool) return error.InvalidExperimentalRespondStyleShortType;
                     settings.experimental_respond_style_short = value.bool;
@@ -3111,37 +3079,6 @@ fn pathHasDotDotComponent(path: []const u8) bool {
 }
 
 const max_shortcut_problem_bytes = 48;
-
-const max_ignored_value_bytes = 48;
-
-/// A settings value fx ignored, as JSON text cut to
-/// `max_ignored_value_bytes` and made printable, so a notice can name it
-/// without writing control bytes. Held inline: parsing it allocates nothing.
-const IgnoredValue = struct {
-    bytes: [max_ignored_value_bytes]u8 = undefined,
-    len: usize = 0,
-
-    fn of(value: std.json.Value) IgnoredValue {
-        var ignored: IgnoredValue = .{};
-        var writer: std.Io.Writer = .fixed(&ignored.bytes);
-        const cut = if (text_utils.writeJsonCompact(value, &writer)) |_| false else |_| true;
-        ignored.len = writer.end;
-        if (cut) {
-            const tail = "...";
-            ignored.len = max_ignored_value_bytes - tail.len;
-            @memcpy(ignored.bytes[ignored.len..][0..tail.len], tail);
-            ignored.len += tail.len;
-        }
-        for (ignored.bytes[0..ignored.len]) |*byte| {
-            if (!std.ascii.isPrint(byte.*)) byte.* = '?';
-        }
-        return ignored;
-    }
-
-    fn text(self: *const IgnoredValue) []const u8 {
-        return self.bytes[0..self.len];
-    }
-};
 
 /// Parses the profile's `shortcuts`. A bad entry leaves the map unset and
 /// records the field that failed; the rest of the profile still loads.
@@ -3300,7 +3237,6 @@ fn mergeSettings(target: *Settings, incoming: *Settings, alloc: Allocator) !void
         if (incoming.experimental_workspace_capture) |value| target.experimental_workspace_capture = value;
         if (incoming.experimental_sandbox_execution) |value| target.experimental_sandbox_execution = value;
         if (incoming.experimental_monitor) |value| target.experimental_monitor = value;
-        if (incoming.experimental_intercom) |value| target.experimental_intercom = value;
         if (incoming.experimental_respond_style_short) |value| target.experimental_respond_style_short = value;
     }
 
@@ -5593,109 +5529,15 @@ test "a workspace entry never sets the keys workspaceEntrySets refuses, in ordin
     try std.testing.expect(std.meta.activeTag(detailed.settings.provider.?) == .codex);
 }
 
-test "experimental.intercom is read only as a boolean at the profile's top level and stays off by default" {
+test "retired experimental.intercom is ignored quietly and leaves other settings intact" {
     const alloc = std.testing.allocator;
-    var absent = try parseSettingsJson(alloc, "{}");
-    defer absent.deinit(alloc);
-    try std.testing.expectEqual(@as(?bool, null), absent.experimental_intercom);
-    var on = try parseSettingsJson(alloc, "{\"experimental\":{\"intercom\":true}}");
-    defer on.deinit(alloc);
-    try std.testing.expectEqual(true, on.experimental_intercom.?);
-    var off = try parseSettingsJson(alloc, "{\"experimental\":{\"intercom\":false}}");
-    defer off.deinit(alloc);
-    try std.testing.expectEqual(false, off.experimental_intercom.?);
-    var project = try parseSettingsJsonForLayer(alloc, "{\"experimental\":{\"intercom\":true}}", .project);
-    defer project.deinit(alloc);
-    try std.testing.expectEqual(@as(?bool, null), project.experimental_intercom);
-    try std.testing.expect(on.intercom_ignored == null);
-    // A value of another type is ignored alone: the rest of the profile loads,
-    // and the value is kept, bounded and printable, for the notice.
-    for ([_]struct { json: []const u8, shown: []const u8 }{
-        .{ .json = "\"true\"", .shown = "\"true\"" },
-        .{ .json = "1", .shown = "1" },
-        .{ .json = "null", .shown = "null" },
-        .{ .json = "{}", .shown = "{}" },
-        .{ .json = "\"\\u001b[31mred\"", .shown = "\"\\u001b[31mred\"" },
-        .{ .json = "\"" ++ text_utils.repeat("x", 60) ++ "\"", .shown = "\"" ++ text_utils.repeat("x", 44) ++ "..." },
-    }) |case| {
-        const text = try alloc.print("{{\"theme\":\"light\",\"experimental\":{{\"intercom\":{s}}}}}", .{case.json});
+    for ([_][]const u8{ "true", "false", "\"true\"", "1", "null", "{}" }) |raw| {
+        const text = try alloc.print("{{\"theme\":\"light\",\"experimental\":{{\"intercom\":{s}}}}}", .{raw});
         defer alloc.free(text);
-        var ignored = try parseSettingsJson(alloc, text);
-        defer ignored.deinit(alloc);
-        try std.testing.expectEqual(@as(?bool, null), ignored.experimental_intercom);
-        try std.testing.expectEqualStrings(case.shown, ignored.intercom_ignored.?.text());
-        try std.testing.expectEqualStrings("light", ignored.theme.?);
+        var parsed = try parseSettingsJson(alloc, text);
+        defer parsed.deinit(alloc);
+        try std.testing.expectEqualStrings("light", parsed.theme.?);
     }
-}
-
-test "neither a workspace entry nor .fx.json changes experimental.intercom, in ordinary and detailed loads" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-    const alloc = std.testing.allocator;
-    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home_root);
-    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace_root);
-    try writeFixtureFile(tmp.dir, "workspace/.fx.json", "{\"experimental\":{\"intercom\":true}}");
-
-    for ([_]struct { top: []const u8, entry: []const u8, expected: ?bool, notice: bool = false }{
-        .{ .top = "{}", .entry = "true", .expected = null },
-        .{ .top = "{\"intercom\":false}", .entry = "true", .expected = false },
-        .{ .top = "{\"intercom\":true}", .entry = "false", .expected = true },
-        // A workspace entry of the wrong type is never read, so it needs no notice.
-        .{ .top = "{}", .entry = "\"true\"", .expected = null },
-        // A top-level value of the wrong type is ignored alone, with a notice.
-        .{ .top = "{\"intercom\":\"true\"}", .entry = "true", .expected = null, .notice = true },
-    }) |case| {
-        const user_settings = try alloc.print(
-            "{{\"experimental\":{s},\"workspaces\":{{\"{s}\":{{\"experimental\":{{\"intercom\":{s}}}}}}}}}\n",
-            .{ case.top, workspace_root, case.entry },
-        );
-        defer alloc.free(user_settings);
-        try writeFixtureFile(tmp.dir, "home/.fx/settings.json", user_settings);
-
-        var ordinary = try loadMergedSettingsFor(alloc, home_root, workspace_root, .resolve);
-        defer ordinary.deinit(alloc);
-        try std.testing.expectEqual(case.expected, ordinary.experimental_intercom);
-
-        var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
-        defer detailed.deinit(alloc);
-        try std.testing.expectEqual(case.expected, detailed.settings.experimental_intercom);
-        // fx tells the person that .fx.json can't set it; the workspace entry
-        // needs no notice, as for update_channel.
-        try std.testing.expectEqual(@as(usize, 1) + @intFromBool(case.notice), detailed.diagnostics.len);
-        try std.testing.expectEqual(ConfigDiagnosticCause.ignored_project_user_only_setting, detailed.diagnostics[0].cause);
-        try std.testing.expectEqualStrings("experimental", detailed.diagnostics[0].setting_key.?);
-        if (case.notice) {
-            const notice = detailed.diagnostics[1];
-            try std.testing.expectEqual(ConfigDiagnosticCause.invalid_intercom, notice.cause);
-            try std.testing.expectEqual(ConfigLayer.user, notice.layer);
-            try std.testing.expect(!notice.ignoresFile());
-            var line: std.Io.Writer.Allocating = .init(alloc);
-            defer line.deinit();
-            try writeDiagnosticLine(&line.writer, notice);
-            try std.testing.expectEqualStrings(
-                "~/.fx/settings.json: experimental.intercom is ignored, since \"true\" isn't true or false, so Intercom stays off; other settings still load",
-                line.written(),
-            );
-        }
-        try std.testing.expect(!detailed.layer_uses.sets(.user_workspace, "experimental.intercom"));
-    }
-
-    // A profile fx can't read as settings leaves it off, even when its text says true.
-    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"experimental\":{\"intercom\":true}");
-    var malformed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
-    defer malformed.deinit(alloc);
-    try std.testing.expectEqual(@as(?bool, null), malformed.settings.experimental_intercom);
-    try std.testing.expect(malformed.diagnostics.len > 0);
-
-    try tmp.dir.deleteFile(io_mod.getIo(), "home/.fx/settings.json");
-    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/settings.json");
-    var unreadable = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
-    defer unreadable.deinit(alloc);
-    try std.testing.expectEqual(@as(?bool, null), unreadable.settings.experimental_intercom);
 }
 
 test "layer_uses records the loader's decision for the top level and the workspace entry apart" {

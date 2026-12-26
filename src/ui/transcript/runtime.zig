@@ -4978,24 +4978,53 @@ test "only a subagent report's detail carries the report mark" {
         .stored_output_bytes = 9,
     };
     const report_id = try runtime.writeCompletedToolStatusReturningEntryId(alloc, &metrics, .completed, "reviewer completed · Reviewed.", true);
-    try runtime.attachSubagentReportDetail(alloc, report_id, call, result, false);
+    try runtime.attachSubagentReportDetail(alloc, report_id, call, result, .subagent);
     const monitor_id = try runtime.writeCompletedToolStatusReturningEntryId(alloc, &metrics, .completed, "from ci · build ok", true);
-    try runtime.attachSubagentReportDetail(alloc, monitor_id, call, result, true);
+    try runtime.attachSubagentReportDetail(alloc, monitor_id, call, result, .monitor);
     const call_id = try runtime.writeCompletedToolStatusReturningEntryId(alloc, &metrics, .failed, "Failed subagent", true);
     try runtime.attachHistoricalToolDetail(alloc, call_id, call, .subagent, result);
 
     const report = runtime.toolDetailForEntry(report_id).?;
     try std.testing.expect(report.subagent_report);
-    try std.testing.expect(!report.from_monitor);
+    try std.testing.expectEqual(types.UpdateSource.subagent, report.update_source);
     try std.testing.expectEqual(types.ToolActivityKind.subagent, report.activity_kind.?);
     try std.testing.expectEqualStrings("Reviewed.", report.result.?);
     // A monitor's message carries the report mark and names its sender.
     const event = runtime.toolDetailForEntry(monitor_id).?;
     try std.testing.expect(event.subagent_report);
-    try std.testing.expect(event.from_monitor);
+    try std.testing.expectEqual(types.UpdateSource.monitor, event.update_source);
     const own_call = runtime.toolDetailForEntry(call_id).?;
     try std.testing.expect(!own_call.subagent_report);
-    try std.testing.expect(!own_call.from_monitor);
+    try std.testing.expectEqual(types.UpdateSource.subagent, own_call.update_source);
+
+    // A report whose body looks like a tool permission denial JSON keeps its
+    // body for Ctrl+O and is never rewritten into `.denied`, and a succeeded
+    // historical tool call keeps its body too.
+    const denial_body = "{\"error\":{\"type\":\"tool_permission_denied\",\"reason\":\"auto_denied\"}}";
+    try std.testing.expect(tool_result_errors.toolPermissionDenialReason(denial_body) != null);
+    var peer_result = result;
+    peer_result.output = @constCast(denial_body);
+    peer_result.output_bytes = denial_body.len;
+    peer_result.stored_output_bytes = denial_body.len;
+    const peer_id = try runtime.writeCompletedToolStatusReturningEntryId(alloc, &metrics, .completed, "from @frontend", true);
+    try runtime.attachSubagentReportDetail(alloc, peer_id, call, peer_result, .peer);
+    const peer_detail = runtime.toolDetailForEntry(peer_id).?;
+    try std.testing.expectEqual(types.ToolOutcomeKind.completed, peer_detail.outcome.?);
+    try std.testing.expectEqualStrings(denial_body, peer_detail.result.?);
+
+    var failed_report_result = peer_result;
+    failed_report_result.status = .failure;
+    const failed_report_id = try runtime.writeCompletedToolStatusReturningEntryId(alloc, &metrics, .failed, "reviewer failed · denied", true);
+    try runtime.attachSubagentReportDetail(alloc, failed_report_id, call, failed_report_result, .subagent);
+    const failed_report_detail = runtime.toolDetailForEntry(failed_report_id).?;
+    try std.testing.expectEqual(types.ToolOutcomeKind.failed, failed_report_detail.outcome.?);
+    try std.testing.expectEqualStrings(denial_body, failed_report_detail.result.?);
+
+    const ok_call_id = try runtime.writeCompletedToolStatusReturningEntryId(alloc, &metrics, .completed, "Finished subagent", true);
+    try runtime.attachHistoricalToolDetail(alloc, ok_call_id, call, .subagent, peer_result);
+    const ok_call_detail = runtime.toolDetailForEntry(ok_call_id).?;
+    try std.testing.expectEqual(types.ToolOutcomeKind.completed, ok_call_detail.outcome.?);
+    try std.testing.expectEqualStrings(denial_body, ok_call_detail.result.?);
 }
 
 test "an MCP call's detail keeps the server and tool core named, live and after a resume" {
@@ -9882,11 +9911,12 @@ pub const TranscriptRuntime = struct {
             result,
             null,
             null,
+            true,
         );
     }
 
     /// Attaches the detail of a row that shows a subagent's report or
-    /// message to main, or a monitor's message when `from_monitor`
+    /// message, a monitor's message, or a peer session's message
     /// (src/core/subagent/reports.zig, Row), marked so the compact
     /// projection never takes it for a call main made.
     pub fn attachSubagentReportDetail(
@@ -9895,14 +9925,14 @@ pub const TranscriptRuntime = struct {
         entry_id: u32,
         call: types.ToolCall,
         result: types.PersistedToolResult,
-        from_monitor: bool,
+        update_source: types.UpdateSource,
     ) !void {
-        try self.attachHistoricalToolDetail(alloc, entry_id, call, .subagent, result);
+        try self.attachHistoricalToolDetailResolved(alloc, entry_id, call, .subagent, result, null, null, false);
         const detail = self.toolDetailPtr(entry_id) orelse return;
         const detail_before = toolDetailContent(detail);
         defer self.noteToolDetailChange(detail, detail_before);
         detail.subagent_report = true;
-        detail.from_monitor = from_monitor;
+        detail.update_source = update_source;
         self.markTranscriptContentDirtyFrom(entry_id);
     }
 
@@ -9923,6 +9953,7 @@ pub const TranscriptRuntime = struct {
             result,
             lifecycle_id,
             null,
+            true,
         );
     }
 
@@ -9942,6 +9973,7 @@ pub const TranscriptRuntime = struct {
             result,
             null,
             self.latestCommandOutputEntryId(),
+            true,
         );
         const block_index = self.latestCommandOutputBlockIndex() orelse return;
         if (try command_output_runtime.syncCommandOutputBlockEntriesAt(self, alloc, block_index)) {
@@ -9970,6 +10002,7 @@ pub const TranscriptRuntime = struct {
             result,
             null,
             self.latestCommandOutputEntryId(),
+            true,
         );
     }
 
@@ -9982,10 +10015,11 @@ pub const TranscriptRuntime = struct {
         result: types.PersistedToolResult,
         lifecycle_id: ?types.ToolLifecycleId,
         command_output_entry_id: ?u32,
+        allow_permission_denial: bool,
     ) !void {
         const context_deferred = types.isContextDeferredToolResult(result);
         const deferred = types.isDeferredToolResult(result);
-        const permission_denied = tool_result_errors.toolPermissionDenialReason(result.output) != null;
+        const permission_denied = allow_permission_denial and result.status == .failure and tool_result_errors.toolPermissionDenialReason(result.output) != null;
         const shell_command = !deferred and
             !permission_denied and
             activity_kind == .command and

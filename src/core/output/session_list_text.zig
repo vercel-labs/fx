@@ -5,13 +5,16 @@
 //! its fields.
 
 const std = @import("std");
+const experiment_build = @import("../config/experiment_build.zig");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const doctor_areas = @import("../cli/doctor_areas.zig");
 const Allocator = std.mem.Allocator;
 const display_width = @import("../shared/display_width.zig");
 const local_time = @import("../shared/local_time.zig");
+const permissions = @import("../permissions/permissions.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const types = @import("../shared/types.zig");
 const session_catalog = @import("../session/session_catalog.zig");
 const session_display_metadata = @import("../session/session_display_metadata.zig");
 const session_store = @import("../session/session_store.zig");
@@ -26,6 +29,40 @@ pub const Style = struct {
     now_ms: i64 = 0,
     home: ?[]const u8 = null,
 };
+
+/// Intercom metadata attached to one `LiveSession` when `walkie_talkie` is on.
+pub const LiveIntercom = struct {
+    handle: ?[]const u8 = null,
+    /// Canonical wire permission mode: `"ask"`, `"auto"`, or `"full-access"`.
+    permission_mode: ?[]const u8 = null,
+    /// `true` when matched by a live local-host `flock`-held contact, `false`
+    /// when known only from the session store while intercom is enabled, and
+    /// `null` when intercom is off.
+    reachable: ?bool = null,
+};
+
+/// `fx sessions --live`: open sessions, with optional 1:1 intercom metadata.
+pub const Live = struct {
+    sessions: []const session_store.LiveSession,
+    intercom: []const LiveIntercom = &.{},
+    show_intercom: bool = false,
+    all_workspaces: bool = false,
+};
+
+/// Parses only canonical wire permission modes (`"ask"`, `"auto"`,
+/// `"full-access"`). Returns `null` for any other spelling (fail-closed, S1).
+pub fn parseWirePermissionMode(raw: []const u8) ?types.PermissionMode {
+    inline for ([_]types.PermissionMode{ .ask, .auto, .yolo }) |mode| {
+        if (std.mem.eql(u8, raw, mode.label())) return mode;
+    }
+    return null;
+}
+
+fn permissionDisplayLabel(raw: ?[]const u8) []const u8 {
+    const text = raw orelse return "";
+    const mode = parseWirePermissionMode(text) orelse return "";
+    return permissions.permissionModeDisplayLabel(mode);
+}
 
 /// `fx sessions`: one page of saved sessions, newest first.
 pub const Saved = struct {
@@ -240,7 +277,11 @@ fn commonModel(sessions: []const session_store.LiveSession, order: []const usize
 }
 
 /// `fx sessions --live`.
-pub fn writeLive(writer: *std.Io.Writer, alloc: Allocator, sessions: []const session_store.LiveSession, all_workspaces: bool, style: Style) !void {
+pub fn writeLive(writer: *std.Io.Writer, alloc: Allocator, list: Live, style: Style) !void {
+    const sessions = list.sessions;
+    const all_workspaces = list.all_workspaces;
+    std.debug.assert(list.intercom.len == 0 or list.intercom.len == sessions.len);
+    const show_intercom = if (comptime experiment_build.included) list.show_intercom else false;
     if (sessions.len == 0) {
         return writer.writeAll(if (all_workspaces) "No live sessions.\n" else "No live sessions in this workspace.\n");
     }
@@ -284,6 +325,9 @@ pub fn writeLive(writer: *std.Io.Writer, alloc: Allocator, sessions: []const ses
 
     var columns: std.ArrayList(Column) = .empty;
     try columns.appendSlice(arena, &.{ .{ .head = "TITLE" }, .{ .head = "STATUS" }, .{ .head = "UPDATED" }, .{ .head = "SESSION ID" } });
+    if (show_intercom) {
+        try columns.appendSlice(arena, &.{ .{ .head = "HANDLE" }, .{ .head = "PERMISSIONS" } });
+    }
     if (all_workspaces) try columns.append(arena, .{ .head = "WORKSPACE" });
     if (other_models) try columns.append(arena, .{ .head = "MODEL" });
 
@@ -298,6 +342,18 @@ pub fn writeLive(writer: *std.Io.Writer, alloc: Allocator, sessions: []const ses
         cells[2] = .{ .text = try age(arena, entry.summary.updated_at_ms, style.now_ms), .paint = .dim };
         cells[3] = .{ .text = try safe(arena, entry.summary.id) };
         var next: usize = 4;
+        if (show_intercom) {
+            const info: LiveIntercom = if (index < list.intercom.len) list.intercom[index] else .{};
+            if (info.handle) |handle| {
+                cells[next] = .{ .text = try safe(arena, handle), .paint = if (info.reachable == true) .plain else .dim };
+            }
+            next += 1;
+            const mode_label = permissionDisplayLabel(info.permission_mode);
+            if (mode_label.len > 0) {
+                cells[next] = .{ .text = mode_label, .paint = .dim };
+            }
+            next += 1;
+        }
         if (all_workspaces) {
             cells[next] = .{ .text = try workspace(arena, entry.summary, style.home), .paint = .dim };
             next += 1;
@@ -315,6 +371,9 @@ pub fn writeLive(writer: *std.Io.Writer, alloc: Allocator, sessions: []const ses
     try writer.writeByte('\n');
     try writeHint(writer, arena, style.color, "Read a session", "fx session <session id> --tail 5");
     try writeHint(writer, arena, style.color, "Read a subagent", "fx session <session id>/<name> --tail 5");
+    if (show_intercom) {
+        try writeHint(writer, arena, style.color, "Send a message", "fx session send <handle> \"<message>\"");
+    }
     try writeHint(writer, arena, style.color, "Every field", if (all_workspaces) "fx sessions --live --all --json" else "fx sessions --live --json");
 }
 
@@ -395,7 +454,6 @@ fn writeSkipped(writer: *std.Io.Writer, arena: Allocator, color: bool, skipped: 
 // Tests -----------------------------------------------------------------
 
 const testing = std.testing;
-const types = @import("../shared/types.zig");
 
 const test_now_ms: i64 = 1_800_000_000_000;
 
@@ -414,7 +472,7 @@ fn summaryAt(id: []const u8, title: ?[]const u8, minutes_ago: i64) session_store
 fn renderLive(sessions: []const session_store.LiveSession, all_workspaces: bool, style: Style) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try writeLive(&out.writer, testing.allocator, sessions, all_workspaces, style);
+    try writeLive(&out.writer, testing.allocator, .{ .sessions = sessions, .all_workspaces = all_workspaces }, style);
     return out.toOwnedSlice();
 }
 
@@ -478,6 +536,60 @@ test "a live list adds the workspace with --all, leaves out MODEL when every ses
         defer testing.allocator.free(empty);
         try testing.expectEqualStrings(if (all) "No live sessions.\n" else "No live sessions in this workspace.\n", empty);
     }
+}
+
+test "a live list shows handles, UI permission labels (never yolo), and the send hint only when intercom is enabled" {
+    const sessions = [_]session_store.LiveSession{
+        .{ .summary = summaryAt("sess-example-1", "API", 1), .saved_model = "m", .state = .working, .agents = &.{} },
+        .{ .summary = summaryAt("sess-example-2", "Web", 2), .saved_model = "m", .state = .idle, .agents = &.{} },
+        .{ .summary = summaryAt("sess-example-3", "CLI", 3), .saved_model = "m", .state = .idle, .agents = &.{} },
+        .{ .summary = summaryAt("sess-example-4", "Legacy", 4), .saved_model = "m", .state = .idle, .agents = &.{} },
+    };
+    const intercom = [_]LiveIntercom{
+        .{ .handle = "round-yak", .permission_mode = "full-access", .reachable = true },
+        .{ .handle = "calm-cedar", .permission_mode = "ask", .reachable = true },
+        .{ .handle = "bold-otter", .permission_mode = "auto", .reachable = true },
+        .{ .handle = "plain-lark", .permission_mode = "yolo", .reachable = false },
+    };
+
+    var shown_out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer shown_out.deinit();
+    try writeLive(&shown_out.writer, testing.allocator, .{
+        .sessions = &sessions,
+        .intercom = &intercom,
+        .show_intercom = true,
+    }, .{ .now_ms = test_now_ms });
+    const shown = shown_out.written();
+    try testing.expectEqualStrings(
+        "4 live sessions  ·  1 working  ·  3 idle\n" ++
+            "Model m\n" ++
+            "\n" ++
+            "TITLE   STATUS   UPDATED  SESSION ID      HANDLE      PERMISSIONS\n" ++
+            "API     working  1m ago   sess-example-1  round-yak   full access\n" ++
+            "\n" ++
+            "Web     idle     2m ago   sess-example-2  calm-cedar  ask\n" ++
+            "CLI     idle     3m ago   sess-example-3  bold-otter  auto\n" ++
+            "Legacy  idle     4m ago   sess-example-4  plain-lark\n" ++
+            "\n" ++
+            "Read a session    fx session <session id> --tail 5\n" ++
+            "Read a subagent   fx session <session id>/<name> --tail 5\n" ++
+            "Send a message    fx session send <handle> \"<message>\"\n" ++
+            "Every field       fx sessions --live --json\n",
+        shown,
+    );
+    try testing.expect(std.mem.find(u8, shown, "yolo") == null);
+
+    // Off ignores intercom metadata and matches baseline byte-for-byte.
+    const baseline = try renderLive(&sessions, false, .{ .now_ms = test_now_ms });
+    defer testing.allocator.free(baseline);
+    var hidden_out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer hidden_out.deinit();
+    try writeLive(&hidden_out.writer, testing.allocator, .{
+        .sessions = &sessions,
+        .intercom = &intercom,
+        .show_intercom = false,
+    }, .{ .now_ms = test_now_ms });
+    try testing.expectEqualStrings(baseline, hidden_out.written());
 }
 
 test "a session list colors only when asked, and every row still lines up" {

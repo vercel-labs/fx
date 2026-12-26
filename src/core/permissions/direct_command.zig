@@ -291,7 +291,11 @@ fn runDirectReadOnly(
         const stage = plan.stages[child_count];
         var environment = try environmentForProfile(scratch, stage.environment_profile);
         defer environment.deinit();
-        try child_env.apply(&environment, execution_cfg.identity, .{ .identity = experiments.on(.child_cooperation) });
+        const tell_identity = experiments.on(.child_cooperation);
+        try child_env.apply(&environment, execution_cfg.identity, .{
+            .identity = tell_identity,
+            .agent = tell_identity or experiments.on(.walkie_talkie),
+        });
 
         // The first stage leads the pipeline's group; the door stops a later
         // stage, which joins that group, by its pid alone.
@@ -553,10 +557,14 @@ test "direct commands receive fx agent environment" {
     try std.testing.expect(std.mem.find(u8, with_session.output, "DIRECT_EXTRA_SECRET=") == null);
 }
 
-test "while child_cooperation is off, a direct command learns no chat or agent" {
+test "while child_cooperation is off, a direct command learns no chat, and learns FX_AGENT only while walkie_talkie is on" {
     if (builtin.target.os.tag != .macos and builtin.target.os.tag != .linux) return;
+    const prev_child = experiments.on(.child_cooperation);
+    const prev_wt = experiments.on(.walkie_talkie);
+    defer experiments.forceForTest(.child_cooperation, prev_child);
+    defer experiments.forceForTest(.walkie_talkie, prev_wt);
     experiments.forceForTest(.child_cooperation, false);
-    defer experiments.forceForTest(.child_cooperation, true);
+    experiments.forceForTest(.walkie_talkie, false);
 
     const stages = [_]command_effect.DirectStage{.{
         .executable = "/usr/bin/env",
@@ -576,6 +584,22 @@ test "while child_cooperation is off, a direct command learns no chat or agent" 
     try std.testing.expect(std.mem.find(u8, result.output, "AI_AGENT=fx") != null);
     for ([_][]const u8{ "FX_SESSION_ID=", "FX_AGENT=", "FX_PARENT_SESSION_ID=", "FX_BIN=" }) |name| {
         try std.testing.expect(std.mem.find(u8, result.output, name) == null);
+    }
+
+    experiments.forceForTest(.walkie_talkie, true);
+    const wt_result = try executeDirectReadOnly(.{
+        .max_command_output_bytes = 4096,
+        .identity = .{ .session_id = "direct-session-1", .agent = "reviewer", .executable = "/opt/fx/bin/fx" },
+    }, std.testing.allocator, .{
+        .command = "env",
+        .cwd = "/tmp",
+        .stages = &stages,
+    });
+    defer std.testing.allocator.free(wt_result.output);
+
+    try std.testing.expect(std.mem.find(u8, wt_result.output, "FX_AGENT=reviewer") != null);
+    for ([_][]const u8{ "FX_SESSION_ID=", "FX_PARENT_SESSION_ID=", "FX_BIN=" }) |name| {
+        try std.testing.expect(std.mem.find(u8, wt_result.output, name) == null);
     }
 }
 

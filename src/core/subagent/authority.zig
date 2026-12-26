@@ -27,7 +27,7 @@ fn permissionRank(mode: types.PermissionMode) u2 {
 
 /// The mode a child that asks for `requested` runs in: never above `parent`, the mode of the session it works
 /// for, whoever wrote the profile that asks (`RULES.md` S7).
-fn capChildMode(parent: types.PermissionMode, requested: types.PermissionMode) types.PermissionMode {
+pub fn capChildMode(parent: types.PermissionMode, requested: types.PermissionMode) types.PermissionMode {
     return if (permissionRank(requested) > permissionRank(parent)) parent else requested;
 }
 
@@ -419,7 +419,32 @@ pub const Resolver = struct {
         alloc: Allocator,
         child_id: []const u8,
     ) Error!Snapshot {
-        return self.resolveWith(alloc, child_id, .work);
+        return self.resolveWith(alloc, child_id, .{ .work = false });
+    }
+
+    /// As `resolve`, OR-ing `peer_tainted` with the active work's taint so a
+    /// live worker that just absorbed tainted steering is capped immediately.
+    pub fn resolveWithTaint(
+        self: *Resolver,
+        alloc: Allocator,
+        child_id: []const u8,
+        peer_tainted: bool,
+    ) Error!Snapshot {
+        return self.resolveWith(alloc, child_id, .{ .work = peer_tainted });
+    }
+
+    /// Promotes `child_id`'s active work to peer-tainted in the live registry
+    /// without writing a log line (`child_state.Store.markRunningPeerTainted`).
+    pub fn markRunningPeerTainted(self: *Resolver, child_id: []const u8, expected_work_id: ?[]const u8) bool {
+        domain.validateId(child_id) catch return false;
+        domain.validateId(self.root_id) catch return false;
+        const store = child_state.Store{ .children = self.children, .parent_id = self.root_id };
+        var lock = store.acquireLock();
+        defer lock.release();
+        return store.markRunningPeerTainted(child_id, expected_work_id) catch |err| {
+            debug_trace.logf("subagent", "peer taint not promoted child_id={s} err={s}", .{ child_id, @errorName(err) });
+            return false;
+        };
     }
 
     /// The authority of a turn on child `child_id` that no work of main's
@@ -433,10 +458,39 @@ pub const Resolver = struct {
         child_id: []const u8,
         permission_mode: types.PermissionMode,
     ) Error!Snapshot {
-        return self.resolveWith(alloc, child_id, .{ .user = permission_mode });
+        return self.resolveWith(alloc, child_id, .{ .user = .{ .mode = permission_mode } });
     }
 
-    const Basis = union(enum) { work, user: types.PermissionMode };
+    /// As `resolveForUser`, carrying whether the non-in-flight turn is
+    /// peer-tainted so capping and `resolveBase` exclusion apply without
+    /// requiring `child.active != null`.
+    pub fn resolveForUserWithTaint(
+        self: *Resolver,
+        alloc: Allocator,
+        child_id: []const u8,
+        permission_mode: types.PermissionMode,
+        peer_tainted: bool,
+    ) Error!Snapshot {
+        return self.resolveWith(alloc, child_id, .{ .user = .{ .mode = permission_mode, .peer_tainted = peer_tainted } });
+    }
+
+    /// Resolves `child_id` as the host authority of its own nested subagents:
+    /// falls back to `ask` when idle while keeping active or persisted peer
+    /// taint so grandchildren cannot widen tools or MCP servers via `resolveBase`.
+    pub fn resolveForNestedHost(
+        self: *Resolver,
+        alloc: Allocator,
+        child_id: []const u8,
+    ) Error!Snapshot {
+        return self.resolveWith(alloc, child_id, .nested_host);
+    }
+
+    const UserBasis = struct {
+        mode: types.PermissionMode,
+        peer_tainted: bool = false,
+    };
+
+    const Basis = union(enum) { work: bool, user: UserBasis, nested_host };
 
     /// The permission mode child `child_id` works in now, whatever its work
     /// was sent under: the mode chosen on its own screen, else its
@@ -459,6 +513,16 @@ pub const Resolver = struct {
         child_id: []const u8,
         user_mode: ?types.PermissionMode,
     ) Error!types.PermissionMode {
+        return self.liveModeWithTaint(alloc, child_id, user_mode, false);
+    }
+
+    pub fn liveModeWithTaint(
+        self: *Resolver,
+        alloc: Allocator,
+        child_id: []const u8,
+        user_mode: ?types.PermissionMode,
+        user_peer_tainted: bool,
+    ) Error!types.PermissionMode {
         domain.validateId(child_id) catch return error.ChildNotAttached;
         domain.validateId(self.root_id) catch return error.ChildNotAttached;
         const parent_mode = self.host.parentPermissionMode(alloc, self.root_id);
@@ -472,9 +536,15 @@ pub const Resolver = struct {
         // Without its parent's mode it keeps the one its work was sent
         // under, or ask with no work.
         const sent: types.PermissionMode = user_mode orelse if (child.active) |work| work.permission_mode else .ask;
+        // When no active work is recorded, fail closed for inherited peer-taint
+        // capping so a nested grandchild cannot escalate past the parent while idle.
+        const peer_tainted = user_peer_tainted or if (user_mode != null)
+            (if (child.active) |work| work.peer_tainted else false)
+        else
+            child.isPeerTainted();
         // A read for the screen and the tool checks: it traces nothing (`RULES.md` A4), so a frame that asks for
         // the mode writes no line; the resolve that works the mode out does (`resolveWith`).
-        return self.modeFor(child_id, try self.profileOf(child_id, child.*), parent_mode orelse sent).mode;
+        return self.modeFor(child_id, try self.profileOf(child_id, child.*), parent_mode orelse sent, peer_tainted).mode;
     }
 
     /// The profile child `child` runs in, from what it saved or else loaded by
@@ -510,8 +580,12 @@ pub const Resolver = struct {
         child_id: []const u8,
         profile: ?*const profiles.Profile,
         inherited: types.PermissionMode,
+        peer_tainted: bool,
     ) ModeDecision {
-        if (self.host.childPermissionMode(child_id)) |own| return .{ .mode = own };
+        // Keep `capped_from = null` here because `resolveWith` unwraps `current.profile.?.name`.
+        if (self.host.childPermissionMode(child_id)) |own| {
+            return .{ .mode = if (peer_tainted) capChildMode(inherited, own) else own };
+        }
         const value = profile orelse return .{ .mode = inherited };
         const requested = profiles.permissionMode(value, inherited);
         const mode = capChildMode(inherited, requested);
@@ -557,9 +631,10 @@ pub const Resolver = struct {
             };
             defer registry.deinit(alloc);
             const child = registry.findById(child_id) orelse return error.ChildNotAttached;
-            const sent = switch (basis) {
+            const sent: types.PermissionMode = switch (basis) {
                 .work => (child.active orelse return error.ChildNotAttached).permission_mode,
-                .user => |value| value,
+                .user => |value| value.mode,
+                .nested_host => .ask,
             };
             // Work replaced since the first read is no longer this run's. A
             // user's turn belongs to no work.
@@ -568,10 +643,16 @@ pub const Resolver = struct {
             // It follows its parent's current mode, and keeps the one its
             // work was sent under only where the host can't say it.
             const inherited = parent_mode orelse sent;
+            const peer_tainted = switch (basis) {
+                .work => |tainted| tainted or (if (child.active) |work| work.peer_tainted else false),
+                .user => |value| value.peer_tainted or (if (child.active) |work| work.peer_tainted else false),
+                .nested_host => child.isPeerTainted(),
+            };
             break :blk .{
                 .inherited = inherited,
-                .decision = self.modeFor(child_id, profile, inherited),
+                .decision = self.modeFor(child_id, profile, inherited, peer_tainted),
                 .profile = profile,
+                .peer_tainted = peer_tainted,
             };
         };
         // Traced here, where fx works out the mode for a run or a typed turn, never on a read for the screen.
@@ -589,7 +670,7 @@ pub const Resolver = struct {
         // parent's.
         const sets_tools = if (current.profile) |profile| profiles.setsTools(profile) else false;
         const sets_mcp = if (current.profile) |profile| profiles.setsMcpServers(profile) else false;
-        var base: ?HostAuthority = if (sets_tools or sets_mcp) try self.host.resolveBase(alloc, self.root_id) else null;
+        var base: ?HostAuthority = if (!current.peer_tainted and (sets_tools or sets_mcp)) try self.host.resolveBase(alloc, self.root_id) else null;
         defer if (base) |*value| value.deinit(alloc);
         const tool_source = if (sets_tools) if (base) |*value| value.tools else host.tools else host.tools;
         const integration_source = if (sets_mcp) if (base) |*value| value.integrations else host.integrations else host.integrations;
@@ -635,15 +716,20 @@ pub const Resolver = struct {
         return .{
             .child_id = owned_child_id,
             .root_id = owned_root_id,
-            .generation = authorityGeneration(
-                child_id,
-                self.root_id,
-                host_generation,
-                current.decision.mode,
-                tools,
-                integrations,
-                mcp_view,
-            ),
+            .generation = blk: {
+                const base_gen = authorityGeneration(
+                    child_id,
+                    self.root_id,
+                    host_generation,
+                    current.decision.mode,
+                    tools,
+                    integrations,
+                    mcp_view,
+                );
+                if (!current.peer_tainted) break :blk base_gen;
+                const mixed = base_gen ^ 0x9e3779b97f4a7c15;
+                break :blk if (mixed == 0) 1 else mixed;
+            },
             .tools = tools,
             .integrations = integrations,
             .rules = rules,
@@ -879,6 +965,9 @@ fn cloneKeptTools(
     var kept: std.ArrayList([]const u8) = .empty;
     defer kept.deinit(alloc);
     for (values) |name| {
+        if (comptime @import("../config/experiment_build.zig").native and @import("build_options").builtin_tools) {
+            if (std.mem.eql(u8, name, "session_message")) continue;
+        }
         if (!nests and std.mem.eql(u8, name, "subagent")) continue;
         if (profile) |value| if (!profiles.allowsTool(value, name, behind)) continue;
         try kept.append(alloc, name);
@@ -1733,6 +1822,73 @@ test "a turn no work started is limited by the child's profile and the user's mo
     var unchanged = try resolver.resolveForUser(alloc, "plain-child", .ask);
     defer unchanged.deinit(alloc);
     try std.testing.expectEqual(types.PermissionMode.ask, unchanged.permission_mode);
+}
+
+test "markRunningPeerTainted caps child screen mode immediately and does not taint a later clean work" {
+    const Host = struct {
+        fn resolve(_: ?*anyopaque, alloc: Allocator, _: []const u8) HostResolveError!HostAuthority {
+            return HostAuthority.capture(alloc, &.{"read_file"}, &.{}, .{}, &.{}) catch return error.OutOfMemory;
+        }
+        fn parentMode(_: ?*anyopaque, _: Allocator, _: []const u8) ?types.PermissionMode {
+            return .ask;
+        }
+        fn ownMode(_: ?*anyopaque, _: []const u8) ?types.PermissionMode {
+            return .yolo;
+        }
+    };
+    const alloc = std.testing.allocator;
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const store = parent.stateStore();
+    {
+        var registry = try child_state.Registry.init(alloc, parent.parent.id());
+        defer registry.deinit(alloc);
+        const work = child_state.ActiveWork{
+            .id = @constCast("work-1"),
+            .message = @constCast("hi"),
+            .permission_mode = .ask,
+            .created_at_ms = 1,
+            .started_by = .user,
+        };
+        try registry.appendPersistent(alloc, "child-1", "reviewer", "", work);
+        try store.save(alloc, registry);
+    }
+    var resolver = Resolver{
+        .children = &parent.children,
+        .root_id = parent.parent.id(),
+        .host = .{
+            .resolve_fn = Host.resolve,
+            .parent_permission_mode_fn = Host.parentMode,
+            .child_permission_mode_fn = Host.ownMode,
+        },
+    };
+    try std.testing.expectEqual(types.PermissionMode.yolo, try resolver.liveModeWithTaint(alloc, "child-1", .ask, false));
+    try std.testing.expectEqual(types.PermissionMode.yolo, try resolver.currentMode(alloc, "child-1"));
+
+    try std.testing.expect(resolver.markRunningPeerTainted("child-1", "work-1"));
+    try std.testing.expectEqual(types.PermissionMode.ask, try resolver.liveModeWithTaint(alloc, "child-1", .ask, false));
+    try std.testing.expectEqual(types.PermissionMode.ask, try resolver.currentMode(alloc, "child-1"));
+    var snap = try resolver.resolve(alloc, "child-1");
+    defer snap.deinit(alloc);
+    try std.testing.expectEqual(types.PermissionMode.ask, snap.permission_mode);
+
+    // Finishing the tainted work and starting a fresh clean work restores uncapped screen mode.
+    {
+        var lock = store.acquireLock();
+        defer lock.release();
+        var registry = try store.load(alloc);
+        defer registry.deinit(alloc);
+        try registry.finish(alloc, "child-1", "work-1", .completed, null);
+        _ = try registry.startPersistentWork(alloc, "reviewer", null, .{
+            .id = @constCast("work-2"),
+            .message = @constCast("clean"),
+            .permission_mode = .ask,
+            .created_at_ms = 2,
+        });
+        try store.save(alloc, registry);
+    }
+    try std.testing.expectEqual(types.PermissionMode.yolo, try resolver.currentMode(alloc, "child-1"));
 }
 
 test "a child with no mode of its own follows its parent's current mode, under its profile's and its own screen's" {

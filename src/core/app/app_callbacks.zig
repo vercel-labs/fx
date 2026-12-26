@@ -4,6 +4,10 @@ const agents = @import("../agents/agents.zig");
 const session_sink = @import("../session/session_sink.zig");
 const session_callbacks = @import("../agent/runtime/session_callbacks.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
+const app_intercom_runtime = @import("app_intercom_runtime.zig");
+const agent_mentions = @import("../agent_mentions/agent_mentions.zig");
+const experiment_build = @import("../config/experiment_build.zig");
+const host_target = @import("../hosts/target.zig");
 const composer_menu = @import("composer_menu.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
@@ -63,6 +67,7 @@ const PermissionMode = types.PermissionMode;
 const ToolCall = types.ToolCall;
 const ToolExecutionResult = agent_runtime.ToolExecutionResult;
 const WorkerEvent = worker_runtime.WorkerEvent;
+const peer_mentions_supported = experiment_build.native and app_intercom_runtime.supported and !host_target.is_wasm;
 
 const reset_style = ui_render.reset_style;
 
@@ -459,6 +464,11 @@ pub fn Bindings(comptime App: type) type {
                     null,
                 .finalize_turn = agentFinalizeTurn,
                 .take_steering_boundary = if (comptime @hasDecl(@TypeOf(agent.worker), "takeSteeringBoundary")) agentTakeSteeringBoundary else null,
+                .resolve_peer_mentions = if (comptime peer_mentions_supported and @hasField(App, "intercom") and @FieldType(App, "intercom") != void)
+                    agentResolvePeerMentions
+                else if (comptime experiment_build.native and !host_target.is_wasm)
+                    null
+                else {},
                 .admit_model_request = if (comptime @hasDecl(@TypeOf(agent.worker), "admitModelRequest")) agentAdmitModelRequest else null,
                 .deliver_model_request = if (comptime @hasDecl(@TypeOf(agent.worker), "deliverModelRequest")) agentDeliverModelRequest else null,
                 .withdraw_model_request = if (comptime @hasDecl(@TypeOf(agent.worker), "withdrawModelRequest")) agentWithdrawModelRequest else null,
@@ -1141,8 +1151,16 @@ pub fn Bindings(comptime App: type) type {
                 kind,
             );
             return switch (result) {
-                .continue_turn => |owned| .{
-                    .continue_turn = try copyOwnedSteering(arena, owned),
+                .continue_turn => |owned| blk: {
+                    if (comptime agents.hasAgentField(App, "child_run")) {
+                        if (agent.worker.turnWasPeerTainted(turn_id)) {
+                            if (agent.child_run) |*run| {
+                                run.markPeerTainted();
+                                _ = run.authority_resolver.markRunningPeerTainted(run.child_id, null);
+                            }
+                        }
+                    }
+                    break :blk .{ .continue_turn = try copyOwnedSteering(arena, owned) };
                 },
                 .none => .none,
                 .handoff => .handoff,
@@ -1150,11 +1168,32 @@ pub fn Bindings(comptime App: type) type {
             };
         }
 
+        fn agentResolvePeerMentions(
+            ctx: *anyopaque,
+            refs: []const agent_mentions.Ref,
+            out: []agent_mentions.ResolvedPeer,
+        ) usize {
+            if (comptime !(peer_mentions_supported and @hasField(App, "intercom") and @FieldType(App, "intercom") != void)) return 0;
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            return app_intercom_runtime.Runtime(App).probePeerMentions(appOf(agent), refs, out);
+        }
+
         fn copyOwnedSteering(arena: std.mem.Allocator, owned: []worker_runtime.SteeringMessage) ![]worker_runtime.SteeringMessage {
             if (owned.len == 0) return &.{};
             defer worker_runtime.freeSteeringMessages(std.heap.c_allocator, owned);
             const result = try arena.alloc(worker_runtime.SteeringMessage, owned.len);
-            for (owned, result) |message, *dest| dest.* = .{ .text = try arena.dupe(u8, message.text), .author = message.author, .input_id = message.input_id };
+            for (owned, result) |message, *dest| {
+                const text = try arena.dupe(u8, message.text);
+                dest.* = .{
+                    .text = text,
+                    .author = message.author,
+                    .peer_tainted = message.peer_tainted,
+                    .input_id = message.input_id,
+                    .peer_mentions = if (comptime experiment_build.native and !host_target.is_wasm)
+                        try agent_mentions.dupeRefs(arena, message.peer_mentions)
+                    else {},
+                };
+            }
             return result;
         }
 
@@ -1418,6 +1457,8 @@ pub fn Bindings(comptime App: type) type {
                 .name = call.name,
                 .arguments_json = call.arguments_json,
                 .model_output = model_output,
+                .omit_arguments = trace.peer_tainted,
+                .omit_model_output = trace.peer_tainted,
                 .outcome = .rejected,
                 .started_at_ms = io_mod.milliTimestamp(),
                 .subagent_id = trace.subagent_id,
@@ -1445,6 +1486,8 @@ pub fn Bindings(comptime App: type) type {
                 .name = call.name,
                 .arguments_json = call.arguments_json,
                 .model_output = model_output,
+                .omit_arguments = trace.peer_tainted,
+                .omit_model_output = trace.peer_tainted,
                 .outcome = .tool_failed,
                 .started_at_ms = io_mod.milliTimestamp(),
                 .subagent_id = trace.subagent_id,
