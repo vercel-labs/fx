@@ -2889,7 +2889,7 @@ pub fn Runtime(comptime App: type) type {
             const chosen_mode = chosenPermissionMode(app, target);
             const override_mode: ?types.PermissionMode = chosen_mode orelse
                 if (comptime @hasField(App, "launch_permission_override")) app.launch_permission_override else null;
-            if (hasStricterOpenAgent(app, target, override_mode)) return error.InstancePermissionModeConflict;
+            if (hasStricterOpenAgent(app, override_mode)) return error.InstancePermissionModeConflict;
             return restartArgs(app, target, alloc);
         }
 
@@ -2923,10 +2923,9 @@ pub fn Runtime(comptime App: type) type {
             return if (comptime @hasField(App, "screen_owner") or @hasDecl(App, "agent")) agents.screenAgentOf(app) else &app.main_agent;
         }
 
-        fn hasStricterOpenAgent(app: *App, target: *AppAgent, override_mode: ?types.PermissionMode) bool {
+        fn hasStricterOpenAgent(app: *App, override_mode: ?types.PermissionMode) bool {
             if (comptime !agents.hasAgentField(App, "permission_mode")) return false;
             const Permission = app_permission_runtime.Runtime(App);
-            const subagent_limit = modeRank(override_mode orelse Permission.viewOf(app, target).mode);
             if (comptime @hasField(App, "child_agents")) {
                 if (override_mode) |mode| {
                     const limit = modeRank(mode);
@@ -2937,7 +2936,9 @@ pub fn Runtime(comptime App: type) type {
                     }
                 }
                 for (app.child_agents.items) |child| {
-                    if (child.agent.role == .subagent) if (child.agent.permission_mode) |own| if (modeRank(own) < subagent_limit) return true;
+                    if (child.agent.role == .subagent) if (child.agent.permission_mode) |own| {
+                        if (modeRank(own) < modeRank(override_mode orelse Permission.viewOf(app, &child.agent).mode)) return true;
+                    };
                 }
                 return false;
             }

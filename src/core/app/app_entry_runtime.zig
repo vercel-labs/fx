@@ -876,9 +876,13 @@ test "upgradeRestartArgs preserves chosen owner mode and refuses widening siblin
     try std.testing.expectEqualStrings("--profile=writer", same_profile[0]);
 
     // A subagent with an explicit stricter mode blocks restart under a looser
-    // override or profile-derived target mode; an inheriting subagent does not.
+    // override or its own owning instance's mode (even when the resumed target
+    // itself is ask); an inheriting subagent does not.
     var narrowed_sub: ChosenChild = .{ .agent = .{ .permission_mode = .ask, .role = .subagent, .root_instance = &restricted_sibling.agent } };
     app.child_agents = .{ .items = &.{ &restricted_sibling, &narrowed_sub } };
+    app.screen_owner = &app.main_agent;
+    app.main_agent.permission_mode = .ask;
+    app.instances.seed.profile_name = null;
     try std.testing.expectError(error.InstancePermissionModeConflict, Session.upgradeRestartArgs(&app, alloc));
     narrowed_sub.agent.permission_mode = null;
     const inheriting_sub = try Session.upgradeRestartArgs(&app, alloc);
