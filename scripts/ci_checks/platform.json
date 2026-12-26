@@ -195,6 +195,7 @@
         "tests/e2e/tui-tool-story.test.ts",
         "tests/e2e/tui-wait-wakeups.test.ts",
         "tests/e2e/vision-route-fake-gateway.test.ts",
+        "tests/e2e/web-fetch-fake-network.test.ts",
         "tests/e2e/yolo-permission-mode.test.ts",
         "tests/tla/drivers/mcp_host/store-lock-budget.test.ts",
         "tests/tla/mcp_host/StoreLockBudget.cfg",
@@ -3275,6 +3276,19 @@
         "zig-test": "stable_tool_result_stamps"
       },
       "why": "Fuzz target stable_tool_result_stamps covering src/core/agent/runtime/execution_memory.zig."
+    },
+    "fuzz:std_cert_der_bounds": {
+      "covers": [
+        "src/core/shared/cert_der_check.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/std_cert_der_bounds/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "std_cert_der_bounds"
+      },
+      "why": "Fuzz target std_cert_der_bounds covering src/core/shared/cert_der_check.zig."
     },
     "fuzz:still_image_first_frame": {
       "covers": [

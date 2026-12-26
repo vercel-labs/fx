@@ -181,6 +181,12 @@
       "iterations": 100000
     },
     {
+      "name": "permission_merge_rules",
+      "module": "fx",
+      "test": "permission_merge_rules keeps global deny and ask rules across fuzzed settings",
+      "iterations": 100000
+    },
+    {
       "name": "token_pass_memory",
       "module": "fx",
       "test": "token pass memory: a saved-answers file reads and rewrites on fuzzed bytes",
@@ -1825,6 +1831,12 @@
       "iterations": 200000
     },
     {
+      "name": "std_cert_der_bounds",
+      "module": "fx",
+      "test": "std_cert_der_bounds: std Certificate parsers handle arbitrary bytes without crashing",
+      "iterations": 200000
+    },
+    {
       "name": "terminal_checkpoint_restore",
       "module": "fx",
       "test": "terminal checkpoint restore and replay stay bounded on fuzzed bytes",
@@ -1840,6 +1852,12 @@
       "name": "compactor_ledger_read",
       "module": "fx",
       "test": "compactor ledger read handles malformed earlier entries and fuzzed replies without panicking",
+      "iterations": 200000
+    },
+    {
+      "name": "upgrade_relaunch_args",
+      "module": "fx",
+      "test": "upgrade_relaunch_args: UpgradeArgs.build preserves launch flags and round-trips through parseInteractiveLaunch on fuzzed bytes",
       "iterations": 200000
     }
   ]

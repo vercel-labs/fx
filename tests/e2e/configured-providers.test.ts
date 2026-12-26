@@ -2806,6 +2806,130 @@ describe("custom connection behind a private CA", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   }, 180000);
+
+  test("malformed TLS peer certificates and mismatched RSA handshake signature lengths fail cleanly", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fx-tls-der-"));
+    const ossl = (args: string[]) => {
+      const res = spawnSync("openssl", args, { cwd: dir, encoding: "utf8" });
+      if (res.status !== 0) throw new Error(`openssl ${args.join(" ")} failed: ${res.stderr}`);
+    };
+    const u16 = (n: number) => Buffer.from([(n >> 8) & 0xff, n & 0xff]);
+    const u24 = (n: number) => Buffer.from([(n >> 16) & 0xff, (n >> 8) & 0xff, n & 0xff]);
+    const hs = (type: number, body: Buffer) => Buffer.concat([Buffer.from([type]), u24(body.length), body]);
+    const rec = (ct: number, body: Buffer) => Buffer.concat([Buffer.from([ct, 0x03, 0x03]), u16(body.length), body]);
+    const tlv = (tag: number, body: Buffer) => {
+      const len = body.length < 0x80
+        ? Buffer.from([body.length])
+        : body.length <= 0xff
+          ? Buffer.from([0x81, body.length])
+          : Buffer.from([0x82, (body.length >> 8) & 0xff, body.length & 0xff]);
+      return Buffer.concat([Buffer.from([tag]), len, body]);
+    };
+
+    const serverHello = hs(0x02, Buffer.concat([
+      Buffer.from([0x03, 0x03]),
+      Buffer.alloc(32, 0x11),
+      Buffer.from([0x00, 0xc0, 0x2f, 0x00]),
+    ]));
+    const certMsg = (der: Buffer) => {
+      const entry = Buffer.concat([u24(der.length), der]);
+      return hs(0x0b, Buffer.concat([u24(entry.length), entry]));
+    };
+    const skeMsg = (sigLen: number) => hs(0x0c, Buffer.concat([
+      Buffer.from([0x03, 0x00, 0x1d, 32]),
+      Buffer.alloc(32, 0x22),
+      Buffer.from([0x04, 0x01]),
+      u16(sigLen),
+      Buffer.alloc(sigLen, 0x41),
+    ]));
+    const serverHelloDone = hs(0x0e, Buffer.alloc(0));
+
+    // Trusted RSA-2048 cert for IP:127.0.0.1 so ServerKeyExchange verification is reached.
+    ossl(["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", "ca.key"]);
+    ossl(["req", "-x509", "-new", "-key", "ca.key", "-days", "2", "-sha256", "-subj", "/CN=fx der test ca",
+      "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign", "-out", "ca.pem"]);
+    ossl(["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", "leaf.key"]);
+    ossl(["req", "-new", "-key", "leaf.key", "-subj", "/CN=127.0.0.1", "-out", "leaf.csr"]);
+    writeFileSync(join(dir, "ext.cnf"), "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1\n");
+    ossl(["x509", "-req", "-in", "leaf.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-set_serial", "1", "-days", "2", "-sha256", "-extfile", "ext.cnf", "-outform", "DER", "-out", "leaf.der"]);
+    const leafDer = readFileSync(join(dir, "leaf.der"));
+    const caPath = join(dir, "ca.pem");
+
+    // Minimal v3 cert with empty subjectPublicKey bit string.
+    const emptySpkiCert = (() => {
+      const alg = tlv(0x30, tlv(0x06, Buffer.from([0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b])));
+      const spki = tlv(0x30, Buffer.concat([tlv(0x30, tlv(0x06, Buffer.from([0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01]))), Buffer.from([0x03, 0x00])]));
+      const validity = tlv(0x30, Buffer.concat([tlv(0x17, Buffer.from("260101000000Z")), tlv(0x17, Buffer.from("360101000000Z"))]));
+      const tbs = tlv(0x30, Buffer.concat([tlv(0xa0, Buffer.from([0x02, 0x01, 0x02])), tlv(0x02, Buffer.from([0x01])), alg, tlv(0x30, Buffer.alloc(0)), validity, tlv(0x30, Buffer.alloc(0)), spki]));
+      return tlv(0x30, Buffer.concat([tbs, alg, Buffer.from([0x03, 0x02, 0x00, 0x01])]));
+    })();
+
+    // Minimal v3 cert whose subjectAltName OCTET STRING holds a truncated DER sequence.
+    const truncatedSanCert = (() => {
+      const alg = tlv(0x30, tlv(0x06, Buffer.from([0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b])));
+      const spki = tlv(0x30, Buffer.concat([tlv(0x30, tlv(0x06, Buffer.from([0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01]))), Buffer.from([0x03, 0x02, 0x00, 0x01])]));
+      const validity = tlv(0x30, Buffer.concat([tlv(0x17, Buffer.from("260101000000Z")), tlv(0x17, Buffer.from("360101000000Z"))]));
+      const sanExt = tlv(0x30, Buffer.concat([tlv(0x06, Buffer.from([0x55, 0x1d, 0x11])), tlv(0x04, Buffer.from([0x30, 0x82, 0x00, 0x20]))]));
+      const exts = tlv(0xa3, tlv(0x30, sanExt));
+      const tbs = tlv(0x30, Buffer.concat([tlv(0xa0, Buffer.from([0x02, 0x01, 0x02])), tlv(0x02, Buffer.from([0x01])), alg, tlv(0x30, Buffer.alloc(0)), validity, tlv(0x30, Buffer.alloc(0)), spki, exts]));
+      return tlv(0x30, Buffer.concat([tbs, alg, Buffer.from([0x03, 0x02, 0x00, 0x01])]));
+    })();
+
+    const cases: Array<{ name: string; msgs: Buffer[] }> = [
+      { name: "truncated-cert-der", msgs: [serverHello, certMsg(Buffer.from([0x30, 0x82, 0x01, 0x00]))] },
+      { name: "empty-cert-der", msgs: [serverHello, certMsg(Buffer.alloc(0))] },
+      { name: "empty-pubkey-bitstring", msgs: [serverHello, certMsg(emptySpkiCert)] },
+      { name: "truncated-san-der", msgs: [serverHello, certMsg(truncatedSanCert)] },
+      { name: "oversized-rsa-signature", msgs: [serverHello, certMsg(leafDer), skeMsg(500), serverHelloDone] },
+      { name: "undersized-rsa-signature", msgs: [serverHello, certMsg(leafDer), skeMsg(100), serverHelloDone] },
+    ];
+
+    const f = fixture();
+    try {
+      const failures: string[] = [];
+      for (const c of cases) {
+        const server = createServer((sock) => {
+          sock.once("data", () => {
+            for (const m of c.msgs) sock.write(rec(0x16, m));
+          });
+          sock.on("error", () => {});
+        });
+        await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+        const port = (server.address() as AddressInfo).port;
+        const tracePath = join(dir, `trace-${c.name}.log`);
+        f.settings.providers.local.base_url = `https://127.0.0.1:${port}/v1`;
+        f.save();
+        try {
+          let exited = false;
+          let stoppedByTest = false;
+          const child = bunSpawnFx(["ask", "--json", "--no-save", "hi"], {
+            cwd: f.workspace,
+            env: fxChildEnv({ ...f.env, SSL_CERT_FILE: caPath, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway,net" }),
+            stdout: "pipe",
+            stderr: "pipe",
+          });
+          child.exited.then(() => { exited = true; });
+          const sawTlsErr = () => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("err=TlsInitializationFailed");
+          await waitForCondition(() => exited || sawTlsErr(), 10000);
+          if (!exited) {
+            stoppedByTest = true;
+            child.kill("SIGTERM");
+          }
+          const code = await child.exited;
+          const stderr = await new Response(child.stderr).text();
+          if (!sawTlsErr() || (!stoppedByTest && code !== 0) || stderr.includes("panic")) {
+            failures.push(`${c.name}: stoppedByTest=${stoppedByTest} code=${code} signal=${child.signalCode} sawTlsErr=${sawTlsErr()} stderr=${stderr.trim()}`);
+          }
+        } finally {
+          server.close();
+        }
+      }
+      expect(failures).toEqual([]);
+    } finally {
+      f.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 120000);
 });
 
 describe("custom connection command auth", () => {

@@ -1,6 +1,6 @@
 //! Builds a cached overlay of Zig 0.17.1's `lib/` directory with TLS
-//! certificate chain constraint checks wired into `std.crypto.Certificate` and
-//! `std.crypto.tls.Client`.
+//! certificate chain constraint checks and DER/signature bounds checks wired
+//! into `std.crypto.Certificate` and `std.crypto.tls.Client`.
 //!
 //! Each upstream file is checked against its exact SHA-256 before patching so
 //! a Zig upgrade fails loudly instead of silently changing or skipping checks.
@@ -57,6 +57,102 @@ const certificate_replacements = [_]Replacement{
         \\            .sha1WithRSAEncryption, .md2WithRSAEncryption, .md5WithRSAEncryption => {
         \\                return error.CertificateSignatureAlgorithmUnsupported;
         \\            },
+        \\
+        ,
+    },
+    .{
+        .old =
+        \\pub fn parseBitString(cert: Certificate, elem: der.Element) !der.Element.Slice {
+        \\    if (elem.identifier.tag != .bitstring) return error.CertificateFieldHasWrongDataType;
+        \\    if (cert.buffer[elem.slice.start] != 0) return error.CertificateHasInvalidBitString;
+        \\    return .{ .start = elem.slice.start + 1, .end = elem.slice.end };
+        \\}
+        \\
+        ,
+        .new =
+        \\pub fn parseBitString(cert: Certificate, elem: der.Element) !der.Element.Slice {
+        \\    if (elem.identifier.tag != .bitstring) return error.CertificateFieldHasWrongDataType;
+        \\    if (elem.slice.start >= elem.slice.end or elem.slice.end > cert.buffer.len) return error.CertificateHasInvalidBitString;
+        \\    if (cert.buffer[elem.slice.start] != 0) return error.CertificateHasInvalidBitString;
+        \\    return .{ .start = elem.slice.start + 1, .end = elem.slice.end };
+        \\}
+        \\
+        ,
+    },
+    .{
+        .old =
+        \\        pub fn parse(bytes: []const u8, index: u32) Element.ParseError!Element {
+        \\            var i = index;
+        \\            const identifier: Identifier = @bitCast(bytes[i]);
+        \\            i += 1;
+        \\            const size_byte = bytes[i];
+        \\            i += 1;
+        \\            if ((size_byte >> 7) == 0) {
+        \\                return .{
+        \\                    .identifier = identifier,
+        \\                    .slice = .{
+        \\                        .start = i,
+        \\                        .end = i + size_byte,
+        \\                    },
+        \\                };
+        \\            }
+        \\
+        \\            const len_size: u7 = @truncate(size_byte);
+        \\            if (len_size > @sizeOf(u32)) {
+        \\                return error.CertificateFieldHasInvalidLength;
+        \\            }
+        \\
+        \\            const end_i = i + len_size;
+        \\            var long_form_size: u32 = 0;
+        \\            while (i < end_i) : (i += 1) {
+        \\                long_form_size = (long_form_size << 8) | bytes[i];
+        \\            }
+        \\
+        \\            return .{
+        \\                .identifier = identifier,
+        \\                .slice = .{
+        \\                    .start = i,
+        \\                    .end = i + long_form_size,
+        \\                },
+        \\            };
+        \\        }
+        \\
+        ,
+        .new =
+        \\        pub fn parse(bytes: []const u8, index: u32) Element.ParseError!Element {
+        \\            var i: usize = index;
+        \\            if (i >= bytes.len or bytes.len - i < 2) {
+        \\                return error.CertificateFieldHasInvalidLength;
+        \\            }
+        \\            const identifier: Identifier = @bitCast(bytes[i]);
+        \\            const size_byte = bytes[i + 1];
+        \\            i += 2;
+        \\            var length: u64 = 0;
+        \\            if ((size_byte >> 7) == 0) {
+        \\                length = size_byte;
+        \\            } else {
+        \\                const len_size: u7 = @truncate(size_byte);
+        \\                if (len_size == 0 or len_size > @sizeOf(u32) or bytes.len - i < len_size) {
+        \\                    return error.CertificateFieldHasInvalidLength;
+        \\                }
+        \\                for (bytes[i..][0..len_size]) |byte| {
+        \\                    length = (length << 8) | byte;
+        \\                }
+        \\                i += len_size;
+        \\            }
+        \\            if (length > bytes.len - i) {
+        \\                return error.CertificateFieldHasInvalidLength;
+        \\            }
+        \\            const start = std.math.cast(u32, i) orelse return error.CertificateFieldHasInvalidLength;
+        \\            const end = std.math.cast(u32, i + @as(usize, @intCast(length))) orelse return error.CertificateFieldHasInvalidLength;
+        \\            return .{
+        \\                .identifier = identifier,
+        \\                .slice = .{
+        \\                    .start = start,
+        \\                    .end = end,
+        \\                },
+        \\            };
+        \\        }
         \\
         ,
     },
@@ -152,6 +248,27 @@ const tls_client_replacements = [_]Replacement{
         \\                                    } else |err| err;
         \\                                    break :verify res;
         \\                                }) {
+        \\
+        ,
+    },
+    .{
+        .old =
+        \\                switch (modulus.len) {
+        \\                    inline 128, 256, 384, 512 => |modulus_len| {
+        \\                        const key: PublicKey = try .fromBytes(exponent, modulus);
+        \\                        const sig = RsaSignature.fromBytes(modulus_len, encoded_sig);
+        \\                        try RsaSignature.concatVerify(modulus_len, &sig, msg, key, Hash);
+        \\                    },
+        \\
+        ,
+        .new =
+        \\                switch (modulus.len) {
+        \\                    inline 128, 256, 384, 512 => |modulus_len| {
+        \\                        if (encoded_sig.len != modulus_len) return error.InvalidEncoding;
+        \\                        const key: PublicKey = try .fromBytes(exponent, modulus);
+        \\                        const sig = RsaSignature.fromBytes(modulus_len, encoded_sig);
+        \\                        try RsaSignature.concatVerify(modulus_len, &sig, msg, key, Hash);
+        \\                    },
         \\
         ,
     },
