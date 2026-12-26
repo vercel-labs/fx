@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
+const json_depth = @import("../shared/json_depth.zig");
 const settings_store = @import("settings_store.zig");
 const shortcut_rules = @import("../shortcuts/shortcuts.zig");
 const builtin_commands = @import("../../builtins/commands.zig");
@@ -91,6 +92,7 @@ pub fn readInto(alloc: std.mem.Allocator, home_dir: []const u8, out: *shortcut_r
         .invalid, .oversized => return .{ .invalid = .{} },
         .valid => |text| text,
     };
+    if (json_depth.exceeds(bytes)) return .{ .invalid = .{} };
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch return .{ .invalid = .{} };
     defer parsed.deinit();
     if (parsed.value != .object) return .{ .invalid = .{} };

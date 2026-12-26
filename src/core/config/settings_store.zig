@@ -19,6 +19,7 @@ const update_target = @import("../upgrade/update_target.zig");
 const tool_placement = @import("tool_placement.zig");
 const shortcut_rules = @import("../shortcuts/shortcuts.zig");
 const durable_model = @import("../shared/durable_model.zig");
+const json_depth = @import("../shared/json_depth.zig");
 const settings_keys = @import("settings_keys.zig");
 const experiment_build = @import("experiment_build.zig");
 const themes = @import("../themes/themes.zig");
@@ -664,13 +665,16 @@ pub const Store = struct {
             defer mem_utils.deinit_arena(arena_state);
             const arena = arena_state.allocator();
 
-            var root = if (existing) |bytes|
-                (std.json.parseFromSlice(std.json.Value, arena, bytes, .{}) catch {
+            var root = if (existing) |bytes| blk: {
+                if (json_depth.exceeds(bytes)) {
                     self.copyCorruptBestEffort(alloc, bytes);
                     return error.InvalidSettingsFormat;
-                }).value
-            else
-                std.json.Value{ .object = .empty };
+                }
+                break :blk (std.json.parseFromSlice(std.json.Value, arena, bytes, .{}) catch {
+                    self.copyCorruptBestEffort(alloc, bytes);
+                    return error.InvalidSettingsFormat;
+                }).value;
+            } else std.json.Value{ .object = .empty };
             if (root != .object) {
                 if (existing) |bytes| self.copyCorruptBestEffort(alloc, bytes);
                 return error.InvalidSettingsFormat;
@@ -865,6 +869,7 @@ pub const Store = struct {
             defer file.close(io_mod.getIo());
             const bytes = io_mod.readFileToEnd(alloc, &file, max_settings_bytes + 1) catch continue;
             defer alloc.free(bytes);
+            if (json_depth.exceeds(bytes)) continue;
             var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch continue;
             defer parsed.deinit();
             if (parsed.value != .object) continue;
@@ -1222,7 +1227,9 @@ fn reservedNameIs(key: []const u8, chord: shortcut_rules.Chord) bool {
 /// from its JSON text, so a malformed preset never reaches the file.
 fn actionValue(arena: Allocator, patch: ShortcutPatch) !std.json.Value {
     if (patch.command) |command| return .{ .string = try arena.dupe(u8, command) };
-    return std.json.parseFromSliceLeaky(std.json.Value, arena, patch.action_json.?, .{}) catch error.InvalidSettingsFormat;
+    const action_json = patch.action_json.?;
+    if (json_depth.exceeds(action_json)) return error.InvalidSettingsFormat;
+    return std.json.parseFromSliceLeaky(std.json.Value, arena, action_json, .{}) catch error.InvalidSettingsFormat;
 }
 
 /// Adds or removes one `shortcuts` entry in the fresh file, under the lock.
@@ -2412,12 +2419,16 @@ fn canonicalPermissionKey(object: *const std.json.ObjectMap, expected: []const u
 fn serializeJson(alloc: Allocator, root: std.json.Value) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    try writeJsonValue(&out.writer, root);
+    try writeJsonValue(&out.writer, root, 0);
     try out.writer.writeByte('\n');
     return out.toOwnedSlice();
 }
 
-fn writeJsonValue(writer: anytype, value: std.json.Value) !void {
+fn writeJsonValue(
+    writer: *std.Io.Writer,
+    value: std.json.Value,
+    depth: usize,
+) (std.Io.Writer.Error || error{InvalidSettingsFormat})!void {
     switch (value) {
         .null => try writer.writeAll("null"),
         .bool => |boolean| try writer.writeAll(if (boolean) "true" else "false"),
@@ -2425,14 +2436,16 @@ fn writeJsonValue(writer: anytype, value: std.json.Value) !void {
         .float => |float| try writer.print("{d}", .{float}),
         .string => |string| try text_utils.writeJsonCompact(string, writer),
         .array => |array| {
+            if (depth >= json_depth.max_depth) return error.InvalidSettingsFormat;
             try writer.writeByte('[');
             for (array.items, 0..) |item, index| {
                 if (index > 0) try writer.writeByte(',');
-                try writeJsonValue(writer, item);
+                try writeJsonValue(writer, item, depth + 1);
             }
             try writer.writeByte(']');
         },
         .object => |object| {
+            if (depth >= json_depth.max_depth) return error.InvalidSettingsFormat;
             try writer.writeByte('{');
             var first = true;
             var it = object.iterator();
@@ -2441,7 +2454,7 @@ fn writeJsonValue(writer: anytype, value: std.json.Value) !void {
                 first = false;
                 try text_utils.writeJsonCompact(entry.key_ptr.*, writer);
                 try writer.writeByte(':');
-                try writeJsonValue(writer, entry.value_ptr.*);
+                try writeJsonValue(writer, entry.value_ptr.*, depth + 1);
             }
             try writer.writeByte('}');
         },
@@ -2464,6 +2477,7 @@ fn validateCandidate(
     bytes: []const u8,
     mutation: SettingsMutation,
 ) !void {
+    if (json_depth.exceeds(bytes)) return error.InvalidSettingsFormat;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch {
         return error.InvalidSettingsFormat;
     };
@@ -5542,4 +5556,106 @@ test "stable patches refuse experimental writes and preserve existing dev profil
     try std.testing.expectEqualStrings("GH_TOKEN", root.object.get("env_allow").?.array.items[0].string);
     try std.testing.expectEqualStrings("acme", root.object.get("sandbox_team").?.string);
     try std.testing.expectEqualStrings("web", root.object.get("sandbox_project").?.string);
+}
+
+fn nestedArrayJson(alloc: Allocator, prefix: []const u8, brackets: usize, suffix: []const u8) ![]u8 {
+    const buf = try alloc.alloc(u8, prefix.len + brackets * 2 + suffix.len);
+    @memcpy(buf[0..prefix.len], prefix);
+    @memset(buf[prefix.len .. prefix.len + brackets], '[');
+    @memset(buf[prefix.len + brackets .. prefix.len + brackets * 2], ']');
+    @memcpy(buf[prefix.len + brackets * 2 ..], suffix);
+    return buf;
+}
+
+test "settings store allows depth at max_depth and leaves deeper files untouched" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/backups");
+
+    const at_limit = try nestedArrayJson(alloc, "{\"extra\":", json_depth.max_depth - 1, "}");
+    defer alloc.free(at_limit);
+    try writeStoreFixture(tmp.dir, "home/.fx/settings.json", at_limit);
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+
+    var store = try Store.initFromHome(alloc, home, .writable);
+    defer store.deinit(alloc);
+
+    {
+        var primary = try store.loadPrimary(alloc);
+        defer primary.deinit(alloc);
+        try std.testing.expect(primary == .valid);
+
+        var set_outcome = try store.applyUserPatch(alloc, .{ .fast_mode = true });
+        defer set_outcome.deinit(alloc);
+        try std.testing.expect(set_outcome == .committed);
+
+        var unset_outcome = try store.applyUserPatch(alloc, .{ .remove = "fast_mode" });
+        defer unset_outcome.deinit(alloc);
+        try std.testing.expect(unset_outcome == .committed);
+
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, at_limit, .{});
+        defer parsed.deinit();
+        const serialized = try serializeJson(alloc, parsed.value);
+        defer alloc.free(serialized);
+    }
+
+    for ([_]usize{ json_depth.max_depth, 256, 257, 300, 22_000 }) |brackets| {
+        const deep = try nestedArrayJson(alloc, "{\"theme\":", brackets, "}");
+        defer alloc.free(deep);
+        try writeStoreFixture(tmp.dir, "home/.fx/settings.json", deep);
+
+        var primary = try store.loadPrimary(alloc);
+        defer primary.deinit(alloc);
+        try std.testing.expect(primary == .valid);
+
+        try std.testing.expectError(error.InvalidSettingsFormat, store.applyUserPatch(alloc, .{ .fast_mode = true }));
+        try std.testing.expectError(error.InvalidSettingsFormat, store.applyUserPatch(alloc, .{ .remove = "theme" }));
+
+        const intact = try store.readPrimaryForTest(alloc);
+        defer alloc.free(intact);
+        try std.testing.expectEqualStrings(deep, intact);
+
+        if (brackets <= 300) {
+            var parsed = try std.json.parseFromSlice(std.json.Value, alloc, deep, .{});
+            defer parsed.deinit();
+            try std.testing.expectError(error.InvalidSettingsFormat, serializeJson(alloc, parsed.value));
+        }
+    }
+
+    try writeStoreFixture(tmp.dir, "home/.fx/settings.json", "{}\n");
+    const wrapped_limit = try nestedArrayJson(alloc, "", json_depth.max_depth, "");
+    defer alloc.free(wrapped_limit);
+    const wrapped_over = try nestedArrayJson(alloc, "", json_depth.max_depth + 1, "");
+    defer alloc.free(wrapped_over);
+    try std.testing.expectError(error.InvalidSettingsFormat, store.applyUserPatch(alloc, .{ .shortcut = .{
+        .key = "ctrl+2",
+        .action_json = wrapped_limit,
+        .check = acceptShortcuts,
+    } }));
+    try std.testing.expectError(error.InvalidSettingsFormat, store.applyUserPatch(alloc, .{ .shortcut = .{
+        .key = "ctrl+2",
+        .action_json = wrapped_over,
+        .check = acceptShortcuts,
+    } }));
+    const untouched = try store.readPrimaryForTest(alloc);
+    defer alloc.free(untouched);
+    try std.testing.expectEqualStrings("{}\n", untouched);
+
+    var backup_tmp = std.testing.tmpDir(.{});
+    defer backup_tmp.cleanup();
+    try backup_tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/backups");
+    const deep_backup = try nestedArrayJson(alloc, "{\"extra\":", json_depth.max_depth, "}");
+    defer alloc.free(deep_backup);
+    try writeStoreFixture(
+        backup_tmp.dir,
+        "home/.fx/backups/settings.json.backup.1-0000000000000001-00000000000000000000000000000000",
+        deep_backup,
+    );
+    const backup_home = try io_mod.dirRealpathAlloc(alloc, backup_tmp.dir, "home");
+    defer alloc.free(backup_home);
+    var backup_store = try Store.initFromHome(alloc, backup_home, .read_only);
+    defer backup_store.deinit(alloc);
+    try std.testing.expectEqual(@as(?[]u8, null), try backup_store.newestValidBackupPath(alloc));
 }

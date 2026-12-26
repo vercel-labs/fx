@@ -1,6 +1,7 @@
 const std = @import("std");
 const token_file = @import("../gateway_endpoint/gateway_endpoint.zig");
 const fmt_rt = @import("../shared/fmt_rt.zig");
+const json_depth = @import("../shared/json_depth.zig");
 const request_fragment = @import("request_fragment.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -411,7 +412,7 @@ pub const Registry = struct {
     /// A string longer than a URL may be, a request field's value included, is
     /// refused here.
     pub fn parse_json(alloc: Allocator, json: []const u8) ParseError!Registry {
-        if (json.len > max_json_bytes) return error.LimitExceeded;
+        if (json.len > max_json_bytes or json_depth.exceeds(json)) return error.LimitExceeded;
         var parsed = std.json.parseFromSlice(std.json.Value, alloc, json, .{
             .duplicate_field_behavior = .@"error",
             .max_value_len = max_url_bytes,
@@ -1243,6 +1244,8 @@ test "configured provider registry model count and raw input bounds" {
     registry = try Registry.parse_json(alloc, raw[0..max_json_bytes]);
     registry.deinit(alloc);
     try std.testing.expectError(error.LimitExceeded, Registry.parse_json(alloc, raw));
+    const deep = "{\"local\":" ++ text_utils.repeat("[", json_depth.max_depth) ++ text_utils.repeat("]", json_depth.max_depth) ++ "}";
+    try std.testing.expectError(error.LimitExceeded, Registry.parse_json(alloc, deep));
     registry = try Registry.parse_json(alloc, "{}");
     registry.deinit(alloc);
     registry.deinit(alloc);
@@ -1582,6 +1585,7 @@ fn fuzzDefinition(_: void, smith: *std.testing.Smith) anyerror!void {
 /// the path empty, and a refusal of settings that name a connection leaves a
 /// path that is one printable line (`config_runtime.configuredProviderMessage`).
 fn expectPathMatchesVerdict(alloc: Allocator, json: []const u8) !void {
+    if (json.len > max_json_bytes or json_depth.exceeds(json)) return;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, json, .{
         .duplicate_field_behavior = .@"error",
         .max_value_len = max_url_bytes,

@@ -1067,7 +1067,7 @@ fn unknownSetting(key: settings_keys.UnknownKey, file: []const u8) output_contra
 pub fn loadFailureReason(err: anyerror) []const u8 {
     return switch (err) {
         error.StreamTooLong => "is larger than 64 KiB",
-        error.SyntaxError, error.UnexpectedEndOfInput, error.InvalidNumber => "isn't valid JSON",
+        error.SyntaxError, error.UnexpectedEndOfInput, error.InvalidNumber, error.InvalidSettingsFormat => "isn't valid JSON",
         error.DurablePathUnsafe => "can't be read: " ++ unsafe_settings_path,
         error.AccessDenied, error.PermissionDenied => "can't be read: permission denied",
         error.NotDir => "can't be read: a folder in its path is a file",
@@ -1100,6 +1100,7 @@ const unsafe_settings_path = "fx keeps settings only in a regular file in a fold
 
 test "settings failures name the cause in words" {
     try std.testing.expectEqualStrings("can't be read: permission denied", loadFailureReason(error.AccessDenied));
+    try std.testing.expectEqualStrings("isn't valid JSON", loadFailureReason(error.InvalidSettingsFormat));
     try std.testing.expectEqualStrings("can't be read", loadFailureReason(error.Unexpected));
     try std.testing.expectEqualStrings("another fx is saving settings; try again", saveFailureReason(error.SettingsLockBusy));
     try std.testing.expect(std.mem.find(u8, saveFailureReason(error.DurablePathUnsafe), "symlink") != null);

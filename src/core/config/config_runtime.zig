@@ -7,6 +7,7 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const child_env = @import("../child_env/child_env.zig");
 const experiment_build = @import("experiment_build.zig");
 const io_mod = @import("../shared/io.zig");
+const json_depth = @import("../shared/json_depth.zig");
 const host_target = @import("../hosts/target.zig");
 const net_proxy = if (build_options.libfx) struct {} else @import("../shared/net_proxy.zig");
 const gateway_base_url = @import("../shared/gateway_base_url.zig");
@@ -2456,13 +2457,23 @@ pub fn applySettingOverrides(alloc: Allocator, settings: *Settings, overrides: [
     _ = try applyEnvSettingOverrides(alloc, settings);
 }
 
+fn parseJsonValue(
+    alloc: Allocator,
+    text: []const u8,
+    options: std.json.ParseOptions,
+) !std.json.Parsed(std.json.Value) {
+    if (json_depth.exceeds(text)) return error.InvalidSettingsFormat;
+    return std.json.parseFromSlice(std.json.Value, alloc, text, options);
+}
+
 /// Reads and parses one settings file for inspection, such as `fx doctor`'s
-/// unknown-key check, with the same size limit as loading. Null when the file
-/// is absent. Caller deinits the result, which owns all of its strings.
+/// unknown-key check, with the same size and nesting limits as loading. Null
+/// when the file is absent. Caller deinits the result, which owns all of its
+/// strings.
 pub fn readSettingsFileJson(alloc: Allocator, path: []const u8) !?std.json.Parsed(std.json.Value) {
     const bytes = try readOptionalFile(alloc, path) orelse return null;
     defer alloc.free(bytes);
-    return try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{ .allocate = .alloc_always });
+    return try parseJsonValue(alloc, bytes, .{ .allocate = .alloc_always });
 }
 
 fn parseSettingsJson(alloc: Allocator, json_text: []const u8) !Settings {
@@ -2496,6 +2507,7 @@ fn parseStartupStatusSettingsJson(
     target_workspace: ?[]const u8,
     layer: SettingsLayer,
 ) !StartupStatusSettings {
+    if (json_depth.exceeds(json_text)) return error.InvalidSettingsFormat;
     var scanner = std.json.Scanner.initCompleteInput(alloc, json_text);
     defer scanner.deinit();
 
@@ -7457,6 +7469,74 @@ test "stable refuses enabled profile hooks but dev can run them" {
         defer parsed.deinit();
         try std.testing.expect(detectUnsupportedIsolation(parsed.value, "/w", false).any());
         try std.testing.expect(!detectUnsupportedIsolation(parsed.value, "/other", false).any());
+    }
+}
+
+fn nestedArrayJson(alloc: Allocator, prefix: []const u8, brackets: usize, suffix: []const u8) ![]u8 {
+    const buf = try alloc.alloc(u8, prefix.len + brackets * 2 + suffix.len);
+    @memcpy(buf[0..prefix.len], prefix);
+    @memset(buf[prefix.len .. prefix.len + brackets], '[');
+    @memset(buf[prefix.len + brackets .. prefix.len + brackets * 2], ']');
+    @memcpy(buf[prefix.len + brackets * 2 ..], suffix);
+    return buf;
+}
+
+test "settings loaders allow depth at max_depth and reject deeper nesting cleanly" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+
+    const at_limit_user = try nestedArrayJson(alloc, "{\"fast_mode\":true,\"extra\":", json_depth.max_depth - 1, "}");
+    defer alloc.free(at_limit_user);
+    const at_limit_project = try nestedArrayJson(alloc, "{\"extra\":", json_depth.max_depth - 1, "}");
+    defer alloc.free(at_limit_project);
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", at_limit_user);
+    try writeFixtureFile(tmp.dir, "workspace/.fx.json", at_limit_project);
+
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const fx_home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx");
+    defer alloc.free(fx_home);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+    const user_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx/settings.json");
+    defer alloc.free(user_path);
+    const project_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace/.fx.json");
+    defer alloc.free(project_path);
+
+    {
+        var inspected = (try readSettingsFileJson(alloc, user_path)) orelse return error.TestUnexpectedResult;
+        defer inspected.deinit();
+        var parsed = try parseSettingsJson(alloc, at_limit_user);
+        defer parsed.deinit(alloc);
+        var profile = try loadProfileSettingsFromFxHome(alloc, fx_home, workspace_root);
+        defer profile.deinit(alloc);
+        var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+        defer detailed.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 0), detailed.diagnostics.len);
+        try std.testing.expectEqual(@as(?bool, true), detailed.settings.fast_mode);
+    }
+
+    for ([_]usize{ json_depth.max_depth, 256, 257, 300 }) |brackets| {
+        const deep_project = try nestedArrayJson(alloc, "{\"context\":", brackets, "}");
+        defer alloc.free(deep_project);
+        try writeFixtureFile(tmp.dir, "workspace/.fx.json", deep_project);
+        try std.testing.expectError(error.InvalidSettingsFormat, readSettingsFileJson(alloc, project_path));
+    }
+
+    try writeFixtureFile(tmp.dir, "workspace/.fx.json", "{}");
+    for ([_]usize{ json_depth.max_depth, 256, 257, 300 }) |brackets| {
+        const deep_user = try nestedArrayJson(alloc, "{\"fast_mode\":true,\"hooks\":", brackets, "}");
+        defer alloc.free(deep_user);
+        try writeFixtureFile(tmp.dir, "home/.fx/settings.json", deep_user);
+        try std.testing.expectError(error.InvalidSettingsFormat, readSettingsFileJson(alloc, user_path));
+
+        var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+        defer detailed.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 0), detailed.diagnostics.len);
+        try std.testing.expectEqual(@as(?bool, true), detailed.settings.fast_mode);
     }
 }
 
