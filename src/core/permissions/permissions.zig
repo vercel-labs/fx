@@ -1081,7 +1081,7 @@ fn fileTargetRuleDecision(
         workspaceRelativePermissionPath(workspace_root, target_path)
     else
         target_path;
-    return evaluatePathRuleset(rules.rules, permissionNameForTool(tool_name), tool_name, pattern) orelse .none;
+    return evaluatePathRulesetSet(rules, permissionNameForTool(tool_name), tool_name, pattern) orelse .none;
 }
 
 fn workspaceRelativePermissionPath(workspace_root: []const u8, target_path: []const u8) []const u8 {
@@ -1923,13 +1923,13 @@ pub fn ruleDecisionFor(alloc: std.mem.Allocator, rules: types.PermissionRuleSet,
 
     // Vision names its image paths with target kind `.none`, so it is named here.
     if (isPathBasedTool(target_kind) or std.mem.eql(u8, permission, "vision")) {
-        return evaluatePathRuleset(rules.rules, permission, tool_name, pattern) orelse .none;
+        return evaluatePathRulesetSet(rules, permission, tool_name, pattern) orelse .none;
     }
-    return evaluateRulesetForTool(rules.rules, permission, tool_name, pattern) orelse .none;
+    return evaluateRulesetForToolSet(rules, permission, tool_name, pattern) orelse .none;
 }
 
 pub fn ruleDecisionForPermissionPattern(rules: types.PermissionRuleSet, permission: []const u8, pattern: []const u8, fallback: RuleDecision) RuleDecision {
-    return evaluateRuleset(rules.rules, permission, pattern) orelse fallback;
+    return evaluateRulesetForToolSet(rules, permission, null, pattern) orelse fallback;
 }
 
 /// The permission rules every MCP path uses for an agent running in `mode`: none in full access, the
@@ -1960,10 +1960,18 @@ pub const McpNames = struct {
 /// `mcp_select_tool`, whose target is the tool; null for a call, which the
 /// rules name by the tool itself. A deny or ask applies when it matches
 /// either name. An allow applies only as `mcpAllowStands` says; otherwise
-/// it asks. The last rule that applies decides, as for every other tool.
+/// it asks. The last matching rule wins within a layer; own and trailing
+/// inherited layers are evaluated separately and combined as the stricter decision.
 pub fn mcpRuleDecision(rules: types.PermissionRuleSet, select: ?[]const u8, names: McpNames) RuleDecision {
+    const split = rules.inheritedStart();
+    const own = mcpRuleDecisionSlice(rules.rules[0..split], select, names);
+    if (split == rules.rules.len) return own;
+    return stricterRuleDecision(own, mcpRuleDecisionSlice(rules.rules[split..], select, names)).?;
+}
+
+fn mcpRuleDecisionSlice(rules: []const types.PermissionRule, select: ?[]const u8, names: McpNames) RuleDecision {
     var decided: RuleDecision = .none;
-    for (rules.rules) |rule| {
+    for (rules) |rule| {
         const on_alias = mcpRuleMatches(rule, select, names.alias);
         const on_permission = mcpRuleMatches(rule, select, names.permission);
         if (!on_alias and !on_permission and !mcpRuleNamesOlderAlias(rule, select, names)) continue;
@@ -2013,15 +2021,21 @@ fn mcpRuleNamesOlderAlias(rule: types.PermissionRule, select: ?[]const u8, names
 
 /// Whether the rules take an MCP tool away: the last rule that names it by
 /// either name for every target denies, and no later rule that names it
-/// allows or asks, in the order `mcpRuleDecision` reads them.
+/// allows or asks, in the order `mcpRuleDecision` reads them. Returns true if
+/// either the own layer or the trailing inherited layer hides the tool.
 pub fn mcpRulesHide(rules: types.PermissionRuleSet, names: McpNames) bool {
+    const split = rules.inheritedStart();
+    return mcpRulesHideSlice(rules.rules[0..split], names) or mcpRulesHideSlice(rules.rules[split..], names);
+}
+
+fn mcpRulesHideSlice(rules: []const types.PermissionRule, names: McpNames) bool {
     var last_global_deny: ?usize = null;
-    for (rules.rules, 0..) |rule, index| {
+    for (rules, 0..) |rule, index| {
         if (!mcpRuleNamesTool(rule, names) or !isGlobalTargetPattern(rule.pattern)) continue;
         last_global_deny = if (rule.action == .deny) index else null;
     }
     const deny_index = last_global_deny orelse return false;
-    for (rules.rules[deny_index + 1 ..]) |rule| {
+    for (rules[deny_index + 1 ..]) |rule| {
         if (mcpRuleNamesTool(rule, names) and rule.action != .deny) return false;
     }
     return true;
@@ -2128,8 +2142,14 @@ pub fn rulesHideTool(rules: types.PermissionRuleSet, tool_name: []const u8) bool
 }
 
 fn rulesDenyAllTargetsForPermissionAndTool(rules: types.PermissionRuleSet, permission: []const u8, tool_name: ?[]const u8) bool {
+    const split = rules.inheritedStart();
+    return rulesDenyAllTargetsSlice(rules.rules[0..split], permission, tool_name) or
+        rulesDenyAllTargetsSlice(rules.rules[split..], permission, tool_name);
+}
+
+fn rulesDenyAllTargetsSlice(rules: []const types.PermissionRule, permission: []const u8, tool_name: ?[]const u8) bool {
     var last_global_deny_index: ?usize = null;
-    for (rules.rules, 0..) |rule, index| {
+    for (rules, 0..) |rule, index| {
         if (!ruleMatchesPermission(rule.permission, permission, tool_name)) continue;
         if (!isGlobalTargetPattern(rule.pattern)) continue;
         last_global_deny_index = switch (rule.action) {
@@ -2139,12 +2159,12 @@ fn rulesDenyAllTargetsForPermissionAndTool(rules: types.PermissionRuleSet, permi
     }
 
     const deny_index = last_global_deny_index orelse return false;
-    for (rules.rules[deny_index + 1 ..]) |rule| {
+    for (rules[deny_index + 1 ..]) |rule| {
         if (!ruleMatchesPermission(rule.permission, permission, tool_name)) continue;
         switch (rule.action) {
             .deny => {},
             .allow, .ask => {
-                const decision = evaluateRulesetForTool(rules.rules, permission, tool_name, rule.pattern) orelse .none;
+                const decision = evaluateRulesetForTool(rules, permission, tool_name, rule.pattern) orelse .none;
                 if (decision == .allow or decision == .ask) return false;
             },
         }
@@ -2632,8 +2652,18 @@ fn directoryTreePattern(alloc: std.mem.Allocator, dir_path: []const u8) ![]u8 {
     return alloc.print("{s}/**", .{dir_path});
 }
 
-fn evaluateRuleset(rules: []const types.PermissionRule, permission: []const u8, pattern: []const u8) ?RuleDecision {
-    return evaluateRulesetForTool(rules, permission, null, pattern);
+fn evaluateRulesetForToolSet(rules: types.PermissionRuleSet, permission: []const u8, tool_name: ?[]const u8, pattern: []const u8) ?RuleDecision {
+    const split = rules.inheritedStart();
+    const own = evaluateRulesetForTool(rules.rules[0..split], permission, tool_name, pattern);
+    if (split == rules.rules.len) return own;
+    return stricterRuleDecision(own, evaluateRulesetForTool(rules.rules[split..], permission, tool_name, pattern));
+}
+
+fn evaluatePathRulesetSet(rules: types.PermissionRuleSet, permission: []const u8, tool_name: ?[]const u8, path: []const u8) ?RuleDecision {
+    const split = rules.inheritedStart();
+    const own = evaluatePathRuleset(rules.rules[0..split], permission, tool_name, path);
+    if (split == rules.rules.len) return own;
+    return stricterRuleDecision(own, evaluatePathRuleset(rules.rules[split..], permission, tool_name, path));
 }
 
 fn evaluateRulesetForTool(rules: []const types.PermissionRule, permission: []const u8, tool_name: ?[]const u8, pattern: []const u8) ?RuleDecision {
@@ -3800,6 +3830,83 @@ test "mcpRules gives no rules in full access and the host's rules in every other
     }
     // Full access sees no denial of a tool the rules name.
     try std.testing.expect(!rulesDenyAllTargetsForPermission(mcpRules(.yolo, rules), "mcp_fixture_echo"));
+}
+
+test "InstructionReadRules enforces deny, ask, tool-hide, folded paths, and full-access exemption" {
+    var rules_buf = [_]types.PermissionRule{
+        pathRule("read", ".env", .deny),
+        pathRule("read", "private/**", .ask),
+        pathRule("read", "/tmp/ext/**", .deny),
+    };
+    const auto_rules: InstructionReadRules = .{ .mode = .auto, .rules = .{ .rules = &rules_buf }, .workspace_root = "/tmp/ws" };
+    try std.testing.expect(!auto_rules.allowsPath("/tmp/ws/.env"));
+    try std.testing.expect(!auto_rules.allowsPath("/tmp/ws/.ENV"));
+    try std.testing.expect(!auto_rules.allowsPath("/tmp/ws/private/note.md"));
+    try std.testing.expect(!auto_rules.allowsPath("/tmp/ext/key.txt"));
+    try std.testing.expect(auto_rules.allowsPath("/tmp/ws/CLAUDE.md"));
+    try std.testing.expect(auto_rules.allowsPath("/tmp/other/guide.md"));
+
+    const yolo_rules: InstructionReadRules = .{ .mode = .yolo, .rules = .{ .rules = &rules_buf }, .workspace_root = "/tmp/ws" };
+    try std.testing.expect(yolo_rules.allowsPath("/tmp/ws/.env"));
+
+    var hide_buf = [_]types.PermissionRule{pathRule("read_file", "*", .deny)};
+    const hidden: InstructionReadRules = .{ .mode = .ask, .rules = .{ .rules = &hide_buf }, .workspace_root = "/tmp/ws" };
+    try std.testing.expect(!hidden.allowsPath("/tmp/ws/AGENTS.md"));
+}
+
+const instruction_read_rules_fuzz_buffer_bytes: usize = 512;
+
+fn driveInstructionReadRulesFuzz(input: []const u8) !void {
+    if (input.len < 2) return;
+    const mode: PermissionMode = switch (input[0] % 3) {
+        0 => .ask,
+        1 => .auto,
+        else => .yolo,
+    };
+    const action: types.PermissionAction = switch (input[1] % 3) {
+        0 => .allow,
+        1 => .ask,
+        else => .deny,
+    };
+    const rest = input[2..];
+    const split = std.mem.findScalar(u8, rest, 0) orelse rest.len / 2;
+    const pattern = rest[0..split];
+    const path = if (split < rest.len) rest[split + 1 ..] else "";
+    if (path.len == 0 or !std.Io.Dir.path.isAbsolute(path)) return;
+    var rule_buf = [_]types.PermissionRule{.{
+        .permission = @constCast("read"),
+        .pattern = @constCast(pattern),
+        .action = action,
+    }};
+    const rules: InstructionReadRules = .{
+        .mode = mode,
+        .rules = .{ .rules = &rule_buf },
+        .workspace_root = "/tmp/ws",
+    };
+    const allowed = rules.allowsPath(path);
+    if (mode == .yolo) try std.testing.expect(allowed);
+}
+
+fn fuzzInstructionReadRules(_: void, smith: *std.testing.Smith) anyerror!void {
+    var buffer: [instruction_read_rules_fuzz_buffer_bytes]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    try driveInstructionReadRulesFuzz(buffer[0..len]);
+}
+
+test "instruction_read_rules: InstructionReadRules evaluates fuzzed patterns and paths safely" {
+    try std.testing.fuzz({}, fuzzInstructionReadRules, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "\x01\x02.env\x00/tmp/ws/.env",
+            "\x01\x02.env\x00/tmp/ws/.ENV",
+            "\x00\x01**\x00/tmp/ws/AGENTS.md",
+            "\x02\x02*\x00/tmp/ws/.env",
+        }) ++ @import("fuzz_corpus").instruction_read_rules.*),
+    });
+}
+
+test "instruction_read_rules: every saved input starts with its length" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").instruction_read_rules, instruction_read_rules_fuzz_buffer_bytes);
 }
 
 test "ruleDecisionForPermissionPattern matches direct inputs and fallback" {
@@ -5094,79 +5201,34 @@ test "a non-bash approval made again after a shell refresh adds no second row" {
     try std.testing.expect(sessionGrantAllowed(grants.items, "edit_file", "/tmp/workspace/a.zig"));
 }
 
-test "InstructionReadRules enforces deny, ask, tool-hide, folded paths, and full-access exemption" {
-    var rules_buf = [_]types.PermissionRule{
-        pathRule("read", ".env", .deny),
-        pathRule("read", "private/**", .ask),
-        pathRule("read", "/tmp/ext/**", .deny),
-    };
-    const auto_rules: InstructionReadRules = .{ .mode = .auto, .rules = .{ .rules = &rules_buf }, .workspace_root = "/tmp/ws" };
-    try std.testing.expect(!auto_rules.allowsPath("/tmp/ws/.env"));
-    try std.testing.expect(!auto_rules.allowsPath("/tmp/ws/.ENV"));
-    try std.testing.expect(!auto_rules.allowsPath("/tmp/ws/private/note.md"));
-    try std.testing.expect(!auto_rules.allowsPath("/tmp/ext/key.txt"));
-    try std.testing.expect(auto_rules.allowsPath("/tmp/ws/CLAUDE.md"));
-    try std.testing.expect(auto_rules.allowsPath("/tmp/other/guide.md"));
+test "inherited rules combine as stricter across path, web_fetch, MCP, and hidden tool checks" {
+    const alloc = std.testing.allocator;
+    const mk = struct {
+        fn r(perm: []const u8, pat: []const u8, act: types.PermissionAction, inherited: bool) types.PermissionRule {
+            return .{ .permission = @constCast(perm), .pattern = @constCast(pat), .action = act, .inherited = inherited };
+        }
+    }.r;
+    try std.testing.expectEqual(@sizeOf([]types.PermissionRule), @sizeOf(types.PermissionRuleSet));
+    try std.testing.expectEqual(2 * @sizeOf([]u8) + @alignOf([]u8), @sizeOf(types.PermissionRule));
 
-    const yolo_rules: InstructionReadRules = .{ .mode = .yolo, .rules = .{ .rules = &rules_buf }, .workspace_root = "/tmp/ws" };
-    try std.testing.expect(yolo_rules.allowsPath("/tmp/ws/.env"));
+    var path_rules = [_]types.PermissionRule{ mk("edit", "*", .allow, false), mk("edit", ".env", .deny, true) };
+    const ps: types.PermissionRuleSet = .{ .rules = &path_rules };
+    try std.testing.expectEqual(RuleDecision.deny, fileTargetRuleDecision(ps, "/tmp/ws", "write_file", "/tmp/ws/.env"));
+    try std.testing.expectEqual(RuleDecision.allow, fileTargetRuleDecision(ps, "/tmp/ws", "write_file", "/tmp/ws/a.txt"));
+    try std.testing.expectEqual(RuleDecision.deny, try ruleDecisionFor(alloc, ps, "/tmp/ws", "edit_file", "/tmp/ws/.env", .path_existing));
 
-    var hide_buf = [_]types.PermissionRule{pathRule("read_file", "*", .deny)};
-    const hidden: InstructionReadRules = .{ .mode = .ask, .rules = .{ .rules = &hide_buf }, .workspace_root = "/tmp/ws" };
-    try std.testing.expect(!hidden.allowsPath("/tmp/ws/AGENTS.md"));
-}
+    var ask_vs_deny = [_]types.PermissionRule{ mk("edit", "*", .deny, false), mk("*", "*", .ask, true) };
+    const ad: types.PermissionRuleSet = .{ .rules = &ask_vs_deny };
+    try std.testing.expectEqual(RuleDecision.deny, fileTargetRuleDecision(ad, "/tmp/ws", "write_file", "/tmp/ws/a.txt"));
+    try std.testing.expect(rulesHideTool(ad, "edit_file"));
 
-const instruction_read_rules_fuzz_buffer_bytes: usize = 512;
+    var wf_rules = [_]types.PermissionRule{ mk("web_fetch", "domain:a.example", .allow, false), mk("web_fetch", "domain:a.example", .deny, true) };
+    const wf: types.PermissionRuleSet = .{ .rules = &wf_rules };
+    try std.testing.expectEqual(RuleDecision.deny, try ruleDecisionFor(alloc, wf, "/tmp/ws", "web_fetch", "domain:a.example", .none));
 
-fn driveInstructionReadRulesFuzz(input: []const u8) !void {
-    if (input.len < 2) return;
-    const mode: PermissionMode = switch (input[0] % 3) {
-        0 => .ask,
-        1 => .auto,
-        else => .yolo,
-    };
-    const action: types.PermissionAction = switch (input[1] % 3) {
-        0 => .allow,
-        1 => .ask,
-        else => .deny,
-    };
-    const rest = input[2..];
-    const split = std.mem.findScalar(u8, rest, 0) orelse rest.len / 2;
-    const pattern = rest[0..split];
-    const path = if (split < rest.len) rest[split + 1 ..] else "";
-    if (path.len == 0 or !std.Io.Dir.path.isAbsolute(path)) return;
-    var rule_buf = [_]types.PermissionRule{.{
-        .permission = @constCast("read"),
-        .pattern = @constCast(pattern),
-        .action = action,
-    }};
-    const rules: InstructionReadRules = .{
-        .mode = mode,
-        .rules = .{ .rules = &rule_buf },
-        .workspace_root = "/tmp/ws",
-    };
-    const allowed = rules.allowsPath(path);
-    if (mode == .yolo) try std.testing.expect(allowed);
-}
-
-fn fuzzInstructionReadRules(_: void, smith: *std.testing.Smith) anyerror!void {
-    var buffer: [instruction_read_rules_fuzz_buffer_bytes]u8 = undefined;
-    const len: usize = @intCast(smith.slice(&buffer));
-    try driveInstructionReadRulesFuzz(buffer[0..len]);
-}
-
-test "instruction_read_rules: InstructionReadRules evaluates fuzzed patterns and paths safely" {
-    try std.testing.fuzz({}, fuzzInstructionReadRules, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            "",
-            "\x01\x02.env\x00/tmp/ws/.env",
-            "\x01\x02.env\x00/tmp/ws/.ENV",
-            "\x00\x01**\x00/tmp/ws/AGENTS.md",
-            "\x02\x02*\x00/tmp/ws/.env",
-        }) ++ @import("fuzz_corpus").instruction_read_rules.*),
-    });
-}
-
-test "instruction_read_rules: every saved input starts with its length" {
-    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").instruction_read_rules, instruction_read_rules_fuzz_buffer_bytes);
+    var mcp_rules = [_]types.PermissionRule{ mk("mcp_files_read", "*", .allow, false), mk("mcp_files_read", "*", .deny, true) };
+    const ms: types.PermissionRuleSet = .{ .rules = &mcp_rules };
+    const names: McpNames = .{ .alias = "mcp_files_read", .permission = "mcp_files_read" };
+    try std.testing.expectEqual(RuleDecision.deny, mcpRuleDecision(ms, null, names));
+    try std.testing.expect(mcpRulesHide(ms, names));
 }
