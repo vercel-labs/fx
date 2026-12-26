@@ -786,7 +786,7 @@ fn hostGeneration(
     mcp_view: ?*const mcp_access.View,
 ) u64 {
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    hash.update("fx.subagent.host-authority.v5\x00");
+    hash.update("fx.subagent.host-authority.v6\x00");
     hashU64(&hash, tools.len);
     for (tools) |tool| hashString(&hash, tool);
     hashU64(&hash, integrations.len);
@@ -796,6 +796,7 @@ fn hostGeneration(
         hashString(&hash, rule.permission);
         hashString(&hash, rule.pattern);
         hashString(&hash, @tagName(rule.action));
+        hashU64(&hash, @intFromBool(rule.inherited));
     }
     hashU64(&hash, grants.len);
     for (grants) |grant| {
@@ -2593,6 +2594,17 @@ test "hostGeneration hashes every authority input, frames slices, and includes p
     var diff_rule_act = base_rules;
     diff_rule_act[0].action = .deny;
     try std.testing.expect(base_gen != hostGeneration(&base_tools, &base_integrations, .{ .rules = &diff_rule_act }, &base_grants, base_state, &base_view));
+    var diff_rule_inherited = base_rules;
+    diff_rule_inherited[0].inherited = true;
+    try std.testing.expect(base_gen != hostGeneration(&base_tools, &base_integrations, .{ .rules = &diff_rule_inherited }, &base_grants, base_state, &base_view));
+    var flat_pair = [_]types.PermissionRule{
+        .{ .permission = @constCast("edit"), .pattern = @constCast(".env"), .action = .deny },
+        .{ .permission = @constCast("edit"), .pattern = @constCast("*"), .action = .ask },
+    };
+    var split_pair = flat_pair;
+    split_pair[1].inherited = true;
+    try std.testing.expect(hostGeneration(&base_tools, &base_integrations, .{ .rules = &flat_pair }, &base_grants, base_state, &base_view) !=
+        hostGeneration(&base_tools, &base_integrations, .{ .rules = &split_pair }, &base_grants, base_state, &base_view));
 
     var diff_grant_tool = base_grants;
     diff_grant_tool[0].tool_name = @constCast("read_file");

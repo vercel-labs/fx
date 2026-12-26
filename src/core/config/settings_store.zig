@@ -2311,8 +2311,11 @@ fn applyPermissionPatch(
                 break :category_blk permission.object.getPtr(add.category).?;
             };
             const action = @tagName(add.action);
-            if (canonicalPermissionKey(&category.object, add.pattern, false)) |existing_key| {
-                const existing = category.object.get(existing_key).?;
+            const existing_val = if (add.action == .allow) blk_ex: {
+                const existing_key = canonicalPermissionKey(&category.object, add.pattern, false) orelse break :blk_ex null;
+                break :blk_ex category.object.get(existing_key);
+            } else category.object.get(add.pattern);
+            if (existing_val) |existing| {
                 if (existing == .string and std.ascii.eqlIgnoreCase(existing.string, action)) break :blk .{};
             }
             try category.object.put(arena, try arena.dupe(u8, add.pattern), .{ .string = action });
@@ -5712,7 +5715,10 @@ test "fixed-seed permission patch sequences keep deny and ask rules and drop emp
             const pat = raw_pats[rng.uintLessThan(usize, raw_pats.len)];
             const op = rng.uintLessThan(u8, 3);
             const applied: ?PatchApplication = switch (op) {
-                0 => applyPermissionPatch(a, &ws, .{ .add = .{ .category = cat, .pattern = pat, .action = .allow } }) catch null,
+                0 => applyPermissionPatch(a, &ws, .{ .add = .{ .category = cat, .pattern = pat, .action = .allow } }) catch |err| switch (err) {
+                    error.PermissionRuleNotAllow => null,
+                    else => return err,
+                },
                 1 => try applyPermissionPatch(a, &ws, .{ .remove = .{ .category = cat, .pattern = pat } }),
                 else => try applyPermissionPatch(a, &ws, .{ .reset = .all }),
             };

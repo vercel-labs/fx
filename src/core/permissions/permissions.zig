@@ -1932,7 +1932,8 @@ pub const McpNames = struct {
 /// `mcp_select_tool`, whose target is the tool; null for a call, which the
 /// rules name by the tool itself. A deny or ask applies when it matches
 /// either name. An allow applies only as `mcpAllowStands` says; otherwise
-/// it asks. The last rule that applies decides, as for every other tool.
+/// it asks. The last matching rule wins within a layer; own and trailing
+/// inherited layers are evaluated separately and combined as the stricter decision.
 pub fn mcpRuleDecision(rules: types.PermissionRuleSet, select: ?[]const u8, names: McpNames) RuleDecision {
     const split = rules.inheritedStart();
     const own = mcpRuleDecisionSlice(rules.rules[0..split], select, names);
@@ -1992,7 +1993,8 @@ fn mcpRuleNamesOlderAlias(rule: types.PermissionRule, select: ?[]const u8, names
 
 /// Whether the rules take an MCP tool away: the last rule that names it by
 /// either name for every target denies, and no later rule that names it
-/// allows or asks, in the order `mcpRuleDecision` reads them.
+/// allows or asks, in the order `mcpRuleDecision` reads them. Returns true if
+/// either the own layer or the trailing inherited layer hides the tool.
 pub fn mcpRulesHide(rules: types.PermissionRuleSet, names: McpNames) bool {
     const split = rules.inheritedStart();
     return mcpRulesHideSlice(rules.rules[0..split], names) or mcpRulesHideSlice(rules.rules[split..], names);
@@ -5102,6 +5104,7 @@ test "inherited rules combine as stricter across path, web_fetch, MCP, and hidde
         }
     }.r;
     try std.testing.expectEqual(@sizeOf([]types.PermissionRule), @sizeOf(types.PermissionRuleSet));
+    try std.testing.expectEqual(2 * @sizeOf([]u8) + @alignOf([]u8), @sizeOf(types.PermissionRule));
 
     var path_rules = [_]types.PermissionRule{ mk("edit", "*", .allow, false), mk("edit", ".env", .deny, true) };
     const ps: types.PermissionRuleSet = .{ .rules = &path_rules };

@@ -3319,6 +3319,8 @@ fn hasAllowRule(rules: []const types.PermissionRule) bool {
 /// Replaces `target`'s allow rules with `incoming`, while keeping `target`'s
 /// `deny` and `ask` rules in the trailing inherited segment.
 fn mergePermissionRules(target: *types.PermissionRuleSet, incoming: *types.PermissionRuleSet, alloc: Allocator) Allocator.Error!void {
+    std.debug.assert(target.inheritedStart() == target.rules.len);
+    std.debug.assert(incoming.inheritedStart() == incoming.rules.len);
     var kept: usize = 0;
     for (target.rules) |rule| if (rule.action != .allow) {
         kept += 1;
@@ -3341,7 +3343,7 @@ fn mergePermissionRules(target: *types.PermissionRuleSet, incoming: *types.Permi
             alloc.free(rule.pattern);
         }
     }
-    if (target.rules.len > 0) alloc.free(target.rules);
+    alloc.free(target.rules);
     if (incoming.rules.len > 0) alloc.free(incoming.rules);
     target.* = .{ .rules = merged };
     incoming.* = .{};
@@ -7874,9 +7876,13 @@ test "workspace permission rules retain global deny and ask rules" {
         var merged = try loadMergedSettingsFor(alloc, home_root, workspace_root, .resolve);
         defer merged.deinit(alloc);
         try std.testing.expectEqual(@as(usize, 3), merged.permission_rules.rules.len);
+        try std.testing.expectEqual(@as(usize, 1), merged.permission_rules.inheritedStart());
         try expectPermissionRule(merged.permission_rules.rules[0], "bash", "git *", .allow);
+        try std.testing.expect(!merged.permission_rules.rules[0].inherited);
         try expectPermissionRule(merged.permission_rules.rules[1], "bash", "rm *", .deny);
+        try std.testing.expect(merged.permission_rules.rules[1].inherited);
         try expectPermissionRule(merged.permission_rules.rules[2], "bash", "curl *", .ask);
+        try std.testing.expect(merged.permission_rules.rules[2].inherited);
 
         var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
         defer detailed.deinit(alloc);
@@ -7939,6 +7945,7 @@ test "fixed-seed permission merge preserves global deny and ask rules across ran
             const perm = try alloc.dupe(u8, tools[rng.uintLessThan(usize, tools.len)]);
             errdefer alloc.free(perm);
             const pat = try alloc.dupe(u8, patterns[rng.uintLessThan(usize, patterns.len)]);
+            errdefer alloc.free(pat);
             try global_rules.append(alloc, .{ .permission = perm, .pattern = pat, .action = act });
         }
         const w_len = rng.uintLessThan(usize, 6);
@@ -7949,6 +7956,7 @@ test "fixed-seed permission merge preserves global deny and ask rules across ran
             const perm = try alloc.dupe(u8, tools[rng.uintLessThan(usize, tools.len)]);
             errdefer alloc.free(perm);
             const pat = try alloc.dupe(u8, patterns[rng.uintLessThan(usize, patterns.len)]);
+            errdefer alloc.free(pat);
             try local_rules.append(alloc, .{ .permission = perm, .pattern = pat, .action = act });
         }
         var target: Settings = .{ .has_permission_rules = true, .permission_rules = .{ .rules = try global_rules.toOwnedSlice(alloc) } };
@@ -7960,6 +7968,10 @@ test "fixed-seed permission merge preserves global deny and ask rules across ran
 
         try mergeSettings(&target, &incoming, alloc);
         try std.testing.expectEqual(w_len + expected_non_allow, target.permission_rules.rules.len);
+        try std.testing.expectEqual(w_len, target.permission_rules.inheritedStart());
+        for (target.permission_rules.rules, 0..) |r, idx| {
+            try std.testing.expectEqual(idx >= w_len, r.inherited);
+        }
         var seen_allows: usize = 0;
         for (target.permission_rules.rules) |r| {
             if (r.action == .allow) seen_allows += 1;
@@ -7985,6 +7997,11 @@ fn fuzzPermissionMergeRules(_: void, smith: *std.testing.Smith) !void {
     defer loaded.deinit(alloc);
     if (loaded != .ok) return;
     const snap = loaded.ok;
+    const split = snap.effective.inheritedStart();
+    for (snap.effective.rules, 0..) |eff, idx| {
+        try std.testing.expectEqual(idx >= split, eff.inherited);
+        if (eff.inherited) try std.testing.expect(eff.action != .allow);
+    }
     for (snap.sources.user.rules) |rule| {
         if (rule.action == .allow) continue;
         var found = false;
