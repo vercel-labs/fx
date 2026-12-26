@@ -1302,8 +1302,9 @@ pub fn repairPersistedToolArguments(
         const integrity = call.argument_integrity;
         if (integrity == .non_object_json) {
             // Repair replay input without changing what the stored result says happened.
-            if (call.provider_result != null or result.provider_native) {
+            if (call.provenance == .provider_executed or call.provider_result != null or result.provider_native) {
                 call.provenance = .provider_executed;
+                call.provenance_known = true;
                 call.argument_integrity = .valid;
                 continue;
             }
@@ -1340,8 +1341,9 @@ pub fn repairPersistedInterruptedToolArguments(
     if (call.argument_integrity == .valid) return;
     const integrity = call.argument_integrity;
     if (integrity == .non_object_json) {
-        if (call.provider_result != null) {
+        if (call.provenance == .provider_executed or call.provider_result != null) {
             call.provenance = .provider_executed;
+            call.provenance_known = true;
             call.argument_integrity = .valid;
             return;
         }

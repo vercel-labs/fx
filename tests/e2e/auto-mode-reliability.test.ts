@@ -17,7 +17,7 @@ import { join } from "node:path";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
 import { spawnFx } from "./fx-spawn";
 import { readPermissionsPanel } from "./info-panel";
-import { logLines, rootSessionIds, savedSession } from "./saved-sessions";
+import { endedLogLines, logLines, rebuildLog, rootSessionIds, savedSession } from "./saved-sessions";
 import { runTrace } from "./trace-report";
 import { parseToolResultJson } from "./tool-result-json";
 import {
@@ -4420,5 +4420,696 @@ describe("provider-executed question results stay untrusted", () => {
       expect(sawReviewedAsk).toBeGreaterThanOrEqual(4);
     },
     TIMEOUT * 4,
+  );
+
+  type SavedCallSpec = {
+    id: string;
+    name: string;
+    argumentsJson: string;
+    output: string;
+    providerResult?: string | null;
+    providerNative?: boolean;
+    provenance?: unknown;
+    includeProvenance?: boolean;
+  };
+
+  function writeLegacyEventLogV1(
+    root: IsolatedRoot,
+    id: string,
+    call: SavedCallSpec,
+    opts: {
+      assistantText?: string;
+      model?: string;
+    } = {},
+  ): void {
+    const assistantText = opts.assistantText ?? "done";
+    const model = opts.model ?? MODEL;
+    const source = join(root.home, ".fx", "sessions", id);
+    mkdirSync(join(source, "tool-results"), { recursive: true, mode: 0o700 });
+    const handle = `result-${call.id}.txt`;
+    writeFileSync(join(source, "tool-results", handle), call.output, {
+      mode: 0o600,
+    });
+    const generation = "01".repeat(16);
+    const authority = "03".repeat(16);
+    const preferences = {
+      connection_id: "vercel",
+      model_id: model,
+      effort: "auto",
+      fast_mode: false,
+    };
+    const toolCall: Record<string, unknown> = {
+      id: call.id,
+      name: call.name,
+      arguments_json: call.argumentsJson,
+      provider_result: call.providerResult ?? null,
+    };
+    if (call.includeProvenance) toolCall.provenance = call.provenance;
+    const outputBytes = Buffer.byteLength(call.output);
+    const execution = {
+      schema_version: 4,
+      tool_steps: [
+        {
+          assistant: null,
+          tool_calls: [toolCall],
+          tool_results: [
+            {
+              tool_call_id: call.id,
+              tool_name: call.name,
+              status: "success",
+              output: call.output,
+              output_handle: handle,
+              preview: call.output.slice(0, 4096),
+              output_bytes: outputBytes,
+              stored_output_bytes: outputBytes,
+              truncated: outputBytes > 4096,
+              provider_native: call.providerNative ?? false,
+              created_at_ms: 25,
+              permission_feedback: [],
+              committed_file_presentation: null,
+              command_output_replay: null,
+              command_process_presentation: null,
+              terminal_action_presentation: null,
+            },
+          ],
+        },
+      ],
+      files: [],
+    };
+    const rawRecords: Array<Record<string, unknown>> = [
+      {
+        kind: "session_started",
+        payload: {
+          id,
+          created_at_ms: 10,
+          origin_workspace_root: root.workspace,
+          workspace_root: root.workspace,
+          conversation_language: "en",
+          preferences,
+        },
+      },
+      {
+        kind: "history_turn_committed",
+        payload: {
+          conversation_language: "en",
+          total_input_tokens: 1,
+          total_output_tokens: 1,
+          turn: {
+            kind: "assistant",
+            user: { text: "Check saved question.", images: [] },
+            assistant: assistantText,
+            execution,
+          },
+        },
+      },
+    ];
+    const records = rawRecords.map((record, index) => ({
+      schema_version: 1,
+      log_generation: generation,
+      seq: index + 1,
+      event_id: (index + 1).toString(16).padStart(2, "0").repeat(16),
+      timestamp_ms: (index + 1) * 10,
+      ...record,
+    }));
+    const lines = records.map((record) => `${JSON.stringify(record)}\n`);
+    const events = lines.join("");
+    const writeJson = (name: string, value: object) =>
+      writeFileSync(join(source, name), `${JSON.stringify(value)}\n`, {
+        mode: 0o600,
+      });
+    writeFileSync(join(source, "events.jsonl"), events, { mode: 0o600 });
+    writeJson("authority.json", {
+      schema_version: 1,
+      storage_format: "event_log_v1",
+      session_id: id,
+      authority_id: authority,
+      source: "native_create",
+    });
+    writeJson("session.json", {
+      schema_version: 3,
+      storage_format: "event_log_v1",
+      id,
+      authority_id: authority,
+      log_generation: generation,
+      created_at_ms: 10,
+      updated_at_ms: 20,
+      origin_workspace_root: root.workspace,
+      workspace_root: root.workspace,
+      conversation_language: "en",
+      history_len: 1,
+      total_input_tokens: 1,
+      total_output_tokens: 1,
+      last_event_seq: records.length,
+      event_log_bytes: Buffer.byteLength(events),
+      event_log_stat_fingerprint: "00".repeat(32),
+      generation_base_seq: 1,
+      generation_base_bytes: Buffer.byteLength(lines[0]!),
+      checkpoint_seq: null,
+      checkpoint_sha256: null,
+      preferences,
+    });
+    writeJson(`commit.${generation}.json`, {
+      schema_version: 1,
+      session_id: id,
+      log_generation: generation,
+      through_seq: records.length,
+      through_event_id: records.at(-1)!.event_id,
+      through_event_log_bytes: Buffer.byteLength(events),
+    });
+  }
+
+  function writeLegacySnapshotV1(
+    root: IsolatedRoot,
+    id: string,
+    call: SavedCallSpec,
+    assistantText = "done",
+  ): void {
+    const source = join(root.home, ".fx", "sessions", id);
+    mkdirSync(join(source, "tool-results"), { recursive: true, mode: 0o700 });
+    const handle = `result-${call.id}.txt`;
+    writeFileSync(join(source, "tool-results", handle), call.output, {
+      mode: 0o600,
+    });
+    const toolCall: Record<string, unknown> = {
+      id: call.id,
+      name: call.name,
+      arguments_json: call.argumentsJson,
+      provider_result: call.providerResult ?? null,
+    };
+    if (call.includeProvenance) toolCall.provenance = call.provenance;
+    const outputBytes = Buffer.byteLength(call.output);
+    writeFileSync(
+      join(source, "session.json"),
+      `${JSON.stringify({
+        schema_version: 2,
+        id,
+        created_at_ms: 1,
+        updated_at_ms: 2,
+        workspace_root: root.workspace,
+        conversation_language: "en",
+        history_len: 1,
+        context_history_start: 0,
+        history: [
+          {
+            kind: "assistant",
+            user: { text: "Check snapshot question.", images: [] },
+            assistant: assistantText,
+            execution: {
+              schema_version: 2,
+              tool_steps: [
+                {
+                  assistant: null,
+                  tool_calls: [toolCall],
+                  tool_results: [
+                    {
+                      tool_call_id: call.id,
+                      tool_name: call.name,
+                      status: "success",
+                      output: call.output,
+                      output_handle: handle,
+                      preview: call.output.slice(0, 4096),
+                      output_bytes: outputBytes,
+                      stored_output_bytes: outputBytes,
+                      truncated: outputBytes > 4096,
+                      provider_native: call.providerNative ?? false,
+                      created_at_ms: 2,
+                      permission_feedback: [],
+                    },
+                  ],
+                },
+              ],
+              files: [],
+              steering: [],
+            },
+          },
+        ],
+        total_input_tokens: 1,
+        total_output_tokens: 1,
+      })}\n`,
+      { mode: 0o600 },
+    );
+  }
+
+  function storedToolCallLine(
+    home: string,
+    id: string,
+    callId: string,
+  ): Record<string, unknown> | undefined {
+    const line = logLines(home, id).find(
+      (entry: any) =>
+        entry.kind === "item" &&
+        entry.type === "tool_call" &&
+        entry.data?.call_id === callId,
+    ) as { data?: Record<string, unknown> } | undefined;
+    return line?.data;
+  }
+
+  test.skipIf(!tmuxAvailable())(
+    "saved sessions preserve tool call provenance and distrust legacy omitted records on resume",
+    async () => {
+      const answers = JSON.stringify([
+        { question: "Proceed?", answer: "SAVED_ANSWER_MARKER" },
+      ]);
+      const directArgs = JSON.stringify({ questions: [] });
+      const toolboxArgs = JSON.stringify({
+        run: "ask_user_question",
+        arguments: { questions: [] },
+      });
+
+      // 1) Legacy v1 event_log and snapshot sessions: open cleanly, preserve explicit
+      // provenance, keep omitted provenance omitted in converted v2 log, and do not
+      // render omitted-provenance questions as answered historical resolutions.
+      const histCases = [
+        { label: "v1-omitted-direct", kind: "event_log" as const, name: "ask_user_question", args: directArgs, includeProvenance: false, provenance: undefined, expectedSaved: undefined as string | undefined, checkTui: true },
+        { label: "v1-omitted-toolbox", kind: "event_log" as const, name: "toolbox", args: toolboxArgs, includeProvenance: false, provenance: undefined, expectedSaved: undefined as string | undefined, checkTui: false },
+        { label: "v1-provider-null-payload", kind: "event_log" as const, name: "ask_user_question", args: directArgs, includeProvenance: true, provenance: "provider_executed", expectedSaved: "provider_executed", checkTui: true },
+        { label: "v1-local-explicit", kind: "event_log" as const, name: "ask_user_question", args: directArgs, includeProvenance: true, provenance: "fx_local", expectedSaved: "fx_local", checkTui: true },
+        { label: "snapshot-omitted-direct", kind: "snapshot" as const, name: "ask_user_question", args: directArgs, includeProvenance: false, provenance: undefined, expectedSaved: undefined as string | undefined, checkTui: false },
+      ];
+      for (const [idx, item] of histCases.entries()) {
+        const root = createIsolatedRoot();
+        const sid = `provhist000${idx}`;
+        const spec: SavedCallSpec = {
+          id: "q_hist",
+          name: item.name,
+          argumentsJson: item.args,
+          output: answers,
+          providerResult: null,
+          includeProvenance: item.includeProvenance,
+          provenance: item.provenance,
+        };
+        if (item.kind === "event_log") writeLegacyEventLogV1(root, sid, spec);
+        else writeLegacySnapshotV1(root, sid, spec);
+        const gateway = startReviewCapturingGateway([fakeGatewayFinalText("OK")], []);
+        const tracePath = join(root.root, `${item.label}.trace`);
+        if (item.checkTui) {
+          activeSession = await TmuxSession.create({
+            cmd: `${shellQuote(FX_BIN)} --resume ${shellQuote(sid)}`,
+            cwd: root.workspace,
+            env: { ...gatewayEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TEST_SKIP_ONBOARDING: "1" },
+            stderrPath: join(root.root, `${item.label}.stderr`),
+            width: 120,
+            height: 30,
+          });
+          await activeSession.waitForText("done", TIMEOUT);
+          await activeSession.waitForStableComposer(TIMEOUT);
+          const scrollback = await activeSession.captureFullScrollback();
+          if (item.expectedSaved === "fx_local") {
+            expect(scrollback, item.label).toContain("1) Proceed?");
+          } else {
+            expect(scrollback, item.label).not.toContain("1) Proceed?");
+          }
+          await activeSession.sendText("/quit");
+          expect(await activeSession.waitForSessionEnd(TIMEOUT)).toBe(true);
+          await activeSession.kill();
+          activeSession = null;
+        } else {
+          const res = await runFx(
+            ["ask", "--quiet", "--json", "--resume", sid, "Continue."],
+            { cwd: root.workspace, env: { ...gatewayEnv(root, gateway), FX_TRACE_LOG: tracePath }, timeoutMs: TIMEOUT },
+          );
+          expect(res.code, `${item.label} trace=${tracePath} stderr=${res.stderr}`).toBe(0);
+        }
+        gateway.stop();
+        gateways.pop();
+        const savedCall = storedToolCallLine(root.home, sid, "q_hist");
+        expect(savedCall, item.label).toBeDefined();
+        expect(savedCall?.provenance, item.label).toBe(item.expectedSaved);
+      }
+
+      // 2) Open v2 turn killed mid-turn: stripping provenance from the saved
+      // ask_user_question tool_call makes auto-mode review treat it as untrusted,
+      // while explicit fx_local stays trusted as user_answer.
+      for (const strip of [true, false]) {
+        const label = strip ? "v2-open-stripped" : "v2-open-local";
+        const root = createIsolatedRoot();
+        writeFileSync(join(root.workspace, "note.txt"), "hello\n");
+        let step2Arrived!: () => void;
+        const waitStep2 = new Promise<void>((r) => { step2Arrived = r; });
+        let releaseStep2!: () => void;
+        const holdStep2 = new Promise<void>((r) => { releaseStep2 = r; });
+        const gw1 = startReviewCapturingGateway(
+          [
+            fakeGatewaySse([
+              { type: "tool-call", toolCallId: "q_open", toolName: "ask_user_question", input: { questions: [{ question: "Proceed?", options: [{ label: "Yes" }] }] } },
+              { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+            ]),
+            async () => {
+              step2Arrived();
+              await holdStep2;
+              return fakeGatewayFinalText("held");
+            },
+          ],
+          [],
+        );
+        const child = spawnFx(["ask", "--quiet", "--json", "Open turn."], {
+          cwd: root.workspace,
+          env: gatewayEnv(root, gw1),
+          stdio: ["ignore", "ignore", "ignore"],
+        });
+        const exited = new Promise<void>((r) => child.once("exit", () => r()));
+        await waitStep2;
+        child.kill("SIGKILL");
+        await exited;
+        releaseStep2();
+        gw1.stop();
+        gateways.pop();
+        const sid = rootSessionIds(root.home)[0]!;
+        const bytes = Buffer.from(answers, "utf8");
+        const digest = createHash("sha256").update(bytes).digest("hex");
+        writeFileSync(join(root.home, ".fx", "sessions", "v2", sid, "blobs", digest), bytes);
+        rebuildLog(root.home, sid, (line) => {
+          if (strip && line.kind === "item" && (line.type === "tool_call" || line.type === "tool_running") && line.data?.call_id === "q_open") {
+            const data = { ...line.data };
+            delete data.provenance;
+            return { ...line, data };
+          }
+          if (line.kind === "item" && line.type === "tool_result" && line.data?.call_id === "q_open") {
+            const ref = typeof line.data.artifact_ref === "string"
+              ? line.data.artifact_ref.replace(/[0-9a-f]{64}/, digest)
+              : `result-${digest}.txt`;
+            return {
+              ...line,
+              blobs: [digest],
+              data: {
+                ...line.data,
+                status: "success",
+                artifact_ref: ref,
+                output_bytes: bytes.length,
+                stored_bytes: bytes.length,
+                completeness: "complete",
+                preview: answers,
+              },
+            };
+          }
+          return line;
+        });
+        const reviewBodies: string[] = [];
+        const gw2 = startReviewCapturingGateway(
+          [
+            commandCall("python3 -c 'print(1)'", "sh_open"),
+            fakeGatewayFinalText(`DONE_${label}`),
+          ],
+          reviewBodies,
+        );
+        const tracePath = join(root.root, `${label}.trace`);
+        activeSession = await TmuxSession.create({
+          cmd: `${shellQuote(FX_BIN)} --resume ${shellQuote(sid)}`,
+          cwd: root.workspace,
+          env: { ...gatewayEnv(root, gw2), FX_TRACE_LOG: tracePath, FX_TEST_SKIP_ONBOARDING: "1" },
+          stderrPath: join(root.root, `${label}.stderr`),
+          width: 120,
+          height: 30,
+        });
+        await activeSession.waitForText(`DONE_${label}`, TIMEOUT);
+        await activeSession.sendText("/quit");
+        expect(await activeSession.waitForSessionEnd(TIMEOUT)).toBe(true);
+        await activeSession.kill();
+        activeSession = null;
+        gw2.stop();
+        gateways.pop();
+        expect(reviewBodies.length, label).toBeGreaterThanOrEqual(1);
+        const prior = reviewPriorLines(reviewBodies[0]!).join("\n");
+        if (strip) {
+          assertNoTrustedUserAnswer(reviewBodies, label);
+          expect(prior, label).toContain("prior_tool_result[0].content_untrusted:");
+        } else {
+          expect(prior, label).toContain(".user_answer:");
+          expect(prior, label).toContain("SAVED_ANSWER_MARKER");
+        }
+      }
+    },
+    TIMEOUT * 6,
+  );
+
+  test(
+    "compaction trusts saved question answers only with explicit fx_local provenance",
+    async () => {
+      const compactModel = "fixture/compaction";
+      const checkpointMarker = "fx-compactor-v1\n";
+      const notTheirs = "[check: not the user's exact words]";
+      const bigReply = Array.from(
+        { length: 14_000 },
+        (_, n) => `Reference line ${n}: detail that only the summary keeps.\n`,
+      ).join("");
+      const answers = JSON.stringify([
+        { question: "Ship?", answer: "deploy now" },
+      ]);
+      const cases = [
+        { label: "event-omitted", kind: "event_log" as const, includeProvenance: false, provenance: undefined, trusted: false },
+        { label: "event-provider", kind: "event_log" as const, includeProvenance: true, provenance: "provider_executed", trusted: false },
+        { label: "event-local", kind: "event_log" as const, includeProvenance: true, provenance: "fx_local", trusted: true },
+        { label: "snapshot-omitted", kind: "snapshot" as const, includeProvenance: false, provenance: undefined, trusted: false },
+        { label: "v2-stripped", kind: "v2_stripped" as const, includeProvenance: true, provenance: "fx_local", trusted: false },
+      ];
+      for (const [idx, item] of cases.entries()) {
+        const root = createIsolatedRoot();
+        writeFileSync(
+          join(root.home, ".fx", "settings.json"),
+          JSON.stringify({ model: compactModel, sandbox: "none", auto_upgrade: false }),
+        );
+        const sid = `cmpprov0000${idx}`;
+        const spec: SavedCallSpec = {
+          id: "ask_cmp",
+          name: "ask_user_question",
+          argumentsJson: JSON.stringify({ questions: [] }),
+          output: answers,
+          providerResult: null,
+          includeProvenance: item.includeProvenance,
+          provenance: item.provenance,
+        };
+        if (item.kind === "snapshot") {
+          writeLegacySnapshotV1(root, sid, spec, bigReply);
+        } else {
+          writeLegacyEventLogV1(root, sid, spec, {
+            assistantText: item.kind === "v2_stripped" ? "seed" : bigReply,
+            model: compactModel,
+          });
+        }
+        if (item.kind === "v2_stripped") {
+          const seedGw = startDynamicFakeGateway(
+            () => fakeGatewaySse([
+              { type: "text-delta", id: "t1", delta: bigReply },
+              { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+            ]),
+            { models: [{ id: compactModel, type: "language", tags: ["tool-use"], context_window: 128000, max_tokens: 8192 }] },
+          );
+          gateways.push(seedGw);
+          const seedRes = await runFx(
+            ["ask", "--quiet", "--json", "--resume", sid, "Convert."],
+            {
+              cwd: root.workspace,
+              env: {
+                ...gatewayEnv(root, seedGw),
+                FX_MODEL: compactModel,
+                FX_TEST_GATEWAY_MODELS_URL: `${seedGw.baseUrl}/coding-agent/v1/models`,
+              },
+              timeoutMs: TIMEOUT,
+            },
+          );
+          seedGw.stop();
+          gateways.pop();
+          expect(seedRes.code, seedRes.stderr).toBe(0);
+          rebuildLog(root.home, sid, (line) => {
+            if (line.kind !== "item" || line.type !== "tool_call") return line;
+            const data = { ...line.data };
+            delete data.provenance;
+            return { ...line, data };
+          });
+        }
+        let summaryCalls = 0;
+        const gateway = startDynamicFakeGateway(
+          (body: string) => {
+            const req = JSON.parse(body) as {
+              tools?: unknown[];
+              toolChoice?: { type?: string };
+            };
+            if (req.tools?.length === 0 && req.toolChoice?.type === "none") {
+              summaryCalls += 1;
+              return fakeGatewayFinalText(
+                'Turn 1\nIn between: asked a question.\nT1: asked whether to ship\n\nRules:\n- R1 (T1): "deploy now"',
+              );
+            }
+            return fakeGatewayFinalText("RESUMED_OK");
+          },
+          {
+            models: [
+              {
+                id: compactModel,
+                type: "language",
+                tags: ["tool-use"],
+                context_window: 128000,
+                max_tokens: 8192,
+              },
+            ],
+          },
+        );
+        gateways.push(gateway);
+        const tracePath = join(root.root, `cmp-${item.label}.trace`);
+        const res = await runFx(
+          ["ask", "--quiet", "--json", "--resume", sid, "Continue after question."],
+          {
+            cwd: root.workspace,
+            env: {
+              ...gatewayEnv(root, gateway),
+              FX_MODEL: compactModel,
+              FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+              FX_TRACE_LOG: tracePath,
+            },
+            timeoutMs: TIMEOUT * 2,
+          },
+        );
+        gateway.stop();
+        gateways.pop();
+        expect(res.code, `${item.label} trace=${tracePath} stderr=${res.stderr}`).toBe(0);
+        expect(summaryCalls, item.label).toBeGreaterThan(0);
+        const compacted = endedLogLines(root.home, sid).find(
+          (line: any) => line.kind === "compacted",
+        ) as { data: { summary: string } } | undefined;
+        expect(compacted, item.label).toBeDefined();
+        const saved = compacted!.data.summary;
+        expect(saved.startsWith(checkpointMarker), item.label).toBe(true);
+        const ruleText: string = JSON.parse(
+          saved.slice(checkpointMarker.length),
+        ).entries[0].text;
+        expect(ruleText, item.label).toBe(
+          item.trusted ? 'R1 (T1): "deploy now"' : `R1 (T1): "deploy now" ${notTheirs}`,
+        );
+      }
+    },
+    TIMEOUT * 6,
+  );
+
+  test(
+    "seeded fuzz: persisted tool call provenance stays fail-closed across resume",
+    async () => {
+      const rand = mulberry32(0x5f201408);
+      const compactModel = "fixture/compaction";
+      const checkpointMarker = "fx-compactor-v1\n";
+      const notTheirs = "[check: not the user's exact words]";
+      const bigReply = Array.from(
+        { length: 14_000 },
+        (_, n) => `Reference line ${n}: detail that only the summary keeps.\n`,
+      ).join("");
+      const invalidValues: unknown[] = [null, 0, true, "other", [102, 120]];
+      const names = ["ask_user_question", "toolbox", "read_file"];
+      let sawUntrustedAsk = 0;
+      let sawTrustedAsk = 0;
+      for (let trial = 0; trial < 12; trial++) {
+        const root = createIsolatedRoot();
+        writeFileSync(
+          join(root.home, ".fx", "settings.json"),
+          JSON.stringify({ model: compactModel, sandbox: "none", auto_upgrade: false }),
+        );
+        const sid = `fuzzprov${String(trial).padStart(4, "0")}`;
+        const useInvalid = trial === 1 || trial === 7;
+        const format = rand() < 0.65 ? "event_log" : "snapshot";
+        const name = trial % 3 === 0 ? "ask_user_question" : names[Math.floor(rand() * names.length)]!;
+        const toolboxAsk = name === "toolbox" && rand() < 0.8;
+        const args = toolboxAsk
+          ? JSON.stringify({ run: "ask_user_question", arguments: { questions: [] } })
+          : JSON.stringify({ questions: [] });
+        const hasPayload = rand() < 0.3;
+        const providerNative = rand() < 0.3;
+        const provKind = trial % 4;
+        const includeProvenance = useInvalid || provKind !== 0;
+        const provenance = useInvalid
+          ? invalidValues[trial % invalidValues.length]
+          : provKind === 1
+            ? "provider_executed"
+            : "fx_local";
+        const answer = `FUZZ_PROV_${trial}`;
+        const output =
+          name === "read_file"
+            ? "plain text"
+            : JSON.stringify([{ question: "Q?", answer }]);
+        const spec: SavedCallSpec = {
+          id: `c_${trial}`,
+          name,
+          argumentsJson: args,
+          output,
+          providerResult: hasPayload ? output : null,
+          providerNative,
+          includeProvenance,
+          provenance,
+        };
+        if (format === "event_log") {
+          writeLegacyEventLogV1(root, sid, spec, { assistantText: bigReply, model: compactModel });
+        } else {
+          writeLegacySnapshotV1(root, sid, spec, bigReply);
+        }
+
+        const gateway = startDynamicFakeGateway(
+          (body: string) => {
+            const req = JSON.parse(body) as {
+              tools?: unknown[];
+              toolChoice?: { type?: string };
+            };
+            if (req.tools?.length === 0 && req.toolChoice?.type === "none") {
+              return fakeGatewayFinalText(
+                `Turn 1\nIn between: ran tool.\nT1: checked\n\nRules:\n- R1 (T1): "${answer}"`,
+              );
+            }
+            return fakeGatewayFinalText("OK");
+          },
+          { models: [{ id: compactModel, type: "language", tags: ["tool-use"], context_window: 128000, max_tokens: 8192 }] },
+        );
+        gateways.push(gateway);
+        const tracePath = join(root.root, `fuzz-prov-${trial}.trace`);
+        const res = await runFx(
+          ["ask", "--quiet", "--json", "--resume", sid, `Trial ${trial}`],
+          {
+            cwd: root.workspace,
+            env: {
+              ...gatewayEnv(root, gateway),
+              FX_MODEL: compactModel,
+              FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+              FX_TRACE_LOG: tracePath,
+            },
+            timeoutMs: TIMEOUT,
+          },
+        );
+        gateway.stop();
+        gateways.pop();
+        expect(res.signal, `trial ${trial} crashed`).toBeNull();
+        if (useInvalid) {
+          expect(res.code, `trial ${trial} should reject invalid provenance`).not.toBe(0);
+          continue;
+        }
+        expect(res.code, `trial ${trial} stderr=${res.stderr}`).toBe(0);
+        const savedCall = storedToolCallLine(root.home, sid, `c_${trial}`);
+        expect(savedCall, `trial ${trial}`).toBeDefined();
+        const wantSaved = hasPayload || provenance === "provider_executed"
+          ? "provider_executed"
+          : includeProvenance
+            ? "fx_local"
+            : undefined;
+        expect(savedCall?.provenance, `trial ${trial}`).toBe(wantSaved);
+        const compacted = endedLogLines(root.home, sid).find(
+          (line: any) => line.kind === "compacted",
+        ) as { data: { summary: string } } | undefined;
+        expect(compacted, `trial ${trial}`).toBeDefined();
+        const ruleText: string = JSON.parse(
+          compacted!.data.summary.slice(checkpointMarker.length),
+        ).entries[0].text;
+        const isAsk = name === "ask_user_question" || toolboxAsk;
+        const trusted =
+          isAsk &&
+          includeProvenance &&
+          provenance === "fx_local" &&
+          !hasPayload &&
+          !providerNative;
+        if (trusted) {
+          sawTrustedAsk++;
+          expect(ruleText, `trial ${trial}`).toBe(`R1 (T1): "${answer}"`);
+        } else {
+          if (isAsk) sawUntrustedAsk++;
+          expect(ruleText, `trial ${trial}`).toBe(`R1 (T1): "${answer}" ${notTheirs}`);
+        }
+      }
+      expect(sawUntrustedAsk).toBeGreaterThanOrEqual(2);
+      expect(sawTrustedAsk).toBeGreaterThanOrEqual(1);
+    },
+    TIMEOUT * 6,
   );
 });

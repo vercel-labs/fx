@@ -124,6 +124,7 @@ fn dupeCall(alloc: Allocator, call: types.ToolCall) Allocator.Error!types.ToolCa
         .argument_diagnostic = call.argument_diagnostic,
         .final_identity = call.final_identity,
         .provenance = call.provenance,
+        .provenance_known = call.provenance_known,
         .toolbox_lookup = toolbox_lookup,
     };
 }
