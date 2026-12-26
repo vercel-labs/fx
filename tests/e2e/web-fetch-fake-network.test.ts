@@ -1,19 +1,22 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import { type ChildProcess } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { makePrivateCa } from "./fixtures/private-ca";
 import { waitForPath } from "./fixtures/shared-helpers";
-import { fxChildEnv, runFx } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { LineQueue } from "./line-queue";
+import { loadsPreloadedLibraries } from "./preloaded-libraries";
 import { savedText } from "./saved-sessions";
 import { fakeGatewayTitleDefault, TITLE_GENERATION_MARKER } from "./tmux-helpers";
 import { bunSpawnFx, spawnFx } from "./fx-spawn";
@@ -857,6 +860,312 @@ function createDnsBoundary(root: string) {
 function releaseDnsBoundary(boundary: ReturnType<typeof createDnsBoundary>) {
   if (!existsSync(boundary.release)) writeFileSync(boundary.release, "release\n");
 }
+
+const PRELOAD_KEY = process.platform === "darwin" ? "DYLD_INSERT_LIBRARIES" : "LD_PRELOAD";
+const SUPPORTS_NET_INTERPOSER =
+  (process.platform === "darwin" || process.platform === "linux") &&
+  loadsPreloadedLibraries(FX_BIN);
+const CRASH_STDERR_RE =
+  /panic:|reached unreachable|Segmentation fault|SIGSEGV|SIGABRT|Assertion failed|Bus error/i;
+
+const LOOPBACK_HTTPS_INTERPOSER_C = `
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <errno.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#ifndef __APPLE__
+#include <dlfcn.h>
+#endif
+
+#define FX_SYNTH_TAG 0x46585453
+#define FX_MAPPED_IP "93.184.216.34"
+
+static int call_real_getaddrinfo(const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **res) {
+#ifdef __APPLE__
+    return getaddrinfo(node, service, hints, res);
+#else
+    static int (*real_fn)(const char *, const char *, const struct addrinfo *, struct addrinfo **) = NULL;
+    if (!real_fn) real_fn = dlsym(RTLD_NEXT, "getaddrinfo");
+    return real_fn(node, service, hints, res);
+#endif
+}
+
+static void call_real_freeaddrinfo(struct addrinfo *ai) {
+#ifdef __APPLE__
+    freeaddrinfo(ai);
+#else
+    static void (*real_fn)(struct addrinfo *) = NULL;
+    if (!real_fn) real_fn = dlsym(RTLD_NEXT, "freeaddrinfo");
+    real_fn(ai);
+#endif
+}
+
+static int call_real_connect(int fd, const struct sockaddr *addr, socklen_t len) {
+#ifdef __APPLE__
+    return connect(fd, addr, len);
+#else
+    static int (*real_fn)(int, const struct sockaddr *, socklen_t) = NULL;
+    if (!real_fn) real_fn = dlsym(RTLD_NEXT, "connect");
+    return real_fn(fd, addr, len);
+#endif
+}
+
+static int wrapped_getaddrinfo(const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **res) {
+    if (node && strcmp(node, "example.com") == 0) {
+        int port = service ? atoi(service) : 443;
+        struct addrinfo *ai = calloc(1, sizeof(*ai));
+        struct sockaddr_in *sa = calloc(1, sizeof(*sa));
+        if (!ai || !sa) { free(ai); free(sa); return EAI_MEMORY; }
+        sa->sin_family = AF_INET;
+        sa->sin_port = htons((uint16_t)port);
+        inet_pton(AF_INET, FX_MAPPED_IP, &sa->sin_addr);
+        ai->ai_flags = FX_SYNTH_TAG;
+        ai->ai_family = AF_INET;
+        ai->ai_socktype = SOCK_STREAM;
+        ai->ai_protocol = IPPROTO_TCP;
+        ai->ai_addrlen = sizeof(*sa);
+        ai->ai_addr = (struct sockaddr *)sa;
+        *res = ai;
+        return 0;
+    }
+    return call_real_getaddrinfo(node, service, hints, res);
+}
+
+static void wrapped_freeaddrinfo(struct addrinfo *ai) {
+    if (ai && ai->ai_flags == FX_SYNTH_TAG) {
+        while (ai) {
+            struct addrinfo *next = ai->ai_next;
+            free(ai->ai_addr);
+            free(ai);
+            ai = next;
+        }
+        return;
+    }
+    call_real_freeaddrinfo(ai);
+}
+
+static int wrapped_connect(int fd, const struct sockaddr *addr, socklen_t len) {
+    if (addr && addr->sa_family == AF_INET && len >= sizeof(struct sockaddr_in)) {
+        const struct sockaddr_in *in = (const struct sockaddr_in *)addr;
+        struct in_addr mapped;
+        inet_pton(AF_INET, FX_MAPPED_IP, &mapped);
+        if (in->sin_addr.s_addr == mapped.s_addr) {
+            const char *port_s = getenv("FX_TEST_LOOPBACK_TLS_PORT");
+            if (!port_s) { errno = ECONNREFUSED; return -1; }
+            struct sockaddr_in local = *in;
+            local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            local.sin_port = htons((uint16_t)atoi(port_s));
+            return call_real_connect(fd, (const struct sockaddr *)&local, sizeof(local));
+        }
+        if (in->sin_addr.s_addr != htonl(INADDR_LOOPBACK)) {
+            errno = ECONNREFUSED;
+            return -1;
+        }
+    } else if (addr && addr->sa_family == AF_INET6 && len >= sizeof(struct sockaddr_in6)) {
+        const struct sockaddr_in6 *in6 = (const struct sockaddr_in6 *)addr;
+        if (!IN6_IS_ADDR_LOOPBACK(&in6->sin6_addr)) {
+            errno = ECONNREFUSED;
+            return -1;
+        }
+    }
+    return call_real_connect(fd, addr, len);
+}
+
+#ifdef __APPLE__
+__attribute__((used, section("__DATA,__interpose")))
+static const struct { const void *replacement; const void *original; } fx_net_interpose[] = {
+    { (const void *)wrapped_getaddrinfo, (const void *)getaddrinfo },
+    { (const void *)wrapped_freeaddrinfo, (const void *)freeaddrinfo },
+    { (const void *)wrapped_connect, (const void *)connect },
+};
+#else
+int getaddrinfo(const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **res) {
+    return wrapped_getaddrinfo(node, service, hints, res);
+}
+void freeaddrinfo(struct addrinfo *ai) { wrapped_freeaddrinfo(ai); }
+int connect(int fd, const struct sockaddr *addr, socklen_t len) { return wrapped_connect(fd, addr, len); }
+#endif
+`;
+
+function nextU32(state: { value: number }): number {
+  let x = state.value >>> 0;
+  x ^= x << 13;
+  x ^= x >>> 17;
+  x ^= x << 5;
+  state.value = x >>> 0;
+  return state.value;
+}
+
+describe("web_fetch loopback zstd responses", () => {
+  let fixtureDir: string | null = null;
+  let interposerLib: string | null = null;
+  let caPath: string | null = null;
+  let tlsCert = "";
+  let tlsKey = "";
+
+  beforeAll(() => {
+    if (!SUPPORTS_NET_INTERPOSER) return;
+    fixtureDir = mkdtempSync(join(tmpdir(), "fx-web-fetch-zstd-"));
+    const ca = makePrivateCa(fixtureDir, "DNS:example.com");
+    caPath = ca.caPath;
+    tlsCert = ca.cert;
+    tlsKey = ca.key;
+    const isDarwin = process.platform === "darwin";
+    const srcPath = join(fixtureDir, "net-interposer.c");
+    interposerLib = join(fixtureDir, isDarwin ? "libnet-interposer.dylib" : "libnet-interposer.so");
+    writeFileSync(srcPath, LOOPBACK_HTTPS_INTERPOSER_C);
+    const args = isDarwin
+      ? ["cc", "-dynamiclib", "-O2", "-Wall", "-Wextra", srcPath, "-o", interposerLib]
+      : ["cc", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", srcPath, "-o", interposerLib, "-ldl"];
+    const built = Bun.spawnSync(args, { stdout: "pipe", stderr: "pipe" });
+    if (built.exitCode !== 0) {
+      throw new Error(`failed to compile loopback net interposer: ${built.stderr.toString("utf8")}`);
+    }
+  });
+
+  afterAll(() => {
+    if (fixtureDir) rmSync(fixtureDir, { recursive: true, force: true });
+    fixtureDir = null;
+  });
+
+  test.skipIf(!SUPPORTS_NET_INTERPOSER)(
+    "web_fetch decodes a zstd response whose first three literal streams pass 64 KiB",
+    async () => {
+      const vecPath = resolve(dirname(import.meta.path), "../../src/core/shared/testdata/large_literals.zst");
+      const payload = new Uint8Array(readFileSync(vecPath));
+      const root = createIsolatedRoot({ webFetchPermission: "allow" });
+      const tracePath = join(root.root, "trace.jsonl");
+      const tlsServer = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        tls: { cert: tlsCert, key: tlsKey },
+        fetch() {
+          return new Response(payload, {
+            headers: { "content-type": "text/plain", "content-encoding": "zstd" },
+          });
+        },
+      });
+      const gateway = startFakeGateway([
+        outerWebFetchCall({ url: "https://example.com/large-literals" }),
+        outerText("decoded ok"),
+      ]);
+      try {
+        const result = await runFx(
+          ["ask", "--auto", "--json", "--no-save", "Fetch the zstd page."],
+          {
+            cwd: root.workspace,
+            timeoutMs: TIMEOUT,
+            env: fakeGatewayEnv(root, gateway, {
+              FX_HOME: join(root.home, ".fx"),
+              FX_SOUND: "0",
+              FX_AUTO_UPGRADE: "0",
+              FX_DISABLE_KEYCHAIN: "1",
+              FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+              FX_TEST_GEMINI_BASE_URL: gateway.baseUrl,
+              FX_TRACE_LOG: tracePath,
+              SSL_CERT_FILE: caPath!,
+              FX_TEST_LOOPBACK_TLS_PORT: String(tlsServer.port),
+              [PRELOAD_KEY]: interposerLib!,
+            }),
+          },
+        );
+        expect(result.stderr, `trace: ${tracePath}`).not.toMatch(CRASH_STDERR_RE);
+        const parsed = parseFxJson(result);
+        expect(parsed.output).toBe("decoded ok");
+        expect(parsed.tool_calls[0]?.status).toBe("success");
+        expect(gateway.requests).toHaveLength(2);
+      } finally {
+        gateway.stop();
+        tlsServer.stop(true);
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!SUPPORTS_NET_INTERPOSER)(
+    "web_fetch handles large four-stream zstd responses with fixed-seed splits and mutations",
+    async () => {
+      const vecPath = resolve(dirname(import.meta.path), "../../src/core/shared/testdata/large_literals.zst");
+      const base = new Uint8Array(readFileSync(vecPath));
+      const rng = { value: 0x7096f00d };
+      const payloads: Uint8Array[] = [];
+      for (let i = 0; i < 8; i++) {
+        const copy = new Uint8Array(base);
+        if (i > 0) {
+          // Mutate a byte past the 6-byte jump table so the header still selects large streams.
+          const offset = 64 + (nextU32(rng) % (copy.length - 64));
+          copy[offset] ^= 1 + (nextU32(rng) % 254);
+        }
+        payloads.push(i === 7 ? copy.subarray(0, copy.length - 17) : copy);
+      }
+
+      const root = createIsolatedRoot({ webFetchPermission: "allow" });
+      const tracePath = join(root.root, "trace.jsonl");
+      const tlsServer = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        tls: { cert: tlsCert, key: tlsKey },
+        fetch(req) {
+          const idx = Number(new URL(req.url).searchParams.get("i") ?? "0");
+          const data = payloads[idx] ?? base;
+          const split = 1 + (nextU32(rng) % Math.max(1, data.length - 1));
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(data.subarray(0, split));
+              controller.enqueue(data.subarray(split));
+              controller.close();
+            },
+          });
+          return new Response(stream, {
+            headers: { "content-type": "text/plain", "content-encoding": "zstd" },
+          });
+        },
+      });
+      const responses = [
+        ...payloads.map((_, i) =>
+          outerToolCalls([{ id: `call_${i}`, name: "web_fetch", input: { url: `https://example.com/p?i=${i}` } }]),
+        ),
+        outerText("all handled"),
+      ];
+      const gateway = startFakeGateway(responses);
+      try {
+        const result = await runFx(
+          ["ask", "--auto", "--json", "--no-save", "Fetch the test pages."],
+          {
+            cwd: root.workspace,
+            timeoutMs: TIMEOUT,
+            env: fakeGatewayEnv(root, gateway, {
+              FX_HOME: join(root.home, ".fx"),
+              FX_SOUND: "0",
+              FX_AUTO_UPGRADE: "0",
+              FX_DISABLE_KEYCHAIN: "1",
+              FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+              FX_TEST_GEMINI_BASE_URL: gateway.baseUrl,
+              FX_TRACE_LOG: tracePath,
+              SSL_CERT_FILE: caPath!,
+              FX_TEST_LOOPBACK_TLS_PORT: String(tlsServer.port),
+              [PRELOAD_KEY]: interposerLib!,
+            }),
+          },
+        );
+        expect(result.stderr, `trace: ${tracePath}`).not.toMatch(CRASH_STDERR_RE);
+        const parsed = parseFxJson(result);
+        expect(parsed.output).toBe("all handled");
+        expect(parsed.tool_calls).toHaveLength(payloads.length);
+      } finally {
+        gateway.stop();
+        tlsServer.stop(true);
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+});
 
 describe("the ACP test client's reader", () => {
   test("a read that timed out does not take the next line", async () => {
