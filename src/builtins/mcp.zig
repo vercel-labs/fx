@@ -514,6 +514,7 @@ fn composeForInspection(
     configs: *std.ArrayList(McpServerConfig),
     notes: *std.ArrayList(project_config.WorkspaceDiagnostic),
 ) error{OutOfMemory}!void {
+    if (configs.items.len == 0) return;
     var inherited = io_mod.cloneEnvironMap(alloc) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         // The host cannot start without the environment either, so there is
