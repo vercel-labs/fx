@@ -11758,6 +11758,19 @@ test "B1850 O1: orchestrator always on ext_a retargeted to ext_b in auto must no
     defer hooks.deinit();
     hooks.exec_plans = &.{ .{ .result = .{ .model_output = "wrote" } }, .{ .result = .{ .model_output = "wrote2" } } };
 
+    const ClearClassifier = struct {
+        calls: usize = 0,
+        fn classify(raw: *anyopaque, resp_alloc: std.mem.Allocator, _: permission_auto_classifier.ReviewRequest) anyerror!permission_auto_classifier.ParseOutcome {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            return .{ .valid = .{
+                .risk = .low,
+                .decision = .clear,
+                .rationale = try resp_alloc.dupe(u8, "test clear"),
+            } };
+        }
+    };
+    var clear = ClearClassifier{};
     var prompter = FileRevalidationPrompter{ .decisions = &.{ .always, .deny } };
     var worker: worker_runtime.WorkerRuntime = .{};
     defer worker.deinit(alloc);
@@ -11767,6 +11780,7 @@ test "B1850 O1: orchestrator always on ext_a retargeted to ext_b in auto must no
         .worker = &worker,
         .prompter = &prompter,
         .tools = &write_tools,
+        .auto_classifier = permission_auto_classifier.Classifier.withOverride(@ptrCast(&clear), ClearClassifier.classify),
     };
     hooks.permission_request_override = .{ .context = &admission, .request_fn = FileRevalidationAdmission.request };
 
@@ -11820,6 +11834,7 @@ test "B1850 O1: orchestrator always on ext_a retargeted to ext_b in auto must no
 
     const ext_b_second = try std.Io.Dir.path.join(alloc, &.{ ext_b, "second.txt" });
     defer alloc.free(ext_b_second);
+    try std.testing.expectEqual(@as(usize, 1), clear.calls);
     try std.testing.expect(!permissions.sessionGrantAllowed(hooks.propagated_grants.items, "write_file", ext_b_second));
     try std.testing.expectEqual(@as(usize, 2), prompter.prompts);
     try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
@@ -11969,6 +11984,19 @@ test "B1796 O1: orchestrator once on ext_a retargeted to new ext_b file in auto 
     defer hooks.deinit();
     hooks.exec_plans = &.{.{ .result = .{ .model_output = "wrote" } }};
 
+    const ClearClassifier = struct {
+        calls: usize = 0,
+        fn classify(raw: *anyopaque, resp_alloc: std.mem.Allocator, _: permission_auto_classifier.ReviewRequest) anyerror!permission_auto_classifier.ParseOutcome {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            return .{ .valid = .{
+                .risk = .low,
+                .decision = .clear,
+                .rationale = try resp_alloc.dupe(u8, "test clear"),
+            } };
+        }
+    };
+    var clear = ClearClassifier{};
     var prompter = FileRevalidationPrompter{ .decisions = &.{ .once, .deny } };
     var worker: worker_runtime.WorkerRuntime = .{};
     defer worker.deinit(alloc);
@@ -11978,6 +12006,7 @@ test "B1796 O1: orchestrator once on ext_a retargeted to new ext_b file in auto 
         .worker = &worker,
         .prompter = &prompter,
         .tools = &write_tools,
+        .auto_classifier = permission_auto_classifier.Classifier.withOverride(@ptrCast(&clear), ClearClassifier.classify),
     };
     hooks.permission_request_override = .{ .context = &admission, .request_fn = FileRevalidationAdmission.request };
 
@@ -12030,6 +12059,7 @@ test "B1796 O1: orchestrator once on ext_a retargeted to new ext_b file in auto 
 
     const ext_b_other = try std.Io.Dir.path.join(alloc, &.{ ext_b, "other.txt" });
     defer alloc.free(ext_b_other);
+    try std.testing.expectEqual(@as(usize, 1), clear.calls);
     try std.testing.expectEqual(@as(usize, 0), hooks.propagated_grants.items.len);
     try std.testing.expect(!permissions.sessionGrantAllowed(hooks.last_execute_grants.items, "write_file", ext_b_other));
     try std.testing.expectEqual(@as(usize, 1), prompter.prompts);

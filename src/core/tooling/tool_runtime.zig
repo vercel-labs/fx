@@ -6013,7 +6013,15 @@ test "local file mutations bypass review while external mutations use exact revi
         const prepared = authority.prepared orelse return error.TestExpectedEqual;
         try std.testing.expectEqual(@as(usize, 2), prepared.review.additions);
         try std.testing.expectEqual(@as(usize, 0), prepared.review.deletions);
-        try std.testing.expectEqual(@as(usize, 0), reviewer.calls);
+        if (index == 0) {
+            try std.testing.expectEqual(@as(usize, 0), reviewer.calls);
+        } else {
+            try std.testing.expectEqual(@as(usize, 1), reviewer.calls);
+            try std.testing.expectEqual(
+                std.meta.Tag(permission_auto_classifier.Action).file_mutation,
+                reviewer.action_tag.?,
+            );
+        }
         try std.testing.expect(rt.worker.pending_permission_request_shared == null);
         try std.testing.expect(!absolutePathExists(target));
     }
