@@ -248,10 +248,11 @@ pub const LaunchModifiers = struct {
     }
 
     pub fn hasOnlyUltrafastOverride(self: LaunchModifiers) bool {
-        return self.ultrafast_override != null and self.provider_override == null and
-            self.model_override == null and self.effort_override == null and
-            self.fast_override != true and self.provider_order_override == null and
-            self.provider_strict_override == null;
+        if (self.ultrafast_override == null) return false;
+        var rest = self;
+        rest.ultrafast_override = null;
+        if (rest.fast_override == false) rest.fast_override = null;
+        return !rest.hasModelOverrides();
     }
 };
 
@@ -10228,6 +10229,61 @@ test "global ultrafast launch modifier is ACP-only" {
     try std.testing.expectEqualStrings("acp", acp.remaining[0]);
 }
 
+test "hasOnlyUltrafastOverride and runIfRequested reject pre-command permission flags with ultrafast" {
+    const alloc = std.testing.allocator;
+    const cases = [_][]const [:0]const u8{
+        &.{ "--ask", "--ultrafast", "acp" },
+        &.{ "--ultrafast", "--ask", "acp" },
+        &.{ "--ask", "--no-ultrafast", "acp" },
+        &.{ "--no-ultrafast", "--ask", "acp" },
+        &.{ "--permission-mode", "ask", "--ultrafast", "acp" },
+        &.{ "--permission-mode=ask", "--ultrafast", "acp" },
+        &.{ "--auto", "--ultrafast", "acp" },
+        &.{ "--full-access", "--ultrafast", "acp" },
+        &.{ "--yolo", "--ultrafast", "acp" },
+        &.{ "--ask", "--ultrafast", "acp", "--full-access" },
+    };
+    for (cases) |argv| {
+        var parsed = try parseGlobalLaunchArgs(alloc, argv);
+        defer parsed.deinit(alloc);
+        try std.testing.expect(parsed.modifiers.permission_override != null);
+        try std.testing.expect(!parsed.modifiers.hasOnlyUltrafastOverride());
+
+        var capture = CaptureOutput.init(alloc);
+        defer capture.deinit();
+        const result = try runIfRequestedWithDeps(alloc, argv, testConfig(), capture.deps());
+        try std.testing.expectEqual(usage_failure, result);
+        try std.testing.expectEqualStrings("", capture.stdout.written());
+        try std.testing.expectEqualStrings(
+            "fx: put agent-run flags after the command, as in fx acp --permission-mode <mode>\n",
+            capture.stderr.written(),
+        );
+    }
+
+    const Recorder = struct {
+        calls: usize = 0,
+        ultrafast: ?bool = null,
+        permission: ?types.PermissionMode = null,
+
+        fn run(raw: ?*anyopaque, _: Allocator, cfg: acp_runner.Config) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.calls += 1;
+            self.ultrafast = cfg.ultrafast_override;
+            self.permission = cfg.permission_override;
+        }
+    };
+    var cfg = testConfig();
+    var rec: Recorder = .{};
+    cfg.acp_runner = .{ .context = &rec, .run_fn = Recorder.run };
+    var ok_capture = CaptureOutput.init(alloc);
+    defer ok_capture.deinit();
+    const ok = try runIfRequestedWithDeps(alloc, &.{ "--ultrafast", "acp", "--ask" }, cfg, ok_capture.deps());
+    try std.testing.expectEqual(RunResult.handled_success, ok);
+    try std.testing.expectEqual(@as(usize, 1), rec.calls);
+    try std.testing.expectEqual(@as(?bool, true), rec.ultrafast);
+    try std.testing.expectEqual(@as(?types.PermissionMode, .ask), rec.permission);
+}
+
 test "runNoConfigIfRequested renders plain command help without entering the command" {
     const alloc = std.testing.allocator;
     const catalog = testCommandCatalog();
@@ -11979,4 +12035,115 @@ test "promptYesNoConsentRetryFromFd returns TerminalHungUp on a closed pty on ev
     defer _ = std.c.close(pty.slave);
     _ = std.c.close(pty.master);
     try std.testing.expectError(error.TerminalHungUp, promptYesNoConsentRetryFromFd(cap.deps(), pty.slave, &one_shot));
+}
+
+const cli_acp_launch_modifiers_buffer_bytes = 512;
+
+fn checkAcpLaunchModifierBytes(raw: []const u8) !void {
+    const alloc = std.testing.allocator;
+    var owned: std.ArrayList([:0]u8) = .empty;
+    defer {
+        for (owned.items) |word| alloc.free(word);
+        owned.deinit(alloc);
+    }
+    var it = std.mem.tokenizeScalar(u8, raw, 0);
+    while (it.next()) |tok| {
+        if (owned.items.len >= 32) break;
+        try owned.append(alloc, try alloc.dupeSentinel(u8, tok, 0));
+    }
+    const argv = try alloc.alloc([:0]const u8, owned.items.len);
+    defer alloc.free(argv);
+    for (owned.items, 0..) |w, i| argv[i] = w;
+
+    var parsed = parseGlobalLaunchArgs(alloc, argv) catch return;
+    defer parsed.deinit(alloc);
+    if (parsed.modifiers.hasOnlyUltrafastOverride()) {
+        try std.testing.expect(parsed.modifiers.ultrafast_override != null);
+        try std.testing.expectEqual(@as(?types.PermissionMode, null), parsed.modifiers.permission_override);
+        try std.testing.expectEqual(@as(?model_provider.ProviderId, null), parsed.modifiers.provider_override);
+        try std.testing.expectEqual(@as(?[]u8, null), parsed.modifiers.model_override);
+        try std.testing.expectEqual(@as(?types.ReasoningEffort, null), parsed.modifiers.effort_override);
+        try std.testing.expect(parsed.modifiers.fast_override != true);
+        try std.testing.expect(parsed.modifiers.provider_order_override == null);
+        try std.testing.expectEqual(@as(?bool, null), parsed.modifiers.provider_strict_override);
+    }
+}
+
+fn fuzzAcpLaunchModifiers(_: void, smith: *std.testing.Smith) !void {
+    var input: [cli_acp_launch_modifiers_buffer_bytes]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&input));
+    try checkAcpLaunchModifierBytes(input[0..len]);
+}
+
+test "cli_acp_launch_modifiers: hasOnlyUltrafastOverride never allows permission or other agent-run overrides on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzAcpLaunchModifiers, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "--ultrafast",
+            "--no-ultrafast",
+            "--ask\x00--ultrafast",
+            "--ultrafast\x00--ask",
+            "--permission-mode\x00ask\x00--no-ultrafast",
+            "--full-access\x00--ultrafast",
+            "--auto\x00--ultrafast",
+            "--yolo\x00--ultrafast",
+            "--model\x00x\x00--ultrafast",
+            "--fast\x00--ultrafast",
+            "--provider-strict\x00--ultrafast",
+        }) ++ @import("fuzz_corpus").cli_acp_launch_modifiers.*),
+    });
+}
+
+test "every saved input of the cli_acp_launch_modifiers fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").cli_acp_launch_modifiers, cli_acp_launch_modifiers_buffer_bytes);
+}
+
+test "cli_acp_launch_modifiers: fixed-seed random flag combinations never accept permission overrides with ultrafast" {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x4a7c_91d3);
+    const rng = prng.random();
+    const tokens = [_][]const [:0]const u8{
+        &.{"--ask"},
+        &.{"--auto"},
+        &.{"--full-access"},
+        &.{"--yolo"},
+        &.{ "--permission-mode", "ask" },
+        &.{"--permission-mode=auto"},
+        &.{"--ultrafast"},
+        &.{"--no-ultrafast"},
+        &.{"--fast"},
+        &.{"--no-fast"},
+        &.{"--no-additional-dirs"},
+        &.{ "--context-limit", "skill_file_bytes=123" },
+        &.{ "--model", "openai/gpt-5" },
+        &.{ "--effort", "low" },
+        &.{"--provider-strict"},
+        &.{"--no-provider-strict"},
+        &.{ "--provider-order", "gateway,codex" },
+    };
+    var buf: [48][:0]const u8 = undefined;
+    for (0..2000) |_| {
+        var n: usize = 0;
+        const count = rng.intRangeAtMost(usize, 0, 10);
+        for (0..count) |_| {
+            const pick = tokens[rng.uintLessThan(usize, tokens.len)];
+            if (n + pick.len >= buf.len) break;
+            @memcpy(buf[n..][0..pick.len], pick);
+            n += pick.len;
+        }
+        buf[n] = "acp";
+        n += 1;
+        var parsed = try parseGlobalLaunchArgs(alloc, buf[0..n]);
+        defer parsed.deinit(alloc);
+        const m = parsed.modifiers;
+        if (m.permission_override != null or m.model_override != null or m.effort_override != null or
+            m.provider_override != null or m.fast_override == true or
+            m.provider_order_override != null or m.provider_strict_override != null)
+        {
+            try std.testing.expect(!m.hasOnlyUltrafastOverride());
+        }
+        if (m.permission_override != null) {
+            try std.testing.expect(m.hasModelOverrides() and !m.hasOnlyUltrafastOverride());
+        }
+    }
 }
