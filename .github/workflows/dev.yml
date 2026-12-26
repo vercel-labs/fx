@@ -972,6 +972,7 @@ jobs:
         with:
           pattern: ${{ needs.gate.result == 'success' && needs.gate.outputs.sha == github.sha && 'dev-head' || 'dev-green' }}-*
           merge-multiple: true
+          path: ${{ runner.temp }}/artifacts
 
       - name: Publish immutable dev artifacts
         if: vars.FX_NEW_CI == 'true'
@@ -979,6 +980,7 @@ jobs:
           BLOB_READ_WRITE_TOKEN: ${{ secrets.BLOB_READ_WRITE_TOKEN }}
         run: |
           set -euo pipefail
+          cd "$RUNNER_TEMP/artifacts"
 
           for FILE in fx-*.tar.gz fx-*.tar.gz.sha256; do
             [ -f "$FILE" ] || continue
@@ -1007,6 +1009,7 @@ jobs:
           BLOB_READ_WRITE_TOKEN: ${{ secrets.BLOB_READ_WRITE_TOKEN }}
         run: |
           set -euo pipefail
+          cd "$RUNNER_TEMP/artifacts"
 
           sha256sum --check fx-sdk.js.sha256
           sha256sum --check core-output.js.sha256
