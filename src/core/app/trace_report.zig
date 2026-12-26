@@ -1781,11 +1781,12 @@ fn writeOsErrorProblems(p: *Records) !void {
 }
 
 noinline fn writeOsErrorFields(r: *Records, note: diagnostics.OsError) !void {
+    const errno_name = if (note.errnoName()) |name| try std.mem.concat(r.arena, u8, &.{ "E", name }) else null;
     try r.writeFields(.{
         .at = timeMs(note.at_ms),
         .call = @tagName(note.call),
         .errno = nzU64(note.errno),
-        .errno_name = maybeText(if (note.errnoName()) |name| try r.arena.print("E{s}", .{name}) else null),
+        .errno_name = maybeText(errno_name),
     });
 }
 

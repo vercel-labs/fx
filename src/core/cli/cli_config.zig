@@ -2,6 +2,7 @@
 //! `key=value` format, and set or unset the plain preferences in the profile.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const collections = @import("../shared/collections.zig");
 const builtin_commands = @import("../../builtins/commands.zig");
 const cli_flags = @import("cli_flags.zig");
@@ -528,7 +529,7 @@ pub fn checkThemeValue(alloc: Allocator, patch: settings_store.UserSettingsPatch
     switch (result) {
         .broken => |*broken| {
             try themes.writeBroken(&message.writer, broken);
-            try message.writer.print("; fx theme check {s} says where, or use another theme)", .{value.named});
+            try fmt_rt.print(&message.writer, "; fx theme check {s} says where, or use another theme)", .{value.named});
         },
         else => {
             var list = try themes.scanProfile(alloc);
@@ -562,7 +563,7 @@ pub fn themeWarning(alloc: Allocator, patch: settings_store.UserSettingsPatch) !
     var ignored: usize = 0;
     for (files) |file| ignored += file.report.warningCount();
     if (ignored == 0) return null;
-    return try alloc.print("{s} loads, but fx ignores {d} of its keys · fx theme check {s} names them", .{ value.named, ignored, value.named });
+    return try fmt_rt.allocPrint(alloc, "{s} loads, but fx ignores {d} of its keys · fx theme check {s} names them", .{ value.named, ignored, value.named });
 }
 
 pub fn formatWriteProblem(alloc: Allocator, key: []const u8, value: ?[]const u8, problem: WriteProblem, via: []const u8) ![]u8 {
@@ -938,7 +939,7 @@ fn string(value: []const u8) Effective {
 
 fn integer(arena: Allocator, value: usize) Allocator.Error!Effective {
     if (std.math.cast(i64, value)) |fits| return .{ .value = .{ .integer = fits } };
-    return .{ .value = .{ .number_string = try arena.print("{d}", .{value}) } };
+    return .{ .value = .{ .number_string = try fmt_rt.allocPrint(arena, "{d}", .{value}) } };
 }
 
 /// The layers a run took each value from, as the loader merged them
