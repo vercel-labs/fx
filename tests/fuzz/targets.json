@@ -763,6 +763,12 @@
       "iterations": 100000
     },
     {
+      "name": "gemini_tool_images",
+      "module": "fx",
+      "test": "a tool's images reach a Gemini request whole, in order, and only of a type Google takes",
+      "iterations": 20000
+    },
+    {
       "name": "reply_call_ids",
       "module": "fx",
       "test": "reply call ids stay usable, new, and the provider's own when they can",

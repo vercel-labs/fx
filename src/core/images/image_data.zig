@@ -190,6 +190,8 @@ pub const ImageLimits = struct {
         .max_full_res_images = strict_image_count,
         .max_dimension_px = max_image_dimension,
     },
+    /// Whether a tool result can hold a GIF.
+    tool_gifs: bool = true,
 
     pub const conservative: ImageLimits = .{};
 

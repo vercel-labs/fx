@@ -373,6 +373,12 @@ fn write_assistant(
     }
 }
 
+/// Google's limit for a request with inline images, prompt included
+/// (aistudio.google.com/docs/image-understanding).
+pub const max_request_bytes: usize = 20 * 1000 * 1000;
+
+/// A tool's retained images ride inside its result, after its text, except on
+/// a permission denial.
 fn write_tool_result(
     writer: *std.Io.Writer,
     first: *bool,
@@ -387,8 +393,27 @@ fn write_tool_result(
     try write_comma(writer, first);
     try write_json_string(writer, "{\"type\":\"function_result\",\"call_id\":", projection.resolve(call_id));
     try write_json_string(writer, ",\"name\":", name);
-    try write_json_string(writer, ",\"result\":{\"content\":", message.content.?);
-    try writer.writeAll("},\"is_error\":");
+    const retained: []const types.ToolImage = if (message.tool_result_memory) |memory| memory.tool_images else &.{};
+    const images = if (function_tools.toolResultDenied(message)) &.{} else retained;
+    if (images.len == 0) {
+        try write_json_string(writer, ",\"result\":{\"content\":", message.content.?);
+        try writer.writeByte('}');
+    } else {
+        try writer.writeAll(",\"result\":[");
+        var first_part = true;
+        if (non_empty(message.content)) |text| {
+            try write_comma(writer, &first_part);
+            try write_text_block(writer, text);
+        }
+        for (images) |image| {
+            try write_comma(writer, &first_part);
+            try write_json_string(writer, "{\"type\":\"image\",\"mime_type\":", image.mime_type);
+            try write_json_string(writer, ",\"data\":", image.data);
+            try writer.writeByte('}');
+        }
+        try writer.writeByte(']');
+    }
+    try writer.writeAll(",\"is_error\":");
     try writer.writeAll(if (is_error) "true" else "false");
     try writer.writeByte('}');
 }
@@ -414,7 +439,7 @@ fn write_comma(writer: *std.Io.Writer, first: *bool) !void {
     first.* = false;
 }
 
-fn write_json_string(writer: *std.Io.Writer, prefix: []const u8, value: []const u8) !void {
+noinline fn write_json_string(writer: *std.Io.Writer, prefix: []const u8, value: []const u8) !void {
     try writer.writeAll(prefix);
     try text_utils.writeJsonCompact(value, writer);
 }
@@ -1458,6 +1483,164 @@ test "gemini interactions serializes replay thoughts, model_output, function_cal
     try std.testing.expectEqualStrings("shell", steps[6].object.get("name").?.string);
     try std.testing.expectEqualStrings("boom", steps[6].object.get("result").?.object.get("content").?.string);
     try std.testing.expect(steps[6].object.get("is_error").?.bool);
+}
+
+test "gemini interactions puts a tool's images in its result, after the text, unless the call was denied" {
+    const alloc = std.testing.allocator;
+    const images = [_]types.ToolImage{
+        .{ .data = @constCast("aGVsbG8="), .mime_type = @constCast("image/png") },
+        .{ .data = @constCast("d29ybGQ="), .mime_type = @constCast("image/webp") },
+    };
+    const denial = "{\"error\":{\"type\":\"tool_permission_denied\",\"reason\":\"user_denied\"}}";
+    var request = test_tool_request();
+    request.messages = &.{
+        .{ .role = .user, .content = "read them" },
+        .{ .role = .assistant, .tool_calls = &.{
+            .{ .id = "call_1", .name = "read_file", .arguments_json = "{}" },
+            .{ .id = "call_2", .name = "read_file", .arguments_json = "{}" },
+            .{ .id = "call_3", .name = "read_file", .arguments_json = "{}" },
+        } },
+        .{ .role = .tool, .tool_call_id = "call_1", .tool_name = "read_file", .content = "two images", .tool_result_status = .success, .tool_result_memory = .{ .tool_images = &images } },
+        .{ .role = .tool, .tool_call_id = "call_2", .tool_name = "read_file", .content = "", .tool_result_status = .success, .tool_result_memory = .{ .tool_images = images[0..1] } },
+        .{ .role = .tool, .tool_call_id = "call_3", .tool_name = "read_file", .content = denial, .tool_result_status = .failure, .tool_result_memory = .{ .tool_images = &images } },
+    };
+    var body = try build_parsed(alloc, request, .{ .provider = .google });
+    defer body.deinit();
+    const steps = body.parsed.value.object.get("input").?.array.items;
+    const results = steps[steps.len - 3 ..];
+    const parts = results[0].object.get("result").?.array.items;
+    try std.testing.expectEqual(@as(usize, 3), parts.len);
+    try std.testing.expectEqualStrings("two images", parts[0].object.get("text").?.string);
+    for (images, parts[1..]) |image, part| {
+        try expect_keys(part.object, &.{ "type", "mime_type", "data" });
+        try std.testing.expectEqualStrings("image", part.object.get("type").?.string);
+        try std.testing.expectEqualStrings(image.mime_type, part.object.get("mime_type").?.string);
+        try std.testing.expectEqualStrings(image.data, part.object.get("data").?.string);
+    }
+    try std.testing.expectEqual(@as(usize, 1), results[1].object.get("result").?.array.items.len);
+    try std.testing.expectEqualStrings(denial, results[2].object.get("result").?.object.get("content").?.string);
+}
+
+const gemini_tool_images_buffer_bytes = 512;
+
+/// Random results of parallel calls, each with random images, go through the
+/// image check and into a request. Each result keeps its call, its text, and in
+/// order the images Google takes, and a denied call keeps none.
+fn fuzzToolImages(_: void, smith: *std.testing.Smith) !void {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var raw_buf: [gemini_tool_images_buffer_bytes]u8 = undefined;
+    const raw = raw_buf[0..smith.slice(&raw_buf)];
+    const denial = "{\"error\":{\"type\":\"tool_permission_denied\",\"reason\":\"user_denied\"}}";
+    const request_image_budget = @import("../core/agent/runtime/request_image_budget.zig");
+    const limits = @import("vercel_model_policy.zig").geminiStudioImageLimits("gemini-4-hydrogen");
+    const image_data = @import("../core/images/image_data.zig");
+    const known = [_][]const u8{ "image/png", "image/jpeg", "image/webp", "image/gif", "IMAGE/PNG", "" };
+    const png = image_data.testPngHeader(2, 3);
+    const headers = [_][]const u8{ &png, "GIF89a\x01\x00\x01\x00", "" };
+
+    const Result = struct { text: []const u8, denied: bool, taken: []const types.ToolImage };
+    var results: [3]Result = undefined;
+    const count = smith.valueRangeAtMost(u8, 1, results.len);
+    var calls: [results.len]types.ToolCall = undefined;
+    var messages: [results.len + 2]types.ChatMessage = undefined;
+    for (results[0..count], calls[0..count], messages[2..][0..count], 0..) |*result, *call, *message, at| {
+        call.* = .{ .id = try arena.print("call_{d}", .{at}), .name = "read_file", .arguments_json = "{}" };
+        const images = try arena.alloc(types.ToolImage, smith.valueRangeAtMost(u8, 0, 3));
+        var taken: std.ArrayList(types.ToolImage) = .empty;
+        for (images) |*image| {
+            const from = smith.valueRangeAtMost(u16, 0, @intCast(raw.len));
+            const pick = smith.valueRangeAtMost(u8, 0, known.len);
+            const header = headers[smith.valueRangeLessThan(u8, 0, headers.len)];
+            const bytes = try std.mem.concat(arena, u8, &.{ header, raw[from..] });
+            const encoder = std.base64.standard.Encoder;
+            const data = try arena.alloc(u8, encoder.calcSize(bytes.len));
+            _ = encoder.encode(data, bytes);
+            image.* = .{
+                .data = data,
+                // Another tool's server names the type, so it can be any text.
+                .mime_type = try arena.dupe(u8, if (pick < known.len) known[pick] else try arena.print("{f}", .{std.unicode.fmtUtf8(raw[from..])})),
+            };
+            const dimensions = image_data.encodedImageDimensions(data) orelse continue;
+            if (dimensions.exceeds(limits.max_dimension_px)) continue;
+            for (known[0..3]) |name| if (std.mem.eql(u8, name, image.mime_type)) try taken.append(arena, image.*);
+        }
+        const failed = smith.boolWeighted(1, 1);
+        // A tool that worked can return a denial's text too.
+        const denial_text = smith.boolWeighted(3, 1);
+        const denied = failed and denial_text;
+        const text = if (denial_text) denial else try arena.print("{f}", .{std.unicode.fmtUtf8(raw)});
+        result.* = .{ .text = text, .denied = denied, .taken = taken.items };
+        message.* = .{
+            .role = .tool,
+            .tool_call_id = call.id,
+            .tool_name = "read_file",
+            .content = text,
+            .tool_result_status = if (failed) .failure else .success,
+            .tool_result_memory = .{ .tool_images = images },
+        };
+    }
+    messages[0] = .{ .role = .user, .content = "read them" };
+    messages[1] = .{ .role = .assistant, .tool_calls = calls[0..count] };
+
+    var request = test_tool_request();
+    var cache: @import("../core/images/image_attachments.zig").AttachmentDimensionCache = .empty;
+    request.messages = (try request_image_budget.projectNativeImages(arena, arena, &cache, messages[0 .. count + 2], limits, null, 4096)).messages;
+    var body = try build_parsed(std.testing.allocator, request, .{ .provider = .google });
+    defer body.deinit();
+    const steps = body.parsed.value.object.get("input").?.array.items;
+    for (results[0..count], calls[0..count], steps[steps.len - count ..]) |result, call, step| {
+        try std.testing.expectEqualStrings(call.id, step.object.get("call_id").?.string);
+        const content = step.object.get("result").?;
+        if (result.denied or result.taken.len == 0) {
+            try std.testing.expect(std.mem.endsWith(u8, content.object.get("content").?.string, result.text));
+            continue;
+        }
+        const parts = content.array.items;
+        const texts = parts.len - result.taken.len;
+        try std.testing.expect(texts <= 1);
+        if (texts == 1) try std.testing.expect(std.mem.endsWith(u8, parts[0].object.get("text").?.string, result.text));
+        for (result.taken, parts[texts..]) |image, part| {
+            try std.testing.expectEqualStrings(image.mime_type, part.object.get("mime_type").?.string);
+            try std.testing.expectEqualStrings(image.data, part.object.get("data").?.string);
+        }
+    }
+}
+
+test "a tool's images reach a Gemini request whole, in order, and only of a type Google takes" {
+    // Two calls: one with a PNG and a GIF, and one that failed with a denial's text, a GIF, and a PNG.
+    const reads: []const []const @import("fuzz_seed").Read = &.{
+        &.{},
+        &.{
+            .{ .int = 2 },
+            // Each image: where its bytes start, its type, and its header.
+            .{ .int = 2 },
+            .{ .int = 0 },
+            .{ .int = 0 },
+            .{ .int = 0 },
+            .{ .int = 0 },
+            .{ .int = 3 },
+            .{ .int = 1 },
+            .{ .int = 0 },
+            .{ .int = 0 },
+            .{ .int = 2 },
+            .{ .int = 0 },
+            .{ .int = 3 },
+            .{ .int = 1 },
+            .{ .int = 0 },
+            .{ .int = 0 },
+            .{ .int = 0 },
+            .{ .int = 1 },
+            .{ .int = 1 },
+        },
+    };
+    const seeds = @import("fuzz_seed").slicesThen(.{ "", "an image", "\xff\"\\\n\x00" }, reads);
+    try std.testing.fuzz({}, fuzzToolImages, .{ .corpus = &(seeds ++ @import("fuzz_corpus").gemini_tool_images.*) });
+}
+
+test "every saved input of the gemini_tool_images fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").gemini_tool_images, gemini_tool_images_buffer_bytes);
 }
 
 test "gemini interactions serializes user images and verified snapshots" {

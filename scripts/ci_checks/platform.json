@@ -1428,6 +1428,20 @@
       },
       "why": "Fuzz target gemini_refusal_key covering src/gateway/google_gemini.zig."
     },
+    "fuzz:gemini_tool_images": {
+      "covers": [
+        "src/core/agent/runtime/request_image_budget.zig",
+        "src/gateway/gemini_interactions_protocol.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/gemini_tool_images/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "gemini_tool_images"
+      },
+      "why": "Fuzz target gemini_tool_images covering src/gateway/gemini_interactions_protocol.zig."
+    },
     "fuzz:google_http_date": {
       "covers": [
         "src/core/auth/google_oauth.zig"

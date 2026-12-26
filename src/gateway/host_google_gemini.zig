@@ -34,6 +34,7 @@ pub fn provider(context: *Context) stream_provider.Provider {
         .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
         .image_limits_fn = vercel_model_policy.geminiStudioImageLimits,
         .fixed_efforts_fn = google_gemini.fixedEfforts,
+        .max_request_bytes = gemini_interactions_protocol.max_request_bytes,
     };
 }
 

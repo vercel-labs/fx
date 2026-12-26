@@ -486,6 +486,193 @@ describe("Google provider (Gemini API key)", () => {
     expect(user.content).toContainEqual({ type: "image", mime_type: "image/png", data: png.toString("base64") });
   }, TIMEOUT);
 
+  describe("images from a tool", () => {
+    const LOGO = readFileSync(join(import.meta.dir, "fixtures/placeholder-logo.png"));
+    const GIF = Buffer.from("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7", "base64");
+    const imagePart = (bytes: Buffer) => ({ type: "image", mime_type: "image/png", data: bytes.toString("base64") });
+    const reads = (...paths: string[]) => sseResponse([
+      ["interaction.created", { event_type: "interaction.created", interaction: { id: "int_reads", status: "in_progress", object: "interaction", model: MODEL } }],
+      ["step.start", { event_type: "step.start", index: 0, step: { type: "thought", signature: "sig-reads" } }],
+      ["step.stop", { event_type: "step.stop", index: 0 }],
+      ...paths.flatMap((path, at): SseEvent[] => [
+        ["step.start", { event_type: "step.start", index: at + 1, step: { type: "function_call", id: `read_${at}`, name: "read_file", arguments: { path } } }],
+        ["step.stop", { event_type: "step.stop", index: at + 1 }],
+      ]),
+      ["interaction.completed", { event_type: "interaction.completed", interaction: { id: "int_reads", status: "requires_action", usage: { total_input_tokens: 20, total_output_tokens: 5 } } }],
+      ["done", "[DONE]"],
+    ]);
+    const pick = <T,>(values: readonly T[], random: (below: number) => number): T => values[random(values.length)]!;
+    const results = (request: RecordedRequest | undefined) => request!.body.input.filter((step: any) => step.type === "function_result");
+    const ask = (f: ReturnType<typeof createGeminiFixture>, args: string[]) =>
+      runFx(["ask", "--provider", "google", "--model", MODEL, "--permission-mode", "full-access", ...args], { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT });
+
+    test("reach the model in the next step, and again after a resume", async () => {
+      const f = createGeminiFixture((_request, index) => index === 0 ? reads("one.png", "two.png") : textTurnResponse(`SEEN_${index}`));
+      const other = Buffer.concat([LOGO, Buffer.from([0])]);
+      writeFileSync(join(f.workspace, "one.png"), LOGO);
+      writeFileSync(join(f.workspace, "two.png"), other);
+      const first = await ask(f, ["--json", "What is in the images?"]);
+      if (first.code !== 0) throw new Error(first.stdout + first.stderr);
+      const live = results(f.requests[1]);
+      expect(live.map((step: any) => step.call_id)).toEqual(["read_0", "read_1"]);
+      expect(live.map((step: any) => step.result.slice(1))).toEqual([[imagePart(LOGO)], [imagePart(other)]]);
+      for (const step of live) expect(step.result[0]).toEqual({ type: "text", text: expect.stringContaining("image attached (image/png") });
+
+      const resumed = await ask(f, ["--json", "--resume", JSON.parse(first.stdout).session_id, "And the colors?"]);
+      if (resumed.code !== 0) throw new Error(resumed.stdout + resumed.stderr);
+      const again = results(f.requests[2]);
+      expect(again.map((step: any) => step.result.slice(1))).toEqual(live.map((step: any) => step.result.slice(1)));
+      for (const step of again) expect(step.result[0].text).toContain("image attached (image/png");
+    }, TIMEOUT);
+
+    test("of a type Google does not take in a tool result stay out, and the note says so", async () => {
+      const f = createGeminiFixture((_request, index) => index === 0 ? reads("anim.gif") : textTurnResponse("GIF_NOTED"));
+      writeFileSync(join(f.workspace, "anim.gif"), GIF);
+      const result = await ask(f, ["--no-save", "What is in the GIF?"]);
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(f.requests).toHaveLength(2);
+      expect(f.requests[1]!.rawBody).not.toContain('"type":"image"');
+      expect(results(f.requests[1])[0].result.content).toStartWith(
+        "[Image not sent: this provider takes no image/gif from a tool.",
+      );
+    }, TIMEOUT);
+
+    test("get the limits of attached images: 21 wide and 101 small ones all reach the model", async () => {
+      for (const { count, base } of [{ count: 21, base: solidPng(3420, 2224) }, { count: 101, base: solidPng(64, 64) }]) {
+        const names = Array.from({ length: count }, (_, index) => `image-${index}.png`);
+        const f = createGeminiFixture((_request, index) => index === 0 ? reads(...names) : textTurnResponse("ALL_SEEN"));
+        names.forEach((name, index) => writeFileSync(join(f.workspace, name), paddedPng(base, index + 1)));
+        const result = await ask(f, ["--no-save", "Count the images."]);
+        if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+        const sent = results(f.requests.at(-1)).map((step: any) => step.result.slice?.(1) ?? []);
+        expect(sent).toEqual(names.map((name) => [imagePart(readFileSync(join(f.workspace, name)))]));
+        expect(f.requests.at(-1)!.rawBody).not.toContain("not sent");
+      }
+    }, TIMEOUT * 2);
+
+    test("that Google refuses leave the next try, and the turn goes on", async () => {
+      const f = createGeminiFixture((request, index) => {
+        if (index === 0) return reads("one.png");
+        if (request.rawBody.includes('"type":"image"')) {
+          return Response.json({ error: { code: "invalid_request", message: "Unable to process input image." } }, { status: 400 });
+        }
+        return textTurnResponse("WENT_ON");
+      });
+      writeFileSync(join(f.workspace, "one.png"), LOGO);
+      const result = await ask(f, ["--no-save", "What is in the image?"]);
+      expect(result.code).toBe(0);
+      expect(result.stdout).toContain("WENT_ON");
+      expect(f.requests.map((request) => request.rawBody.includes('"type":"image"'))).toEqual([false, true, false]);
+      expect(results(f.requests[2])[0].result.content).toContain("[1 image from this result not sent: the provider refused a request that carried it.]");
+    }, TIMEOUT);
+
+    test("keep a request under Google's 20 MB, oldest images first", async () => {
+      const f = createGeminiFixture((_request, index) => index === 0 ? reads("0.png", "1.png", "2.png", "3.png", "4.png", "5.png") : textTurnResponse("FITS"));
+      // A PNG may carry any ancillary chunk, so 3.6 MB of one makes a valid small picture large.
+      const big = (fill: number) => {
+        const body = Buffer.concat([Buffer.from("teSt"), Buffer.alloc(3_600_000, fill)]);
+        const length = Buffer.alloc(4);
+        length.writeUInt32BE(body.length - 4);
+        const crc = Buffer.alloc(4);
+        crc.writeUInt32BE(Bun.hash.crc32(body));
+        return Buffer.concat([LOGO.subarray(0, 33), length, body, crc, LOGO.subarray(33)]);
+      };
+      for (let at = 0; at < 6; at += 1) writeFileSync(join(f.workspace, `${at}.png`), big(65 + at));
+      const result = await ask(f, ["--no-save", "Compare the images."]);
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(f.requests).toHaveLength(2);
+      expect(Buffer.byteLength(f.requests[1]!.rawBody)).toBeLessThan(20_000_000);
+      const sent = results(f.requests[1]).map((step: any) => Array.isArray(step.result));
+      expect(sent.at(-1)).toBe(true);
+      expect(sent[0]).toBe(false);
+      expect(sent).toEqual([...sent].sort());
+      expect(results(f.requests[1])[0].result.content).toContain("size limit");
+    }, TIMEOUT);
+
+    test("of random files never crash fx, and only whole images of a type Google takes are sent", async () => {
+      const seed = 7501;
+      const one = async (run: number) => {
+        // mulberry32, so a failing run repeats from its number.
+        let state = seed + run * 7919;
+        const random = (below: number) => {
+          state = (state + 0x6d2b79f5) | 0;
+          let t = Math.imul(state ^ (state >>> 15), 1 | state);
+          t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+          return ((t ^ (t >>> 14)) >>> 0) % below;
+        };
+        const files = Array.from({ length: 1 + random(4) }, (_, at) => {
+          const kind = random(4);
+          const base = kind === 1 ? GIF : LOGO;
+          // Bytes after the image's end make each file its own.
+          const whole = Buffer.concat([base, Buffer.from([run, at, random(256)])]);
+          if (kind === 2) return { name: `cut-${at}.png`, bytes: whole.subarray(0, random(base.length)), whole: false };
+          if (kind === 3) return { name: `noise-${at}.png`, bytes: Buffer.from(Array.from({ length: random(4000) }, () => random(256))), whole: false };
+          return { name: `image-${at}.${pick(["png", "gif", "jpg", "txt"], random)}`, bytes: whole, whole: kind === 0 };
+        });
+        const refuse = random(4) === 0;
+        const f = createGeminiFixture((request, index) => {
+          if (index === 0) return reads(...files.map((file) => file.name));
+          if (refuse && request.rawBody.includes('"type":"image"')) return Response.json({ error: { code: "invalid_request", message: "Unable to process input image." } }, { status: 400 });
+          return textTurnResponse("LOOKED");
+        });
+        for (const file of files) writeFileSync(join(f.workspace, file.name), file.bytes);
+        const result = await ask(f, ["What is in the files?"]);
+        const steps = results(f.requests[1]);
+        const parts = steps.map((step: any) => Array.isArray(step.result) ? step.result.filter((part: any) => part.type === "image") : []);
+        return {
+          number: run,
+          code: result.code,
+          answered: result.stdout.includes("LOOKED"),
+          crashed: /panic|Segmentation/.test(result.stdout + result.stderr),
+          leaked: (result.stdout + result.stderr).includes(TEST_API_KEY),
+          order: steps.map((step: any) => step.call_id),
+          types: parts.flat().every((part: any) => ["image/png", "image/jpeg", "image/webp"].includes(part.mime_type)),
+          // A whole PNG arrives byte for byte, whatever its name says.
+          sent: files.map((file, at) => !file.whole || parts[at]?.length === 1 && parts[at][0].data === file.bytes.toString("base64")),
+          // After a refusal that names an image, no later request has one.
+          last: !refuse || !f.requests.at(-1)!.rawBody.includes('"type":"image"'),
+          expected: files.map((_, at) => `read_${at}`),
+        };
+      };
+      for (let run = 0; run < 60; run += 3) {
+        for (const { expected, ...outcome } of await Promise.all([one(run), one(run + 1), one(run + 2)])) {
+          expect(outcome).toEqual({
+            number: outcome.number, code: 0, answered: true, crashed: false, leaked: false, order: expected, types: true, sent: expected.map(() => true), last: true,
+          });
+        }
+      }
+    }, TIMEOUT * 2);
+
+    test.skipIf(!tmuxAvailable())("reach a subagent's model too", async () => {
+      const child: RecordedRequest[] = [];
+      let main = 0;
+      const f = createGeminiFixture((request) => {
+        if (request.rawBody.includes("You are the subagent") && request.rawBody.includes("viewer")) {
+          child.push(request);
+          return child.length === 1 ? reads("one.png") : textTurnResponse("CHILD_SAW_IT");
+        }
+        main += 1;
+        if (main > 1) return textTurnResponse(`MAIN_${main}`);
+        return functionCallReply({
+          model: MODEL, id: "int_spawn", callId: "call_viewer", name: "subagent", signature: "sig-spawn",
+          args: { request: { action: "message", agent: "viewer", message: "Look at one.png" } },
+        });
+      });
+      writeFileSync(join(f.workspace, "one.png"), LOGO);
+      const session = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN), cwd: f.workspace, width: 120, height: 40,
+        env: { ...f.env, FX_PROVIDER: "google", FX_MODEL: MODEL, FX_PERMISSION_MODE: "full-access" },
+      });
+      try {
+        await session.waitForComposer(TIMEOUT);
+        await session.sendText("Ask a subagent about one.png.");
+        await session.waitForText("MAIN_3", TIMEOUT);
+        expect(results(child[1])[0].result.at(-1)).toEqual(imagePart(LOGO));
+      } finally {
+        await session.kill();
+      }
+    }, TIMEOUT);
+  });
   test("sends 21 oversized and 101 small attached images directly to Gemini without the 20-image cliff or 100-image cap", async () => {
     const f = createGeminiFixture(() => textTurnResponse("ALL_SEEN"));
     const wideBase = solidPng(3420, 2224);
