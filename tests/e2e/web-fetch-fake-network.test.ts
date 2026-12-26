@@ -1312,7 +1312,13 @@ describe("web_fetch loopback zstd responses", () => {
         expect(result.stderr, `trace: ${tracePath}`).not.toMatch(CRASH_STDERR_RE);
         const parsed = parseFxJson(result);
         expect(parsed.output).toBe("decoded ok");
-        expect(parsed.tool_calls[0]?.status, `tool_result=${gateway.requests[1]?.body ?? ""} stderr=${result.stderr}`).toBe("success");
+        if (parsed.tool_calls[0]?.status !== "success") {
+          const osslVer = Bun.spawnSync(["openssl", "version"]).stdout.toString("utf8").trim();
+          const caInfo = Bun.spawnSync(["openssl", "x509", "-in", caPath!, "-noout", "-text"]).stdout.toString("utf8").slice(0, 1200);
+          const srvInfo = Bun.spawnSync(["openssl", "x509", "-noout", "-text"], { stdin: Buffer.from(tlsCert) }).stdout.toString("utf8").slice(0, 1200);
+          const toolRes = gateway.requests[1]?.body.match(/"tool-result".{0,800}/)?.[0] ?? "";
+          throw new Error(`status=${parsed.tool_calls[0]?.status} tool_result=${toolRes} openssl=${osslVer} ca=${caInfo} srv=${srvInfo}`);
+        }
         expect(gateway.requests).toHaveLength(2);
       } finally {
         gateway.stop();
