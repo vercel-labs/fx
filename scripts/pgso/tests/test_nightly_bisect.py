@@ -12,6 +12,7 @@ import unittest
 from scripts.pgso import nightly_bisect, stale
 from scripts.pgso.nightly_bisect import BAD, GOOD, SKIP
 from scripts.pgso.model import PgsoError
+from scripts.tests.git_env import run_git
 from scripts.tests.workflow_text import trigger_blocks
 
 
@@ -189,20 +190,76 @@ class RangeTests(unittest.TestCase):
             if args[0] == "rev-parse":
                 ref = args[2].removesuffix("^{commit}")
                 return {"good": line[-1], "bad": line[0]}.get(ref, ref) + "\n"
-            self.assertEqual(["rev-list", "--first-parent", line[0]], list(args))
+            self.assertEqual(["rev-list", "--first-parent", "origin/main"], list(args))
             return "\n".join(line) + "\n"
 
         return run
 
     def test_the_range_is_the_first_parent_line_oldest_first(self) -> None:
-        line = ["c" * 40, "b" * 40, "a" * 40, "9" * 40]
-        self.assertEqual(["a" * 40, "b" * 40, "c" * 40], nightly_bisect.first_parent_range("a" * 40, "bad", self.git(line)))
+        line = ["d" * 40, "c" * 40, "b" * 40, "a" * 40, "9" * 40]
+        self.assertEqual(["a" * 40, "b" * 40, "c" * 40], nightly_bisect.first_parent_range("a" * 40, "c" * 40, self.git(line)))
 
     def test_a_good_commit_off_the_line_is_refused(self) -> None:
         with self.assertRaisesRegex(PgsoError, "not on the first-parent line"):
             nightly_bisect.first_parent_range("e" * 40, "bad", self.git(["c" * 40, "b" * 40]))
         with self.assertRaisesRegex(PgsoError, "the same"):
             nightly_bisect.first_parent_range("c" * 40, "bad", self.git(["c" * 40, "b" * 40]))
+
+    def test_a_bad_commit_off_main_or_invalid_ref_is_refused(self) -> None:
+        main_line = ["c" * 40, "b" * 40, "a" * 40]
+        with self.assertRaisesRegex(PgsoError, "not on origin/main's first-parent line"):
+            nightly_bisect.first_parent_range("a" * 40, "f" * 40, self.git(main_line))
+        for bad_ref in ("", "--all", "-n"):
+            with self.subTest(bad_ref=bad_ref), self.assertRaisesRegex(PgsoError, "invalid"):
+                nightly_bisect.first_parent_range(bad_ref, "c" * 40, self.git(main_line))
+            with self.subTest(bad_ref=bad_ref), self.assertRaisesRegex(PgsoError, "invalid"):
+                nightly_bisect.first_parent_range("a" * 40, bad_ref, self.git(main_line))
+
+    def test_real_git_repo_accepts_only_main_first_parent_commits(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            repo = pathlib.Path(temp)
+            run_git(repo, "init", "-b", "main")
+            for key, value in (
+                ("user.name", "Test"),
+                ("user.email", "test@example.com"),
+                ("commit.gpgsign", "false"),
+            ):
+                run_git(repo, "config", key, value)
+            (repo / "f").write_text("1\n", encoding="utf-8")
+            run_git(repo, "add", "f")
+            run_git(repo, "commit", "-m", "m1")
+            m1 = run_git(repo, "rev-parse", "HEAD").strip()
+
+            (repo / "f").write_text("2\n", encoding="utf-8")
+            run_git(repo, "commit", "-am", "m2")
+            m2 = run_git(repo, "rev-parse", "HEAD").strip()
+
+            run_git(repo, "checkout", "-b", "side")
+            (repo / "s").write_text("s\n", encoding="utf-8")
+            run_git(repo, "add", "s")
+            run_git(repo, "commit", "-m", "side")
+            side = run_git(repo, "rev-parse", "HEAD").strip()
+
+            run_git(repo, "checkout", "main")
+            run_git(repo, "merge", "--no-ff", "side", "-m", "m3")
+            m3 = run_git(repo, "rev-parse", "HEAD").strip()
+
+            run_git(repo, "checkout", "-b", "topic")
+            (repo / "t").write_text("t\n", encoding="utf-8")
+            run_git(repo, "add", "t")
+            run_git(repo, "commit", "-m", "topic")
+            topic = run_git(repo, "rev-parse", "HEAD").strip()
+
+            run_git(repo, "checkout", "main")
+            run_git(repo, "update-ref", "refs/remotes/origin/main", m3)
+
+            def git(args):
+                return run_git(repo, *args)
+
+            self.assertEqual([m1, m2, m3], nightly_bisect.first_parent_range(m1, m3, git))
+            for good, bad in ((m2, topic), (m2, side), (side, m3)):
+                with self.subTest(good=good, bad=bad), self.assertRaises(PgsoError):
+                    nightly_bisect.first_parent_range(good, bad, git)
 
 
 class DownloadTests(unittest.TestCase):
@@ -289,6 +346,13 @@ class WorkflowTests(unittest.TestCase):
             self.assertIn(f'--{step}-status "$RUNNER_TEMP/{step}.status"', self.round)
         self.assertIn("    needs: plan\n    if: needs.plan.outputs.status == 'probe'\n", self.round)
         self.assertIn("      max-parallel: ${{ inputs.width }}\n", self.round)
+
+    def test_prepare_refreshes_origin_main_before_listing_commits(self) -> None:
+        fetch_cmd = 'git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"'
+        fetch_pos = self.dispatch.find(fetch_cmd)
+        commits_pos = self.dispatch.find("python3 -m scripts.pgso.nightly_bisect commits")
+        self.assertGreater(fetch_pos, 0, "prepare must fetch origin/main before listing commits")
+        self.assertLess(fetch_pos, commits_pos)
 
 
 RUN_WHILE_PREPARED = "${{ !cancelled() && needs.prepare.result == 'success' }}"

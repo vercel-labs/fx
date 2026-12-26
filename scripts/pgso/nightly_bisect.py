@@ -324,14 +324,23 @@ def check_rounds(commits: Sequence[str], width: int) -> None:
         raise PgsoError(f"{len(commits) - 1} commits can take {needed} rounds at width {width}, past the {ROUNDS} the workflow runs; raise the width")
 
 
+MAIN_REF = "origin/main"
+
+
 def first_parent_range(good: str, bad: str, git: Git = _git) -> list[str]:
-    """The good commit, then each commit on the bad commit's first-parent line
-    after it, oldest first. The good commit must be on that line, so the range
-    is the main commits a nightly failure names."""
+    """The good commit, then each commit on main's first-parent line after it
+    through the bad commit, oldest first. Both commits must lie on `MAIN_REF`'s
+    first-parent line."""
+    for label, ref in (("good", good), ("bad", bad)):
+        if not ref or ref.startswith("-"):
+            raise PgsoError(f"the {label} commit ref is invalid")
     good_sha, bad_sha = (git(["rev-parse", "--verify", f"{ref}^{{commit}}"]).strip() for ref in (good, bad))
     if good_sha == bad_sha:
         raise PgsoError("the good and the bad commit are the same")
-    line = git(["rev-list", "--first-parent", bad_sha]).split()
+    main_line = git(["rev-list", "--first-parent", MAIN_REF]).split()
+    if bad_sha not in main_line:
+        raise PgsoError(f"{bad_sha} is not on {MAIN_REF}'s first-parent line")
+    line = main_line[main_line.index(bad_sha) :]
     if good_sha not in line:
         raise PgsoError(f"{good_sha} is not on the first-parent line of {bad_sha}")
     return [good_sha, *reversed(line[: line.index(good_sha)])]
