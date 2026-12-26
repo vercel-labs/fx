@@ -1312,13 +1312,9 @@ describe("web_fetch loopback zstd responses", () => {
         expect(result.stderr, `trace: ${tracePath}`).not.toMatch(CRASH_STDERR_RE);
         const parsed = parseFxJson(result);
         expect(parsed.output).toBe("decoded ok");
-        if (parsed.tool_calls[0]?.status !== "success") {
-          const osslVer = Bun.spawnSync(["openssl", "version"]).stdout.toString("utf8").trim();
-          const caInfo = Bun.spawnSync(["openssl", "x509", "-in", caPath!, "-noout", "-text"]).stdout.toString("utf8").slice(0, 1200);
-          const srvInfo = Bun.spawnSync(["openssl", "x509", "-noout", "-text"], { stdin: Buffer.from(tlsCert) }).stdout.toString("utf8").slice(0, 1200);
-          const toolRes = gateway.requests[1]?.body.match(/"tool-result".{0,800}/)?.[0] ?? "";
-          throw new Error(`status=${parsed.tool_calls[0]?.status} tool_result=${toolRes} openssl=${osslVer} ca=${caInfo} srv=${srvInfo}`);
-        }
+        const toolRes = gateway.requests[1]?.body.match(/"tool-result".{0,800}/)?.[0] ?? "";
+        expect(parsed.tool_calls[0]?.status, `tool_result=${toolRes} stderr=${result.stderr} trace=${tracePath}`).toBe("success");
+        expect(parsed.tool_calls[0]?.web_fetch?.bytes).toBe(131_072);
         expect(gateway.requests).toHaveLength(2);
       } finally {
         gateway.stop();
@@ -1398,8 +1394,16 @@ describe("web_fetch loopback zstd responses", () => {
         expect(result.stderr, `trace: ${tracePath}`).not.toMatch(CRASH_STDERR_RE);
         const parsed = parseFxJson(result);
         expect(parsed.output).toBe("all handled");
-        expect(parsed.tool_calls).toHaveLength(payloads.length);
-        expect(parsed.tool_calls[0]?.status, `tool_result=${gateway.requests[1]?.body ?? ""}`).toBe("success");
+        expect(parsed.tool_calls.map((c) => c.status), `tool_result=${gateway.requests[1]?.body.match(/"tool-result".{0,400}/)?.[0] ?? ""}`).toEqual([
+          "success",
+          "error",
+          "error",
+          "error",
+          "error",
+          "error",
+          "error",
+          "error",
+        ]);
       } finally {
         gateway.stop();
         tlsServer.stop(true);
