@@ -72,14 +72,19 @@ fn shellsFileContains(contents: []const u8, candidate: []const u8) bool {
     return false;
 }
 
-/// Reports whether `path` names a known system `bash` or `zsh` shell: either one
-/// of the fixed system paths or an exact entry in `/etc/shells`. Fails closed on
+/// Reports whether `path` names a known system `bash` or `zsh` shell: one of
+/// the fixed system paths, the account's configured login shell from the user
+/// database (`getpwuid_r`), or an exact entry in `/etc/shells`. Fails closed on
 /// platforms without `/etc/shells` and on any non-OOM I/O error.
 pub fn isKnownSystemShell(alloc: Allocator, path: []const u8) Allocator.Error!bool {
     if (isFixedSystemShell(path)) return true;
     if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return false;
     if (path.len == 0 or std.mem.findScalar(u8, path, 0) != null) return false;
     if (!std.Io.Dir.path.isAbsolute(path) or shellKind(path) == null) return false;
+    var login_buf: [4096]u8 = undefined;
+    if (configuredLoginShellInto(&login_buf)) |login| {
+        if (std.mem.eql(u8, login, path)) return true;
+    }
     // Follow symlinks on `/etc/shells` itself (e.g. NixOS links it into the store)
     // while still requiring a regular file.
     var file = io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), etc_shells_path, .follow) catch return false;

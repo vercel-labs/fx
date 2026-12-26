@@ -5148,6 +5148,17 @@ test "bash allow rule covers only known system shells" {
         defer alloc.free(tty_target);
         try std.testing.expectEqual(RuleDecision.allow, try ruleDecisionFor(alloc, allow, "/tmp/workspace", "run_command", tty_target, .command_cwd));
     }
+    // The account's configured login shell (when bash or zsh) also stays covered.
+    var login_buf: [4096]u8 = undefined;
+    if (shell_resolver.configuredLoginShellInto(&login_buf)) |login| {
+        if (shell_resolver.shellKind(login) != null) {
+            const login_id = try command_environment.permissionCommandIdentity(alloc, .{ .user = login }, "echo ok");
+            defer alloc.free(login_id);
+            const login_target = try commandTarget(alloc, "/tmp/workspace", login_id);
+            defer alloc.free(login_target);
+            try std.testing.expectEqual(RuleDecision.allow, try ruleDecisionFor(alloc, allow, "/tmp/workspace", "run_command", login_target, .command_cwd));
+        }
+    }
 }
 
 test "bash allow rule rejects seeded custom shell paths" {
@@ -5165,7 +5176,7 @@ test "bash allow rule rejects seeded custom shell paths" {
         const prefix = prefixes[random.uintLessThan(usize, prefixes.len)];
         const middle = middles[random.uintLessThan(usize, middles.len)];
         const name = names[random.uintLessThan(usize, names.len)];
-        const shell_path = try std.fmt.allocPrint(alloc, "{s}{s}/{s}", .{ prefix, middle, name });
+        const shell_path = try alloc.print("{s}{s}/{s}", .{ prefix, middle, name });
         defer alloc.free(shell_path);
         const env: command_environment.Environment = if (random.boolean()) .{ .clean = shell_path } else .{ .user = shell_path };
         const base = if (random.boolean())
