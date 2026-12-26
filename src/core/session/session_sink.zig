@@ -422,6 +422,9 @@ pub const SessionSink = union(enum) {
         /// one with effects. A journal waits for its host only then; the
         /// session log has written every intent before its call returns.
         waits: bool = true,
+        /// Discards earlier `tool_running` and `assistant_running` entries in
+        /// the open v2 turn before saving `calls`.
+        discard: bool = false,
     };
 
     /// The pieces of the open turn that finished so far and the calls that
@@ -438,7 +441,7 @@ pub const SessionSink = union(enum) {
     ) !Unstored {
         switch (self) {
             .none, .snapshot_store => {},
-            .v2 => |log| try log.appendProgressWithRecord(user, execution, saved_execution, .{ .calls = running.calls, .assistant = running.assistant }, record),
+            .v2 => |log| try log.appendProgressWithRecord(user, execution, saved_execution, .{ .calls = running.calls, .assistant = running.assistant, .discard = running.discard }, record),
             .journal => |journaled| {
                 if (running.calls.len == 0) return .stored;
                 const intent: journal_events.Event = .{ .tool_intent = running.calls };
