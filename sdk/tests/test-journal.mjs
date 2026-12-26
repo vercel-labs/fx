@@ -309,13 +309,22 @@ function assertTurn(events) {
   assert.equal(events[0].data.assistant_source, "");
 }
 
+function eventHasProvenance(event) {
+  const execHas = (exec) => exec?.tool_steps?.some((step) => step.tool_calls.some((call) => call.provenance !== undefined)) ?? false;
+  if (event.type === "tool_intent") return event.data.some((call) => call.provenance !== undefined);
+  if (event.type === "turn_progress") return execHas(event.data?.execution);
+  if (event.type === "turn_committed") return Boolean(event.data?.tool_call?.provenance !== undefined || execHas(event.data?.execution));
+  if (event.type === "history_replaced") return event.data.some((turn) => Boolean(turn.tool_call?.provenance !== undefined || execHas(turn.execution)));
+  return false;
+}
+
 function assertContiguous(events) {
   let turn = 1;
   events.forEach((event, index) => {
-    // Version 2 only where an event needs it, so an older libfx still loads
-    // a journal without such events; a resumed turn's count is version 5,
-    // and a cancel's mark version 6.
-    const version = event.type === "turn_cancelling" ? 6 : event.type === "turn_resumed" ? 5 : event.type === "tool_result" || event.base !== undefined ? 2 : 1;
+    // Version bumps apply only where an event needs them, so an older libfx
+    // still loads a journal without such events: 2 for deltas/tool_result,
+    // 5 for turn_resumed, 6 for turn_cancelling, 8 for durable tool-call provenance.
+    const version = eventHasProvenance(event) ? 8 : event.type === "turn_cancelling" ? 6 : event.type === "turn_resumed" ? 5 : event.type === "tool_result" || event.base !== undefined ? 2 : 1;
     assert.equal(event.v, version, JSON.stringify(event).slice(0, 200));
     assert.equal(event.seq, index + 1, `event ${index} has seq ${event.seq}`);
     assert.equal(event.turn, turn, `event ${event.seq} has turn ${event.turn}`);
@@ -976,7 +985,7 @@ test("a journal that does not fold is refused", async () => {
   const invalid = (pattern) => (error) => pattern.test(error.message) && error.code === "FX_JOURNAL_INVALID";
   const duplicated = eventJournal([...journal.events, journal.events.at(-1)]);
   await assert.rejects(createFxEngine(options(targetBackend, duplicated)), invalid(/libfx journal events are out of order/));
-  const newer = eventJournal([{ ...journal.events[0], v: 8 }]);
+  const newer = eventJournal([{ ...journal.events[0], v: 9 }]);
   await assert.rejects(createFxEngine(options(targetBackend, newer)), /libfx journal was written by a newer fx/);
   const garbled = eventJournal([{ v: 1, seq: 1, turn: 1, type: "turn_committed", data: { kind: "nope" } }]);
   await assert.rejects(createFxEngine(options(targetBackend, garbled)), invalid(/Invalid libfx journal/));
@@ -1401,7 +1410,7 @@ test("a turn left open resumes under the tools the new agent has", async () => {
 });
 
 test("a journal from a newer libfx is refused", async () => {
-  const future = eventJournal([{ v: 8, seq: 1, turn: 1, type: "turn_progress", data: {} }]);
+  const future = eventJournal([{ v: 9, seq: 1, turn: 1, type: "turn_progress", data: {} }]);
   const newer = (error) => error instanceof FxJournalVersionError && error.code === "FX_JOURNAL_VERSION";
   await assert.rejects(createFxEngine(options(sourceBackend, future)), newer);
   const record = (format) => ({
@@ -2364,7 +2373,7 @@ test("an image turn that crashed after a delta reopens with its image", async ()
   const progress = journal.events.filter((event) => event.type === "turn_progress");
   assert.equal(progress[0].v, 3, "the first progress names the image");
   const stepped = progress.find((event) => event.steps === 1);
-  assert.ok(stepped?.base !== undefined && stepped.v === 2, "the progress after the tool extends it");
+  assert.ok(stepped?.base !== undefined && stepped.v === 8, "the progress after the tool extends it with durable provenance");
   assert.ok(!JSON.stringify(stepped).includes("inline_ref"), "and names no image");
   const survived = journal.events.slice(0, journal.events.indexOf(stepped) + 1);
   const resumed = await createFxEngine(options(targetBackend, undefined, { ...visionCatalog, persistence: withImageStore(persisted(eventJournal(survived)), images) }));
@@ -2583,7 +2592,7 @@ test("a store keeps each tool image once, and records and checkpoints only name 
   assert.ok(events.some((event) => event.base !== undefined && JSON.stringify(event).includes("inline_ref")), "a delta names its tool image");
   for (const event of events) {
     const named = JSON.stringify(event).includes("inline_ref");
-    assert.equal(event.v, named ? 3 : event.base !== undefined || event.type === "tool_result" ? 2 : 1);
+    assert.equal(event.v, eventHasProvenance(event) ? 8 : named ? 3 : event.base !== undefined || event.type === "tool_result" ? 2 : 1);
   }
 
   const target = await createFxEngine(options(targetBackend, undefined, { ...withScreenshots, persistence: store }));
@@ -2645,7 +2654,7 @@ test("a turn that crashed after its screenshot's progress reopens with the scree
   await source.close();
   // The progress after the tool step extends the first, and names the shot.
   const stepped = journal.events.find((event) => event.type === "turn_progress" && event.steps === 1);
-  assert.ok(stepped?.base !== undefined && stepped.v === 3 && JSON.stringify(stepped).includes("inline_ref"), "the delta names the screenshot");
+  assert.ok(stepped?.base !== undefined && stepped.v === 8 && JSON.stringify(stepped).includes("inline_ref"), "the delta names the screenshot");
   assert.ok(!JSON.stringify(stepped).includes(base64Of(screenshotOf(5)).slice(0, 400)), "and does not hold it");
   const survived = journal.events.slice(0, journal.events.indexOf(stepped) + 1);
   const resumed = await createFxEngine(options(targetBackend, undefined, { ...withScreenshots, persistence: withImageStore(persisted(eventJournal(survived)), images) }));

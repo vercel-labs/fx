@@ -67,7 +67,7 @@ const compactor = @import("../../compactor/compactor.zig");
 const Allocator = std.mem.Allocator;
 
 /// The newest event version this fx reads and writes.
-pub const version: u8 = handoff_version;
+pub const version: u8 = provenance_version;
 /// The version of an event that needs none of the later additions.
 const plain_version: u8 = 1;
 /// The version of a `tool_result` and of a progress that extends another.
@@ -93,6 +93,9 @@ const cancelling_version: u8 = 6;
 /// that reads only up to version 6 reports a newer journal instead of an
 /// invalid one.
 const handoff_version: u8 = 7;
+/// The version of an event that carries durable tool-call `provenance`, so an
+/// older fx reports a newer journal instead of an invalid one.
+const provenance_version: u8 = 8;
 /// The most event bytes one load accepts, and the most bytes one snapshot
 /// holds: each travels as one host attachment, and an attachment holds at
 /// most one kernel checkpoint. Longer sessions need snapshots.
@@ -181,6 +184,7 @@ pub const Event = union(EventType) {
     /// execution schema 11 or later, and `naming_version` when it names an
     /// image, one `stored` holds or one the session dropped.
     fn eventVersion(self: Event, stored: ?*const session_codec.StoredImages) u8 {
+        if (eventHasPersistedProvenance(self)) return provenance_version;
         if (eventHasSteeringHandoff(self)) return handoff_version;
         if (eventUsesNotesSchema(self)) return notes_version;
         if (eventNamesImages(self, stored)) return naming_version;
@@ -322,6 +326,18 @@ fn eventUsesNotesSchema(event: Event) bool {
     };
 }
 
+fn eventHasPersistedProvenance(event: Event) bool {
+    return switch (event) {
+        .turn_committed => |turn| session_codec.turnHasPersistedProvenance(turn),
+        .history_replaced => |history| for (history) |turn| {
+            if (session_codec.turnHasPersistedProvenance(turn)) break true;
+        } else false,
+        .turn_progress => |progress| session_codec.executionHasPersistedProvenance(progress.checkpoint.execution, if (progress.delta) |delta| delta.from.tool_steps else 0),
+        .tool_intent => |calls| session_codec.callsHavePersistedProvenance(calls),
+        else => false,
+    };
+}
+
 fn eventHasSteeringHandoff(event: Event) bool {
     return switch (event) {
         .turn_committed => |turn| session_codec.turnHasSteeringHandoff(turn),
@@ -365,6 +381,8 @@ const snapshot_naming_version: u8 = 3;
 /// Version 2's layout, with an open turn at execution schema 11 or later
 /// (`session_codec.executionUsesNotesSchema`), whether or not it names images.
 const snapshot_notes_version: u8 = 4;
+/// Version 2's layout, with an open turn carrying durable tool-call `provenance`.
+const snapshot_provenance_version: u8 = 5;
 const snapshot_header_bytes = snapshot_magic.len + 1 + 8 + 8 + 1;
 
 pub const Snapshot = struct {
@@ -421,6 +439,18 @@ pub fn encodeSnapshotWithNotes(
     return encodeSnapshotWith(alloc, seq, turn, last_turn_id, open_turn, checkpoint, snapshot_notes_version);
 }
 
+/// Like `encodeSnapshot`, for an `open_turn` carrying durable tool-call `provenance`.
+pub fn encodeSnapshotWithProvenance(
+    alloc: Allocator,
+    seq: u64,
+    turn: u64,
+    last_turn_id: ?[]const u8,
+    open_turn: []const u8,
+    checkpoint: []const u8,
+) error{ OutOfMemory, SnapshotTooLarge }![]u8 {
+    return encodeSnapshotWith(alloc, seq, turn, last_turn_id, open_turn, checkpoint, snapshot_provenance_version);
+}
+
 /// `open_turn_version` is the version a snapshot with an open turn gets.
 fn encodeSnapshotWith(
     alloc: Allocator,
@@ -457,7 +487,7 @@ pub fn parseSnapshot(bytes: []const u8) LoadError!Snapshot {
         return error.InvalidJournal;
     }
     const found_version = bytes[snapshot_magic.len];
-    if (found_version > snapshot_notes_version) return error.UnsupportedJournalVersion;
+    if (found_version > snapshot_provenance_version) return error.UnsupportedJournalVersion;
     if (found_version == 0) return error.InvalidJournal;
     const has_open_turn = found_version != snapshot_version_quiet;
     const seq = std.mem.readInt(u64, bytes[snapshot_magic.len + 1 ..][0..8], .little);
@@ -1437,7 +1467,7 @@ test "a progress that carries only what is new folds into the same turn as one t
         .{ .turn_progress = .{ .checkpoint = after, .delta = .{ .base_seq = 1, .from = .{} } } },
     });
     defer alloc.free(extended);
-    const delta = extended[std.mem.findLast(u8, extended, "{\"v\":2").?..];
+    const delta = extended[std.mem.findLast(u8, extended, "{\"v\":8").?..];
     try std.testing.expect(std.mem.find(u8, delta, "\"base\":1,\"steps\":1") != null);
     try std.testing.expect(std.mem.find(u8, delta, "\"user\"") == null);
 
@@ -1452,13 +1482,13 @@ test "a progress that carries only what is new folds into the same turn as one t
 
     // A version 1 event never extends another, and a delta extends only the
     // progress right before it, whose state it needs.
-    const as_v1 = try std.mem.replaceOwned(u8, alloc, extended, "{\"v\":2", "{\"v\":1");
+    const as_v1 = try std.mem.replaceOwned(u8, alloc, extended, ",{\"v\":8,\"seq\":3", ",{\"v\":1,\"seq\":3");
     defer alloc.free(as_v1);
     try std.testing.expectError(error.InvalidJournal, fold(alloc, as_v1));
     const wrong_base = try std.mem.replaceOwned(u8, alloc, extended, "\"base\":1", "\"base\":2");
     defer alloc.free(wrong_base);
     try std.testing.expectError(error.InvalidJournal, fold(alloc, wrong_base));
-    const first = extended[0..std.mem.find(u8, extended, ",{\"v\":1,\"seq\":2").?];
+    const first = extended[0..std.mem.find(u8, extended, ",{\"v\":8,\"seq\":2").?];
     const base_left_out = try std.mem.concat(alloc, u8, &.{
         "[{\"v\":1,\"seq\":1,\"turn\":1,\"type\":\"turn_progress\",\"data\":null}",
         extended[first.len..],
@@ -2216,7 +2246,7 @@ test "a snapshot that is not one, or comes from a newer fx, is refused" {
     try std.testing.expectError(error.InvalidJournal, parseSnapshot(zero));
     const newer = try encodeSnapshot(alloc, 3, 2, null, null, "");
     defer alloc.free(newer);
-    newer[snapshot_magic.len] = snapshot_notes_version + 1;
+    newer[snapshot_magic.len] = snapshot_provenance_version + 1;
     try std.testing.expectError(error.UnsupportedJournalVersion, parseSnapshot(newer));
 }
 
@@ -2441,10 +2471,36 @@ test "tool call provenance survives journal events, compaction replacement, and 
 
     const cp = try checkpoint_codec.encode(alloc, folded.history, .{}, .{});
     defer alloc.free(cp);
+    try std.testing.expect(std.mem.readInt(u16, cp[4..6], .little) > 5);
     var decoded = try checkpoint_codec.decode(alloc, cp);
     defer decoded.deinit(alloc);
     try std.testing.expectEqual(types.ToolExecutionProvenance.provider_executed, decoded.history[1].assistant.execution.tool_steps[0].tool_calls[0].provenance);
     try std.testing.expectEqual(types.ToolExecutionProvenance.fx_local, decoded.history[1].assistant.execution.tool_steps[0].tool_calls[1].provenance);
+
+    // Older readers reject events/snapshots/checkpoints carrying durable provenance
+    // as newer versions, and a legacy turn without recorded provenance stays version 1/2.
+    try std.testing.expect(std.mem.startsWith(u8, out.written(), "[{\"v\":8,"));
+    try std.testing.expectError(error.UnsupportedJournalVersion, fold(alloc, "[{\"v\":9,\"seq\":1,\"turn\":1,\"type\":\"turn_progress_cleared\"}]"));
+    const future_cp = try alloc.dupe(u8, cp);
+    defer alloc.free(future_cp);
+    std.mem.writeInt(u16, future_cp[4..6], std.mem.readInt(u16, cp[4..6], .little) + 1, .little);
+    try std.testing.expectError(error.UnsupportedCheckpointVersion, checkpoint_codec.decode(alloc, future_cp));
+    const snap = try encodeSnapshotWithProvenance(alloc, 2, 2, null, "{}", cp);
+    defer alloc.free(snap);
+    try std.testing.expectEqual(snapshot_provenance_version, snap[snapshot_magic.len]);
+    try std.testing.expectEqualStrings("{}", (try parseSnapshot(snap)).open_turn.?);
+    snap[snapshot_magic.len] = snapshot_provenance_version + 1;
+    try std.testing.expectError(error.UnsupportedJournalVersion, parseSnapshot(snap));
+    var legacy_calls = [_]types.ToolCall{.{ .id = "old", .name = "read_file", .arguments_json = "{}", .provenance_known = false }};
+    var legacy_steps = [_]types.ToolExecutionStep{.{ .tool_calls = &legacy_calls, .tool_results = results[0..1] }};
+    const legacy_turn: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("old") }, .assistant = @constCast("ok"), .execution = .{ .tool_steps = &legacy_steps } } };
+    var legacy_out: std.Io.Writer.Allocating = .init(alloc);
+    defer legacy_out.deinit();
+    _ = try (Cursor{}).write(&legacy_out.writer, .{ .turn_committed = legacy_turn });
+    try std.testing.expect(std.mem.startsWith(u8, legacy_out.written(), "{\"v\":1,"));
+    const legacy_cp = try checkpoint_codec.encode(alloc, &.{legacy_turn}, .{}, .{});
+    defer alloc.free(legacy_cp);
+    try std.testing.expectEqual(@as(u16, 2), std.mem.readInt(u16, legacy_cp[4..6], .little));
 }
 
 test "a turn with a saved effort and a tool result folds back from a version 4 event and checkpoint (D106)" {
@@ -2475,13 +2531,13 @@ test "a turn with a saved effort and a tool result folds back from a version 4 e
     try out.writer.writeByte('[');
     _ = try (Cursor{}).write(&out.writer, .{ .turn_committed = turn });
     try out.writer.writeByte(']');
-    try std.testing.expect(std.mem.startsWith(u8, out.written(), "[{\"v\":4,"));
+    try std.testing.expect(std.mem.startsWith(u8, out.written(), "[{\"v\":8,"));
     var folded = try fold(alloc, out.written());
     defer folded.deinit(alloc);
 
     const checkpoint = try checkpoint_codec.encode(alloc, &.{turn}, .{}, .{});
     defer alloc.free(checkpoint);
-    try std.testing.expectEqual(@as(u16, 4), std.mem.readInt(u16, checkpoint[4..6], .little));
+    try std.testing.expectEqual(@as(u16, 6), std.mem.readInt(u16, checkpoint[4..6], .little));
     var decoded = try checkpoint_codec.decode(alloc, checkpoint);
     defer decoded.deinit(alloc);
 

@@ -5055,6 +5055,7 @@ describe("provider-executed question results stay untrusted", () => {
           { models: [{ id: compactModel, type: "language", tags: ["tool-use"], context_window: 128000, max_tokens: 8192 }] },
         );
         gateways.push(gateway);
+        const tracePath = join(root.root, `fuzz-prov-${trial}.trace`);
         const res = await runFx(
           ["ask", "--quiet", "--json", "--resume", sid, `Trial ${trial}`],
           {
@@ -5063,6 +5064,7 @@ describe("provider-executed question results stay untrusted", () => {
               ...gatewayEnv(root, gateway),
               FX_MODEL: compactModel,
               FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+              FX_TRACE_LOG: tracePath,
             },
             timeoutMs: TIMEOUT,
           },

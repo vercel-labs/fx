@@ -1165,6 +1165,30 @@ test "tool call provenance survives durable codec round-trips" {
     const intent_calls = try parseToolCalls(alloc, intent_parsed.value);
     defer session.freeToolCallSlice(alloc, intent_calls);
     for (intent_calls, expected_prov) |call, want| try std.testing.expectEqual(want, call.provenance);
+
+    // Non-object arguments on a provider_executed call with null provider_result
+    // and provider_native == false are preserved (both step and interrupted).
+    var prov_non_obj = [_]session.ToolCall{.{ .id = "p-arr", .name = "native_tool", .arguments_json = "[]", .provenance = .provider_executed }};
+    var prov_res = [_]session.PersistedToolResult{mk("p-arr", "native_tool", "ok")};
+    var prov_steps = [_]session.ToolExecutionStep{.{ .tool_calls = &prov_non_obj, .tool_results = &prov_res }};
+    const prov_turn: session.HistoryTurn = .{ .interrupted = .{
+        .user = .{ .text = @constCast("arr") },
+        .tool_call = prov_non_obj[0],
+        .execution = .{ .tool_steps = &prov_steps },
+    } };
+    var prov_enc: std.Io.Writer.Allocating = .init(alloc);
+    defer prov_enc.deinit();
+    try writeHistoryTurn(&prov_enc.writer, prov_turn);
+    var prov_parsed = try std.json.parseFromSlice(std.json.Value, alloc, prov_enc.written(), .{});
+    defer prov_parsed.deinit();
+    const prov_dec = try parseHistoryTurn(alloc, prov_parsed.value);
+    defer session.freeHistoryTurn(alloc, prov_dec);
+    try std.testing.expectEqualStrings("[]", prov_dec.interrupted.execution.tool_steps[0].tool_calls[0].arguments_json);
+    try std.testing.expectEqual(types.ToolExecutionProvenance.provider_executed, prov_dec.interrupted.execution.tool_steps[0].tool_calls[0].provenance);
+    try std.testing.expect(prov_dec.interrupted.execution.tool_steps[0].tool_calls[0].provenance_known);
+    try std.testing.expectEqualStrings("[]", prov_dec.interrupted.tool_call.?.arguments_json);
+    try std.testing.expectEqual(types.ToolExecutionProvenance.provider_executed, prov_dec.interrupted.tool_call.?.provenance);
+    try std.testing.expect(prov_dec.interrupted.tool_call.?.provenance_known);
 }
 
 test "legacy durable tool call without provenance opens and stays untrusted as user answer" {
@@ -1219,7 +1243,7 @@ test "durable tool call rejects invalid provenance values without leaking" {
     const bad_values = [_][]const u8{ "null", "true", "false", "0", "\"\"", "\"unknown\"", "\"FX_LOCAL\"", "[102,120]", "{}" };
     for ([_][]const u8{ "null", "\"payload\"" }) |provider_result| {
         for (bad_values) |bad| {
-            const raw = try std.fmt.allocPrint(alloc, "{{\"id\":\"c\",\"name\":\"read_file\",\"arguments_json\":\"{{}}\",\"provider_result\":{s},\"provenance\":{s}}}", .{ provider_result, bad });
+            const raw = try alloc.print("{{\"id\":\"c\",\"name\":\"read_file\",\"arguments_json\":\"{{}}\",\"provider_result\":{s},\"provenance\":{s}}}", .{ provider_result, bad });
             defer alloc.free(raw);
             var parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
             defer parsed.deinit();
@@ -1255,12 +1279,12 @@ test "seeded fuzz: tool call provenance round-trip and legacy records stay fail-
         const has_payload = rand.boolean();
         const provider_native = rand.boolean();
         const legacy_omitted = rand.boolean();
-        const id = try std.fmt.allocPrint(alloc, "f{d}", .{trial});
+        const id = try alloc.print("f{d}", .{trial});
         defer alloc.free(id);
 
         if (legacy_omitted) {
             const pr_json = if (has_payload) "\"[]\"" else "null";
-            const raw = try std.fmt.allocPrint(alloc, "[{{\"id\":\"{s}\",\"name\":\"{s}\",\"arguments_json\":\"{{}}\",\"provider_result\":{s}}}]", .{ id, name, pr_json });
+            const raw = try alloc.print("[{{\"id\":\"{s}\",\"name\":\"{s}\",\"arguments_json\":\"{{}}\",\"provider_result\":{s}}}]", .{ id, name, pr_json });
             defer alloc.free(raw);
             var parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
             defer parsed.deinit();
@@ -2014,6 +2038,27 @@ pub fn turnUsesNotesSchema(turn: session.HistoryTurn) bool {
 /// instead (`session_adapter.zig` `steering_handoff_type`).
 pub fn turnHasSteeringHandoff(turn: session.HistoryTurn) bool {
     return turn == .interrupted and turn.interrupted.steering_handoff;
+}
+
+/// Whether durable encoding emits `provenance` on any call in `calls`.
+pub fn callsHavePersistedProvenance(calls: []const session.ToolCall) bool {
+    for (calls) |call| if (call.persistedProvenance() != null) return true;
+    return false;
+}
+
+/// Whether durable encoding emits `provenance` on any step from `from_step` onward.
+pub fn executionHasPersistedProvenance(execution: session.ExecutionMemory, from_step: usize) bool {
+    for (execution.tool_steps[from_step..]) |step| if (callsHavePersistedProvenance(step.tool_calls)) return true;
+    return false;
+}
+
+/// Whether durable encoding emits `provenance` on any tool call in `turn`.
+pub fn turnHasPersistedProvenance(turn: session.HistoryTurn) bool {
+    return switch (turn) {
+        .assistant => |entry| executionHasPersistedProvenance(entry.execution, 0),
+        .interrupted => |entry| (if (entry.tool_call) |call| call.persistedProvenance() != null else false) or executionHasPersistedProvenance(entry.execution, 0),
+        .compacted_summary => false,
+    };
 }
 
 pub fn turnNamesImages(turn: session.HistoryTurn, stored: ?*const StoredImages) bool {

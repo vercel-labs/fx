@@ -232,6 +232,7 @@ pub const ConversationToolCall = struct {
     };
 
     pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !ConversationToolCall {
+        comptime std.debug.assert(@typeInfo(Wire).@"struct".field_names.len == @typeInfo(Base).@"struct".field_names.len + 1);
         const wire = try json_decode.text_only.innerParse(Wire, alloc, source, options);
         var out: ConversationToolCall = .{ .call_id = wire.call_id, .tool_name = wire.tool_name, .arguments_json = wire.arguments_json };
         inline for (@typeInfo(Base).@"struct".field_names) |name| @field(out, name) = @field(wire, name);
@@ -3825,7 +3826,7 @@ test "conversation tool call keeps provenance and leaves omitted provenance omit
     try std.testing.expectEqual(types.ToolExecutionProvenance.provider_executed, decoded_conflict.value.event.tool_call.provenance);
 
     for ([_][]const u8{ "null", "0", "true", "\"other\"", "[102,120]" }) |bad| {
-        const frame = try std.fmt.allocPrint(alloc, "{{\"schema_version\":3,\"seq\":1,\"timestamp_ms\":1,\"event\":{{\"tool_call\":{{\"call_id\":\"c4\",\"tool_name\":\"read_file\",\"arguments_json\":\"{{}}\",\"provenance\":{s}}}}}}}\n", .{bad});
+        const frame = try alloc.print("{{\"schema_version\":3,\"seq\":1,\"timestamp_ms\":1,\"event\":{{\"tool_call\":{{\"call_id\":\"c4\",\"tool_name\":\"read_file\",\"arguments_json\":\"{{}}\",\"provenance\":{s}}}}}}}\n", .{bad});
         defer alloc.free(frame);
         try std.testing.expectError(error.InvalidConversationFrame, decodeConversationFrame(alloc, frame));
     }

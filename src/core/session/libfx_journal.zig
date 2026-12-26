@@ -582,7 +582,9 @@ pub const Journal = struct {
                 open_turn_names_images = session_codec.checkpointNamesImages(self.pending_resume.?, null, null);
             }
         }
-        const snapshot_bytes = if (yielded and session_codec.executionUsesNotesSchema(self.pending_resume.?.execution))
+        const snapshot_bytes = if (yielded and session_codec.executionHasPersistedProvenance(self.pending_resume.?.execution, 0))
+            journal.encodeSnapshotWithProvenance(alloc, at_seq, self.cursor.turn, self.last_turn_id.slice(), open_turn.written(), checkpoint)
+        else if (yielded and session_codec.executionUsesNotesSchema(self.pending_resume.?.execution))
             journal.encodeSnapshotWithNotes(alloc, at_seq, self.cursor.turn, self.last_turn_id.slice(), open_turn.written(), checkpoint)
         else if (open_turn_names_images)
             journal.encodeSnapshotNamingImages(alloc, at_seq, self.cursor.turn, self.last_turn_id.slice(), open_turn.written(), checkpoint)

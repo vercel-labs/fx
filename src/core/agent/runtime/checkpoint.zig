@@ -28,6 +28,10 @@ const notes_version: u16 = 4;
 /// handoff (`session_codec.turnHasSteeringHandoff`), so an fx that reads only
 /// up to version 4 reports a newer checkpoint instead of an invalid one.
 const handoff_version: u16 = 5;
+/// Version 6 has version 5's layout, and its history carries durable tool-call
+/// `provenance` (`session_codec.turnHasPersistedProvenance`), so an older fx
+/// reports a newer checkpoint instead of an invalid one.
+const provenance_version: u16 = 6;
 /// Version 1 embedded inline image bytes as base64 inside a JSON-only payload.
 const json_only_version: u16 = 1;
 const header_bytes: usize = 4 + 2 + 2 + 4 + Sha256.digest_length;
@@ -149,6 +153,7 @@ fn encodeWith(
     var names_images = false;
     var uses_notes = false;
     var has_handoff = false;
+    var has_provenance = false;
 
     json.writer.writeAll("{\"history\":[") catch return error.OutOfMemory;
     for (history, 0..) |turn, index| {
@@ -157,6 +162,7 @@ fn encodeWith(
         names_images = names_images or session_codec.turnNamesImages(turn, stored);
         uses_notes = uses_notes or session_codec.turnUsesNotesSchema(turn);
         has_handoff = has_handoff or session_codec.turnHasSteeringHandoff(turn);
+        has_provenance = has_provenance or session_codec.turnHasPersistedProvenance(turn);
         const written = if (stored) |names|
             session_codec.writeHistoryTurnNamingImages(&json.writer, turn, .{ .stored = names, .blobs = image_blobs })
         else
@@ -189,7 +195,9 @@ fn encodeWith(
     std.debug.assert(cursor == out.len);
 
     @memcpy(out[0..magic.len], magic);
-    const checkpoint_version = if (has_handoff)
+    const checkpoint_version = if (has_provenance)
+        provenance_version
+    else if (has_handoff)
         handoff_version
     else if (uses_notes)
         notes_version
@@ -232,7 +240,7 @@ pub fn decodeWithImages(alloc: Allocator, bytes: []const u8, names: ?*session_co
     }
     if (!std.mem.eql(u8, bytes[0..magic.len], magic)) return error.CorruptCheckpoint;
     const checkpoint_version = std.mem.readInt(u16, bytes[4..6], .little);
-    if (checkpoint_version == 0 or checkpoint_version > handoff_version) {
+    if (checkpoint_version == 0 or checkpoint_version > provenance_version) {
         return error.UnsupportedCheckpointVersion;
     }
     if (std.mem.readInt(u16, bytes[6..8], .little) != 0) {
@@ -507,7 +515,7 @@ test "kernel checkpoint rejects corruption and unsupported versions" {
 
     const unsupported = try alloc.dupe(u8, bytes);
     defer alloc.free(unsupported);
-    std.mem.writeInt(u16, unsupported[4..6], handoff_version + 1, .little);
+    std.mem.writeInt(u16, unsupported[4..6], provenance_version + 1, .little);
     try std.testing.expectError(
         error.UnsupportedCheckpointVersion,
         decode(alloc, unsupported),
@@ -813,7 +821,7 @@ test "kernel checkpoint names a stored tool image and reads it back from the hos
 
     const bytes = try encodeNamingImages(alloc, &fixture.history, .{}, .{}, &stored);
     defer alloc.free(bytes);
-    try std.testing.expectEqual(naming_version, std.mem.readInt(u16, bytes[4..6], .little));
+    try std.testing.expectEqual(provenance_version, std.mem.readInt(u16, bytes[4..6], .little));
     // Named and sized, never held.
     try std.testing.expect(std.mem.find(u8, bytes, fixture.images[0].data) == null);
     try std.testing.expect(std.mem.find(u8, bytes, "\"inline_ref\":\"" ++ fixture.digest_hex ++ "\"") != null);
@@ -841,7 +849,7 @@ test "kernel checkpoint without a store keeps a tool image's bytes, and a droppe
     fixture.init("\x89PNG\r\n\x1a\ntool-image-kept");
     const bytes = try encode(alloc, &fixture.history, .{}, .{});
     defer alloc.free(bytes);
-    try std.testing.expectEqual(version, std.mem.readInt(u16, bytes[4..6], .little));
+    try std.testing.expectEqual(provenance_version, std.mem.readInt(u16, bytes[4..6], .little));
     try std.testing.expect(std.mem.find(u8, bytes, fixture.images[0].data) != null);
     try std.testing.expect(std.mem.find(u8, bytes, "\"inline_ref\"") == null);
 
@@ -849,7 +857,7 @@ test "kernel checkpoint without a store keeps a tool image's bytes, and a droppe
     try std.testing.expect(fixture.images[0].droppedFromSession());
     const dropped = try encode(alloc, &fixture.history, .{}, .{});
     defer alloc.free(dropped);
-    try std.testing.expectEqual(naming_version, std.mem.readInt(u16, dropped[4..6], .little));
+    try std.testing.expectEqual(provenance_version, std.mem.readInt(u16, dropped[4..6], .little));
     try std.testing.expect(std.mem.find(u8, dropped, "\"dropped\":true") != null);
     try std.testing.expect(std.mem.find(u8, dropped, "\"inline_size\"") == null);
     var decoded = try decode(alloc, dropped);
