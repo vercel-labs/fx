@@ -68,6 +68,7 @@ test {
     _ = @import("core/app/copy_targets.zig");
     _ = @import("core/app/trace_report.zig");
     _ = @import("core/compactor/compactor.zig");
+    _ = @import("core/compactor/ledger.zig");
     _ = @import("core/app/host_record.zig");
     _ = @import("core/intercom/contact.zig");
     _ = @import("core/app/app_control_runtime.zig");

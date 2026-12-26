@@ -1811,6 +1811,12 @@
       "module": "fx",
       "test": "terminal checkpoint restore and replay stay bounded on fuzzed bytes",
       "iterations": 100000
+    },
+    {
+      "name": "compactor_ledger_read",
+      "module": "fx",
+      "test": "compactor ledger read handles malformed earlier entries and fuzzed replies without panicking",
+      "iterations": 200000
     }
   ]
 }
