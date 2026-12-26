@@ -102,6 +102,7 @@ pub const Theme = struct {
     agent_4_style: []const u8 = "",
     agent_5_style: []const u8 = "",
     agent_6_style: []const u8 = "",
+    shortcut_key_style: []const u8,
     /// The terminal's default text color while the theme is active: reply
     /// text and everything else fx writes without a color. Null leaves the
     /// terminal's own color.
@@ -121,6 +122,7 @@ pub const fx_dark: Theme = withDistinctSlotEscapes(.{
 
     .divider_style = "\x1b[38;5;240m",
     .hint_style = "\x1b[38;5;255m",
+    .shortcut_key_style = "\x1b[38;5;250m",
     .statusline_style = "\x1b[38;5;245m",
     .tag_style = "\x1b[1;38;5;255m",
     .subtitle_style = "\x1b[1;38;5;255m",
@@ -165,6 +167,7 @@ pub const fx_light: Theme = withDistinctSlotEscapes(.{
 
     .divider_style = "\x1b[38;5;250m",
     .hint_style = "\x1b[38;5;235m",
+    .shortcut_key_style = "\x1b[38;5;241m",
     .statusline_style = "\x1b[38;5;241m",
     .tag_style = "\x1b[1;38;5;235m",
     .subtitle_style = "\x1b[1;38;5;235m",
@@ -219,7 +222,7 @@ pub fn off(light: bool) Theme {
 /// text color (39), its 16 palette colors, bold (1), and reverse (7).
 fn offParams(comptime slot: []const u8) []const u8 {
     const table = .{
-        .{ "39", .{ "hint_style", "system_notice_text_style", "user_card_marker_style", "operator_style", "punctuation_style", "variable_style" } },
+        .{ "39", .{ "hint_style", "system_notice_text_style", "user_card_marker_style", "operator_style", "punctuation_style", "variable_style", "shortcut_key_style" } },
         .{ "1;39", .{ "tag_style", "subtitle_style", "system_notice_label_style", "selected_completion_style", "heading_open" } },
         .{ "90", .{ "divider_style", "statusline_style", "dim_style", "quote_open", "list_marker_open", "rule_open", "tool_stdout_style", "comment_style" } },
         .{ "33", .{ "warning_style", "number_style", "constant_style", "agent_3_style" } },
@@ -1522,6 +1525,7 @@ fn parseNative(alloc: std.mem.Allocator, root: std.json.ObjectMap, options: Pars
         }
     }
     var theme = builtin(light);
+    theme.shortcut_key_style = off_palette.shortcut_key_style;
     if (root.get("name")) |name_value| {
         const name = jsonString(name_value) orelse "";
         if (name.len == 0) {
@@ -1771,6 +1775,21 @@ fn scopeAlternativesScore(scopes: []const u8, want: []const u8) u8 {
     return best;
 }
 
+fn luma(rgb: Rgb) u32 {
+    return @as(u32, rgb.r) * 299 + @as(u32, rgb.g) * 587 + @as(u32, rgb.b) * 114;
+}
+
+fn importedShortcutColor(primary: Rgb, dim: Rgb, background: Rgb) ?Rgb {
+    const text = luma(primary);
+    const action = luma(dim);
+    const bg = luma(background);
+    if (!(bg < action and action < text) and !(text < action and action < bg)) return null;
+    const key = blendOver(primary, 128, dim);
+    const key_luma = luma(key);
+    if (key_luma <= @min(text, action) or key_luma >= @max(text, action)) return null;
+    return key;
+}
+
 fn parseVsCode(alloc: std.mem.Allocator, root: std.json.ObjectMap, options: ParseOptions) ParseError!Theme {
     const colors: ?std.json.ObjectMap = switch (root.get("colors") orelse .null) {
         .object => |object| object,
@@ -1793,8 +1812,7 @@ fn parseVsCode(alloc: std.mem.Allocator, root: std.json.ObjectMap, options: Pars
             return error.InvalidTheme;
         }
     } else if (declared_bg) |bg| {
-        const luminance = (@as(u32, bg.r) * 299 + @as(u32, bg.g) * 587 + @as(u32, bg.b) * 114) / 1000;
-        light = luminance >= 128;
+        light = luma(bg) >= 128_000;
     }
 
     // Alpha-bearing workbench colors composite over the editor background,
@@ -1802,18 +1820,29 @@ fn parseVsCode(alloc: std.mem.Allocator, root: std.json.ObjectMap, options: Pars
     const blend_bg = declared_bg orelse if (light) Rgb{ .r = 0xff, .g = 0xff, .b = 0xff } else Rgb{ .r = 0, .g = 0, .b = 0 };
 
     var theme = builtin(light);
+    theme.shortcut_key_style = off_palette.shortcut_key_style;
     if (root.get("name")) |name_value| {
         if (jsonString(name_value)) |name| {
             if (name.len > 0) theme.name = try alloc.dupe(u8, name);
         }
     }
 
+    var primary: ?Rgb = null;
+    var dim: ?Rgb = null;
     for (vscode_slot_map) |mapping| {
         const fg = vscodeColor(colors, mapping.sources, blend_bg);
         const bg = vscodeColor(colors, mapping.bg_sources, blend_bg);
         if (fg == null and bg == null) continue;
+        if (std.mem.eql(u8, mapping.key, "hint")) primary = fg;
+        if (std.mem.eql(u8, mapping.key, "dim")) dim = fg;
         const spec: SlotSpec = .{ .fg = fg, .bg = bg, .bold = mapping.bold };
         try applySlot(&theme, alloc, mapping.key, spec, options, .{});
+    }
+
+    if (primary) |text| {
+        if (importedShortcutColor(text, dim orelse text, blend_bg)) |key| {
+            try applySlot(&theme, alloc, "shortcut_key", .{ .fg = key }, options, .{});
+        }
     }
 
     if (root.get("tokenColors")) |token_colors| {
@@ -1921,7 +1950,7 @@ test "shipped themes drop JSON spacing and inflate byte for byte" {
 }
 
 pub const named_themes = [_]NamedTheme{
-    shipped("geist", "grays and teal, only colors from the Geist palette"),
+    shipped("geist", "grays and teal from the Geist palette"),
     shipped("breadbin", "light blue and lavender, like an 8-bit home computer"),
     shipped("dotmatrix", "olive greens, like a handheld game screen"),
     shipped("beige", "cream, brown, and olive, like a beige PC"),
@@ -3131,8 +3160,35 @@ test "a theme report holds at most max_findings and counts the rest" {
     try std.testing.expectEqual(@as(usize, 5), report.left_out);
 }
 
+test "theme shortcut key accepts an explicit color and defaults to the terminal foreground" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const custom = try parse(alloc, "{\"colors\":{\"shortcut_key\":\"#C7C7C7\"}}", .{});
+    try std.testing.expectEqualStrings("\x1b[38;2;199;199;199m", custom.shortcut_key_style);
+    const missing = try parse(alloc, "{\"type\":\"light\",\"colors\":{\"dim\":\"#777777\"}}", .{});
+    try std.testing.expectEqualStrings(off(true).shortcut_key_style, missing.shortcut_key_style);
+    const editor = try parse(alloc, "{\"colors\":{\"editor.foreground\":\"#EDEDED\"}}", .{});
+    try std.testing.expectEqualStrings(off(false).shortcut_key_style, editor.shortcut_key_style);
+}
+
+test "VS Code shortcut keys blend the imported text and dim colors" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const dark = "{\"colors\":{\"editor.background\":\"#000000\",\"editor.foreground\":\"#E0D0C0\",\"editorLineNumber.foreground\":\"#C0A080C0\"}}";
+    const dark_theme = try parse(alloc, dark, .{});
+    try std.testing.expectEqualStrings("\x1b[38;2;185;164;144m", dark_theme.shortcut_key_style);
+    const palette_theme = try parse(alloc, dark, .{ .truecolor = false });
+    try std.testing.expect(std.mem.startsWith(u8, palette_theme.shortcut_key_style, "\x1b[38;5;"));
+    const light = try parse(alloc, "{\"colors\":{\"editor.background\":\"#FFFFFF\",\"editor.foreground\":\"#203040\",\"editorLineNumber.foreground\":\"#607080\"}}", .{});
+    try std.testing.expectEqualStrings("\x1b[38;2;64;80;96m", light.shortcut_key_style);
+    const inverted = try parse(alloc, "{\"colors\":{\"editor.background\":\"#000000\",\"editor.foreground\":\"#AAAAAA\",\"editorLineNumber.foreground\":\"#EEEEEE\"}}", .{});
+    try std.testing.expectEqualStrings(off(false).shortcut_key_style, inverted.shortcut_key_style);
+}
+
 test "the color slots are the style fields a theme sets, and no derived one" {
-    for ([_][]const u8{ "statusline", "accent", "inline_code", "heading", "agent_6", "foreground", "diff_added_marker", "diff_removed_word" }) |name| {
+    for ([_][]const u8{ "statusline", "accent", "inline_code", "heading", "agent_6", "foreground", "diff_added_marker", "diff_removed_word", "shortcut_key" }) |name| {
         try std.testing.expect(isColorSlot(name));
     }
     for ([_][]const u8{ "name", "light", "statusline_style", "diff_added_marker_truecolor", "diff_removed_marker_fallback", "syntax", "palette_only" }) |name| {

@@ -1,4 +1,5 @@
 const std = @import("std");
+const menu_header = @import("menu_header.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const command_specs = @import("../../core/slash_commands/command_specs.zig");
 const picker_presentation = @import("picker_presentation.zig");
@@ -138,89 +139,20 @@ fn bodyRowAt(projection: HelpMenuProjection, layout: Layout, target: u16) BodyRo
     return .none;
 }
 
+const tab_labels = labels: {
+    const categories = std.enums.values(command_specs.SlashPresentationCategory);
+    var labels: [categories.len + 1][]const u8 = undefined;
+    labels[0] = "All";
+    for (categories, labels[1..]) |category, *label| label.* = category.label();
+    break :labels labels;
+};
+
 fn composeHeaderRow(alloc: Allocator, projection: HelpMenuProjection, width: u16) !std.ArrayList(u8) {
-    var wide: std.ArrayList(u8) = .empty;
-    defer wide.deinit(alloc);
-    try appendHeaderTitle(alloc, &wide, projection.filteredItemCount());
-    try wide.appendSlice(alloc, "  ");
-    try appendCategoryTab(alloc, &wide, null, projection.category == null);
-    inline for (@typeInfo(command_specs.SlashPresentationCategory).@"enum".field_values) |field_value| {
-        const category: command_specs.SlashPresentationCategory = @fromBackingInt(@intCast(field_value));
-        try wide.appendSlice(alloc, "  ");
-        try appendCategoryTab(alloc, &wide, category, projection.category == category);
-    }
-    if (display_width.visibleWidthIgnoringAnsi(wide.items) <= width) {
-        return cloneClippedRow(alloc, wide.items, width);
-    }
-
-    const category_count = @typeInfo(command_specs.SlashPresentationCategory).@"enum".field_names.len + 1;
-    const active_index = helpCategoryIndex(projection.category);
-    var packed_row: std.ArrayList(u8) = .empty;
-    defer packed_row.deinit(alloc);
-    var prefix_count = category_count - 1;
-    while (prefix_count > 0) : (prefix_count -= 1) {
-        packed_row.clearRetainingCapacity();
-        try appendHeaderTitle(alloc, &packed_row, projection.filteredItemCount());
-        for (0..prefix_count) |index| {
-            const category = helpCategoryAt(index);
-            try packed_row.appendSlice(alloc, "  ");
-            try appendCategoryTab(alloc, &packed_row, category, active_index == index);
-        }
-        try packed_row.appendSlice(alloc, "  ");
-        try packed_row.appendSlice(alloc, ui_render.dim_style);
-        try packed_row.appendSlice(alloc, "…");
-        try packed_row.appendSlice(alloc, ui_render.reset_style);
-        if (active_index >= prefix_count) {
-            try packed_row.appendSlice(alloc, "  ");
-            try appendCategoryTab(alloc, &packed_row, projection.category, true);
-        }
-        if (display_width.visibleWidthIgnoringAnsi(packed_row.items) <= width) {
-            return cloneClippedRow(alloc, packed_row.items, width);
-        }
-    }
-
-    var compact: std.ArrayList(u8) = .empty;
-    defer compact.deinit(alloc);
-    try appendHeaderTitle(alloc, &compact, projection.filteredItemCount());
-    try compact.appendSlice(alloc, "  ");
-    try appendCategoryTab(alloc, &compact, projection.category, true);
-    if (display_width.visibleWidthIgnoringAnsi(compact.items) <= width) {
-        return cloneClippedRow(alloc, compact.items, width);
-    }
-
-    compact.clearRetainingCapacity();
-    try appendCategoryTab(alloc, &compact, projection.category, true);
-    return cloneClippedRow(alloc, compact.items, width);
-}
-
-fn helpCategoryAt(index: usize) ?command_specs.SlashPresentationCategory {
-    if (index == 0) return null;
-    return @fromBackingInt(@intCast(index - 1));
-}
-
-fn helpCategoryIndex(category: ?command_specs.SlashPresentationCategory) usize {
-    return if (category) |value| @backingInt(value) + 1 else 0;
-}
-
-fn appendHeaderTitle(alloc: Allocator, row: *std.ArrayList(u8), count: usize) !void {
-    try row.appendSlice(alloc, ui_render.selected_completion_style);
-    var buf: [48]u8 = undefined;
-    const title = std.mem.print(&buf, "Commands {d}", .{count}) catch "Commands";
-    try row.appendSlice(alloc, title);
-    try row.appendSlice(alloc, ui_render.reset_style);
-}
-
-fn appendCategoryTab(
-    alloc: Allocator,
-    row: *std.ArrayList(u8),
-    category: ?command_specs.SlashPresentationCategory,
-    active: bool,
-) !void {
-    try row.appendSlice(alloc, if (active) ui_render.selected_completion_style else ui_render.dim_style);
-    if (active) try row.append(alloc, '[');
-    try row.appendSlice(alloc, if (category) |value| value.label() else "All");
-    if (active) try row.append(alloc, ']');
-    try row.appendSlice(alloc, ui_render.reset_style);
+    return menu_header.compose(alloc, .{
+        .title = "Commands",
+        .tabs = &tab_labels,
+        .active_tab = if (projection.category) |category| @as(usize, @backingInt(category)) + 1 else 0,
+    }, width);
 }
 
 fn composeCommandRow(
@@ -278,15 +210,6 @@ fn composeEmptyRow(alloc: Allocator, width: u16) !std.ArrayList(u8) {
     return row;
 }
 
-fn cloneClippedRow(alloc: Allocator, text: []const u8, width: u16) !std.ArrayList(u8) {
-    var row: std.ArrayList(u8) = .empty;
-    errdefer row.deinit(alloc);
-    try row_text.appendClipped(alloc, &row, text, width);
-    // A cut can leave a tab's style open; the next row must not draw in it.
-    try row.appendSlice(alloc, ui_render.reset_style);
-    return row;
-}
-
 const help_menu_test_specs = [_]command_specs.SlashSpec{
     .{ .kind = .help, .command = "/help", .help_entry = "/help", .completion_description = "show available slash commands", .presentation_category = .general },
     .{ .kind = .status, .command = "/status", .help_entry = "/status", .completion_description = "show runtime configuration", .presentation_category = .general },
@@ -305,7 +228,7 @@ test "help menu places descriptions after the widest matching command" {
 
     var header = try composeHelpMenuRow(alloc, projection, 0, 160, rows);
     defer header.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, header.items, "Commands 3") != null);
+    try std.testing.expect(std.mem.find(u8, header.items, "Commands") != null);
 
     var selected = try composeHelpMenuRow(alloc, projection, 2, 160, rows);
     defer selected.deinit(alloc);
@@ -403,16 +326,16 @@ test "help menu renders category tabs and flat commands through the VT" {
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(alloc);
     try grid.rowTextTrimmed(1, &text);
-    try std.testing.expect(std.mem.find(u8, text.items, "Commands 3") != null);
-    try std.testing.expect(std.mem.find(u8, text.items, "[All]") != null);
-    try std.testing.expect(std.mem.find(u8, text.items, "General") != null);
+    try std.testing.expect(std.mem.find(u8, text.items, "Commands") != null);
+    try std.testing.expect(std.mem.find(u8, text.items, "[all]") != null);
+    try std.testing.expect(std.mem.find(u8, text.items, "general") != null);
     text.clearRetainingCapacity();
     try grid.rowTextTrimmed(3, &text);
     try std.testing.expect(std.mem.find(u8, text.items, "/help") != null);
     try std.testing.expect(std.mem.find(u8, text.items, "General") == null);
 }
 
-test "help menu packs more filters while preserving a far active filter in the VT" {
+test "help menu scrolls its categories to a far active one in the VT" {
     const alloc = std.testing.allocator;
     const width: u16 = 100;
     const specs = comptime blk: {
@@ -443,9 +366,9 @@ test "help menu packs more filters while preserving a far active filter in the V
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(alloc);
     try all_grid.rowTextTrimmed(1, &text);
-    try std.testing.expect(std.mem.find(u8, text.items, "[All]") != null);
-    try std.testing.expect(std.mem.find(u8, text.items, "General") != null);
-    try std.testing.expect(std.mem.find(u8, text.items, "Session") != null);
+    try std.testing.expect(std.mem.find(u8, text.items, "[all]") != null);
+    try std.testing.expect(std.mem.find(u8, text.items, "general") != null);
+    try std.testing.expect(std.mem.find(u8, text.items, "session") != null);
     try std.testing.expect(std.mem.find(u8, text.items, "…") != null);
 
     const product_projection: render_input.HelpMenuProjection = .{
@@ -460,10 +383,10 @@ test "help menu packs more filters while preserving a far active filter in the V
     try product_grid.feed(product_row.items);
     text.clearRetainingCapacity();
     try product_grid.rowTextTrimmed(1, &text);
-    try std.testing.expect(std.mem.find(u8, text.items, "All") != null);
-    try std.testing.expect(std.mem.find(u8, text.items, "General") != null);
+    try std.testing.expect(std.mem.find(u8, text.items, "all") == null);
+    try std.testing.expect(std.mem.find(u8, text.items, "extensions") != null);
     try std.testing.expect(std.mem.find(u8, text.items, "…") != null);
-    try std.testing.expect(std.mem.find(u8, text.items, "[Product]") != null);
+    try std.testing.expect(std.mem.find(u8, text.items, "[product]") != null);
 }
 
 test "a help menu with no columns needs no rows" {

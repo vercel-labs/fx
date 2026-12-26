@@ -127,7 +127,7 @@ await runWorkload("tui-render-resize", async (ctx) => {
 
   // 5. Open and dismiss slash help menu.
   await session.sendText("/help");
-  await session.waitForText("Commands", 15_000);
+  await session.waitForText("Commands [all]", 15_000);
   await session.sendKeys("Escape");
   await session.waitForPane((pane) => !pane.includes("enter open"), 15_000);
 

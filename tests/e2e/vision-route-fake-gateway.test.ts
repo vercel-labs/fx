@@ -4182,7 +4182,7 @@ describe("Vision route fake Gateway", () => {
 
         await session.sendKeys("C-o");
         const full = await session.waitForPane(
-          (pane) => pane.includes("esc close · pgup/pgdn scroll"),
+          (pane) => pane.includes("esc close   pgup/pgdn scroll"),
           TIMEOUT,
         );
         expect(full).toContain("Describe the logo file in this folder.");

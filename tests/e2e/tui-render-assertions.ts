@@ -77,6 +77,26 @@ export function catalogMenuShown(pane: string, title: string): boolean {
   return catalogMenuItemCount(pane.split("\n"), title) !== null;
 }
 
+/**
+ * Whether a row of an escape capture is drawn as the selected one, bold and
+ * bright. tmux writes only the styles that change, so under a menu's bold
+ * title the row starts with the color alone. The prompt's bar has that color too.
+ */
+export function drawsSelected(row: string): boolean {
+  return row.includes("\x1b[1m\x1b[38;5;255m") || /^\x1b\[38;5;255m(?!┃)/.test(row);
+}
+
+/** Whether the menu titled `title` shows, and lists `count` items when one is given. */
+export function menuShown(pane: string, title: string, count?: number): boolean {
+  const items = catalogMenuItemCount(Bun.stripANSI(pane).split("\n"), title);
+  return items !== null && (count === undefined || items === count);
+}
+
+/** Whether `/help` shows. The slash menu has the same title, but no tabs after it. */
+export function helpMenuShown(pane: string): boolean {
+  return /^Commands +\S/m.test(Bun.stripANSI(pane));
+}
+
 function isFooterHintRow(line: string): boolean {
   const normalized = normalizeGridLine(line).trim();
   return (

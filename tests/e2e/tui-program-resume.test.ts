@@ -298,10 +298,10 @@ test.skipIf(!tmuxAvailable())(
       await session.sendText(FIRST_PROMPT);
       await session.waitForReplyAndTurnEnd(FIRST_ANSWER, TIMEOUT);
       await session.sendKeys("C-o");
-      await session.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
+      await session.waitForText("esc close   pgup/pgdn scroll", TIMEOUT);
       await session.waitForText(PROBE_EXIT_LINE, TIMEOUT);
       await session.sendKeys("Escape");
-      await session.waitForPane((pane) => !pane.includes("esc close · pgup/pgdn scroll"), TIMEOUT);
+      await session.waitForPane((pane) => !pane.includes("esc close   pgup/pgdn scroll"), TIMEOUT);
 
       await session.waitForStableComposer(15_000);
       await session.sendText(SECOND_PROMPT);
@@ -472,10 +472,10 @@ test.skipIf(!tmuxAvailable())(
       await session.sendText(SECOND_PROMPT);
       await session.waitForReplyAndTurnEnd(SECOND_ANSWER, TIMEOUT);
       await session.sendKeys("C-o");
-      await session.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
+      await session.waitForText("esc close   pgup/pgdn scroll", TIMEOUT);
       await session.waitForText(PROBE_EXIT_LINE, TIMEOUT);
       await session.sendKeys("Escape");
-      await session.waitForPane((pane) => !pane.includes("esc close · pgup/pgdn scroll"), TIMEOUT);
+      await session.waitForPane((pane) => !pane.includes("esc close   pgup/pgdn scroll"), TIMEOUT);
       await session.waitForStableComposer(15_000);
       await waitForRootTurnCommitted(fixture.home, 1, TIMEOUT);
 

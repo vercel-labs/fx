@@ -17,6 +17,7 @@ import { waitForNewTraceReport } from "./trace-report";
 import { paddedPng, solidPng } from "./fixtures/image-encoding";
 import { bunSpawnFx } from "./fx-spawn";
 import { pidWrittenTo, processAlive, signalProcess } from "./process-alive";
+import { menuShown } from "./tui-render-assertions";
 import { parseToolResultJson } from "./tool-result-json";
 
 describe("bearer token file", () => {
@@ -4053,7 +4054,7 @@ describe("a custom connection as a run's choice", () => {
       await tui.waitForText("local-model", 10000);
       // This launch saved no turn yet, so the picker lists the local session only.
       await tui.sendText("/resume");
-      await tui.waitForPane((pane) => pane.includes("Sessions 1") && pane.includes("enter resume"), 15000);
+      await tui.waitForPane((pane) => menuShown(pane, "Sessions", 1) && pane.includes("enter resume"), 15000);
       await tui.sendKeys("Enter");
       await tui.waitForText("session resumed", 15000);
       await tui.waitForComposer(10000);
@@ -4069,7 +4070,7 @@ describe("a custom connection as a run's choice", () => {
       await tui.sendText("/provider local");
       await tui.waitForText("Switched to local", 10000);
       await tui.sendText("/resume");
-      await tui.waitForPane((pane) => pane.includes("Sessions 1") && pane.includes("enter resume"), 15000);
+      await tui.waitForPane((pane) => menuShown(pane, "Sessions", 1) && pane.includes("enter resume"), 15000);
       await tui.sendKeys("Enter");
       await tui.waitForText("session resumed", 15000);
       await tui.waitForComposer(10000);

@@ -22,7 +22,6 @@ import {
 } from "../evals/eval-helpers";
 import {
   expectedBuild,
-  HELP_COMMAND_COUNT,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
   fakeGatewayToolCall,
@@ -36,7 +35,7 @@ import {
 import { ignoresFileModes } from "./file-modes";
 import { endPending, untilStopped } from "./fixtures/held-replies";
 import { waitForCondition } from "./fixtures/shared-helpers";
-import { catalogMenuItemCount } from "./tui-render-assertions";
+import { catalogMenuItemCount, helpMenuShown } from "./tui-render-assertions";
 import { execFxSync } from "./fx-spawn";
 import { readWholeStdoutFrames, stdoutFrames } from "./render-lab/tape";
 
@@ -84,8 +83,8 @@ describe.skipIf(SKIP)("tui: startup and exit", () => {
       session = await TmuxSession.create();
       await session.waitForComposer(10_000);
       await session.sendText("/help");
-      const pane = await session.waitForText(`Commands ${HELP_COMMAND_COUNT}`, 5_000);
-      expect(pane).toContain("[All]");
+      const pane = await session.waitForPane(helpMenuShown, 5_000);
+      expect(pane).toContain("[all]");
       expect(pane).toContain("tab category");
       expect(pane).toContain("enter open");
       expect(pane).toContain("Run /help for commands");
@@ -388,7 +387,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
         const after = await session.captureFullScrollback();
         const priorNotice = after.slice(after.lastIndexOf("» allowlist:"), after.lastIndexOf(banner)).trimEnd();
         expect(priorNotice).toBe(lastNotice.split("\n┃")[0]?.trimEnd());
-        expect(priorNotice).not.toContain("Commands 1");
+        expect(helpMenuShown(priorNotice)).toBe(false);
         expect(priorNotice).not.toContain("run /login ·");
         expect(await session.capturePane()).not.toContain("» allowlist:");
         const replay = JSON.parse(execFxSync(["replay", tapePath, "--json"], { encoding: "utf8" }));
@@ -695,7 +694,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
           lastIndex = index;
         }
         expect(oldNotice.replace(/\s+/g, "")).toBe(expectedNotice?.replace(/\s+/g, ""));
-        expect(oldNotice).not.toContain("Commands 1");
+        expect(helpMenuShown(oldNotice)).toBe(false);
         expect(oldNotice).not.toContain("run /login ·");
         expect(session.isAlive()).toBe(true);
         await session.sendText("/allowlist");

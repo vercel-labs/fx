@@ -154,7 +154,7 @@ await runWorkload("markdown-long-transcript", async (ctx) => {
 
   // Open full transcript alternate screen with Ctrl+O, scroll up and back down through the
   // projected transcript, then close and wait for the inline composer to return.
-  const FULL_FOOTER = "esc close · pgup/pgdn scroll";
+  const FULL_FOOTER = "esc close   pgup/pgdn scroll";
   await session.sendKeys("C-o");
   await session.waitForText(FULL_FOOTER, 15_000);
   for (let page = 0; page < 6; page++) {

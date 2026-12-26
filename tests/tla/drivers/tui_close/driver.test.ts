@@ -52,7 +52,7 @@ import { artifacts, binary, shellQuote, targetHelpers, targetModule } from "../l
 
 const TIMEOUT = 30_000;
 const CLOSE_RECORDED_MARK = "fx-close-recorded";
-const FULL_TRANSCRIPT_FOOTER = "esc close · pgup/pgdn scroll";
+const FULL_TRANSCRIPT_FOOTER = "esc close   pgup/pgdn scroll";
 const SIGNALS = ["INT", "TERM", "HUP"] as const;
 const SIGNUM: Record<string, number> = { INT: 2, TERM: 15, HUP: 1 };
 // closer.zig exit_budget_ms, and the time the wrapper and the scheduler may

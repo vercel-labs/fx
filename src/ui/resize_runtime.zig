@@ -196,6 +196,8 @@ fn terminalInputWaiting(terminal: anytype) bool {
     return terminal.inputWaiting();
 }
 
+pub const ResizeProbePolicy = enum { measure, defer_resize, no_probe };
+
 pub fn collectResizeFacts(
     terminal: anytype,
     shell: *TranscriptRuntime,
@@ -204,12 +206,12 @@ pub fn collectResizeFacts(
     resize_interlock: *ResizeApprovalInterlock,
     footer_rows: u16,
     debounce_ms: i64,
-    cursor_probe_allowed: bool,
+    probe_policy: ResizeProbePolicy,
 ) !void {
     const now = io_mod.milliTimestamp();
 
     if (supports_resize_signal) {
-        if (cursor_probe_allowed) resumeResizeCursorProbeAfterPaste(probe, now);
+        if (probe_policy == .measure) resumeResizeCursorProbeAfterPaste(probe, now);
         // A reply that waits unread was only read late, so a due deadline
         // waits while terminal bytes wait.
         const probe_result: cursor_probe.PollResult = if (probe.due(now) and terminalInputWaiting(terminal)) .none else probe.poll(now);
@@ -244,7 +246,7 @@ pub fn collectResizeFacts(
                     probe,
                     footer_rows,
                     debounce_ms,
-                    cursor_probe_allowed,
+                    probe_policy,
                     now,
                 );
                 return;
@@ -252,13 +254,14 @@ pub fn collectResizeFacts(
             // Position replies are indistinguishable from pasted bytes, so
             // leave live geometry pending until bracketed paste releases input
             // ownership and the shared parser can begin.
-            if (!cursor_probe_allowed or !probe.canBegin()) return;
+            if (probe_policy == .defer_resize or (probe_policy == .measure and !probe.canBegin())) return;
             try observeDirtyResize(
                 terminal,
                 shell,
                 metrics,
                 probe,
                 footer_rows,
+                probe_policy,
                 now,
             );
             return;
@@ -275,7 +278,7 @@ pub fn collectResizeFacts(
             probe,
             footer_rows,
             debounce_ms,
-            cursor_probe_allowed,
+            probe_policy,
             now,
         );
         return;
@@ -437,6 +440,7 @@ fn observeDirtyResize(
     metrics: *Metrics,
     probe: *cursor_probe.Parser,
     footer_rows: u16,
+    probe_policy: ResizeProbePolicy,
     now_ms: i64,
 ) !void {
     const next_layout = readTerminalLayout(terminal, shell, footer_rows) catch |err| {
@@ -503,6 +507,7 @@ fn observeDirtyResize(
         probe,
         next_layout,
         phase,
+        probe_policy,
         now_ms,
     );
     if (queued_reset) return;
@@ -517,10 +522,11 @@ fn prepareResizeObservation(
     probe: *cursor_probe.Parser,
     next_layout: Layout,
     phase: ResizeObservationPhase,
+    probe_policy: ResizeProbePolicy,
     now_ms: i64,
 ) !void {
     if (phase == .live) shell.resize_history_row_delta = null;
-    const expected_row = expectedResizeCursorRow(shell, next_layout);
+    const expected_row = if (probe_policy == .measure) expectedResizeCursorRow(shell, next_layout) else null;
     var result: ResizeObservationResult = .unavailable;
     if (expected_row != null and next_layout.cols >= cursor_probe.confirmation_tag_column and probe.canBegin()) {
         const protocol = resizeCursorProbeProtocol();
@@ -573,7 +579,7 @@ fn settlePendingResize(
     probe: *cursor_probe.Parser,
     footer_rows: u16,
     debounce_ms: i64,
-    cursor_probe_allowed: bool,
+    probe_policy: ResizeProbePolicy,
     now_ms: i64,
 ) !void {
     const observation = shell.pending_resize_observation orelse ResizeObservation{
@@ -599,13 +605,14 @@ fn settlePendingResize(
             .reset_queued
         else
             .live;
-        if (!cursor_probe_allowed) return;
+        if (probe_policy == .defer_resize) return;
         try prepareResizeObservation(
             terminal,
             shell,
             probe,
             next_layout,
             phase,
+            probe_policy,
             now_ms,
         );
         if (phase == .reset_queued) return;
@@ -903,11 +910,11 @@ test "a resize cursor probe whose reply waits unread does not time out" {
     try probe.begin(.ansi_tagged, 1);
     var resize_interlock = ResizeApprovalInterlock{};
 
-    try collectResizeFacts(InputWaitingTerminal{ .waiting = true }, &shell, &metrics, &probe, &resize_interlock, 2, 0, true);
+    try collectResizeFacts(InputWaitingTerminal{ .waiting = true }, &shell, &metrics, &probe, &resize_interlock, 2, 0, .measure);
     try std.testing.expect(probe.mode == .waiting);
     try std.testing.expect(resizeObservationAwaiting(shell.pending_resize_observation));
 
-    try collectResizeFacts(InputWaitingTerminal{ .waiting = false }, &shell, &metrics, &probe, &resize_interlock, 2, 0, true);
+    try collectResizeFacts(InputWaitingTerminal{ .waiting = false }, &shell, &metrics, &probe, &resize_interlock, 2, 0, .measure);
     try std.testing.expect(probe.mode != .waiting);
 }
 
@@ -990,7 +997,7 @@ test "changed live resize requests cursor position before applying geometry" {
         &resize_interlock,
         4,
         80,
-        true,
+        .measure,
     );
 
     try std.testing.expect(requested);
@@ -1029,7 +1036,7 @@ test "signal fact pass applies changed geometry before the settle deadline" {
         &resize_interlock,
         4,
         80,
-        true,
+        .measure,
     );
 
     try std.testing.expectEqual(next_layout, shell.layout);
@@ -1107,7 +1114,7 @@ test "pre-paint cursor delta survives live apply until reset commit" {
         &resize_interlock,
         4,
         0,
-        true,
+        .measure,
     );
     const expected_row = shell.pending_resize_observation.?.expected_row.?;
     try std.testing.expect(expected_row > 3);
@@ -1130,7 +1137,7 @@ test "pre-paint cursor delta survives live apply until reset commit" {
         &resize_interlock,
         4,
         0,
-        true,
+        .measure,
     );
 
     try std.testing.expect(shell.terminal_reset_pending);
@@ -1182,11 +1189,11 @@ test "one settled resize requests one reset, however many loop passes come befor
     var resize_interlock = ResizeApprovalInterlock{};
     resize_interlock.noteResizeSignal();
 
-    try collectResizeFacts(terminal, &shell, &metrics, &probe, &resize_interlock, 4, 0, true);
+    try collectResizeFacts(terminal, &shell, &metrics, &probe, &resize_interlock, 4, 0, .measure);
     const expected_row = shell.pending_resize_observation.?.expected_row.?;
     probe.cancel();
     completeResizeCursorProbe(&shell, .{ .row = @intCast(expected_row - 3), .col = 1 });
-    try collectResizeFacts(terminal, &shell, &metrics, &probe, &resize_interlock, 4, 0, true);
+    try collectResizeFacts(terminal, &shell, &metrics, &probe, &resize_interlock, 4, 0, .measure);
     try std.testing.expect(shell.terminal_reset_pending);
     const resizes = metrics.debounced_resizes;
 
@@ -1196,7 +1203,7 @@ test "one settled resize requests one reset, however many loop passes come befor
     const kept = "\x1b[?25l\x1b[1;1Hrow one";
     try shell.screen_paint_cut.appendSlice(alloc, kept);
     for (0..3) |_| {
-        try collectResizeFacts(terminal, &shell, &metrics, &probe, &resize_interlock, 4, 0, true);
+        try collectResizeFacts(terminal, &shell, &metrics, &probe, &resize_interlock, 4, 0, .measure);
     }
     try std.testing.expectEqualStrings(kept, shell.screen_paint_cut.items);
     try std.testing.expectEqual(resizes, metrics.debounced_resizes);
@@ -1271,7 +1278,7 @@ const QueuedResetTest = struct {
     }
 
     fn pass(self: *QueuedResetTest, terminal: anytype) !void {
-        try collectResizeFacts(terminal, &self.shell, &self.metrics, &self.probe, &self.interlock, 4, 0, true);
+        try collectResizeFacts(terminal, &self.shell, &self.metrics, &self.probe, &self.interlock, 4, 0, .measure);
         // No light frame is ever ready while the reset is queued.
         try std.testing.expect(pendingFrameCommit(&self.shell, true) != .light);
     }
@@ -1389,13 +1396,13 @@ test "a live resize that recovers from an unreadable size at the same size commi
     const resized = QueuedResetTest.queued_layout;
 
     interlock.noteResizeSignal();
-    try collectResizeFacts(LiveResizeTerminal{ .layout = resized }, &shell, &metrics, &probe, &interlock, 4, 0, true);
+    try collectResizeFacts(LiveResizeTerminal{ .layout = resized }, &shell, &metrics, &probe, &interlock, 4, 0, .measure);
     try std.testing.expect(shell.render_requests.pending_settled_width_reflow);
     interlock.noteResizeSignal();
-    try collectResizeFacts(InvalidLayoutTerminal{}, &shell, &metrics, &probe, &interlock, 4, 0, true);
+    try collectResizeFacts(InvalidLayoutTerminal{}, &shell, &metrics, &probe, &interlock, 4, 0, .measure);
     try std.testing.expect(shell.terminal_dimensions_invalid);
     interlock.noteResizeSignal();
-    try collectResizeFacts(LiveResizeTerminal{ .layout = resized }, &shell, &metrics, &probe, &interlock, 4, 0, true);
+    try collectResizeFacts(LiveResizeTerminal{ .layout = resized }, &shell, &metrics, &probe, &interlock, 4, 0, .measure);
 
     // The recovery settled the resize and queued its reset; its commit ends
     // the lifecycle, so an approval can be answered again.
@@ -1440,8 +1447,8 @@ test "a resize signal that finds fx's own size again still replays the screen wi
     // The terminal went to another size and back before fx read it, as a
     // hidden terminal tab can, and may have scrolled the screen there.
     interlock.noteResizeSignal();
-    try collectResizeFacts(same_size, &shell, &metrics, &probe, &interlock, 4, 0, true);
-    try collectResizeFacts(same_size, &shell, &metrics, &probe, &interlock, 4, 0, true);
+    try collectResizeFacts(same_size, &shell, &metrics, &probe, &interlock, 4, 0, .measure);
+    try collectResizeFacts(same_size, &shell, &metrics, &probe, &interlock, 4, 0, .measure);
 
     try std.testing.expectEqual(launchTestLayout(), shell.layout);
     try std.testing.expectEqual(@as(usize, 1), QueuedResetTest.resetRequests());
@@ -1461,10 +1468,10 @@ test "a recovery from an unreadable size at fx's own size replays the screen wit
     var interlock = ResizeApprovalInterlock{};
 
     interlock.noteResizeSignal();
-    try collectResizeFacts(InvalidLayoutTerminal{}, &shell, &metrics, &probe, &interlock, 4, 0, true);
+    try collectResizeFacts(InvalidLayoutTerminal{}, &shell, &metrics, &probe, &interlock, 4, 0, .measure);
     try std.testing.expect(shell.terminal_dimensions_invalid);
     interlock.noteResizeSignal();
-    try collectResizeFacts(LiveResizeTerminal{ .layout = launchTestLayout() }, &shell, &metrics, &probe, &interlock, 4, 0, true);
+    try collectResizeFacts(LiveResizeTerminal{ .layout = launchTestLayout() }, &shell, &metrics, &probe, &interlock, 4, 0, .measure);
 
     try std.testing.expect(!shell.terminal_dimensions_invalid);
     try std.testing.expectEqual(@as(usize, 1), QueuedResetTest.resetRequests());
@@ -1553,7 +1560,7 @@ test "a live resize past the render cell cap keeps a layout the frame grids can 
     const oversized = WindowSizeTerminal{ .cols = std.math.maxInt(u16), .rows = 5 };
     try std.testing.expect(@as(usize, oversized.cols) * oversized.rows > contracts.max_render_cells);
     interlock.noteResizeSignal();
-    try collectResizeFacts(oversized, &shell, &metrics, &probe, &interlock, 4, 0, true);
+    try collectResizeFacts(oversized, &shell, &metrics, &probe, &interlock, 4, 0, .measure);
 
     // The grid the next frame builds at fx's layout, as the shadow's resize
     // in `cloneAuthoritativeShadow` does.
@@ -1578,7 +1585,7 @@ test "a live resize to 65,535 rows keeps a layout the frame's row loops can coun
     var interlock = ResizeApprovalInterlock{};
 
     interlock.noteResizeSignal();
-    try collectResizeFacts(WindowSizeTerminal{ .cols = 4, .rows = std.math.maxInt(u16) }, &shell, &metrics, &probe, &interlock, 4, 0, true);
+    try collectResizeFacts(WindowSizeTerminal{ .cols = 4, .rows = std.math.maxInt(u16) }, &shell, &metrics, &probe, &interlock, 4, 0, .measure);
 
     try std.testing.expect(shell.layout.rows < std.math.maxInt(u16));
 }
@@ -1594,21 +1601,21 @@ test "a live resize past the render cell cap holds frames at the last layout, an
     var interlock = ResizeApprovalInterlock{};
 
     interlock.noteResizeSignal();
-    try collectResizeFacts(WindowSizeTerminal{ .cols = std.math.maxInt(u16), .rows = 5 }, &shell, &metrics, &probe, &interlock, 4, 0, true);
+    try collectResizeFacts(WindowSizeTerminal{ .cols = std.math.maxInt(u16), .rows = 5 }, &shell, &metrics, &probe, &interlock, 4, 0, .measure);
     // As for a terminal too short: no frame until a size fits.
     try std.testing.expect(shell.terminal_dimensions_invalid);
     try std.testing.expectEqual(launchTestLayout(), shell.layout);
 
     const fits = WindowSizeTerminal{ .cols = 120, .rows = 30 };
     interlock.noteResizeSignal();
-    try collectResizeFacts(fits, &shell, &metrics, &probe, &interlock, 4, 0, true);
+    try collectResizeFacts(fits, &shell, &metrics, &probe, &interlock, 4, 0, .measure);
     try std.testing.expect(!shell.terminal_dimensions_invalid);
     try std.testing.expectEqual(try fits.queryLayout(4), shell.layout);
     try std.testing.expectEqual(FrameCommit.light, pendingFrameCommit(&shell, true));
     acknowledgeFrameCommit(&shell, .light);
 
     // The settle queues the one reset that repaints the screen at the new size.
-    try collectResizeFacts(fits, &shell, &metrics, &probe, &interlock, 4, 0, true);
+    try collectResizeFacts(fits, &shell, &metrics, &probe, &interlock, 4, 0, .measure);
     try std.testing.expectEqual(@as(usize, 1), QueuedResetTest.resetRequests());
     try std.testing.expectEqual(FrameCommit.reset, pendingFrameCommit(&shell, true));
     acknowledgeFrameCommit(&shell, .reset);
@@ -1657,7 +1664,7 @@ const SettleReadTest = struct {
 
     /// A loop pass with no resize signal.
     fn pass(self: *SettleReadTest, terminal: anytype) !void {
-        try collectResizeFacts(terminal, &self.shell, &self.metrics, &self.probe, &self.interlock, 4, 0, true);
+        try collectResizeFacts(terminal, &self.shell, &self.metrics, &self.probe, &self.interlock, 4, 0, .measure);
     }
 
     /// The terminal reads again: fx writes the paint whole, from its first
@@ -1769,7 +1776,7 @@ test "new signal rebases a queued reset without committing an intermediate light
         &resize_interlock,
         4,
         0,
-        true,
+        .measure,
     );
 
     try std.testing.expect(requested);
@@ -1798,7 +1805,7 @@ test "new signal rebases a queued reset without committing an intermediate light
         &resize_interlock,
         4,
         0,
-        true,
+        .measure,
     );
 
     try std.testing.expectEqual(next_layout, shell.layout);
@@ -1852,6 +1859,46 @@ test "matching resize cursor probe retains pre-paint delta after live apply" {
     );
     try std.testing.expectEqual(@as(?i32, 3), shell.resize_history_row_delta);
     try std.testing.expect(shell.render_requests.pending_settled_width_reflow);
+}
+
+test "resize during masked entry redraws without a cursor probe" {
+    if (!supports_resize_signal) return;
+    const alloc = std.testing.allocator;
+    const initial = launchTestLayout();
+    const shorter: Layout = .{
+        .rows = 8,
+        .cols = initial.cols,
+        .content_bottom = 4,
+        .divider_top_row = 5,
+        .input_row = 6,
+        .divider_bottom_row = 7,
+        .hint_row = 8,
+    };
+    var shell = TranscriptRuntime{ .layout = initial, .owned_top_row = 1, .has_committed_frame = true };
+    defer shell.deinit(alloc);
+    try shell.enableShadowVt(alloc);
+    shell.shadow_vt.?.cursor_row = 12;
+    var metrics = Metrics{};
+    var probe = cursor_probe.Parser{};
+    var interlock = ResizeApprovalInterlock{};
+    var requested = false;
+    var cols_at_request: u16 = 0;
+    for ([_]Layout{ shorter, initial }) |layout| {
+        const terminal = ProbeOrderingTerminal{
+            .layout = layout,
+            .shell = &shell,
+            .requested = &requested,
+            .layout_cols_at_request = &cols_at_request,
+        };
+        interlock.noteResizeSignal();
+        try collectResizeFacts(terminal, &shell, &metrics, &probe, &interlock, 4, 0, .no_probe);
+        try std.testing.expectEqual(layout, shell.layout);
+        try std.testing.expect(!requested);
+        try std.testing.expect(!probe.interceptsInput());
+        try collectResizeFacts(terminal, &shell, &metrics, &probe, &interlock, 4, 0, .no_probe);
+        try std.testing.expectEqual(FrameCommit.reset, pendingFrameCommit(&shell, true));
+        acknowledgeFrameCommit(&shell, .reset);
+    }
 }
 
 test "paste pauses an active resize cursor probe with its layout pending" {
@@ -2019,7 +2066,7 @@ test "invalid resize query after committed frame records state without painting"
         &resize_interlock,
         4,
         80,
-        true,
+        .measure,
     );
 
     try std.testing.expect(shell.terminal_dimensions_invalid);

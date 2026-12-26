@@ -10,6 +10,7 @@ const usage_menu = @import("../../core/session/usage_menu.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const list_window = @import("../../core/shared/list_window.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
+const menu_header = @import("menu_header.zig");
 const row_text = @import("row_text.zig");
 const ui_render = @import("../render.zig");
 const token_pass_offer = @import("../../core/gateway/token_pass.zig");
@@ -495,16 +496,11 @@ fn appendStyled(alloc: Allocator, row: *std.ArrayList(u8), style: []const u8, te
 }
 
 fn appendHeadingTabs(alloc: Allocator, row: *std.ArrayList(u8), active_period: Period, compact_only: bool) !void {
+    try row.appendSlice(alloc, menu_header.title_separator);
     for (Period.all) |period| {
         const active = period == active_period;
         if (compact_only and !active) continue;
-        const style = if (active) ui_render.selected_completion_style else ui_render.dim_style;
-        try row.appendSlice(alloc, "  ");
-        try row.appendSlice(alloc, style);
-        if (active) try row.append(alloc, '[');
-        try row.appendSlice(alloc, period.label());
-        if (active) try row.append(alloc, ']');
-        try row.appendSlice(alloc, ui_render.reset_style);
+        try menu_header.appendTab(alloc, row, period.label(), active);
     }
 }
 
@@ -546,24 +542,25 @@ fn tryFitHeadingRight(left_width: usize, account_width: usize, status_width: usi
 }
 
 fn appendHeadingLeft(alloc: Allocator, out: *std.ArrayList(u8), title: []const u8, show_tabs: bool, period: Period, compact_only: bool) !void {
-    try appendStyled(alloc, out, ui_render.selected_completion_style, title);
+    try appendStyled(alloc, out, menu_header.title_style, title);
     if (show_tabs) try appendHeadingTabs(alloc, out, period, compact_only);
 }
 
 fn headingLeftWidth(title: []const u8, show_tabs: bool, active_period: Period, compact_only: bool) usize {
     var width = title.len;
     if (!show_tabs) return width;
+    width += menu_header.title_separator.len;
     for (Period.all) |period| {
         const active = period == active_period;
         if (compact_only and !active) continue;
-        width += 2 + period.label().len + if (active) @as(usize, 2) else 0;
+        width += menu_header.tabWidth(period.label());
     }
     return width;
 }
 
-/// `Usage <count>` with period tabs on the left and `<account> · <status>`
+/// `usage` with period tabs on the left and `<account> · <status>`
 /// right-aligned, matching `/model` and `/resume` headers. Unavailable, detail,
-/// and non-list plan views keep `Usage: <who>`.
+/// and non-list plan views keep `usage: <who>`.
 fn composeHeading(alloc: Allocator, p: Projection, limit: usize) !std.ArrayList(u8) {
     var row: std.ArrayList(u8) = .empty;
     errdefer row.deinit(alloc);
@@ -571,14 +568,13 @@ fn composeHeading(alloc: Allocator, p: Projection, limit: usize) !std.ArrayList(
     const status = headingStatus(&status_buf, p);
     const status_width = display_width.visibleWidth(status);
 
-    if (headingListCount(p)) |count| {
+    if (headingListCount(p) != null) {
         const show_tabs = headingShowsCatalogTabs(p);
         var account_buf: [256]u8 = undefined;
         const account = headingSourceText(&account_buf, p);
         const account_width = display_width.visibleWidth(account);
 
-        var title_buf: [32]u8 = undefined;
-        const title = std.mem.print(&title_buf, "Usage {d}", .{count}) catch "Usage";
+        const title = "Usage";
 
         var chosen_compact = false;
         var left_width: usize = 0;
@@ -616,7 +612,7 @@ fn composeHeading(alloc: Allocator, p: Projection, limit: usize) !std.ArrayList(
             }
             return row;
         }
-        return row_text.composeTextRow(alloc, title, @intCast(@min(limit, std.math.maxInt(u16))), ui_render.selected_completion_style, 0);
+        return row_text.composeTextRow(alloc, title, @intCast(@min(limit, std.math.maxInt(u16))), menu_header.title_style, 0);
     }
 
     var left_buf: [320]u8 = undefined;
@@ -626,7 +622,7 @@ fn composeHeading(alloc: Allocator, p: Projection, limit: usize) !std.ArrayList(
     const show_status = status_width > 0 and prefix_width + min_left + 2 + status_width <= limit;
     const left_room = if (show_status) limit - prefix_width - 2 - status_width else limit -| prefix_width;
 
-    try appendStyled(alloc, &row, ui_render.selected_completion_style, "Usage:");
+    try appendStyled(alloc, &row, menu_header.title_style, "Usage:");
     try row.append(alloc, ' ');
     const left_start = row.items.len;
     if (p.detail) {
@@ -2248,10 +2244,10 @@ test "the df view lines its numbers up under the headers at every width" {
         var screen = try draw(p, width, 40);
         defer screen.deinit();
         // Catalog header on the left, the freshness in the right corner.
-        if (width >= 43) {
-            try testing.expect(std.mem.startsWith(u8, screen.row(0), "Usage 5  today  7d  [month]"));
+        if (width >= 40) {
+            try testing.expect(std.mem.startsWith(u8, screen.row(0), "Usage  today  7d [month]"));
         } else {
-            try testing.expect(std.mem.startsWith(u8, screen.row(0), "Usage 5  [month]"));
+            try testing.expect(std.mem.startsWith(u8, screen.row(0), "Usage [month]"));
         }
         try testing.expect(std.mem.endsWith(u8, screen.row(0), "updated 2m ago"));
         try testing.expectEqual(@as(usize, width), display_width.visibleWidth(screen.row(0)));
@@ -2772,11 +2768,11 @@ test "the Codex view lines up under its headers at every width" {
         var screen = try draw(p, width, 40);
         defer screen.deinit();
         try testing.expectEqual(@as(usize, 30), screen.count);
-        // The catalog header shows model count and period tabs; narrow drops inactive tabs before status.
-        if (width >= 43) {
-            try testing.expect(std.mem.startsWith(u8, screen.row(0), "Usage 9  today  7d  [month]"));
+        // The catalog header shows the period tabs; narrow drops inactive tabs before status.
+        if (width >= 40) {
+            try testing.expect(std.mem.startsWith(u8, screen.row(0), "Usage  today  7d [month]"));
         } else {
-            try testing.expect(std.mem.startsWith(u8, screen.row(0), "Usage 9  [month]"));
+            try testing.expect(std.mem.startsWith(u8, screen.row(0), "Usage [month]"));
         }
         try testing.expect(std.mem.endsWith(u8, screen.row(0), "updated 2m ago"));
         try testing.expectEqualStrings("period        tokens", screen.row(2));
@@ -2969,7 +2965,7 @@ test "a Grok plan shows its period's use, products, credits and pay-as-you-go" {
         var screen = try draw(p, width, 40);
         defer screen.deinit();
         try testing.expectEqual(@as(usize, 11), screen.count);
-        try testing.expect(std.mem.startsWith(u8, screen.row(0), "Usage 2"));
+        try testing.expect(std.mem.startsWith(u8, screen.row(0), "Usage"));
         try testing.expect(std.mem.endsWith(u8, screen.row(0), "updated 2m ago"));
 
         // The limit: the week, floored as Grok reports it, and its reset.
@@ -3188,7 +3184,7 @@ test "the usage dashboard matches the catalog header, period tabs, selection sty
     var at_80 = try draw(p, 80, 40);
     defer at_80.deinit();
     try testing.expectEqualStrings(
-        "Usage 14  today  7d  [month]  acme-design-tools-platform (fx l… · updated 2m ago",
+        "Usage  today  7d [month]  acme-design-tools-platform (fx login) · updated 2m ago",
         at_80.row(0),
     );
     try testing.expectEqualStrings("period        spent  requests  tokens", at_80.row(2));
@@ -3200,7 +3196,7 @@ test "the usage dashboard matches the catalog header, period tabs, selection sty
     var at_50 = try draw(p, 50, 40);
     defer at_50.deinit();
     try testing.expectEqualStrings(
-        "Usage 14  today  7d  [month]        updated 2m ago",
+        "Usage  today  7d [month]            updated 2m ago",
         at_50.row(0),
     );
     try testing.expectEqualStrings("  model                            spent  requests", at_50.row(7));
@@ -3212,9 +3208,9 @@ test "the usage dashboard matches the catalog header, period tabs, selection sty
     var span_buf: [128]u8 = undefined;
     var heading_raw = try composeRow(alloc, p, 0, 40, 80);
     defer heading_raw.deinit(alloc);
-    try testing.expect(std.mem.find(u8, heading_raw.items, try std.mem.print(&span_buf, "{s}Usage 14", .{ui_render.selected_completion_style})) != null);
-    try testing.expect(std.mem.find(u8, heading_raw.items, try std.mem.print(&span_buf, "{s}today", .{ui_render.dim_style})) != null);
-    try testing.expect(std.mem.find(u8, heading_raw.items, try std.mem.print(&span_buf, "{s}[month]", .{ui_render.selected_completion_style})) != null);
+    try testing.expect(std.mem.find(u8, heading_raw.items, try std.mem.print(&span_buf, "{s}Usage", .{menu_header.title_style})) != null);
+    try testing.expect(std.mem.find(u8, heading_raw.items, try std.mem.print(&span_buf, "{s} today", .{ui_render.dim_style})) != null);
+    try testing.expect(std.mem.find(u8, heading_raw.items, try std.mem.print(&span_buf, "{s}month", .{ui_render.selected_completion_style})) != null);
 
     var unselected_raw = try composeRow(alloc, p, 8, 40, 80);
     defer unselected_raw.deinit(alloc);
@@ -3230,7 +3226,7 @@ test "the usage dashboard matches the catalog header, period tabs, selection sty
     var filtered_80 = try draw(filtered_proj, 80, 40);
     defer filtered_80.deinit();
     try testing.expectEqualStrings(
-        "Usage 4  today  7d  [month]  acme-design-tools-platform (fx lo… · updated 2m ago",
+        "Usage  today  7d [month]  acme-design-tools-platform (fx login) · updated 2m ago",
         filtered_80.row(0),
     );
     try testing.expectEqualStrings("period        spent  requests  tokens", filtered_80.row(2));
@@ -3244,7 +3240,7 @@ test "the usage dashboard matches the catalog header, period tabs, selection sty
     var filtered_50 = try draw(filtered_proj, 50, 40);
     defer filtered_50.deinit();
     try testing.expectEqualStrings(
-        "Usage 4  today  7d  [month]         updated 2m ago",
+        "Usage  today  7d [month]            updated 2m ago",
         filtered_50.row(0),
     );
     try testing.expectEqualStrings("  model                            spent  requests", filtered_50.row(7));
@@ -3257,28 +3253,32 @@ test "the usage dashboard matches the catalog header, period tabs, selection sty
     var empty_match = try draw(.{ .active = true, .query = "zzz", .snapshot = &snapshot }, 80, 40);
     defer empty_match.deinit();
     try testing.expectEqualStrings(
-        "Usage 0  today  7d  [month]  acme-design-tools-platform (fx lo… · updated 2m ago",
+        "Usage  today  7d [month]  acme-design-tools-platform (fx login) · updated 2m ago",
         empty_match.row(0),
     );
     try testing.expectEqualStrings("  No matching models", empty_match.row(8));
 
-    // Footer hint spans at 80 and 50 columns.
-    var hint_80 = try input_presentation.composeUsageMenuHintRow(alloc, 80, false, p);
-    defer hint_80.deinit(alloc);
-    try testing.expect(std.mem.startsWith(u8, hint_80.items, ui_render.dim_style));
-    try testing.expect(std.mem.find(u8, hint_80.items, "↑↓ navigate     tab period     enter detail     ctrl+r refresh     esc close") != null);
-
-    var hint_50 = try input_presentation.composeUsageMenuHintRow(alloc, 50, false, p);
-    defer hint_50.deinit(alloc);
-    try testing.expect(std.mem.startsWith(u8, hint_50.items, ui_render.dim_style));
-    try testing.expect(std.mem.find(u8, hint_50.items, "↑↓ move  tab period  enter detail  ctrl+r  esc") != null);
+    for ([_]struct { width: u16, text: []const u8 }{
+        .{ .width = 80, .text = "↑↓ move   tab period   enter detail   ctrl+r refresh   esc close" },
+        .{ .width = 50, .text = "↑↓ move  tab period  enter detail  ctrl+r  esc" },
+    }) |hint| {
+        var row = try input_presentation.composeUsageMenuHintRow(alloc, hint.width, false, p);
+        defer row.deinit(alloc);
+        var grid = try vt_emulator.Grid.init(alloc, hint.width, 1);
+        defer grid.deinit();
+        try grid.feed(row.items);
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(alloc);
+        try grid.rowTextTrimmed(1, &text);
+        try testing.expectEqualStrings(hint.text, text.items);
+    }
 
     // Codex and Grok filterable lists also filter and show "No matching models" when empty.
     var codex_snap = try codexSnapshot(.ready, test_business);
     defer codex_snap.deinit();
     var codex_filtered = try draw(.{ .active = true, .query = "luna", .snapshot = &codex_snap }, 80, 40);
     defer codex_filtered.deinit();
-    try testing.expect(std.mem.startsWith(u8, codex_filtered.row(0), "Usage 3  today  7d  [month]"));
+    try testing.expect(std.mem.startsWith(u8, codex_filtered.row(0), "Usage  today  7d [month]"));
     try testing.expect(std.mem.startsWith(u8, codex_filtered.row(9), "gpt-5.6-luna"));
     var codex_empty = try draw(.{ .active = true, .query = "zzz", .snapshot = &codex_snap }, 80, 40);
     defer codex_empty.deinit();
@@ -3288,11 +3288,11 @@ test "the usage dashboard matches the catalog header, period tabs, selection sty
     defer grok_snap.deinit();
     var grok_filtered = try draw(.{ .active = true, .query = "build", .snapshot = &grok_snap }, 80, 40);
     defer grok_filtered.deinit();
-    try testing.expect(std.mem.startsWith(u8, grok_filtered.row(0), "Usage 1 "));
+    try testing.expect(std.mem.startsWith(u8, grok_filtered.row(0), "Usage "));
     try testing.expect(grok_filtered.find("grok build") != null and grok_filtered.find("chat") == null);
     var grok_empty = try draw(.{ .active = true, .query = "zzz", .snapshot = &grok_snap }, 80, 40);
     defer grok_empty.deinit();
-    try testing.expect(std.mem.startsWith(u8, grok_empty.row(0), "Usage 0 "));
+    try testing.expect(std.mem.startsWith(u8, grok_empty.row(0), "Usage "));
     try testing.expect(grok_empty.find("  No matching products") != null);
 }
 
@@ -3314,7 +3314,7 @@ test "header shows account before freshness at 80 cols, ellipsizes or drops it b
     var gw_80 = try draw(gw_proj, 80, 40);
     defer gw_80.deinit();
     try testing.expectEqualStrings(
-        "Usage 14  today  7d  [month]     API key (AI_GATEWAY_API_KEY) · updated just now",
+        "Usage  today  7d [month]         API key (AI_GATEWAY_API_KEY) · updated just now",
         gw_80.row(0),
     );
     var gw_80_raw = try composeRow(alloc, gw_proj, 0, 40, 80);
@@ -3324,20 +3324,20 @@ test "header shows account before freshness at 80 cols, ellipsizes or drops it b
 
     var gw_65 = try draw(gw_proj, 65, 40);
     defer gw_65.deinit();
-    try testing.expect(std.mem.startsWith(u8, gw_65.row(0), "Usage 14  today  7d  [month]"));
+    try testing.expect(std.mem.startsWith(u8, gw_65.row(0), "Usage  today  7d [month]"));
     try testing.expect(std.mem.endsWith(u8, gw_65.row(0), " · updated just now"));
     try testing.expect(std.mem.find(u8, gw_65.row(0), "…") != null);
 
     var gw_50 = try draw(gw_proj, 50, 40);
     defer gw_50.deinit();
     try testing.expectEqualStrings(
-        "Usage 14  today  7d  [month]      updated just now",
+        "Usage  today  7d [month]          updated just now",
         gw_50.row(0),
     );
 
     var gw_30 = try draw(gw_proj, 30, 40);
     defer gw_30.deinit();
-    try testing.expectEqualStrings("Usage 14  [month]", gw_30.row(0));
+    try testing.expectEqualStrings("Usage [month]", gw_30.row(0));
 
     // 2. Codex ("codex (ChatGPT), samdoe")
     var cx = try codexSnapshot(.ready, test_business);
@@ -3348,7 +3348,7 @@ test "header shows account before freshness at 80 cols, ellipsizes or drops it b
     var cx_80 = try draw(cx_proj, 80, 40);
     defer cx_80.deinit();
     try testing.expectEqualStrings(
-        "Usage 9  today  7d  [month]           codex (ChatGPT), samdoe · updated just now",
+        "Usage  today  7d [month]              codex (ChatGPT), samdoe · updated just now",
         cx_80.row(0),
     );
     var cx_80_raw = try composeRow(alloc, cx_proj, 0, 40, 80);
@@ -3358,13 +3358,13 @@ test "header shows account before freshness at 80 cols, ellipsizes or drops it b
     var cx_50 = try draw(cx_proj, 50, 40);
     defer cx_50.deinit();
     try testing.expectEqualStrings(
-        "Usage 9  today  7d  [month]       updated just now",
+        "Usage  today  7d [month]          updated just now",
         cx_50.row(0),
     );
 
     var cx_30 = try draw(cx_proj, 30, 40);
     defer cx_30.deinit();
-    try testing.expectEqualStrings("Usage 9  [month]", cx_30.row(0));
+    try testing.expectEqualStrings("Usage [month]", cx_30.row(0));
 
     // 3. Grok ("grok (xAI)")
     var gk = try grokSnapshot(.ready, test_grok);
@@ -3375,20 +3375,20 @@ test "header shows account before freshness at 80 cols, ellipsizes or drops it b
     var gk_80 = try draw(gk_proj, 80, 40);
     defer gk_80.deinit();
     try testing.expectEqualStrings(
-        "Usage 2                                            grok (xAI) · updated just now",
+        "Usage                                              grok (xAI) · updated just now",
         gk_80.row(0),
     );
 
     var gk_50 = try draw(gk_proj, 50, 40);
     defer gk_50.deinit();
     try testing.expectEqualStrings(
-        "Usage 2              grok (xAI) · updated just now",
+        "Usage                grok (xAI) · updated just now",
         gk_50.row(0),
     );
 
     var gk_30 = try draw(gk_proj, 30, 40);
     defer gk_30.deinit();
-    try testing.expectEqualStrings("Usage 2       updated just now", gk_30.row(0));
+    try testing.expectEqualStrings("Usage         updated just now", gk_30.row(0));
 
     // Long Codex profile name cuts at the end so the start stays readable and freshness stays whole.
     var long_codex_usage = test_business;
@@ -3401,7 +3401,7 @@ test "header shows account before freshness at 80 cols, ellipsizes or drops it b
     var long_cx_80 = try draw(.{ .active = true, .snapshot = &long_cx }, 80, 40);
     defer long_cx_80.deinit();
     try testing.expectEqualStrings(
-        "Usage 9  today  7d  [month]  codex (ChatGPT), Alexandria Qui… · updated just now",
+        "Usage  today  7d [month]  codex (ChatGPT), Alexandria Quinte… · updated just now",
         long_cx_80.row(0),
     );
 

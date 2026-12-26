@@ -121,7 +121,7 @@ test("fileHolds gives up at its deadline when the text is only before fromByte",
   ]);
 }, 5_000);
 /** The full transcript's footer, which shows only while it covers the screen. */
-const FULL_TRANSCRIPT_FOOTER = "esc close · pgup/pgdn scroll";
+const FULL_TRANSCRIPT_FOOTER = "esc close   pgup/pgdn scroll";
 const CLIENT_ID = "test-google-client-id";
 const CLIENT_SECRET = "test-google-client-secret";
 const REQUIRED_SCOPE = "https://www.googleapis.com/auth/generative-language.peruserquota";
@@ -2825,7 +2825,7 @@ tmuxTest(
     await session.waitForPane((pane) => pane.includes("Browser didn't return? press tab to paste the callback URL"), TIMEOUT);
     await session.sendKeys("Tab");
     const codeEntry = await session.waitForPane(
-      (pane) => pane.includes("Paste the full callback URL from your browser") && pane.includes("enter submits URL"),
+      (pane) => pane.includes("Paste the full callback URL from your browser") && pane.includes("enter submit url"),
       TIMEOUT,
     );
 
@@ -2841,7 +2841,7 @@ tmuxTest(
     // The turn ends, and the code entry shows again with nothing typed in it.
     releaseReportTurn();
     await session.waitForText("HIDDEN_CODE_REPORT_DONE", TIMEOUT);
-    const shownAgain = await session.waitForPane((pane) => pane.includes("enter submits URL"), TIMEOUT);
+    const shownAgain = await session.waitForPane((pane) => pane.includes("enter submit url"), TIMEOUT);
     const entryRows = (pane: string) => pane.slice(pane.indexOf("Sign in with Google")).trimEnd();
     expect(entryRows(shownAgain)).toBe(entryRows(codeEntry));
     expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -2928,7 +2928,7 @@ tmuxTest(
     await session.waitForPane((pane) => pane.includes("Browser didn't return? press tab to paste the callback URL"), TIMEOUT);
     await session.sendKeys("Tab");
     const codeEntry = await session.waitForPane(
-      (pane) => pane.includes("Paste the full callback URL from your browser") && pane.includes("enter submits URL"),
+      (pane) => pane.includes("Paste the full callback URL from your browser") && pane.includes("enter submit url"),
       TIMEOUT,
     );
 
@@ -2956,7 +2956,7 @@ tmuxTest(
     await session.sendLiteral("z");
     await session.sendHexBytes(["0f"]);
     const shownAgain = await session.waitForPane(
-      (pane) => !pane.includes(FULL_TRANSCRIPT_FOOTER) && pane.includes("enter submits URL"),
+      (pane) => !pane.includes(FULL_TRANSCRIPT_FOOTER) && pane.includes("enter submit url"),
       TIMEOUT,
     );
     const entryRows = (pane: string) => pane.slice(pane.indexOf("Sign in with Google")).trimEnd();

@@ -10,6 +10,7 @@ const menu = @import("../../core/mcp_host/menu.zig");
 const verbs = @import("../../core/mcp_host/verbs.zig");
 const status_words = @import("../../core/mcp_host/status_words.zig");
 const menu_frame = @import("menu_frame.zig");
+const menu_header = @import("menu_header.zig");
 const row_text = @import("row_text.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
@@ -411,7 +412,7 @@ pub fn composeRows(alloc: Allocator, p: Projection, width: u16, row_count: u16) 
 }
 
 fn title(alloc: Allocator, text: []const u8, width: u16) !Row {
-    return menu_frame.composeTitleRow(alloc, text, null, width);
+    return menu_header.compose(alloc, .{ .title = text }, width);
 }
 
 /// A heading inside the list: bold and bright at the rows' indent.
@@ -952,7 +953,7 @@ fn asksInPlace(p: Projection) bool {
 /// fx's hint line for where the menu is, widest first.
 pub fn hintVariants(p: Projection) []const []const u8 {
     return switch (p.state.screen) {
-        .list => if (shownServerCount(p) == 0) &.{"esc close"} else &.{ "↑↓ navigate     enter open     esc close", "↑↓ move  enter open  esc", "enter open  esc close", "enter esc" },
+        .list => if (shownServerCount(p) == 0) &.{"esc close"} else &.{ "↑↓ move     enter open     esc close", "↑↓ move  enter open  esc", "enter open  esc close", "enter esc" },
         .confirm => if (asksInPlace(p)) &in_place_question_hints else &.{ "enter confirm     esc cancel", "enter confirm  esc cancel", "enter esc" },
         .server => serverHints(p),
     };
@@ -976,8 +977,8 @@ fn shownServerCount(p: Projection) usize {
 fn serverHints(p: Projection) []const []const u8 {
     const r = p.openRow() orelse return &.{"esc back"};
     const on_choice = if (p.layout(r).selected(p.state.selection)) |item| item == .choice else false;
-    if (!on_choice) return &.{ "↑↓ navigate     esc back", "↑↓ move  esc back", "esc" };
-    return &.{ "↑↓ navigate     enter run     esc back", "↑↓ move  enter run  esc", "enter run  esc back", "enter esc" };
+    if (!on_choice) return &.{ "↑↓ move     esc back", "↑↓ move  esc back", "esc" };
+    return &.{ "↑↓ move     enter run     esc back", "↑↓ move  enter run  esc", "enter run  esc back", "enter esc" };
 }
 
 /// The question Remove or Reject asks on its row. The row draws it terminal
@@ -1097,7 +1098,7 @@ test "the list is fx's picker: a title, rows with status and source, and a filte
         \\  1 config note: /mcp list shows it
         \\
     , narrow);
-    try testing.expectEqualStrings("↑↓ navigate     enter open     esc close", hintVariants(p)[0]);
+    try testing.expectEqualStrings("↑↓ move     enter open     esc close", hintVariants(p)[0]);
 }
 
 test "a long list scrolls to a selection below the servers that need attention" {
@@ -1174,7 +1175,7 @@ test "past 256 servers, the row the list draws selected is the one Enter opens" 
     menu.open(&p.state);
     p.filter = "aaa";
     try testing.expectEqualStrings("aaa", try drawnSelection(p, 88));
-    try testing.expectEqualStrings("↑↓ navigate     enter open     esc close", hintVariants(p)[0]);
+    try testing.expectEqualStrings("↑↓ move     enter open     esc close", hintVariants(p)[0]);
     p.filter = "";
     try testing.expect(!p.showsLoading());
     rows[count - 1].status.state = .connecting;
@@ -1426,7 +1427,7 @@ test "a server's screen: facts, choices with their commands, then tools" {
     , text);
     // On a tool, Enter does nothing, so the hint doesn't offer it.
     p.state.selection = .{ .region = .tool };
-    try testing.expectEqualStrings("↑↓ navigate     esc back", hintVariants(p)[0]);
+    try testing.expectEqualStrings("↑↓ move     esc back", hintVariants(p)[0]);
 }
 
 test "Remove on a server's screen shows the command it runs, with the file it edits" {
@@ -1489,7 +1490,7 @@ test "a tool filter that keeps no tool, or waits for the tools, draws nothing se
             try testing.expect(!std.mem.startsWith(u8, row.items, ui_render.selected_completion_style));
         }
         try testing.expectEqual(@as(usize, 1), removes);
-        try testing.expectEqualStrings("↑↓ navigate     esc back", hintVariants(p)[0]);
+        try testing.expectEqualStrings("↑↓ move     esc back", hintVariants(p)[0]);
     }
 }
 

@@ -1675,17 +1675,16 @@ export class TmuxSession {
   }
 
   // Interrupt active work: the first Escape arms the interrupt gesture, and a
-  // confirming press within the one-second window cancels. Poll for the armed
+  // confirming press within the 2.5-second window cancels. Poll for the armed
   // hint to clear before retrying so a slow repaint never emits a spurious
   // third Escape whose 0x1b byte can pair with a following key (such as the
   // slash in /quit) as a Meta sequence. When a runner stall let the arm expire
-  // and the second press re-armed, retry once inside the new 1000ms window and
+  // and the second press re-armed, retry once inside the new window and
   // wait for the hint to clear before returning.
   async sendInterruptEscapePair(hintTimeoutMs = 15_000): Promise<void> {
     const hasInterruptHint = (pane: string): boolean =>
       pane.includes("esc again to interrupt") ||
-      pane.includes("esc esc interrupt") ||
-      pane.includes("esc esc to interrupt");
+      pane.includes("again, interrupt");
     const confirmSettleMs = 600;
     const pollMs = 40;
     await this.sendKeys("Escape");

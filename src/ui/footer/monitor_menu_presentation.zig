@@ -10,6 +10,7 @@ const monitor = @import("../../core/monitor/monitor.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
 const menu_frame = @import("menu_frame.zig");
+const menu_header = @import("menu_header.zig");
 const row_text = @import("row_text.zig");
 const ui_render = @import("../render.zig");
 
@@ -88,17 +89,12 @@ fn fitLabelCell(buf: []u8, label: []const u8, max_cols: usize) []const u8 {
     return buf[0..len];
 }
 
-fn listSpec(p: *const Projection, title_buf: *[48]u8, cell_ctx: *const ListCellCtx) menu_frame.Spec {
-    const prefix = "Monitors";
-    const title = if (cell_ctx.rows.len == 0)
-        prefix
-    else
-        fmt_rt.bufPrint(title_buf, "{s} {d}", .{ prefix, cell_ctx.rows.len }) catch prefix;
+fn listSpec(p: *const Projection, cell_ctx: *const ListCellCtx) menu_frame.Spec {
     const has_filter = std.mem.trim(u8, p.filter, " \t\r\n").len > 0;
     const empty_message = if (has_filter) "No matching monitors." else "No monitors are running.";
     const cap: u16 = if (cell_ctx.rows.len == 0) 1 else @intCast(@min(cell_ctx.rows.len, menu.max_list_rows));
     return .{
-        .title = title,
+        .header = .{ .title = "Monitors" },
         .ctx = cell_ctx,
         .item_count = cell_ctx.rows.len,
         .column_count = 4,
@@ -484,9 +480,8 @@ pub fn menuRowCount(alloc: Allocator, p: Projection, width: u16, row_budget: u16
         .list => {
             var buf: [monitor.max_monitors]menu.Row = undefined;
             const rows = p.filtered(&buf);
-            var title_buf: [48]u8 = undefined;
             const cell_ctx = ListCellCtx{ .rows = rows, .label_cap = maxLabelWidth(width), .now_ms = p.state.now_ms };
-            const spec = listSpec(&p, &title_buf, &cell_ctx);
+            const spec = listSpec(&p, &cell_ctx);
             return menu_frame.layout(spec, row_budget).row_count;
         },
         .detail => {
@@ -505,7 +500,7 @@ noinline fn deinitRows(alloc: Allocator, rows: []Row, made: u16) void {
 
 noinline fn fillHeaderRows(alloc: Allocator, out: []Row, made: *u16, header: u16, title: []const u8, width: u16) Allocator.Error!void {
     if (header >= 1 and made.* < out.len) {
-        out[made.*] = try menu_frame.composeTitleRow(alloc, title, null, width);
+        out[made.*] = try menu_header.compose(alloc, .{ .title = title }, width);
         made.* += 1;
     }
     if (header >= 2 and made.* < out.len) {
@@ -517,7 +512,7 @@ noinline fn fillHeaderRows(alloc: Allocator, out: []Row, made: *u16, header: u16
 noinline fn fillUnavailableRows(alloc: Allocator, out: []Row, made: *u16, width: u16) Allocator.Error!void {
     while (made.* < out.len) : (made.* += 1) {
         out[made.*] = switch (made.*) {
-            0 => try menu_frame.composeTitleRow(alloc, "Monitor", null, width),
+            0 => try menu_header.compose(alloc, .{ .title = "Monitor" }, width),
             2 => try menu_frame.composeMessageRow(alloc, "This monitor is no longer available.", width),
             else => .empty,
         };
@@ -539,9 +534,8 @@ pub fn composeRows(alloc: Allocator, p: Projection, width: u16, row_count: u16) 
         .list => {
             var buf: [monitor.max_monitors]menu.Row = undefined;
             const rows = p.filtered(&buf);
-            var title_buf: [48]u8 = undefined;
             const cell_ctx = ListCellCtx{ .rows = rows, .label_cap = maxLabelWidth(width), .now_ms = p.state.now_ms };
-            const spec = listSpec(&p, &title_buf, &cell_ctx);
+            const spec = listSpec(&p, &cell_ctx);
             const prepared = menu_frame.prepare(spec, width, row_count);
             while (made < row_count) : (made += 1) {
                 out[made] = try menu_frame.composePreparedRow(alloc, spec, prepared, made);
@@ -688,7 +682,7 @@ pub fn hintVariants(p: Projection) []const []const u8 {
             const has_rows = menu.filterRows(p.state.rows, p.filter, &first).len > 0;
             if (!has_rows) break :blk &.{"esc close"};
             break :blk &.{
-                "↑↓ navigate     enter open     esc close",
+                "↑↓ move     enter open     esc close",
                 "↑↓ move  enter open  esc",
                 "enter open  esc close",
                 "enter esc",
@@ -703,17 +697,17 @@ pub fn hintVariants(p: Projection) []const []const u8 {
                 menu.actionIndex(open_row.?, p.state.selected_action) != null;
             if (!can_run) {
                 break :blk if (!has_actions or !p.state.detail_action_visible) &.{
-                    "↑↓ scroll     esc back",
-                    "↑↓ scroll  esc back",
+                    "↑↓ move     esc back",
+                    "↑↓ move  esc back",
                     "esc back",
                 } else &.{
-                    "↑↓ scroll / select     esc back",
-                    "↑↓ scroll  esc back",
+                    "↑↓ move     esc back",
+                    "↑↓ move  esc back",
                     "esc back",
                 };
             }
             break :blk &.{
-                "↑↓ action     enter run     esc back",
+                "↑↓ move     enter run     esc back",
                 "↑↓ move  enter run  esc back",
                 "enter run  esc back",
                 "enter esc",
@@ -963,7 +957,7 @@ test "monitor controls: presentation renders paused controls with no permission 
         .state = .{ .active = true, .screen = .list, .rows = @constCast(&rows_data) },
     }, 100, 14);
     defer alloc.free(list_vt);
-    try std.testing.expect(std.mem.find(u8, list_vt, "Monitors 1") != null);
+    try std.testing.expect(std.mem.find(u8, list_vt, "Monitors") != null);
     try std.testing.expect(std.mem.find(u8, list_vt, "Recent") == null);
     try std.testing.expect(std.mem.find(u8, list_vt, "tab") == null);
 
@@ -1057,7 +1051,7 @@ test "monitor details: VT grid renders live list, detail, warnings, and pinned s
         defer grid.deinit();
         const title = try gridRowText(alloc, grid, 1);
         defer alloc.free(title);
-        try std.testing.expectEqualStrings("Monitors 2", title);
+        try std.testing.expectEqualStrings("Monitors", title);
         const r1 = try gridRowText(alloc, grid, 3);
         defer alloc.free(r1);
         const r2 = try gridRowText(alloc, grid, 4);

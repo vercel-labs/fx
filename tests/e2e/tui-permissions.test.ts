@@ -2025,7 +2025,7 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
       expect(compactScrollback).not.toContain("CTRL_O_FIRST_060");
 
       await session.sendKeys("C-o");
-      await session.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
+      await session.waitForText("esc close   pgup/pgdn scroll", TIMEOUT);
       // Page to the tail of the second diff; the page count varies with
       // session and network record height at the top of the transcript.
       let fullSecond = await session.capturePane();
@@ -2112,7 +2112,7 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
       expect(inline).not.toContain("NEW_WRAP_TAIL");
 
       await session.sendKeys("C-o");
-      await session.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
+      await session.waitForText("esc close   pgup/pgdn scroll", TIMEOUT);
       const full = await session.capturePane();
       expectDiffSentinelOnRail(full, "OLD_WRAP_TAIL");
       expectDiffSentinelOnRail(full, "NEW_WRAP_TAIL");
@@ -2174,7 +2174,7 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
       await decide(session, 1);
       await session.waitForReplyAndTurnEnd("HIGHLIGHTED_DIFF_COMPLETE", TIMEOUT);
       await session.sendKeys("C-o");
-      await session.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
+      await session.waitForText("esc close   pgup/pgdn scroll", TIMEOUT);
 
       const rows = captureBackgrounds(await session.capturePaneEscapes());
       const text = (cells: { char: string }[]) => cells.map((cell) => cell.char).join("");

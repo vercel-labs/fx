@@ -46,6 +46,7 @@ import {
   processRuns,
 } from "./tmux-helpers";
 import { withoutCallDetails } from "./ask-tool-calls";
+import { menuShown } from "./tui-render-assertions";
 
 const TIMEOUT = 30_000;
 const MODEL = "openai/gpt-5";
@@ -1355,7 +1356,7 @@ describe("effect-aware command permissions", () => {
       expectNoOutputRows(completed);
 
       await activeSession.sendKeys("C-o");
-      await activeSession.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
+      await activeSession.waitForText("esc close   pgup/pgdn scroll", TIMEOUT);
       await activeSession.waitForText("TST110_FAILED_STDERR", TIMEOUT);
       const full = await activeSession.capturePane();
       expect(full).toContain("TST110_FAST_STDOUT");
@@ -1365,7 +1366,7 @@ describe("effect-aware command permissions", () => {
 
       await activeSession.sendKeys("C-o");
       await activeSession.waitForPane(
-        pane => pane.includes(header) && !pane.includes("esc close · pgup/pgdn scroll"),
+        pane => pane.includes(header) && !pane.includes("esc close   pgup/pgdn scroll"),
         TIMEOUT,
       );
       expectNoOutputRows(await activeSession.captureFullScrollback());
@@ -1396,7 +1397,7 @@ describe("effect-aware command permissions", () => {
       expectNoOutputRows(resumedCompact);
 
       await activeSession.sendKeys("C-o");
-      await activeSession.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
+      await activeSession.waitForText("esc close   pgup/pgdn scroll", TIMEOUT);
       await activeSession.waitForText("TST110_FAILED_STDERR", TIMEOUT);
       let resumedFull = await activeSession.capturePane();
       await activeSession.sendHexBytes(["1b", "5b", "35", "7e"]);
@@ -1626,7 +1627,7 @@ describe("effect-aware command permissions", () => {
       const losslessGrid = await activeSession.capturePaneGrid();
 
       await activeSession.sendKeys("C-o");
-      await activeSession.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
+      await activeSession.waitForText("esc close   pgup/pgdn scroll", TIMEOUT);
       await activeSession.waitForText(losslessRows[6]!, TIMEOUT);
       const losslessFull = await activeSession.capturePane();
       const losslessFullOutput = fullOutputText(losslessFull);
@@ -1652,7 +1653,7 @@ describe("effect-aware command permissions", () => {
       const lossyGrid = await activeSession.capturePaneGrid();
 
       await activeSession.sendKeys("C-o");
-      await activeSession.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
+      await activeSession.waitForText("esc close   pgup/pgdn scroll", TIMEOUT);
       await activeSession.sendHexBytes(["1b", "5b", "36", "7e"]);
       await activeSession.waitForText(lossyRows[7]!, TIMEOUT);
       const lossyFull = await activeSession.capturePane();
@@ -1726,7 +1727,7 @@ describe("effect-aware command permissions", () => {
       expect(resumedCompactOutput).toBe("");
       for (const row of lossyRows) expect(resumedCompact).not.toContain(`│ ${row}`);
       await activeSession.sendKeys("C-o");
-      await activeSession.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
+      await activeSession.waitForText("esc close   pgup/pgdn scroll", TIMEOUT);
       await activeSession.sendHexBytes(["1b", "5b", "36", "7e"]);
       await activeSession.waitForText(lossyRows[7]!, TIMEOUT);
       const resumedFull = await activeSession.capturePane();
@@ -1793,7 +1794,7 @@ describe("effect-aware command permissions", () => {
       for (const row of commandRows) expect(compact).not.toContain(`│ ${row}`);
 
       await activeSession.sendKeys("C-o");
-      await activeSession.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
+      await activeSession.waitForText("esc close   pgup/pgdn scroll", TIMEOUT);
       await activeSession.waitForText(commandRows.at(-1)!, TIMEOUT);
       const full = await activeSession.capturePane();
       for (const row of commandRows) expect(full).toMatch(new RegExp(`^ {4}${row}$`, "m"));
@@ -4616,7 +4617,7 @@ describe("effect-aware command permissions", () => {
       const compactGrid = await activeSession.capturePaneGrid();
 
       await activeSession.sendKeys("C-o");
-      await activeSession.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
+      await activeSession.waitForText("esc close   pgup/pgdn scroll", TIMEOUT);
       const fullTranscript = await activeSession.capturePane();
       expect(fullTranscript).not.toContain("Auto agent approved this request");
       expect(fullTranscript).toMatch(/^● Ran /m);
@@ -4922,7 +4923,7 @@ describe("effect-aware command permissions", () => {
         expect(scrollback).not.toContain("FX_FOREGROUND_EXEC_FAILED");
 
         await activeSession.sendKeys("C-o");
-        await activeSession.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
+        await activeSession.waitForText("esc close   pgup/pgdn scroll", TIMEOUT);
         await activeSession.waitForText("TTY_SESSION_STDERR", TIMEOUT);
         const full = await activeSession.capturePane();
         expect(full).toContain("TTY_SESSION_STDOUT_BEGIN");
@@ -5613,7 +5614,7 @@ async function showAgent(session: TmuxSession, agent: string) {
   await selectAgent(session, agent);
   await session.sendKeys("Enter");
   // The list's header is gone once Enter kept the highlighted agent.
-  await session.waitForPane((pane) => !pane.includes("Agents 1"), 10_000);
+  await session.waitForPane((pane) => !menuShown(pane, "Agents"), 10_000);
 }
 
 // Opens the agent list and highlights `agent`'s row: the list's search box
@@ -5623,7 +5624,7 @@ async function selectAgent(session: TmuxSession, agent: string) {
   await session.sendKeys("C-x");
   await session.waitForText(LIST_HINT, 10_000);
   await session.sendLiteral(agent);
-  await session.waitForPane((pane) => pane.includes("Agents 1"), 15_000);
+  await session.waitForPane((pane) => menuShown(pane, "Agents", 1), 15_000);
 }
 
 // Main's row for its message to subagent `name` once the message is sent:

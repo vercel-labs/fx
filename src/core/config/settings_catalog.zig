@@ -23,7 +23,7 @@ pub const Category = enum {
     }
 };
 
-pub const category_count = @typeInfo(Category).@"enum".field_names.len;
+const category_count = @typeInfo(Category).@"enum".field_names.len;
 
 pub const SettingId = enum {
     statusline_context,

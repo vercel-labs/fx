@@ -30,8 +30,8 @@ The design rules the themes follow:
   stay somewhat apart; on dark the green sits lighter than the red for that.
 - Agent colors stay apart for normal vision and under deuteranopia, since
   each agent's name is shown with its color.
-- geist uses only Geist color tokens (geist_palette.json, read from
-  vercel.com/geist/colors).
+- Geist uses its own color palette (geist_palette.json), except dark
+  shortcut keys, which use the midpoint between hint and dim.
 """
 from __future__ import annotations
 
@@ -77,7 +77,7 @@ ROLE = {
     "selected_completion": "read", "system_notice_label": "read", "system_notice_text": "body",
     "warning": "read", "green": "read", "red": "read", "diff_added": "read", "diff_removed": "read",
     "task_completed": "read", "tool_stdout": "body", "tool_stderr": "read", "heading": "read",
-    "user_card_accent": "body", "permission_auto": "read",
+    "user_card_accent": "body", "permission_auto": "read", "shortcut_key": "read",
     "statusline": "quiet", "dim": "quiet",
     "accent": "mark", "list_marker": "mark", "user_card_marker": "mark",
     "diff_added_marker": "mark", "diff_removed_marker": "mark",
@@ -90,7 +90,7 @@ ROLE = {
 RED_SLOTS = ("red", "diff_removed", "diff_removed_marker")
 STRUCTURE_CHROMA = {
     "hint": 0.02, "tool_stdout": 0.02, "system_notice_text": 0.02, "user_card_accent": 0.02,
-    "dim": 0.03, "statusline": 0.03, "divider": 0.03, "rule": 0.03, "quote": 0.03,
+    "dim": 0.03, "shortcut_key": 0.03, "statusline": 0.03, "divider": 0.03, "rule": 0.03, "quote": 0.03,
     "s.punctuation": 0.03, "s.comment": 0.04,
 }
 
@@ -218,10 +218,20 @@ def check(name: str, mode: str, theme: dict) -> list[Finding]:
     if worst_lc(fg(s["rule"]), mode) < worst_lc(fg(s["divider"]), mode):
         out.append(Finding("warn", "markdown rules are fainter than dividers"))
 
+    shortcut = fg(s.get("shortcut_key"))
+    bright = fg(s.get("foreground")) or fg(s["tag"])
+    if not shortcut or not worst_lc(fg(s["dim"]), mode) < worst_lc(shortcut, mode) < worst_lc(bright, mode):
+        out.append(Finding("fail", "shortcut_key must have contrast between dim and foreground text"))
+
     if name == "geist":
         tokens = {v.upper() for v in json.loads(GEIST_PALETTE.read_text())[mode].values()}
+        hint_rgb = color.rgb(fg(s["hint"]))
+        dim_rgb = color.rgb(fg(s["dim"]))
+        midpoint = color.hex_of(*((a + b) / 2 for a, b in zip(hint_rgb, dim_rgb)))
         for key, value in s.items():
             for c in (fg(value), bg(value)):
+                if mode == "dark" and key == "shortcut_key" and c == midpoint and not bg(value):
+                    continue
                 if c and c.upper() not in tokens:
                     out.append(Finding("fail", f"{key} {c} is not a Geist color token"))
     return out

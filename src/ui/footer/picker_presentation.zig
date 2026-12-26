@@ -3,6 +3,7 @@ const experiment_build = @import("../../core/config/experiment_build.zig");
 const auth_runtime = @import("../../core/auth/auth_runtime.zig");
 const credentials = @import("../../core/auth/credentials.zig");
 const login_flow = @import("../../core/auth/login_flow.zig");
+const profile_paths = @import("../../core/shared/profile_paths.zig");
 const picker_state = @import("../../core/input/picker_state.zig");
 const command_specs = @import("../../core/slash_commands/command_specs.zig");
 const display_width = @import("../../core/shared/display_width.zig");
@@ -690,6 +691,16 @@ fn composeSignInPickerRow(
     return row;
 }
 
+pub fn apiKeyDestination(view: auth_runtime.PickerView) []const u8 {
+    if (std.mem.eql(u8, view.api_key_backend_label, credentials.keychain_backend_label)) {
+        return "saving to " ++ credentials.keychain_backend_label;
+    }
+    return switch (view.api_key_target) {
+        .gateway => profile_paths.displayText("saving to ~/.fx/" ++ profile_paths.api_key_file_name),
+        .google => profile_paths.displayText("saving to ~/.fx/" ++ profile_paths.gemini_api_key_file_name),
+    };
+}
+
 fn composeApiKeyPickerRow(
     alloc: Allocator,
     view: auth_runtime.PickerView,
@@ -723,15 +734,11 @@ fn composeApiKeyPickerRow(
                 for (0..@min(view.api_key_mask_count, width -| 5)) |_| try row.appendSlice(alloc, "•");
             }
         },
-        2 => try row_text.appendClipped(alloc, &row, "   enter saves · esc cancels", width),
+        2 => try row_text.appendClipped(alloc, &row, "   enter save · esc cancel", width),
         3 => {
-            var label_buf: [128]u8 = undefined;
-            const label = std.mem.print(
-                &label_buf,
-                "   Saves to {s}",
-                .{view.api_key_backend_label},
-            ) catch "   Saves to configured credential store";
-            try row_text.appendClipped(alloc, &row, label, width);
+            const indent = "   ";
+            try row_text.appendClipped(alloc, &row, indent, width);
+            try row_text.appendSingleLineEllipsized(alloc, &row, apiKeyDestination(view), width -| indent.len);
         },
         else => {},
     }
@@ -1443,7 +1450,7 @@ pub const SlashMenuFrame = struct {
 
     pub fn spec(self: *const SlashMenuFrame, layout: SlashMenuLayout) menu_frame.Spec {
         return .{
-            .title = if (layout.command_count == layout.result_count) "commands" else "results",
+            .header = .{ .title = if (layout.command_count == layout.result_count) "Commands" else "Results" },
             .ctx = self,
             .item_count = layout.result_count,
             .column_count = if (self.include_metadata) 3 else 2,
@@ -1719,7 +1726,7 @@ test "slash menu shows a plain title and counts hidden commands below" {
 
     var title = try testSlashMenuRow(&source, layout, 0, 80);
     defer title.deinit(std.testing.allocator);
-    try std.testing.expect(std.mem.find(u8, title.items, "commands") != null);
+    try std.testing.expect(std.mem.find(u8, title.items, "Commands") != null);
     try std.testing.expect(std.mem.find(u8, title.items, "7") == null);
     try std.testing.expect(std.mem.find(u8, title.items, "type to filter") == null);
 
@@ -1798,7 +1805,7 @@ test "slash menu keeps matching skill source labels" {
     const source: SlashMenuFrame = .{ .registry = picker_test_slash_registry, .prefix = "/fx-test", .skills = &skills, .include_metadata = true };
     var title = try testSlashMenuRow(&source, layout, 0, 80);
     defer title.deinit(std.testing.allocator);
-    try std.testing.expect(std.mem.find(u8, title.items, "results") != null);
+    try std.testing.expect(std.mem.find(u8, title.items, "Results") != null);
 
     var row = try testSlashMenuRow(&source, layout, 2, 64);
     defer row.deinit(std.testing.allocator);
@@ -2752,8 +2759,8 @@ test "api key stage renders only a bounded mask and the configured backend label
 
     var backend = try composeAuthPickerRow(alloc, view, 3, 4, 80);
     defer backend.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, backend.items, "Saves to") != null);
-    try std.testing.expect(std.mem.find(u8, backend.items, view.api_key_backend_label) != null);
+    try std.testing.expect(std.mem.find(u8, backend.items, "saving to") != null);
+    try std.testing.expect(std.mem.find(u8, backend.items, apiKeyDestination(view)) != null);
 
     const google_view = auth_runtime.PickerView{
         .active = true,
@@ -2771,7 +2778,7 @@ test "api key stage renders only a bounded mask and the configured backend label
     try std.testing.expect(std.mem.find(u8, google_title.items, "Paste your Gemini API key") != null);
     var google_backend = try composeAuthPickerRow(alloc, google_view, 3, 4, 80);
     defer google_backend.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, google_backend.items, "Saves to profile file") != null);
+    try std.testing.expect(std.mem.find(u8, google_backend.items, profile_paths.gemini_api_key_file_name) != null);
 }
 
 test "api key field reads as a text field rather than a selectable row" {

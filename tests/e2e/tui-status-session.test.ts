@@ -251,7 +251,7 @@ scenario("a short terminal shows the panel's first lines, and ↓ scrolls it a l
   const [first, ...scrolled] = report!.views;
   expect(first!.labels[0]).toBe("Session");
   expect(first!.labels).not.toContain("Build");
-  expect(first!.grid.some((row) => row.trimEnd() === "↑↓ scroll     esc close")).toBe(true);
+  expect(first!.grid.some((row) => row.trimEnd() === "↑↓ scroll   esc close")).toBe(true);
   // The panel scrolls rather than cover the transcript, so the transcript's
   // last row stays in view while it is open.
   const kept = lastTranscriptRow(report!.before);

@@ -4,6 +4,7 @@ const display_width = @import("../../core/shared/display_width.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const workspace_access = @import("../../core/workspace/workspace_access.zig");
 const workspace_menu = @import("../../core/workspace/workspace_menu.zig");
+const menu_header = @import("menu_header.zig");
 const render_input = @import("render_input.zig");
 const info_panel_presentation = @import("info_panel_presentation.zig");
 const row_text = @import("row_text.zig");
@@ -85,7 +86,7 @@ fn composeSettingsRow(
         );
     }
     if (row_index == 0) {
-        return composeStyledRow(alloc, "Status line", width, ui_render.selected_completion_style);
+        return composeStyledRow(alloc, "Status line", width, menu_header.title_style);
     }
     const first_choice_row: u16 = if (visible_rows == 2) 1 else settings_row_offset;
     if (row_index < first_choice_row) return empty;
@@ -126,7 +127,7 @@ fn composeWorkspaceRow(
     if (visible_rows < workspace_pinned_rows + 1) {
         const header_rows: u16 = @intFromBool(visible_rows > 1);
         if (header_rows == 1 and row_index == 0) {
-            return composeStyledRow(alloc, "Workspace", width, ui_render.selected_completion_style);
+            return composeStyledRow(alloc, "Workspace", width, menu_header.title_style);
         }
         if (row_index < header_rows) return empty;
         return composeWorkspaceChoiceRow(
@@ -138,7 +139,7 @@ fn composeWorkspaceRow(
         );
     }
     return switch (row_index) {
-        0 => composeStyledRow(alloc, "Workspace", width, ui_render.selected_completion_style),
+        0 => composeStyledRow(alloc, "Workspace", width, menu_header.title_style),
         1 => empty,
         2 => blk: {
             var safe_path = try text_utils.encodeTerminalSafe(

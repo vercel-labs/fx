@@ -47,6 +47,9 @@ import {
   isInputRow,
   type FooterBlock,
   catalogMenuItemCount,
+  menuShown,
+  helpMenuShown,
+  drawsSelected,
 } from "./tui-render-assertions";
 import { readTapeFrames, readWholeStdoutFrames, readWholeTape } from "./render-lab/tape";
 import { logLines, onlySessionId, parseCompleteJsonlLines, sessionDir } from "./saved-sessions";
@@ -434,7 +437,7 @@ function selectedSlashRow(escapes: string): string | null {
     .filter(isSlashCommandRow);
   for (let index = rows.length - 1; index >= 0; index -= 1) {
     const line = rows[index]!;
-    if (line.includes(SELECTED_COMPLETION_SGR)) {
+    if (drawsSelected(line)) {
       return line;
     }
   }
@@ -764,7 +767,7 @@ async function waitForSkillsMenuGrid(
   while (Date.now() < deadline) {
     last = await s.capturePaneGrid();
     const text = last.join("\n");
-    if (catalogMenuItemCount(last, "skills") === count && findInlineSkillsPicker(last) !== null) {
+    if (catalogMenuItemCount(last, "Skills") === count && findInlineSkillsPicker(last) !== null) {
       return last;
     }
     await new Promise((resolve) => setTimeout(resolve, 100));
@@ -780,10 +783,10 @@ function expectSkillsMenuGrid(
   names: string[],
 ): void {
   const text = grid.join("\n");
-  expect(catalogMenuItemCount(grid, "skills")).toBe(count);
+  expect(catalogMenuItemCount(grid, "Skills")).toBe(count);
   // The title shows only the active source; Tab moves through the rest.
-  expect(text).toContain("skills   < All >");
-  expect(text).toContain("fx · Global");
+  expect(menuShown(text, "Skills")).toBe(true);
+  expect(text).toMatch(/fx +Global/);
   expect(names.some((name) => text.includes(name))).toBe(true);
   expect(text).not.toContain("Visible skills (");
   expect(findInlineSkillsPicker(grid)).not.toBeNull();
@@ -1189,7 +1192,7 @@ function findFooter(grid: string[]): FooterBlock | null {
 function findInlineSkillsPicker(
   grid: string[],
 ): { input: number; topDivider: number; header: number; bottomDivider: number; hint: number } | null {
-  const header = grid.findIndex((line) => /^skills\s/.test(line));
+  const header = grid.findIndex((line) => /^Skills\s/.test(line));
   if (header <= 1 || !isDividerRow(grid[header - 1]!)) return null;
   const input = header - 2;
   if (!isInputRow(grid[input]!)) return null;
@@ -1208,7 +1211,7 @@ function findInlineSkillsPicker(
 function findInlineHelpPicker(
   grid: string[],
 ): { input: number; topDivider: number; header: number; bottomDivider: number; hint: number } | null {
-  const header = grid.findIndex((line) => line.includes("Commands "));
+  const header = grid.findIndex((line) => helpMenuShown(line));
   if (header <= 1 || !isDividerRow(grid[header - 1]!)) return null;
   const input = header - 2;
   if (!isInputRow(grid[input]!)) return null;
@@ -1290,7 +1293,7 @@ async function runLargeSkillResizeAttempt(attempt: number): Promise<string> {
     expect(historyLimit).toBeGreaterThanOrEqual(MINIMUM_RESIZE_HISTORY_LINES);
     await s.waitForComposer(10_000);
 
-    const menuHeading = "skills   < All >";
+    const menuHeading = "Skills [all]";
     await s.sendText("/skills list");
     const beforeShrinkGrid = await waitForSkillsMenuGrid(
       s,
@@ -1361,7 +1364,7 @@ async function runLargeSkillResizeAttempt(attempt: number): Promise<string> {
       const grid = pane.split("\n");
       return (
         pane.includes("𝒇x") &&
-        !pane.includes("↑↓ navigate") &&
+        !pane.includes("↑↓ move") &&
         findFooter(grid) !== null
       );
     }, 5_000);
@@ -1538,7 +1541,7 @@ async function runRapidSkillResizeAttempt(
       (pane) => {
         const grid = pane.replace(/\n$/, "").split("\n");
         return pane.includes("𝒇x") &&
-          !pane.includes("↑↓ navigate") &&
+          !pane.includes("↑↓ move") &&
           findFooter(grid) !== null;
       },
       5_000,
@@ -2897,7 +2900,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
             await Bun.sleep(25);
           }
           await capture("before-output");
-          const fullFooter = "esc close · pgup/pgdn scroll";
+          const fullFooter = "esc close   pgup/pgdn scroll";
           if (viewerCols) {
             await session.sendHexBytes(["0f"]);
             await session.waitForText(fullFooter, TIMEOUT);
@@ -3922,7 +3925,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       await session.waitForText("/help", 10_000);
       await waitForSelectedSlashLabel(session, "/help");
       const shrinkStage = await session.captureFullScrollback();
-      expect(shrinkStage).toMatch(/^commands\s*$/m);
+      expect(shrinkStage).toMatch(/^Commands\s*$/m);
       expect(shrinkStage).toContain(`↓ ${HELP_COMMAND_COUNT - 3} more`);
       writeFileSync(join(root, "scrollback-after-shrink.txt"), shrinkStage);
 
@@ -4074,7 +4077,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       label: "statusline",
       width: 72,
       height: 16,
-      surfaceMarker: "Status line",
+      surfaceMarker: "status line",
       editedInput: "x",
       async openSurface(active) {
         await active.sendText("/statusline");
@@ -4126,7 +4129,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       label: "workspace",
       width: 120,
       height: 36,
-      surfaceMarker: "Workspace",
+      surfaceMarker: "workspace",
       editedInput: "x",
       async openSurface(active) {
         await active.sendText("/workspace");
@@ -4893,11 +4896,11 @@ describe.skipIf(SKIP)("tui: resize", () => {
     async () => {
       session = await launchAt(120, 40);
       await session.sendText("/help");
-      await session.waitForText(`Commands ${HELP_COMMAND_COUNT}`, 5_000);
+      await session.waitForPane(helpMenuShown, 5_000);
       await session.resizeWindow(76, 24, 400);
 
       const grid = await session.capturePaneGrid();
-      expect(grid.join("\n")).toContain(`Commands ${HELP_COMMAND_COUNT}`);
+      expect(helpMenuShown(grid.join("\n"))).toBe(true);
       expect(findInlineHelpPicker(grid)).not.toBeNull();
 
       await session.sendKeys("Escape");
@@ -4915,7 +4918,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
     async () => {
       session = await launchAt(120, 40);
       await session.sendText("/help");
-      await session.waitForText(`Commands ${HELP_COMMAND_COUNT}`, 5_000);
+      await session.waitForPane(helpMenuShown, 5_000);
 
       const captureScrollback = () =>
         session!.run(["capture-pane", "-t", session!.name, "-p", "-S", "-"], {
@@ -4923,7 +4926,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
           stdio: "pipe",
         });
       const expectHelpCatalog = (grid: string[]) => {
-        expect(grid.join("\n")).toContain(`Commands ${HELP_COMMAND_COUNT}`);
+        expect(helpMenuShown(grid.join("\n"))).toBe(true);
         expect(findInlineHelpPicker(grid)).not.toBeNull();
       };
 
@@ -4941,7 +4944,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       const restored = captureScrollback();
       expect(restored.match(/𝒇x v\d+\.\d+\.\d+\b/g)).toHaveLength(1);
       expect(restored.match(/Run \/help for commands/g)).toHaveLength(1);
-      expect(restored).not.toContain(`Commands ${HELP_COMMAND_COUNT}`);
+      expect(helpMenuShown(restored)).toBe(false);
       expect(findFooter(await session.capturePaneGrid())).not.toBeNull();
     },
     TIMEOUT,
@@ -5510,7 +5513,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       expect(await session.captureFullScrollback()).toContain(marker);
 
       await session.sendText("/help");
-      await session.waitForText(`Commands ${HELP_COMMAND_COUNT}`, 5_000);
+      await session.waitForPane(helpMenuShown, 5_000);
       await session.resizeWindow(84, 28, 500);
 
       const catalog = await session.capturePaneGrid();
@@ -5524,7 +5527,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       );
       const scrollback = await session.captureFullScrollback();
       expect(scrollback).not.toContain(marker);
-      expect(scrollback).not.toContain(`Commands ${HELP_COMMAND_COUNT}`);
+      expect(helpMenuShown(scrollback)).toBe(false);
       const finalGrid = await session.capturePaneGrid();
       expect(findFooter(finalGrid), finalGrid.join("\n")).not.toBeNull();
 

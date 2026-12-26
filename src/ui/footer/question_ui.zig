@@ -155,7 +155,7 @@ fn rowCount(rows: []const u8) usize {
 
 /// The question as finished rows no wider than `cols`, joined by line
 /// breaks; there is always one row. Plain text, and a Markdown question of
-/// one line, is the panel's heading: bold, wrapped under a two-column indent.
+/// one line, is the panel's heading: bold and flush left.
 /// A Markdown question of several lines shows as the transcript shows a
 /// reply, so its lists, code, and tables keep their shape. The caller owns
 /// the returned slice.
@@ -165,10 +165,12 @@ fn composeQuestionRows(
     cols: u16,
 ) ![]u8 {
     if (entry.question_markdown) {
-        const rendered = try markdown_document.renderRows(alloc, entry.question, cols, markdownStyles());
-        if (rendered.len > 0 and std.mem.findScalar(u8, entry.question, '\n') != null) return rendered;
+        const multiline = std.mem.findScalar(u8, entry.question, '\n') != null;
+        const render_cols = if (multiline) cols else cols +| 2;
+        const rendered = try markdown_document.renderRows(alloc, entry.question, render_cols, markdownStyles());
+        if (rendered.len > 0 and multiline) return rendered;
         defer alloc.free(rendered);
-        if (rendered.len > 0) return composeHeadingRows(alloc, rendered);
+        if (rendered.len > 0) return composeHeadingRows(alloc, rendered, markdown_document.gutterWidth(render_cols));
         // Markdown that draws nothing, such as a footnote nothing refers
         // to, shows as it was written.
     }
@@ -178,7 +180,7 @@ fn composeQuestionRows(
 fn composePlainQuestionRows(alloc: Allocator, question: []const u8, cols: u16) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    const content_width = questionTextWidth(cols);
+    const content_width = @max(cols, 1);
     var start: usize = 0;
     var first = true;
     while (first or start < question.len) {
@@ -187,7 +189,6 @@ fn composePlainQuestionRows(alloc: Allocator, question: []const u8, cols: u16) !
         else
             nextWrappedTextLine(question, start, content_width);
         if (!first) try out.writer.writeByte('\n');
-        try out.writer.writeAll("  ");
         try out.writer.writeAll(ui_render.bold_style);
         try out.writer.writeAll(question[line.content_start..line.content_end]);
         try out.writer.writeAll(ui_render.reset_style);
@@ -199,7 +200,7 @@ fn composePlainQuestionRows(alloc: Allocator, question: []const u8, cols: u16) !
 }
 
 /// Makes rendered Markdown rows bold from end to end.
-fn composeHeadingRows(alloc: Allocator, rendered: []const u8) ![]u8 {
+fn composeHeadingRows(alloc: Allocator, rendered: []const u8, gutter: u16) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     var rows = std.mem.splitScalar(u8, rendered, '\n');
@@ -207,7 +208,8 @@ fn composeHeadingRows(alloc: Allocator, rendered: []const u8) ![]u8 {
     while (rows.next()) |row| {
         if (!first) try out.writer.writeByte('\n');
         first = false;
-        try writeRowOnBaseStyle(&out.writer, row, ui_render.bold_style, .bold);
+        const heading = if (std.mem.startsWith(u8, row, "  "[0..gutter])) row[gutter..] else row;
+        try writeRowOnBaseStyle(&out.writer, heading, ui_render.bold_style, .bold);
     }
     return out.toOwnedSlice();
 }
@@ -332,8 +334,7 @@ fn writeRowWithEllipsis(writer: *std.Io.Writer, row: []const u8, row_budget: usi
     // opener after its last cell (`link_rows.writeRowText`).
     const drawn = row[0..text_end];
     var held: ?[]const u8 = null;
-    // On a blank row the ellipsis stands at the question's indent.
-    if (text_end == 0) try writer.writeAll("  ") else try link_rows.writeRowText(writer, drawn, &held);
+    if (text_end != 0) try link_rows.writeRowText(writer, drawn, &held);
     try writeSequences(writer, tail, &held);
     // A link that the written text leaves open would take in the marker, so
     // it closes first, as the transcript's cuts do.
@@ -493,7 +494,7 @@ fn writeWindowedQuestionPanel(
 
 /// A dim row that stands for the option rows scrolled out of the window.
 /// `count` is 0 when only the rest of a visible option is hidden. On a row
-/// too narrow for `    ↓ 2 more`, it takes the first shorter form that fits:
+/// too narrow for `  ↓ 2 more`, it takes the first shorter form that fits:
 /// without the indent, then `↓ 2`, then the arrow alone.
 fn writeScrollMarker(writer: *std.Io.Writer, arrow: []const u8, count: usize, row_budget: usize) !void {
     var words_buf: [32]u8 = undefined;
@@ -518,10 +519,6 @@ fn writeScrollMarker(writer: *std.Io.Writer, arrow: []const u8, count: usize, ro
     }
     try writer.writeAll(ui_render.reset_style);
     try writer.writeByte('\n');
-}
-
-fn questionTextWidth(row_budget: usize) usize {
-    return @max(row_budget -| 2, 1);
 }
 
 fn writeQuestionPanelOptionLine(
@@ -1034,11 +1031,9 @@ test "each question panel wrap starts a row past the marks that a break left alo
     const bold = ui_render.bold_style;
     const dim = ui_render.dim_style;
     const reset = ui_render.reset_style;
-    // The question's rows, 10 columns wide at 12.
-    try std.testing.expectEqual(@as(usize, 10), questionTextWidth(12));
-    const question = try composePlainQuestionRows(alloc, "aaaaaaaaaa \u{0301} bbbbbbbbbb", 12);
+    const question = try composePlainQuestionRows(alloc, "aaaaaaaaaa \u{0301} bbbbbbbbbb", 10);
     defer alloc.free(question);
-    try std.testing.expectEqualStrings("  " ++ bold ++ "aaaaaaaaaa" ++ reset ++ "\n  " ++ bold ++ "bbbbbbbbbb" ++ reset, question);
+    try std.testing.expectEqualStrings(bold ++ "aaaaaaaaaa" ++ reset ++ "\n" ++ bold ++ "bbbbbbbbbb" ++ reset, question);
     // A description's rows.
     const description = try composeDescriptionRows(alloc, "aaaaaaaaaa \u{0301} bbbbbbbbbb", false, 10);
     defer alloc.free(description);
@@ -1143,7 +1138,7 @@ test "long question text wraps into measured continuation rows" {
     defer std.testing.allocator.free(text);
 
     try std.testing.expect(std.mem.find(u8, text, "Which verification steps should run") != null);
-    try expectVisibleIndentBefore(text, "before this branch is pushed?", 2);
+    try expectVisibleIndentBefore(text, "this branch is pushed?", 0);
     try std.testing.expect(std.mem.find(u8, text, "Which verification steps should run…") == null);
     try expectQuestionPanelRowsMatch(&prompt, width);
 }
@@ -1207,10 +1202,10 @@ test "compose question panel renders only the current paginated entry" {
     try std.testing.expect(std.mem.find(u8, text, "❯") == null);
     try std.testing.expect(std.mem.find(u8, text, "[✓]") == null);
     var sel_buf: [64]u8 = undefined;
-    const selected_one = try std.mem.print(&sel_buf, "{s}    1) One", .{ui_render.selected_completion_style});
+    const selected_one = try std.mem.print(&sel_buf, "{s}  1) One", .{ui_render.selected_completion_style});
     try std.testing.expect(std.mem.find(u8, text, selected_one) != null);
     var unsel_buf: [64]u8 = undefined;
-    const unselected_two = try std.mem.print(&unsel_buf, "{s}    2) Two", .{ui_render.dim_style});
+    const unselected_two = try std.mem.print(&unsel_buf, "{s}  2) Two", .{ui_render.dim_style});
     try std.testing.expect(std.mem.find(u8, text, unselected_two) != null);
 }
 
@@ -1288,8 +1283,7 @@ test "tall question panel counts the options outside its window" {
 }
 
 test "a tall question panel's scroll markers fit a narrow terminal" {
-    // A marker such as `    ↓ 2 more` is 12 columns wide, so a windowed
-    // panel under 12 columns cuts it to keep each row inside the terminal.
+    // A marker such as `  ↓ 2 more` is 10 columns wide and must shorten below that width.
     const alloc = std.testing.allocator;
     const Case = struct { question: []const u8, labels: []const []const u8 };
     for ([_]Case{
@@ -1304,8 +1298,7 @@ test "a tall question panel's scroll markers fit a narrow terminal" {
         const entries = [_]types.QuestionBatchEntry{.{ .question = case.question, .options = options[0..case.labels.len] }};
         try prompt.syncFrom(alloc, &entries);
         var markers: usize = 0;
-        // Under 8 columns an option row is wider than the panel too, its
-        // indent and ordinal alone, so the check starts at 8.
+        // Start narrow enough to shorten the marker but still show the options.
         var cols: u16 = 8;
         while (cols <= 20) : (cols += 1) {
             const text = try composeQuestionPanelText(alloc, prompt.projection().?, cols, 4);
@@ -1318,8 +1311,8 @@ test "a tall question panel's scroll markers fit a narrow terminal" {
                 if (std.mem.find(u8, line, "↓") != null) markers += 1;
             }
         }
-        // The marker still shows, cut to fit.
-        try std.testing.expect(markers > 0);
+        // Only the largest set must scroll even with the reduced indent.
+        if (case.labels.len == 4) try std.testing.expect(markers > 0);
     }
 }
 
@@ -1350,17 +1343,18 @@ test "tall question panel keeps the cursor row of a long typed answer in view" {
     }
     for ("FINISHED") |byte| _ = try prompt.apply(std.testing.allocator, .{ .insert_ascii = byte });
 
+    const width = 39;
     const projection = prompt.projection().?;
-    const text = try composeQuestionPanelText(std.testing.allocator, projection, 40, 6);
+    const text = try composeQuestionPanelText(std.testing.allocator, projection, width, 6);
     defer std.testing.allocator.free(text);
-    try expectPanelRows(text, 40, 6);
+    try expectPanelRows(text, width, 6);
     try std.testing.expect(std.mem.find(u8, text, "FINISHED") != null);
     try std.testing.expect(std.mem.find(u8, text, reverse_style) != null);
 
     for (0..12 * 17 + 8) |_| _ = try prompt.apply(std.testing.allocator, .{ .edit_freeform = .cursor_left });
-    const home = try composeQuestionPanelText(std.testing.allocator, prompt.projection().?, 40, 6);
+    const home = try composeQuestionPanelText(std.testing.allocator, prompt.projection().?, width, 6);
     defer std.testing.allocator.free(home);
-    try expectPanelRows(home, 40, 6);
+    try expectPanelRows(home, width, 6);
     try std.testing.expect(std.mem.find(u8, home, "7) ") != null);
     try std.testing.expect(std.mem.find(u8, home, reverse_style) != null);
     try std.testing.expect(std.mem.find(u8, home, "FINISHED") == null);
@@ -1452,11 +1446,11 @@ test "markdown question of one line stays the bold heading with its inline style
         const line = nextPanelLine(text, &line_start);
         if (line.len == 0) break;
         question_rows += 1;
-        try std.testing.expect(std.mem.startsWith(u8, line, ui_render.bold_style ++ "  "));
+        try std.testing.expect(std.mem.startsWith(u8, line, ui_render.bold_style) and !std.mem.startsWith(u8, line[ui_render.bold_style.len..], " "));
         try std.testing.expect(std.mem.endsWith(u8, line, ui_render.reset_style));
         try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= width);
     }
-    try std.testing.expect(question_rows >= 3);
+    try std.testing.expectEqual(@as(usize, 2), question_rows);
     try std.testing.expect(std.mem.find(u8, text, "pnpm") != null);
     try std.testing.expect(std.mem.find(u8, text, "`") == null);
     try std.testing.expect(std.mem.find(u8, text, "**") == null);
@@ -1481,7 +1475,7 @@ test "plain question text is never read as markdown" {
     try std.testing.expect(std.mem.startsWith(
         u8,
         text,
-        "  " ++ ui_render.bold_style ++ "Server asks for **token** in `field_name`" ++ ui_render.reset_style ++ "\n",
+        ui_render.bold_style ++ "Server asks for **token** in `field_name`" ++ ui_render.reset_style ++ "\n",
     ));
 }
 
@@ -1492,7 +1486,7 @@ test "markdown question that draws nothing shows as it was written" {
 
     const text = try composeQuestionPanelText(std.testing.allocator, prompt.projection().?, 60, unbounded_rows);
     defer std.testing.allocator.free(text);
-    try std.testing.expect(std.mem.startsWith(u8, text, "  " ++ ui_render.bold_style ++ "[^note]: unused" ++ ui_render.reset_style ++ "\n"));
+    try std.testing.expect(std.mem.startsWith(u8, text, ui_render.bold_style ++ "[^note]: unused" ++ ui_render.reset_style ++ "\n"));
     try expectQuestionPanelRowsMatch(&prompt, 60);
 }
 
@@ -1544,11 +1538,11 @@ test "a cut question row closes its link and keeps its indent" {
 
     out.clearRetainingCapacity();
     try writeRowWithEllipsis(&out.writer, "", 40);
-    try std.testing.expectEqualStrings("  …" ++ ui_render.reset_style, out.written());
+    try std.testing.expectEqualStrings("…" ++ ui_render.reset_style, out.written());
 
     out.clearRetainingCapacity();
     try writeRowWithEllipsis(&out.writer, "    ", 40);
-    try std.testing.expectEqualStrings("  …" ++ ui_render.reset_style, out.written());
+    try std.testing.expectEqualStrings("…" ++ ui_render.reset_style, out.written());
 }
 
 test "a cut question row with only a mark before its cut is blank" {
@@ -1563,7 +1557,7 @@ test "a cut question row with only a mark before its cut is blank" {
     }) |case| {
         out.clearRetainingCapacity();
         try writeRowWithEllipsis(&out.writer, case.row, case.budget);
-        try std.testing.expectEqualStrings("  …" ++ ui_render.reset_style, out.written());
+        try std.testing.expectEqualStrings("…" ++ ui_render.reset_style, out.written());
     }
     // A mark after drawn text stays with it.
     out.clearRetainingCapacity();
@@ -2265,9 +2259,8 @@ test "selected freeform answer wraps into measured continuation rows" {
     const text = try composeQuestionPanelText(std.testing.allocator, prompt.projection().?, width, unbounded_rows);
     defer std.testing.allocator.free(text);
 
-    try std.testing.expect(std.mem.find(u8, text, "abcdefghijklmnopq") != null);
-    try std.testing.expect(std.mem.find(u8, text, "rstuvwxyz01234567") != null);
-    try std.testing.expect(std.mem.find(u8, text, "89") != null);
+    try std.testing.expect(std.mem.find(u8, text, "abcdefghijklmnopqrs") != null);
+    try expectVisibleIndentBefore(text, "tuvwxyz0123456789", 5);
     try std.testing.expect(std.mem.find(u8, text, "…") == null);
 
     var lines = std.mem.splitScalar(u8, text, '\n');
@@ -2276,7 +2269,7 @@ test "selected freeform answer wraps into measured continuation rows" {
     }
 
     const measured_rows = try questionPanelRowsForLayout(std.testing.allocator, prompt.projection().?, width, unbounded_rows);
-    try std.testing.expectEqual(@as(u16, 9), measured_rows);
+    try std.testing.expectEqual(@as(u16, 8), measured_rows);
     try expectQuestionPanelRowsMatch(&prompt, width);
 }
 
@@ -2298,10 +2291,9 @@ test "long predefined answer labels wrap into measured continuation rows" {
 
     try std.testing.expect(std.mem.find(u8, text, "  1) Run the complete") != null);
     try std.testing.expect(std.mem.find(u8, text, "❯") == null);
-    // The continuation rows are 25 columns, and "verification suite before"
-    // fills one exactly, so its last word stays on that row.
-    try expectVisibleIndentBefore(text, "verification suite before", 7);
-    try expectVisibleIndentBefore(text, "pushing", 7);
+    // The continuation rows hang under the first letter of the label.
+    try expectVisibleIndentBefore(text, "verification suite before", 5);
+    try expectVisibleIndentBefore(text, "pushing", 5);
     try std.testing.expect(std.mem.find(u8, text, "Run the complete…") == null);
 
     var lines = std.mem.splitScalar(u8, text, '\n');
@@ -2366,16 +2358,16 @@ test "freeform cursor moves to a continuation row at an exact wrap boundary" {
     try prompt.syncFrom(std.testing.allocator, &entries);
     prompt.moveChoice(-1);
 
-    // Exactly the freeform content width at 24 cols (24 - 7 prefix), so the
+    // Exactly the freeform content width at 24 cols (24 - 5 prefix), so the
     // cursor lands on a synthetic continuation row.
-    const answer = "abcdefghijklmnopq";
+    const answer = "abcdefghijklmnopqrs";
     for (answer) |byte| _ = try prompt.apply(std.testing.allocator, .{ .insert_ascii = byte });
 
     const width: u16 = 24;
     const text = try composeQuestionPanelText(std.testing.allocator, prompt.projection().?, width, unbounded_rows);
     defer std.testing.allocator.free(text);
 
-    try std.testing.expect(std.mem.find(u8, text, "\n       \x1b[7m ") != null);
+    try std.testing.expect(std.mem.find(u8, text, "\n     \x1b[7m ") != null);
     try std.testing.expectEqual(@as(u16, 7), try questionPanelRowsForLayout(std.testing.allocator, prompt.projection().?, width, unbounded_rows));
     try expectQuestionPanelRowsMatch(&prompt, width);
 }

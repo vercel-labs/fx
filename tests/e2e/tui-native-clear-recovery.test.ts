@@ -279,7 +279,7 @@ tmuxTest("typing inside a healthy ctrl+o full transcript never causes a false na
     // the alternate screen and resets on close") so a healthy Ctrl+O screen
     // never false-mismatches and typed keys still reach the composer.
     await session.sendKeys("C-o");
-    await session.waitForText("esc close · pgup/pgdn scroll", 10_000);
+    await session.waitForText("esc close   pgup/pgdn scroll", 10_000);
     await session.sendLiteral("j");
 
     await session.sendKeys("C-o");
@@ -590,7 +590,7 @@ tmuxTest("external clear while ctrl+o is open recovers the alternate screen and 
     await session.waitForReplyAndTurnEnd("CTRLO_BEFORE_CLEAR_MARKER", 10_000);
 
     await session.sendKeys("C-o");
-    await session.waitForText("esc close · pgup/pgdn scroll", 10_000);
+    await session.waitForText("esc close   pgup/pgdn scroll", 10_000);
 
     clearPaneTerminal(session);
     await session.sendKeys("C-o");

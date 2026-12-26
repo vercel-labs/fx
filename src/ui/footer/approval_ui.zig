@@ -12,6 +12,7 @@ const vt_emulator = @import("../../core/terminal/engine.zig");
 const ui_render = @import("../render.zig");
 const transcript_runtime = @import("../transcript/runtime.zig");
 const approval_readiness = @import("approval_readiness.zig");
+const input_presentation = @import("input_presentation.zig");
 const interaction_state = @import("interaction_state.zig");
 const picker_presentation = @import("picker_presentation.zig");
 const program_status = @import("../terminal/program_status.zig");
@@ -22,32 +23,18 @@ const TranscriptRuntime = transcript_runtime.TranscriptRuntime;
 const ApprovalPrompt = approval_prompt.ApprovalPrompt;
 const ApprovalProjection = approval_prompt.Projection;
 
-const file_approval_hint = "1–3 choose now    ↑↓ options    tab amend    enter confirm    esc cancel";
-const file_approval_navigation_hint = "1–3 choose now    ↑↓ or tab options    enter confirm    esc cancel";
-const file_approval_screen_hint = "1–3 choose now    ↑↓ options    tab amend    wheel scroll    enter confirm    esc cancel";
-const file_approval_navigation_screen_hint = "1–3 choose now    ↑↓ or tab options    wheel scroll    enter confirm    esc cancel";
-const file_approval_hint_compact = "1–3 choose now    enter confirm    esc cancel";
-const file_approval_hint_minimal = "enter confirm    esc cancel";
-// Ordered widest-first; every variant keeps the Enter/Esc controls so narrow
-// terminals never lose the submit and cancel instructions.
-const file_approval_hint_variants = [_][]const u8{ file_approval_hint, file_approval_hint_compact, file_approval_hint_minimal };
-const file_approval_navigation_hint_variants = [_][]const u8{ file_approval_navigation_hint, file_approval_hint_compact, file_approval_hint_minimal };
-// The scrollable ladder keeps the wheel-scroll notice as long as it fits; it
-// is the only cue that the review document scrolls.
-const file_approval_screen_hint_variants = [_][]const u8{
-    file_approval_screen_hint,
+const scrollable_review_common_hints = [_][]const u8{
     "1–3 choose now    ↑↓ options    wheel scroll    enter confirm    esc cancel",
     "1–3 choose    wheel scroll    enter confirm    esc cancel",
-    file_approval_hint_compact,
-    file_approval_hint_minimal,
+    interaction_state.approval_hint_compact,
+    interaction_state.approval_hint_minimal,
 };
-const file_approval_navigation_screen_hint_variants = [_][]const u8{
-    file_approval_navigation_screen_hint,
-    "1–3 choose now    ↑↓ options    wheel scroll    enter confirm    esc cancel",
-    "1–3 choose    wheel scroll    enter confirm    esc cancel",
-    file_approval_hint_compact,
-    file_approval_hint_minimal,
-};
+const scrollable_review_amendment_hints = [_][]const u8{
+    "1–3 choose now    ↑↓ options    tab amend    wheel scroll    enter confirm    esc cancel",
+} ++ scrollable_review_common_hints;
+const scrollable_review_navigation_hints = [_][]const u8{
+    "1–3 choose now    ↑↓ or tab options    wheel scroll    enter confirm    esc cancel",
+} ++ scrollable_review_common_hints;
 
 pub const FileApprovalScreenRowKind = union(enum) {
     divider,
@@ -127,16 +114,11 @@ pub fn composeFileApprovalScreenRow(
             .complete = fileApprovalChoiceLabelFits(request, index, width),
         },
         .hint => .{
-            .text = try composeFileApprovalHintRowWithText(
+            .text = try composeReviewApprovalHintRow(
                 alloc,
                 width,
-                display_width.widestFitting(
-                    file_approval_hint_variants_for(
-                        amendment,
-                        document_scrollable,
-                    ),
-                    @as(usize, width) -| file_approval_left_inset,
-                ),
+                if (amendment) |prompt| prompt.can_amend_selected_choice() else false,
+                document_scrollable,
             ),
             .complete = true,
         },
@@ -1439,34 +1421,27 @@ fn composeFileApprovalHintRow(
     amendment: ?ApprovalProjection,
     width: u16,
 ) !std.ArrayList(u8) {
-    return composeFileApprovalHintRowWithText(
+    return composeReviewApprovalHintRow(
         alloc,
         width,
-        display_width.widestFitting(
-            file_approval_hint_variants_for(amendment, false),
-            @as(usize, width) -| file_approval_left_inset,
-        ),
+        if (amendment) |prompt| prompt.can_amend_selected_choice() else false,
+        false,
     );
 }
 
-fn file_approval_hint_variants_for(
-    approval: ?ApprovalProjection,
-    document_scrollable: bool,
-) []const []const u8 {
-    const can_amend = if (approval) |prompt|
-        prompt.can_amend_selected_choice()
+pub fn composeReviewApprovalHintRow(
+    alloc: Allocator,
+    width: u16,
+    can_amend: bool,
+    show_scroll_hint: bool,
+) !std.ArrayList(u8) {
+    const variants: []const []const u8 = if (show_scroll_hint)
+        (if (can_amend) &scrollable_review_amendment_hints else &scrollable_review_navigation_hints)
+    else if (can_amend)
+        &interaction_state.approval_amendment_hint_variants
     else
-        false;
-    if (document_scrollable) {
-        return if (can_amend)
-            &file_approval_screen_hint_variants
-        else
-            &file_approval_navigation_screen_hint_variants;
-    }
-    return if (can_amend)
-        &file_approval_hint_variants
-    else
-        &file_approval_navigation_hint_variants;
+        &interaction_state.approval_hint_variants;
+    return input_presentation.composeVariantHintRow(alloc, width, false, variants);
 }
 
 fn composeFileApprovalReasonRow(
@@ -1490,31 +1465,6 @@ fn composeFileApprovalReasonRow(
     );
     try row.appendSlice(alloc, ui_render.dim_style);
     _ = try appendTerminalSafeClipped(alloc, &row, encoded, remaining);
-    try row.appendSlice(alloc, ui_render.reset_style);
-    return row;
-}
-
-fn composeFileApprovalHintRowWithText(
-    alloc: Allocator,
-    width: u16,
-    hint: []const u8,
-) !std.ArrayList(u8) {
-    var row: std.ArrayList(u8) = .empty;
-    errdefer row.deinit(alloc);
-    var remaining: usize = width;
-    try appendSpacesWithinWidth(
-        alloc,
-        &row,
-        file_approval_left_inset,
-        &remaining,
-    );
-    try row.appendSlice(alloc, ui_render.statusline_style);
-    _ = try appendTerminalSafeClipped(
-        alloc,
-        &row,
-        hint,
-        remaining,
-    );
     try row.appendSlice(alloc, ui_render.reset_style);
     return row;
 }
@@ -1965,19 +1915,22 @@ fn approvalChoicePrefix(choice: u8) []const u8 {
     };
 }
 
-fn approvalHint(approval: ApprovalProjection, width: u16) []const u8 {
+fn approvalHintVariants(approval: ApprovalProjection) []const []const u8 {
     if (approval.request.confirmation_only) {
         const confirmation_variants = [_][]const u8{
             "1–2 choose    enter confirm    esc cancel",
             "enter confirm    esc cancel",
         };
-        return display_width.widestFitting(&confirmation_variants, width);
+        return &confirmation_variants;
     }
-    const variants: []const []const u8 = if (approval.can_amend_selected_choice())
+    return if (approval.can_amend_selected_choice())
         &interaction_state.approval_amendment_hint_variants
     else
         &interaction_state.approval_hint_variants;
-    return display_width.widestFitting(variants, width);
+}
+
+fn approvalHint(approval: ApprovalProjection, width: u16) []const u8 {
+    return display_width.widestFitting(approvalHintVariants(approval), width);
 }
 
 pub fn composeInlineApprovalHintRow(
@@ -1985,12 +1938,7 @@ pub fn composeInlineApprovalHintRow(
     approval: ApprovalProjection,
     width: u16,
 ) !std.ArrayList(u8) {
-    var row: std.ArrayList(u8) = .empty;
-    errdefer row.deinit(alloc);
-    try row.appendSlice(alloc, ui_render.dim_style);
-    try row_text.appendClipped(alloc, &row, approvalHint(approval, width), width);
-    try row.appendSlice(alloc, ui_render.reset_style);
-    return row;
+    return input_presentation.composeVariantHintRow(alloc, width, false, approvalHintVariants(approval));
 }
 
 fn approvalChoiceLine(buf: []u8, selected: bool, label: []const u8) []const u8 {
@@ -2615,13 +2563,47 @@ test "approval panel hint keeps enter and esc guidance at narrow widths" {
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(narrow.items) <= 60);
 }
 
+test "inline command approval fits shortcuts before dropping labels" {
+    const alloc = std.testing.allocator;
+    var prompt = ApprovalPrompt{};
+    defer prompt.deinit(alloc);
+    try std.testing.expect(try prompt.syncRequest(alloc, .{ .label = "shell.run echo hint" }));
+    for ([_]struct { cols: u16, expected: []const u8 }{
+        .{ .cols = 80, .expected = "1–3 choose now   ↑↓ options   tab amend   enter confirm   esc cancel" },
+        .{ .cols = 67, .expected = "1–3 choose now  ↑↓ options  tab amend  enter confirm  esc cancel" },
+        .{ .cols = 60, .expected = "1–3 choose now  enter confirm  esc cancel" },
+    }) |case| {
+        var row = try composeInlineApprovalHintRow(alloc, prompt.projection().?, case.cols);
+        defer row.deinit(alloc);
+        var grid = try vt_emulator.Grid.init(alloc, case.cols, 1);
+        defer grid.deinit();
+        try grid.feed(row.items);
+        var plain: std.ArrayList(u8) = .empty;
+        defer plain.deinit(alloc);
+        try grid.rowTextTrimmed(1, &plain);
+        try std.testing.expectEqualStrings(case.expected, plain.items);
+        try std.testing.expect(!grid.cellAt(1, 1).?.style.fg.eql(grid.cellAt(1, 5).?.style.fg));
+    }
+}
+
+fn expectApprovalHintText(bytes: []const u8, width: u16, expected: []const u8, present: bool) !void {
+    const alloc = std.testing.allocator;
+    var grid = try vt_emulator.Grid.init(alloc, width, 1);
+    defer grid.deinit();
+    try grid.feed(bytes);
+    var plain: std.ArrayList(u8) = .empty;
+    defer plain.deinit(alloc);
+    try grid.rowTextTrimmed(1, &plain);
+    try std.testing.expectEqual(present, std.mem.find(u8, plain.items, expected) != null);
+}
+
 test "file approval hint keeps Enter and Esc guidance at narrow widths" {
     const alloc = std.testing.allocator;
     var row = try composeFileApprovalHintRow(alloc, null, 40);
     defer row.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, row.items, "enter confirm") != null);
-    try std.testing.expect(std.mem.find(u8, row.items, "esc cancel") != null);
-    try std.testing.expect(std.mem.find(u8, row.items, "tab amend") == null);
+    try expectApprovalHintText(row.items, 40, "enter confirm", true);
+    try expectApprovalHintText(row.items, 40, "esc cancel", true);
+    try expectApprovalHintText(row.items, 40, "tab amend", false);
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= 40);
 }
 
@@ -2637,18 +2619,18 @@ test "file approval hints follow the selected amendment capability" {
     const projection = projectFileApproval(request, prompt.decision.choice_index, 120, fileApprovalDesiredRows(preview));
     var inline_hint = try composeFileApprovalRow(alloc, request, &projection, prompt.decision.choice_index, prompt.projection().?, 120, .hint);
     defer inline_hint.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, inline_hint.items, "tab options") != null);
-    try std.testing.expect(std.mem.find(u8, inline_hint.items, "tab amend") == null);
+    try expectApprovalHintText(inline_hint.items, 120, "tab options", true);
+    try expectApprovalHintText(inline_hint.items, 120, "tab amend", false);
 
     var screen = try composeFileApprovalScreenRow(alloc, request, .active_session, prompt.decision.choice_index, 120, .hint, true, true, prompt.projection().?);
     defer screen.text.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, screen.text.items, "tab options") != null);
-    try std.testing.expect(std.mem.find(u8, screen.text.items, "wheel scroll") != null);
+    try expectApprovalHintText(screen.text.items, 120, "tab options", true);
+    try expectApprovalHintText(screen.text.items, 120, "wheel scroll", true);
 
     prompt.decision.choice_index = 2;
     var denial = try composeFileApprovalScreenRow(alloc, request, .active_session, prompt.decision.choice_index, 120, .hint, true, true, prompt.projection().?);
     defer denial.text.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, denial.text.items, "tab amend") != null);
+    try expectApprovalHintText(denial.text.items, 120, "tab amend", true);
 }
 
 test "scrollable file approval hint keeps the wheel notice and Esc at 80 columns" {
@@ -2657,8 +2639,8 @@ test "scrollable file approval hint keeps the wheel notice and Esc at 80 columns
     const request: permission_request.FileApprovalRequest = .{ .kind = .edit, .intent = .mutation, .preview = preview, .scope = .workspace_files };
     var row = try composeFileApprovalScreenRow(alloc, request, .active_session, 0, 80, .hint, true, true, null);
     defer row.text.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, row.text.items, "wheel scroll") != null);
-    try std.testing.expect(std.mem.find(u8, row.text.items, "esc cancel") != null);
+    try expectApprovalHintText(row.text.items, 80, "wheel scroll", true);
+    try expectApprovalHintText(row.text.items, 80, "esc cancel", true);
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.text.items) <= 80);
 }
 
@@ -3624,13 +3606,7 @@ test "permission hints use compact ask modal language" {
         prompt.projection().?,
     );
     defer file.text.deinit(alloc);
-    try std.testing.expect(std.mem.find(
-        u8,
-        file.text.items,
-        "1–3 choose now",
-    ) != null);
-    try std.testing.expect(std.mem.find(u8, file.text.items, "wheel scroll") != null);
-    try std.testing.expect(std.mem.find(u8, file.text.items, "tab amend") != null);
+    try expectApprovalHintText(file.text.items, 120, "1–3 choose now   ↑↓ options   tab amend   wheel scroll   enter confirm   esc cancel", true);
 }
 
 /// Restores the diff styles a preview-row test changes.

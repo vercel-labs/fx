@@ -1115,7 +1115,7 @@ test "responsive compact menus stay inline across the VT width matrix" {
         h.frame_redraw = true;
         try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
         try h.flush();
-        try expectGridContains(&h, "Usage 25");
+        try expectGridContains(&h, "Usage");
         try expectGridContains(&h, "  model ");
         try std.testing.expectEqual(
             @as(usize, 10),
@@ -10487,12 +10487,12 @@ test "slash main page renders title categories selection and a more row" {
     try h.flush();
 
     try expectGridNotContains(&h, "Commands ");
-    try expectGridContains(&h, "commands");
+    try expectGridContains(&h, "Commands");
     try expectGridNotContains(&h, "type to filter");
     try expectGridContains(&h, "↓ 40 more");
     try expectGridContains(&h, "/help");
     try expectGridContains(&h, "General");
-    try expectGridContains(&h, "↑↓ navigate     enter use     esc close");
+    try expectGridContains(&h, "↑↓ move   enter use   esc close");
 
     input.picker.draft.slash_completion_index = 6;
     h.frame_redraw = true;
@@ -10510,7 +10510,7 @@ test "slash main page renders title categories selection and a more row" {
     try expectGridContains(&h, "ask");
     try expectGridContains(&h, "test-model");
     try expectGridNotContains(&h, "↓ 3");
-    try expectGridNotContains(&h, "↑↓ navigate");
+    try expectGridNotContains(&h, "↑↓ move");
 }
 
 test "slash main page keeps categories and ellipsizes descriptions when narrow" {
@@ -10530,7 +10530,7 @@ test "slash main page keeps categories and ellipsizes descriptions when narrow" 
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
     try h.flush();
 
-    try expectGridContains(&h, "commands");
+    try expectGridContains(&h, "Commands");
     try expectGridContains(&h, "/model");
     try expectGridContains(&h, "…");
     try expectGridContains(&h, "Model");
@@ -12880,7 +12880,7 @@ test "fresh session publishes the last visible transcript rows before clearing" 
     try h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics, false);
     try capturePhysicalFrame(&h, &probe);
     try std.testing.expect(std.mem.find(u8, probe.history.items, "agent_step_limit=0") != null);
-    try std.testing.expect(std.mem.find(u8, probe.history.items, "Commands 1") == null);
+    try std.testing.expect(std.mem.find(u8, probe.history.items, "commands") == null);
 
     h.shell.clearTranscript(alloc);
     input.inputResetState().clearCurrent(alloc);
@@ -20378,7 +20378,7 @@ test "agents menu empty search renders cleanly in 5 to 11 row terminals and afte
         h.frame_redraw = true;
         try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
         try h.flush();
-        try expectGridContains(&h, "Agents 0");
+        try expectGridContains(&h, "Agents");
     }
 
     // Start roomy at 80x24 with the empty search open, then resize into 60x11 and 20x5.
@@ -20388,12 +20388,12 @@ test "agents menu empty search renders cleanly in 5 to 11 row terminals and afte
     h.frame_redraw = true;
     try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
     try h.flush();
-    try expectGridContains(&h, "Agents 0");
+    try expectGridContains(&h, "Agents");
 
     try resizeLiveThenSettled(&h, &approval, ctx, 60, 11);
-    try expectGridContains(&h, "Agents 0");
+    try expectGridContains(&h, "Agents");
     try resizeLiveThenSettled(&h, &approval, ctx, 20, 5);
-    try expectGridContains(&h, "Agents 0");
+    try expectGridContains(&h, "Agents");
 }
 
 const FullTranscriptCloseAfterResizeCase = struct {

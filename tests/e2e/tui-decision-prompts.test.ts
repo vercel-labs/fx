@@ -4384,7 +4384,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       // The question wraps as transcript text does, to the last column.
       const questionContinuation = pane
         .split("\n")
-        .find((line) => line.startsWith("  fully visible even when it wraps."));
+        .find((line) => line.startsWith("fully visible even when it wraps."));
       const questionLead = pane
         .split("\n")
         .find((line) => line.includes("When you ask fx to ask a question"));
@@ -4409,7 +4409,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
         questionLead?.indexOf("When you ask fx to ask a question"),
       );
       expect(questionLead?.trimEnd()).toBe(
-        "  When you ask fx to ask a question interactively, the question text must remain",
+        "When you ask fx to ask a question interactively, the question text must remain",
       );
       expect(labelLead).toContain("Run the complete verification");
       expect(labelContinuation?.indexOf("suite before pushing this")).toBe(
@@ -4493,9 +4493,9 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       const pane = await waitForPaneState(
         ctx.session,
         "question freeform narrow hint",
-        (value) => value.includes("shift+↑↓ options"),
+        (value) => value.includes("enter choose"),
       );
-      expect(pane).toContain("↑↓ cursor · shift+↑↓ options · enter answer · esc cancel");
+      expect(pane).toContain("↑↓ move   enter choose   esc cancel");
       expect(pane).not.toContain("tab questions");
       expect(ctx.gateway.requests).toHaveLength(1);
 
@@ -4530,12 +4530,12 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       // A description keeps its line break and renders its Markdown, and
       // each of its lines starts under its first.
       const option = first + 11;
-      expect(rows[option]).toMatch(/^    1\) Online\s+No downtime\.$/);
+      expect(rows[option]).toMatch(/^  1\) Online\s+No downtime\.$/);
       const column = rows[option]!.indexOf("No downtime.");
       expect(rows[option + 1]).toBe(`${" ".repeat(column)}Writes are slow for two hours.`);
-      expect(rows[option + 2]).toMatch(/^    2\) Offline\s+Ten minutes of downtime\.$/);
+      expect(rows[option + 2]).toMatch(/^  2\) Offline\s+Ten minutes of downtime\.$/);
       expect(rows[option + 3]).toBe(`${" ".repeat(column)}• run fx migrate`);
-      expect(rows[option + 4]).toBe("    3) Other");
+      expect(rows[option + 4]).toBe("  3) Other");
       const panel = rows.slice(first, option + 5).join("\n");
       for (const syntax of ["**", "`", "- "]) expect(panel).not.toContain(syntax);
       expect(ctx.gateway.requests).toHaveLength(1);
@@ -4903,9 +4903,9 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       const pane = await waitForPaneState(
         ctx.session,
         "approval narrow hint",
-        (value) => value.includes("enter confirm    esc cancel"),
+        (value) => value.includes("enter confirm  esc cancel"),
       );
-      expect(pane).toContain("1–3 choose now    enter confirm    esc cancel");
+      expect(pane).toContain("1–3 choose now  enter confirm  esc cancel");
 
       await resolveApprovalWithDeny(ctx.session);
       await ctx.session.waitForText("approval narrow hint handled", TIMEOUT);

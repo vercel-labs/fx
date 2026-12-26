@@ -526,7 +526,7 @@ async function runActiveToolPlacement(
 
     await session.sendKeys("C-o");
     await session.waitForPane(
-      (pane) => pane.includes("esc close · pgup/pgdn scroll"),
+      (pane) => pane.includes("esc close   pgup/pgdn scroll"),
       10_000,
     );
     await captureMatching(
@@ -551,7 +551,7 @@ async function runActiveToolPlacement(
       session,
       "active-tool-command-output-expanded-shrink",
       (pane) =>
-        pane.includes("esc close · pgup/pgdn scroll") &&
+        pane.includes("esc close   pgup/pgdn scroll") &&
         commandMoreCount(pane) === null,
       ACTIVE_TOOL_RESIZE_CAPTURE_TIMEOUT_MS,
     );

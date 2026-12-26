@@ -1126,7 +1126,7 @@ function hasTranscriptViewerFooter(grid: string[]): boolean {
   let row = grid.length - 1;
   while (row > 0 && isSemanticBlank(grid[row] ?? "")) row -= 1;
   return row > 0 &&
-    semanticText(grid[row] ?? "").trim() === "esc close · pgup/pgdn scroll" &&
+    semanticText(grid[row] ?? "").trim() === "esc close   pgup/pgdn scroll" &&
     isSemanticBlank(grid[row - 1] ?? "");
 }
 

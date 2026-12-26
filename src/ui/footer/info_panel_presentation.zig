@@ -7,6 +7,7 @@
 const std = @import("std");
 const display_width = @import("../../core/shared/display_width.zig");
 const info_panel = @import("../../core/input/info_panel.zig");
+const menu_header = @import("menu_header.zig");
 const picker_presentation = @import("picker_presentation.zig");
 const render_input = @import("render_input.zig");
 const row_text = @import("row_text.zig");
@@ -74,11 +75,7 @@ pub fn composeRow(
     if (width == 0 or row_index >= visible_rows) return row;
     const header = headerRowsFor(visible_rows);
     if (row_index < header) {
-        if (row_index == 0) {
-            try row.appendSlice(alloc, ui_render.selected_completion_style);
-            try row_text.appendSingleLineEllipsized(alloc, &row, projection.title, width);
-            try row.appendSlice(alloc, ui_render.reset_style);
-        }
+        if (row_index == 0) return menu_header.compose(alloc, .{ .title = projection.title }, width);
         return row;
     }
 
@@ -273,6 +270,23 @@ test "a panel value with runs of spaces draws no blank line and no shifted line"
             rest = rest[cut.next..];
         }
         try std.testing.expectEqualStrings("", rest);
+    }
+}
+
+test "info panel titles use the shared menu header without changing body styles" {
+    const alloc = std.testing.allocator;
+    const rows = [_]Row{.{ .label = "Mode", .value = "auto" }};
+    for ([_]info_panel.Kind{ .permissions, .status }) |kind| {
+        const projection: Projection = .{ .active = true, .title = kind.title(), .rows = &rows };
+        var title = try composeRow(alloc, projection, 0, 4, 80);
+        defer title.deinit(alloc);
+        var expected = try menu_header.compose(alloc, .{ .title = kind.title() }, 80);
+        defer expected.deinit(alloc);
+        try std.testing.expectEqualStrings(expected.items, title.items);
+
+        var body = try composeRow(alloc, projection, 2, 4, 80);
+        defer body.deinit(alloc);
+        try std.testing.expect(std.mem.startsWith(u8, body.items, ui_render.system_notice_label_style));
     }
 }
 

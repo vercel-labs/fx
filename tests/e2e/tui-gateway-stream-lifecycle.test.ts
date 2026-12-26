@@ -35,7 +35,6 @@ import {
   contentText,
 } from "./conditional-guidance-oracle";
 import {
-  HELP_COMMAND_COUNT,
   composerContains,
   fakeGatewayFinalText,
   fakeGatewaySerializedToolCall,
@@ -1776,7 +1775,7 @@ async function runCanonicalLifecycleFixture(
     reachedFinal = settled.matched;
     if (reachedFinal) {
       await session.sendText("/help");
-      const help = await waitForPaneOrDone(session, `Commands ${HELP_COMMAND_COUNT}`, donePath);
+      const help = await waitForPaneOrDone(session, "Commands [all]", donePath);
       helpVisible = help.matched;
       requestCountAfterHelp = queuedGateway.requests.length;
       if (helpVisible) {
@@ -5437,7 +5436,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const last = frames[frames.length - 1];
       expect(last).toEqual(["● Checked subagents"]);
       await session!.sendKeys("C-o");
-      const full = await session!.waitForAllText(["esc close · pgup/pgdn scroll", finalSentinel], TIMEOUT);
+      const full = await session!.waitForAllText(["esc close   pgup/pgdn scroll", finalSentinel], TIMEOUT);
       expect(countOccurrences(full, "● checked subagents")).toBe(2);
       await session!.sendKeys("C-o");
       await session!.waitForComposer(TIMEOUT);
@@ -6510,9 +6509,9 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(scrollback).not.toContain("Pending read");
       expect(scrollback).toContain(finalText);
       await session!.sendKeys("C-o");
-      await session!.waitForAllText(["esc close · pgup/pgdn scroll", "● Read after.txt", "recovered on try 11"], TIMEOUT);
+      await session!.waitForAllText(["esc close   pgup/pgdn scroll", "● Read after.txt", "recovered on try 11"], TIMEOUT);
       await session!.sendKeys("PageUp");
-      await session!.waitForAllText(["esc close · pgup/pgdn scroll", "● Read before.txt", "retrying (try 2)"], TIMEOUT);
+      await session!.waitForAllText(["esc close   pgup/pgdn scroll", "● Read before.txt", "retrying (try 2)"], TIMEOUT);
       await session!.sendKeys("C-o");
       await session!.waitForComposer(TIMEOUT);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -10822,7 +10821,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(scrollback).not.toContain("Preparing to read");
       expect(scrollback).not.toContain("Pending read");
       await session.sendKeys("C-o");
-      const full = await session.waitForAllText(["esc close · pgup/pgdn scroll", "● Read one.txt", "● Read two.txt"], TIMEOUT);
+      const full = await session.waitForAllText(["esc close   pgup/pgdn scroll", "● Read one.txt", "● Read two.txt"], TIMEOUT);
       expect(full).toContain("● Read one.txt");
       expect(full).toContain("● Read two.txt");
       await session.sendKeys("C-o");
@@ -11041,7 +11040,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       // The full paths can wrap or truncate. Check each result by its content.
       await session.resizeWindow(160, 95);
       await session.sendKeys("C-o");
-      const full = await session.waitForAllText(["esc close · pgup/pgdn scroll", "SKILL_LINE_00100", "RULES_LINE_00100"], TIMEOUT);
+      const full = await session.waitForAllText(["esc close   pgup/pgdn scroll", "SKILL_LINE_00100", "RULES_LINE_00100"], TIMEOUT);
       expect(countOccurrences(full, "● Read more output from ")).toBe(2);
       expect(countOccurrences(full, 'start_byte="4096"')).toBe(2);
       await session.sendKeys("C-o");
@@ -12656,7 +12655,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         expect(narrow).toContain("Started checker");
         await session.resizeWindow(110, 35);
         await session.sendKeys("C-o");
-        await session.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
+        await session.waitForText("esc close   pgup/pgdn scroll", TIMEOUT);
         let details = await session.capturePane();
         for (let page = 0; page < 12 && !(details.includes("CHILD_ROW_REPLY_0") && details.includes("Check one-off cleanup")); page += 1) {
           await session.sendKeys("PPage");
@@ -14197,7 +14196,7 @@ test.skipIf(!tmuxAvailable())("queued steering keeps every row above the thinkin
       await session!.sendLiteralText("$my-skill");
       // The skill's picker row shows only when the picker is open, so Enter
       // takes the skill instead of submitting the bare `$my-skill` text.
-      await session!.waitForPane((pane) => /my-skill +fx · Global/.test(pane) && pane.includes("enter use"), 5_000);
+      await session!.waitForPane((pane) => /my-skill +fx +Global/.test(pane) && pane.includes("enter use"), 5_000);
       await session!.sendKeys("Enter");
       await session!.sendLiteralText(` ${label}`);
       await session!.sendKeys("Enter");
@@ -14365,7 +14364,7 @@ test.skipIf(!tmuxAvailable())("a message submitted while a turn runs stays visib
     await session!.sendLiteralText("$my-skill");
     // The skill's picker row shows only when the picker is open, so Enter
     // takes the skill instead of submitting the bare `$my-skill` text.
-    await session!.waitForPane((pane) => /my-skill +fx · Global/.test(pane) && pane.includes("enter use"), 5_000);
+    await session!.waitForPane((pane) => /my-skill +fx +Global/.test(pane) && pane.includes("enter use"), 5_000);
     await session!.sendKeys("Enter");
     await session!.sendLiteralText(` ${label}`);
     await session!.sendKeys("Enter");
@@ -16117,7 +16116,7 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
         await run.tmuxSession.waitForAllText(["esc close", GAMMA], TIMEOUT);
         await run.tmuxSession.sendLiteral("model-gamma");
         await run.tmuxSession.waitForPane((pane) => {
-          const menuAt = pane.lastIndexOf("models");
+          const menuAt = pane.lastIndexOf("Models");
           if (menuAt === -1) return false;
           const menu = pane.slice(menuAt);
           return (lastComposerLine(pane)?.includes("model-gamma") ?? false) && menu.includes(GAMMA) && !menu.includes(BETA);

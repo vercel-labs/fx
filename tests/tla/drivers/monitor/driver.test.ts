@@ -74,13 +74,13 @@ async function inspectMonitorMenu(session: {
 }): Promise<MenuSnapshot> {
   await session.sendText("/monitor");
   const pane = await session.waitForPane(
-    (text: string) => /Monitors [1-9]/.test(text) || text.includes("No monitors are running."),
+    (text: string) => /^ +mon-\d/m.test(text) || text.includes("No monitors are running."),
     STEP_TIMEOUT,
   );
   await session.sendKeys("Escape");
-  await session.waitForPane(text => !text.includes("esc close") && !text.includes("No monitors are running.") && !/Monitors [1-9]/.test(text), STEP_TIMEOUT);
+  await session.waitForPane(text => !text.includes("esc close") && !text.includes("No monitors are running.") && !/^ +mon-\d/m.test(text), STEP_TIMEOUT);
   await session.waitForComposer(STEP_TIMEOUT);
-  const active = /Monitors [1-9]/.test(pane);
+  const active = /^ +mon-\d/m.test(pane);
   return {
     active,
     hasId: (id: string) => pane.includes(id),

@@ -5396,7 +5396,7 @@ const App = struct {
                 &resize_interlock,
                 footer_rows,
                 resize_debounce_ms,
-                !InputAppRuntime.terminalPasteActive(self) and !self.auth.apiKeyEntryActive(),
+                if (InputAppRuntime.terminalPasteActive(self)) .defer_resize else if (self.auth.apiKeyEntryActive()) .no_probe else .measure,
             ) catch |err| {
                 // A size fx cannot read or draw before the first frame keeps
                 // the launch layout; after it, `handleInvalidResize` holds frames.

@@ -1,8 +1,7 @@
 const std = @import("std");
-const display_width = @import("../../core/shared/display_width.zig");
 const input_presentation = @import("input_presentation.zig");
+const menu_header = @import("menu_header.zig");
 const render_input = @import("render_input.zig");
-const row_text = @import("row_text.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const ui_render = @import("../render.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
@@ -31,8 +30,8 @@ const min_text_cols_with_number: u16 = 4;
 
 /// The keys the prompt list takes, strictly widest to narrowest.
 pub const list_hint_variants = [_][]const u8{
-    "↑↓ navigate     enter fork     esc close",
-    "↑↓ navigate  enter fork  esc close",
+    "↑↓ move     enter fork     esc close",
+    "↑↓ move  enter fork  esc close",
     "↑↓ move  enter fork  esc",
     "enter fork  esc close",
     "enter esc",
@@ -40,9 +39,9 @@ pub const list_hint_variants = [_][]const u8{
 
 /// The keys the question takes, widest first.
 pub const question_hint_variants = [_][]const u8{
-    "enter yes     n or esc no",
-    "enter yes  n or esc no",
-    "enter y  esc n",
+    "enter/y yes  n/esc no",
+    "enter yes  n/esc no",
+    "y yes  n/esc",
     "enter esc",
 };
 
@@ -274,31 +273,11 @@ fn questionText(buf: *[64]u8, count: usize) []const u8 {
     return buf[0 .. prefix.len + num.len + suffix.len];
 }
 
-fn composeHeaderRow(alloc: Allocator, point_count: ?usize, width: u16) !std.ArrayList(u8) {
-    var row: std.ArrayList(u8) = .empty;
-    errdefer row.deinit(alloc);
-    var title_buf: [32]u8 = undefined;
-    const title: []const u8 = if (point_count) |count| blk: {
-        var num_buf: [24]u8 = undefined;
-        const num = formatDecimal(&num_buf, count);
-        const prefix = "Fork ";
-        @memcpy(title_buf[0..prefix.len], prefix);
-        @memcpy(title_buf[prefix.len..][0..num.len], num);
-        break :blk title_buf[0 .. prefix.len + num.len];
-    } else "Fork";
-    try row.appendSlice(alloc, ui_render.selected_completion_style);
-    try row_text.appendClipped(alloc, &row, title, width);
-    try row.appendSlice(alloc, ui_render.reset_style);
-    if (point_count != null) {
-        const title_width = display_width.visibleWidth(title);
-        if (title_width + 2 + header_subtitle.len <= width) {
-            try row.appendSlice(alloc, "  ");
-            try row.appendSlice(alloc, ui_render.dim_style);
-            try row.appendSlice(alloc, header_subtitle);
-            try row.appendSlice(alloc, ui_render.reset_style);
-        }
-    }
-    return row;
+fn composeHeaderRow(alloc: Allocator, detail: []const u8, width: u16) !std.ArrayList(u8) {
+    const title = "Fork";
+    // A sentence cut in its middle says nothing, so it shows whole or not at all.
+    const fits = title.len + 2 + detail.len <= width;
+    return menu_header.compose(alloc, .{ .title = title, .detail = if (fits) detail else "" }, width);
 }
 
 fn composeStyledLayoutRow(
@@ -333,7 +312,7 @@ fn composeQuestionRow(
 ) !std.ArrayList(u8) {
     const layout = QuestionLayout.build(projection, count, width, row_budget);
     if (row_index >= layout.row_count) return .empty;
-    if (layout.show_header and row_index == 0) return composeHeaderRow(alloc, null, width);
+    if (layout.show_header and row_index == 0) return composeHeaderRow(alloc, "", width);
 
     if (layout.prompt_rows > 0 and row_index >= layout.prompt_start and row_index < layout.prompt_start + layout.prompt_rows) {
         const prompt_wrapped = promptLayout(
@@ -413,7 +392,7 @@ pub fn composeForkMenuRow(
     }
     const list = ListLayout.build(projection, width, row_budget);
     if (row_index >= list.row_count) return .empty;
-    if (list.show_header and row_index == 0) return composeHeaderRow(alloc, projection.points.len, width);
+    if (list.show_header and row_index == 0) return composeHeaderRow(alloc, header_subtitle, width);
     if (row_index < list.first_item_row) return .empty;
 
     // One walk over the prompts both applies `listWindowStart`'s gap rule and
@@ -504,7 +483,7 @@ test "fork menu shows each prompt in at most three lines, ending a cut one with 
     // Width 20: indent 2, gutter 3 ("1  "), right margin 1 -> 14 text cols.
     try std.testing.expectEqual(@as(u16, 11), menuRowCount(projection, 20, max_inline_rows));
     const expected = [_][]const u8{
-        "Fork 2",
+        "Fork",
         "",
         "  1  one two three",
         "     four five six",
@@ -520,7 +499,7 @@ test "fork menu shows each prompt in at most three lines, ending a cut one with 
         const row = try testRow(projection, @intCast(row_index), 20, max_inline_rows);
         defer std.testing.allocator.free(row.text);
         try std.testing.expectEqualStrings(text, row.text);
-        try std.testing.expectEqual(row_index == 0 or row_index == 6 or row_index == 7, row.selected);
+        try std.testing.expectEqual(row_index == 6 or row_index == 7, row.selected);
     }
 }
 
@@ -534,7 +513,7 @@ test "fork menu lists prompts oldest first and opens on the row below the newest
     // window past the end.
     var projection: ForkMenuProjection = .{ .points = &points, .selected = points.len, .window_start = std.math.maxInt(usize) };
     const full = [_][]const u8{
-        "Fork 3  Select a prompt to fork before",
+        "Fork  Select a prompt to fork before",
         "",
         "  1  first",
         "",
@@ -548,7 +527,7 @@ test "fork menu lists prompts oldest first and opens on the row below the newest
         const row = try testRow(projection, @intCast(row_index), 40, 9);
         defer std.testing.allocator.free(row.text);
         try std.testing.expectEqualStrings(text, row.text);
-        try std.testing.expectEqual(row_index == 0 or row_index == 8, row.selected);
+        try std.testing.expectEqual(row_index == 8, row.selected);
     }
 
     // Five rows give header, gap, and three body rows: two rows and the gap
@@ -618,9 +597,9 @@ test "fork menu asks about the subagents under the row below the newest prompt w
 test "the fork question's hint keeps its keys at every width (D97)" {
     const alloc = std.testing.allocator;
     const cases = [_]struct { width: u16, text: []const u8 }{
-        .{ .width = 80, .text = "enter yes     n or esc no" },
-        .{ .width = 24, .text = "enter yes  n or esc no" },
-        .{ .width = 16, .text = "enter y  esc n" },
+        .{ .width = 80, .text = "enter/y yes   n/esc no" },
+        .{ .width = 20, .text = "enter yes  n/esc no" },
+        .{ .width = 16, .text = "y yes  n/esc" },
         .{ .width = 9, .text = "enter esc" },
     };
     for (cases) |case| {
@@ -641,6 +620,23 @@ test "the fork question's hint keeps its keys at every width (D97)" {
     }
 }
 
+test "the fork question colors alternative keys and their slash together" {
+    const alloc = std.testing.allocator;
+    var row = try input_presentation.composeVariantHintRow(alloc, 40, false, &question_hint_variants);
+    defer row.deinit(alloc);
+    var grid = try vt_emulator.Grid.init(alloc, 40, 1);
+    defer grid.deinit();
+    try grid.feed(row.items);
+    const key = grid.cellAt(1, 1).?.style;
+    const action = grid.cellAt(1, 9).?.style;
+    try std.testing.expect(!key.fg.eql(action.fg));
+    for ([_]u16{ 7, 15, 17 }) |column| try std.testing.expect(grid.cellAt(1, column).?.style.eql(key));
+    for ([_]u16{ 6, 16 }) |column| {
+        try std.testing.expectEqual(@as(u21, '/'), grid.cellAt(1, column).?.codepoint);
+        try std.testing.expect(grid.cellAt(1, column).?.style.eql(key));
+    }
+}
+
 test "fork menu draws header, count, gap, and aligned prompt numbers on the VT grid" {
     const alloc = std.testing.allocator;
     const points = [_]ForkPoint{
@@ -655,7 +651,7 @@ test "fork menu draws header, count, gap, and aligned prompt numbers on the VT g
     defer wide.deinit();
     try std.testing.expectEqual(@as(u16, 10), menuRowCount(projection, 80, max_inline_rows));
     const expected_wide = [_][]const u8{
-        "Fork 3  Select a prompt to fork before",
+        "Fork  Select a prompt to fork before",
         "",
         "  1  Fix login bug",
         "",
@@ -677,13 +673,13 @@ test "fork menu draws header, count, gap, and aligned prompt numbers on the VT g
     defer narrow.deinit();
     const narrow_header = try gridRow(narrow, alloc, 0);
     defer alloc.free(narrow_header);
-    try std.testing.expectEqualStrings("Fork 3", narrow_header);
+    try std.testing.expectEqualStrings("Fork", narrow_header);
 
     // Tiny vertical budget drops gap at 2 rows and header at 1 row.
     try std.testing.expectEqual(@as(u16, 2), menuRowCount(projection, 80, 2));
     const two_row_header = try testRow(projection, 0, 80, 2);
     defer alloc.free(two_row_header.text);
-    try std.testing.expectEqualStrings("Fork 3  Select a prompt to fork before", two_row_header.text);
+    try std.testing.expectEqualStrings("Fork  Select a prompt to fork before", two_row_header.text);
     const two_row_item = try testRow(projection, 1, 80, 2);
     defer alloc.free(two_row_item.text);
     try std.testing.expectEqualStrings("  3  Update readme", two_row_item.text);
@@ -707,7 +703,7 @@ test "fork menu skips blank lines and labels empty prompts" {
     defer grid.deinit();
     try std.testing.expectEqual(@as(u16, 8), menuRowCount(projection, 40, max_inline_rows));
     const expected = [_][]const u8{
-        "Fork 2  Select a prompt to fork before",
+        "Fork  Select a prompt to fork before",
         "",
         "  1  Line one",
         "     Line four after blanks",
@@ -892,12 +888,14 @@ test "fork menu aligns two-digit numbers and handles wide, combining, and escape
     try std.testing.expectEqual(@as(u16, 0), menuRowCount(projection, 0, max_inline_rows));
 }
 
-test "fork menu narrow hint keeps fork at 32 columns and reaches compact fork variant" {
+test "fork menu uses a shorter hint when the full hint stops fitting" {
     const alloc = std.testing.allocator;
     const cases = [_]struct { width: u16, expected: []const u8 }{
-        .{ .width = 80, .expected = "↑↓ navigate     enter fork     esc close" },
-        .{ .width = 34, .expected = "↑↓ navigate  enter fork  esc close" },
-        .{ .width = 32, .expected = "↑↓ move  enter fork  esc" },
+        .{ .width = 80, .expected = "↑↓ move   enter fork   esc close" },
+        .{ .width = 32, .expected = "↑↓ move   enter fork   esc close" },
+        .{ .width = 31, .expected = "↑↓ move  enter fork  esc close" },
+        .{ .width = 30, .expected = "↑↓ move  enter fork  esc close" },
+        .{ .width = 29, .expected = "↑↓ move  enter fork  esc" },
         .{ .width = 21, .expected = "enter fork  esc close" },
         .{ .width = 9, .expected = "enter esc" },
     };

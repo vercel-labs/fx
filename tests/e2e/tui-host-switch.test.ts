@@ -25,7 +25,7 @@ import {
   shellQuote,
 } from "./tmux-helpers";
 import { readTapeFrames, stdoutFrames } from "./render-lab/tape";
-import { catalogMenuItemCount } from "./tui-render-assertions";
+import { catalogMenuItemCount, menuShown, helpMenuShown } from "./tui-render-assertions";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { waitForCondition } from "./fixtures/shared-helpers";
 import { startFakeHerdr } from "./fake-herdr";
@@ -1504,7 +1504,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await session.waitForText("esc back", 10_000);
         await session.sendKeys("BSpace");
         await session.sendKeys("Down");
-        await session.waitForText("enter switch     delete close     esc back", 10_000);
+        await session.waitForText("enter switch   delete close   esc back", 10_000);
         await session.sendKeys("BSpace");
         await session.waitForText("press delete again to close this subagent", 10_000);
         await session.sendKeys("Up");
@@ -1835,7 +1835,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           await session.sendKeys("Down");
           await session.waitForText("esc back", 10_000);
           await session.sendKeys("Down");
-          await session.waitForText("enter switch     delete close     esc back", 10_000);
+          await session.waitForText("enter switch   delete close   esc back", 10_000);
           await session.sendKeys("DC");
           await session.waitForText("press delete again to close this subagent", 10_000);
           await session.sendKeys("DC");
@@ -4267,7 +4267,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         // From the idle composer it opens the list on main's row.
         await session.sendKeys("Down");
         const list = await session.waitForText(LIST_HINT, 10_000);
-        expect(list).toContain("Agents 2");
+        expect(menuShown(list, "Agents", 2)).toBe(true);
         expectRowOrder(list, mainRow(), subagentRow("reviewer"));
 
         // Down again shows the subagent above the list at once, and the list
@@ -4359,13 +4359,13 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await session.sendKeys("C-x");
         // The draft is set aside, so the composer is the search box.
         const opened = await session.waitForPane((pane) => pane.includes(LIST_HINT) && !composerContains(pane, "EDGE_KEEP_ME"), 10_000);
-        expect(opened).toContain("Agents 2");
+        expect(menuShown(opened, "Agents", 2)).toBe(true);
 
         // Case aside, only reviewer's name has it, so main's row goes, and
         // the highlight moves to reviewer, which shows at once as a move
         // would show it.
         await session.sendLiteral("VIEW");
-        const found = await session.waitForPane((pane) => pane.includes("Agents 1") && composerContains(pane, "VIEW") && pane.includes("\u2503 EDGE_TASK"), 10_000);
+        const found = await session.waitForPane((pane) => menuShown(pane, "Agents", 1) && composerContains(pane, "VIEW") && pane.includes("\u2503 EDGE_TASK"), 10_000);
         expect(found).toMatch(subagentRow("reviewer"));
         expect(found).toContain("esc clear");
         expect(found).not.toContain("delete close");
@@ -4374,7 +4374,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         // Nothing matches: the list stays open, with no rows, and the agent
         // shown stays.
         await session.sendLiteral("q");
-        const none = await session.waitForPane((pane) => pane.includes("Agents 0") && composerContains(pane, "VIEWq"), 10_000);
+        const none = await session.waitForPane((pane) => menuShown(pane, "Agents", 0) && composerContains(pane, "VIEWq"), 10_000);
         expect(none).not.toMatch(subagentRow("reviewer"));
         expect(none).toContain("\u2503 EDGE_TASK");
 
@@ -4384,16 +4384,16 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         // reviewer.
         await session.sendKeys("Up");
         await session.sendKeys("BSpace");
-        await session.waitForPane((pane) => pane.includes("Agents 1") && !composerContains(pane, "VIEWq"), 10_000);
+        await session.waitForPane((pane) => menuShown(pane, "Agents", 1) && !composerContains(pane, "VIEWq"), 10_000);
         await session.sendKeys("Escape");
-        const cleared = await session.waitForPane((pane) => pane.includes("Agents 2") && pane.includes("esc back"), 10_000);
+        const cleared = await session.waitForPane((pane) => menuShown(pane, "Agents", 2) && pane.includes("esc back"), 10_000);
         expect(composerContains(cleared, "VIEW")).toBe(false);
         await waitForSelectedRow(session, "reviewer");
 
         // Ctrl+X, with a search typed, goes back to main, the agent the list
         // opened on, with its draft.
         await session.sendLiteral("rev");
-        await session.waitForPane((pane) => pane.includes("Agents 1") && composerContains(pane, "rev"), 10_000);
+        await session.waitForPane((pane) => menuShown(pane, "Agents", 1) && composerContains(pane, "rev"), 10_000);
         await session.sendKeys("C-x");
         const back = await session.waitForPane((pane) => !pane.includes(LIST_HINT) && pane.includes("main \u00b7 ctrl+x"), 10_000);
         expect(back).toContain("EDGE_MAIN_FINAL");
@@ -4403,7 +4403,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await session.sendKeys("C-x");
         await session.waitForText(LIST_HINT, 10_000);
         await session.sendLiteral("rev");
-        await session.waitForPane((pane) => pane.includes("Agents 1") && composerContains(pane, "rev"), 10_000);
+        await session.waitForPane((pane) => menuShown(pane, "Agents", 1) && composerContains(pane, "rev"), 10_000);
         await session.sendKeys("Enter");
         const child = await session.waitForPane((pane) => pane.includes("reviewer \u00b7 done \u2193"), 10_000);
         expect(composerContains(child, "rev")).toBe(false);
@@ -4526,10 +4526,10 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         // The model follows the state; the main profile goes unnamed.
         const list = await session.waitForPane((pane) => /^ {2}\u2514 reviewer {2,}Review the parser {2,}working(?: \d+(?:h\d+m\d+s|m\d+s|s))? {2,}\S+\s*$/m.test(pane), 15_000);
         expect(list).toMatch(/^ {2}main {2,}Plan the parser work {2,}idle {2,}\S+\s*$/m);
-        expect(list).toContain("Agents 2");
+        expect(menuShown(list, "Agents", 2)).toBe(true);
         // Main's row stays first and selected, above a working child.
         expectRowOrder(list, mainRow(), subagentRow("reviewer"));
-        expect(list).toContain("\u2191\u2193 preview     enter switch     esc back");
+        expect(list).toContain("\u2191\u2193 preview   enter switch   esc back");
         expect(list).not.toContain("delete close");
         await session.sendKeys("Escape");
         reviewer.release();
@@ -5000,14 +5000,14 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         const untitled = await session.waitForPane((pane) => pane.includes(LIST_HINT) && /^ {2}\u2514 auditor {2,}\S/m.test(pane), 15_000);
         expect(untitled).toMatch(/^ {2}\u2514 auditor {2,}You audit the zebra crossing logic\. {2,}working/m);
         expect(untitled).not.toContain("new session");
-        expect(untitled).toContain("Agents 2");
+        expect(menuShown(untitled, "Agents", 2)).toBe(true);
 
         // A word only that text holds finds the row, in any case.
         await session.sendLiteral("ZEBRA");
-        const found = await session.waitForPane((pane) => composerContains(pane, "ZEBRA") && pane.includes("Agents 1"), 10_000);
+        const found = await session.waitForPane((pane) => composerContains(pane, "ZEBRA") && menuShown(pane, "Agents", 1), 10_000);
         expect(found).toMatch(/^ {2}\u2514 auditor {2,}You audit the zebra crossing logic\./m);
         await session.sendKeys("Escape");
-        await session.waitForPane((pane) => pane.includes("Agents 2") && !composerContains(pane, "ZEBRA"), 10_000);
+        await session.waitForPane((pane) => menuShown(pane, "Agents", 2) && !composerContains(pane, "ZEBRA"), 10_000);
 
         // Once the title model answers, the row shows the title, as any
         // titled row does, and the search still finds it by what it is for.
@@ -5015,10 +5015,10 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         const titled = await session.waitForPane((pane) => /^ {2}\u2514 auditor {2,}Review the parser {2,}working/m.test(pane), 15_000);
         expect(titled).not.toContain("You audit the zebra");
         await session.sendLiteral("zebra");
-        const matched = await session.waitForPane((pane) => composerContains(pane, "zebra") && pane.includes("Agents 1"), 10_000);
+        const matched = await session.waitForPane((pane) => composerContains(pane, "zebra") && menuShown(pane, "Agents", 1), 10_000);
         expect(matched).toMatch(/^ {2}\u2514 auditor {2,}Review the parser {2,}working/m);
         await session.sendKeys("Escape");
-        await session.waitForPane((pane) => pane.includes("Agents 2") && !composerContains(pane, "zebra"), 10_000);
+        await session.waitForPane((pane) => menuShown(pane, "Agents", 2) && !composerContains(pane, "zebra"), 10_000);
         await session.sendKeys("Escape");
         await session.waitForPane((pane) => !pane.includes(LIST_HINT), 5_000);
         auditor.release();
@@ -5080,10 +5080,10 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         expect(list).not.toContain("new session");
 
         await resumed.sendLiteral("zebra");
-        const found = await resumed.waitForPane((pane) => composerContains(pane, "zebra") && pane.includes("Agents 1"), 10_000);
+        const found = await resumed.waitForPane((pane) => composerContains(pane, "zebra") && menuShown(pane, "Agents", 1), 10_000);
         expect(found).toMatch(/^ {2}\u2514 auditor {2,}You audit the zebra crossing logic\./m);
         await resumed.sendKeys("Escape");
-        await resumed.waitForPane((pane) => pane.includes("Agents 2") && !composerContains(pane, "zebra"), 10_000);
+        await resumed.waitForPane((pane) => menuShown(pane, "Agents", 2) && !composerContains(pane, "zebra"), 10_000);
         await resumed.sendKeys("Escape");
         await resumed.waitForPane((pane) => !pane.includes(LIST_HINT), 5_000);
       });
@@ -5136,10 +5136,10 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
 
           // A word only that text holds finds it, listed on its own.
           await session.sendLiteral("zebra");
-          const found = await session.waitForPane((pane) => composerContains(pane, "zebra") && pane.includes("Agents 1"), 10_000);
+          const found = await session.waitForPane((pane) => composerContains(pane, "zebra") && menuShown(pane, "Agents", 1), 10_000);
           expect(found).toMatch(/^ {2}\u2514 helper {2,}You check the zebra crossing logic\./m);
           await session.sendKeys("Escape");
-          await session.waitForPane((pane) => pane.includes("Agents 3") && !composerContains(pane, "zebra"), 10_000);
+          await session.waitForPane((pane) => menuShown(pane, "Agents", 3) && !composerContains(pane, "zebra"), 10_000);
           await session.sendKeys("Escape");
           await session.waitForPane((pane) => !pane.includes(LIST_HINT), 5_000);
           helper.release();
@@ -5262,7 +5262,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           await waitForSelectedRow(session, "reviewer");
           await session.sendKeys("Down");
           const moved = await waitForSelectedRow(session, "tester");
-          expect(moved).toContain("enter switch     delete close     esc back");
+          expect(moved).toContain("enter switch   delete close   esc back");
           // Each move shows the agent it lands on: tester is on screen now.
           const onTester = await session.waitForPane((pane) => pane.includes("\u2503 ORDER_TEST_TASK") && pane.includes(LIST_HINT), 10_000);
           expect(onTester).not.toContain("ORDER_MAIN_IDLE");
@@ -5449,7 +5449,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         // shows whether Delete armed anything.
         await session.sendKeys("BSpace");
         await session.sendKeys("Down");
-        const working = await session.waitForText("enter switch     delete close     esc back", 10_000);
+        const working = await session.waitForText("enter switch   delete close   esc back", 10_000);
         // Behind the list is main's conversation, whose row names the
         // reviewer it started, or the highlighted reviewer's, which starts
         // with that message; which one shows first depends on timing.
@@ -5577,7 +5577,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
     await session.sendKeys("C-x");
     await session.waitForText(LIST_HINT, 10_000);
     await session.sendLiteral("wor");
-    const found = await session.waitForPane((pane) => pane.includes("Agents 1") && composerContains(pane, "wor")
+    const found = await session.waitForPane((pane) => menuShown(pane, "Agents", 1) && composerContains(pane, "wor")
       && subagentRow("worker", "working").test(pane), 10_000);
     expect(found).toContain("esc clear");
     expect(found).not.toContain("delete close");
@@ -5597,7 +5597,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           eventCount(trace(), "agents_menu_close_ignored") >= 4 || trace().includes("agents_menu_close_armed"));
         const after = await paneAtRest(session);
         expect(composerContains(after, "wor")).toBe(false);
-        expect(after).toContain("Agents 3");
+        expect(menuShown(after, "Agents", 3)).toBe(true);
         expectRowOrder(after, mainRow(), subagentRow("worker", "working"), subagentRow("scribe", "idle"));
         // Nothing is armed: the hint offers the close again, not its warning.
         expect(after).not.toContain("press delete again");
@@ -5688,7 +5688,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           eventCount(trace(), "agents_menu_close_ignored") >= 4 || trace().includes("agents_menu_close_armed"));
         const after = await paneAtRest(session);
         expect(composerContains(after, "wor")).toBe(false);
-        expect(after).toContain("Agents 3");
+        expect(menuShown(after, "Agents", 3)).toBe(true);
         expectRowOrder(after, mainRow(), subagentRow("worker", "working"), subagentRow("scribe", "idle"));
         expect(after).not.toContain("press delete again");
         expect(after).toContain("delete close");
@@ -5747,9 +5747,9 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           // auditor is for, and only that text holds "zebra".
           const untitled = await session.waitForPane((pane) => pane.includes(LIST_HINT)
             && /^ {2}\u2514 auditor {2,}You audit the zebra crossing logic\. {2,}working/m.test(pane), 15_000);
-          expect(untitled).toContain("Agents 2");
+          expect(menuShown(untitled, "Agents", 2)).toBe(true);
           await session.sendLiteral("zebra");
-          const found = await session.waitForPane((pane) => composerContains(pane, "zebra") && pane.includes("Agents 1"), 10_000);
+          const found = await session.waitForPane((pane) => composerContains(pane, "zebra") && menuShown(pane, "Agents", 1), 10_000);
           expect(found).toMatch(/^ {2}\u2514 auditor {2,}You audit the zebra crossing logic\./m);
 
           // Five presses empty the search and four more follow, as a held key
@@ -5759,7 +5759,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
             eventCount(trace(), "agents_menu_close_ignored") >= 4 || trace().includes("agents_menu_close_armed"));
           const after = await paneAtRest(session);
           expect(composerContains(after, "zebra")).toBe(false);
-          expect(after).toContain("Agents 2");
+          expect(menuShown(after, "Agents", 2)).toBe(true);
           expectRowOrder(after, mainRow(), subagentRow("auditor", "working"));
           await waitForSelectedRow(session, "auditor");
           // Nothing is armed: the hint offers the close again, not its warning.
@@ -5868,12 +5868,12 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await waitForSelectedRow(session, "tester");
         await session.sendKeys("Down");
         await waitForSelectedRow(session, "reviewer");
-        await session.waitForPane((pane) => pane.includes("\u2503 MIDDLE_REVIEW") && pane.includes("enter switch     delete close     esc back"), 10_000);
+        await session.waitForPane((pane) => pane.includes("\u2503 MIDDLE_REVIEW") && pane.includes("enter switch   delete close   esc back"), 10_000);
         await session.sendKeys("BSpace");
         await session.waitForText("press delete again to close this subagent", 10_000);
         // Any other key keeps it, and its warning goes at once.
         await session.sendKeys("Tab");
-        await session.waitForText("enter switch     delete close     esc back", 10_000);
+        await session.waitForText("enter switch   delete close   esc back", 10_000);
         // Kitty-encoded Backspace also preserves the two-press confirmation.
         await session.sendLiteral("\x1b[127u");
         await session.waitForText("press delete again to close this subagent", 10_000);
@@ -5889,7 +5889,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await session.waitForText("press delete again to close this subagent", 10_000);
         await session.sendKeys("BSpace");
         const closed = await session.waitForPane((pane) => !subagentRow("tester").test(pane) && pane.includes("esc back"), 15_000);
-        expect(closed).toContain("\u2191\u2193 preview     enter switch     esc back");
+        expect(closed).toContain("\u2191\u2193 preview   enter switch   esc back");
         await waitForSelectedRow(session, "main");
         expect(closed).not.toContain("delete close");
         expect(await session.captureFullScrollback()).not.toContain("for good");
@@ -6065,7 +6065,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
             await session.sendLiteral("HELP_CLOSE_CHILD_DRAFT");
             await session.waitForPane((pane) => composerContains(pane, "HELP_CLOSE_CHILD_DRAFT"), 10_000);
             await session.sendKeys("F8");
-            await session.waitForPane((pane) => /Commands \d+/.test(pane) && !composerContains(pane, "HELP_CLOSE_CHILD_DRAFT"), 10_000);
+            await session.waitForPane((pane) => helpMenuShown(pane) && !composerContains(pane, "HELP_CLOSE_CHILD_DRAFT"), 10_000);
             await session.sendLiteral("mo");
             await session.waitForPane((pane) => /^┃ mo *$/m.test(pane), 10_000);
             // No key: main's close puts main back on screen, with its own
@@ -6075,7 +6075,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
               (pane) => pane.includes("HELP_CLOSE_MAIN_DONE") && composerContains(pane, "HELP_CLOSE_MAIN_DRAFT"),
               30_000,
             );
-            expect(back).not.toMatch(/Commands \d+/);
+            expect(helpMenuShown(back)).toBe(false);
             expect(back).not.toContain("HELP_CLOSE_CHILD_DRAFT");
           },
           (home) => {
@@ -6493,7 +6493,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         const openedOrder = await rowNames(session);
         expect(openedOrder.slice(0, 2)).toEqual(["main", "cut"]);
         await session.sendLiteral("bro");
-        const found = await session.waitForPane((pane) => composerContains(pane, "bro") && pane.includes("Agents 1")
+        const found = await session.waitForPane((pane) => composerContains(pane, "bro") && menuShown(pane, "Agents", 1)
           && subagentRow("broken", "failed").test(pane), 10_000);
         expect(found).not.toContain("delete close");
         // Three presses empty the search and four more follow, as a held key
@@ -6503,7 +6503,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           eventCount(trace(), "agents_menu_close_ignored") >= 4 || trace().includes("agents_menu_close_armed"));
         const failed = await paneAtRest(session);
         expect(composerContains(failed, "bro")).toBe(false);
-        expect(failed).toContain("Agents 4");
+        expect(menuShown(failed, "Agents", 4)).toBe(true);
         for (const [name, state] of [["cut", "working"], ["broken", "failed"], ["fine", "idle"]] as const) expect(failed).toMatch(subagentRow(name, state));
         expect(await rowNames(session)).toEqual(openedOrder);
         expect(failed).not.toContain("press delete again");
@@ -6521,7 +6521,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           && subagentRow("broken", "failed").test(pane) && subagentRow("fine", "idle").test(pane), 10_000);
         const stoppedOrder = await rowNames(session);
         await session.sendLiteral("cut");
-        const stopped = await session.waitForPane((pane) => composerContains(pane, "cut") && pane.includes("Agents 1")
+        const stopped = await session.waitForPane((pane) => composerContains(pane, "cut") && menuShown(pane, "Agents", 1)
           && subagentRow("cut", "stopped").test(pane), 10_000);
         expect(stopped).not.toContain("delete close");
         await session.sendKeys(held_key("BSpace", 7));
@@ -6529,7 +6529,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           eventCount(trace(), "agents_menu_close_ignored") >= 8 || trace().includes("agents_menu_close_armed"));
         const after = await paneAtRest(session);
         expect(composerContains(after, "cut")).toBe(false);
-        expect(after).toContain("Agents 4");
+        expect(menuShown(after, "Agents", 4)).toBe(true);
         for (const [name, state] of [["broken", "failed"], ["fine", "idle"], ["cut", "stopped"]] as const) expect(after).toMatch(subagentRow(name, state));
         expect(await rowNames(session)).toEqual(stoppedOrder);
         expect(after).not.toContain("press delete again");
@@ -7379,7 +7379,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
             (pane) => pane.includes("helper finished") && pane.split("MENU_MAIN_DONE").length === 3 && hasEmptyComposer(pane) && turnSettled(pane),
             30_000,
           );
-          const rows = (pane: string) => catalogMenuItemCount(pane.split("\n"), "models");
+          const rows = (pane: string) => catalogMenuItemCount(pane.split("\n"), "Models");
           await session.sendText("/model");
           await session.waitForPane((pane) => rows(pane) === 3, 15_000);
           await session.sendLiteral("gpt");
@@ -8329,12 +8329,12 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
 
           // The subagent's own `/help` and Enter open its own menu; no key saves.
           await session.sendText("/help");
-          const typed = await session.waitForPane((pane) => pane.includes("Commands ") || pane.includes("Saved the API key"), 10_000);
+          const typed = await session.waitForPane((pane) => helpMenuShown(pane) || pane.includes("Saved the API key"), 10_000);
           expect(typed).not.toContain("Saved the API key");
           expect(typed).not.toContain("Paste or type a key");
           expect(readFileSync(keyPath, "utf8")).toBe(profileKey);
           await session.sendKeys("Escape");
-          await session.waitForPane((pane) => !pane.includes("Commands "), 10_000);
+          await session.waitForPane((pane) => !helpMenuShown(pane), 10_000);
 
           // Main's key line went with its field, as Esc leaves it.
           await showAgent(session, "main");
@@ -8800,7 +8800,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           await session.waitForPane((pane) => composerContains(pane, "WAIT_S2E_DRAFT"), 10_000);
           // The key bound to /help opens help and keeps the draft.
           await session.sendKeys("F8");
-          await session.waitForPane((pane) => /Commands \d+/.test(pane), 10_000);
+          await session.waitForPane((pane) => helpMenuShown(pane), 10_000);
           childWaits.release();
           const picker = await session.waitForPane(
             (pane) => pane.includes("Out of credits. What should fx do?") && pane.includes("Switch to another model"),
@@ -8809,7 +8809,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           await session.sendKeys(cardDigit(picker, "Switch to another model"));
           // The picker closes help, so its query box shows the catalog and
           // not help's list searching `/model`.
-          await session.waitForPane((pane) => pane.includes(secondModel) && /^┃ \/model *$/m.test(pane) && !/Commands \d+/.test(pane), 15_000);
+          await session.waitForPane((pane) => pane.includes(secondModel) && /^┃ \/model *$/m.test(pane) && !helpMenuShown(pane), 15_000);
           // Enter reaches the picker, not help, and the draft comes back.
           await session.sendKeys("Down");
           await session.sendKeys("Enter");
@@ -8909,7 +8909,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           await session.sendText("SWITCH_USER WAIT_S2F_TASK");
           await session.waitForText("WAIT_S2F_MAIN_DONE", 30_000);
           await session.sendText("/resume");
-          await session.waitForPane((pane) => pane.includes("Sessions"), 10_000);
+          await session.waitForPane((pane) => menuShown(pane, "Sessions"), 10_000);
           childWaits.release();
           const picker = await session.waitForPane(
             (pane) => pane.includes("Out of credits. What should fx do?") && pane.includes("Switch to another model"),
@@ -8918,7 +8918,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           // The subagent's worker opens the picker while main is on screen, so
           // the session picker it closes is main's.
           await session.sendKeys(cardDigit(picker, "Switch to another model"));
-          await session.waitForPane((pane) => pane.includes(secondModel) && /^┃ \/model *$/m.test(pane) && !pane.includes("Sessions"), 15_000);
+          await session.waitForPane((pane) => pane.includes(secondModel) && /^┃ \/model *$/m.test(pane) && !menuShown(pane, "Sessions"), 15_000);
           await session.sendKeys("Down");
           await session.sendKeys("Enter");
           await session.waitForPane((pane) => pane.includes(`payer continues with ${secondModel}`), 25_000);
@@ -8963,7 +8963,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           await session.sendLiteral("SWITCH_USER WAIT_S2G_DRAFT");
           await session.waitForPane((pane) => composerContains(pane, "WAIT_S2G_DRAFT"), 10_000);
           await session.sendKeys("F8");
-          await session.waitForPane((pane) => /Commands \d+/.test(pane), 10_000);
+          await session.waitForPane((pane) => helpMenuShown(pane), 10_000);
           childWaits.release();
           const card = await session.waitForPane(
             (pane) => pane.includes("refuser: The provider rejected this request") && pane.includes("Change model"),
@@ -8971,7 +8971,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           );
           // The card's own picker closes help, as a worker's picker does.
           await session.sendKeys(cardDigit(card, "Change model"));
-          await session.waitForPane((pane) => pane.includes(secondModel) && /^┃ \/model *$/m.test(pane) && !/Commands \d+/.test(pane), 15_000);
+          await session.waitForPane((pane) => pane.includes(secondModel) && /^┃ \/model *$/m.test(pane) && !helpMenuShown(pane), 15_000);
           await session.sendKeys("Down");
           await session.sendKeys("Enter");
           await session.waitForPane((pane) => pane.includes(`refuser continues with ${secondModel}`), 25_000);
@@ -9183,7 +9183,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           await session.waitForPane((pane) => composerContains(pane, "WAIT_S2K_DRAFT"), 10_000);
           // Ctrl+P sets the draft aside, and its catalog searches "mini".
           await session.sendKeys("C-p");
-          await session.waitForPane((pane) => pane.includes("models") && pane.includes(secondModel), 10_000);
+          await session.waitForPane((pane) => pane.includes("Models") && pane.includes(secondModel), 10_000);
           await session.sendLiteral("mini");
           await session.waitForPane((pane) => composerContains(pane, "mini"), 10_000);
           childWaits.release();
@@ -9193,7 +9193,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           );
           await session.sendKeys(cardDigit(picker, "Switch to another model"));
           // The Ctrl+P catalog gives way to the subagent's own picker.
-          await session.waitForPane((pane) => pane.includes(secondModel) && /^┃ \/model *$/m.test(pane) && !pane.includes("models "), 15_000);
+          await session.waitForPane((pane) => pane.includes(secondModel) && /^┃ \/model *$/m.test(pane) && !pane.includes("Models "), 15_000);
           await session.sendKeys("Down");
           await session.sendKeys("Enter");
           await session.waitForPane((pane) => pane.includes(`payer continues with ${secondModel}`), 25_000);
@@ -10341,7 +10341,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           await session.sendText("/settings");
           const before = await session.waitForPane(
             (pane) =>
-              pane.includes("[All]") &&
+              pane.includes("[all]") &&
               pane.includes("Status line context") &&
               pane.includes("←→ change"),
             15_000,
@@ -10378,8 +10378,8 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
               pane.includes("←→ change"),
             20_000,
           );
-          expect(after).toContain("[All]");
-          expect(after).not.toContain("[Advanced]");
+          expect(after).toContain("[all]");
+          expect(after).not.toContain("[advanced]");
           expect(after).toMatch(/Status line context\s+off/);
           const settingsPath = join(context.home, ".fx", "settings.json");
           if (existsSync(settingsPath)) {

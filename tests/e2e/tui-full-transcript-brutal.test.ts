@@ -39,7 +39,7 @@ const BURST_NAVIGATION_EVENTS = 2_048;
 // Chat blocks leave a row or two between them; a scroll that outruns what a
 // frame writes leaves hundreds.
 const MAX_HISTORY_BLANK_ROWS = 12;
-const FULL_FOOTER = "esc close · pgup/pgdn scroll";
+const FULL_FOOTER = "esc close   pgup/pgdn scroll";
 const HISTORY_DONE = "CTRL_O_BRUTAL_HISTORY_DONE";
 const LIVE_START = "CTRL_O_BRUTAL_LIVE_0001";
 const LIVE_DONE = "CTRL_O_BRUTAL_LIVE_DONE";

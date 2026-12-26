@@ -34,6 +34,7 @@ import {
   tmuxAvailable,
   tmuxRawPasteFlags,
 } from "./tmux-helpers";
+import { menuShown } from "./tui-render-assertions";
 
 const TIMEOUT = 30_000;
 // `tests/fixtures/v1-sessions` "plain": the second is the newer, so it lists
@@ -110,7 +111,7 @@ async function openPicker(fixture: ReturnType<typeof setup>): Promise<TmuxSessio
     width: 100,
     height: 30,
   });
-  await active.waitForPane((pane) => pane.includes("Sessions 2") && pane.includes(NEWER) && pane.includes(OLDER), TIMEOUT);
+  await active.waitForPane((pane) => menuShown(pane, "Sessions", 2) && pane.includes(NEWER) && pane.includes(OLDER), TIMEOUT);
   return active;
 }
 
@@ -453,7 +454,7 @@ test.skipIf(!tmuxAvailable())(
       // Instance 2 shows; the first one, never polled while hidden, keeps
       // the abandoned open.
       await active.sendHexBytes(["18"]);
-      await active.waitForPane((pane) => pane.includes("Agents 2"), TIMEOUT);
+      await active.waitForPane((pane) => menuShown(pane, "Agents", 2), TIMEOUT);
       await active.sendKeys("Down");
       await active.sendKeys("Enter");
       await active.waitForPane((pane) => pane.includes("fx 2/2"), TIMEOUT);
@@ -515,7 +516,7 @@ test.skipIf(!tmuxAvailable())(
       // No Esc: the agents list opens over the picker, which closes and
       // drops the open, as two Esc presses do.
       await active.sendHexBytes(["18"]);
-      await active.waitForPane((pane) => pane.includes("Agents 2") && !stripAnsi(pane).includes("enter resume"), TIMEOUT);
+      await active.waitForPane((pane) => menuShown(pane, "Agents", 2) && !stripAnsi(pane).includes("enter resume"), TIMEOUT);
       await waitForTrace(fixture.tracePath, "event=picker_open_cancelled reason=picker_closed stage=finalize");
       await active.sendKeys("Down");
       await active.sendKeys("Enter");
@@ -900,7 +901,7 @@ test.skipIf(!tmuxAvailable())(
       active = await openPickerOnAllFolders(fixture);
       await active.sendKeys("Enter");
       const asked = await active.waitForPane((pane) => stripAnsi(pane).includes(folderQuestion(fixture.first)), TIMEOUT);
-      expect(stripAnsi(asked)).toContain("enter restart there     n open here     esc back");
+      expect(stripAnsi(asked)).toContain("enter restart there   n open here   esc back");
       // Nothing moved the session while the person chooses.
       expect(await sessionFolders(fixture)).toEqual([[fixture.id, fixture.first]]);
 
@@ -1254,10 +1255,10 @@ test.skipIf(!tmuxAvailable())(
       await active.sendKeys("Tab");
       await active.waitForPane((pane) => {
         const text = stripAnsi(pane);
-        return !text.includes(folderQuestion(fixture.first)) && text.includes("[Current workspace]");
+        return !text.includes(folderQuestion(fixture.first)) && text.includes("[current workspace]");
       }, TIMEOUT);
       await active.sendKeys("Tab");
-      await active.waitForPane((pane) => stripAnsi(pane).includes("[All workspaces]") && stripAnsi(pane).includes("FOLDER_START"), TIMEOUT);
+      await active.waitForPane((pane) => stripAnsi(pane).includes("[all workspaces]") && stripAnsi(pane).includes("FOLDER_START"), TIMEOUT);
 
       await active.sendKeys("Enter");
       await active.waitForPane((pane) => stripAnsi(pane).includes(folderQuestion(fixture.first)), TIMEOUT);
@@ -1357,7 +1358,7 @@ test.skipIf(!tmuxAvailable())(
       const newer = await saveSessionIn(fixture, fixture.other, "OTHER_START");
       active = await launchResumeInOther(fixture);
       const asked = await active.waitForPane((pane) => stripAnsi(pane).includes(folderQuestion(fixture.first)), TIMEOUT);
-      expect(stripAnsi(asked)).toContain("enter restart there     n open here     esc back");
+      expect(stripAnsi(asked)).toContain("enter restart there   n open here   esc back");
       expect(stripAnsi(asked)).toContain("OTHER_START");
       // Nothing moved the session while the person chooses.
       expect(folderOf(await sessionFolders(fixture), fixture.id)).toBe(fixture.first);
@@ -2443,7 +2444,7 @@ test.skipIf(!tmuxAvailable())(
       await session.sendText("/resume");
       await session.waitForPane((pane) => {
         const text = stripAnsi(pane);
-        return text.includes("Sessions 1") && text.includes("enter resume");
+        return menuShown(text, "Sessions", 1) && text.includes("enter resume");
       }, LARGE_OPEN_TIMEOUT_MS);
       await session.sendKeys("Enter");
 

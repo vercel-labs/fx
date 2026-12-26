@@ -92,6 +92,7 @@ import { collectFiles, ipv6LoopbackAvailable, waitForFileState, waitForPath } fr
 import { CYBER_POLICY_REFUSAL } from "./fixtures/provider-refusals";
 import { bunSpawnFx, bunSpawnFxSync, spawnFx } from "./fx-spawn";
 import { withoutCallDetails } from "./ask-tool-calls";
+import { menuShown } from "./tui-render-assertions";
 
 // fx's line after a repository's rules (`src/builtins/context.zig` `repository_rules_note`).
 const REPOSITORY_RULES_NOTE =
@@ -3063,7 +3064,7 @@ describe("gateway stream lifecycle", () => {
         expect(full).not.toContain("[context]");
         const fullGrid = await tui.capturePaneGrid();
         const fullNavigationRow = fullGrid.findIndex((row) =>
-          row.includes("esc close · pgup/pgdn scroll")
+          row.includes("esc close   pgup/pgdn scroll")
         );
         expect(fullNavigationRow).toBeGreaterThan(0);
         expect(fullGrid[fullNavigationRow - 1]!.trim()).toBe("");
@@ -13745,7 +13746,7 @@ async function showAgent(session: TmuxSession, agent: string) {
   await selectAgent(session, agent);
   await session.sendKeys("Enter");
   // The list's header is gone once Enter kept the highlighted agent.
-  await session.waitForPane((pane) => !pane.includes("Agents 1"), 10_000);
+  await session.waitForPane((pane) => !menuShown(pane, "Agents"), 10_000);
 }
 
 // Opens the agent list and highlights `agent`'s row: the list's search box
@@ -13755,7 +13756,7 @@ async function selectAgent(session: TmuxSession, agent: string) {
   await session.sendKeys("C-x");
   await session.waitForText(LIST_HINT, 10_000);
   await session.sendLiteral(agent);
-  await session.waitForPane((pane) => pane.includes("Agents 1"), 15_000);
+  await session.waitForPane((pane) => menuShown(pane, "Agents", 1), 15_000);
 }
 
 // Main's row for its message to subagent `name` once the message is sent:

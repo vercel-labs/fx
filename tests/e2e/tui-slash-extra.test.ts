@@ -847,7 +847,7 @@ describe.skipIf(!tmuxAvailable())("tui: trace surface events", () => {
 
   // The full transcript and the approval screen own the alternate screen, so their frames commit on paths of
   // their own, not the inline footer's.
-  const FULL_TRANSCRIPT_FOOTER = "esc close · pgup/pgdn scroll";
+  const FULL_TRANSCRIPT_FOOTER = "esc close   pgup/pgdn scroll";
 
   function surfaceEvents(report: Awaited<ReturnType<typeof runTrace>>): string[] {
     return report.all("renderer_event").filter((event) => event.kind === "surface").map((event) => String(event.detail));
@@ -2355,7 +2355,7 @@ describe.skipIf(SKIP)("tui: extra slash commands", () => {
     async () => {
       session = await launchAndWait();
       await session.sendText("/skills");
-      const pane = await session.waitForText(/^skills   < All >/m, 5_000);
+      const pane = await session.waitForText(/^Skills +\[all\]/m, 5_000);
       expect(pane).not.toContain("Visible skills (");
     },
     TIMEOUT,

@@ -34,7 +34,7 @@ type Item = { k: number; t: "prompt" | "fail" | "text" | "rec" | "tool"; a: numb
 type Session = Awaited<ReturnType<typeof TmuxSession.create>>;
 
 const TIMEOUT = 30_000;
-const HINT = "esc close · pgup/pgdn scroll";
+const HINT = "esc close   pgup/pgdn scroll";
 const PROMPT = "DRIVE_FULL_DETAIL_PROMPT";
 const TEXT = ["", "DRIVE_STEP_ONE_TEXT", "DRIVE_STEP_TWO_TEXT"];
 const MODEL = FAKE_GATEWAY_MODEL.slice(FAKE_GATEWAY_MODEL.lastIndexOf("/") + 1);

@@ -321,7 +321,6 @@ pub fn Runtime(comptime App: type) type {
         const full_transcript_rt = input_full_transcript_runtime.Runtime(App);
         const composer_menus = composer_menu.Menus(App);
 
-        const ctrl_c_exit_window_ms = gesture_state.ctrl_c_exit_window_ms;
         const ResolvedEscapeRoute = union(enum) {
             done,
             remapped_byte: u8,
@@ -8853,15 +8852,15 @@ test "app_input_runtime double Escape interrupts an active operation with arm, e
     try Runtime(RoutingFakeApp).expireTerminalInputGestures(
         &app,
         (&app).agent(),
-        101 + gesture_state.escape_interrupt_window_ms,
+        101 + gesture_state.confirmation_window_ms,
     );
     try std.testing.expect(!app.input_runtime.gestures.escapeInterruptArmed());
-    try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), true, 102 + gesture_state.escape_interrupt_window_ms);
+    try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), true, 102 + gesture_state.confirmation_window_ms);
     try std.testing.expect(app.input_runtime.gestures.escapeInterruptArmed());
     try std.testing.expect(!app.agent().worker.cancel_requested);
 
     // Non-escape input disarms the pending interrupt.
-    try Runtime(RoutingFakeApp).handleByte(&app, 'x', RoutingFakeApp.input_byte_limit, 103 + gesture_state.escape_interrupt_window_ms);
+    try Runtime(RoutingFakeApp).handleByte(&app, 'x', RoutingFakeApp.input_byte_limit, 103 + gesture_state.confirmation_window_ms);
     try std.testing.expect(!app.input_runtime.gestures.escapeInterruptArmed());
     try std.testing.expect(!app.agent().worker.cancel_requested);
 
@@ -22613,7 +22612,7 @@ test "app_input_runtime pending Ctrl-C expires from state and rendering" {
     try Runtime(RoutingFakeApp).handleByte(&app, 3, RoutingFakeApp.input_byte_limit, 100);
     armCtrlCExitForTest(
         &app.input_runtime,
-        io_mod.milliTimestamp() - Runtime(RoutingFakeApp).ctrl_c_exit_window_ms,
+        io_mod.milliTimestamp() - gesture_state.confirmation_window_ms,
     );
     app.shell.render_requests.clearReason(.footer);
 

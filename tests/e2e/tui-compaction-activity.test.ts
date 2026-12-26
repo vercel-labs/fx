@@ -332,9 +332,9 @@ async function assertCompactionQuiet(terminal: InstanceType<typeof TmuxSession>,
   expect(thinkingNotes(inline)).toBe(notes);
   expect(withoutThinkingNote(withoutCompactedLines(inline))).not.toMatch(COMPACTION_OUTPUT);
   await terminal.sendKeys("C-o");
-  await terminal.waitForText("esc close · pgup/pgdn scroll", 5000);
+  await terminal.waitForText("esc close   pgup/pgdn scroll", 5000);
   await terminal.sendKeys("End");
-  const full = await terminal.waitForPane((pane) => pane.includes("esc close · pgup/pgdn scroll"), 5000);
+  const full = await terminal.waitForPane((pane) => pane.includes("esc close   pgup/pgdn scroll"), 5000);
   writeFileSync(join(root, `${label}.full-transcript.txt`), full);
   // The full transcript shows one page, which may not reach the line.
   expect(compactedSeconds(full).length).toBeLessThanOrEqual(compacted);
@@ -493,7 +493,7 @@ async function foldedReadAfterReopen(trigger: "auto" | "overflow") {
     expect(reopenedRows).toContain("Explored 3 files");
     // Ctrl+O shows a.txt's read too, pages above its end.
     await reopened.sendKeys("C-o");
-    let page = await reopened.waitForText("esc close · pgup/pgdn scroll", 5000);
+    let page = await reopened.waitForText("esc close   pgup/pgdn scroll", 5000);
     const pages = [page];
     while (!page.includes(`┃ ${PROMPT}`) && pages.length < 40) {
       await reopened.sendKeys("PageUp");
@@ -549,7 +549,7 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
         expect(f.counts().ordinary).toBe(f.seedTurns + (trigger === "overflow" ? 1 : 0));
         if (trigger === "manual") {
           await terminal.sendKeys("C-o");
-          await terminal.waitForText("esc close · pgup/pgdn scroll", 5000);
+          await terminal.waitForText("esc close   pgup/pgdn scroll", 5000);
           expect(withoutThinkingNote(await terminal.capturePane())).not.toMatch(COMPACTION_OUTPUT);
           await terminal.sendKeys("C-o");
           await terminal.waitForText(ACTIVITY, 5000);
@@ -926,7 +926,7 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
 
         const reopened = await f.launch();
         await reopened.sendKeys("C-o");
-        await reopened.waitForText("esc close · pgup/pgdn scroll", 5000);
+        await reopened.waitForText("esc close   pgup/pgdn scroll", 5000);
         await reopened.sendKeys("End");
         const full = await reopened.waitForPane((pane) => pane.includes("Cancel this held response."), 5000);
         writeFileSync(join(f.root, "cancellation-reopened.txt"), full);
@@ -1016,9 +1016,9 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
       const authMessage = "fx needs access to Vercel AI Gateway";
       async function authNotices(label: string) {
         await terminal.sendKeys("C-o");
-        await terminal.waitForText("esc close · pgup/pgdn scroll", 5000);
+        await terminal.waitForText("esc close   pgup/pgdn scroll", 5000);
         await terminal.sendKeys("End");
-        const pane = await terminal.waitForPane((text) => text.includes("esc close · pgup/pgdn scroll") && text.includes(authMessage), 5000);
+        const pane = await terminal.waitForPane((text) => text.includes("esc close   pgup/pgdn scroll") && text.includes(authMessage), 5000);
         writeFileSync(join(f.root, `${label}.txt`), pane);
         await terminal.sendKeys("C-o");
         await terminal.waitForComposer(5000);
@@ -1502,7 +1502,7 @@ async function readAroundNotice(middle: NoticeMiddle) {
     expect(livePane).not.toContain("Pending read");
     const liveRows = noticeTurnRows(livePane.split("\n"));
     await live.sendKeys("C-o");
-    await live.waitForText("esc close · pgup/pgdn scroll", 5000);
+    await live.waitForText("esc close   pgup/pgdn scroll", 5000);
     await live.sendKeys("End");
     const fullRows = (await live.waitForPane((pane) => pane.includes(NOTICE_DONE) && pane.includes("esc close"), 5000)).split("\n");
     if (middle === "auto") {

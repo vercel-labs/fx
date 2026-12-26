@@ -1,8 +1,6 @@
 const std = @import("std");
 
-pub const ctrl_c_exit_window_ms: i64 = 3000;
-const escape_clear_window_ms: i64 = 500;
-pub const escape_interrupt_window_ms: i64 = 1000;
+pub const confirmation_window_ms: i64 = 2500;
 
 pub const State = struct {
     ctrl_c_exit_armed_ms: ?i64 = null,
@@ -64,7 +62,7 @@ pub const ResetTransition = struct {
 
 pub fn pressCtrlCExit(current: State, now_ms: i64) PressTransition {
     if (current.ctrl_c_exit_armed_ms) |armed_ms| {
-        if (now_ms - armed_ms < ctrl_c_exit_window_ms) {
+        if (now_ms - armed_ms < confirmation_window_ms) {
             return .{ .next = current, .result = .activated };
         }
     }
@@ -76,7 +74,7 @@ pub fn pressCtrlCExit(current: State, now_ms: i64) PressTransition {
 
 pub fn pressEscapeClear(current: State, now_ms: i64) PressTransition {
     if (current.escape_clear_armed_ms) |armed_ms| {
-        if (now_ms - armed_ms <= escape_clear_window_ms) {
+        if (now_ms - armed_ms < confirmation_window_ms) {
             var next = current;
             next.escape_clear_armed_ms = null;
             return .{ .next = next, .result = .activated };
@@ -90,7 +88,7 @@ pub fn pressEscapeClear(current: State, now_ms: i64) PressTransition {
 
 pub fn pressEscapeInterrupt(current: State, now_ms: i64) PressTransition {
     if (current.escape_interrupt_armed_ms) |armed_ms| {
-        if (now_ms - armed_ms <= escape_interrupt_window_ms) {
+        if (now_ms - armed_ms < confirmation_window_ms) {
             var next = current;
             next.escape_interrupt_armed_ms = null;
             return .{ .next = next, .result = .activated };
@@ -125,7 +123,7 @@ pub fn expireCtrlCExit(current: State, now_ms: i64) ClearTransition {
         .next = current,
         .cleared = false,
     };
-    if (now_ms - armed_ms < ctrl_c_exit_window_ms) {
+    if (now_ms - armed_ms < confirmation_window_ms) {
         return .{ .next = current, .cleared = false };
     }
     return disarmCtrlCExit(current);
@@ -136,7 +134,7 @@ pub fn expireEscapeClear(current: State, now_ms: i64) ClearTransition {
         .next = current,
         .cleared = false,
     };
-    if (now_ms - armed_ms <= escape_clear_window_ms) {
+    if (now_ms - armed_ms < confirmation_window_ms) {
         return .{ .next = current, .cleared = false };
     }
     return disarmEscapeClear(current);
@@ -147,7 +145,7 @@ pub fn expireEscapeInterrupt(current: State, now_ms: i64) ClearTransition {
         .next = current,
         .cleared = false,
     };
-    if (now_ms - armed_ms <= escape_interrupt_window_ms) {
+    if (now_ms - armed_ms < confirmation_window_ms) {
         return .{ .next = current, .cleared = false };
     }
     return disarmEscapeInterrupt(current);
@@ -167,48 +165,48 @@ test "Ctrl-C exit activates only strictly inside its window" {
     try std.testing.expectEqual(PressResult.armed, armed.result);
     try std.testing.expectEqual(@as(?i64, 100), armed.next.ctrlCExitArmedAt());
 
-    const activated = pressCtrlCExit(armed.next, 100 + ctrl_c_exit_window_ms - 1);
+    const activated = pressCtrlCExit(armed.next, 100 + confirmation_window_ms - 1);
     try std.testing.expectEqual(PressResult.activated, activated.result);
     try std.testing.expectEqual(armed.next, activated.next);
 
-    const rearmed = pressCtrlCExit(armed.next, 100 + ctrl_c_exit_window_ms);
+    const rearmed = pressCtrlCExit(armed.next, 100 + confirmation_window_ms);
     try std.testing.expectEqual(PressResult.armed, rearmed.result);
     try std.testing.expectEqual(
-        @as(?i64, 100 + ctrl_c_exit_window_ms),
+        @as(?i64, 100 + confirmation_window_ms),
         rearmed.next.ctrlCExitArmedAt(),
     );
 }
 
-test "Escape clear activates through its inclusive window" {
+test "Escape clear activates only strictly inside its window" {
     const armed = pressEscapeClear(.{}, 200);
     try std.testing.expectEqual(PressResult.armed, armed.result);
     try std.testing.expectEqual(@as(?i64, 200), armed.next.escapeClearArmedAt());
 
-    const activated = pressEscapeClear(armed.next, 200 + escape_clear_window_ms);
+    const activated = pressEscapeClear(armed.next, 200 + confirmation_window_ms - 1);
     try std.testing.expectEqual(PressResult.activated, activated.result);
     try std.testing.expect(!activated.next.escapeClearArmed());
 
-    const rearmed = pressEscapeClear(armed.next, 201 + escape_clear_window_ms);
+    const rearmed = pressEscapeClear(armed.next, 200 + confirmation_window_ms);
     try std.testing.expectEqual(PressResult.armed, rearmed.result);
     try std.testing.expectEqual(
-        @as(?i64, 201 + escape_clear_window_ms),
+        @as(?i64, 200 + confirmation_window_ms),
         rearmed.next.escapeClearArmedAt(),
     );
 }
 
-test "Escape interrupt activates through its inclusive window" {
+test "Escape interrupt activates only strictly inside its window" {
     const armed = pressEscapeInterrupt(.{}, 200);
     try std.testing.expectEqual(PressResult.armed, armed.result);
     try std.testing.expectEqual(@as(?i64, 200), armed.next.escapeInterruptArmedAt());
 
-    const activated = pressEscapeInterrupt(armed.next, 200 + escape_interrupt_window_ms);
+    const activated = pressEscapeInterrupt(armed.next, 200 + confirmation_window_ms - 1);
     try std.testing.expectEqual(PressResult.activated, activated.result);
     try std.testing.expect(!activated.next.escapeInterruptArmed());
 
-    const rearmed = pressEscapeInterrupt(armed.next, 201 + escape_interrupt_window_ms);
+    const rearmed = pressEscapeInterrupt(armed.next, 200 + confirmation_window_ms);
     try std.testing.expectEqual(PressResult.armed, rearmed.result);
     try std.testing.expectEqual(
-        @as(?i64, 201 + escape_interrupt_window_ms),
+        @as(?i64, 200 + confirmation_window_ms),
         rearmed.next.escapeInterruptArmedAt(),
     );
 }
@@ -217,31 +215,31 @@ test "gesture expiry preserves boundary behavior" {
     const ctrl_c = pressCtrlCExit(.{}, 300).next;
     try std.testing.expect(!expireCtrlCExit(
         ctrl_c,
-        300 + ctrl_c_exit_window_ms - 1,
+        300 + confirmation_window_ms - 1,
     ).cleared);
     try std.testing.expect(expireCtrlCExit(
         ctrl_c,
-        300 + ctrl_c_exit_window_ms,
+        300 + confirmation_window_ms,
     ).cleared);
 
     const escape = pressEscapeClear(.{}, 400).next;
     try std.testing.expect(!expireEscapeClear(
         escape,
-        400 + escape_clear_window_ms,
+        400 + confirmation_window_ms - 1,
     ).cleared);
     try std.testing.expect(expireEscapeClear(
         escape,
-        401 + escape_clear_window_ms,
+        400 + confirmation_window_ms,
     ).cleared);
 
     const interrupt = pressEscapeInterrupt(.{}, 500).next;
     try std.testing.expect(!expireEscapeInterrupt(
         interrupt,
-        500 + escape_interrupt_window_ms,
+        500 + confirmation_window_ms - 1,
     ).cleared);
     try std.testing.expect(expireEscapeInterrupt(
         interrupt,
-        501 + escape_interrupt_window_ms,
+        500 + confirmation_window_ms,
     ).cleared);
 }
 

@@ -484,7 +484,7 @@ test("ViewWaits: the alternate screen hides the card, and it comes back", async 
     await view.matches(/hidden: The provider rejected this request/, "ShownWhenFree: hidden's card is shown");
     // HeldUnderAltScreen: Ctrl+O draws the transcript with no card.
     await view.keys("C-o");
-    const transcript = await view.text("esc close · pgup/pgdn scroll", 30_000, "HeldUnderAltScreen: the transcript owns the alternate screen");
+    const transcript = await view.text("esc close   pgup/pgdn scroll", 30_000, "HeldUnderAltScreen: the transcript owns the alternate screen");
     rule("HeldUnderAltScreen: no card under the transcript", () => expect(transcript).not.toContain("Open hidden's screen"));
     rule("HeldUnderAltScreen: no card's stop under the transcript", () => expect(transcript).not.toContain("Stop hidden"));
     await view.keys("C-o");

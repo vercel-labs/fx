@@ -470,6 +470,7 @@ fn paintCommandApproval(
     if (screen_layout.hint_row) |row| {
         try writeCommandReviewHint(
             &out.writer,
+            alloc,
             row,
             layout.cols,
             approval.can_amend_selected_choice(),
@@ -628,44 +629,16 @@ fn commandMaxScrollRows(command: []const u8, content_width: usize, row_count: u1
     return visual_rows -| @as(usize, row_count);
 }
 
-// The wider tiers keep the wheel-scroll notice as long as it fits (it is the
-// only cue that the review scrolls); the tail tiers reuse the shared approval
-// ladder so reworded copy cannot drift.
-const command_review_amendment_hints = [_][]const u8{
-    "1–3 choose now    ↑↓ options    tab amend    wheel scroll    enter confirm    esc cancel",
-    "1–3 choose now    ↑↓ options    wheel scroll    enter confirm    esc cancel",
-    "1–3 choose    wheel scroll    enter confirm    esc cancel",
-    interaction_state.approval_hint_compact,
-    interaction_state.approval_hint_minimal,
-};
-
-const command_review_navigation_hints = [_][]const u8{
-    "1–3 choose now    ↑↓ or tab options    wheel scroll    enter confirm    esc cancel",
-    "1–3 choose now    ↑↓ options    wheel scroll    enter confirm    esc cancel",
-    "1–3 choose    wheel scroll    enter confirm    esc cancel",
-    interaction_state.approval_hint_compact,
-    interaction_state.approval_hint_minimal,
-};
-
 fn writeCommandReviewHint(
     writer: *std.Io.Writer,
+    alloc: Allocator,
     row: u16,
     width: u16,
     can_amend_selected_choice: bool,
 ) !void {
-    const variants: []const []const u8 = if (can_amend_selected_choice)
-        &command_review_amendment_hints
-    else
-        &command_review_navigation_hints;
-    const hint = display_width.widestFitting(variants, width -| 2);
-    var line_buf: [96]u8 = undefined;
-    const line = std.mem.print(&line_buf, "  {s}", .{hint}) catch hint;
-    const clipped = text_utils.prefixTerminalSafeByWidth(line, width);
-    try writer.print("\x1b[{d};1H", .{row});
-    try writer.writeAll(ui_render.dim_style);
-    try writer.writeAll(clipped);
-    try writer.writeAll(ui_render.reset_style);
-    try writer.writeAll("\x1b[K");
+    var hint = try approval_ui.composeReviewApprovalHintRow(alloc, width, can_amend_selected_choice, true);
+    defer hint.deinit(alloc);
+    try writeComposedRow(writer, row, hint.items);
 }
 
 /// Whether a yes may answer `approval` now: a committed frame showed it
@@ -2817,37 +2790,26 @@ test "file approval readiness requires a committed matching screen" {
     try std.testing.expect(!approvalAffirmativeReady(&shell, approval.projection().?, &screen_state));
 }
 
-test "command review hint keeps enter and esc guidance at narrow widths" {
+test "command review hint compresses gaps before dropping labels and keeps confirm and cancel" {
     const alloc = std.testing.allocator;
-    var wide: std.Io.Writer.Allocating = .init(alloc);
-    defer wide.deinit();
-    try writeCommandReviewHint(&wide.writer, 5, 100, true);
-    try std.testing.expect(std.mem.find(u8, wide.written(), "wheel scroll") != null);
-    try std.testing.expect(std.mem.find(u8, wide.written(), "tab amend") != null);
-    try std.testing.expect(std.mem.find(u8, wide.written(), "esc cancel") != null);
-
-    var navigation: std.Io.Writer.Allocating = .init(alloc);
-    defer navigation.deinit();
-    try writeCommandReviewHint(&navigation.writer, 5, 100, false);
-    try std.testing.expect(std.mem.find(u8, navigation.written(), "tab options") != null);
-    try std.testing.expect(std.mem.find(u8, navigation.written(), "tab amend") == null);
-
-    var narrow: std.Io.Writer.Allocating = .init(alloc);
-    defer narrow.deinit();
-    try writeCommandReviewHint(&narrow.writer, 5, 60, true);
-    try std.testing.expect(std.mem.find(u8, narrow.written(), "wheel scroll") != null);
-    try std.testing.expect(std.mem.find(u8, narrow.written(), "enter confirm") != null);
-    try std.testing.expect(std.mem.find(u8, narrow.written(), "esc cancel") != null);
-    try std.testing.expect(std.mem.find(u8, narrow.written(), "Options") == null);
-    try std.testing.expect(display_width.visibleWidthIgnoringAnsi(narrow.written()) <= 60);
-
-    var minimal: std.Io.Writer.Allocating = .init(alloc);
-    defer minimal.deinit();
-    try writeCommandReviewHint(&minimal.writer, 5, 40, true);
-    try std.testing.expect(std.mem.find(u8, minimal.written(), "enter confirm") != null);
-    try std.testing.expect(std.mem.find(u8, minimal.written(), "esc cancel") != null);
-    try std.testing.expect(std.mem.find(u8, minimal.written(), "wheel scroll") == null);
-    try std.testing.expect(display_width.visibleWidthIgnoringAnsi(minimal.written()) <= 40);
+    for ([_]struct { width: u16, amend: bool, expected: []const u8 }{
+        .{ .width = 100, .amend = true, .expected = "1–3 choose now   ↑↓ options   tab amend   wheel scroll   enter confirm   esc cancel" },
+        .{ .width = 82, .amend = true, .expected = "1–3 choose now  ↑↓ options  tab amend  wheel scroll  enter confirm  esc cancel" },
+        .{ .width = 100, .amend = false, .expected = "1–3 choose now   ↑↓ or tab options   wheel scroll   enter confirm   esc cancel" },
+        .{ .width = 60, .amend = true, .expected = "1–3 choose  wheel scroll  enter confirm  esc cancel" },
+        .{ .width = 40, .amend = true, .expected = "enter confirm  esc cancel" },
+    }) |case| {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        try writeCommandReviewHint(&out.writer, alloc, 5, case.width, case.amend);
+        var grid = try vt_emulator.Grid.init(alloc, case.width, 6);
+        defer grid.deinit();
+        try grid.feed(out.written());
+        var line: std.ArrayList(u8) = .empty;
+        defer line.deinit(alloc);
+        try grid.rowTextTrimmed(5, &line);
+        try std.testing.expectEqualStrings(case.expected, line.items);
+    }
 }
 
 /// Restores the diff styles a review-row test changes.
