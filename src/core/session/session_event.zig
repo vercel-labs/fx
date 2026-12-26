@@ -208,6 +208,51 @@ pub const ConversationToolCall = struct {
     provider_result: ?[]const u8 = null,
     final_identity: types.FinalToolIdentity = .valid,
     provenance: types.ToolExecutionProvenance = .fx_local,
+    /// In-memory only: omitted `provenance` on wire encodes `false`.
+    provenance_known: bool = true,
+
+    const Base = WithoutFields(ConversationToolCall, &.{ "provenance", "provenance_known" });
+    const WireProvenance = struct {
+        value: types.ToolExecutionProvenance = .fx_local,
+        present: bool = false,
+        pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !WireProvenance {
+            const raw = try json_decode.text_only.innerParse([]const u8, alloc, source, options);
+            return .{ .value = std.meta.stringToEnum(types.ToolExecutionProvenance, raw) orelse return error.InvalidEnumTag, .present = true };
+        }
+    };
+    const Wire = struct {
+        call_id: []const u8,
+        tool_name: []const u8,
+        arguments_json: []const u8,
+        argument_integrity: types.ToolArgumentIntegrity = .valid,
+        provisional_id: ?[]const u8 = null,
+        provider_result: ?[]const u8 = null,
+        final_identity: types.FinalToolIdentity = .valid,
+        provenance: WireProvenance = .{},
+    };
+
+    pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !ConversationToolCall {
+        comptime std.debug.assert(@typeInfo(Wire).@"struct".field_names.len == @typeInfo(Base).@"struct".field_names.len + 1);
+        const wire = try json_decode.text_only.innerParse(Wire, alloc, source, options);
+        var out: ConversationToolCall = .{ .call_id = wire.call_id, .tool_name = wire.tool_name, .arguments_json = wire.arguments_json };
+        inline for (@typeInfo(Base).@"struct".field_names) |name| @field(out, name) = @field(wire, name);
+        out.provenance = if (wire.provider_result != null) .provider_executed else wire.provenance.value;
+        out.provenance_known = wire.provider_result != null or wire.provenance.present;
+        return out;
+    }
+
+    pub fn jsonStringify(self: ConversationToolCall, writer: *std.json.Stringify) !void {
+        try writer.beginObject();
+        inline for (@typeInfo(Base).@"struct".field_names) |name| {
+            try writer.objectField(name);
+            try writer.write(@field(self, name));
+        }
+        if (self.provenance != .fx_local or self.provider_result != null or self.provenance_known) {
+            try writer.objectField("provenance");
+            try writer.write(if (self.provider_result != null) types.ToolExecutionProvenance.provider_executed else self.provenance);
+        }
+        try writer.endObject();
+    }
 };
 
 pub const ConversationToolResult = struct {
@@ -853,6 +898,7 @@ pub fn appendHistoryTurnConversationEvents(
                     .provider_result = call.provider_result,
                     .final_identity = call.final_identity,
                     .provenance = call.provenance,
+                    .provenance_known = call.provenance_known,
                 } });
             }
             try events.append(alloc, .{ .interrupted = .{
@@ -962,6 +1008,7 @@ pub fn appendExecutionConversationEvents(
                 .provider_result = call.provider_result,
                 .final_identity = call.final_identity,
                 .provenance = call.provenance,
+                .provenance_known = call.provenance_known,
             } });
         }
         for (step.tool_results) |result| {
@@ -3754,6 +3801,39 @@ test "conversation frame rejects an oversized diff content handle" {
     try std.testing.expectError(error.InvalidConversationFrame, decodeConversationFrame(alloc, frame));
 }
 
+test "conversation tool call keeps provenance and leaves omitted provenance omitted on re-encode" {
+    const alloc = std.testing.allocator;
+    const omitted = "{\"schema_version\":3,\"seq\":1,\"timestamp_ms\":1,\"event\":{\"tool_call\":{\"call_id\":\"c1\",\"tool_name\":\"ask_user_question\",\"arguments_json\":\"{}\",\"provider_result\":null}}}\n";
+    var decoded_omitted = try decodeConversationFrame(alloc, omitted);
+    defer decoded_omitted.deinit();
+    var out_omitted: std.Io.Writer.Allocating = .init(alloc);
+    defer out_omitted.deinit();
+    try std.json.Stringify.value(decoded_omitted.value.event.tool_call, .{}, &out_omitted.writer);
+    try std.testing.expect(std.mem.find(u8, out_omitted.written(), "\"provenance\"") == null);
+
+    const provider = "{\"schema_version\":3,\"seq\":1,\"timestamp_ms\":1,\"event\":{\"tool_call\":{\"call_id\":\"c2\",\"tool_name\":\"ask_user_question\",\"arguments_json\":\"{}\",\"provider_result\":null,\"provenance\":\"provider_executed\"}}}\n";
+    var decoded_provider = try decodeConversationFrame(alloc, provider);
+    defer decoded_provider.deinit();
+    try std.testing.expectEqual(types.ToolExecutionProvenance.provider_executed, decoded_provider.value.event.tool_call.provenance);
+    var out_provider: std.Io.Writer.Allocating = .init(alloc);
+    defer out_provider.deinit();
+    try std.json.Stringify.value(decoded_provider.value.event.tool_call, .{}, &out_provider.writer);
+    try std.testing.expect(std.mem.find(u8, out_provider.written(), "\"provenance\":\"provider_executed\"") != null);
+
+    const conflict = "{\"schema_version\":3,\"seq\":1,\"timestamp_ms\":1,\"event\":{\"tool_call\":{\"call_id\":\"c3\",\"tool_name\":\"ask_user_question\",\"arguments_json\":\"{}\",\"provider_result\":\"[]\",\"provenance\":\"fx_local\"}}}\n";
+    var decoded_conflict = try decodeConversationFrame(alloc, conflict);
+    defer decoded_conflict.deinit();
+    try std.testing.expectEqual(types.ToolExecutionProvenance.provider_executed, decoded_conflict.value.event.tool_call.provenance);
+
+    for ([_][]const u8{ "null", "0", "true", "\"other\"", "[102,120]" }) |bad| {
+        const frame = try alloc.print("{{\"schema_version\":3,\"seq\":1,\"timestamp_ms\":1,\"event\":{{\"tool_call\":{{\"call_id\":\"c4\",\"tool_name\":\"read_file\",\"arguments_json\":\"{{}}\",\"provenance\":{s}}}}}}}\n", .{bad});
+        defer alloc.free(frame);
+        try std.testing.expectError(error.InvalidConversationFrame, decodeConversationFrame(alloc, frame));
+    }
+    const unknown_key = "{\"schema_version\":3,\"seq\":1,\"timestamp_ms\":1,\"event\":{\"tool_call\":{\"call_id\":\"c5\",\"tool_name\":\"read_file\",\"arguments_json\":\"{}\",\"provenance_known\":true}}}\n";
+    try std.testing.expectError(error.InvalidConversationFrame, decodeConversationFrame(alloc, unknown_key));
+}
+
 test "conversation frame decoder stays bounded under fuzzed bytes" {
     try std.testing.fuzz({}, fuzzConversationFrame, .{
         .corpus = &(@import("fuzz_seed").slices(.{
@@ -3766,6 +3846,9 @@ test "conversation frame decoder stays bounded under fuzzed bytes" {
             // message, which reads itself.
             "{\"schema_version\":1,\"seq\":1,\"timestamp_ms\":0,\"event\":{\"assistant\":{\"text\":[111,107]}}}\n",
             "{\"schema_version\":1,\"seq\":1,\"timestamp_ms\":0,\"event\":{\"user\":{\"text\":[111,107]}}}\n",
+            "{\"schema_version\":3,\"seq\":1,\"timestamp_ms\":1,\"event\":{\"tool_call\":{\"call_id\":\"c1\",\"tool_name\":\"ask_user_question\",\"arguments_json\":\"{}\",\"provider_result\":null}}}\n",
+            "{\"schema_version\":3,\"seq\":1,\"timestamp_ms\":1,\"event\":{\"tool_call\":{\"call_id\":\"c2\",\"tool_name\":\"ask_user_question\",\"arguments_json\":\"{}\",\"provider_result\":null,\"provenance\":\"provider_executed\"}}}\n",
+            "{\"schema_version\":3,\"seq\":1,\"timestamp_ms\":1,\"event\":{\"tool_call\":{\"call_id\":\"c3\",\"tool_name\":\"read_file\",\"arguments_json\":\"{}\",\"provenance\":null}}}\n",
             // An edit's result with full-diff rows, so mutations reach their parsing.
             "{\"schema_version\":3,\"seq\":1,\"timestamp_ms\":1,\"event\":{\"tool_result\":{\"call_id\":\"call-edit\",\"tool_name\":\"edit_file\"," ++
                 "\"status\":\"success\",\"artifact_ref\":\"result.txt\",\"stored_bytes\":0,\"completeness\":\"complete\"," ++

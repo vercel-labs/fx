@@ -1542,9 +1542,22 @@ pub const Decoder = struct {
     ) void {
         const replay = self.alt_string_replay;
         const was_cancel_pending = self.cancel_pending;
+        const alt_chord = if (replay.introducer_untrusted) null else replay.alt_chord;
         self.reset();
+        appendAction(
+            ingress,
+            .ignore,
+            was_cancel_pending,
+            alt_chord,
+            replay.introducer_untrusted,
+        );
+        if (replay.len == 0) {
+            ingress.replay_byte_after_routing = trigger_byte;
+            ingress.replay_byte_untrusted = trigger_untrusted;
+            return;
+        }
         self.alt_string_replay = .{
-            .alt_chord = if (replay.introducer_untrusted) null else replay.alt_chord,
+            .alt_chord = alt_chord,
             .buf = replay.buf,
             .buf_untrusted = replay.buf_untrusted,
             .introducer_untrusted = replay.introducer_untrusted,
@@ -1553,13 +1566,6 @@ pub const Decoder = struct {
             .then = trigger_byte,
             .then_untrusted = trigger_untrusted,
         };
-        appendAction(
-            ingress,
-            .ignore,
-            was_cancel_pending,
-            self.alt_string_replay.alt_chord,
-            replay.introducer_untrusted,
-        );
         ingress.replay_byte_after_routing = self.alt_string_replay.buf[0];
         ingress.replay_byte_untrusted = true;
     }
@@ -2230,6 +2236,9 @@ fn drainDecoderIngress(
     var ingress = first;
     var replays: usize = 0;
     while (true) {
+        if (decoder.alt_string_replay.give_back) |at| {
+            try std.testing.expect(at < decoder.alt_string_replay.len);
+        }
         if (ingress.event) |ev| switch (ev) {
             .raw => |raw| {
                 // ESC must never leak as a raw composer byte.
@@ -2485,6 +2494,7 @@ test "the input escape parser never leaks control strings or long CSI and settle
             "\x1bPqABCD",
             "\x1b[1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;x",
             "\x1b]777;notify;title\x07",
+            "\x1b]\x07",
             "\x1b_Gi=31;OK\x1b\\",
             "\x1b[99;5;117~",
             "\x1b[<0;999999;999999999M",
@@ -4028,5 +4038,85 @@ test "Esc, timed-out '[', then 200~ frames a paste, and arrows, Alt+[, Esc Esc s
         try collector.drain(&decoder, decoder.feed(0x1b, ctx), now_ms, false);
         try collector.drain(&decoder, decoder.flush(now_ms + timeout_ms, timeout_ms, false), now_ms + timeout_ms, false);
         try std.testing.expect(collector.saw_escape);
+    }
+}
+
+test "empty BEL-terminated OSC replays only BEL without reading uninitialized buffer" {
+    for ([_]bool{ false, true }) |from_reply_hold| {
+        var decoder = Decoder{};
+        const ctx: input_action.TerminalDecodeContext = .{
+            .now_ms = 10,
+            .paste_active = false,
+            .cancel_pending = false,
+            .from_reply_hold = from_reply_hold,
+        };
+        _ = decoder.feed(0x1b, ctx);
+        _ = decoder.feed(']', ctx);
+        const ingress = decoder.feed(0x07, ctx);
+        try std.testing.expectEqual(@as(?u8, 0x07), ingress.replay_byte_after_routing);
+        try std.testing.expectEqual(from_reply_hold, ingress.replay_byte_untrusted);
+        try std.testing.expect(!decoder.hasPending());
+        if (from_reply_hold) {
+            try std.testing.expect(ingress.chord == null);
+        } else {
+            try expectChord("alt+]", ingress.chord);
+        }
+
+        const replayed = decoder.feedReplay(0x07, .{
+            .now_ms = 10,
+            .paste_active = false,
+            .cancel_pending = false,
+            .from_reply_hold = ingress.replay_byte_untrusted,
+        });
+        try std.testing.expect(replayed.replay_byte_after_routing == null);
+        try std.testing.expect(!decoder.hasPending());
+    }
+    // Non-empty non-numeric BEL-terminated OSC still replays its buffered byte then BEL.
+    var decoder = Decoder{};
+    const ctx: input_action.TerminalDecodeContext = .{ .now_ms = 10, .paste_active = false, .cancel_pending = false };
+    _ = decoder.feed(0x1b, ctx);
+    _ = decoder.feed(']', ctx);
+    _ = decoder.feed('x', ctx);
+    const first = decoder.feed(0x07, ctx);
+    try std.testing.expectEqual(@as(?u8, 'x'), first.replay_byte_after_routing);
+    try std.testing.expect(first.replay_byte_untrusted);
+    const second = decoder.feedReplay('x', .{ .now_ms = 10, .paste_active = false, .cancel_pending = false, .from_reply_hold = true });
+    try std.testing.expectEqual(@as(?u8, 0x07), second.replay_byte_after_routing);
+    try std.testing.expect(!second.replay_byte_untrusted);
+}
+
+test "random interleaved OSC sequences with empty BEL termination never emit stray bytes" {
+    var prng = std.Random.DefaultPrng.init(0x5eed_1601);
+    const rand = prng.random();
+    const tokens = [_][]const u8{
+        "\x1b]\x07",
+        "\x1b]11;rgb:1111/2222/3333\x1b\\",
+        "\x1b]0;title\x07",
+        "\x1b]ab\x07",
+        "\x1b]Z\x1b\\",
+        "\x1b[?1;1R",
+        "ok",
+    };
+    for (0..128) |_| {
+        var decoder = Decoder{};
+        var raw_out: [256]u8 = undefined;
+        var raw_len: usize = 0;
+        var action_fired = false;
+        var now_ms: i64 = 1;
+        const n = rand.uintLessThan(usize, 6) + 1;
+        for (0..n) |_| {
+            const tok = if (rand.uintLessThan(u8, 4) == 0) "\x1b]\x07" else tokens[rand.uintLessThan(usize, tokens.len)];
+            for (tok) |b| {
+                const ing = decoder.feed(b, .{ .now_ms = now_ms, .paste_active = false, .cancel_pending = false });
+                try drainDecoderIngress(&decoder, ing, now_ms, &raw_out, &raw_len, &action_fired);
+                if (rand.boolean()) now_ms += 1;
+            }
+            if (rand.boolean()) {
+                now_ms += 40;
+                const fl = decoder.flush(now_ms, 30, false);
+                try drainDecoderIngress(&decoder, fl, now_ms, &raw_out, &raw_len, &action_fired);
+            }
+        }
+        try std.testing.expect(std.mem.findScalar(u8, raw_out[0..raw_len], 0xaa) == null);
     }
 }
