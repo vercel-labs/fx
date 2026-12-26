@@ -25,7 +25,7 @@ const REQUIRE_TEXT = `${REQUIRE_LINE}\n`;
 const FX_LUA_FIRST_LINE = "-- Written by fx. fx owns this file and its Rex resume rule.";
 const NOTICE = "fx added its Rex resume rule";
 const READ_ONLY_NOTICE = "Rex's init.lua is read-only";
-const LINKED_NOTICE = "Rex's config is a link that fx does not follow";
+const LINKED_NOTICE = "fx cannot edit Rex's init.lua, because it or its folder is a link";
 const TRACE_OUTCOME = "[rex_rule] outcome=";
 const ADDED_TRACE = "[rex_rule] outcome=added reason=rule added";
 const EXISTING_INIT = 'rex.set("resume.trust.claude.dir", "~/code")\nrex.bind("cmd+d", "pane.split", { direction = "right" })\n';

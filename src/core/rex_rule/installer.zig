@@ -78,7 +78,7 @@ pub const Installer = struct {
         const cause = switch (outcome) {
             .added => return "fx added its Rex resume rule",
             .blocked_read_only => "Rex's init.lua is read-only",
-            .blocked_link => "Rex's config is a link that fx does not follow",
+            .blocked_link => "fx cannot edit Rex's init.lua, because it or its folder is a link that fx cannot follow",
             .none, .verified, .removed, .skipped, .rolled_back => return null,
         };
         const job = self.job orelse return null;

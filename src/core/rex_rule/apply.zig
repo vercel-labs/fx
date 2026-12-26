@@ -413,9 +413,11 @@ fn readPlain(a: std.mem.Allocator, path: []const u8, max_bytes: usize) !Plain {
 }
 
 /// Re-reads init.lua and compares it with what the run observed. `original` is
-/// null when the file was missing.
-fn initUnchanged(a: std.mem.Allocator, path: []const u8, original: ?[]const u8) !bool {
-    return switch (try readPlain(a, path, plan.max_init_bytes)) {
+/// null when the file was missing. An init.lua that leads to another file now has changed.
+fn initUnchanged(a: std.mem.Allocator, files: Files, original: ?[]const u8) !bool {
+    const file_path_now = try editableInitPath(a, files.init_path);
+    if (!std.mem.eql(u8, file_path_now, files.init_file_path)) return false;
+    return switch (try readPlain(a, files.init_file_path, plan.max_init_bytes)) {
         .missing => original == null,
         .file => |file| if (original) |bytes| std.mem.eql(u8, file.bytes, bytes) else false,
         .not_plain, .too_big => false,
@@ -476,7 +478,7 @@ fn addRuleEdits(edit: *Edit, paths: Paths, pid: u32, observed: Observed, state: 
     }
     if (edit.original) |bytes| edit.backup_path = try writeBackup(a, files.state_dir, bytes);
 
-    const unchanged = try initUnchanged(a, files.init_file_path, edit.original);
+    const unchanged = try initUnchanged(a, files, edit.original);
     if (!unchanged) {
         if (edit.fx_lua_created) _ = deleteOwnFxLua(a, files.fx_lua_path, "undo fx.lua");
         _ = restoreFxLua(edit);
@@ -599,7 +601,7 @@ fn removeRuleEdits(
 ) !Outcome {
     // The removal keeps its backup: only a rollback deletes one.
     _ = try writeBackup(a, files.state_dir, original);
-    const unchanged = try initUnchanged(a, files.init_file_path, original);
+    const unchanged = try initUnchanged(a, files, original);
     if (!unchanged) return traced(.skipped, "init.lua changed while fx worked");
 
     const buf = try a.alloc(u8, original.len);
@@ -763,6 +765,8 @@ const FakeRex = struct {
     foreign_fx_lua_at: ?[]const u8 = null,
     /// The check call from which the person's file is written: the first one by default.
     foreign_fx_lua_on_check: usize = 1,
+    /// A link that the next check points at another file, once.
+    relink: ?Relink = null,
     null_answers: NullAnswers = .never,
     reload_ok: bool = true,
     /// Makes each pause after a successful reload report a cancel.
@@ -772,6 +776,7 @@ const FakeRex = struct {
     reload_calls: usize = 0,
     pause_calls: usize = 0,
 
+    const Relink = struct { link: []const u8, target: []const u8 };
     const CheckMode = enum { always_ok, always_fail, fail_on_broken_text, fail_on_our_line, pass_first_check };
     const UserEdit = enum { none, append_line, append_line_before_edit, remove_our_line };
     /// When Rex gives no answer: never, always, or only after a successful reload.
@@ -815,6 +820,11 @@ const FakeRex = struct {
             .pass_first_check => self.check_calls == 1,
         };
         self.editDuringCheck(init_path, text);
+        if (self.relink) |relink| {
+            deleteIfPresent(relink.link) catch @panic("old link failed to delete");
+            std.Io.Dir.cwd().symLink(io_mod.getIo(), relink.target, relink.link, .{}) catch @panic("new link failed");
+            self.relink = null;
+        }
         if (self.foreign_fx_lua_at) |path| {
             if (self.check_calls >= self.foreign_fx_lua_on_check) {
                 writeTestFile(path, foreign_fx_lua_text) catch @panic("foreign fx.lua failed to write");
@@ -1175,6 +1185,35 @@ test "rex apply: a linked init.lua keeps its link, and fx edits the file it lead
     try testing.expectEqual(Outcome.removed, run(a, rex_state.rex(), p, test_pid, false));
     try expectFile(a, target, original_text);
     try expectLink(init);
+}
+
+test "rex apply: a link pointed at another file while fx works changes neither file" {
+    var fx = try Fixture.create();
+    defer fx.deinit();
+    const a = fx.alloc();
+    const p = fx.paths;
+    const init = try pathIn(a, p.config_dir, init_name);
+    const first = try pathIn(a, p.config_dir, "first.lua");
+    const second = try pathIn(a, p.config_dir, "second.lua");
+    try makeDir(p.config_dir);
+    try writeTestFile(first, original_text);
+    try writeTestFile(second, original_text);
+    try std.Io.Dir.cwd().symLink(io_mod.getIo(), first, init, .{});
+    var rex_state: FakeRex = .{
+        .pid = test_pid,
+        .before = .no_rule,
+        .after = .trusted,
+        .relink = .{ .link = init, .target = second },
+    };
+
+    try testing.expectEqual(Outcome.skipped, run(a, rex_state.rex(), p, test_pid, true));
+    try expectFile(a, first, original_text);
+    try expectFile(a, second, original_text);
+    try testing.expect(!fileExists(try pathIn(a, p.config_dir, fx_lua_name)));
+    // The next start adds the rule to the file the link leads to now.
+    try testing.expectEqual(Outcome.added, run(a, rex_state.rex(), p, test_pid, true));
+    try expectFile(a, first, original_text);
+    try expectFile(a, second, original_text ++ plan.require_line ++ "\n");
 }
 
 test "rex apply: a rollback puts the file behind a linked init.lua back" {
