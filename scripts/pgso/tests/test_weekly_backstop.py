@@ -16,7 +16,7 @@ from scripts.clean_git import clean_git_environment
 from scripts.pgso import weekly_backstop
 from scripts.pgso.model import PgsoError
 from scripts.tests.git_env import run_git
-from scripts.tests.workflow_text import run_script, workflow_jobs, workflow_step
+from scripts.tests.workflow_text import has_line, run_script, workflow_jobs, workflow_step
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
 WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "pgso-weekly-e2e.yml"
@@ -105,8 +105,10 @@ class WeeklyBackstopResolveTests(unittest.TestCase):
                     {
                         "id": 500,
                         "path": ".github/workflows/release-dry-run.yml",
+                        "event": "schedule",
                         "head_branch": "main",
                         "head_repository": {"full_name": "vercel-labs/fx"},
+                        "repository": {"full_name": "vercel-labs/fx"},
                         "status": "completed",
                         "conclusion": "success",
                         "head_sha": head_sha,
@@ -152,38 +154,88 @@ class WeeklyBackstopResolveTests(unittest.TestCase):
         valid = {
             "id": 600,
             "path": ".github/workflows/release-dry-run.yml",
+            "event": "workflow_dispatch",
             "head_branch": "main",
             "head_repository": {"full_name": "vercel-labs/fx"},
+            "repository": {"full_name": "vercel-labs/fx"},
             "status": "completed",
             "conclusion": "success",
             "head_sha": head_sha,
             "html_url": "https://example/runs/600",
         }
+        for invalid_id in (0, -1, True):
+            with self.subTest(invalid_id=invalid_id), self.assertRaises(PgsoError):
+                weekly_backstop.resolve_dry_run(
+                    "vercel-labs/fx",
+                    run_id=invalid_id,
+                    gh=lambda *_a: self.fail("gh should not be called"),
+                    gh_bytes=lambda *_a: self.fail("gh_bytes should not be called"),
+                )
+        for bad_payload in ("[]", '{"workflow_runs": null}', '{"workflow_runs": "bad"}'):
+            with self.subTest(bad_payload=bad_payload), self.assertRaises(PgsoError):
+                weekly_backstop.resolve_dry_run(
+                    "vercel-labs/fx",
+                    gh=lambda *_a, raw=bad_payload: raw,
+                    gh_bytes=lambda *_a: self.fail("gh_bytes should not be called"),
+                )
         bad_cases = (
             {"head_branch": "feature"},
             {"path": ".github/workflows/pr.yml"},
+            {"event": "pull_request"},
+            {"event": "push"},
             {"head_repository": {"full_name": "other/fx"}},
             {"head_repository": None},
+            {"repository": {"full_name": "other/fx"}},
+            {"repository": None},
             {"status": "in_progress"},
             {"conclusion": "failure"},
         )
         for override in bad_cases:
             bad = {**valid, **override}
+            artifact_calls = 0
 
             def fake_gh(args: list[str] | tuple[str, ...], _stdin: str | None, *, run_obj: dict[str, object] = bad) -> str:
+                nonlocal artifact_calls
                 path = args[1]
                 if path.endswith("/runs/600"):
                     return json.dumps(run_obj)
-                if "workflow_runs" not in path and "workflows/release-dry-run.yml/runs" in path:
+                if "workflows/release-dry-run.yml/runs" in path:
                     return json.dumps({"workflow_runs": [run_obj]})
                 if "/artifacts" in path:
+                    artifact_calls += 1
                     return json.dumps({"artifacts": artifacts})
                 raise AssertionError(f"unexpected gh call: {args!r}")
 
+            def fail_bytes(_args: list[str] | tuple[str, ...]) -> bytes:
+                raise AssertionError("gh_bytes must not be called for rejected runs")
+
             with self.subTest(mode="run_id", override=override), self.assertRaises(PgsoError):
-                weekly_backstop.resolve_dry_run("vercel-labs/fx", run_id=600, gh=fake_gh, gh_bytes=lambda _a: manifest_zip)
+                weekly_backstop.resolve_dry_run("vercel-labs/fx", run_id=600, gh=fake_gh, gh_bytes=fail_bytes)
             with self.subTest(mode="list", override=override), self.assertRaises(PgsoError):
-                weekly_backstop.resolve_dry_run("vercel-labs/fx", gh=fake_gh, gh_bytes=lambda _a: manifest_zip)
+                weekly_backstop.resolve_dry_run("vercel-labs/fx", gh=fake_gh, gh_bytes=fail_bytes)
+            self.assertEqual(artifact_calls, 0, f"fetched artifacts for rejected run {override}")
+
+        # Mismatched id in single-run response fails closed without fetching artifacts.
+        with self.assertRaises(PgsoError):
+            weekly_backstop.resolve_dry_run(
+                "vercel-labs/fx",
+                run_id=600,
+                gh=lambda args, _stdin: json.dumps({**valid, "id": 601}) if args[1].endswith("/runs/600") else self.fail(str(args)),
+                gh_bytes=lambda _a: self.fail("gh_bytes must not be called"),
+            )
+
+        # List mode skips untrusted runs and selects the first valid main run.
+        skipped = {**valid, "id": 601, "head_branch": "feature"}
+        chosen = weekly_backstop.resolve_dry_run(
+            "vercel-labs/fx",
+            gh=lambda args, _stdin: (
+                json.dumps({"workflow_runs": [skipped, valid]})
+                if "workflows/release-dry-run.yml/runs" in args[1]
+                else json.dumps({"artifacts": artifacts})
+            ),
+            gh_bytes=lambda _a: manifest_zip,
+        )
+        self.assertEqual(chosen["run_id"], 600)
 
 
 class WeeklyBackstopVerdictTests(unittest.TestCase):
@@ -434,7 +486,7 @@ class WeeklyBackstopWorkflowTests(unittest.TestCase):
             resolve_job,
             "      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4\n",
         )
-        self.assertIn("fetch-depth: 0", first_checkout)
+        self.assertTrue(has_line(first_checkout, "fetch-depth: 0"))
 
         with tempfile.TemporaryDirectory() as temp:
             root = pathlib.Path(temp)
@@ -474,6 +526,11 @@ class WeeklyBackstopWorkflowTests(unittest.TestCase):
             run_git(repo, "checkout", "main")
             run_git(repo, "remote", "add", "origin", str(remote))
             run_git(repo, "push", "origin", "main", "topic")
+            # Rewind the local tracking ref to m1 to verify fetch refreshes it,
+            # and add same-named tag/branch refs to verify the remote-tracking ref is used.
+            run_git(repo, "update-ref", "refs/remotes/origin/main", m1)
+            run_git(repo, "update-ref", "refs/tags/origin/main", topic)
+            run_git(repo, "update-ref", "refs/heads/origin/main", topic)
 
             (tools / "timeout").write_text("#!/bin/sh\nshift\nexec \"$@\"\n", encoding="utf-8")
             (tools / "timeout").chmod(0o755)

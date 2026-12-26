@@ -40,13 +40,15 @@ from scripts.pgso.model import (
     write_text_replacing,
 )
 from scripts.pgso.runner import PipelineCancelled, emit_progress, error_with_notes, run_checked, show
+from scripts.pgso.stale import _is_trusted_workflow_run
 from scripts.zig_imports import display
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 DEFAULT_CORPUS = REPO_ROOT / "scripts" / "pgso" / "corpus.json"
 DEFAULT_WEIGHTS = REPO_ROOT / "scripts" / "pgso" / "shard-weights.json"
 DEFAULT_REPO = "vercel-labs/fx"
-DRY_RUN_WORKFLOW_PATH = ".github/workflows/release-dry-run.yml"
+DRY_RUN_WORKFLOW = "release-dry-run.yml"
+DRY_RUN_WORKFLOW_PATH = f".github/workflows/{DRY_RUN_WORKFLOW}"
 MAIN_BRANCH = "main"
 ISSUE_TITLE_PREFIX = "PGSO weekly backstop: "
 ISSUE_TITLE_SUFFIX = " failed on PGSO candidate only"
@@ -212,16 +214,15 @@ def select_dry_run(
 
 def is_main_dry_run(run: object, *, repo: str) -> bool:
     """Return True only for a passing release-dry-run.yml run on repo's main branch."""
-    if not isinstance(run, Mapping):
+    if not _is_trusted_workflow_run(run, repo, DRY_RUN_WORKFLOW):
         return False
-    head_repository = run.get("head_repository")
+    assert isinstance(run, Mapping)
+    repository = run.get("repository")
     return (
-        run.get("path") == DRY_RUN_WORKFLOW_PATH
-        and run.get("head_branch") == MAIN_BRANCH
-        and run.get("status") == "completed"
+        run.get("status") == "completed"
         and run.get("conclusion") == "success"
-        and isinstance(head_repository, Mapping)
-        and head_repository.get("full_name") == repo
+        and isinstance(repository, Mapping)
+        and repository.get("full_name") == repo
     )
 
 
@@ -233,8 +234,10 @@ def resolve_dry_run(
     gh_bytes: Callable[[Sequence[str]], bytes] = run_gh_bytes,
 ) -> dict[str, object]:
     if run_id is not None:
+        if type(run_id) is not int or run_id <= 0:
+            raise PgsoError(f"run_id must be a positive integer, got {run_id!r}")
         raw_run = json.loads(gh(["api", f"repos/{repo}/actions/runs/{run_id}"], None))
-        if not is_main_dry_run(raw_run, repo=repo):
+        if not is_main_dry_run(raw_run, repo=repo) or type(raw_run.get("id")) is not int or raw_run.get("id") != run_id:
             raise PgsoError(f"run {run_id} is not a passing {DRY_RUN_WORKFLOW_PATH} run on {MAIN_BRANCH} for {repo}")
         runs = [raw_run]
     else:
@@ -247,7 +250,10 @@ def resolve_dry_run(
                 None,
             )
         )
-        runs = [run for run in (payload.get("workflow_runs") or []) if is_main_dry_run(run, repo=repo)]
+        workflow_runs = payload.get("workflow_runs") if isinstance(payload, Mapping) else None
+        if not isinstance(workflow_runs, list):
+            raise PgsoError("gh api did not return a workflow runs list")
+        runs = [run for run in workflow_runs if is_main_dry_run(run, repo=repo)]
 
     def fetch_artifacts(rid: int) -> list[dict[str, object]]:
         items: list[dict[str, object]] = []

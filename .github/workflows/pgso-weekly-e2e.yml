@@ -61,7 +61,9 @@ jobs:
           import json, re, subprocess, sys
           data = json.loads(sys.argv[1])
           main_commits = set(
-              subprocess.check_output(["git", "rev-list", "--first-parent", "origin/main"], text=True).splitlines()
+              subprocess.check_output(
+                  ["git", "rev-list", "--first-parent", "refs/remotes/origin/main", "--"], text=True
+              ).splitlines()
           )
           for field in ("head_sha", "source_sha"):
               sha = data.get(field)
