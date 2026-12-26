@@ -1223,6 +1223,133 @@ test "a deny keyed by a tool's name hides it, and a shell deny hides monitor too
     try std.testing.expect(!rulesHideTool(.{}, "shell"));
 }
 
+test "permissions.hidesToolInMode ignores deny under yolo and honors only global unoverridden deny" {
+    var global = [_]types.PermissionRule{.{ .permission = @constCast("vision"), .pattern = @constCast("*"), .action = .deny }};
+    try std.testing.expect(!hidesToolInMode(.yolo, .{ .rules = &global }, "vision"));
+    try std.testing.expect(hidesToolInMode(.ask, .{ .rules = &global }, "vision"));
+    try std.testing.expect(hidesToolInMode(.auto, .{ .rules = &global }, "vision"));
+    var scoped = [_]types.PermissionRule{.{ .permission = @constCast("vision"), .pattern = @constCast("*.png"), .action = .deny }};
+    try std.testing.expect(!hidesToolInMode(.ask, .{ .rules = &scoped }, "vision"));
+    var overridden = [_]types.PermissionRule{
+        .{ .permission = @constCast("vision"), .pattern = @constCast("*"), .action = .deny },
+        .{ .permission = @constCast("vision"), .pattern = @constCast("a.png"), .action = .allow },
+    };
+    try std.testing.expect(!hidesToolInMode(.auto, .{ .rules = &overridden }, "vision"));
+}
+
+/// The most bytes of an input that `fuzzHidesToolInMode` reads. A saved input
+/// past it reads as empty.
+const hides_tool_in_mode_buffer_bytes: usize = 256;
+
+fn fuzzPickRuleToken(tag: u8, fallback: []u8) []u8 {
+    return switch (tag & 0x0f) {
+        0 => @constCast("vision"),
+        1 => @constCast("shell"),
+        2 => @constCast("monitor"),
+        3 => @constCast("read_file"),
+        4 => @constCast("*"),
+        5 => @constCast("*.png"),
+        6 => @constCast("a.png"),
+        7 => @constCast("rm *"),
+        8 => @constCast("**"),
+        9 => @constCast(""),
+        else => fallback,
+    };
+}
+
+fn fuzzHidesToolInMode(_: void, smith: *std.testing.Smith) !void {
+    var raw: [hides_tool_in_mode_buffer_bytes]u8 = undefined;
+    const len = smith.slice(&raw);
+    const bytes = raw[0..len];
+    var pos: usize = 0;
+    const nextByte = struct {
+        fn read(buf: []const u8, idx: *usize) u8 {
+            if (idx.* >= buf.len) return 0;
+            const out = buf[idx.*];
+            idx.* += 1;
+            return out;
+        }
+    }.read;
+
+    const modes = [_]types.PermissionMode{ .ask, .auto, .yolo };
+    const actions = [_]types.PermissionAction{ .allow, .ask, .deny };
+    const mode = modes[nextByte(bytes, &pos) % modes.len];
+    const tool_tag = nextByte(bytes, &pos);
+    const tool_name: []const u8 = switch (tool_tag % 5) {
+        0 => "vision",
+        1 => "shell",
+        2 => "monitor",
+        3 => "read_file",
+        else => blk: {
+            const n = @min(nextByte(bytes, &pos) & 0x0f, bytes.len - pos);
+            const slice = bytes[pos .. pos + n];
+            pos += n;
+            break :blk slice;
+        },
+    };
+
+    const rule_count: usize = nextByte(bytes, &pos) % 17;
+    var rules_buf: [18]types.PermissionRule = undefined;
+    for (0..rule_count) |i| {
+        const perm_tag = nextByte(bytes, &pos);
+        const perm_len = @min(nextByte(bytes, &pos) & 0x0f, bytes.len - pos);
+        const perm_raw = @constCast(bytes[pos .. pos + perm_len]);
+        pos += perm_len;
+
+        const pat_tag = nextByte(bytes, &pos);
+        const pat_len = @min(nextByte(bytes, &pos) & 0x0f, bytes.len - pos);
+        const pat_raw = @constCast(bytes[pos .. pos + pat_len]);
+        pos += pat_len;
+
+        const action = actions[nextByte(bytes, &pos) % actions.len];
+        rules_buf[i] = .{
+            .permission = fuzzPickRuleToken(perm_tag, perm_raw),
+            .pattern = fuzzPickRuleToken(pat_tag, pat_raw),
+            .action = action,
+        };
+    }
+
+    const ruleset: types.PermissionRuleSet = .{ .rules = rules_buf[0..rule_count] };
+    const hidden = rulesHideTool(ruleset, tool_name);
+    try std.testing.expect(!hidesToolInMode(.yolo, ruleset, tool_name));
+    try std.testing.expectEqual(hidden, hidesToolInMode(.ask, ruleset, tool_name));
+    try std.testing.expectEqual(hidden, hidesToolInMode(.auto, ruleset, tool_name));
+    try std.testing.expectEqual(mode != .yolo and hidden, hidesToolInMode(mode, ruleset, tool_name));
+    try std.testing.expect(!hidesToolInMode(mode, .{}, tool_name));
+
+    // A trailing global deny for `vision` hides it in ask/auto and never in yolo;
+    // a subsequent narrow allow removes the global hide.
+    rules_buf[rule_count] = .{ .permission = @constCast("vision"), .pattern = @constCast("*"), .action = .deny };
+    const with_deny: types.PermissionRuleSet = .{ .rules = rules_buf[0 .. rule_count + 1] };
+    try std.testing.expect(!hidesToolInMode(.yolo, with_deny, "vision"));
+    try std.testing.expect(hidesToolInMode(.ask, with_deny, "vision"));
+    try std.testing.expect(hidesToolInMode(.auto, with_deny, "vision"));
+
+    rules_buf[rule_count + 1] = .{ .permission = @constCast("vision"), .pattern = @constCast("a.png"), .action = .allow };
+    const with_override: types.PermissionRuleSet = .{ .rules = rules_buf[0 .. rule_count + 2] };
+    try std.testing.expect(!hidesToolInMode(mode, with_override, "vision"));
+}
+
+test "hides_tool_in_mode: hidesToolInMode ignores yolo and matches rulesHideTool on fuzzed rules" {
+    const fuzz_seed = @import("fuzz_seed");
+    const seeds = fuzz_seed.slices(.{
+        "",
+        "\x00\x00\x01\x00\x00\x04\x00\x02",
+        "\x02\x00\x01\x00\x00\x04\x00\x02",
+        "\x01\x00\x02\x00\x00\x04\x00\x02\x00\x00\x06\x00\x00",
+        "\x00\x02\x01\x01\x00\x04\x00\x02",
+        "\x01\x04\x06custom\x01\x0a\x06custom\x04\x00\x02",
+    });
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzHidesToolInMode, &seeds);
+    try std.testing.fuzz({}, fuzzHidesToolInMode, .{
+        .corpus = &(seeds ++ @import("fuzz_corpus").hides_tool_in_mode.*),
+    });
+}
+
+test "every saved input of the hides_tool_in_mode fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").hides_tool_in_mode, hides_tool_in_mode_buffer_bytes);
+}
+
 test "the hooks trust file is refused as a file-mutation target, and a file beside it is not" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -2097,6 +2224,10 @@ pub fn rulesDenyAllTargetsForTool(rules: types.PermissionRuleSet, tool_name: []c
 pub fn rulesHideTool(rules: types.PermissionRuleSet, tool_name: []const u8) bool {
     if (rulesDenyAllTargetsForTool(rules, tool_name)) return true;
     return std.mem.eql(u8, tool_name, "monitor") and rulesDenyAllTargetsForTool(rules, "shell");
+}
+
+pub fn hidesToolInMode(mode: types.PermissionMode, rules: types.PermissionRuleSet, tool_name: []const u8) bool {
+    return mode != .yolo and rulesHideTool(rules, tool_name);
 }
 
 fn rulesDenyAllTargetsForPermissionAndTool(rules: types.PermissionRuleSet, permission: []const u8, tool_name: ?[]const u8) bool {

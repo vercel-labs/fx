@@ -1519,6 +1519,19 @@
       },
       "why": "Fuzz target grok_refresh_reply covering src/core/auth/grok_oauth.zig."
     },
+    "fuzz:hides_tool_in_mode": {
+      "covers": [
+        "src/core/permissions/permissions.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/hides_tool_in_mode/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "hides_tool_in_mode"
+      },
+      "why": "Fuzz target hides_tool_in_mode covering src/core/permissions/permissions.zig."
+    },
     "fuzz:hook_file_parse": {
       "covers": [
         "src/core/hooks_host/decoder_tests.zig"

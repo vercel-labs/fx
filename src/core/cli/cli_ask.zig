@@ -1932,6 +1932,7 @@ fn askErrorNotice(err: anyerror) ?[]const u8 {
     return switch (err) {
         error.ImagePreparationFailed => image_attachments.image_preparation_failed_notice,
         error.ModelImageCapabilityUnavailable => image_attachments.model_image_capability_unavailable_notice,
+        error.SubscriptionNativeImageUnavailable => image_attachments.model_image_unsupported_notice,
         else => null,
     };
 }
@@ -3511,6 +3512,7 @@ fn agentRuntimeDeps(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
         .context_registry = ctx.deps.context_registry,
         .context_enabled = ctx.context_enabled,
         .image_folder_rules = true,
+        .tool_hidden_by_rules = toolHiddenByRules,
         .finalize_turn = finalizeTurn,
         .take_steering_boundary = takeSteeringBoundary,
         .release_agent_terminal_lease = releaseAgentTerminalLease,
@@ -5677,6 +5679,11 @@ fn writeNoticeLine(ctx: *AskContext, text: []const u8) !void {
     try ctx.writeStderr("[notice] ");
     try ctx.writeStderr(text);
     try ctx.writeStderr("\n");
+}
+
+fn toolHiddenByRules(raw_ctx: *anyopaque, tool_name: []const u8) bool {
+    const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
+    return permissions.hidesToolInMode(ctx.permission_mode, ctx.permission_rules, tool_name);
 }
 
 /// Keeps the model that answered in place of the requested one for
@@ -9344,6 +9351,10 @@ test "unresolved image capability has actionable text and stable JSON code" {
     try std.testing.expectEqualStrings(
         "Unable to verify image support for this model, so the image was not sent. Try again later, choose another model, or remove the image.",
         askErrorNotice(error.ModelImageCapabilityUnavailable).?,
+    );
+    try std.testing.expectEqualStrings(
+        image_attachments.model_image_unsupported_notice,
+        askErrorNotice(error.SubscriptionNativeImageUnavailable).?,
     );
 
     const json = try renderResultObject(alloc, .{

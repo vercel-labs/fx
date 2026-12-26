@@ -12642,8 +12642,7 @@ fn processQueuedPromptInner(
         if (deps.settle_launch_effort) |settle| settle(deps.ctx, .{ .effort = job.agent_settings.effort, .refused = verdict == .unlisted });
     }
 
-    const vision_fallback_available = config.provider_capabilities.vision_fallback and
-        deps.tool_registry.lookup("vision") != null;
+    const vision_fallback_available = visionFallbackAvailable(deps, config);
     var request_capabilities = launch_read orelse deps.available_model_capabilities(deps.ctx, job.model);
     if (launch_read == null and (job.agent_settings.ultrafast_mode or requiresResolvedRequestCapabilities(
         job.images.len > 0 or job.authorized_image_catalog.len > 0,
@@ -13119,12 +13118,17 @@ fn buildToolExecutionRootUserContext(
     );
 }
 
+fn visionFallbackAvailable(deps: *const AgentRuntimeDeps, config: Config) bool {
+    return config.provider_capabilities.vision_fallback and
+        deps.tool_registry.lookup("vision") != null and
+        !deps.tool_hidden_by_rules(deps.ctx, "vision");
+}
+
 /// Whether a request's images can go through the vision tool: the provider
-/// offers it, it is registered, and the model takes tools, since the fallback
-/// asks the model to call it.
+/// offers it, it is registered, rules do not hide it, and the model takes
+/// tools, since the fallback asks the model to call it.
 fn visionToolReachable(deps: *const AgentRuntimeDeps, config: Config, capabilities: model_capabilities.Capabilities) bool {
-    return config.provider_capabilities.vision_fallback and deps.tool_registry.lookup("vision") != null and
-        !capabilities.refuses_tools;
+    return visionFallbackAvailable(deps, config) and !capabilities.refuses_tools;
 }
 
 /// The vision tool mode the request offers, for the mode the image route chose.
@@ -14517,6 +14521,7 @@ const StepExitScope = struct {
     request_recovery: ?*runtime_request_recovery.RequestRecovery = null,
     stream_result: ?*runtime_gateway_step.StreamResult = null,
     stream_result_set: ?*bool = null,
+    attempt_arena: ?*std.heap.ArenaAllocator = null,
     preparation_batch: ?*tool_preparation.ReadyCallBatch = null,
     settled_vision_ids: ?*std.ArrayList(usize) = null,
     /// Set when steering joins the step and the loop runs it again: the
@@ -14524,6 +14529,7 @@ const StepExitScope = struct {
     step_continues: ?*const bool = null,
 
     noinline fn release(self: *const StepExitScope) void {
+        if (self.attempt_arena) |attempt| mem_utils.deinit_arena(attempt.*);
         if (self.settled_vision_ids) |list| mem_utils.deinitList(self.arena, list);
         if (self.preparation_batch) |batch| batch.deinit(self.arena, self.arena);
         if (self.stream_result_set) |set| {
@@ -15294,7 +15300,7 @@ fn processQueuedPromptLoop(
 
         var pending_root_model_wait_gen: u64 = 0;
         var attempt_arena_state = std.heap.ArenaAllocator.init(overlay_arena_state.child_allocator);
-        defer mem_utils.deinit_arena(attempt_arena_state);
+        step_scope.attempt_arena = &attempt_arena_state;
         attempt: while (true) {
             _ = attempt_arena_state.reset(.retain_capacity);
             const attempt_arena = attempt_arena_state.allocator();

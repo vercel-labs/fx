@@ -360,7 +360,7 @@ pub fn run(
     routed_config.tool_context.model = admission.model;
     routed_config.tool_context.provider = admission.provider;
     routed_config.tool_context.agent_settings = child_settings;
-    routed_config.tool_context.provider_capabilities = config.provider_set.select(admission.provider).capabilities;
+    routed_config.tool_context.provider_capabilities = childProviderCapabilities(config.provider_set.select(admission.provider).capabilities, admission.tool_names);
     debug_trace.logf(
         "subagent",
         "child turn routed child_id={s} provider={s} model={s} effort={s}",
@@ -538,7 +538,7 @@ pub fn run(
             .gateway_chat_url = config.tool_context.gateway_chat_url,
             .advertised_tool_names = child_tool_names,
             .advertised_functions = child_functions,
-            .provider_capabilities = config.provider_set.select(admission.provider).capabilities,
+            .provider_capabilities = routed_config.tool_context.provider_capabilities,
             .custom_tool_guidance = config.custom_tool_guidance,
             .agent_step_limit = config.tool_context.agent_step_limit,
             .cancel_flag = cancel,
@@ -672,6 +672,14 @@ fn childSees(registry: tool_dispatch.Registry, shown: Shown, name: []const u8) b
     }
 }
 
+pub fn childProviderCapabilities(base: provider_set.Bundle.Capabilities, admitted_tools: []const []const u8) provider_set.Bundle.Capabilities {
+    var capabilities = base;
+    if (!capabilities.vision_fallback) return capabilities;
+    for (admitted_tools) |tool| if (std.mem.eql(u8, tool, "vision")) return capabilities;
+    capabilities.vision_fallback = false;
+    return capabilities;
+}
+
 pub fn childToolNames(
     alloc: Allocator,
     names: []const []const u8,
@@ -717,6 +725,7 @@ fn runtimeDeps(context: *Context, turn_cancel: ?agent_runtime.AgentRuntimeDeps.T
         .observer = context.config.tool_context.observer,
         .agent_stream_provider = context.config.tool_context.agent_stream_provider,
         .tool_registry = context.config.tool_context.tool_registry,
+        .tool_hidden_by_rules = toolHiddenByRules,
         .context_registry = context.config.context_registry,
         .context_enabled = context.config.context_enabled,
         .available_model_capabilities = availableModelCapabilities,
@@ -1528,6 +1537,14 @@ fn reportUsage(raw: *anyopaque, usage: types.Usage) void {
     if (context.turn.live_metrics) |metrics| {
         metrics.input_tokens.store(context.input_tokens, .monotonic);
     }
+}
+
+fn toolHiddenByRules(raw: *anyopaque, tool_name: []const u8) bool {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer arena.deinit();
+    const mode = context.turn.liveToolAuthorityProvider().livePermissionMode(arena.allocator()) orelse context.admission.permission_mode;
+    return permissions.hidesToolInMode(mode, context.admission.rules, tool_name);
 }
 
 /// Saves each reply's usage in the child's own log, as the root saves its
@@ -3083,4 +3100,15 @@ test "agent_adapter forwards recovery_retry_budget_ms on transient 503 and dropp
         }
         try std.testing.expectEqual(case.calls, stub.calls);
     }
+}
+
+test "agent_adapter.childProviderCapabilities clears vision_fallback when vision is not admitted" {
+    const base: provider_set.Bundle.Capabilities = .{ .vision_fallback = true, .fx_search = true };
+    const without_vision = childProviderCapabilities(base, &.{"read_file"});
+    try std.testing.expect(!without_vision.vision_fallback);
+    try std.testing.expect(without_vision.fx_search);
+    const with_vision = childProviderCapabilities(base, &.{ "read_file", "vision" });
+    try std.testing.expect(with_vision.vision_fallback);
+    const already_off = childProviderCapabilities(.{ .fx_search = true }, &.{"vision"});
+    try std.testing.expect(!already_off.vision_fallback);
 }

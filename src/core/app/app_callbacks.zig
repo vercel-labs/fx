@@ -11,6 +11,7 @@ const agent_runtime = @import("../agent/agent_runtime.zig");
 const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
 const agent_stream_provider = @import("../agent/stream_provider.zig");
 const command_admission = @import("../permissions/command_admission.zig");
+const permissions = @import("../permissions/permissions.zig");
 const permission_auto_classifier = @import("../permissions/auto_classifier.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const auth_transition = @import("../auth/auth_transition.zig");
@@ -457,6 +458,7 @@ pub fn Bindings(comptime App: type) type {
                     agentSnapshotRootPermissionMode
                 else
                     null,
+                .tool_hidden_by_rules = agentToolHiddenByRules,
                 .finalize_turn = agentFinalizeTurn,
                 .take_steering_boundary = if (comptime @hasDecl(@TypeOf(agent.worker), "takeSteeringBoundary")) agentTakeSteeringBoundary else null,
                 .admit_model_request = if (comptime @hasDecl(@TypeOf(agent.worker), "admitModelRequest")) agentAdmitModelRequest else null,
@@ -1319,6 +1321,22 @@ pub fn Bindings(comptime App: type) type {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
             return app_permission_runtime.Runtime(App).livePermissionSnapshot(app, agent).mode;
+        }
+
+        fn agentToolHiddenByRules(ctx: *anyopaque, tool_name: []const u8) bool {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            const app = appOf(agent);
+            if (comptime !@hasField(App, "permission_engine")) return false;
+            const mode = app_permission_runtime.Runtime(App).livePermissionSnapshot(app, agent).mode;
+            if (comptime agents.hasAgentField(App, "child_run")) {
+                if (agent.child_run) |*run| return permissions.hidesToolInMode(mode, run.admission.rules, tool_name);
+            }
+            if (comptime @hasField(App, "permission_state") and @hasField(@TypeOf(app.permission_state), "authority_mutex")) {
+                app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
+                defer app.permission_state.authority_mutex.unlock(io_mod.getIo());
+                return permissions.hidesToolInMode(mode, app.permission_engine.rules, tool_name);
+            }
+            return permissions.hidesToolInMode(mode, app.permission_engine.rules, tool_name);
         }
 
         fn agentRequestPreparedFileMutationPermission(ctx: *anyopaque, arena: Allocator, call: ToolCall, prepared: *tool_admission.PreparedFileMutationCall, review_turn: permission_auto_classifier.ReviewTurnContext, permission_mode: PermissionMode, local_grants: []const PermissionGrant, live_authority: ?agent_runtime.LiveToolAuthority, advertised_dynamic_tool_names: []const []const u8) !command_admission.PermissionOutcome {

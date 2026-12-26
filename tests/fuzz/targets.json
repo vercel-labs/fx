@@ -1811,6 +1811,12 @@
       "module": "fx",
       "test": "terminal checkpoint restore and replay stay bounded on fuzzed bytes",
       "iterations": 100000
+    },
+    {
+      "name": "hides_tool_in_mode",
+      "module": "fx",
+      "test": "hides_tool_in_mode: hidesToolInMode ignores yolo and matches rulesHideTool on fuzzed rules",
+      "iterations": 500000
     }
   ]
 }

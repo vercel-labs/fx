@@ -370,6 +370,9 @@ pub const AgentRuntimeDeps = struct {
     ) anyerror!bool = null,
     /// Samples host-owned root permission mode at an action boundary.
     snapshot_root_permission_mode: ?*const fn (ctx: *anyopaque) PermissionMode = null,
+    /// Whether live permission rules hide `tool_name` in the active permission
+    /// mode (always false under full access / `yolo`).
+    tool_hidden_by_rules: *const fn (ctx: *anyopaque, tool_name: []const u8) bool,
     tool_activity_recorder: ?ToolActivityRecorder = null,
     finalize_turn: *const fn (ctx: *anyopaque, finished: types.TurnFinished) anyerror!void = acknowledgePromptFinalization,
     /// Classifies one observed steering boundary. Continued text is arena-owned
