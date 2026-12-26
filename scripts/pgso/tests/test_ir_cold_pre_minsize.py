@@ -794,7 +794,12 @@ if "check-outlined" in sys.argv:
     print('{{"checked": 0}}')
     sys.exit(0)
 pathlib.Path(sys.argv[-1]).write_bytes(b"BC\\xc0\\xde" + b"staged")
-print("{{}}")
+if "run-passes" in sys.argv:
+    import json
+    passes = [sys.argv[i + 1] for i in range(1, len(sys.argv) - 1) if sys.argv[i] == "--pass"]
+    print(json.dumps({{"pass": "run-passes", "passes": {{n: {{"pass": n}} for n in passes}}}}))
+else:
+    print("{{}}")
 """,
         )
         ir_merge = self._write_exec(
@@ -1123,7 +1128,11 @@ if cmd in ("dropped-outputs", "check-outlined"):
     print(json.dumps({"pass": cmd, "outlined_functions": 0, "instances": [], "callers": []}))
 else:
     pathlib.Path(sys.argv[-1]).write_bytes(b"BC\\xc0\\xde" + (cmd or "ok").encode())
-    print(json.dumps({"pass": cmd or "ok"}))
+    if "run-passes" in sys.argv:
+        passes = [sys.argv[i + 1] for i in range(1, len(sys.argv) - 1) if sys.argv[i] == "--pass"]
+        print(json.dumps({"pass": "run-passes", "passes": {n: {"pass": n} for n in passes}}))
+    else:
+        print(json.dumps({"pass": cmd or "ok"}))
 """,
         )
         ir_merge = self._write_exec(
@@ -1317,7 +1326,12 @@ if "check-outlined" in sys.argv:
     print('{"checked": 0}')
     sys.exit(0)
 pathlib.Path(sys.argv[-1]).write_bytes(b"BC\\xc0\\xde" + b"staged")
-print("{}")
+if "run-passes" in sys.argv:
+    import json
+    passes = [sys.argv[i + 1] for i in range(1, len(sys.argv) - 1) if sys.argv[i] == "--pass"]
+    print(json.dumps({"pass": "run-passes", "passes": {n: {"pass": n} for n in passes}}))
+else:
+    print("{}")
 """,
         )
         ir_merge = self._write_exec(
@@ -1476,7 +1490,12 @@ if "check-outlined" in sys.argv:
     print('{"checked": 0}')
     sys.exit(0)
 pathlib.Path(sys.argv[-1]).write_bytes(b"BC\\xc0\\xde" + b"staged")
-print("{}")
+if "run-passes" in sys.argv:
+    import json
+    passes = [sys.argv[i + 1] for i in range(1, len(sys.argv) - 1) if sys.argv[i] == "--pass"]
+    print(json.dumps({"pass": "run-passes", "passes": {n: {"pass": n} for n in passes}}))
+else:
+    print("{}")
 """,
         )
         ir_merge = self._write_exec(
@@ -1634,7 +1653,12 @@ if "check-outlined" in sys.argv:
     print('{"checked": 0}')
     sys.exit(0)
 pathlib.Path(sys.argv[-1]).write_bytes(b"BC\\xc0\\xde" + b"staged")
-print("{}")
+if "run-passes" in sys.argv:
+    import json
+    passes = [sys.argv[i + 1] for i in range(1, len(sys.argv) - 1) if sys.argv[i] == "--pass"]
+    print(json.dumps({"pass": "run-passes", "passes": {n: {"pass": n} for n in passes}}))
+else:
+    print("{}")
 """,
         )
         ir_merge = self._write_exec(
@@ -1782,7 +1806,12 @@ if "check-outlined" in sys.argv:
     print('{"checked": 0}')
     sys.exit(0)
 pathlib.Path(sys.argv[-1]).write_bytes(b"BC\\xc0\\xde" + b"staged")
-print("{}")
+if "run-passes" in sys.argv:
+    import json
+    passes = [sys.argv[i + 1] for i in range(1, len(sys.argv) - 1) if sys.argv[i] == "--pass"]
+    print(json.dumps({"pass": "run-passes", "passes": {n: {"pass": n} for n in passes}}))
+else:
+    print("{}")
 """,
         )
         ir_merge = self._write_exec(
@@ -1922,7 +1951,12 @@ if "check-outlined" in sys.argv:
     print('{"checked": 0}')
     sys.exit(0)
 pathlib.Path(sys.argv[-1]).write_bytes(b"BC\\xc0\\xde" + b"staged")
-print("{}")
+if "run-passes" in sys.argv:
+    import json
+    passes = [sys.argv[i + 1] for i in range(1, len(sys.argv) - 1) if sys.argv[i] == "--pass"]
+    print(json.dumps({"pass": "run-passes", "passes": {n: {"pass": n} for n in passes}}))
+else:
+    print("{}")
 """,
         )
         ir_merge = self._write_exec(
@@ -2088,7 +2122,12 @@ if "check-outlined" in sys.argv:
     print('{"checked": 0}')
     sys.exit(0)
 pathlib.Path(sys.argv[-1]).write_bytes(b"BC\\xc0\\xde" + b"staged")
-print("{}")
+if "run-passes" in sys.argv:
+    import json
+    passes = [sys.argv[i + 1] for i in range(1, len(sys.argv) - 1) if sys.argv[i] == "--pass"]
+    print(json.dumps({"pass": "run-passes", "passes": {n: {"pass": n} for n in passes}}))
+else:
+    print("{}")
 """,
         )
         ir_merge = self._write_exec(
@@ -2224,7 +2263,12 @@ if "check-outlined" in sys.argv:
     print('{"checked": 0}')
     sys.exit(0)
 pathlib.Path(sys.argv[-1]).write_bytes(b"BC\\xc0\\xde" + b"staged")
-print("{}")
+if "run-passes" in sys.argv:
+    import json
+    passes = [sys.argv[i + 1] for i in range(1, len(sys.argv) - 1) if sys.argv[i] == "--pass"]
+    print(json.dumps({"pass": "run-passes", "passes": {n: {"pass": n} for n in passes}}))
+else:
+    print("{}")
 """,
         )
         ir_merge = self._write_exec(
@@ -2382,7 +2426,12 @@ if "check-outlined" in sys.argv:
     print('{"checked": 0}')
     sys.exit(0)
 pathlib.Path(sys.argv[-1]).write_bytes(b"BC\\xc0\\xde" + b"staged")
-print("{}")
+if "run-passes" in sys.argv:
+    import json
+    passes = [sys.argv[i + 1] for i in range(1, len(sys.argv) - 1) if sys.argv[i] == "--pass"]
+    print(json.dumps({"pass": "run-passes", "passes": {n: {"pass": n} for n in passes}}))
+else:
+    print("{}")
 """,
         )
         ir_merge = self._write_exec(
@@ -2531,7 +2580,12 @@ if "check-outlined" in sys.argv:
     print('{"checked": 0}')
     sys.exit(0)
 pathlib.Path(sys.argv[-1]).write_bytes(b"BC\\xc0\\xde" + b"staged")
-print("{}")
+if "run-passes" in sys.argv:
+    import json
+    passes = [sys.argv[i + 1] for i in range(1, len(sys.argv) - 1) if sys.argv[i] == "--pass"]
+    print(json.dumps({"pass": "run-passes", "passes": {n: {"pass": n} for n in passes}}))
+else:
+    print("{}")
 """,
         )
         ir_merge = self._write_exec(
@@ -2683,7 +2737,12 @@ if "check-outlined" in sys.argv:
     print('{"checked": 0}')
     sys.exit(0)
 pathlib.Path(sys.argv[-1]).write_bytes(b"BC\\xc0\\xde" + b"staged")
-print("{}")
+if "run-passes" in sys.argv:
+    import json
+    passes = [sys.argv[i + 1] for i in range(1, len(sys.argv) - 1) if sys.argv[i] == "--pass"]
+    print(json.dumps({"pass": "run-passes", "passes": {n: {"pass": n} for n in passes}}))
+else:
+    print("{}")
 """,
         )
         ir_merge = self._write_exec(
@@ -2839,7 +2898,12 @@ if "check-outlined" in sys.argv:
     print('{"checked": 0}')
     sys.exit(0)
 pathlib.Path(sys.argv[-1]).write_bytes(b"BC\\xc0\\xde" + b"staged")
-print("{}")
+if "run-passes" in sys.argv:
+    import json
+    passes = [sys.argv[i + 1] for i in range(1, len(sys.argv) - 1) if sys.argv[i] == "--pass"]
+    print(json.dumps({"pass": "run-passes", "passes": {n: {"pass": n} for n in passes}}))
+else:
+    print("{}")
 """,
             )
             ir_merge = self._write_exec(
@@ -3077,7 +3141,12 @@ if "check-outlined" in sys.argv:
 in_bc = pathlib.Path(sys.argv[-2])
 out_bc = pathlib.Path(sys.argv[-1])
 out_bc.write_bytes(in_bc.read_bytes())
-print("{}")
+if "run-passes" in sys.argv:
+    import json
+    passes = [sys.argv[i + 1] for i in range(1, len(sys.argv) - 1) if sys.argv[i] == "--pass"]
+    print(json.dumps({"pass": "run-passes", "passes": {n: {"pass": n} for n in passes}}))
+else:
+    print("{}")
 """,
             )
             ir_merge = self._write_exec(
@@ -3236,7 +3305,12 @@ if "check-outlined" in sys.argv:
     print('{"checked": 0}')
     sys.exit(0)
 pathlib.Path(sys.argv[-1]).write_bytes(pathlib.Path(sys.argv[-2]).read_bytes())
-print("{}")
+if "run-passes" in sys.argv:
+    import json
+    passes = [sys.argv[i + 1] for i in range(1, len(sys.argv) - 1) if sys.argv[i] == "--pass"]
+    print(json.dumps({"pass": "run-passes", "passes": {n: {"pass": n} for n in passes}}))
+else:
+    print("{}")
 """,
         )
         ir_merge = self._write_exec(
@@ -3368,7 +3442,12 @@ if "check-outlined" in sys.argv:
     print('{"checked": 0}')
     sys.exit(0)
 pathlib.Path(sys.argv[-1]).write_bytes(pathlib.Path(sys.argv[-2]).read_bytes())
-print("{}")
+if "run-passes" in sys.argv:
+    import json
+    passes = [sys.argv[i + 1] for i in range(1, len(sys.argv) - 1) if sys.argv[i] == "--pass"]
+    print(json.dumps({"pass": "run-passes", "passes": {n: {"pass": n} for n in passes}}))
+else:
+    print("{}")
 """,
         )
         ir_merge = self._write_exec(
@@ -4024,7 +4103,12 @@ if "minsize-functions" in sys.argv:
     print('{"pass": "minsize-functions"}')
     sys.exit(0)
 pathlib.Path(sys.argv[-1]).write_bytes(b"BC\\xc0\\xde" + b"staged")
-print("{}")
+if "run-passes" in sys.argv:
+    import json
+    passes = [sys.argv[i + 1] for i in range(1, len(sys.argv) - 1) if sys.argv[i] == "--pass"]
+    print(json.dumps({"pass": "run-passes", "passes": {n: {"pass": n} for n in passes}}))
+else:
+    print("{}")
 """,
         )
         ir_merge = self._write_exec(
@@ -4315,7 +4399,12 @@ if "check-outlined" in sys.argv:
     print('{"checked": 0}')
     sys.exit(0)
 pathlib.Path(sys.argv[-1]).write_bytes(b"BC\\xc0\\xde" + b"staged")
-print("{}")
+if "run-passes" in sys.argv:
+    import json
+    passes = [sys.argv[i + 1] for i in range(1, len(sys.argv) - 1) if sys.argv[i] == "--pass"]
+    print(json.dumps({"pass": "run-passes", "passes": {n: {"pass": n} for n in passes}}))
+else:
+    print("{}")
 """,
         )
         ir_merge = self._write_exec(

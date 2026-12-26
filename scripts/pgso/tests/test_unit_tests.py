@@ -537,6 +537,10 @@ if cmd == "dropped-outputs":
     print(json.dumps({{"callers": [], "instances": [], "outlined_functions": 3}}))
 elif cmd == "check-outlined":
     print("{{}}")
+elif "run-passes" in args:
+    pathlib.Path(args[-1]).write_bytes(b"BC\\xc0\\xdeir")
+    passes = [args[i + 1] for i, token in enumerate(args) if token == "--pass"]
+    print(json.dumps({{"pass": "run-passes", "passes": {{name: {{"pass": name}} for name in passes}}}}))
 else:
     pathlib.Path(args[-1]).write_bytes(b"BC\\xc0\\xdeir")
     summary = {{"pass": cmd}}
@@ -607,10 +611,10 @@ print(json.dumps({{"pass": "merge-similar-cold"}}))""",
         staged = next(line.split()[-1] for line in lines if line.startswith("ir_size zeroext-i16 "))
         self.assertIn(f"opt -passes=verify -disable-output {staged}", lines)
         self.assertIn(staged, next(line for line in lines if line.startswith("llc ")))
-        self.assertTrue(any(line.startswith("ir_size tail-merge-strings ") for line in lines), lines)
-        self.assertTrue(any(line.startswith("ir_size cold-memops ") for line in lines), lines)
+        self.assertTrue(any("--pass tail-merge-strings" in line for line in lines), lines)
+        self.assertTrue(any("--pass cold-memops" in line for line in lines), lines)
         self.assertTrue(any(line.startswith("merge-similar-cold ") for line in lines), lines)
-        self.assertTrue(any(line.startswith("ir_size compress-cold-rodata ") for line in lines), lines)
+        self.assertTrue(any("--pass compress-cold-rodata" in line for line in lines), lines)
         self.assertTrue(
             any(line.startswith("ld.lld ") and "--icf=safe" in line for line in lines),
             lines,

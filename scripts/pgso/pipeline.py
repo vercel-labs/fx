@@ -71,6 +71,7 @@ from scripts.pgso.runner import (
     hermetic_environment,
     run_build_steps,
     run_checked,
+    write_command_log,
 )
 from scripts.pgso.toolchain import (
     DEFAULT_TARGET,
@@ -1134,6 +1135,71 @@ def _check_size_pass_not_skipped(
     emit_progress(f"warning: {selector}: {pass_name} skipped: {skipped}{suffix}")
 
 
+def _run_fused_ir_size_passes(
+    toolchain: Toolchain,
+    paths: PipelinePaths,
+    pass_names: Sequence[str],
+    source: pathlib.Path,
+    output: pathlib.Path,
+    *,
+    log_path: pathlib.Path,
+    per_pass_log_names: Sequence[str] | None = None,
+    options: Sequence[str] = (),
+    timeout_s: float = 300,
+) -> dict[str, str]:
+    """Run consecutive `ir_size.py` passes on one loaded module and write each
+    pass's summary to its own log file so downstream log checks stay intact."""
+    pass_options: list[str] = []
+    for name in pass_names:
+        pass_options.extend(("--pass", name))
+    pass_options.extend(options)
+    argv = ir_size_argv(toolchain, "run-passes", source, output, options=pass_options)
+    result = run_checked(
+        argv,
+        cwd=paths.root,
+        env=os.environ.copy(),
+        timeout_s=timeout_s,
+        log_path=log_path,
+        require_empty_stderr=True,
+    )
+    summaries: dict[str, str] = {}
+    try:
+        parsed = json.loads(result.stdout)
+    except json.JSONDecodeError as error:
+        raise PgsoError(
+            f"ir_size run-passes printed invalid JSON: {error.msg}"
+        ) from error
+    if (
+        not isinstance(parsed, dict)
+        or parsed.get("pass") != "run-passes"
+        or not isinstance(parsed.get("passes"), dict)
+    ):
+        raise PgsoError(
+            "ir_size run-passes output is missing its 'passes' summary map"
+        )
+    pass_map = parsed["passes"]
+    elapsed = result.elapsed_seconds if isinstance(result.elapsed_seconds, (int, float)) else 0.0
+    returncode = result.returncode if isinstance(result.returncode, int) else 0
+    stderr = result.stderr if isinstance(result.stderr, str) else ""
+    log_names = tuple(per_pass_log_names) if per_pass_log_names is not None else tuple(pass_names)
+    for pass_name, log_name in zip(pass_names, log_names):
+        entry = pass_map.get(pass_name)
+        if not isinstance(entry, dict):
+            raise PgsoError(f"ir_size run-passes omitted summary for {pass_name}")
+        pass_stdout = json.dumps(entry, sort_keys=True) + "\n"
+        summaries[pass_name] = pass_stdout
+        write_command_log(
+            paths.logs / f"{log_name}.json",
+            argv=tuple(argv),
+            elapsed_seconds=elapsed,
+            returncode=returncode,
+            stdout=pass_stdout,
+            stderr=stderr,
+            status="passed",
+        )
+    return summaries
+
+
 def rewrite_sparse_constants(
     toolchain: Toolchain,
     paths: PipelinePaths,
@@ -1147,108 +1213,44 @@ def rewrite_sparse_constants(
     mostly empty writable globals to zero-fill, read error names through one
     function over a compact table, and for `fx` and `unit_tests` lower cold
     constant-length memory intrinsics to `nobuiltin` libc calls."""
-    rewritten = paths.profile_use_bitcode.with_name(
-        paths.profile_use_bitcode.name + ".sparse"
+    pre_merge_passes: list[str] = [
+        "sparse-constants",
+        "overlay-constants",
+        "zero-fill-globals",
+        "compact-error-names",
+    ]
+    pre_merge_options: list[str] = []
+    if paths.selector in ("fx", "unit_tests"):
+        pre_merge_passes.extend(("tail-merge-strings", "cold-memops"))
+        if toolchain.target == "x86_64-linux":
+            pre_merge_options.append("--fixed-helpers")
+    pre_merge_out = paths.profile_use_bitcode.with_name(
+        paths.profile_use_bitcode.name + ".size-pre-merge"
     )
-    overlaid = paths.profile_use_bitcode.with_name(
-        paths.profile_use_bitcode.name + ".overlaid"
+    pre_summaries = _run_fused_ir_size_passes(
+        toolchain,
+        paths,
+        pre_merge_passes,
+        paths.profile_use_bitcode,
+        pre_merge_out,
+        log_path=paths.logs / "size-passes-pre-merge.json",
+        options=pre_merge_options,
+        timeout_s=900,
     )
-    zero_filled = paths.profile_use_bitcode.with_name(
-        paths.profile_use_bitcode.name + ".zero-filled"
-    )
-    compacted = paths.profile_use_bitcode.with_name(
-        paths.profile_use_bitcode.name + ".compacted"
-    )
-    run_checked(
-        ir_size_argv(
-            toolchain,
-            "sparse-constants",
-            paths.profile_use_bitcode,
-            rewritten,
-        ),
-        cwd=paths.root,
-        env=os.environ.copy(),
-        timeout_s=300,
-        log_path=paths.logs / "sparse-constants.json",
-        require_empty_stderr=True,
-    )
-    _require_nonempty_file(rewritten, "sparse-constant bitcode")
-    run_checked(
-        ir_size_argv(toolchain, "overlay-constants", rewritten, overlaid),
-        cwd=paths.root,
-        env=os.environ.copy(),
-        timeout_s=300,
-        log_path=paths.logs / "overlay-constants.json",
-        require_empty_stderr=True,
-    )
-    _require_nonempty_file(overlaid, "overlaid-constant bitcode")
-    remove_file(rewritten, "intermediate bitcode")
-    zero_fill_result = run_checked(
-        ir_size_argv(toolchain, "zero-fill-globals", overlaid, zero_filled),
-        cwd=paths.root,
-        env=os.environ.copy(),
-        timeout_s=300,
-        log_path=paths.logs / "zero-fill-globals.json",
-        require_empty_stderr=True,
-    )
-    _require_nonempty_file(zero_filled, "zero-filled bitcode")
+    _require_nonempty_file(pre_merge_out, "pre-merge size-pass bitcode")
     _check_size_pass_not_skipped(
         "zero-fill-globals",
-        zero_fill_result.stdout,
+        pre_summaries["zero-fill-globals"],
         selector=paths.selector,
         allowed_reasons=() if paths.selector == "fx" else ("no main",),
     )
-    remove_file(overlaid, "intermediate bitcode")
-    compact_result = run_checked(
-        ir_size_argv(toolchain, "compact-error-names", zero_filled, compacted),
-        cwd=paths.root,
-        env=os.environ.copy(),
-        timeout_s=300,
-        log_path=paths.logs / "compact-error-names.json",
-        require_empty_stderr=True,
-    )
-    _require_nonempty_file(compacted, "compacted-error-name bitcode")
     _check_size_pass_not_skipped(
         "compact-error-names",
-        compact_result.stdout,
+        pre_summaries["compact-error-names"],
         selector=paths.selector,
         allowed_reasons=("no error name table",),
     )
-    remove_file(zero_filled, "intermediate bitcode")
-    cleanup_input = compacted
-    if paths.selector in ("fx", "unit_tests"):
-        tail_merged = paths.profile_use_bitcode.with_name(
-            paths.profile_use_bitcode.name + ".tail-merged"
-        )
-        run_checked(
-            ir_size_argv(toolchain, "tail-merge-strings", compacted, tail_merged),
-            cwd=paths.root,
-            env=os.environ.copy(),
-            timeout_s=300,
-            log_path=paths.logs / "tail-merge-strings.json",
-            require_empty_stderr=True,
-        )
-        _require_nonempty_file(tail_merged, "tail-merged-strings bitcode")
-        remove_file(compacted, "intermediate bitcode")
-        memops = paths.profile_use_bitcode.with_name(
-            paths.profile_use_bitcode.name + ".memops"
-        )
-        cold_memops_options: tuple[str, ...] = (
-            ("--fixed-helpers",)
-            if toolchain.target == "x86_64-linux" and paths.selector in ("fx", "unit_tests")
-            else ()
-        )
-        run_checked(
-            ir_size_argv(toolchain, "cold-memops", tail_merged, memops, options=cold_memops_options),
-            cwd=paths.root,
-            env=os.environ.copy(),
-            timeout_s=300,
-            log_path=paths.logs / "cold-memops.json",
-            require_empty_stderr=True,
-        )
-        _require_nonempty_file(memops, "cold-memops bitcode")
-        remove_file(tail_merged, "intermediate bitcode")
-        cleanup_input = memops
+    cleanup_input = pre_merge_out
     if paths.selector in ("fx", "unit_tests"):
         merged_similar = paths.profile_use_bitcode.with_name(
             paths.profile_use_bitcode.name + ".merged-similar"
@@ -1284,9 +1286,6 @@ def rewrite_sparse_constants(
         _require_nonempty_file(merged_similar, "merge-similar-cold bitcode")
         remove_file(cleanup_input, "intermediate bitcode")
         cleanup_input = merged_similar
-        compressed_rodata = paths.profile_use_bitcode.with_name(
-            paths.profile_use_bitcode.name + ".cold-rodata"
-        )
         cold_exclude_path: pathlib.Path | None = exclude_path
         if cold_rodata_exclude_functions is not None:
             try:
@@ -1309,76 +1308,45 @@ def rewrite_sparse_constants(
                     f"cold-rodata exclude list is empty: {display(str(cold_rodata_exclude_functions))}"
                 )
             cold_exclude_path = cold_rodata_exclude_functions
-        cold_rodata_options = (
-            ("--exclude-functions", str(cold_exclude_path))
-            if cold_exclude_path is not None
-            else ()
+        post_merge_passes: list[str] = [
+            "compress-cold-rodata",
+            "overlay-pointer-constants",
+        ]
+        post_merge_options: list[str] = []
+        if cold_exclude_path is not None:
+            post_merge_options.extend(("--cold-rodata-exclude-functions", str(cold_exclude_path)))
+        if toolchain.target == "aarch64-linux":
+            post_merge_passes.append("cold-arm64-scheduling")
+            if exclude_cold_scheduling_functions is not None:
+                _require_nonempty_file(
+                    exclude_cold_scheduling_functions,
+                    "cold-arm64-scheduling exclude function list",
+                )
+                post_merge_options.extend(
+                    ("--cold-sched-exclude-functions", str(exclude_cold_scheduling_functions))
+                )
+        post_merge_out = paths.profile_use_bitcode.with_name(
+            paths.profile_use_bitcode.name + ".size-post-merge"
         )
-        cold_rodata_result = run_checked(
-            ir_size_argv(
-                toolchain,
-                "compress-cold-rodata",
-                cleanup_input,
-                compressed_rodata,
-                options=cold_rodata_options,
-            ),
-            cwd=paths.root,
-            env=os.environ.copy(),
-            timeout_s=300,
-            log_path=paths.logs / "compress-cold-rodata.json",
-            require_empty_stderr=True,
+        post_summaries = _run_fused_ir_size_passes(
+            toolchain,
+            paths,
+            post_merge_passes,
+            cleanup_input,
+            post_merge_out,
+            log_path=paths.logs / "size-passes-post-merge.json",
+            options=post_merge_options,
+            timeout_s=900,
         )
-        _require_nonempty_file(compressed_rodata, "compress-cold-rodata bitcode")
+        _require_nonempty_file(post_merge_out, "post-merge size-pass bitcode")
         _check_size_pass_not_skipped(
             "compress-cold-rodata",
-            cold_rodata_result.stdout,
+            post_summaries["compress-cold-rodata"],
             selector=paths.selector,
             allowed_reasons=(),
         )
         remove_file(cleanup_input, "intermediate bitcode")
-        cleanup_input = compressed_rodata
-        ptr_overlaid = paths.profile_use_bitcode.with_name(
-            paths.profile_use_bitcode.name + ".ptr-overlaid"
-        )
-        run_checked(
-            ir_size_argv(toolchain, "overlay-pointer-constants", cleanup_input, ptr_overlaid),
-            cwd=paths.root,
-            env=os.environ.copy(),
-            timeout_s=300,
-            log_path=paths.logs / "overlay-pointer-constants.json",
-            require_empty_stderr=True,
-        )
-        _require_nonempty_file(ptr_overlaid, "pointer-overlaid bitcode")
-        remove_file(cleanup_input, "intermediate bitcode")
-        cleanup_input = ptr_overlaid
-    if toolchain.target == "aarch64-linux" and paths.selector in ("fx", "unit_tests"):
-        cold_sched = paths.profile_use_bitcode.with_name(
-            paths.profile_use_bitcode.name + ".cold-sched"
-        )
-        sched_options: tuple[str, ...] = ()
-        if exclude_cold_scheduling_functions is not None:
-            _require_nonempty_file(
-                exclude_cold_scheduling_functions,
-                "cold-arm64-scheduling exclude function list",
-            )
-            sched_options = ("--exclude-functions", str(exclude_cold_scheduling_functions))
-        run_checked(
-            ir_size_argv(
-                toolchain,
-                "cold-arm64-scheduling",
-                cleanup_input,
-                cold_sched,
-                sched_options,
-            ),
-            cwd=paths.root,
-            env=os.environ.copy(),
-            timeout_s=300,
-            log_path=paths.logs / "cold-arm64-scheduling.json",
-            require_empty_stderr=True,
-        )
-        _require_nonempty_file(cold_sched, "cold-arm64-scheduling bitcode")
-        remove_file(cleanup_input, "intermediate bitcode")
-        cleanup_input = cold_sched
+        cleanup_input = post_merge_out
     if paths.selector in ("fx", "unit_tests"):
         # Run after all helper-emitting passes (`cold-memops`, `merge-similar-cold`,
         # `compress-cold-rodata`) so every cold `minsize` helper gets

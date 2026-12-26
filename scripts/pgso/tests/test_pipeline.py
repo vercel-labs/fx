@@ -622,7 +622,7 @@ class PgsoPipelineTests(unittest.TestCase):
     def write_ir_size(self, actions: pathlib.Path, *, output: bytes = b"BC\xc0\xdestaged") -> pathlib.Path:
         return self.write_executable(
             "fake-ir-size",
-            f"""import pathlib,sys
+            f"""import json,pathlib,sys
 with pathlib.Path({str(actions)!r}).open('a') as stream:
     stream.write('ir_size ' + ' '.join(sys.argv[1:]) + '\\n')
 if 'dropped-outputs' in sys.argv:
@@ -630,7 +630,11 @@ if 'dropped-outputs' in sys.argv:
     sys.exit(0)
 if 'check-outlined' not in sys.argv:
     pathlib.Path(sys.argv[-1]).write_bytes({output!r})
-print('{{}}')""",
+if 'run-passes' in sys.argv:
+    passes = [sys.argv[i + 1] for i in range(1, len(sys.argv) - 1) if sys.argv[i] == '--pass']
+    print(json.dumps({{"pass": "run-passes", "passes": {{name: {{"pass": name}} for name in passes}}}}))
+else:
+    print('{{}}')""",
         )
 
     def write_bitcode_zig(
@@ -1173,7 +1177,7 @@ pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_bytes(b'bitcode')""",
 
         self.assertEqual(paths.profile_use_bitcode, result)
         lines = actions.read_text().splitlines()
-        self.assertEqual(12, len(lines))
+        self.assertEqual(9, len(lines))
         self.assertIn(f"-passes={PROFILE_PREPARATION_PASSES},default<O2>,mergefunc ", lines[0])
         self.assertTrue(lines[0].endswith(f"-o {paths.profile_use_base_bitcode}"))
         base = paths.profile_use_base_bitcode
@@ -1186,15 +1190,12 @@ pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_bytes(b'bitcode')""",
         self.assertIn(f"-passes=iroutliner {widened} -o {paths.profile_use_bitcode}", lines[4])
         self.assertTrue(lines[5].endswith(f"dropped-outputs {paths.profile_use_bitcode}"))
         self.assertTrue(lines[6].endswith(f"check-outlined {paths.profile_use_bitcode}"))
-        self.assertIn(f"sparse-constants {paths.profile_use_bitcode} ", lines[7])
-        sparse = paths.profile_use_bitcode.with_name(paths.profile_use_bitcode.name + ".sparse")
-        overlaid = paths.profile_use_bitcode.with_name(paths.profile_use_bitcode.name + ".overlaid")
-        zero_filled = paths.profile_use_bitcode.with_name(paths.profile_use_bitcode.name + ".zero-filled")
-        compacted = paths.profile_use_bitcode.with_name(paths.profile_use_bitcode.name + ".compacted")
-        self.assertIn(f"overlay-constants {sparse} {overlaid}", lines[8])
-        self.assertIn(f"zero-fill-globals {overlaid} {zero_filled}", lines[9])
-        self.assertIn(f"compact-error-names {zero_filled} {compacted}", lines[10])
-        self.assertIn(f"-passes=globaldce {compacted} -o {paths.profile_use_bitcode}", lines[11])
+        pre_merge = paths.profile_use_bitcode.with_name(paths.profile_use_bitcode.name + ".size-pre-merge")
+        self.assertIn(
+            f"--pass sparse-constants --pass overlay-constants --pass zero-fill-globals --pass compact-error-names run-passes {paths.profile_use_bitcode} {pre_merge}",
+            lines[7],
+        )
+        self.assertIn(f"-passes=globaldce {pre_merge} -o {paths.profile_use_bitcode}", lines[8])
 
     def test_profile_use_stops_when_the_outliner_folds_a_nested_constant(self) -> None:
         actions = self.root / "folded-actions"
@@ -3004,7 +3005,7 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
         )
 
         lines = actions.read_text().splitlines()
-        self.assertEqual(24, len(lines))
+        self.assertEqual(18, len(lines))
         self.assertIn(f"-passes={PROFILE_PREPARATION_PASSES}", lines[0])
         self.assertTrue(lines[1].startswith("opt "))
         self.assertEqual("nm", lines[2])
@@ -3035,7 +3036,7 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
         self.assertEqual(self.paths.profile_use_bitcode, result)
         self.assertEqual(b"bitcode", result.read_bytes())
         lines = actions.read_text().splitlines()
-        self.assertEqual(23, len(lines))
+        self.assertEqual(17, len(lines))
         self.assertIn(f"-passes={PROFILE_PREPARATION_PASSES}", lines[0])
         self.assertIn("-passes=default<O2>,mergefunc", lines[1])
         self.assertNotIn("iroutliner", lines[1])
@@ -3063,21 +3064,21 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
         )
         self.assertIn(f"{outlined} -o {self.paths.profile_use_bitcode}", lines[10])
         self.assertTrue(lines[11].startswith("ir_size --libllvm "))
-        self.assertIn(f"sparse-constants {self.paths.profile_use_bitcode} ", lines[11])
-        self.assertIn("overlay-constants ", lines[12])
-        self.assertIn("zero-fill-globals ", lines[13])
-        self.assertIn("compact-error-names ", lines[14])
-        self.assertIn("tail-merge-strings ", lines[15])
-        self.assertIn("cold-memops ", lines[16])
-        self.assertTrue(lines[17].startswith("merge-similar-cold --libllvm "))
-        self.assertIn("compress-cold-rodata ", lines[18])
-        self.assertIn("overlay-pointer-constants ", lines[19])
-        self.assertIn("cold-frame-pointer ", lines[20])
-        self.assertIn("--mode non-leaf", lines[20])
-        self.assertIn("-passes=globaldce ", lines[21])
-        self.assertTrue(lines[21].endswith(f"-o {self.paths.profile_use_bitcode}"))
-        self.assertEqual("nm", lines[22])
-        for suffix in (".sparse", ".overlaid", ".zero-filled", ".compacted", ".tail-merged", ".memops", ".merged-similar", ".cold-rodata", ".ptr-overlaid", ".cold-fp"):
+        self.assertIn(
+            f"--pass sparse-constants --pass overlay-constants --pass zero-fill-globals --pass compact-error-names --pass tail-merge-strings --pass cold-memops run-passes {self.paths.profile_use_bitcode} ",
+            lines[11],
+        )
+        self.assertTrue(lines[12].startswith("merge-similar-cold --libllvm "))
+        self.assertIn(
+            "--pass compress-cold-rodata --pass overlay-pointer-constants run-passes ",
+            lines[13],
+        )
+        self.assertIn("cold-frame-pointer ", lines[14])
+        self.assertIn("--mode non-leaf", lines[14])
+        self.assertIn("-passes=globaldce ", lines[15])
+        self.assertTrue(lines[15].endswith(f"-o {self.paths.profile_use_bitcode}"))
+        self.assertEqual("nm", lines[16])
+        for suffix in (".size-pre-merge", ".merged-similar", ".size-post-merge", ".cold-fp"):
             self.assertFalse(
                 self.paths.profile_use_bitcode.with_name(
                     self.paths.profile_use_bitcode.name + suffix
@@ -3103,18 +3104,24 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
                     )
                     rewrite_sparse_constants(toolchain, paths)
                     lines = actions.read_text().splitlines()
-                    compress_idx = next(i for i, line in enumerate(lines) if "compress-cold-rodata " in line)
-                    overlay_idx = next(i for i, line in enumerate(lines) if "overlay-pointer-constants " in line)
+                    post_idx = next(i for i, line in enumerate(lines) if "compress-cold-rodata " in line)
                     fp_idx = next(i for i, line in enumerate(lines) if "cold-frame-pointer " in line)
                     verify_idx = next(i for i, line in enumerate(lines) if "-passes=globaldce " in line)
-                    self.assertLess(compress_idx, overlay_idx, lines)
-                    self.assertLess(overlay_idx, fp_idx, lines)
+                    post_line = lines[post_idx]
+                    self.assertLess(
+                        post_line.index("--pass compress-cold-rodata"),
+                        post_line.index("--pass overlay-pointer-constants"),
+                        lines,
+                    )
+                    self.assertLess(post_idx, fp_idx, lines)
                     self.assertLess(fp_idx, verify_idx, lines)
                     if target == "aarch64-linux":
-                        sched_idx = next(i for i, line in enumerate(lines) if "cold-arm64-scheduling " in line)
-                        self.assertLess(overlay_idx, sched_idx, lines)
-                        self.assertLess(sched_idx, fp_idx, lines)
-                    for suffix in (".cold-rodata", ".ptr-overlaid", ".cold-fp"):
+                        self.assertLess(
+                            post_line.index("--pass overlay-pointer-constants"),
+                            post_line.index("--pass cold-arm64-scheduling"),
+                            lines,
+                        )
+                    for suffix in (".size-pre-merge", ".merged-similar", ".size-post-merge", ".cold-fp"):
                         self.assertFalse(
                             paths.profile_use_bitcode.with_name(
                                 paths.profile_use_bitcode.name + suffix
@@ -3241,7 +3248,7 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
         )
         sched_lines = [line for line in actions.read_text().splitlines() if "cold-arm64-scheduling " in line]
         self.assertEqual(1, len(sched_lines), sched_lines)
-        self.assertIn(f"--exclude-functions {startup_order}", sched_lines[0])
+        self.assertIn(f"--cold-sched-exclude-functions {startup_order}", sched_lines[0])
 
         # Without a startup-order list (for example unit_tests), no exclude list is passed.
         ut_actions = self.root / "sched-startup-ut-actions.log"
@@ -3325,6 +3332,11 @@ if 'dropped-outputs' in args:
     print('{{"pass": "dropped-outputs", "instances": [], "callers": []}}')
 elif 'check-outlined' in args:
     print('{{"pass": "check-outlined", "outlined_functions": 0}}')
+elif 'run-passes' in args:
+    import json
+    pathlib.Path(args[-1]).write_bytes(b'BC\\xc0\\xde')
+    passes = [args[i + 1] for i in range(len(args) - 1) if args[i] == '--pass']
+    print(json.dumps({{"pass": "run-passes", "passes": {{p: {{"pass": p}} for p in passes}}}}))
 else:
     pathlib.Path(args[-1]).write_bytes(b'BC\\xc0\\xde')
     print('{{"pass": "ok"}}')""",
@@ -3388,7 +3400,7 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
             if line.startswith("ir_size ") and "compress-cold-rodata" in line
         ]
         self.assertEqual(1, len(cold_lines))
-        self.assertIn(f"--exclude-functions {no_merge_path}", cold_lines[0])
+        self.assertIn(f"--cold-rodata-exclude-functions {no_merge_path}", cold_lines[0])
 
     def test_cold_rodata_exclude_collects_cli_and_tui_probes_and_macos_startup_exclude(self) -> None:
         from scripts.pgso import macos as macos_platform
@@ -4259,6 +4271,12 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
                 path = pathlib.Path(argument)
                 if str(path).startswith(str(self.paths.root)) and not path.exists():
                     path.write_bytes(b"BC\xc0\xde")
+            if "run-passes" in argv:
+                passes = [argv[i + 1] for i in range(len(argv) - 1) if argv[i] == "--pass"]
+                return mock.Mock(
+                    stdout=json.dumps({"pass": "run-passes", "passes": {p: {"pass": p} for p in passes}}),
+                    stderr="",
+                )
             return mock.Mock(stdout='{"pass": "ok"}', stderr="")
 
         def rewrite():
@@ -4452,6 +4470,12 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
                 path = pathlib.Path(argument)
                 if str(path).startswith(str(self.paths.root)) and not path.exists():
                     path.write_bytes(b"BC\xc0\xde")
+            if "run-passes" in argv:
+                passes = [argv[i + 1] for i in range(len(argv) - 1) if argv[i] == "--pass"]
+                return mock.Mock(
+                    stdout=json.dumps({"pass": "run-passes", "passes": {p: {"pass": p} for p in passes}}),
+                    stderr="",
+                )
             return mock.Mock(stdout='{"pass": "ok"}', stderr="")
 
         # Both the read and, before Python 3.14, is_file() in a folder
@@ -4496,6 +4520,12 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
                 path = pathlib.Path(argument)
                 if str(path).startswith(str(self.paths.root)) and not path.exists():
                     path.write_bytes(b"BC\xc0\xde")
+            if "run-passes" in argv:
+                passes = [argv[i + 1] for i in range(len(argv) - 1) if argv[i] == "--pass"]
+                return mock.Mock(
+                    stdout=json.dumps({"pass": "run-passes", "passes": {p: {"pass": p} for p in passes}}),
+                    stderr="",
+                )
             return mock.Mock(stdout='{"pass": "ok"}', stderr="")
 
         with mock.patch.object(pipeline, "run_checked", side_effect=run_checked), self.assertRaises(PgsoError) as caught:
@@ -4615,13 +4645,17 @@ if 'check-outlined' in sys.argv:
     print('{}')
     sys.exit(0)
 pathlib.Path(sys.argv[-1]).write_bytes(b'BC\\xc0\\xdestaged')
-if 'compact-error-names' in sys.argv:
-    print(json.dumps({
-        "pass": "compact-error-names",
-        "skipped": "error name table used other than by indexing it",
-        "function": "demo.fn",
-        "user_kind": "constant_expr(gep)",
-    }))
+skip = {
+    "pass": "compact-error-names",
+    "skipped": "error name table used other than by indexing it",
+    "function": "demo.fn",
+    "user_kind": "constant_expr(gep)",
+}
+if 'run-passes' in sys.argv:
+    passes = [sys.argv[i + 1] for i in range(1, len(sys.argv) - 1) if sys.argv[i] == '--pass']
+    print(json.dumps({"pass": "run-passes", "passes": {p: (skip if p == "compact-error-names" else {"pass": p}) for p in passes}}))
+elif 'compact-error-names' in sys.argv:
+    print(json.dumps(skip))
 else:
     print('{}')""",
         )
@@ -4651,13 +4685,17 @@ if 'check-outlined' in sys.argv:
     print('{}')
     sys.exit(0)
 pathlib.Path(sys.argv[-1]).write_bytes(b'BC\\xc0\\xdestaged')
-if 'compact-error-names' in sys.argv:
-    print(json.dumps({
-        "pass": "compact-error-names",
-        "skipped": "error name table used other than by indexing it",
-        "function": "demo.test_fn",
-        "user_kind": "constant_expr(gep)",
-    }))
+skip = {
+    "pass": "compact-error-names",
+    "skipped": "error name table used other than by indexing it",
+    "function": "demo.test_fn",
+    "user_kind": "constant_expr(gep)",
+}
+if 'run-passes' in sys.argv:
+    passes = [sys.argv[i + 1] for i in range(1, len(sys.argv) - 1) if sys.argv[i] == '--pass']
+    print(json.dumps({"pass": "run-passes", "passes": {p: (skip if p == "compact-error-names" else {"pass": p}) for p in passes}}))
+elif 'compact-error-names' in sys.argv:
+    print(json.dumps(skip))
 else:
     print('{}')""",
         )
@@ -4704,8 +4742,12 @@ if 'check-outlined' in sys.argv:
     print('{}')
     sys.exit(0)
 pathlib.Path(sys.argv[-1]).write_bytes(b'BC\\xc0\\xdestaged')
-if 'compact-error-names' in sys.argv:
-    print(json.dumps({"pass": "compact-error-names", "skipped": "no error name table"}))
+skip = {"pass": "compact-error-names", "skipped": "no error name table"}
+if 'run-passes' in sys.argv:
+    passes = [sys.argv[i + 1] for i in range(1, len(sys.argv) - 1) if sys.argv[i] == '--pass']
+    print(json.dumps({"pass": "run-passes", "passes": {p: (skip if p == "compact-error-names" else {"pass": p}) for p in passes}}))
+elif 'compact-error-names' in sys.argv:
+    print(json.dumps(skip))
 else:
     print('{}')""",
         )
@@ -5276,6 +5318,121 @@ out.write_text(
         with mock.patch.object(pipeline, "_refine_cold_pre_minsize", return_value=()) as refine:
             apply_profile(toolchain, self.paths, sha256_file(self.paths.bitcode), **extra_opt)
         self.assertIs(allow_stale, refine.call_args.kwargs["check_stderr"])
+
+    def test_fused_ir_size_unwritable_pass_log_raises_pgso_error(self) -> None:
+        from scripts.pgso import pipeline
+
+        source = self.paths.profile_use_bitcode
+        source.write_bytes(b"BC\xc0\xdeinput")
+        output = self.paths.candidate / "out.bc"
+        fake_ir = self.write_executable(
+            "fake-ir-size-unwritable",
+            """import json, pathlib, sys
+args = sys.argv[1:]
+passes = [args[i + 1] for i in range(len(args) - 1) if args[i] == "--pass"]
+pathlib.Path(args[-1]).write_bytes(pathlib.Path(args[-2]).read_bytes())
+print(json.dumps({"pass": "run-passes", "passes": {name: {"pass": name} for name in passes}}))
+""",
+        )
+        toolchain = dataclasses.replace(self.toolchain, ir_size=fake_ir)
+        blocked_log = self.paths.logs / "sparse-constants.json"
+        blocked_log.mkdir()
+        with self.assertRaisesRegex(PgsoError, "could not write command log"):
+            pipeline._run_fused_ir_size_passes(
+                toolchain,
+                self.paths,
+                ("sparse-constants", "overlay-constants"),
+                source,
+                output,
+                log_path=self.paths.logs / "size-pre-merge.json",
+            )
+
+    def test_fused_ir_size_missing_pass_summary_raises_pgso_error(self) -> None:
+        from scripts.pgso import pipeline
+
+        source = self.paths.profile_use_bitcode
+        source.write_bytes(b"BC\xc0\xdeinput")
+        output = self.paths.candidate / "out-missing.bc"
+        cases = (
+            ("missing-passes-key", '{"pass": "run-passes"}', "passes"),
+            (
+                "missing-one-pass",
+                '{"pass": "run-passes", "passes": {"sparse-constants": {"pass": "sparse-constants"}}}',
+                "overlay-constants",
+            ),
+        )
+        for label, payload, expected in cases:
+            with self.subTest(case=label):
+                fake_ir = self.write_executable(
+                    f"fake-ir-size-{label}",
+                    f"""import pathlib, sys
+args = sys.argv[1:]
+pathlib.Path(args[-1]).write_bytes(pathlib.Path(args[-2]).read_bytes())
+print({payload!r})
+""",
+                )
+                toolchain = dataclasses.replace(self.toolchain, ir_size=fake_ir)
+                with self.assertRaisesRegex(PgsoError, expected):
+                    pipeline._run_fused_ir_size_passes(
+                        toolchain,
+                        self.paths,
+                        ("sparse-constants", "overlay-constants"),
+                        source,
+                        output,
+                        log_path=self.paths.logs / f"{label}.json",
+                    )
+
+    def test_fused_ir_size_per_pass_log_keeps_full_command_log_schema(self) -> None:
+        from scripts.pgso import pipeline
+
+        source = self.paths.profile_use_bitcode
+        source.write_bytes(b"BC\xc0\xdeinput")
+        output = self.paths.candidate / "out-schema.bc"
+        fake_ir = self.write_executable(
+            "fake-ir-size-schema",
+            """import json, pathlib, sys
+args = sys.argv[1:]
+passes = [args[i + 1] for i in range(len(args) - 1) if args[i] == "--pass"]
+pathlib.Path(args[-1]).write_bytes(pathlib.Path(args[-2]).read_bytes())
+print(json.dumps({"pass": "run-passes", "passes": {name: {"pass": name, "changed": 1} for name in passes}}))
+""",
+        )
+        toolchain = dataclasses.replace(self.toolchain, ir_size=fake_ir)
+        fused_log = self.paths.logs / "size-schema.json"
+        pipeline._run_fused_ir_size_passes(
+            toolchain,
+            self.paths,
+            ("sparse-constants", "overlay-constants"),
+            source,
+            output,
+            log_path=fused_log,
+        )
+        expected_keys = set(json.loads(fused_log.read_text(encoding="utf-8")).keys())
+        self.assertEqual(
+            {
+                "argv",
+                "command_class",
+                "elapsed_seconds",
+                "returncode",
+                "status",
+                "stderr",
+                "stderr_total_chars",
+                "stderr_truncated",
+                "stdout",
+                "stdout_total_chars",
+                "stdout_truncated",
+            },
+            expected_keys,
+        )
+        for name in ("sparse-constants", "overlay-constants"):
+            entry = json.loads((self.paths.logs / f"{name}.json").read_text(encoding="utf-8"))
+            self.assertEqual(expected_keys, set(entry.keys()))
+            self.assertEqual("passed", entry["status"])
+            self.assertEqual(len(entry["stdout"]), entry["stdout_total_chars"])
+            self.assertFalse(entry["stdout_truncated"])
+            self.assertEqual(0, entry["stderr_total_chars"])
+            self.assertFalse(entry["stderr_truncated"])
+            self.assertEqual(1, json.loads(entry["stdout"])["changed"])
 
 
 if __name__ == "__main__":
