@@ -133,6 +133,7 @@ pub fn allowToolForSession(
     pattern: []const u8,
     shell_epoch: u64,
 ) !void {
+    if (isSessionMessagePermission(permission_name) and !isValidSessionMessageGrantTarget(pattern)) return;
     for (grants.items) |*entry| {
         if (!std.mem.eql(u8, entry.tool_name, permission_name) or
             !std.mem.eql(u8, entry.target_path, pattern)) continue;
@@ -2259,7 +2260,15 @@ fn isSessionMessagePermission(permission: []const u8) bool {
 fn isValidSessionMessageGrantTarget(pattern: []const u8) bool {
     const trimmed = std.mem.trim(u8, pattern, &std.ascii.whitespace);
     if (trimmed.len == 0 or trimmed.len != pattern.len) return false;
-    return !isGlobalTargetPattern(trimmed) and !containsWildcard(trimmed);
+    if (isGlobalTargetPattern(trimmed) or containsWildcard(trimmed)) return false;
+    if (std.mem.eql(u8, trimmed, "list") or std.mem.eql(u8, trimmed, "status")) return true;
+    if (!std.mem.startsWith(u8, trimmed, "send:")) return false;
+    const recipient = trimmed["send:".len..];
+    if (recipient.len == 0) return false;
+    for (recipient) |byte| {
+        if (std.ascii.isWhitespace(byte)) return false;
+    }
+    return true;
 }
 
 const FileGrantOfferError = error{
@@ -5089,33 +5098,85 @@ test "a non-bash approval made again after a shell refresh adds no second row" {
 
 test "session_message session grants require exact non-wildcard targets" {
     if (comptime !(experiment_build.native and build_options.builtin_tools)) return;
+    const alloc = std.testing.allocator;
     const grants = [_]types.PermissionGrant{
         .{ .tool_name = @constCast("*"), .target_path = @constCast("*"), .shell_epoch = 0 },
         .{ .tool_name = @constCast("session_message"), .target_path = @constCast("*"), .shell_epoch = 0 },
         .{ .tool_name = @constCast("session_message"), .target_path = @constCast(""), .shell_epoch = 0 },
-        .{ .tool_name = @constCast("session_message"), .target_path = @constCast("peer-*"), .shell_epoch = 0 },
+        .{ .tool_name = @constCast("session_message"), .target_path = @constCast("session_message"), .shell_epoch = 0 },
         .{ .tool_name = @constCast("session_message"), .target_path = @constCast("peer-a"), .shell_epoch = 0 },
-        .{ .tool_name = @constCast("session_message:*"), .target_path = @constCast("peer-a"), .shell_epoch = 0 },
-        .{ .tool_name = @constCast("session_message:peer-a"), .target_path = @constCast("peer-a"), .shell_epoch = 0 },
+        .{ .tool_name = @constCast("session_message"), .target_path = @constCast("peer-*"), .shell_epoch = 0 },
+        .{ .tool_name = @constCast("session_message"), .target_path = @constCast("send:"), .shell_epoch = 0 },
+        .{ .tool_name = @constCast("session_message"), .target_path = @constCast("send:*"), .shell_epoch = 0 },
+        .{ .tool_name = @constCast("session_message"), .target_path = @constCast("send:peer-*"), .shell_epoch = 0 },
+        .{ .tool_name = @constCast("session_message"), .target_path = @constCast("send:peer-a"), .shell_epoch = 0 },
+        .{ .tool_name = @constCast("session_message"), .target_path = @constCast("list"), .shell_epoch = 0 },
+        .{ .tool_name = @constCast("session_message"), .target_path = @constCast("status"), .shell_epoch = 0 },
+        .{ .tool_name = @constCast("session_message:*"), .target_path = @constCast("send:peer-a"), .shell_epoch = 0 },
+        .{ .tool_name = @constCast("session_message:peer-a"), .target_path = @constCast("send:peer-a"), .shell_epoch = 0 },
     };
-    try std.testing.expect(sessionGrantMatch(&grants, "session_message", "peer-a") != null);
-    try std.testing.expect(sessionGrantMatch(&grants, "session_message:peer-a", "peer-a") != null);
-    try std.testing.expect(sessionGrantMatch(&grants, "session_message", "peer-b") == null);
-    try std.testing.expect(sessionGrantMatch(&grants, "session_message", "*") == null);
-    try std.testing.expect(sessionGrantMatch(&grants, "session_message", "") == null);
-    try std.testing.expect(sessionGrantMatch(&grants, "session_message", "peer-*") == null);
-    try std.testing.expect(sessionGrantMatch(&grants, "session_message:peer-b", "peer-a") == null);
+    try std.testing.expect(sessionGrantMatch(&grants, "session_message", "send:peer-a") != null);
+    try std.testing.expect(sessionGrantMatch(&grants, "session_message", "list") != null);
+    try std.testing.expect(sessionGrantMatch(&grants, "session_message", "status") != null);
+    try std.testing.expect(sessionGrantMatch(&grants, "session_message:peer-a", "send:peer-a") != null);
+    try std.testing.expect(sessionGrantMatch(&grants, "session_message", "send:peer-b") == null);
+    try std.testing.expect(sessionGrantMatch(&grants, "session_message:peer-b", "send:peer-a") == null);
 
-    const bad = [_]types.PermissionGrant{
-        .{ .tool_name = @constCast("session_message"), .target_path = @constCast("**"), .shell_epoch = 0 },
-        .{ .tool_name = @constCast("session_message"), .target_path = @constCast(" * "), .shell_epoch = 0 },
-        .{ .tool_name = @constCast("session_message"), .target_path = @constCast("   "), .shell_epoch = 0 },
-        .{ .tool_name = @constCast("session_message"), .target_path = @constCast("peer-?"), .shell_epoch = 0 },
-        .{ .tool_name = @constCast("session_message"), .target_path = @constCast(" peer-a "), .shell_epoch = 0 },
+    const list_only = [_]types.PermissionGrant{
+        .{ .tool_name = @constCast("session_message"), .target_path = @constCast("list"), .shell_epoch = 0 },
     };
-    try std.testing.expect(sessionGrantMatch(&bad, "session_message", "**") == null);
-    try std.testing.expect(sessionGrantMatch(&bad, "session_message", " * ") == null);
-    try std.testing.expect(sessionGrantMatch(&bad, "session_message", "   ") == null);
-    try std.testing.expect(sessionGrantMatch(&bad, "session_message", "peer-?") == null);
-    try std.testing.expect(sessionGrantMatch(&bad, "session_message", " peer-a ") == null);
+    const status_only = [_]types.PermissionGrant{
+        .{ .tool_name = @constCast("session_message"), .target_path = @constCast("status"), .shell_epoch = 0 },
+    };
+    try std.testing.expect(sessionGrantMatch(&list_only, "session_message", "send:peer-a") == null);
+    try std.testing.expect(sessionGrantMatch(&status_only, "session_message", "send:peer-a") == null);
+
+    const invalid_targets = [_][]const u8{
+        "",
+        "   ",
+        "*",
+        "**",
+        " * ",
+        "session_message",
+        "peer-a",
+        "peer-*",
+        "peer-?",
+        " peer-a ",
+        " list",
+        "status ",
+        "send:",
+        "send:*",
+        "send:peer-*",
+        "send:peer-?",
+        "send:peer a",
+        "send:peer\ta",
+        " send:peer-a ",
+    };
+    var stored: std.ArrayList(types.PermissionGrant) = .empty;
+    defer {
+        clearAllowedTools(alloc, &stored);
+        stored.deinit(alloc);
+    }
+    for (invalid_targets) |target| {
+        const single = [_]types.PermissionGrant{
+            .{ .tool_name = @constCast("session_message"), .target_path = @constCast(target), .shell_epoch = 0 },
+        };
+        try std.testing.expect(sessionGrantMatch(&single, "session_message", target) == null);
+        try allowToolForSession(alloc, &stored, "session_message", target, 0);
+        try std.testing.expectEqual(@as(usize, 0), stored.items.len);
+        const suggested = try suggestedSessionGrants(alloc, "/tmp/workspace", "session_message", target, .none, 0);
+        defer types.freePermissionGrantSlice(alloc, suggested);
+        try std.testing.expectEqual(@as(usize, 0), suggested.len);
+    }
+
+    for ([_][]const u8{ "list", "status", "send:peer-a" }) |target| {
+        try allowToolForSession(alloc, &stored, "session_message", target, 0);
+        const suggested = try suggestedSessionGrants(alloc, "/tmp/workspace", "session_message", target, .none, 0);
+        defer types.freePermissionGrantSlice(alloc, suggested);
+        try std.testing.expectEqual(@as(usize, 1), suggested.len);
+        try std.testing.expectEqualStrings(target, suggested[0].target_path);
+    }
+    try std.testing.expectEqual(@as(usize, 3), stored.items.len);
+    try std.testing.expect(sessionGrantMatch(stored.items, "session_message", "send:peer-a") != null);
+    try std.testing.expect(sessionGrantMatch(stored.items, "session_message", "send:peer-b") == null);
 }

@@ -3124,6 +3124,7 @@ const App = struct {
         const peer_tainted = author == .peer or
             (author != .user and agent_frame.isPeerTaintedFrameNoAlloc(prompt)) or
             if (recovery_checkpoint) |checkpoint| blk: {
+                if (checkpoint.execution.peer_tainted_prefix) break :blk true;
                 for (checkpoint.execution.steering) |item| {
                     if (item.peer_tainted or agent_frame.isPeerTaintedFrameNoAlloc(item.text)) break :blk true;
                 }

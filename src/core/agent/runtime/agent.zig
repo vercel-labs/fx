@@ -1754,8 +1754,9 @@ fn turnHasPeerFrame(turn: types.HistoryTurn) bool {
 }
 
 fn executionHasPeerFrame(execution: types.ExecutionMemory) bool {
+    if (execution.peer_tainted_prefix) return true;
     for (execution.steering) |item| {
-        if (agent_frame.isPeerFrameNoAlloc(item.text)) return true;
+        if (item.peer_tainted or agent_frame.isPeerFrameNoAlloc(item.text)) return true;
     }
     return false;
 }
