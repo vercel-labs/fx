@@ -172,6 +172,35 @@ for (const { message, code = "invalid_request", sent, shows } of [
   else assert.doesNotMatch(text, /without the/);
 }
 
+// 2c. A model that only makes images: Google refuses it, or it answers with only
+// an image. Each ends on a clear error after one request, never on "Done.".
+// The app holds the key, so fx never repeats Google's own sentence.
+{
+  const onlyImage = sse(
+    ["interaction.created", { event_type: "interaction.created", interaction: { id: "int_image", status: "in_progress", object: "interaction", model: "gemini-3.1-flash-image" } }],
+    ["step.start", { event_type: "step.start", index: 0, step: { type: "model_output" } }],
+    ["step.delta", { event_type: "step.delta", index: 0, delta: { type: "image", mime_type: "image/png", data: "A".repeat(2_000_000) } }],
+    ["step.stop", { event_type: "step.stop", index: 0 }],
+    ["interaction.completed", { event_type: "interaction.completed", interaction: { id: "int_image", status: "completed", usage: { total_input_tokens: 12, total_output_tokens: 1290 } } }],
+    ["done", "[DONE]"],
+  );
+  const refusal = () => Response.json({ error: { code: "invalid_request", message: "Function calling is not enabled. gm-model-key" } }, { status: 400 });
+  // fx keeps the answered turn in the session, so it ends with end_turn, as its
+  // other kept failures do (tests/tla/acp/AcpStopReasons.tla).
+  for (const [answer, stopReason, shows] of [
+    [() => onlyImage, "end_turn", /gemini-3\.1-flash-image answered with only an image or other media, which fx cannot show\. Choose a chat model\./],
+    [refusal, "refused", /gemini-3\.1-flash-image is not made for chat with tools\. Choose a chat model\./],
+  ]) {
+    const world = googleWorld({ answer });
+    const { result, text, turnEvents } = await runTurn({ model: "gemini-3.1-flash-image", fetch: world.fetch, credentials: () => ({ apiKey: "gm-model-key" }) }, "draw a cat");
+    assert.equal(world.log.length, 1);
+    assert.match(text + JSON.stringify(turnEvents), shows);
+    assert.equal(result.stopReason, stopReason);
+    assert.doesNotMatch(text, /Done\./);
+    assertNoSecrets(turnEvents, ["gm-model-key"]);
+  }
+}
+
 // 3. A tool call round-trips through Gemini Interactions, preserving thought replay.
 {
   const world = googleWorld({ answer: (index) => index === 0 ? toolCallReply : textReply("alpha is beta") });

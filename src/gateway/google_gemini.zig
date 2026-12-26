@@ -436,8 +436,10 @@ pub fn classifyHttpFailure(
             const message = if (kind == .invalid_request and
                 stream_provider.isContextOverflow(.{ .kind = .invalid_request, .detail = @constCast(body) }))
                 try alloc.dupe(u8, gemini_interactions_protocol.context_overflow_message)
+            else if (kind == .invalid_request and !other.blocked and google_gemini_models.isNonChat(model))
+                try alloc.print("Google refused the request (HTTP {d}): {s} is not made for chat with tools. Choose a chat model.", .{ other.status, model })
             else
-                try alloc.print("Gemini request failed (HTTP {d}).", .{other.status});
+                try formatFailedRequestMessage(alloc, status_code, body, credential_secret);
             break :blk .{
                 .kind = kind,
                 .message = message,
@@ -530,6 +532,22 @@ fn refusedApiKeyFailure(alloc: Allocator, retry_after_seconds: ?u64) Allocator.E
         .interactive_message = interactive_message,
         .retry_after_seconds = retry_after_seconds,
     };
+}
+
+/// Google's own sentence follows only when fx holds the credential and can
+/// mask it; a host's key could be quoted in it (RULES.md R4.8).
+fn formatFailedRequestMessage(
+    alloc: Allocator,
+    status_code: u16,
+    body: []const u8,
+    credential_secret: ?[]const u8,
+) Allocator.Error![]u8 {
+    if (credential_secret != null) {
+        const detail = try extractRedactedRefusalDetail(alloc, body, credential_secret);
+        defer if (detail) |text| secret.zeroAndFree(alloc, text);
+        if (detail) |text| return secret.allocPrint(alloc, "Gemini request failed (HTTP {d}). {s}", .{ status_code, text });
+    }
+    return alloc.print("Gemini request failed (HTTP {d}).", .{status_code});
 }
 
 fn formatRefusedApiKeyMessage(

@@ -151,6 +151,11 @@ fn awaitHandoffMail(deps: *const AgentRuntimeDeps, turn_id: u64, step_ctx: Trace
     }
 }
 
+/// Why a turn whose model answered with only an image, sound, or video failed.
+fn mediaOnlyNotice(arena: Allocator, model: []const u8) Allocator.Error![]const u8 {
+    return arena.print("{f} answered with only an image or other media, which fx cannot show. Choose a chat model.", .{text_utils.terminalSafe(model)});
+}
+
 /// What fx shows for a reply that stopped for `other` with no text and no tool
 /// call: the provider's own reason when it sent one, then `next_step`.
 fn emptyReplyNotice(arena: Allocator, provider_reason: []const u8, next_step: []const u8) ![]const u8 {
@@ -18505,7 +18510,7 @@ fn processQueuedPromptLoop(
             const answer = try continued_answer.finish(arena, partial_assistant, &within_turn_suffix);
             const has_content =
                 std.mem.trim(u8, answer, " \t\r\n").len > 0;
-            const empty_other = finish_reason == .other and !has_content;
+            const empty_other = (finish_reason == .other or completion.only_media) and !has_content;
             if (!empty_other) empty_reply_nudged = false;
             const needs_continuation =
                 disposition == .completed and
@@ -18581,7 +18586,8 @@ fn processQueuedPromptLoop(
                 const provider_reason = completion.finish_reason_raw.slice();
                 // One nudge per stall, and never past the step limit
                 // (`tests/tla/agent_runtime/EmptyReply.tla` NoDoubleNudge, StepsBounded).
-                const nudge = !empty_reply_nudged and agent_steps.allowsStep(config.agent_step_limit, step + 1);
+                // An answer of only media gets none: it would be media again.
+                const nudge = !completion.only_media and !empty_reply_nudged and agent_steps.allowsStep(config.agent_step_limit, step + 1);
                 debug_trace.eventfDynamic("agent", if (nudge) "empty_reply_nudge" else "empty_reply_failed", step_ctx, "provider_finish_reason={s} after_nudge={s}", .{
                     provider_reason,
                     if (empty_reply_nudged) "true" else "false",
@@ -18605,7 +18611,7 @@ fn processQueuedPromptLoop(
                     &summary_accumulator,
                     stop_state,
                     &finish_trace,
-                    try emptyReplyNotice(arena, provider_reason, empty_reply_follow_up),
+                    if (completion.only_media) try mediaOnlyNotice(arena, gateway_model) else try emptyReplyNotice(arena, provider_reason, empty_reply_follow_up),
                     "empty_reply",
                     null,
                 );
