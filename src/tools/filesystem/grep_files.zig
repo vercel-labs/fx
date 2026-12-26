@@ -386,9 +386,9 @@ fn formatMatches(
     var has_preformatted_notes = false;
 
     if (matches.len == 0) {
-        out.writer.print("[grep] no matches for {f}\n", .{text_utils.terminalSafe(pattern)}) catch return error.OutOfMemory;
+        fmt_rt.print(&out.writer, "[grep] no matches for {f}\n", .{text_utils.terminalSafe(pattern)}) catch return error.OutOfMemory;
     } else if (end == start) {
-        out.writer.print("[grep] no matches for {f} at offset {d} ({d} total matches)\n", .{ text_utils.terminalSafe(pattern), offset, matches.len }) catch return error.OutOfMemory;
+        fmt_rt.print(&out.writer, "[grep] no matches for {f} at offset {d} ({d} total matches)\n", .{ text_utils.terminalSafe(pattern), offset, matches.len }) catch return error.OutOfMemory;
     } else {
         var body_budget: ?usize = null;
         if (max_output_bytes > 0) {
@@ -443,9 +443,9 @@ fn formatMatches(
 
         const emitted = emitted_end - start;
         if (start == 0 and emitted_end == matches.len) {
-            out.writer.print("[grep] {d} matches for {f}\n", .{ emitted, text_utils.terminalSafe(pattern) }) catch return error.OutOfMemory;
+            fmt_rt.print(&out.writer, "[grep] {d} matches for {f}\n", .{ emitted, text_utils.terminalSafe(pattern) }) catch return error.OutOfMemory;
         } else {
-            out.writer.print("[grep] {d} matches for {f} (showing {d}-{d} of {d})\n", .{ emitted, text_utils.terminalSafe(pattern), start + 1, emitted_end, matches.len }) catch return error.OutOfMemory;
+            fmt_rt.print(&out.writer, "[grep] {d} matches for {f} (showing {d}-{d} of {d})\n", .{ emitted, text_utils.terminalSafe(pattern), start + 1, emitted_end, matches.len }) catch return error.OutOfMemory;
         }
         out.writer.writeAll(body.written()) catch return error.OutOfMemory;
         if (any_trailing_context_omitted) {
@@ -471,10 +471,7 @@ fn formatMatches(
 fn maxMatchesHeaderLen(arena: Allocator, pattern: []const u8, total_matches: usize) error{OutOfMemory}!usize {
     var probe: std.Io.Writer.Allocating = .init(arena);
     defer probe.deinit();
-    probe.writer.print(
-        "[grep] {d} matches for {f} (showing {d}-{d} of {d})\n",
-        .{ total_matches, text_utils.terminalSafe(pattern), total_matches, total_matches, total_matches },
-    ) catch return error.OutOfMemory;
+    fmt_rt.print(&probe.writer, "[grep] {d} matches for {f} (showing {d}-{d} of {d})\n", .{ total_matches, text_utils.terminalSafe(pattern), total_matches, total_matches, total_matches }) catch return error.OutOfMemory;
     return probe.written().len;
 }
 
@@ -521,7 +518,7 @@ fn writeFileGroup(
     require_one: bool,
 ) error{OutOfMemory}!GroupWriteResult {
     const group_saved_len = out.written().len;
-    out.writer.print("{f}\n", .{text_utils.terminalSafe(display_path)}) catch return error.OutOfMemory;
+    fmt_rt.print(&out.writer, "{f}\n", .{text_utils.terminalSafe(display_path)}) catch return error.OutOfMemory;
     if (!require_one and !fitsBudget(out.written().len, max_bytes)) {
         out.shrinkRetainingCapacity(group_saved_len);
         return .{ .emitted = 0, .budget_reached = true };
@@ -857,17 +854,17 @@ fn formatFilesWithMatches(
     defer out.deinit();
 
     if (files.items.len == 0) {
-        out.writer.print("[grep] no files with matches for {f}\n", .{text_utils.terminalSafe(pattern)}) catch return error.OutOfMemory;
+        fmt_rt.print(&out.writer, "[grep] no files with matches for {f}\n", .{text_utils.terminalSafe(pattern)}) catch return error.OutOfMemory;
     } else if (emitted == 0) {
-        out.writer.print("[grep] no files with matches for {f} at offset {d} ({d} total files)\n", .{ text_utils.terminalSafe(pattern), offset, files.items.len }) catch return error.OutOfMemory;
+        fmt_rt.print(&out.writer, "[grep] no files with matches for {f} at offset {d} ({d} total files)\n", .{ text_utils.terminalSafe(pattern), offset, files.items.len }) catch return error.OutOfMemory;
     } else {
         if (start == 0 and end == files.items.len) {
-            out.writer.print("[grep] {d} files with matches for {f}\n", .{ emitted, text_utils.terminalSafe(pattern) }) catch return error.OutOfMemory;
+            fmt_rt.print(&out.writer, "[grep] {d} files with matches for {f}\n", .{ emitted, text_utils.terminalSafe(pattern) }) catch return error.OutOfMemory;
         } else {
-            out.writer.print("[grep] {d} files with matches for {f} (showing {d}-{d} of {d})\n", .{ emitted, text_utils.terminalSafe(pattern), start + 1, end, files.items.len }) catch return error.OutOfMemory;
+            fmt_rt.print(&out.writer, "[grep] {d} files with matches for {f} (showing {d}-{d} of {d})\n", .{ emitted, text_utils.terminalSafe(pattern), start + 1, end, files.items.len }) catch return error.OutOfMemory;
         }
         for (files.items[start..end]) |path| {
-            out.writer.print(" - {f}\n", .{text_utils.terminalSafe(path)}) catch return error.OutOfMemory;
+            fmt_rt.print(&out.writer, " - {f}\n", .{text_utils.terminalSafe(path)}) catch return error.OutOfMemory;
         }
     }
     if (end < files.items.len) {
@@ -914,7 +911,7 @@ fn formatCount(
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
 
-    out.writer.print("[grep] count {d} matching lines in {d} files for {f}\n", .{ result.matching_lines, result.matching_files, text_utils.terminalSafe(pattern) }) catch return error.OutOfMemory;
+    fmt_rt.print(&out.writer, "[grep] count {d} matching lines in {d} files for {f}\n", .{ result.matching_lines, result.matching_files, text_utils.terminalSafe(pattern) }) catch return error.OutOfMemory;
     try candidateCompleteness(result).writeNotes(&out.writer);
     if (result.matching_lines == 0 and result.candidate_count > 0) {
         try writeRegexHint(&out.writer, "count", pattern, result.candidate_count);

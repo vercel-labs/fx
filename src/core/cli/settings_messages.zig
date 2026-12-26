@@ -96,12 +96,12 @@ pub fn formatUnknownPath(alloc: Allocator, part: settings_keys.UnknownPart) ![]u
 /// Keys and workspace paths come from the command line or a settings file, so
 /// they are written terminal-safe.
 fn writeDotted(writer: *std.Io.Writer, parent: ?[]const u8, name: []const u8) !void {
-    if (parent) |value| try writer.print("{f}.", .{text_utils.terminalSafe(value)});
-    try writer.print("{f}", .{text_utils.terminalSafe(name)});
+    if (parent) |value| try fmt_rt.print(writer, "{f}.", .{text_utils.terminalSafe(value)});
+    try fmt_rt.print(writer, "{f}", .{text_utils.terminalSafe(name)});
 }
 
 fn writeWorkspace(writer: *std.Io.Writer, workspace: ?[]const u8) !void {
-    if (workspace) |path| try writer.print(" for workspace {f}", .{text_utils.terminalSafe(path)});
+    if (workspace) |path| try fmt_rt.print(writer, " for workspace {f}", .{text_utils.terminalSafe(path)});
 }
 
 fn writeSuggestion(writer: *std.Io.Writer, parent: ?[]const u8, suggestion: ?[]const u8) !void {

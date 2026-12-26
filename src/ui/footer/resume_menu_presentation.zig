@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const list_window = @import("../../core/shared/list_window.zig");
 const picker_presentation = @import("picker_presentation.zig");
@@ -577,10 +578,10 @@ fn composeFolderQuestionRow(
     defer text.deinit();
     const folder = text_utils.terminalSafe(question.folder);
     if (question.refused) {
-        try text.writer.print("A restart would stop the other agents. Close them, or run fx --resume {f} in {f}.", .{ text_utils.terminalSafe(question.session_id), folder });
+        try fmt_rt.print(&text.writer, "A restart would stop the other agents. Close them, or run fx --resume {f} in {f}.", .{ text_utils.terminalSafe(question.session_id), folder });
         try row.appendSlice(alloc, ui_render.red_style);
     } else {
-        try text.writer.print("This session works in {f}. Restart fx there?", .{folder});
+        try fmt_rt.print(&text.writer, "This session works in {f}. Restart fx there?", .{folder});
     }
     try row_text.appendSingleLineEllipsized(alloc, &row, text.written(), @as(usize, width) -| indent_width);
     if (question.refused) try row.appendSlice(alloc, ui_render.reset_style);

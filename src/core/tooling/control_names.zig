@@ -11,6 +11,7 @@
 //! an allow written with them gives nothing that is not already free.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const types = @import("../shared/types.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const wildcard = @import("../shared/wildcard.zig");
@@ -98,7 +99,7 @@ pub fn writeRuleWarning(
         return true;
     }
     if (isProviderSearchName(rule.permission)) {
-        try writer.print("{f} is a name a provider gives web search, and fx's rules decide web search as web_search, so the rule {s} {f} changes nothing. ", .{
+        try fmt_rt.print(writer, "{f} is a name a provider gives web search, and fx's rules decide web search as web_search, so the rule {s} {f} changes nothing. ", .{
             text_utils.terminalSafe(rule.permission),
             @tagName(rule.action),
             text_utils.terminalSafe(rule.permission),
@@ -112,7 +113,7 @@ pub fn writeRuleWarning(
     }
     const tools = known.tools orelse return false;
     if (namesNoTool(rule.permission, .rule, tools)) {
-        try writer.print("fx has no tool named {f}, so the rule {s} {f} matches none of fx's tools.", .{
+        try fmt_rt.print(writer, "fx has no tool named {f}, so the rule {s} {f} matches none of fx's tools.", .{
             text_utils.terminalSafe(rule.permission),
             @tagName(rule.action),
             text_utils.terminalSafe(rule.permission),
@@ -245,9 +246,9 @@ fn writeSearchRule(writer: *std.Io.Writer, article: []const u8, rule: types.Perm
         try writer.writeAll(" with an empty pattern does nothing: a capability_search rule acts on a search only when its pattern matches *. Remove the rule.");
         return;
     }
-    if (!std.mem.eql(u8, rule.pattern, search_target)) try writer.print(" for {f}", .{pattern});
+    if (!std.mem.eql(u8, rule.pattern, search_target)) try fmt_rt.print(writer, " for {f}", .{pattern});
     if (!wildcard.match(rule.pattern, search_target)) {
-        try writer.print(" does nothing: a capability_search rule acts on a search only when its pattern matches *, and {f} doesn't. Remove the rule.", .{pattern});
+        try fmt_rt.print(writer, " does nothing: a capability_search rule acts on a search only when its pattern matches *, and {f} doesn't. Remove the rule.", .{pattern});
         return;
     }
     switch (rule.action) {
@@ -281,7 +282,7 @@ fn writeOpenRule(
     }
     if (rule.action == .allow) {
         try writer.print("{s} rule allow mcp_select_tool", .{article});
-        if (!every) try writer.print(" for {f}", .{target});
+        if (!every) try fmt_rt.print(writer, " for {f}", .{target});
         if (undoesEarlier(rule, earlier, .open)) {
             try writer.writeAll(" only undoes an earlier rule for opening MCP servers and tools: fx doesn't ask before the agent opens an MCP server or tool, and no longer uses the name mcp_select_tool.");
         } else {
@@ -292,7 +293,7 @@ fn writeOpenRule(
     const deny = rule.action == .deny;
     const action = @tagName(rule.action);
     try writer.print("{s} rule {s} mcp_select_tool", .{ article, action });
-    if (!every) try writer.print(" for {f}", .{target});
+    if (!every) try fmt_rt.print(writer, " for {f}", .{target});
 
     const wild = hasWildcard(rule.pattern);
     // Every tool's names start with mcp_; a server's name may too.
@@ -306,7 +307,7 @@ fn writeOpenRule(
         if (every) {
             try writer.writeAll(" still stops the agent from opening MCP servers and tools");
         } else if (one_server) {
-            try writer.print(" still stops the agent from opening server {f}", .{target});
+            try fmt_rt.print(writer, " still stops the agent from opening server {f}", .{target});
         } else if (one_tool) {
             try writer.writeAll(" still stops the agent from opening that tool");
         } else {
@@ -318,7 +319,7 @@ fn writeOpenRule(
             return;
         }
         if (one_server) {
-            try writer.print("To keep server {f}'s tools from the agent, write deny ", .{target});
+            try fmt_rt.print(writer, "To keep server {f}'s tools from the agent, write deny ", .{target});
         } else if (one_tool) {
             try writer.writeAll("To keep that tool from the agent, write deny ");
         } else if (names_servers and names_tools) {
@@ -332,7 +333,7 @@ fn writeOpenRule(
         if (every) {
             try writer.writeAll(" still makes fx ask before the agent opens an MCP server or tool");
         } else if (one_server) {
-            try writer.print(" still makes fx ask before the agent opens server {f}", .{target});
+            try fmt_rt.print(writer, " still makes fx ask before the agent opens server {f}", .{target});
         } else if (one_tool) {
             try writer.writeAll(" still makes fx ask before the agent opens that tool");
         } else {
@@ -356,11 +357,11 @@ fn writeOpenRule(
             ": that hides it from search and refuses to run it."
         else
             ": that hides them from search and refuses to run them.");
-        if (one_server) try writer.print(" Or set enabled to false for {f} in mcp.json.", .{target});
+        if (one_server) try fmt_rt.print(writer, " Or set enabled to false for {f} in mcp.json.", .{target});
     } else {
         try writer.writeAll(if (names_servers and names_tools) " make" else " makes");
         if (one_server) {
-            try writer.print(" fx ask before the agent runs server {f}'s tools instead.", .{target});
+            try fmt_rt.print(writer, " fx ask before the agent runs server {f}'s tools instead.", .{target});
         } else if (one_tool) {
             try writer.writeAll(" fx ask before the agent runs that tool instead.");
         } else if (names_servers and names_tools) {
@@ -371,7 +372,7 @@ fn writeOpenRule(
             try writer.writeAll(" fx ask before the agent runs the tools it names instead.");
         }
     }
-    if (!mcp_only) try writer.print(" {s} {f} may also match fx's own tools.", .{ action, target });
+    if (!mcp_only) try fmt_rt.print(writer, " {s} {f} may also match fx's own tools.", .{ action, target });
     if (names_servers) try writeAlsoCovers(writer, action, rule.pattern, servers);
 }
 
@@ -384,18 +385,18 @@ fn writeOpenRule(
 fn writeToolsRule(writer: *std.Io.Writer, pattern: []const u8) std.Io.Writer.Error!bool {
     const safe = text_utils.terminalSafe(pattern);
     if (std.mem.startsWith(u8, pattern, types.mcp_tool_prefix)) {
-        try writer.print("{f}", .{safe});
+        try fmt_rt.print(writer, "{f}", .{safe});
         return true;
     }
     if (pattern.len > 0 and pattern[0] == '*') {
         const first = std.mem.findNone(u8, pattern, "*") orelse pattern.len;
         const lacks = first == pattern.len or (pattern[first] != '?' and std.mem.findScalar(u8, types.mcp_tool_prefix, pattern[first]) == null);
         if (lacks) {
-            try writer.print("{s}{f}", .{ types.mcp_tool_prefix, safe });
+            try fmt_rt.print(writer, "{s}{f}", .{ types.mcp_tool_prefix, safe });
             return true;
         }
     }
-    try writer.print("{f}", .{safe});
+    try fmt_rt.print(writer, "{f}", .{safe});
     return false;
 }
 
@@ -426,7 +427,7 @@ fn writeAlsoCovers(writer: *std.Io.Writer, action: []const u8, pattern: []const 
     for (servers) |server| {
         if (!alsoCovers(tools_pattern, pattern, server)) continue;
         if (written > 0) try writer.writeAll(if (written + 1 == count) " and " else ", ");
-        try writer.print("{f}", .{text_utils.terminalSafe(server)});
+        try fmt_rt.print(writer, "{f}", .{text_utils.terminalSafe(server)});
         written += 1;
     }
     try writer.writeByte('.');
@@ -458,7 +459,7 @@ pub fn writeProfileWarning(writer: *std.Io.Writer, profile: []const u8, entry: [
     const shown_profile = text_utils.terminalSafe(profile);
     const shown_entry = text_utils.terminalSafe(entry);
     if (isRetired(name)) {
-        try writer.print("Profile {f} lists {f}, a name fx no longer uses; fx reads it as before", .{ shown_profile, shown_entry });
+        try fmt_rt.print(writer, "Profile {f} lists {f}, a name fx no longer uses; fx reads it as before", .{ shown_profile, shown_entry });
         if (!left_out) {
             try writer.writeAll(". Write toolbox to let the agent search skills and tools, open them, and run them, and !skill to keep it from reading skills.");
         } else if (std.mem.eql(u8, name, "capability_search")) {
@@ -471,13 +472,13 @@ pub fn writeProfileWarning(writer: *std.Io.Writer, profile: []const u8, entry: [
         return true;
     }
     if (isProviderSearchName(name)) {
-        try writer.print("Profile {f} lists {f}, a name a provider gives web search, which a profile names web_search, so fx ignores it. Write {s}web_search instead.", .{ shown_profile, shown_entry, bang });
+        try fmt_rt.print(writer, "Profile {f} lists {f}, a name a provider gives web search, which a profile names web_search, so fx ignores it. Write {s}web_search instead.", .{ shown_profile, shown_entry, bang });
         return true;
     }
     // `profiles.allowsTool` reads only fx's own tools from `tools`; MCP tools
     // follow `mcp_servers`.
     if (std.mem.startsWith(u8, name, types.mcp_tool_prefix)) {
-        try writer.print("Profile {f} lists {f}, but a profile's tools never decide MCP tools, so fx ignores it", .{ shown_profile, shown_entry });
+        try fmt_rt.print(writer, "Profile {f} lists {f}, but a profile's tools never decide MCP tools, so fx ignores it", .{ shown_profile, shown_entry });
         try writer.writeAll(if (left_out)
             " and leaves no MCP tool out. To keep a server's tools from the agent, leave the server out of mcp_servers."
         else
@@ -487,11 +488,11 @@ pub fn writeProfileWarning(writer: *std.Io.Writer, profile: []const u8, entry: [
     // `profiles.listAllows` compares whole names and reads only a lone `*`.
     if (std.mem.eql(u8, name, "*")) {
         if (!left_out) return false;
-        try writer.print("Profile {f} lists !*, which leaves out nothing, so fx ignores it: a profile reads * only on its own, to keep every tool. To give the agent none of fx's own tools, write tools as an empty list.", .{shown_profile});
+        try fmt_rt.print(writer, "Profile {f} lists !*, which leaves out nothing, so fx ignores it: a profile reads * only on its own, to keep every tool. To give the agent none of fx's own tools, write tools as an empty list.", .{shown_profile});
         return true;
     }
     if (hasWildcard(name)) {
-        try writer.print("Profile {f} lists {f}, but a profile takes no patterns, only whole tool names and * on its own, so fx ignores it", .{ shown_profile, shown_entry });
+        try fmt_rt.print(writer, "Profile {f} lists {f}, but a profile takes no patterns, only whole tool names and * on its own, so fx ignores it", .{ shown_profile, shown_entry });
         try writer.writeAll(if (left_out) " and leaves no tool out. Write ! and each tool's name" else ". List each tool by its name");
         const listed: @FieldType(tool_dispatch.Registry, "tools") = if (tools) |list| list.tools else &.{};
         for (listed) |tool| {
@@ -504,14 +505,14 @@ pub fn writeProfileWarning(writer: *std.Io.Writer, profile: []const u8, entry: [
     }
     const list = tools orelse return false;
     if (!namesNoTool(name, .profile, list)) return false;
-    try writer.print("Profile {f} lists {f}, which is not a tool fx has, so fx ignores it.", .{ shown_profile, shown_entry });
+    try fmt_rt.print(writer, "Profile {f} lists {f}, which is not a tool fx has, so fx ignores it.", .{ shown_profile, shown_entry });
     try writeDidYouMean(writer, bang, closest(name, .profile, list));
     return true;
 }
 
 /// Writes what hook `hook` matching `name`, a retired name, misses. Terminal-safe.
 pub fn writeHookMatcherWarning(writer: *std.Io.Writer, hook: []const u8, name: []const u8) std.Io.Writer.Error!void {
-    try writer.print("Hook {f} matches {f}, which is never a tool's name, so that name never makes it run. Match toolbox, which hooks match for every search and open.", .{ text_utils.terminalSafe(hook), text_utils.terminalSafe(name) });
+    try fmt_rt.print(writer, "Hook {f} matches {f}, which is never a tool's name, so that name never makes it run. Match toolbox, which hooks match for every search and open.", .{ text_utils.terminalSafe(hook), text_utils.terminalSafe(name) });
 }
 
 fn writeDidYouMean(writer: *std.Io.Writer, bang: []const u8, suggestion: ?[]const u8) std.Io.Writer.Error!void {

@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const experiment_build = @import("../../core/config/experiment_build.zig");
 const auth_runtime = @import("../../core/auth/auth_runtime.zig");
 const credentials = @import("../../core/auth/credentials.zig");
@@ -651,11 +652,7 @@ fn composeSignInPickerRow(
         else
             "   Sign in with Vercel",
         1, 4 => "",
-        2 => if (snapshot.preparing) "" else vercelOpenLabel(&label_buf, snapshot.verification_uri, width) orelse std.mem.print(
-            &label_buf,
-            "   Open   {f}",
-            .{text_utils.terminalSafe(snapshot.verification_uri)},
-        ) catch if (source == .chatgpt_subscription)
+        2 => if (snapshot.preparing) "" else vercelOpenLabel(&label_buf, snapshot.verification_uri, width) orelse fmt_rt.bufPrint(&label_buf, "   Open   {f}", .{text_utils.terminalSafe(snapshot.verification_uri)}) catch if (source == .chatgpt_subscription)
             "   Open the Codex authorization page"
         else if (source == .grok_subscription)
             "   Open the Grok authorization page"
@@ -666,11 +663,7 @@ fn composeSignInPickerRow(
         3 => if (snapshot.user_code.len == 0)
             ""
         else
-            std.mem.print(
-                &label_buf,
-                "   Code   {f}",
-                .{text_utils.terminalSafe(snapshot.user_code)},
-            ) catch "   Code unavailable",
+            fmt_rt.bufPrint(&label_buf, "   Code   {f}", .{text_utils.terminalSafe(snapshot.user_code)}) catch "   Code unavailable",
         5 => if (snapshot.preparing) "   Preparing sign-in…" else switch (snapshot.state) {
             .idle => "   Preparing sign-in…",
             .polling => "   Waiting for authorization…",

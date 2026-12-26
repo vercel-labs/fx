@@ -4,6 +4,7 @@
 //! limited" for rate_limited. Messages, Ctrl+O, and doctor all use it.
 
 const std = @import("std");
+const fmt_rt = @import("fmt_rt.zig");
 const builtin = @import("builtin");
 
 const Phrase = struct { name: []const u8, words: []const u8 };
@@ -43,7 +44,7 @@ pub fn of(err: anyerror) Words {
 
 /// `err` in words, for a message kept as a string. The caller owns the result.
 pub fn text(allocator: std.mem.Allocator, err: anyerror) std.mem.Allocator.Error![]u8 {
-    return allocator.print("{f}", .{of(err)});
+    return fmt_rt.allocPrint(allocator, "{f}", .{of(err)});
 }
 
 /// Fails when `message` names an error the way Zig does, as `NotDir` does,

@@ -4,6 +4,7 @@
 //! between, so the person trusts only what they were shown.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const collections = @import("../shared/collections.zig");
 const hooks = @import("../../hooks/hooks.zig");
 const trust = @import("trust.zig");
@@ -221,11 +222,11 @@ fn traceNotSaved(step: []const u8, err: anyerror) void {
 /// Text from the files is made terminal-safe (R4.6).
 pub fn writeListing(writer: *std.Io.Writer, files: []const ListedFile) std.Io.Writer.Error!void {
     for (files) |file| {
-        try writer.print("  {f}\n", .{text_utils.terminalSafe(file.shown)});
+        try fmt_rt.print(writer, "  {f}\n", .{text_utils.terminalSafe(file.shown)});
         for (file.hooks) |hook| {
-            try writer.print("    {f}  {s}", .{ text_utils.terminalSafe(hook.id), hook.event });
-            if (hook.matcher.len > 0) try writer.print(" {f}", .{text_utils.terminalSafe(hook.matcher)});
-            try writer.print(": {f}\n", .{text_utils.terminalSafe(hook.command)});
+            try fmt_rt.print(writer, "    {f}  {s}", .{ text_utils.terminalSafe(hook.id), hook.event });
+            if (hook.matcher.len > 0) try fmt_rt.print(writer, " {f}", .{text_utils.terminalSafe(hook.matcher)});
+            try fmt_rt.print(writer, ": {f}\n", .{text_utils.terminalSafe(hook.command)});
         }
     }
 }

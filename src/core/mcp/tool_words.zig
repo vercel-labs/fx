@@ -13,6 +13,7 @@
 //! shows the name as the model typed it when the guess is null.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
 const tool_names = @import("tool_names.zig");
@@ -70,7 +71,7 @@ fn phrase(scratch: Allocator, server: []const u8, tool: []const u8) Allocator.Er
     if (tool_words.len == 0) return null;
     const shown_server = try scratch.dupe(u8, server);
     shown_server[0] = std.ascii.toUpper(shown_server[0]);
-    return try scratch.print("{f} to {f}", .{ text_utils.terminalSafe(shown_server), text_utils.terminalSafe(tool_words) });
+    return try fmt_rt.allocPrint(scratch, "{f} to {f}", .{ text_utils.terminalSafe(shown_server), text_utils.terminalSafe(tool_words) });
 }
 
 const Parts = struct { server: []const u8, tool: []const u8 };

@@ -433,7 +433,7 @@ fn sizeNoteLine(arena: Allocator, note: vercel.SizeNote) Allocator.Error!?[]cons
     return switch (note) {
         .none => null,
         .applies_next_session => |size| try fmt_rt.allocPrint(arena, "fx: vcpus {d} applies from the next session of this repository's sandbox; it now has {d}\n", .{ size.wanted, size.now }),
-        .failed => |rejected| try arena.print("fx: could not change the sandbox size to {d}: {f}\n", .{ rejected.wanted, text_utils.terminalSafe(rejected.detail) }),
+        .failed => |rejected| try fmt_rt.allocPrint(arena, "fx: could not change the sandbox size to {d}: {f}\n", .{ rejected.wanted, text_utils.terminalSafe(rejected.detail) }),
     };
 }
 

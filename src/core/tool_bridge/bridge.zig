@@ -1644,7 +1644,7 @@ const Check = struct {
                     registration.prompt.lockUncancelable(io);
                     defer registration.prompt.unlock(io);
                     break :blk capability.authorize(arena, request_id, value.tool, value.arguments_json) catch |err|
-                        .{ .deny = arena.print("The permission check for {f} failed: {s}", .{ text_utils.terminalSafe(value.tool), @errorName(err) }) catch "The permission check failed." };
+                        .{ .deny = fmt_rt.allocPrint(arena, "The permission check for {f} failed: {s}", .{ text_utils.terminalSafe(value.tool), @errorName(err) }) catch "The permission check failed." };
                 },
                 .list, .search, .help => .{ .allow = .{} },
                 // `serve` answers a context request before it is admitted.

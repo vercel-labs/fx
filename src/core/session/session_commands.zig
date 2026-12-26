@@ -477,7 +477,7 @@ pub fn Commands(comptime App: type) type {
         pub fn handleModel(app: *App, agent: *AppAgent, query: []const u8) !void {
             if (query.len == 0) {
                 // A catalog's model id is outside text (R4.6).
-                const body = try app.alloc.print("{f}", .{text_utils.terminalSafe(provider_runtime.modelOf(app, agent))});
+                const body = try fmt_rt.allocPrint(app.alloc, "{f}", .{text_utils.terminalSafe(provider_runtime.modelOf(app, agent))});
                 defer app.alloc.free(body);
                 try app.writeDomainNotice(.{ .topic = "model", .tone = .neutral, .body = body }, true);
                 return;
@@ -492,7 +492,7 @@ pub fn Commands(comptime App: type) type {
                     if (!try app.holdModelQueryForCatalog(query, wait_gen)) {
                         return applyHeldModelQuery(app, agent, query, wait_gen);
                     }
-                    const message = try app.alloc.print("Loading the model list to find {f}.", .{text_utils.terminalSafe(query)});
+                    const message = try fmt_rt.allocPrint(app.alloc, "Loading the model list to find {f}.", .{text_utils.terminalSafe(query)});
                     defer app.alloc.free(message);
                     try app.writeDomainNotice(.{ .topic = "model", .tone = .neutral, .body = message }, true);
                 }
@@ -507,7 +507,7 @@ pub fn Commands(comptime App: type) type {
         /// waited for would name another chat's or provider's models.
         pub fn dropStaleHeldModelQuery(app: *App, query: []const u8) !void {
             debug_trace.logf("catalog", "held model query dropped reason=stale bytes={d}", .{query.len});
-            const message = try app.alloc.print("Model not changed: the chat, provider, or sign-in changed before the model list loaded. Run /model {f} again.", .{text_utils.terminalSafe(query)});
+            const message = try fmt_rt.allocPrint(app.alloc, "Model not changed: the chat, provider, or sign-in changed before the model list loaded. Run /model {f} again.", .{text_utils.terminalSafe(query)});
             defer app.alloc.free(message);
             try app.writeDomainNotice(.{ .topic = "model", .tone = .warning, .body = message }, true);
         }
@@ -1270,7 +1270,7 @@ pub fn Commands(comptime App: type) type {
             const prefix: []const u8 = if (active_response) "Next turn will use reasoning effort " else "Reasoning effort set to ";
             const model = provider_runtime.modelOf(app, agent);
             const suffix: []const u8 = if (mayResetPromptCache(app, agent, model, previous)) " (may reset prompt cache)" else "";
-            const line = try app.alloc.print("{s}{s} for {f}{s}", .{ prefix, agent.effort.displayLabel(), text_utils.terminalSafe(model), suffix });
+            const line = try fmt_rt.allocPrint(app.alloc, "{s}{s} for {f}{s}", .{ prefix, agent.effort.displayLabel(), text_utils.terminalSafe(model), suffix });
             defer app.alloc.free(line);
             try app.writeDomainNotice(.{ .topic = "", .tone = .neutral, .body = line }, true);
             if (comptime @hasDecl(App, "playInteractionSound")) app.playInteractionSound();
@@ -1323,9 +1323,9 @@ pub fn Commands(comptime App: type) type {
         /// capabilities the caller read, so the notice explains the same read that found no levels.
         fn writeNoEffortLevelsNotice(app: *App, model: []const u8, retry: []const u8, loading: bool) !void {
             const message = if (loading)
-                try app.alloc.print("levels for {f} are still loading; try {s} again in a moment", .{ text_utils.terminalSafe(model), retry })
+                try fmt_rt.allocPrint(app.alloc, "levels for {f} are still loading; try {s} again in a moment", .{ text_utils.terminalSafe(model), retry })
             else
-                try app.alloc.print("{f} has no levels to choose from", .{text_utils.terminalSafe(model)});
+                try fmt_rt.allocPrint(app.alloc, "{f} has no levels to choose from", .{text_utils.terminalSafe(model)});
             defer app.alloc.free(message);
             try status_note.showNamedOn(app, .{ .topic = "effort", .tone = .neutral, .body = message });
         }
@@ -1366,9 +1366,9 @@ pub fn Commands(comptime App: type) type {
             }
             // Only a well-formed level name is repeated back.
             const message = if (parsed) |effort|
-                try app.alloc.print("{s} is not available for {f}; levels: {s}", .{ effort.label(), text_utils.terminalSafe(model), offered.items })
+                try fmt_rt.allocPrint(app.alloc, "{s} is not available for {f}; levels: {s}", .{ effort.label(), text_utils.terminalSafe(model), offered.items })
             else
-                try app.alloc.print("levels for {f}: {s}", .{ text_utils.terminalSafe(model), offered.items });
+                try fmt_rt.allocPrint(app.alloc, "levels for {f}: {s}", .{ text_utils.terminalSafe(model), offered.items });
             defer app.alloc.free(message);
             try status_note.showNamedOn(app, .{ .topic = "effort", .tone = .neutral, .body = message });
             return .done;
@@ -1602,7 +1602,7 @@ pub fn Commands(comptime App: type) type {
                 return;
             };
             defer detailed.deinit(app.alloc);
-            const msg = try app.alloc.print("model: {f}\nmodel_config_source: {s}\npermission_mode: {s}\nworkspace: {f}\nstep_limit: {d}", .{
+            const msg = try fmt_rt.allocPrint(app.alloc, "model: {f}\nmodel_config_source: {s}\npermission_mode: {s}\nworkspace: {f}\nstep_limit: {d}", .{
                 text_utils.terminalSafe(provider_runtime.model(app)),
                 @tagName(detailed.sources.models.get(model_provider.NameKey.fromProvider(.gateway))),
                 permissions.permissionModeDisplayLabel(app_permission_runtime.Runtime(App).viewOf(app, agents.screenAgentOf(app)).mode),
@@ -2043,7 +2043,7 @@ pub fn Commands(comptime App: type) type {
                     "'s next turn will use "
                 else
                     " switched to ";
-                return app.alloc.print("{f}{s}{f} (effort: {s}, speed: {s})", .{
+                return fmt_rt.allocPrint(app.alloc, "{f}{s}{f} (effort: {s}, speed: {s})", .{
                     text_utils.terminalSafe(agentNameOf(app, agent, &name_buf)),
                     verb,
                     text_utils.terminalSafe(selected),
@@ -2057,7 +2057,7 @@ pub fn Commands(comptime App: type) type {
                 "Next turn will use "
             else
                 "Switched to ";
-            return app.alloc.print("{s}{f} (effort: {s}, speed: {s})", .{ prefix, text_utils.terminalSafe(selected), runs_at.displayLabel(), speed });
+            return fmt_rt.allocPrint(app.alloc, "{s}{f} (effort: {s}, speed: {s})", .{ prefix, text_utils.terminalSafe(selected), runs_at.displayLabel(), speed });
         }
 
         /// The view's name for `agent`, when the app names its agents. May use `buf`.
@@ -2430,7 +2430,7 @@ fn hasAllowlistKind(rules: []const types.PermissionRule, kind: AllowlistDisplayK
 fn writeAllowlistGroupLine(writer: *std.Io.Writer, rules: []const types.PermissionRule, group: AllowlistRuleGroup) !void {
     // Rule names and patterns come from the settings files.
     switch (group.kind) {
-        .tool => try writer.print("    {f}: ", .{text_utils.terminalSafe(group.name)}),
+        .tool => try fmt_rt.print(writer, "    {f}: ", .{text_utils.terminalSafe(group.name)}),
         .command, .url, .web_fetch_domain => try writer.writeAll("    "),
     }
 
@@ -2450,7 +2450,7 @@ fn writeAllowlistPattern(writer: *std.Io.Writer, group: AllowlistRuleGroup, patt
         try writer.writeAll("workspace");
         return;
     }
-    try writer.print("{f}", .{text_utils.terminalSafe(pattern)});
+    try fmt_rt.print(writer, "{f}", .{text_utils.terminalSafe(pattern)});
 }
 
 fn isWorkspacePathToolPermission(permission: []const u8) bool {
@@ -2511,10 +2511,10 @@ fn formatAllowlistChange(
     try fmt_rt.print(&out.writer, "{s} ", .{verb});
     const pattern = text_utils.terminalSafe(target.pattern);
     switch (target.kind) {
-        .command => try out.writer.print("command: \"{f}\"", .{pattern}),
-        .url => try out.writer.print("url: \"{f}\"", .{pattern}),
-        .tool => try out.writer.print("tool {f}: \"{f}\"", .{ text_utils.terminalSafe(target.category), pattern }),
-        .web_fetch_domain => try out.writer.print("web-fetch-domain: \"{f}\"", .{pattern}),
+        .command => try fmt_rt.print(&out.writer, "command: \"{f}\"", .{pattern}),
+        .url => try fmt_rt.print(&out.writer, "url: \"{f}\"", .{pattern}),
+        .tool => try fmt_rt.print(&out.writer, "tool {f}: \"{f}\"", .{ text_utils.terminalSafe(target.category), pattern }),
+        .web_fetch_domain => try fmt_rt.print(&out.writer, "web-fetch-domain: \"{f}\"", .{pattern}),
     }
     try fmt_rt.print(&out.writer, " (scope={s})", .{allowlistScopeWord(permission_scope)});
     if (detail.len > 0) try fmt_rt.print(&out.writer, "; {s}", .{detail});

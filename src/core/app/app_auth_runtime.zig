@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const app_host_calls = @import("app_host_calls.zig");
 const agents = @import("../agents/agents.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
@@ -201,9 +202,9 @@ fn failedSwitchText(
         .team => team_unchanged_sentence,
         .team_and_provider => team_and_provider_unchanged_sentence,
     };
-    if (!std.mem.endsWith(u8, body, unchanged)) return try alloc.print("{s} Still using {f}.", .{ body, safe_name });
+    if (!std.mem.endsWith(u8, body, unchanged)) return try fmt_rt.allocPrint(alloc, "{s} Still using {f}.", .{ body, safe_name });
     const stays: []const u8 = if (kept == .team_and_provider) team_unchanged_sentence ++ " " else "";
-    return try alloc.print("{s}{s}Still using {f}.", .{ body[0 .. body.len - unchanged.len], stays, safe_name });
+    return try fmt_rt.allocPrint(alloc, "{s}{s}Still using {f}.", .{ body[0 .. body.len - unchanged.len], stays, safe_name });
 }
 
 test "a failed switch's notice names what fx still uses, and keeps its own words when it knows no name" {

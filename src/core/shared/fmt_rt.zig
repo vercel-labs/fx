@@ -21,17 +21,21 @@ const op_hex_bytes_lo: u8 = 0x0a;
 const op_hex_bytes_hi: u8 = 0x0b;
 const op_char: u8 = 0x0c;
 const op_padded: u8 = 0x0d;
+const op_custom: u8 = 0x0e;
 
 const flag_base: u8 = 0x80;
 const flag_zero_fill: u8 = 0x04;
 
 const empty_words = [1]u64{0};
 
+const CustomFormatFn = *const fn (*const anyopaque, *std.Io.Writer) std.Io.Writer.Error!void;
+
 const ArgKind = enum {
     slice,
     u64_val,
     i64_val,
     u8_val,
+    custom_fmt,
 };
 
 const CompiledTemplate = struct {
@@ -138,6 +142,24 @@ inline fn invoke(comptime mode: InvokeMode, target: anytype, comptime fmt: []con
             .u8_val => {
                 words[wi] = @intCast(@field(args, info.field_names[idx]));
                 wi += 1;
+            },
+            .custom_fmt => {
+                const Thunk = struct {
+                    fn call(ptr: *const anyopaque, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+                        const val: *const FieldType = @ptrCast(@alignCast(ptr));
+                        return val.*.format(writer);
+                    }
+                };
+                const val_ptr: *const FieldType = if (info.field_attrs[idx].@"comptime") blk: {
+                    const static = struct {
+                        const data = info.field_attrs[idx].defaultValue(FieldType).?;
+                    };
+                    break :blk &static.data;
+                } else &@field(args, info.field_names[idx]);
+                const fn_ptr: CustomFormatFn = &Thunk.call;
+                words[wi] = @intFromPtr(fn_ptr);
+                words[wi + 1] = @intFromPtr(val_ptr);
+                wi += 2;
             },
         }
     }
@@ -284,6 +306,12 @@ fn emitOp(
             if (options.width == null) return writer.writeByte(byte);
             try writer.alignBufferOptions(&.{byte}, options);
         },
+        op_custom => {
+            const fn_ptr: CustomFormatFn = @ptrFromInt(@as(usize, @intCast(words[wi.*])));
+            const ctx_ptr: *const anyopaque = @ptrFromInt(@as(usize, @intCast(words[wi.* + 1])));
+            wi.* += 2;
+            try fn_ptr(ctx_ptr, writer);
+        },
         else => unreachable,
     }
 }
@@ -359,6 +387,22 @@ fn classifyCharArg(comptime FieldType: type, comptime attrs: std.lang.Type.Struc
     };
 }
 
+fn classifyCustomFmtArg(comptime ph: ParsedPlaceholder, comptime FieldType: type) SpecResult {
+    if (ph.width != null or ph.alignment != .right or ph.fill != ' ') {
+        return .{ .err = "fmt_rt: format options are forbidden on {f}" };
+    }
+    const has_format = switch (@typeInfo(FieldType)) {
+        .@"struct", .@"union", .@"enum", .@"opaque" => @hasDecl(FieldType, "format"),
+        .pointer => |p| p.size == .one and switch (@typeInfo(p.child)) {
+            .@"struct", .@"union", .@"enum", .@"opaque" => @hasDecl(p.child, "format"),
+            else => false,
+        },
+        else => false,
+    };
+    if (!has_format) return .{ .err = "fmt_rt: {f} requires a type with a format method" };
+    return .{ .ok = .{ .op = op_custom, .kind = .custom_fmt, .words = 2 } };
+}
+
 fn classifySpec(
     comptime ph: ParsedPlaceholder,
     comptime FieldType: type,
@@ -374,6 +418,7 @@ fn classifySpec(
         'x' => classifyHexArg(ph, FieldType, attrs, op_u64_hex_lo, op_i64_hex_lo, op_hex_bytes_lo),
         'X' => classifyHexArg(ph, FieldType, attrs, op_u64_hex_hi, op_i64_hex_hi, op_hex_bytes_hi),
         'c' => classifyCharArg(FieldType, attrs),
+        'f' => classifyCustomFmtArg(ph, FieldType),
         else => .{ .err = "fmt_rt: unsupported format specifier" },
     };
 }
@@ -773,7 +818,8 @@ test "fmt_rt rejects unsupported specifiers, types, options, and malformed templ
 
     // Unsupported specifiers.
     try expectRejected("{}", @TypeOf(.{@as(u32, 1)}));
-    try expectRejected("{f}", @TypeOf(.{Dummy{}}));
+    try expectRejected("{f}", @TypeOf(.{@as(u32, 1)}));
+    try expectRejected("{f:>8}", @TypeOf(.{Dummy{}}));
     try expectRejected("{any}", @TypeOf(.{@as(u32, 1)}));
     try expectRejected("{u}", @TypeOf(.{@as(u21, 'A')}));
     try expectRejected("{b}", @TypeOf(.{@as(u32, 5)}));
@@ -923,4 +969,19 @@ test "fmt_rt matches std.Io.Writer.print across randomized values and option com
     inline for (char_fmts) |fmt| {
         for (0..256) |b| try expectPairMatchesStd(fmt, .{@as(u8, @intCast(b))});
     }
+}
+
+test "fmt_rt supports {f} custom formatters by value and pointer" {
+    const Custom = struct {
+        label: []const u8,
+        n: u32,
+        pub fn format(self: @This(), writer: *std.Io.Writer) std.Io.Writer.Error!void {
+            try writer.writeAll(self.label);
+            try writer.writeByte('#');
+            try writer.printInt(self.n, 10, .lower, .{});
+        }
+    };
+    const item: Custom = .{ .label = "item", .n = 7 };
+    try expectPairMatchesStd("val={f} ptr={f} tail={d}", .{ item, &item, @as(u32, 9) });
+    try expectPairMatchesStd("comptime={f}", .{Custom{ .label = "ct", .n = 3 }});
 }

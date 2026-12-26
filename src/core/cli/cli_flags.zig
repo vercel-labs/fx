@@ -88,7 +88,7 @@ pub const Failure = union(enum) {
     pub fn write(self: Failure, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         switch (self) {
             .unknown => |unknown| {
-                try writer.print("unknown flag {f}", .{text_utils.terminalSafe(unknown.flag)});
+                try fmt_rt.print(writer, "unknown flag {f}", .{text_utils.terminalSafe(unknown.flag)});
                 if (unknown.suggestion) |suggestion| try fmt_rt.print(writer, " (did you mean {s}?)", .{suggestion});
             },
             .missing_value => |flag| try fmt_rt.print(writer, "{s} needs a value", .{flag}),
@@ -253,7 +253,7 @@ pub fn writeRangeFailure(w: *std.Io.Writer, start: Parser) std.Io.Writer.Error!b
             const value = match.value orelse continue;
             const number = std.fmt.parseUnsigned(u64, value, 10) catch null;
             if (number) |n| if (n >= range.min and n <= range.max) continue;
-            try w.print("{s} takes a whole number from {d} to {d}, not {f}", .{ flagName(flag), range.min, range.max, text_utils.terminalSafe(value) });
+            try fmt_rt.print(w, "{s} takes a whole number from {d} to {d}, not {f}", .{ flagName(flag), range.min, range.max, text_utils.terminalSafe(value) });
             return true;
         },
     };

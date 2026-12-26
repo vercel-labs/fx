@@ -692,7 +692,7 @@ fn writeAttention(w: *std.Io.Writer, s: runtime.Status) void {
     var buf: [max_attention_bytes]u8 = undefined;
     var words: std.Io.Writer = .fixed(&buf);
     // A name longer than `buf` only cuts the words; `whole` ends them at a whole character.
-    words.print("{f}", .{status_words.attention(s).?}) catch {};
+    fmt_rt.print(&words, "{f}", .{status_words.attention(s).?}) catch {};
     writeSafe(w, whole(words.buffered()));
 }
 

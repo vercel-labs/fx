@@ -172,7 +172,7 @@ const FolderScanner = struct {
 
     fn entryFor(self: *FolderScanner, dir: std.Io.Dir, dir_path: []const u8, stem: []const u8) !Entry {
         if (!source.validThemeName(stem)) {
-            const shown = try self.arena.print("{f}", .{text_utils.terminalSafe(stem)});
+            const shown = try fmt_rt.allocPrint(self.arena, "{f}", .{text_utils.terminalSafe(stem)});
             return .{ .name = shown, .kind = .file, .problem = .bad_name };
         }
         const name = try self.arena.dupe(u8, stem);

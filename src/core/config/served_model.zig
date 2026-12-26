@@ -5,6 +5,7 @@
 //! and made terminal-safe before any record, notice, or JSON field keeps it.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const types = @import("../shared/types.zig");
 const text_utils = @import("../shared/text_utils.zig");
 
@@ -60,7 +61,7 @@ fn isSnapshotSuffix(text: []const u8) bool {
 pub fn notice(alloc: Allocator, requested: []const u8, served: []const u8) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    try out.writer.print("requested model \"{f}\", but the server answered with \"{s}\"", .{ text_utils.terminalSafe(requested), served });
+    try fmt_rt.print(&out.writer, "requested model \"{f}\", but the server answered with \"{s}\"", .{ text_utils.terminalSafe(requested), served });
     return try out.toOwnedSlice();
 }
 

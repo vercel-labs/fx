@@ -231,16 +231,16 @@ fn writeUnknownFields(out: *std.Io.Writer, unknown: *const UnknownFields) std.Io
 fn writePlaceUnknownFields(out: *std.Io.Writer, place: PlaceUnknownFields) std.Io.Writer.Error!void {
     const position = place.position;
     if (position.option > 0) {
-        return out.print(" question {d}, option {d} {s} {f}; its fields are {s}", .{
+        return fmt_rt.print(out, " question {d}, option {d} {s} {f}; its fields are {s}", .{
             position.question, position.option, place.names.hasNoText(), place.names, comptime tool_args.fieldList(&option_fields),
         });
     }
     if (position.question > 0) {
-        return out.print(" question {d} {s} {f}; its fields are {s}", .{
+        return fmt_rt.print(out, " question {d} {s} {f}; its fields are {s}", .{
             position.question, place.names.hasNoText(), place.names, comptime tool_args.fieldList(&question_fields),
         });
     }
-    return out.print(" {s} {f}; its fields are {s}", .{ place.names.hasNoText(), place.names, comptime tool_args.fieldList(&fields) });
+    return fmt_rt.print(out, " {s} {f}; its fields are {s}", .{ place.names.hasNoText(), place.names, comptime tool_args.fieldList(&fields) });
 }
 
 /// Whether someone can answer a question in `ctx`: the parent of a subagent,
