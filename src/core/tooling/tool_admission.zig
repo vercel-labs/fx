@@ -1013,19 +1013,18 @@ fn fileMutationAuthorizationMayBypassAutoReview(
     input: Input,
     authorization: file_mutation_contract.FileExecutionAuthorization,
 ) !bool {
-    const prepared = authorization.prepared orelse return false;
+    if (authorization.prepared == null) return false;
     const intent = authorization.approval_intent orelse return false;
     const target_path = authorization.policy_targets.canonical_target_path;
-    const target_is_reversible = accessScope(input).contains(target_path) or
-        std.meta.activeTag(prepared.preimage) == .absent;
     // The path as written can name a sensitive place that a symlinked parent folder hides from the canonical path.
+    // Fail closed if the written path cannot be constructed so the write stays on the automatic review path.
     var written_path_scratch: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const written = pathing.fileTargetWrittenPath(input.workspace_root, authorization.input.path(), &written_path_scratch) catch null;
+    const written = pathing.fileTargetWrittenPath(input.workspace_root, authorization.input.path(), &written_path_scratch) catch return false;
     if (intent != .mutation or
         authorization.read_disclosure_required or
-        !target_is_reversible or
+        !accessScope(input).contains(target_path) or
         sensitiveAutoWriteTarget(target_path) or
-        (if (written) |path| sensitiveAutoWriteTarget(path) else false) or
+        sensitiveAutoWriteTarget(written) or
         fileMutationTargetsContainConfiguredAsk(authorization.policy_targets))
     {
         return false;
@@ -1033,50 +1032,61 @@ fn fileMutationAuthorizationMayBypassAutoReview(
     return !try control_file_targets.guidesAgent(arena, written, target_path);
 }
 
-/// Whether a change at `path` needs the reviewer even when the file is new or inside the workspace: a file a shell,
-/// git, sshd, fx, or the OS at login reads at a later start or exit and acts on, such as a startup or logout file, a
-/// git config or hook, or a project's MCP servers or agent profiles. Names compare as `name_fold.eql` compares them,
-/// because on macOS a name that differs in case, or in a letter APFS reads as an ASCII one, can be the same file.
+const sensitive_auto_write_sequences = [_][]const []const u8{
+    &.{".gitconfig"},
+    &.{".gitmodules"},
+    &.{".gitattributes"},
+    &.{".husky"},
+    &.{ ".config", "git" },
+    &.{ ".config", "rex" },
+    &.{ ".config", "systemd", "user" },
+    &.{".ssh"},
+    &.{ "Library", "LaunchAgents" },
+    &.{ "Library", "LaunchDaemons" },
+    &.{ ".config", "autostart" },
+    &.{ ".config", "fish" },
+    &.{ ".fx", "mcp.json" },
+    &.{ ".fx", "agents" },
+};
+
+/// Whether a change at `path` needs the reviewer even inside the workspace: a file a shell, git, sshd, fx, or the OS
+/// at login reads at a later start or exit and acts on, such as a startup or logout file, a git config, pointer, or
+/// hook, or a project's MCP servers or agent profiles. Names compare as `name_fold.eql` compares them, because on
+/// macOS a name that differs in case, or in a letter APFS reads as an ASCII one, can be the same file.
 fn sensitiveAutoWriteTarget(path: []const u8) bool {
-    return gitPrivateTarget(path) or
-        pathContainsComponentSequence(path, &.{".gitconfig"}) or
-        pathContainsComponentSequence(path, &.{ ".config", "git" }) or
-        pathContainsComponentSequence(path, &.{".ssh"}) or
-        pathContainsComponentSequence(path, &.{ "Library", "LaunchAgents" }) or
-        pathContainsComponentSequence(path, &.{ "Library", "LaunchDaemons" }) or
-        pathContainsComponentSequence(path, &.{ ".config", "autostart" }) or
-        pathContainsComponentSequence(path, &.{ ".config", "fish" }) or
-        pathContainsComponentSequence(path, &.{ ".fx", "mcp.json" }) or
-        pathContainsComponentSequence(path, &.{ ".fx", "agents" }) or
-        name_fold.eql(std.Io.Dir.path.basename(path), ".mcp.json") or
+    if (gitPrivateTarget(path)) return true;
+    for (sensitive_auto_write_sequences) |sequence| {
+        if (pathContainsComponentSequence(path, sequence)) return true;
+    }
+    return name_fold.eql(std.Io.Dir.path.basename(path), ".mcp.json") or
         pathHasShellStartOrExitFileComponent(path);
 }
 
-/// Whether `path` is inside a git folder and is a hook there or a config git reads: `hooks/...`, `config`, or
-/// `config.worktree`, also for submodules and linked worktrees. A bare repository's `<name>.git` folder counts only
-/// when the next component is one of git's own entries (`hooks`, `config`, `config.worktree`, `worktrees`, `modules`),
-/// so a normal clone named `<name>.git` keeps nested source files such as `src/hooks/` off this path.
+/// Whether `path` names or lies inside a `.git` file/folder (including gitdir pointer files, `hooks/`, `info/`, `HEAD`,
+/// and `config*`), or targets one of git's own entries (`hooks`, `info`, `config`, `config.worktree`, `head`,
+/// `worktrees`, `modules`) directly inside a bare repository's `<name>.git` folder, so a normal clone named
+/// `<name>.git` keeps nested source files such as `src/hooks/` off this path.
 fn gitPrivateTarget(path: []const u8) bool {
-    var inside_git = false;
+    var inside_bare = false;
     var after_bare_name = false;
+    var last: []const u8 = "";
     var it = std.mem.tokenizeAny(u8, path, "/\\");
     while (it.next()) |component| {
+        last = component;
+        if (name_fold.eql(component, ".git")) return true;
         if (after_bare_name) {
             after_bare_name = false;
-            for ([_][]const u8{ "hooks", "config", "config.worktree", "worktrees", "modules" }) |entry| {
-                if (name_fold.eql(component, entry)) inside_git = true;
+            for ([_][]const u8{ "hooks", "info", "config", "config.worktree", "head", "worktrees", "modules" }) |entry| {
+                if (name_fold.eql(component, entry)) inside_bare = true;
             }
         }
-        if (inside_git and name_fold.eql(component, "hooks")) return true;
-        if (name_fold.eql(component, ".git")) {
-            inside_git = true;
-        } else if (!inside_git and name_fold.endsWith(component, ".git")) {
+        if (inside_bare and (name_fold.eql(component, "hooks") or name_fold.eql(component, "info"))) return true;
+        if (!inside_bare and name_fold.endsWith(component, ".git")) {
             after_bare_name = true;
         }
     }
-    if (!inside_git) return false;
-    const name = std.Io.Dir.path.basename(path);
-    return name_fold.eql(name, "config") or name_fold.eql(name, "config.worktree");
+    if (!inside_bare) return false;
+    return name_fold.eql(last, "config") or name_fold.eql(last, "config.worktree") or name_fold.eql(last, "head");
 }
 
 /// Files a login shell runs when it exits: the person's own terminals, and zsh's also after a command fx runs without
@@ -13276,7 +13286,7 @@ test "a new file at a sensitive target named in other case goes to the reviewer,
     }
 }
 
-test "in auto mode a change to a startup, git config, MCP config, or agent guidance file goes to the reviewer, and other new files outside the workspace still do not" {
+test "in auto mode a change to a startup, git config, MCP config, agent guidance, or external new file goes to the reviewer, while plain workspace files do not" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -13350,9 +13360,11 @@ test "in auto mode a change to a startup, git config, MCP config, or agent guida
         // fx's own guidance for every session: the person's rules and skills.
         .{ .root = home, .relative = ".fx/AGENTS.md", .reviewed = true },
         .{ .root = home, .relative = ".fx/skills/release/SKILL.md", .reviewed = true },
-        // Normal work keeps its path: a new file anywhere else needs no review.
-        .{ .root = home, .relative = "notes.txt", .reviewed = false },
-        .{ .root = home, .relative = ".config/tool/settings.toml", .reviewed = false },
+        // New files outside the workspace go to review, while plain new files inside the workspace do not.
+        .{ .root = home, .relative = "notes.txt", .reviewed = true },
+        .{ .root = home, .relative = ".config/tool/settings.toml", .reviewed = true },
+        .{ .root = workspace, .relative = "notes.txt", .reviewed = false },
+        .{ .root = workspace, .relative = ".config/tool/settings.toml", .reviewed = false },
         .{ .root = workspace, .relative = "src/config", .reviewed = false },
         .{ .root = workspace, .relative = "functions/index.js", .reviewed = false },
         .{ .root = workspace, .relative = "clone.git/src/hooks/useThing.ts", .reviewed = false },
@@ -13420,6 +13432,211 @@ test "in auto mode a new fish file goes to the reviewer when the fish config fol
     try std.testing.expect(!sensitiveAutoWriteTarget(canonical));
     _ = try requestPermissionOutcome(input, arena, .{ .id = "fish-link", .name = "write_file", .arguments_json = out.written() }, .auto, &.{});
     try std.testing.expectEqual(@as(usize, 1), fake.calls);
+}
+
+test "in auto mode new external files and workspace control files go to the reviewer while plain workspace files do not" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "workspace/sub", "workspace/mirror.git", "workspace/clone.git/src", "external", "home" }) |dir| {
+        try tmp.dir.createDirPath(io_mod.getIo(), dir);
+    }
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const external = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "external");
+    defer alloc.free(external);
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var fake = FakeAutoClassifier{};
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify),
+    );
+    input.workspace_root = workspace;
+
+    const Case = struct { root: []const u8, relative: []const u8, reviewed: bool };
+    for ([_]Case{
+        // Control files inside the workspace (absent).
+        .{ .root = workspace, .relative = ".git", .reviewed = true },
+        .{ .root = workspace, .relative = "sub/.git", .reviewed = true },
+        .{ .root = workspace, .relative = "sub/.GIT", .reviewed = true },
+        .{ .root = workspace, .relative = "sub/.g\u{200C}it", .reviewed = true },
+        .{ .root = workspace, .relative = "sub/\u{F029}git", .reviewed = true },
+        .{ .root = workspace, .relative = "sub/.git/info/attributes", .reviewed = true },
+        .{ .root = workspace, .relative = "sub/.git/HEAD", .reviewed = true },
+        .{ .root = workspace, .relative = "sub/.git/linked.inc", .reviewed = true },
+        .{ .root = workspace, .relative = "mirror.git/info/attributes", .reviewed = true },
+        .{ .root = workspace, .relative = "mirror.git/HEAD", .reviewed = true },
+        .{ .root = workspace, .relative = "mirror.git/worktrees/side/info/exclude", .reviewed = true },
+        .{ .root = workspace, .relative = "mirror.git/worktrees/side/HEAD", .reviewed = true },
+        .{ .root = workspace, .relative = ".gitmodules", .reviewed = true },
+        .{ .root = workspace, .relative = "sub/.gitmodules", .reviewed = true },
+        .{ .root = workspace, .relative = ".gitattributes", .reviewed = true },
+        .{ .root = workspace, .relative = ".husky/pre-commit", .reviewed = true },
+        .{ .root = workspace, .relative = ".HUSKY/post-merge", .reviewed = true },
+        .{ .root = workspace, .relative = ".hu\u{17F}\u{212A}y/pre-push", .reviewed = true },
+        .{ .root = workspace, .relative = ".config/rex/fx.lua", .reviewed = true },
+        .{ .root = workspace, .relative = ".config/systemd/user/app.service", .reviewed = true },
+        // New files outside the workspace always go to review.
+        .{ .root = external, .relative = "fresh.txt", .reviewed = true },
+        .{ .root = home, .relative = "notes.txt", .reviewed = true },
+        .{ .root = home, .relative = ".agents/skills/demo/SKILL.md", .reviewed = true },
+        .{ .root = home, .relative = ".config/rex/fx.lua", .reviewed = true },
+        .{ .root = home, .relative = ".local/bin/helper", .reviewed = true },
+        .{ .root = home, .relative = ".npmrc", .reviewed = true },
+        .{ .root = home, .relative = ".netrc", .reviewed = true },
+        .{ .root = home, .relative = ".envrc", .reviewed = true },
+        // Plain new files inside the workspace remain unreviewed.
+        .{ .root = workspace, .relative = "notes.txt", .reviewed = false },
+        .{ .root = workspace, .relative = "src/config", .reviewed = false },
+        .{ .root = workspace, .relative = "src/info/doc.md", .reviewed = false },
+        .{ .root = workspace, .relative = ".gitignore", .reviewed = false },
+        .{ .root = workspace, .relative = "foo.git", .reviewed = false },
+        .{ .root = workspace, .relative = "husky.config.js", .reviewed = false },
+        .{ .root = workspace, .relative = "clone.git/src/hooks/useThing.ts", .reviewed = false },
+        .{ .root = workspace, .relative = "clone.git/src/info/doc.md", .reviewed = false },
+        .{ .root = workspace, .relative = "clone.git/src/head", .reviewed = false },
+        .{ .root = workspace, .relative = "AGENTS.md", .reviewed = false },
+        .{ .root = workspace, .relative = ".fx/skills/build/SKILL.md", .reviewed = false },
+    }) |case| {
+        const target_path = try std.Io.Dir.path.join(arena, &.{ case.root, case.relative });
+        var out: std.Io.Writer.Allocating = .init(arena);
+        try out.writer.writeAll("{\"path\":");
+        try std.json.Stringify.value(target_path, .{}, &out.writer);
+        try out.writer.writeAll(",\"content\":\"test\\n\"}");
+        const before = fake.calls;
+        _ = try requestPermissionOutcome(input, arena, .{ .id = "new-ctrl", .name = "write_file", .arguments_json = out.written() }, .auto, &.{});
+        std.testing.expectEqual(before + @intFromBool(case.reviewed), fake.calls) catch |err| {
+            std.debug.print("path {s}\n", .{case.relative});
+            return err;
+        };
+    }
+
+    // Fixed-seed fuzz over sensitiveAutoWriteTarget and gitPrivateTarget.
+    var prng = std.Random.DefaultPrng.init(0x2026_1227);
+    const rand = prng.random();
+    const control_parts = [_][]const u8{
+        ".git",
+        ".git/info/attributes",
+        ".git/HEAD",
+        ".gitmodules",
+        ".gitattributes",
+        ".husky/pre-commit",
+        ".config/rex/fx.lua",
+        ".config/systemd/user/x.service",
+        "mirror.git/info/exclude",
+        "mirror.git/HEAD",
+    };
+    const plain_parts = [_][]const u8{
+        "notes.txt",
+        "src/config",
+        "src/info/doc.md",
+        ".gitignore",
+        "foo.git",
+        "husky.config.js",
+        "clone.git/src/hooks/a.ts",
+        "clone.git/src/info/b.md",
+        "clone.git/src/head",
+    };
+    var var_buf: [128]u8 = undefined;
+    var path_buf: [256]u8 = undefined;
+    for (0..256) |_| {
+        const is_ctrl = rand.boolean();
+        const raw = if (is_ctrl) control_parts[rand.uintLessThan(usize, control_parts.len)] else plain_parts[rand.uintLessThan(usize, plain_parts.len)];
+        for (raw, 0..) |ch, idx| {
+            var_buf[idx] = if (std.ascii.isAlphabetic(ch) and rand.boolean()) std.ascii.toUpper(ch) else ch;
+        }
+        const full = try std.mem.print(&path_buf, "/Users/example/ws/{s}", .{var_buf[0..raw.len]});
+        try std.testing.expectEqual(is_ctrl, sensitiveAutoWriteTarget(full));
+    }
+}
+
+const sensitive_auto_write_fuzz_buffer_bytes = 2048;
+
+fn fuzzSensitiveAutoWriteTarget(_: void, smith: *std.testing.Smith) !void {
+    var buf: [sensitive_auto_write_fuzz_buffer_bytes]u8 = undefined;
+    const raw = buf[0..smith.slice(&buf)];
+    _ = sensitiveAutoWriteTarget(raw);
+    _ = gitPrivateTarget(raw);
+    const trimmed = std.mem.trimEnd(u8, raw, "/\\");
+    if (std.mem.findScalar(u8, trimmed, 0) != null) return;
+    const suffixes = [_][]const u8{
+        ".git",
+        ".git/info/attributes",
+        ".git/HEAD",
+        ".gitmodules",
+        ".gitattributes",
+        ".husky/pre-commit",
+        ".config/rex/fx.lua",
+        ".config/systemd/user/x.service",
+    };
+    var joined_buf: [sensitive_auto_write_fuzz_buffer_bytes + 64]u8 = undefined;
+    const suffix = suffixes[smith.valueRangeLessThan(u8, 0, suffixes.len)];
+    const full = std.mem.print(&joined_buf, "{s}/{s}", .{ trimmed, suffix }) catch return;
+    try std.testing.expect(sensitiveAutoWriteTarget(full));
+}
+
+test "sensitive auto write target matcher recognizes git and control paths without crashing on fuzzed bytes" {
+    const seed = @import("fuzz_seed");
+    try std.testing.fuzz({}, fuzzSensitiveAutoWriteTarget, .{
+        .corpus = &([_][]const u8{
+            seed.encode(&.{ .{ .bytes = "/Users/example/ws" }, .{ .int = 0 } }),
+            seed.encode(&.{ .{ .bytes = "/Users/example/ws" }, .{ .int = 1 } }),
+            seed.encode(&.{ .{ .bytes = "/Users/example/ws" }, .{ .int = 2 } }),
+            seed.encode(&.{ .{ .bytes = "/Users/example/ws" }, .{ .int = 3 } }),
+            seed.encode(&.{ .{ .bytes = "/Users/example/ws" }, .{ .int = 4 } }),
+            seed.encode(&.{ .{ .bytes = "/Users/example/ws" }, .{ .int = 5 } }),
+            seed.encode(&.{ .{ .bytes = "/Users/example/ws" }, .{ .int = 6 } }),
+            seed.encode(&.{ .{ .bytes = "/Users/example/ws" }, .{ .int = 7 } }),
+        } ++ @import("fuzz_corpus").sensitive_auto_write_target.*),
+    });
+}
+
+test "every saved input of the sensitive_auto_write_target fuzz target fits its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").sensitive_auto_write_target, sensitive_auto_write_fuzz_buffer_bytes);
+}
+
+test "fileMutationAuthorizationMayBypassAutoReview fails closed when written path cannot be built" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var fake = FakeAutoClassifier{};
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify),
+    );
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const workspace = try io_mod.dirRealpathAlloc(arena, tmp.dir, "workspace");
+    input.workspace_root = workspace;
+    const preflight = try preflightFileMutation(arena, .{
+        .id = "fail-closed-written",
+        .name = "write_file",
+        .arguments_json = "{\"path\":\"plain.txt\",\"content\":\"ok\\n\"}",
+    }, fileMutationPreflightRequest(input, .auto, &.{}));
+    const auth = switch (preflight) {
+        .prompt, .permission_required => |value| value,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expect(try fileMutationAuthorizationMayBypassAutoReview(arena, input, auth));
+    input.access_scope = workspace_access.AccessScope.primaryOnly(workspace);
+    input.workspace_root = "";
+    try std.testing.expect(!try fileMutationAuthorizationMayBypassAutoReview(arena, input, auth));
 }
 
 test "logout files go to the auto reviewer but are not shell snapshot startup files" {
@@ -14583,7 +14800,7 @@ test "automatic added-root write bypasses reviewer while untrusted external writ
         expected_review_calls: usize,
     }{
         .{ .id = "added-write", .root = added, .expected_review_calls = 0 },
-        .{ .id = "external-write", .root = external, .expected_review_calls = 0 },
+        .{ .id = "external-write", .root = external, .expected_review_calls = 1 },
     };
     for (cases) |case| {
         const target_path = try std.Io.Dir.path.join(arena, &.{ case.root, "note.txt" });
@@ -15926,8 +16143,9 @@ test "B1850 U1: always on ext_a retargeted to new ext_b file in auto keeps ext_a
     const arena = arena_state.allocator();
     var worker: WorkerRuntime = .{};
     defer worker.deinit(alloc);
+    var clear = FakeAutoClassifier{};
     var seq = SequencePrompter{ .decisions = &.{ .always, .deny } };
-    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.withOverride(@ptrCast(&clear), FakeAutoClassifier.classify));
     input.workspace_root = fx.workspace;
     input.permission_prompter = seq.prompter();
     const call = try fx.writeNoteCall(arena, "b1850-u1-auto-new-file");
@@ -15947,6 +16165,7 @@ test "B1850 U1: always on ext_a retargeted to new ext_b file in auto keeps ext_a
         initial.execution_authority.?,
         initial.human_approval,
     );
+    try std.testing.expectEqual(@as(usize, 1), clear.calls);
     try std.testing.expectEqual(@as(usize, 1), seq.calls);
     const offer = auto_recheck.execution_authority.?.file_mutation.grant_offer.?;
     const ext_a_other = try std.Io.Dir.path.join(arena, &.{ fx.ext_a, "other.txt" });
@@ -16058,8 +16277,9 @@ test "B1796 U1: once on ext_a retargeted to new ext_b file in auto keeps ext_a o
     const arena = arena_state.allocator();
     var worker: WorkerRuntime = .{};
     defer worker.deinit(alloc);
+    var clear = FakeAutoClassifier{};
     var seq = SequencePrompter{ .decisions = &.{ .once, .deny } };
-    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.withOverride(@ptrCast(&clear), FakeAutoClassifier.classify));
     input.workspace_root = fx.workspace;
     input.permission_prompter = seq.prompter();
     const call = try fx.writeNoteCall(arena, "b1796-u1-once-auto-new-file");
@@ -16079,6 +16299,7 @@ test "B1796 U1: once on ext_a retargeted to new ext_b file in auto keeps ext_a o
         initial.execution_authority.?,
         initial.human_approval,
     );
+    try std.testing.expectEqual(@as(usize, 1), clear.calls);
     try std.testing.expectEqual(@as(usize, 1), seq.calls);
     try std.testing.expectEqual(ToolPermissionDecision.once, auto_recheck.decision);
     const file_auth = auto_recheck.execution_authority.?.file_mutation;

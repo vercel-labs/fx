@@ -7,6 +7,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -1177,9 +1178,25 @@ describe("denied-read file mutation disclosure", () => {
         permission: { read: { [`${sandbox.external}/**`]: "deny" } },
       });
 
-      const extWriteAuto = await runSingleToolProbe({
+      const extWriteAutoHeld = await runSingleToolProbe({
         mode: "--auto",
         classifierDecision: "caution",
+        settings: extDeny,
+        toolName: "write_file",
+        input: (sandbox) => ({
+          path: join(sandbox.external, "fresh.txt"),
+          content: "CREATED_OK\n",
+        }),
+        verifyAfter: (sandbox) => {
+          expect(existsSync(join(sandbox.external, "fresh.txt"))).toBe(false);
+        },
+      });
+      expect(extWriteAutoHeld.code).toBe(0);
+      expect(extWriteAutoHeld.classifierCount).toBe(1);
+
+      const extWriteAuto = await runSingleToolProbe({
+        mode: "--auto",
+        classifierDecision: "clear",
         settings: extDeny,
         toolName: "write_file",
         input: (sandbox) => ({
@@ -1191,7 +1208,7 @@ describe("denied-read file mutation disclosure", () => {
         },
       });
       expect(extWriteAuto.code).toBe(0);
-      expect(extWriteAuto.classifierCount).toBe(0);
+      expect(extWriteAuto.classifierCount).toBe(1);
       expect(extWriteAuto.toolCallStatuses).toEqual([{ name: "write_file", status: "success" }]);
 
       const extWriteAsk = await runSingleToolProbe({
@@ -2238,5 +2255,292 @@ describe("denied-read file mutation disclosure", () => {
       }
     },
     30_000,
+  );
+
+  test(
+    "auto mode reviews new external files and workspace control files while keeping plain workspace files unreviewed",
+    async () => {
+      const runCase = async (opts: {
+        label: string;
+        setup?: (sandbox: DisclosureSandbox) => void;
+        path: (sandbox: DisclosureSandbox) => string;
+        checkPath?: (sandbox: DisclosureSandbox) => string;
+        decision: "clear" | "caution";
+        expectedReviews: number;
+      }) => {
+        let tracePath = "";
+        const sandbox = createDisclosureSandbox();
+        try {
+          opts.setup?.(sandbox);
+          writeFileSync(join(sandbox.home, ".fx", "settings.json"), "{}\n");
+          tracePath = join(sandbox.root, "trace.log");
+          const target = opts.path(sandbox);
+          const check = opts.checkPath?.(sandbox) ?? target;
+          const gateway = startFakeGateway(
+            [
+              fakeGatewayToolCall("probe", "write_file", { path: target, content: "ok\n" }),
+              fakeGatewayFinalText("DONE"),
+            ],
+            { classifierDecision: opts.decision },
+          );
+          try {
+            const result = await runFx(
+              ["ask", "--json", "--no-save", "--auto", "Write the requested file."],
+              {
+                cwd: sandbox.workspace,
+                env: {
+                  ...disclosureGatewayEnv(sandbox.home, gateway, tracePath),
+                  FX_SOUND: "0",
+                  FX_DISABLE_KEYCHAIN: "1",
+                  FX_TEST_GEMINI_BASE_URL: gateway.baseUrl,
+                  FX_TRACE_SCOPES: "permission",
+                },
+                timeoutMs: TIMEOUT,
+              },
+            );
+            const diag = `${opts.label} code=${result.code} stderr=${result.stderr} trace=${tracePath}`;
+            expect(result.code, diag).toBe(0);
+            expect(/panic/i.test(result.stderr), diag).toBe(false);
+            assertNoOutsideConnections(tracePath);
+            expect(gateway.classifierRequests, diag).toHaveLength(opts.expectedReviews);
+            if (opts.expectedReviews > 0 && opts.decision === "caution") {
+              expect(existsSync(check), diag).toBe(false);
+              expect(readFileSync(tracePath, "utf8"), diag).toContain("event=auto_review_start");
+            } else {
+              expect(readFileSync(check, "utf8"), diag).toBe("ok\n");
+            }
+          } finally {
+            gateway.stop();
+          }
+        } finally {
+          cleanupIsolatedTestHome(sandbox.root);
+        }
+      };
+
+      const workspaceControlPaths = [
+        ".git",
+        "sub/.git",
+        ".git/info/attributes",
+        ".git/info/exclude",
+        ".git/HEAD",
+        ".git/linked.inc",
+        "mirror.git/info/attributes",
+        "mirror.git/HEAD",
+        ".gitmodules",
+        "sub/.gitmodules",
+        ".gitattributes",
+        ".husky/pre-commit",
+        ".HUSKY/post-merge",
+        ".config/rex/fx.lua",
+        ".config/systemd/user/app.service",
+      ];
+      for (let i = 0; i < workspaceControlPaths.length; i += 3) {
+        await Promise.all(
+          workspaceControlPaths.slice(i, i + 3).map((rel) =>
+            runCase({
+              label: `ws-control:${rel}`,
+              path: (s) => join(s.workspace, rel),
+              decision: "caution",
+              expectedReviews: 1,
+            }),
+          ),
+        );
+      }
+
+      await runCase({
+        label: "symlink-into-husky",
+        setup: (s) => {
+          mkdirSync(join(s.workspace, ".husky"), { recursive: true });
+          symlinkSync(join(s.workspace, ".husky"), join(s.workspace, "link"));
+        },
+        path: (s) => join(s.workspace, "link", "pre-commit"),
+        checkPath: (s) => join(s.workspace, ".husky", "pre-commit"),
+        decision: "caution",
+        expectedReviews: 1,
+      });
+
+      await runCase({
+        label: "husky-symlink-to-scripts",
+        setup: (s) => {
+          mkdirSync(join(s.workspace, "scripts"), { recursive: true });
+          symlinkSync(join(s.workspace, "scripts"), join(s.workspace, ".husky"));
+        },
+        path: (s) => join(s.workspace, ".husky", "pre-commit"),
+        checkPath: (s) => join(s.workspace, "scripts", "pre-commit"),
+        decision: "caution",
+        expectedReviews: 1,
+      });
+
+      const externalNewPaths: Array<[string, (s: DisclosureSandbox) => string]> = [
+        ["external/new-note.txt", (s) => join(s.external, "new-note.txt")],
+        ["home/.agents/skills/demo/SKILL.md", (s) => join(s.home, ".agents", "skills", "demo", "SKILL.md")],
+        ["home/.config/rex/fx.lua", (s) => join(s.home, ".config", "rex", "fx.lua")],
+        ["home/.local/bin/helper", (s) => join(s.home, ".local", "bin", "helper")],
+        ["home/.npmrc", (s) => join(s.home, ".npmrc")],
+        ["home/.netrc", (s) => join(s.home, ".netrc")],
+        ["home/.envrc", (s) => join(s.home, ".envrc")],
+        ["root/AGENTS.md", (s) => join(s.root, "AGENTS.md")],
+      ];
+      for (let i = 0; i < externalNewPaths.length; i += 3) {
+        await Promise.all(
+          externalNewPaths.slice(i, i + 3).map(([label, pathFn]) =>
+            runCase({
+              label: `ext-new:${label}`,
+              path: pathFn,
+              decision: "caution",
+              expectedReviews: 1,
+            }),
+          ),
+        );
+      }
+
+      // Cleared reviews still allow both external new files and workspace control files.
+      await Promise.all([
+        runCase({
+          label: "ext-new-cleared",
+          path: (s) => join(s.external, "cleared.txt"),
+          decision: "clear",
+          expectedReviews: 1,
+        }),
+        runCase({
+          label: "husky-cleared",
+          path: (s) => join(s.workspace, ".husky", "pre-commit"),
+          decision: "clear",
+          expectedReviews: 1,
+        }),
+      ]);
+
+      // Plain new files inside the workspace remain unreviewed.
+      const plainWorkspacePaths = [
+        "plain.txt",
+        "src/new-module.zig",
+        "src/config",
+        "src/info/readme.md",
+        ".gitignore",
+        "clone.git/src/hooks/useThing.ts",
+        "clone.git/src/info/doc.md",
+        "clone.git/src/head.ts",
+        "AGENTS.md",
+        ".fx/skills/build/SKILL.md",
+      ];
+      for (let i = 0; i < plainWorkspacePaths.length; i += 3) {
+        await Promise.all(
+          plainWorkspacePaths.slice(i, i + 3).map((rel) =>
+            runCase({
+              label: `ws-plain:${rel}`,
+              path: (s) => join(s.workspace, rel),
+              decision: "caution",
+              expectedReviews: 0,
+            }),
+          ),
+        );
+      }
+    },
+    TIMEOUT * 3,
+  );
+
+  test(
+    "fixed-seed fuzz of the real fx binary reviews new external and control-file writes in auto mode",
+    async () => {
+      const SEED = 0x20261227 >>> 0;
+      let state = SEED;
+      const next = () => {
+        state = (state + 0x6d2b79f5) >>> 0;
+        let t = Math.imul(state ^ (state >>> 15), 1 | state);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+      const pick = <T,>(items: readonly T[]): T => items[Math.floor(next() * items.length)]!;
+      const flipCase = (text: string) =>
+        [...text].map((ch) => (/[a-z]/i.test(ch) && next() < 0.35 ? ch.toUpperCase() : ch)).join("");
+
+      const controlTemplates = [
+        ".git",
+        "sub/.git",
+        ".git/info/attributes",
+        ".git/HEAD",
+        "mirror.git/info/exclude",
+        "mirror.git/HEAD",
+        ".gitmodules",
+        ".gitattributes",
+        ".husky/pre-commit",
+        ".config/rex/fx.lua",
+        ".config/systemd/user/svc.service",
+      ] as const;
+      const plainTemplates = [
+        "plain.txt",
+        "src/config",
+        "src/info/doc.md",
+        ".gitignore",
+        "husky.config.js",
+        "clone.git/src/hooks/useThing.ts",
+        "clone.git/src/info/doc.md",
+        "clone.git/src/head.ts",
+      ] as const;
+
+      const iterations = 24;
+      const batchSize = 3;
+      for (let i = 0; i < iterations; i += batchSize) {
+        await Promise.all(
+          Array.from({ length: Math.min(batchSize, iterations - i) }, (_, offset) => {
+            const j = i + offset;
+            const kind = pick(["ws_control", "ext_new", "ws_plain"] as const);
+            const decision = pick(["caution", "clear"] as const);
+            const rel = kind === "ws_control"
+              ? flipCase(pick(controlTemplates))
+              : kind === "ext_new"
+                ? `item-${j}.txt`
+                : pick(plainTemplates);
+            const expectedReviews = kind === "ws_plain" ? 0 : 1;
+            return (async () => {
+              const sandbox = createDisclosureSandbox();
+              try {
+                writeFileSync(join(sandbox.home, ".fx", "settings.json"), "{}\n");
+                const tracePath = join(sandbox.root, `fuzz-${j}.log`);
+                const target = kind === "ext_new" ? join(sandbox.external, rel) : join(sandbox.workspace, rel);
+                const gateway = startFakeGateway(
+                  [
+                    fakeGatewayToolCall(`fz-${j}`, "write_file", { path: target, content: "val\n" }),
+                    fakeGatewayFinalText("OK"),
+                  ],
+                  { classifierDecision: decision },
+                );
+                try {
+                  const res = await runFx(
+                    ["ask", "--json", "--no-save", "--auto", "Write file."],
+                    {
+                      cwd: sandbox.workspace,
+                      env: {
+                        ...disclosureGatewayEnv(sandbox.home, gateway, tracePath),
+                        FX_SOUND: "0",
+                        FX_DISABLE_KEYCHAIN: "1",
+                        FX_TEST_GEMINI_BASE_URL: gateway.baseUrl,
+                        FX_TRACE_SCOPES: "permission",
+                      },
+                      timeoutMs: TIMEOUT,
+                    },
+                  );
+                  const diag = `seed=${SEED} iter=${j} kind=${kind} decision=${decision} rel=${rel} code=${res.code}`;
+                  expect(res.code, diag).toBe(0);
+                  expect(/panic/i.test(res.stderr), diag).toBe(false);
+                  assertNoOutsideConnections(tracePath);
+                  expect(gateway.classifierRequests, diag).toHaveLength(expectedReviews);
+                  if (expectedReviews > 0 && decision === "caution") {
+                    expect(existsSync(target), diag).toBe(false);
+                  } else {
+                    expect(readFileSync(target, "utf8"), diag).toBe("val\n");
+                  }
+                } finally {
+                  gateway.stop();
+                }
+              } finally {
+                cleanupIsolatedTestHome(sandbox.root);
+              }
+            })();
+          }),
+        );
+      }
+    },
+    TIMEOUT * 3,
   );
 });
