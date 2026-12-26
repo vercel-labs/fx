@@ -6048,6 +6048,10 @@ pub fn Runtime(comptime App: type) type {
                 const settings = agent.worker.effectiveAgentTurnSettings();
                 break :routing .on(provider, settings.provider_order, settings.provider_strict);
             } else .{};
+            const reasoning: ?types.ReasoningEffort = if (comptime @hasDecl(App, "resolvedModelCapabilitiesOf"))
+                if (provider == .gateway) session_title_generation.reasoningFor(provider, app.resolvedModelCapabilitiesOf(agent, title_model)) else null
+            else
+                null;
             const task = session_title_generation.Task.create(.{
                 .session_id = session_id,
                 .model = title_model,
@@ -6060,6 +6064,7 @@ pub fn Runtime(comptime App: type) type {
                 .reads_shared_sign_in = true,
                 .stream_provider = app.agentStreamProvider(agent),
                 .gateway_routing = routing,
+                .reasoning = reasoning,
                 .trace_chat = traceChatOf(app, agent),
             }) catch |err| return .{ .failed = err };
             task.spawn() catch |err| {
@@ -17964,6 +17969,7 @@ const TitleGenerationFakeApp = struct {
     selected_provider: model_provider.ProviderId = .gateway,
     stream_content: []const u8 = "Refactor the renderer loop",
     stream_error: ?anyerror = null,
+    last_reasoning: ?types.ReasoningEffort = null,
 
     const TitleTestAuth = struct {
         fn gatewayCredential(_: *const TitleTestAuth) ?@import("../auth/auth_runtime.zig").GatewayCredential {
@@ -18003,6 +18009,7 @@ const TitleGenerationFakeApp = struct {
 
     fn titleStream(raw: ?*anyopaque, _: Allocator, request: @import("../agent/stream_provider.zig").ModelRequest) anyerror!@import("../agent/stream_provider.zig").Result {
         const self: *TitleGenerationFakeApp = @ptrCast(@alignCast(raw.?));
+        self.last_reasoning = request.provider_options.reasoning;
         try std.testing.expectEqualStrings("test/title-model", request.model);
         try std.testing.expectEqual(@as(usize, 1), request.messages.len);
         if (self.stream_error) |err| return err;
@@ -18288,6 +18295,206 @@ test "session title generation never sends a sign-in its agent's provider does n
     Runtime(TitleGenerationFakeApp).maybeStartSessionTitleGeneration(&app, (&app).agent(), "refactor the renderer loop");
     try std.testing.expect(app.agent().session_persistence.title_generation.task != null);
     try awaitTitleTask(&app);
+}
+
+test "spawnTitleTask sends none only on AI Gateway when resolvedModelCapabilitiesOf lists none" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+
+    // TitleGenerationFakeApp omits resolvedModelCapabilitiesOf; guard keeps reasoning null.
+    try std.testing.expect(!@hasDecl(TitleGenerationFakeApp, "resolvedModelCapabilitiesOf"));
+    var fake = try TitleGenerationFakeApp.init(alloc, paths.workspace);
+    defer fake.deinit();
+    const fake_task = switch (Runtime(TitleGenerationFakeApp).spawnTitleTask(&fake, fake.agent(), "s-fake", "test/title-model", "fix the loop", .first_prompt)) {
+        .spawned => |task| task,
+        else => return error.TestUnexpectedResult,
+    };
+    fake_task.join();
+    fake_task.destroy();
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), fake.last_reasoning);
+
+    const CapableApp = struct {
+        const Agent = struct {};
+        main_agent: Agent = .{},
+        auth: struct {
+            source: types.CredentialSource = .ai_gateway_api_key,
+            fn gatewayCredential(self: *const @This()) ?@import("../auth/auth_runtime.zig").GatewayCredential {
+                return .{ .api_key = "test-key", .gateway_team = null, .source = self.source };
+            }
+            pub fn accountId(_: *const @This()) ?[]const u8 {
+                return null;
+            }
+        } = .{},
+        selected_provider: model_provider.ProviderId = .gateway,
+        caps: model_capabilities.Capabilities = .{},
+        seen_model: ?[]const u8 = null,
+        seen_reasoning: ?types.ReasoningEffort = null,
+
+        pub fn resolvedModelCapabilitiesOf(self: *@This(), _: *Agent, model: []const u8) model_capabilities.Capabilities {
+            self.seen_model = model;
+            return self.caps;
+        }
+
+        pub fn agentStreamProvider(self: *@This(), _: *Agent) @import("../agent/stream_provider.zig").Provider {
+            return .{ .context = self, .stream_fn = stream };
+        }
+
+        fn stream(raw: ?*anyopaque, _: Allocator, request: @import("../agent/stream_provider.zig").ModelRequest) anyerror!@import("../agent/stream_provider.zig").Result {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.seen_reasoning = request.provider_options.reasoning;
+            try request.admission.admit();
+            return .{ .completed = .{ .completion = .{ .content = "Short title", .finish_reason = .stop }, .ownership = .borrowed } };
+        }
+    };
+    const e = types.ReasoningEffort.literal;
+    const with_none: model_capabilities.Capabilities = .{ .reasoning_efforts = .fromSlice(&.{ e("high"), e("low"), e("none") }) };
+    const without_none: model_capabilities.Capabilities = .{ .reasoning_efforts = .fromSlice(&.{ e("low"), e("high") }) };
+    const cases = [_]struct {
+        provider: model_provider.ProviderId,
+        source: types.CredentialSource,
+        model: []const u8,
+        caps: model_capabilities.Capabilities,
+        expect_queried: bool,
+        expect_none: bool,
+    }{
+        .{ .provider = .gateway, .source = .ai_gateway_api_key, .model = "openai/gpt-5.6-luna", .caps = with_none, .expect_queried = true, .expect_none = true },
+        .{ .provider = .gateway, .source = .ai_gateway_api_key, .model = "zai/glm-5.3", .caps = without_none, .expect_queried = true, .expect_none = false },
+        .{ .provider = .google, .source = .gemini_api_key, .model = "gemini-2.5-flash", .caps = with_none, .expect_queried = false, .expect_none = false },
+    };
+    for (cases) |case| {
+        var capable: CapableApp = .{
+            .auth = .{ .source = case.source },
+            .selected_provider = case.provider,
+            .caps = case.caps,
+        };
+        const task = switch (Runtime(CapableApp).spawnTitleTask(&capable, &capable.main_agent, "s-cap", case.model, "fix the loop", .first_prompt)) {
+            .spawned => |task| task,
+            else => return error.TestUnexpectedResult,
+        };
+        task.join();
+        task.destroy();
+        if (case.expect_queried) try std.testing.expectEqualStrings(case.model, capable.seen_model.?) else try std.testing.expectEqual(@as(?[]const u8, null), capable.seen_model);
+        if (case.expect_none) try std.testing.expect(capable.seen_reasoning.?.eql(e("none"))) else try std.testing.expectEqual(@as(?types.ReasoningEffort, null), capable.seen_reasoning);
+    }
+}
+
+test "spawnTitleTask keeps captured account token after live auth switches account or logs out" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    const stored_login_testing = @import("../auth/stored_login_testing.zig");
+    const testing_event = @import("../shared/testing_event.zig");
+    const alloc = std.testing.allocator;
+
+    const SwitchingApp = struct {
+        const Agent = struct {};
+        main_agent: Agent = .{},
+        auth: struct {
+            signed_in: bool = true,
+            api_key: []const u8 = "",
+            account_id: ?[]const u8 = null,
+            team: ?[]const u8 = null,
+            fn gatewayCredential(self: *const @This()) ?@import("../auth/auth_runtime.zig").GatewayCredential {
+                if (!self.signed_in) return null;
+                return .{ .api_key = self.api_key, .gateway_team = self.team, .source = .fx_login };
+            }
+            pub fn accountId(self: *const @This()) ?[]const u8 {
+                if (!self.signed_in) return null;
+                return self.account_id;
+            }
+        } = .{},
+        selected_provider: model_provider.ProviderId = .gateway,
+        entered: *std.Io.Event,
+        release: *std.Io.Event,
+        calls: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        token_buf: [32]u8 = @splat(0),
+        token_len: usize = 0,
+        account_buf: [32]u8 = @splat(0),
+        account_len: usize = 0,
+        team_buf: [32]u8 = @splat(0),
+        team_len: usize = 0,
+
+        fn copy(buf: []u8, value: ?[]const u8) usize {
+            const bytes = value orelse return 0;
+            const n = @min(buf.len, bytes.len);
+            @memcpy(buf[0..n], bytes[0..n]);
+            return n;
+        }
+
+        pub fn agentStreamProvider(self: *@This(), _: *Agent) @import("../agent/stream_provider.zig").Provider {
+            return .{ .context = self, .stream_fn = stream };
+        }
+
+        fn stream(raw: ?*anyopaque, _: Allocator, request: @import("../agent/stream_provider.zig").ModelRequest) anyerror!@import("../agent/stream_provider.zig").Result {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            _ = self.calls.fetchAdd(1, .seq_cst);
+            self.entered.set(io_mod.getIo());
+            if (!testing_event.setInTime(self.release)) return error.TestUnexpectedResult;
+            self.token_len = copy(&self.token_buf, request.credential.secret());
+            self.account_len = copy(&self.account_buf, request.credential.accountId());
+            self.team_len = copy(&self.team_buf, request.credential.tenant());
+            try request.admission.admit();
+            return .{ .completed = .{ .completion = .{ .content = "Short title", .finish_reason = .stop }, .ownership = .borrowed } };
+        }
+    };
+
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+
+    const key_a = try alloc.dupe(u8, "tok-acct-a");
+    var key_a_freed = false;
+    defer if (!key_a_freed) alloc.free(key_a);
+    const acct_a = try alloc.dupe(u8, "acct-a");
+    var acct_a_freed = false;
+    defer if (!acct_a_freed) alloc.free(acct_a);
+    const team_a = try alloc.dupe(u8, "team-shared");
+    var team_a_freed = false;
+    defer if (!team_a_freed) alloc.free(team_a);
+
+    var entered: std.Io.Event = .unset;
+    var release: std.Io.Event = .unset;
+    var app: SwitchingApp = .{
+        .auth = .{ .api_key = key_a, .account_id = acct_a, .team = team_a },
+        .entered = &entered,
+        .release = &release,
+    };
+    const task = switch (Runtime(SwitchingApp).spawnTitleTask(&app, &app.main_agent, "s-iso", "test/title-model", "fix the loop", .first_prompt)) {
+        .spawned => |t| t,
+        else => return error.TestUnexpectedResult,
+    };
+    defer task.destroy();
+    defer release.set(io_mod.getIo());
+
+    try std.testing.expect(testing_event.setInTime(&entered));
+    @memcpy(key_a, "tok-acct-b");
+    @memcpy(acct_a, "acct-b");
+    @memcpy(team_a, "team-other0");
+    alloc.free(key_a);
+    key_a_freed = true;
+    alloc.free(acct_a);
+    acct_a_freed = true;
+    alloc.free(team_a);
+    team_a_freed = true;
+    app.auth = .{ .api_key = "tok-acct-b", .account_id = "acct-b", .team = "team-shared" };
+
+    release.set(io_mod.getIo());
+    task.join();
+    try std.testing.expectEqual(@as(usize, 1), app.calls.load(.seq_cst));
+    try std.testing.expectEqualStrings("tok-acct-a", app.token_buf[0..app.token_len]);
+    try std.testing.expectEqualStrings("acct-a", app.account_buf[0..app.account_len]);
+    try std.testing.expectEqualStrings("team-shared", app.team_buf[0..app.team_len]);
+
+    app.auth.signed_in = false;
+    try std.testing.expect(Runtime(SwitchingApp).spawnTitleTask(&app, &app.main_agent, "s-iso-2", "test/title-model", "fix the loop", .first_prompt) == .no_sign_in);
+    try std.testing.expectEqual(@as(usize, 1), app.calls.load(.seq_cst));
 }
 
 test "session title generation starts once per session, even before a stopped turn reaches the history" {

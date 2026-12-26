@@ -62,6 +62,11 @@ pub const TurnProgress = struct {
     /// The text of the message that issued `running_calls`, so a crash also
     /// leaves what fx already showed (D51).
     running_assistant: ?[]const u8 = null,
+    /// Discards earlier `running_calls` and `running_assistant` entries recorded
+    /// in the open v2 turn (for example when a stream-guard abort drops an
+    /// attempt before retry) before saving any new `running_calls`. Ignored by
+    /// hosts whose `session_log_turns` is false.
+    discard_running: bool = false,
     /// The recovery module's record for the send this write goes before,
     /// saved in the same write (`tests/tla/recovery/Resume.tla`).
     recovery_record: types.RecoveryRecordWrite = .keep,

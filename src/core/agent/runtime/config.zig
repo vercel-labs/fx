@@ -54,10 +54,10 @@ pub const Config = struct {
     /// flag. Without it, such a request ends the turn.
     recovery_continue_flag: ?*std.atomic.Value(bool) = null,
     /// Optional retry budget in milliseconds from a request's first failure.
-    /// Only `fx ask` sets this; null retries transient failures without a cap.
-    recovery_retry_budget_ms: ?u64 = null,
+    /// `fx ask` and its subagents set this; null retries transient failures without a cap.
+    recovery_retry_budget_ms: ?u64,
     /// Call-scoped output flag set when the turn ended because
-    /// `recovery_retry_budget_ms` ran out. Only `fx ask` sets this.
+    /// `recovery_retry_budget_ms` ran out. Only `fx ask`'s parent turn sets this.
     recovery_retry_budget_exhausted: ?*bool = null,
     /// Set by the same host when the sign-in it opened for a request that
     /// waits for one closes without a new login, so the request tries the
@@ -160,6 +160,7 @@ test "a request's provider options keep what its model takes and add the provide
         .gateway_chat_url = "",
         .agent_step_limit = 1,
         .cancel_flag = &cancel,
+        .recovery_retry_budget_ms = null,
         .provider_capabilities = .{ .gateway_prompt_caching = false },
     };
     const options = config.requestProviderOptions(.{ .fast = true, .parallel_tool_calls = false, .prompt_caching = true }, .on(.gateway, &order, true));

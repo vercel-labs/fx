@@ -241,6 +241,13 @@ const DirectRun = struct {
     duration_ms: u64,
 };
 
+/// Direct read-only git stages (`status`, `diff`, `log`) never consume pipeline
+/// stdin; leaving it detached prevents an upstream stage (such as `printf`)
+/// from feeding configuration into a stdin include.
+fn stageReadsStdin(stage: command_effect.DirectStage, index: usize) bool {
+    return index > 0 and stage.environment_profile != .git_read_only;
+}
+
 fn runDirectReadOnly(
     cfg: command_runner.Config,
     alloc: std.mem.Allocator,
@@ -292,12 +299,14 @@ fn runDirectReadOnly(
 
         // The first stage leads the pipeline's group; the door stops a later
         // stage, which joins that group, by its pid alone.
+        const has_next = child_count + 1 < plan.stages.len;
+        const pipe_stdout = !has_next or stageReadsStdin(plan.stages[child_count + 1], child_count + 1);
         const spawned = process_group.spawn(io_mod.getIo(), .{
             .argv = stage.argv,
             .cwd = .{ .path = plan.cwd },
             .environ_map = &environment,
-            .stdin = if (child_count == 0) .ignore else .pipe,
-            .stdout = .pipe,
+            .stdin = if (stageReadsStdin(stage, child_count)) .pipe else .ignore,
+            .stdout = if (pipe_stdout) .pipe else .ignore,
             .stderr = .pipe,
             .pgid = if (builtin.target.os.tag != .windows and builtin.target.os.tag != .wasi)
                 (if (child_count == 0) 0 else group_id)
@@ -334,14 +343,19 @@ fn runDirectReadOnly(
         .output = &output,
     };
 
-    const worker_count = plan.stages.len * 2;
+    var relay_count: usize = 0;
+    for (0..plan.stages.len - 1) |index| {
+        if (children[index].stdout != null) relay_count += 1;
+    }
+    const worker_count = relay_count + 1 + plan.stages.len;
     const workers = try scratch.alloc(OutputWorker, worker_count);
     var initialized_workers: usize = 0;
 
     for (0..plan.stages.len - 1) |index| {
+        const source = children[index].stdout orelse continue;
         workers[initialized_workers] = .{
             .shared = &shared,
-            .source = children[index].stdout.?,
+            .source = source,
             .destination = children[index + 1].stdin.?,
             .kind = .relay,
         };
@@ -1179,6 +1193,34 @@ test "direct executor runs a supported pipeline and reports final output" {
     try std.testing.expectEqual(@as(?[]const u8, null), foreground.output_file);
     try std.testing.expectEqual(@as(?[]const u8, null), foreground.stdout_file);
     try std.testing.expectEqual(@as(?[]const u8, null), foreground.stderr_file);
+}
+
+test "direct executor detaches stdin for git_read_only pipeline stages" {
+    if (builtin.target.os.tag != .macos and builtin.target.os.tag != .linux) return;
+
+    const printf_argv = [_][]const u8{ "/usr/bin/printf", "hello\n" };
+    const cat_argv = [_][]const u8{"/bin/cat"};
+    const wc_argv = [_][]const u8{ "/usr/bin/wc", "-c" };
+
+    const two_stages = [_]command_effect.DirectStage{
+        .{ .executable = "/usr/bin/printf", .argv = &printf_argv, .environment_profile = .basic_read_only },
+        .{ .executable = "/bin/cat", .argv = &cat_argv, .environment_profile = .git_read_only },
+    };
+    const two = try captureDirectReadOnly(.{ .max_command_output_bytes = 4096 }, std.testing.allocator, injectedPlan("/tmp", &two_stages), 4096);
+    defer std.testing.allocator.free(two.stdout);
+    try std.testing.expectEqual(command_contract.CommandStatus{ .exit_code = 0 }, two.status);
+    try std.testing.expectEqualStrings("", two.stdout);
+
+    // A downstream basic stage after a git_read_only stage still receives its relay pipe.
+    const three_stages = [_]command_effect.DirectStage{
+        .{ .executable = "/usr/bin/printf", .argv = &printf_argv, .environment_profile = .basic_read_only },
+        .{ .executable = "/bin/cat", .argv = &cat_argv, .environment_profile = .git_read_only },
+        .{ .executable = "/usr/bin/wc", .argv = &wc_argv, .environment_profile = .basic_read_only },
+    };
+    const three = try captureDirectReadOnly(.{ .max_command_output_bytes = 4096 }, std.testing.allocator, injectedPlan("/tmp", &three_stages), 4096);
+    defer std.testing.allocator.free(three.stdout);
+    try std.testing.expectEqual(command_contract.CommandStatus{ .exit_code = 0 }, three.status);
+    try std.testing.expectEqualStrings("0", std.mem.trim(u8, three.stdout, " \t\r\n"));
 }
 
 test "direct executor rejects plans above the pipeline stage limit" {

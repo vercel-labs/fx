@@ -842,7 +842,10 @@ fn appendGitCheck(checks: *std.ArrayList(Check), alloc: Allocator, workspace_roo
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     switch (try safe_git.prepare(arena_state.allocator(), workspace_root)) {
-        .ready => try appendCheck(checks, alloc, .git, .ok, "git is installed and this folder is in a repository"),
+        .ready => if (try safe_git.repoConfigHasNullByte(arena_state.allocator(), workspace_root))
+            try checks.append(alloc, .{ .name = .git, .status = .warn, .detail = safe_git.repo_config_null_byte_warning, .fix = "remove the null byte from the repository's git config" })
+        else
+            try appendCheck(checks, alloc, .git, .ok, "git is installed and this folder is in a repository"),
         .refused => |reason| {
             const text: struct { []const u8, []const u8 } = switch (reason) {
                 .git_missing => .{ "git was not found where fx looks for it, such as /usr/bin/git; fx pr and fx issue need it", "install git" },
@@ -2120,4 +2123,25 @@ test "golden byte-exact doctor_runtime check details and fixes" {
             try std.testing.expectEqual(@as(?[]const u8, null), got.fix);
         }
     }
+}
+
+test "git config null byte warns in doctor git check" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "repo/.git/objects");
+    try tmp.dir.createDirPath(std.testing.io, "repo/.git/refs");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "repo/.git/HEAD", .data = "ref: refs/heads/main\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "repo/.git/config", .data = "[filter \"z\x00\"]\n\tclean = /bin/true\n" });
+    const repo = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "repo");
+    defer alloc.free(repo);
+    var checks: std.ArrayList(Check) = .empty;
+    defer {
+        for (checks.items) |*entry| entry.deinit(alloc);
+        checks.deinit(alloc);
+    }
+    try std.testing.expect(try appendGitCheck(&checks, alloc, repo));
+    try std.testing.expectEqual(@as(usize, 1), checks.items.len);
+    try std.testing.expectEqual(CheckStatus.warn, checks.items[0].status);
+    try std.testing.expect(std.mem.find(u8, checks.items[0].detail, "null byte") != null);
 }
