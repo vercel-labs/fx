@@ -16,6 +16,9 @@ pub const State = struct {
     access: Access = .{},
     scope_epoch: u64 = 0,
     directory_completion: directory_completion_job.Job = .{},
+    /// True once a `--add-dir` entry from startup is removed or cleared at runtime,
+    /// so an update restart does not replay the removed launch flag.
+    launch_dir_removed: bool = false,
 };
 
 pub fn Runtime(comptime App: type) type {
@@ -127,6 +130,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// Installs `replacement` and clears it after taking ownership.
         pub fn install(app: *App, replacement: *Access) bool {
+            if (app.workspace.access.commandLineSourceRemoved(replacement)) app.workspace.launch_dir_removed = true;
             if (comptime !runtime_profile.allows(App, .file_index)) {
                 app.workspace.access.deinit(app.alloc);
                 app.workspace.access = replacement.*;
@@ -256,10 +260,12 @@ test "interactive workspace runtime owns scope and index lifecycle" {
     try std.testing.expect(try TestRuntime.refreshAvailability(&app));
     try std.testing.expect(TestRuntime.scope(&app).additional_directories[0].active);
     try std.testing.expectEqual(@as(usize, 2), app.file_index.refreshed_count);
+    try std.testing.expect(!app.workspace.launch_dir_removed);
 
     var replacement = TestRuntime.access(&app).stageClear();
     const changed = TestRuntime.install(&app, &replacement);
     try std.testing.expect(changed);
+    try std.testing.expect(app.workspace.launch_dir_removed);
     try std.testing.expectEqual(@as(usize, 3), app.file_index.refreshed_count);
     try std.testing.expectEqual(@as(usize, 0), app.file_index.last_additional_count);
     try std.testing.expectEqual(@as(usize, 0), replacement.entries.len);

@@ -1847,6 +1847,12 @@
       "module": "fx",
       "test": "compactor ledger read handles malformed earlier entries and fuzzed replies without panicking",
       "iterations": 200000
+    },
+    {
+      "name": "upgrade_relaunch_args",
+      "module": "fx",
+      "test": "upgrade_relaunch_args: UpgradeArgs.build preserves launch flags and round-trips through parseInteractiveLaunch on fuzzed bytes",
+      "iterations": 200000
     }
   ]
 }
