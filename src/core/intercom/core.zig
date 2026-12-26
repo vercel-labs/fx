@@ -282,7 +282,7 @@ pub const PeerClass = enum {
 
     /// Effective sender class combining the message's `from_mode` and the live
     /// `Contact.mode`. Fails closed (`null`) if either is unknown or they
-    /// disagree, so neither direction crosses classes silently (`RULES.md` R4.2).
+    /// disagree, so neither direction crosses classes silently (`RULES.md` S1).
     pub fn effectiveSender(from_class: ?PeerClass, contact_class: ?PeerClass) ?PeerClass {
         const claimed = from_class orelse return null;
         const live = contact_class orelse return null;

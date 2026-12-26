@@ -142,7 +142,7 @@ pub fn isDiagnosticSummary(text: []const u8) bool {
 
 /// Whether `diagnostics` includes an unreadable skill root or an unreadable
 /// skill entry that should be shown inline as a warning instead of only in
-/// the full transcript (R2.3).
+/// the full transcript (RULES D10).
 pub fn hasUnreadableDiagnostic(diagnostics: []const SkillDiagnostic) bool {
     for (diagnostics) |diagnostic| {
         if (diagnostic.scope == .root or diagnostic.cause == .unreadable) return true;
@@ -2264,7 +2264,7 @@ const CatalogRefreshTask = struct {
             return;
         }
         // An Io task reuses a worker of the process Io instead of starting a
-        // thread for each refresh (R3.9).
+        // thread for each refresh (RULES D7).
         self.future = try io_mod.getIo().concurrent(run, .{self});
     }
 

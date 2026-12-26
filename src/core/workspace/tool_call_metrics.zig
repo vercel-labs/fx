@@ -57,7 +57,7 @@ pub const KeptCallId = struct {
     key: [call_id_key_len]u8 = @splat(0),
 
     /// Hashes a cut ID, so a recorder makes it before it takes the rings'
-    /// lock (R2.1).
+    /// lock (RULES H3).
     pub fn of(value: []const u8) KeptCallId {
         var kept: KeptCallId = .{ .total_bytes = @intCast(@min(value.len, std.math.maxInt(u32))) };
         const n = utf8PrefixLen(value, max_call_id_len);
@@ -233,7 +233,7 @@ const KeptCut = struct {
     /// Reads all of `value`: `text_utils.secretSafeSuffixStart` reads it
     /// from its first byte, so a large value takes milliseconds. A recorder
     /// finds the cut before it takes the lock that every recorder waits on
-    /// (R2.1).
+    /// (RULES H3).
     fn of(value: []const u8) KeptCut {
         const kept = value[0..@min(value.len, std.math.maxInt(u32))];
         return .{ .value = kept, .cut = headTailCut(kept, max_failure_field_len) };
@@ -381,7 +381,7 @@ pub fn omitsPayloads(tool_name: []const u8, arguments_json: []const u8) bool {
 var mutex: std.Io.Mutex = .init;
 /// Test builds: whether this thread holds `mutex`, and the bytes that
 /// `headTailCut` read on this thread while it did. A cut reads its whole
-/// value, so a recorder must make it before it locks (R2.1).
+/// value, so a recorder must make it before it locks (RULES H3).
 threadlocal var holds_lock_for_test = false;
 threadlocal var cut_bytes_under_lock_for_test: usize = 0;
 /// Test builds: the failed calls that this thread wrote into the failure

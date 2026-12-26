@@ -12,7 +12,7 @@ const text_utils = @import("../../core/shared/text_utils.zig");
 
 /// The reason in `body`, as chat errors show it: the message, then the status
 /// and code. `api_key`, the key the request sent, is masked in the whole body
-/// before any cut (R4.8), and the text is terminal-safe (R4.6). Empty when
+/// before any cut (RULES S3), and the text is terminal-safe (RULES S8). Empty when
 /// the answer had no body, or one fx cannot format, so the status alone shows.
 pub fn of(
     alloc: std.mem.Allocator,

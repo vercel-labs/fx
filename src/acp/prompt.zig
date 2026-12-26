@@ -587,7 +587,7 @@ const AcpContext = struct {
     /// Tool-call IDs already announced with a pending update, and where each
     /// card stands. Keys are owned copies of provider call ids so the ID
     /// stays stable from permission review through execution, and are freed
-    /// only in `deinitPublishedToolCalls` at turn end (`RULES.md` R3.9).
+    /// only in `deinitPublishedToolCalls` at turn end (`RULES.md` D7).
     published_tool_calls: collections.StringArrayMap(PublishedToolCall) = .empty,
     published_tool_calls_mutex: std.Io.Mutex = .init,
     /// Calls whose command output ended partway through a character. A
@@ -656,7 +656,7 @@ const AcpContext = struct {
     /// boundary drains trailing matching `.report` continuations via
     /// `server.takeQueuedReportContinuations`. Leaving trailing reports in the
     /// queue until step 0 consumes them ensures pre-step-0 cancel, error, or
-    /// OOM never drops them or emits premature updates/hooks (`RULES.md` R3.8).
+    /// OOM never drops them or emits premature updates/hooks (`RULES.md` D9).
     pending_report_batch_author: ?types.MessageAuthor = null,
 
     /// What this turn reads of the session's model route.
@@ -916,7 +916,7 @@ const AcpContext = struct {
     /// The identity of MCP tool `name`: from the catalog, else from the
     /// session's record of the tools it called, which outlives a tool that
     /// went away, as session/load reads it. Every card and every result of
-    /// a call names its tool by this one rule (R1.4). Lives in `arena`.
+    /// a call names its tool by this one rule (RULES A1). Lives in `arena`.
     fn knownMcpToolIdentity(self: *AcpContext, arena: Allocator, name: []const u8) Allocator.Error!?catalog_state.ToolIdentity {
         if (try self.mcpToolIdentity(arena, name)) |identity| return identity;
         const session = if (self.state.active_session) |*active| active else return null;
@@ -2354,7 +2354,7 @@ const Preclassified = union(enum) {
 /// fast-paths out without JSON parsing when neither command's name nor a
 /// `\u` escape, which could spell one, appears in `params_raw`, so the
 /// reader thread never touches the filesystem or decodes attachments
-/// (`RULES.md` R2.1, R2.4). A session whose store keeps no title takes
+/// (`RULES.md` H3, RULES D6). A session whose store keeps no title takes
 /// `/rename` as prompt text, and a libfx kernel `/compact`.
 pub fn promptCommand(
     state: *const server.ServerState,
@@ -2732,7 +2732,7 @@ fn handleManualCompact(
         .instructions = pre_compact.instructions,
         .compactor = .{
             .history = history,
-            .append_messages = session_runtime.appendHistoryChatMessages,
+            .append_messages = agent_runtime.appendCompactionHistoryMessages,
             .size = size,
             .caller = summary_model.caller(),
             .records = if (sessionChildCapability(session)) |capability| result_store.compactorStore(capability) else null,
@@ -3877,7 +3877,7 @@ fn initialDynamicTools(
         // The prompt's cancel came before the servers' tools loaded. The
         // turn goes on with the host's tools and ends at its first cancel
         // check, so the prompt ends cancelled, as a cancel anywhere else
-        // ends it, and its open turn closes the same way (R2.4).
+        // ends it, and its open turn closes the same way (RULES D6).
         if (err == error.Cancelled and session.cancel_flag.load(.seq_cst)) return host_tools;
         return err;
     } else return host_tools;
@@ -6136,7 +6136,7 @@ fn runReportTurns(
         job.resumed = .{};
         // Leave trailing matching `.report` continuations queued until step 0's
         // first `.model` boundary drains them as intact frames so pre-step-0
-        // cancel, error, or OOM never drops them (`RULES.md` R3.8) while
+        // cancel, error, or OOM never drops them (`RULES.md` D9) while
         // `job.turn_id` stays 0.
         ctx.pending_report_batch_author = if (lead.prompt.mail == .report) lead.prompt.author else null;
         defer ctx.pending_report_batch_author = null;
@@ -6447,7 +6447,8 @@ fn pushEvent(raw_ctx: *anyopaque, event: worker_runtime.WorkerEvent) !void {
             // call of the step runs here, whatever the step.
             .working => server.noteSteeringToolsPhaseEnded(ctx.state, update.step_id),
             .thinking, .generating => server.noteSteeringPhase(ctx.state, update.step_id, .reply),
-            .running, .waiting_for_subagent => server.noteSteeringPhase(ctx.state, update.step_id, .tools),
+            .waiting_for_subagent => server.noteSteeringPhase(ctx.state, update.step_id, .tools),
+            .running => server.noteSteeringPhase(ctx.state, update.step_id, if (update.blocks_steering) .tools else .reply),
         },
         else => {},
     }
@@ -6528,7 +6529,7 @@ fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void
     switch (event) {
         .provisional => |provisional| {
             // A tool call the model announced is no reply a steer cuts short.
-            if (ctx.state.cfg.minimalKernel()) server.noteSteeringToolsPhase(ctx.state);
+            if (ctx.state.cfg.minimalKernel() and provisional.blocks_steering) server.noteSteeringToolsPhase(ctx.state);
             const tool_name = provisional.tool_name orelse return;
             if (!tool_presentation.isProviderSearchAlias(tool_name)) return;
             var arena_state = std.heap.ArenaAllocator.init(ctx.alloc);
@@ -6541,7 +6542,8 @@ fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void
             });
         },
         .authoritative_started => |started| {
-            if (ctx.state.cfg.minimalKernel()) server.noteSteeringTool(ctx.state, started.id.call_id, true);
+            // Startless streamed provider-search results open their row here; do not latch `.tools` for them.
+            if (ctx.state.cfg.minimalKernel() and !tool_presentation.isProviderSearchAlias(started.tool_name)) server.noteSteeringTool(ctx.state, started.id.call_id, true);
             var arena_state = std.heap.ArenaAllocator.init(ctx.alloc);
             defer arena_state.deinit();
             _ = try ctx.sendToolCallPending(arena_state.allocator(), .{
@@ -6648,6 +6650,11 @@ pub fn sendStartupNotes(state: *server.ServerState, session_id: []const u8) void
     if (notes.len == 0) return;
     defer state.clearStartupNotes();
     if (!state.client_notices) {
+        for (notes) |note| if (note.warning) {
+            // Best-effort stderr fallback when the client lacks session.notices, keeping stdout JSON-RPC framed (RULES S6).
+            std.Io.File.stderr().writeStreamingAll(io_mod.getIo(), note.text) catch {};
+            std.Io.File.stderr().writeStreamingAll(io_mod.getIo(), "\n") catch {};
+        };
         debug_trace.logf("acp", "kept startup notes off ACP: client has no notices: count={d}", .{notes.len});
         return;
     }
@@ -6747,7 +6754,7 @@ fn pushCommandOutputComplete(raw_ctx: *anyopaque, lifecycle_id: ?types.ToolLifec
 fn pushHttpError(raw_ctx: *anyopaque, status: std.http.Status, detail: []const u8, credential_source: ?types.CredentialSource) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     // The CLI, the TUI, and subagents format the error the same way, which
-    // masks every key the provider quotes (R1.4, R4.8).
+    // masks every key the provider quotes (RULES A1, RULES S3).
     const auth_failure = auth_runtime.FailureSnapshot.fromHttp(status, credential_source);
     // An older fx changed the shared fx login, and fx could not check the
     // account: the turn ends asking the person to confirm it, not on the
@@ -7568,6 +7575,57 @@ test "a libfx boundary that hands the turn off keeps the person's cancel" {
     try std.testing.expect(session.cancel_flag.load(.seq_cst));
 }
 
+test "libfx steering restores reply phase after boundary reset and skips non-blocking provisional and startless search rows" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    state.writer = jsonrpc.Writer.initCallback(null, discardFrameForTest);
+    state.cfg.minimal_kernel = true;
+    const session = &state.active_session.?;
+    session.steering.open(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+    defer ctx.deinitPublishedToolCalls();
+
+    // Simulate WASM boundary clearing `step` to null, then non-blocking `.running` restoring `.reply`.
+    session.steering.noteBoundary();
+    try std.testing.expectEqual(@as(?u64, null), session.steering.step);
+    try pushEvent(@ptrCast(&ctx), .{ .turn_phase_update = .{ .turn_id = 1, .step_id = 3, .phase = .running, .blocks_steering = false } });
+    try std.testing.expectEqual(@as(?u64, 3), session.steering.step);
+    try std.testing.expect(session.steering.claimHostInterrupt(1, &session.cancel_flag));
+    _ = session.steering.takeInterrupt(&session.cancel_flag);
+    session.cancel_flag.store(false, .seq_cst);
+
+    // Non-blocking provisional web_search and startless authoritative_started exa_search leave `.reply`.
+    try pushToolLifecycle(&ctx, .{ .provisional = .{
+        .id = .{ .turn_id = 1, .call_id = "ws_1" },
+        .tool_name = "web_search",
+        .activity_kind = .read,
+        .provider_executed = true,
+        .blocks_steering = false,
+    } });
+    try pushToolLifecycle(&ctx, .{ .authoritative_started = .{
+        .id = .{ .turn_id = 1, .call_id = "ex_1" },
+        .reconciles_provisional_call_id = null,
+        .tool_name = "exa_search",
+        .activity_kind = .read,
+    } });
+    try std.testing.expect(session.steering.claimHostInterrupt(1, &session.cancel_flag));
+    _ = session.steering.takeInterrupt(&session.cancel_flag);
+    session.cancel_flag.store(false, .seq_cst);
+
+    // Blocking provisional local web_search latches `.tools`.
+    try pushToolLifecycle(&ctx, .{ .provisional = .{
+        .id = .{ .turn_id = 1, .call_id = "ws_local" },
+        .tool_name = "web_search",
+        .activity_kind = .read,
+        .provider_executed = true,
+        .blocks_steering = true,
+    } });
+    try std.testing.expect(!session.steering.claimHostInterrupt(1, &session.cancel_flag));
+}
+
 test "an MCP identity lookup that runs out of memory fails the pending tool card" {
     var fixture: fake_server.Fixture = undefined;
     try fixture.init();
@@ -7579,7 +7637,7 @@ test "an MCP identity lookup that runs out of memory fails the pending tool card
     var mcp_state: mcp_host.Host = undefined;
     try mcp_state.catalog.init(std.testing.allocator, std.testing.io, &mcp_runtime_state, .{});
     defer mcp_state.catalog.deinit();
-    try std.testing.expect(mcp_state.catalog.hasTool("mcp_fake_echo", .unrestricted, null));
+    try std.testing.expect((try mcp_state.catalog.hasTool("mcp_fake_echo", .unrestricted, null)) == .available);
     {
         var check = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer check.deinit();
@@ -9191,7 +9249,7 @@ test "a failed ACP send of turn text, a diff, or a system notice is traced on th
     const trace = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
     defer alloc.free(trace);
     // Each line without its timestamp. The trace says the kind and size of
-    // what was dropped, never the text (RULES.md R3.8).
+    // what was dropped, never the text (RULES.md D9).
     var lines: std.ArrayList(u8) = .empty;
     defer lines.deinit(alloc);
     var it = std.mem.splitScalar(u8, trace, '\n');
@@ -11757,7 +11815,7 @@ const SignInRace = struct {
 
     /// Takes exactly `rounds` captures whatever order the threads run in: it
     /// waits for the first credential beside a running publisher, and it never
-    /// stops because the publisher finished (RULES.md R7.3: a signal, no sleep).
+    /// stops because the publisher finished (RULES.md V6: a signal, no sleep).
     fn runCapturer(self: *SignInRace) void {
         const alloc = std.testing.allocator;
         while (self.published.load(.acquire) == 0 and

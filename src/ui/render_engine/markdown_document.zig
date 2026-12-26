@@ -105,7 +105,7 @@ const markdown_piece_bytes: usize = build_checkpoint.work_quota;
 
 /// `renderRows` that counts its work for `checkpoint`: each piece of the
 /// Markdown as it parses it, then each entry's render, so a pending key stops
-/// a long document (R2.1).
+/// a long document (RULES H3).
 pub fn renderRowsInterruptible(
     alloc: Allocator,
     markdown: []const u8,
@@ -140,7 +140,7 @@ pub fn renderRowsInterruptible(
     };
     // The parser holds a line until its end, so the pieces parse as the whole.
     // It then parses that line whole between two polls: it lives in `core/`,
-    // where no render checkpoint reaches (R1.1), and a question's line is at
+    // where no render checkpoint reaches (RULES A3), and a question's line is at
     // most one model reply long.
     var start: usize = 0;
     while (start < markdown.len) {
@@ -535,7 +535,7 @@ test "markdown document rows each close the styles and links they open" {
 }
 
 /// Whether the row `line` leaves bold or a link open at its end. Links are
-/// read by the one OSC 8 parser (R1.8): this read an opener with empty
+/// read by the one OSC 8 parser (RULES A4): this read an opener with empty
 /// parameters as a close, a close with parameters as an opener, and an OSC 8
 /// with no second `;`, which is no link, as an opener.
 fn rowLeavesOpen(line: []const u8) struct { bold: bool, link: bool } {
@@ -592,7 +592,7 @@ test "markdown document frees its entries on allocation failure" {
 }
 
 // A key that comes in while the Markdown parses does not wait for all of it
-// (R2.1).
+// (RULES H3).
 test "a key that comes in while the Markdown parses stops the render before it parses the rest" {
     const testing_allocator = @import("../../core/shared/testing_allocator.zig");
     const test_alloc = std.testing.allocator;

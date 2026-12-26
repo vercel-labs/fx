@@ -1,4 +1,4 @@
-//! When remote setup sends one of its requests again (R1.5, R3.3). Pure: no I/O, no clock, no
+//! When remote setup sends one of its requests again (RULES A2, RULES D5). Pure: no I/O, no clock, no
 //! allocation. The caller sends, measures, waits, and counts; this file only decides.
 //!
 //! Only a safe method is sent again, and only after a failure that may pass: no answer (the

@@ -93,7 +93,7 @@ const PermissionMode = types.PermissionMode;
 const ToolCall = types.ToolCall;
 const ToolPermissionDecision = types.ToolPermissionDecision;
 
-/// Holds a setting change for its ConfigChange hooks (R2.1, R4.2). True when the change must not apply now: its check
+/// Holds a setting change for its ConfigChange hooks (RULES H3, RULES S1). True when the change must not apply now: its check
 /// waits, or the check could not start (a notice says so). False when no trusted hook would run for it: the caller
 /// applies the change now. A refusal arrives when the check finishes (`finishGatedSetting`). An App without a hook gate
 /// never asks. The gate copies the change, so its strings may go away once this returns.
@@ -121,7 +121,7 @@ pub fn holdScreenConfigChange(app: anytype, change: setting_change.SettingChange
     return holdConfigChange(app, agents.screenAgentOf(app), change);
 }
 
-/// Holds an on/off change of a screen setting for its ConfigChange hooks (R2.1). True when it must not apply now. The
+/// Holds an on/off change of a screen setting for its ConfigChange hooks (RULES H3). True when it must not apply now. The
 /// settings menu, the typed settings commands, and the picker's speed all ask through this one shape.
 pub fn holdOnOffSetting(app: anytype, setting: settings_catalog.SettingId, enabled: bool) !bool {
     return holdScreenConfigChange(app, setting_change.onOffSettingChange(setting, enabled));
@@ -144,7 +144,7 @@ pub fn showHookNotices(app: anytype, notices: []const runtime_user_hooks.HookNot
     }
 }
 
-/// Starts the PostModelSwitch check for a model change that already applied, on the hook gate (R2.1). Its notices show
+/// Starts the PostModelSwitch check for a model change that already applied, on the hook gate (RULES H3). Its notices show
 /// when the check ends, and its context waits for the session's next turn. The gate is idle here, because the model
 /// change either applied with no check pending or finished its own check first. An App without a hook gate never asks.
 pub fn announceModelSwitch(app: anytype, agent: anytype, old_model: []const u8, new_model: []const u8) void {
@@ -166,7 +166,7 @@ fn GatedTarget(comptime Agent: type) type {
     };
 }
 
-/// The one decision of where a finished hook check lands (R2.1), so every finish applies it to the right agent or
+/// The one decision of where a finished hook check lands (RULES H3), so every finish applies it to the right agent or
 /// names why it was dropped. A screen change is the screen agent's, in the session it was made in. A pick and the
 /// PostModelSwitch check of a switch are the agent the check started for (`Taken.agent_key`), whatever opened, closed,
 /// or showed while its hooks ran, found by the one lookup of open agents (`openAgentAt`); an agent or instance that
@@ -691,7 +691,7 @@ pub fn Runtime(comptime App: type) type {
         /// agent may call, by name, and where a first menu reads their tools
         /// its rules let it see. All of it lives in `arena`. A subagent's come from its run's
         /// admission, its captured MCP view and its rules under its own mode,
-        /// as its calls are decided (`RULES.md` R4.3); a headless subagent's
+        /// as its calls are decided (`RULES.md` S7); a headless subagent's
         /// menu names the same servers (`subagent_agent_adapter.viewServerNames`).
         fn toolboxMcpMenu(app: *App, agent: *AppAgent, arena: Allocator) !ToolboxMcpMenu {
             if (comptime !@hasDecl(App, "mcpServerNames")) return .{};
@@ -2085,7 +2085,7 @@ pub fn Runtime(comptime App: type) type {
                 .instructions = pre_compact.instructions,
                 .compactor = .{
                     .history = job.history,
-                    .append_messages = session_runtime.appendHistoryChatMessages,
+                    .append_messages = agent_runtime.appendCompactionHistoryMessages,
                     .size = size,
                     .caller = summary_model.caller(),
                     .records = if (app_session_runtime.Runtime(App).childCapability(agent)) |capability| result_store.compactorStore(capability) else null,
@@ -2500,6 +2500,7 @@ pub fn Runtime(comptime App: type) type {
                     null,
                 .context_limits = if (comptime @hasField(App, "context_limits")) app.context_limits else .{},
                 .origin = if (parent_run != null) .subagent else .root,
+                .fail_uncertain_tool_review = child_run != null,
                 .root_user_intent_context = if (parent_run) |run| run.root_user_intent_context else "",
                 .root_user_messages = if (parent_run) |run| run.root_user_messages else &.{},
                 .root_user_evidence_complete = if (parent_run) |run| run.root_user_evidence_complete else false,
@@ -3117,15 +3118,15 @@ const FakeApp = struct {
         return if (std.mem.eql(u8, name, self.mcp_name)) self.mcp_tool_name else null;
     }
 
-    fn fakeHasTool(raw: *anyopaque, name: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) bool {
+    fn fakeHasTool(raw: *anyopaque, name: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) tool_mcp_runtime.LookupError!tool_mcp_runtime.ToolAvailability {
         const self: *FakeApp = @ptrCast(@alignCast(raw));
         self.mcp_has_tool_calls += 1;
-        return std.mem.eql(u8, name, self.mcp_name);
+        return if (std.mem.eql(u8, name, self.mcp_name)) .available else .absent;
     }
 
     fn fakeCallTool(raw: *anyopaque, arena: Allocator, name: []const u8, _: []const u8, _: usize, _: tool_mcp_runtime.CallOptions) anyerror!?tool_mcp_runtime.CallResult {
         const self: *FakeApp = @ptrCast(@alignCast(raw));
-        if (!fakeHasTool(raw, name, .unrestricted, null)) return null;
+        if ((try fakeHasTool(raw, name, .unrestricted, null)) != .available) return null;
         if (self.reload_rules != null) self.readRulesAcrossReload(self.wired_rules);
         return .{ .model_output = try arena.dupe(u8, self.mcp_result) };
     }
@@ -3517,7 +3518,7 @@ test "app agent runtime builds tool context from app state and MCP callbacks" {
     try std.testing.expectEqual(&app.agent().change_tracker, ctx.tracker.?);
     const child_ctx = Runtime(FakeApp).childToolContext(ctx);
     try std.testing.expect(child_ctx.tracker == null);
-    try std.testing.expect(ctx.mcp_has_tool.?(ctx.mcp_ctx.?, "mcp_lookup", .unrestricted, null));
+    try std.testing.expectEqual(tool_mcp_runtime.ToolAvailability.available, try ctx.mcp_has_tool.?(ctx.mcp_ctx.?, "mcp_lookup", .unrestricted, null));
 
     const result = try ctx.mcp_call_tool.?(
         ctx.mcp_ctx.?,
@@ -5970,7 +5971,7 @@ test "monitor readmission app adapter restarts without a rule, an agent, or a re
     const sched_10m: ToolCall = .{ .id = "m2", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"every\":\"10m\",\"command\":\"git push\"}" };
 
     // 1-2. With no rule, ask and auto mode restart the saved monitor: the
-    // approval its start got covers it (R4.2). No agent, no review.
+    // approval its start got covers it (RULES S1). No agent, no review.
     for ([_]PermissionMode{ .ask, .auto }) |mode| {
         app.permission_engine.mode = mode;
         const out = try Runtime(FakeApp).monitorStartReadmissionOutcome(&app, app.agent(), arena, sched_5m, null);

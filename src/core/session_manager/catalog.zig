@@ -150,7 +150,7 @@ pub fn decodeRecord(arena: std.mem.Allocator, line: []const u8) error{OutOfMemor
     const id = f.req([]const u8, "id") catch |err| return unreadable(err);
     // The index is outside data: a hand-edited or corrupted line must never
     // carry a name into the session folder, so an id that is not a session id
-    // rejects the line like a bad checksum does (R3.1, R3.2).
+    // rejects the line like a bad checksum does (RULES S6, RULES H8).
     if (!schema.validId(id)) return null;
     if (std.mem.eql(u8, op, "put")) {
         var summary: Summary = .{
@@ -507,9 +507,9 @@ pub const Catalog = struct {
                 // The fold already dropped the damaged lines, so the listing
                 // is right without the rewrite; a store that will not take it,
                 // whether its lock is held or its folder read-only, is a stale
-                // index, not a failed command (R3.1, D107). Either way the
+                // index, not a failed command (RULES S6; D107). Either way the
                 // refusal stands for the whole pass, so no later write in it
-                // waits out the lock again (R2.3).
+                // waits out the lock again (RULES D10).
                 else => blk: {
                     write_allowed.* = false;
                     diag.report(cat.env.diagnostics, .{ .kind = .index_stale, .session_id = "" });
@@ -540,7 +540,7 @@ pub const Catalog = struct {
         // One refusal to write means the store will not take writes now, such
         // as when another fx holds the index lock or the profile is read-only.
         // Each attempt can wait out the lock's deadline, so this pass tries
-        // once and keeps the rest of its repairs in memory (R2.3, D107).
+        // once and keeps the rest of its repairs in memory (RULES D10; D107).
         var write_allowed = true;
         var stamp: recent_file.Stamp = undefined;
         var index = try cat.loadStamped(gpa, &write_allowed, &stamp);
@@ -708,7 +708,7 @@ pub const Catalog = struct {
     }
 
     /// `resolve` for `.last_opened{host}`, from only the index's last
-    /// `recent_tail_bytes`, for a check that runs at every start (R2.2).
+    /// `recent_tail_bytes`, for a check that runs at every start (RULES P1).
     /// Every fx, an older one too, appends a session's entry at each turn's
     /// start and end (D104, D107), and a rewrite ends with the entries worked
     /// in last, so a session the host worked in or that stopped lately is
@@ -1055,7 +1055,7 @@ pub const Catalog = struct {
             // The listing already holds the repaired entry, so a store that
             // will not take the write, such as one whose index lock another
             // fx holds or one that is read-only, records a stale index and
-            // returns the right answer anyway (R2.1, D107).
+            // returns the right answer anyway (RULES H3; D107).
             if (!write_allowed.*) {
                 diag.report(cat.env.diagnostics, .{ .kind = .index_stale, .session_id = id });
                 continue;
@@ -1075,7 +1075,7 @@ pub const Catalog = struct {
     /// read is no reason to fail the whole listing, so this probe answers
     /// null and says so in the trace; the entry then stands as it is, and the
     /// heal, the live listing, or the doctor report that session by its own
-    /// rules (R3.1).
+    /// rules (RULES S6).
     fn logStamp(cat: Catalog, id: []const u8) ?session_mod.LogStamp {
         if (!schema.validId(id)) return null;
         const s = cat.env.s;
@@ -1113,7 +1113,7 @@ pub const Catalog = struct {
             error.OutOfMemory => return error.OutOfMemory,
             // Its folder is gone, so the listing leaves it out either way; a
             // store that will not take the tombstone is a stale index, not a
-            // failed command (R3.1, D107).
+            // failed command (RULES S6; D107).
             else => {
                 write_allowed.* = false;
                 diag.report(cat.env.diagnostics, .{ .kind = .index_stale, .session_id = id });
@@ -1168,7 +1168,7 @@ pub const Catalog = struct {
                 if (!schema.validId(name)) continue;
                 if (std.mem.eql(u8, folder, ".tmp")) {
                     const st = s.stat(dir, name) catch continue;
-                    // A file system can report any time; a far one must not overflow (R3.1).
+                    // A file system can report any time; a far one must not overflow (RULES S6).
                     if (now -| st.mtime_ms < sweep_after_ms) continue;
                 }
                 s.deleteTree(dir, name) catch |io_err| return storage.ioFault(io_err);
@@ -1829,7 +1829,7 @@ fn fuzzRecord(_: void, smith: *testing.Smith) anyerror!void {
     try checkLinesNaming(a, raw);
     // Every index line is framed, so the parser only ever sees a payload
     // behind a checksum: fuzz that shape too, or a mutation of the bytes never
-    // reaches the parser at all (R3.2).
+    // reaches the parser at all (RULES H8).
     // A seed or a mutation often carries its own closing brace and newline,
     // which the framing adds again; take them off so the payload is what a
     // real line holds.
@@ -1881,7 +1881,7 @@ fn checkLinesNaming(a: std.mem.Allocator, bytes: []const u8) !void {
 fn checkRecord(a: std.mem.Allocator, bytes: []const u8) !void {
     const record = (try decodeRecord(a, bytes)) orelse return;
     // Whatever the index gives fx is a name fx will use, so a record it
-    // accepts must carry a session id (R3.1, R3.2).
+    // accepts must carry a session id (RULES S6, RULES H8).
     const id = switch (record) {
         .put => |summary| summary.id,
         .opened => |opened| opened.id,
@@ -2172,7 +2172,7 @@ const catalog_model_tests = struct {
         defer gpa.free(id);
 
         // A hand-edited line with a good checksum and a name that would leave
-        // the store. It must not reach the file system (R3.1, R3.2).
+        // the store. It must not reach the file system (RULES S6, RULES H8).
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(gpa);
         try log_mod.appendFramed(gpa, &out, "{\"op\":\"put\",\"id\":\"../../../etc\",\"role\":\"root\",\"host\":\"app\",\"workspace\":\"/w\",\"created\":1,\"updated\":2,\"turns\":9,\"opened\":[0,0,0,0,0]");
@@ -2369,7 +2369,7 @@ const catalog_model_tests = struct {
         return out;
     }
 
-    test "a listing that cannot write the index tries once, not once per entry (D107, R2.3)" {
+    test "a listing that cannot write the index tries once, not once per entry (D107, RULES D10)" {
         var tmp = testing.tmpDir(.{ .iterate = true });
         defer tmp.cleanup();
         const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
@@ -2414,7 +2414,7 @@ const catalog_model_tests = struct {
         try testing.expectEqualStrings(stale.items, after);
     }
 
-    test "a listing with several gone folders waits out the store once (D107, R2.3)" {
+    test "a listing with several gone folders waits out the store once (D107, RULES D10)" {
         var tmp = testing.tmpDir(.{ .iterate = true });
         defer tmp.cleanup();
         const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
@@ -2451,7 +2451,7 @@ const catalog_model_tests = struct {
         try testing.expectEqualStrings(before, after);
     }
 
-    test "a listing reads a damaged index it cannot rewrite (D107, R3.1)" {
+    test "a listing reads a damaged index it cannot rewrite (D107, RULES S6)" {
         var tmp = testing.tmpDir(.{ .iterate = true });
         defer tmp.cleanup();
         const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
@@ -2504,7 +2504,7 @@ const catalog_model_tests = struct {
         try testing.expect(std.mem.find(u8, rewritten, "\"id\":\"abc\"") == null);
     }
 
-    test "a listing drops a session whose folder is gone without its tombstone (D107, R3.1)" {
+    test "a listing drops a session whose folder is gone without its tombstone (D107, RULES S6)" {
         var tmp = testing.tmpDir(.{ .iterate = true });
         defer tmp.cleanup();
         const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);

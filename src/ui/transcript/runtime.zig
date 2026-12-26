@@ -7395,7 +7395,7 @@ pub const TranscriptRuntime = struct {
     provisional_launch: ?render_engine.terminal_diff.ProvisionalRelativeState = null,
     /// Scoped flag set only during `commitStartupResumeReplayAnchor` so the
     /// startup resume first frame is not aborted by unread launch query replies
-    /// sitting in stdin before the event loop starts (R2.1, R2.2).
+    /// sitting in stdin before the event loop starts (RULES H3, RULES P1).
     suppress_input_pending_abort: bool = false,
     /// Set when a resize leaves no drawable rows below `owned_top_row`.
     /// The next successful repaint uses natural terminal scroll to
@@ -7440,7 +7440,7 @@ pub const TranscriptRuntime = struct {
     /// its earliest transient row (`activity_row`, `tool_activity_row`, or
     /// footer top). Retained across resize invalidation (`footer_viewport.has_frame
     /// = false`) so unanchored exit cleanup erases stale activity rows without
-    /// touching completed conversation lines above (UI-7.1, R1.8).
+    /// touching completed conversation lines above (UI-7.1, RULES A4).
     last_primary_cursor_to_cleanup_rows: u16 = 0,
     /// A reprint skipped while a surface opens is owed to the next plain composer frame.
     footer_close_reset_owed: bool = false,
@@ -7575,7 +7575,7 @@ pub const TranscriptRuntime = struct {
     flow_unwritten: bool = false,
     /// Scrollback prefix already written to the terminal before a job-control
     /// suspend (`Ctrl+Z`), so `fg` does not re-write those rows when reanchoring
-    /// without `ESC[3J]` (`RULES.md` R1.8).
+    /// without `ESC[3J]` (`RULES.md` A4).
     resume_committed_history: ?ResumeCommittedHistory = null,
     /// The most history bytes one frame writes while rows are owed. Null uses
     /// `FX_TEST_HISTORY_SLICE_BYTES` (resolved once on viewport init) or
@@ -7637,7 +7637,7 @@ pub const TranscriptRuntime = struct {
     /// Bytes accepted from the start of `bytes` during the most recent
     /// `writeScreenFrame` call when `resume_at == 0` (0 when resumed or blocked
     /// before writing). Lets `renderApprovalScreen` know with wire accuracy
-    /// whether a prepended DA1 fence crossed the PTY before `WouldBlock` (R4.1).
+    /// whether a prepended DA1 fence crossed the PTY before `WouldBlock` (RULES S1).
     last_screen_write_accepted_bytes: usize = 0,
     /// Detached presentations share a physical terminal shadow with their
     /// owning surface, but retain independent transcript commit state.
@@ -7829,8 +7829,8 @@ pub const TranscriptRuntime = struct {
     }
 
     /// Merges `oldest.prefix_delta` ahead of `next.prefix_delta` while bounding
-    /// the combined slice to `notebook.max_transcript_bytes` (`RULES.md` R3.7).
-    /// Logs dropped bytes on cap trim or allocation failure (`RULES.md` R3.1, R3.8).
+    /// the combined slice to `notebook.max_transcript_bytes` (`RULES.md` D8).
+    /// Logs dropped bytes on cap trim or allocation failure (`RULES.md` S6, RULES D9).
     fn mergeEvictedStagedPrefix(
         self: *TranscriptRuntime,
         oldest: StagedAssistantTail,
@@ -11425,7 +11425,7 @@ pub const TranscriptRuntime = struct {
     /// Ctrl+O opened, or history catch-up is pending). A resize or job-control
     /// reanchor alone with unchanged content returns false so exit keeps the
     /// primary screen intact without clearing row 1 or duplicating rows that
-    /// were already committed above the shell (UI-7.1, R1.8).
+    /// were already committed above the shell (UI-7.1, RULES A4).
     pub fn fullTranscriptOwesPrimaryRows(self: *const TranscriptRuntime) bool {
         if (self.historyCatchupPending()) return true;
         const open_revision = self.full_transcript_open_content_revision orelse return true;
@@ -12077,7 +12077,7 @@ pub const TranscriptRuntime = struct {
     }
 
     /// Adopts a late launch cursor row that arrived while an alternate screen
-    /// owned the terminal, once the primary screen is active again (R1.8).
+    /// owned the terminal, once the primary screen is active again (RULES A4).
     pub fn adoptPendingLaunchCursor(self: *TranscriptRuntime) void {
         if (comptime @import("builtin").target.os.tag == .wasi) return;
         const state = self.provisional_launch orelse return;
@@ -12319,7 +12319,7 @@ pub const TranscriptRuntime = struct {
 
     /// Records the scrollback and committed on-screen prefix already written to
     /// the terminal before a job-control suspend (`Ctrl+Z`) so `fg` resumes from
-    /// that point without duplicating rows already on the terminal (`RULES.md` R1.8).
+    /// that point without duplicating rows already on the terminal (`RULES.md` A4).
     /// Returns which primary-screen rows are uncommitted (provisional tail,
     /// running/pending-approval tool rows, or out-of-order mid-drain preview)
     /// and should be erased before `SIGTSTP`, leaving every final committed row
@@ -12448,7 +12448,7 @@ pub const TranscriptRuntime = struct {
         // Starting a fresh non-reset inline viewport after resume has written
         // none of the current flow at this anchor, so delegate to the single
         // viewport-init owner (`flow_unwritten = true`) so every row above the
-        // live viewport is owed and written into scrollback in order (R1.8).
+        // live viewport is owed and written into scrollback in order (RULES A4).
         try self.initViewportWithReservedRows(metrics, requested_start_row, 0);
     }
 
@@ -13849,7 +13849,7 @@ pub const TranscriptRuntime = struct {
         // flow order.
         // While a Ctrl+O open waits for its page, a frame writes none of
         // them: the full transcript takes the screen next, and rows written
-        // meanwhile only hold it back (RULES.md R2.1). The fill goes on once
+        // meanwhile only hold it back (RULES.md H3). The fill goes on once
         // the open ends (`endFullTranscriptOpenRequest`). A recovery still
         // restores the rows a frame the terminal took part of displaced.
         const fill_paused_for_open = history_behind_viewport and
@@ -15335,7 +15335,7 @@ pub const TranscriptRuntime = struct {
     /// `[anchor.history_visual_offset .. target_end_row)` with the exact bytes
     /// of `prepared.bytes` (not a partial or mutated tail) and the shadow proves
     /// them cell for cell. Only then may a stable frame scroll those rows into
-    /// native scrollback without a `document_append` (`RULES.md` R1.8, R6.6).
+    /// native scrollback without a `document_append` (`RULES.md` A4, RULES W4).
     fn screenAlreadyMatchesTargetPrefix(
         self: *const TranscriptRuntime,
         prepared: *const transcript_painter.PreparedTranscriptSurfacePaint,
@@ -24789,6 +24789,38 @@ fn liveGroupLines(alloc: Allocator, transcript: []const u8) !usize {
 
 const live_tool_rows_buffer_bytes = 64;
 
+/// The last frame painted: its transcript and the group's lines in it.
+const PaintedLiveRows = struct {
+    lines: usize = 0,
+    frame: std.ArrayList(u8) = .empty,
+
+    fn deinit(self: *@This()) void {
+        self.frame.deinit(std.testing.allocator);
+    }
+
+    /// Paints a frame as the screen commits one: it counts the group's
+    /// lines and marks the calls its rows show (`commitCompactToolRows`).
+    /// A frame with fewer lines than the one before fails, and the
+    /// failure shows both frames.
+    fn check(self: *@This(), rt: *TranscriptRuntime) !void {
+        const gpa = std.testing.allocator;
+        var source = try rt.prepareTranscriptSource(gpa, null);
+        defer source.deinit(gpa);
+        const shown = try liveGroupLines(gpa, source.bytes);
+        if (shown < self.lines) {
+            try std.testing.expectEqualStrings(self.frame.items, source.bytes);
+            return error.TestExpectedLinesNeverShrink;
+        }
+        self.lines = shown;
+        self.frame.clearRetainingCapacity();
+        try self.frame.appendSlice(gpa, source.bytes);
+        var rows: std.ArrayList(transcript_blocks.RowProvenance) = .empty;
+        defer rows.deinit(gpa);
+        for (source.line_provenance, 0..) |line, row| try rows.append(gpa, .{ .row = @intCast(row), .source = line });
+        rt.commitCompactToolRows(rows.items);
+    }
+};
+
 /// Plays the calls the bytes pick through the lifecycle events core sends
 /// for them, paints after each event, and fails when the group shows fewer
 /// lines than the frame before it: on a full screen the terminal cannot take
@@ -24823,38 +24855,7 @@ fn checkLiveToolRows(bytes: []const u8) !void {
         ids[i] = .{ 'c', '0' + @as(u8, @intCast(i)) };
     }
     const group = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
-    // The last frame painted: its transcript and the group's lines in it.
-    const Painted = struct {
-        lines: usize = 0,
-        frame: std.ArrayList(u8) = .empty,
-
-        fn deinit(self: *@This()) void {
-            self.frame.deinit(std.testing.allocator);
-        }
-
-        /// Paints a frame as the screen commits one: it counts the group's
-        /// lines and marks the calls its rows show (`commitCompactToolRows`).
-        /// A frame with fewer lines than the one before fails, and the
-        /// failure shows both frames.
-        fn check(self: *@This(), rt: *TranscriptRuntime) !void {
-            const gpa = std.testing.allocator;
-            var source = try rt.prepareTranscriptSource(gpa, null);
-            defer source.deinit(gpa);
-            const shown = try liveGroupLines(gpa, source.bytes);
-            if (shown < self.lines) {
-                try std.testing.expectEqualStrings(self.frame.items, source.bytes);
-                return error.TestExpectedLinesNeverShrink;
-            }
-            self.lines = shown;
-            self.frame.clearRetainingCapacity();
-            try self.frame.appendSlice(gpa, source.bytes);
-            var rows: std.ArrayList(transcript_blocks.RowProvenance) = .empty;
-            defer rows.deinit(gpa);
-            for (source.line_provenance, 0..) |line, row| try rows.append(gpa, .{ .row = @intCast(row), .source = line });
-            rt.commitCompactToolRows(rows.items);
-        }
-    };
-    var painted: Painted = .{};
+    var painted: PaintedLiveRows = .{};
     defer painted.deinit();
     const order_bytes = bytes[@min(bytes.len, 1 + 2 * count)..];
 
@@ -24944,6 +24945,64 @@ test "a live tool group never shows fewer lines than a frame painted, for fuzzed
             "\x05\x03\x00\x04\x00\x05\x00\x03\x00\x05\x00",
         }) ++ @import("fuzz_corpus").live_tool_rows.*),
     });
+}
+
+/// Plays random steps of reads, edits, searches, and commands into one live
+/// group on a screen of `tail_preview_max_rows` rows, paints after each event,
+/// and fails when the group shows fewer lines than the frame before it. A
+/// resize between steps starts a new count, since the screen is drawn again.
+fn checkFullScreenToolRows(random: std.Random) !void {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{ .layout = .{
+        .rows = 40,
+        .cols = 100,
+        .content_bottom = 36,
+        .divider_top_row = 37,
+        .input_row = 38,
+        .divider_bottom_row = 39,
+        .hint_row = 40,
+    } };
+    defer runtime.deinit(alloc);
+    _ = try runtime.appendUserTurnOwned(alloc, .{ .text = try alloc.dupe(u8, "Do the work.") });
+    const group = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+    const kinds = [_]u8{ 2, 3, 4, 6 };
+    var painted: PaintedLiveRows = .{};
+    defer painted.deinit();
+    for (1..8) |step| {
+        if (step == 1 or random.boolean()) {
+            runtime.tail_preview_max_rows = random.intRangeAtMost(u16, 2, 8);
+            painted.lines = 0;
+        }
+        const count = random.intRangeAtMost(usize, 1, 4);
+        var calls: [4]LiveRowCall = undefined;
+        var names: [4][2]u8 = undefined;
+        for (0..count) |i| {
+            calls[i] = liveRowCall(kinds[random.uintLessThan(usize, kinds.len)], random.int(u8));
+            names[i] = .{ 'c', '0' + @as(u8, @intCast(i)) };
+            const id = types.ToolLifecycleId{ .turn_id = 1, .step_id = step, .call_id = &names[i] };
+            _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{ .id = id, .presentation_group_id = group, .tool_name = calls[i].tool_name, .activity_kind = calls[i].activity_kind } });
+            try painted.check(&runtime);
+            _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{ .id = id, .presentation_group_id = group, .tool_name = calls[i].tool_name, .activity_kind = calls[i].activity_kind, .arguments_json = calls[i].arguments_json, .target = calls[i].target } });
+            _ = try runtime.applyToolLifecycle(alloc, .{ .progress = .{ .id = id, .text = calls[i].named } });
+            try painted.check(&runtime);
+        }
+        for (calls[0..count], 0..) |call, i| {
+            const id = types.ToolLifecycleId{ .turn_id = 1, .step_id = step, .call_id = &names[i] };
+            _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{ .id = id, .presentation_group_id = group, .reconciles_provisional_call_id = &names[i], .tool_name = call.tool_name, .activity_kind = call.activity_kind, .arguments_json = call.arguments_json } });
+            _ = try runtime.applyToolLifecycle(alloc, .{ .progress = .{ .id = id, .text = call.running } });
+            try painted.check(&runtime);
+            _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{ .id = id, .outcome = .{ .kind = .completed, .summary = call.done } } });
+            try painted.check(&runtime);
+        }
+    }
+}
+
+test "a live tool group on a full screen never shows fewer lines than a frame painted, for seeded steps and resizes" {
+    var prng = std.Random.DefaultPrng.init(0x5834);
+    for (0..40) |round| {
+        errdefer std.debug.print("round {d}\n", .{round});
+        try checkFullScreenToolRows(prng.random());
+    }
 }
 
 test "every saved input of the live_tool_rows fuzz target starts with the length of the bytes it holds, within its buffer" {

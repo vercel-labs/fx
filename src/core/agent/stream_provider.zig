@@ -6,6 +6,7 @@ const model_capabilities = @import("../config/model_capabilities.zig");
 const model_provider = @import("../config/model_provider.zig");
 const image_attachments = @import("../images/image_attachments.zig");
 const agent_frame = @import("../shared/agent_frame.zig");
+const image_data = @import("../images/image_data.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
@@ -32,6 +33,16 @@ pub const ToolStartCallback = *const fn (
     label_value: ?[]const u8,
     arguments_json: ?[]const u8,
 ) void;
+/// `ToolStartCallback` carrying `early_request` and wire `provider_executed` provenance atomically.
+pub const StreamToolStartCallback = *const fn (
+    ctx: *anyopaque,
+    tool_id: []const u8,
+    tool_name: []const u8,
+    label_value: ?[]const u8,
+    arguments_json: ?[]const u8,
+    early_request: bool,
+    provider_executed: ?bool,
+) void;
 /// A provider-run call with its final result, borrowed for the call only.
 pub const ProviderToolResultCallback = *const fn (ctx: *anyopaque, call: types.ToolCall) void;
 
@@ -50,8 +61,8 @@ pub const Event = union(enum) {
         /// separate wire start event (standalone AI Gateway `tool-call` or
         /// Chat Completions tool deltas).
         early_request: bool = false,
-        /// True when the provider executes this tool call itself (`RULES.md` R3.3).
-        provider_executed: bool = false,
+        /// Wire-reported provider execution flag, or null when omitted by the adapter (`RULES.md` D5).
+        provider_executed: ?bool = null,
     },
     tool_input_delta: []const u8,
     /// The arguments a streamed tool call has so far, by its id, so a row
@@ -119,6 +130,18 @@ pub const EventSink = struct {
         arguments_json: ?[]const u8,
     ) void {
         fromContext(context).emit(.{ .tool_started = .{ .id = id, .name = name, .label = label, .arguments_json = arguments_json, .early_request = true } });
+    }
+
+    pub fn onStreamToolStart(
+        context: *anyopaque,
+        id: []const u8,
+        name: []const u8,
+        label: ?[]const u8,
+        arguments_json: ?[]const u8,
+        early_request: bool,
+        provider_executed: ?bool,
+    ) void {
+        fromContext(context).emit(.{ .tool_started = .{ .id = id, .name = name, .label = label, .arguments_json = arguments_json, .early_request = early_request, .provider_executed = provider_executed } });
     }
 
     pub fn onProviderToolResult(context: *anyopaque, call: types.ToolCall) void {
@@ -1065,8 +1088,22 @@ pub const Completed = struct {
     ownership: ResultOwnership = .borrowed,
 };
 
+/// What a refusal says about the images of its request, as the provider's
+/// adapter reads it.
+pub const ImageRefusal = enum {
+    /// The adapter does not read it.
+    not_judged,
+    /// The provider refused an image or its type.
+    named,
+    /// The provider named another cause, such as a safety block.
+    other_cause,
+    /// The refusal names no cause fx knows, or an image and another cause.
+    unclear,
+};
+
 pub const Failure = struct {
     kind: FailureKind,
+    image_refusal: ImageRefusal = .not_judged,
     daily_limit: bool = false,
     /// No request on this credential can work until the person changes the
     /// account or credential, as `detail` says, such as a plan the account
@@ -1491,6 +1528,9 @@ pub const Provider = struct {
     /// OpenAI or Anthropic made `model`, in any form this provider names it
     /// (`vercel_model_policy.fromOpenAIOrAnthropic`).
     from_openai_or_anthropic_fn: ?*const fn (model: []const u8) bool = null,
+    /// Per-provider image count and dimension limits for `model`. Context-free
+    /// so wrappers that replace `context` (such as `WebModelStream`) preserve it.
+    image_limits_fn: ?*const fn (model: []const u8) image_data.ImageLimits = null,
     /// The only effort levels this provider sends for `model`, known without
     /// a model catalog, in the provider's order; none for a model that takes
     /// none. Google's adapter fixes them in its code, and a custom
@@ -1508,6 +1548,11 @@ pub const Provider = struct {
     pub fn fromOpenAIOrAnthropic(self: Provider, model: []const u8) bool {
         const made = self.from_openai_or_anthropic_fn orelse return false;
         return made(model);
+    }
+
+    pub fn imageLimits(self: Provider, model: []const u8) image_data.ImageLimits {
+        const lookup = self.image_limits_fn orelse return .conservative;
+        return lookup(model);
     }
 
     pub fn effortUpdates(self: Provider, model: []const u8) bool {
@@ -2610,4 +2655,25 @@ test "carryContextNotes preserves signed replay and escapes handoffs on fuzzed m
 
 test "every saved input of the stream_provider_handoff fuzz target starts with the length of the bytes it holds, within its buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").stream_provider_handoff, stream_provider_handoff_buffer_bytes);
+}
+
+test "imageLimits defaults to conservative and survives context and transport-bound wrapping" {
+    const Policy = struct {
+        fn stream(_: ?*anyopaque, _: Allocator, _: ModelRequest) anyerror!Result {
+            return error.UnexpectedRequest;
+        }
+        fn limits(_: []const u8) image_data.ImageLimits {
+            return .{ .max_images = 1500, .cliff = null };
+        }
+    };
+    const silent: Provider = .{ .stream_fn = Policy.stream };
+    try std.testing.expectEqual(image_data.ImageLimits.conservative, silent.imageLimits("openai/gpt-5"));
+    var inner_ctx: u8 = 0;
+    var wrapper_ctx: u8 = 1;
+    const inner: Provider = .{ .context = &inner_ctx, .stream_fn = Policy.stream, .image_limits_fn = Policy.limits };
+    var wrapped = inner;
+    wrapped.context = &wrapper_ctx; // mirrors WebModelStream.provider
+    wrapped.max_request_bytes = 4 * 1024 * 1024; // mirrors napi bridgeBound
+    try std.testing.expectEqual(@as(usize, 1500), wrapped.imageLimits("openai/gpt-5").max_images);
+    try std.testing.expect(wrapped.imageLimits("openai/gpt-5").cliff == null);
 }

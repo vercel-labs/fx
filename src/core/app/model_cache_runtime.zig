@@ -723,7 +723,7 @@ pub const Runtime = struct {
     deferred_trigger: ?LoadTrigger = null,
     /// A `/model <name>` typed before a loaded catalog could resolve it. It
     /// waits here for the load, so the input loop never fetches the list
-    /// (RULES.md R2.1). Owned; main thread only.
+    /// (RULES.md H3). Owned; main thread only.
     held_model_query: ?[]u8 = null,
     /// Set when the catalog is reset or replaced, or the chat changes, after
     /// the query was held: the list it waits for is not the one it named a
@@ -1644,7 +1644,7 @@ pub const Runtime = struct {
     }
 
     /// Asks the running fetch to stop and returns at once, so the input loop
-    /// never waits for it (R2.1). A new generation starts, so whatever the
+    /// never waits for it (RULES H3). A new generation starts, so whatever the
     /// fetch read is dropped when it ends (`completeFetch`), and the fetch
     /// waits on `retired_fetches` until `reapFetches` frees it.
     fn retireFetch(self: *Self) void {

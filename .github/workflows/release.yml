@@ -193,7 +193,8 @@ jobs:
             --target aarch64-linux \
             --commit "$(git rev-parse HEAD)" \
             --version-file src/version.zig \
-            --bun "${{ steps.setup.outputs.bun-bin }}"
+            --bun "${{ steps.setup.outputs.bun-bin }}" \
+            --hyperfine "${{ steps.setup.outputs.hyperfine-bin }}"
 
       - name: Upload fast PGSO evidence
         id: upload
@@ -203,6 +204,15 @@ jobs:
           path: ${{ runner.temp }}/fx-pgso-fast-evidence
           retention-days: 90
           if-no-files-found: error
+
+      - name: Upload failed fast-verify evidence
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pgso-aarch64-linux-fast-failure-evidence
+          path: ${{ runner.temp }}/fx-pgso-fast-evidence/manifest.json
+          retention-days: 14
+          if-no-files-found: ignore
 
   build-linux-x86_64-fast:
     needs: check-version
@@ -271,7 +281,8 @@ jobs:
             --target x86_64-linux \
             --commit "$(git rev-parse HEAD)" \
             --version-file src/version.zig \
-            --bun "${{ steps.setup.outputs.bun-bin }}"
+            --bun "${{ steps.setup.outputs.bun-bin }}" \
+            --hyperfine "${{ steps.setup.outputs.hyperfine-bin }}"
 
       - name: Upload fast PGSO evidence
         id: upload
@@ -281,6 +292,15 @@ jobs:
           path: ${{ runner.temp }}/fx-pgso-fast-evidence
           retention-days: 90
           if-no-files-found: error
+
+      - name: Upload failed fast-verify evidence
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pgso-x86_64-linux-fast-failure-evidence
+          path: ${{ runner.temp }}/fx-pgso-fast-evidence/manifest.json
+          retention-days: 14
+          if-no-files-found: ignore
 
   package-linux:
     needs: [check-version, build-linux-aarch64, build-linux-x86_64, build-linux-aarch64-fast, build-linux-x86_64-fast]
@@ -379,9 +399,9 @@ jobs:
 
   # A Linux cross build with these flags gives the same bytes as a build on
   # macOS (`.github/workflows/pr.yml` `binary-size`), so the Intel binary builds here,
-  # beside PGSO, and sign-macos signs it with the arm64 candidate under one
-  # apple-signing approval. verify-macos-x86_64 runs the signed archive on an
-  # Intel Mac before release.
+  # beside PGSO, and sign-macos-x86_64 signs and notarizes it in parallel with the
+  # arm64 PGSO build. verify-macos-x86_64 runs the signed archive on an Intel Mac
+  # before release.
   build-macos-x86_64:
     needs: check-version
     if: needs.check-version.outputs.needed == 'true'
@@ -507,7 +527,8 @@ jobs:
             --target aarch64-macos \
             --commit "$(git rev-parse HEAD)" \
             --version-file src/version.zig \
-            --bun "${{ steps.setup.outputs.bun-bin }}"
+            --bun "${{ steps.setup.outputs.bun-bin }}" \
+            --hyperfine "${{ steps.setup.outputs.hyperfine-bin }}"
 
       - name: Upload fast PGSO evidence
         id: upload
@@ -518,12 +539,21 @@ jobs:
           retention-days: 90
           if-no-files-found: error
 
-  # The only job with the Apple signing credentials. It signs and notarizes
-  # the Intel binary and the arm64 PGSO candidate under one approval.
-  sign-macos:
-    needs: [check-version, build-macos-arm64, build-macos-arm64-fast, build-macos-x86_64, package-linux]
+      - name: Upload failed fast-verify evidence
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pgso-aarch64-macos-fast-failure-evidence
+          path: ${{ runner.temp }}/fx-pgso-fast-evidence/manifest.json
+          retention-days: 14
+          if-no-files-found: ignore
+
+  # Signs and notarizes the Intel binary in parallel with the arm64 PGSO build,
+  # so verify-macos-x86_64 finishes on macos-15-intel before arm64 completes.
+  sign-macos-x86_64:
+    needs: [check-version, build-macos-x86_64]
     if: ${{ !cancelled() && needs.check-version.outputs.needed == 'true' && needs.build-macos-x86_64.result == 'success' }}
-    name: Sign macOS
+    name: Sign macos-x86_64
     runs-on: macos-15
     environment: apple-signing
     timeout-minutes: 30
@@ -608,18 +638,23 @@ jobs:
           path: ${{ runner.temp }}/fx-macos-x86_64.release-proof.json
           if-no-files-found: error
 
-      # The Intel archive is signed and uploaded first, so a Release run whose
-      # arm64 candidate did not qualify still has it for a release published by
-      # hand, beside sign-macos-arm64-from-run.yml's arm64 archive. The job then
-      # fails here, and release does not run.
-      - name: Stop when the arm64 candidate did not qualify
-        if: (needs.check-version.outputs.pgso_mode == 'full' && needs.build-macos-arm64.result != 'success') || (needs.check-version.outputs.pgso_mode == 'fast' && needs.build-macos-arm64-fast.result != 'success')
-        env:
-          PGSO_MODE: ${{ needs.check-version.outputs.pgso_mode }}
-          ARM64_RESULT: ${{ needs.check-version.outputs.pgso_mode == 'full' && needs.build-macos-arm64.result || needs.build-macos-arm64-fast.result }}
-        run: |
-          echo "::error::macOS arm64 PGSO build ($PGSO_MODE) ended with $ARM64_RESULT, so this run signs only the Intel binary"
-          exit 1
+  # Signs and notarizes the qualified arm64 PGSO candidate independently of
+  # Intel signing and Linux packaging.
+  sign-macos-arm64:
+    needs: [check-version, build-macos-arm64, build-macos-arm64-fast]
+    if: ${{ !cancelled() && needs.check-version.outputs.needed == 'true' && ((needs.check-version.outputs.pgso_mode == 'full' && needs.build-macos-arm64.result == 'success') || (needs.check-version.outputs.pgso_mode == 'fast' && needs.build-macos-arm64-fast.result == 'success')) }}
+    name: Sign macos-arm64
+    runs-on: macos-15
+    environment: apple-signing
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Require native arm64 host
+        run: test "$(uname -m)" = arm64
 
       - name: Download eligible candidate
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -676,16 +711,24 @@ jobs:
             scripts/sign-and-notarize-macos.sh "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx"
           fi
 
-      - name: Verify notarized arm64 binaries
+      - name: Verify notarized arm64 candidate
+        run: |
+          binary="$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx"
+          codesign --verify --strict --check-notarization -R=notarized "$binary"
+          "$binary" --version
+          "$binary" help
+          python3 -c 'import pathlib, sys; n = pathlib.Path(sys.argv[1]).stat().st_size; print(f"{sys.argv[1]}: {n:,} bytes ({n / 1048576:.6f} MiB)")' "$binary" >> "$GITHUB_STEP_SUMMARY"
+          shasum -a 256 "$binary" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify notarized arm64 signing control
         if: github.event_name == 'workflow_dispatch' && inputs.validate_only
         run: |
-          for binary in "$RUNNER_TEMP/fx-signing-control/fx" "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx"; do
-            codesign --verify --strict --check-notarization -R=notarized "$binary"
-            "$binary" --version
-            "$binary" help
-            python3 -c 'import pathlib, sys; n = pathlib.Path(sys.argv[1]).stat().st_size; print(f"{sys.argv[1]}: {n:,} bytes ({n / 1048576:.6f} MiB)")' "$binary" >> "$GITHUB_STEP_SUMMARY"
-            shasum -a 256 "$binary" >> "$GITHUB_STEP_SUMMARY"
-          done
+          binary="$RUNNER_TEMP/fx-signing-control/fx"
+          codesign --verify --strict --check-notarization -R=notarized "$binary"
+          "$binary" --version
+          "$binary" help
+          python3 -c 'import pathlib, sys; n = pathlib.Path(sys.argv[1]).stat().st_size; print(f"{sys.argv[1]}: {n:,} bytes ({n / 1048576:.6f} MiB)")' "$binary" >> "$GITHUB_STEP_SUMMARY"
+          shasum -a 256 "$binary" >> "$GITHUB_STEP_SUMMARY"
           tar -czf "$RUNNER_TEMP/fx-signing-control.tar.gz" -C "$RUNNER_TEMP/fx-signing-control" fx
 
       - name: Upload arm64 signing control
@@ -737,12 +780,11 @@ jobs:
 
   # The signed Intel archive runs on an Intel Mac before release: the same
   # bytes that ship, checked against their SHA-256 file, signed, notarized,
-  # and executable.
-  # It also runs when sign-macos stopped for the arm64 candidate after it
-  # uploaded the Intel archive.
+  # and executable. It runs as soon as sign-macos-x86_64 uploads the Intel
+  # archive, in parallel with the arm64 PGSO build and signing.
   verify-macos-x86_64:
-    needs: [check-version, sign-macos]
-    if: ${{ !cancelled() && needs.check-version.outputs.needed == 'true' && needs.sign-macos.result != 'skipped' }}
+    needs: [check-version, sign-macos-x86_64]
+    if: ${{ !cancelled() && needs.check-version.outputs.needed == 'true' && needs.sign-macos-x86_64.result == 'success' }}
     name: Verify macos-x86_64
     runs-on: macos-15-intel
     timeout-minutes: 20
@@ -774,8 +816,8 @@ jobs:
           "$RUNNER_TEMP/fx-macos-x86_64/unpacked/fx" help
 
   verify-release:
-    needs: [check-version, build-linux-aarch64, build-linux-x86_64, build-macos-arm64, build-linux-aarch64-fast, build-linux-x86_64-fast, build-macos-arm64-fast, build-macos-x86_64, package-linux, sign-macos, verify-macos-x86_64]
-    if: ${{ !cancelled() && needs.check-version.outputs.needed == 'true' && needs.build-macos-x86_64.result == 'success' && needs.package-linux.result == 'success' && needs.sign-macos.result == 'success' && needs.verify-macos-x86_64.result == 'success' && ((needs.check-version.outputs.pgso_mode == 'full' && needs.build-linux-aarch64.result == 'success' && needs.build-linux-x86_64.result == 'success' && needs.build-macos-arm64.result == 'success') || (needs.check-version.outputs.pgso_mode == 'fast' && needs.build-linux-aarch64-fast.result == 'success' && needs.build-linux-x86_64-fast.result == 'success' && needs.build-macos-arm64-fast.result == 'success')) }}
+    needs: [check-version, build-linux-aarch64, build-linux-x86_64, build-macos-arm64, build-linux-aarch64-fast, build-linux-x86_64-fast, build-macos-arm64-fast, build-macos-x86_64, package-linux, sign-macos-x86_64, sign-macos-arm64, verify-macos-x86_64]
+    if: ${{ !cancelled() && needs.check-version.outputs.needed == 'true' && needs.build-macos-x86_64.result == 'success' && needs.package-linux.result == 'success' && needs.sign-macos-x86_64.result == 'success' && needs.sign-macos-arm64.result == 'success' && needs.verify-macos-x86_64.result == 'success' && ((needs.check-version.outputs.pgso_mode == 'full' && needs.build-linux-aarch64.result == 'success' && needs.build-linux-x86_64.result == 'success' && needs.build-macos-arm64.result == 'success') || (needs.check-version.outputs.pgso_mode == 'fast' && needs.build-linux-aarch64-fast.result == 'success' && needs.build-linux-x86_64-fast.result == 'success' && needs.build-macos-arm64-fast.result == 'success')) }}
     name: Verify release artifacts
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -853,7 +895,7 @@ jobs:
             --mode "$PGSO_MODE"
 
   release:
-    needs: [check-version, build-macos-x86_64, package-linux, sign-macos, verify-macos-x86_64, verify-release]
+    needs: [check-version, build-macos-x86_64, package-linux, sign-macos-x86_64, sign-macos-arm64, verify-macos-x86_64, verify-release]
     if: needs.check-version.outputs.publish == 'true' && !(github.event_name == 'workflow_dispatch' && inputs.validate_only)
     runs-on: ubuntu-latest
     timeout-minutes: 60

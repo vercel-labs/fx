@@ -1,6 +1,6 @@
 ---------------------------- MODULE StreamTail ----------------------------
 \* Abstract model of how fx shows a streamed markdown reply while it arrives.
-\* Design record only; no product code. RULES.md R7.2 asks for this model.
+\* Design record only; no product code. RULES.md V1 asks for this model.
 \*
 \* Tokens: "w" word, "o" open emphasis mark, "c" close emphasis mark, "nl" end
 \* of line, "u" setext underline line (alone on its line, between two "nl").

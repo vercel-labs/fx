@@ -1279,7 +1279,7 @@ fn auditGcDir(io: Io, scope_dir: Io.Dir, repair: bool, result: *AuditResult) voi
             if (gc_repair) {
                 var deleted = true;
                 gc_dir.deleteTree(io, entry.name) catch {
-                    // Best-effort GC cleanup; retry on next fix (R3.1).
+                    // Best-effort GC cleanup; retry on next fix (S6).
                     deleted = false;
                 };
                 if (deleted) result.removed += 1;

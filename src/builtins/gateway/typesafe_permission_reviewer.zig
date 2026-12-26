@@ -37,7 +37,7 @@ pub const review_model_id = "typesafeai/jev";
 /// choice, its probabilities and confidence, and two token counts. So it gets
 /// the cap the Gateway client gives its other small JSON answers, such as the
 /// `/usage` one (`usage_response_max_bytes` in `src/gateway/client.zig`). A
-/// larger answer is a failed review, as a malformed one is (`RULES.md` R3.7).
+/// larger answer is a failed review, as a malformed one is (`RULES.md` D8).
 const jev_answer_max_bytes: usize = 1024 * 1024;
 
 const decision_instructions =
@@ -470,7 +470,7 @@ fn sendReview(
         .redirect_behavior = .unhandled,
     }, .delivery = &delivery };
     // The deadline and the cancel flag end the wait at once, also while the
-    // server holds the request or its lookup hangs (`RULES.md` R2.3, R2.4).
+    // server holds the request or its lookup hangs (`RULES.md` D10, RULES D6).
     const result = gateway_client.runBoundedHttpOperation(FetchStatus, alloc, cancel_flag, deadline, &operation) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         // The full room refused the answer's next byte; a write that failed

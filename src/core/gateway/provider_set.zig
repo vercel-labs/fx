@@ -92,7 +92,7 @@ pub const Set = struct {
     /// a process-long pair of keep-alive pools (`foreground` for agent streams,
     /// `side_call` for titles and safety reviews). Leaves any existing non-null
     /// reviewer context untouched so test fixtures keep their own context
-    /// without `core/` importing `builtins/` (RULES.md R1.1). `pools` must
+    /// without `core/` importing `builtins/` (RULES.md A3). `pools` must
     /// outlive every request made with this set.
     pub fn useGatewayHttpPools(self: *Set, pools: *http_pool.PoolPair) void {
         if (self.gateway.agent_stream) |*stream| stream.context = pools;

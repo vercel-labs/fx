@@ -1,6 +1,6 @@
 //! Whether the kernel will likely discard the stop that Ctrl+Z raises, read
 //! before the raise from facts fx holds, and the one trace line that says
-//! so (R3.8). The TUI's suspend (`app_lifecycle.stopForJobControl`) and fx
+//! so (RULES D9). The TUI's suspend (`app_lifecycle.stopForJobControl`) and fx
 //! ask's presentation (`ask_presentation`) both raise SIGTSTP and both ask
 //! here; the kernel decides.
 

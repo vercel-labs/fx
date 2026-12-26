@@ -55,7 +55,7 @@ pub const Config = struct {
     termination_grace_ms: ?i64 = null,
     /// What a timeout does. A local command is killed at once (`force`). A runner
     /// launch gets the stop a `stop` gets (`graceful`): SIGTERM, then SIGKILL
-    /// after the grace, so the runner can clean up its remote command (spec L3, R2.3).
+    /// after the grace, so the runner can clean up its remote command (spec L3, RULES D10).
     timeout_stop: TimeoutStop = .force,
     /// Where the agent that runs the command runs, for the variables
     /// `child_env` gives the command. Borrowed for the run.
@@ -2431,7 +2431,7 @@ fn createCommandArtifactInPrivateChild(
     var parent = try std.Io.Dir.openDirAbsolute(zio, parent_path, .{ .iterate = true });
     defer parent.close(zio);
     errdefer if (remove_empty_dir_on_err) {
-        // Best-effort removal of the newly created nonce dir after closing `verified` (R3.1).
+        // Best-effort removal of the newly created nonce dir after closing `verified` (RULES S6).
         parent.deleteDir(zio, leaf) catch {};
     };
     var verified = try io_mod.openOrCreateVerifiedPrivateDirFromDir(parent, leaf);

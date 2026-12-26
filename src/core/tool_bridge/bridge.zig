@@ -498,7 +498,7 @@ pub const clean_end_stop_ms: i64 = 2_000;
 /// of `fx ask` and of an ACP server, and each test that registered a command.
 /// Any end of a registration can stop the bridge after its last one, in a
 /// task of the bridge's own (`stopLocked`), so this is the one place that
-/// collects that task (RULES.md R3.9). It waits until every registration
+/// collects that task (RULES.md D7). It waits until every registration
 /// whose command ended and that no shell call follows is gone, as its last
 /// request ends it, and until a stop has closed the listener and removed the
 /// socket, or until `deadline_ms` on the awake clock, then awaits the task,
@@ -620,7 +620,7 @@ fn endUnusedLocked(io: std.Io, registration: *Registration) void {
 /// every connection. No caller can wait for
 /// them: a request's task is one of those connections, and an agent that
 /// closes on the terminal's input loop ends its commands' registrations
-/// there (`agentEnded`, RULES.md R2.1). When that task cannot start, or the
+/// there (`agentEnded`, RULES.md H3). When that task cannot start, or the
 /// bridge's owner has collected its stop already (`owner_ended`), so nothing
 /// would collect a new one, the bridge stays open with no command, and the
 /// next registration uses it; a folder the process's end leaves is removed

@@ -3,7 +3,7 @@
 //! request asked for, and answers each input as a test sets it, at once or
 //! once the test releases it. A provider adapter's tests can also hand each
 //! request to that provider's own serializer (`build_fn`) and keep the exact
-//! body it would send. Waits use signals, never sleeps (RULES.md R7.3).
+//! body it would send. Waits use signals, never sleeps (RULES.md V6).
 
 const std = @import("std");
 const types = @import("../shared/types.zig");

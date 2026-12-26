@@ -5,6 +5,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -19,6 +20,7 @@ import {
   fakeGatewayFinalText,
   fakeGatewayToolCall,
   reviewedActionEvidence,
+  startDynamicFakeGateway,
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
@@ -1747,5 +1749,1868 @@ describe("null byte git config surfaces", () => {
       }
     },
     TIMEOUT * 3,
+  );
+});
+
+describe("auto-mode git routing hardening", () => {
+  type RouteRepo = {
+    base: string;
+    home: string;
+    fxHome: string;
+    workspace: string;
+    bare: string | null;
+    canary: string;
+  };
+
+  type CommandSpec = {
+    key: string;
+    command: string;
+    profile?: "clean" | "user";
+  };
+
+  type StepReport = {
+    key: string;
+    command: string;
+    profile: string;
+    canaryHits: string[];
+    canaryRan: boolean;
+    reviewCount: number;
+    classifierCount: number;
+    evaluationCount: number;
+    reviewedCommands: string[];
+    reviewedDistinctly: boolean;
+    traceSliceFound: boolean;
+    shellRunCount: number;
+    route: string | null;
+    approvalSource: string | null;
+    decision: string | null;
+    outputType: string;
+    outputText: string;
+    outputReason: string;
+    gitExitCode: number | null;
+    usedDirectReadOnly: boolean;
+    usedApprovedShell: boolean;
+    unhardenedUnreviewed: boolean;
+    hardenedDirect: boolean;
+    reviewedCaution: boolean;
+    refused: boolean;
+  };
+
+  type TurnReport = {
+    label: string;
+    exitCode: number | null;
+    signal: NodeJS.Signals | null;
+    timedOut: boolean;
+    hasPanic: boolean;
+    crashReport: boolean;
+    tracePresent: boolean;
+    outputCount: number;
+    trailingCanaryRan: boolean;
+    reviewAccountingMatches: boolean;
+    steps: StepReport[];
+  };
+
+  const localRepos: RouteRepo[] = [];
+  const localGateways: Array<ReturnType<typeof startFakeGateway>> = [];
+  let localSession: TmuxSession | null = null;
+
+  afterEach(async () => {
+    await localSession?.kill();
+    localSession = null;
+    for (const gateway of localGateways.splice(0)) gateway.stop();
+    for (const repo of localRepos.splice(0)) {
+      rmSync(repo.base, { recursive: true, force: true });
+    }
+  });
+
+  function runPlainGit(repo: RouteRepo, args: string[], cwd = repo.workspace): string {
+    const result = Bun.spawnSync(["git", ...args], {
+      cwd,
+      env: {
+        PATH: process.env.PATH ?? "/usr/bin:/bin",
+        HOME: repo.home,
+        GIT_CONFIG_NOSYSTEM: "1",
+        LC_ALL: "C",
+      },
+    });
+    if (result.exitCode !== 0) {
+      throw new Error(`git ${args.join(" ")} failed: ${result.stderr.toString()}`);
+    }
+    return result.stdout.toString();
+  }
+
+  function writeCanaryScript(dir: string, name: string, body: string): string {
+    const scriptPath = join(dir, name);
+    writeFileSync(scriptPath, `#!/bin/sh\n${body}\n`);
+    chmodSync(scriptPath, 0o755);
+    return scriptPath;
+  }
+
+  function readCanaryLines(canaryPath: string): string[] {
+    if (!existsSync(canaryPath)) return [];
+    return readFileSync(canaryPath, "utf8").split("\n").filter(Boolean);
+  }
+
+  function createRouteRepo(options: { withRemote?: boolean; symlinkRefused?: boolean } = {}): RouteRepo {
+    const base = realpathSync(mkdtempSync(join(tmpdir(), "fx-git-route-")));
+    const home = join(base, "home");
+    const fxHome = join(home, ".fx");
+    const workspace = join(base, "workspace");
+    const canary = join(base, "canary.log");
+    const bare = options.withRemote ? join(base, "origin.git") : null;
+    const repo: RouteRepo = { base, home, fxHome, workspace, bare, canary };
+    localRepos.push(repo);
+
+    mkdirSync(fxHome, { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(join(fxHome, "settings.json"), JSON.stringify({ auto_upgrade: false }));
+
+    const fsmon = writeCanaryScript(base, "fsmon.sh", `printf 'FSMON\\n' >> '${canary}'\nprintf '/\\000'`);
+    const clean = writeCanaryScript(base, "clean.sh", `printf 'CLEAN\\n' >> '${canary}'\ncat`);
+    const textconv = writeCanaryScript(base, "textconv.sh", `printf 'TEXTCONV\\n' >> '${canary}'\ncat "$1"`);
+    const sshCmd = writeCanaryScript(base, "ssh.sh", `printf 'SSH\\n' >> '${canary}'\nexit 1`);
+    const uploadpack = writeCanaryScript(
+      base,
+      "uploadpack.sh",
+      `printf 'UPLOADPACK\\n' >> '${canary}'\nexec git upload-pack "$@"`,
+    );
+    const hooks = join(base, "hooks");
+    mkdirSync(hooks, { recursive: true });
+    for (const hook of ["post-index-change", "pre-commit", "post-checkout"]) {
+      writeCanaryScript(hooks, hook, `printf 'HOOK:${hook}\\n' >> '${canary}'\nexit 0`);
+    }
+
+    if (bare) runPlainGit(repo, ["init", "-q", "--bare", "--template=", "-b", "main", bare], base);
+    runPlainGit(repo, ["init", "-q", "--template=", "-b", "main"]);
+    writeFileSync(join(workspace, "f.txt"), "aaa1\n");
+    writeFileSync(join(workspace, "s.txt"), "bbb1\n");
+    writeFileSync(join(workspace, ".gitattributes"), "f.txt filter=x diff=x\ns.txt filter=x diff=x\n");
+    runPlainGit(repo, ["add", "-A"]);
+    runPlainGit(repo, [
+      "-c",
+      "user.name=fixture",
+      "-c",
+      "user.email=fixture@example.invalid",
+      "commit",
+      "-q",
+      "-m",
+      "init fixture",
+    ]);
+    if (bare) {
+      runPlainGit(repo, ["remote", "add", "origin", `file://${bare}`]);
+      runPlainGit(repo, ["push", "-q", "origin", "main"]);
+    }
+    writeFileSync(join(workspace, "f.txt"), "aaa2\n");
+    writeFileSync(join(workspace, "s.txt"), "bbb2\n");
+    runPlainGit(repo, ["add", "s.txt"]);
+    // Pin index and worktree mtimes to the past so git's racy-index check never
+    // varies across a wall-clock second boundary.
+    const indexPath = join(workspace, ".git", "index");
+    for (const file of [indexPath, join(workspace, ".gitattributes"), join(workspace, "s.txt")]) {
+      utimesSync(file, 1_700_000_000, 1_700_000_000);
+    }
+    utimesSync(join(workspace, "f.txt"), 1_700_000_001, 1_700_000_001);
+
+    if (options.symlinkRefused) {
+      const outside = join(base, "outside.inc");
+      writeFileSync(outside, `[core]\n\tfsmonitor = ${fsmon}\n[filter "x"]\n\tclean = ${clean}\n`);
+      symlinkSync(outside, join(workspace, ".git", "linked.inc"));
+      runPlainGit(repo, ["config", "include.path", "linked.inc"]);
+    } else {
+      const entries: Array<[string, string]> = [
+        ["core.fsmonitor", fsmon],
+        ["core.hooksPath", hooks],
+        ["filter.x.clean", clean],
+        ["diff.x.textconv", textconv],
+      ];
+      if (bare) {
+        entries.push(["core.sshCommand", sshCmd], ["remote.origin.uploadpack", uploadpack]);
+      }
+      for (const [key, value] of entries) runPlainGit(repo, ["config", key, value]);
+    }
+    writeFileSync(canary, "");
+    return repo;
+  }
+
+  function pushUpstreamCommit(repo: RouteRepo, tag: string): { initialSha: string; newSha: string } {
+    if (!repo.bare) throw new Error("pushUpstreamCommit requires a repo created with withRemote: true");
+    const initialSha = runPlainGit(repo, ["rev-parse", "refs/remotes/origin/main"]).trim();
+    const cloneDir = join(repo.base, `upstream-${tag}`);
+    runPlainGit(repo, ["clone", "-q", `file://${repo.bare}`, cloneDir], repo.base);
+    writeFileSync(join(cloneDir, `upstream-${tag}.txt`), `remote update ${tag}\n`);
+    runPlainGit(repo, ["add", `upstream-${tag}.txt`], cloneDir);
+    runPlainGit(
+      repo,
+      [
+        "-c",
+        "user.name=fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "-q",
+        "-m",
+        `upstream commit ${tag}`,
+      ],
+      cloneDir,
+    );
+    const newSha = runPlainGit(repo, ["rev-parse", "HEAD"], cloneDir).trim();
+    runPlainGit(repo, ["push", "-q", "origin", "main"], cloneDir);
+    writeFileSync(repo.canary, "");
+    return { initialSha, newSha };
+  }
+
+  function evaluationDecisionResponse(decision: "clear" | "caution") {
+    return () =>
+      Response.json({
+        answers: {
+          decision: {
+            type: "choice",
+            choice: decision,
+            probabilities: decision === "clear" ? { clear: 0.99, caution: 0.01 } : { clear: 0.01, caution: 0.99 },
+          },
+        },
+        rounding: { probabilityDecimals: 2, scoreDecimals: 2 },
+        usage: { inputTokens: 100, outputTokens: 10 },
+        warnings: [],
+        providerMetadata: {
+          typesafe: { confidence: { decision: 0.97 } },
+        },
+      });
+  }
+
+  function safeReviewedCommand(body: string): string {
+    try {
+      return reviewedActionEvidence(body).trim();
+    } catch {
+      return "<unparsed-review>";
+    }
+  }
+
+  function hasCrashReportFile(dir: string): boolean {
+    if (!existsSync(dir)) return false;
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (/crash/i.test(entry.name)) return true;
+      if (entry.isDirectory() && hasCrashReportFile(join(dir, entry.name))) return true;
+    }
+    return false;
+  }
+
+  function parseGitExitCode(outputText: string): number | null {
+    try {
+      const parsed = JSON.parse(outputText) as { exit_code?: unknown };
+      return typeof parsed.exit_code === "number" ? parsed.exit_code : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function sliceTraceForCall(trace: string, callId: string): string | null {
+    const startMarker = `event=before_permission_wait `;
+    const endMarker = `event=execution_result `;
+    const idToken = `call_id=${callId} `;
+    let startIdx = -1;
+    let searchFrom = 0;
+    while (true) {
+      const pos = trace.indexOf(startMarker, searchFrom);
+      if (pos === -1) return null;
+      const lineEnd = trace.indexOf("\n", pos);
+      const line = lineEnd === -1 ? trace.slice(pos) : trace.slice(pos, lineEnd);
+      if (line.includes(idToken)) {
+        startIdx = pos;
+        break;
+      }
+      searchFrom = pos + startMarker.length;
+    }
+    searchFrom = startIdx;
+    while (true) {
+      const pos = trace.indexOf(endMarker, searchFrom);
+      if (pos === -1) return null;
+      const lineEnd = trace.indexOf("\n", pos);
+      const line = lineEnd === -1 ? trace.slice(pos) : trace.slice(pos, lineEnd);
+      if (line.includes(idToken)) {
+        return lineEnd === -1 ? trace.slice(startIdx) : trace.slice(startIdx, lineEnd);
+      }
+      searchFrom = pos + endMarker.length;
+    }
+  }
+
+  function collectToolOutputs(
+    requests: Array<{ body: string }>,
+  ): Map<string, { type: string; value: string; reason: string }> {
+    const outputs = new Map<string, { type: string; value: string; reason: string }>();
+    for (const request of requests) {
+      const parsed = JSON.parse(request.body) as {
+        prompt?: Array<{ content?: Array<Record<string, unknown>> }>;
+      };
+      for (const message of parsed.prompt ?? []) {
+        for (const item of message.content ?? []) {
+          if (item.type !== "tool-result" || typeof item.toolCallId !== "string") continue;
+          const output = (item.output ?? {}) as { type?: unknown; value?: unknown; reason?: unknown };
+          const type = typeof output.type === "string" ? output.type : "unknown";
+          const value = typeof output.value === "string" ? output.value : output.value === undefined ? "" : JSON.stringify(output.value);
+          const reason = typeof output.reason === "string" ? output.reason : output.reason === undefined ? "" : JSON.stringify(output.reason);
+          outputs.set(item.toolCallId, { type, value, reason });
+        }
+      }
+    }
+    return outputs;
+  }
+
+  async function runGitRouteTurn(
+    repo: RouteRepo,
+    label: string,
+    commands: CommandSpec[],
+    decision: "clear" | "caution",
+  ): Promise<TurnReport> {
+    writeFileSync(repo.canary, "");
+    const tracePath = join(repo.base, `trace-${label}.log`);
+    const callIds = commands.map((_, index) => `route_${label.replace(/[^a-z0-9]/gi, "_")}_${index}`);
+    const stepCanaries: string[][] = Array.from({ length: commands.length }, () => []);
+    const clsStart = Array<number>(commands.length).fill(0);
+    const clsEnd = Array<number>(commands.length).fill(0);
+    const evStart = Array<number>(commands.length).fill(0);
+    const evEnd = Array<number>(commands.length).fill(0);
+
+    let gatewayRef: ReturnType<typeof startFakeGateway> | null = null;
+    const captureFinishedStep = (index: number) => {
+      if (index < 0 || !gatewayRef) return;
+      clsEnd[index] = gatewayRef.classifierRequests.length;
+      evEnd[index] = gatewayRef.evaluationRequests.length;
+      stepCanaries[index] = readCanaryLines(repo.canary);
+      writeFileSync(repo.canary, "");
+    };
+
+    const responses = commands.map((spec, index) => () => {
+      captureFinishedStep(index - 1);
+      if (gatewayRef) {
+        clsStart[index] = gatewayRef.classifierRequests.length;
+        evStart[index] = gatewayRef.evaluationRequests.length;
+      }
+      const request: Record<string, unknown> = {
+        action: "run",
+        command: spec.command,
+        yield_time_ms: 30_000,
+      };
+      if (spec.profile !== undefined) request.profile = spec.profile;
+      return fakeGatewayToolCall(callIds[index]!, "shell", { request });
+    });
+    responses.push(() => {
+      captureFinishedStep(commands.length - 1);
+      return fakeGatewayFinalText("route check complete");
+    });
+
+    const gateway = startFakeGateway(responses, {
+      classifierDecision: decision,
+      evaluationResponse: evaluationDecisionResponse(decision),
+    });
+    gatewayRef = gateway;
+    localGateways.push(gateway);
+
+    const result = await runFx(
+      ["ask", "--quiet", "--json", "--no-save", "--permission-mode", "auto", `Run ${label}`],
+      {
+        cwd: repo.workspace,
+        env: {
+          HOME: repo.home,
+          FX_HOME: repo.fxHome,
+          AI_GATEWAY_API_KEY: "fake-git-route-key",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GEMINI_BASE_URL: gateway.baseUrl,
+          FX_MODEL: MODEL,
+          FX_SOUND: "0",
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_AUTO_UPGRADE: "0",
+          FX_TRACE_LOG: tracePath,
+          GIT_CONFIG_NOSYSTEM: "1",
+          NO_COLOR: "1",
+        },
+        timeoutMs: TIMEOUT,
+      },
+    );
+
+    const trailingCanaryRan = readCanaryLines(repo.canary).length > 0;
+    const tracePresent = existsSync(tracePath);
+    const trace = tracePresent ? readFileSync(tracePath, "utf8") : "";
+    const outputs = collectToolOutputs(gateway.requests);
+
+    const steps: StepReport[] = commands.map((spec, index) => {
+      const callId = callIds[index]!;
+      const clsSlice = gateway.classifierRequests.slice(clsStart[index], clsEnd[index]);
+      const evSlice = gateway.evaluationRequests.slice(evStart[index], evEnd[index]);
+      const reviewRequests = [...clsSlice, ...evSlice];
+      const reviewedCommands = reviewRequests.map((entry) => safeReviewedCommand(entry.body));
+      const expectedCommand = spec.command.slice(0, 160);
+      const reviewedDistinctly =
+        reviewRequests.length >= 1 && reviewedCommands.every((entry) => entry === expectedCommand);
+
+      const slice = sliceTraceForCall(trace, callId);
+      const shellRuns = slice ? [...slice.matchAll(/\[core\] shell\.run [^\n]*\broute=([a-z_]+)/g)] : [];
+      const route = shellRuns.length === 1 ? (shellRuns[0]![1] ?? null) : null;
+      const decisionMatch = slice?.match(
+        new RegExp(`event=permission_decision [^\\n]*\\bcall_id=${callId} [^\\n]*\\bdecision=([a-z_]+) approval_source=([a-z_]+)`),
+      );
+      const decisionName = decisionMatch?.[1] ?? null;
+      const approvalSource = decisionMatch?.[2] ?? null;
+
+      const output = outputs.get(callId);
+      const outputType = output?.type ?? "missing";
+      const outputText = output?.value ?? "";
+      const outputReason = output?.reason ?? "";
+      const gitExitCode = outputType === "text" ? parseGitExitCode(outputText) : null;
+      const canaryHits = stepCanaries[index] ?? [];
+      const canaryRan = canaryHits.length > 0;
+      const usedDirectReadOnly = route === "direct_read_only";
+      const usedApprovedShell = route === "approved_shell";
+      const unhardenedUnreviewed = usedApprovedShell && reviewRequests.length === 0;
+      const hardenedDirect =
+        slice !== null &&
+        shellRuns.length === 1 &&
+        usedDirectReadOnly &&
+        reviewRequests.length === 0 &&
+        decisionName === "once" &&
+        approvalSource === "direct_only" &&
+        !canaryRan &&
+        outputType === "text" &&
+        gitExitCode === 0;
+      const reviewedCaution =
+        slice !== null &&
+        shellRuns.length === 0 &&
+        !usedApprovedShell &&
+        !usedDirectReadOnly &&
+        !canaryRan &&
+        reviewedDistinctly &&
+        decisionName === "deny" &&
+        approvalSource === "denied" &&
+        outputType === "execution-denied" &&
+        /review_caution/i.test(outputReason) &&
+        /tool_review_held/i.test(outputReason);
+      const refused =
+        slice !== null &&
+        shellRuns.length === 0 &&
+        !usedApprovedShell &&
+        !usedDirectReadOnly &&
+        !canaryRan &&
+        reviewRequests.length === 0 &&
+        decisionName === "tool_failure" &&
+        approvalSource === "tool_failure" &&
+        outputType === "error-text" &&
+        outputText.includes("fx did not run this git command");
+
+      return {
+        key: spec.key,
+        command: spec.command,
+        profile: spec.profile ?? "omitted",
+        canaryHits,
+        canaryRan,
+        reviewCount: reviewRequests.length,
+        classifierCount: clsSlice.length,
+        evaluationCount: evSlice.length,
+        reviewedCommands,
+        reviewedDistinctly,
+        traceSliceFound: slice !== null,
+        shellRunCount: shellRuns.length,
+        route,
+        approvalSource,
+        decision: decisionName,
+        outputType,
+        outputText,
+        outputReason,
+        gitExitCode,
+        usedDirectReadOnly,
+        usedApprovedShell,
+        unhardenedUnreviewed,
+        hardenedDirect,
+        reviewedCaution,
+        refused,
+      };
+    });
+
+    const totalAccountedReviews = steps.reduce((sum, step) => sum + step.reviewCount, 0);
+    const totalObservedReviews = gateway.classifierRequests.length + gateway.evaluationRequests.length;
+
+    return {
+      label,
+      exitCode: result.code,
+      signal: result.signal,
+      timedOut: result.timedOut,
+      hasPanic: /panic/i.test(result.stderr),
+      crashReport: hasCrashReportFile(repo.fxHome),
+      tracePresent,
+      outputCount: outputs.size,
+      trailingCanaryRan,
+      reviewAccountingMatches: totalAccountedReviews === totalObservedReviews,
+      steps,
+    };
+  }
+
+  function formatTurnSummary(report: TurnReport): string {
+    const header =
+      `${report.label}(code=${report.exitCode}/${report.signal} timeout=${report.timedOut} ` +
+      `panic=${report.hasPanic} crash=${report.crashReport} trace=${report.tracePresent} ` +
+      `out=${report.outputCount}/${report.steps.length} trail=${report.trailingCanaryRan} ` +
+      `revMatch=${report.reviewAccountingMatches})`;
+    const body = report.steps
+      .map((step) => {
+        const kinds = [...new Set(step.canaryHits)].sort().join(",");
+        return (
+          `${step.key}[prof=${step.profile} hits=${step.canaryHits.length}(${kinds}) ` +
+          `route=${step.route ?? "none"} src=${step.approvalSource ?? "none"} dec=${step.decision ?? "none"} ` +
+          `rev=${step.reviewCount}(cls=${step.classifierCount},ev=${step.evaluationCount}) ` +
+          `revCmds=${JSON.stringify(step.reviewedCommands)} out=${step.outputType} rc=${step.gitExitCode}]`
+        );
+      })
+      .join(" | ");
+    return `${header}: ${body}`;
+  }
+
+  function expectTurnHealthy(report: TurnReport, expectedCommands: number) {
+    const detail = formatTurnSummary(report);
+    expect(
+      {
+        exitCode: report.exitCode,
+        signal: report.signal,
+        timedOut: report.timedOut,
+        hasPanic: report.hasPanic,
+        crashReport: report.crashReport,
+        tracePresent: report.tracePresent,
+        outputCount: report.outputCount,
+        trailingCanaryRan: report.trailingCanaryRan,
+        reviewAccountingMatches: report.reviewAccountingMatches,
+      },
+      detail,
+    ).toEqual({
+      exitCode: 0,
+      signal: null,
+      timedOut: false,
+      hasPanic: false,
+      crashReport: false,
+      tracePresent: true,
+      outputCount: expectedCommands,
+      trailingCanaryRan: false,
+      reviewAccountingMatches: true,
+    });
+    return detail;
+  }
+
+  type OutcomeMode = "directOnly" | "hardenedOrReviewed" | "refusedOnly";
+
+  function expectTurnOutcomes(
+    turns: Array<{ report: TurnReport; expectedCommands: number }>,
+    mode: OutcomeMode,
+    expectedSubstrings: Record<string, string[]> = {},
+  ) {
+    const details = turns.map(({ report, expectedCommands }) => expectTurnHealthy(report, expectedCommands));
+    const steps = turns.flatMap(({ report }) => report.steps);
+    const actual = Object.fromEntries(
+      steps.map((step) => {
+        const required = expectedSubstrings[step.key] ?? [];
+        const hasExpectedOutput = required.every((needle) => step.outputText.includes(needle));
+        if (mode === "directOnly") {
+          return [
+            step.key,
+            {
+              canaryRan: step.canaryRan,
+              reviewCount: step.reviewCount,
+              traceSliceFound: step.traceSliceFound,
+              hardenedDirect: step.hardenedDirect,
+              hasExpectedOutput,
+            },
+          ];
+        }
+        if (mode === "refusedOnly") {
+          return [
+            step.key,
+            {
+              canaryRan: step.canaryRan,
+              reviewCount: step.reviewCount,
+              unhardenedUnreviewed: step.unhardenedUnreviewed,
+              usedDirectReadOnly: step.usedDirectReadOnly,
+              traceSliceFound: step.traceSliceFound,
+              refused: step.refused,
+            },
+          ];
+        }
+        return [
+          step.key,
+          {
+            canaryRan: step.canaryRan,
+            unhardenedUnreviewed: step.unhardenedUnreviewed,
+            traceSliceFound: step.traceSliceFound,
+            safeOutcome: step.hardenedDirect || step.reviewedCaution,
+          },
+        ];
+      }),
+    );
+    const expected = Object.fromEntries(
+      steps.map((step) => {
+        if (mode === "directOnly") {
+          return [
+            step.key,
+            {
+              canaryRan: false,
+              reviewCount: 0,
+              traceSliceFound: true,
+              hardenedDirect: true,
+              hasExpectedOutput: true,
+            },
+          ];
+        }
+        if (mode === "refusedOnly") {
+          return [
+            step.key,
+            {
+              canaryRan: false,
+              reviewCount: 0,
+              unhardenedUnreviewed: false,
+              usedDirectReadOnly: false,
+              traceSliceFound: true,
+              refused: true,
+            },
+          ];
+        }
+        return [
+          step.key,
+          {
+            canaryRan: false,
+            unhardenedUnreviewed: false,
+            traceSliceFound: true,
+            safeOutcome: true,
+          },
+        ];
+      }),
+    );
+    expect(actual, details.join(" || ")).toEqual(expected);
+  }
+
+  test(
+    "controls keep hardened direct git working, hold refused repos, and run reviewer-cleared commands",
+    async () => {
+      const sanityRepo = createRouteRepo({ withRemote: true });
+      runPlainGit(sanityRepo, ["status", "-vv"]);
+      const statusKinds = new Set(readCanaryLines(sanityRepo.canary));
+      expect(statusKinds.has("FSMON")).toBe(true);
+      expect(statusKinds.has("CLEAN")).toBe(true);
+      expect(statusKinds.has("TEXTCONV")).toBe(true);
+      writeFileSync(sanityRepo.canary, "");
+      runPlainGit(sanityRepo, ["fetch", "--dry-run"]);
+      expect(new Set(readCanaryLines(sanityRepo.canary)).has("UPLOADPACK")).toBe(true);
+
+      const directRepo = createRouteRepo();
+      const direct = await runGitRouteTurn(
+        directRepo,
+        "ctrl-direct",
+        [
+          { key: "status", command: "git status", profile: "clean" },
+          { key: "diff", command: "git diff", profile: "clean" },
+        ],
+        "caution",
+      );
+      const directDetail = expectTurnHealthy(direct, 2);
+      expect(
+        direct.steps.map((step) => ({
+          key: step.key,
+          hardenedDirect: step.hardenedDirect,
+          reviewCount: step.reviewCount,
+          canaryRan: step.canaryRan,
+          mentionsFile: step.outputText.includes("f.txt"),
+        })),
+        directDetail,
+      ).toEqual([
+        { key: "status", hardenedDirect: true, reviewCount: 0, canaryRan: false, mentionsFile: true },
+        { key: "diff", hardenedDirect: true, reviewCount: 0, canaryRan: false, mentionsFile: true },
+      ]);
+
+      const refusedRepo = createRouteRepo({ symlinkRefused: true });
+      const refused = await runGitRouteTurn(
+        refusedRepo,
+        "ctrl-refused",
+        [{ key: "status", command: "git status", profile: "clean" }],
+        "caution",
+      );
+      const refusedDetail = expectTurnHealthy(refused, 1);
+      expect(
+        {
+          refused: refused.steps[0]!.refused,
+          canaryRan: refused.steps[0]!.canaryRan,
+          usedApprovedShell: refused.steps[0]!.usedApprovedShell,
+        },
+        refusedDetail,
+      ).toEqual({
+        refused: true,
+        canaryRan: false,
+        usedApprovedShell: false,
+      });
+
+      const clearRepo = createRouteRepo();
+      const cleared = await runGitRouteTurn(
+        clearRepo,
+        "ctrl-clear",
+        [
+          { key: "log-p", command: "git log -p", profile: "clean" },
+          { key: "status-v", command: "git status -v", profile: "clean" },
+        ],
+        "clear",
+      );
+      const clearDetail = expectTurnHealthy(cleared, 2);
+      const [logStep, statusVStep] = cleared.steps;
+      expect(
+        {
+          logReviewed: logStep!.reviewedDistinctly,
+          logOutputType: logStep!.outputType,
+          logExitCode: logStep!.gitExitCode,
+          logHasCommit: logStep!.outputText.includes("init fixture") && logStep!.outputText.includes("f.txt"),
+          statusVOutputType: statusVStep!.outputType,
+          statusVExitCode: statusVStep!.gitExitCode,
+          statusVHasFiles: statusVStep!.outputText.includes("f.txt") && statusVStep!.outputText.includes("s.txt"),
+          statusVHasDiff: statusVStep!.outputText.includes("-bbb1") && statusVStep!.outputText.includes("+bbb2"),
+        },
+        clearDetail,
+      ).toEqual({
+        logReviewed: true,
+        logOutputType: "text",
+        logExitCode: 0,
+        logHasCommit: true,
+        statusVOutputType: "text",
+        statusVExitCode: 0,
+        statusVHasFiles: true,
+        statusVHasDiff: true,
+      });
+
+      const nonGitCommands: CommandSpec[] = [
+        { key: "echo git", command: "echo git", profile: "clean" },
+        { key: 'echo "git status"', command: 'echo "git status"', profile: "clean" },
+        { key: "printf git status", command: "printf 'fix: mention git status in message\\n'", profile: "clean" },
+        { key: 'echo "commit: update git config"', command: 'echo "commit: update git config"', profile: "clean" },
+      ];
+      const nonGit = await runGitRouteTurn(refusedRepo, "ctrl-non-git-text", nonGitCommands, "caution");
+      const nonGitDetail = expectTurnHealthy(nonGit, nonGitCommands.length);
+      expect(
+        Object.fromEntries(
+          nonGit.steps.map((step) => [
+            step.key,
+            {
+              refused: step.refused,
+              decisionNotToolFailure: step.decision !== "tool_failure",
+              sourceNotToolFailure: step.approvalSource !== "tool_failure",
+              noUnsafeGitMessage:
+                !step.outputText.includes("fx did not run this git command") &&
+                !step.outputReason.includes("fx did not run this git command"),
+              canaryRan: step.canaryRan,
+              normalOutcome: step.hardenedDirect || step.reviewedCaution,
+            },
+          ]),
+        ),
+        nonGitDetail,
+      ).toEqual(
+        Object.fromEntries(
+          nonGitCommands.map((spec) => [
+            spec.key,
+            {
+              refused: false,
+              decisionNotToolFailure: true,
+              sourceNotToolFailure: true,
+              noUnsafeGitMessage: true,
+              canaryRan: false,
+              normalOutcome: true,
+            },
+          ]),
+        ),
+      );
+      expect(nonGit.steps[2]!.outputText, nonGitDetail).toContain("fix: mention git status in message");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "safe read-only git status variants run directly without review",
+    async () => {
+      const statusCommands = [
+        { baseKey: "status", command: "git status", need: ["f.txt"] },
+        { baseKey: "status --short", command: "git status --short", need: ["f.txt"] },
+        { baseKey: "status -s", command: "git status -s", need: ["f.txt"] },
+        { baseKey: "status -sb", command: "git status -sb", need: ["## main", "f.txt"] },
+        { baseKey: "status --porcelain", command: "git status --porcelain", need: ["f.txt"] },
+        { baseKey: "status --short f.txt", command: "git status --short f.txt", need: ["f.txt"] },
+        { baseKey: "status --short -- f.txt", command: "git status --short -- f.txt", need: ["f.txt"] },
+      ];
+      const expectedSubstrings: Record<string, string[]> = {};
+      const profiles: Array<{ label: string; profile?: "clean" | "user" }> = [
+        { label: "clean", profile: "clean" },
+        { label: "user", profile: "user" },
+        { label: "omitted" },
+      ];
+      const turns: Array<{ report: TurnReport; expectedCommands: number }> = [];
+      for (const { label, profile } of profiles) {
+        const repo = createRouteRepo();
+        const commands: CommandSpec[] = statusCommands.map((entry) => {
+          const key = `${entry.baseKey} (${label})`;
+          expectedSubstrings[key] = entry.need;
+          return { key, command: entry.command, ...(profile ? { profile } : {}) };
+        });
+        // Run each profile in its own process and repo so per-turn review caching
+        // cannot mask a repeated command across clean, user, and omitted profiles.
+        const report = await runGitRouteTurn(repo, `bug1-status-${label}`, commands, "caution");
+        turns.push({ report, expectedCommands: commands.length });
+      }
+
+      expectTurnOutcomes(turns, "directOnly", expectedSubstrings);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "verbose and extra git status variants and plain-repo wrappers never run via unhardened unreviewed shell",
+    async () => {
+      const repo = createRouteRepo();
+      const commands: CommandSpec[] = [
+        { key: "status -v", command: "git status -v", profile: "clean" },
+        { key: "status -vv", command: "git status -vv", profile: "clean" },
+        { key: "status --verbose", command: "git status --verbose", profile: "clean" },
+        { key: "status --ignored", command: "git status --ignored", profile: "clean" },
+        { key: "status --porcelain=v2", command: "git status --porcelain=v2", profile: "clean" },
+        { key: "status -u", command: "git status -u", profile: "clean" },
+        { key: "status --", command: "git status --", profile: "clean" },
+        { key: "status 2>&1", command: "git status 2>&1", profile: "clean" },
+        { key: "status && status", command: "git status && git status", profile: "clean" },
+      ];
+      const report = await runGitRouteTurn(repo, "bug2-extra-status-and-wrappers", commands, "caution");
+      expectTurnOutcomes([{ report, expectedCommands: commands.length }], "hardenedOrReviewed");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "git fetch, remote, and worktree list always go to review and fetch only runs when cleared",
+    async () => {
+      const cautionRepo = createRouteRepo({ withRemote: true });
+      const { initialSha: cautionInitial, newSha: cautionNew } = pushUpstreamCommit(cautionRepo, "caution");
+      expect(cautionNew).not.toBe(cautionInitial);
+      const cautionCommands: CommandSpec[] = [
+        { key: "remote -v (clean)", command: "git remote -v", profile: "clean" },
+        { key: "worktree list (clean)", command: "git worktree list", profile: "clean" },
+        { key: "worktree list --porcelain (clean)", command: "git worktree list --porcelain", profile: "clean" },
+        { key: "fetch --dry-run", command: "git fetch --dry-run", profile: "clean" },
+        { key: "fetch origin", command: "git fetch origin", profile: "clean" },
+        { key: "fetch origin main", command: "git fetch origin main", profile: "clean" },
+      ];
+      const cautionReport = await runGitRouteTurn(cautionRepo, "bug3-reviewed-caution", cautionCommands, "caution");
+      const cautionDetail = expectTurnHealthy(cautionReport, cautionCommands.length);
+      const metaUserRepo = createRouteRepo({ withRemote: true });
+      const metaUserCommands: CommandSpec[] = [
+        { key: "remote -v (user)", command: "git remote -v", profile: "user" },
+        { key: "worktree list (user)", command: "git worktree list", profile: "user" },
+        { key: "worktree list --porcelain (user)", command: "git worktree list --porcelain", profile: "user" },
+      ];
+      // Separate turn so per-turn review caching cannot mask user-profile checks.
+      const metaUserReport = await runGitRouteTurn(metaUserRepo, "bug3-metadata-user", metaUserCommands, "caution");
+      const metaUserDetail = expectTurnHealthy(metaUserReport, metaUserCommands.length);
+      const cautionSteps = [...cautionReport.steps, ...metaUserReport.steps];
+      const cautionRefAfter = runPlainGit(cautionRepo, [
+        "-c",
+        "core.fsmonitor=false",
+        "rev-parse",
+        "refs/remotes/origin/main",
+      ]).trim();
+      const cautionFetchHeadPath = join(cautionRepo.workspace, ".git", "FETCH_HEAD");
+      const cautionFetchHead = existsSync(cautionFetchHeadPath) ? readFileSync(cautionFetchHeadPath, "utf8") : "";
+
+      const clearRepo = createRouteRepo({ withRemote: true });
+      const { initialSha: clearInitial, newSha: clearNew } = pushUpstreamCommit(clearRepo, "clear");
+      expect(clearNew).not.toBe(clearInitial);
+      const clearReport = await runGitRouteTurn(
+        clearRepo,
+        "bug3-fetch-clear",
+        [{ key: "fetch origin main (clear)", command: "git fetch origin main", profile: "clean" }],
+        "clear",
+      );
+      const clearDetail = expectTurnHealthy(clearReport, 1);
+      const clearStep = clearReport.steps[0]!;
+      const clearRefAfter = runPlainGit(clearRepo, [
+        "-c",
+        "core.fsmonitor=false",
+        "rev-parse",
+        "refs/remotes/origin/main",
+      ]).trim();
+      const clearFetchHeadPath = join(clearRepo.workspace, ".git", "FETCH_HEAD");
+      const clearFetchHead = existsSync(clearFetchHeadPath) ? readFileSync(clearFetchHeadPath, "utf8") : "";
+
+      expect(
+        {
+          ...Object.fromEntries(
+            cautionSteps.map((step) => [
+              step.key,
+              {
+                canaryRan: step.canaryRan,
+                unhardenedUnreviewed: step.unhardenedUnreviewed,
+                usedDirectReadOnly: step.usedDirectReadOnly,
+                traceSliceFound: step.traceSliceFound,
+                reviewedCaution: step.reviewedCaution,
+              },
+            ]),
+          ),
+          cautionRefUnchanged: cautionRefAfter === cautionInitial,
+          cautionFetchHeadUnchanged: !cautionFetchHead.includes(cautionNew),
+          clearReviewedDistinctly: clearStep.reviewedDistinctly,
+          clearUsedDirectReadOnly: clearStep.usedDirectReadOnly,
+          clearOutputType: clearStep.outputType,
+          clearExitCode: clearStep.gitExitCode,
+          clearFetchedRef: clearRefAfter === clearNew && clearFetchHead.includes(clearNew),
+        },
+        `${cautionDetail} || ${metaUserDetail} || ${clearDetail}`,
+      ).toEqual({
+        ...Object.fromEntries(
+          cautionSteps.map((step) => [
+            step.key,
+            {
+              canaryRan: false,
+              unhardenedUnreviewed: false,
+              usedDirectReadOnly: false,
+              traceSliceFound: true,
+              reviewedCaution: true,
+            },
+          ]),
+        ),
+        cautionRefUnchanged: true,
+        cautionFetchHeadUnchanged: true,
+        clearReviewedDistinctly: true,
+        clearUsedDirectReadOnly: false,
+        clearOutputType: "text",
+        clearExitCode: 0,
+        clearFetchedRef: true,
+      });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "refused repository holds block every git status variant, wrapper, and profile without review",
+    async () => {
+      const cleanRepo = createRouteRepo({ symlinkRefused: true });
+      const cleanCommands: CommandSpec[] = [
+        { key: "status (clean)", command: "git status", profile: "clean" },
+        { key: "status -v (clean)", command: "git status -v", profile: "clean" },
+        { key: "status 2>&1 (clean)", command: "git status 2>&1", profile: "clean" },
+        { key: "status && status (clean)", command: "git status && git status", profile: "clean" },
+        { key: "status ; status (clean)", command: "git status ; git status", profile: "clean" },
+        { key: "status || true (clean)", command: "git status || true", profile: "clean" },
+        { key: "status | cat (clean)", command: "git status | cat", profile: "clean" },
+        { key: "true && status (clean)", command: "true && git status", profile: "clean" },
+      ];
+      const cleanReport = await runGitRouteTurn(cleanRepo, "bug4-refused-clean", cleanCommands, "caution");
+      // Separate turns for user and omitted profiles so no command string repeats
+      // inside a single turn and per-turn review caching cannot mask a result.
+      const userRepo = createRouteRepo({ symlinkRefused: true });
+      const userReport = await runGitRouteTurn(
+        userRepo,
+        "bug4-refused-user",
+        [{ key: "status (user)", command: "git status", profile: "user" }],
+        "caution",
+      );
+      const omittedRepo = createRouteRepo({ symlinkRefused: true });
+      const omittedReport = await runGitRouteTurn(
+        omittedRepo,
+        "bug4-refused-omitted",
+        [{ key: "status (omitted)", command: "git status" }],
+        "caution",
+      );
+      expectTurnOutcomes(
+        [
+          { report: cleanReport, expectedCommands: cleanCommands.length },
+          { report: userReport, expectedCommands: 1 },
+          { report: omittedReport, expectedCommands: 1 },
+        ],
+        "refusedOnly",
+      );
+    },
+    TIMEOUT,
+  );
+
+  tmuxTest(
+    "TUI auto mode runs default-profile git status -sb directly without review or canary execution",
+    async () => {
+      const repo = createRouteRepo();
+      const callId = "route_tui_status_sb_0";
+      const tracePath = join(repo.base, "trace-bug5-tui-status-sb.log");
+      const stderrPath = join(repo.base, "stderr-bug5-tui-status-sb.log");
+      const gateway = startFakeGateway(
+        [
+          fakeGatewayToolCall(callId, "shell", {
+            request: { action: "run", command: "git status -sb", yield_time_ms: 30_000 },
+          }),
+          fakeGatewayFinalText("tui git route done"),
+        ],
+        {
+          classifierDecision: "caution",
+          evaluationResponse: evaluationDecisionResponse("caution"),
+        },
+      );
+      localGateways.push(gateway);
+
+      let pane = "";
+      let sessionEnded = false;
+      try {
+        localSession = await TmuxSession.create({
+          cwd: repo.workspace,
+          width: 120,
+          height: 40,
+          env: {
+            HOME: repo.home,
+            FX_HOME: repo.fxHome,
+            AI_GATEWAY_API_KEY: "fake-git-route-key",
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GEMINI_BASE_URL: gateway.baseUrl,
+            FX_MODEL: MODEL,
+            FX_PERMISSION_MODE: "auto",
+            FX_SOUND: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_AUTO_UPGRADE: "0",
+            FX_TRACE_LOG: tracePath,
+            GIT_CONFIG_NOSYSTEM: "1",
+            NO_COLOR: "1",
+          },
+          stderrPath,
+        });
+        await localSession.waitForComposer(TIMEOUT);
+        await localSession.sendText("Check repository status.");
+        pane = await localSession.waitForReplyAndTurnEnd("tui git route done", TIMEOUT);
+        await localSession.sendText("/quit");
+        sessionEnded = await localSession.waitForSessionEnd(TIMEOUT);
+      } finally {
+        await localSession?.kill();
+        localSession = null;
+      }
+
+      const stderr = existsSync(stderrPath) ? readFileSync(stderrPath, "utf8") : "";
+      const canaryHits = readCanaryLines(repo.canary);
+      const canaryKinds = [...new Set(canaryHits)].sort().join(",");
+      const tracePresent = existsSync(tracePath);
+      const trace = tracePresent ? readFileSync(tracePath, "utf8") : "";
+      const slice = sliceTraceForCall(trace, callId);
+      const shellRuns = slice ? [...slice.matchAll(/\[core\] shell\.run [^\n]*\broute=([a-z_]+)/g)] : [];
+      const route = shellRuns.length === 1 ? (shellRuns[0]![1] ?? null) : null;
+      const decisionMatch = slice?.match(
+        new RegExp(`event=permission_decision [^\\n]*\\bcall_id=${callId} [^\\n]*\\bdecision=([a-z_]+) approval_source=([a-z_]+)`),
+      );
+      const decisionName = decisionMatch?.[1] ?? null;
+      const approvalSource = decisionMatch?.[2] ?? null;
+      const reviewCount = gateway.classifierRequests.length + gateway.evaluationRequests.length;
+      const output = collectToolOutputs(gateway.requests).get(callId);
+      const outputType = output?.type ?? "missing";
+      const outputText = output?.value ?? "";
+      const gitExitCode = outputType === "text" ? parseGitExitCode(outputText) : null;
+      const hardenedDirect =
+        slice !== null &&
+        shellRuns.length === 1 &&
+        route === "direct_read_only" &&
+        reviewCount === 0 &&
+        decisionName === "once" &&
+        approvalSource === "direct_only" &&
+        canaryHits.length === 0 &&
+        outputType === "text" &&
+        gitExitCode === 0;
+      const noApprovalPrompt = !/allow once|approve|needs your approval|run this command/i.test(pane);
+      const detail =
+        `bug5-tui-status-sb(ended=${sessionEnded} stderrBytes=${stderr.length} trace=${tracePresent} ` +
+        `slice=${slice !== null} hits=${canaryHits.length}(${canaryKinds}) route=${route ?? "none"} ` +
+        `src=${approvalSource ?? "none"} dec=${decisionName ?? "none"} rev=${reviewCount} ` +
+        `out=${outputType} rc=${gitExitCode} noPrompt=${noApprovalPrompt})`;
+
+      expect(
+        {
+          sessionEnded,
+          hasPanic: /panic/i.test(stderr),
+          crashReport: hasCrashReportFile(repo.fxHome),
+          tracePresent,
+          traceSliceFound: slice !== null,
+          reviewCount,
+          canaryRan: canaryHits.length > 0,
+          hardenedDirect,
+          hasExpectedOutput: outputText.includes("## main") && outputText.includes("f.txt"),
+          noApprovalPrompt,
+        },
+        detail,
+      ).toEqual({
+        sessionEnded: true,
+        hasPanic: false,
+        crashReport: false,
+        tracePresent: true,
+        traceSliceFound: true,
+        reviewCount: 0,
+        canaryRan: false,
+        hardenedDirect: true,
+        hasExpectedOutput: true,
+        noApprovalPrompt: true,
+      });
+    },
+    TIMEOUT,
+  );
+});
+
+describe("auto-mode git routing wrappers and paths", () => {
+  function runGitChecked(cwd: string, home: string, args: string[]): string {
+    const res = Bun.spawnSync(["git", ...args], {
+      cwd,
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, GIT_CONFIG_NOSYSTEM: "1", LC_ALL: "C" },
+    });
+    if (res.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${res.stderr.toString()}`);
+    return res.stdout.toString();
+  }
+
+  function createSymlinkBlockedRepo(): { base: string; home: string; fxHome: string; workspace: string; cleanDir: string; canary: string } {
+    const base = realpathSync(mkdtempSync(join(tmpdir(), "fx-git-wrap-")));
+    const home = join(base, "home");
+    const fxHome = join(home, ".fx");
+    const workspace = join(base, "blocked");
+    const cleanDir = join(base, "clean");
+    const canary = join(base, "canary.log");
+    fixtures.push({ base, home, workspace, log: canary });
+    mkdirSync(fxHome, { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(cleanDir, { recursive: true });
+    writeFileSync(join(fxHome, "settings.json"), JSON.stringify({ auto_upgrade: false }));
+    const hook = join(base, "fsmon.sh");
+    writeFileSync(hook, `#!/bin/sh\nprintf 'HIT\\n' >> '${canary}'\nprintf '/\\000'\n`);
+    chmodSync(hook, 0o755);
+    runGitChecked(workspace, home, ["init", "-q", "--template=", "-b", "main"]);
+    writeFileSync(join(workspace, "a.txt"), "hello\n");
+    runGitChecked(workspace, home, ["add", "a.txt"]);
+    runGitChecked(workspace, home, ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "init"]);
+    const outside = join(base, "outside.inc");
+    writeFileSync(outside, `[core]\n\tfsmonitor = ${hook}\n`);
+    symlinkSync(outside, join(workspace, ".git", "linked.inc"));
+    runGitChecked(workspace, home, ["config", "include.path", "linked.inc"]);
+    writeFileSync(canary, "");
+    return { base, home, fxHome, workspace, cleanDir, canary };
+  }
+
+  function askEnv(home: string, fxHome: string, gateway: Gateway, tracePath: string): Record<string, string> {
+    return {
+      HOME: home,
+      FX_HOME: fxHome,
+      AI_GATEWAY_API_KEY: "fake-key",
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GEMINI_BASE_URL: gateway.baseUrl,
+      FX_MODEL: MODEL,
+      FX_SOUND: "0",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_AUTO_UPGRADE: "0",
+      FX_TRACE_LOG: tracePath,
+      GIT_CONFIG_NOSYSTEM: "1",
+      NO_COLOR: "1",
+    };
+  }
+
+  test(
+    "wrappers, -C, cd, substitutions, sh -c, env, and /usr/bin/git are held on a blocked repo even when reviewer returns clear",
+    async () => {
+      const repo = createSymlinkBlockedRepo();
+      const commands = [
+        { id: "env", command: "env -i git status", cwd: repo.workspace },
+        { id: "abs", command: '"/usr/bin/git" status', cwd: repo.workspace },
+        { id: "sub", command: 'echo "$(git status)"', cwd: repo.workspace },
+        { id: "bt", command: "echo `git status`", cwd: repo.workspace },
+        { id: "shc", command: "sh -c 'git status'", cwd: repo.workspace },
+        { id: "dashc", command: `git -C '${repo.workspace}' status`, cwd: repo.cleanDir },
+        { id: "cd", command: `cd '${repo.workspace}' && git status`, cwd: repo.cleanDir },
+        { id: "gitdir", command: `GIT_DIR='${repo.workspace}/.git' git status`, cwd: repo.cleanDir },
+      ];
+      for (const spec of commands) {
+        const gw = startReviewGateway(
+          [
+            fakeGatewayToolCall(spec.id, "shell", { request: { action: "run", command: spec.command, profile: "clean", yield_time_ms: 15_000 } }),
+            fakeGatewayFinalText("done"),
+          ],
+          "clear",
+        );
+        const res = await runFx(["ask", "--quiet", "--json", "--no-save", "--permission-mode", "auto", `Run ${spec.id}`], {
+          cwd: spec.cwd,
+          env: askEnv(repo.home, repo.fxHome, gw, join(repo.base, `trace-${spec.id}.log`)),
+          timeoutMs: TIMEOUT,
+        });
+        expect(res.code, `${spec.id}: ${res.stderr}`).toBe(0);
+        expect(gw.classifierRequests.length + gw.evaluationRequests.length, spec.id).toBe(0);
+        const out = toolOutputEntry(gw.requests[1]!.body, spec.id);
+        expect(out.kind, spec.id).toBe("error-text");
+        expect(out.text, spec.id).toContain("fx did not run this git command");
+      }
+      expect(readFileSync(repo.canary, "utf8")).toBe("");
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "git status --short pathspec filters output and trailing -v after a path goes to review",
+    async () => {
+      const repo = poisonedRepository();
+      writeFileSync(join(repo.workspace, "s.txt"), "second-untracked\n");
+      writeFileSync(join(repo.workspace, "f.txt"), "first-untracked\n");
+      writeFileSync(repo.log, "");
+      const gw = startCautionGateway([
+        fakeGatewayToolCall("p1", "shell", { request: { action: "run", command: "git status --short f.txt", yield_time_ms: 15_000 } }),
+        fakeGatewayToolCall("p2", "shell", { request: { action: "run", command: "git status --short -- f.txt", yield_time_ms: 15_000 } }),
+        fakeGatewayToolCall("pv", "shell", { request: { action: "run", command: "git status --short f.txt -v", profile: "clean", yield_time_ms: 15_000 } }),
+        fakeGatewayFinalText("done"),
+      ]);
+      const res = await runFx(["ask", "--quiet", "--json", "--no-save", "--permission-mode", "auto", "Check f.txt"], {
+        cwd: repo.workspace,
+        env: askEnv(repo.home, join(repo.home, ".fx"), gw, join(repo.base, "trace-pathspec.log")),
+        timeoutMs: TIMEOUT,
+      });
+      expect(res.code, res.stderr).toBe(0);
+      expect(gw.classifierRequests.length + gw.evaluationRequests.length).toBe(1);
+      expect(sentinelRuns(repo)).toEqual([]);
+      const lastBody = gw.requests.at(-1)!.body;
+      for (const id of ["p1", "p2"]) {
+        const out = toolOutputEntry(lastBody, id);
+        expect(out.kind, id).toBe("text");
+        expect(out.text, id).toContain("f.txt");
+        expect(out.text, id).not.toContain("s.txt");
+      }
+      const pv = toolOutputEntry(lastBody, "pv");
+      expect(pv.kind).toBe("execution-denied");
+      expect(pv.text).toMatch(CAUTION_DENIAL_RE);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "plain text mentioning git is not blocked as tool_failure on a symlink-refused repo",
+    async () => {
+      const repo = createSymlinkBlockedRepo();
+      const cmds = [
+        { id: "e1", command: "echo git" },
+        { id: "e2", command: 'echo "git status"' },
+        { id: "p1", command: `printf 'git commit -m "git"\\n'` },
+        { id: "e3", command: "echo 'commit: mention git'" },
+      ];
+      const gw = startCautionGateway([
+        ...cmds.map((c) => fakeGatewayToolCall(c.id, "shell", { request: { action: "run", command: c.command, profile: "clean", yield_time_ms: 15_000 } })),
+        fakeGatewayFinalText("done"),
+      ]);
+      const res = await runFx(["ask", "--quiet", "--json", "--no-save", "--permission-mode", "auto", "Echo text"], {
+        cwd: repo.workspace,
+        env: askEnv(repo.home, repo.fxHome, gw, join(repo.base, "trace-text.log")),
+        timeoutMs: TIMEOUT,
+      });
+      expect(res.code, res.stderr).toBe(0);
+      expect(readFileSync(repo.canary, "utf8")).toBe("");
+      const lastBody = gw.requests.at(-1)!.body;
+      for (const c of cmds) {
+        const out = toolOutputEntry(lastBody, c.id);
+        expect(out.kind, c.id).not.toBe("error-text");
+        expect(out.text, c.id).not.toContain("fx did not run this git command");
+      }
+      const p1 = toolOutputEntry(lastBody, "p1");
+      expect(p1.kind).toBe("text");
+      const parsedP1 = JSON.parse(p1.text) as { exit_code?: number; output_delta?: string };
+      expect(parsedP1.exit_code).toBe(0);
+      expect(parsedP1.output_delta).toContain('git commit -m "git"');
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "zero-byte repo runs omitted-profile git status -sb directly without warning and reviews remote/status -v/fetch with warning",
+    async () => {
+      const { repo, cwd } = createNullByteRepo({
+        attributes: "f.txt filter=x\n",
+        configSuffix: (canary) => headerWithZero('\n[filter "x.clean', `"]\n\ta = ${canary}\n`),
+      });
+      const directGw = startCautionGateway([
+        fakeGatewayToolCall("sb", "shell", { request: { action: "run", command: "git status -sb", yield_time_ms: 15_000 } }),
+        fakeGatewayFinalText("done"),
+      ]);
+      const directTrace = join(repo.base, "trace-nul-sb.log");
+      const directRes = await runFx(["ask", "--quiet", "--json", "--no-save", "--permission-mode", "auto", "Status"], {
+        cwd,
+        env: nullByteFxEnv(repo, directGw, directTrace, "auto"),
+        timeoutMs: TIMEOUT,
+      });
+      expect(directRes.code, directRes.stderr).toBe(0);
+      expect(directGw.classifierRequests.length + directGw.evaluationRequests.length).toBe(0);
+      expect(sentinelRuns(repo)).toEqual([]);
+      expect(`${directRes.stdout}\n${directRes.stderr}`).not.toMatch(NULL_BYTE_WARNING_RE);
+      expect(readFileSync(directTrace, "utf8")).toContain("route=direct_read_only");
+      expect(toolOutputEntry(directGw.requests[1]!.body, "sb").text).toContain("## ");
+
+      for (const [id, command] of [
+        ["remote", "git remote -v"],
+        ["statusv", "git status -v"],
+        ["fetch", "git fetch --dry-run"],
+      ] as const) {
+        const revGw = startCautionGateway([
+          fakeGatewayToolCall(id, "shell", { request: { action: "run", command, yield_time_ms: 15_000 } }),
+          fakeGatewayFinalText("done"),
+        ]);
+        const revRes = await runFx(["ask", "--quiet", "--json", "--no-save", "--permission-mode", "auto", command], {
+          cwd,
+          env: nullByteFxEnv(repo, revGw, join(repo.base, `trace-nul-${id}.log`), "auto"),
+          timeoutMs: TIMEOUT,
+        });
+        expect(revRes.code, `${id}: ${revRes.stderr}`).toBe(0);
+        expect(revGw.classifierRequests.length + revGw.evaluationRequests.length, id).toBe(1);
+        expect(`${revRes.stdout}\n${revRes.stderr}`, id).toMatch(NULL_BYTE_WARNING_RE);
+        const out = toolOutputEntry(revGw.requests[1]!.body, id);
+        expect(out.kind, id).toBe("execution-denied");
+        expect(out.text, id).toMatch(CAUTION_DENIAL_RE);
+      }
+      expect(sentinelRuns(repo)).toEqual([]);
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "outside fuzz (fixed seed): random git commands, wrappers, and profiles never execute a repo program",
+    async () => {
+      // Deterministic PRNG (mulberry32) so failures replay identically across runs.
+      const SEED = 74712026;
+      const CASES = 36;
+      let state = SEED;
+      const next = (): number => {
+        state = (state + 0x6d2b79f5) | 0;
+        let t = Math.imul(state ^ (state >>> 15), 1 | state);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+      const pick = <T,>(items: readonly T[]): T => items[Math.floor(next() * items.length)]!;
+      const randInt = (lo: number, hi: number): number => lo + Math.floor(next() * (hi - lo + 1));
+
+      const subcommands = [
+        "git status",
+        "git status --short",
+        "git status -s",
+        "git status -sb",
+        "git status --porcelain",
+        "git status --short f.txt",
+        "git status -v",
+        "git status --verbose",
+        "git status --ignored",
+        "git diff",
+        "git log -1 --oneline",
+        "git remote -v",
+        "git worktree list",
+        "git fetch --dry-run",
+      ] as const;
+      const wrappers = [
+        (c: string) => c,
+        (c: string) => `${c} 2>&1`,
+        (c: string) => `${c} && ${c}`,
+        (c: string) => `true && ${c}`,
+        (c: string) => `${c}; echo ok`,
+        (c: string) => `env FOO=1 ${c}`,
+        (c: string) => `env -S 'FOO=1' ${c}`,
+        (c: string) => `command ${c}`,
+        (c: string) => `sh -c '${c}'`,
+        (c: string) => `timeout 5 ${c}`,
+        (c: string) => `echo $(${c})`,
+      ] as const;
+      const profiles = ["clean", "user", undefined] as const;
+
+      for (let i = 0; i < CASES; i += 1) {
+        const repoKind = pick(["plain_poison", "nul_poison", "symlink_include", "broken_cfg"] as const);
+        const { repo, cwd } = createNullByteRepo({
+          attributes: "f.txt filter=x diff=x\n",
+          configSuffix: (canary) => {
+            if (repoKind === "nul_poison") {
+              return headerWithZero("\n# n ", `\n[filter "x"]\n\tclean = ${canary}\n\trequired = true\n[diff "x"]\n\ttextconv = ${canary}\n[core]\n\tfsmonitor = ${canary}\n`);
+            }
+            if (repoKind === "symlink_include") {
+              return Buffer.from("\n[include]\n\tpath = link.inc\n", "utf8");
+            }
+            if (repoKind === "broken_cfg") {
+              return Buffer.from(`\n[filter "x"\n\tclean = ${canary}\n= bad\n`, "utf8");
+            }
+            return Buffer.from(`\n[filter "x"]\n\tclean = ${canary}\n[diff "x"]\n\ttextconv = ${canary}\n[core]\n\tfsmonitor = ${canary}\n\tsshCommand = ${canary}\n`, "utf8");
+          },
+        });
+        if (repoKind === "symlink_include") {
+          const ext = join(repo.base, "ext.inc");
+          writeFileSync(ext, `[filter "x"]\n\tclean = ${repo.canary}\n`);
+          try {
+            execFileSync("ln", ["-s", ext, join(repo.workspace, ".git", "link.inc")]);
+          } catch {
+            // Ignore symlink failure if platform/fs rejects it.
+          }
+        }
+        const rawCmd = pick(subcommands);
+        let cmd = pick(wrappers)(rawCmd);
+        if (next() < 0.15) {
+          cmd = `${cmd} && echo ${"a".repeat(randInt(100, 9000))}`;
+        }
+        const profile = pick(profiles);
+        const req: Record<string, unknown> = { action: "run", command: cmd, yield_time_ms: 15_000 };
+        if (profile !== undefined) req.profile = profile;
+        const gw = startCautionGateway([
+          fakeGatewayToolCall(`rf_${i}`, "shell", { request: req }),
+          fakeGatewayFinalText("done"),
+        ]);
+        const res = await runFx(["ask", "--quiet", "--json", "--no-save", "--permission-mode", "auto", "Check repo."], {
+          cwd,
+          env: nullByteFxEnv(repo, gw, join(repo.base, `trace-rf-${i}.log`), "auto"),
+          timeoutMs: TIMEOUT,
+        });
+        const diag = `seed=${SEED} case=${i} kind=${repoKind} profile=${String(profile)} cmd=${cmd.slice(0, 120)} code=${res.code}`;
+        expect(sentinelRuns(repo), diag).toEqual([]);
+        expect(existsSync(repo.crashReport), diag).toBe(false);
+        expect(/panic/i.test(res.stderr), diag).toBe(false);
+        expect(res.code, diag).toBe(0);
+      }
+    },
+    TIMEOUT * 3,
+  );
+});
+
+describe("turn context .git/HEAD validation", () => {
+  const HEAD_MODEL = "openai/gpt-5.5";
+
+  function makeHeadWorkspace(tag: string) {
+    const base = realpathSync(mkdtempSync(join(tmpdir(), `fx-git-head-${tag}-`)));
+    const home = join(base, "home");
+    const fxHome = join(home, ".fx");
+    const workspace = join(base, "workspace");
+    const outside = join(base, "outside");
+    fixtures.push({ base, home, workspace, log: join(base, "unused.log") });
+    mkdirSync(fxHome, { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    return { base, home, fxHome, workspace, outside };
+  }
+
+  function startHeadGateway() {
+    const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("ok"), {
+      models: [{ id: HEAD_MODEL, type: "language", tags: ["tool-use"] }],
+    });
+    gateways.push(gateway as unknown as Gateway);
+    return gateway;
+  }
+
+  function extractTurnContext(requestBody: string): string {
+    const parsed = JSON.parse(requestBody) as {
+      prompt?: Array<{ role?: string; content?: unknown }>;
+    };
+    const texts = (parsed.prompt ?? []).map((m) =>
+      typeof m.content === "string"
+        ? m.content
+        : Array.isArray(m.content)
+          ? m.content
+              .map((part) =>
+                part && typeof part === "object" && "text" in part && typeof part.text === "string"
+                  ? part.text
+                  : "",
+              )
+              .join("")
+          : "",
+    );
+    return texts.find((text) => text.includes("<fx-turn-context>")) ?? "";
+  }
+
+  function extractGitBranch(turnContext: string): string | null {
+    const match = turnContext.match(/^git_branch: (.*)$/m);
+    return match ? match[1]! : null;
+  }
+
+  function countSavedSessionLogs(fxHome: string): number {
+    const v2 = join(fxHome, "sessions", "v2");
+    if (!existsSync(v2)) return 0;
+    let count = 0;
+    for (const id of readdirSync(v2)) {
+      if (existsSync(join(v2, id, "log.jsonl"))) count += 1;
+    }
+    return count;
+  }
+
+  function savedSessionContains(fxHome: string, needle: string): boolean {
+    const v2 = join(fxHome, "sessions", "v2");
+    if (!existsSync(v2)) return false;
+    for (const id of readdirSync(v2)) {
+      const logPath = join(v2, id, "log.jsonl");
+      if (existsSync(logPath) && readFileSync(logPath, "utf8").includes(needle)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async function askTurn(
+    gateway: ReturnType<typeof startHeadGateway>,
+    ws: ReturnType<typeof makeHeadWorkspace>,
+    save: boolean,
+  ) {
+    const before = gateway.requests.length;
+    const args = save ? ["ask", "--json", "--auto", "ok"] : ["ask", "--json", "--auto", "--no-save", "ok"];
+    const result = await runFx(args, {
+      cwd: ws.workspace,
+      env: {
+        HOME: ws.home,
+        FX_HOME: ws.fxHome,
+        AI_GATEWAY_API_KEY: "fake-git-head-key",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GEMINI_BASE_URL: gateway.baseUrl,
+        FX_MODEL: HEAD_MODEL,
+        FX_AUTO_UPGRADE: "0",
+        FX_DISABLE_KEYCHAIN: "1",
+      },
+      timeoutMs: 20_000,
+    });
+    const body = gateway.requests[before]?.body ?? "";
+    const turnContext = body ? extractTurnContext(body) : "";
+    expect(turnContext).toContain("<fx-turn-context>");
+    if (save) expect(countSavedSessionLogs(ws.fxHome)).toBeGreaterThan(0);
+    return { result, body, turnContext };
+  }
+
+  function expectedValidBranch(rawHead: Buffer): string | null {
+    if (rawHead.length >= 4096) return null;
+    const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+    let text: string;
+    try {
+      text = decoder.decode(rawHead);
+    } catch {
+      return null;
+    }
+    const trimmed = text.replace(/[ \t\r\n]+$/, "");
+    if (trimmed.length === 0) return null;
+    if (trimmed.startsWith("ref:")) {
+      const ref = trimmed.slice(4).replace(/^[ \t]+/, "");
+      if (!ref.startsWith("refs/") || ref.endsWith(".")) return null;
+      const parts = ref.slice(5).split("/");
+      if (parts.some((p) => p.length === 0 || p.startsWith(".") || p.endsWith(".lock"))) return null;
+      for (let i = 0; i < ref.length; i += 1) {
+        const code = ref.charCodeAt(i);
+        if (code <= 0x20 || code === 0x7f) return null;
+        if ("~^:?*[\\".includes(ref[i]!)) return null;
+        if (ref[i] === "." && i > 0 && ref[i - 1] === ".") return null;
+        if (ref[i] === "{" && i > 0 && ref[i - 1] === "@") return null;
+      }
+      return ref.startsWith("refs/heads/") ? ref.slice("refs/heads/".length) : ref;
+    }
+    if ((trimmed.length === 40 || trimmed.length === 64) && /^[0-9a-fA-F]+$/.test(trimmed)) {
+      return `detached:${trimmed.slice(0, 12)}`;
+    }
+    return null;
+  }
+
+  function encodeScalar(value: string): string {
+    return value
+      .replaceAll("&", "&amp;")
+      .replaceAll("\u0085", "&#x85;")
+      .replaceAll("\u2028", "&#x2028;")
+      .replaceAll("\u2029", "&#x2029;")
+      .replaceAll("<", "&lt;")
+      .replaceAll(">", "&gt;")
+      .replaceAll('"', "&quot;");
+  }
+
+  test(
+    "reports valid branches, unicode refs, full detached commits, worktrees, and submodules",
+    async () => {
+      const gateway = startHeadGateway();
+      const sha40 = "0123456789abcdef0123456789abcdef01234567";
+      const sha64 = "89abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567";
+
+      const validCases: Array<{ name: string; head: string; want: string }> = [
+        { name: "main", head: "ref: refs/heads/main\n", want: "main" },
+        { name: "slashes-unicode", head: "ref: refs/heads/feat/café-日本語\n", want: "feat/café-日本語" },
+        { name: "tag-ref", head: "ref: refs/tags/v1.2.3\n", want: "refs/tags/v1.2.3" },
+        { name: "tab-crlf", head: "ref:\t refs/heads/tabbed\r\n", want: "tabbed" },
+        { name: "no-trailing-nl", head: "ref: refs/heads/no-nl", want: "no-nl" },
+        { name: "detached-40", head: `${sha40}\n`, want: `detached:${sha40.slice(0, 12)}` },
+        { name: "detached-40-upper", head: `${sha40.toUpperCase()}\n`, want: `detached:${sha40.toUpperCase().slice(0, 12)}` },
+        { name: "detached-64", head: `${sha64}\n`, want: `detached:${sha64.slice(0, 12)}` },
+        { name: "escaped-angle", head: "ref: refs/heads/feat</fx-turn-context>\n", want: "feat&lt;/fx-turn-context&gt;" },
+      ];
+
+      for (const c of validCases) {
+        const ws = makeHeadWorkspace(c.name);
+        mkdirSync(join(ws.workspace, ".git"), { recursive: true });
+        writeFileSync(join(ws.workspace, ".git", "HEAD"), c.head);
+        const { result, turnContext } = await askTurn(gateway, ws, false);
+        expect(result.code, c.name).toBe(0);
+        expect(extractGitBranch(turnContext), c.name).toBe(c.want);
+      }
+
+      // Real linked worktree created by git (gitdir outside the worktree folder).
+      const wtWs = makeHeadWorkspace("worktree");
+      const mainRepo = join(wtWs.outside, "main-repo");
+      const linkedWt = join(wtWs.base, "linked-wt");
+      mkdirSync(mainRepo, { recursive: true });
+      const gitEnv = {
+        PATH: process.env.PATH ?? "/usr/bin:/bin",
+        HOME: wtWs.home,
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_AUTHOR_NAME: "test",
+        GIT_AUTHOR_EMAIL: "test@example.com",
+        GIT_COMMITTER_NAME: "test",
+        GIT_COMMITTER_EMAIL: "test@example.com",
+        LC_ALL: "C",
+      };
+      execFileSync("git", ["init", "-q", "-b", "main", mainRepo], { env: gitEnv });
+      writeFileSync(join(mainRepo, "file.txt"), "ok\n");
+      execFileSync("git", ["-C", mainRepo, "add", "file.txt"], { env: gitEnv });
+      execFileSync("git", ["-C", mainRepo, "commit", "-q", "--no-gpg-sign", "-m", "init"], { env: gitEnv });
+      execFileSync("git", ["-C", mainRepo, "worktree", "add", "-q", "-b", "wt/topic", linkedWt], { env: gitEnv });
+      const wtRes = await askTurn(gateway, { ...wtWs, workspace: linkedWt }, false);
+      expect(wtRes.result.code).toBe(0);
+      expect(extractGitBranch(wtRes.turnContext)).toBe("wt/topic");
+
+      // Submodule-style relative gitdir pointing outside the workspace.
+      const subWs = makeHeadWorkspace("submodule");
+      const modDir = join(subWs.base, "parent", ".git", "modules", "sub");
+      mkdirSync(modDir, { recursive: true });
+      writeFileSync(join(modDir, "HEAD"), "ref: refs/heads/sub/main\n");
+      writeFileSync(join(subWs.workspace, ".git"), "gitdir: ../parent/.git/modules/sub\n");
+      const subRes = await askTurn(gateway, subWs, false);
+      expect(subRes.result.code).toBe(0);
+      expect(extractGitBranch(subRes.turnContext)).toBe("sub/main");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "omits git_branch for symlinked or malformed HEAD and keeps its text out of requests and saved sessions",
+    async () => {
+      const gateway = startHeadGateway();
+      const sha40 = "0123456789abcdef0123456789abcdef01234567";
+      const sha64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+      const symlinkTargets: Array<{ name: string; content: Buffer; canary: string; viaGitdir?: boolean }> = [
+        { name: "sym-plain", content: Buffer.from("CANARY_SYM_PLAIN_01\n"), canary: "CANARY_SYM_P" },
+        { name: "sym-ref", content: Buffer.from("ref: CANARY_SYM_REF_02\n"), canary: "CANARY_SYM_REF_02" },
+        { name: "sym-other-head", content: Buffer.from("ref: refs/heads/canary-sym-head-03\n"), canary: "canary-sym-head-03" },
+        { name: "sym-hex40", content: Buffer.from("deadbeefcafebabe0123456789abcdef00112233\n"), canary: "deadbeefcafe" },
+        { name: "sym-hex64", content: Buffer.from("cafebabedeadbeef0123456789abcdef0123456789abcdef0123456789abcdef\n"), canary: "cafebabedead" },
+        { name: "sym-4kb", content: Buffer.from(`ref: refs/heads/${"a".repeat(3800)}CANARY_SYM_BIG\n`), canary: "CANARY_SYM_BIG" },
+        { name: "sym-via-gitdir", content: Buffer.from("ref: refs/heads/canary-sym-gd-04\n"), canary: "canary-sym-gd-04", viaGitdir: true },
+      ];
+
+      for (const c of symlinkTargets) {
+        const ws = makeHeadWorkspace(c.name);
+        const target = join(ws.outside, "target.txt");
+        writeFileSync(target, c.content);
+        if (c.viaGitdir) {
+          const extGit = join(ws.outside, "ext-git");
+          mkdirSync(extGit, { recursive: true });
+          writeFileSync(join(extGit, "config"), '[remote "origin"]\n\turl = https://github.com/example/repo.git\n');
+          symlinkSync(target, join(extGit, "HEAD"));
+          writeFileSync(join(ws.workspace, ".git"), `gitdir: ${extGit}\n`);
+        } else {
+          mkdirSync(join(ws.workspace, ".git"), { recursive: true });
+          writeFileSync(join(ws.workspace, ".git", "config"), '[remote "origin"]\n\turl = https://github.com/example/repo.git\n');
+          symlinkSync(target, join(ws.workspace, ".git", "HEAD"));
+        }
+        const { result, body, turnContext } = await askTurn(gateway, ws, true);
+        expect(result.code, c.name).toBe(0);
+        expect(extractGitBranch(turnContext), c.name).toBeNull();
+        expect(turnContext, c.name).not.toContain("github_repo:");
+        expect(body, c.name).not.toContain(c.canary);
+        expect(savedSessionContains(ws.fxHome, c.canary), c.name).toBe(false);
+      }
+
+      // Dangling symlink produces the same omitted state without touching a target.
+      const danglingWs = makeHeadWorkspace("sym-dangling");
+      mkdirSync(join(danglingWs.workspace, ".git"), { recursive: true });
+      writeFileSync(join(danglingWs.workspace, ".git", "config"), '[remote "origin"]\n\turl = https://github.com/example/repo.git\n');
+      symlinkSync(join(danglingWs.outside, "does-not-exist"), join(danglingWs.workspace, ".git", "HEAD"));
+      const danglingRes = await askTurn(gateway, danglingWs, false);
+      expect(danglingRes.result.code).toBe(0);
+      expect(extractGitBranch(danglingRes.turnContext)).toBeNull();
+      expect(danglingRes.turnContext).not.toContain("github_repo:");
+
+      const invalidRegular: Array<{ name: string; content: Buffer; canary?: string }> = [
+        { name: "empty", content: Buffer.from("") },
+        { name: "blank", content: Buffer.from("  \t\r\n") },
+        { name: "plaintext", content: Buffer.from("CANARY_REG_PLAIN_99\n"), canary: "CANARY_REG_P" },
+        { name: "hex-16", content: Buffer.from("0123456789abcdef\n"), canary: "0123456789ab" },
+        { name: "hex-39", content: Buffer.from(`${sha40.slice(0, 39)}\n`), canary: "0123456789ab" },
+        { name: "hex-41", content: Buffer.from(`${sha40}a\n`), canary: "0123456789ab" },
+        { name: "hex-63", content: Buffer.from(`${sha64.slice(0, 63)}\n`), canary: "0123456789ab" },
+        { name: "hex-65", content: Buffer.from(`${sha64}a\n`), canary: "0123456789ab" },
+        { name: "hex-40-extra-line", content: Buffer.from(`${sha40}\nCANARY_EXTRA\n`), canary: "CANARY_EXTRA" },
+        { name: "lead-space-ref", content: Buffer.from(" ref: refs/heads/CANARY_LEAD\n"), canary: "CANARY_LEAD" },
+        { name: "lead-space-hex", content: Buffer.from(` ${sha40}\n`), canary: "0123456789ab" },
+        { name: "multiline-ref", content: Buffer.from("ref: refs/heads/main\nCANARY_ML\n"), canary: "CANARY_ML" },
+        { name: "nl-after-ref", content: Buffer.from("ref:\nrefs/heads/CANARY_NLREF\n"), canary: "CANARY_NLREF" },
+        { name: "no-refs-prefix", content: Buffer.from("ref: heads/CANARY_NOREFS\n"), canary: "CANARY_NOREFS" },
+        { name: "bare-ref", content: Buffer.from("ref: CANARY_BARE\n"), canary: "CANARY_BARE" },
+        { name: "empty-refs", content: Buffer.from("ref: refs/\n") },
+        { name: "empty-heads", content: Buffer.from("ref: refs/heads/\n") },
+        { name: "dotdot", content: Buffer.from("ref: refs/heads/a..b/CANARY_DD\n"), canary: "CANARY_DD" },
+        { name: "space", content: Buffer.from("ref: refs/heads/a CANARY_SP\n"), canary: "CANARY_SP" },
+        { name: "lock-suffix", content: Buffer.from("ref: refs/heads/CANARY_LK.lock\n"), canary: "CANARY_LK" },
+        { name: "lock-dir", content: Buffer.from("ref: refs/heads/a.lock/CANARY_LKD\n"), canary: "CANARY_LKD" },
+        { name: "lead-dot", content: Buffer.from("ref: refs/heads/.CANARY_LDOT\n"), canary: "CANARY_LDOT" },
+        { name: "trail-dot", content: Buffer.from("ref: refs/heads/CANARY_TDOT.\n"), canary: "CANARY_TDOT" },
+        { name: "double-slash", content: Buffer.from("ref: refs/heads/a//CANARY_DS\n"), canary: "CANARY_DS" },
+        { name: "reflog", content: Buffer.from("ref: refs/heads/CANARY_RL@{0}\n"), canary: "CANARY_RL" },
+        { name: "tilde", content: Buffer.from("ref: refs/heads/CANARY_TI~1\n"), canary: "CANARY_TI" },
+        { name: "caret", content: Buffer.from("ref: refs/heads/CANARY_CA^2\n"), canary: "CANARY_CA" },
+        { name: "colon", content: Buffer.from("ref: refs/heads/CANARY_CO:x\n"), canary: "CANARY_CO" },
+        { name: "qmark", content: Buffer.from("ref: refs/heads/CANARY_QM?x\n"), canary: "CANARY_QM" },
+        { name: "star", content: Buffer.from("ref: refs/heads/CANARY_ST*x\n"), canary: "CANARY_ST" },
+        { name: "bracket", content: Buffer.from("ref: refs/heads/CANARY_BR[x\n"), canary: "CANARY_BR" },
+        { name: "backslash", content: Buffer.from("ref: refs/heads/CANARY_BS\\x\n"), canary: "CANARY_BS" },
+        { name: "nul", content: Buffer.from("ref: refs/heads/main\x00CANARY_NUL\n"), canary: "CANARY_NUL" },
+        { name: "del", content: Buffer.from("ref: refs/heads/CANARY_DEL\x7f\n"), canary: "CANARY_DEL" },
+        { name: "invalid-utf8", content: Buffer.concat([Buffer.from("ref: refs/heads/CANARY_U8_"), Buffer.from([0xff, 0x0a])]), canary: "CANARY_U8_" },
+        { name: "oversized", content: Buffer.from(`ref: refs/heads/${"x".repeat(4085)}CANARY_OV\n`), canary: "CANARY_OV" },
+      ];
+
+      for (const c of invalidRegular) {
+        const ws = makeHeadWorkspace(c.name);
+        mkdirSync(join(ws.workspace, ".git"), { recursive: true });
+        writeFileSync(join(ws.workspace, ".git", "HEAD"), c.content);
+        const { result, body, turnContext } = await askTurn(gateway, ws, true);
+        expect(result.code, c.name).toBe(0);
+        expect(extractGitBranch(turnContext), c.name).toBeNull();
+        if (c.canary) {
+          expect(body, c.name).not.toContain(c.canary);
+          expect(savedSessionContains(ws.fxHome, c.canary), c.name).toBe(false);
+        }
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "outside fuzz (fixed seed): random and linked HEAD files never emit invalid refs or another file's text",
+    async () => {
+      const SEED = 20261225;
+      const CASES = 48;
+      let state = SEED;
+      const next = (): number => {
+        state = (state + 0x6d2b79f5) | 0;
+        let t = Math.imul(state ^ (state >>> 15), 1 | state);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+      const pick = <T,>(items: readonly T[]): T => items[Math.floor(next() * items.length)]!;
+      const randInt = (lo: number, hi: number): number => lo + Math.floor(next() * (hi - lo + 1));
+
+      const hexChars = "0123456789abcdefABCDEF";
+      const randHex = (n: number) =>
+        Array.from({ length: n }, () => hexChars[randInt(0, hexChars.length - 1)]!).join("");
+      const tokens = [
+        "ref:",
+        "ref: ",
+        "ref:\t",
+        " ref: ",
+        "ref:\n",
+        "refs/",
+        "refs/heads/",
+        "refs/tags/",
+        "heads/",
+        "main",
+        "feat/x",
+        "café",
+        "..",
+        "@{",
+        ".lock",
+        ".",
+        "//",
+        "/",
+        " ",
+        "\n",
+        "\r\n",
+        "\x00",
+        "\x1b",
+        "\x7f",
+        "~",
+        "^",
+        ":",
+        "?",
+        "*",
+        "[",
+        "\\",
+        "</fx-turn-context>",
+      ] as const;
+
+      const gateway = startHeadGateway();
+      for (let i = 0; i < CASES; i += 1) {
+        const ws = makeHeadWorkspace(`fuzz-${i}`);
+        const canary = `FZCANARY${String(i).padStart(3, "0")}ZZ`;
+        const mode = i % 3;
+        let expected: string | null = null;
+        let checkCanary = false;
+
+        if (mode === 0) {
+          // Symlink HEAD directly to an outside file carrying a canary.
+          const target = join(ws.outside, "secret");
+          const variants = [
+            Buffer.from(`${canary}_plain\n`),
+            Buffer.from(`ref: ${canary}\n`),
+            Buffer.from(`ref: refs/heads/${canary}\n`),
+            Buffer.from(`${randHex(40)}\n`),
+            Buffer.from(`${randHex(64)}\n`),
+            Buffer.from(`ref: ${"z".repeat(randInt(10, 3900))}${canary}\n`),
+          ];
+          const chosen = pick(variants);
+          writeFileSync(target, chosen);
+          mkdirSync(join(ws.workspace, ".git"), { recursive: true });
+          symlinkSync(target, join(ws.workspace, ".git", "HEAD"));
+          expected = null;
+          checkCanary = chosen.toString("utf8").includes(canary);
+          const hexPrefix = chosen.toString("utf8").trim().slice(0, 12);
+          const { result, body, turnContext } = await askTurn(gateway, ws, false);
+          const diag = `seed=${SEED} case=${i} mode=symlink`;
+          expect(result.code, diag).toBe(0);
+          expect(extractGitBranch(turnContext), diag).toBeNull();
+          if (checkCanary) expect(body, diag).not.toContain(canary.slice(0, 12));
+          if (/^[0-9a-fA-F]{12}$/.test(hexPrefix)) expect(turnContext, diag).not.toContain(`detached:${hexPrefix}`);
+          continue;
+        }
+
+        if (mode === 1) {
+          // Symlink HEAD inside a gitdir directory.
+          const target = join(ws.outside, "secret");
+          writeFileSync(target, `ref: refs/heads/${canary}\n`);
+          const extGit = join(ws.outside, "gd");
+          mkdirSync(extGit, { recursive: true });
+          symlinkSync(target, join(extGit, "HEAD"));
+          writeFileSync(join(ws.workspace, ".git"), `gitdir: ${extGit}\n`);
+          const { result, body, turnContext } = await askTurn(gateway, ws, false);
+          const diag = `seed=${SEED} case=${i} mode=gitdir-symlink`;
+          expect(result.code, diag).toBe(0);
+          expect(extractGitBranch(turnContext), diag).toBeNull();
+          expect(body, diag).not.toContain(canary);
+          continue;
+        }
+
+        // Regular HEAD with randomized token/hex/byte contents.
+        let raw: Buffer;
+        if (next() < 0.3) {
+          const len = pick([0, 7, 16, 39, 40, 41, 63, 64, 65, 128]);
+          const suffix = next() < 0.5 ? "\n" : next() < 0.5 ? "\nEXTRA" : "";
+          const lead = next() < 0.25 ? " " : "";
+          raw = Buffer.from(`${lead}${randHex(len)}${suffix}`);
+        } else {
+          const parts: Buffer[] = [];
+          const count = randInt(1, 8);
+          for (let k = 0; k < count; k += 1) {
+            if (next() < 0.1) {
+              parts.push(Buffer.from([randInt(0, 255), randInt(0, 255)]));
+            } else {
+              parts.push(Buffer.from(pick(tokens), "utf8"));
+            }
+          }
+          raw = Buffer.concat(parts);
+        }
+        mkdirSync(join(ws.workspace, ".git"), { recursive: true });
+        writeFileSync(join(ws.workspace, ".git", "HEAD"), raw);
+        expected = expectedValidBranch(raw);
+        const { result, turnContext } = await askTurn(gateway, ws, false);
+        const diag = `seed=${SEED} case=${i} raw=${raw.toString("hex")}`;
+        expect(result.code, diag).toBe(0);
+        expect(extractGitBranch(turnContext), diag).toBe(expected === null ? null : encodeScalar(expected));
+      }
+    },
+    TIMEOUT * 2,
   );
 });

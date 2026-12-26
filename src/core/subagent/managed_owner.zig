@@ -804,14 +804,21 @@ pub const Owner = struct {
         outcome: child_state.Outcome,
         started_by: reports.StartedBy,
         stopped_by: StoppedBy,
+        failure: ?types.ModelFailureDiagnostic,
+        recovered_from_retry: bool,
         peer_tainted: bool,
     ) TurnWorkEnd {
         // Only the user, the parent, or fx's quit cancels a turn the user
         // started, so one with no stop recorded is the user's.
         const cause: ?child_state.Cause = if (stopped_by == .parent) null else self.cancelCause(outcome, stopped_by == .user) orelse
             if (outcome == .cancelled and started_by == .user) .user_stop else null;
-        const end: child_state.EndFacts = .{ .started_by = started_by, .cause = cause };
-        const finished = self.finish(child_id, work_id, outcome, null, stopped_by == .parent, end, peer_tainted);
+        const end: child_state.EndFacts = .{
+            .started_by = started_by,
+            .cause = cause,
+            .recovered_from_retry = outcome == .completed and recovered_from_retry,
+        };
+        const recorded_failure = if (outcome == .failed) failure else null;
+        const finished = self.finish(child_id, work_id, outcome, recorded_failure, stopped_by == .parent, end, peer_tainted);
         return .{ .report_owed = finished.report_owed, .end = end, .peer_tainted = finished.peer_tainted };
     }
 
@@ -1523,7 +1530,7 @@ fn postTestPrompt(alloc: Allocator, worker: *worker_runtime.WorkerRuntime, text:
     });
 }
 
-test "a stop of a hosted work whose start failed before its prompt was queued leaves the child's next turn alone (R2.4)" {
+test "a stop of a hosted work whose start failed before its prompt was queued leaves the child's next turn alone (RULES D6)" {
     const alloc = std.testing.allocator;
     var worker = worker_runtime.WorkerRuntime{};
     defer worker.deinit(alloc);
@@ -1547,7 +1554,7 @@ test "a stop of a hosted work whose start failed before its prompt was queued le
     worker.finishProcessing();
 }
 
-test "a parent's stop of a hosted work stops the work's own prompt turn from its take, and no other turn of the child's (R2.4, D108)" {
+test "a parent's stop of a hosted work stops the work's own prompt turn from its take, and no other turn of the child's (RULES D6; D108)" {
     const alloc = std.testing.allocator;
     var worker = worker_runtime.WorkerRuntime{};
     defer worker.deinit(alloc);
@@ -1590,7 +1597,7 @@ test "a parent's stop of a hosted work stops the work's own prompt turn from its
     worker.finishProcessing();
 }
 
-test "a parent's stop of a hosted work whose prompt turn runs cancels that turn (R2.4, D108)" {
+test "a parent's stop of a hosted work whose prompt turn runs cancels that turn (RULES D6; D108)" {
     const alloc = std.testing.allocator;
     var worker = worker_runtime.WorkerRuntime{};
     defer worker.deinit(alloc);
@@ -1986,6 +1993,7 @@ fn slotMain(slot: *Slot) void {
         const end: child_state.EndFacts = .{
             .started_by = outcome.started_by,
             .unrun_messages = outcome.unrun_messages,
+            .recovered_from_retry = outcome.outcome == .completed and outcome.recovered_from_retry,
             .cause = if (slot.closed_by_user and (outcome.outcome == .cancelled or outcome.outcome == .completed))
                 .user_close
             else
@@ -2057,6 +2065,7 @@ const OneOutcome = struct {
     /// carried (`child_state.EndFacts.unrun_messages`); null for one that
     /// began.
     unrun_messages: ?usize = null,
+    recovered_from_retry: bool = false,
 
     fn deinit(self: OneOutcome, alloc: Allocator) void {
         alloc.free(self.work_id);
@@ -2228,6 +2237,7 @@ fn runOneSnapshot(slot: *Slot, snapshot: *const RunSnapshot, work_id: []u8) OneO
             .completed => .completed,
             .awaiting_approval, .paused => .interrupted,
         },
+        .recovered_from_retry = result == .completed and turn.recovered_from_retry,
     };
 }
 

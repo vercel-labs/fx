@@ -33,7 +33,7 @@ pub fn shellKind(path: []const u8) ?ShellKind {
 
 /// Candidates for the shell that runs when the login shell is neither Bash nor
 /// Zsh, in the order fx tries them. Only fixed system paths belong here: the
-/// login shell's directory and `PATH` are never searched (`RULES.md` R4.4).
+/// login shell's directory and `PATH` are never searched (`RULES.md` S2).
 /// The last entry covers NixOS hosts without `/bin/bash`.
 const bash_fallbacks = [_][]const u8{
     "/bin/bash",
@@ -467,14 +467,14 @@ fn removeInteractiveFlag(invocation: *Invocation) void {
 pub const system_root_default_path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 pub const system_user_default_path = "/usr/local/bin:/usr/bin:/bin:/usr/local/games:/usr/games";
 /// Cap restored `PATH` below Linux's 128 KiB `MAX_ARG_STRLEN` on 4 KiB pages
-/// so merging cannot push `execve` past `E2BIG` (R3.7).
+/// so merging cannot push `execve` past `E2BIG` (RULES D8).
 const max_restored_path_bytes: usize = 64 * 1024;
 /// Cap the combined formatted restore snippet so two branches plus single-quote
-/// expansion stay below `MAX_ARG_STRLEN` and `LauncherConfig` limits (R3.7).
+/// expansion stay below `MAX_ARG_STRLEN` and `LauncherConfig` limits (RULES D8).
 const max_path_restore_snippet_bytes: usize = 32 * 1024;
 /// Cap combined `prelude + command` bytes for a single `-c` argument, leaving
 /// 1 KiB headroom below Linux's 128 KiB `MAX_ARG_STRLEN` for the captured zsh
-/// prelude and trailing NUL (R3.7).
+/// prelude and trailing NUL (RULES D8).
 pub const max_path_restore_arg_bytes: usize = 128 * 1024 - 1024;
 
 const user_excluded_paths = [_][]const u8{

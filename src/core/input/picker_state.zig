@@ -448,7 +448,7 @@ pub const State = struct {
 
     /// Bind the picker to its replies until the composer is edited or cleared.
     /// It keeps each reply's length and hash, not its bytes, so its memory does
-    /// not grow with the replies (RULES.md R3.7). The hash only tells a changed
+    /// not grow with the replies (RULES.md D8). The hash only tells a changed
     /// reply apart and guards no secret: a collision copies another target of
     /// the same replies.
     pub fn reconcileCopySnapshot(self: *State, agent: usize, replies: []const []const u8) bool {

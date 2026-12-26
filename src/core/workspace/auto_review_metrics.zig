@@ -265,7 +265,7 @@ fn fill(slot: *Review, input: Record, call_id: *const tool_call_metrics.KeptCall
 pub fn record(input: Record) void {
     const call_id: tool_call_metrics.KeptCallId = .of(input.call_id);
     // Secret-safe truncation runs before locking so reviewers never block the
-    // UI thread while copying long action or rationale strings (RULES.md R2.1).
+    // UI thread while copying long action or rationale strings (RULES.md H3).
     var entry: Review = undefined;
     fill(&entry, input, &call_id);
     const zio = io_mod.getIo();

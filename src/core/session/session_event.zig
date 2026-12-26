@@ -240,7 +240,7 @@ pub const ConversationToolResult = struct {
     display_output: ?[]const u8 = null,
     /// Never in the piece either: a v2 session saves it as a
     /// `tool_result_view_cap` item right after a truncated `tool_result` whose
-    /// live model view exceeded the 4 KiB saved preview (RULES R3.5).
+    /// live model view exceeded the 4 KiB saved preview (RULES H2).
     view_cap_bytes: ?usize = null,
 
     /// The fields only their own items carry. The piece never holds one, and

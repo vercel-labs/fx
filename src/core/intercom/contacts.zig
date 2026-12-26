@@ -745,7 +745,7 @@ pub fn auditOrRepair(io: Io, fx_home: []const u8, local_scope: []const u8, local
     defer scope_dir.close(io);
     if (scope_entry.writable) report.bad_permissions += 1;
 
-    // Fail closed (R4.2): never mutate under a group/other-writable ancestor.
+    // Fail closed (S1): never mutate under a group/other-writable ancestor.
     const can_repair = repair and report.bad_permissions == 0;
     auditContacts(io, scope_dir, local_host, can_repair, &report);
 

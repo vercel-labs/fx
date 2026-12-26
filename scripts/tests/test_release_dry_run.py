@@ -63,7 +63,7 @@ def release() -> str:
 def chmod_before_version(smoke: str) -> bool:
     """Whether the Intel smoke job makes the binary runnable before it first
     runs it: the first line that names each command and is not a comment, in
-    any form, so a second real use still counts (R7.4)."""
+    any form, so a second real use still counts (RULES M2)."""
     chmod = first_code_line(smoke, "chmod +x zig-out/bin/fx")
     version = first_code_line(smoke, "./zig-out/bin/fx --version")
     return chmod != -1 and version != -1 and chmod < version
@@ -329,7 +329,7 @@ class ReleaseParityTests(unittest.TestCase):
 
     def test_arm64_check_runs_releases_checks_before_signing(self) -> None:
         ours = workflow_job(dry_run(), "check-macos-arm64")
-        theirs = workflow_job(release(), "sign-macos")
+        theirs = workflow_job(release(), "sign-macos-arm64")
         self.assertTrue(has_line(ours, "needs: [select, build-macos-arm64, build-macos-arm64-fast]", "    "))
         for name in ("Require native arm64 host", "Download eligible candidate", "Restore executable mode", "Confirm release eligibility"):
             with self.subTest(name):
@@ -590,19 +590,23 @@ class HostedReleaseWorkflowTests(unittest.TestCase):
                 "linux-x86_64": "${{ needs.build-linux-x86_64.outputs.artifact-id || needs.build-linux-x86_64-fast.outputs.artifact-id }}",
             },
         )
-        sign = self.jobs["sign-macos"]
+        sign_x64 = self.jobs["sign-macos-x86_64"]
+        self.assertEqual(sign_x64["needs"], ["check-version", "build-macos-x86_64"])
+        self.assertEqual(sign_x64["environment"], "apple-signing")
+        intel_download = next(s for s in sign_x64["steps"] if s.get("name") == "Download the unsigned Intel binary")
+        self.assertEqual(intel_download["with"]["name"], "unsigned-macos-x86_64")
+
+        sign_arm64 = self.jobs["sign-macos-arm64"]
         self.assertEqual(
-            sign["needs"],
-            ["check-version", "build-macos-arm64", "build-macos-arm64-fast", "build-macos-x86_64", "package-linux"],
+            sign_arm64["needs"],
+            ["check-version", "build-macos-arm64", "build-macos-arm64-fast"],
         )
-        self.assertEqual(sign["environment"], "apple-signing")
-        arm64_download = next(s for s in sign["steps"] if s.get("name") == "Download eligible candidate")
+        self.assertEqual(sign_arm64["environment"], "apple-signing")
+        arm64_download = next(s for s in sign_arm64["steps"] if s.get("name") == "Download eligible candidate")
         self.assertEqual(
             arm64_download["with"]["artifact-ids"],
             "${{ needs.build-macos-arm64.outputs.artifact-id || needs.build-macos-arm64-fast.outputs.artifact-id }}",
         )
-        intel_download = next(s for s in sign["steps"] if s.get("name") == "Download the unsigned Intel binary")
-        self.assertEqual(intel_download["with"]["name"], "unsigned-macos-x86_64")
         self.assertEqual(self.jobs["build-macos-x86_64"]["if"], "needs.check-version.outputs.needed == 'true'")
         self.assertEqual(self.jobs["release"]["environment"], "release")
 

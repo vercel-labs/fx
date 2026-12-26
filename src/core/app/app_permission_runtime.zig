@@ -23,7 +23,7 @@ pub const State = struct {
 
 pub const yolo_warning_text = permissions.yolo_warning_text;
 pub const yolo_warning_compact_text = "Full access";
-/// What a permission-mode change did. `pending`: a hook check runs, and the change applies when its answer comes (R2.1).
+/// What a permission-mode change did. `pending`: a hook check runs, and the change applies when its answer comes (RULES H3).
 pub const ModeChange = enum { applied, refused, pending };
 
 /// Where a mode change came from. A typed `/permissions` prints its notice when the change applies; Shift+Tab prints none.
@@ -197,7 +197,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// As `copyGrants`, but never waits: null while another thread holds the
         /// authority lock, so a crash report can say so instead of blocking
-        /// (`RULES.md` R2.3).
+        /// (`RULES.md` D10).
         pub fn tryCopyGrants(app: anytype, agent: anytype, alloc: std.mem.Allocator) !?[]types.PermissionGrant {
             if (!tryLockAuthority(app)) return null;
             defer unlockAuthority(app);
@@ -425,7 +425,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// Sets `mode` and saves it, as `selectMode` does. When a ConfigChange hook would run for the change,
         /// the change waits for its answer: the result is `pending`, and `finishGatedChange` applies or shows it on a
-        /// later tick (R2.1). `refused` means a hook refused it or another change already waits; nothing changed then.
+        /// later tick (RULES H3). `refused` means a hook refused it or another change already waits; nothing changed then.
         pub fn trySelectMode(app: *App, agent: *AppAgent, mode: types.PermissionMode, origin: ChangeOrigin) !ModeChange {
             const current = modeOf(app, agent);
             if (mode != current) {
@@ -482,7 +482,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// Starts the hook check for a mode change. Null when no trusted hook would run for it: the caller applies the change
         /// now. `.pending` when the check started. `.refused` when another change waits, or the check could not start: the change
-        /// fails closed, with a notice (R4.2).
+        /// fails closed, with a notice (RULES S1).
         fn gateModeChange(app: *App, agent: *AppAgent, change: app_hook_gate_runtime.PermissionModeChange) !?ModeChange {
             if (comptime !@hasField(App, "hook_gate")) return null;
             const lifecycle = app_agent_runtime.Runtime(App).lifecycleContext(app, agent);
@@ -500,7 +500,7 @@ pub fn Runtime(comptime App: type) type {
             return if (started) .pending else null;
         }
 
-        /// Applies or shows a finished permission-mode check, on the UI thread (R2.1). The change applies to the screen
+        /// Applies or shows a finished permission-mode check, on the UI thread (RULES H3). The change applies to the screen
         /// agent of the session it was made in (`gatedTarget`). If either changed or the agent closed meanwhile, the
         /// change is dropped and the person is told why.
         pub fn finishGatedChange(app: *App, taken: *app_hook_gate_runtime.Taken) !void {

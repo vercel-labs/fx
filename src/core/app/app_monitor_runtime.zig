@@ -90,7 +90,7 @@ pub fn Runtime(comptime App: type) type {
                     return;
                 },
                 .unsupported_version => |ver| {
-                    // R3.5: open newer format read-only and never rewrite it.
+                    // RULES H2: open newer format read-only and never rewrite it.
                     registry.setReadOnlyRecord(true);
                     const msg = fmt_rt.allocPrint(app.alloc, "saved monitor snapshot uses newer format v{d}; opened read-only without restoring", .{ver}) catch return;
                     defer mem_utils.free(app.alloc, msg);
@@ -261,7 +261,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// Flushes any unsaved monitor record change for `agent`'s `session_id`
         /// right before `closeV2Session` releases its exclusive writer lock
-        /// (R3.6). Synchronously stops active commands, draining final output
+        /// (RULES D2). Synchronously stops active commands, draining final output
         /// to `mon-N.log`; every monitor starts again on reopen.
         pub fn flushForClose(app: *App, agent: *AppAgent, session_id: []const u8) void {
             if (comptime !monitor.supported) return;
@@ -357,7 +357,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// Saves records when monitors changed, and posts restart notes and
         /// due events for every open top-level TUI instance. Runs on the main
-        /// loop each pass, only after the first frame has painted (R2.2).
+        /// loop each pass, only after the first frame has painted (RULES P1).
         pub fn tick(app: *App) void {
             if (comptime !monitor.supported) return;
             if (firstFramePending(app)) return;
@@ -940,7 +940,7 @@ pub fn Runtime(comptime App: type) type {
         /// Stops the monitors of a session that is no longer open, in the
         /// background so the loop never waits on a command. The departed
         /// session's record was already flushed before its writer lock closed,
-        /// so this path never modifies disk after unlock (R3.6).
+        /// so this path never modifies disk after unlock (RULES D2).
         fn stopDeparted(app: *App, agent: *AppAgent, registry: *monitor.Registry, departed: monitor.Registry.Departed) void {
             debug_trace.logf("monitor", "event=session_changed count={d}", .{departed.exec_ids.len});
             if (departed.session) |session| mem_utils.free(registry.alloc, session);
@@ -1311,7 +1311,7 @@ pub fn Runtime(comptime App: type) type {
             }
             if (start_args_json) |args_json| {
                 if (comptime @hasDecl(@TypeOf(agent.session), "snapshotPermissionState")) {
-                    // Rules fx cannot read may deny this reminder, so it stops (`RULES.md` R4.2).
+                    // Rules fx cannot read may deny this reminder, so it stops (`RULES.md` S1).
                     var state = agent.session.snapshotPermissionState(app.alloc) catch
                         return "could not check saved permission rules";
                     defer state.deinit(app.alloc);
@@ -1338,7 +1338,7 @@ pub fn Runtime(comptime App: type) type {
             const fp = managed_execution.admittedFingerprint(run_cfg.authority);
             if (comptime @hasField(App, "permission_engine")) {
                 if (app_permission_runtime.Runtime(App).modeOf(app, agent) != .yolo) {
-                    // Configured rules fx cannot check may deny this run, so it stops (`RULES.md` R4.2).
+                    // Configured rules fx cannot check may deny this run, so it stops (`RULES.md` S1).
                     const target = permissions.commandTarget(app.alloc, fp.resolved_cwd, command) catch
                         return "could not check permission rules";
                     defer mem_utils.free(app.alloc, target);
@@ -1352,7 +1352,7 @@ pub fn Runtime(comptime App: type) type {
                     ) catch return "could not check permission rules";
                     if (decision == .deny) return "permission rule now denies this monitor";
                     if (comptime @hasDecl(@TypeOf(agent.session), "snapshotPermissionState")) {
-                        // Rules fx cannot read may deny this run, so it stops (`RULES.md` R4.2).
+                        // Rules fx cannot read may deny this run, so it stops (`RULES.md` S1).
                         var state = agent.session.snapshotPermissionState(app.alloc) catch
                             return "could not check saved permission rules";
                         defer state.deinit(app.alloc);

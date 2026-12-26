@@ -1431,7 +1431,7 @@ describe("fx ask presentation", () => {
   }
 
   // A failed call's row says why only when the turn ended on it, as in the
-  // TUI (R1.4); `fx ask` marks its turn's end when it finishes.
+  // TUI (RULES A1); `fx ask` marks its turn's end when it finishes.
   test.skipIf(!tmuxAvailable())(
     "a shell request that fails last in the turn says why on its row",
     async () => {
@@ -3956,7 +3956,7 @@ describe("fx ask presentation", () => {
       expect(output.lastIndexOf("\x1b[?7h")).toBeGreaterThan(lastAutowrapOff);
       expect(output.lastIndexOf("\x1b[?25h\x1b[?7h")).toBeGreaterThan(lastAutowrapOff);
       // After the Ctrl-C, fx starts no new area below the form, which would ask the terminal
-      // for its cursor first (R2.5).
+      // for its cursor first (RULES P2).
       const ctrlC = output.indexOf("^C");
       expect(ctrlC).toBeGreaterThanOrEqual(0);
       expect(output.slice(ctrlC)).not.toContain("\x1b[?7l");
@@ -5697,7 +5697,7 @@ describe("fx ask's late probe answers and pasted text", () => {
         await pressEnterAtLineWait(ask.pty);
       } else process.kill(fxChildPid(ask.pty.pid), signal);
       expect(await ask.pty.waitForOutput((output) => LEFT.test(output) && output.includes("__STATUS_["), TIMEOUT)).toBe(true);
-      // A signal ends fx at once (R2.5): only the shell's own read of what
+      // A signal ends fx at once (RULES P2): only the shell's own read of what
       // is left takes time.
       if (signal !== null) expect(Date.now() - started).toBeLessThan(3_000);
       expect(leftInInput(ask.pty)).toBe("");

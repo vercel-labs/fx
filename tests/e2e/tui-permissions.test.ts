@@ -2448,21 +2448,23 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
       const gateway = startFakeGateway([
         chunkedWriteToolCall("oversized_write", "oversized.txt", content),
         finalText("The oversized write was rejected before execution."),
-        finalText("oversized write complete"),
       ]);
       const { session, stderrPath } = await launch(root, gateway);
 
       await session.sendText("Create the oversized fixture.");
       const settled = await session.waitForText(
-        "oversized write complete",
+        "The oversized write was rejected before execution.",
         60_000,
       );
 
       expect(settled).not.toContain(APPLY_QUESTION);
       expect(existsSync(target)).toBe(false);
-      expect(gateway.requests).toHaveLength(3);
-      expect(gateway.requests[1]!.body).toContain("[Tool result T1: write_file]");
-      expect(gateway.requests[2]!.body).toContain("compacted_conversation");
+      expect(gateway.requests).toHaveLength(2);
+      const followUpBody = gateway.requests[1]!.body;
+      expect(Buffer.byteLength(followUpBody)).toBeLessThan(256 * 1024);
+      expect(followUpBody).toContain("oversized.txt");
+      expect(followUpBody).toContain("omitted");
+      expect(followUpBody).not.toContain("compacted_conversation");
       expectCleanStderr(stderrPath);
     },
     90_000,

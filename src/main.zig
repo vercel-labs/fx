@@ -1069,7 +1069,7 @@ const App = struct {
         }
         // Register composite close-file cleanup unconditionally (hoisted outside
         // `inline_tool_images`) so intercom offers also unlink on signal/hang-up
-        // without changing `closer.zig` (`RULES.md` R2.5, R3.9).
+        // without changing `closer.zig` (`RULES.md` P2, D7).
         if (comptime !host_target.is_wasm) {
             closer.setRemoveFiles(removeFilesForClose);
         }
@@ -1567,7 +1567,7 @@ const App = struct {
         // Before taking owed notices and handing the terminal back, write any
         // transcript rows still owed to the primary screen/scrollback (for
         // example Ctrl+D directly from Ctrl+O after text streamed while it was
-        // open, UI-7.1, R1.8). Running before `owed_notices.take()` lets any
+        // open, UI-7.1, RULES A4). Running before `owed_notices.take()` lets any
         // committed frame mark its notices painted so shutdown never prints
         // them a second time.
         if (self.holdsTerminal() and upgrade == null) {
@@ -1599,7 +1599,7 @@ const App = struct {
         // instance that saved nothing to one that saved a turn.
         AgentsAppRuntime.liftResumeIntent(self);
         // Counted now, so every end of the exit, a cut too, says which
-        // prompts it drops (R3.8). None starts from here on: only the event
+        // prompts it drops (RULES D9). None starts from here on: only the event
         // loop, which the exit ended, sends a waiting prompt, and each
         // worker's queue closes as it is counted.
         var dropped_prompts = AgentsAppRuntime.closeQueuesForExit(self);
@@ -1727,7 +1727,7 @@ const App = struct {
         if (comptime experiment_build.included and !host_target.is_wasm) {
             // The check above holds the hook runtime, so the runtime ends after it. Its deinit ends the SessionEnd
             // hooks of the sessions still open, within the exit's deadline, and stops the hook processes still
-            // running, such as a SessionEnd hook from /new (R3.9).
+            // running, such as a SessionEnd hook from /new (RULES D7).
             if (self.user_hooks) |*rt| rt.deinit();
             self.user_hooks = null;
         }
@@ -1863,7 +1863,7 @@ const App = struct {
         self.token_pass_check.deinit();
         _ = InputSubmitRuntime.discardSubmissions(self, main_agent, "shutdown");
         // Before the children close, as process exit does: a child its slot thread keeps is closed but never
-        // freed, and its prompts and their image snapshots go here (R3.9).
+        // freed, and its prompts and their image snapshots go here (RULES D7).
         _ = AgentsAppRuntime.discardChildSubmissions(self);
         InputSubmitRuntime.discardLaunchPrompt(self, "shutdown");
         shutdown_trace.beginCloseStage("children_close", "children_release");
@@ -1980,7 +1980,7 @@ const App = struct {
     /// `/trace` job stops before its write, and the shutdown awaits it. An
     /// MCP reload stops too and changes no host. A stalled paste's late
     /// drop that still goes on is traced first, since an end while a turn
-    /// runs never reaches `shutdownForProcessExit` (R3.8).
+    /// runs never reaches `shutdownForProcessExit` (RULES D9).
     pub fn closeOnHangup(self: *App) void {
         InputAppRuntime.endLatePasteForExit(self);
         self.trace_job.cancel();
@@ -1996,6 +1996,7 @@ const App = struct {
 
     pub fn releaseTerminal(self: *App) void {
         if (!self.holdsTerminal()) return;
+        self.drainCursorProbeBeforeTerminalRelease();
         app_lifecycle.shutdownInteractiveShell(
             &self.terminal,
             &self.shell,
@@ -2031,6 +2032,7 @@ const App = struct {
 
     fn releaseTerminalLeaving(self: *App, records: app_lifecycle.ExitRecords) void {
         if (!self.holdsTerminal()) return;
+        self.drainCursorProbeBeforeTerminalRelease();
         app_lifecycle.shutdownInteractiveShellForProcessExit(
             &self.terminal,
             &self.shell,
@@ -2063,10 +2065,30 @@ const App = struct {
         AgentsAppRuntime.resendSubagentStatus(self);
     }
 
-    pub fn suspendToJobControl(self: *App) !void {
-        try self.flushBeforeBlockingExternalWork();
-        self.suspendNativeClearProbeForJobControl();
+    pub fn suspendToJobControl(self: *App) anyerror!void {
+        const drain_outcome = self.suspendNativeClearProbeForJobControl();
         defer self.resumeNativeClearProbeAfterJobControl();
+        switch (drain_outcome) {
+            .saw_paste => |paste_bytes| {
+                // A bracketed paste opener (`\x1b[200~`) or its prefix arrived
+                // during the pre-suspend probe drain. Restoring those bytes to
+                // fx's normal paste decoder and cancelling the suspend keeps
+                // raw-mode terminal ownership across all delayed paste chunks
+                // until `\x1b[201~`, so multiline pasted text can never execute
+                // unbracketed in the parent shell (`RULES.md` S1).
+                debug_trace.logf(
+                    "native_clear",
+                    "event=suspend_cancelled_for_paste bytes={d}",
+                    .{paste_bytes.len},
+                );
+                for (paste_bytes.slice()) |fwd_byte| {
+                    try self.handleTerminalInputByteWithReplay(fwd_byte, true);
+                }
+                return;
+            },
+            .clean, .timed_out, .saw_non_probe => {},
+        }
+        try self.flushBeforeBlockingExternalWork();
         // Suspending clears fx's terminal title and status records; report
         // them again on resume.
         self.terminalTitle().clear();
@@ -2074,7 +2096,14 @@ const App = struct {
         defer self.terminal_progress.invalidate();
         defer self.program_status.invalidate();
         defer AgentsAppRuntime.invalidateSubagentStatus(self);
-        try SessionAppRuntime.suspendToJobControl(self, footer_rows);
+        // Preserve unread TTY bytes for the shell ONLY when the pre-suspend
+        // probe drain finished cleanly with zero consumed/forwarded non-probe
+        // bytes and no bracketed paste is active. If any non-probe byte (such
+        // as early shell type-ahead) was read or the drain timed out, flush via
+        // `disableRawMode()` (`TCIFLUSH`) so the shell never receives a
+        // truncated command.
+        const keep_input = drain_outcome == .clean and !InputAppRuntime.terminalPasteActive(self);
+        try SessionAppRuntime.suspendToJobControl(self, footer_rows, keep_input);
         if (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) {
             IntercomAppRuntime.noteResume(self);
         }
@@ -2083,10 +2112,250 @@ const App = struct {
         self.terminal_input_runtime.terminal_theme_monitor.requestRearm();
     }
 
-    fn suspendNativeClearProbeForJobControl(self: *App) void {
-        if (self.terminal_input_runtime.native_clear_probe.suspendForJobControl()) {
-            _ = self.terminal_input_runtime.terminal_cursor_probe.expire(io_mod.milliTimestamp());
+    const leave_probe_drain_min_ms: i64 = 20;
+    const leave_probe_drain_max_ms: i64 = 120;
+    const exit_paste_drain_idle_ms: i64 = 250;
+    const exit_paste_drain_total_ms: i64 = 1500;
+
+    const ProbeDrainOutcome = union(enum) {
+        clean,
+        timed_out,
+        saw_non_probe,
+        saw_paste: cursor_probe.ForwardBytes,
+    };
+
+    fn isBracketedPasteOpener(bytes: []const u8) bool {
+        var i: usize = 0;
+        if (bytes.len >= 2 and bytes[0] == 0x1b and bytes[1] == '[') {
+            i = 2;
+        } else if (bytes.len >= 1 and bytes[0] == 0x9b) {
+            i = 1;
+        } else {
+            return false;
         }
+        while (i < bytes.len and bytes[i] == '0') : (i += 1) {}
+        return std.mem.eql(u8, bytes[i..], "200~");
+    }
+
+    fn isBracketedPastePrefix(bytes: []const u8) bool {
+        if (bytes.len == 0) return false;
+        if (bytes.len == 1) return bytes[0] == 0x1b or bytes[0] == 0x9b;
+        var i: usize = 0;
+        if (bytes[0] == 0x1b and bytes[1] == '[') {
+            i = 2;
+        } else if (bytes[0] == 0x9b) {
+            i = 1;
+        } else {
+            return false;
+        }
+        while (i < bytes.len and bytes[i] == '0') : (i += 1) {}
+        const tail = bytes[i..];
+        return std.mem.startsWith(u8, "200~", tail);
+    }
+
+    fn isBracketedPasteOpenerOrPrefix(bytes: []const u8) bool {
+        if (bytes.len == 0) return false;
+        var pos: usize = 0;
+        while (pos < bytes.len) : (pos += 1) {
+            if (bytes[pos] != 0x1b and bytes[pos] != 0x9b) continue;
+            const slice = bytes[pos..];
+            if (isBracketedPasteOpener(slice) or isBracketedPastePrefix(slice)) return true;
+        }
+        return false;
+    }
+
+    fn bracketedPasteRemainingOpener(bytes: []const u8) []const u8 {
+        var pos: usize = bytes.len;
+        while (pos > 0) {
+            pos -= 1;
+            if (bytes[pos] != 0x1b and bytes[pos] != 0x9b) continue;
+            const slice = bytes[pos..];
+            if (isBracketedPasteOpener(slice)) return "";
+            if (isBracketedPastePrefix(slice)) {
+                var i: usize = if (slice[0] == 0x9b) 1 else if (slice.len >= 2 and slice[1] == '[') 2 else return "[200~";
+                while (i < slice.len and slice[i] == '0') : (i += 1) {}
+                const tail = slice[i..];
+                if (std.mem.startsWith(u8, "200~", tail)) return "200~"[tail.len..];
+            }
+        }
+        return "";
+    }
+
+    fn leaveProbeDrainTimeoutMs(self: *const App) i64 {
+        const rtt_ms = self.terminal_input_runtime.native_clear_probe.lastRttMs() orelse return leave_probe_drain_min_ms;
+        return @min(leave_probe_drain_max_ms, @max(leave_probe_drain_min_ms, rtt_ms *| 2));
+    }
+
+    fn hasPartialCursorProbeInput(probe: *const cursor_probe.Parser) bool {
+        return probe.candidate_len > 0 or probe.abandoned_tail_len > 0 or probe.abandoned_col1_row != null;
+    }
+
+    fn drainCursorProbeBeforeTerminalRelease(self: *App) void {
+        const now_ms = io_mod.milliTimestamp();
+        const had_native_probe = self.terminal_input_runtime.native_clear_probe.suspendForJobControl();
+        const probe = &self.terminal_input_runtime.terminal_cursor_probe;
+        const had_waiting_probe = had_native_probe or probe.mode == .waiting;
+        if (had_waiting_probe) {
+            _ = probe.expire(now_ms);
+        }
+        if (had_waiting_probe or hasPartialCursorProbeInput(probe)) {
+            switch (self.drainInFlightCursorProbeBeforeLeave(self.leaveProbeDrainTimeoutMs())) {
+                .saw_paste => |paste_bytes| self.drainBracketedPasteBeforeExit(paste_bytes.slice()),
+                .clean, .timed_out, .saw_non_probe => {},
+            }
+        }
+    }
+
+    /// Consumes delayed bracketed-paste chunks until `\x1b[201~` (or `\x9b201~`)
+    /// while raw mode is still active on an exit path, preventing multiline
+    /// paste bytes from reaching the parent shell after `disableRawMode()`.
+    /// If `opener_bytes` was only a prefix (e.g. `\x1b[2` from a `.private`
+    /// resize probe), confirms the remaining opener bytes (`00~`) first so an
+    /// unrelated key such as `\x1b[2~` returns immediately.
+    fn drainBracketedPasteBeforeExit(self: *App, opener_bytes: []const u8) void {
+        if (comptime host_target.is_wasm) return;
+        if (!self.terminal.raw_enabled) return;
+        const start_ms = io_mod.milliTimestamp();
+        const total_deadline_ms = io_mod.addMillis(start_ms, exit_paste_drain_total_ms);
+        var idle_deadline_ms = io_mod.addMillis(start_ms, exit_paste_drain_idle_ms);
+        var remaining_opener = bracketedPasteRemainingOpener(opener_bytes);
+        var end_match_stage: u8 = 0; // 0=idle, 1=ESC, 2=CSI, 3=2, 4=20, 5=201
+        var dropped: usize = 0;
+        while (true) {
+            const now_ms = io_mod.milliTimestamp();
+            const deadline_ms = @min(total_deadline_ms, idle_deadline_ms);
+            const remaining_i64: i64 = @max(@as(i64, 0), deadline_ms - now_ms);
+            if (remaining_i64 == 0) break;
+            const remaining_ms: i32 = @intCast(@min(remaining_i64, std.math.maxInt(i32)));
+            const poll = self.terminal.pollInput(remaining_ms) catch break;
+            if (poll.closed()) break;
+            if (!poll.readable) continue;
+            var byte: [1]u8 = undefined;
+            const n = self.terminal.read(&byte) catch |err| switch (err) {
+                error.WouldBlock => continue,
+                else => break,
+            };
+            if (n == 0) break;
+            dropped += 1;
+            idle_deadline_ms = io_mod.addMillis(io_mod.milliTimestamp(), exit_paste_drain_idle_ms);
+            const b = byte[0];
+            if (remaining_opener.len > 0) {
+                if (remaining_opener[0] == '2' and b == '0') continue;
+                if (b != remaining_opener[0]) break;
+                remaining_opener = remaining_opener[1..];
+                continue;
+            }
+            end_match_stage = switch (end_match_stage) {
+                0 => if (b == 0x1b) 1 else if (b == 0x9b) 2 else 0,
+                1 => if (b == '[') 2 else if (b == 0x1b) 1 else if (b == 0x9b) 2 else 0,
+                2 => if (b == '0') 2 else if (b == '2') 3 else if (b == 0x1b) 1 else if (b == 0x9b) 2 else 0,
+                3 => if (b == '0') 4 else if (b == 0x1b) 1 else if (b == 0x9b) 2 else 0,
+                4 => if (b == '1') 5 else if (b == 0x1b) 1 else if (b == 0x9b) 2 else 0,
+                5 => if (b == '~') break else if (b == 0x1b) 1 else if (b == 0x9b) 2 else 0,
+                else => 0,
+            };
+        }
+        if (dropped > 0) {
+            debug_trace.logf(
+                "native_clear",
+                "event=exit_paste_drain_bytes dropped={d} reason=terminal_leave",
+                .{dropped},
+            );
+        }
+    }
+
+    fn suspendNativeClearProbeForJobControl(self: *App) ProbeDrainOutcome {
+        const now_ms = io_mod.milliTimestamp();
+        const had_native_probe = self.terminal_input_runtime.native_clear_probe.suspendForJobControl();
+        const probe = &self.terminal_input_runtime.terminal_cursor_probe;
+        const had_waiting_probe = had_native_probe or probe.mode == .waiting;
+        if (had_waiting_probe) {
+            _ = probe.expire(now_ms);
+        }
+        // Only drain when a fresh probe or partial CPR sequence is in flight;
+        // an already-expired `.discarding_late` window with no CSI bytes skips
+        // draining so Ctrl+Z never blocks on an already-silent terminal.
+        if (had_waiting_probe or hasPartialCursorProbeInput(probe)) {
+            const outcome = self.drainInFlightCursorProbeBeforeLeave(self.leaveProbeDrainTimeoutMs());
+            if (outcome == .timed_out and had_native_probe) {
+                self.terminal_input_runtime.native_clear_probe.noteSuspendDrainTimeout(io_mod.milliTimestamp());
+            } else if (outcome == .saw_non_probe and had_native_probe) {
+                self.terminal_input_runtime.native_clear_probe.noteSuspendDrainTimeout(io_mod.milliTimestamp());
+            }
+            return outcome;
+        }
+        return .clean;
+    }
+
+    /// Consumes any in-flight cursor-probe reply while raw mode is still active
+    /// so an unanswered `CSI 6 n` response never leaks onto the shell prompt
+    /// after `SIGTSTP` or process exit (`RULES.md` D7, RULES H3, RULES D9). Reads one
+    /// byte at a time so draining stops on the reply's final byte without eating
+    /// trailing shell type-ahead. If a bracketed-paste opener (`\x1b[200~`) or
+    /// its prefix arrives, returns `.saw_paste` with those bytes so suspend can
+    /// cancel and restore them to the normal paste decoder (or exit can drain
+    /// until `\x1b[201~`). Any other non-probe byte stops immediately and
+    /// reports `.saw_non_probe` so the caller flushes unread TTY input rather
+    /// than handing a truncated command to the parent shell.
+    fn drainInFlightCursorProbeBeforeLeave(self: *App, timeout_ms: i64) ProbeDrainOutcome {
+        if (comptime host_target.is_wasm) return .clean;
+        if (!self.terminal.raw_enabled) return .clean;
+        const probe = &self.terminal_input_runtime.terminal_cursor_probe;
+        if (!probe.interceptsInput()) return .clean;
+
+        const deadline_ms = io_mod.addMillis(io_mod.milliTimestamp(), timeout_ms);
+        var dropped_non_probe: usize = 0;
+        while (probe.interceptsInput()) {
+            const now_ms = io_mod.milliTimestamp();
+            const remaining_i64: i64 = @max(@as(i64, 0), deadline_ms - now_ms);
+            const remaining_ms: i32 = @intCast(@min(remaining_i64, std.math.maxInt(i32)));
+            const poll = self.terminal.pollInput(remaining_ms) catch break;
+            if (poll.closed()) break;
+            if (!poll.readable) {
+                if (remaining_ms == 0) break;
+                continue;
+            }
+            var byte: [1]u8 = undefined;
+            const n = self.terminal.read(&byte) catch |err| switch (err) {
+                error.WouldBlock => {
+                    if (remaining_ms == 0) break;
+                    continue;
+                },
+                else => break,
+            };
+            if (n == 0) break;
+            switch (self.feedCursorProbeByte(byte[0])) {
+                .pending, .position, .late_response => {},
+                .forward => |forwarded| {
+                    if (isBracketedPasteOpenerOrPrefix(forwarded.slice())) {
+                        return .{ .saw_paste = forwarded };
+                    }
+                    dropped_non_probe += forwarded.slice().len;
+                    break;
+                },
+            }
+        }
+        if (dropped_non_probe > 0) {
+            debug_trace.logf(
+                "native_clear",
+                "event=suspend_probe_drain_non_probe_bytes dropped={d} reason=terminal_leave",
+                .{dropped_non_probe},
+            );
+            return .saw_non_probe;
+        }
+        if (!probe.interceptsInput()) {
+            self.terminal_input_runtime.native_clear_probe.finishLateResponse();
+            return .clean;
+        }
+        if (probe.candidate_len > 0 and isBracketedPastePrefix(probe.candidate[0..probe.candidate_len])) {
+            var forwarded = cursor_probe.ForwardBytes{};
+            @memcpy(forwarded.storage[0..probe.candidate_len], probe.candidate[0..probe.candidate_len]);
+            forwarded.len = probe.candidate_len;
+            probe.candidate_len = 0;
+            probe.candidate_held_across_gap = false;
+            return .{ .saw_paste = forwarded };
+        }
+        return .timed_out;
     }
 
     fn resumeNativeClearProbeAfterJobControl(self: *App) void {
@@ -2207,7 +2476,7 @@ const App = struct {
     /// erases only transient UI above the footer (preserving completed
     /// conversation and shell lines above fx), restores terminal modes and
     /// termios, prints the resume handoff once, and signals `closerMain` to
-    /// re-raise the winning signal (`RULES.md` R1.8, R3.3, R3.8, UI-7.1).
+    /// re-raise the winning signal (`RULES.md` A4, RULES D5, RULES D9, UI-7.1).
     pub fn presentCloseSignalExit(self: *App) void {
         if (comptime host_target.is_wasm) return;
         defer closer.finishLoopSignalPresentation();
@@ -2567,7 +2836,7 @@ const App = struct {
 
     /// Queues the message a subagent's parent sent to start its run. The
     /// parent wrote it, so the turn trusts only the user's words the run
-    /// carries from the parent, never this text (R4.4).
+    /// carries from the parent, never this text (RULES S2).
     pub fn enqueueParentMessage(self: *App, agent: *agents.Agent, message: []const u8) !bool {
         return self.enqueueAuthoredPrompt(agent, message, &.{}, &.{}, .parent);
     }
@@ -2853,7 +3122,7 @@ const App = struct {
         try AgentAppRuntime.refreshProjectContext(self, agent);
         // The turn keeps who opened it. One a subagent's report opened stays
         // the subagent's, so its text never stands as the user's request in
-        // auto mode's review (R4.4).
+        // auto mode's review (RULES S2).
         var queued = try self.snapshotPrompt(agent, checkpoint.user.text, checkpoint.user.author, &.{}, checkpoint, null, 0, false);
         errdefer releaseUnadmittedPrompt(agent, queued);
         queued.resumed.request = resumed;
@@ -4740,7 +5009,7 @@ const App = struct {
         // Never probe before the first frame commits, during provisional launch,
         // while resumed/paced history catch-up is pending (a CPR reply on stdin
         // would cause catch-up frames to yield on `input_yield`), or while terminal
-        // output is blocked or owes bytes (`RULES.md` R1.8, R2.1).
+        // output is blocked or owes bytes (`RULES.md` A4, RULES H3).
         if (!self.shell.has_committed_frame or
             self.shell.provisional_launch != null or
             self.shell.historyCatchupPending() or
@@ -4748,7 +5017,7 @@ const App = struct {
         {
             return false;
         }
-        // Never issue cursor probes while a decision or auth surface owns input (R1.8, R4.1).
+        // Never issue cursor probes while a decision or auth surface owns input (RULES A4, RULES S1).
         if (InputAppRuntime.decisionOrAuthSurfaceVisible(self)) return false;
         if (self.input_runtime.paste.active() or
             // A stalled paste's late rest is dropped, so it types nothing.
@@ -4897,7 +5166,7 @@ const App = struct {
     }
 
     /// Starts a non-blocking external-clear cursor check ahead of the key's
-    /// frame without holding the keystroke or any following input (`RULES.md` R2.1).
+    /// frame without holding the keystroke or any following input (`RULES.md` H3).
     /// Covers both printable and non-printable keys (such as Enter, Backspace,
     /// and Ctrl+O navigation), DEC focus-in (`\x1b[I`), and active `Ctrl+O`
     /// alternate screens under Variant 3's FIFO-0 policy.
@@ -5092,7 +5361,7 @@ const App = struct {
         if (RenderAppRuntime.themeWritesHeld(self)) return;
         // Defer terminal queries that elicit control-string replies (OSC 11)
         // while a decision or auth surface is visible; `theme_dirty` coalesces
-        // updates and sends once when the surface closes (R1.8, R4.1).
+        // updates and sends once when the surface closes (RULES A4, RULES S1).
         if (InputAppRuntime.decisionOrAuthSurfaceVisible(self)) return;
         if (self.terminal_input_runtime.terminal_theme_monitor.takeHeldSchemeRequest()) {
             // What a switch held during a paste or the probe, sent before the
@@ -5159,7 +5428,7 @@ const App = struct {
         // Drain any bytes the launch probe held before the DA1 fence now so
         // they stay in wire order ahead of bytes that follow the fence in the
         // same terminal read (such as a bracketed paste). Preserve per-byte
-        // reply-hold provenance (`RULES.md` R4.1): on decision/auth surfaces
+        // reply-hold provenance (`RULES.md` S1): on decision/auth surfaces
         // (and for any multi-byte or C1 fragment on any surface), held bytes
         // stay untrusted; a lone user `0x1b` on a non-decision surface (e.g.
         // `Alt+B` in the composer) keeps normal chord handling.
@@ -5240,7 +5509,7 @@ const App = struct {
             try SessionAppRuntime.pollPendingInputRestore(self, self.screenAgent());
             SessionAppRuntime.collectDraft(self);
         }
-        // Before the submit facts: a held prompt starts with the settings the gate decided in this same tick (R2.1).
+        // Before the submit facts: a held prompt starts with the settings the gate decided in this same tick (RULES H3).
         try app_commands.Handlers(App).collectHookGateFacts(self);
         InputSubmitRuntime.collectPendingSubmissionFacts(self, self.screenAgent());
         // After the agent on screen, so a hidden prompt reads the credential that agent's check chose.
@@ -5877,7 +6146,7 @@ const App = struct {
     fn handleCursorDeferredInputByte(self: *App, byte: u8) !void {
         // Every byte deferred by `terminal_cursor_probe` was previously held
         // as a partial CPR candidate; mark replay provenance so raw bytes can
-        // never authorize a decision or auth surface (`RULES.md` R4.1).
+        // never authorize a decision or auth surface (`RULES.md` S1).
         const decoder = &self.terminal_input_runtime.terminal_action_decoder;
         const prev = decoder.receiving_private_cursor_probe_deferred;
         decoder.receiving_private_cursor_probe_deferred = self.terminal_input_runtime.terminal_cursor_probe.protocol == .private;
@@ -6120,7 +6389,7 @@ const App = struct {
         self.noteOwnBackground();
         // If an abandoned control string persisted from composer focus, adopt
         // it into fail-closed orphan discard before handling this byte on a
-        // decision or auth surface (`RULES.md` R4.1).
+        // decision or auth surface (`RULES.md` S1).
         InputAppRuntime.adoptAbandonedControlString(self, now_ms);
         const decision_focused = InputAppRuntime.decisionSurfaceFocusedForThemeMonitor(self);
         switch (monitor.feedWithSurface(byte, now_ms, decision_focused)) {
@@ -8442,7 +8711,7 @@ fn emptyEntryConfig(auth_mode: credentials.AuthMode) app_entry_runtime.Config {
 
 fn runAcpServer(_: ?*anyopaque, alloc: Allocator, cfg: acp_runner.Config) anyerror!void {
     // Only the `fx acp` command installs the signal handlers. The libfx addon starts the server through
-    // `acp_server.runWithTransport` (napi_core_main.zig) and never reaches this function (R1.4, R3.9).
+    // `acp_server.runWithTransport` (napi_core_main.zig) and never reaches this function (RULES A1, RULES D7).
     // SIGTERM, SIGHUP, and SIGINT close fx: the closer saves every request in flight marked clean, then
     // stops the hook groups and ends fx by the signal (`tests/tla/recovery/HeadlessClose.tla`).
     // Every close asks the MCP servers to end before it kills them.
@@ -9169,7 +9438,7 @@ test "native clear probes enforce FIFO 0 without waiting or queueing behind an i
     app.terminal_input_runtime.native_clear_probe.noteFrameCommitted(io_mod.milliTimestamp());
     app.shell.footer_viewport.cursor = .{ .row = 14, .col = 4 };
 
-    // Variant 3 FIFO 0 (`RULES.md` R1.8, R2.1): key 2 dispatches immediately without waiting,
+    // Variant 3 FIFO 0 (`RULES.md` A4, RULES H3): key 2 dispatches immediately without waiting,
     // and never queues a 2nd probe behind probe 1 while probe 1 is still in flight.
     try app.handleAfterLaunchCursorByte('b');
     try std.testing.expectEqualStrings("ab", app.input_runtime.edit_state.input.items);
@@ -9593,7 +9862,7 @@ test "native clear probe timeout backs off instead of disabling forever after st
     app.maybeProbeNativeClearBeforeFrame(false, false, true);
     try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
 
-    app.suspendNativeClearProbeForJobControl();
+    _ = app.suspendNativeClearProbeForJobControl();
     try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.active());
     try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.disabled());
     // Simulate a stop longer than the 400 ms cursor probe deadline before `fg`.
@@ -9649,7 +9918,7 @@ test "native clear probe waits for an open reply after a stop only as long as th
 
         app.terminal_input_runtime.native_clear_probe.last_rtt_ms = case.rtt_ms;
         for (case.read) |byte| try app.handleAfterLaunchCursorByte(byte);
-        app.suspendNativeClearProbeForJobControl();
+        _ = app.suspendNativeClearProbeForJobControl();
         const resumed_ms = io_mod.milliTimestamp();
         app.resumeNativeClearProbeAfterJobControl();
         const probe = &app.terminal_input_runtime.terminal_cursor_probe;
@@ -9674,6 +9943,226 @@ test "native clear probe waits for an open reply after a stop only as long as th
         for ("\x1b[1;1R\x1b[1;2R") |byte| try app.handleAfterLaunchCursorByte(byte);
         try std.testing.expect(app.shell.terminal_reset_pending);
     }
+}
+
+test "job-control suspend drains in-flight CPR replies without blocking new probes after resume or eating shell type-ahead" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var written_file = try tmp.dir.createFile(io, "written-suspend-drain", .{ .truncate = true, .read = true });
+    defer written_file.close(io);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    const stdin_pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer _ = std.c.close(stdin_pipe[0]);
+    defer _ = std.c.close(stdin_pipe[1]);
+
+    var app = nativeClearProbeExitTestApp(alloc, written_file);
+    defer app.deinit();
+    app.terminal.stdin_fd = stdin_pipe[0];
+    app.terminal.raw_enabled = true;
+    defer app.terminal.raw_enabled = false;
+    app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+    try app.shell.initBacking(alloc);
+    app.shell.has_committed_frame = true;
+    app.shell.footer_viewport.has_frame = true;
+    app.shell.footer_viewport.cursor = .{ .row = 19, .col = 3 };
+
+    app.maybeProbeNativeClearBeforeFrame(false, false, true);
+    try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
+
+    const wire = "\x1b[19;1R\x1b[19;2Rfg\n";
+    try std.testing.expectEqual(@as(isize, wire.len), std.c.write(stdin_pipe[1], wire.ptr, wire.len));
+
+    try std.testing.expect(app.suspendNativeClearProbeForJobControl() == .clean);
+    // In-flight CPR reply was consumed before SIGTSTP; trailing shell type-ahead remains.
+    try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.active());
+    try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.awaitingLateResponse());
+    try std.testing.expect(!app.terminal_input_runtime.terminal_cursor_probe.interceptsInput());
+
+    // Pre-suspend frame flush must not start a brand-new probe while suspended.
+    app.maybeProbeNativeClearBeforeFrame(false, false, true);
+    try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.active());
+
+    var rest: [16]u8 = undefined;
+    const rest_n = std.c.read(stdin_pipe[0], &rest, rest.len);
+    try std.testing.expectEqualStrings("fg\n", rest[0..@intCast(rest_n)]);
+
+    // After resume, clear detection is immediately armed again.
+    app.resumeNativeClearProbeAfterJobControl();
+    app.maybeProbeNativeClearBeforeFrame(false, false, false);
+    try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
+}
+
+test "split CPR interrupted by Ctrl+Z drains col-2 immediately and preserves trailing type-ahead" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var written_file = try tmp.dir.createFile(io, "written-split-ctrlz", .{ .truncate = true, .read = true });
+    defer written_file.close(io);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    const stdin_pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer _ = std.c.close(stdin_pipe[0]);
+    defer _ = std.c.close(stdin_pipe[1]);
+
+    var app = nativeClearProbeExitTestApp(alloc, written_file);
+    defer app.deinit();
+    app.terminal.stdin_fd = stdin_pipe[0];
+    app.terminal.raw_enabled = true;
+    defer app.terminal.raw_enabled = false;
+    app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+    try app.shell.initBacking(alloc);
+    app.shell.has_committed_frame = true;
+    app.shell.footer_viewport.has_frame = true;
+    app.shell.footer_viewport.cursor = .{ .row = 19, .col = 3 };
+
+    app.maybeProbeNativeClearBeforeFrame(false, false, true);
+    try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
+
+    // Col-1 CPR arrives before Ctrl+Z (`0x1a`).
+    for ("\x1b[19;1R") |byte| try app.handleAfterLaunchCursorByte(byte);
+    try std.testing.expect(app.terminal_input_runtime.terminal_cursor_probe.pending_position != null);
+    // Feeding `0x1a` must forward Ctrl+Z without clearing `pending_position`.
+    const ctrlz = app.feedCursorProbeByte(0x1a);
+    try std.testing.expect(ctrlz == .forward);
+    try std.testing.expectEqualStrings("\x1a", ctrlz.forward.slice());
+    try std.testing.expect(app.terminal_input_runtime.terminal_cursor_probe.pending_position != null);
+
+    // Col-2 CPR and trailing shell command arrive after Ctrl+Z.
+    const tail = "\x1b[19;2Recho OK\n";
+    try std.testing.expectEqual(@as(isize, tail.len), std.c.write(stdin_pipe[1], tail.ptr, tail.len));
+
+    try std.testing.expect(app.suspendNativeClearProbeForJobControl() == .clean);
+    try std.testing.expect(!app.terminal_input_runtime.terminal_cursor_probe.interceptsInput());
+    try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.awaitingLateResponse());
+
+    var rest: [32]u8 = undefined;
+    const rest_n = std.c.read(stdin_pipe[0], &rest, rest.len);
+    try std.testing.expectEqualStrings("echo OK\n", rest[0..@intCast(rest_n)]);
+}
+
+test "silent terminal suspend drain timeout keeps backoff across fg, remote RTT skips wait, and releaseTerminal drains exit probes" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var written_file = try tmp.dir.createFile(io, "written-silent-backoff", .{ .truncate = true, .read = true });
+    defer written_file.close(io);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    const stdin_pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer _ = std.c.close(stdin_pipe[0]);
+    defer _ = std.c.close(stdin_pipe[1]);
+
+    var app = nativeClearProbeExitTestApp(alloc, written_file);
+    defer app.deinit();
+    app.terminal.stdin_fd = stdin_pipe[0];
+    app.terminal.raw_enabled = true;
+    defer app.terminal.raw_enabled = false;
+    app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+    try app.shell.initBacking(alloc);
+    app.shell.has_committed_frame = true;
+    app.shell.footer_viewport.has_frame = true;
+    app.shell.footer_viewport.cursor = .{ .row = 19, .col = 3 };
+
+    // High-RTT terminals scale drain timeout by 2*rtt capped at 120 ms.
+    app.terminal_input_runtime.native_clear_probe.last_rtt_ms = 30;
+    try std.testing.expectEqual(@as(i64, 60), app.leaveProbeDrainTimeoutMs());
+    app.terminal_input_runtime.native_clear_probe.last_rtt_ms = 50;
+    try std.testing.expectEqual(@as(i64, 100), app.leaveProbeDrainTimeoutMs());
+    app.terminal_input_runtime.native_clear_probe.last_rtt_ms = 80;
+    try std.testing.expectEqual(@as(i64, 120), app.leaveProbeDrainTimeoutMs());
+    app.terminal_input_runtime.native_clear_probe.last_rtt_ms = 3;
+    try std.testing.expectEqual(@as(i64, 20), app.leaveProbeDrainTimeoutMs());
+    app.terminal_input_runtime.native_clear_probe.last_rtt_ms = null;
+
+    // Silent terminal: drain times out in <= 20 ms, reports .timed_out (so caller flushes), and backoff persists across fg.
+    app.maybeProbeNativeClearBeforeFrame(false, false, true);
+    try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
+    try std.testing.expect(app.suspendNativeClearProbeForJobControl() == .timed_out);
+    app.resumeNativeClearProbeAfterJobControl();
+    try std.testing.expect(app.terminal_input_runtime.native_clear_probe.backoff_until_ms != null);
+    try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.shouldProbe(.input, false, io_mod.milliTimestamp()));
+
+    // Bracketed paste opener arriving during suspend drain returns .saw_paste with the opener bytes so suspend cancels and restores paste framing.
+    app.terminal_input_runtime.native_clear_probe.backoff_until_ms = null;
+    app.terminal_input_runtime.native_clear_probe.consecutive_timeouts = 0;
+    app.terminal_input_runtime.native_clear_probe.finishLateResponse();
+    app.terminal_input_runtime.terminal_cursor_probe.cancel();
+    app.maybeProbeNativeClearBeforeFrame(false, false, true);
+    try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
+    const paste_wire = "\x1b[200~echo PWNED\n\x1b[201~";
+    try std.testing.expectEqual(@as(isize, paste_wire.len), std.c.write(stdin_pipe[1], paste_wire.ptr, paste_wire.len));
+    const paste_outcome = app.suspendNativeClearProbeForJobControl();
+    try std.testing.expect(paste_outcome == .saw_paste);
+    try std.testing.expectEqualStrings("\x1b[200~", paste_outcome.saw_paste.slice());
+    app.resumeNativeClearProbeAfterJobControl();
+    var discard_buf: [64]u8 = undefined;
+    _ = std.c.read(stdin_pipe[0], &discard_buf, discard_buf.len);
+
+    // Partial paste opener prefix across drain timeout also returns .saw_paste.
+    app.terminal_input_runtime.native_clear_probe.finishLateResponse();
+    app.terminal_input_runtime.terminal_cursor_probe.cancel();
+    app.maybeProbeNativeClearBeforeFrame(false, false, true);
+    try std.testing.expectEqual(@as(isize, 4), std.c.write(stdin_pipe[1], "\x1b[20", 4));
+    const prefix_outcome = app.suspendNativeClearProbeForJobControl();
+    try std.testing.expect(prefix_outcome == .saw_paste);
+    try std.testing.expectEqualStrings("\x1b[20", prefix_outcome.saw_paste.slice());
+    app.resumeNativeClearProbeAfterJobControl();
+
+    // Private resize probe rejecting `\x1b[200~` at `'2'` forwards prefix `\x1b[2`,
+    // which must also return `.saw_paste` so suspend cancels and preserves paste framing.
+    app.terminal_input_runtime.native_clear_probe.finishLateResponse();
+    app.terminal_input_runtime.terminal_cursor_probe.cancel();
+    try app.terminal_input_runtime.terminal_cursor_probe.beginOrQueueWithTimeout(.private, io_mod.milliTimestamp(), 50);
+    const priv_paste = "\x1b[200~echo PRIV_PWN\n\x1b[201~";
+    try std.testing.expectEqual(@as(isize, priv_paste.len), std.c.write(stdin_pipe[1], priv_paste.ptr, priv_paste.len));
+    const priv_outcome = app.suspendNativeClearProbeForJobControl();
+    try std.testing.expect(priv_outcome == .saw_paste);
+    try std.testing.expectEqualStrings("\x1b[2", priv_outcome.saw_paste.slice());
+    app.resumeNativeClearProbeAfterJobControl();
+    _ = std.c.read(stdin_pipe[0], &discard_buf, discard_buf.len);
+
+    // Exit release path drains bracketed paste chunks through `\x1b[201~`.
+    app.terminal_input_runtime.native_clear_probe.finishLateResponse();
+    app.terminal_input_runtime.terminal_cursor_probe.cancel();
+    app.maybeProbeNativeClearBeforeFrame(false, false, true);
+    const exit_paste = "\x1b[200~echo PWN\n\x1b[201~ok\n";
+    try std.testing.expectEqual(@as(isize, exit_paste.len), std.c.write(stdin_pipe[1], exit_paste.ptr, exit_paste.len));
+    app.drainCursorProbeBeforeTerminalRelease();
+    const after_paste_n = std.c.read(stdin_pipe[0], &discard_buf, discard_buf.len);
+    try std.testing.expectEqualStrings("ok\n", discard_buf[0..@intCast(after_paste_n)]);
+    app.resumeNativeClearProbeAfterJobControl();
+
+    // Exit release path (`drainCursorProbeBeforeTerminalRelease`) drains an active probe cleanly.
+    app.terminal_input_runtime.native_clear_probe.backoff_until_ms = null;
+    app.terminal_input_runtime.native_clear_probe.consecutive_timeouts = 0;
+    app.terminal_input_runtime.native_clear_probe.finishLateResponse();
+    app.terminal_input_runtime.terminal_cursor_probe.cancel();
+    app.maybeProbeNativeClearBeforeFrame(false, false, true);
+    try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
+    const exit_wire = "\x1b[19;1R\x1b[19;2Rls\n";
+    try std.testing.expectEqual(@as(isize, exit_wire.len), std.c.write(stdin_pipe[1], exit_wire.ptr, exit_wire.len));
+    app.drainCursorProbeBeforeTerminalRelease();
+    try std.testing.expect(!app.terminal_input_runtime.terminal_cursor_probe.interceptsInput());
+    var rest: [16]u8 = undefined;
+    const rest_n = std.c.read(stdin_pipe[0], &rest, rest.len);
+    try std.testing.expectEqualStrings("ls\n", rest[0..@intCast(rest_n)]);
 }
 
 test "approval surface visible with split CPR reply consumes CPR without approving, sticking hint, or touching DA1 ledger" {
@@ -9844,7 +10333,7 @@ test "split CPR inside digits that times out never approves a visible approval p
     // Single-owner abandoned-tail handling keeps `ESC[1` inside `cursor_probe`
     // (never leaving a dangling partial CSI in `terminal_action_decoder`) and
     // consumes the late `;1R` + `\x1b[1;2R` pair so neither the composer nor
-    // the focused approval prompt receives a leaked digit (`RULES.md` R1.8, R4.1).
+    // the focused approval prompt receives a leaked digit (`RULES.md` A4, RULES S1).
     try std.testing.expect(!app.terminal_input_runtime.hasPendingTerminalAction());
     for (";1R\x1b[1;2R") |byte| try app.handleAfterLaunchCursorByte(byte);
     try std.testing.expect(!app.terminal_input_runtime.hasPendingTerminalAction());
@@ -10148,7 +10637,7 @@ test "timed-out native-clear CPR non-paste prefix invalidated by Ctrl+C or non-r
                     // Fresh Ctrl+C must cancel/deny the approval immediately
                     // (matching main) AND latch the sticky guard so even a
                     // subsequent Enter before the prompt closes can never
-                    // submit `decision=once` (`RULES.md` R4.1).
+                    // submit `decision=once` (`RULES.md` S1).
                     try app.handleAfterLaunchCursorByte(0x03);
                     try App.loopSettleInputDeliveryEpoch(&app);
                     try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
@@ -10321,7 +10810,7 @@ test "single-read CPR on open approval never latches guard while read-gap CPR th
     }
 
     // 2. Read-gap CPR that absorbs a user digit and still looks canonical (`ESC[1` + user '9' + `;1R` == row 19):
-    //    must still latch the sticky guard and block Enter (`RULES.md` R4.1).
+    //    must still latch the sticky guard and block Enter (`RULES.md` S1).
     {
         var trace_log = try ExitDropTrace.start(alloc, "input,permission");
         defer trace_log.deinit(alloc);
@@ -10446,7 +10935,7 @@ test "timed-out CPR introducer followed by row 21 or 201 tail through LateMarker
             // 2. Another 30+ ms passes: with `paste_marker_no_idle_timeout`,
             //    `ESC[` is a valid bracketed-paste start prefix so it stays pending
             //    on a focused decision surface instead of quiet-expiring into raw
-            //    keys (R4.1). Consequently, late `21;1R` / `201;1R` complete the
+            //    keys (RULES S1). Consequently, late `21;1R` / `201;1R` complete the
             //    CSI cleanly as `.ignore` with zero approvals or answers.
             try InputAppRuntime.routeQuietTerminalAction(
                 &app,
@@ -11286,7 +11775,7 @@ test "protocol-bound decision CPR fence blocks dribbled split bytes and split do
                 },
                 .question => {
                     // `split:bytes` dribbled through `orphan_csi`, so per
-                    // `RULES.md` R4.1 (pinned by "orphan CSI and orphan control
+                    // `RULES.md` S1 (pinned by "orphan CSI and orphan control
                     // string discards latch dropped-input guard") the sticky
                     // `decision_dropped_input_guard` survives DA1 completion
                     // until explicit trusted arrow navigation clears it.
@@ -11888,7 +12377,7 @@ test "active paste reply: settled session preserves literal CPR pair OSC11 DA1 a
 
     // Settled session: zero queries outstanding. Pasting a terminal-log fixture
     // containing literal CPR pair, OSC 11 (ST and BEL), DA1, and DEC-2031 must
-    // preserve every non-ESC character verbatim (`RULES.md` R3.8).
+    // preserve every non-ESC character verbatim (`RULES.md` D9).
     for ("\x1b[200~BEGIN \x1b[6;1R\x1b[6;2R \x1b]11;rgb:0000/0000/0000\x1b\\ \x1b]11;rgb:ffff/ffff/ffff\x07 \x1b[?62;22c \x1b[?997;1n END\x1b[201~") |byte| {
         try App.loopHandleByte(&app, byte);
     }
@@ -12037,7 +12526,7 @@ test "launch cursor fence draining held CPR bytes on an open approval or questio
                 .lone_esc_before_da1_then_quiet, .esc_before_da1_then_cpr_tail => {
                     // Fail-safe cancel: lone ESC closes the decision surface without
                     // approving, and any following `[21;1R` tail is absorbed without
-                    // leaking into the composer (`RULES.md` R4.1, R3.8).
+                    // leaking into the composer (`RULES.md` S1, RULES D9).
                     switch (surface) {
                         .command_approval, .file_approval => try std.testing.expect(!app.main_agent.approval_prompt.isActive()),
                         .question => try std.testing.expect(!app.main_agent.question_prompt.isActive()),
@@ -13197,7 +13686,7 @@ test "untrusted Esc followed by digits Enter or held CPR tail never approves and
                         );
                     }
                     if (shape == .post_cancel_tail_21) {
-                        // Bare digits not preceded by `[` pass through as real typing (`RULES.md` R3.8).
+                        // Bare digits not preceded by `[` pass through as real typing (`RULES.md` D9).
                         try std.testing.expectEqualStrings("21;1R", app.input_runtime.edit_state.input.items);
                     } else {
                         // Exact `[row;colR` tail arriving within 400 ms is absorbed whole.
@@ -15018,7 +15507,7 @@ test "a run whose message reaches its child's worker tells its slot that the tur
     try std.testing.expectEqual(app_agents_runtime.Post.State.taken, start.state);
     try std.testing.expect(start.taken);
     // The slot learns the turn of the prompt the child's worker was given,
-    // so a stop of the work stops that turn and no other (R2.4).
+    // so a stop of the work stops that turn and no other (RULES D6).
     try std.testing.expect(start.named_turn != null);
     try std.testing.expectEqual(start.queued_turn, start.named_turn);
     try std.testing.expect(!start.fetch_started);
@@ -15370,7 +15859,7 @@ test "closing the agent that asked makes its clipboard read finish without it" {
 /// go, so work an admission queues for the agent starts no thread of its own
 /// and stays queued. `deinit` joins the thread when no close did, so a test
 /// that fails before its close never leaves the thread running on the
-/// test's stack (R3.9).
+/// test's stack (RULES D7).
 const BusyTestWorker = struct {
     done: std.Io.Event = .unset,
     /// The agent whose worker thread this is, until a close joins it and frees the agent.
@@ -15442,7 +15931,7 @@ test "the hidden pass visits each hidden agent's waiting prompt and leaves the o
     try giveTestAdmittedPrompt(alloc, &second.agent, 2);
 
     // The app holds no credential, so the hidden prompt's check no longer holds: the pass clears it, and the
-    // prompt waits for its screen (R4.8).
+    // prompt waits for its screen (RULES S3).
     try App.AgentsAppRuntime.visitHiddenWaitingPrompts(&app, {}, App.collectHiddenPendingSubmissionInContext);
 
     try std.testing.expect(!second.agent.submission.pending.?.credential_admitted);
@@ -15487,7 +15976,7 @@ test "a switch away and back with no hidden tick between clears a waiting prompt
     try giveTestAdmittedPrompt(alloc, &app.main_agent, 1);
 
     // The app holds no credential, so the check holds off screen for no provider; the switch clears it at once,
-    // and the prompt checks its credential again on screen (R4.8).
+    // and the prompt checks its credential again on screen (RULES S3).
     try App.AgentsAppRuntime.show(&app, second);
     try App.AgentsAppRuntime.show(&app, null);
 
@@ -16195,7 +16684,7 @@ const SwitchTestApp = struct {
 const SwitchCancel = enum { input_limit, resize_timeout, worker_timeout, ctrl_c_then_worker_timeout };
 
 /// Starts a deferred switch (`startDeferredSwitch`), cancels it by `how`, and checks that main and both
-/// subagents go on (`expectSubagentsGoOn`) (R3.8).
+/// subagents go on (`expectSubagentsGoOn`) (RULES D9).
 fn cancelDeferredSwitch(how: SwitchCancel) !void {
     var switch_app: SwitchTestApp = undefined;
     try switch_app.init(std.testing.allocator);
@@ -17422,16 +17911,16 @@ test "one catalog adapter: a context asks the host there is when an operation ru
 
     app.mcp.host = first;
     const ctx = try tuiToolContext(&app, (&app).screenAgent(), arena);
-    try std.testing.expect(ctx.mcp_has_tool.?(ctx.mcp_ctx.?, "mcp_fake_echo", .unrestricted, null));
+    try std.testing.expectEqual(tool_mcp_runtime.ToolAvailability.available, try ctx.mcp_has_tool.?(ctx.mcp_ctx.?, "mcp_fake_echo", .unrestricted, null));
 
     // A reload that brought a new host: the context made before it sees the new one.
     app.mcp.host = second;
-    try std.testing.expect(!ctx.mcp_has_tool.?(ctx.mcp_ctx.?, "mcp_fake_echo", .unrestricted, null));
-    try std.testing.expect(ctx.mcp_has_tool.?(ctx.mcp_ctx.?, "mcp_other_echo", .unrestricted, null));
+    try std.testing.expectEqual(tool_mcp_runtime.ToolAvailability.absent, try ctx.mcp_has_tool.?(ctx.mcp_ctx.?, "mcp_fake_echo", .unrestricted, null));
+    try std.testing.expectEqual(tool_mcp_runtime.ToolAvailability.available, try ctx.mcp_has_tool.?(ctx.mcp_ctx.?, "mcp_other_echo", .unrestricted, null));
 
     // The last server went: the context says MCP is unavailable and breaks nothing.
     app.mcp.host = null;
-    try std.testing.expect(!ctx.mcp_has_tool.?(ctx.mcp_ctx.?, "mcp_other_echo", .unrestricted, null));
+    try std.testing.expectEqual(tool_mcp_runtime.ToolAvailability.unavailable, try ctx.mcp_has_tool.?(ctx.mcp_ctx.?, "mcp_other_echo", .unrestricted, null));
     try std.testing.expect(try ctx.mcp_call_tool.?(ctx.mcp_ctx.?, arena, "mcp_other_echo", "{}", 4096, .{}) == null);
     const query = try lexical_relevance.prepare("echo");
     const found = try ctx.mcp_search_tools.?(ctx.mcp_ctx.?, arena, .{ .query = &query, .kind = .mcp }, .{}, ctx.context_limits, .unrestricted, null);
@@ -18216,7 +18705,7 @@ test "streaming prose commit never blanks previously drawn tail rows between fra
     try runStreamingProseFlashCheck(true);
     // With eager pending-line flushing (`PendingLineLookahead`, covered by
     // `tiny terminal scrollback: pending top-level line flushes as soon as open
-    // line rules out setext and definition`, RULES.md R7.1), plain prose commits
+    // line rules out setext and definition`, RULES.md V2), plain prose commits
     // the finished line on the first non-setext byte of the next line before the
     // next line draws as a second tail row, so no drawn row vanishes on either path.
     // Atomic `text_and_tail` pairing remains directly covered by
@@ -24318,7 +24807,7 @@ test "a /trace snapshot reads no file: the job reads the saved reports and setti
 
     var taken = try trace_report.snapshot(alloc, app);
     defer taken.deinit(alloc);
-    // Each file changes after the snapshot. A snapshot that read one would show it as it was before (R2.1).
+    // Each file changes after the snapshot. A snapshot that read one would show it as it was before (RULES H3).
     try writeTestProfileFile(shutdown_path, "{\"total_ms\":22,\"recorded_at_ms\":1700000000000,\"stages\":[]}");
     var crash_buf: [8192]u8 = undefined;
     try writeTestProfileFile(crash_path, crash_panic.formatRecord(&crash_buf, "9.9.9", "abc1234", io_mod.milliTimestamp(), "panic", "boom"));
@@ -28740,7 +29229,7 @@ test "an auth picker that opens on its own leaves every menu it closes clean, an
             try std.testing.expectEqualStrings(if (lends_draft) "keep my draft" else "", app.input_runtime.edit_state.input.items);
 
             // The next key goes to the picker or the composer, and nothing
-            // drops it to bring back a draft (R3.8).
+            // drops it to bring back a draft (RULES D9).
             try sendTerminalBytes(&app, "x");
             debug_trace.shutdown();
             var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
@@ -31536,7 +32025,7 @@ fn expectGiveBackKeepsSkillHighlight(menu: DraftAsideMenu, exit: DraftAsideExit)
     var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.deinit();
     // A catalog fetched just now for this access, so opening a model picker
-    // starts no live fetch: a unit test has no network (R7.3).
+    // starts no live fetch: a unit test has no network (RULES V6).
     app.model_cache.state = .ready;
     app.model_cache.requested_access = model_catalog.AccessMetadata.init(app.auth.modelCatalogAccess());
     app.model_cache.last_attempt_ms = model_catalog.clockMs();
@@ -31569,7 +32058,7 @@ test "every menu that sets a $ draft aside gives it back with the $ list the typ
             var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
             defer app.deinit();
             // A catalog fetched just now for this access, so Ctrl+P and model
-            // pickers start no live fetch whose open job outlives `App` (R7.3).
+            // pickers start no live fetch whose open job outlives `App` (RULES V6).
             app.model_cache.state = .ready;
             app.model_cache.requested_access = model_catalog.AccessMetadata.init(app.auth.modelCatalogAccess());
             app.model_cache.last_attempt_ms = model_catalog.clockMs();
@@ -31633,7 +32122,7 @@ test "a forked prompt that ends in a $ word opens its $ list in the composer" {
     defer app.deinit();
     app.workspace_root = try alloc.dupe(u8, home);
     // A catalog fetched just now for this access, so the fork's warmup
-    // starts no fetch: a unit test has no network (R7.3). A fetch's open
+    // starts no fetch: a unit test has no network (RULES V6). A fetch's open
     // job would outlive the App and leak when its lookup ends late.
     app.model_cache.state = .ready;
     app.model_cache.requested_access = model_catalog.AccessMetadata.init(app.auth.modelCatalogAccess());
@@ -33822,7 +34311,7 @@ test "monitor readmission native App restarts in every mode without a rule and h
     app.user_hooks = try hooks_host.Runtime.init(alloc, .{ .enabled = false, .home = home, .workspace_root = home });
 
     // 2. With no rule, ask and auto mode restart the saved monitor: the
-    // approval its start got covers it (R4.2). No prompt, no review.
+    // approval its start got covers it (RULES S1). No prompt, no review.
     const key_input: tool_admission.Input = .{
         .workspace_root = app.workspace_root,
         .tool_registry = app.toolRegistry(&app.main_agent),

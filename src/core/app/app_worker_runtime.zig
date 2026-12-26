@@ -333,7 +333,7 @@ fn writeRouteRecoveryBody(
 }
 
 /// Identifies a shown route recovery status without its countdown text or
-/// free-form diagnostic, so 1 s countdown ticks do not spam `/trace` (R3.8, R4.8).
+/// free-form diagnostic, so 1 s countdown ticks do not spam `/trace` (RULES D9, RULES S3).
 const RouteRecoveryStatusKey = struct {
     kind: types.RouteRecoveryStatus.Kind,
     attempt: usize,
@@ -951,6 +951,7 @@ pub fn Runtime(comptime App: type) type {
                 .notification,
                 .question_requested,
                 .clear_route_recovery_status,
+                .child_failure,
                 .provider_resolved,
                 .api_status_text,
                 .context_compaction,
@@ -2215,7 +2216,7 @@ pub fn Runtime(comptime App: type) type {
                         resetStream(app, agent, true);
                         // The turn keeps the author of the message that opened
                         // it, so one a subagent's report opened is never the
-                        // user's, after a restart as before it (R4.4).
+                        // user's, after a restart as before it (RULES S2).
                         noteTurnStarted(app, agent, started.author);
                         agent.stream.active = true;
                         agent.stream.turn_started_ms = io_mod.milliTimestamp();
@@ -2560,6 +2561,11 @@ pub fn Runtime(comptime App: type) type {
                         }
                         if (comptime agents.hasAgentField(App, "child_run")) agent.worker.parent_may_continue.store(false, .seq_cst);
                     },
+                    .child_failure => |diagnostic| {
+                        if (comptime agents.hasAgentField(App, "child_run")) {
+                            app_agents_runtime.Runtime(App).noteChildHttpFailure(app, agent, diagnostic.*);
+                        }
+                    },
                     // The serving provider already appears on the ctrl+o
                     // network record; nothing interactive consumes the event
                     // today. The batch drain frees the payload.
@@ -2795,7 +2801,7 @@ pub fn Runtime(comptime App: type) type {
                     // Only a worker's Gemini key prompt whose field still takes
                     // keys keeps the draft set aside, and its line holds the
                     // composer until the field closes, so no key typed after
-                    // this lands in the plain composer (R4.8). The prompt
+                    // this lands in the plain composer (RULES S3). The prompt
                     // waits in that draft, which comes back when it closes.
                     const appended = set_aside.draft.holdsInput();
                     if (appended and fill == .when_empty) return notPlacedOverDraft(prompt);
@@ -2805,7 +2811,7 @@ pub fn Runtime(comptime App: type) type {
                 }
             }
             // A key field's line holds the composer, and text added to it
-            // would end the field mid-key (R4.8).
+            // would end the field mid-key (RULES S3).
             if (app_session_runtime.Runtime(App).keyEntryHoldsComposer(app)) {
                 debug_trace.logf("worker", "event=given_back_prompt_not_placed reason=key_entry prompt_bytes={d}", .{prompt.len});
                 return false;

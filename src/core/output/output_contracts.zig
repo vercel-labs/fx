@@ -501,7 +501,7 @@ pub const usage_exit_code: u8 = 2;
 
 /// Whether a hook runs. `trusted` runs, `waiting` needs the person's trust (of its folder, or of their own file),
 /// `changed` comes from a hook file whose hooks changed since the person trusted them, so it does not run until they
-/// trust it again, and `disabled` is switched off by the person. The JSON names stay as they are (R5.2); text says
+/// trust it again, and `disabled` is switched off by the person. The JSON names stay as they are (RULES H2); text says
 /// `runs`, `waits for trust`, `changed`, and `disabled`.
 pub const HookStatus = enum { trusted, waiting, changed, disabled };
 
@@ -644,7 +644,7 @@ pub const HookShowSnapshot = struct {
         try j.beginObj();
         try writeHookRowFields(&j, self.hook);
         // Trust no longer covers the files a command names, so these fields are always empty. They stay because
-        // `--json` fields are only added (R5.2).
+        // `--json` fields are only added (RULES H2).
         try j.fields(.{
             .type = self.hook_type,
             .timeout_seconds = secondsMs(self.timeout_ms),
@@ -2719,7 +2719,7 @@ pub const StatusSnapshot = struct {
         const w = &out.writer;
 
         // Ids, names, and paths are outside text, so their escapes show as
-        // text, as in the `/status` panel (R4.6).
+        // text, as in the `/status` panel (RULES S8).
         try writeKv(w, alloc, "[status] ", "=", .{
             .model = safeStr(self.model),
             .model_origin = omitStr(self.model_origin),
@@ -3124,7 +3124,7 @@ pub const ModelListSnapshot = struct {
     }
 
     /// Ids and names come from catalogs and settings, so their escapes show
-    /// as text (R4.6); the JSON keeps them as they are.
+    /// as text (RULES S8); the JSON keeps them as they are.
     pub fn renderText(self: ModelListSnapshot, alloc: Allocator) ![]u8 {
         if (self.connections.len == 0) return self.renderActiveText(alloc);
 
@@ -3997,7 +3997,7 @@ pub const SessionConvertSnapshot = struct {
         defer out.deinit();
         try out.writer.print("converted {d}, busy {d}, unreadable {d}\n", .{ self.converted, self.busy, self.unreadable });
         // Ids, file names, and reasons come from v1 session folders, which
-        // are outside text: each field shows as one terminal-safe line (R4.6).
+        // are outside text: each field shows as one terminal-safe line (RULES S8).
         const safe = text_utils.terminalSafeTextLine;
         for (self.skipped) |skipped| {
             if (skipped.reason) |reason| {

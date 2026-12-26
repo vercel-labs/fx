@@ -88,6 +88,10 @@ pub const Config = struct {
     workspace_root: []const u8 = "",
     access_scope: ?workspace_access.AccessScope = null,
     origin: TurnOrigin = .root,
+    /// True for a hosted subagent turn even when `origin` is `.root` (such as
+    /// a user-started or child-woken turn), so uncertain tool reconciliation
+    /// fails the turn instead of pausing it.
+    fail_uncertain_tool_review: bool = false,
     /// Root-user evidence inherited by a subagent turn. Unused for root turns.
     root_user_intent_context: []const u8 = "",
     /// Exact ordered root-user authority inherited by a child. The child task
@@ -128,7 +132,7 @@ pub const Config = struct {
 };
 
 // The turn's settings have one owner, the job's `AgentTurnSettings`
-// (RULES.md R1.8): `Config`, the tool context and a tool call's request hold
+// (RULES.md A4): `Config`, the tool context and a tool call's request hold
 // none of them, so neither the loop nor a tool can read a second copy. A tool
 // call brings the job's own (`ToolExecutionRequest.agent_settings`), and the
 // tool context keeps them whole, in `agent_settings`.

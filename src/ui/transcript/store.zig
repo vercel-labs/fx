@@ -2872,10 +2872,10 @@ fn commitMutationStateWithReconciliationSource(
     tail_policy: AssistantTailPolicy,
 ) void {
     const Runtime = @TypeOf(shadow.*);
-    const preserves_entry_prefix = entryIdsPreservePrefix(
-        self.notebook.entries.items,
-        shadow.notebook.entries.items,
-    );
+    const previous_entries = self.notebook.entries.items;
+    const next_entries = shadow.notebook.entries.items;
+    const prefix_divergence = entryPrefixDivergence(previous_entries, next_entries);
+    const preserves_entry_prefix = previous_entries.len <= next_entries.len and prefix_divergence == previous_entries.len;
     const requested = if (comptime @hasField(Runtime, "render_requests"))
         shadow.render_requests.hasReason(.transcript)
     else
@@ -2886,7 +2886,9 @@ fn commitMutationStateWithReconciliationSource(
     if (tail_policy == .clear) clearAssistantTail(self, alloc);
     if (comptime hasNotebookField(Runtime, "derived")) {
         self.notebook.derived.takeNotes(&shadow.notebook.derived);
-        if (!preserves_entry_prefix) derived.noteAt(&self.notebook, 0);
+        if (!preserves_entry_prefix) {
+            derived.noteAt(&self.notebook, derived.turnStart(next_entries, prefix_divergence -| 1));
+        }
     }
     std.mem.swap(@TypeOf(self.notebook.entries), &self.notebook.entries, &shadow.notebook.entries);
     std.mem.swap(@TypeOf(self.notebook.tool_details), &self.notebook.tool_details, &shadow.notebook.tool_details);
@@ -2957,11 +2959,15 @@ fn entryIdsPreservePrefix(
     previous: []const TranscriptEntry,
     next: []const TranscriptEntry,
 ) bool {
-    if (previous.len > next.len) return false;
-    for (previous, next[0..previous.len]) |before, after| {
-        if (before.id() != after.id()) return false;
+    return previous.len <= next.len and entryPrefixDivergence(previous, next) == previous.len;
+}
+
+fn entryPrefixDivergence(previous: []const TranscriptEntry, next: []const TranscriptEntry) usize {
+    const count = @min(previous.len, next.len);
+    for (0..count) |index| {
+        if (previous[index].id() != next[index].id()) return index;
     }
-    return true;
+    return count;
 }
 
 test "entry prefix identity rejects retention and lifecycle reposition" {
@@ -4331,7 +4337,7 @@ fn appendStagedTailPrefix(
 }
 
 /// Bounds the retained staged prefix to `notebook.max_transcript_bytes`
-/// (`RULES.md` R1.8, R3.7), far past any terminal viewport so visible lines
+/// (`RULES.md` A4, RULES D8), far past any terminal viewport so visible lines
 /// stay intact while multi-megabyte staged replies stay bounded.
 fn capStagedTailPrefix(self: anytype, alloc: Allocator) void {
     const cap = self.notebook.max_transcript_bytes;

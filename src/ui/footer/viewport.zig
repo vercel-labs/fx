@@ -161,7 +161,7 @@ pub const FooterViewport = struct {
     /// Shifts all committed footer row coordinates down by `shift` rows
     /// (clamped to `max_row`) when a provisional relative launch settles onto
     /// its true physical `owned_top_row`, keeping `geometry`, `cursor.row`
-    /// (used by `native_clear_probe`), and cached row numbers aligned (R1.8).
+    /// (used by `native_clear_probe`), and cached row numbers aligned (RULES A4).
     pub fn shiftRowsDown(self: *FooterViewport, shift: u16, max_row: u16) void {
         if (shift == 0 or max_row == 0) return;
         const g = &self.geometry;

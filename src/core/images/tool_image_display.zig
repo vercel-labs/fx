@@ -35,7 +35,7 @@ const making_suffix = ".new";
 const private_dir: std.Io.File.Permissions = .fromMode(0o700);
 const private_file: std.Io.File.Permissions = .fromMode(0o600);
 
-/// The most images the store keeps (R3.7). The oldest file goes first. The
+/// The most images the store keeps (RULES D8). The oldest file goes first. The
 /// transcript owes the terminal at most as many (`inline_images.Screen`).
 pub const max_images = 64;
 

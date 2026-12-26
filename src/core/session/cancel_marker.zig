@@ -4,7 +4,7 @@
 //!
 //! The thread that takes a cancel (the ACP reader, the terminal's input, or
 //! `fx ask`'s signal handler) only sets the turn's cancel flag and calls
-//! `wake`, so no input or render path waits on the disk (`RULES.md` R2.1).
+//! `wake`, so no input or render path waits on the disk (`RULES.md` H3).
 //! The marker then runs the session adapter's scan, which writes each
 //! missing mark. A close calls `waitMarked`, which waits for a scan that
 //! started after its call to find no mark missing, up to one shared deadline
@@ -16,10 +16,10 @@
 //! waiter saw, or at its time, so neither can spin on an event it already
 //! took, and neither can miss the stop.
 //!
-//! The sessions that watch a cancel own it (`RULES.md` R3.9): it runs from
+//! The sessions that watch a cancel own it (`RULES.md` D7): it runs from
 //! the first `start` while one of them is open, and the end of the last one
 //! asks it to stop (`release`) and never waits for it, since that end runs on
-//! the input loop for `/new`, a resume, or a switch (R2.1). The marker is the
+//! the input loop for `/new`, a resume, or a switch (RULES H3). The marker is the
 //! process's, shared by every host in it, such as the libfx engines of one
 //! Node process. A host's end (`stopAndAwait`) stops and awaits it only once
 //! no session in the process watches a cancel: while one does, the marker
