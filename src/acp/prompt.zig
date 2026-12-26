@@ -11611,9 +11611,9 @@ test "ACP auto mode automatic review clears or cautions prepared external file m
     var accepted_review = TestReviewTurn.init("Create desktop-test.txt with hello.", accepted_call);
     const accepted = try requestToolPermissionOutcomeWithRequest(&ctx, arena, accepted_call, accepted_review.context(), .auto, &.{}, null, null, &.{}, null);
 
-    try std.testing.expectEqual(@as(usize, 0), fake.calls);
-    try std.testing.expect(!fake.saw_file_mutation_context);
-    try std.testing.expectEqualStrings("", fake.root_text);
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+    try std.testing.expect(fake.saw_file_mutation_context);
+    try std.testing.expectEqualStrings("Create desktop-test.txt with hello.", fake.root_text);
     try std.testing.expectEqual(ToolPermissionDecision.once, accepted.decision);
     const authorization = switch (accepted.execution_authority orelse return error.TestExpectedEqual) {
         .file_mutation => |authorization| authorization,
@@ -11639,7 +11639,7 @@ test "ACP auto mode automatic review clears or cautions prepared external file m
     };
     var blocked_review = TestReviewTurn.init("Create desktop-test.txt with hello.", blocked_call);
     const blocked = try requestToolPermissionOutcomeWithRequest(&ctx, arena, blocked_call, blocked_review.context(), .auto, &.{}, null, null, &.{}, null);
-    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+    try std.testing.expectEqual(@as(usize, 2), fake.calls);
     try std.testing.expectEqual(ToolPermissionDecision.deny, blocked.decision);
     try std.testing.expectEqual(types.ToolPermissionDenialReason.review_caution, blocked.denial_reason.?);
     try std.testing.expect(blocked.execution_authority == null);

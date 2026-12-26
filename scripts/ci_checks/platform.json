@@ -2885,6 +2885,19 @@
       },
       "why": "Fuzz target secret_pieces covering src/core/shared/text_utils.zig."
     },
+    "fuzz:sensitive_auto_write_target": {
+      "covers": [
+        "src/core/tooling/tool_admission.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/sensitive_auto_write_target/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "sensitive_auto_write_target"
+      },
+      "why": "Fuzz target sensitive_auto_write_target covering src/core/tooling/tool_admission.zig."
+    },
     "fuzz:session_address": {
       "covers": [
         "src/core/session/session_adapter.zig"

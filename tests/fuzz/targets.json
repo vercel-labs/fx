@@ -1681,6 +1681,12 @@
       "iterations": 120000
     },
     {
+      "name": "sensitive_auto_write_target",
+      "module": "fx",
+      "test": "sensitive auto write target matcher recognizes git and control paths without crashing on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
       "name": "project_settings_profile_only",
       "module": "fx",
       "test": "project settings never populate provider_order or provider_strict on fuzzed JSON",
