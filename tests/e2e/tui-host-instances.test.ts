@@ -213,6 +213,9 @@ async function withHost(
     reuse?: { home: string; workspace: string };
     // Settings beside `sandbox`, written to the profile before fx starts.
     settings?: Record<string, unknown>;
+    stderrPath?: string;
+    // Opt-in for tests that also pin the test-only gateway/Gemini URL overrides.
+    pinTestGatewayUrls?: boolean;
   },
   run: (host: Host) => Promise<void>,
 ): Promise<string[]> {
@@ -232,6 +235,9 @@ async function withHost(
         VERCEL_OIDC_TOKEN: undefined,
         FX_GATEWAY_BASE_URL: gateway.baseUrl,
         FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        ...(options.pinTestGatewayUrls
+          ? { FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GEMINI_BASE_URL: gateway.baseUrl }
+          : {}),
         FX_MODEL: FAKE_GATEWAY_MODEL,
         FX_PERMISSION_MODE: "auto",
         FX_AUTO_UPGRADE: "0",
@@ -242,6 +248,7 @@ async function withHost(
       width: 120,
       height: 40,
       remainOnExit: options.remainOnExit ?? false,
+      ...(options.stderrPath !== undefined ? { stderrPath: options.stderrPath } : {}),
     });
     await session.waitForComposer(30_000);
     await run({ home, workspace, session, classifierRequests: gateway.classifierRequests });
@@ -5518,5 +5525,183 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
     },
     TIMEOUT,
   );
+
+  const CRASH_OUTPUT_RE = /Segmentation fault|SIGSEGV|SIGABRT|SIGBUS|SIGILL|SIGFPE|panic/;
+  for (const [reorder, label] of [
+    ["none", "control stays clean without opening the agent list"],
+    ["ctrl-x", "stays clean after opening and closing the agent list with Ctrl+X"],
+    ["down-switch", "stays clean after opening the agent list with Down while idle and switching to fx 1"],
+  ] as const) {
+    test(
+      `exiting after reordering a secondary instance subagent: ${label}`,
+      async () => {
+        const home = createIsolatedTestHome();
+        const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-exit-order-ws-")));
+        const scratch = mkdtempSync(join(tmpdir(), "fx-host-exit-order-"));
+        const stderrPath = join(scratch, "fx.stderr");
+        const resumeStderrPath = join(scratch, "fx-resume.stderr");
+        const tracePath = join(scratch, "fx-trace.log");
+        const crashPath = join(home, ".fx", "diagnostics", "last-crash.jsonl");
+        const workerGate = held();
+        let workerAsked = false;
+        let printed = "";
+        let exitStatus: number | null = null;
+        const respond = async (body: string): Promise<Response> => {
+          const texts = userTexts(body).join("\n");
+          if (texts.includes("WORKER_EXIT_ORDER_TASK") && !texts.includes("HOST_B")) {
+            if (toolNames(body).length > 0) {
+              workerAsked = true;
+              await workerGate.promise;
+            }
+            return text("worker_done", "WORKER_EXIT_ORDER_DONE");
+          }
+          if (texts.includes("HOST_B")) {
+            if (answered(body)) return text("b_done", "EXIT_ORDER_B_DONE");
+            return call("start_worker", "subagent", {
+              request: { action: "message", agent: "worker", message: "WORKER_EXIT_ORDER_TASK" },
+            });
+          }
+          return answerByLetter(body);
+        };
+        try {
+          await withHost(
+            respond,
+            {
+              reuse: { home, workspace },
+              remainOnExit: true,
+              pinTestGatewayUrls: true,
+              stderrPath,
+              env: {
+                FX_DISABLE_KEYCHAIN: "1",
+                FX_PERMISSION_MODE: "full-access",
+                FX_SOUND: "0",
+                FX_TRACE_LOG: tracePath,
+              },
+            },
+            async ({ session }) => {
+              await session.sendText("HOST_A saved");
+              await session.waitForReplyAndTurnEnd("HOST_ANSWER_A", 30_000);
+
+              // /launch opens and focuses fx 2 without opening the agent list first.
+              await session.sendText("/launch");
+              await waitShows(session, "fx 2 focused", (pane) => pane.includes("fx 2/2"), 15_000);
+              await session.waitForComposer(15_000);
+
+              await session.sendText("HOST_B start worker");
+              await waitShows(session, "worker start row", (pane) => sentRow("worker").test(pane), 30_000);
+              await waitUntil("worker request at fake gateway", () => workerAsked, 30_000, session);
+              await session.waitForReplyAndTurnEnd("EXIT_ORDER_B_DONE", 30_000);
+              await waitShows(session, "idle fx 2 footer", (pane) => pane.includes("fx 2/2 \u2193"), 15_000);
+              await session.waitForComposer(15_000);
+
+              if (reorder === "ctrl-x" || reorder === "down-switch") {
+                await session.sendKeys(reorder === "ctrl-x" ? "C-x" : "Down");
+                await waitShows(
+                  session,
+                  "agent list with fx 1, fx 2, and worker",
+                  (pane) =>
+                    pane.includes(LIST_HINT) &&
+                    instanceRow(1).test(pane) &&
+                    instanceRow(2).test(pane) &&
+                    subagentRow("worker").test(pane),
+                  15_000,
+                );
+                if (reorder === "ctrl-x") {
+                  await session.sendKeys("Escape");
+                  await waitShows(session, "agent list closed", (pane) => !pane.includes(LIST_HINT), 15_000);
+                } else {
+                  await waitForSelected(session, "fx 2");
+                  await session.sendKeys("Up");
+                  await waitForSelected(session, "fx 1");
+                  await session.sendKeys("Enter");
+                  await waitShows(
+                    session,
+                    "fx 1 focused after switching from agent list",
+                    (pane) => !pane.includes(LIST_HINT) && pane.includes("fx 1/2"),
+                    15_000,
+                  );
+                }
+                await session.waitForComposer(15_000);
+              }
+
+              printed = await quitWith(session, "/quit");
+              exitStatus = session.paneStatus().status;
+            },
+          );
+
+          const crashReport = existsSync(crashPath) ? readFileSync(crashPath, "utf8") : "";
+          const stderr = existsSync(stderrPath) ? readFileSync(stderrPath, "utf8") : "";
+          const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+
+          expect(crashReport).toBe("");
+          expect(existsSync(crashPath)).toBe(false);
+          expect(exitStatus).toBe(0);
+          expect(stderr).not.toMatch(CRASH_OUTPUT_RE);
+          expect(printed).not.toMatch(CRASH_OUTPUT_RE);
+          // Require a complete shutdown inside the 2 s budget without a deadline cut or skipped v2 closing.
+          expect(trace.length).toBeGreaterThan(0);
+          expect(trace).toContain("[shutdown] exit_ready");
+          expect(trace).not.toContain("event=exit_cut");
+          expect(trace).not.toContain("exit_ready cause=cut");
+          expect(trace).not.toContain("sessions_v2_closing_skipped");
+          expect(trace).not.toContain("sessions_v2_cancel_marks_missing");
+
+          // Every saved session (both instances and the stopped subagent) stays readable and resumable.
+          const v2Dir = join(home, ".fx", "sessions", "v2");
+          const sessionIds = readdirSync(v2Dir).filter(
+            (id) => !id.startsWith(".") && statSync(join(v2Dir, id)).isDirectory(),
+          );
+          expect(sessionIds.length).toBeGreaterThanOrEqual(3);
+          for (const id of sessionIds) endedLogLines(home, id);
+
+          const firstId = sessionHolding(home, "HOST_ANSWER_A");
+          const secondId = sessionHolding(home, "EXIT_ORDER_B_DONE");
+          expect(firstId).not.toBeNull();
+          expect(secondId).not.toBeNull();
+          expect(hostRecords(home).some((ids) => ids.includes(firstId!) && ids.includes(secondId!))).toBe(true);
+
+          let resumePrinted = "";
+          let resumeExitStatus: number | null = null;
+          await withHost(
+            () => text("unexpected", "UNEXPECTED_RESUME_TURN"),
+            {
+              args: `--resume ${shellQuote(secondId!)}`,
+              reuse: { home, workspace },
+              remainOnExit: true,
+              pinTestGatewayUrls: true,
+              stderrPath: resumeStderrPath,
+              env: { FX_DISABLE_KEYCHAIN: "1", FX_SOUND: "0" },
+            },
+            async ({ session }) => {
+              const resumed = await waitShows(
+                session,
+                "resumed fx 2 group",
+                (pane) => pane.includes("fx 1/2") && pane.includes("EXIT_ORDER_B_DONE"),
+                30_000,
+              );
+              expect(resumed).not.toContain("Couldn't bring back");
+              expect(resumed).not.toMatch(/corrupt|damaged/i);
+              await session.waitForComposer(15_000);
+              resumePrinted = await quitWith(session, "/quit");
+              resumeExitStatus = session.paneStatus().status;
+            },
+          );
+          const resumeCrashReport = existsSync(crashPath) ? readFileSync(crashPath, "utf8") : "";
+          const resumeStderr = existsSync(resumeStderrPath) ? readFileSync(resumeStderrPath, "utf8") : "";
+          expect(resumeCrashReport).toBe("");
+          expect(existsSync(crashPath)).toBe(false);
+          expect(resumeExitStatus).toBe(0);
+          expect(resumeStderr).not.toMatch(CRASH_OUTPUT_RE);
+          expect(resumePrinted).not.toMatch(CRASH_OUTPUT_RE);
+        } finally {
+          workerGate.release();
+          cleanupIsolatedTestHome(home);
+          rmSync(workspace, { recursive: true, force: true });
+          rmSync(scratch, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT * 2,
+    );
+  }
 
 });
