@@ -1504,7 +1504,7 @@ tmuxTest(
     for (const menu of menus) {
       await typeLiteral(active, menu.command);
       await active.sendKeys("Enter");
-      const open = await active.waitForPane((pane) => menu.open(pane) && lastComposerLine(pane) === "┃", READY_TIMEOUT);
+      const open = await active.waitForPane((pane) => menu.open(pane) && lastComposerLine(pane) === "/ search", READY_TIMEOUT);
       expect(open).not.toContain("No settings found.");
       await active.sendKeys("Escape");
       await active.waitForPane((pane) => !menu.open(pane) && lastComposerLine(pane) === "┃ [Image 1]", READY_TIMEOUT);
@@ -2331,8 +2331,9 @@ tmuxTest(
     await typeLiteral(active, "       /he");
     await active.waitForPane((pane) => pane.includes("/he"), READY_TIMEOUT);
     await active.sendKeys("Enter");
+    // Help opens over an empty query, even at eight columns.
     await active.waitForPane(
-      (pane) => hasEmptyComposer(pane) && pane.includes("tab ente"),
+      (pane) => lastComposerLine(pane) === "/ search" && pane.includes("tab ente"),
       READY_TIMEOUT,
     );
     await active.resizeWindow(80, 24, 300);

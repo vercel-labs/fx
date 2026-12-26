@@ -326,7 +326,7 @@ test.skipIf(!tmuxAvailable())("/effort lists the model's levels with the one in 
   await session.sendText("/effort");
   await waitForEffortMenu(current);
   await session.sendLiteral("x");
-  await session.waitForPane((pane) => pane.includes("Effort 1") && /^┃ x$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => pane.includes("Effort 1") && /^\/ x$/m.test(pane), 5_000);
   await session.sendKeys("Escape");
   await session.waitForPane((pane) => !pane.includes("Effort 1"), 5_000);
   await session.sendKeys("C-u");
@@ -855,7 +855,7 @@ test.skipIf(!tmuxAvailable())("fx --resume --model waits for the picked session 
     // A filter key the picker shows is a loop turn after the settings
     // provider's catalog has answered; nothing settles against that catalog.
     await picking.session.sendLiteralText("q");
-    await picking.session.waitForPane((pane) => pane.includes("┃ q"), 10_000);
+    await picking.session.waitForPane((pane) => pane.includes("/ q"), 10_000);
     expect(await picking.session.captureFullScrollback()).not.toContain("is not kept");
     await picking.session.sendKeys("Enter");
     await picking.session.waitForText("session resumed", 15_000);
@@ -992,7 +992,7 @@ test.skipIf(!tmuxAvailable())("typing over the open /effort menu filters its lev
   // The typed text stays in the composer as the query, and the first match
   // is highlighted.
   await session.sendLiteral("h");
-  await session.waitForPane((pane) => pane.includes("Effort 2") && /^┃ h$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => pane.includes("Effort 2") && /^\/ h$/m.test(pane), 5_000);
   await press(session, "Down");
   await session.sendKeys("Enter");
   await session.waitForText("Reasoning effort set to xhigh for acme/thinker", 5_000);
@@ -1004,11 +1004,11 @@ test.skipIf(!tmuxAvailable())("typing over the open /effort menu filters its lev
   await session.sendText("/effort");
   await waitForEffortMenu(current, "xhigh    current");
   await session.sendLiteral("zz");
-  await session.waitForPane((pane) => pane.includes("Effort 0") && pane.includes("No levels found.") && /^┃ zz$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => pane.includes("Effort 0") && pane.includes("No levels found.") && /^\/ zz$/m.test(pane), 5_000);
   await session.sendKeys("Enter");
   await session.sendKeys("BSpace");
   await session.sendKeys("BSpace");
-  await session.waitForPane((pane) => pane.includes("Effort 5") && /^┃ *$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => pane.includes("Effort 5") && /^\/ search *$/m.test(pane), 5_000);
   await session.sendKeys("Enter");
   await session.waitForPane((pane) => count(pane, "Reasoning effort set to xhigh for acme/thinker") === 2, 5_000);
   expect(savedEffort(current)).toBe("xhigh");
@@ -1031,9 +1031,9 @@ test.skipIf(!tmuxAvailable())("Ctrl+P over the open /effort menu closes it with 
   await session.sendText("/effort");
   await waitForEffortMenu(current);
   await session.sendLiteral("h");
-  await session.waitForPane((pane) => pane.includes("Effort 2") && /^┃ h$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => pane.includes("Effort 2") && /^\/ h$/m.test(pane), 5_000);
   await session.sendKeys("C-p");
-  await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "models") === 2 && !pane.includes("Effort 2") && /^┃ *$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "models") === 2 && !pane.includes("Effort 2") && /^\/ search *$/m.test(pane), 5_000);
   await session.sendLiteral("plain");
   await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "models") === 1, 5_000);
   await session.sendKeys("Enter");
@@ -1052,13 +1052,13 @@ test.skipIf(!tmuxAvailable())("a typed $ over the open /effort menu is part of i
   await session.sendText("/effort");
   await waitForEffortMenu(current);
   await session.sendLiteral("$");
-  await session.waitForPane((pane) => pane.includes("Effort 0") && pane.includes("No levels found.") && /^┃ \$$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => pane.includes("Effort 0") && pane.includes("No levels found.") && /^\/ \$$/m.test(pane), 5_000);
   // Enter applies nothing for a query with no match, even the level that
   // was highlighted before the $.
   await session.sendKeys("Enter");
   await session.sendKeys("BSpace");
   await session.sendLiteral("x");
-  await session.waitForPane((pane) => pane.includes("Effort 1") && /^┃ x$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => pane.includes("Effort 1") && /^\/ x$/m.test(pane), 5_000);
   await session.sendKeys("Enter");
   await session.waitForText("Reasoning effort set to xhigh for acme/thinker", 5_000);
   expect(await session.capturePane()).not.toContain("Reasoning effort set to default");
@@ -1074,10 +1074,10 @@ test.skipIf(!tmuxAvailable())("Tab over the open /effort menu leaves its query a
   await waitForEffortMenu(current);
   for (const query of ["/effort h", "/model", "/effort"]) {
     await session.sendLiteral(query);
-    await session.waitForPane((pane) => pane.includes("Effort 0") && new RegExp(`^┃ ${query.replace("/", "\\/")}$`, "m").test(pane), 5_000);
+    await session.waitForPane((pane) => pane.includes("Effort 0") && new RegExp(`^/ ${query.replace("/", "\\/")}$`, "m").test(pane), 5_000);
     await session.sendKeys("Tab");
     await session.sendKeys("C-u");
-    await session.waitForPane((pane) => pane.includes("Effort 5") && /^┃ *$/m.test(pane), 5_000);
+    await session.waitForPane((pane) => pane.includes("Effort 5") && /^\/ search *$/m.test(pane), 5_000);
   }
   await session.sendKeys("Escape");
   await session.waitForPane((pane) => !pane.includes("Effort 5"), 5_000);
@@ -1102,7 +1102,7 @@ test.skipIf(!tmuxAvailable())("the /effort menu sets an image draft aside while 
   await waitForEffortMenu(current);
   // The query starts empty: the image waits outside the composer.
   await session.sendLiteral("h");
-  await session.waitForPane((pane) => pane.includes("Effort 2") && /^┃ h$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => pane.includes("Effort 2") && /^\/ h$/m.test(pane), 5_000);
   await session.sendKeys("Escape");
   await session.waitForPane((pane) => !pane.includes("Effort ") && /^┃ \[Image 1\]/m.test(pane), 5_000);
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
@@ -1131,7 +1131,7 @@ test.skipIf(!tmuxAvailable())("a failed prompt that fx gives back closes the ope
   await session.sendText("/effort");
   await waitForEffortMenu(current);
   await session.sendLiteral("h");
-  await session.waitForPane((pane) => pane.includes("Effort 2") && /^┃ h$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => pane.includes("Effort 2") && /^\/ h$/m.test(pane), 5_000);
   release();
   const restored = await session.waitForPane((pane) => lastComposerLine(pane) === "┃ first question" && !pane.includes("Effort "), 20_000);
   expect(lastComposerLine(restored)).toBe("┃ first question");
@@ -1160,7 +1160,7 @@ test.skipIf(!tmuxAvailable())("switching models from the out-of-credits card clo
   await session.sendText("/effort");
   await waitForEffortMenu(current);
   await session.sendLiteral("h");
-  await session.waitForPane((pane) => pane.includes("Effort 2") && /^┃ h$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => pane.includes("Effort 2") && /^\/ h$/m.test(pane), 5_000);
   release();
   await session.waitForText("Switch to another model", 10_000);
   await session.sendKeys("Down");
@@ -1208,9 +1208,9 @@ test.skipIf(!tmuxAvailable())("Ctrl+U, Ctrl+C, and Ctrl+D over the open /effort 
   await session.sendKeys("Enter");
   await waitForEffortMenu(current);
   await session.sendLiteral("h");
-  await session.waitForPane((pane) => pane.includes("Effort 2") && /^┃ h$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => pane.includes("Effort 2") && /^\/ h$/m.test(pane), 5_000);
   await session.sendKeys("C-u");
-  await session.waitForPane((pane) => pane.includes("Effort 5") && /^┃ *$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => pane.includes("Effort 5") && /^\/ search *$/m.test(pane), 5_000);
   // Ctrl+C closes the menu and gives the draft back.
   await session.sendLiteral("h");
   await session.waitForPane((pane) => pane.includes("Effort 2"), 5_000);
@@ -1274,7 +1274,7 @@ test.skipIf(!tmuxAvailable())("Ctrl+Y over the open /effort menu yanks no killed
   await waitForEffortMenu(current);
   await session.sendKeys("C-y");
   await session.sendLiteral("h");
-  await session.waitForPane((pane) => pane.includes("Effort 2") && /^┃ h$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => pane.includes("Effort 2") && /^\/ h$/m.test(pane), 5_000);
   await session.sendKeys("Escape");
   await session.waitForPane((pane) => !pane.includes("Effort ") && /^┃ *$/m.test(pane), 5_000);
   // Enter on the empty composer starts nothing; the next prompt carries no image.
@@ -1296,9 +1296,9 @@ test.skipIf(!tmuxAvailable())("Space after a model name in the /effort query swi
   await session.sendText("/effort");
   await waitForEffortMenu(current);
   await session.sendLiteral(`/model ${PLAIN_MODEL}`);
-  await session.waitForPane((pane) => pane.includes("Effort 0") && pane.includes(`┃ /model ${PLAIN_MODEL}`), 5_000);
+  await session.waitForPane((pane) => pane.includes("Effort 0") && pane.includes(`/ /model ${PLAIN_MODEL}`), 5_000);
   await session.sendLiteral(" x");
-  await session.waitForPane((pane) => pane.includes(`┃ /model ${PLAIN_MODEL} x`) && pane.includes("Effort 0"), 5_000);
+  await session.waitForPane((pane) => pane.includes(`/ /model ${PLAIN_MODEL} x`) && pane.includes("Effort 0"), 5_000);
   await session.sendKeys("Escape");
   await session.waitForPane((pane) => !pane.includes("Effort "), 5_000);
   const pane = await session.capturePane();
@@ -1320,7 +1320,7 @@ test.skipIf(!tmuxAvailable())("a $skill pasted over the open /effort menu opens 
   await session.sendText("/effort");
   await waitForEffortMenu(current);
   await bracketPaste(session, "$demo");
-  await session.waitForPane((pane) => pane.includes("Effort 0") && /^┃ \$demo$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => pane.includes("Effort 0") && /^\/ \$demo$/m.test(pane), 5_000);
   await session.sendKeys("Escape");
   await session.waitForPane((pane) => !pane.includes("Effort ") && /^┃ *$/m.test(pane), 5_000);
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
@@ -1891,9 +1891,9 @@ test.skipIf(!tmuxAvailable())("in the /help menu, Space after a model name switc
   await session.sendText("/help");
   await waitForHelpCatalog(session);
   await session.sendLiteral(`/model ${PLAIN_MODEL}`);
-  await session.waitForPane((pane) => pane.includes(`┃ /model ${PLAIN_MODEL}`), 5_000);
+  await session.waitForPane((pane) => pane.includes(`/ /model ${PLAIN_MODEL}`), 5_000);
   await session.sendLiteral(" x");
-  await session.waitForPane((pane) => pane.includes(`┃ /model ${PLAIN_MODEL} x`) && pane.includes("Commands "), 5_000);
+  await session.waitForPane((pane) => pane.includes(`/ /model ${PLAIN_MODEL} x`) && pane.includes("Commands "), 5_000);
   await session.sendKeys("Escape");
   await session.waitForPane((pane) => !pane.includes("Commands "), 5_000);
   const pane = await session.capturePane();
@@ -1915,7 +1915,7 @@ test.skipIf(!tmuxAvailable())("in the /help menu, a pasted $skill opens no skill
   await session.sendText("/help");
   await waitForHelpCatalog(session);
   await bracketPaste(session, "$demo");
-  await session.waitForPane((pane) => pane.includes("Commands ") && /^┃ \$demo$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => pane.includes("Commands ") && /^\/ \$demo$/m.test(pane), 5_000);
   await session.sendKeys("Escape");
   // No skill list waits under the menu to show once it closes.
   await session.waitForPane((pane) => !pane.includes("Commands ") && catalogMenuItemCount(pane.split("\n"), "skills") === null && /^┃ *$/m.test(pane), 5_000);
@@ -1942,7 +1942,7 @@ test.skipIf(!tmuxAvailable())("a failed prompt that fx gives back closes the ope
   await session.sendKeys("C-p");
   await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "models") !== null, 5_000);
   await session.sendLiteral("pla");
-  await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "models") === 1 && /^┃ pla$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "models") === 1 && /^\/ pla$/m.test(pane), 5_000);
   release();
   const restored = await session.waitForPane((pane) => lastComposerLine(pane) === "┃ first question" && catalogMenuItemCount(pane.split("\n"), "models") === null, 20_000);
   expect(lastComposerLine(restored)).toBe("┃ first question");
@@ -1972,7 +1972,7 @@ test.skipIf(!tmuxAvailable())("B1881 E1: a failed prompt that fx gives back clos
   await session.sendHexBytes(["18"]);
   await session.waitForText("Agents 2", 5_000);
   await session.sendLiteral("pro");
-  await session.waitForPane((pane) => pane.includes("Agents ") && /^┃ pro$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => pane.includes("Agents ") && /^\/ pro$/m.test(pane), 5_000);
   release();
   const restored = await session.waitForPane((pane) => lastComposerLine(pane) === "┃ first question" && !pane.includes("Agents "), 20_000);
   expect(lastComposerLine(restored)).toBe("┃ first question");
@@ -1999,7 +1999,7 @@ test.skipIf(!tmuxAvailable())("a failed prompt that fx gives back closes the ope
   await session.sendText("first question");
   await session.waitForText("Working", 10_000);
   await session.sendText("/help");
-  await session.waitForPane((pane) => pane.includes("Commands ") && /^┃ *$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => pane.includes("Commands ") && /^\/ search *$/m.test(pane), 5_000);
   release();
   const restored = await session.waitForPane((pane) => lastComposerLine(pane) === "┃ first question" && !pane.includes("Commands "), 20_000);
   expect(lastComposerLine(restored)).toBe("┃ first question");
@@ -2016,12 +2016,12 @@ test.skipIf(!tmuxAvailable())("in the agent list, Space after a model name switc
   await session.sendText("/agents");
   await session.waitForText("Agents ", 5_000);
   await session.sendLiteral(`/model ${PLAIN_MODEL}`);
-  await session.waitForPane((pane) => pane.includes(`┃ /model ${PLAIN_MODEL}`), 5_000);
+  await session.waitForPane((pane) => pane.includes(`/ /model ${PLAIN_MODEL}`), 5_000);
   await session.sendLiteral(" x");
-  await session.waitForPane((pane) => pane.includes(`┃ /model ${PLAIN_MODEL} x`) && pane.includes("Agents "), 5_000);
+  await session.waitForPane((pane) => pane.includes(`/ /model ${PLAIN_MODEL} x`) && pane.includes("Agents "), 5_000);
   // The first Esc clears the search, the second closes the list.
   await session.sendKeys("Escape");
-  await session.waitForPane((pane) => pane.includes("Agents ") && /^┃ *$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => pane.includes("Agents ") && /^\/ search *$/m.test(pane), 5_000);
   await session.sendKeys("Escape");
   await session.waitForPane((pane) => !pane.includes("Agents "), 5_000);
   const pane = await session.capturePane();
@@ -2043,9 +2043,9 @@ test.skipIf(!tmuxAvailable())("in the agent list, a typed $skill opens no skill 
   await session.sendText("/agents");
   await session.waitForText("Agents ", 5_000);
   await session.sendLiteral("$demo");
-  await session.waitForPane((pane) => pane.includes("Agents ") && /^┃ \$demo$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => pane.includes("Agents ") && /^\/ \$demo$/m.test(pane), 5_000);
   await session.sendKeys("Escape");
-  await session.waitForPane((pane) => pane.includes("Agents ") && /^┃ *$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => pane.includes("Agents ") && /^\/ search *$/m.test(pane), 5_000);
   await session.sendKeys("Escape");
   await session.waitForPane((pane) => !pane.includes("Agents ") && /^┃ *$/m.test(pane), 5_000);
   expect(catalogMenuItemCount((await session.capturePane()).split("\n"), "skills")).toBeNull();
@@ -2070,7 +2070,7 @@ test.skipIf(!tmuxAvailable())("a failed prompt that fx gives back closes the ope
   await session.sendText("first question");
   await session.waitForText("Working", 10_000);
   await session.sendText("/agents");
-  await session.waitForPane((pane) => pane.includes("Agents ") && /^┃ *$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => pane.includes("Agents ") && /^\/ search *$/m.test(pane), 5_000);
   release();
   const restored = await session.waitForPane((pane) => lastComposerLine(pane) === "┃ first question" && !pane.includes("Agents "), 20_000);
   expect(lastComposerLine(restored)).toBe("┃ first question");
@@ -2116,7 +2116,7 @@ test.skipIf(!tmuxAvailable())("Ctrl+X over a card's model picker gives the draft
   await openCardModelPicker(session, "quota question", "KEEP MY DRAFT", release);
   await session.sendKeys("C-x");
   // The list's search box starts empty and lists both instances.
-  await session.waitForPane((pane) => pane.includes("Agents 2") && /^┃ *$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => pane.includes("Agents 2") && /^\/ search *$/m.test(pane), 5_000);
   await session.sendKeys("Escape");
   await session.waitForPane((pane) => !pane.includes("Agents ") && /^┃ KEEP MY DRAFT$/m.test(pane), 5_000);
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
@@ -2256,7 +2256,7 @@ test.skipIf(!tmuxAvailable())("Ctrl+C closes each menu that borrows the composer
     await session.sendText(open);
     await session.waitForPane(shown, 10_000);
     await session.sendLiteral("zq");
-    await session.waitForPane((pane) => shown(pane) && /^┃ zq$/m.test(pane), 5_000);
+    await session.waitForPane((pane) => shown(pane) && /^\/ zq$/m.test(pane), 5_000);
     await session.sendKeys("C-c");
     try {
       await session.waitForPane((pane) => !shown(pane) && /^┃ *$/m.test(pane), 5_000);
@@ -2318,11 +2318,11 @@ test.skipIf(!tmuxAvailable())("Right on /provider codex opens no picker under /e
       await session.sendText(open);
       await session.waitForPane(shown, 5_000);
       await session.sendLiteral("/provider codex");
-      await session.waitForPane((pane) => shown(pane) && /^┃ \/provider codex$/m.test(pane), 5_000);
+      await session.waitForPane((pane) => shown(pane) && /^\/ \/provider codex$/m.test(pane), 5_000);
       await session.sendKeys("Right");
       await session.sendLiteral("!");
       const kept = await session.waitForPane(
-        (pane) => shown(pane) && /^┃ \/provider codex!$/m.test(pane),
+        (pane) => shown(pane) && /^\/ \/provider codex!$/m.test(pane),
         5_000,
       );
       expect(kept).not.toContain("Switched");
@@ -2338,16 +2338,16 @@ test.skipIf(!tmuxAvailable())("Right on /provider codex opens no picker under /e
     await session.sendHexBytes(["18"]);
     await session.waitForText("Agents 2", 5_000);
     await session.sendLiteral("/provider codex");
-    await session.waitForPane((pane) => pane.includes("Agents ") && /^┃ \/provider codex$/m.test(pane), 5_000);
+    await session.waitForPane((pane) => pane.includes("Agents ") && /^\/ \/provider codex$/m.test(pane), 5_000);
     await session.sendKeys("Right");
     await session.sendLiteral("!");
     const kept = await session.waitForPane(
-      (pane) => pane.includes("Agents ") && /^┃ \/provider codex!$/m.test(pane),
+      (pane) => pane.includes("Agents ") && /^\/ \/provider codex!$/m.test(pane),
       5_000,
     );
     expect(kept).not.toContain("Switched");
     await session.sendKeys("Escape");
-    await session.waitForPane((pane) => pane.includes("Agents ") && /^┃ *$/m.test(pane), 5_000);
+    await session.waitForPane((pane) => pane.includes("Agents ") && /^\/ search *$/m.test(pane), 5_000);
     await session.sendKeys("Escape");
     await session.waitForPane((pane) => !pane.includes("Agents ") && /^┃ *$/m.test(pane), 5_000);
     expect(readFileSync(current.stderrPath, "utf8")).toBe("");
@@ -2363,41 +2363,41 @@ test.skipIf(!tmuxAvailable())("/mcp filter stays literal on inline slash text, T
     },
   });
   const { session } = current;
-  const composerLine = (pane: string) => pane.split("\n").find((line) => line.startsWith("┃")) ?? "";
+  const composerLine = (pane: string) => pane.split("\n").find((line) => line.startsWith("/ ")) ?? "";
   await session.sendText("/mcp");
   await session.waitForPane((pane) => catalogMenuShown(pane, "MCP servers"), 10_000);
   await session.sendLiteral("explain /he");
   const typed = await session.waitForPane(
-    (pane) => catalogMenuShown(pane, "MCP servers") && /^┃ explain \/he$/m.test(pane),
+    (pane) => catalogMenuShown(pane, "MCP servers") && /^\/ explain \/he$/m.test(pane),
     5_000,
   );
-  expect(composerLine(typed)).toBe("┃ explain /he");
+  expect(composerLine(typed)).toBe("/ explain /he");
 
   await session.sendKeys("Tab");
   await session.sendLiteral("!");
   const afterExplainTab = await session.waitForPane(
-    (pane) => catalogMenuShown(pane, "MCP servers") && /^┃ explain \/he!$/m.test(pane),
+    (pane) => catalogMenuShown(pane, "MCP servers") && /^\/ explain \/he!$/m.test(pane),
     5_000,
   );
-  expect(composerLine(afterExplainTab)).toBe("┃ explain /he!");
+  expect(composerLine(afterExplainTab)).toBe("/ explain /he!");
 
   await session.sendKeys("C-u");
-  await session.waitForPane((pane) => catalogMenuShown(pane, "MCP servers") && /^┃ *$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => catalogMenuShown(pane, "MCP servers") && /^\/ search *$/m.test(pane), 5_000);
   await session.sendLiteral("/he");
-  await session.waitForPane((pane) => catalogMenuShown(pane, "MCP servers") && /^┃ \/he$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => catalogMenuShown(pane, "MCP servers") && /^\/ \/he$/m.test(pane), 5_000);
   await session.sendKeys("Tab");
   await session.sendLiteral("!");
   const afterSlashTab = await session.waitForPane(
-    (pane) => catalogMenuShown(pane, "MCP servers") && /^┃ \/he!$/m.test(pane),
+    (pane) => catalogMenuShown(pane, "MCP servers") && /^\/ \/he!$/m.test(pane),
     5_000,
   );
-  expect(composerLine(afterSlashTab)).toBe("┃ /he!");
+  expect(composerLine(afterSlashTab)).toBe("/ /he!");
 
   await session.sendKeys("C-u");
-  await session.waitForPane((pane) => catalogMenuShown(pane, "MCP servers") && /^┃ *$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => catalogMenuShown(pane, "MCP servers") && /^\/ search *$/m.test(pane), 5_000);
   await session.sendLiteral("@mcp-filter");
   const afterAt = await session.waitForPane(
-    (pane) => catalogMenuShown(pane, "MCP servers") && /^┃ @mcp-filter$/m.test(pane),
+    (pane) => catalogMenuShown(pane, "MCP servers") && /^\/ @mcp-filter$/m.test(pane),
     5_000,
   );
   expect(afterAt).not.toContain("mcp-filter-note.txt");
@@ -2417,7 +2417,7 @@ test.skipIf(!tmuxAvailable())("/help and /settings ignore Shift+Enter and Alt+En
   const altEnter = toHex("\x1b\r");
   const cmdR = toHex("\x1b[114;9u");
   const ctrlP = toHex("\x10");
-  const composerLines = (pane: string) => pane.split("\n").filter((line) => line.startsWith("┃"));
+  const composerLines = (pane: string) => pane.split("\n").filter((line) => line.startsWith("/ ") || line.startsWith("┃"));
 
   for (const { menu, open, shown } of [
     { menu: "help", open: "/help", shown: (pane: string) => pane.includes("Commands ") },
@@ -2426,17 +2426,17 @@ test.skipIf(!tmuxAvailable())("/help and /settings ignore Shift+Enter and Alt+En
     await session.sendText(open);
     await session.waitForPane(shown, 5_000);
     await session.sendLiteral("abc");
-    await session.waitForPane((pane) => shown(pane) && /^┃ abc$/m.test(pane), 5_000);
+    await session.waitForPane((pane) => shown(pane) && /^\/ abc$/m.test(pane), 5_000);
     await session.sendHexBytes(shiftEnter);
     await session.sendHexBytes(altEnter);
     await session.sendHexBytes(cmdR);
     await session.sendHexBytes(ctrlP);
     await session.sendLiteral("d");
     const after = await session.waitForPane(
-      (pane) => shown(pane) && /^┃ .*d$/m.test(pane),
+      (pane) => shown(pane) && /^\/ .*d$/m.test(pane),
       5_000,
     );
-    expect(composerLines(after), `menu=${menu}\n${after}`).toEqual(["┃ abcd"]);
+    expect(composerLines(after), `menu=${menu}\n${after}`).toEqual(["/ abcd"]);
     await session.sendKeys("Escape");
     await session.waitForPane((pane) => !shown(pane) && /^┃ *$/m.test(pane), 5_000);
   }

@@ -6067,7 +6067,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
             await session.sendKeys("F8");
             await session.waitForPane((pane) => /Commands \d+/.test(pane) && !composerContains(pane, "HELP_CLOSE_CHILD_DRAFT"), 10_000);
             await session.sendLiteral("mo");
-            await session.waitForPane((pane) => /^┃ mo *$/m.test(pane), 10_000);
+            await session.waitForPane((pane) => /^\/ mo *$/m.test(pane), 10_000);
             // No key: main's close puts main back on screen, with its own
             // draft and no help searching it.
             closeNow.release();

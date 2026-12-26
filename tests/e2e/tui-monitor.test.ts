@@ -9,7 +9,7 @@ import { FX_BIN } from "../evals/eval-helpers";
 import { ignoresFileModes } from "./file-modes";
 import { pidWrittenTo, processAlive, signalProcess } from "./process-alive";
 import { Profile } from "./shell-sessions";
-import { fakeGatewayFinalText, fakeGatewayToolCall, heldFakeGatewayFinalText, startUpgradeServer, tmuxAvailable } from "./tmux-helpers";
+import { fakeGatewayFinalText, fakeGatewayToolCall, heldFakeGatewayFinalText, lastComposerLine, startUpgradeServer, tmuxAvailable } from "./tmux-helpers";
 
 const TIMEOUT = 120_000;
 // A poller that records its pid and prints one line a second.
@@ -4490,12 +4490,14 @@ scenario("short monitor: 80x12 detail pins action with feedback, detail consumes
 
   // Stale Enter on the empty list launches no new monitor.
   await shell.session.sendKeys("Enter");
-  await shell.session.waitForText("No monitors are running.", 10_000);
-  const composerAfterExit = await shell.session.capturePane();
-  const promptLine = composerAfterExit.split("\n").find((l) => l.startsWith("┃")) ?? "";
-  expect(promptLine.trim()).toBe("┃");
-  expect(monitorTrace(profile, "event=start id=mon-2")).toHaveLength(0);
+  const stillEmpty = await shell.session.waitForText("No monitors are running.", 10_000);
+  expect(lastComposerLine(stillEmpty)).toBe("/ search");
 
   await shell.session.sendKeys("Escape");
+  await shell.session.waitForPane(
+    (pane) => !pane.includes("No monitors are running.") && lastComposerLine(pane) === "┃",
+    10_000,
+  );
+  expect(monitorTrace(profile, "event=start id=mon-2")).toHaveLength(0);
   await shell.quit();
 });
