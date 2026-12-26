@@ -1,10 +1,11 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import { type ChildProcess } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   realpathSync,
   rmSync,
   writeFileSync,
@@ -12,8 +13,9 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { waitForPath } from "./fixtures/shared-helpers";
-import { fxChildEnv, runFx } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { LineQueue } from "./line-queue";
+import { loadsPreloadedLibraries } from "./preloaded-libraries";
 import { savedText } from "./saved-sessions";
 import { fakeGatewayTitleDefault, TITLE_GENERATION_MARKER } from "./tmux-helpers";
 import { bunSpawnFx, spawnFx } from "./fx-spawn";
@@ -857,6 +859,242 @@ function createDnsBoundary(root: string) {
 function releaseDnsBoundary(boundary: ReturnType<typeof createDnsBoundary>) {
   if (!existsSync(boundary.release)) writeFileSync(boundary.release, "release\n");
 }
+
+const DNS_PRELOAD_KEY = process.platform === "darwin" ? "DYLD_INSERT_LIBRARIES" : "LD_PRELOAD";
+const SUPPORTS_DNS_INTERPOSER =
+  (process.platform === "darwin" || process.platform === "linux") &&
+  loadsPreloadedLibraries(FX_BIN);
+
+const DNS_INTERPOSER_C = `
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#ifndef __APPLE__
+#include <dlfcn.h>
+#endif
+
+#define FX_DNS_TAG 0x4658444e
+
+static void log_event(const char *ev) {
+    const char *path = getenv("FX_TEST_DNS_LOG");
+    if (!path || path[0] == '\\0') return;
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    ssize_t ignored = write(fd, ev, strlen(ev));
+    (void)ignored;
+    close(fd);
+}
+
+static int call_real_getaddrinfo(const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **res) {
+#ifdef __APPLE__
+    return getaddrinfo(node, service, hints, res);
+#else
+    int (*real_fn)(const char *, const char *, const struct addrinfo *, struct addrinfo **) = dlsym(RTLD_NEXT, "getaddrinfo");
+    if (!real_fn) return EAI_SYSTEM;
+    return real_fn(node, service, hints, res);
+#endif
+}
+
+static void call_real_freeaddrinfo(struct addrinfo *ai) {
+#ifdef __APPLE__
+    freeaddrinfo(ai);
+#else
+    void (*real_fn)(struct addrinfo *) = dlsym(RTLD_NEXT, "freeaddrinfo");
+    if (real_fn) real_fn(ai);
+#endif
+}
+
+static int wrapped_getaddrinfo(const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **res) {
+    if (node && strcmp(node, "example.com") == 0) {
+        (void)hints;
+        const char *cnt_s = getenv("FX_TEST_DNS_COUNT");
+        int cnt = cnt_s ? atoi(cnt_s) : 65;
+        if (cnt <= 0) { log_event("empty\\n"); return EAI_NONAME; }
+        int port = service ? atoi(service) : 443;
+        int mix_public = getenv("FX_TEST_DNS_MIX_PUBLIC") != NULL;
+        struct addrinfo *head = NULL, *tail = NULL;
+        for (int i = 0; i < cnt; i++) {
+            struct addrinfo *ai = calloc(1, sizeof(*ai));
+            struct sockaddr_in *sa = calloc(1, sizeof(*sa));
+            if (!ai || !sa) { free(ai); free(sa); while (head) { struct addrinfo *n = head->ai_next; free(head->ai_addr); free(head); head = n; } return EAI_MEMORY; }
+            sa->sin_family = AF_INET;
+            sa->sin_port = htons((uint16_t)port);
+            if (mix_public && i + 1 < cnt) {
+                sa->sin_addr.s_addr = htonl((93u << 24) | (184u << 16) | ((uint32_t)(i >> 8) << 8) | (uint32_t)(i & 0xFF));
+            } else {
+                sa->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            }
+            ai->ai_flags = FX_DNS_TAG;
+            ai->ai_family = AF_INET;
+            ai->ai_socktype = SOCK_STREAM;
+            ai->ai_protocol = IPPROTO_TCP;
+            ai->ai_addrlen = sizeof(*sa);
+            ai->ai_addr = (struct sockaddr *)sa;
+            if (!head) head = ai; else tail->ai_next = ai;
+            tail = ai;
+        }
+        *res = head;
+        log_event("get\\n");
+        return 0;
+    }
+    return call_real_getaddrinfo(node, service, hints, res);
+}
+
+static void wrapped_freeaddrinfo(struct addrinfo *ai) {
+    if (ai && ai->ai_flags == FX_DNS_TAG) {
+        log_event("free\\n");
+        while (ai) {
+            struct addrinfo *next = ai->ai_next;
+            free(ai->ai_addr);
+            free(ai);
+            ai = next;
+        }
+        return;
+    }
+    call_real_freeaddrinfo(ai);
+}
+
+#ifdef __APPLE__
+__attribute__((used, section("__DATA,__interpose")))
+static const struct { const void *replacement; const void *original; } fx_dns_interpose[] = {
+    { (const void *)wrapped_getaddrinfo, (const void *)getaddrinfo },
+    { (const void *)wrapped_freeaddrinfo, (const void *)freeaddrinfo },
+};
+#else
+int getaddrinfo(const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **res) {
+    return wrapped_getaddrinfo(node, service, hints, res);
+}
+void freeaddrinfo(struct addrinfo *ai) { wrapped_freeaddrinfo(ai); }
+#endif
+`;
+
+function nextDnsU32(state: { value: number }): number {
+  let x = state.value >>> 0;
+  x ^= x << 13;
+  x ^= x >>> 17;
+  x ^= x << 5;
+  state.value = x >>> 0;
+  return state.value;
+}
+
+describe("web_fetch DNS answer draining", () => {
+  let fixtureDir: string | null = null;
+  let interposerLib: string | null = null;
+
+  beforeAll(() => {
+    if (!SUPPORTS_DNS_INTERPOSER) return;
+    fixtureDir = mkdtempSync(join(tmpdir(), "fx-web-fetch-dns-"));
+    const isDarwin = process.platform === "darwin";
+    const srcPath = join(fixtureDir, "dns-interposer.c");
+    interposerLib = join(fixtureDir, isDarwin ? "libdns-interposer.dylib" : "libdns-interposer.so");
+    writeFileSync(srcPath, DNS_INTERPOSER_C);
+    const args = isDarwin
+      ? ["cc", "-dynamiclib", "-O2", "-Wall", "-Wextra", srcPath, "-o", interposerLib]
+      : ["cc", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", srcPath, "-o", interposerLib, "-ldl"];
+    const built = Bun.spawnSync(args, { stdout: "pipe", stderr: "pipe" });
+    if (built.exitCode !== 0) {
+      throw new Error(`failed to compile DNS interposer: ${built.stderr.toString("utf8")}`);
+    }
+  });
+
+  afterAll(() => {
+    if (fixtureDir) rmSync(fixtureDir, { recursive: true, force: true });
+    fixtureDir = null;
+  });
+
+  test.skipIf(!SUPPORTS_DNS_INTERPOSER)(
+    "web_fetch finishes promptly and frees addrinfo when a host returns more than 64 DNS records",
+    async () => {
+      for (const scenario of [
+        { count: 65, mixPublic: true, expectErr: "NonPublicDnsAnswer" },
+        { count: 300, mixPublic: false, expectErr: "TooManyDnsRecords" },
+      ]) {
+        const root = createIsolatedRoot({ webFetchPermission: "allow" });
+        const dnsLog = join(root.root, "dns.log");
+        const tracePath = join(root.root, "trace.jsonl");
+        const gateway = startFakeGateway([
+          outerWebFetchCall({ url: `https://example.com/dns-${scenario.count}` }),
+          outerText("dns handled"),
+        ]);
+        try {
+          const result = await runFx(
+            ["ask", "--auto", "--json", "--no-save", "Fetch the page."],
+            {
+              cwd: root.workspace,
+              timeoutMs: TIMEOUT,
+              env: fakeGatewayEnv(root, gateway, {
+                FX_TRACE_LOG: tracePath,
+                FX_TEST_DNS_COUNT: String(scenario.count),
+                FX_TEST_DNS_LOG: dnsLog,
+                ...(scenario.mixPublic ? { FX_TEST_DNS_MIX_PUBLIC: "1" } : {}),
+                [DNS_PRELOAD_KEY]: interposerLib!,
+              }),
+            },
+          );
+          expect(result.code, `count=${scenario.count} stderr=${result.stderr} trace=${tracePath}`).toBe(0);
+          const parsed = parseFxJson(result);
+          expect(parsed.output).toBe("dns handled");
+          expect(gateway.requests[1]?.body, `trace: ${tracePath}`).toContain(scenario.expectErr);
+          const events = readFileSync(dnsLog, "utf8").trim().split("\n");
+          expect(events).toEqual(["get", "free"]);
+        } finally {
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!SUPPORTS_DNS_INTERPOSER)(
+    "web_fetch handles fixed-seed DNS record counts across the queue and cap boundaries",
+    async () => {
+      const rng = { value: 0x444e5302 };
+      const counts = [0, 64, 65, 256, 257];
+      for (let i = 0; i < 4; i++) counts.push(nextDnsU32(rng) % 400);
+      for (const count of counts) {
+        const root = createIsolatedRoot({ webFetchPermission: "allow" });
+        const dnsLog = join(root.root, "dns.log");
+        const tracePath = join(root.root, "trace.jsonl");
+        const gateway = startFakeGateway([
+          outerWebFetchCall({ url: `https://example.com/fuzz-${count}` }),
+          outerText("ok"),
+        ]);
+        try {
+          const result = await runFx(
+            ["ask", "--auto", "--json", "--no-save", "Fetch."],
+            {
+              cwd: root.workspace,
+              timeoutMs: TIMEOUT,
+              env: fakeGatewayEnv(root, gateway, {
+                FX_TRACE_LOG: tracePath,
+                FX_TEST_DNS_COUNT: String(count),
+                FX_TEST_DNS_LOG: dnsLog,
+                [DNS_PRELOAD_KEY]: interposerLib!,
+              }),
+            },
+          );
+          expect(result.code, `count=${count} stderr=${result.stderr} trace=${tracePath}`).toBe(0);
+          const parsed = parseFxJson(result);
+          expect(parsed.output).toBe("ok");
+          const expected = count === 0 ? "UnknownHostName" : count > 256 ? "TooManyDnsRecords" : "NonPublicDnsAnswer";
+          expect(gateway.requests[1]?.body).toContain(expected);
+          const events = readFileSync(dnsLog, "utf8").trim().split("\n");
+          expect(events).toEqual(count === 0 ? ["empty"] : ["get", "free"]);
+        } finally {
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      }
+    },
+    60_000,
+  );
+});
 
 describe("the ACP test client's reader", () => {
   test("a read that timed out does not take the next line", async () => {

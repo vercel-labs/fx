@@ -551,6 +551,8 @@ fn dnsTestHold() void {
     test_markers.pauseUntilRelease(ready_path, "dns_ready", release_path);
 }
 
+const max_lookup_addresses: usize = 256;
+
 fn collectLookup(alloc: Allocator, host_name: std.Io.net.HostName, port: u16, options: FetchOptions) anyerror![]IpAddress {
     try checkControl(options);
     dnsTestHold();
@@ -563,19 +565,40 @@ fn collectLookup(alloc: Allocator, host_name: std.Io.net.HostName, port: u16, op
     const zio = io_mod.getIo();
     var lookup_buffer: [64]std.Io.net.HostName.LookupResult = undefined;
     var lookup_queue: std.Io.Queue(std.Io.net.HostName.LookupResult) = .init(&lookup_buffer);
-    try std.Io.net.HostName.lookup(host_name, zio, &lookup_queue, .{ .port = port });
+    var lookup_future = try zio.concurrent(std.Io.net.HostName.lookup, .{
+        host_name,
+        zio,
+        &lookup_queue,
+        std.Io.net.HostName.LookupOptions{ .port = port },
+    });
+    // `HostName.lookup` asserts `lookup_queue` stays open until it returns and
+    // closes it in its own defer. Cancel is a no-op after `await`; ignoring its
+    // error is safe because the caller either awaits below or already failed.
+    defer lookup_future.cancel(zio) catch {};
 
     var addresses: std.ArrayList(IpAddress) = .empty;
     errdefer addresses.deinit(alloc);
+    var drain_err: ?anyerror = null;
     while (lookup_queue.getOne(zio)) |item| {
+        if (drain_err != null) continue;
         switch (item) {
-            .address => |address| try addresses.append(alloc, address),
+            .address => |address| {
+                if (addresses.items.len >= max_lookup_addresses) {
+                    drain_err = error.TooManyDnsRecords;
+                    continue;
+                }
+                addresses.append(alloc, address) catch |err| {
+                    drain_err = err;
+                };
+            },
             .canonical_name => {},
         }
     } else |err| switch (err) {
         error.Closed => {},
         error.Canceled => return error.Canceled,
     }
+    try lookup_future.await(zio);
+    if (drain_err) |err| return err;
     try checkControl(options);
     if (addresses.items.len == 0) return error.NoAddressReturned;
     return addresses.toOwnedSlice(alloc);
@@ -4677,4 +4700,184 @@ test "web_fetch ResolveJob enforces deadline without cancel and resolveDefault r
         .deadline = null,
         .cancel_flag = &cancel_flag,
     }));
+}
+
+const SyntheticLookupIo = struct {
+    previous: ?std.Io,
+
+    var vtable: std.Io.VTable = undefined;
+    var addr_count: usize = 0;
+    var last_private: bool = false;
+    var emit_cname: bool = false;
+    var fail_after: ?usize = null;
+    var fail_err: std.Io.net.HostName.LookupError = error.NameServerFailure;
+    var completed: std.atomic.Value(bool) = .init(false);
+    var closed_early: std.atomic.Value(bool) = .init(false);
+    const cname_text = "alias.example.com";
+
+    fn install(opts: struct {
+        addr_count: usize,
+        last_private: bool = false,
+        emit_cname: bool = false,
+        fail_after: ?usize = null,
+        fail_err: std.Io.net.HostName.LookupError = error.NameServerFailure,
+        fail_concurrent: bool = false,
+    }) SyntheticLookupIo {
+        const base = io_mod.getIo();
+        vtable = base.vtable.*;
+        vtable.netLookup = netLookup;
+        if (opts.fail_concurrent) vtable.concurrent = refuseConcurrent;
+        addr_count = opts.addr_count;
+        last_private = opts.last_private;
+        emit_cname = opts.emit_cname;
+        fail_after = opts.fail_after;
+        fail_err = opts.fail_err;
+        completed.store(false, .seq_cst);
+        closed_early.store(false, .seq_cst);
+        return .{ .previous = io_mod.replaceIoForTest(.{ .userdata = base.userdata, .vtable = &vtable }) };
+    }
+
+    fn deinit(self: *SyntheticLookupIo) void {
+        io_mod.restoreIoForTest(self.previous);
+        self.* = undefined;
+    }
+
+    fn refuseConcurrent(
+        _: ?*anyopaque,
+        _: usize,
+        _: std.mem.Alignment,
+        _: []const u8,
+        _: std.mem.Alignment,
+        _: *const fn (*const anyopaque, *anyopaque) void,
+    ) std.Io.ConcurrentError!*std.Io.AnyFuture {
+        return error.ConcurrencyUnavailable;
+    }
+
+    fn netLookup(
+        userdata: ?*anyopaque,
+        _: std.Io.net.HostName,
+        resolved: *std.Io.Queue(std.Io.net.HostName.LookupResult),
+        options: std.Io.net.HostName.LookupOptions,
+    ) std.Io.net.HostName.LookupError!void {
+        const io: std.Io = .{ .userdata = userdata, .vtable = &vtable };
+        defer {
+            resolved.close(io);
+            completed.store(true, .seq_cst);
+        }
+        if (emit_cname) {
+            const cname = std.Io.net.HostName.init(cname_text) catch unreachable;
+            resolved.putOne(io, .{ .canonical_name = cname }) catch |err| switch (err) {
+                error.Closed => {
+                    closed_early.store(true, .seq_cst);
+                    return;
+                },
+                error.Canceled => return error.Canceled,
+            };
+        }
+        for (0..addr_count) |i| {
+            if (fail_after) |limit| if (i == limit) return fail_err;
+            const is_last_priv = last_private and i + 1 == addr_count;
+            const bytes: [4]u8 = if (is_last_priv)
+                .{ 127, 0, 0, 1 }
+            else
+                .{ 93, 184, @intCast((i >> 8) & 0xFF), @intCast(i & 0xFF) };
+            const addr: IpAddress = .{ .ip4 = .{ .bytes = bytes, .port = options.port } };
+            resolved.putOne(io, .{ .address = addr }) catch |err| switch (err) {
+                error.Closed => {
+                    closed_early.store(true, .seq_cst);
+                    return;
+                },
+                error.Canceled => return error.Canceled,
+            };
+        }
+    }
+};
+
+test "collectLookup drains more than 64 DNS records concurrently and preserves all addresses" {
+    if (comptime builtin.single_threaded or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const host = try std.Io.net.HostName.init("example.com");
+
+    for ([_]usize{ 1, 64, 65, 129, max_lookup_addresses }) |count| {
+        var fake = SyntheticLookupIo.install(.{
+            .addr_count = count,
+            .last_private = (count == 65),
+            .emit_cname = (count == 64),
+        });
+        defer fake.deinit();
+        const addrs = try collectLookup(alloc, host, 443, .{});
+        defer alloc.free(addrs);
+        try std.testing.expectEqual(count, addrs.len);
+        try std.testing.expect(SyntheticLookupIo.completed.load(.seq_cst));
+        try std.testing.expect(!SyntheticLookupIo.closed_early.load(.seq_cst));
+        if (count == 65) {
+            try std.testing.expect(!url_policy.isPublicAddress(addrs[64]));
+        }
+    }
+}
+
+test "collectLookup fails closed past max_lookup_addresses, on OOM, and without concurrency" {
+    if (comptime builtin.single_threaded or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const host = try std.Io.net.HostName.init("example.com");
+
+    for ([_]usize{ max_lookup_addresses + 1, 512 }) |count| {
+        var fake = SyntheticLookupIo.install(.{ .addr_count = count, .emit_cname = true });
+        defer fake.deinit();
+        try std.testing.expectError(error.TooManyDnsRecords, collectLookup(alloc, host, 443, .{}));
+        try std.testing.expect(SyntheticLookupIo.completed.load(.seq_cst));
+        try std.testing.expect(!SyntheticLookupIo.closed_early.load(.seq_cst));
+    }
+
+    {
+        var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 1 });
+        var fake = SyntheticLookupIo.install(.{ .addr_count = 100 });
+        defer fake.deinit();
+        try std.testing.expectError(error.OutOfMemory, collectLookup(failing.allocator(), host, 443, .{}));
+        try std.testing.expect(SyntheticLookupIo.completed.load(.seq_cst));
+        try std.testing.expect(!SyntheticLookupIo.closed_early.load(.seq_cst));
+    }
+
+    {
+        var fake = SyntheticLookupIo.install(.{ .addr_count = 1, .fail_concurrent = true });
+        defer fake.deinit();
+        try std.testing.expectError(error.ConcurrencyUnavailable, collectLookup(alloc, host, 443, .{}));
+    }
+}
+
+test "collectLookup handles fixed-seed DNS record counts and errors without deadlocking" {
+    if (comptime builtin.single_threaded or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const host = try std.Io.net.HostName.init("example.com");
+    var prng = std.Random.DefaultPrng.init(0x444e_5301);
+    const rng = prng.random();
+
+    for (0..40) |_| {
+        const count = rng.intRangeAtMost(usize, 0, max_lookup_addresses + 128);
+        const fail_mid = count > 0 and rng.uintLessThan(u8, 4) == 0;
+        const fail_after: ?usize = if (fail_mid) rng.uintLessThan(usize, count) else null;
+        var fake = SyntheticLookupIo.install(.{
+            .addr_count = count,
+            .emit_cname = rng.boolean(),
+            .last_private = rng.boolean(),
+            .fail_after = fail_after,
+            .fail_err = if (rng.boolean()) error.NameServerFailure else error.UnknownHostName,
+        });
+        defer fake.deinit();
+
+        const res = collectLookup(alloc, host, 443, .{});
+        if (fail_mid) {
+            try std.testing.expectError(SyntheticLookupIo.fail_err, res);
+        } else if (count == 0) {
+            try std.testing.expectError(error.NoAddressReturned, res);
+        } else if (count > max_lookup_addresses) {
+            try std.testing.expectError(error.TooManyDnsRecords, res);
+        } else {
+            const addrs = try res;
+            defer alloc.free(addrs);
+            try std.testing.expectEqual(count, addrs.len);
+        }
+        try std.testing.expect(SyntheticLookupIo.completed.load(.seq_cst));
+        try std.testing.expect(!SyntheticLookupIo.closed_early.load(.seq_cst));
+    }
 }
