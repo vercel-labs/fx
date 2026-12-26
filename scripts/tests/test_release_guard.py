@@ -424,6 +424,7 @@ class ReleaseGuardTests(unittest.TestCase):
                     commit_sha=COMMIT,
                     version=f"v{VERSION}",
                     corpus_path=self.corpus,
+                    binary_ratchet_path=None,
                 )
                 self.assertEqual(res["status"], "passed")
 
@@ -1215,64 +1216,136 @@ class FastReleaseGuardTests(unittest.TestCase):
                 mode="fast",
             )
 
-    def test_archive_tar_gz_ratchet_enforces_previous_release_ceiling(self) -> None:
-        ratchet_data = json.loads(rg.DEFAULT_ARCHIVE_RATCHET.read_text(encoding="utf-8"))
-        self.assertEqual("v0.0.21", ratchet_data["baseline_release"])
-        # Decision 112 pins only fx-macos-aarch64.tar.gz to v0.0.21 while keeping
-        # the JSON format extensible to other archives later.
-        self.assertEqual({"fx-macos-aarch64.tar.gz": 5_541_599}, ratchet_data["archives"])
+    def test_binary_size_ratchet_enforces_no_growth_limit(self) -> None:
+        ratchet_data = json.loads(rg.DEFAULT_BINARY_RATCHET.read_text(encoding="utf-8"))
+        self.assertEqual("no-growth from 0.0.22", ratchet_data["baseline_release"])
+        # Decision 119 pins only aarch64-macos binary size (<= max_bytes) while
+        # keeping the JSON format extensible to other targets later.
+        self.assertEqual(["aarch64-macos"], sorted(ratchet_data["binaries"].keys()))
+        max_bytes = ratchet_data["binaries"]["aarch64-macos"]
+        self.assertIsInstance(max_bytes, int)
+        self.assertGreater(max_bytes, 0)
 
-        # Real archive under the ratchet passes; +1 byte over fails with clear message.
-        custom_ratchet = self.root / "ratchet.json"
-        small_archive = self.root / "fx-macos-aarch64.tar.gz"
-        small_archive.write_bytes(b"x" * 1000)
-        custom_ratchet.write_text(
-            json.dumps({"baseline_release": "v0.0.21", "archives": {"fx-macos-aarch64.tar.gz": 1000}}),
-            encoding="utf-8",
-        )
-        ok = rg.check_archive_ratchet(small_archive, "fx-macos-aarch64.tar.gz", ratchet_path=custom_ratchet)
-        self.assertEqual(1000, ok["size_bytes"])
-        self.assertEqual(1000, ok["max_bytes"])
+        # Real file at exact max_bytes passes (<= semantics); +1 B fails.
+        at_limit = self.root / "fx-at-limit"
+        at_limit.write_bytes(b"\x00" * max_bytes)
+        ok = rg.check_binary_ratchet(at_limit, "aarch64-macos")
+        self.assertEqual("passed", ok["status"])
+        self.assertEqual(max_bytes, ok["size_bytes"])
+        self.assertEqual(max_bytes, ok["max_bytes"])
+        self.assertEqual(max_bytes, ok["max_allowed_bytes"])
+        self.assertEqual(0, ok["headroom_bytes"])
 
-        # Plain macOS x86_64 archive (8,846,605 B on main) is not blocked by the
-        # macOS arm64 ratchet.
-        intel_archive = self.root / "fx-macos-x86_64.tar.gz"
-        intel_archive.write_bytes(b"y" * 2000)
-        ok_intel = rg.check_archive_ratchet(intel_archive, "fx-macos-x86_64.tar.gz", ratchet_path=rg.DEFAULT_ARCHIVE_RATCHET)
+        over_by_one = self.root / "fx-over-by-one"
+        over_by_one.write_bytes(b"\x00" * (max_bytes + 1))
+        with self.assertRaisesRegex(
+            rg.ReleaseGuardError,
+            rf"aarch64-macos.*{max_bytes + 1:,} B.*exceeds no-growth from 0\.0\.22 ratchet {max_bytes:,} B \(\+1 B\)",
+        ):
+            rg.check_binary_ratchet(over_by_one, "aarch64-macos")
+
+        # Pre-sign check reserves 16 KiB signing margin so signed binary stays <= max_bytes.
+        pre_max = max_bytes - rg.MACOS_PRE_SIGN_RATCHET_MARGIN_BYTES
+        pre_ok = self.root / "fx-presign-ok"
+        pre_ok.write_bytes(b"\x00" * pre_max)
+        res_pre = rg.check_binary_ratchet(pre_ok, "aarch64-macos", pre_sign=True)
+        self.assertEqual(pre_max, res_pre["max_allowed_bytes"])
+        self.assertEqual(rg.MACOS_PRE_SIGN_RATCHET_MARGIN_BYTES, res_pre["signing_margin_bytes"])
+        self.assertEqual(0, res_pre["headroom_bytes"])
+
+        pre_over = self.root / "fx-presign-over"
+        pre_over.write_bytes(b"\x00" * (pre_max + 1))
+        with self.assertRaisesRegex(rg.ReleaseGuardError, r"pre-sign binary size.*signing margin.*\+1 B"):
+            rg.check_binary_ratchet(pre_over, "aarch64-macos", pre_sign=True)
+
+        # Unconstrained targets (x86_64-macos, Linux) are not blocked by the macOS arm64 ratchet.
+        intel_bin = self.root / "fx-intel"
+        intel_bin.write_bytes(b"\x00" * 10_000_000)
+        ok_intel = rg.check_binary_ratchet(intel_bin, "x86_64-macos")
+        self.assertEqual("unconstrained", ok_intel["status"])
         self.assertIsNone(ok_intel["max_bytes"])
 
-        custom_ratchet.write_text(
-            json.dumps({"baseline_release": "v0.0.21", "archives": {"fx-macos-aarch64.tar.gz": 999}}),
-            encoding="utf-8",
-        )
-        with self.assertRaisesRegex(rg.ReleaseGuardError, r"fx-macos-aarch64\.tar\.gz.*1,000 B.*v0\.0\.21.*999 B"):
-            rg.check_archive_ratchet(small_archive, "fx-macos-aarch64.tar.gz", ratchet_path=custom_ratchet)
-
-        # check_release enforces the ratchet across release archives.
-        rel_ratchet_root = self.root / "rel-ratchet"
-        rel_ratchet_root.mkdir()
-        archives, manifests, proofs, intel_sha = stage_good_release(rel_ratchet_root, corpus_path=self.corpus)
-        macos_tar = archives / "fx-macos-aarch64.tar.gz"
-        tight_ratchet = self.root / "tight-ratchet.json"
-        tight_ratchet.write_text(
+        # Extensible format: adding another target in ratchet JSON enforces it with no code change.
+        ext_ratchet = self.root / "ext-ratchet.json"
+        ext_ratchet.write_text(
             json.dumps({
-                "baseline_release": "v0.0.21",
-                "archives": {
-                    "fx-macos-aarch64.tar.gz": macos_tar.stat().st_size - 1,
-                },
+                "baseline_release": "no-growth from 0.0.22",
+                "binaries": {"aarch64-macos": max_bytes, "aarch64-linux": 2048},
             }),
             encoding="utf-8",
         )
-        with self.assertRaisesRegex(rg.ReleaseGuardError, r"fx-macos-aarch64\.tar\.gz.*v0\.0\.21"):
+        linux_ok = self.root / "fx-linux-ok"
+        linux_ok.write_bytes(b"\x00" * 2048)
+        self.assertEqual("passed", rg.check_binary_ratchet(linux_ok, "aarch64-linux", ratchet_path=ext_ratchet)["status"])
+        linux_over = self.root / "fx-linux-over"
+        linux_over.write_bytes(b"\x00" * 2049)
+        with self.assertRaisesRegex(rg.ReleaseGuardError, r"aarch64-linux.*2,049 B.*exceeds no-growth from 0\.0\.22 ratchet 2,048 B"):
+            rg.check_binary_ratchet(linux_over, "aarch64-linux", ratchet_path=ext_ratchet)
+
+        # check_release enforces the ratchet on the exact shipped signed fx binary
+        # inside fx-macos-aarch64.tar.gz (and does NOT cap the .tar.gz size).
+        rel_ok_root = self.root / "rel-ratchet-ok"
+        rel_ok_root.mkdir()
+        archives_ok, manifests_ok, proofs_ok, intel_sha_ok = stage_good_release(
+            rel_ok_root,
+            corpus_path=self.corpus,
+            arm64_pre_size=4096,
+            arm64_sign_delta=144,  # signed fx = 4240 B
+        )
+        exact_ratchet = self.root / "exact-ratchet.json"
+        exact_ratchet.write_text(
+            json.dumps({"baseline_release": "no-growth from 0.0.22", "binaries": {"aarch64-macos": 4240}}),
+            encoding="utf-8",
+        )
+        res_ok = rg.check_release(
+            archives_dir=archives_ok,
+            manifests_dir=manifests_ok,
+            proofs_dir=proofs_ok,
+            intel_sha256=intel_sha_ok,
+            commit_sha=COMMIT,
+            version=f"v{VERSION}",
+            corpus_path=self.corpus,
+            binary_ratchet_path=exact_ratchet,
+        )
+        self.assertEqual("passed", res_ok["status"])
+
+        # +1 B (signed fx == 4240 B with max_bytes == 4239 B) fails check_release.
+        tight_ratchet = self.root / "tight-ratchet.json"
+        tight_ratchet.write_text(
+            json.dumps({"baseline_release": "no-growth from 0.0.22", "binaries": {"aarch64-macos": 4239}}),
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(rg.ReleaseGuardError, r"aarch64-macos.*4,240 B.*exceeds no-growth from 0\.0\.22 ratchet 4,239 B"):
             rg.check_release(
-                archives_dir=archives,
-                manifests_dir=manifests,
-                proofs_dir=proofs,
-                intel_sha256=intel_sha,
+                archives_dir=archives_ok,
+                manifests_dir=manifests_ok,
+                proofs_dir=proofs_ok,
+                intel_sha256=intel_sha_ok,
                 commit_sha=COMMIT,
                 version=f"v{VERSION}",
                 corpus_path=self.corpus,
-                archive_ratchet_path=tight_ratchet,
+                binary_ratchet_path=tight_ratchet,
+            )
+
+        # Truncated .tar.gz must fail cleanly via ReleaseGuardError (no uncaught EOFError/zlib.error).
+        trunc_root = self.root / "rel-truncated"
+        trunc_root.mkdir()
+        archives_t, manifests_t, proofs_t, intel_sha_t = stage_good_release(trunc_root, corpus_path=self.corpus)
+        mac_tar = archives_t / "fx-macos-aarch64.tar.gz"
+        raw_tar = mac_tar.read_bytes()
+        truncated = raw_tar[: max(24, len(raw_tar) // 2)]
+        mac_tar.write_bytes(truncated)
+        digest = hashlib.sha256(truncated).hexdigest()
+        (archives_t / "fx-macos-aarch64.tar.gz.sha256").write_text(f"{digest}  fx-macos-aarch64.tar.gz\n", encoding="utf-8")
+        with self.assertRaisesRegex(rg.ReleaseGuardError, r"fx-macos-aarch64\.tar\.gz: could not read archive"):
+            rg.check_release(
+                archives_dir=archives_t,
+                manifests_dir=manifests_t,
+                proofs_dir=proofs_t,
+                intel_sha256=intel_sha_t,
+                commit_sha=COMMIT,
+                version=f"v{VERSION}",
+                corpus_path=self.corpus,
             )
 
     def test_verify_manifest_rejects_vacuous_samples_missing_aa_noise_and_partial_results(self) -> None:
@@ -1551,25 +1624,25 @@ class FastReleaseGuardTests(unittest.TestCase):
                     env={},
                 )
 
-    def test_check_archive_cli_handles_constrained_and_unconstrained_archives(self) -> None:
+    def test_check_binary_ratchet_cli_handles_constrained_and_unconstrained_targets(self) -> None:
         import contextlib as _contextlib
 
-        arm_tar = self.root / "fx-macos-aarch64.tar.gz"
-        intel_tar = self.root / "fx-macos-x86_64.tar.gz"
-        arm_tar.write_bytes(b"a" * 1024)
-        intel_tar.write_bytes(b"b" * 2048)
+        arm_bin = self.root / "fx-arm64"
+        intel_bin = self.root / "fx-x64"
+        arm_bin.write_bytes(b"a" * 1024)
+        intel_bin.write_bytes(b"b" * 2048)
 
         buf_arm = io.StringIO()
         with _contextlib.redirect_stdout(buf_arm):
-            rc = rg.main(["check-archive", "--archive", str(arm_tar)])
+            rc = rg.main(["check-binary-ratchet", "--binary", str(arm_bin), "--target", "aarch64-macos"])
         self.assertEqual(0, rc)
-        self.assertIn("within v0.0.21 ratchet", buf_arm.getvalue())
+        self.assertIn("within no-growth from 0.0.22 ratchet", buf_arm.getvalue())
 
         buf_intel = io.StringIO()
         with _contextlib.redirect_stdout(buf_intel):
-            rc = rg.main(["check-archive", "--archive", str(intel_tar)])
+            rc = rg.main(["check-binary-ratchet", "--binary", str(intel_bin), "--target", "x86_64-macos"])
         self.assertEqual(0, rc)
-        self.assertIn("unconstrained by v0.0.21 ratchet", buf_intel.getvalue())
+        self.assertIn("unconstrained by no-growth from 0.0.22 ratchet", buf_intel.getvalue())
 
     def test_ask_rounds_is_30_and_p95_does_not_equal_max(self) -> None:
         self.assertEqual(30, rg.FAST_ASK_ROUNDS)
