@@ -565,6 +565,54 @@ pub fn writeUsageUpdate(w: *std.Io.Writer, used: u64, size: u64) !void {
     try w.print("{{\"sessionUpdate\":\"usage_update\",\"used\":{d},\"size\":{d}}}", .{ used, size });
 }
 
+/// Lifecycle state of a context compaction in ACP v1's `compaction_update`.
+pub const CompactionStatus = enum { in_progress, completed, failed, cancelled };
+
+/// Random 64-bit nonce (16 lowercase hex chars) scoped to one open of an ACP
+/// session, keeping live `compactionId` values unique across `session/resume`
+/// and reconnects (`tests/tla/acp/AcpCompaction.tla` LiveIdsUnique).
+pub const CompactionNonceBuffer = [16]u8;
+
+/// Holds both replay ids (`compaction-<usize>`) and live ids
+/// (`compaction-<usize>-<16-hex-nonce>`): 11 + 20 + 1 + 16 = 48 bytes.
+pub const CompactionIdBuffer = [48]u8;
+
+pub fn generateCompactionNonce(storage: *CompactionNonceBuffer) void {
+    var random_bytes: [8]u8 = undefined;
+    io_mod.getIo().random(&random_bytes);
+    storage.* = std.fmt.bytesToHex(random_bytes, .lower);
+}
+
+/// ACP v1 `compaction_update`, sent only when the client advertised
+/// `session.compaction`. fx omits `summary` because its summary is written for
+/// the model and the terminal app does not show it either.
+pub fn writeCompactionUpdate(
+    w: *std.Io.Writer,
+    compaction_id: []const u8,
+    status: CompactionStatus,
+    error_text: ?[]const u8,
+) !void {
+    try w.writeAll("{\"sessionUpdate\":\"compaction_update\",\"compactionId\":");
+    try writeJsonStr(compaction_id, w);
+    try w.writeAll(",\"status\":");
+    try writeJsonStr(@tagName(status), w);
+    if (error_text) |text| {
+        try w.writeAll(",\"error\":");
+        try writeJsonStr(text, w);
+    }
+    try w.writeByte('}');
+}
+
+/// The id of a saved compaction on `session/load` replay.
+pub fn writeCompactionId(buf: []u8, number: usize) ![]const u8 {
+    return std.mem.print(buf, "compaction-{d}", .{number});
+}
+
+/// The id of a live compaction in an open session, unique across reconnects.
+pub fn writeLiveCompactionId(buf: []u8, number: usize, nonce: *const CompactionNonceBuffer) ![]const u8 {
+    return std.mem.print(buf, "compaction-{d}-{s}", .{ number, nonce });
+}
+
 test "writeAgentMessageChunk produces valid json" {
     const alloc = std.testing.allocator;
     var out: std.Io.Writer.Allocating = .init(alloc);
@@ -997,4 +1045,33 @@ test "model recovery info update wraps the shared report and is clearable" {
     out.writer.end = 0;
     try writeModelRecoveryInfoUpdate(&out.writer, null);
     try std.testing.expect(std.mem.find(u8, out.writer.buffered(), "\"modelResponseRecovery\":null") != null);
+}
+
+test "writeCompactionUpdate writes ACP v1 compaction_update without summary" {
+    const alloc = std.testing.allocator;
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    var id: CompactionIdBuffer = undefined;
+    try writeCompactionUpdate(&out.writer, try writeCompactionId(&id, 2), .in_progress, null);
+    try std.testing.expectEqualStrings(
+        "{\"sessionUpdate\":\"compaction_update\",\"compactionId\":\"compaction-2\",\"status\":\"in_progress\"}",
+        out.written(),
+    );
+    out.clearRetainingCapacity();
+    const nonce: CompactionNonceBuffer = "0123456789abcdef".*;
+    try writeCompactionUpdate(&out.writer, try writeLiveCompactionId(&id, 2, &nonce), .completed, null);
+    try std.testing.expectEqualStrings(
+        "{\"sessionUpdate\":\"compaction_update\",\"compactionId\":\"compaction-2-0123456789abcdef\",\"status\":\"completed\"}",
+        out.written(),
+    );
+    out.clearRetainingCapacity();
+    try writeCompactionUpdate(&out.writer, try writeCompactionId(&id, 2), .failed, "Compaction \"failed\".");
+    try std.testing.expectEqualStrings(
+        "{\"sessionUpdate\":\"compaction_update\",\"compactionId\":\"compaction-2\",\"status\":\"failed\",\"error\":\"Compaction \\\"failed\\\".\"}",
+        out.written(),
+    );
+    var generated: CompactionNonceBuffer = undefined;
+    generateCompactionNonce(&generated);
+    try std.testing.expectEqual(@as(usize, 16), generated.len);
+    for (generated) |ch| try std.testing.expect((ch >= '0' and ch <= '9') or (ch >= 'a' and ch <= 'f'));
 }

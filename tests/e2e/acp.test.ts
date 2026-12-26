@@ -3647,6 +3647,10 @@ async function startNoticeSession(client: AcpClient, cwd: string, clientCapabili
   await client.request("session/set_mode", { modeId: "auto" }, 3);
 }
 
+function compactionUpdatesOf(messages: any[]) {
+  return messages.map((m) => m.params?.update).filter((u) => u?.sessionUpdate === "compaction_update");
+}
+
 // One prompt's agent messages and notices, in the order they came.
 function noticeUpdates(messages: any[]) {
   const updates = messages.map((message) => message.params?.update).filter(Boolean);
@@ -7326,6 +7330,367 @@ describe("acp: model-independent", () => {
     TIMEOUT * 2,
   );
 
+  for (const mode of ["compaction_and_notices", "compaction_only", "notices_only", "plain"] as const) {
+    test(
+      `ACP notifies ${mode} clients on automatic compaction and replays saved compactions on session/load only for session.compaction`,
+      async () => {
+        const capabilities =
+          mode === "compaction_and_notices" ? { session: { compaction: {}, notices: {} } }
+          : mode === "compaction_only" ? { session: { compaction: {} } }
+          : mode === "notices_only" ? { session: { notices: {} } }
+          : {};
+        const listsCompaction = mode === "compaction_and_notices" || mode === "compaction_only";
+        const listsNotices = mode === "compaction_and_notices" || mode === "notices_only";
+        const doneLine = /^Context compacted \([0-9hms]+\)$/;
+        const reply = (text: string) => fakeGatewaySse([
+          { type: "text-delta", id: "answer_1", delta: text },
+          { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+        ]);
+        const large = "ACP_LARGE_REPLY\n" + "historical reference line, not new completed work.\n".repeat(2_400);
+
+        const root = createIsolatedRoot(`fx-acp-compaction-notify-${mode}-`);
+        let turnReplies = 0;
+        const gateway = startDynamicFakeGateway(
+          (body) => {
+            if (JSON.parse(body).toolChoice?.type === "none") {
+              return reply("HIDDEN_COMPACTION_SUMMARY_SENTINEL");
+            }
+            turnReplies += 1;
+            if (turnReplies <= 2) return reply(large);
+            return reply("ACP_AFTER_SECOND_COMPACTION");
+          },
+          { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 128_000 }] },
+        );
+        const env = { ...fakeGatewayEnv(root, gateway), FX_AUTO_COMPACT_PERCENT: "20" };
+        try {
+          client = await AcpClient.create({ cwd: root.workspace, env });
+          await client.request("initialize", { protocolVersion: 1, clientCapabilities: capabilities }, 1);
+          const created = await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2) as any;
+          expect(created.error).toBeUndefined();
+          const sessionId = created.result.sessionId as string;
+          await client.readLine();
+          await client.request("session/set_mode", { modeId: "auto" }, 3);
+
+          const first = await runPrompt(client, "Write the first large reply.", TIMEOUT);
+          expect(first.promptResult.result.stopReason).toBe("end_turn");
+          expect(compactionUpdatesOf(first.messages)).toEqual([]);
+
+          const second = await runPrompt(client, "Write the second large reply.", TIMEOUT);
+          expect(second.promptResult.result.stopReason).toBe("end_turn");
+          expect(gateway.requests[1]!.body).toContain("compacted_conversation");
+
+          const third = await runPrompt(client, "Finish up.", TIMEOUT);
+          expect(third.promptResult.result.stopReason).toBe("end_turn");
+          expect(gateway.requests.at(-1)!.body).toContain("compacted_conversation");
+          expect(JSON.stringify(third.messages)).not.toContain("HIDDEN_COMPACTION_SUMMARY_SENTINEL");
+
+          const secondNotices = noticeUpdates(second.messages);
+          const thirdNotices = noticeUpdates(third.messages);
+          if (listsCompaction) {
+            const secondUpdates = compactionUpdatesOf(second.messages);
+            const thirdUpdates = compactionUpdatesOf(third.messages);
+            expect(secondUpdates).toHaveLength(2);
+            expect(thirdUpdates).toHaveLength(2);
+            const liveId1 = secondUpdates[0]!.compactionId as string;
+            const liveId2 = thirdUpdates[0]!.compactionId as string;
+            expect(liveId1).toMatch(/^compaction-1-[0-9a-f]{16}$/);
+            expect(liveId2).toMatch(/^compaction-2-[0-9a-f]{16}$/);
+            // Both live ids belong to one session open, so they share its nonce.
+            expect(liveId2.slice("compaction-2-".length)).toBe(liveId1.slice("compaction-1-".length));
+            expect(secondUpdates).toEqual([
+              { sessionUpdate: "compaction_update", compactionId: liveId1, status: "in_progress" },
+              { sessionUpdate: "compaction_update", compactionId: liveId1, status: "completed" },
+            ]);
+            expect(thirdUpdates).toEqual([
+              { sessionUpdate: "compaction_update", compactionId: liveId2, status: "in_progress" },
+              { sessionUpdate: "compaction_update", compactionId: liveId2, status: "completed" },
+            ]);
+            expect(secondNotices.notices.filter((n) => doneLine.test(n.title))).toEqual([]);
+            expect(thirdNotices.notices.filter((n) => doneLine.test(n.title))).toEqual([]);
+            expect(secondNotices.messages.filter((m) => doneLine.test(m.text.trim()))).toEqual([]);
+            expect(thirdNotices.messages.filter((m) => doneLine.test(m.text.trim()))).toEqual([]);
+          } else {
+            expect(compactionUpdatesOf(second.messages)).toEqual([]);
+            expect(compactionUpdatesOf(third.messages)).toEqual([]);
+            if (listsNotices) {
+              expect(secondNotices.notices.filter((n) => n.severity === "info" && doneLine.test(n.title))).toHaveLength(1);
+              expect(thirdNotices.notices.filter((n) => n.severity === "info" && doneLine.test(n.title))).toHaveLength(1);
+              expect(secondNotices.messages.filter((m) => doneLine.test(m.text.trim()))).toEqual([]);
+              expect(thirdNotices.messages.filter((m) => doneLine.test(m.text.trim()))).toEqual([]);
+            } else {
+              expect(secondNotices.notices).toEqual([]);
+              expect(thirdNotices.notices).toEqual([]);
+              expect(secondNotices.messages.filter((m) => doneLine.test(m.text.trim()))).toHaveLength(1);
+              expect(thirdNotices.messages.filter((m) => doneLine.test(m.text.trim()))).toHaveLength(1);
+            }
+          }
+          expect(client.stderr).toBe("");
+          await client.close();
+
+          // Reloading replays saved compactions as completed compaction_update
+          // only for session.compaction clients, never summary text or done lines.
+          // An in-turn compaction replays immediately before the finished turn
+          // that triggered it.
+          client = await AcpClient.create({ cwd: root.workspace, env });
+          await client.request("initialize", { protocolVersion: 1, clientCapabilities: capabilities }, 1);
+          const loaded = await client.request("session/load", { sessionId, cwd: root.workspace, mcpServers: [] }, 2) as any;
+          expect(loaded.error).toBeUndefined();
+          const replayedFrames = client.rawLines.map((line) => JSON.parse(line));
+          expect(compactionUpdatesOf(replayedFrames)).toEqual(listsCompaction
+            ? [
+              { sessionUpdate: "compaction_update", compactionId: "compaction-1", status: "completed" },
+              { sessionUpdate: "compaction_update", compactionId: "compaction-2", status: "completed" },
+            ]
+            : []);
+          if (listsCompaction) {
+            const replayedOrder = replayedFrames
+              .map((m) => m.params?.update)
+              .flatMap((u) => {
+                if (u?.sessionUpdate === "compaction_update") return [`compaction:${u.compactionId}`];
+                if (u?.sessionUpdate === "user_message_chunk") return [`user:${u.content?.text}`];
+                return [];
+              });
+            expect(replayedOrder).toEqual([
+              "user:Write the first large reply.",
+              "compaction:compaction-1",
+              "user:Write the second large reply.",
+              "compaction:compaction-2",
+              "user:Finish up.",
+            ]);
+          }
+          const replayedAll = client.rawLines.join("\n");
+          expect(replayedAll).not.toContain("compacted_conversation");
+          expect(replayedAll).not.toContain("HIDDEN_COMPACTION_SUMMARY_SENTINEL");
+          expect(replayedAll).not.toContain("Context compacted (");
+          expect(client.stderr).toBe("");
+        } finally {
+          await client?.close();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT * 2,
+    );
+  }
+
+  test(
+    "ACP /compact emits compaction_update for failure, cancellation, and success with unique live ids when session.compaction is advertised",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-manual-compaction-updates-");
+      writeFileSync(join(root.workspace, "notes.txt"), "ACP_COMPACTION_LIFECYCLE_LINE\n".repeat(3_500));
+      let summaryMode: "fail" | "hold" | "ok" = "fail";
+      const heldArrived = deferred<void>();
+      const releaseHeld = deferred<void>();
+      let turnRequests = 0;
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes("You write compaction notes")) {
+          if (summaryMode === "fail") {
+            return Response.json({ error: { message: "bad summary request" } }, { status: 400 });
+          }
+          if (summaryMode === "hold") {
+            heldArrived.resolve();
+            await releaseHeld.promise;
+            return finalText("Held summary.");
+          }
+          return finalText("Condensed notes from notes.txt.");
+        }
+        turnRequests += 1;
+        if (turnRequests === 1) return finalText("Short first reply.");
+        if (turnRequests === 2) return fakeGatewayToolCall("lifecycle_read", "read_file", { path: "notes.txt" });
+        if (turnRequests === 3) return finalText("Read notes.txt.");
+        if (turnRequests === 4) return finalText("Second reply.");
+        return finalText("After compact.");
+      }, {
+        models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 128_000 }],
+      });
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await client.request("initialize", { protocolVersion: 1, clientCapabilities: { session: { compaction: {} } } }, 1);
+        const created = await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2) as any;
+        expect(created.error).toBeUndefined();
+        expect(created.result.sessionId).toBeTruthy();
+        await client.readLine();
+        await client.request("session/set_mode", { modeId: "auto" }, 3);
+
+        // An empty session rejects /compact before calling the compactor and emits nothing.
+        const empty = await runPrompt(client, "/compact", TIMEOUT);
+        expect(empty.promptResult.error?.code).toBe(-32600);
+        expect(compactionUpdatesOf(empty.messages)).toEqual([]);
+
+        // A single short turn reaches the compactor's pre-start .no_op path and still emits nothing.
+        expect((await runPrompt(client, "Short turn.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        const noop = await runPrompt(client, "/compact", TIMEOUT);
+        expect(noop.promptResult.error?.code).toBe(-32600);
+        expect(noop.promptResult.error?.message).toBe("No context to compact.");
+        expect(compactionUpdatesOf(noop.messages)).toEqual([]);
+
+        // Start a fresh session for the failure, cancellation, and success sequence.
+        const secondSession = await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 4) as any;
+        expect(secondSession.error).toBeUndefined();
+        const lifecycleSessionId = secondSession.result.sessionId as string;
+        await client.readLine();
+        await client.request("session/set_mode", { modeId: "auto" }, 5);
+
+        expect((await runPrompt(client, "Read notes.txt.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        expect((await runPrompt(client, "Short follow-up.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+
+        // Failed /compact emits compaction-1-<nonce> in_progress -> failed with error.
+        const failed = await runPrompt(client, "/compact", TIMEOUT);
+        expect(failed.promptResult.error?.code).toBe(-32603);
+        const failedUpdates = compactionUpdatesOf(failed.messages);
+        expect(failedUpdates).toHaveLength(2);
+        const liveId1 = failedUpdates[0]!.compactionId as string;
+        expect(liveId1).toMatch(/^compaction-1-[0-9a-f]{16}$/);
+        const nonce = liveId1.slice("compaction-1-".length);
+        expect(failedUpdates).toEqual([
+          { sessionUpdate: "compaction_update", compactionId: liveId1, status: "in_progress" },
+          { sessionUpdate: "compaction_update", compactionId: liveId1, status: "failed", error: "Compaction failed." },
+        ]);
+
+        // Cancelled /compact emits compaction-2-<nonce> in_progress -> cancelled.
+        summaryMode = "hold";
+        client.send({
+          jsonrpc: "2.0",
+          id: 41,
+          method: "session/prompt",
+          params: { sessionId: lifecycleSessionId, prompt: [{ type: "text", text: "/compact" }] },
+        });
+        await heldArrived.promise;
+        client.send({ jsonrpc: "2.0", id: 42, method: "session/cancel", params: { sessionId: lifecycleSessionId } });
+        const cancelled = await readUntilResponses(client, [41, 42], TIMEOUT);
+        releaseHeld.resolve();
+        expect(cancelled.responses.get(41)?.result?.stopReason).toBe("cancelled");
+        const liveId2 = `compaction-2-${nonce}`;
+        expect(compactionUpdatesOf(cancelled.messages)).toEqual([
+          { sessionUpdate: "compaction_update", compactionId: liveId2, status: "in_progress" },
+          { sessionUpdate: "compaction_update", compactionId: liveId2, status: "cancelled" },
+        ]);
+
+        // Subsequent successful /compact in the same session uses a fresh id.
+        summaryMode = "ok";
+        const ok = await runPrompt(client, "/compact", TIMEOUT);
+        expect(ok.promptResult.error).toBeUndefined();
+        expect(ok.promptResult.result.stopReason).toBe("end_turn");
+        const liveId3 = `compaction-3-${nonce}`;
+        expect(compactionUpdatesOf(ok.messages)).toEqual([
+          { sessionUpdate: "compaction_update", compactionId: liveId3, status: "in_progress" },
+          { sessionUpdate: "compaction_update", compactionId: liveId3, status: "completed" },
+        ]);
+        expect(client.stderr).toBe("");
+      } finally {
+        releaseHeld.resolve();
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "ACP live compactionId stays unique across session/resume after failed and completed compactions",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-compaction-resume-ids-");
+      writeFileSync(join(root.workspace, "notes.txt"), "ACP_RESUME_COMPACTION_LINE\n".repeat(3_500));
+      let summaryMode: "fail" | "ok" = "fail";
+      let turnRequests = 0;
+      const gateway = startDynamicFakeGateway((body) => {
+        if (body.includes("You write compaction notes")) {
+          if (summaryMode === "fail") {
+            return Response.json({ error: { message: "bad summary request" } }, { status: 400 });
+          }
+          return finalText("Condensed resume notes.");
+        }
+        turnRequests += 1;
+        if (turnRequests === 1) return fakeGatewayToolCall("resume_read_1", "read_file", { path: "notes.txt" });
+        if (turnRequests === 2) return finalText("Read notes before resume.");
+        if (turnRequests === 3) return finalText("Second reply before resume.");
+        if (turnRequests === 4) return fakeGatewayToolCall("resume_read_2", "read_file", { path: "notes.txt" });
+        if (turnRequests === 5) return finalText("Read notes after resume.");
+        return finalText("Second reply after resume.");
+      }, {
+        models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 128_000 }],
+      });
+      const env = fakeGatewayEnv(root, gateway);
+      try {
+        // Connection 1: one failed /compact (number 1) and one completed /compact
+        // (number 2, saved as compaction_count = 1).
+        client = await AcpClient.create({ cwd: root.workspace, env });
+        await client.request("initialize", { protocolVersion: 1, clientCapabilities: { session: { compaction: {} } } }, 1);
+        const created = await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2) as any;
+        expect(created.error).toBeUndefined();
+        const sessionId = created.result.sessionId as string;
+        expect(sessionId).toBeTruthy();
+        await client.readLine();
+        await client.request("session/set_mode", { modeId: "auto" }, 3);
+
+        expect((await runPrompt(client, "Read notes.txt.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        expect((await runPrompt(client, "Short follow-up.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+
+        const failed = await runPrompt(client, "/compact", TIMEOUT);
+        expect(failed.promptResult.error?.code).toBe(-32603);
+        const failedUpdates = compactionUpdatesOf(failed.messages);
+        expect(failedUpdates).toHaveLength(2);
+        const id1 = failedUpdates[0]!.compactionId as string;
+        expect(id1).toMatch(/^compaction-1-[0-9a-f]{16}$/);
+
+        summaryMode = "ok";
+        const firstOk = await runPrompt(client, "/compact", TIMEOUT);
+        expect(firstOk.promptResult.error).toBeUndefined();
+        const firstOkUpdates = compactionUpdatesOf(firstOk.messages);
+        expect(firstOkUpdates).toHaveLength(2);
+        const id2 = firstOkUpdates[0]!.compactionId as string;
+        expect(id2).toMatch(/^compaction-2-[0-9a-f]{16}$/);
+        expect(id2).not.toBe(id1);
+        expect(client.stderr).toBe("");
+        await client.close();
+
+        // Connection 2: session/resume replays nothing, so the client still holds
+        // id1 and id2. The per-open counter starts at 1 again,
+        // so its per-open nonce keeps its compactionId distinct from id1.
+        client = await AcpClient.create({ cwd: root.workspace, env });
+        await client.request("initialize", { protocolVersion: 1, clientCapabilities: { session: { compaction: {} } } }, 1);
+        const resumed = await client.request("session/resume", { sessionId, cwd: root.workspace, mcpServers: [] }, 2) as any;
+        expect(resumed.error).toBeUndefined();
+        await client.request("session/set_mode", { modeId: "auto" }, 3);
+
+        expect((await runPrompt(client, "Read notes.txt again.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        expect((await runPrompt(client, "Follow-up after resume.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+
+        const secondOk = await runPrompt(client, "/compact", TIMEOUT);
+        expect(secondOk.promptResult.error).toBeUndefined();
+        const secondOkUpdates = compactionUpdatesOf(secondOk.messages);
+        expect(secondOkUpdates).toHaveLength(2);
+        const id3 = secondOkUpdates[0]!.compactionId as string;
+        expect(id3).toMatch(/^compaction-1-[0-9a-f]{16}$/);
+        expect(secondOkUpdates).toEqual([
+          { sessionUpdate: "compaction_update", compactionId: id3, status: "in_progress" },
+          { sessionUpdate: "compaction_update", compactionId: id3, status: "completed" },
+        ]);
+        expect(new Set([id1, id2, id3]).size).toBe(3);
+        expect(client.stderr).toBe("");
+        await client.close();
+
+        // Connection 3: session/load replays saved compactions with deterministic ids.
+        client = await AcpClient.create({ cwd: root.workspace, env });
+        await client.request("initialize", { protocolVersion: 1, clientCapabilities: { session: { compaction: {} } } }, 1);
+        const loaded = await client.request("session/load", { sessionId, cwd: root.workspace, mcpServers: [] }, 2) as any;
+        expect(loaded.error).toBeUndefined();
+        const replayedFrames = client.rawLines.map((line) => JSON.parse(line));
+        expect(compactionUpdatesOf(replayedFrames)).toEqual([
+          { sessionUpdate: "compaction_update", compactionId: "compaction-1", status: "completed" },
+          { sessionUpdate: "compaction_update", compactionId: "compaction-2", status: "completed" },
+        ]);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
   test(
     "ACP /compact summarizes history without recording /compact as a turn",
     async () => {
@@ -7676,13 +8041,23 @@ describe("acp: model-independent", () => {
           const compact = await noticeTurn(client, "/compact");
           expect(compact.stopReason).toBe("end_turn");
           expect(gateway.requests).toHaveLength(4);
-          const shown = [...compact.notices.map((notice) => notice.title), ...compact.messages.map((message) => message.text)];
+          const doneLine = /^Context compacted \([0-9hms]+\)$/;
+          const shown = [...compact.notices.map((notice) => notice.title), ...compact.messages.map((message) => message.text.trim())];
           if (model === FAKE_GATEWAY_MODEL) {
-            expect(shown).toEqual([note]);
-            if (notices) expect(compact.notices).toEqual([{ severity: "info", title: note }]);
-            else expect(compact.notices).toEqual([]);
+            expect(shown).toHaveLength(2);
+            expect(shown[0]).toBe(note);
+            expect(shown[1]).toMatch(doneLine);
+            if (notices) {
+              expect(compact.notices).toHaveLength(2);
+              expect(compact.notices[0]).toEqual({ severity: "info", title: note });
+              expect(compact.notices[1]!.severity).toBe("info");
+              expect(compact.notices[1]!.title).toMatch(doneLine);
+            } else {
+              expect(compact.notices).toEqual([]);
+            }
           } else {
             expect(shown.join("\n")).not.toContain("saved thinking");
+            expect(shown.filter((text) => doneLine.test(text))).toHaveLength(1);
           }
           expect(gateway.requests[3]!.body).not.toContain("saved thinking");
 
@@ -7760,8 +8135,12 @@ describe("acp: model-independent", () => {
           expect(accepted.promptResult.result?.stopReason).toBe("end_turn");
           expect(permissionAsks(accepted.messages)).toHaveLength(1);
           const yes = noticeUpdates(accepted.messages);
-          // The question said it all: no note about saved thinking, no warning.
-          expect([...yes.notices.map((notice) => notice.title), ...yes.messages.map((message) => message.text.trim())].filter(Boolean)).toEqual([]);
+          // The question said it all: no note about saved thinking, no warning,
+          // only the one line that says the compaction finished.
+          const shown = [...yes.notices.map((notice) => notice.title), ...yes.messages.map((message) => message.text.trim())].filter(Boolean);
+          expect(shown).toHaveLength(1);
+          expect(shown[0]).toMatch(/^Context compacted \([0-9hms]+\)$/);
+          expect(yes.notices).toEqual(notices ? [{ severity: "info", title: shown[0] }] : []);
           expect({ provider: counts.provider, compacted: compactedLines() }).toEqual({ provider: 0, compacted: 1 });
           expect(counts.fx).toBeGreaterThanOrEqual(1);
 

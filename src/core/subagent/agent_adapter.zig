@@ -915,6 +915,8 @@ test "child runtime capability callbacks preserve fallback and child cancellatio
     try std.testing.expectEqual(@as(u64, 3), deps.turn_cancel.?.turn);
     try std.testing.expectEqual(@as(?*session_adapter.TurnMarks, &work_marks), child.turn_marks.load(.acquire));
     try std.testing.expectEqual(@as(u64, 3), child.writer_turn.load(.seq_cst));
+    // A child's compactions must never appear in the parent's ACP stream.
+    try std.testing.expect(deps.compaction_activity == null);
     // A child's tool context never starts remote setup (spec U2).
     try std.testing.expect(!context.toolContext().remote_setup_allowed);
     // A child's calls are no rows of the parent's, so the parent's rows take

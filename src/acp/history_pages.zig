@@ -198,6 +198,16 @@ fn replayRegion(ctx: Context, alloc: Allocator, region: *Region, stop: u64, limi
             );
             if (self.limit) |most| if (self.region.updates.items.items.len >= most) return PageError.HistoryPageFull;
         }
+
+        pub fn compaction(self: *@This(), number: usize) !void {
+            try sessions.sendCompactionHistory(
+                .{ .state = self.ctx.state, .page = &self.region.updates, .scratch = self.scratch },
+                self.alloc,
+                self.ctx.session_id,
+                number,
+            );
+            if (self.limit) |most| if (self.region.updates.items.items.len >= most) return PageError.HistoryPageFull;
+        }
     };
     // Each turn's replay frames, cleared after the turn: the page arena keeps
     // only the updates they make.
@@ -1565,4 +1575,115 @@ test "a paged load of a chat an older fx snapshotted reads its whole log twice t
     // and writes them back, and its owed reports read from line 1 and keep
     // where the owed one's work began; later ones read none of it again.
     try testing.expectEqualSlices(u64, &.{ 2, 0, 0 }, &reads);
+}
+
+test "paged and whole session/load replay the same compaction_update sequence only when session.compaction is advertised" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const io = io_mod.getIo();
+    try tmp.dir.createDirPath(io, "home/.fx");
+    try tmp.dir.createDirPath(io, "workspace");
+    const home = try io_mod.dirRealpathAlloc(a, tmp.dir, "home");
+    const workspace = try io_mod.dirRealpathAlloc(a, tmp.dir, "workspace");
+    var first = try tmp.dir.createFile(io, "first.jsonl", .{ .read = true });
+    defer first.close(io);
+    var state = try sessions.initAcpSessionTestState(a, workspace, first);
+    defer state.deinit();
+    state.cfg.auth_mode = .host_managed;
+    state.credential_source = .host_managed;
+    state.cfg.allow_acp_mcp = false;
+    state.cfg.home_override = home;
+    state.sessions_v2 = try session_adapter.Store.open(a, home);
+    const language = types.ConversationLanguage.default();
+    const id = blk: {
+        var model = "m".*;
+        const s = try Session.create(testing.allocator, &state.sessions_v2.?, workspace, .acp, .{
+            .preferences = .{ .model = &model, .effort = .auto, .fast_mode = false },
+            .language = language,
+            .permission_state = .{},
+        });
+        defer s.close();
+        try s.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("p1") }, .assistant = @constCast("r1") } }, language);
+        try s.commitCompaction(.{ .summary = @constCast("hidden summary 1"), .removed_turn_count = 1, .compaction_count = 1 }, false, null);
+        try s.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("p2") }, .assistant = @constCast("r2") } }, language);
+        try s.commitCompaction(.{ .summary = @constCast("hidden summary 2"), .removed_turn_count = 2, .compaction_count = 2 }, false, null);
+        try s.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("p3") }, .assistant = @constCast("r3") } }, language);
+        break :blk try a.dupe(u8, s.id());
+    };
+    const Load = struct {
+        msg: *jsonrpc.Message,
+        fn call(self: *@This(), s: *server.ServerState, arena: Allocator) !void {
+            try sessions.handleLoadSession(s, arena, self.msg);
+        }
+    };
+
+    for ([_]bool{ true, false }) |lists_compaction| {
+        state.client_compaction = lists_compaction;
+        var whole_msg = jsonrpc.Message{
+            .id = .{ .integer = 2 },
+            .method = "session/load",
+            .params_raw = try a.print("{{\"sessionId\":\"{s}\",\"cwd\":\"{s}\",\"mcpServers\":[]}}", .{ id, workspace }),
+        };
+        var whole_load: Load = .{ .msg = &whole_msg };
+        const whole_bytes = try capture(&state, a, tmp.dir, try a.print("whole-{}.jsonl", .{lists_compaction}), &whole_load);
+        const whole = try capturedUpdates(a, whole_bytes, &.{ "session_info_update", "available_commands_update" });
+        try testing.expect(std.mem.find(u8, whole_bytes, "hidden summary") == null);
+        if (lists_compaction) {
+            try testing.expect(std.mem.find(u8, whole_bytes, "\"compactionId\":\"compaction-1\",\"status\":\"completed\"") != null);
+            try testing.expect(std.mem.find(u8, whole_bytes, "\"compactionId\":\"compaction-2\",\"status\":\"completed\"") != null);
+        } else {
+            try testing.expect(std.mem.find(u8, whole_bytes, "\"compaction_update\"") == null);
+        }
+        server.stopSubagentsForSwitch(&state);
+        try server.releaseActiveSession(&state);
+
+        // The default page fits this entire session.
+        var paged_msg = jsonrpc.Message{
+            .id = .{ .integer = 3 },
+            .method = "session/load",
+            .params_raw = try a.print("{{\"sessionId\":\"{s}\",\"cwd\":\"{s}\",\"mcpServers\":[],\"_meta\":{{\"fx\":{{\"historyPages\":true}}}}}}", .{ id, workspace }),
+        };
+        var paged_load: Load = .{ .msg = &paged_msg };
+        const paged_bytes = try capture(&state, a, tmp.dir, try a.print("paged-{}.jsonl", .{lists_compaction}), &paged_load);
+        const paged = try capturedUpdates(a, paged_bytes, &.{ "session_info_update", "available_commands_update" });
+        const want = try normalized(a, whole);
+        const got = try normalized(a, paged);
+        try testing.expectEqual(want.len, got.len);
+        for (want, got) |w, g| try testing.expectEqualStrings(w, g);
+
+        // Walk every page with limit = 2 so the two compactions span multiple
+        // pages and `visitHistoryRange` starts after the first compaction.
+        const page_ctx: Context = .{
+            .state = &state,
+            .session_id = state.active_session.?.session_id,
+            .sink = state.active_session.?.sink,
+            .limit = 2,
+        };
+        const end = (try page_ctx.sink.historyEnd()).at;
+        var pages: std.ArrayList([]const []const u8) = .empty;
+        var current = try buildPage(page_ctx, a, .{ .newest = end });
+        try testing.expect(!current.damaged);
+        try pages.append(a, current.updates);
+        while (current.above) |cursor| {
+            current = try olderPage(page_ctx, a, cursor);
+            try testing.expect(!current.damaged);
+            try pages.append(a, current.updates);
+        }
+        try testing.expect(pages.items.len >= 3);
+        var joined: std.ArrayList([]const u8) = .empty;
+        var idx = pages.items.len;
+        while (idx > 0) {
+            idx -= 1;
+            try joined.appendSlice(a, pages.items[idx]);
+        }
+        const multi_got = try normalizedText(a, joined.items);
+        try testing.expectEqual(want.len, multi_got.len);
+        for (want, multi_got) |w, g| try testing.expectEqualStrings(w, g);
+        server.stopSubagentsForSwitch(&state);
+        try server.releaseActiveSession(&state);
+    }
 }

@@ -5895,12 +5895,35 @@ pub const Session = struct {
         };
         if (numbers.len != held.len) {
             // Without the numbers, a held turn can't be told from one the
-            // read handed on: only a read that handed on none adds them.
+            // read handed on: only a read that handed on none adds them, and
+            // any compaction already handed to `visitor.compaction` is skipped.
             debug_trace.logf("session", "event=sessions_v2_held_turns_unnumbered session={s} held={d} numbers={d} replayed={d}", .{ self.id(), held.len, numbers.len, sink.turns });
-            if (sink.turns == 0) for (held) |turn| try visitor.append(turn);
+            if (sink.turns == 0) for (held) |turn| {
+                if (turn == .compacted_summary) {
+                    if (comptime @hasDecl(@typeInfo(@TypeOf(visitor)).pointer.child, "compaction")) {
+                        const count = turn.compacted_summary.compaction_count;
+                        if (count > sink.last_compaction) {
+                            sink.last_compaction = count;
+                            try visitor.compaction(count);
+                        }
+                        continue;
+                    }
+                }
+                try visitor.append(turn);
+            };
             return true;
         }
         for (held, numbers) |turn, number| {
+            if (turn == .compacted_summary) {
+                if (comptime @hasDecl(@typeInfo(@TypeOf(visitor)).pointer.child, "compaction")) {
+                    const count = turn.compacted_summary.compaction_count;
+                    if (count > sink.last_compaction) {
+                        sink.last_compaction = count;
+                        try visitor.compaction(count);
+                    }
+                }
+                continue;
+            }
             const n = number orelse continue;
             if (sink.last_number) |last| if (n <= last) continue;
             try visitor.append(turn);
@@ -5936,18 +5959,22 @@ pub const Session = struct {
         return !page.damaged and page.entries.len == 1 and page.entries[0].offset == cursor.offset and page.entries[0].seq == cursor.seq;
     }
 
-    /// What a `visitHistory` reader does at a compaction summary. The
-    /// transcript shows turns only, as v1's does, so a summary is never handed
-    /// to the visitor.
+    /// What a `visitHistory` reader does at a compaction summary. Turn-only
+    /// visitors skip it; a visitor that declares `pub fn compaction(self, usize) !void`
+    /// hears each saved compaction's `compaction_count` where `replay` reads
+    /// its line (between turns for a manual compaction, and immediately before
+    /// the finished turn for a compaction inside a turn).
     const AtSummary = enum {
-        /// Replay on past it.
+        /// Replay on past it, notifying `visitor.compaction` when declared.
         skip,
         /// End the replay with `error.CycleEnd`: one cycle has been read.
         end_cycle,
     };
 
     /// The replay sink behind the `visitHistory` readers: hands each turn to
-    /// the visitor, frees it, and counts it.
+    /// the visitor, frees it, and counts it. A visitor with a `pub fn compaction`
+    /// method, such as ACP's full and paged replays, also hears each saved
+    /// compaction's `compaction_count` where `replay` reads its line.
     fn VisitorSink(comptime Visitor: type, comptime at_summary: AtSummary) type {
         return struct {
             alloc: Allocator,
@@ -5955,6 +5982,8 @@ pub const Session = struct {
             turns: usize = 0,
             /// The log number of the newest turn handed on.
             last_number: ?u64 = null,
+            /// The highest compaction_count handed to `visitor.compaction`.
+            last_compaction: usize = 0,
 
             fn turn(sink: *@This(), value: types.HistoryTurn, number: ?u64) !void {
                 defer types.freeHistoryTurn(sink.alloc, value);
@@ -5963,9 +5992,16 @@ pub const Session = struct {
                 try sink.visitor.append(value);
             }
 
-            fn summary(_: *@This(), _: []const u8) !void {
+            fn summary(sink: *@This(), data: []const u8) !void {
                 switch (at_summary) {
-                    .skip => {},
+                    .skip => {
+                        if (comptime @hasDecl(@typeInfo(Visitor).pointer.child, "compaction")) {
+                            if (try compactionNumberFromData(sink.alloc, data)) |number| {
+                                sink.last_compaction = @max(sink.last_compaction, number);
+                                try sink.visitor.compaction(number);
+                            }
+                        }
+                    },
                     .end_cycle => return error.CycleEnd,
                 }
             }
@@ -11176,6 +11212,23 @@ fn decodeCompacted(a: Allocator, data: []const u8) error{ OutOfMemory, InvalidSe
     };
 }
 
+const CompactedNumber = struct { compaction_count: usize = 0 };
+
+/// Reads a `.compacted` record's `compaction_count`, ignoring unknown fields
+/// from newer fx formats (RULES.md R3.5) and returning null on unreadable data
+/// or zero so live replays never abort on an auxiliary metadata mismatch.
+fn compactionNumberFromData(alloc: Allocator, data: []const u8) Allocator.Error!?usize {
+    const parsed = json_decode.parseFromSlice(CompactedNumber, alloc, data, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            debug_trace.logf("session", "event=sessions_v2_compaction_count_unreadable err={s}", .{@errorName(err)});
+            return null;
+        },
+    };
+    defer parsed.deinit();
+    return if (parsed.value.compaction_count > 0) parsed.value.compaction_count else null;
+}
+
 const CompactedData = struct {
     summary: json_decode.Text,
     removed_turn_count: usize,
@@ -11657,10 +11710,15 @@ test "v2 session settings and compaction lines stay bounded under fuzzed bytes" 
             // Usage totals, and a value written before D92.
             "{\"input_tokens\":1204,\"output_tokens\":188,\"cache_read_tokens\":0}",
             "{\"input\":1}",
-            // A compaction's line, an older one, and one with a negative count.
+            // A compaction's line, an older one, one with a future field, zero,
+            // a negative count, and a float count.
             "{\"summary\":\"s\",\"removed_turn_count\":2,\"compaction_count\":1,\"keep_from_turn\":3,\"keep_tool_steps\":1,\"keep_steering\":0}",
             "{\"summary\":\"s\",\"removed_turn_count\":2,\"compaction_count\":1}",
+            "{\"summary\":\"s\",\"removed_turn_count\":2,\"compaction_count\":1,\"future\":1}",
+            "{\"summary\":\"s\",\"removed_turn_count\":0,\"compaction_count\":0}",
             "{\"summary\":\"s\",\"removed_turn_count\":-1,\"compaction_count\":1}",
+            "{\"summary\":\"s\",\"removed_turn_count\":1,\"compaction_count\":-1}",
+            "{\"summary\":\"s\",\"removed_turn_count\":1,\"compaction_count\":1.5}",
             // A map's blob, and the names and digests a map blob holds.
             "{\"map\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}",
             "{\"a/b.txt\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}",
@@ -11725,6 +11783,9 @@ fn fuzzSessionSetting(_: void, smith: *std.testing.Smith) !void {
     if (decodeCompacted(a, data)) |compacted| {
         try std.testing.expect(std.unicode.utf8ValidateSlice(compacted.summary.text));
     } else |err| if (err == error.OutOfMemory) return err;
+    if (try compactionNumberFromData(gpa, data)) |count| {
+        try std.testing.expect(count > 0);
+    }
     // A moved session's or the compactor's map: the blob its value names,
     // and the names and digests that blob holds.
     // Each digest and name is read from a JSON string, so it is valid UTF-8.
@@ -13435,6 +13496,9 @@ test "a session's usage, compaction and map values read as fx writes them" {
     // fx writes the summary as a JSON string, as it reads it.
     try testing.expectEqualStrings("{\"summary\":\"s\",\"removed_turn_count\":2,\"compaction_count\":1,\"keep_from_turn\":null,\"keep_tool_steps\":0,\"keep_steering\":0}", try jsonValue(a, compacted));
     try testing.expectError(error.InvalidSessionFormat, decodeCompacted(a, "{\"summary\":\"s\",\"removed_turn_count\":2,\"compaction_count\":1,\"future\":1}"));
+    try testing.expectEqual(@as(?usize, 1), try compactionNumberFromData(testing.allocator, "{\"summary\":\"s\",\"removed_turn_count\":2,\"compaction_count\":1,\"future\":1}"));
+    try testing.expectEqual(@as(?usize, null), try compactionNumberFromData(testing.allocator, "{\"summary\":\"s\",\"removed_turn_count\":0,\"compaction_count\":0}"));
+    try testing.expectEqual(@as(?usize, null), try compactionNumberFromData(testing.allocator, "not json"));
     // An array of numbers is not a summary, even when its bytes are UTF-8.
     try testing.expectError(error.InvalidSessionFormat, decodeCompacted(a, "{\"summary\":[255],\"removed_turn_count\":2,\"compaction_count\":1}"));
     try testing.expectError(error.InvalidSessionFormat, decodeCompacted(a, "{\"summary\":[27,91,50,74],\"removed_turn_count\":2,\"compaction_count\":1}"));
@@ -14301,6 +14365,96 @@ test "the whole history with turns in memory it can't number adds them only when
         defer shown.deinit();
         try testing.expect(try s.visitHistoryWithHeld(testing.allocator, held, &shown));
         try expectTurnLines(&shown, case.want);
+    }
+}
+
+test "visitHistoryWithHeld replays held compactions after damage without duplicating earlier ones" {
+    const CompactionVisitor = struct {
+        alloc: Allocator,
+        events: std.ArrayList([]u8) = .empty,
+
+        fn deinit(self: *@This()) void {
+            for (self.events.items) |line| self.alloc.free(line);
+            self.events.deinit(self.alloc);
+        }
+
+        pub fn append(self: *@This(), turn: types.HistoryTurn) !void {
+            const line = switch (turn) {
+                .assistant => |entry| try self.alloc.print("turn:{s}:{s}", .{ entry.user.text, entry.assistant }),
+                .interrupted => |entry| try self.alloc.print("interrupted:{s}", .{entry.user.text}),
+                .compacted_summary => |summary| try self.alloc.print("unexpected_append:{d}", .{summary.compaction_count}),
+            };
+            errdefer self.alloc.free(line);
+            try self.events.append(self.alloc, line);
+        }
+
+        pub fn compaction(self: *@This(), number: usize) !void {
+            const line = try self.alloc.print("compaction:{d}", .{number});
+            errdefer self.alloc.free(line);
+            try self.events.append(self.alloc, line);
+        }
+    };
+
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model = "m".*;
+
+    // Case 1: damage after compaction (matched numbers) emits the compaction once.
+    {
+        const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+        defer s.close();
+        try commitPlainTurn(s, "one");
+        try s.commitCompaction(.{ .summary = @constCast("s1"), .removed_turn_count = 1, .compaction_count = 1 }, false, null);
+        try commitPlainTurn(s, "DAMAGE_ME two");
+        try damageLineWith(&t, s.id(), "DAMAGE_ME");
+        var v: CompactionVisitor = .{ .alloc = testing.allocator };
+        defer v.deinit();
+        try testing.expect(try s.visitHistoryWithHeld(testing.allocator, try heldTurns(a, &.{ null, "DAMAGE_ME two" }), &v));
+        try testing.expectEqual(@as(usize, 3), v.events.items.len);
+        try testing.expectEqualStrings("turn:one:done", v.events.items[0]);
+        try testing.expectEqualStrings("compaction:1", v.events.items[1]);
+        try testing.expectEqualStrings("turn:DAMAGE_ME two:held", v.events.items[2]);
+    }
+
+    // Case 2: damage before compaction (matched numbers) replays the held compaction.
+    {
+        const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+        defer s.close();
+        try commitPlainTurn(s, "DAMAGE_ME one");
+        try s.commitCompaction(.{ .summary = @constCast("s1"), .removed_turn_count = 1, .compaction_count = 1 }, false, null);
+        try commitPlainTurn(s, "two");
+        try damageLineWith(&t, s.id(), "DAMAGE_ME");
+        var v: CompactionVisitor = .{ .alloc = testing.allocator };
+        defer v.deinit();
+        try testing.expect(try s.visitHistoryWithHeld(testing.allocator, try heldTurns(a, &.{ null, "two" }), &v));
+        try testing.expectEqual(@as(usize, 2), v.events.items.len);
+        try testing.expectEqualStrings("compaction:1", v.events.items[0]);
+        try testing.expectEqualStrings("turn:two:held", v.events.items[1]);
+    }
+
+    // Case 3: unmatched numbers with zero turns replayed after an in-turn
+    // compaction does not duplicate the already-replayed compaction.
+    {
+        const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+        defer s.close();
+        try s.appendProgress(.{ .text = @constCast("one") }, .{}, .{});
+        try s.commitCompaction(.{ .summary = @constCast("s1"), .removed_turn_count = 0, .compaction_count = 1 }, true, .{ .turns = 0, .tool_steps = 0 });
+        try s.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("one") }, .assistant = @constCast("DAMAGE_ME reply") } }, types.ConversationLanguage.default());
+        try damageLineWith(&t, s.id(), "DAMAGE_ME");
+        var v: CompactionVisitor = .{ .alloc = testing.allocator };
+        defer v.deinit();
+        // Deliberately pass a held slice whose length differs from s.turn_numbers.
+        const held = try heldTurns(a, &.{ null, "one", "extra" });
+        try testing.expect(held.len != s.turn_numbers.items.len);
+        try testing.expect(try s.visitHistoryWithHeld(testing.allocator, held, &v));
+        try testing.expectEqual(@as(usize, 3), v.events.items.len);
+        try testing.expectEqualStrings("compaction:1", v.events.items[0]);
+        try testing.expectEqualStrings("turn:one:held", v.events.items[1]);
+        try testing.expectEqualStrings("turn:extra:held", v.events.items[2]);
     }
 }
 

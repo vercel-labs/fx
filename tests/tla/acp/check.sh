@@ -86,6 +86,25 @@ AcpNotices MCAcpNoticesPlainNotice NoticeNeedsCapability
 AcpNotices MCAcpNoticesNoRotate AssistantSplit
 AcpNotices MCAcpNoticesLibfxContextText LibfxShowsNoContext
 AcpNotices MCAcpNoticesLibfxHidesSession LibfxOtherwisePlain
+# AcpCompaction: what fx acp sends when a session compacts its context, live,
+# across session/resume reconnects, and on session/load replay, for clients
+# advertising session.compaction, session.notices, neither, or libfx's minimal
+# kernel. MCAcpCompaction must pass; the Before configs show fx before this
+# change and each mutant config plants one bug caught by its named invariant.
+# ../drivers/acp/compaction/driver.ts runs the real fx acp.
+AcpCompaction MCAcpCompaction -
+AcpCompaction MCAcpCompactionBefore CompactionClientGetsUpdates
+AcpCompaction MCAcpCompactionBeforeDone NonCompactionClientGetsDone
+AcpCompaction MCAcpCompactionUpdateWithoutCap UpdateNeedsCapability
+AcpCompaction MCAcpCompactionDoneToCompaction CompactionClientGetsNoDone
+AcpCompaction MCAcpCompactionNoticeWithoutCap NoticeNeedsCapability
+AcpCompaction MCAcpCompactionLibfxDone LibfxGetsNoDone
+AcpCompaction MCAcpCompactionDuplicateStart ProgressThenOneEnd
+AcpCompaction MCAcpCompactionReuseIdAfterFail LiveIdsUnique
+AcpCompaction MCAcpCompactionResumeReuseId LiveIdsUnique
+AcpCompaction MCAcpCompactionMissingEnd StartedMustEnd
+AcpCompaction MCAcpCompactionReplayWithoutCap ReplayMatchesSaved
+AcpCompaction MCAcpCompactionNoRotate AssistantSplit
 MCAcpSpeed MCAcpSpeed -
 AcpStopReasons MCAcpStopReasons -
 AcpStopReasons MCAcpStopReasonsUnmapped AcpStopReasonValid
