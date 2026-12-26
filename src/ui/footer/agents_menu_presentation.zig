@@ -266,12 +266,10 @@ fn composeAgentRow(alloc: Allocator, projection: AgentsMenuProjection, index: us
     const indent = indentWidth(width);
     const columns: Columns = .of(projection, width, indent);
     // Selection is the whole row bold and bright, as in the session list.
-    // An unselected row is dim, with its name in the agent's theme color (plain
-    // for monitors or when the theme sets none), what it is doing in plain
-    // text, and a state that waits for the user bright.
+    // Unselected names are plain, titles are dim, and states that need
+    // the user stay bright.
     const dim = if (selected) ui_render.selected_completion_style else ui_render.dim_style;
     const plain = if (selected) ui_render.selected_completion_style else "";
-    const name_style = if (selected) plain else if (row.kind == .monitor) "" else shared_theme.agentStyle(shared_theme.current(), row.name);
     const state_style = if (selected) ui_render.selected_completion_style else switch (row.state_tone) {
         .needs_user => ui_render.hint_style,
         .active => "",
@@ -294,9 +292,9 @@ fn composeAgentRow(alloc: Allocator, projection: AgentsMenuProjection, index: us
         name_start += branchWidth(row);
         name_width -|= branchWidth(row);
     }
-    // appendCell ends every cell with a full reset, so the name's color ends
-    // there too and the title starts in its own style.
-    try appendCell(alloc, &line, name_start, row.name, name_width, name_style);
+    // appendCell ends every cell with a full reset, so the title starts in
+    // its own style.
+    try appendCell(alloc, &line, name_start, row.name, name_width, plain);
     try appendCell(alloc, &line, columns.titleStart(indent), titleOf(row), columns.title, dim);
     try appendCell(alloc, &line, columns.stateStart(indent), row.state, columns.state, state_style);
     var model_buf: [model_label_bytes]u8 = undefined;
@@ -821,69 +819,46 @@ test "the agent list scrolls to keep the selected agent in view, and a branch th
     });
 }
 
-/// fx_dark with three agent colors set, for tests that color agent names.
-fn agentColorTheme() shared_theme.Theme {
-    var theme = shared_theme.fx_dark;
-    theme.agent_1_style = "\x1b[38;2;255;0;0m";
-    theme.agent_2_style = "\x1b[1;38;2;0;255;0m";
-    theme.agent_3_style = "\x1b[38;2;0;0;255;48;2;9;9;9m";
-    return theme;
-}
-
-test "an unselected agent's name takes its theme color, and the selected row keeps the selection style" {
+test "agent names in the agent list take the row's own style under a shipped theme" {
     const alloc = std.testing.allocator;
+    var theme_arena = std.heap.ArenaAllocator.init(alloc);
+    defer theme_arena.deinit();
+    ui_render.applyTheme(try shared_theme.parse(theme_arena.allocator(), shared_theme.namedTheme("geist").?.bytes(false), .{}), null);
+    defer ui_render.applyTheme(shared_theme.fx_dark, null);
+
     const projection: AgentsMenuProjection = .{ .rows = &test_team, .selected = 2 };
-    // Each row as a builtin theme draws it.
-    var builtin: [3][]u8 = undefined;
-    for (&builtin, 2..) |*bytes, row_index| {
-        var row = try composeAgentsMenuRow(alloc, projection, @intCast(row_index), 80, max_inline_rows);
-        bytes.* = try row.toOwnedSlice(alloc);
-    }
-    defer for (builtin) |bytes| alloc.free(bytes);
+    const reset = ui_render.reset_style;
+    var main_row = try composeAgentsMenuRow(alloc, projection, 2, 80, max_inline_rows);
+    defer main_row.deinit(alloc);
+    try std.testing.expect(std.mem.startsWith(u8, main_row.items, "  main" ++ reset));
 
-    const theme = agentColorTheme();
-    shared_theme.activate(theme);
-    defer shared_theme.activate(shared_theme.fx_dark);
-
-    // An unselected subagent's name is in its color, and the reset that ends
-    // the cell gives the title its own style back.
     var waiting = try composeAgentsMenuRow(alloc, projection, 3, 80, max_inline_rows);
     defer waiting.deinit(alloc);
-    const tester = shared_theme.agentStyle(theme, "tester");
-    try std.testing.expect(tester.len > 0);
-    const dim = ui_render.dim_style;
-    const reset = ui_render.reset_style;
     const expected_waiting = try alloc.print(
-        "  {[dim]s}├ {[reset]s}{[agent]s}tester{[reset]s}  {[dim]s}Run the auth tests{[reset]s}" ++
+        "  {[dim]s}├ {[reset]s}tester{[reset]s}  {[dim]s}Run the auth tests{[reset]s}" ++
             "  {[bright]s}needs approval{[reset]s}  {[dim]s}gpt-5.4-mini{[reset]s}   {[dim]s}tester{[reset]s}",
-        .{ .dim = dim, .reset = reset, .bright = ui_render.hint_style, .agent = tester },
+        .{ .dim = ui_render.dim_style, .reset = reset, .bright = ui_render.hint_style },
     );
     defer alloc.free(expected_waiting);
     try std.testing.expectEqualStrings(expected_waiting, waiting.items);
 
-    // An unselected fx's name takes its color too.
-    var main_row = try composeAgentsMenuRow(alloc, projection, 2, 80, max_inline_rows);
-    defer main_row.deinit(alloc);
-    const main_name = try std.mem.concat(alloc, u8, &.{ "  ", shared_theme.agentStyle(theme, "main"), "main", reset });
-    defer alloc.free(main_name);
-    try std.testing.expect(std.mem.startsWith(u8, main_row.items, main_name));
-
-    // The selected row is the selection style throughout, as without agent
-    // colors.
     var chosen = try composeAgentsMenuRow(alloc, projection, 4, 80, max_inline_rows);
     defer chosen.deinit(alloc);
-    try std.testing.expectEqualStrings(builtin[2], chosen.items);
-    try std.testing.expect(std.mem.find(u8, chosen.items, shared_theme.agentStyle(theme, "docs")) == null);
-
-    // Colored rows take the same columns as plain ones.
-    for (builtin[0..2], [_][]const u8{ main_row.items, waiting.items }) |plain_bytes, colored| {
-        try std.testing.expectEqual(display_width.visibleWidthIgnoringAnsi(plain_bytes), display_width.visibleWidthIgnoringAnsi(colored));
-    }
+    const selected = ui_render.selected_completion_style;
+    const expected_chosen = try alloc.print(
+        "  {[dim]s}└ {[reset]s}{[selected]s}docs{[reset]s}    {[selected]s}new session{[reset]s}         {[selected]s}idle{[reset]s}",
+        .{ .dim = ui_render.dim_style, .reset = reset, .selected = selected },
+    );
+    defer alloc.free(expected_chosen);
+    try std.testing.expectEqualStrings(expected_chosen, chosen.items);
 }
 
-test "agent colors keep the agent list's columns at every width" {
-    shared_theme.activate(agentColorTheme());
-    defer shared_theme.activate(shared_theme.fx_dark);
+test "the agent list keeps its columns and resets styles when clipped under a shipped theme" {
+    const alloc = std.testing.allocator;
+    var theme_arena = std.heap.ArenaAllocator.init(alloc);
+    defer theme_arena.deinit();
+    ui_render.applyTheme(try shared_theme.parse(theme_arena.allocator(), shared_theme.namedTheme("geist").?.bytes(false), .{}), null);
+    defer ui_render.applyTheme(shared_theme.fx_dark, null);
     const projection: AgentsMenuProjection = .{ .rows = &test_team, .selected = 1 };
     try expectRows(projection, 80, max_inline_rows, &.{
         "  Agents 3",
@@ -899,17 +874,14 @@ test "agent colors keep the agent list's columns at every width" {
         "  ├ tester  Run the au…  needs approval",
         "  └ docs    new session  idle",
     });
-    // A row too narrow even for its name and state is cut at the edge, and
-    // its color ends there.
-    var row = try composeAgentsMenuRow(std.testing.allocator, projection, 2, 6, max_inline_rows);
-    defer row.deinit(std.testing.allocator);
+    var row = try composeAgentsMenuRow(alloc, projection, 2, 6, max_inline_rows);
+    defer row.deinit(alloc);
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= 6);
     try std.testing.expect(std.mem.endsWith(u8, row.items, ui_render.reset_style));
 }
 
 test "a builtin theme leaves agent names plain in the agent list" {
     const alloc = std.testing.allocator;
-    try std.testing.expectEqualStrings("", shared_theme.agentStyle(shared_theme.current(), "tester"));
     const projection: AgentsMenuProjection = .{ .rows = &test_team, .selected = 0 };
     var row = try composeAgentsMenuRow(alloc, projection, 3, 80, max_inline_rows);
     defer row.deinit(alloc);

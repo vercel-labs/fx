@@ -94,14 +94,6 @@ pub const Theme = struct {
     tool_stdout_style: []const u8,
     tool_stderr_style: []const u8,
     link_style: []const u8,
-    /// Colors that tell agents apart, picked per agent name. Empty leaves
-    /// names in the surrounding text color.
-    agent_1_style: []const u8 = "",
-    agent_2_style: []const u8 = "",
-    agent_3_style: []const u8 = "",
-    agent_4_style: []const u8 = "",
-    agent_5_style: []const u8 = "",
-    agent_6_style: []const u8 = "",
     /// The terminal's default text color while the theme is active: reply
     /// text and everything else fx writes without a color. Null leaves the
     /// terminal's own color.
@@ -222,14 +214,14 @@ fn offParams(comptime slot: []const u8) []const u8 {
         .{ "39", .{ "hint_style", "system_notice_text_style", "user_card_marker_style", "operator_style", "punctuation_style", "variable_style" } },
         .{ "1;39", .{ "tag_style", "subtitle_style", "system_notice_label_style", "selected_completion_style", "heading_open" } },
         .{ "90", .{ "divider_style", "statusline_style", "dim_style", "quote_open", "list_marker_open", "rule_open", "tool_stdout_style", "comment_style" } },
-        .{ "33", .{ "warning_style", "number_style", "constant_style", "agent_3_style" } },
-        .{ "32", .{ "green_style", "diff_added_style", "diff_added_marker_truecolor", "diff_added_marker_fallback", "string_style", "task_completed_open", "agent_2_style" } },
-        .{ "31", .{ "red_style", "diff_removed_style", "diff_removed_marker_truecolor", "diff_removed_marker_fallback", "tool_stderr_style", "agent_1_style" } },
+        .{ "33", .{ "warning_style", "number_style", "constant_style" } },
+        .{ "32", .{ "green_style", "diff_added_style", "diff_added_marker_truecolor", "diff_added_marker_fallback", "string_style", "task_completed_open" } },
+        .{ "31", .{ "red_style", "diff_removed_style", "diff_removed_marker_truecolor", "diff_removed_marker_fallback", "tool_stderr_style" } },
         .{ "1;32", .{"diff_added_word_style"} },
         .{ "1;31", .{"diff_removed_word_style"} },
-        .{ "36", .{ "permission_auto_style", "accent_style", "user_card_accent_style", "inline_code_open", "type_style", "agent_6_style" } },
-        .{ "34", .{ "link_style", "function_style", "code_function_style", "agent_4_style" } },
-        .{ "35", .{ "keyword_style", "agent_5_style" } },
+        .{ "36", .{ "permission_auto_style", "accent_style", "user_card_accent_style", "inline_code_open", "type_style" } },
+        .{ "34", .{ "link_style", "function_style", "code_function_style" } },
+        .{ "35", .{"keyword_style"} },
         .{ "7", .{"approval_button_inactive_style"} },
     };
     inline for (table) |row| {
@@ -586,39 +578,6 @@ fn lastColorValueStarts(escape: []const u8, starts: *[3]usize) ?usize {
     }
     if (!ends_with_color) return null;
     return color_values;
-}
-
-const agent_style_count = 6;
-
-/// The color that tells the agent called `name` apart, or "" when the theme
-/// leaves agents uncolored. A name keeps its color across turns and
-/// sessions, since it hashes to the slot. Slots the theme leaves empty are
-/// skipped, so a theme that sets a few colors spreads names over those.
-pub fn agentStyle(theme: Theme, name: []const u8) []const u8 {
-    const styles = [agent_style_count][]const u8{
-        theme.agent_1_style, theme.agent_2_style, theme.agent_3_style,
-        theme.agent_4_style, theme.agent_5_style, theme.agent_6_style,
-    };
-    var set: [agent_style_count][]const u8 = undefined;
-    var count: usize = 0;
-    for (styles) |style| {
-        if (style.len == 0) continue;
-        set[count] = style;
-        count += 1;
-    }
-    if (count == 0 or name.len == 0) return "";
-    return set[std.hash.Fnv1a_32.hash(name) % count];
-}
-
-test "agentStyle keeps a name on one set color and leaves agents plain without any" {
-    try std.testing.expectEqualStrings("", agentStyle(fx_dark, "scout"));
-    var theme = fx_dark;
-    theme.agent_2_style = "\x1b[38;5;1m";
-    theme.agent_5_style = "\x1b[38;5;2m";
-    const first = agentStyle(theme, "scout");
-    try std.testing.expect(std.mem.eql(u8, first, theme.agent_2_style) or std.mem.eql(u8, first, theme.agent_5_style));
-    try std.testing.expectEqualStrings(first, agentStyle(theme, "scout"));
-    try std.testing.expectEqualStrings("", agentStyle(theme, ""));
 }
 
 /// The theme currently applied to the process. Core producers that cannot
@@ -1668,12 +1627,6 @@ const vscode_slot_map = [_]VsCodeSlot{
     .{ .key = "accent", .sources = &.{ "focusBorder", "button.background" } },
     .{ .key = "diff_added_word", .sources = &.{}, .bg_sources = &.{ "diffEditor.insertedTextBackground", "diffEditor.insertedLineBackground" } },
     .{ .key = "diff_removed_word", .sources = &.{}, .bg_sources = &.{ "diffEditor.removedTextBackground", "diffEditor.removedLineBackground" } },
-    .{ .key = "agent_1", .sources = &.{"terminal.ansiBlue"} },
-    .{ .key = "agent_2", .sources = &.{"terminal.ansiMagenta"} },
-    .{ .key = "agent_3", .sources = &.{"terminal.ansiCyan"} },
-    .{ .key = "agent_4", .sources = &.{"terminal.ansiYellow"} },
-    .{ .key = "agent_5", .sources = &.{"terminal.ansiGreen"} },
-    .{ .key = "agent_6", .sources = &.{"terminal.ansiRed"} },
 };
 
 /// Markdown slots read from the editor's markup scopes.
@@ -2142,10 +2095,9 @@ test "builtin selects the variant matching the light flag" {
 /// Slots the builtins leave empty on purpose: empty keeps fx's historical
 /// look, and a theme that sets one adds its color.
 const optional_slots = [_][]const u8{
-    "diff_added_word_style", "diff_removed_word_style", "heading_open",        "quote_open",
-    "list_marker_open",      "rule_open",               "agent_1_style",       "agent_2_style",
-    "agent_3_style",         "agent_4_style",           "agent_5_style",       "agent_6_style",
-    "type_style",            "punctuation_style",       "code_function_style",
+    "diff_added_word_style", "diff_removed_word_style", "heading_open", "quote_open",
+    "list_marker_open",      "rule_open",               "type_style",   "punctuation_style",
+    "code_function_style",
 };
 
 fn isOptionalSlot(comptime name: []const u8) bool {
@@ -2555,7 +2507,7 @@ test "a colon parameter sets a color only with its mode and all its parts, as tm
     }
 }
 
-test "native themes set the markdown, diff word, agent, accent, and new syntax slots" {
+test "native themes set the markdown, diff word, accent, and new syntax slots" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -2563,8 +2515,7 @@ test "native themes set the markdown, diff word, agent, accent, and new syntax s
         \\{ "colors": {
         \\    "accent": "#ff8800", "heading": { "fg": "#00ff00", "bold": true }, "quote": "#111111",
         \\    "list_marker": "#222222", "rule": "#333333",
-        \\    "diff_added_word": { "bg": "#003300" }, "diff_removed_word": { "bg": "#330000" },
-        \\    "agent_1": "#0000ff", "agent_6": "#ff00ff" },
+        \\    "diff_added_word": { "bg": "#003300" }, "diff_removed_word": { "bg": "#330000" } },
         \\  "syntax": { "type": "#444444", "constant": "#555555", "punctuation": "#666666", "function": "#777777" } }
     , .{ .truecolor = true });
     try std.testing.expectEqualStrings("\x1b[38;2;255;136;0m", theme.accent_style);
@@ -2574,8 +2525,6 @@ test "native themes set the markdown, diff word, agent, accent, and new syntax s
     try std.testing.expectEqualStrings("\x1b[38;2;51;51;51m", theme.rule_open);
     try std.testing.expectEqualStrings("\x1b[48;2;0;51;0m", theme.diff_added_word_style);
     try std.testing.expectEqualStrings("\x1b[48;2;51;0;0m", theme.diff_removed_word_style);
-    try std.testing.expectEqualStrings("\x1b[38;2;0;0;255m", theme.agent_1_style);
-    try std.testing.expectEqualStrings("", theme.agent_2_style);
     try std.testing.expectEqualStrings("\x1b[38;2;68;68;68m", theme.syntax.type_style);
     try std.testing.expectEqualStrings("\x1b[38;2;85;85;85m", theme.syntax.constant_style);
     try std.testing.expectEqualStrings("\x1b[38;2;102;102;102m", theme.syntax.punctuation_style);
@@ -2675,7 +2624,6 @@ test "builtins leave the new slots at their historical look" {
         try std.testing.expectEqualStrings("", theme.heading_open);
         try std.testing.expectEqualStrings("", theme.diff_added_word_style);
         try std.testing.expectEqualStrings("", theme.syntax.code_function_style);
-        try std.testing.expectEqualStrings("", agentStyle(theme, "scout"));
     }
 }
 
@@ -3046,6 +2994,22 @@ test "a theme report names every problem by its key, and the theme still loads w
     }
 }
 
+test "a theme that still sets the removed agent colors loads and names each as an ignored key" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const old = "{\"type\":\"dark\",\"colors\":{\"hint\":\"#00ff00\",\"agent_1\":\"#0000ff\",\"agent_6\":{\"fg\":\"#ff00ff\",\"bold\":true}}}";
+    var report: Report = .{ .arena = arena };
+    const loaded = try parse(arena, old, .{ .report = &report });
+    try std.testing.expectEqualStrings("\x1b[38;2;0;255;0m", loaded.hint_style);
+    try std.testing.expectEqual(@as(usize, 0), report.errorCount());
+    try std.testing.expectEqual(@as(usize, 2), report.findings.items.len);
+    for (report.findings.items, [_][]const u8{ "colors.agent_1", "colors.agent_6" }) |finding, want| {
+        try std.testing.expectEqual(Issue.unknown_key, finding.issue);
+        try std.testing.expectEqualStrings(want, finding.path);
+    }
+}
+
 test "a theme's top-level background is one color, and a bad one is an error on its key" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -3132,7 +3096,7 @@ test "a theme report holds at most max_findings and counts the rest" {
 }
 
 test "the color slots are the style fields a theme sets, and no derived one" {
-    for ([_][]const u8{ "statusline", "accent", "inline_code", "heading", "agent_6", "foreground", "diff_added_marker", "diff_removed_word" }) |name| {
+    for ([_][]const u8{ "statusline", "accent", "inline_code", "heading", "link", "foreground", "diff_added_marker", "diff_removed_word" }) |name| {
         try std.testing.expect(isColorSlot(name));
     }
     for ([_][]const u8{ "name", "light", "statusline_style", "diff_added_marker_truecolor", "diff_removed_marker_fallback", "syntax", "palette_only" }) |name| {
@@ -3147,7 +3111,7 @@ test "a theme file loads the same with and without a report on fuzzed bytes" {
         "{\"type\":\"dark\",\"colors\":{\"hint\":\"#00ff00\"}}",
         "{\"type\":\"dark\",\"colors\":{\"statusLine\":\"#f00\",\"divider\":\"red\",\"accentColor\":7}}",
         "{\"type\":\"light\",\"syntax\":{\"comment\":{\"fg\":\"#888\",\"italic\":true},\"nope\":1}}",
-        "{\"type\":\"dark\",\"syntax\":false,\"colors\":{\"agent_1\":{\"fg\":\"#123\",\"bold\":\"yes\"}}}",
+        "{\"type\":\"dark\",\"syntax\":false,\"colors\":{\"quote\":{\"fg\":\"#123\",\"bold\":\"yes\"}}}",
         "{\"colors\":{\"editor.background\":\"#000000\"},\"tokenColors\":[]}",
         "{\"type\":\"bogus\",\"tokenColors\":[]}",
         "[1,2]",

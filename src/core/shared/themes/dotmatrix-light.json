@@ -54,13 +54,7 @@
     },
     "quote": "#A0B09F",
     "list_marker": "#73766F",
-    "rule": "#A0B09F",
-    "agent_1": "#4E6100",
-    "agent_2": "#005636",
-    "agent_3": "#024D73",
-    "agent_4": "#0E7176",
-    "agent_5": "#6F4FA1",
-    "agent_6": "#9C3E60"
+    "rule": "#A0B09F"
   },
   "syntax": {
     "keyword": {
