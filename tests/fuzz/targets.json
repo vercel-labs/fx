@@ -1687,6 +1687,12 @@
       "iterations": 120000
     },
     {
+      "name": "sensitive_auto_write_target",
+      "module": "fx",
+      "test": "sensitive auto write target matcher recognizes git and control paths without crashing on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
       "name": "project_settings_profile_only",
       "module": "fx",
       "test": "project settings never populate provider_order or provider_strict on fuzzed JSON",
@@ -1813,6 +1819,12 @@
       "iterations": 200000
     },
     {
+      "name": "std_cert_der_bounds",
+      "module": "fx",
+      "test": "std_cert_der_bounds: std Certificate parsers handle arbitrary bytes without crashing",
+      "iterations": 200000
+    },
+    {
       "name": "terminal_checkpoint_restore",
       "module": "fx",
       "test": "terminal checkpoint restore and replay stay bounded on fuzzed bytes",
@@ -1822,6 +1834,12 @@
       "name": "cli_acp_launch_modifiers",
       "module": "fx",
       "test": "cli_acp_launch_modifiers: hasOnlyUltrafastOverride never allows permission or other agent-run overrides on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
+      "name": "compactor_ledger_read",
+      "module": "fx",
+      "test": "compactor ledger read handles malformed earlier entries and fuzzed replies without panicking",
       "iterations": 200000
     }
   ]

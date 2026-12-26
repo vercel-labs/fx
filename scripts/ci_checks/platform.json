@@ -2900,6 +2900,19 @@
       },
       "why": "Fuzz target secret_pieces covering src/core/shared/text_utils.zig."
     },
+    "fuzz:sensitive_auto_write_target": {
+      "covers": [
+        "src/core/tooling/tool_admission.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/sensitive_auto_write_target/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "sensitive_auto_write_target"
+      },
+      "why": "Fuzz target sensitive_auto_write_target covering src/core/tooling/tool_admission.zig."
+    },
     "fuzz:session_address": {
       "covers": [
         "src/core/session/session_adapter.zig"
@@ -3263,6 +3276,19 @@
         "zig-test": "stable_tool_result_stamps"
       },
       "why": "Fuzz target stable_tool_result_stamps covering src/core/agent/runtime/execution_memory.zig."
+    },
+    "fuzz:std_cert_der_bounds": {
+      "covers": [
+        "src/core/shared/cert_der_check.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/std_cert_der_bounds/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "std_cert_der_bounds"
+      },
+      "why": "Fuzz target std_cert_der_bounds covering src/core/shared/cert_der_check.zig."
     },
     "fuzz:still_image_first_frame": {
       "covers": [
