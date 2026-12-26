@@ -112,10 +112,10 @@ pub const ResumeProjection = struct {
     ) !u32 {
         if (text.len == 0) return 0;
         const owned = try self.alloc.dupe(u8, text);
-        errdefer self.alloc.free(owned);
         return self.appendRawOwned(owned, class);
     }
 
+    /// Takes ownership of `owned` and frees it if appending fails.
     fn appendRawOwned(
         self: *ResumeProjection,
         owned: []u8,
@@ -954,4 +954,61 @@ test "a resumed reply's text that fails an allocation leaves the reply and the d
     try std.testing.expectError(error.OutOfMemory, projection.appendAssistantText(" two"));
     try std.testing.expectEqualStrings("one", segments.text.items);
     try std.testing.expectEqual(derived.clean, projection.runtime.notebook.derived.floor());
+}
+
+fn checkRawResumeProjectionAllocationFailures(alloc: Allocator) !void {
+    var source: TranscriptRuntime = .{};
+    source.layout.cols = 80;
+    defer source.deinit(std.testing.allocator);
+
+    var projection = try ResumeProjection.initEmpty(alloc, &source, 42, 1);
+    defer projection.deinit();
+    _ = try projection.appendRawClassified("", .unknown_raw);
+    _ = try projection.appendRawClassified("resumed raw line\n", .unknown_raw);
+    _ = try projection.appendToolStatus(.completed, "ran check");
+}
+
+test "resume projection releases appendRawClassified and appendToolStatus cleanly on allocation failure" {
+    try std.testing.checkAllAllocationFailures(
+        testing_allocator.no_resize,
+        checkRawResumeProjectionAllocationFailures,
+        .{},
+    );
+}
+
+test "resume projection appendRawClassified and appendToolStatus survive randomized allocation failures" {
+    var prng = std.Random.DefaultPrng.init(0x5eed_1602);
+    const rand = prng.random();
+    const classes = [_]transcript_runtime.RawEntryClass{ .unknown_raw, .welcome, .subagent_status, .diff_block };
+    const kinds = [_]types.ToolOutcomeKind{ .completed, .failed, .cancelled };
+    var source: TranscriptRuntime = .{};
+    source.layout.cols = 80;
+    defer source.deinit(std.testing.allocator);
+
+    for (0..64) |_| {
+        var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{});
+        var projection = try ResumeProjection.initEmpty(failing.allocator(), &source, 42, 1);
+        defer projection.deinit();
+        const steps = rand.uintLessThan(usize, 6) + 1;
+        for (0..steps) |step| {
+            var buf: [64]u8 = undefined;
+            const len = rand.uintLessThan(usize, buf.len);
+            @memset(buf[0..len], 'a' + @as(u8, @intCast(step % 26)));
+            // Fail either the duplicate/format allocation or the notebook append.
+            const offset = rand.uintLessThan(usize, 3);
+            failing.fail_index = failing.alloc_index + offset;
+            const before_len = projection.runtime.notebook.entries.items.len;
+            const result = if (rand.boolean())
+                projection.appendRawClassified(buf[0..len], classes[rand.uintLessThan(usize, classes.len)])
+            else
+                projection.appendToolStatus(kinds[rand.uintLessThan(usize, kinds.len)], buf[0..len]);
+            failing.fail_index = std.math.maxInt(usize);
+            if (result) |_| {
+                if (before_len > projection.runtime.notebook.entries.items.len) return error.TestUnexpectedResult;
+            } else |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                try std.testing.expectEqual(before_len, projection.runtime.notebook.entries.items.len);
+            }
+        }
+    }
 }
