@@ -68,6 +68,9 @@ const profile_files = [_][]const u8{ "profile.json", "prompt.md" };
 /// reopen restarts the monitors fx recorded there, so a file there could otherwise run a command (finding /284).
 const person_only_folder = "monitors";
 
+/// The program fx runs from the folder in `REX_BIN_DIR` with no permission check (`rex_rule/`, `rex_rename/`).
+const rex_name = "rex";
+
 /// What `target`, a canonical path from the file tools' resolver, is. A control file is named in three forms, and any
 /// one makes the change a change to a control file:
 ///
@@ -149,8 +152,21 @@ fn check(arena: std.mem.Allocator, workspace_root: []const u8, written: ?[]const
         .nothing => {},
         .unchecked => |place| unchecked = unchecked orelse place,
     };
+    if (try isRexProgram(arena, written, target)) return .{ .control = .person_only };
     if (unchecked) |place| return .{ .control = .unchecked, .unchecked = place };
     return .{ .control = if (settings) .settings else .none };
+}
+
+/// Whether the change is to the `rex` that fx runs, as the agent wrote its path or through its links. fx never runs a
+/// `rex` whose path does not resolve, so such a path protects nothing.
+fn isRexProgram(arena: std.mem.Allocator, written: ?[]const u8, target: []const u8) !bool {
+    const bin_dir = io_mod.absolutePath(io_mod.getenv("REX_BIN_DIR")) orelse return false;
+    const rex_path = try std.Io.Dir.path.join(arena, &.{ bin_dir, rex_name });
+    if (written) |path| if (name_fold.eql(rex_path, path)) return true;
+    return switch (try resolve(arena, rex_path)) {
+        .resolved => |path| name_fold.eql(path, target),
+        .nothing, .unchecked => false,
+    };
 }
 
 /// The file in fx's folder that holds the person's own rules for every session (`global-rules`).
@@ -955,6 +971,28 @@ test "monitor records and logs are control files by their place and through a sy
             return err;
         };
     }
+}
+
+test "the rex that fx runs is a control file by its place and through a linked version folder" {
+    const alloc = std.testing.allocator;
+    var fx: SymlinkFixture = undefined;
+    try fx.init(alloc);
+    defer fx.deinit(alloc);
+    const io = io_mod.getIo();
+    try fx.tmp.dir.createDirPath(io, "home/Library/rex/1.0.1");
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = "home/Library/rex/1.0.1/rex", .data = "#!/bin/sh\n" });
+    try fx.link(alloc, "home/Library/rex/1.0.1", "home/Library/rex/current", true);
+    const root = try io_mod.dirRealpathAlloc(alloc, fx.tmp.dir, ".");
+    defer alloc.free(root);
+    const bin_dir = try std.Io.Dir.path.join(alloc, &.{ root, "home/Library/rex/current" });
+    defer alloc.free(bin_dir);
+
+    try std.testing.expectEqual(Control.none, try fx.classifyAt(alloc, "home/Library/rex/1.0.1/rex"));
+    try fx.env.put("REX_BIN_DIR", bin_dir);
+    try std.testing.expectEqual(Control.person_only, try fx.classifyAt(alloc, "home/Library/rex/1.0.1/rex"));
+    try std.testing.expectEqual(Control.person_only, try fx.classifyAt(alloc, "home/Library/rex/1.0.1/REX"));
+    try std.testing.expectEqual(Control.none, try fx.classifyAt(alloc, "home/Library/rex/1.0.1/notes.md"));
+    try std.testing.expectEqual(Control.none, try fx.classifyAt(alloc, "home/code/rex"));
 }
 
 test "a file in the same dotfiles folder that no control file points to is not a control file" {
