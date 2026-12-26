@@ -1,4 +1,5 @@
 const std = @import("std");
+const build_options = @import("build_options");
 const cold_blob = @import("../shared/cold_blob.zig");
 const collections = @import("../shared/collections.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -77,8 +78,8 @@ fn shellsFileContains(contents: []const u8, candidate: []const u8) bool {
 /// database (`getpwuid_r`), or an exact entry in `/etc/shells`. Fails closed on
 /// platforms without `/etc/shells` and on any non-OOM I/O error.
 pub fn isKnownSystemShell(alloc: Allocator, path: []const u8) Allocator.Error!bool {
+    if (comptime !build_options.builtin_tools or builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return false;
     if (isFixedSystemShell(path)) return true;
-    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return false;
     if (path.len == 0 or std.mem.findScalar(u8, path, 0) != null) return false;
     if (!std.Io.Dir.path.isAbsolute(path) or shellKind(path) == null) return false;
     var login_buf: [4096]u8 = undefined;
