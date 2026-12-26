@@ -2844,8 +2844,7 @@ pub fn Runtime(comptime App: type) type {
                         question.refused = true;
                         return;
                     };
-                    const launch_args: []const []const u8 = if (comptime @hasField(App, "launch_args")) app.launch_args else &.{};
-                    relaunch.args = session_persistence.FolderRelaunch.restartArgs(app.alloc, launch_args, chosenPermissionMode(app, agent)) catch |err| {
+                    relaunch.args = restartArgs(app, agent, app.alloc) catch |err| {
                         debug_trace.logf("session", "event=picker_folder_restart_failed err={s}", .{@errorName(err)});
                         question.refused = true;
                         return;
@@ -2869,13 +2868,78 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// The mode the person chose for `agent` in this run, which the
-        /// folder restart keeps; null when only startup or a profile set it.
+        fn restartArgs(app: *App, agent: *AppAgent, alloc: Allocator) Allocator.Error![][]u8 {
+            const launch_args: []const []const u8 = if (comptime @hasField(App, "launch_args")) app.launch_args else &.{};
+            return session_persistence.FolderRelaunch.restartArgs(alloc, launch_args, chosenPermissionMode(app, agent));
+        }
+
+        pub const UpgradeRestartArgsError = Allocator.Error || error{InstancePermissionModeConflict};
+
+        /// Copies the resumed instance's restart flags, or returns `InstancePermissionModeConflict`
+        /// if the resulting permission override is looser than any open instance or the explicit
+        /// launch profile differs from the resumed instance's profile (RULES S1, RULES S7).
+        /// Caller frees with `cli_surface.freeArgs`.
+        pub fn upgradeRestartArgs(app: *App, alloc: Allocator) UpgradeRestartArgsError![][]u8 {
+            const target = upgradeResumeTarget(app);
+            if (hasLaunchProfileMismatch(app, target)) return error.InstancePermissionModeConflict;
+            const chosen_mode = chosenPermissionMode(app, target);
+            const override_mode: ?types.PermissionMode = chosen_mode orelse
+                if (comptime @hasField(App, "launch_permission_override")) app.launch_permission_override else null;
+            if (override_mode) |mode| if (hasStricterOpenInstance(app, mode)) return error.InstancePermissionModeConflict;
+            return restartArgs(app, target, alloc);
+        }
+
+        fn hasLaunchProfileMismatch(app: *const App, target: *const AppAgent) bool {
+            if (comptime !@hasField(App, "instances") or !@hasField(@FieldType(App, "instances"), "seed") or
+                !agents.hasAgentField(App, "profile")) return false;
+            const launch_profile = app.instances.seed.profile_name orelse return false;
+            const owner = if (comptime agents.hasAgentField(App, "role") and agents.hasAgentField(App, "root_instance"))
+                (if (target.role == .subagent) target.root_instance orelse &app.main_agent else target)
+            else
+                target;
+            return !std.mem.eql(u8, owner.profile.profile.name, launch_profile);
+        }
+
         fn chosenPermissionMode(app: *App, agent: *AppAgent) ?types.PermissionMode {
             if (comptime !agents.hasAgentField(App, "permission_mode_chosen")) return null;
             const Permission = app_permission_runtime.Runtime(App);
             if (!Permission.chosenMode(app, agent)) return null;
-            return Permission.modeOf(app, agent);
+            return Permission.viewOf(app, agent).mode;
+        }
+
+        fn upgradeResumeTarget(app: *App) *AppAgent {
+            if (comptime @hasField(App, "child_agents")) {
+                const app_agents = @import("app_agents_runtime.zig");
+                if (comptime std.meta.Elem(@TypeOf(app.child_agents.items)) == *app_agents.ChildAgent) {
+                    const Agents = app_agents.Runtime(App);
+                    Agents.liftResumeIntent(app);
+                    if (Agents.resumeIntentHolder(app)) |holder| return holder;
+                }
+            }
+            return if (comptime @hasField(App, "screen_owner") or @hasDecl(App, "agent")) agents.screenAgentOf(app) else &app.main_agent;
+        }
+
+        fn hasStricterOpenInstance(app: *App, override_mode: types.PermissionMode) bool {
+            if (comptime !agents.hasAgentField(App, "permission_mode")) return false;
+            const Permission = app_permission_runtime.Runtime(App);
+            const limit = modeRank(override_mode);
+            if (comptime @hasField(App, "child_agents")) {
+                if (@import("app_agents_runtime.zig").Runtime(App).firstOpen(app) and
+                    modeRank(Permission.viewOf(app, &app.main_agent).mode) < limit) return true;
+                for (app.child_agents.items) |child| {
+                    if (child.agent.role == .instance and modeRank(Permission.viewOf(app, &child.agent).mode) < limit) return true;
+                }
+                return false;
+            }
+            return modeRank(Permission.viewOf(app, &app.main_agent).mode) < limit;
+        }
+
+        fn modeRank(mode: types.PermissionMode) u8 {
+            return switch (mode) {
+                .ask => 0,
+                .auto => 1,
+                .yolo => 2,
+            };
         }
 
         fn folderRestartStopsWork(app: *App) bool {
