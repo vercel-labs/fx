@@ -5451,6 +5451,7 @@ fn permissionRulesForSnapshot(alloc: Allocator, active_rules: anytype) !types.Pe
                 .ask => .ask,
                 .deny => .deny,
             },
+            .inherited = rule.inherited,
         };
     }
     return .{ .rules = rules };

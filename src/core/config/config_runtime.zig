@@ -1744,7 +1744,7 @@ fn mergeDetailedSettingsLayer(
                 .local => {
                     state.permission_sources.local.deinit(alloc);
                     state.permission_sources.local = try types.dupePermissionRuleSet(alloc, incoming.permission_rules);
-                    state.permission_sources.user_shadowed_by_local = true;
+                    state.permission_sources.user_shadowed_by_local = hasAllowRule(state.permission_sources.user.rules);
                 },
             }
         }
@@ -3305,12 +3305,48 @@ fn mergeSettings(target: *Settings, incoming: *Settings, alloc: Allocator) !void
     }
 
     if (incoming.has_permission_rules) {
-        target.permission_rules.deinit(alloc);
-        target.permission_rules = incoming.permission_rules;
-        incoming.permission_rules = .{};
+        try mergePermissionRules(&target.permission_rules, &incoming.permission_rules, alloc);
         target.has_permission_rules = true;
         incoming.has_permission_rules = false;
     }
+}
+
+fn hasAllowRule(rules: []const types.PermissionRule) bool {
+    for (rules) |rule| if (rule.action == .allow) return true;
+    return false;
+}
+
+/// Replaces `target`'s allow rules with `incoming`, while keeping `target`'s
+/// `deny` and `ask` rules in the trailing inherited segment.
+fn mergePermissionRules(target: *types.PermissionRuleSet, incoming: *types.PermissionRuleSet, alloc: Allocator) Allocator.Error!void {
+    std.debug.assert(target.inheritedStart() == target.rules.len);
+    std.debug.assert(incoming.inheritedStart() == incoming.rules.len);
+    var kept: usize = 0;
+    for (target.rules) |rule| if (rule.action != .allow) {
+        kept += 1;
+    };
+    if (kept == 0) {
+        target.deinit(alloc);
+        target.* = incoming.*;
+        incoming.* = .{};
+        return;
+    }
+    const merged = try alloc.alloc(types.PermissionRule, incoming.rules.len + kept);
+    @memcpy(merged[0..incoming.rules.len], incoming.rules);
+    var dst = incoming.rules.len;
+    for (target.rules) |rule| {
+        if (rule.action != .allow) {
+            merged[dst] = .{ .permission = rule.permission, .pattern = rule.pattern, .action = rule.action, .inherited = true };
+            dst += 1;
+        } else {
+            alloc.free(rule.permission);
+            alloc.free(rule.pattern);
+        }
+    }
+    alloc.free(target.rules);
+    if (incoming.rules.len > 0) alloc.free(incoming.rules);
+    target.* = .{ .rules = merged };
+    incoming.* = .{};
 }
 
 fn parsePermissionConfig(alloc: Allocator, value: std.json.Value) !types.PermissionRuleSet {
@@ -5201,9 +5237,7 @@ test "removePermissionRule removes empty category" {
     defer parsed.deinit();
 
     const workspace_obj = try workspaceOverrideObject(&parsed.value, workspace_root);
-    const permission = workspace_obj.getPtr("permission") orelse return error.TestExpectedEqual;
-    if (permission.* != .object) return error.TestExpectedEqual;
-    try std.testing.expect(permission.object.get("bash") == null);
+    try std.testing.expect(workspace_obj.getPtr("permission") == null);
 }
 
 test "user effort preference preserves unrelated workspace override keys" {
@@ -7817,4 +7851,181 @@ test "project settings never populate provider_order or provider_strict on fuzze
 
 test "every saved input of the project_settings_profile_only fuzz target fits its buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").project_settings_profile_only, project_settings_profile_only_buffer_bytes);
+}
+
+test "workspace permission rules retain global deny and ask rules" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+
+    // Mixed global rules (deny, ask, allow) + workspace allow rule.
+    {
+        const raw = try alloc.print(
+            "{{\"permission\":{{\"bash\":{{\"rm *\":\"deny\",\"curl *\":\"ask\",\"user *\":\"allow\"}}}},\"workspaces\":{{\"{s}\":{{\"permission\":{{\"bash\":{{\"git *\":\"allow\"}}}}}}}}}}\n",
+            .{workspace_root},
+        );
+        defer alloc.free(raw);
+        try writeFixtureFile(tmp.dir, "home/.fx/settings.json", raw);
+
+        var merged = try loadMergedSettingsFor(alloc, home_root, workspace_root, .resolve);
+        defer merged.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 3), merged.permission_rules.rules.len);
+        try std.testing.expectEqual(@as(usize, 1), merged.permission_rules.inheritedStart());
+        try expectPermissionRule(merged.permission_rules.rules[0], "bash", "git *", .allow);
+        try std.testing.expect(!merged.permission_rules.rules[0].inherited);
+        try expectPermissionRule(merged.permission_rules.rules[1], "bash", "rm *", .deny);
+        try std.testing.expect(merged.permission_rules.rules[1].inherited);
+        try expectPermissionRule(merged.permission_rules.rules[2], "bash", "curl *", .ask);
+        try std.testing.expect(merged.permission_rules.rules[2].inherited);
+
+        var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+        defer detailed.deinit(alloc);
+        try std.testing.expect(detailed.permission_sources.user_shadowed_by_local);
+        try std.testing.expectEqual(@as(usize, 3), detailed.settings.permission_rules.rules.len);
+
+        var parsed = try parseProfilePermissions(alloc, raw, workspace_root, .resolve, null);
+        defer parsed.deinit(alloc);
+        try std.testing.expect(parsed.ok.effective.eql(detailed.settings.permission_rules));
+    }
+
+    // Global deny/ask only (no allow) is not reported as shadowed.
+    {
+        const raw = try alloc.print(
+            "{{\"permission\":{{\"bash\":{{\"rm *\":\"deny\"}},\"edit\":\"ask\"}},\"workspaces\":{{\"{s}\":{{\"permission\":{{}}}}}}}}\n",
+            .{workspace_root},
+        );
+        defer alloc.free(raw);
+        try writeFixtureFile(tmp.dir, "home/.fx/settings.json", raw);
+
+        var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+        defer detailed.deinit(alloc);
+        try std.testing.expect(!detailed.permission_sources.user_shadowed_by_local);
+        try std.testing.expectEqual(@as(usize, 2), detailed.settings.permission_rules.rules.len);
+        try expectPermissionRule(detailed.settings.permission_rules.rules[0], "bash", "rm *", .deny);
+        try expectPermissionRule(detailed.settings.permission_rules.rules[1], "edit", "*", .ask);
+    }
+}
+
+test "fixed-seed permission merge preserves global deny and ask rules across random layers" {
+    const alloc = std.testing.allocator;
+    const tools = [_][]const u8{ "bash", "edit", "read", "*" };
+    const patterns = [_][]const u8{ "a*", "b*", "*", "a/sub" };
+    const actions = [_]types.PermissionAction{ .allow, .ask, .deny };
+    var prng: std.Random.DefaultPrng = .init(0x7A14_0701);
+    const rng = prng.random();
+
+    for (0..1_000) |_| {
+        var global_rules: std.ArrayList(types.PermissionRule) = .empty;
+        errdefer {
+            for (global_rules.items) |r| {
+                alloc.free(r.permission);
+                alloc.free(r.pattern);
+            }
+            global_rules.deinit(alloc);
+        }
+        var local_rules: std.ArrayList(types.PermissionRule) = .empty;
+        errdefer {
+            for (local_rules.items) |r| {
+                alloc.free(r.permission);
+                alloc.free(r.pattern);
+            }
+            local_rules.deinit(alloc);
+        }
+        var expected_non_allow: usize = 0;
+        const g_len = rng.uintLessThan(usize, 6);
+        for (0..g_len) |_| {
+            const act = actions[rng.uintLessThan(usize, actions.len)];
+            if (act != .allow) expected_non_allow += 1;
+            const perm = try alloc.dupe(u8, tools[rng.uintLessThan(usize, tools.len)]);
+            errdefer alloc.free(perm);
+            const pat = try alloc.dupe(u8, patterns[rng.uintLessThan(usize, patterns.len)]);
+            errdefer alloc.free(pat);
+            try global_rules.append(alloc, .{ .permission = perm, .pattern = pat, .action = act });
+        }
+        const w_len = rng.uintLessThan(usize, 6);
+        var expected_allows: usize = 0;
+        for (0..w_len) |_| {
+            const act = actions[rng.uintLessThan(usize, actions.len)];
+            if (act == .allow) expected_allows += 1;
+            const perm = try alloc.dupe(u8, tools[rng.uintLessThan(usize, tools.len)]);
+            errdefer alloc.free(perm);
+            const pat = try alloc.dupe(u8, patterns[rng.uintLessThan(usize, patterns.len)]);
+            errdefer alloc.free(pat);
+            try local_rules.append(alloc, .{ .permission = perm, .pattern = pat, .action = act });
+        }
+        var target: Settings = .{ .has_permission_rules = true, .permission_rules = .{ .rules = try global_rules.toOwnedSlice(alloc) } };
+        defer target.deinit(alloc);
+        var snapshot = try types.dupePermissionRuleSet(alloc, target.permission_rules);
+        defer snapshot.deinit(alloc);
+        var incoming: Settings = .{ .has_permission_rules = true, .permission_rules = .{ .rules = try local_rules.toOwnedSlice(alloc) } };
+        defer incoming.deinit(alloc);
+
+        try mergeSettings(&target, &incoming, alloc);
+        try std.testing.expectEqual(w_len + expected_non_allow, target.permission_rules.rules.len);
+        try std.testing.expectEqual(w_len, target.permission_rules.inheritedStart());
+        for (target.permission_rules.rules, 0..) |r, idx| {
+            try std.testing.expectEqual(idx >= w_len, r.inherited);
+        }
+        var seen_allows: usize = 0;
+        for (target.permission_rules.rules) |r| {
+            if (r.action == .allow) seen_allows += 1;
+        }
+        try std.testing.expectEqual(expected_allows, seen_allows);
+        var tail_idx = w_len;
+        for (snapshot.rules) |r| {
+            if (r.action == .allow) continue;
+            try expectPermissionRule(target.permission_rules.rules[tail_idx], r.permission, r.pattern, r.action);
+            tail_idx += 1;
+        }
+    }
+}
+
+const permission_merge_rules_buffer_bytes = max_settings_bytes + 1;
+
+fn fuzzPermissionMergeRules(_: void, smith: *std.testing.Smith) !void {
+    const alloc = std.testing.allocator;
+    const buf = try alloc.alloc(u8, permission_merge_rules_buffer_bytes);
+    defer alloc.free(buf);
+    const input = buf[0..smith.slice(buf)];
+    var loaded = try parseProfilePermissions(alloc, input, "/workspace", .resolve, null);
+    defer loaded.deinit(alloc);
+    if (loaded != .ok) return;
+    const snap = loaded.ok;
+    const split = snap.effective.inheritedStart();
+    for (snap.effective.rules, 0..) |eff, idx| {
+        try std.testing.expectEqual(idx >= split, eff.inherited);
+        if (eff.inherited) try std.testing.expect(eff.action != .allow);
+    }
+    for (snap.sources.user.rules) |rule| {
+        if (rule.action == .allow) continue;
+        var found = false;
+        for (snap.effective.rules) |eff| {
+            if (eff.action == rule.action and std.mem.eql(u8, eff.permission, rule.permission) and std.mem.eql(u8, eff.pattern, rule.pattern)) {
+                found = true;
+                break;
+            }
+        }
+        try std.testing.expect(found);
+    }
+}
+
+test "permission_merge_rules keeps global deny and ask rules across fuzzed settings" {
+    try std.testing.fuzz({}, fuzzPermissionMergeRules, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "{}",
+            "{\"permission\":{\"bash\":{\"rm *\":\"deny\"}},\"workspaces\":{\"/workspace\":{\"permission\":{\"bash\":{\"git *\":\"allow\"}}}}}",
+            "{\"permission\":{\"edit\":\"ask\"},\"workspaces\":{\"/workspace\":{\"permission\":{}}}}",
+            "{\"permission\":{\"*\":\"deny\",\"read\":\"allow\"},\"workspaces\":{\"/workspace\":{\"permission\":{\"*\":\"allow\"}}}}",
+        }) ++ @import("fuzz_corpus").permission_merge_rules.*),
+    });
+}
+
+test "every saved input of the permission_merge_rules fuzz target fits its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").permission_merge_rules, permission_merge_rules_buffer_bytes);
 }

@@ -1817,6 +1817,12 @@
       "module": "fx",
       "test": "cli_acp_launch_modifiers: hasOnlyUltrafastOverride never allows permission or other agent-run overrides on fuzzed bytes",
       "iterations": 200000
+    },
+    {
+      "name": "permission_merge_rules",
+      "module": "fx",
+      "test": "permission_merge_rules keeps global deny and ask rules across fuzzed settings",
+      "iterations": 100000
     }
   ]
 }

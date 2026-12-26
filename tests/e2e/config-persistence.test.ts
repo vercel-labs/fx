@@ -616,7 +616,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         await session.waitForText("(scope=workspace)", TIMEOUT);
         await session.sendText("/allowlist view global");
         const shadowed = await session.waitForText(
-          "global rules are shadowed by workspace settings",
+          "global allow rules are shadowed by workspace settings",
           TIMEOUT,
         );
         expect(shadowed).toContain("user *");
@@ -638,7 +638,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         const afterB = JSON.parse(
           readFileSync(join(home, ".fx", "settings.json"), "utf8"),
         );
-        expect(afterB.permission).toEqual({});
+        expect(afterB.permission).toBeUndefined();
         expect(afterB.workspaces[workspaceARoot].permission.bash["local-a *"]).toBe(
           "allow",
         );
@@ -3129,7 +3129,7 @@ describe.skipIf(!tmuxAvailable())("allowlist view settings", () => {
   ] as const;
   const DRIFT_LINE =
     "this session still uses its active rules; restart fx to apply the saved rules";
-  const SHADOW_LINE = "global rules are shadowed by workspace settings";
+  const SHADOW_LINE = "global allow rules are shadowed by workspace settings";
   const USAGE_LINE =
     "usage: /allowlist [view [effective|workspace|global]|[workspace|global] add|remove|reset ...]";
   const POLICY_DENIED = "Tool access was denied by configured policy";
@@ -5387,6 +5387,175 @@ describe("startup settings guard", () => {
           ).toEqual([]);
         }
       }
+    } finally { fx.cleanup(); }
+  }, 120_000);
+
+  serialTest("keeps global deny and ask rules active with workspace rules and allowlist edits", async () => {
+    const fx = makeCase();
+    try {
+      const tracePath = join(fx.home, "trace-perm-global.log");
+      const env = { FX_HOME: fx.profile, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "config,permission" };
+      const globalPerm = {
+        bash: { "touch *denied-marker*": "deny", "touch *asked-marker*": "ask" },
+      };
+
+      // Workspace allow, empty workspace block, and broader workspace allow all keep global deny and ask.
+      for (const [label, wsPerm] of [
+        ["workspace-allow", { bash: { "echo ok": "allow" } }],
+        ["workspace-empty", {}],
+        ["workspace-broad-allow", { bash: { "touch *": "allow" } }],
+      ] as const) {
+        fx.writeSettings({
+          permission_mode: "auto",
+          permission: globalPerm,
+          workspaces: { [fx.workspace]: { permission: wsPerm } },
+        });
+        const perms = await cli(["permissions", "--json"], fx, env);
+        expect(perms.code, `${label} trace=${tracePath}\n${perms.stderr}`).toBe(0);
+        const rules = (JSON.parse(perms.stdout) as { rules: PermRule[] }).rules;
+        expect(hasRule(rules, "bash", "touch *denied-marker*", "deny"), `${label} trace=${tracePath}`).toBe(true);
+        expect(hasRule(rules, "bash", "touch *asked-marker*", "ask"), `${label} trace=${tracePath}`).toBe(true);
+
+        const deniedFile = join(fx.workspace, `denied-marker-${label}.txt`);
+        const askedFile = join(fx.workspace, `asked-marker-${label}.txt`);
+        rmSync(deniedFile, { force: true });
+        rmSync(askedFile, { force: true });
+        const deniedReqBefore = fx.gateway.requests.length;
+        fx.queue.length = 0;
+        fx.queue.push(
+          () => fakeShellRun(`d-${label}`, `touch denied-marker-${label}.txt`),
+          () => fakeGatewayFinalText("DONE"),
+        );
+        const deniedAsk = await cli(["ask", "--json", "--no-save", "--auto", "run denied"], fx, env);
+        expect(deniedAsk.code, `${label} denied trace=${tracePath}\n${deniedAsk.stderr}`).toBe(0);
+        expect(existsSync(deniedFile), `${label} denied trace=${tracePath}`).toBe(false);
+        expect(JSON.stringify(fx.gateway.requests.slice(deniedReqBefore)), `${label} denied trace=${tracePath}`).toContain(POLICY_DENIED);
+
+        fx.queue.length = 0;
+        fx.queue.push(
+          () => fakeShellRun(`a-${label}`, `touch asked-marker-${label}.txt`),
+          () => fakeGatewayFinalText("DONE"),
+        );
+        const askedAsk = await cli(["ask", "--json", "--no-save", "--auto", "run asked"], fx, env);
+        expect(askedAsk.code, `${label} asked trace=${tracePath}\n${askedAsk.stderr}`).toBe(1);
+        expect(askedAsk.stderr, `${label} asked trace=${tracePath}`).toContain("a permission rule asks before this action");
+        expect(existsSync(askedFile), `${label} asked trace=${tracePath}`).toBe(false);
+      }
+    } finally { fx.cleanup(); }
+  }, 120_000);
+
+  serialTest.skipIf(!tmuxAvailable())("allowlist slash commands keep global deny and ask rules and drop empty permission blocks", async () => {
+    const fx = makeCase();
+    try {
+      const tracePath = join(fx.home, "trace-perm-allowlist-tui.log");
+      const globalPerm = {
+        bash: { "touch *denied-marker*": "deny", "touch *asked-marker*": "ask" },
+      };
+      fx.writeSettings({ permission_mode: "auto", permission: globalPerm });
+      activeSession = await TmuxSession.create({
+        cwd: fx.workspace,
+        env: {
+          HOME: fx.home,
+          FX_HOME: fx.profile,
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_TEST_SKIP_ONBOARDING: "1",
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "config,permission",
+          AI_GATEWAY_API_KEY: "perm-global-test-key",
+          FX_GATEWAY_BASE_URL: fx.gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: fx.gateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: fx.gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+        },
+        stderrPath: fx.stderrPath,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText('/allowlist add command "echo ok"');
+      await activeSession.waitForText("(scope=workspace)", TIMEOUT);
+      await activeSession.sendText("/allowlist view global");
+      const globalView = await activeSession.waitForText("global persistent allow rules: (none)", TIMEOUT);
+      expect(globalView, `trace=${tracePath}`).not.toContain("shadowed");
+
+      await activeSession.sendText('/allowlist global remove command "touch *denied-marker*"');
+      await activeSession.waitForText('no matching rule for command: "touch *denied-marker*"', TIMEOUT);
+      await activeSession.sendText('/allowlist global remove command "touch *asked-marker*"');
+      await activeSession.waitForText('no matching rule for command: "touch *asked-marker*"', TIMEOUT);
+      await activeSession.sendText('/allowlist global add command "touch *denied-marker*"');
+      await activeSession.waitForText("deny or ask", TIMEOUT);
+      await activeSession.sendText('/allowlist remove command "echo ok"');
+      await activeSession.waitForText("removed command", TIMEOUT);
+      await closeTui();
+
+      const saved = JSON.parse(readFileSync(fx.settingsPath, "utf8"));
+      expect(saved.permission.bash["touch *denied-marker*"], `trace=${tracePath}`).toBe("deny");
+      expect(saved.permission.bash["touch *asked-marker*"], `trace=${tracePath}`).toBe("ask");
+      expect(saved.workspaces?.[fx.workspace]?.permission, `trace=${tracePath}`).toBeUndefined();
+    } finally { fx.cleanup(); }
+  }, 120_000);
+
+  serialTest("never executes a globally denied or asked command across seeded workspace permission cases", async () => {
+    const fx = makeCase();
+    try {
+      const SEED = 0x56140701;
+      const rng = mulberry32(SEED);
+      const tracePath = join(fx.home, "trace-perm-fuzz.log");
+      const env = { FX_HOME: fx.profile, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "config,permission" };
+      const wsOptions: readonly Record<string, unknown>[] = [
+        {},
+        { bash: { "echo ok": "allow" } },
+        { bash: { "touch *": "allow" } },
+        { "*": "allow" },
+        { bash: { "touch *seeded*": "allow" } },
+        { bash: { "touch *seeded*": "ask" } },
+        { bash: { "touch *seeded*": "deny" } },
+      ];
+      for (let i = 0; i < 16; i += 1) {
+        const wsPerm = wsOptions[Math.floor(rng() * wsOptions.length)]!;
+        const isAsk = rng() < 0.5;
+        const globalPerm = isAsk
+          ? { bash: { "touch *seeded*": "ask" } }
+          : { bash: { "touch *seeded*": "deny" } };
+        const marker = join(fx.workspace, `seeded-${i}.txt`);
+        rmSync(marker, { force: true });
+        fx.writeSettings({
+          permission_mode: "auto",
+          permission: globalPerm,
+          workspaces: { [fx.workspace]: { permission: wsPerm } },
+        });
+        const reqBefore = fx.gateway.requests.length;
+        fx.queue.length = 0;
+        fx.queue.push(
+          () => fakeShellRun(`sg-${i}`, `touch seeded-${i}.txt`),
+          () => fakeGatewayFinalText(`SG_${i}`),
+        );
+        const run = await cli(["ask", "--json", "--no-save", "--auto", `run seeded ${i}`], fx, env);
+        const wsDenies = (wsPerm.bash as Record<string, string> | undefined)?.["touch *seeded*"] === "deny";
+        const expectDeny = !isAsk || wsDenies;
+        expect(run.code, `seed=${SEED} iter=${i} isAsk=${isAsk} wsDenies=${wsDenies} trace=${tracePath}\n${run.stderr}`).toBe(expectDeny ? 0 : 1);
+        expect(existsSync(marker), `seed=${SEED} iter=${i} isAsk=${isAsk} trace=${tracePath}`).toBe(false);
+        if (expectDeny) {
+          expect(JSON.stringify(fx.gateway.requests.slice(reqBefore)), `seed=${SEED} iter=${i} trace=${tracePath}`).toContain(POLICY_DENIED);
+        } else {
+          expect(run.stderr, `seed=${SEED} iter=${i} trace=${tracePath}`).toContain("a permission rule asks before this action");
+        }
+      }
+      // Working control: workspace allow runs when no global deny or ask matches.
+      const okMarker = join(fx.workspace, "seeded-ok.txt");
+      rmSync(okMarker, { force: true });
+      fx.writeSettings({
+        permission_mode: "auto",
+        permission: { bash: { "touch *other*": "deny" } },
+        workspaces: { [fx.workspace]: { permission: { bash: { "touch seeded-ok.txt": "allow" } } } },
+      });
+      fx.queue.length = 0;
+      fx.queue.push(
+        () => fakeShellRun("sg-ok", "touch seeded-ok.txt"),
+        () => fakeGatewayFinalText("SG_OK"),
+      );
+      await cli(["ask", "--json", "--no-save", "--auto", "run control"], fx, env);
+      expect(existsSync(okMarker), `control trace=${tracePath}`).toBe(true);
     } finally { fx.cleanup(); }
   }, 120_000);
 });
