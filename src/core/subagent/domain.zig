@@ -145,48 +145,42 @@ pub fn captureAdmission(
     session_permission_state.validate(input.permission_state) catch
         return error.InvalidAdmissionItem;
 
-    const parent_id = try alloc.dupe(u8, input.parent_id);
-    errdefer alloc.free(parent_id);
-    const source_id = try alloc.dupe(u8, input.source_id);
-    errdefer alloc.free(source_id);
-    const model = try alloc.dupe(u8, input.model);
-    errdefer alloc.free(model);
-    const tool_names = try cloneStrings(alloc, input.tool_names);
-    errdefer freeStrings(alloc, tool_names);
-    var rules = try types.dupePermissionRuleSet(alloc, input.rules);
-    errdefer rules.deinit(alloc);
-    const grants = try types.dupePermissionGrantSlice(alloc, input.grants);
-    errdefer types.freePermissionGrantSlice(alloc, grants);
-    const permission_state = session_permission_state.dupe(
+    var out: AdmissionSnapshot = .{
+        .parent_id = &.{},
+        .source_id = &.{},
+        .model = &.{},
+        .provider = input.provider,
+        .effort = input.effort,
+        .fast_mode = input.fast_mode,
+        .ultrafast_mode = input.ultrafast_mode,
+        .permission_mode = input.permission_mode,
+        .tool_names = &.{},
+        .rules = .{},
+        .grants = &.{},
+        .permission_state = .{},
+        .integration_names = &.{},
+        .mcp_view = null,
+    };
+    errdefer out.deinit(alloc);
+    out.parent_id = try alloc.dupe(u8, input.parent_id);
+    out.source_id = try alloc.dupe(u8, input.source_id);
+    out.model = try alloc.dupe(u8, input.model);
+    out.tool_names = try cloneStrings(alloc, input.tool_names);
+    out.rules = try types.dupePermissionRuleSet(alloc, input.rules);
+    out.grants = try types.dupePermissionGrantSlice(alloc, input.grants);
+    out.permission_state = session_permission_state.dupe(
         alloc,
         input.permission_state,
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidAdmissionItem,
     };
-    errdefer {
-        var value = permission_state;
-        value.deinit(alloc);
+    if (input.mcp_view) |view| {
+        const cloned = try view.clone(alloc);
+        out.mcp_view = cloned;
     }
-    var mcp_view = if (input.mcp_view) |view| try view.clone(alloc) else null;
-    errdefer if (mcp_view) |*view| view.deinit(alloc);
-    const integration_names = try cloneStrings(alloc, input.integration_names);
-    return .{
-        .parent_id = parent_id,
-        .source_id = source_id,
-        .model = model,
-        .provider = input.provider,
-        .effort = input.effort,
-        .fast_mode = input.fast_mode,
-        .ultrafast_mode = input.ultrafast_mode,
-        .permission_mode = input.permission_mode,
-        .tool_names = tool_names,
-        .rules = rules,
-        .grants = grants,
-        .permission_state = permission_state,
-        .integration_names = integration_names,
-        .mcp_view = mcp_view,
-    };
+    out.integration_names = try cloneStrings(alloc, input.integration_names);
+    return out;
 }
 
 pub const ValidationError = error{
