@@ -2135,6 +2135,9 @@ pub const PersistedSteering = struct {
     /// In-memory only: links to `input_accepted` so `Session.writePieces`
     /// appends `input_delivered` in the same batch; never written into item JSON.
     input_id: ?u64 = null,
+    /// In-memory only: true when the steering message carried peer taint;
+    /// persisted taint travels inside the framed text, never as a log field.
+    peer_tainted: bool = false,
 };
 
 /// An instruction file a context note delivered: its absolute path and a
@@ -5058,6 +5061,7 @@ fn dupePersistedSteering(
             .assistant_prefix = assistant_prefix,
             .after_tool_step_count = item.after_tool_step_count,
             .input_id = item.input_id,
+            .peer_tainted = item.peer_tainted,
         };
         copied += 1;
     }

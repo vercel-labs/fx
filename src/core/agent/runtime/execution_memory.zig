@@ -612,6 +612,7 @@ pub fn buildExecutionMemory(alloc: Allocator, within_turn_suffix: []const ChatMe
             .assistant_prefix = prefix_copy,
             .after_tool_step_count = tool_step_count,
             .input_id = message.input_id,
+            .peer_tainted = message.peer_tainted or message.author == .peer or (message.author != .user and agent_frame.isPeerTaintedFrameNoAlloc(copy)),
         }) catch |err| {
             alloc.free(copy);
             if (prefix_copy) |prefix| alloc.free(prefix);
@@ -3657,6 +3658,25 @@ test "eb03: buildExecutionMemory carries ChatMessage.input_id to PersistedSteeri
     try std.testing.expectEqual(@as(usize, 2), interrupted.steering.len);
     try std.testing.expectEqual(@as(?u64, 55), interrupted.steering[0].input_id);
     try std.testing.expectEqual(@as(?u64, null), interrupted.steering[1].input_id);
+}
+
+test "buildExecutionMemory preserves peer_tainted for child and peer steering without tainting user quotes" {
+    const alloc = std.testing.allocator;
+    const tainted_report = agent_frame.report_header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"work_id\":\"w1\",\"outcome\":\"completed\",\"output\":\"ok\",\"peer_tainted\":true}\n";
+    const clean_report = agent_frame.report_header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"work_id\":\"w2\",\"outcome\":\"completed\",\"output\":\"ok\"}\n";
+    const messages = [_]ChatMessage{
+        .{ .role = .user, .author = .child, .content = tainted_report, .restored_steering = true },
+        .{ .role = .user, .author = .child, .content = clean_report, .restored_steering = true, .peer_tainted = true },
+        .{ .role = .user, .author = .child, .content = clean_report, .restored_steering = true },
+        .{ .role = .user, .author = .user, .content = tainted_report, .restored_steering = true },
+    };
+    const execution = try buildExecutionMemory(alloc, &messages);
+    defer types.freeExecutionMemory(alloc, execution);
+    try std.testing.expectEqual(@as(usize, 4), execution.steering.len);
+    try std.testing.expect(execution.steering[0].peer_tainted);
+    try std.testing.expect(execution.steering[1].peer_tainted);
+    try std.testing.expect(!execution.steering[2].peer_tainted);
+    try std.testing.expect(!execution.steering[3].peer_tainted);
 }
 
 test "saved and unsaved views match across per-tool caps" {

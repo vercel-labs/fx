@@ -2803,6 +2803,31 @@ pub const Runtime = struct {
         };
     }
 
+    /// Promotes `child_id`'s currently active work (and any open or waiting
+    /// turn work) to peer-tainted without writing a log line; the work's finish
+    /// persists the taint. When `expected_work_id` is given, updates only that
+    /// work so a late signal cannot taint a newer one.
+    pub fn promotePeerTaint(self: *Runtime, child_id: []const u8, expected_work_id: ?[]const u8) bool {
+        self.admission_mutex.lockUncancelable(io_mod.getIo());
+        defer self.admission_mutex.unlock(io_mod.getIo());
+        var promoted = false;
+        if (self.findTurnWorkLocked(child_id)) |index| {
+            const work = &self.turn_works.items[index];
+            if (expected_work_id == null or std.mem.eql(u8, work.work_id, expected_work_id.?)) {
+                work.peer_tainted = true;
+                promoted = true;
+            }
+        }
+        if (self.managed.promoteRunningPeerTaint(child_id, expected_work_id)) promoted = true;
+        return promoted;
+    }
+
+    fn turnWorkWorkerTainted(work: TurnWork) bool {
+        const worker = work.worker orelse return false;
+        const turn_id = work.prompt_turn_id orelse return false;
+        return worker.turnWasPeerTainted(turn_id);
+    }
+
     /// Who started `child_id`'s turn going now, when its parent didn't: the
     /// user on its screen, or its own child's report. Null when no such
     /// turn is going, as while it does work its parent sent.
@@ -2896,6 +2921,7 @@ pub const Runtime = struct {
         const index = self.findTurnWorkLocked(child_id) orelse return .none;
         const work = &self.turn_works.items[index];
         if (work.opened) return .none;
+        if (turnWorkWorkerTainted(work.*)) work.peer_tainted = true;
         self.startTurnWorkInLog(child_id, work.work_id, work.started_by, work.peer_tainted, work.permission_mode) catch |err| {
             debug_trace.eventf("mailbox", "turn_work_failed", .{}, "child={s} work_id={s} err={s}", .{ child_id, work.work_id, @errorName(err) });
             var dropped = self.turn_works.swapRemove(index);
@@ -2912,12 +2938,19 @@ pub const Runtime = struct {
     /// turn's `reply`, and starts the parent's next message waiting for the
     /// child. A work still waiting to open finishes as it opens.
     pub fn endUserWork(self: *Runtime, child_id: []const u8, work_id: []const u8, outcome: child_state.Outcome, reply: []const u8) void {
+        self.endUserWorkWithTaint(child_id, work_id, outcome, reply, false);
+    }
+
+    /// As `endUserWork`, folding `peer_tainted` (and the turn's worker taint,
+    /// when `prompt_turn_id` was recorded) into the finished work and report.
+    pub fn endUserWorkWithTaint(self: *Runtime, child_id: []const u8, work_id: []const u8, outcome: child_state.Outcome, reply: []const u8, peer_tainted: bool) void {
         var work = blk: {
             self.admission_mutex.lockUncancelable(io_mod.getIo());
             defer self.admission_mutex.unlock(io_mod.getIo());
             const index = self.findTurnWorkLocked(child_id) orelse return;
             const item = &self.turn_works.items[index];
             if (!std.mem.eql(u8, item.work_id, work_id)) return;
+            if (peer_tainted or turnWorkWorkerTainted(item.*)) item.peer_tainted = true;
             if (!item.opened) {
                 const owned = self.alloc.dupe(u8, reply) catch "";
                 item.ended = .{ .outcome = outcome, .reply = @constCast(owned) };
@@ -3075,11 +3108,12 @@ pub const Runtime = struct {
     /// Finishes `work` in the log and posts its report, if it owes one. True
     /// when the sink took a post (`deliverEnd`).
     fn finishTurnWork(self: *Runtime, work: TurnWork, outcome: child_state.Outcome, reply: []const u8) bool {
+        const work_tainted = work.peer_tainted or turnWorkWorkerTainted(work);
         const finished = self.managed.finishTurnWork(work.child_id, work.work_id, outcome, work.started_by, switch (work.stopped_by) {
             .none => .none,
             .parent => .parent,
             .user => .user,
-        });
+        }, work_tainted);
         return self.deliverEnd(.{
             .child_id = work.child_id,
             .work_id = work.work_id,
@@ -3087,7 +3121,7 @@ pub const Runtime = struct {
             .report_owed = finished.report_owed,
             .reply = reply,
             .end = finished.end,
-            .peer_tainted = finished.peer_tainted or work.peer_tainted,
+            .peer_tainted = finished.peer_tainted or work_tainted,
         });
     }
 
@@ -4290,7 +4324,8 @@ pub const Runtime = struct {
             return null;
         };
         const child = registry.findById(child_id) orelse return null;
-        return child.isPeerTainted();
+        const turn_tainted = if (self.findTurnWorkLocked(child_id)) |index| self.turn_works.items[index].peer_tainted else false;
+        return child.isPeerTainted() or turn_tainted;
     }
 
     /// Records the start, or with a null `label` the end, of call `call_id`
@@ -5151,6 +5186,8 @@ const MailboxFixture = struct {
     ends: std.ArrayList(child_state.EndFacts) = .empty,
     /// Whether each report said its subagent is idle, in the same order.
     idles: std.ArrayList(bool) = .empty,
+    /// Whether each report was marked peer-tainted, in the same order.
+    peer_tainted: std.ArrayList(bool) = .empty,
     /// When set, each report is also posted to this worker, as `fx ask`'s sink does.
     worker: ?*worker_runtime.WorkerRuntime = null,
 
@@ -5162,6 +5199,7 @@ const MailboxFixture = struct {
         self.reports.deinit(std.testing.allocator);
         self.ends.deinit(std.testing.allocator);
         self.idles.deinit(std.testing.allocator);
+        self.peer_tainted.deinit(std.testing.allocator);
         self.release.deinit();
     }
 
@@ -5329,9 +5367,11 @@ const MailboxFixture = struct {
         defer self.mutex.unlock(io_mod.getIo());
         try self.ends.ensureUnusedCapacity(std.testing.allocator, 1);
         try self.idles.ensureUnusedCapacity(std.testing.allocator, 1);
+        try self.peer_tainted.ensureUnusedCapacity(std.testing.allocator, 1);
         try self.reports.append(std.testing.allocator, line);
         self.ends.appendAssumeCapacity(report.end);
         self.idles.appendAssumeCapacity(report.idle);
+        self.peer_tainted.appendAssumeCapacity(report.peer_tainted);
         if (self.worker) |worker| {
             worker.postMail(std.testing.allocator, .{
                 .prompt = try std.testing.allocator.dupe(u8, line),
@@ -7981,6 +8021,77 @@ test "a turn the child's own child woke while the parent's work ended opens as t
     try std.testing.expect(std.mem.endsWith(u8, fixture.reports.items[1], " completed WOKEN_REPLY"));
     try std.testing.expectEqual(child_state.EndFacts{ .started_by = .child }, fixture.ends.items[1]);
     try std.testing.expect(std.mem.endsWith(u8, fixture.reports.items[2], " completed DONE after"));
+}
+
+test "delayed tainted steering on a clean turn promotes live taint and reports peer_tainted without tainting a later clean turn" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = MailboxFixture{};
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+    const Own = struct {
+        fn parentMode(_: ?*anyopaque, _: Allocator, _: []const u8) ?types.PermissionMode {
+            return .ask;
+        }
+        fn childMode(_: ?*anyopaque, _: []const u8) ?types.PermissionMode {
+            return .yolo;
+        }
+    };
+    runtime.authority_resolver.host.parent_permission_mode_fn = Own.parentMode;
+    runtime.authority_resolver.host.child_permission_mode_fn = Own.childMode;
+
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "init", .report = "every_turn" } }, "call-1", null);
+    try waitUntilQuiet(runtime);
+    const child_id = try reviewerId(runtime, arena);
+    try std.testing.expectEqual(@as(usize, 1), fixture.reportCount());
+    try std.testing.expect(!fixture.peer_tainted.items[0]);
+
+    var worker = worker_runtime.WorkerRuntime{};
+    defer worker.deinit(alloc);
+    try std.testing.expect(worker.beginDirectProcessing(50));
+    const work_1 = runtime.beginUserWork(alloc, child_id, &worker, 50).?;
+    defer alloc.free(work_1);
+    try std.testing.expectEqual(types.PermissionMode.yolo, try runtime.authority_resolver.currentMode(alloc, child_id));
+
+    const steer_text = try alloc.dupe(u8, "tainted grandchild report");
+    var owns_steer = true;
+    errdefer if (owns_steer) alloc.free(steer_text);
+    try std.testing.expect(try worker.admitActiveSteering(alloc, .{
+        .prompt = steer_text,
+        .images = &.{},
+        .model = &.{},
+        .api_key = &.{},
+        .permission_mode = .ask,
+        .history = &.{},
+        .grants = &.{},
+        .author = .child,
+        .peer_tainted = true,
+    }));
+    owns_steer = false;
+    _ = try worker.takeSteeringBoundaryInto(alloc, arena, 50, .model);
+    try std.testing.expect(runtime.promotePeerTaint(child_id, work_1));
+    try std.testing.expectEqual(types.PermissionMode.ask, try runtime.authority_resolver.currentMode(alloc, child_id));
+    worker.finishProcessing();
+
+    runtime.endUserWork(child_id, work_1, .completed, "TAINTED_REPLY");
+    try std.testing.expectEqual(@as(usize, 2), fixture.reportCount());
+    try std.testing.expect(fixture.peer_tainted.items[1]);
+
+    // A subsequent fresh clean turn is neither capped nor reported peer_tainted.
+    try std.testing.expect(worker.beginDirectProcessing(51));
+    const work_2 = runtime.beginUserWork(alloc, child_id, &worker, 51).?;
+    defer alloc.free(work_2);
+    try std.testing.expectEqual(types.PermissionMode.yolo, try runtime.authority_resolver.currentMode(alloc, child_id));
+    worker.finishProcessing();
+    runtime.endUserWork(child_id, work_2, .completed, "CLEAN_REPLY");
+    try std.testing.expectEqual(@as(usize, 3), fixture.reportCount());
+    try std.testing.expect(!fixture.peer_tainted.items[2]);
 }
 
 test "a woken turn that ends before its work could open still finishes and reports" {
@@ -13486,7 +13597,13 @@ fn managedAdmissionRejected(
 fn turnIsPeerTainted(options: ExecuteOptions) bool {
     if (options.peer_tainted) return true;
     for (options.turn_messages) |msg| {
-        if (msg.role == .user and (msg.author == .peer or msg.peer_tainted)) return true;
+        if (msg.role != .user) continue;
+        if (msg.author == .peer or msg.peer_tainted) return true;
+        if (msg.author != .user) {
+            if (msg.content) |content| {
+                if (agent_frame.isPeerTaintedFrameNoAlloc(content)) return true;
+            }
+        }
     }
     return false;
 }

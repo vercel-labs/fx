@@ -107,7 +107,8 @@ const PeerSender = struct {
 /// Wraps a parent message sent during a peer-tainted turn as untrusted data
 /// once so it cannot be laundered as parent-agent authority into a subagent.
 /// Already-framed messages are duplicated verbatim. Caller owns the result.
-const parent_peer_tainted_prefix = message_header ++ "{\"agent\":\"parent\",\"source\":\"parent_peer_tainted\",\"message\":\"";
+const parent_peer_tainted_source = "parent_peer_tainted";
+const parent_peer_tainted_prefix = message_header ++ "{\"agent\":\"parent\",\"source\":\"" ++ parent_peer_tainted_source ++ "\",\"message\":\"";
 const parent_peer_tainted_suffix = "\"}\n";
 
 fn isParentPeerTaintedFrame(text: []const u8) bool {
@@ -143,7 +144,7 @@ pub fn wrapParentPeerTainted(alloc: Allocator, text: []const u8) error{OutOfMemo
     out.writer.writeAll(message_header) catch return error.OutOfMemory;
     std.json.Stringify.value(.{
         .agent = "parent",
-        .source = "parent_peer_tainted",
+        .source = parent_peer_tainted_source,
         .message = sanitized orelse text,
     }, .{}, &out.writer) catch return error.OutOfMemory;
     out.writer.writeByte('\n') catch return error.OutOfMemory;
@@ -365,6 +366,80 @@ pub fn hasPeerSource(text: []const u8) bool {
     }
 }
 
+/// Whether `text` begins with `message_header` or `report_header` and its
+/// top-level JSON object carries `"source": "intercom"`,
+/// `"source": "parent_peer_tainted"`, or boolean `"peer_tainted": true`.
+/// Fails closed (returns `true`) when a frame with either header is malformed,
+/// truncated, exceeds `json_depth.max_depth`, or has trailing non-whitespace
+/// content. Callers with a message author must guard on `author != .user` so a
+/// user quoting a frame is not treated as tainted.
+pub fn isPeerTaintedFrameNoAlloc(text: []const u8) bool {
+    const header_len: usize = if (std.mem.startsWith(u8, text, message_header))
+        message_header.len
+    else if (std.mem.startsWith(u8, text, report_header))
+        report_header.len
+    else
+        return false;
+    const json_line = std.mem.trimEnd(u8, text[header_len..], "\n");
+    if (json_depth.exceeds(json_line)) return true;
+    var buf: [peer_stack_buf_bytes]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&buf);
+    var scanner: std.json.Scanner = .initCompleteInput(fba.allocator(), json_line);
+    defer scanner.deinit();
+    scanner.ensureTotalStackCapacity(json_depth.max_depth) catch return true;
+    const first = scanner.next() catch return true;
+    if (first != .object_begin) return true;
+    while (true) {
+        const peek = scanner.peekNextTokenType() catch return true;
+        if (peek == .object_end) {
+            _ = scanner.next() catch return true;
+            break;
+        }
+        if (peek != .string) return true;
+        var key_buf: [16]u8 = undefined;
+        var key_len: usize = 0;
+        var key_total: usize = 0;
+        var key_overflow = false;
+        if (!scanJsonString(&scanner, &key_buf, &key_len, &key_total, &key_overflow)) return true;
+        if (!key_overflow and std.mem.eql(u8, key_buf[0..key_len], "source")) {
+            const val_peek = scanner.peekNextTokenType() catch return true;
+            switch (val_peek) {
+                .string => {
+                    var val_buf: [24]u8 = undefined;
+                    var val_len: usize = 0;
+                    var val_total: usize = 0;
+                    var val_overflow = false;
+                    if (!scanJsonString(&scanner, &val_buf, &val_len, &val_total, &val_overflow)) return true;
+                    if (!val_overflow) {
+                        const value = val_buf[0..val_len];
+                        if (std.mem.eql(u8, value, peer_source) or std.mem.eql(u8, value, parent_peer_tainted_source)) return true;
+                    }
+                },
+                .object_end, .array_end, .end_of_document => return true,
+                else => scanner.skipValue() catch return true,
+            }
+        } else if (!key_overflow and std.mem.eql(u8, key_buf[0..key_len], "peer_tainted")) {
+            const val_peek = scanner.peekNextTokenType() catch return true;
+            switch (val_peek) {
+                .true => {
+                    _ = scanner.next() catch return true;
+                    return true;
+                },
+                .object_end, .array_end, .end_of_document => return true,
+                else => scanner.skipValue() catch return true,
+            }
+        } else {
+            const val_peek = scanner.peekNextTokenType() catch return true;
+            switch (val_peek) {
+                .object_end, .array_end, .end_of_document => return true,
+                else => scanner.skipValue() catch return true,
+            }
+        }
+    }
+    const eof = scanner.next() catch return true;
+    return eof != .end_of_document;
+}
+
 /// The subagent and work a report came from.
 pub const Sender = struct { child_id: []const u8 = "", work_id: []const u8 = "" };
 
@@ -545,6 +620,50 @@ test "isPeerFrameNoAlloc matches isPeerFrame across escapes, duplicates, and non
     try std.testing.expect(!hasPeerSource(message_header ++ "{\"agent\":\"reviewer\",\"message\":\"{\\\"source\\\":\\\"intercom\\\"}\"}\n"));
     try std.testing.expect(!hasPeerSource(message_header ++ "{\"agent\":\"reviewer\",\"nested\":{\"source\":\"intercom\"}}\n"));
     try std.testing.expect(!hasPeerSource(report_header ++ "{\"source\":\"intercom\"}\n"));
+}
+
+test "isPeerTaintedFrameNoAlloc detects top-level taint markers and fails closed on malformed frames" {
+    const alloc = std.testing.allocator;
+    const peer = try peerMessage(alloc, .{ .name = "alpha", .peer_id = "p1", .message_id = "m1", .text = "hi" });
+    defer alloc.free(peer);
+    const wrapped_parent = try wrapParentPeerTainted(alloc, "do something");
+    defer alloc.free(wrapped_parent);
+
+    for ([_][]const u8{
+        peer,
+        wrapped_parent,
+        message_header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"message\":\"ok\",\"peer_tainted\":true}\n",
+        report_header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"work_id\":\"w1\",\"outcome\":\"completed\",\"output\":\"ok\",\"peer_tainted\":true}\n",
+        message_header ++ "{\"\\u0070eer_tainted\":true}\n",
+        message_header ++ "{\"\\u0073ource\":\"parent_peer_tainted\"}\n",
+        message_header ++ "{\"peer_tainted\":true,\"peer_tainted\":false}\n",
+        // Malformed, truncated, over-deep, and trailing-garbage subagent frames fail closed.
+        message_header,
+        message_header ++ "not json",
+        message_header ++ "{\"agent\":\"reviewer\",",
+        message_header ++ "{\"a\":}",
+        message_header ++ "{\"agent\":\"reviewer\"} trailing\n",
+        report_header ++ "{\"agent\":\"reviewer\",",
+        fuzz_past_depth_peer_frame,
+    }) |tainted| {
+        try std.testing.expect(isPeerTaintedFrameNoAlloc(tainted));
+    }
+
+    for ([_][]const u8{
+        "plain user prompt",
+        "plain user quoting " ++ report_header ++ "{\"peer_tainted\":true}\n",
+        monitor_header ++ "{\"agent\":\"ci\",\"peer_tainted\":true}\n",
+        legacy_monitor_header ++ "{\"agent\":\"ci\",\"source\":\"intercom\"}\n",
+        report_header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"work_id\":\"w1\",\"outcome\":\"completed\",\"output\":\"ok\"}\n",
+        message_header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"message\":\"ok\"}\n",
+        message_header ++ "{\"agent\":\"reviewer\",\"peer_tainted\":false}\n",
+        message_header ++ "{\"agent\":\"reviewer\",\"peer_tainted\":\"true\"}\n",
+        message_header ++ "{\"agent\":\"reviewer\",\"peer_tainted\":1}\n",
+        report_header ++ "{\"agent\":\"reviewer\",\"output\":\"{\\\"peer_tainted\\\":true,\\\"source\\\":\\\"intercom\\\"}\"}\n",
+        message_header ++ "{\"agent\":\"reviewer\",\"nested\":{\"peer_tainted\":true,\"source\":\"parent_peer_tainted\"}}\n",
+    }) |clean| {
+        try std.testing.expect(!isPeerTaintedFrameNoAlloc(clean));
+    }
 }
 
 const agent_frame_peer_buffer_bytes = 16384;
