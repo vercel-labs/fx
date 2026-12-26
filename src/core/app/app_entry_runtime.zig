@@ -452,6 +452,16 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
             },
         };
     }
+    var upgrade_args: [][]u8 = &.{};
+    defer cli_surface.freeArgs(alloc, upgrade_args);
+    if (relaunch_request != null) {
+        upgrade_args = upgradeRestartArgs(App, app, alloc) catch |err| blk: {
+            debug_trace.logf("upgrade", "event=relaunch_skipped reason=restart_args_failed err={s}", .{@errorName(err)});
+            writeStderr(deps, "fx: update installed, but fx could not copy its launch flags to the new version, so it quit instead of restarting.\n");
+            relaunch_request = null;
+            break :blk &.{};
+        };
+    }
     var folder_relaunch: ?app_session_runtime.FolderRelaunch = if (comptime cooperative)
         null
     else if (comptime @hasDecl(App, "takeSessionFolderRelaunch"))
@@ -476,6 +486,7 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         .request = request,
         .control = control_handoff,
         .environ = if (upgrade_env) |*env| env else null,
+        .args = upgrade_args,
     } else null;
     app_needs_deinit = false;
     const shutdown: app_session_runtime.ShutdownOutcome = if (comptime cooperative) blk: {
@@ -507,11 +518,14 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
             var handoff = value;
             defer handoff.deinit(alloc);
             var args: UpgradeArgs = undefined;
-            const replace_err = deps.replace_process(deps.replace_ctx, io_mod.getIo(), .{
-                .argv = args.build(restart, handoff.session_id),
-                .environ_map = restart.environ,
-            }, restart.keepFd());
-            writeUpgradeRelaunchFailure(deps, replace_err, handoff.session_id);
+            if (args.build(alloc, restart, handoff.session_id)) |argv| {
+                defer alloc.free(argv);
+                const replace_err = deps.replace_process(deps.replace_ctx, io_mod.getIo(), .{
+                    .argv = argv,
+                    .environ_map = restart.environ,
+                }, restart.keepFd());
+                writeUpgradeRelaunchFailure(deps, replace_err, handoff.session_id);
+            } else |err| writeUpgradeRelaunchFailure(deps, err, handoff.session_id);
         } else {
             writeStderr(
                 deps,
@@ -611,33 +625,56 @@ test "a relaunch marks inherited fds close-on-exec" {
     try std.testing.expect(after & linux.FD_CLOEXEC != 0);
 }
 
+/// Copies the launch flags and any permission mode chosen during this run for an
+/// update restart, matching `FolderRelaunch.restartArgs`. Caller frees with `cli_surface.freeArgs`.
+fn upgradeRestartArgs(comptime App: type, app: *App, alloc: Allocator) Allocator.Error![][]u8 {
+    const launch_args: []const []const u8 = if (comptime @hasField(App, "launch_args")) app.launch_args else &.{};
+    const chosen_mode: ?types.PermissionMode = if (comptime agents.hasAgentField(App, "permission_mode_chosen")) blk: {
+        const agent = if (comptime @hasField(App, "screen_owner") or @hasDecl(App, "agent"))
+            agents.screenAgentOf(app)
+        else
+            &app.main_agent;
+        break :blk app_session_runtime.Runtime(App).chosenPermissionMode(app, agent);
+    } else null;
+    return app_session_runtime.FolderRelaunch.restartArgs(alloc, launch_args, chosen_mode);
+}
+
 const UpgradeArgs = struct {
-    argv: [9][]const u8,
     key_fd: [16]u8,
 
-    fn build(self: *UpgradeArgs, upgrade: Upgrade, id: []const u8) []const []const u8 {
-        self.argv[0] = upgrade.request.executablePath();
+    /// Builds `exe`, any control handoff flags, `upgrade.args`, `resume <id> --upgrade-relaunch`,
+    /// and the previous revision when present. Borrows every word (including `self.key_fd`);
+    /// caller frees the returned slice.
+    fn build(self: *UpgradeArgs, alloc: Allocator, upgrade: Upgrade, id: []const u8) Allocator.Error![]const []const u8 {
+        const control_words: usize = if (upgrade.control != null) 4 else 0;
+        const revision = upgrade.request.previousRevision();
+        const revision_words: usize = if (revision != null) 1 else 0;
+        const argv = try alloc.alloc([]const u8, 1 + control_words + upgrade.args.len + 3 + revision_words);
+        argv[0] = upgrade.request.executablePath();
         var count: usize = 1;
         if (upgrade.control) |control| {
             const fd = std.mem.print(&self.key_fd, "{d}", .{control.read_fd}) catch unreachable;
-            self.argv[1..5].* = .{ "--control-dir", control.root_dir, "--control-key-fd", fd };
+            argv[1..5].* = .{ "--control-dir", control.root_dir, "--control-key-fd", fd };
             count = 5;
         }
-        self.argv[count..][0..3].* = .{ "resume", id, cli_surface.upgrade_relaunch_arg };
+        @memcpy(argv[count..][0..upgrade.args.len], upgrade.args);
+        count += upgrade.args.len;
+        argv[count..][0..3].* = .{ "resume", id, cli_surface.upgrade_relaunch_arg };
         count += 3;
-        if (upgrade.request.previousRevision()) |revision| {
-            self.argv[count] = revision;
+        if (revision) |rev| {
+            argv[count] = rev;
             count += 1;
         }
-        return self.argv[0..count];
+        return argv;
     }
 };
 
-/// The entry point owns the request, control pipe and environment until shutdown returns.
+/// The entry point owns the request, control pipe, launch args, and environment until shutdown returns.
 pub const Upgrade = struct {
     request: *const auto_upgrade.RelaunchRequest,
     control: ?app_control_runtime.Handoff,
     environ: ?*const std.process.Environ.Map,
+    args: []const []const u8 = &.{},
 
     fn keepFd(self: Upgrade) ?i32 {
         return if (self.control) |control| control.read_fd else null;
@@ -646,7 +683,7 @@ pub const Upgrade = struct {
     /// Freeze the session ID and all exec storage before teardown can free them.
     fn prepareDeadline(self: Upgrade, arena: Allocator, id: []const u8) !app_lifecycle.DeadlineRestart {
         var args: UpgradeArgs = undefined;
-        const words = args.build(self, id);
+        const words = try args.build(arena, self, id);
         const argv = try arena.allocSentinel(?[*:0]const u8, words.len, null);
         for (words, 0..) |word, i| argv[i] = (try arena.dupeSentinel(u8, word, 0)).ptr;
         const env = self.environ orelse &(try io_mod.cloneEnvironMap(arena));
@@ -693,6 +730,139 @@ test "deadline restart owns its arguments and environment and requires a valid h
     for (expected, plan.ready.argv) |arg, actual| try std.testing.expectEqualStrings(arg, std.mem.span(actual.?));
     try std.testing.expectEqual(@as(?i32, 27), plan.ready.keep_fd);
     try std.testing.expectEqualStrings("HOME=/example", std.mem.span(plan.ready.envp[0].?));
+}
+
+test "deadline restart preserves and owns upgrade launch flags and fails closed on OOM" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var request: auto_upgrade.RelaunchRequest = .{ .executable_path_len = 7, .previous_revision_len = 3 };
+    @memcpy(request.executable_path_buf[0..7], "/bin/fx");
+    @memcpy(request.previous_revision_buf[0..3], "abc");
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    var id = "before".*;
+    var flag0 = "--ask".*;
+    var flag1 = "--permission-mode=ask".*;
+    var flag2 = "--no-additional-dirs".*;
+    const raw_args = [_][]const u8{ &flag0, &flag1, &flag2 };
+    const upgrade: Upgrade = .{
+        .request = &request,
+        .control = null,
+        .environ = &env,
+        .args = &raw_args,
+    };
+    const plan = deadlineRestart(arena.allocator(), upgrade, &id, null);
+    try std.testing.expect(plan == .ready);
+    @memset(&flag0, 'x');
+    @memset(&flag1, 'x');
+    @memset(&flag2, 'x');
+    const expected = [_][]const u8{ "/bin/fx", "--ask", "--permission-mode=ask", "--no-additional-dirs", "resume", "before", "--upgrade-relaunch", "abc" };
+    try std.testing.expectEqual(expected.len, plan.ready.argv.len);
+    for (expected, plan.ready.argv) |want, got| try std.testing.expectEqualStrings(want, std.mem.span(got.?));
+
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expect(deadlineRestart(failing.allocator(), upgrade, "before", null) == .unavailable);
+}
+
+test "UpgradeArgs.build handles more than nine arguments without truncation" {
+    const alloc = std.testing.allocator;
+    var request: auto_upgrade.RelaunchRequest = .{ .executable_path_len = 7, .previous_revision_len = 3 };
+    @memcpy(request.executable_path_buf[0..7], "/bin/fx");
+    @memcpy(request.previous_revision_buf[0..3], "abc");
+    var many: [20][]const u8 = undefined;
+    for (&many) |*slot| slot.* = "--ask";
+    var root = "/ctrl".*;
+    var builder: UpgradeArgs = undefined;
+    const argv = try builder.build(alloc, .{
+        .request = &request,
+        .control = .{ .root_dir = &root, .read_fd = 9 },
+        .environ = null,
+        .args = &many,
+    }, "sess");
+    defer alloc.free(argv);
+    try std.testing.expectEqual(@as(usize, 29), argv.len);
+    try std.testing.expectEqualStrings("/bin/fx", argv[0]);
+    try std.testing.expectEqualStrings("--control-dir", argv[1]);
+    try std.testing.expectEqualStrings("9", argv[4]);
+    for (argv[5..25]) |arg| try std.testing.expectEqualStrings("--ask", arg);
+    try std.testing.expectEqualStrings("resume", argv[25]);
+    try std.testing.expectEqualStrings("sess", argv[26]);
+    try std.testing.expectEqualStrings("--upgrade-relaunch", argv[27]);
+    try std.testing.expectEqualStrings("abc", argv[28]);
+}
+
+test "upgradeRestartArgs appends a runtime-chosen permission mode over launch flags" {
+    const ChosenAgent = struct {
+        permission_mode: ?types.PermissionMode = null,
+        permission_mode_chosen: bool = false,
+        session_grants: void = {},
+        role: enum { instance, subagent } = .instance,
+        child_run: ?struct {
+            child_id: []const u8 = "",
+            authority_resolver: struct {
+                pub fn currentMode(_: @This(), _: Allocator, _: []const u8) !types.PermissionMode {
+                    return .ask;
+                }
+            } = .{},
+            admission: struct { permission_mode: types.PermissionMode = .ask } = .{},
+        } = null,
+    };
+    const ChosenApp = struct {
+        alloc: Allocator = std.testing.allocator,
+        screen_owner: ?*ChosenAgent = null,
+        permission_engine: struct { mode: types.PermissionMode = .ask } = .{},
+        permission_state: struct {} = .{},
+        launch_args: []const []const u8 = &.{},
+        main_agent: ChosenAgent = .{},
+    };
+    const alloc = std.testing.allocator;
+    var app: ChosenApp = .{
+        .launch_args = &.{ "--full-access", "--model=x" },
+        .main_agent = .{ .permission_mode = .yolo, .permission_mode_chosen = false },
+    };
+    const unchosen = try upgradeRestartArgs(ChosenApp, &app, alloc);
+    defer cli_surface.freeArgs(alloc, unchosen);
+    try std.testing.expectEqual(@as(usize, 2), unchosen.len);
+    try std.testing.expectEqualStrings("--full-access", unchosen[0]);
+    try std.testing.expectEqualStrings("--model=x", unchosen[1]);
+
+    app.main_agent.permission_mode = .ask;
+    app.main_agent.permission_mode_chosen = true;
+    const chosen = try upgradeRestartArgs(ChosenApp, &app, alloc);
+    defer cli_surface.freeArgs(alloc, chosen);
+    try std.testing.expectEqual(@as(usize, 3), chosen.len);
+    try std.testing.expectEqualStrings("--full-access", chosen[0]);
+    try std.testing.expectEqualStrings("--model=x", chosen[1]);
+    try std.testing.expectEqualStrings("--permission-mode=ask", chosen[2]);
+}
+
+test "an upgrade relaunch refuses to restart instead of dropping flags when allocation fails" {
+    const base_alloc = std.testing.allocator;
+    var saw_copy_skip = false;
+    var saw_build_fail = false;
+    for (0..12) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(base_alloc, .{ .fail_index = fail_index });
+        var capture = TestCapture.init(.{ .interactive = .{} });
+        defer capture.deinit();
+        capture.resume_handoff_id = "session-123";
+        capture.upgrade_relaunch_path = "/tmp/fx-upgraded";
+        capture.resume_token_kept = false;
+        capture.launch_args = &.{ "--ask", "--provider-strict" };
+        var launch: cli_surface.InteractiveLaunch = .{};
+        var app: TestApp = undefined;
+        _ = runInteractiveWithDeps(TestApp, false, &app, failing.allocator(), &launch, .local, capture.deps()) catch {};
+        if (capture.replace_calls > 0) {
+            try std.testing.expectEqual(@as(usize, 6), capture.replace_arg_count);
+            try std.testing.expectEqualStrings("--ask", capture.replaceArg(1));
+            try std.testing.expectEqualStrings("--provider-strict", capture.replaceArg(2));
+        } else if (std.mem.find(u8, capture.stderr.written(), "could not copy its launch flags") != null) {
+            saw_copy_skip = true;
+        } else if (std.mem.find(u8, capture.stderr.written(), "relaunch failed") != null) {
+            saw_build_fail = true;
+        }
+    }
+    try std.testing.expect(saw_copy_skip);
+    try std.testing.expect(saw_build_fail);
 }
 
 const Replacement = union(enum) {
@@ -818,7 +988,7 @@ fn writeFolderRelaunchFailure(deps: RunDeps, err: anyerror, relaunch: *const app
 
 fn writeUpgradeRelaunchFailure(
     deps: RunDeps,
-    err: std.process.ReplaceError,
+    err: anyerror,
     session_id: []const u8,
 ) void {
     debug_trace.logf("core", "upgrade relaunch failed err={s}", .{@errorName(err)});
@@ -1279,8 +1449,9 @@ const TestCapture = struct {
     replace_error: std.process.ReplaceError = error.InvalidExe,
     replace_calls: usize = 0,
     replace_arg_count: usize = 0,
-    replace_arg_bufs: [9][128]u8 = undefined,
-    replace_arg_lens: [9]usize = @splat(0),
+    replace_arg_bufs: [32][128]u8 = undefined,
+    replace_arg_lens: [32]usize = @splat(0),
+    launch_args: []const []const u8 = &.{},
     replace_keep_fd: ?i32 = null,
     /// The control root `TestApp` hands to the relaunch, or null for no
     /// control dir.
@@ -1412,6 +1583,7 @@ const TestApp = struct {
     alloc: Allocator = std.testing.allocator,
     main_agent: struct {} = .{},
     requested_resume: ?cli_surface.ResumeTarget = null,
+    launch_args: []const []const u8 = &.{},
     terminal_released: bool = false,
 
     fn init(_: Allocator, launch: *cli_surface.InteractiveLaunch, _: credentials.AuthMode) !TestApp {
@@ -1421,7 +1593,7 @@ const TestApp = struct {
             return err;
         }
 
-        var app = TestApp{};
+        var app = TestApp{ .launch_args = active_capture.?.launch_args };
         if (launch.requested_resume) |target| {
             app.requested_resume = target;
             launch.requested_resume = null;
@@ -1757,6 +1929,55 @@ test "an upgrade relaunch with a control dir passes the root and the key pipe's 
     try std.testing.expectEqualStrings("resume", capture.replaceArg(5));
     try std.testing.expectEqualStrings("session-123", capture.replaceArg(6));
     try std.testing.expectEqualStrings("--upgrade-relaunch", capture.replaceArg(7));
+}
+
+test "an upgrade relaunch passes launch flags on alongside control dir and revision" {
+    const alloc = std.testing.allocator;
+    var capture = TestCapture.init(.{ .interactive = .{} });
+    defer capture.deinit();
+    capture.resume_handoff_id = "session-123";
+    capture.upgrade_relaunch_path = "/tmp/fx-upgraded";
+    capture.upgrade_previous_revision = "abc123";
+    capture.control_handoff_root = "/tmp/example-control";
+    capture.launch_args = &.{
+        "--ask",
+        "--no-additional-dirs",
+        "--context-limit=skill_file_bytes=123",
+        "--tool-placement=shell=on_demand",
+        "--provider-strict",
+        "--profile=reviewer",
+        "--model=openai/gpt-5",
+        "--effort=low",
+    };
+
+    const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+
+    try std.testing.expectEqual(@as(u8, 1), outcome.exit);
+    try std.testing.expectEqual(@as(usize, 1), capture.replace_calls);
+    const keep_fd = capture.replace_keep_fd orelse return error.TestExpectedKeptFd;
+    var fd_text: [16]u8 = undefined;
+    const expected_fd = try std.mem.print(&fd_text, "{d}", .{keep_fd});
+    const expected = [_][]const u8{
+        "/tmp/fx-upgraded",
+        "--control-dir",
+        "/tmp/example-control",
+        "--control-key-fd",
+        expected_fd,
+        "--ask",
+        "--no-additional-dirs",
+        "--context-limit=skill_file_bytes=123",
+        "--tool-placement=shell=on_demand",
+        "--provider-strict",
+        "--profile=reviewer",
+        "--model=openai/gpt-5",
+        "--effort=low",
+        "resume",
+        "session-123",
+        "--upgrade-relaunch",
+        "abc123",
+    };
+    try std.testing.expectEqual(expected.len, capture.replace_arg_count);
+    for (expected, 0..) |want, i| try std.testing.expectEqualStrings(want, capture.replaceArg(i));
 }
 
 test "an upgrade relaunch whose control dir cannot be handed over quits instead of restarting" {
@@ -2900,5 +3121,200 @@ test "app entry treats terminal hang-up during startup as quiet exit without std
         try std.testing.expectEqualStrings("", capture.stderr.written());
         try std.testing.expectEqual(@as(usize, 0), capture.stderr_calls);
         try std.testing.expectEqual(@as(usize, 0), capture.stdout_calls);
+    }
+}
+
+const upgrade_relaunch_args_buffer_bytes = 512;
+
+fn checkUpgradeRelaunchRoundTrip(
+    alloc: Allocator,
+    input_argv: []const [:0]const u8,
+    chosen_mode: ?types.PermissionMode,
+    with_control: bool,
+    with_revision: bool,
+) !void {
+    const catalog = test_builtin_commands.top_level_registry;
+    var parsed = cli_surface.parseInteractiveLaunch(alloc, input_argv, catalog) catch return;
+    var launch = switch (parsed) {
+        .interactive => |value| value,
+        .noninteractive => |*value| {
+            value.deinit(alloc);
+            return;
+        },
+    };
+    defer launch.deinit(alloc);
+    if (launch.requested_resume != null or launch.initial_prompt != null) return;
+
+    const restart_args = try app_session_runtime.FolderRelaunch.restartArgs(alloc, launch.modifiers.relaunch_args, chosen_mode);
+    defer cli_surface.freeArgs(alloc, restart_args);
+
+    var request: auto_upgrade.RelaunchRequest = .{ .executable_path_len = 7 };
+    @memcpy(request.executable_path_buf[0..7], "/bin/fx");
+    if (with_revision) {
+        @memcpy(request.previous_revision_buf[0..7], "1234abc");
+        request.previous_revision_len = 7;
+    }
+    var ctrl_root = "/tmp/ctrl".*;
+    const control: ?app_control_runtime.Handoff = if (with_control) .{ .root_dir = &ctrl_root, .read_fd = 11 } else null;
+    var builder: UpgradeArgs = undefined;
+    const built = try builder.build(alloc, .{
+        .request = &request,
+        .control = control,
+        .environ = null,
+        .args = restart_args,
+    }, "sess-42");
+    defer alloc.free(built);
+
+    try std.testing.expectEqualStrings("/bin/fx", built[0]);
+    for (restart_args) |word| {
+        try std.testing.expect(!std.mem.startsWith(u8, word, "--instances"));
+        try std.testing.expect(!std.mem.startsWith(u8, word, "--control-dir"));
+        try std.testing.expect(!std.mem.startsWith(u8, word, "--control-key-fd"));
+    }
+
+    var sentinel = try alloc.alloc([:0]u8, built.len - 1);
+    defer {
+        for (sentinel) |w| alloc.free(w);
+        alloc.free(sentinel);
+    }
+    for (built[1..], 0..) |word, i| sentinel[i] = try alloc.dupeSentinel(u8, word, 0);
+    const sentinel_const = try alloc.alloc([:0]const u8, sentinel.len);
+    defer alloc.free(sentinel_const);
+    for (sentinel, 0..) |w, i| sentinel_const[i] = w;
+
+    var again = try cli_surface.parseInteractiveLaunch(alloc, sentinel_const, catalog);
+    var relaunched = switch (again) {
+        .interactive => |value| value,
+        .noninteractive => |*value| {
+            value.deinit(alloc);
+            return error.TestExpectedInteractiveLaunch;
+        },
+    };
+    defer relaunched.deinit(alloc);
+
+    try std.testing.expect(relaunched.upgrade_relaunch != null);
+    try std.testing.expectEqualStrings("sess-42", relaunched.requested_resume.?.id);
+    if (with_revision) {
+        try std.testing.expectEqualStrings("1234abc", relaunched.upgrade_relaunch.?.previous_revision.?);
+    } else {
+        try std.testing.expectEqual(@as(?[]u8, null), relaunched.upgrade_relaunch.?.previous_revision);
+    }
+    try std.testing.expectEqual(chosen_mode orelse launch.modifiers.permission_override, relaunched.modifiers.permission_override);
+    try std.testing.expectEqual(launch.modifiers.saved_directories_suppressed, relaunched.modifiers.saved_directories_suppressed);
+    try std.testing.expectEqual(launch.modifiers.provider_strict_override, relaunched.modifiers.provider_strict_override);
+    try std.testing.expectEqual(launch.modifiers.effort_override, relaunched.modifiers.effort_override);
+    try std.testing.expectEqual(launch.modifiers.fast_override, relaunched.modifiers.fast_override);
+    try std.testing.expectEqual(launch.modifiers.ultrafast_override, relaunched.modifiers.ultrafast_override);
+    try std.testing.expectEqual(@as(?usize, null), relaunched.modifiers.instances);
+    if (launch.modifiers.model_override) |want| {
+        try std.testing.expectEqualStrings(want, relaunched.modifiers.model_override.?);
+    } else {
+        try std.testing.expectEqual(@as(?[]u8, null), relaunched.modifiers.model_override);
+    }
+    if (launch.modifiers.profile_name) |want| {
+        try std.testing.expectEqualStrings(want, relaunched.modifiers.profile_name.?);
+    } else {
+        try std.testing.expectEqual(@as(?[]u8, null), relaunched.modifiers.profile_name);
+    }
+    if (with_control) {
+        try std.testing.expectEqualStrings("/tmp/ctrl", relaunched.modifiers.control_dir.?);
+        try std.testing.expectEqual(@as(?i32, 11), relaunched.modifiers.control_key_fd);
+    } else {
+        try std.testing.expectEqual(@as(?[]u8, null), relaunched.modifiers.control_dir);
+    }
+}
+
+fn fuzzUpgradeRelaunchArgs(_: void, smith: *std.testing.Smith) !void {
+    const alloc = std.testing.allocator;
+    var input: [upgrade_relaunch_args_buffer_bytes]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&input));
+    const slice = input[0..len];
+    if (slice.len == 0) {
+        try checkUpgradeRelaunchRoundTrip(alloc, &.{}, null, false, false);
+        return;
+    }
+    const meta = slice[0];
+    const chosen_mode: ?types.PermissionMode = switch (meta & 0x3) {
+        0 => null,
+        1 => .ask,
+        2 => .auto,
+        else => .yolo,
+    };
+    const with_control = (meta & 0x4) != 0;
+    const with_revision = (meta & 0x8) != 0;
+    var owned: std.ArrayList([:0]u8) = .empty;
+    defer {
+        for (owned.items) |w| alloc.free(w);
+        owned.deinit(alloc);
+    }
+    var it = std.mem.tokenizeScalar(u8, slice[1..], 0);
+    while (it.next()) |tok| {
+        if (owned.items.len >= 32) break;
+        try owned.append(alloc, try alloc.dupeSentinel(u8, tok, 0));
+    }
+    const argv = try alloc.alloc([:0]const u8, owned.items.len);
+    defer alloc.free(argv);
+    for (owned.items, 0..) |w, i| argv[i] = w;
+    try checkUpgradeRelaunchRoundTrip(alloc, argv, chosen_mode, with_control, with_revision);
+}
+
+test "upgrade_relaunch_args: UpgradeArgs.build preserves launch flags and round-trips through parseInteractiveLaunch on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzUpgradeRelaunchArgs, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "\x00--ask",
+            "\x00--permission-mode\x00ask",
+            "\x0c--ask\x00--no-additional-dirs\x00--provider-strict\x00--profile\x00reviewer",
+            "\x01--full-access\x00--model\x00openai/gpt-5",
+            "\x08--context-limit\x00skill_file_bytes=123\x00--tool-placement\x00shell=on_demand",
+            "\x04--instances\x002\x00--control-dir\x00/tmp/old\x00--control-key-fd\x007\x00--ask",
+        }) ++ @import("fuzz_corpus").upgrade_relaunch_args.*),
+    });
+}
+
+test "every saved input of the upgrade_relaunch_args fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").upgrade_relaunch_args, upgrade_relaunch_args_buffer_bytes);
+}
+
+test "upgrade_relaunch_args: fixed-seed random launch flags round-trip through UpgradeArgs.build" {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x2b8e_54f1);
+    const rng = prng.random();
+    const groups = [_][]const [:0]const u8{
+        &.{"--ask"},
+        &.{"--auto"},
+        &.{"--full-access"},
+        &.{"--yolo"},
+        &.{ "--permission-mode", "ask" },
+        &.{"--permission-mode=auto"},
+        &.{"--no-additional-dirs"},
+        &.{ "--context-limit", "skill_file_bytes=256" },
+        &.{ "--tool-placement", "shell=on_demand" },
+        &.{"--provider-strict"},
+        &.{"--no-provider-strict"},
+        &.{ "--model", "openai/gpt-5" },
+        &.{ "--effort", "low" },
+        &.{ "--profile", "reviewer" },
+        &.{"--fast"},
+        &.{"--no-fast"},
+        &.{"--ultrafast"},
+        &.{"--no-ultrafast"},
+        &.{ "--add-dir", "/tmp/extra" },
+        &.{ "--instances", "3" },
+        &.{ "--control-dir", "/tmp/old", "--control-key-fd", "7" },
+    };
+    const modes = [_]?types.PermissionMode{ null, .ask, .auto, .yolo };
+    var buf: [64][:0]const u8 = undefined;
+    for (0..500) |_| {
+        var n: usize = 0;
+        const count = rng.intRangeAtMost(usize, 0, 12);
+        for (0..count) |_| {
+            const pick = groups[rng.uintLessThan(usize, groups.len)];
+            if (n + pick.len > buf.len) break;
+            @memcpy(buf[n..][0..pick.len], pick);
+            n += pick.len;
+        }
+        const chosen = modes[rng.uintLessThan(usize, modes.len)];
+        try checkUpgradeRelaunchRoundTrip(alloc, buf[0..n], chosen, rng.boolean(), rng.boolean());
     }
 }

@@ -1811,6 +1811,12 @@
       "module": "fx",
       "test": "terminal checkpoint restore and replay stay bounded on fuzzed bytes",
       "iterations": 100000
+    },
+    {
+      "name": "upgrade_relaunch_args",
+      "module": "fx",
+      "test": "upgrade_relaunch_args: UpgradeArgs.build preserves launch flags and round-trips through parseInteractiveLaunch on fuzzed bytes",
+      "iterations": 200000
     }
   ]
 }

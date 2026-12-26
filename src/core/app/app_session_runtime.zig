@@ -2870,8 +2870,8 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// The mode the person chose for `agent` in this run, which the
-        /// folder restart keeps; null when only startup or a profile set it.
-        fn chosenPermissionMode(app: *App, agent: *AppAgent) ?types.PermissionMode {
+        /// folder and upgrade restarts keep; null when only startup or a profile set it.
+        pub fn chosenPermissionMode(app: *App, agent: *AppAgent) ?types.PermissionMode {
             if (comptime !agents.hasAgentField(App, "permission_mode_chosen")) return null;
             const Permission = app_permission_runtime.Runtime(App);
             if (!Permission.chosenMode(app, agent)) return null;

@@ -13456,6 +13456,249 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
+  "update restart preserves launch flags and permission mode",
+  async () => {
+    const runUpgradeCase = async (opts: {
+      name: string;
+      cliArgs: string[];
+      sendBefore?: string;
+      switchToAsk?: boolean;
+      expectedFlags: (workspaceRoot: string) => string[];
+      targetFile: string;
+    }) => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), `fx-upd-flags-${opts.name}-`)));
+      const home = join(root, "home");
+      const workspace = join(root, "ws");
+      const extraDir = join(workspace, "rel-extra");
+      const installDir = join(root, "install");
+      const argvLogPath = join(root, "upgrade-argv.log");
+      const stderrPath = join(root, "stderr.log");
+      const tracePath = join(root, "trace.log");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(extraDir, { recursive: true });
+      mkdirSync(installDir, { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ permission_mode: "full-access" }));
+      writeFileSync(stderrPath, "");
+      writeFileSync(tracePath, "");
+      const workspaceRoot = realpathSync(workspace);
+      const installedFx = join(installDir, "fx");
+      copyFileSync(FX_BIN, installedFx);
+      chmodSync(installedFx, 0o755);
+
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes("WRITE_AFTER_UPDATE")) {
+          if (body.includes(`"write_${opts.name}"`)) return fakeGatewayFinalText("AFTER_WRITE_DONE");
+          return fakeGatewayToolCall(`write_${opts.name}`, "write_file", {
+            path: opts.targetFile,
+            content: "should-wait-for-approval\n",
+          });
+        }
+        return fakeGatewayFinalText("BEFORE_UPDATE_DONE");
+      });
+      const release = startUpgradeServer(root, argvLogPath);
+      let active: TmuxSession | null = null;
+      let passed = false;
+      try {
+        active = await TmuxSession.create({
+          cmd: [installedFx, ...opts.cliArgs].map(shellQuote).join(" "),
+          cwd: workspaceRoot,
+          env: {
+            ...manualUpgradeEnv(home, gateway, release),
+            FX_TRACE_LOG: tracePath,
+            FX_TRACE_SCOPES: "core,session,upgrade",
+          },
+          stderrPath,
+          width: 110,
+          height: 32,
+        });
+        await active.waitForComposer(TIMEOUT);
+        if (opts.sendBefore) {
+          await active.sendText(opts.sendBefore);
+          await active.waitForReplyAndTurnEnd("BEFORE_UPDATE_DONE", TIMEOUT);
+        }
+        if (opts.switchToAsk) {
+          await active.sendText("/permissions ask");
+          await active.waitForPane((pane) => stripAnsi(pane).includes("ask · "), TIMEOUT);
+        }
+        await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+        await active.sendHexBytes(["07"]);
+        await waitForCondition(
+          () => existsSync(argvLogPath) && readFileSync(argvLogPath, "utf8").includes("\t--upgrade-relaunch"),
+          `${opts.name} relaunch argv`,
+          UPGRADE_TIMEOUT,
+        );
+        await active.waitForComposer(TIMEOUT);
+
+        const relaunchLine = readFileSync(argvLogPath, "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => line.split("\t"))
+          .find((parts) => parts[0] === installedFx && parts.includes("--upgrade-relaunch"));
+        expect(relaunchLine).toBeDefined();
+        const resumeIndex = relaunchLine!.indexOf("resume");
+        expect(resumeIndex).toBeGreaterThan(0);
+        expect(relaunchLine![resumeIndex + 2]).toBe("--upgrade-relaunch");
+        const passedFlags = relaunchLine!.slice(1, resumeIndex);
+        expect([opts.name, passedFlags]).toEqual([opts.name, opts.expectedFlags(workspaceRoot)]);
+
+        await active.sendText("WRITE_AFTER_UPDATE");
+        await active.waitForText("Apply this change?", TIMEOUT);
+        expect(existsSync(join(workspaceRoot, opts.targetFile))).toBe(false);
+        await active.sendKeys("3");
+        await active.waitForReplyAndTurnEnd("AFTER_WRITE_DONE", TIMEOUT);
+        expect(existsSync(join(workspaceRoot, opts.targetFile))).toBe(false);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+        passed = true;
+      } finally {
+        await active?.kill();
+        release.stop();
+        gateway.stop();
+        if (passed) rmSync(root, { recursive: true, force: true });
+        else console.error(`retained ${opts.name} trace at ${tracePath}`);
+      }
+    };
+
+    await runUpgradeCase({
+      name: "flags",
+      cliArgs: [
+        "--ask",
+        "--no-additional-dirs",
+        "--context-limit",
+        "skill_file_bytes=123",
+        "--tool-placement",
+        "shell=on_demand",
+        "--provider-strict",
+        "--model",
+        FAKE_GATEWAY_MODEL,
+        "--effort",
+        "low",
+        "--add-dir",
+        "rel-extra",
+      ],
+      sendBefore: "Initial turn before update",
+      expectedFlags: (ws) => [
+        "--ask",
+        "--no-additional-dirs",
+        "--context-limit=skill_file_bytes=123",
+        "--tool-placement=shell=on_demand",
+        "--provider-strict",
+        `--model=${FAKE_GATEWAY_MODEL}`,
+        "--effort=low",
+        `--add-dir=${join(ws, "rel-extra")}`,
+      ],
+      targetFile: "after-flags.txt",
+    });
+
+    await runUpgradeCase({
+      name: "chosen-mode",
+      cliArgs: ["--full-access", "--model", FAKE_GATEWAY_MODEL],
+      sendBefore: "Turn before mode switch",
+      switchToAsk: true,
+      expectedFlags: () => ["--full-access", `--model=${FAKE_GATEWAY_MODEL}`, "--permission-mode=ask"],
+      targetFile: "after-chosen.txt",
+    });
+
+    await runUpgradeCase({
+      name: "pristine",
+      cliArgs: ["--ask"],
+      expectedFlags: () => ["--ask"],
+      targetFile: "after-pristine.txt",
+    });
+  },
+  UPGRADE_TIMEOUT * 4,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "update restart preserves random launch flag combinations (fixed seed)",
+  async () => {
+    // Deterministic Mulberry32 PRNG (fixed seed 0x2b8e54f1).
+    let state = 0x2b8e54f1;
+    const next = () => {
+      state = (state + 0x6d2b79f5) | 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 0x100000000;
+    };
+    const pick = <T>(items: readonly T[]): T => items[Math.floor(next() * items.length)]!;
+    type FlagSpec = { cli: string[]; canonical: (ws: string) => string };
+    const perms: readonly FlagSpec[] = [
+      { cli: ["--ask"], canonical: () => "--ask" },
+      { cli: ["--permission-mode", "ask"], canonical: () => "--permission-mode=ask" },
+      { cli: ["--permission-mode=auto"], canonical: () => "--permission-mode=auto" },
+      { cli: ["--full-access"], canonical: () => "--full-access" },
+    ];
+    const extras: readonly FlagSpec[] = [
+      { cli: ["--no-additional-dirs"], canonical: () => "--no-additional-dirs" },
+      { cli: ["--context-limit", "skill_file_bytes=256"], canonical: () => "--context-limit=skill_file_bytes=256" },
+      { cli: ["--tool-placement", "shell=on_demand"], canonical: () => "--tool-placement=shell=on_demand" },
+      { cli: ["--provider-strict"], canonical: () => "--provider-strict" },
+      { cli: ["--no-provider-strict"], canonical: () => "--no-provider-strict" },
+      { cli: ["--effort", "low"], canonical: () => "--effort=low" },
+      { cli: ["--add-dir", "rel-extra"], canonical: (ws) => `--add-dir=${join(ws, "rel-extra")}` },
+    ];
+
+    for (let i = 0; i < 3; i++) {
+      const chosen: FlagSpec[] = [pick(perms)];
+      const count = 1 + Math.floor(next() * 3);
+      for (let j = 0; j < count; j++) chosen.push(pick(extras));
+      for (let j = chosen.length - 1; j > 0; j--) {
+        const k = Math.floor(next() * (j + 1));
+        [chosen[j], chosen[k]] = [chosen[k]!, chosen[j]!];
+      }
+      const root = realpathSync(mkdtempSync(join(tmpdir(), `fx-upd-fuzz-${i}-`)));
+      const home = join(root, "home");
+      const workspace = join(root, "ws");
+      const installDir = join(root, "install");
+      const argvLogPath = join(root, "upgrade-argv.log");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(join(workspace, "rel-extra"), { recursive: true });
+      mkdirSync(installDir, { recursive: true });
+      const workspaceRoot = realpathSync(workspace);
+      const installedFx = join(installDir, "fx");
+      copyFileSync(FX_BIN, installedFx);
+      chmodSync(installedFx, 0o755);
+      const gateway = startFakeGateway([]);
+      const release = startUpgradeServer(root, argvLogPath);
+      let active: TmuxSession | null = null;
+      try {
+        active = await TmuxSession.create({
+          cmd: [installedFx, ...chosen.flatMap((f) => f.cli)].map(shellQuote).join(" "),
+          cwd: workspaceRoot,
+          env: manualUpgradeEnv(home, gateway, release),
+          width: 110,
+          height: 32,
+        });
+        await active.waitForComposer(TIMEOUT);
+        await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+        await active.sendHexBytes(["07"]);
+        await waitForCondition(
+          () => existsSync(argvLogPath) && readFileSync(argvLogPath, "utf8").includes("\t--upgrade-relaunch"),
+          `fuzz-${i} relaunch argv`,
+          UPGRADE_TIMEOUT,
+        );
+        const relaunchLine = readFileSync(argvLogPath, "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => line.split("\t"))
+          .find((parts) => parts[0] === installedFx && parts.includes("--upgrade-relaunch"));
+        expect(relaunchLine).toBeDefined();
+        const resumeIndex = relaunchLine!.indexOf("resume");
+        expect([i, relaunchLine!.slice(1, resumeIndex)]).toEqual([
+          i,
+          chosen.map((f) => f.canonical(workspaceRoot)),
+        ]);
+      } finally {
+        await active?.kill();
+        release.stop();
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+  },
+  UPGRADE_TIMEOUT * 4,
+);
+
+test.skipIf(!tmuxAvailable())(
   "control sequences in a model reply show as text, live and after resume",
   async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-model-control-")));
