@@ -22,6 +22,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import zlib
 from collections.abc import Callable, Mapping, Sequence
 
 from scripts import check_stable, child_process, zig_text
@@ -79,7 +80,7 @@ MACOS_SIGN_MAX_SHRINK_BYTES = 64 * 1024
 MACOS_SIGN_MAX_GROWTH_BYTES = 512 * 1024
 # Developer ID signing adds +0 to +16 KiB (measured +144 B on v0.0.21, up to one
 # 16 KiB Apple Silicon page); pre-sign ratchet checks reserve this margin so the
-# signed binary still stays strictly below the ratchet limit.
+# signed binary still stays at or below the ratchet limit.
 MACOS_PRE_SIGN_RATCHET_MARGIN_BYTES = 16 * 1024
 
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
@@ -1820,7 +1821,7 @@ def _extract_archive_fx(archive_path: pathlib.Path) -> tuple[bytes | None, list[
                         errors.append(f"{archive_path.name}: could not extract fx binary")
                     else:
                         fx_bytes = stream.read()
-    except (OSError, tarfile.TarError) as error:
+    except (EOFError, OSError, tarfile.TarError, zlib.error) as error:
         return None, [f"{archive_path.name}: could not read archive: {error}"]
 
     if set(seen) != EXPECTED_ARCHIVE_MEMBERS or len(seen) != len(EXPECTED_ARCHIVE_MEMBERS):

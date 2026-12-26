@@ -1327,6 +1327,27 @@ class FastReleaseGuardTests(unittest.TestCase):
                 binary_ratchet_path=tight_ratchet,
             )
 
+        # Truncated .tar.gz must fail cleanly via ReleaseGuardError (no uncaught EOFError/zlib.error).
+        trunc_root = self.root / "rel-truncated"
+        trunc_root.mkdir()
+        archives_t, manifests_t, proofs_t, intel_sha_t = stage_good_release(trunc_root, corpus_path=self.corpus)
+        mac_tar = archives_t / "fx-macos-aarch64.tar.gz"
+        raw_tar = mac_tar.read_bytes()
+        truncated = raw_tar[: max(24, len(raw_tar) // 2)]
+        mac_tar.write_bytes(truncated)
+        digest = hashlib.sha256(truncated).hexdigest()
+        (archives_t / "fx-macos-aarch64.tar.gz.sha256").write_text(f"{digest}  fx-macos-aarch64.tar.gz\n", encoding="utf-8")
+        with self.assertRaisesRegex(rg.ReleaseGuardError, r"fx-macos-aarch64\.tar\.gz: could not read archive"):
+            rg.check_release(
+                archives_dir=archives_t,
+                manifests_dir=manifests_t,
+                proofs_dir=proofs_t,
+                intel_sha256=intel_sha_t,
+                commit_sha=COMMIT,
+                version=f"v{VERSION}",
+                corpus_path=self.corpus,
+            )
+
     def test_verify_manifest_rejects_vacuous_samples_missing_aa_noise_and_partial_results(self) -> None:
         binary = make_binary("aarch64-linux", 4096)
         bpath = self.root / "fx-forgery"
