@@ -493,6 +493,11 @@ class Llvm:
         self.BlockName = f("LLVMGetBasicBlockName", C.c_char_p, P)
         self.IsAArgument = f("LLVMIsAArgument", P, P)
         self.IsAStoreInst = f("LLVMIsAStoreInst", P, P)
+        self.IsASwitchInst = f("LLVMIsASwitchInst", P, P)
+        self.SwitchCaseValue = f("LLVMGetSwitchCaseValue", P, P, C.c_uint)
+        self.GetAllocatedType = f("LLVMGetAllocatedType", P, P)
+        self.StoreSize = f("LLVMStoreSizeOfType", C.c_ulonglong, P, P)
+        self.IsPoison = f("LLVMIsPoison", C.c_int, P)
         self.IsASelectInst = f("LLVMIsASelectInst", P, P)
         self.BuildSelect = f("LLVMBuildSelect", P, P, P, P, P, C.c_char_p)
         self.BuildZExt = f("LLVMBuildZExt", P, P, P, P, C.c_char_p)
@@ -2857,17 +2862,126 @@ def _callers(llvm: Llvm, fn) -> list[str]:
     })
 
 
-def _dropped_outputs(llvm: Llvm, mod) -> tuple[int, list[dict]]:
-    """The number of outlined functions in `mod`, and those with a non-entry
-    block that nothing branches to.
+_OUTPUT_BLOCK_RE = re.compile(r"^output_block_(\d+)_(\d+)(?:\.\d+)?$")
 
-    The IR outliner leaves such blocks when two regions store the same
-    outputs in two different ways, which needs a switch it only builds when
-    the stored outputs differ. The blocks hold the stores of the region's
-    outputs, so those stores never run and each caller reads its output slot
-    uninitialized. Nothing else the outliner or CodeExtractor builds is
-    unreachable.
+
+def _block_stores_to_param(llvm: Llvm, block) -> bool:
+    inst = llvm.FirstInstruction(block)
+    while inst:
+        if llvm.IsAStoreInst(inst) and llvm.IsAArgument(llvm.GetOperand(inst, 1)):
+            return True
+        inst = llvm.NextInstruction(inst)
+    return False
+
+
+def _inconsistent_output_switches(llvm: Llvm, td, fn) -> tuple[list[str], bool]:
+    """Return `(blocks, stores_to_parameter)` for any output-block switch in
+    `fn` whose region-to-case mapping is inconsistent across exits, or whose
+    reachable output block stores through a null/undef/poison or too-small
+    alloca argument at a call site with that selector value."""
+    param_indices = {llvm.GetParam(fn, i): i for i in range(llvm.CountParams(fn))}
+    region_to_cases: dict[int, dict[int, set[int]]] = collections.defaultdict(lambda: collections.defaultdict(set))
+    case_to_regions: dict[int, dict[int, set[int]]] = collections.defaultdict(lambda: collections.defaultdict(set))
+    region_blocks: dict[int, dict[int, list[str]]] = collections.defaultdict(lambda: collections.defaultdict(list))
+    case_blocks: dict[int, dict[int, list[str]]] = collections.defaultdict(lambda: collections.defaultdict(list))
+    block_stores_param: dict[str, bool] = {}
+    case_stores: dict[int, dict[int, list[tuple[int, int, str]]]] = collections.defaultdict(
+        lambda: collections.defaultdict(list)
+    )
+
+    block = llvm.FirstBlock(fn)
+    while block:
+        term = llvm.BlockTerminator(block)
+        if term and llvm.IsASwitchInst(term):
+            cond = llvm.GetOperand(term, 0)
+            sel_idx = param_indices.get(cond)
+            for k in range(1, llvm.NumSuccessors(term)):
+                case_val = llvm.SwitchCaseValue(term, k)
+                if not case_val or not llvm.IsAConstantInt(case_val):
+                    continue
+                case_int = int(llvm.ConstSExt(case_val))
+                target = llvm.Successor(term, k)
+                raw_name = llvm.BlockName(target)
+                tname = raw_name.decode("utf-8", "replace") if raw_name else ""
+                match = _OUTPUT_BLOCK_RE.match(tname)
+                if match is None:
+                    continue
+                region_id = int(match.group(1))
+                region_to_cases[cond][region_id].add(case_int)
+                case_to_regions[cond][case_int].add(region_id)
+                region_blocks[cond][region_id].append(tname)
+                case_blocks[cond][case_int].append(tname)
+                if tname not in block_stores_param:
+                    block_stores_param[tname] = _block_stores_to_param(llvm, target)
+                if sel_idx is not None:
+                    inst = llvm.FirstInstruction(target)
+                    while inst:
+                        if llvm.IsAStoreInst(inst):
+                            dst = llvm.GetOperand(inst, 1)
+                            dst_idx = param_indices.get(dst)
+                            if dst_idx is not None:
+                                val = llvm.GetOperand(inst, 0)
+                                store_bytes = int(llvm.StoreSize(td, llvm.TypeOf(val))) if td else 0
+                                case_stores[sel_idx][case_int].append((dst_idx, store_bytes, tname))
+                        inst = llvm.NextInstruction(inst)
+        block = llvm.NextBlock(block)
+
+    bad_blocks: set[str] = set()
+    for cond, reg_map in region_to_cases.items():
+        for region_id, cases in reg_map.items():
+            if len(cases) > 1:
+                bad_blocks.update(region_blocks[cond][region_id])
+    for cond, case_map in case_to_regions.items():
+        for case_int, regions in case_map.items():
+            if len(regions) > 1:
+                bad_blocks.update(case_blocks[cond][case_int])
+
+    if case_stores:
+        for user in _users(llvm, fn):
+            if not (llvm.IsACallInst(user) or llvm.IsAInvoke(user)):
+                continue
+            if llvm.CalledValue(user) != fn:
+                continue
+            n_args = int(llvm.NumArgOperands(user))
+            for sel_idx, cases_for_sel in case_stores.items():
+                if sel_idx >= n_args:
+                    continue
+                sel_arg = llvm.GetOperand(user, sel_idx)
+                if not llvm.IsAConstantInt(sel_arg):
+                    continue
+                call_case = int(llvm.ConstSExt(sel_arg))
+                for dst_idx, store_bytes, blk_name in cases_for_sel.get(call_case, ()):
+                    if dst_idx >= n_args:
+                        continue
+                    ptr_arg = llvm.GetOperand(user, dst_idx)
+                    if llvm.IsNull(ptr_arg) or llvm.IsUndef(ptr_arg) or llvm.IsPoison(ptr_arg):
+                        bad_blocks.add(blk_name)
+                    elif td and store_bytes and llvm.IsAAllocaInst(ptr_arg):
+                        count_val = llvm.GetOperand(ptr_arg, 0)
+                        if llvm.IsAConstantInt(count_val):
+                            alloc_ty = llvm.GetAllocatedType(ptr_arg)
+                            alloc_bytes = int(llvm.ABISize(td, alloc_ty)) * int(llvm.ConstZExt(count_val))
+                            if store_bytes > alloc_bytes:
+                                bad_blocks.add(blk_name)
+
+    if not bad_blocks:
+        return [], False
+    ordered = sorted(bad_blocks)
+    return ordered, any(block_stores_param.get(b, False) for b in ordered)
+
+
+def _dropped_outputs(llvm: Llvm, mod) -> tuple[int, list[tuple[dict, str]]]:
+    """The number of outlined functions in `mod`, and those with unreachable
+    output-store blocks or inconsistent output-block switch cases.
+
+    The IR outliner can leave unreachable output blocks when two regions store
+    the same outputs differently without building a switch, or misnumber an
+    exit's output-block switch cases when one region has no outputs on that
+    exit (restarting case indices from 0). Either causes callers to read
+    uninitialized outputs or overwrite undersized/null slots.
     """
+    dl = llvm.GetDL(mod)
+    td = llvm.CreateTD(dl) if dl else None
     count, instances = 0, []
     fn = llvm.FirstFunction(mod)
     while fn:
@@ -2876,19 +2990,35 @@ def _dropped_outputs(llvm: Llvm, mod) -> tuple[int, list[dict]]:
             count += 1
             blocks = _unreachable_blocks(llvm, fn)
             if blocks:
-                instances.append({
-                    "function": name,
-                    "blocks": [block for block, _ in blocks],
-                    "stores_to_parameter": any(stores for _, stores in blocks),
-                    "callers": _callers(llvm, fn),
-                })
+                instances.append((
+                    {
+                        "function": name,
+                        "blocks": [block for block, _ in blocks],
+                        "stores_to_parameter": any(stores for _, stores in blocks),
+                        "callers": _callers(llvm, fn),
+                    },
+                    "unreachable",
+                ))
+            else:
+                switch_blocks, stores = _inconsistent_output_switches(llvm, td, fn)
+                if switch_blocks:
+                    instances.append((
+                        {
+                            "function": name,
+                            "blocks": switch_blocks,
+                            "stores_to_parameter": stores,
+                            "callers": _callers(llvm, fn),
+                        },
+                        "switch",
+                    ))
         fn = llvm.NextFunction(fn)
     return count, instances
 
 
 def dropped_outputs(llvm: Llvm, source: pathlib.Path) -> dict:
     _, mod = llvm.load(source)
-    count, instances = _dropped_outputs(llvm, mod)
+    count, entries = _dropped_outputs(llvm, mod)
+    instances = [instance for instance, _ in entries]
     return {
         "pass": "dropped-outputs",
         "outlined_functions": count,
@@ -2916,9 +3046,14 @@ def check_outlined(llvm: Llvm, source: pathlib.Path) -> dict:
                     if llvm.IsAConstantExpr(operand) and _holds_parameter(llvm, operand):
                         findings.append(f"{name}: constant expression with a parameter operand")
         fn = llvm.NextFunction(fn)
-    for instance in _dropped_outputs(llvm, mod)[1]:
+    for instance, kind in _dropped_outputs(llvm, mod)[1]:
+        detail = (
+            "output stores in blocks with no predecessors"
+            if kind == "unreachable"
+            else "inconsistent output-block switch cases"
+        )
         findings.append(
-            f"{instance['function']}: output stores in blocks with no predecessors "
+            f"{instance['function']}: {detail} "
             f"({', '.join(instance['blocks'])}), called from {', '.join(instance['callers']) or 'nothing'}"
         )
     if findings:
