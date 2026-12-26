@@ -202,6 +202,8 @@ pub const Status = struct {
     text: Text = .{},
     /// A form that fits 46 columns; empty when `text` already does.
     short: Text = .{},
+    /// Byte length of the leading cause name in `text`, or 0 when none.
+    cause_len: u8 = 0,
 
     pub const Kind = enum { clear, waiting, retrying, need_user };
 
@@ -1083,13 +1085,10 @@ const seconds_per_minute: u64 = 60;
 const seconds_per_hour: u64 = 60 * seconds_per_minute;
 const seconds_per_day: u64 = 24 * seconds_per_hour;
 
-/// The status line's name for what failed: fx's own words for it, else its
-/// kind's. Null for a kind the status line names in its question instead,
-/// and when nothing failed. Borrows `state`.
-fn causeName(state: *const State) ?[]const u8 {
-    if (state.cause_text.len > 0) return state.cause_text.slice();
-    const cause = state.cause orelse return null;
-    return switch (cause) {
+/// Fixed safe display name for a failure kind, or null for kinds named only in
+/// their user-facing question.
+pub noinline fn failureLabel(kind: Failure.Kind) ?[]const u8 {
+    return switch (kind) {
         .offline => "Offline",
         .dropped => "Connection lost",
         .unreadable => "Unreadable reply",
@@ -1101,6 +1100,19 @@ fn causeName(state: *const State) ?[]const u8 {
         .not_sent => "Not sent",
         .rejected, .sign_in, .quota, .daily_limit => null,
     };
+}
+
+/// The status line's name for what failed: fx's own words for it, else its
+/// kind's. Null for a kind the status line names in its question instead,
+/// and when nothing failed. Borrows `state`.
+fn causeName(state: *const State) ?[]const u8 {
+    if (state.cause_text.len > 0) return state.cause_text.slice();
+    return failureLabel(state.cause orelse return null);
+}
+
+noinline fn leadingCauseLen(text: *const Text, cause: ?[]const u8) u8 {
+    const name = cause orelse return 0;
+    return if (std.mem.startsWith(u8, text.slice(), name)) @intCast(name.len) else 0;
 }
 
 /// The status line's name for the failure the module resends after on its
@@ -1121,10 +1133,13 @@ fn reasonText(state: *const State) []const u8 {
 fn waitingStatus(state: *const State, now_ms: u64) Status {
     const remaining_ms = state.wait_until_ms -| now_ms;
     const next = Clock.of(@max(1, (remaining_ms +| 999) / 1000));
-    return .{
+    const cause = causeName(state);
+    var status: Status = .{
         .kind = .waiting,
-        .text = textOf("{s} · in {s} (try {d})", .{ reasonText(state), next.slice(), state.attempt +| 1 }),
+        .text = textOf("{s} · in {s} (try {d})", .{ cause orelse "Retrying", next.slice(), state.attempt +| 1 }),
     };
+    status.cause_len = leadingCauseLen(&status.text, cause);
+    return status;
 }
 
 fn retryingStatus(state: *const State, now_ms: u64) Status {
@@ -1159,7 +1174,13 @@ fn retryingStatus(state: *const State, now_ms: u64) Status {
         else
             textOf("{s} · retrying (try {d})", .{ reasonText(state), state.attempt }),
     };
-    return .{ .kind = .retrying, .text = text };
+    const cause: ?[]const u8 = switch (state.retry_label) {
+        .compacting => failureLabel(.too_long),
+        .after_content_filter => content_filter_name,
+        .after_failure => if (state.cause == .server and state.flags.no_fast) failureLabel(.server) else causeName(state),
+        .resuming, .after_sign_in, .after_user, .without_effort_updates => null,
+    };
+    return .{ .kind = .retrying, .text = text, .cause_len = leadingCauseLen(&text, cause) };
 }
 
 /// The wait for a sign-in, with how long it has lasted and when it resends.
@@ -3403,4 +3424,33 @@ test "stage_changed formats retry transport stages with elapsed seconds and stay
     _ = startNew(&effort, 0, false);
     _ = step(&effort, .{ .failed = .{ .kind = .rejected, .updates_refused = true } }, 1_000);
     try testing.expectEqual(Plan{}, step(&effort, .{ .stage_changed = .connecting }, 2_000));
+}
+
+test "live retrying: failureLabel and cause_len cover waiting, retrying, non-failure labels, and Recovering fallback" {
+    try std.testing.expectEqualStrings("Gateway error", failureLabel(.server).?);
+    try std.testing.expectEqualStrings("Rate limited", failureLabel(.rate_limited).?);
+    try std.testing.expectEqualStrings("Connection lost", failureLabel(.dropped).?);
+    try std.testing.expect(failureLabel(.rejected) == null);
+    try std.testing.expect(failureLabel(.sign_in) == null);
+
+    var state: State = .{};
+    _ = step(&state, .{ .start = .{} }, 0);
+    const wait_plan = step(&state, .{ .failed = .{ .kind = .server, .retry_after_ms = 5_000 } }, 1_000);
+    const wait_status = wait_plan.status.?;
+    try std.testing.expectEqualStrings("Gateway error", wait_status.text.slice()[0..wait_status.cause_len]);
+
+    const retry_plan = tickUntilSend(&state, 1_000).plan;
+    const retry_status = retry_plan.status.?;
+    try std.testing.expectEqualStrings("Gateway error", retry_status.text.slice()[0..retry_status.cause_len]);
+
+    var resuming: State = .{ .phase = .sending, .attempt = 2, .cause = .server, .retry_label = .resuming };
+    try std.testing.expectEqual(@as(u8, 0), retryingStatus(&resuming, 0).cause_len);
+
+    var no_fast: State = .{ .phase = .sending, .attempt = 2, .cause = .server, .flags = .{ .no_fast = true } };
+    no_fast.cause_text = constText("custom timeout text");
+    const nf = retryingStatus(&no_fast, 0);
+    try std.testing.expectEqualStrings("Gateway error", nf.text.slice()[0..nf.cause_len]);
+
+    const fallback = constText("Recovering");
+    try std.testing.expectEqual(@as(u8, 0), leadingCauseLen(&fallback, "Gateway error"));
 }

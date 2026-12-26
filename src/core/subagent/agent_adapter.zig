@@ -285,6 +285,17 @@ pub fn run(
     admission: domain.AdmissionSnapshot,
     cancel: *std.atomic.Value(bool),
 ) execution.ServiceError!execution.RunOutcome {
+    defer turn.workerRuntime().setRecoveryStatus(null);
+    return runInner(config, turn, message, admission, cancel);
+}
+
+noinline fn runInner(
+    config: Config,
+    turn: *execution.TurnContext,
+    message: domain.QueuedMessage,
+    admission: domain.AdmissionSnapshot,
+    cancel: *std.atomic.Value(bool),
+) execution.ServiceError!execution.RunOutcome {
     var arena_state = std.heap.ArenaAllocator.init(turn.alloc);
     defer mem_utils.deinit_arena(arena_state);
     const arena = arena_state.allocator();
@@ -1645,6 +1656,7 @@ fn pushLiveRouteRecoveryStatus(
     status: types.RouteRecoveryStatus,
 ) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
+    context.turn.workerRuntime().setRecoveryStatus(&status);
     context.turn.appendLiveEvent(.{ .route_recovery_status = &status });
 }
 
@@ -1668,6 +1680,7 @@ fn captureHttpError(
 
 fn pushLiveEvent(raw: *anyopaque, event: worker_runtime.WorkerEvent) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
+    if (event == .clear_route_recovery_status) context.turn.workerRuntime().setRecoveryStatus(null);
     if (event == .turn_phase_update) if (context.turn.live_metrics) |metrics| {
         metrics.notePhase(event.turn_phase_update.step_id, event.turn_phase_update.phase, io_mod.awakeMilliTimestamp());
     };

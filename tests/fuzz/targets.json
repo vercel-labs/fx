@@ -1811,6 +1811,12 @@
       "module": "fx",
       "test": "terminal checkpoint restore and replay stay bounded on fuzzed bytes",
       "iterations": 100000
+    },
+    {
+      "name": "live_retrying_cause",
+      "module": "fx",
+      "test": "live_retrying_cause: SafeCause, LiveRecovery.fromStatus, and WaitLabel stay bounded, masked, and balanced on fuzzed bytes",
+      "iterations": 200000
     }
   ]
 }

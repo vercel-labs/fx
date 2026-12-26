@@ -110,6 +110,11 @@ pub const State = union(enum) {
         };
     }
 
+    /// Live recovery state for the shown status row, excluding `safety_review`.
+    pub noinline fn liveRecovery(self: *const State) ?types.LiveRecovery {
+        return if (self.* == .route_recovery) types.LiveRecovery.fromStatus(&self.route_recovery.status) else null;
+    }
+
     /// Whether the status shown is a timed retry countdown after a failed model
     /// request, which one Esc cancels (`stopsFailedRequest`). Safety review
     /// waits stay active work.
@@ -301,4 +306,20 @@ test "Enter answers a wait for the user, but not a daily limit, which takes no r
     try std.testing.expect(!retry_state.waitsForRetry());
     retry_state.set_route_recovery(.{ .kind = .need_user, .need = .quota });
     try std.testing.expect(!retry_state.waitsForRetry());
+}
+
+test "live retrying: State.liveRecovery tracks retrying/need_user while keeping waitsForUser narrow" {
+    var state: State = .none;
+    try std.testing.expect(state.liveRecovery() == null);
+    state.set_route_recovery(.{ .kind = .waiting, .failure = .server });
+    try std.testing.expect(!state.waitsForUser());
+    try std.testing.expectEqualStrings("Gateway error", state.liveRecovery().?.retrying.slice());
+
+    state.set_route_recovery(.{ .kind = .waiting, .safety_review = true, .failure = .server });
+    try std.testing.expect(!state.waitsForUser());
+    try std.testing.expect(state.liveRecovery() == null);
+
+    state.set_route_recovery(.{ .kind = .need_user, .need = .rejected });
+    try std.testing.expect(state.waitsForUser());
+    try std.testing.expectEqual(types.LiveRecovery.need_user, state.liveRecovery().?);
 }

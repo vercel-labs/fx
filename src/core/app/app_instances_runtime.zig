@@ -161,6 +161,8 @@ pub const State = struct {
     label_buf: [192]u8 = undefined,
     /// Backs the "waiting on ..." activity row for subagents and monitors.
     subagent_wait_buf: [160]u8 = undefined,
+    /// Backs the footer's compact retrying-subagent cause summary.
+    retrying_note_buf: [app_agents_runtime.max_retrying_summary_bytes]u8 = undefined,
     /// Whether the first instance, kept in `App.main_agent`, still runs. It
     /// closes like any other and stays closed.
     first_open: bool = true,

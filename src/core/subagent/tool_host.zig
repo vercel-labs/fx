@@ -22,6 +22,7 @@ const close_test_controls = @import("close_test_controls.zig");
 const publish_test_controls = @import("publish_test_controls.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const execution_memory = @import("../agent/execution_memory.zig");
 const io_mod = @import("../shared/io.zig");
 const host_target = @import("../hosts/target.zig");
@@ -3189,6 +3190,8 @@ pub const Runtime = struct {
     const ChildState = enum {
         awaiting_approval,
         awaiting_answer,
+        need_user,
+        retrying,
         working,
         interrupted,
         finished,
@@ -3202,6 +3205,8 @@ pub const Runtime = struct {
             return switch (self) {
                 .awaiting_approval => "waiting for an approval",
                 .awaiting_answer => "waiting for the user's answer",
+                .need_user => "waiting for the user",
+                .retrying => "retrying",
                 .working => "working",
                 .interrupted => "interrupted",
                 .finished => "finished",
@@ -3222,7 +3227,7 @@ pub const Runtime = struct {
                 .fresh => self.label(),
                 .kept => switch (self) {
                     inline .awaiting_approval, .awaiting_answer => |state| comptime state.label() ++ " when this turn started",
-                    .working, .interrupted, .finished, .idle, .refusing => self.label(),
+                    .need_user, .retrying, .working, .interrupted, .finished, .idle, .refusing => self.label(),
                 },
             };
         }
@@ -3242,11 +3247,19 @@ pub const Runtime = struct {
         var waits: std.ArrayList(managed_owner.Owner.UserWaiting) = .empty;
         for (self.turn_works.items) |work| {
             const worker = work.worker orelse continue;
-            const waiting_for = worker.userWait() orelse continue;
-            try waits.append(alloc, .{ .child_id = work.child_id, .wait = waiting_for });
+            const waiting_for = worker.userWait();
+            const recovery = worker.liveRecovery();
+            if (waiting_for == null and recovery == null) continue;
+            try waits.append(alloc, .{ .child_id = work.child_id, .wait = waiting_for, .recovery = recovery });
         }
-        try waits.appendSlice(alloc, try self.managed.userWaits(alloc));
+        try self.managed.userWaits(alloc, &waits);
         return waits.items;
+    }
+
+    noinline fn retryingCause(state: ChildState, waits: []const managed_owner.Owner.UserWaiting, child_id: []const u8) []const u8 {
+        if (state != .retrying) return "";
+        for (waits) |*entry| if (entry.recovery) |*rec| if (rec.* == .retrying and std.mem.eql(u8, entry.child_id, child_id)) return rec.retrying.slice();
+        return "";
     }
 
     /// Under `admission_mutex`. `waits` is what `userWaitsLocked` returned
@@ -3261,10 +3274,11 @@ pub const Runtime = struct {
         if (self.isBusyLocked(child.id)) {
             // A wait counts only while the child works, so one a turn's end
             // left behind could not outlast it.
-            for (waits) |entry| if (std.mem.eql(u8, entry.child_id, child.id)) return switch (entry.wait) {
+            for (waits) |*entry| if (entry.wait) |wait| if (std.mem.eql(u8, entry.child_id, child.id)) return switch (wait) {
                 .approval => .awaiting_approval,
                 .question => .awaiting_answer,
             };
+            for (waits) |*entry| if (entry.recovery) |*rec| if (std.mem.eql(u8, entry.child_id, child.id)) return if (rec.* == .need_user) .need_user else .retrying;
             return .working;
         }
         return switch (child.phase) {
@@ -3364,9 +3378,13 @@ pub const Runtime = struct {
         for (registry.children) |child| {
             const name = child.agentName() orelse continue;
             if (self.closingIndexLocked(child.id) != null) continue;
+            const state = self.childStateLocked(child, waits);
+            const label = state.noteLabel(kind);
+            const cause = retryingCause(state, waits, child.id);
+            const state_text = if (cause.len > 0) try fmt_rt.allocPrint(alloc, "{s} ({s})", .{ label, cause }) else label;
             try rows.append(alloc, .{
                 .name = name,
-                .state = self.childStateLocked(child, waits).noteLabel(kind),
+                .state = state_text,
                 .outcome = if (child.last_outcome) |outcome| @tagName(outcome) else null,
                 .purpose = child.purpose,
             });
@@ -3408,6 +3426,8 @@ pub const Runtime = struct {
             if (listed > 0) out.writer.writeByte('\n') catch return error.OutOfMemory;
             const state = self.childStateLocked(child, waits);
             out.writer.print("{s}: {s}", .{ name, state.label() }) catch return error.OutOfMemory;
+            const cause = retryingCause(state, waits, child.id);
+            if (cause.len > 0) fmt_rt.print(&out.writer, " ({s})", .{cause}) catch return error.OutOfMemory;
             var showed_call = false;
             if (self.isBusyLocked(child.id)) for (calls) |entry| {
                 if (!std.mem.eql(u8, entry.child_id, child.id)) continue;
@@ -12576,6 +12596,48 @@ test "the parent's stop ends a question that waits in a turn the user typed on a
     try std.testing.expect(ended);
     runtime.endUserWork(child_id, work_id, .cancelled, "");
     hosted.finishProcessing();
+    try waitUntilQuiet(runtime);
+}
+
+test "live retrying: ChildState need_user and retrying, noteLabel kept, hosted turn_works, and fresh teamNote" {
+    try std.testing.expectEqualStrings("retrying", Runtime.ChildState.retrying.label());
+    try std.testing.expectEqualStrings("retrying", Runtime.ChildState.retrying.noteLabel(.kept));
+    try std.testing.expectEqualStrings("waiting for the user", Runtime.ChildState.need_user.label());
+    try std.testing.expectEqualStrings("waiting for the user", Runtime.ChildState.need_user.noteLabel(.kept));
+
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var hosted = worker_runtime.WorkerRuntime{};
+    defer hosted.deinit(alloc);
+    var fixture = MailboxFixture{ .hosted = &hosted };
+    defer fixture.deinit();
+    const runtime = try hostedMailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+    defer hosted.requestStop();
+
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "first" } }, "call-1", null);
+    try waitUntilQuiet(runtime);
+    const child_id = try reviewerId(runtime, arena);
+
+    const work_id = runtime.beginUserWork(alloc, child_id, &hosted, 11).?;
+    defer alloc.free(work_id);
+    hosted.setRecoveryStatus(&.{ .kind = .waiting, .failure = .server });
+    const retrying_status = try callTool(runtime, arena, .{ .status = .{} }, "call-2", null);
+    try std.testing.expect(std.mem.find(u8, retrying_status, "reviewer: retrying (Gateway error)") != null);
+    const fresh_note = (try runtime.teamNote(arena, 0)).?;
+    try std.testing.expect(std.mem.find(u8, fresh_note, "- reviewer: retrying (Gateway error)") != null);
+
+    hosted.setRecoveryStatus(&.{ .kind = .need_user, .need = .rejected });
+    const need_status = try callTool(runtime, arena, .{ .status = .{} }, "call-3", null);
+    try std.testing.expect(std.mem.find(u8, need_status, "reviewer: waiting for the user") != null);
+
+    hosted.setRecoveryStatus(null);
+    runtime.endUserWork(child_id, work_id, .completed, "ok");
     try waitUntilQuiet(runtime);
 }
 

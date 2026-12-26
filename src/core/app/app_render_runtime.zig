@@ -1216,13 +1216,16 @@ pub fn Runtime(comptime App: type) type {
                 app.subagentWaitStatus()
             else
                 @import("app_agents_runtime.zig").SubagentWait{};
-            // A waiting note takes the subagents' count's place, and the
-            // monitors stay beside it.
+            const retrying = if (comptime @hasDecl(App, "hiddenSubagentsRetrying")) app.hiddenSubagentsRetrying() else @import("app_agents_runtime.zig").RetryingSummary{};
+            // A waiting note takes the working subagents' count's place; retrying
+            // subagents and monitors stay beside it so a hidden retry is never masked.
             const background: render_input.BackgroundWork = .{
                 .working_subagents = if (comptime @hasDecl(App, "hiddenSubagentsWorking"))
                     (if (waiting_note.len == 0) app.hiddenSubagentsWorking() else 0)
                 else
                     0,
+                .retrying_subagents = retrying.count,
+                .retrying_cause = retrying.cause,
                 .monitors = subagent_wait.monitors.count,
                 .reminders = subagent_wait.monitors.reminders,
             };
@@ -1375,7 +1378,7 @@ pub fn Runtime(comptime App: type) type {
                 .agent_label = if (comptime @hasDecl(App, "footerAgentLabel")) app.footerAgentLabel() else "",
                 .waiting_note = waiting_note,
                 .background = background,
-                .subagent_wait = subagent_wait.label,
+                .subagent_wait = subagent_wait.parts,
                 .subagent_wait_since_ms = subagent_wait.since_ms,
                 .monitor_wait_active = subagent_wait.monitors.count > 0 and subagent_wait.label.len > 0,
                 .mcp_status = if (comptime @hasField(App, "mcp")) app.mcp.hostStatusText() else "",

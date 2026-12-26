@@ -975,6 +975,66 @@ fn isErrorName(raw: []const u8) bool {
     return lower;
 }
 
+/// Secret-masked, terminal-safe, single-line recovery cause text (`RULES.md` R4.6).
+pub const SafeCause = struct {
+    pub const max_bytes = recovery.max_cause_text_bytes;
+    bytes: [max_bytes]u8 = @splat(0),
+    len: u8 = 0,
+
+    pub fn init(raw: []const u8) SafeCause {
+        var scratch: [2048]u8 = undefined;
+        return initWithScratch(raw, &scratch);
+    }
+
+    fn initWithScratch(raw: []const u8, scratch: []u8) SafeCause {
+        var out: SafeCause = .{};
+        initInto(&out, raw, scratch);
+        return out;
+    }
+
+    fn initInto(out: *SafeCause, raw: []const u8, scratch: []u8) void {
+        if (raw.len == 0) return;
+        var fixed = std.heap.FixedBufferAllocator.init(scratch);
+        const alloc = fixed.allocator();
+        const masked = text_utils.maskSecretsCutShort(alloc, raw) catch return;
+        const encoded = text_utils.encodeTerminalSafeInline(alloc, masked, max_bytes) catch return;
+        const n: u8 = @intCast(@min(encoded.bytes.len, max_bytes));
+        out.len = n;
+        @memcpy(out.bytes[0..n], encoded.bytes[0..n]);
+    }
+
+    pub fn slice(self: *const SafeCause) []const u8 {
+        return self.bytes[0..self.len];
+    }
+};
+
+/// Live model-request recovery state (`need_user` carries zero text).
+pub const LiveRecovery = union(enum) {
+    retrying: SafeCause,
+    need_user,
+
+    pub noinline fn fromStatus(status: *const RouteRecoveryStatus) ?LiveRecovery {
+        if (status.safety_review) return null;
+        return switch (status.kind) {
+            .waiting, .retrying => {
+                const text = status.text.slice();
+                const raw: []const u8 = if (status.cause_len > 0 and status.cause_len <= text.len)
+                    text[0..status.cause_len]
+                else if (status.cause_len > text.len or text.len == 0 or std.mem.eql(u8, text, "Recovering"))
+                    (if (status.failure) |kind| recovery.failureLabel(kind) orelse "" else "")
+                else
+                    "";
+                var out: LiveRecovery = .{ .retrying = .{} };
+                var scratch: [2048]u8 = undefined;
+                SafeCause.initInto(&out.retrying, raw, &scratch);
+                return out;
+            },
+            .need_user => .need_user,
+            .recovered, .failed, .terminal_provider_error, .unsafe_assistant_output, .unsafe_tool_start, .content_filter => null,
+        };
+    }
+};
+
 pub const RouteRecoveryStatus = struct {
     pub const label_max_bytes: usize = 512;
 
@@ -1011,6 +1071,8 @@ pub const RouteRecoveryStatus = struct {
     text: recovery.Text = .{},
     /// A form of `text` that fits 46 columns; empty when `text` already does.
     short: recovery.Text = .{},
+    /// Byte length of the leading cause name in `text`, or 0 when none.
+    cause_len: u8 = 0,
     /// Sends of the request so far, including the first.
     attempt: usize = 0,
     /// The kind of the last failure the recovery module handled for this
@@ -1056,6 +1118,7 @@ pub const RouteRecoveryStatus = struct {
             .need = status.need,
             .text = status.text,
             .short = status.short,
+            .cause_len = status.cause_len,
             .attempt = attempt,
         };
     }
@@ -1290,6 +1353,55 @@ test "route recovery status carries the module's status and labels with its text
     try std.testing.expectEqual(@intFromPtr(&label_buf), @intFromPtr(label.ptr));
 
     try std.testing.expect(RouteRecoveryStatus.fromRecovery(.{ .kind = .clear }, 3) == null);
+}
+
+test "live retrying: SafeCause masks secrets and escapes controls with empty fallback, LiveRecovery.fromStatus covers all kinds" {
+    const masked = SafeCause.init("err OPENAI_API_KEY=qrelayfixturevalue\x1b[31m\nline");
+    try std.testing.expect(std.mem.find(u8, masked.slice(), "qrelayfixturevalue") == null);
+    try std.testing.expect(std.mem.find(u8, masked.slice(), "[redacted]") != null);
+    try std.testing.expect(std.mem.find(u8, masked.slice(), "\x1b") == null);
+    try std.testing.expect(std.mem.find(u8, masked.slice(), "\n") == null);
+
+    // Exhausted scratch falls back to empty, never a placeholder like "tool call".
+    const empty = SafeCause.initWithScratch("Gateway error", &.{});
+    try std.testing.expectEqualStrings("", empty.slice());
+
+    // safety_review is always ignored.
+    try std.testing.expect(LiveRecovery.fromStatus(&.{ .kind = .waiting, .safety_review = true, .failure = .server }) == null);
+    try std.testing.expect(LiveRecovery.fromStatus(&.{ .kind = .retrying, .safety_review = true, .failure = .server }) == null);
+
+    // need_user carries zero text.
+    try std.testing.expectEqual(LiveRecovery.need_user, LiveRecovery.fromStatus(&.{
+        .kind = .need_user,
+        .need = .rejected,
+        .text = testRecoveryText("secret detail"),
+    }).?);
+
+    // cause_len slicing, empty/Recovering/truncated fallback, and non-failure empty.
+    const with_len: RouteRecoveryStatus = .{
+        .kind = .waiting,
+        .text = testRecoveryText("Gateway error · retrying in 5s (try 2)"),
+        .cause_len = "Gateway error".len,
+        .failure = .server,
+    };
+    const r1 = LiveRecovery.fromStatus(&with_len).?;
+    try std.testing.expectEqualStrings("Gateway error", r1.retrying.slice());
+
+    const recovering: RouteRecoveryStatus = .{ .kind = .waiting, .text = testRecoveryText("Recovering"), .failure = .rate_limited };
+    try std.testing.expectEqualStrings("Rate limited", LiveRecovery.fromStatus(&recovering).?.retrying.slice());
+
+    const empty_text: RouteRecoveryStatus = .{ .kind = .retrying, .failure = .dropped };
+    try std.testing.expectEqualStrings("Connection lost", LiveRecovery.fromStatus(&empty_text).?.retrying.slice());
+
+    const bad_len: RouteRecoveryStatus = .{ .kind = .waiting, .text = testRecoveryText("hi"), .cause_len = 50, .failure = .offline };
+    try std.testing.expectEqualStrings("Offline", LiveRecovery.fromStatus(&bad_len).?.retrying.slice());
+
+    const non_failure: RouteRecoveryStatus = .{ .kind = .retrying, .text = testRecoveryText("Signed in · retrying (try 2)"), .failure = .server };
+    try std.testing.expectEqualStrings("", LiveRecovery.fromStatus(&non_failure).?.retrying.slice());
+
+    for ([_]RouteRecoveryStatus.Kind{ .recovered, .failed, .terminal_provider_error, .unsafe_assistant_output, .unsafe_tool_start, .content_filter }) |kind| {
+        try std.testing.expect(LiveRecovery.fromStatus(&.{ .kind = kind, .failure = .server }) == null);
+    }
 }
 
 test "route recovery terminal label names the cause, diagnostic, and attempts" {

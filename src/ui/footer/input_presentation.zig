@@ -6,6 +6,7 @@ const credentials = @import("../../core/auth/credentials.zig");
 const image_attachments = @import("../../core/images/image_attachments.zig");
 const command_specs = @import("../../core/slash_commands/command_specs.zig");
 const display_width = @import("../../core/shared/display_width.zig");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const list_window = @import("../../core/shared/list_window.zig");
 const skill_runtime = @import("../../core/skills/skill_runtime.zig");
 const types = @import("../../core/shared/types.zig");
@@ -620,18 +621,16 @@ pub fn composeHintRow(
     else
         ctx.mcp_status;
     var visible_background = ctx.background;
-    if (render_input.monitorWaitShown(ctx, approval_active)) visible_background.monitors = 0;
+    if (render_input.subagentWaitRowShown(ctx, approval_active)) {
+        if (ctx.monitor_wait_active) visible_background.monitors = 0;
+        visible_background.retrying_subagents -|= ctx.subagent_wait.retrying_count;
+        if (ctx.subagent_wait.retrying_count > 0) visible_background.retrying_cause = "";
+    }
     var whole_background_buf: [max_background_note_len]u8 = undefined;
     const whole_background = backgroundNote(visible_background, .whole, &whole_background_buf);
-    var short_background_buf: [max_background_note_len]u8 = undefined;
-    const short_background = backgroundNote(visible_background, .short, &short_background_buf);
-    var indicated_buf: [max_status_line_len + 192]u8 = undefined;
+    var indicated_buf: [max_status_line_len + max_background_note_len + 192]u8 = undefined;
     const indicated_text = joinStatusParts(&indicated_buf, &.{ status_text, whole_background, ctx.agent_label });
-    var short_buf: [max_status_line_len + 192]u8 = undefined;
-    const with_short_background: ?[]const u8 = if (short_background.len < whole_background.len)
-        joinStatusParts(&short_buf, &.{ status_text, short_background, ctx.agent_label })
-    else
-        null;
+    var short_buf: [max_status_line_len + max_background_note_len + 192]u8 = undefined;
     var without_background_buf: [max_status_line_len + 192]u8 = undefined;
     const without_background: ?[]const u8 = if (status_text.len > 0 and whole_background.len > 0)
         joinStatusParts(&without_background_buf, &.{ status_text, ctx.agent_label })
@@ -667,9 +666,15 @@ pub fn composeHintRow(
     // status it never cuts the model line; alone, its last form may, as far
     // as `layoutHintRow` lets any status.
     if (right.kind == .status) {
-        for ([_]?[]const u8{ with_short_background, without_background }) |fallback| {
+        var prev_len = whole_background.len;
+        for ([_]?BackgroundForm{ .short_cause, .count_only, .retrying_only, null }) |maybe_form| {
             if (layout.right_shown and !layout.left_cut) break;
-            right.text = fallback orelse continue;
+            right.text = if (maybe_form) |form| blk: {
+                const deg = backgroundNote(visible_background, form, &whole_background_buf);
+                if (deg.len == 0 or deg.len >= prev_len) continue;
+                prev_len = deg.len;
+                break :blk joinStatusParts(&short_buf, &.{ status_text, deg, ctx.agent_label });
+            } else without_background orelse continue;
             layout = layoutHintRow(approval_active, ctx, hint_line, hint_is_model_line, right, width, &beside_buf);
         }
     }
@@ -714,29 +719,36 @@ fn joinStatusParts(buf: []u8, parts: []const []const u8) []const u8 {
     return writer.buffered();
 }
 
-/// Three counts of up to 20 digits and their labels.
-const max_background_note_len: usize = 112;
+/// Four counts of up to 20 digits, labels, 4-byte " · " joins, and up to 64-byte retrying cause.
+const max_background_note_len: usize = 224;
 
-/// How the right side names the background work: whole, or without the
-/// subagents' verb when the row is short.
-const BackgroundForm = enum { whole, short };
+/// How the right side names the background work, from fullest to smallest.
+const BackgroundForm = enum { whole, short_cause, count_only, retrying_only };
 
 /// The background work as the right side names it, such as "2 subagents
-/// working · 1 monitor", or "2 subagents · 1 monitor" in its short form;
-/// empty when nothing runs. `buf` holds the text.
-fn backgroundNote(work: render_input.BackgroundWork, form: BackgroundForm, buf: []u8) []const u8 {
+/// working · 1 monitor", "1 retrying · Gateway error", or degraded shorter
+/// forms; empty when nothing runs. `buf` holds the text.
+noinline fn backgroundNote(work: render_input.BackgroundWork, form: BackgroundForm, buf: []u8) []const u8 {
+    if (form == .retrying_only and work.retrying_subagents == 0) return "";
     var writer: std.Io.Writer = .fixed(buf);
-    if (work.working_subagents > 0) {
-        writer.print("{d} subagent{s}", .{ work.working_subagents, if (work.working_subagents == 1) "" else "s" }) catch return "";
-        if (form == .whole) writer.writeAll(" working") catch return "";
+    if (work.retrying_subagents > 0) {
+        if (form != .retrying_only and work.working_subagents > 0) fmt_rt.print(&writer, "{d} working, ", .{work.working_subagents}) catch return "";
+        var cut_buf: [max_background_note_len]u8 = undefined;
+        const cause = if (form == .whole) work.retrying_cause else if (form == .short_cause) cutNote(work.retrying_cause, 20, &cut_buf) else "";
+        const sep: []const u8 = if (cause.len > 0) " · " else "";
+        fmt_rt.print(&writer, "{d} retrying{s}{s}", .{ work.retrying_subagents, sep, cause }) catch return "";
+    } else if (work.working_subagents > 0) {
+        const plural: []const u8 = if (work.working_subagents == 1) "" else "s";
+        const verb: []const u8 = if (form == .whole) " working" else "";
+        fmt_rt.print(&writer, "{d} subagent{s}{s}", .{ work.working_subagents, plural, verb }) catch return "";
     }
-    if (experiment_build.included and work.monitors > 0) {
-        if (writer.end > 0) writer.writeAll(" · ") catch return "";
-        writer.print("{d} monitor{s}", .{ work.monitors, if (work.monitors == 1) "" else "s" }) catch return "";
-    }
-    if (experiment_build.included and work.reminders > 0) {
-        if (writer.end > 0) writer.writeAll(" · ") catch return "";
-        writer.print("{d} reminder{s}", .{ work.reminders, if (work.reminders == 1) "" else "s" }) catch return "";
+    if (form != .retrying_only and experiment_build.included) {
+        for ([_]struct { usize, []const u8 }{ .{ work.monitors, "monitor" }, .{ work.reminders, "reminder" } }) |item| {
+            if (item[0] == 0) continue;
+            const sep: []const u8 = if (writer.end > 0) " · " else "";
+            const plural: []const u8 = if (item[0] == 1) "" else "s";
+            fmt_rt.print(&writer, "{s}{d} {s}{s}", .{ sep, item[0], item[1], plural }) catch return "";
+        }
     }
     return writer.buffered();
 }
@@ -2558,7 +2570,7 @@ test "the background note names the working subagents and the monitors, whole an
     };
     for (cases) |case| {
         try std.testing.expectEqualStrings(case.whole, backgroundNote(case.work, .whole, &buf));
-        try std.testing.expectEqualStrings(case.short, backgroundNote(case.work, .short, &buf));
+        try std.testing.expectEqualStrings(case.short, backgroundNote(case.work, .count_only, &buf));
     }
 
     // The largest counts still fit, whatever the width of `usize`.
@@ -2571,7 +2583,7 @@ test "the background note names the working subagents and the monitors, whole an
     );
     try std.testing.expectEqualStrings(
         try std.mem.print(&want_buf, "{d} subagents · {d} monitors", .{ most, most }),
-        backgroundNote(largest, .short, &buf),
+        backgroundNote(largest, .count_only, &buf),
     );
 }
 
@@ -2735,6 +2747,52 @@ test "a hidden agent's waiting note takes the subagents' count's place and keeps
     try std.testing.expectEqualStrings("helper needs approval · 1 monitor · main ↓", hintRowRightText(row.items, &right_buf));
 }
 
+test "live retrying: BackgroundWork degrades cleanly and subtracts shown subagent wait retrying count" {
+    var buf: [max_background_note_len]u8 = undefined;
+    const work: render_input.BackgroundWork = .{
+        .working_subagents = 1,
+        .retrying_subagents = 2,
+        .retrying_cause = "very-long-gateway-provider-timeout-cause",
+    };
+    const whole = backgroundNote(work, .whole, &buf);
+    try std.testing.expectEqualStrings("1 working, 2 retrying · very-long-gateway-provider-timeout-cause", whole);
+    const short_c = backgroundNote(work, .short_cause, &buf);
+    try std.testing.expect(short_c.len < whole.len and std.mem.find(u8, short_c, "…") != null);
+    try std.testing.expectEqualStrings("1 working, 2 retrying", backgroundNote(work, .count_only, &buf));
+    try std.testing.expectEqualStrings("2 retrying", backgroundNote(work, .retrying_only, &buf));
+    // With no retrying subagents, .retrying_only stays empty instead of splitting working from monitors/reminders.
+    try std.testing.expectEqualStrings(
+        "",
+        backgroundNote(.{ .working_subagents = 1, .monitors = 3, .reminders = 2 }, .retrying_only, &buf),
+    );
+
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    var right_buf: [256]u8 = undefined;
+    var ctx = testRenderContext(&input);
+    ctx.agent_label = "main ↓";
+    ctx.background = .{ .retrying_subagents = 1, .retrying_cause = "Gateway error" };
+    ctx.subagent_wait = .{ .base = "• waiting on 1 subagent", .retrying_count = 1, .cause = "Gateway error" };
+    // Wait row shown: retrying count subtracted, cause cleared, no duplicate in footer.
+    var idle_row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 120);
+    defer idle_row.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("main ↓", hintRowRightText(idle_row.items, &right_buf));
+
+    // Residual retrying child after subtraction drops the combined cause so it cannot borrow an own child's cause.
+    var residual_ctx = ctx;
+    residual_ctx.background = .{ .retrying_subagents = 2, .retrying_cause = "Gateway error, +1 more" };
+    var residual_row = try composeHintRow(std.testing.allocator, false, residual_ctx, .hidden, 120);
+    defer residual_row.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("1 retrying · main ↓", hintRowRightText(residual_row.items, &right_buf));
+
+    // Streaming: wait row hidden, footer shows retrying + cause beside hidden waiting_note.
+    ctx.stream.active = true;
+    ctx.waiting_note = "beta needs you";
+    var busy_row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 160);
+    defer busy_row.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("beta needs you · 1 retrying · Gateway error · main ↓", hintRowRightText(busy_row.items, &right_buf));
+}
+
 test "monitor activity: hint row omits duplicate monitor count while activity row shows monitor wait, and keeps it during turns, approvals, or reminders" {
     var input = InputRuntime{};
     defer input.deinit(std.testing.allocator);
@@ -2743,7 +2801,7 @@ test "monitor activity: hint row omits duplicate monitor count while activity ro
     // Idle with monitor wait row visible: no duplicate "1 monitor" on the status line.
     var ctx = testRenderContext(&input);
     ctx.background = .{ .monitors = 1 };
-    ctx.subagent_wait = "• waiting on 1 monitor (12s) · ↓ to view";
+    ctx.subagent_wait = .{ .base = "• waiting on 1 monitor", .clock = " (12s)", .hint = " · ↓ to view" };
     ctx.monitor_wait_active = true;
     var idle_row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 120);
     defer idle_row.deinit(std.testing.allocator);
@@ -2752,7 +2810,7 @@ test "monitor activity: hint row omits duplicate monitor count while activity ro
     // Mixed idle: subagent count stays on status line, monitor count is not duplicated.
     ctx.agent_label = "main ↓";
     ctx.background = .{ .working_subagents = 1, .monitors = 1 };
-    ctx.subagent_wait = "• waiting on 1 subagent and 1 monitor (12s) · ↓ to view";
+    ctx.subagent_wait = .{ .base = "• waiting on 1 subagent", .after = " and 1 monitor", .clock = " (12s)", .hint = " · ↓ to view" };
     var mixed_row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 120);
     defer mixed_row.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("1 subagent working · main ↓", hintRowRightText(mixed_row.items, &right_buf));

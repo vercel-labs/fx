@@ -3664,7 +3664,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
   );
 
   test(
-    "main's status says working for a subagent whose request waits for a sign-in, and main is told only the user can continue it",
+    "main's status says waiting for the user for a subagent whose request waits for a sign-in, and main is told only the user can continue it",
     async () => {
       const issuer = startFakeIssuer({ refresh: () => Response.json({ error: "invalid_grant" }, { status: 400 }) });
       const waitShows = held();
@@ -3704,8 +3704,8 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
       } finally {
         issuer.stop();
       }
-      expect(statuses[0]).toContain("signer: working");
-      expect(statuses[0]).not.toContain("waiting for");
+      expect(statuses[0]).toContain("signer: waiting for the user");
+      expect(statuses[0]).not.toContain("signer: working");
       expect(told).toContain("waits for the user (Sign-in expired). Only the user can continue it from their view, so tell them.");
     },
     TIMEOUT,

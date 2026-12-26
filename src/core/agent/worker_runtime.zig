@@ -1305,6 +1305,9 @@ pub const WorkerRuntime = struct {
     /// before a hidden instance's `.need_user` event drains still continues
     /// that instance and never opens a second sign-in.
     recovery_sign_in_waiting: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Live model-request recovery state under leaf `live_recovery_mutex` (never holds another lock).
+    live_recovery_mutex: std.Io.Mutex = .init,
+    live_recovery: ?types.LiveRecovery = null,
     /// Set when the person answers a request that waits for them, and
     /// cleared when the main loop shows the worker's next recovery status, so
     /// a provider switch never reads an old wait on the status row while the
@@ -2042,6 +2045,7 @@ pub const WorkerRuntime = struct {
         self.recovery_sign_in_waiting.store(false, .seq_cst);
         self.recovery_answer_unread.store(true, .seq_cst);
         self.recovery_continue_requested.store(true, .seq_cst);
+        self.setRecoveryStatus(null);
     }
 
     /// The person picked another model for a subagent request that waits
@@ -2054,6 +2058,7 @@ pub const WorkerRuntime = struct {
         self.began_work = true;
         self.recovery_answer_unread.store(true, .seq_cst);
         self.recovery_model_picked.store(true, .seq_cst);
+        self.setRecoveryStatus(null);
     }
 
     /// The sign-in fx opened for a request that waits for one closed without
@@ -2067,6 +2072,7 @@ pub const WorkerRuntime = struct {
         self.began_work = true;
         self.recovery_sign_in_waiting.store(false, .seq_cst);
         self.recovery_sign_in_closed.store(true, .seq_cst);
+        self.setRecoveryStatus(null);
     }
 
     /// The person switched provider while a request waits for their answer:
@@ -2076,6 +2082,7 @@ pub const WorkerRuntime = struct {
     pub fn requestRecoveryEnd(self: *WorkerRuntime) void {
         self.recovery_sign_in_waiting.store(false, .seq_cst);
         self.recovery_end_requested.store(true, .seq_cst);
+        self.setRecoveryStatus(null);
     }
 
     /// A request that waited for the user goes on without a call above, as
@@ -2087,6 +2094,25 @@ pub const WorkerRuntime = struct {
         self.began_work = true;
         self.recovery_sign_in_waiting.store(false, .seq_cst);
         self.recovery_answer_unread.store(true, .seq_cst);
+        self.setRecoveryStatus(null);
+    }
+
+    pub noinline fn setRecoveryStatus(self: *WorkerRuntime, status: ?*const types.RouteRecoveryStatus) void {
+        const next: ?types.LiveRecovery = if (status) |s| blk: {
+            if (s.safety_review) return;
+            break :blk types.LiveRecovery.fromStatus(s);
+        } else null;
+        const io = io_mod.getIo();
+        self.live_recovery_mutex.lockUncancelable(io);
+        defer self.live_recovery_mutex.unlock(io);
+        self.live_recovery = next;
+    }
+
+    pub noinline fn liveRecovery(self: *WorkerRuntime) ?types.LiveRecovery {
+        const io = io_mod.getIo();
+        self.live_recovery_mutex.lockUncancelable(io);
+        defer self.live_recovery_mutex.unlock(io);
+        return self.live_recovery;
     }
 
     pub fn setRecoverySignInWaiting(self: *WorkerRuntime, waiting: bool) void {
@@ -4437,6 +4463,7 @@ pub const WorkerRuntime = struct {
         self.active_context_compaction = false;
         self.worker_cond.broadcast(io_mod.getIo());
         self.worker_mutex.unlock(io_mod.getIo());
+        self.setRecoveryStatus(null);
     }
 
     /// Marks an agent turn that is executed directly rather than dequeued by
@@ -5134,6 +5161,7 @@ pub const WorkerRuntime = struct {
         self.began_work = true;
         self.recovery_answer_unread.store(true, .seq_cst);
         self.recovery_model_picked.store(true, .seq_cst);
+        self.setRecoveryStatus(null);
         return true;
     }
 
@@ -14790,6 +14818,36 @@ test "a turn that waits for a permission answer says so until the wait ends, how
             .stopped => runtime.requestStop(),
         }
         try expectAskReturns(thread, &state.returned, &runtime, null);
+    }
+}
+
+test "live retrying: LiveRecoveryCell sets, ignores safety_review, and clears on answer or finish" {
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(std.testing.allocator);
+    try std.testing.expect(runtime.liveRecovery() == null);
+
+    runtime.setRecoveryStatus(&.{ .kind = .waiting, .failure = .server });
+    try std.testing.expectEqualStrings("Gateway error", runtime.liveRecovery().?.retrying.slice());
+    try std.testing.expectEqual(@as(?WorkerRuntime.UserWait, null), runtime.userWait());
+
+    // safety_review does not set live recovery.
+    runtime.setRecoveryStatus(null);
+    runtime.setRecoveryStatus(&.{ .kind = .waiting, .safety_review = true, .failure = .server });
+    try std.testing.expect(runtime.liveRecovery() == null);
+
+    const clears = [_]enum { cont, pick, closed, end, began, finish }{ .cont, .pick, .closed, .end, .began, .finish };
+    for (clears) |how| {
+        runtime.setRecoveryStatus(&.{ .kind = .need_user, .need = .rejected });
+        try std.testing.expectEqual(types.LiveRecovery.need_user, runtime.liveRecovery().?);
+        switch (how) {
+            .cont => runtime.requestRecoveryContinue(),
+            .pick => runtime.requestRecoveryModelPick(),
+            .closed => runtime.requestRecoverySignInClosed(),
+            .end => runtime.requestRecoveryEnd(),
+            .began => runtime.markBeganWork(),
+            .finish => runtime.finishProcessing(),
+        }
+        try std.testing.expect(runtime.liveRecovery() == null);
     }
 }
 

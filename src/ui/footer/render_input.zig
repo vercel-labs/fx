@@ -18,6 +18,7 @@ const command_specs = @import("../../core/slash_commands/command_specs.zig");
 const settings_catalog = @import("../../core/config/settings_catalog.zig");
 const skill_runtime = @import("../../core/skills/skill_runtime.zig");
 const display_width = @import("../../core/shared/display_width.zig");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const types = @import("../../core/shared/types.zig");
 const workspace_access = @import("../../core/workspace/workspace_access.zig");
@@ -512,9 +513,15 @@ pub const max_static_status_activity_rows: u16 = 3;
 /// hidden subagents that work and the monitors of the agent on screen.
 pub const BackgroundWork = struct {
     working_subagents: usize = 0,
+    retrying_subagents: usize = 0,
+    retrying_cause: []const u8 = "",
     monitors: usize = 0,
     reminders: usize = 0,
 };
+
+/// Sliced parts of the idle "waiting on ..." activity row so narrow rows drop
+/// hint, clock, cause, and prefix cleanly without cutting mid-clause.
+pub const WaitLabel = struct { base: []const u8 = "", retrying_count: usize = 0, cause: []const u8 = "", after: []const u8 = "", clock: []const u8 = "", hint: []const u8 = "" };
 
 pub const RenderContext = struct {
     slash_registry: command_specs.SlashRegistry = .{},
@@ -625,7 +632,7 @@ pub const RenderContext = struct {
     /// The activity row while the agent on screen is idle and its own
     /// subagents or active monitors still run, such as "• waiting on 1 monitor
     /// (18m42s) · ↓ to view".
-    subagent_wait: []const u8 = "",
+    subagent_wait: WaitLabel = .{},
     /// When `subagent_wait`'s clock started, 0 without one; its bullet blinks
     /// in step with that clock's seconds.
     subagent_wait_since_ms: i64 = 0,
@@ -1109,30 +1116,80 @@ pub fn frameOwnedActivityProjection(
     }
     if (compaction != .none) return compaction;
     const turn = turnActivityProjection(buf, shell, ctx);
-    if (turn == .none and ctx.subagent_wait.len > 0) {
-        return fitWaitStatusLabel(ctx.subagent_wait, shell.layout.cols);
-    }
+    if (turn == .none and ctx.subagent_wait.base.len > 0) return fitWaitStatusLabel(buf, ctx.subagent_wait, shell.layout.cols);
     return turn;
 }
 
-/// Narrow rows drop the key hint first, and then the elapsed clock if still
-/// wider than `cols` (for example a mixed subagent + monitor label at 40 cols),
-/// rather than wrapping onto a second row.
-fn fitWaitStatusLabel(label: []const u8, cols: u16) ActivityProjection {
-    if (cols == 0 or fitsColumns(label, cols)) {
-        return .{ .turn_thinking = .{ .label = label, .tone = .live } };
+const wait_prefix: u8 = 1;
+const wait_ellipsis: u8 = 2;
+const wait_clock: u8 = 4;
+const wait_hint: u8 = 8;
+const wait_fit: u8 = 16;
+const wait_cause: u8 = 32;
+const wait_cut: u8 = 64;
+
+const wait_steps = [_]u8{
+    wait_prefix | wait_cause | wait_clock | wait_hint | wait_fit,
+    wait_prefix | wait_cause | wait_clock | wait_fit,
+    wait_prefix | wait_cause | wait_fit,
+    wait_prefix | wait_cut | wait_ellipsis | wait_fit,
+    wait_prefix | wait_fit,
+    0,
+};
+
+fn balanceParensPrefix(text: []const u8) []const u8 {
+    var trimmed = std.mem.trimEnd(u8, text, " ");
+    while (trimmed.len > 0) {
+        var diff: isize = 0;
+        for (trimmed) |c| diff += if (c == '(') @as(isize, 1) else if (c == ')') -1 else 0;
+        if (diff == 0) break;
+        trimmed = std.mem.trimEnd(u8, trimmed[0 .. std.mem.findScalarLast(u8, trimmed, if (diff > 0) '(' else ')') orelse break], " ");
     }
-    const without_hint = if (std.mem.find(u8, label, " · ")) |end| label[0..end] else label;
-    if (fitsColumns(without_hint, cols)) {
-        return .{ .turn_thinking = .{ .label = without_hint, .tone = .live } };
-    }
-    const without_clock = if (std.mem.find(u8, without_hint, " (")) |end| without_hint[0..end] else without_hint;
+    return trimmed;
+}
+
+noinline fn formatWaitLabel(buf: []u8, label: *const WaitLabel, flags: u8, cause: []const u8) ?[]const u8 {
+    var w: std.Io.Writer = .fixed(buf);
     const prefix = "• waiting on ";
-    const compact = if (!fitsColumns(without_clock, cols) and std.mem.startsWith(u8, without_clock, prefix))
-        without_clock[prefix.len..]
-    else
-        without_clock;
-    return .{ .turn_thinking = .{ .label = compact, .tone = .live } };
+    w.writeAll(if ((flags & wait_prefix) == 0 and std.mem.startsWith(u8, label.base, prefix)) label.base[prefix.len..] else label.base) catch return null;
+    if (label.retrying_count > 0) {
+        fmt_rt.print(&w, " ({d} retrying", .{label.retrying_count}) catch return null;
+        if (cause.len > 0) {
+            w.writeAll(" · ") catch return null;
+            w.writeAll(cause) catch return null;
+            if ((flags & wait_ellipsis) != 0) w.writeAll("…") catch return null;
+        }
+        w.writeAll(")") catch return null;
+    }
+    w.writeAll(label.after) catch return null;
+    if ((flags & wait_clock) != 0) w.writeAll(label.clock) catch return null;
+    if ((flags & wait_hint) != 0) w.writeAll(label.hint) catch return null;
+    return w.buffered();
+}
+
+/// Drop ladder into `buf` (clamped to `buf.len`): hint, clock, truncated cause
+/// with ellipsis and balanced parens, cause, then prefix.
+noinline fn fitWaitStatusLabel(buf: []u8, label: WaitLabel, cols: u16) ActivityProjection {
+    const out = fit: {
+        for (&wait_steps) |flags| {
+            var cause: []const u8 = if ((flags & wait_cause) != 0) label.cause else "";
+            if ((flags & wait_cut) != 0) {
+                if (label.retrying_count == 0 or label.cause.len == 0 or cols == 0) continue;
+                const frame = formatWaitLabel(buf, &label, wait_prefix, "") orelse continue;
+                const overhead = display_width.visibleWidthIgnoringAnsi(frame) + 4;
+                if (cols <= overhead) continue;
+                cause = balanceParensPrefix(display_width.prefixByWidthIgnoringAnsi(label.cause, cols - overhead));
+                if (cause.len == 0) continue;
+            }
+            if (formatWaitLabel(buf, &label, flags, cause)) |v| {
+                if ((flags & wait_fit) == 0 or cols == 0 or fitsColumns(v, cols)) break :fit v;
+            }
+        }
+        const clamped = text_utils.utf8PrefixByBytes(label.base, buf.len);
+        @memcpy(buf[0..clamped.len], clamped);
+        break :fit buf[0..clamped.len];
+    };
+    return .{ .turn_thinking = .{ .label = out, .tone = .live } };
 }
 
 fn fitsColumns(label: []const u8, cols: u16) bool {
@@ -1261,14 +1318,14 @@ pub fn waitHoldsRow(ctx: RenderContext) bool {
 /// Whether the activity row is the "waiting on ..." one: nothing of
 /// the agent's own turn is going on or still being written out.
 fn subagentWaitShown(ctx: RenderContext) bool {
-    return ctx.subagent_wait.len > 0 and !ctx.stream.active and !ctx.pending_prompt_activity and
+    return ctx.subagent_wait.base.len > 0 and !ctx.stream.active and !ctx.pending_prompt_activity and
         !ctx.writing_response and !ctx.completed_assistant_presentation_tail;
 }
 
-/// Whether the activity row displays a wait label that already counts active
-/// monitors, so the hint row omits its duplicate monitor count.
-pub fn monitorWaitShown(ctx: RenderContext, approval_active: bool) bool {
-    if (!ctx.monitor_wait_active or !subagentWaitShown(ctx)) return false;
+/// Whether the activity row currently displays the "waiting on ..." label
+/// rather than a higher-priority approval, question, compaction, or status row.
+pub fn subagentWaitRowShown(ctx: RenderContext, approval_active: bool) bool {
+    if (!subagentWaitShown(ctx)) return false;
     if (approval_active or ctx.question != null) return false;
     if (waitRow(ctx) != .none) return false;
     switch (ctx.activity) {
@@ -1533,7 +1590,7 @@ test "an idle agent waiting on its subagents shows a live row that a turn or que
     var buf: [256]u8 = undefined;
     try std.testing.expect(frameOwnedActivityProjection(&buf, &shell, ctx, null) == .none);
 
-    ctx.subagent_wait = "• waiting on 3 subagents · ↓ to view";
+    ctx.subagent_wait = .{ .base = "• waiting on 3 subagents", .hint = " · ↓ to view" };
     const waiting = frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking;
     try std.testing.expectEqualStrings("• waiting on 3 subagents · ↓ to view", waiting.label);
     try std.testing.expectEqual(ActivityProjection.Tone.live, waiting.tone);
@@ -1675,7 +1732,7 @@ test "a waiting row never leaves its bullet to the animation phase" {
     var rows: [4]RenderContext = @splat(base);
     // A prompt that waits to start, after an idle subagent wait.
     rows[0].pending_prompt_activity = true;
-    rows[0].subagent_wait = "• waiting on 1 subagent · ↓ to view";
+    rows[0].subagent_wait = .{ .base = "• waiting on 1 subagent", .hint = " · ↓ to view" };
     rows[0].subagent_wait_since_ms = now_ms - 2_300;
     rows[0].waiting_clock = .{ .started_ms = now_ms - 100 };
     // A waiting row in the first and the second half of one of its seconds,
@@ -2066,7 +2123,7 @@ test "monitor activity: wait label fits 40 cols for single monitor and mixed sub
         .has_api_key = true,
         .model = "gpt-5.1",
         .input = &input,
-        .subagent_wait = "• waiting on 1 monitor (18m42s) · ↓ to view",
+        .subagent_wait = .{ .base = "• waiting on 1 monitor", .clock = " (18m42s)", .hint = " · ↓ to view" },
         .subagent_wait_since_ms = 10_000,
         .monitor_wait_active = true,
         .now_ms = 10_200,
@@ -2078,7 +2135,7 @@ test "monitor activity: wait label fits 40 cols for single monitor and mixed sub
         "• waiting on 1 monitor (18m42s) · ↓ to view",
         frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label,
     );
-    try std.testing.expect(monitorWaitShown(ctx, false));
+    try std.testing.expect(ctx.monitor_wait_active and subagentWaitRowShown(ctx, false));
     try std.testing.expectEqual(ActivityBlink.lit, frameActivityBlink(ctx));
 
     // 40 cols drops the key hint and keeps the elapsed clock for a single monitor.
@@ -2088,7 +2145,7 @@ test "monitor activity: wait label fits 40 cols for single monitor and mixed sub
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(single_40) <= 40);
 
     // Mixed label drops key hint at 48 cols, and drops clock too at 40 cols so it stays on one row.
-    ctx.subagent_wait = "• waiting on 1 subagent and 1 monitor (18m42s) · ↓ to view";
+    ctx.subagent_wait = .{ .base = "• waiting on 1 subagent", .after = " and 1 monitor", .clock = " (18m42s)", .hint = " · ↓ to view" };
     shell.layout.cols = 80;
     try std.testing.expectEqualStrings(
         "• waiting on 1 subagent and 1 monitor (18m42s) · ↓ to view",
@@ -2104,21 +2161,215 @@ test "monitor activity: wait label fits 40 cols for single monitor and mixed sub
     try std.testing.expectEqualStrings("• waiting on 1 subagent and 1 monitor", mixed_40);
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(mixed_40) <= 40);
 
-    ctx.subagent_wait = "• waiting on 12 subagents and 16 monitors (18m42s) · ↓ to view";
+    ctx.subagent_wait = .{ .base = "• waiting on 12 subagents", .after = " and 16 monitors", .clock = " (18m42s)", .hint = " · ↓ to view" };
     const large = frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label;
     try std.testing.expectEqualStrings("12 subagents and 16 monitors", large);
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(large) <= 40);
 
     // Priority: approval, question, foreground turn, and error status hide the wait row,
     // so monitorWaitShown becomes false and the hint row can keep showing the monitor count.
-    try std.testing.expect(!monitorWaitShown(ctx, true));
+    try std.testing.expect(!(ctx.monitor_wait_active and subagentWaitRowShown(ctx, true)));
     var with_question = ctx;
     with_question.question = .{ .current_entry = null, .current_index = 0, .entry_count = 0 };
-    try std.testing.expect(!monitorWaitShown(with_question, false));
+    try std.testing.expect(!(with_question.monitor_wait_active and subagentWaitRowShown(with_question, false)));
     var with_stream = ctx;
     with_stream.stream.active = true;
-    try std.testing.expect(!monitorWaitShown(with_stream, false));
+    try std.testing.expect(!(with_stream.monitor_wait_active and subagentWaitRowShown(with_stream, false)));
     var with_error = ctx;
     with_error.activity = .{ .turn_thinking = .{ .label = "Request failed", .tone = .danger } };
-    try std.testing.expect(!monitorWaitShown(with_error, false));
+    try std.testing.expect(!(with_error.monitor_wait_active and subagentWaitRowShown(with_error, false)));
+}
+
+test "live retrying: WaitLabel drop ladder preserves balanced parens and clamps to buf" {
+    var buf: [256]u8 = undefined;
+    const label: WaitLabel = .{
+        .base = "• waiting on 1 subagent",
+        .retrying_count = 1,
+        .cause = "local-long-retry-provider (timeout detail)",
+        .clock = " (12s)",
+        .hint = " · ↓ to view",
+    };
+    try std.testing.expectEqualStrings(
+        "• waiting on 1 subagent (1 retrying · local-long-retry-provider (timeout detail)) (12s) · ↓ to view",
+        fitWaitStatusLabel(&buf, label, 140).turn_thinking.label,
+    );
+    // Drop hint, then clock, then truncate cause keeping balanced parens.
+    const no_hint = fitWaitStatusLabel(&buf, label, 90).turn_thinking.label;
+    try std.testing.expect(std.mem.find(u8, no_hint, "to view") == null);
+    try std.testing.expect(std.mem.endsWith(u8, no_hint, "(12s)"));
+    try std.testing.expect(display_width.visibleWidthIgnoringAnsi(no_hint) <= 90);
+
+    const cut = fitWaitStatusLabel(&buf, label, 68).turn_thinking.label;
+    try std.testing.expect(display_width.visibleWidthIgnoringAnsi(cut) <= 68);
+    try std.testing.expect(std.mem.count(u8, cut, "(") == std.mem.count(u8, cut, ")"));
+    try std.testing.expect(std.mem.find(u8, cut, "1 retrying") != null);
+
+    // Tiny output buffer clamps safely without panic.
+    var tiny: [12]u8 = undefined;
+    const clamped = fitWaitStatusLabel(&tiny, label, 200).turn_thinking.label;
+    try std.testing.expect(clamped.len <= tiny.len);
+}
+
+/// The most bytes `fuzzLiveRetryingCause` reads for its raw cause input.
+/// A saved input past it replays as empty.
+const live_retrying_cause_buffer_bytes: usize = 384;
+
+fn expectSafeCauseText(text: []const u8) !void {
+    try std.testing.expect(text.len <= types.SafeCause.max_bytes);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(text));
+    var view = std.unicode.Utf8View.initUnchecked(text);
+    var it = view.iterator();
+    while (it.nextCodepoint()) |cp| {
+        try std.testing.expect(cp >= 0x20 and cp != 0x7f and !(cp >= 0x80 and cp <= 0x9f));
+    }
+}
+
+fn fuzzLiveRetryingCause(_: void, smith: *std.testing.Smith) anyerror!void {
+    const Status = types.RouteRecoveryStatus;
+    const FailureKind = @typeInfo(@FieldType(Status, "failure")).optional.child;
+    const kind_values = std.enums.values(Status.Kind);
+    const failure_values = std.enums.values(FailureKind);
+
+    var raw_buf: [live_retrying_cause_buffer_bytes]u8 = undefined;
+    const raw = raw_buf[0..smith.slice(&raw_buf)];
+    const kind = kind_values[smith.index(kind_values.len)];
+    const failure_idx = smith.index(failure_values.len + 1);
+    const failure: ?FailureKind = if (failure_idx == failure_values.len) null else failure_values[failure_idx];
+    const safety_review = smith.value(bool);
+    const cause_len = smith.value(u8);
+    const cols = smith.valueRangeAtMost(u16, 0, 200);
+    const buf_len: usize = smith.valueRangeAtMost(u16, 0, 256);
+    const retrying_count: usize = smith.valueRangeAtMost(u8, 0, 12);
+    const inject_offset = smith.value(u16);
+    const use_bearer = smith.value(bool);
+
+    const safe = types.SafeCause.init(raw);
+    try expectSafeCauseText(safe.slice());
+    if (raw.len == 0) try std.testing.expectEqual(@as(usize, 0), safe.len);
+
+    // Planted secret surrounded by spaces is masked even amid ANSI/UTF-8 noise.
+    const secret_sk = "sk-proj-" ++ "RetryFuzzSecret9876543210abcdef";
+    const secret_sk_probe = "RetryFuzzSecret";
+    const secret_bearer = "Bearer " ++ "retry-fuzz-bearer-123456";
+    const secret_bearer_probe = "retry-fuzz-bearer";
+    const secret = if (use_bearer) secret_bearer else secret_sk;
+    const probe = if (use_bearer) secret_bearer_probe else secret_sk_probe;
+    const inject_pos: usize = if (raw.len == 0) 0 else @as(usize, inject_offset) % (raw.len + 1);
+    var planted_buf: [live_retrying_cause_buffer_bytes + 64]u8 = undefined;
+    var planted_len: usize = 0;
+    @memcpy(planted_buf[planted_len..][0..inject_pos], raw[0..inject_pos]);
+    planted_len += inject_pos;
+    planted_buf[planted_len] = ' ';
+    planted_len += 1;
+    @memcpy(planted_buf[planted_len..][0..secret.len], secret);
+    planted_len += secret.len;
+    planted_buf[planted_len] = ' ';
+    planted_len += 1;
+    const tail = raw[inject_pos..];
+    @memcpy(planted_buf[planted_len..][0..tail.len], tail);
+    planted_len += tail.len;
+    const planted_safe = types.SafeCause.init(planted_buf[0..planted_len]);
+    try expectSafeCauseText(planted_safe.slice());
+    if (std.mem.find(u8, raw, probe) == null) {
+        try std.testing.expect(std.mem.find(u8, planted_safe.slice(), probe) == null);
+    }
+
+    var text: @FieldType(Status, "text") = .{};
+    const text_len = @min(raw.len, text.bytes.len);
+    @memcpy(text.bytes[0..text_len], raw[0..text_len]);
+    text.len = @intCast(text_len);
+    const status: Status = .{
+        .kind = kind,
+        .text = text,
+        .cause_len = cause_len,
+        .failure = failure,
+        .safety_review = safety_review,
+    };
+    const live = types.LiveRecovery.fromStatus(&status);
+    if (safety_review) {
+        try std.testing.expect(live == null);
+    } else switch (kind) {
+        .waiting, .retrying => {
+            const cause = live.?.retrying;
+            try expectSafeCauseText(cause.slice());
+            if (cause_len > 0 and cause_len <= text_len) {
+                const expected = types.SafeCause.init(raw[0..cause_len]);
+                try std.testing.expectEqualStrings(expected.slice(), cause.slice());
+            } else if (cause_len <= text_len and text_len > 0 and !std.mem.eql(u8, raw[0..text_len], "Recovering")) {
+                try std.testing.expectEqual(@as(usize, 0), cause.len);
+            }
+        },
+        .need_user => {
+            try std.testing.expectEqual(types.LiveRecovery.need_user, live.?);
+            try std.testing.expectEqual(@as(usize, 0), @sizeOf(@FieldType(types.LiveRecovery, "need_user")));
+        },
+        .recovered, .failed, .terminal_provider_error, .unsafe_assistant_output, .unsafe_tool_start, .content_filter => {
+            try std.testing.expect(live == null);
+        },
+    }
+
+    var review_status = status;
+    review_status.safety_review = true;
+    try std.testing.expect(types.LiveRecovery.fromStatus(&review_status) == null);
+
+    var need_status = status;
+    need_status.safety_review = false;
+    need_status.kind = .need_user;
+    try std.testing.expectEqual(types.LiveRecovery.need_user, types.LiveRecovery.fromStatus(&need_status).?);
+    try std.testing.expectEqual(@as(usize, 0), @sizeOf(@FieldType(types.LiveRecovery, "need_user")));
+
+    const balanced_safe = balanceParensPrefix(safe.slice());
+    try std.testing.expect(std.mem.startsWith(u8, safe.slice(), balanced_safe));
+    try std.testing.expect(std.unicode.utf8ValidateSlice(balanced_safe));
+    try std.testing.expectEqual(std.mem.count(u8, balanced_safe, "("), std.mem.count(u8, balanced_safe, ")"));
+    try std.testing.expect(!std.mem.endsWith(u8, balanced_safe, " "));
+
+    const balanced_raw = balanceParensPrefix(raw);
+    try std.testing.expect(std.mem.startsWith(u8, raw, balanced_raw));
+    try std.testing.expectEqual(std.mem.count(u8, balanced_raw, "("), std.mem.count(u8, balanced_raw, ")"));
+
+    const label: WaitLabel = .{
+        .base = "• waiting on 1 subagent",
+        .retrying_count = retrying_count,
+        .cause = safe.slice(),
+        .clock = " (12s)",
+        .hint = " · ↓ to view",
+    };
+    var out_storage: [256]u8 = undefined;
+    const out_buf = out_storage[0..buf_len];
+    const projected = fitWaitStatusLabel(out_buf, label, cols).turn_thinking.label;
+    try std.testing.expect(projected.len <= out_buf.len);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(projected));
+    for (projected) |byte| try std.testing.expect(byte >= 0x20 and byte != 0x7f);
+    if (cols > 0 and std.mem.find(u8, projected, " · ") != null) {
+        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(projected) <= cols);
+    }
+    const cause_balanced = std.mem.count(u8, safe.slice(), "(") == std.mem.count(u8, safe.slice(), ")");
+    if (cause_balanced) {
+        try std.testing.expectEqual(std.mem.count(u8, projected, "("), std.mem.count(u8, projected, ")"));
+    } else if (cols > 0 and std.mem.find(u8, projected, "…)") != null and std.mem.find(u8, safe.slice(), "…") == null) {
+        try std.testing.expectEqual(std.mem.count(u8, projected, "("), std.mem.count(u8, projected, ")"));
+    }
+}
+
+test "live_retrying_cause: SafeCause, LiveRecovery.fromStatus, and WaitLabel stay bounded, masked, and balanced on fuzzed bytes" {
+    const fuzz_seed = @import("fuzz_seed");
+    const seeds = [_][]const u8{
+        fuzz_seed.sequence(.{ "", 0, 0, 0, 0, 0, 0, 0, 0, 0 }),
+        fuzz_seed.sequence(.{ "Gateway error · in 5s (try 2)", 0, 3, 0, 13, 60, 256, 1, 4, 0 }),
+        fuzz_seed.sequence(.{ "Recovering", 0, 4, 0, 0, 80, 128, 2, 0, 1 }),
+        fuzz_seed.sequence(.{ "\x1b[31merr\r\n(((detail\x7f\xc2\x9b", 1, 0, 0, 200, 48, 96, 1, 5, 0 }),
+        fuzz_seed.sequence(.{ "provider (timeout detail (nested", 1, 1, 0, 32, 54, 120, 3, 10, 1 }),
+        fuzz_seed.sequence(.{ "Signed in · retrying (try 2)", 1, 3, 0, 0, 40, 24, 1, 0, 0 }),
+        fuzz_seed.sequence(.{ "café — 中文字 \xff\xfe", 2, 2, 0, 12, 30, 12, 1, 3, 0 }),
+        fuzz_seed.sequence(.{ "review detail", 0, 3, 1, 13, 100, 256, 1, 2, 1 }),
+    };
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzLiveRetryingCause, &seeds);
+    try std.testing.fuzz({}, fuzzLiveRetryingCause, .{
+        .corpus = &(seeds ++ @import("fuzz_corpus").live_retrying_cause.*),
+    });
+}
+
+test "every saved input of the live_retrying_cause fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").live_retrying_cause, live_retrying_cause_buffer_bytes);
 }

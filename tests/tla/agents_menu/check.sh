@@ -42,6 +42,7 @@
 #                     or stop                                  EndIsOfAppliedTurn
 #   restart-forgets   a restart shows every row idle, so a failed or stopped
 #                     row reads as done once fx runs again     RestartKeepsLabel
+#   retry-sorts       a retrying row sorts above working rows  NoJitterOnRetry
 #
 # tests/tla/drivers/agents_menu/ runs the built zig-out/bin/fx along the model:
 # binary-to-spec.ts has TLC check seeded key sequences the binary ran
@@ -79,4 +80,5 @@ MCRowOrder row-order-mutation-worker-flag-flip PlaceChangesWithLabel
 MCRowOrder row-order-mutation-end-sorts PlaceIgnoresEnd
 MCRowOrder row-order-mutation-end-sticks EndIsOfAppliedTurn
 MCRowOrder row-order-mutation-restart-forgets RestartKeepsLabel
+MCRowOrder row-order-mutation-retry-sorts NoJitterOnRetry
 VERDICTS

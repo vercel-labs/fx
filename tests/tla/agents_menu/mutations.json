@@ -16,7 +16,8 @@
     {"name": "worker_flag_flip", "config": "row-order-mutation-worker-flag-flip", "rule": "PlaceChangesWithLabel", "bug": "the same bug, seen as a row that moves with no change of its state"},
     {"name": "end_sorts", "config": "row-order-mutation-end-sorts", "rule": "PlaceIgnoresEnd", "bug": "a failed or stopped subagent row sorts below the idle ones, so how its last turn ended moves it"},
     {"name": "end_sticks", "config": "row-order-mutation-end-sticks", "rule": "EndIsOfAppliedTurn", "bug": "a turn that completes does not clear an earlier failure or stop, so the row keeps saying failed or stopped"},
-    {"name": "restart_forgets", "config": "row-order-mutation-restart-forgets", "rule": "RestartKeepsLabel", "bug": "a restart shows every subagent row idle, so one that failed or was stopped reads as done once fx runs again"}
+    {"name": "restart_forgets", "config": "row-order-mutation-restart-forgets", "rule": "RestartKeepsLabel", "bug": "a restart shows every subagent row idle, so one that failed or was stopped reads as done once fx runs again"},
+    {"name": "retry_sorts", "config": "row-order-mutation-retry-sorts", "rule": "NoJitterOnRetry", "bug": "a retrying subagent row sorts above working rows, so entering or leaving retry moves rows"}
   ],
   "code": {
     "breaks": "fx before the fix: a subagent whose turn ended but is not applied shows idle, placed by its older history, and moves up a moment later. The hidden agents' events are applied late, so the gap lasts hundreds of milliseconds and is drawn.",
