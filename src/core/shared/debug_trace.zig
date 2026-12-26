@@ -1,4 +1,5 @@
 const std = @import("std");
+const compact_tables = @import("compact_tables.zig");
 const build_options = @import("build_options");
 const io_mod = @import("io.zig");
 const profile_paths = @import("profile_paths.zig");
@@ -402,7 +403,7 @@ fn compilePackedTemplate(comptime scope: []const u8, comptime event: ?[]const u8
 
     const parsed = parseFormatBody(fmt, info.field_types) orelse return null;
     const raw_slice = parsed.raw[0..parsed.raw_len];
-    const scope_id = findScopeId(scope);
+    const scope_id = if (compact_tables.enabled) findScopeId(scope) else null;
     const scope_hdr_len: usize = if (scope_id != null) 1 else 1 + scope.len + 1;
     const ev_hdr_len: usize = if (event) |ev| ev.len + 1 else 0;
 
@@ -416,6 +417,11 @@ fn compilePackedTemplate(comptime scope: []const u8, comptime event: ?[]const u8
     }
 
     var pos: usize = 0;
+    if (!compact_tables.enabled) {
+        @memcpy(out[out_len..][0..raw_slice.len], raw_slice);
+        out_len += raw_slice.len;
+        pos = raw_slice.len;
+    }
     while (pos < parsed.raw_len) {
         if (matchPhraseAt(raw_slice, pos)) |m| {
             out[out_len] = m.code;
@@ -435,7 +441,7 @@ fn compilePackedTemplate(comptime scope: []const u8, comptime event: ?[]const u8
         arr[final_len] = 0;
         break :blk arr;
     };
-    verifyPackedTemplate(final_const[0..final_len], scope, event, raw_slice);
+    if (compact_tables.enabled) verifyPackedTemplate(final_const[0..final_len], scope, event, raw_slice);
     const static = struct {
         const bytes: [final_len:0]u8 = final_const;
     };

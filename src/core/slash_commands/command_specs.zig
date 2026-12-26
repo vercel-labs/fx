@@ -1,4 +1,5 @@
 const std = @import("std");
+const compact_tables = @import("../shared/compact_tables.zig");
 const display_width = @import("../shared/display_width.zig");
 const fuzzy_match = @import("../shared/fuzzy_match.zig");
 const list_window = @import("../shared/list_window.zig");
@@ -274,9 +275,9 @@ fn packWords(comptime words: anytype) [packedWordsLen(words)]u8 {
 fn internBytes(buf: []u8, len: *usize, bytes: []const u8) PackedSpan {
     if (bytes.len == 0) return .{ .off = 0, .len = 0 };
     if (bytes.len > std.math.maxInt(u16)) @compileError("packed span exceeds u16");
-    if (std.mem.find(u8, buf[0..len.*], bytes)) |existing| {
+    if (compact_tables.enabled) if (std.mem.find(u8, buf[0..len.*], bytes)) |existing| {
         return .{ .off = @intCast(existing), .len = @intCast(bytes.len) };
-    }
+    };
     const off = len.*;
     if (off + bytes.len >= PackedSpan.null_offset) @compileError("packed command pool exceeds u16");
     @memcpy(buf[off..][0..bytes.len], bytes);

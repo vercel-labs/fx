@@ -70,6 +70,12 @@ pub fn build(b: *std.Build) void {
     const app_version = @import("src/version.zig").version;
     const update_channel = b.option(UpdateChannel, "update-channel", "Build update channel (stable or dev)") orelse .stable;
 
+    const trace_log = b.option(
+        bool,
+        "trace-log",
+        "Compile in the FX_TRACE_LOG trace log (default: on); scripts/quick_build.py leaves it out",
+    ) orelse true;
+
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "git_commit", git_commit);
     build_options.addOption(u32, "build_number", build_number);
@@ -80,7 +86,7 @@ pub fn build(b: *std.Build) void {
     // Whether this is a libfx artifact, which leaves out what only the fx
     // binary uses, such as its E2E test controls.
     build_options.addOption(bool, "libfx", false);
-    build_options.addOption(bool, "trace_log", true);
+    build_options.addOption(bool, "trace_log", trace_log);
     build_options.addOption(bool, "builtin_tools", true);
     // Whether this build runs libfx's ACP kernel (fx-core.wasm and the
     // Node addon). Its switches are then constants, so the branches it

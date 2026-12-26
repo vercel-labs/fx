@@ -94,6 +94,7 @@ Run commands from the repository root unless noted. Use the Zig version pinned i
 | Task | Command |
 | --- | --- |
 | Build the local binary | `zig build` |
+| Rebuild quickly while iterating, on a Mac | `python3 -m scripts.quick_build --once` |
 | Run matching fx unit tests | `zig build test-fx -Dtest-filter='project instruction file cap' --summary all` |
 | Run session storage tests | `zig build test-session-manager` with ordinary file permissions. These tests expect writes to read-only files to fail. |
 | Run all Zig unit tests | `zig build test` |
@@ -101,12 +102,14 @@ Run commands from the repository root unless noted. Use the Zig version pinned i
 | Run one CLI E2E file after building | `cd tests/e2e && bun install && FX_SOUND=0 bun test cli.test.ts` |
 | Check public files for private identifiers | `./scripts/check-public-surface.sh` |
 
+The quick build is for looking at a change while you iterate. It puts an Intel Debug build without debug info or trace logs at `zig-out/bin/fx`, where E2E tests and later checks would pick it up. Run `zig build` before you run tests, trace, measure, or declare work ready. Leave off `--once` to rebuild on each save.
+
 Use a distinctive test name in the filter and confirm the intended tests ran. Prefer `test-fx` for focused checks. `zig build test` also runs suites that ignore this filter, including the session manager.
 
 ## Declaring Work Ready
 
 * Repeat the checks in the map under the same conditions. Report the before and after results for every affected path and identify any gaps. If the user still sees the bug, reproduce it again.
-* Build and exercise each affected client. For fx, use this checkout's `./zig-out/bin/fx` or its absolute path, never the installed copy. Check the result, stderr, and exit status. If you can't run it, ask for verification.
+* Build and exercise each affected client. For fx, use this checkout's `./zig-out/bin/fx` or its absolute path, built with `zig build`, never the installed copy or a quick build. Check the result, stderr, and exit status. If you can't run it, ask for verification.
 * Separate local results from [CI on Pull Requests](#ci-on-pull-requests). Don't declare the work ready while required checks are missing (R7.6).
 
 ## Code style
