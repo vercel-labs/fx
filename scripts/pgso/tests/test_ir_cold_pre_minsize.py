@@ -3448,7 +3448,7 @@ elif cmd == "inspect":
         )
         self.assertTrue(summary["applied"], summary)
         self.assertFalse(summary["fallback"], summary)
-        self.assertEqual(3, summary["attempts"], summary)
+        self.assertEqual(2, summary["attempts"], summary)
 
     def test_warning_loop_continues_at_hop_saturation_when_hot_cone_pinned_mutates(self) -> None:
         # Rounds 1..3 unmark u1..u3 (so cold_mark changes on every round before hop saturation).
@@ -3489,7 +3489,7 @@ elif cmd == "inspect":
         )
         self.assertTrue(summary["applied"], summary)
         self.assertFalse(summary["fallback"], summary)
-        self.assertEqual(6, summary["attempts"], summary)
+        self.assertEqual(5, summary["attempts"], summary)
 
     def test_cancellation_propagates_instead_of_falling_back(self) -> None:
         from scripts.pgso.runner import PipelineCancelled
@@ -4891,6 +4891,514 @@ elif cmd == "inspect":
         self.assertIn("protected k_root function(s) cold", str(caught.exception))
         self.assertIn("parseLaunchFlags", str(caught.exception))
         self.assertFalse((self.paths.logs / "cold-pre-minsize.json").exists())
+
+    def test_apply_warning_round_update_expands_past_four_hops_to_clear_deep_cold_callee(self) -> None:
+        from scripts.pgso import ir_cold_pre_minsize as mod
+
+        prep_callees = {
+            "writeGroupBlock": ["h1"],
+            "h1": ["h2"],
+            "h2": ["h3"],
+            "h3": ["h4"],
+            "h4": ["h5_cold"],
+            "h5_cold": ["h6_cold"],
+            "h6_cold": [],
+            "unrelated_cold": [],
+        }
+        prep_insns = {name: 250 for name in prep_callees}
+        k_roots = {"hot_a", "writeGroupBlock"}
+
+        # Round 5 with h1..h4 already unmarked must unmark h5_cold (hop 5) without stalling.
+        cold_mark = {"h5_cold", "h6_cold", "unrelated_cold"}
+        hot_cone_pinned = {"writeGroupBlock", "h1", "h2", "h3", "h4"}
+        force_cold_warned: set[str] = set()
+        mod.apply_warning_round_update(
+            {"writeGroupBlock"},
+            attempt=5,
+            cold_mark=cold_mark,
+            pinned_unmarked=set(),
+            force_cold_warned=force_cold_warned,
+            hot_or_startup={"hot_a"},
+            k_roots=k_roots,
+            prep_callees=prep_callees,
+            prep_insns=prep_insns,
+            hot_cone_pinned=hot_cone_pinned,
+        )
+        self.assertNotIn("h5_cold", cold_mark)
+        self.assertIn("h5_cold", hot_cone_pinned)
+        self.assertIn("h6_cold", cold_mark)
+        self.assertIn("unrelated_cold", cold_mark)
+        self.assertNotIn("writeGroupBlock", cold_mark)
+
+        # If hop 5 is already unmarked too, advancing skips the empty hop and unmarks h6_cold.
+        mod.apply_warning_round_update(
+            {"writeGroupBlock"},
+            attempt=5,
+            cold_mark=cold_mark,
+            pinned_unmarked=set(),
+            force_cold_warned=force_cold_warned,
+            hot_or_startup={"hot_a"},
+            k_roots=k_roots,
+            prep_callees=prep_callees,
+            prep_insns=prep_insns,
+            hot_cone_pinned=hot_cone_pinned,
+        )
+        self.assertNotIn("h6_cold", cold_mark)
+        self.assertIn("h6_cold", hot_cone_pinned)
+        self.assertIn("unrelated_cold", cold_mark)
+
+    def test_classify_unprofiled_bench_inlined_allows_unprofiled_extra_called_only_by_unprofiled_bench_code(self) -> None:
+        from scripts.pgso import ir_cold_pre_minsize as mod
+
+        ci_last = "fs.path.ComponentIterator(.posix,u8).last"
+        cand_info = {
+            "minsize": ["debug.FullPanic"],
+            "all_defined": ["debug.printSourceAtAddress", ci_last, "hot_bench_fn", "hot_extra", "debug.FullPanic"],
+            "callees": {
+                "debug.printSourceAtAddress": [ci_last],
+                "hot_bench_fn": ["hot_extra"],
+                ci_last: ["debug.FullPanic"],
+                "hot_extra": [],
+                "debug.FullPanic": [],
+            },
+        }
+        prep_callees = {
+            "debug.printSourceAtAddress": ["fs.path.basenameInner"],
+            "fs.path.basenameInner": [ci_last],
+            ci_last: ["debug.FullPanic"],
+            "hot_bench_fn": ["hot_extra"],
+        }
+        profiled = {"hot_bench_fn"}
+        protected = {"hot_bench_fn"}
+
+        # Non-fx benchmark allows unprofiled extra called solely by unprofiled unprotected code,
+        # while still rejecting any extra called by a profiled/protected function.
+        allowed_missing, allowed_extra = mod.classify_unprofiled_bench_inlined(
+            "file_index",
+            set(),
+            {ci_last, "hot_extra"},
+            cand_info,
+            prep_callees,
+            profiled,
+            protected,
+        )
+        self.assertEqual(allowed_missing, set())
+        self.assertEqual(allowed_extra, {ci_last})
+
+        # Shipped fx still allows zero exceptions.
+        fx_missing, fx_extra = mod.classify_unprofiled_bench_inlined(
+            "fx",
+            set(),
+            {ci_last},
+            cand_info,
+            prep_callees,
+            profiled,
+            protected,
+        )
+        self.assertEqual(fx_missing, set())
+        self.assertEqual(fx_extra, set())
+
+    def test_extract_return_path_warning_functions_handles_spaced_zig_names(self) -> None:
+        from scripts.pgso import ir_cold_pre_minsize as mod
+        from scripts.pgso import pipeline as pipe
+
+        stderr = (
+            "warning: marked-5.bc: Profile in ui.transcript.tool_group_projection.writeGroupBlock "
+            "partially ignored, possibly due to the lack of a return path.\n"
+            "warning: marked-5.bc: Profile in debug.FullPanic((function 'defaultPanic')).outOfBounds "
+            "partially ignored, possibly due to the lack of a return path.\n"
+        )
+        self.assertEqual(
+            mod.extract_return_path_warning_functions(stderr),
+            {
+                "ui.transcript.tool_group_projection.writeGroupBlock",
+                "debug.FullPanic((function 'defaultPanic')).outOfBounds",
+            },
+        )
+        pipe.check_profile_use_stderr(stderr)
+        # Reject whitespace-only names and two concatenated warnings on one line.
+        bad_blank = (
+            "warning: marked-5.bc: Profile in    partially ignored, possibly due to the lack of a return path.\n"
+        )
+        self.assertEqual(mod.extract_return_path_warning_functions(bad_blank), set())
+        with self.assertRaises(PgsoError):
+            pipe.check_profile_use_stderr(bad_blank)
+        bad_concat = (
+            "warning: a.bc: Profile in fn_a partially ignored, possibly due to the lack of a return path. "
+            "warning: a.bc: Profile in fn_b partially ignored, possibly due to the lack of a return path.\n"
+        )
+        with self.assertRaises(PgsoError):
+            pipe.check_profile_use_stderr(bad_concat)
+
+    def test_find_newly_exposed_excluded_callees_detects_deinlined_edges(self) -> None:
+        from scripts.pgso import ir_cold_pre_minsize as mod
+
+        # In base `-O2`, `hot_sessions` inlined `listActionableCatalog` (which inlined `leafHelper`)
+        # and already called `already_cold_error` out-of-line.
+        cand_info = {
+            "callees": {
+                "hot_sessions": ["listActionableCatalog", "already_cold_error"],
+                "listActionableCatalog": ["leafHelper"],
+                "leafHelper": [],
+                "already_cold_error": ["deep_cold"],
+                "cold_caller": ["unrelated_cold"],
+            },
+        }
+        base_callees = {
+            "hot_sessions": ["already_cold_error"],
+            "already_cold_error": ["deep_cold"],
+            "cold_caller": ["unrelated_cold"],
+        }
+        excluded = {"hot_sessions"}
+
+        self.assertEqual(
+            mod.find_newly_exposed_excluded_callees(cand_info, base_callees, excluded),
+            ["leafHelper", "listActionableCatalog"],
+        )
+
+    def test_deinlined_hot_callee_recorded_for_cold_rodata_exclude(self) -> None:
+        state_file = self.root / "mark-state-deinline.json"
+        keep_fixture_fns = [
+            "ui.transcript.full_transcript_worker.f",
+            "ui.full_transcript_screen.f",
+            "core.session.command_replay_store.f",
+            "ui.render_engine.assistant_wrap.f",
+            "core.shared.text_utils.IncrementalTerminalSafeEncoder.f",
+            "core.tooling.command_output_content.CanonicalOutput.f",
+        ]
+        tc = self._make_toolchain(
+            opt_body="""import pathlib, sys
+if "-o" in sys.argv:
+    out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
+    out.write_bytes(b"BC\\xc0\\xde" + out.name.encode())
+""",
+            profdata_body="""import pathlib, sys
+if sys.argv[1] == "merge" and "--text" in sys.argv:
+    out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
+    out.write_text(":ir\\n\\nhot_a\\n# Func Hash:\\n1\\n# Num Counters:\\n1\\n# Counter Values:\\n1000\\n\\n")
+elif sys.argv[1] == "merge" and "--binary" in sys.argv:
+    pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"prof-renamed")
+elif sys.argv[1] == "show":
+    print("Total functions: 1\\nTotal count: 1000")
+""",
+            ir_cold_body=f"""import json, pathlib, sys
+state_path = pathlib.Path({str(state_file)!r})
+keep_fns = {keep_fixture_fns!r}
+cmd = next(a for a in sys.argv[1:] if a in ("inspect", "mark-cold", "rename-profile"))
+if cmd == "mark-cold":
+    fn_file = pathlib.Path(sys.argv[sys.argv.index("--functions") + 1])
+    marked = [l.strip() for l in fn_file.read_text().splitlines() if l.strip()]
+    state_path.write_text(json.dumps({{"marked": marked}}))
+    pathlib.Path(sys.argv[-1]).write_bytes(b"BC\\xc0\\xde" + b"marked")
+    print(json.dumps({{"marked": len(marked)}}))
+elif cmd == "rename-profile":
+    pathlib.Path(sys.argv[-1]).write_text(":ir\\n")
+    print(json.dumps({{"kept": 1, "renamed": 1}}))
+elif cmd == "inspect":
+    bc = sys.argv[-1]
+    if "cold-pre-minsize" in bc and pathlib.Path(bc).name.startswith("candidate"):
+        payload = {{
+            "hot": ["hot_a"],
+            "optsize": ["start_a"],
+            "minsize": ["listActionableCatalog", "cold_other"],
+            "cold": ["listActionableCatalog", "cold_other"],
+            "all_defined": ["hot_a", "start_a", "ff_excluded_caller", "listActionableCatalog", "cold_other"] + keep_fns,
+            "callees": {{
+                "hot_a": [],
+                "start_a": [],
+                "ff_excluded_caller": ["listActionableCatalog"],
+                "listActionableCatalog": [],
+                "cold_other": [],
+            }},
+            "insns": {{"hot_a": 50, "start_a": 50, "ff_excluded_caller": 120, "listActionableCatalog": 200, "cold_other": 200}},
+        }}
+    elif "cold-pre-minsize" in bc and "after-prep" in bc:
+        payload = {{
+            "hot": [],
+            "optsize": [],
+            "minsize": [],
+            "cold": [],
+            "all_defined": ["hot_a", "start_a", "ff_excluded_caller", "listActionableCatalog", "cold_other"] + keep_fns,
+            "callees": {{
+                "hot_a": [],
+                "start_a": [],
+                "ff_excluded_caller": ["listActionableCatalog"],
+                "listActionableCatalog": [],
+                "cold_other": ["listActionableCatalog"],
+            }},
+            "insns": {{"hot_a": 50, "start_a": 50, "ff_excluded_caller": 120, "listActionableCatalog": 200, "cold_other": 200}},
+        }}
+    else:
+        payload = {{
+            "hot": ["hot_a"],
+            "optsize": ["start_a"],
+            "minsize": ["cold_other"],
+            "cold": ["cold_other"],
+            "all_defined": ["hot_a", "start_a", "ff_excluded_caller", "cold_other"] + keep_fns,
+            "callees": {{"hot_a": [], "start_a": [], "ff_excluded_caller": [], "cold_other": []}},
+            "insns": {{"hot_a": 50, "start_a": 50, "ff_excluded_caller": 120, "cold_other": 200}},
+        }}
+    out = pathlib.Path(sys.argv[sys.argv.index("--output") + 1])
+    out.write_text(json.dumps(payload))
+    print(json.dumps({{"hot": len(payload["hot"])}}))
+""",
+        )
+        self.paths.profile_use_base_bitcode.write_bytes(b"BC\xc0\xdebase")
+        seed = self.paths.bitcode
+        seed.parent.mkdir(parents=True, exist_ok=True)
+        seed.write_bytes(b"BC\xc0\xdeseed")
+        prof = self.paths.merged_profile
+        prof.parent.mkdir(parents=True, exist_ok=True)
+        prof.write_bytes(b"prof")
+        cold_exclude = self.root / "cold-rodata-exclude.txt"
+        cold_exclude.write_text("ff_excluded_caller\n")
+
+        hot = pipeline._refine_cold_pre_minsize(
+            tc,
+            self.paths,
+            seed_input=seed,
+            profile=prof,
+            opt_size_functions=None,
+            no_outline_functions=None,
+            no_merge_functions=None,
+            cold_rodata_exclude_functions=cold_exclude,
+        )
+        self.assertEqual(("hot_a",), hot)
+        summary = json.loads((self.paths.logs / "cold-pre-minsize.json").read_text())
+        self.assertTrue(summary["applied"])
+        self.assertFalse(summary["fallback"])
+        self.assertEqual(["listActionableCatalog"], summary["newly_exposed_rodata_excluded"])
+
+    def test_probe_hot_function_names_filters_by_peak_count(self) -> None:
+        from scripts.pgso import ir_cold_pre_minsize as mod
+
+        listing = "\n".join(
+            [
+                "Counters:",
+                "  fx;ui.render_engine.terminal_diff.flushFrame:",
+                "    Hash: 0x1",
+                "    Counters: 2",
+                "    Function count: 120",
+                "    Block counts: [67200, 10]",
+                "  fx;main.App.loopCollectFacts:",
+                "    Hash: 0x2",
+                "    Counters: 2",
+                "    Function count: 800",
+                "    Block counts: [800, 0]",
+                "  fx;core.workspace.file_index.findWorstSlot:",
+                "    Hash: 0x3",
+                "    Counters: 1",
+                "    Function count: 0",
+                "    Block counts: [0]",
+            ]
+        )
+        self.assertEqual(
+            mod.probe_hot_function_names(listing, min_count=1000),
+            {"ui.render_engine.terminal_diff.flushFrame"},
+        )
+
+    def test_apply_warning_round_update_caps_soft_pinned_at_two_hops_while_pinned_expands(
+        self,
+    ) -> None:
+        from scripts.pgso import ir_cold_pre_minsize as mod
+
+        callees = {
+            "soft_root": ["h1"],
+            "h1": ["h2"],
+            "h2": ["h3"],
+            "h3": ["h4_cold"],
+            "h4_cold": [],
+            "pin_root": ["p1"],
+            "p1": ["p2"],
+            "p2": ["p3"],
+            "p3": ["p4_cold"],
+            "p4_cold": [],
+        }
+        insns = {name: 200 for name in callees}
+        cold_mark = {"h4_cold", "p4_cold"}
+        pinned = {"pin_root"}
+        soft = {"soft_root"}
+        force_cold: set[str] = set()
+
+        mod.apply_warning_round_update(
+            {"soft_root", "pin_root"},
+            attempt=4,
+            cold_mark=cold_mark,
+            pinned_unmarked=pinned,
+            force_cold_warned=force_cold,
+            hot_or_startup=set(),
+            k_roots=set(),
+            prep_callees=callees,
+            prep_insns=insns,
+            soft_pinned=soft,
+        )
+        # soft_pinned stops at 2 hops (cannot reach h4_cold) and falls back to force-cold
+        self.assertNotIn("soft_root", soft)
+        self.assertIn("soft_root", force_cold)
+        self.assertIn("h4_cold", cold_mark)
+        # pinned_unmarked expands past 2 hops to clear p4_cold
+        self.assertIn("pin_root", pinned)
+        self.assertNotIn("p4_cold", cold_mark)
+
+    def test_select_hot_diff_ancestor_prefers_prep_caller_and_skips_large_unrelated_siblings(
+        self,
+    ) -> None:
+        from scripts.pgso import ir_cold_pre_minsize as mod
+
+        # Two hot_called_extra functions: `direct_fn` has a direct cold callee, while
+        # `anc_fn` has no direct cold callers/callees and must use the ancestor fallback.
+        # In prep, `anc_fn` is called by `helper` (which has small cold sibling `small_cold`
+        # and huge cold sibling `huge_cold`); in cand, `helper` was inlined into `main_root`
+        # (which calls unrelated `huge_launcher`). The ancestor fallback must run per-fn
+        # (not skipped because of `direct_fn`), prefer `prep_callers_of` (`helper`), and
+        # pick only `small_cold` rather than dragging in `huge_cold` or `huge_launcher`.
+        prep_callees = {
+            "main_root": ["helper", "huge_launcher"],
+            "helper": ["anc_fn", "small_cold", "huge_cold"],
+            "anc_fn": [],
+            "small_cold": [],
+            "huge_cold": ["deep_cold"],
+            "huge_launcher": ["launcher_child"],
+            "deep_cold": [],
+            "launcher_child": [],
+            "direct_fn": ["direct_cold"],
+            "direct_cold": [],
+        }
+        prep_insns = {
+            "main_root": 500,
+            "helper": 300,
+            "anc_fn": 10,
+            "small_cold": 80,
+            "huge_cold": 2200,
+            "huge_launcher": 2187,
+            "deep_cold": 50,
+            "launcher_child": 50,
+            "direct_fn": 30,
+            "direct_cold": 40,
+        }
+        unmarkable = {
+            "small_cold",
+            "huge_cold",
+            "huge_launcher",
+            "deep_cold",
+            "launcher_child",
+            "direct_cold",
+        }
+        targets = mod.select_hot_diff_unmark_targets(
+            missing_hot=[],
+            extra_hot=["direct_fn", "anc_fn"],
+            hot_or_startup={"main_root"},
+            protected=set(),
+            cand_callers_of={"direct_fn": {"main_root"}, "anc_fn": {"main_root"}},
+            prep_callers_of=mod.invert_call_graph(prep_callees),
+            prep_callees=prep_callees,
+            prep_insns=prep_insns,
+            unmarkable_cold=unmarkable,
+            callee_hops=2,
+        )
+        self.assertEqual(targets, {"direct_cold", "small_cold"})
+
+    def test_large_hot_diff_target_stays_unpinned_and_snaps_cold_on_warning(
+        self,
+    ) -> None:
+        from scripts.pgso import ir_cold_pre_minsize as mod
+
+        # A huge cold function (> MAX_HOT_DIFF_PIN_INSNS) unmarked during a hot-set
+        # diff is kept out of both pinned_unmarked and soft_pinned so that if it
+        # triggers a hash warning on the next round, it snaps straight back to
+        # force_cold_warned instead of unwinding its cold subtree across rounds.
+        callees = {
+            "huge_gateway": ["h1"],
+            "h1": ["h2"],
+            "h2": ["h3"],
+            "h3": ["h4_cert"],
+            "h4_cert": [],
+        }
+        insns = {"huge_gateway": mod.MAX_HOT_DIFF_PIN_INSNS + 500, "h1": 300, "h2": 300, "h3": 300, "h4_cert": 10}
+        cold_mark = {"h1", "h2", "h3", "h4_cert"}
+        pinned: set[str] = set()
+        soft: set[str] = set()
+        force_cold: set[str] = set()
+        mod.apply_warning_round_update(
+            {"huge_gateway"},
+            attempt=5,
+            cold_mark=cold_mark,
+            pinned_unmarked=pinned,
+            force_cold_warned=force_cold,
+            hot_or_startup=set(),
+            k_roots=set(),
+            prep_callees=callees,
+            prep_insns=insns,
+            soft_pinned=soft,
+        )
+        self.assertIn("huge_gateway", force_cold)
+        self.assertIn("huge_gateway", cold_mark)
+        self.assertEqual(cold_mark, {"huge_gateway", "h1", "h2", "h3", "h4_cert"})
+
+    def test_return_path_warning_fast_reject_stays_linear_on_adversarial_line(self) -> None:
+        from scripts.pgso import ir_cold_pre_minsize as mod
+        from scripts.pgso.pipeline import check_profile_use_stderr
+
+        adversarial = "warning: fx.bc: " + ("Profile in foo " * 4000) + "\n"
+        self.assertEqual(mod.extract_return_path_warning_functions(adversarial), set())
+        with self.assertRaisesRegex(PgsoError, "unexpected stderr"):
+            check_profile_use_stderr(adversarial)
+
+    def test_select_force_cold_reclaim_targets_reclaims_locked_callees_and_promotes_monotonically(
+        self,
+    ) -> None:
+        from scripts.pgso import ir_cold_pre_minsize as mod
+
+        callees = {
+            "cold_caller": ["hot_secret_scan"],
+            "hot_secret_scan": ["locked_match_1", "mid_helper"],
+            "mid_helper": ["locked_match_2"],
+            "locked_match_1": ["tiny_leaf"],
+            "locked_match_2": [],
+            "tiny_leaf": [],
+            "unrelated_locked": [],
+        }
+        insns = {k: 100 for k in callees}
+        cold_mark = {"cold_caller", "locked_match_1", "locked_match_2", "tiny_leaf", "unrelated_locked"}
+        force_cold = {"locked_match_1", "locked_match_2", "unrelated_locked"}
+        hot_cone: set[str] = set()
+
+        reclaimed, covered = mod.select_force_cold_reclaim_targets(
+            ["hot_secret_scan"],
+            prep_callees=callees,
+            prep_insns=insns,
+            cold_mark=cold_mark,
+            force_cold_warned=force_cold,
+            callee_hops=3,
+        )
+        self.assertEqual(reclaimed, {"locked_match_1", "locked_match_2"})
+        self.assertEqual(covered, {"hot_secret_scan"})
+        self.assertNotIn("cold_caller", reclaimed)
+        self.assertNotIn("unrelated_locked", reclaimed)
+
+        # Promote reclaimed callees monotonically out of force_cold into hot_cone_pinned.
+        force_cold -= reclaimed
+        hot_cone |= reclaimed
+        cold_mark -= reclaimed
+
+        # If a reclaimed callee warns on the next round, it expands to its own callee
+        # instead of snapping back into force_cold_warned.
+        mod.apply_warning_round_update(
+            {"locked_match_1"},
+            attempt=6,
+            cold_mark=cold_mark,
+            pinned_unmarked=set(),
+            force_cold_warned=force_cold,
+            hot_or_startup={"hot_secret_scan"},
+            k_roots={"hot_secret_scan"},
+            prep_callees=callees,
+            prep_insns=insns,
+            hot_cone_pinned=hot_cone,
+            soft_pinned=set(),
+        )
+        self.assertNotIn("locked_match_1", force_cold)
+        self.assertNotIn("locked_match_1", cold_mark)
+        self.assertNotIn("tiny_leaf", cold_mark)
 
 
 if __name__ == "__main__":

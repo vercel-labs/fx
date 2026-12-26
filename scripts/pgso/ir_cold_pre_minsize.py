@@ -67,6 +67,7 @@ from scripts.pgso.runner import PipelineCancelled
 from scripts.zig_imports import display, show_error
 
 MAX_SMALL_CALLEE_INSNS = 150
+MAX_HOT_DIFF_PIN_INSNS = 1000
 PROFILE_SUMMARY_CUTOFF_COLD = 600_000
 ATTR_INDEX_FUNCTION = 0xFFFFFFFF
 
@@ -81,7 +82,7 @@ RESUME_FULL_TRANSCRIPT_KEEP_PREFIXES: tuple[str, ...] = (
 
 _HASH_MISMATCH_RE = re.compile(r"hash mismatch\)\s+(.+?)(?:\s+Hash\s*=|$)")
 _RETURN_PATH_RE = re.compile(
-    r"Profile in (.+?) partially ignored, possibly due to the lack of a return path\."
+    r"Profile in (\S(?:(?:(?! partially ignored).)*\S)?) partially ignored, possibly due to the lack of a return path\."
 )
 
 
@@ -95,10 +96,15 @@ def extract_hash_mismatch_functions(stderr: str) -> set[str]:
     return found
 
 
+_RETURN_PATH_SUFFIX = " partially ignored, possibly due to the lack of a return path."
+
+
 def extract_return_path_warning_functions(stderr: str) -> set[str]:
     """Return function names mentioned in LLVM PGO lack-of-return-path warnings."""
     found: set[str] = set()
     for line in stderr.splitlines():
+        if _RETURN_PATH_SUFFIX not in line:
+            continue
         match = _RETURN_PATH_RE.search(line)
         if match is not None and match.group(1).strip():
             found.add(match.group(1).strip())
@@ -217,6 +223,40 @@ def profiled_function_names(proftext: str) -> set[str]:
     return names
 
 
+def probe_hot_function_names(
+    listing_text: str,
+    *,
+    min_count: int = 1000,
+) -> set[str]:
+    """Return functions in `llvm-profdata show --all-functions --counts` with peak count >= `min_count`."""
+    hot: set[str] = set()
+    current: str | None = None
+    peak = 0
+    for line in listing_text.splitlines():
+        stripped = line.strip()
+        if line.startswith("  ") and not line.startswith("    ") and stripped.endswith(":"):
+            if current is not None and peak >= min_count:
+                hot.add(current)
+            raw_name = stripped[:-1]
+            current = _profile_record_function_name(raw_name)
+            peak = 0
+        elif current is not None and stripped.startswith("Function count:"):
+            try:
+                value = int(stripped.split(":", 1)[1].strip())
+            except ValueError:
+                continue
+            if value > peak:
+                peak = value
+        elif current is not None and stripped.startswith("Block counts:"):
+            for token in re.findall(r"\d+", stripped):
+                value = int(token)
+                if value > peak:
+                    peak = value
+    if current is not None and peak >= min_count:
+        hot.add(current)
+    return hot
+
+
 def profile_hot_function_names(
     proftext: str,
     *,
@@ -333,6 +373,39 @@ def expand_hash_warning_cone(
     return compute_keep_cone(reached, callees, insns, max_small_insns=max_small_insns)
 
 
+def _expand_warning_cone_to_progress(
+    fn: str,
+    callees: Mapping[str, Iterable[str]],
+    insns: Mapping[str, int],
+    target_cold: set[str],
+    *,
+    min_hops: int,
+    max_small_insns: int = MAX_SMALL_CALLEE_INSNS,
+) -> set[str]:
+    """Expand at least `min_hops` from `fn`, advancing until the cone hits `target_cold`."""
+    reached = {fn}
+    frontier = {fn}
+    depth = 0
+    target_depth = max(1, min_hops)
+    while frontier:
+        depth += 1
+        nxt = {
+            callee
+            for cur in frontier
+            for callee in callees.get(cur, ())
+            if callee not in reached
+        }
+        if not nxt:
+            break
+        reached |= nxt
+        frontier = nxt
+        if depth >= target_depth:
+            cone = compute_keep_cone(reached, callees, insns, max_small_insns=max_small_insns)
+            if not target_cold or (cone & target_cold):
+                return cone
+    return compute_keep_cone(reached, callees, insns, max_small_insns=max_small_insns)
+
+
 def compute_cold_reachable(
     base_minsize: Iterable[str],
     callees: Mapping[str, Iterable[str]],
@@ -432,7 +505,7 @@ def classify_unprofiled_bench_inlined(
     protected: set[str],
 ) -> tuple[set[str], set[str]]:
     """Allow unprofiled non-protected `-O2`-inlined wrappers only on non-`fx` benchmarks."""
-    if selector == "fx" or not missing_set:
+    if selector == "fx":
         return set(), set()
     cand_min = set(cand_info["minsize"])
     cand_all = set(cand_info["all_defined"])
@@ -444,19 +517,85 @@ def classify_unprofiled_bench_inlined(
         and fn not in cand_all
         and not (set(prep_callees.get(fn, ())) & cand_min)
     }
-    if not allowed_missing:
-        return set(), set()
     inlined_callees = {
         callee
         for fn in allowed_missing
         for callee in prep_callees.get(fn, ())
     }
+    cand_callers_of = invert_call_graph(cand_info.get("callees", {}))
     allowed_extra = {
         fn
         for fn in extra_set
-        if fn not in profiled_names and fn not in protected and fn in inlined_callees
+        if fn not in profiled_names
+        and fn not in protected
+        and (
+            fn in inlined_callees
+            or (
+                bool(cand_callers_of.get(fn))
+                and all(
+                    caller not in profiled_names and caller not in protected
+                    for caller in cand_callers_of.get(fn, ())
+                )
+            )
+        )
     }
     return allowed_missing, allowed_extra
+
+
+def find_newly_exposed_excluded_callees(
+    cand_info: Mapping[str, Any],
+    base_callees: Mapping[str, Iterable[str]],
+    excluded: set[str],
+) -> list[str]:
+    """Return functions reachable from `excluded` in `cand_info` along call edges
+    that did not exist in `base_callees` (base `-O2` inlined them into an excluded
+    caller, and cold pre-minsize forced them out-of-line)."""
+    if not excluded:
+        return []
+    cand_callees = cand_info["callees"]
+    exposed: set[str] = set()
+    stack: list[str] = []
+    for caller in excluded:
+        base_set = base_callees.get(caller, ())
+        for callee in cand_callees.get(caller, ()):
+            if callee not in excluded and callee not in base_set and callee not in exposed:
+                exposed.add(callee)
+                stack.append(callee)
+    while stack:
+        cur = stack.pop()
+        base_set = base_callees.get(cur, ())
+        for callee in cand_callees.get(cur, ()):
+            if callee not in excluded and callee not in base_set and callee not in exposed:
+                exposed.add(callee)
+                stack.append(callee)
+    return sorted(exposed)
+
+
+def select_force_cold_reclaim_targets(
+    affected: Iterable[str],
+    *,
+    prep_callees: Mapping[str, Iterable[str]],
+    prep_insns: Mapping[str, int],
+    cold_mark: set[str],
+    force_cold_warned: set[str],
+    callee_hops: int,
+) -> tuple[set[str], set[str]]:
+    """Return `(reclaimed_callees, covered_affected)` for `affected` hot-diff
+    functions whose direct/near callees were locked in `force_cold_warned`.
+    Promotes only callees actually needed by `affected` so hot-diff recovery
+    does not crawl upward into unrelated cold callers."""
+    locked_cold = cold_mark & force_cold_warned
+    if not locked_cold:
+        return set(), set()
+    reclaimed: set[str] = set()
+    covered: set[str] = set()
+    for fn in affected:
+        cone = expand_hash_warning_cone(fn, prep_callees, prep_insns, hops=callee_hops) - {fn}
+        hits = cone & locked_cold
+        if hits:
+            reclaimed |= hits
+            covered.add(fn)
+    return reclaimed, covered
 
 
 def select_hot_diff_unmark_targets(
@@ -481,34 +620,39 @@ def select_hot_diff_unmark_targets(
     affected = (*hot_called_extra, *missing_hot)
     targets: set[str] = set()
     for fn in affected:
-        targets |= (cand_callers_of.get(fn, set()) | {fn}) & unmarkable_cold
-        targets |= nearest_cold_callers(fn, prep_callers_of, unmarkable_cold, max_hops=6)
-        targets |= (
+        fn_targets: set[str] = set()
+        fn_targets |= (cand_callers_of.get(fn, set()) | {fn}) & unmarkable_cold
+        fn_targets |= nearest_cold_callers(fn, prep_callers_of, unmarkable_cold, max_hops=6)
+        fn_targets |= (
             expand_hash_warning_cone(fn, prep_callees, prep_insns, hops=callee_hops)
             & unmarkable_cold
         )
-    if targets:
-        return targets
-    for fn in affected:
-        ancestors: set[str] = set()
-        frontier = cand_callers_of.get(fn, set()) | prep_callers_of.get(fn, set())
-        for _ in range(3):
-            nxt = frontier - ancestors
-            if not nxt:
-                break
-            ancestors |= nxt
-            next_frontier: set[str] = set()
-            fn_targets: set[str] = set()
-            for anc in nxt:
-                fn_targets |= (
-                    expand_hash_warning_cone(anc, prep_callees, prep_insns, hops=1)
-                    & unmarkable_cold
-                )
-                next_frontier |= prep_callers_of.get(anc, set())
-            if fn_targets:
-                targets |= fn_targets
-                break
-            frontier = next_frontier
+        if not fn_targets:
+            for caller_map in (prep_callers_of, cand_callers_of):
+                ancestors: set[str] = set()
+                frontier = set(caller_map.get(fn, set()))
+                for _ in range(3):
+                    nxt = frontier - ancestors
+                    if not nxt:
+                        break
+                    ancestors |= nxt
+                    next_frontier: set[str] = set()
+                    direct_cold: set[str] = set()
+                    for anc in nxt:
+                        direct_cold |= set(prep_callees.get(anc, ())) & unmarkable_cold
+                        next_frontier |= prep_callers_of.get(anc, set())
+                    if direct_cold:
+                        small_direct = {
+                            c
+                            for c in direct_cold
+                            if prep_insns.get(c, 0) <= MAX_SMALL_CALLEE_INSNS
+                        }
+                        fn_targets |= small_direct or direct_cold
+                        break
+                    frontier = next_frontier
+                if fn_targets:
+                    break
+        targets |= fn_targets
     return targets
 
 
@@ -524,6 +668,7 @@ def apply_warning_round_update(
     prep_callees: Mapping[str, Iterable[str]],
     prep_insns: Mapping[str, int],
     hot_cone_pinned: set[str] | None = None,
+    soft_pinned: set[str] | None = None,
 ) -> None:
     """Apply one deterministic convergence update from profile-use warning targets."""
     round_cold_mark = set(cold_mark)
@@ -531,22 +676,32 @@ def apply_warning_round_update(
     round_unmarkable = round_cold_mark - round_force_cold
     protected_unmarked = hot_cone_pinned if hot_cone_pinned is not None else set()
     hot_unmark: set[str] = set()
-    hops = min(attempt, 4)
+    min_hops = max(1, attempt)
     for fn in sorted(converge_targets):
         if fn in hot_or_startup or fn in k_roots or fn in protected_unmarked:
-            hot_unmark |= expand_hash_warning_cone(fn, prep_callees, prep_insns, hops=hops)
+            hot_unmark |= _expand_warning_cone_to_progress(
+                fn, prep_callees, prep_insns, round_cold_mark, min_hops=min_hops
+            )
         elif fn in pinned_unmarked:
-            cone = expand_hash_warning_cone(fn, prep_callees, prep_insns, hops=hops)
+            cone = _expand_warning_cone_to_progress(
+                fn, prep_callees, prep_insns, round_unmarkable, min_hops=min_hops
+            )
             if cone & round_unmarkable:
                 cold_mark -= cone - round_force_cold
             else:
-                full_cone = expand_hash_warning_cone(fn, prep_callees, prep_insns, hops=4)
-                if full_cone & round_unmarkable:
-                    cold_mark -= full_cone - round_force_cold
-                else:
-                    pinned_unmarked.discard(fn)
-                    force_cold_warned.add(fn)
-                    cold_mark.add(fn)
+                pinned_unmarked.discard(fn)
+                force_cold_warned.add(fn)
+                cold_mark.add(fn)
+        elif soft_pinned is not None and fn in soft_pinned:
+            cone = expand_hash_warning_cone(
+                fn, prep_callees, prep_insns, hops=min(attempt, 2)
+            )
+            if cone & round_unmarkable:
+                cold_mark -= cone - round_force_cold
+            else:
+                soft_pinned.discard(fn)
+                force_cold_warned.add(fn)
+                cold_mark.add(fn)
         else:
             force_cold_warned.add(fn)
             cold_mark.add(fn)
