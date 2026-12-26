@@ -1361,13 +1361,8 @@ describe("web_fetch zstd window wrapping", () => {
         expect(result.code, `stderr: ${result.stderr} trace: ${tracePath}`).toBe(0);
         const parsed = parseFxJson(result);
         expect(parsed.output).toBe("wrapped ok");
-        if (parsed.tool_calls[0]?.status !== "success") {
-          const osslVer = Bun.spawnSync(["openssl", "version"]).stdout.toString("utf8").trim();
-          const caInfo = Bun.spawnSync(["openssl", "x509", "-in", caPath!, "-noout", "-text"]).stdout.toString("utf8").slice(0, 1200);
-          const srvInfo = Bun.spawnSync(["openssl", "x509", "-noout", "-text"], { stdin: Buffer.from(tlsCert) }).stdout.toString("utf8").slice(0, 1200);
-          const toolRes = gateway.requests[1]?.body.match(/"tool-result".{0,800}/)?.[0] ?? "";
-          throw new Error(`status=${parsed.tool_calls[0]?.status} tool_result=${toolRes} openssl=${osslVer} ca=${caInfo} srv=${srvInfo}`);
-        }
+        const toolRes = gateway.requests[1]?.body.match(/"tool-result".{0,800}/)?.[0] ?? "";
+        expect(parsed.tool_calls[0]?.status, `tool_result=${toolRes} stderr=${result.stderr} trace=${tracePath}`).toBe("success");
       } finally {
         gateway.stop();
         tlsServer.stop(true);
@@ -1378,7 +1373,7 @@ describe("web_fetch zstd window wrapping", () => {
   );
 
   test.skipIf(!SUPPORTS_WRAP_INTERPOSER)(
-    "web_fetch handles fixed-seed multi-block windowed zstd frames without stalling or crashing",
+    "web_fetch handles fixed-seed split and multi-block windowed zstd frames without stalling or crashing",
     async () => {
       const payloads = [
         buildWindowedZstdFrame({ rle128kBlocks: 65, smallRawBlocks: 260_000, seed: 0x5a540002 }),
@@ -1392,13 +1387,23 @@ describe("web_fetch zstd window wrapping", () => {
       ];
       const root = createIsolatedRoot({ webFetchPermission: "allow" });
       const tracePath = join(root.root, "trace.jsonl");
+      const splitRng = { value: 0x5a5400ff };
       const tlsServer = Bun.serve({
         hostname: "127.0.0.1",
         port: 0,
         tls: { cert: tlsCert, key: tlsKey },
         fetch(req) {
           const idx = Number(new URL(req.url).searchParams.get("i") ?? "0");
-          return new Response(payloads[idx] ?? payloads[0], {
+          const data = payloads[idx] ?? payloads[0]!;
+          const split = 1 + (nextDnsU32(splitRng) % Math.max(1, data.length - 1));
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(data.subarray(0, split));
+              controller.enqueue(data.subarray(split));
+              controller.close();
+            },
+          });
+          return new Response(stream, {
             headers: { "content-type": "text/plain", "content-encoding": "zstd" },
           });
         },
