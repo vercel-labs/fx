@@ -1561,6 +1561,12 @@
       "iterations": 100000
     },
     {
+      "name": "cert_chain_check",
+      "module": "fx",
+      "test": "cert_chain_check: decoders accept or refuse arbitrary bytes without crashing",
+      "iterations": 200000
+    },
+    {
       "name": "cert_der_check",
       "module": "fx",
       "test": "certificateFits accepts only DER that std parses without a panic, for fuzzed bytes",
@@ -1679,6 +1685,12 @@
       "module": "fx",
       "test": "a settings change is judged on fuzzed text before and after it, and text fx cannot read needs the person",
       "iterations": 120000
+    },
+    {
+      "name": "sensitive_auto_write_target",
+      "module": "fx",
+      "test": "sensitive auto write target matcher recognizes git and control paths without crashing on fuzzed bytes",
+      "iterations": 200000
     },
     {
       "name": "project_settings_profile_only",
@@ -1801,6 +1813,12 @@
       "iterations": 200000
     },
     {
+      "name": "shells_file_contains",
+      "module": "fx",
+      "test": "shells_file_contains: shellsFileContains parses fuzzed entries safely",
+      "iterations": 400000
+    },
+    {
       "name": "pty_partial_write_outcome",
       "module": "fx",
       "test": "pty_partial_write_outcome: writeNonblocking stops on WouldBlock with exact prefix and bounds calls on fuzzed input",
@@ -1813,10 +1831,16 @@
       "iterations": 100000
     },
     {
-      "name": "shells_file_contains",
+      "name": "cli_acp_launch_modifiers",
       "module": "fx",
-      "test": "shells_file_contains: shellsFileContains parses fuzzed entries safely",
-      "iterations": 400000
+      "test": "cli_acp_launch_modifiers: hasOnlyUltrafastOverride never allows permission or other agent-run overrides on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
+      "name": "compactor_ledger_read",
+      "module": "fx",
+      "test": "compactor ledger read handles malformed earlier entries and fuzzed replies without panicking",
+      "iterations": 200000
     }
   ]
 }

@@ -489,8 +489,8 @@ test "a borderless gap is at least the gap that /trace splits a row's cells at" 
 }
 
 test "longestPiece splits at spaces and after path marks, and keeps closing marks with the word" {
-    try std.testing.expectEqual(@as(usize, 8), longestPiece("Failure Mode (Source-Verified on 48785e1)"));
-    try std.testing.expectEqual(@as(usize, 9), longestPiece("crates/pg-gateway/src/http/pg.rs:290"));
+    try std.testing.expectEqual(@as(usize, 8), longestPiece("Failure Mode (Sample-Reviewed on 1a2b3c4)"));
+    try std.testing.expectEqual(@as(usize, 9), longestPiece("crates/kv-replica/src/http/kv.rs:142"));
     try std.testing.expectEqual(@as(usize, 7), longestPiece("src/agent/tools/,"));
     try std.testing.expectEqual(@as(usize, 4), longestPiece("-v -x /usr"));
     try std.testing.expectEqual(@as(usize, 10), longestPiece("\x1b[1mこんにちは\x1b[22m"));

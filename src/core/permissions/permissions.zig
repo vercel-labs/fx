@@ -4304,6 +4304,116 @@ test "configured command rules match explicit environments by command" {
     );
 }
 
+test "bash allow rule covers only known system shells" {
+    const alloc = std.testing.allocator;
+    var allow_buf = [_]types.PermissionRule{
+        .{ .permission = @constCast("bash"), .pattern = @constCast("echo ok"), .action = .allow },
+    };
+    const allow: types.PermissionRuleSet = .{ .rules = &allow_buf };
+
+    for ([_][]const u8{
+        "/tmp/custom/bash",
+        "/tmp/custom/zsh",
+        "/nix/store/00000000000000000000000000000000-bash-5.2/bin/bash",
+        "/bin/../tmp/bash",
+        "/bin//bash",
+        "/bin/./bash",
+        "/BIN/bash",
+        "/tmp/custom/sh",
+    }) |shell_path| {
+        const tty_id = try command_environment.ttyPermissionCommandIdentity(alloc, .{ .clean = shell_path }, "echo ok");
+        defer alloc.free(tty_id);
+        const tty_target = try commandTarget(alloc, "/tmp/workspace", tty_id);
+        defer alloc.free(tty_target);
+        try std.testing.expectEqual(RuleDecision.none, try ruleDecisionFor(alloc, allow, "/tmp/workspace", "run_command", tty_target, .command_cwd));
+
+        const env_id = try command_environment.permissionCommandIdentity(alloc, .{ .user = shell_path }, "echo ok");
+        defer alloc.free(env_id);
+        const env_target = try commandTarget(alloc, "/tmp/workspace", env_id);
+        defer alloc.free(env_target);
+        try std.testing.expectEqual(RuleDecision.none, try ruleDecisionFor(alloc, allow, "/tmp/workspace", "run_command", env_target, .command_cwd));
+    }
+
+    // Wildcard tool allow rules also do not cover unknown shells.
+    var wild_buf = [_]types.PermissionRule{
+        .{ .permission = @constCast("*"), .pattern = @constCast("*"), .action = .allow },
+    };
+    const custom_tty = try command_environment.ttyPermissionCommandIdentity(alloc, .{ .clean = "/tmp/custom/bash" }, "echo ok");
+    defer alloc.free(custom_tty);
+    const custom_target = try commandTarget(alloc, "/tmp/workspace", custom_tty);
+    defer alloc.free(custom_target);
+    try std.testing.expectEqual(RuleDecision.none, try ruleDecisionFor(alloc, .{ .rules = &wild_buf }, "/tmp/workspace", "run_command", custom_target, .command_cwd));
+
+    // Deny and ask rules still match custom shells and are not overridden by allow rules.
+    var deny_then_allow = [_]types.PermissionRule{
+        .{ .permission = @constCast("bash"), .pattern = @constCast("*"), .action = .deny },
+        .{ .permission = @constCast("bash"), .pattern = @constCast("echo ok"), .action = .allow },
+    };
+    try std.testing.expectEqual(RuleDecision.deny, try ruleDecisionFor(alloc, .{ .rules = &deny_then_allow }, "/tmp/workspace", "run_command", custom_target, .command_cwd));
+
+    var ask_then_allow = [_]types.PermissionRule{
+        .{ .permission = @constCast("bash"), .pattern = @constCast("*"), .action = .ask },
+        .{ .permission = @constCast("bash"), .pattern = @constCast("echo ok"), .action = .allow },
+    };
+    try std.testing.expectEqual(RuleDecision.ask, try ruleDecisionFor(alloc, .{ .rules = &ask_then_allow }, "/tmp/workspace", "run_command", custom_target, .command_cwd));
+
+    // Fixed system shells remain covered by bash allow rules.
+    for ([_][]const u8{
+        "/bin/bash",
+        "/usr/bin/bash",
+        "/run/current-system/sw/bin/bash",
+        "/bin/zsh",
+        "/usr/bin/zsh",
+        "/run/current-system/sw/bin/zsh",
+    }) |shell_path| {
+        const tty_id = try command_environment.ttyPermissionCommandIdentity(alloc, .{ .clean = shell_path }, "echo ok");
+        defer alloc.free(tty_id);
+        const tty_target = try commandTarget(alloc, "/tmp/workspace", tty_id);
+        defer alloc.free(tty_target);
+        try std.testing.expectEqual(RuleDecision.allow, try ruleDecisionFor(alloc, allow, "/tmp/workspace", "run_command", tty_target, .command_cwd));
+    }
+    // The account's configured login shell (when bash or zsh) also stays covered.
+    var login_buf: [4096]u8 = undefined;
+    if (shell_resolver.configuredLoginShellInto(&login_buf)) |login| {
+        if (shell_resolver.shellKind(login) != null) {
+            const login_id = try command_environment.permissionCommandIdentity(alloc, .{ .user = login }, "echo ok");
+            defer alloc.free(login_id);
+            const login_target = try commandTarget(alloc, "/tmp/workspace", login_id);
+            defer alloc.free(login_target);
+            try std.testing.expectEqual(RuleDecision.allow, try ruleDecisionFor(alloc, allow, "/tmp/workspace", "run_command", login_target, .command_cwd));
+        }
+    }
+}
+
+test "bash allow rule rejects seeded custom shell paths" {
+    const alloc = std.testing.allocator;
+    var allow_buf = [_]types.PermissionRule{
+        .{ .permission = @constCast("bash"), .pattern = @constCast("echo ok"), .action = .allow },
+    };
+    const allow: types.PermissionRuleSet = .{ .rules = &allow_buf };
+    var prng: std.Random.DefaultPrng = .init(0x5072f001);
+    const random = prng.random();
+    const prefixes = [_][]const u8{ "/tmp", "/var/tmp", "/Users/example/bin", "/workspace", "/bin/..", "/usr/bin/..", "/opt/custom" };
+    const middles = [_][]const u8{ "", "/a", "/b::c", "/.", "/..", "/sub/bin", "//x" };
+    const names = [_][]const u8{ "bash", "zsh", "sh", "BASH", "bash " };
+    for (0..300) |_| {
+        const prefix = prefixes[random.uintLessThan(usize, prefixes.len)];
+        const middle = middles[random.uintLessThan(usize, middles.len)];
+        const name = names[random.uintLessThan(usize, names.len)];
+        const shell_path = try alloc.print("{s}{s}/{s}", .{ prefix, middle, name });
+        defer alloc.free(shell_path);
+        const env: command_environment.Environment = if (random.boolean()) .{ .clean = shell_path } else .{ .user = shell_path };
+        const base = if (random.boolean())
+            try command_environment.ttyPermissionCommandIdentity(alloc, env, "echo ok")
+        else
+            try command_environment.permissionCommandIdentity(alloc, env, "echo ok");
+        defer alloc.free(base);
+        const target = try commandTarget(alloc, "/tmp/workspace", base);
+        defer alloc.free(target);
+        try std.testing.expectEqual(RuleDecision.none, try ruleDecisionFor(alloc, allow, "/tmp/workspace", "run_command", target, .command_cwd));
+    }
+}
+
 test "directory tree permission patterns match directory and descendants only" {
     var rules_buf = [_]types.PermissionRule{
         .{ .permission = @constCast("read"), .pattern = @constCast("/tmp/external/**"), .action = .allow },
@@ -5078,114 +5188,4 @@ test "a non-bash approval made again after a shell refresh adds no second row" {
 
     try std.testing.expectEqual(@as(usize, 1), grants.items.len);
     try std.testing.expect(sessionGrantAllowed(grants.items, "edit_file", "/tmp/workspace/a.zig"));
-}
-
-test "bash allow rule covers only known system shells" {
-    const alloc = std.testing.allocator;
-    var allow_buf = [_]types.PermissionRule{
-        .{ .permission = @constCast("bash"), .pattern = @constCast("echo ok"), .action = .allow },
-    };
-    const allow: types.PermissionRuleSet = .{ .rules = &allow_buf };
-
-    for ([_][]const u8{
-        "/tmp/custom/bash",
-        "/tmp/custom/zsh",
-        "/nix/store/00000000000000000000000000000000-bash-5.2/bin/bash",
-        "/bin/../tmp/bash",
-        "/bin//bash",
-        "/bin/./bash",
-        "/BIN/bash",
-        "/tmp/custom/sh",
-    }) |shell_path| {
-        const tty_id = try command_environment.ttyPermissionCommandIdentity(alloc, .{ .clean = shell_path }, "echo ok");
-        defer alloc.free(tty_id);
-        const tty_target = try commandTarget(alloc, "/tmp/workspace", tty_id);
-        defer alloc.free(tty_target);
-        try std.testing.expectEqual(RuleDecision.none, try ruleDecisionFor(alloc, allow, "/tmp/workspace", "run_command", tty_target, .command_cwd));
-
-        const env_id = try command_environment.permissionCommandIdentity(alloc, .{ .user = shell_path }, "echo ok");
-        defer alloc.free(env_id);
-        const env_target = try commandTarget(alloc, "/tmp/workspace", env_id);
-        defer alloc.free(env_target);
-        try std.testing.expectEqual(RuleDecision.none, try ruleDecisionFor(alloc, allow, "/tmp/workspace", "run_command", env_target, .command_cwd));
-    }
-
-    // Wildcard tool allow rules also do not cover unknown shells.
-    var wild_buf = [_]types.PermissionRule{
-        .{ .permission = @constCast("*"), .pattern = @constCast("*"), .action = .allow },
-    };
-    const custom_tty = try command_environment.ttyPermissionCommandIdentity(alloc, .{ .clean = "/tmp/custom/bash" }, "echo ok");
-    defer alloc.free(custom_tty);
-    const custom_target = try commandTarget(alloc, "/tmp/workspace", custom_tty);
-    defer alloc.free(custom_target);
-    try std.testing.expectEqual(RuleDecision.none, try ruleDecisionFor(alloc, .{ .rules = &wild_buf }, "/tmp/workspace", "run_command", custom_target, .command_cwd));
-
-    // Deny and ask rules still match custom shells and are not overridden by allow rules.
-    var deny_then_allow = [_]types.PermissionRule{
-        .{ .permission = @constCast("bash"), .pattern = @constCast("*"), .action = .deny },
-        .{ .permission = @constCast("bash"), .pattern = @constCast("echo ok"), .action = .allow },
-    };
-    try std.testing.expectEqual(RuleDecision.deny, try ruleDecisionFor(alloc, .{ .rules = &deny_then_allow }, "/tmp/workspace", "run_command", custom_target, .command_cwd));
-
-    var ask_then_allow = [_]types.PermissionRule{
-        .{ .permission = @constCast("bash"), .pattern = @constCast("*"), .action = .ask },
-        .{ .permission = @constCast("bash"), .pattern = @constCast("echo ok"), .action = .allow },
-    };
-    try std.testing.expectEqual(RuleDecision.ask, try ruleDecisionFor(alloc, .{ .rules = &ask_then_allow }, "/tmp/workspace", "run_command", custom_target, .command_cwd));
-
-    // Fixed system shells remain covered by bash allow rules.
-    for ([_][]const u8{
-        "/bin/bash",
-        "/usr/bin/bash",
-        "/run/current-system/sw/bin/bash",
-        "/bin/zsh",
-        "/usr/bin/zsh",
-        "/run/current-system/sw/bin/zsh",
-    }) |shell_path| {
-        const tty_id = try command_environment.ttyPermissionCommandIdentity(alloc, .{ .clean = shell_path }, "echo ok");
-        defer alloc.free(tty_id);
-        const tty_target = try commandTarget(alloc, "/tmp/workspace", tty_id);
-        defer alloc.free(tty_target);
-        try std.testing.expectEqual(RuleDecision.allow, try ruleDecisionFor(alloc, allow, "/tmp/workspace", "run_command", tty_target, .command_cwd));
-    }
-    // The account's configured login shell (when bash or zsh) also stays covered.
-    var login_buf: [4096]u8 = undefined;
-    if (shell_resolver.configuredLoginShellInto(&login_buf)) |login| {
-        if (shell_resolver.shellKind(login) != null) {
-            const login_id = try command_environment.permissionCommandIdentity(alloc, .{ .user = login }, "echo ok");
-            defer alloc.free(login_id);
-            const login_target = try commandTarget(alloc, "/tmp/workspace", login_id);
-            defer alloc.free(login_target);
-            try std.testing.expectEqual(RuleDecision.allow, try ruleDecisionFor(alloc, allow, "/tmp/workspace", "run_command", login_target, .command_cwd));
-        }
-    }
-}
-
-test "bash allow rule rejects seeded custom shell paths" {
-    const alloc = std.testing.allocator;
-    var allow_buf = [_]types.PermissionRule{
-        .{ .permission = @constCast("bash"), .pattern = @constCast("echo ok"), .action = .allow },
-    };
-    const allow: types.PermissionRuleSet = .{ .rules = &allow_buf };
-    var prng: std.Random.DefaultPrng = .init(0x5072f001);
-    const random = prng.random();
-    const prefixes = [_][]const u8{ "/tmp", "/var/tmp", "/Users/example/bin", "/workspace", "/bin/..", "/usr/bin/..", "/opt/custom" };
-    const middles = [_][]const u8{ "", "/a", "/b::c", "/.", "/..", "/sub/bin", "//x" };
-    const names = [_][]const u8{ "bash", "zsh", "sh", "BASH", "bash " };
-    for (0..300) |_| {
-        const prefix = prefixes[random.uintLessThan(usize, prefixes.len)];
-        const middle = middles[random.uintLessThan(usize, middles.len)];
-        const name = names[random.uintLessThan(usize, names.len)];
-        const shell_path = try alloc.print("{s}{s}/{s}", .{ prefix, middle, name });
-        defer alloc.free(shell_path);
-        const env: command_environment.Environment = if (random.boolean()) .{ .clean = shell_path } else .{ .user = shell_path };
-        const base = if (random.boolean())
-            try command_environment.ttyPermissionCommandIdentity(alloc, env, "echo ok")
-        else
-            try command_environment.permissionCommandIdentity(alloc, env, "echo ok");
-        defer alloc.free(base);
-        const target = try commandTarget(alloc, "/tmp/workspace", base);
-        defer alloc.free(target);
-        try std.testing.expectEqual(RuleDecision.none, try ruleDecisionFor(alloc, allow, "/tmp/workspace", "run_command", target, .command_cwd));
-    }
 }
