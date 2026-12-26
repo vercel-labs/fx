@@ -46,6 +46,8 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 DEFAULT_CORPUS = REPO_ROOT / "scripts" / "pgso" / "corpus.json"
 DEFAULT_WEIGHTS = REPO_ROOT / "scripts" / "pgso" / "shard-weights.json"
 DEFAULT_REPO = "vercel-labs/fx"
+DRY_RUN_WORKFLOW_PATH = ".github/workflows/release-dry-run.yml"
+MAIN_BRANCH = "main"
 ISSUE_TITLE_PREFIX = "PGSO weekly backstop: "
 ISSUE_TITLE_SUFFIX = " failed on PGSO candidate only"
 ISSUE_LIST_LIMIT = 1000
@@ -208,6 +210,21 @@ def select_dry_run(
     raise PgsoError("no passing release-dry-run.yml run on main has all 3 unexpired PGSO candidate artifacts")
 
 
+def is_main_dry_run(run: object, *, repo: str) -> bool:
+    """Return True only for a passing release-dry-run.yml run on repo's main branch."""
+    if not isinstance(run, Mapping):
+        return False
+    head_repository = run.get("head_repository")
+    return (
+        run.get("path") == DRY_RUN_WORKFLOW_PATH
+        and run.get("head_branch") == MAIN_BRANCH
+        and run.get("status") == "completed"
+        and run.get("conclusion") == "success"
+        and isinstance(head_repository, Mapping)
+        and head_repository.get("full_name") == repo
+    )
+
+
 def resolve_dry_run(
     repo: str,
     *,
@@ -217,6 +234,8 @@ def resolve_dry_run(
 ) -> dict[str, object]:
     if run_id is not None:
         raw_run = json.loads(gh(["api", f"repos/{repo}/actions/runs/{run_id}"], None))
+        if not is_main_dry_run(raw_run, repo=repo):
+            raise PgsoError(f"run {run_id} is not a passing {DRY_RUN_WORKFLOW_PATH} run on {MAIN_BRANCH} for {repo}")
         runs = [raw_run]
     else:
         payload = json.loads(
@@ -228,7 +247,7 @@ def resolve_dry_run(
                 None,
             )
         )
-        runs = payload.get("workflow_runs") or []
+        runs = [run for run in (payload.get("workflow_runs") or []) if is_main_dry_run(run, repo=repo)]
 
     def fetch_artifacts(rid: int) -> list[dict[str, object]]:
         items: list[dict[str, object]] = []

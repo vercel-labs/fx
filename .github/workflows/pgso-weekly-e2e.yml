@@ -40,21 +40,35 @@ jobs:
       macos_shards: ${{ steps.plan.outputs.macos_shards }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
 
       - name: Resolve latest passing release-dry-run candidate artifacts
         id: resolve
         env:
           GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
           DRY_RUN_ID: ${{ inputs.dry_run_id }}
         run: |
-          args=(--repo "${{ github.repository }}")
+          set -euo pipefail
+          args=(--repo "$REPO")
           if [ -n "$DRY_RUN_ID" ]; then
             args+=(--run-id "$DRY_RUN_ID")
           fi
           info=$(python3 -m scripts.pgso.weekly_backstop resolve "${args[@]}")
+          timeout 60 git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"
           python3 - "$info" <<'EOF' >> "$GITHUB_OUTPUT"
-          import json, sys
+          import json, re, subprocess, sys
           data = json.loads(sys.argv[1])
+          main_commits = set(
+              subprocess.check_output(["git", "rev-list", "--first-parent", "origin/main"], text=True).splitlines()
+          )
+          for field in ("head_sha", "source_sha"):
+              sha = data.get(field)
+              if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+                  raise SystemExit(f"::error::resolved {field} is not a full commit SHA")
+              if sha not in main_commits:
+                  raise SystemExit(f"::error::resolved {field} {sha} is not on main")
           print(f"run_id={data['run_id']}")
           print(f"source_sha={data['source_sha']}")
           print(f"dry_run_url={data['html_url']}")
