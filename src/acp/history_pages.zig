@@ -15,6 +15,7 @@
 //! damaged.
 
 const std = @import("std");
+const collections = @import("../core/shared/collections.zig");
 const jsonrpc = @import("jsonrpc.zig");
 const acp_types = @import("types.zig");
 const server = @import("server.zig");
@@ -707,7 +708,7 @@ fn capturedResult(a: Allocator, bytes: []const u8) !std.json.Value {
 /// Each update as JSON, its message ids numbered in order of appearance:
 /// every replay names each message afresh.
 fn normalized(a: Allocator, updates: []const std.json.Value) ![]const []const u8 {
-    var ids: std.StringHashMapUnmanaged(usize) = .empty;
+    var ids: collections.StringArrayMap(usize) = .empty;
     const out = try a.alloc([]const u8, updates.len);
     for (updates, out) |params, *slot| {
         const update = params.object.get("update").?;
@@ -1314,7 +1315,7 @@ test "a page cut from a stopped turn stays as the load saw it when a later turn 
 /// the session id and the time a session info names left out.
 fn goldenLines(a: Allocator, bytes: []const u8) ![]const u8 {
     var out: std.Io.Writer.Allocating = .init(a);
-    var ids: std.StringHashMapUnmanaged(usize) = .empty;
+    var ids: collections.StringArrayMap(usize) = .empty;
     var lines = std.mem.splitScalar(u8, bytes, '\n');
     while (lines.next()) |line| {
         if (line.len == 0) continue;
