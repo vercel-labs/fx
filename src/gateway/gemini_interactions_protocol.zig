@@ -121,11 +121,16 @@ fn validate_history(alloc: Allocator, messages: []const types.ChatMessage) Error
         if (pending.count() != 0) return error.InvalidToolHistory;
         if (message.tool_calls.len > function_tools.max_selected_tools) return error.TooManyTools;
         for (message.tool_calls) |call| {
-            if (call.provenance != .fx_local or call.provider_result != null) return error.UnsupportedToolProvenance;
+            if (call.provenance == .fx_local and call.provider_result != null) return error.UnsupportedToolProvenance;
             if (call.id.len == 0 or call.final_identity != .valid) return error.InvalidToolCallId;
             try function_tools.validate_name(call.name);
             if (call.arguments_json.len > max_history_arguments_bytes) return error.ArgumentsTooLarge;
-            try validate_arguments(alloc, call.arguments_json);
+            if (call.provenance == .provider_executed) {
+                try check_json_depth(call.arguments_json);
+                if (try types.ToolArgumentIntegrity.classifySerialized(alloc, call.arguments_json) != .valid) return error.InvalidToolArguments;
+            } else {
+                try validate_arguments(alloc, call.arguments_json);
+            }
             const entry = try pending.getOrPut(alloc, call.id);
             if (entry.found_existing) return error.InvalidToolHistory;
             entry.value_ptr.* = call.name;
@@ -173,14 +178,27 @@ fn validate_replay_step(step: std.json.Value) Error!void {
     if (fields.keys().len != expected_keys) return error.InvalidProviderState;
 }
 
-/// Borrows `replay` unchanged after validating it. Never drops a valid replay,
-/// because Google rejects the next turn with HTTP 400 "Invalid thought
-/// signature" if any kept assistant turn loses its thought steps.
-pub fn project_replay(alloc: Allocator, replay: ?types.ProviderReplay, _: []const types.ToolCall, _: bool, _: bool) Error!?types.ProviderReplay {
+/// Borrows `replay` unchanged after validating it. Never drops a valid replay
+/// on a text or local-tool step, because Google rejects the next turn with HTTP
+/// 400 "Invalid thought signature" if any kept assistant turn loses its thought
+/// steps. Drops it on the synthetic provider-executed-only call step when text
+/// is projected separately so thought steps are not sent twice.
+pub fn project_replay(alloc: Allocator, replay: ?types.ProviderReplay, calls: []const types.ToolCall, keep_text: bool, _: bool) Error!?types.ProviderReplay {
     const value = replay orelse return null;
     var parsed = try parse_replay(alloc, value.parts_json);
     parsed.deinit();
+    if (!keep_text and calls.len > 0 and types.allToolCallsProviderExecuted(calls)) return null;
     return value;
+}
+
+fn google_search_requested(tools: stream_provider.ToolSelection, choice: types.ToolChoice, vision_mode: stream_provider.VisionMode) bool {
+    if (choice == .none or vision_mode == .required) return false;
+    for (tools.advertised_names) |name| {
+        if (tools.advertisedFunction(name) != null) continue;
+        const registered = tools.registry.lookup(name) orelse continue;
+        if (registered.provider_executed and registered.executor_kind == .web_search) return true;
+    }
+    return false;
 }
 
 /// Caller owns the returned request body. Model IDs are opaque.
@@ -191,8 +209,11 @@ pub fn build_request(alloc: Allocator, input: stream_provider.RequestData, optio
     var request = input;
     request.messages = projected orelse input.messages;
     try validate_history(alloc, request.messages);
-    var functions = try function_tools.select_functions(alloc, request.tools, request.tool_choice, request.vision_mode);
+    const google_search = google_search_requested(request.tools, request.tool_choice, request.vision_mode);
+    const function_choice: types.ToolChoice = if (google_search and request.tool_choice == .required) .auto else request.tool_choice;
+    var functions = try function_tools.select_functions(alloc, request.tools, function_choice, request.vision_mode);
     defer functions.deinit(alloc);
+    if (request.tool_choice == .required and functions.items.len == 0 and !google_search) return error.RequiredToolMissing;
     var projection = tool_call_ids.Projection.init(alloc, request.messages) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidToolCallId,
@@ -200,7 +221,7 @@ pub fn build_request(alloc: Allocator, input: stream_provider.RequestData, optio
     defer projection.deinit(alloc);
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    write_request(&out.writer, alloc, request, options, functions.items, &projection) catch |err| switch (err) {
+    write_request(&out.writer, alloc, request, options, functions.items, google_search, &projection) catch |err| switch (err) {
         error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
         error.InvalidProviderState, error.ReplayTooLarge, error.JsonTooDeep, error.ImageUnavailable, error.InvalidProviderPrompt, error.InvalidToolHistory => |failure| return failure,
         else => return error.InvalidToolSchema,
@@ -214,16 +235,19 @@ fn write_request(
     request: stream_provider.RequestData,
     options: Options,
     functions: []const function_tools.Function,
+    google_search: bool,
     projection: *const tool_call_ids.Projection,
 ) !void {
     try write_json_string(writer, "{\"model\":", request.model);
     try writer.writeAll(",\"store\":false,\"stream\":true");
     try write_system(writer, alloc, request.instructions);
     try write_input(writer, alloc, request, projection);
-    if (functions.len != 0) {
+    const has_tools = functions.len != 0 or google_search;
+    if (has_tools) {
         try writer.writeAll(",\"tools\":[");
-        for (functions, 0..) |function, index| {
-            if (index != 0) try writer.writeByte(',');
+        var first_tool = true;
+        for (functions) |function| {
+            try write_comma(writer, &first_tool);
             try write_json_string(writer, "{\"type\":\"function\",\"name\":", function.name);
             try writer.writeAll(",\"description\":");
             try model_tool_schema.writeCappedDescriptionJsonString(alloc, writer, function.description);
@@ -234,6 +258,10 @@ fn write_request(
             }
             try writer.writeByte('}');
         }
+        if (google_search) {
+            try write_comma(writer, &first_tool);
+            try writer.writeAll("{\"type\":\"google_search\"}");
+        }
         try writer.writeByte(']');
     }
     if (request.response_format) |format| {
@@ -241,7 +269,7 @@ fn write_request(
         try text_utils.writeJsonCompact(format.schema, writer);
         try writer.writeByte('}');
     }
-    try write_generation_config(writer, request, options, functions.len != 0);
+    try write_generation_config(writer, request, options, has_tools);
     try writer.writeByte('}');
 }
 
@@ -358,11 +386,19 @@ fn write_assistant(
         try write_text_block(writer, text);
         try writer.writeAll("]}");
     }
-    if (message.provider_replay == null and message.tool_calls.len != 0) {
+    var has_local_calls = false;
+    for (message.tool_calls) |call| {
+        if (call.provenance == .fx_local) {
+            has_local_calls = true;
+            break;
+        }
+    }
+    if (message.provider_replay == null and has_local_calls) {
         try write_comma(writer, first);
         try writer.writeAll(unsigned_calls_thought_step);
     }
     for (message.tool_calls) |call| {
+        if (call.provenance != .fx_local) continue;
         try write_comma(writer, first);
         try write_json_string(writer, "{\"type\":\"function_call\",\"id\":", projection.resolve(call.id));
         try write_json_string(writer, ",\"name\":", call.name);
@@ -382,7 +418,9 @@ fn write_tool_result(
 ) !void {
     const message = messages[message_index];
     const call_id = message.tool_call_id.?;
-    const name = message.tool_name orelse resolve_tool_name(messages, message_index, call_id) orelse return error.InvalidToolHistory;
+    const matched = resolve_tool_call(messages, message_index, call_id) orelse return error.InvalidToolHistory;
+    if (matched.provenance != .fx_local) return;
+    const name = message.tool_name orelse matched.name;
     const is_error = message.tool_result_status == .failure;
     try write_comma(writer, first);
     try write_json_string(writer, "{\"type\":\"function_result\",\"call_id\":", projection.resolve(call_id));
@@ -393,7 +431,7 @@ fn write_tool_result(
     try writer.writeByte('}');
 }
 
-fn resolve_tool_name(messages: []const types.ChatMessage, tool_index: usize, call_id: []const u8) ?[]const u8 {
+fn resolve_tool_call(messages: []const types.ChatMessage, tool_index: usize, call_id: []const u8) ?types.ToolCall {
     var index = tool_index;
     while (index > 0) {
         index -= 1;
@@ -401,7 +439,7 @@ fn resolve_tool_name(messages: []const types.ChatMessage, tool_index: usize, cal
         if (message.role == .tool) continue;
         if (message.role == .assistant) {
             for (message.tool_calls) |call| {
-                if (std.mem.eql(u8, call.id, call_id)) return call.name;
+                if (std.mem.eql(u8, call.id, call_id)) return call;
             }
         }
         break;
@@ -457,6 +495,9 @@ pub const Limits = struct {
     reasoning_bytes: usize = types.ProviderReplay.max_bytes,
 };
 
+const google_search_failure_result =
+    "{\"error\":{\"type\":\"tool_execution_failed\",\"tool_name\":\"google_search\",\"message\":\"Google Search failed\"}}";
+
 /// What one event adds for presentation. Slices borrow reducer storage until
 /// the next accept, finish, or deinit.
 const Deltas = struct {
@@ -467,16 +508,18 @@ const Deltas = struct {
         id: []const u8,
         name: []const u8,
         arguments_json: ?[]const u8 = null,
+        early_request: bool = false,
     } = null,
     tool_input: ?[]const u8 = null,
     tool_input_progress: ?struct {
         id: []const u8,
         arguments: []const u8,
     } = null,
+    provider_tool_result: ?types.ToolCall = null,
 };
 
 const Step = struct {
-    kind: enum { model_output, thought, function_call, ignored },
+    kind: enum { model_output, thought, function_call, google_search_call, google_search_result, ignored },
     /// The entry in `tools` or `thoughts` this step fills.
     slot: usize = 0,
     open: bool = true,
@@ -492,6 +535,11 @@ const Tool = struct {
     /// The step's starting `arguments` as JSON, when it was not empty.
     start_input: ?[]u8 = null,
     argument_integrity: types.ToolArgumentIntegrity = .malformed_json,
+    provenance: types.ToolExecutionProvenance = .fx_local,
+    provider_result: ?[]u8 = null,
+    is_error: bool = false,
+    has_result_step: bool = false,
+    start_emitted: bool = false,
 
     fn deinit(self: *Tool, alloc: Allocator) void {
         if (self.id) |id| alloc.free(id);
@@ -499,6 +547,7 @@ const Tool = struct {
         if (self.name) |name| alloc.free(name);
         self.arguments.deinit(alloc);
         if (self.start_input) |input| alloc.free(input);
+        if (self.provider_result) |result| alloc.free(result);
     }
 
     fn current_arguments(self: *const Tool) []const u8 {
@@ -552,6 +601,7 @@ const Reducer = struct {
     alloc: Allocator,
     limits: Limits,
     choice: types.ToolChoice,
+    google_search_allowed: bool,
     call_ids: tool_call_ids.ReplyIds,
     steps: std.ArrayList(Step) = .empty,
     tools: std.ArrayList(Tool) = .empty,
@@ -572,6 +622,7 @@ const Reducer = struct {
             .alloc = alloc,
             .limits = limits,
             .choice = request.tool_choice,
+            .google_search_allowed = google_search_requested(request.tools, request.tool_choice, request.vision_mode),
             .call_ids = try tool_call_ids.ReplyIds.init(alloc, .{
                 .messages = request.messages,
                 .current_turn_messages = request.current_turn_messages,
@@ -640,10 +691,7 @@ const Reducer = struct {
         switch (stream_event) {
             .step_start => return self.accept_step_start(root),
             .step_delta => return self.accept_step_delta(root),
-            .step_stop => {
-                try self.accept_step_stop(root);
-                return .{};
-            },
+            .step_stop => return self.accept_step_stop(root),
             .interaction_completed => {
                 try self.accept_interaction_completed(data, root);
                 return .{};
@@ -683,6 +731,11 @@ const Reducer = struct {
             return .{ .content = try self.append_step_text_parts(step, "content", &self.content, false) };
         }
         if (std.mem.eql(u8, kind, "function_call")) return self.start_tool(step);
+        if (std.mem.eql(u8, kind, "google_search_call")) return self.start_google_search_call(step);
+        if (std.mem.eql(u8, kind, "google_search_result")) {
+            try self.start_google_search_result(step);
+            return .{};
+        }
         if (!std.mem.eql(u8, kind, "thought")) {
             self.steps.appendAssumeCapacity(.{ .kind = .ignored });
             return .{};
@@ -741,6 +794,72 @@ const Reducer = struct {
         return .{ .tool_started = .{ .id = stored.id.?, .name = stored.name.?, .arguments_json = stored.start_input } };
     }
 
+    fn start_google_search_call(self: *Reducer, step: std.json.ObjectMap) Error!Deltas {
+        const source_id = try self.tool_source_id(non_null(step, "id"));
+        if (!self.google_search_allowed) return error.UnexpectedToolCall;
+        if (self.tools.items.len == self.limits.tool_calls) return error.TooManyTools;
+        var tool: Tool = .{ .provenance = .provider_executed };
+        errdefer tool.deinit(self.alloc);
+        tool.id = try self.alloc.dupe(u8, try self.call_ids.assign(source_id));
+        if (source_id) |id| tool.source_id = try self.alloc.dupe(u8, id);
+        tool.name = try self.alloc.dupe(u8, "google_search");
+        if (non_null(step, "arguments")) |args| {
+            if (args != .object) return error.InvalidEvent;
+            if (args.object.keys().len != 0) {
+                const encoded = try std.json.Stringify.valueAlloc(self.alloc, args, .{});
+                tool.start_input = encoded;
+                if (encoded.len > self.limits.arguments_bytes) return error.ArgumentsTooLarge;
+            }
+        }
+        try self.tools.ensureUnusedCapacity(self.alloc, 1);
+        self.steps.appendAssumeCapacity(.{ .kind = .google_search_call, .slot = self.tools.items.len });
+        self.tools.appendAssumeCapacity(tool);
+        const stored = &self.tools.items[self.tools.items.len - 1];
+        if (stored.start_input == null) return .{};
+        stored.start_emitted = true;
+        return .{ .tool_started = .{ .id = stored.id.?, .name = stored.name.?, .arguments_json = stored.start_input, .early_request = true } };
+    }
+
+    fn start_google_search_result(self: *Reducer, step: std.json.ObjectMap) Error!void {
+        const call_id = try self.tool_source_id(non_null(step, "call_id"));
+        const slot = self.find_google_search_slot(call_id) orelse {
+            self.steps.appendAssumeCapacity(.{ .kind = .ignored });
+            return;
+        };
+        const tool = &self.tools.items[slot];
+        tool.has_result_step = true;
+        try note_google_search_error(tool, step);
+        self.steps.appendAssumeCapacity(.{ .kind = .google_search_result, .slot = slot });
+    }
+
+    fn find_google_search_slot(self: *const Reducer, call_id: ?[]const u8) ?usize {
+        if (call_id) |wanted| {
+            var index = self.tools.items.len;
+            while (index > 0) {
+                index -= 1;
+                const tool = &self.tools.items[index];
+                if (tool.provenance != .provider_executed or tool.has_result_step) continue;
+                if (tool.source_id) |source| if (std.mem.eql(u8, source, wanted)) return index;
+                if (tool.id) |id| if (std.mem.eql(u8, id, wanted)) return index;
+            }
+            return null;
+        }
+        var index = self.tools.items.len;
+        while (index > 0) {
+            index -= 1;
+            const tool = &self.tools.items[index];
+            if (tool.provenance == .provider_executed and !tool.has_result_step) return index;
+        }
+        return null;
+    }
+
+    fn note_google_search_error(tool: *Tool, fields: std.json.ObjectMap) Error!void {
+        if (non_null(fields, "is_error")) |val| {
+            if (val != .bool) return error.InvalidEvent;
+            tool.is_error = val.bool;
+        }
+    }
+
     fn tool_source_id(self: *const Reducer, value: ?std.json.Value) Error!?[]const u8 {
         const text = try string(value orelse return null);
         if (text.len == 0 or text.len > self.limits.identity_bytes) return null;
@@ -761,12 +880,21 @@ const Reducer = struct {
         const step = (try self.open_step(root)).*;
         const delta = try object(root.get("delta") orelse return error.InvalidEvent);
         const kind = try string(delta.get("type") orelse return error.InvalidEvent);
-        const DeltaKind = enum { text, thought_summary, thought_signature, arguments_delta };
+        const DeltaKind = enum {
+            text,
+            thought_summary,
+            thought_signature,
+            arguments_delta,
+            google_search_call,
+            google_search_result,
+        };
         const delta_kinds = std.StaticStringMap(DeltaKind).initComptime(.{
             .{ "text", .text },
             .{ "thought_summary", .thought_summary },
             .{ "thought_signature", .thought_signature },
             .{ "arguments_delta", .arguments_delta },
+            .{ "google_search_call", .google_search_call },
+            .{ "google_search_result", .google_search_result },
         });
         const delta_kind = delta_kinds.get(kind) orelse return .{};
         if (step.kind == .ignored) return .{};
@@ -787,6 +915,28 @@ const Reducer = struct {
                     .tool_input_progress = if (tool.name.?.len > 0) .{ .id = tool.id.?, .arguments = tool.arguments.items } else null,
                 };
             },
+            .google_search_call => {
+                if (step.kind != .google_search_call) return error.InvalidEvent;
+                const tool = &self.tools.items[step.slot];
+                const args = non_null(delta, "arguments") orelse return .{};
+                if (args != .object) return error.InvalidEvent;
+                const encoded = try std.json.Stringify.valueAlloc(self.alloc, args, .{});
+                defer self.alloc.free(encoded);
+                if (encoded.len > self.limits.arguments_bytes) return error.ArgumentsTooLarge;
+                try tool.arguments.ensureTotalCapacity(self.alloc, encoded.len);
+                tool.arguments.clearRetainingCapacity();
+                tool.arguments.appendSliceAssumeCapacity(encoded);
+                if (!tool.start_emitted) {
+                    tool.start_emitted = true;
+                    return .{ .tool_started = .{ .id = tool.id.?, .name = tool.name.?, .arguments_json = tool.arguments.items, .early_request = true } };
+                }
+                return .{ .tool_input_progress = .{ .id = tool.id.?, .arguments = tool.arguments.items } };
+            },
+            .google_search_result => {
+                if (step.kind != .google_search_result) return error.InvalidEvent;
+                try note_google_search_error(&self.tools.items[step.slot], delta);
+                return .{};
+            },
             .thought_signature => {
                 if (step.kind != .thought) return error.InvalidEvent;
                 const part = &self.thoughts.items[step.slot];
@@ -804,16 +954,45 @@ const Reducer = struct {
         }
     }
 
-    fn accept_step_stop(self: *Reducer, root: std.json.ObjectMap) Error!void {
+    fn accept_step_stop(self: *Reducer, root: std.json.ObjectMap) Error!Deltas {
         const step = try self.open_step(root);
         step.open = false;
-        if (step.kind == .function_call) {
-            const tool = &self.tools.items[step.slot];
-            const args = tool.current_arguments();
-            try check_json_depth(args);
-            tool.argument_integrity = try types.ToolArgumentIntegrity.classifyFunctionInput(self.alloc, args);
+        var deltas: Deltas = .{};
+        switch (step.kind) {
+            .function_call => {
+                const tool = &self.tools.items[step.slot];
+                const args = tool.current_arguments();
+                try check_json_depth(args);
+                tool.argument_integrity = try types.ToolArgumentIntegrity.classifyFunctionInput(self.alloc, args);
+            },
+            .google_search_call => {
+                const tool = &self.tools.items[step.slot];
+                const args = tool.current_arguments();
+                try check_json_depth(args);
+                tool.argument_integrity = try types.ToolArgumentIntegrity.classifyFunctionInput(self.alloc, args);
+                if (!tool.start_emitted) {
+                    tool.start_emitted = true;
+                    deltas.tool_started = .{ .id = tool.id.?, .name = tool.name.?, .arguments_json = null, .early_request = true };
+                }
+            },
+            .google_search_result => {
+                const tool = &self.tools.items[step.slot];
+                const result_json = try self.alloc.dupe(u8, if (tool.is_error) google_search_failure_result else "{\"status\":\"completed\"}");
+                if (tool.provider_result) |old| self.alloc.free(old);
+                tool.provider_result = result_json;
+                deltas.provider_tool_result = .{
+                    .id = tool.id.?,
+                    .name = tool.name.?,
+                    .arguments_json = tool.current_arguments(),
+                    .argument_integrity = tool.argument_integrity,
+                    .provider_result = tool.provider_result,
+                    .provenance = .provider_executed,
+                };
+            },
+            else => {},
         }
         if (non_null(root, "usage")) |usage| try self.accept_usage(usage);
+        return deltas;
     }
 
     fn open_step(self: *Reducer, root: std.json.ObjectMap) Error!*Step {
@@ -948,13 +1127,15 @@ const Reducer = struct {
         }
         const stop = self.stop orelse return error.InvalidFinishReason;
         const reason = stop.reason;
-        if (reason == .stop or reason == .tool_calls) {
-            if ((reason == .tool_calls) != (self.tools.items.len != 0)) return error.InconsistentFinishReason;
-            if (self.choice == .required and self.tools.items.len == 0) return error.RequiredToolMissing;
-        }
+        var has_local_tools = false;
         for (self.tools.items) |tool| {
+            if (tool.provenance == .fx_local) has_local_tools = true;
             try function_tools.validate_name(tool.name.?);
             try check_json_depth(tool.current_arguments());
+        }
+        if (reason == .stop or reason == .tool_calls) {
+            if ((reason == .tool_calls) != has_local_tools) return error.InconsistentFinishReason;
+            if (self.choice == .required and self.tools.items.len == 0) return error.RequiredToolMissing;
         }
         const state = try self.provider_state();
         errdefer if (state) |bytes| self.alloc.free(bytes);
@@ -969,16 +1150,22 @@ const Reducer = struct {
         for (self.tools.items) |*tool| {
             const arguments = try tool.take_arguments(self.alloc);
             errdefer self.alloc.free(arguments);
-            const provisional_id = try self.restore_sent_again(tool, arguments);
+            const provisional_id = if (tool.provenance == .fx_local)
+                try self.restore_sent_again(tool, arguments)
+            else
+                null;
             calls.appendAssumeCapacity(.{
                 .id = tool.id.?,
                 .name = tool.name.?,
                 .arguments_json = arguments,
                 .argument_integrity = tool.argument_integrity,
                 .provisional_id = provisional_id,
+                .provider_result = tool.provider_result,
+                .provenance = tool.provenance,
             });
             tool.id = null;
             tool.name = null;
+            tool.provider_result = null;
         }
         if (self.content.items.len != 0) content = try self.content.toOwnedSlice(self.alloc);
         const owned_calls = try calls.toOwnedSlice(self.alloc);
@@ -1074,7 +1261,7 @@ fn append_bounded(alloc: Allocator, destination: *std.ArrayList(u8), text: []con
 fn emit(sink: stream_provider.EventSink, deltas: Deltas, cancel_flag: *const std.atomic.Value(bool)) Error!void {
     if (deltas.tool_started) |tool| {
         if (cancel_flag.load(.seq_cst)) return error.Cancelled;
-        sink.emit(.{ .tool_started = .{ .id = tool.id, .name = tool.name, .arguments_json = tool.arguments_json } });
+        sink.emit(.{ .tool_started = .{ .id = tool.id, .name = tool.name, .arguments_json = tool.arguments_json, .early_request = tool.early_request } });
     }
     if (deltas.reasoning_started) {
         if (cancel_flag.load(.seq_cst)) return error.Cancelled;
@@ -1095,6 +1282,10 @@ fn emit(sink: stream_provider.EventSink, deltas: Deltas, cancel_flag: *const std
     if (deltas.tool_input_progress) |progress| {
         if (cancel_flag.load(.seq_cst)) return error.Cancelled;
         sink.emit(.{ .tool_input_progress = .{ .id = progress.id, .arguments = progress.arguments } });
+    }
+    if (deltas.provider_tool_result) |call| {
+        if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+        sink.emit(.{ .provider_tool_result = call });
     }
 }
 
@@ -2171,6 +2362,10 @@ fn test_consume_allocations(alloc: Allocator) !void {
     var reply = try test_consume(alloc, wire, test_tool_request(), null);
     defer reply.deinit(alloc);
 
+    const search_wire = test_google_search_wire;
+    var search_reply = try test_consume(alloc, search_wire, test_search_request(), null);
+    defer search_reply.deinit(alloc);
+
     const err_wire = sse_wire(&.{
         test_created,
         test_text_start,
@@ -2212,7 +2407,7 @@ fn fuzzConsumeStream(_: void, smith: *std.testing.Smith) !void {
         .content_bytes = 4096,
         .reasoning_bytes = 4096,
     };
-    var result = consume_stream(alloc, &source.interface, test_tool_request(), limits, null, &cancelled, null) catch return;
+    var result = consume_stream(alloc, &source.interface, test_search_request(), limits, null, &cancelled, null) catch return;
     defer result.deinit(alloc);
     switch (result) {
         .completed => |completed| {
@@ -2235,7 +2430,7 @@ fn fuzzConsumeStream(_: void, smith: *std.testing.Smith) !void {
 test "gemini interactions consume_stream parses or refuses fuzzed SSE bytes cleanly" {
     // Each stream read a byte at a time, 7 bytes at a time, and 64 bytes at a time.
     const tails: []const []const @import("fuzz_seed").Read = &.{ &.{}, &.{.{ .int = 7 }}, &.{.{ .int = 64 }} };
-    const seeds = @import("fuzz_seed").slicesThen(.{ "", "data: [DONE]\n\n", "data: {\"event_type\":\"error\"}\n\n" }, tails);
+    const seeds = @import("fuzz_seed").slicesThen(.{ "", "data: [DONE]\n\n", "data: {\"event_type\":\"error\"}\n\n", test_google_search_wire }, tails);
     try @import("fuzz_seed").expectSeedsReadWhole({}, fuzzConsumeStream, &seeds);
     try std.testing.fuzz({}, fuzzConsumeStream, .{ .corpus = &(seeds ++ @import("fuzz_corpus").gemini_interactions_stream.*) });
 }
@@ -2312,4 +2507,271 @@ test "gemini interactions reports complete function_call steps and argument prog
     var empty_source = std.Io.Reader.fixed(empty_wire);
     try std.testing.expectError(error.InvalidToolName, consume_stream(alloc, &empty_source, test_tool_request(), .{}, .{ .context = &empty_sink, .emit_fn = Sink.emit }, &cancelled, null));
     try std.testing.expectEqualStrings("", empty_sink.started.items);
+}
+
+fn mockGoogleSearchDecode(_: @import("../core/tooling/tool_dispatch.zig").DispatchContext, _: []const u8) @import("../core/tooling/tool_dispatch.zig").DispatchError!@import("../core/tooling/tool_dispatch.zig").DecodeResult {
+    unreachable;
+}
+
+fn mockGoogleSearchCall(_: @import("../core/tooling/tool_dispatch.zig").DispatchContext, _: @import("../core/tooling/tool_dispatch.zig").ToolInput) @import("../core/tooling/tool_dispatch.zig").DispatchError!@import("../core/tooling/tool_dispatch.zig").ToolResult {
+    unreachable;
+}
+
+fn mockGoogleSearchReadsOnly(_: @import("../core/tooling/tool_dispatch.zig").ToolInput) bool {
+    return true;
+}
+
+fn mockGoogleSearchIrreversible(_: @import("../core/tooling/tool_dispatch.zig").ToolInput) bool {
+    return false;
+}
+
+const test_web_search_registry_tools = [_]@import("../core/tooling/tool_dispatch.zig").Tool{
+    .{
+        .name = "web_search",
+        .description = "Search the web.",
+        .model_schema = .{ .name = "web_search", .description = "Search the web." },
+        .provider_executed = true,
+        .executor_kind = .web_search,
+        .decode = mockGoogleSearchDecode,
+        .call = mockGoogleSearchCall,
+        .reads_only_fn = mockGoogleSearchReadsOnly,
+        .irreversible_fn = mockGoogleSearchIrreversible,
+    },
+    .{
+        .name = "vision",
+        .description = "Inspect an image.",
+        .model_schema = .{ .name = "vision", .description = "Inspect an image." },
+        .decode = mockGoogleSearchDecode,
+        .call = mockGoogleSearchCall,
+        .reads_only_fn = mockGoogleSearchReadsOnly,
+        .irreversible_fn = mockGoogleSearchIrreversible,
+    },
+};
+
+fn test_search_request() stream_provider.RequestData {
+    var request = test_request();
+    request.tools = .{
+        .registry = .{ .tools = &test_web_search_registry_tools },
+        .advertised_names = &.{ "read_file", "shell", "web_search" },
+        .advertised_functions = &test_functions,
+    };
+    return request;
+}
+
+const test_google_search_wire = sse_wire(&.{
+    test_created,
+    \\{"event_type":"step.start","index":0,"step":{"type":"google_search_call","id":"call_gs_1","search_type":"web_search"}}
+    ,
+    \\{"event_type":"step.delta","index":0,"delta":{"type":"google_search_call","arguments":{"queries":["zig releases","latest zig"]},"signature":"sig-1"}}
+    ,
+    test_stop_0,
+    \\{"event_type":"step.start","index":1,"step":{"type":"google_search_result","call_id":"call_gs_1"}}
+    ,
+    \\{"event_type":"step.delta","index":1,"delta":{"type":"google_search_result","result":[{"search_suggestions":"<style>.chip{}</style>"}],"signature":"sig-2"}}
+    ,
+    \\{"event_type":"step.stop","index":1}
+    ,
+    \\{"event_type":"step.start","index":2,"step":{"type":"model_output"}}
+    ,
+    \\{"event_type":"step.delta","index":2,"delta":{"type":"text","text":"Zig 0.17.1."}}
+    ,
+    \\{"event_type":"step.stop","index":2}
+    ,
+    test_completed,
+    test_done,
+});
+
+test "gemini interactions advertises google_search alongside function tools and respects tool_choice and vision_mode" {
+    const alloc = std.testing.allocator;
+    var request = test_request();
+    request.tools = .{
+        .registry = .{ .tools = &test_web_search_registry_tools },
+        .advertised_names = &.{ "read_file", "web_search" },
+        .advertised_functions = test_functions[0..1],
+    };
+
+    var combined = try build_parsed(alloc, request, .{ .provider = .google });
+    defer combined.deinit();
+    const tools = combined.parsed.value.object.get("tools").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), tools.len);
+    try std.testing.expectEqualStrings("function", tools[0].object.get("type").?.string);
+    try std.testing.expectEqualStrings("read_file", tools[0].object.get("name").?.string);
+    try expect_keys(tools[1].object, &.{"type"});
+    try std.testing.expectEqualStrings("google_search", tools[1].object.get("type").?.string);
+    try std.testing.expectEqualStrings("auto", combined.parsed.value.object.get("generation_config").?.object.get("tool_choice").?.string);
+
+    // vision_mode = .required omits google_search.
+    var vision_req = request;
+    vision_req.vision_mode = .required;
+    var vision_only = try build_parsed(alloc, vision_req, .{ .provider = .google });
+    defer vision_only.deinit();
+    const vision_tools = vision_only.parsed.value.object.get("tools").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), vision_tools.len);
+    try std.testing.expectEqualStrings("function", vision_tools[0].object.get("type").?.string);
+
+    // google_search alone satisfies tool_choice = .required.
+    request.tools = .{
+        .registry = .{ .tools = &test_web_search_registry_tools },
+        .advertised_names = &.{"web_search"},
+    };
+    request.tool_choice = .required;
+    var search_only = try build_parsed(alloc, request, .{ .provider = .google });
+    defer search_only.deinit();
+    const only_tools = search_only.parsed.value.object.get("tools").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), only_tools.len);
+    try std.testing.expectEqualStrings("google_search", only_tools[0].object.get("type").?.string);
+    try std.testing.expectEqualStrings("any", search_only.parsed.value.object.get("generation_config").?.object.get("tool_choice").?.string);
+
+    // tool_choice = .none omits google_search.
+    request.tool_choice = .none;
+    var no_tools = try build_parsed(alloc, request, .{ .provider = .google });
+    defer no_tools.deinit();
+    try std.testing.expect(no_tools.parsed.value.object.get("tools") == null);
+}
+
+test "gemini interactions skips provider_executed tool calls and results on stateless replay" {
+    const alloc = std.testing.allocator;
+    const provider: model_provider.ProviderId = .google;
+    const thought_state = "[{\"type\":\"thought\",\"signature\":\"sig-1\",\"summary\":[{\"type\":\"text\",\"text\":\"Verified.\"}]}]";
+    const replay: types.ProviderReplay = .{ .source = .{ .provider = provider, .model = "gemini-4-hydrogen" }, .parts_json = thought_state };
+
+    const provider_only = [_]types.ToolCall{.{
+        .id = "gs_1",
+        .name = "google_search",
+        .arguments_json = "{\"queries\":[\"zig\"]}",
+        .provider_result = "{\"status\":\"completed\"}",
+        .provenance = .provider_executed,
+    }};
+    const mixed = [_]types.ToolCall{
+        provider_only[0],
+        .{ .id = "call_read_1", .name = "read_file", .arguments_json = "{\"path\":\"a.zig\"}" },
+    };
+    try std.testing.expect(try project_replay(alloc, replay, &provider_only, false, true) == null);
+    try std.testing.expect((try project_replay(alloc, replay, &.{}, true, false)).?.parts_json.ptr == thought_state.ptr);
+    try std.testing.expect((try project_replay(alloc, replay, &mixed, false, true)).?.parts_json.ptr == thought_state.ptr);
+
+    var request = test_tool_request();
+    request.messages = &.{
+        .{ .role = .user, .content = "search and read" },
+        .{ .role = .assistant, .tool_calls = &mixed, .provider_replay = replay },
+        .{ .role = .tool, .tool_call_id = "gs_1", .tool_name = "google_search", .content = "{\"status\":\"completed\"}", .tool_result_status = .success },
+        .{ .role = .tool, .tool_call_id = "call_read_1", .tool_name = "read_file", .content = "const x = 1;", .tool_result_status = .success },
+    };
+    var body = try build_parsed(alloc, request, .{ .provider = provider });
+    defer body.deinit();
+    const steps = body.parsed.value.object.get("input").?.array.items;
+    const want = [_][]const u8{ "user_input", "thought", "function_call", "function_result" };
+    try std.testing.expectEqual(want.len, steps.len);
+    for (want, steps) |kind, step| try std.testing.expectEqualStrings(kind, step.object.get("type").?.string);
+    try std.testing.expectEqualStrings("call_read_1", steps[2].object.get("id").?.string);
+    try std.testing.expectEqualStrings("call_read_1", steps[3].object.get("call_id").?.string);
+}
+
+test "gemini interactions consume_stream reduces google_search_call and google_search_result and rejects unadvertised searches" {
+    const alloc = std.testing.allocator;
+    const Sink = struct {
+        alloc: Allocator,
+        started: std.ArrayList(u8) = .empty,
+        results: std.ArrayList(u8) = .empty,
+
+        fn deinit(self: *@This()) void {
+            self.started.deinit(self.alloc);
+            self.results.deinit(self.alloc);
+        }
+
+        fn emit(raw: *anyopaque, event: stream_provider.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            switch (event) {
+                .tool_started => |tool| self.started.print(self.alloc, "{s}:{s}:{s}:{s};", .{
+                    tool.id,
+                    tool.name,
+                    tool.arguments_json orelse "",
+                    if (tool.early_request) "early" else "direct",
+                }) catch @panic("test oom"),
+                .provider_tool_result => |call| self.results.print(self.alloc, "{s}:{s}:{s};", .{
+                    call.id,
+                    call.name,
+                    call.provider_result orelse "",
+                }) catch @panic("test oom"),
+                else => {},
+            }
+        }
+    };
+
+    // Unadvertised google_search_call fails closed.
+    try std.testing.expectError(error.UnexpectedToolCall, test_consume(alloc, test_google_search_wire, test_tool_request(), null));
+
+    var sink: Sink = .{ .alloc = alloc };
+    defer sink.deinit();
+    var source = std.Io.Reader.fixed(test_google_search_wire);
+    const cancelled = std.atomic.Value(bool).init(false);
+    var result = try consume_stream(alloc, &source, test_search_request(), .{}, .{ .context = &sink, .emit_fn = Sink.emit }, &cancelled, null);
+    defer result.deinit(alloc);
+
+    const completion = result.completed.completion;
+    try std.testing.expectEqual(types.ProviderFinishReason.stop, completion.finish_reason.?);
+    try std.testing.expectEqualStrings("Zig 0.17.1.", completion.content.?);
+    try std.testing.expectEqual(@as(usize, 1), completion.tool_calls.len);
+    const call = completion.tool_calls[0];
+    try std.testing.expectEqual(types.ToolExecutionProvenance.provider_executed, call.provenance);
+    try std.testing.expectEqualStrings("call_gs_1", call.id);
+    try std.testing.expectEqualStrings("google_search", call.name);
+    try std.testing.expectEqualStrings("{\"queries\":[\"zig releases\",\"latest zig\"]}", call.arguments_json);
+    try std.testing.expectEqualStrings("{\"status\":\"completed\"}", call.provider_result.?);
+    try std.testing.expectEqualStrings(
+        "call_gs_1:google_search:{\"queries\":[\"zig releases\",\"latest zig\"]}:early;",
+        sink.started.items,
+    );
+    try std.testing.expectEqualStrings(
+        "call_gs_1:google_search:{\"status\":\"completed\"};",
+        sink.results.items,
+    );
+}
+
+test "gemini interactions consume_stream handles multi-search, error results, and mixed function_call on requires_action" {
+    const alloc = std.testing.allocator;
+    const wire = sse_wire(&.{
+        test_created,
+        \\{"event_type":"step.start","index":0,"step":{"type":"google_search_call","id":"call_gs_1","search_type":"web_search"}}
+        ,
+        \\{"event_type":"step.delta","index":0,"delta":{"type":"google_search_call","arguments":{"queries":["first query"]}}}
+        ,
+        test_stop_0,
+        \\{"event_type":"step.start","index":1,"step":{"type":"google_search_result","call_id":"call_gs_1"}}
+        ,
+        \\{"event_type":"step.delta","index":1,"delta":{"type":"google_search_result","is_error":true,"result":[]}}
+        ,
+        \\{"event_type":"step.stop","index":1}
+        ,
+        \\{"event_type":"step.start","index":2,"step":{"type":"google_search_call","id":"call_gs_2","search_type":"web_search"}}
+        ,
+        \\{"event_type":"step.delta","index":2,"delta":{"type":"google_search_call","arguments":{"queries":["second query"]}}}
+        ,
+        \\{"event_type":"step.stop","index":2}
+        ,
+        \\{"event_type":"step.start","index":3,"step":{"type":"google_search_result","call_id":"call_gs_2"}}
+        ,
+        \\{"event_type":"step.stop","index":3}
+        ,
+        \\{"event_type":"step.start","index":4,"step":{"type":"function_call","id":"call_read_1","name":"read_file","arguments":{}}}
+        ,
+        \\{"event_type":"step.delta","index":4,"delta":{"type":"arguments_delta","arguments":"{\"path\":\"a.zig\"}"}}
+        ,
+        \\{"event_type":"step.stop","index":4}
+        ,
+        \\{"event_type":"interaction.completed","interaction":{"id":"int_1","status":"requires_action"}}
+        ,
+        test_done,
+    });
+    var result = try test_consume(alloc, wire, test_search_request(), null);
+    defer result.deinit(alloc);
+    const completion = result.completed.completion;
+    try std.testing.expectEqual(types.ProviderFinishReason.tool_calls, completion.finish_reason.?);
+    try std.testing.expectEqual(@as(usize, 3), completion.tool_calls.len);
+    try std.testing.expectEqual(types.ToolExecutionProvenance.provider_executed, completion.tool_calls[0].provenance);
+    try std.testing.expect(@import("../core/tooling/tool_result_errors.zig").isToolOutputError(completion.tool_calls[0].provider_result.?));
+    try std.testing.expectEqual(types.ToolExecutionProvenance.provider_executed, completion.tool_calls[1].provenance);
+    try std.testing.expectEqualStrings("{\"status\":\"completed\"}", completion.tool_calls[1].provider_result.?);
+    try std.testing.expectEqual(types.ToolExecutionProvenance.fx_local, completion.tool_calls[2].provenance);
+    try std.testing.expectEqualStrings("read_file", completion.tool_calls[2].name);
 }

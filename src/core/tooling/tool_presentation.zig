@@ -1706,7 +1706,7 @@ const RunCommandActivity = struct {
 /// Google's `google_search`, and a search under the provider's own name,
 /// such as `exa_search` (`isProviderSearchAlias`).
 pub fn isWebSearchName(name: []const u8) bool {
-    return std.mem.eql(u8, name, "web_search") or std.mem.eql(u8, name, "web_search_preview") or std.mem.eql(u8, name, "google_search") or
+    return std.mem.eql(u8, name, "web_search") or std.mem.eql(u8, name, "web_search_preview") or
         isProviderSearchAlias(name);
 }
 
@@ -1728,7 +1728,8 @@ pub fn webSearchSiteArgument(name: []const u8) ?[]const u8 {
 pub fn isProviderSearchAlias(name: []const u8) bool {
     return std.mem.eql(u8, name, "exa_search") or
         std.mem.eql(u8, name, "perplexity_search") or
-        std.mem.eql(u8, name, "parallel_search");
+        std.mem.eql(u8, name, "parallel_search") or
+        std.mem.eql(u8, name, "google_search");
 }
 
 fn projectRunCommandActivitySource(
@@ -2628,20 +2629,40 @@ pub fn formatPermissionLabelWithRiskNote(alloc: Allocator, registry: tool_dispat
     return .{ .text = try alloc.print("{s} {s}", .{ call.name, value }) };
 }
 
+/// Caller owns the returned slice. Reads `query`, or joins non-empty strings
+/// from `queries` as sent by Google Search grounding.
+pub fn webSearchQueryText(alloc: Allocator, args: std.json.ObjectMap) Allocator.Error!?[]u8 {
+    if (tool_args.optionalStringArg(args, "query")) |query| return try alloc.dupe(u8, query);
+    const queries = args.get("queries") orelse return null;
+    if (queries != .array or queries.array.items.len == 0) return null;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    for (queries.array.items) |item| {
+        if (item != .string) continue;
+        const trimmed = std.mem.trim(u8, item.string, " \t\r\n");
+        if (trimmed.len == 0) continue;
+        if (out.items.len > 0) try out.appendSlice(alloc, ", ");
+        try out.appendSlice(alloc, trimmed);
+    }
+    if (out.items.len == 0) return null;
+    return try out.toOwnedSlice(alloc);
+}
+
 /// The caller owns the returned allocation and must free it with `alloc`.
 /// A writer that cannot grow is out of memory, not a write failure.
 pub fn formatWebSearchActionDetail(alloc: Allocator, args: std.json.ObjectMap) Allocator.Error![]const u8 {
+    const query = try webSearchQueryText(alloc, args);
+    defer if (query) |text| alloc.free(text);
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    writeWebSearchActionDetail(&out.writer, args) catch |err| switch (err) {
+    writeWebSearchActionDetail(&out.writer, args, query orelse "web") catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory,
     };
     return try out.toOwnedSlice();
 }
 
-fn writeWebSearchActionDetail(writer: *std.Io.Writer, args: std.json.ObjectMap) std.Io.Writer.Error!void {
+fn writeWebSearchActionDetail(writer: *std.Io.Writer, args: std.json.ObjectMap, query: []const u8) std.Io.Writer.Error!void {
     var label_buf: [160]u8 = undefined;
-    const query = tool_args.optionalStringArg(args, "query") orelse "web";
     try writer.writeAll(text_utils.clippedLabel(&label_buf, query, 120));
     try appendWebSearchDomains(writer, "allowed", args.get("allowed_domains"));
     try appendWebSearchDomains(writer, "blocked", args.get("blocked_domains"));
@@ -3838,6 +3859,17 @@ test "tool presentation frees all formatted output with a normal allocator" {
     const detail = try formatWebSearchActionDetail(alloc, parsed.value.object);
     defer alloc.free(detail);
     try std.testing.expectEqualStrings("current Zig release | blocked: spam.example", detail);
+
+    try std.testing.expect(isProviderSearchAlias("google_search"));
+    try std.testing.expect(isWebSearchName("google_search"));
+    var queries_parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"queries\":[\"Zig releases\",\"latest Zig version\"]}", .{});
+    defer queries_parsed.deinit();
+    const queries_detail = try formatWebSearchActionDetail(alloc, queries_parsed.value.object);
+    defer alloc.free(queries_detail);
+    try std.testing.expectEqualStrings("Zig releases, latest Zig version", queries_detail);
+    const query_text = (try webSearchQueryText(alloc, queries_parsed.value.object)).?;
+    defer alloc.free(query_text);
+    try std.testing.expectEqualStrings("Zig releases, latest Zig version", query_text);
 }
 
 fn formatWebSearchActionDetailForSweep(alloc: Allocator, args: std.json.ObjectMap) !void {
