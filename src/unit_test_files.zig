@@ -183,6 +183,7 @@ test {
     _ = @import("core/auth/js_host_auth.zig");
     _ = @import("core/auth/jwt_claims.zig");
     _ = @import("core/auth/login_flow.zig");
+    _ = @import("core/auth/login_ref.zig");
     _ = @import("core/auth/login_store.zig");
     _ = @import("core/auth/oauth.zig");
     _ = @import("core/auth/oauth_session.zig");
@@ -191,6 +192,7 @@ test {
     _ = @import("core/auth/plan.zig");
     _ = @import("core/auth/provider_catalog.zig");
     _ = @import("core/auth/provider_picker_catalog.zig");
+    _ = @import("core/auth/routing_fuzz.zig");
     _ = @import("core/auth/save_gate.zig");
     _ = @import("core/auth/secret.zig");
     _ = @import("core/auth/session_presence.zig");
@@ -487,6 +489,9 @@ test {
     _ = @import("core/rex_rule/plan.zig");
     _ = @import("core/rex_rule/records.zig");
     _ = @import("core/rex_rule/rex_cli.zig");
+    _ = @import("core/routing/alias.zig");
+    _ = @import("core/routing/order.zig");
+    _ = @import("core/routing/routing.zig");
     _ = @import("core/rule_updates/rule_updates.zig");
     _ = @import("core/runner/config.zig");
     _ = @import("core/runner/config_write.zig");

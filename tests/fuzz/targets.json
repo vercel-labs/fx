@@ -1811,6 +1811,18 @@
       "module": "fx",
       "test": "terminal checkpoint restore and replay stay bounded on fuzzed bytes",
       "iterations": 100000
+    },
+    {
+      "name": "login_ref_parse",
+      "module": "fx",
+      "test": "a login ref parses or is refused on fuzzed bytes, and what parses writes back the same",
+      "iterations": 500000
+    },
+    {
+      "name": "routing_and_logins_config",
+      "module": "fx",
+      "test": "routing resolution, dedup union, and login refs keep their invariants on fuzzed input",
+      "iterations": 300000
     }
   ]
 }
