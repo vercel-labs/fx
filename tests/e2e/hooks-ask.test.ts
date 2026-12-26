@@ -2155,6 +2155,253 @@ describe("fx ask hooks report the mode the turn runs under", () => {
   }, TIMEOUT * 2);
 });
 
+
+describe("fx ask settings hooks for a subagent message", () => {
+  const MAIN_MODEL = FAKE_GATEWAY_MODEL;
+  const MODEL_A = "anthropic/claude-opus-4.6";
+  const MODEL_B = "google/gemini-4-neon";
+  const MODEL_SENTENCE = "A hook checks model changes, and a message cannot ask it, so the model stays.";
+  const EFFORT_SENTENCE = "A hook checks effort changes, and a message cannot ask it, so the effort stays.";
+
+  function hookModel(id: string) {
+    return {
+      id,
+      type: "language",
+      owned_by: id.split("/")[0],
+      tags: ["tool-use", "reasoning"],
+      reasoning_options: [{ type: "effort", values: ["low", "high"] }],
+    };
+  }
+
+  function toolResultFor(body: string, id: string): string | null {
+    const parsed = JSON.parse(body) as { prompt?: Array<{ role?: string; content?: unknown }> };
+    for (const message of parsed.prompt ?? []) {
+      if (!Array.isArray(message.content)) continue;
+      for (const part of message.content as Array<Record<string, unknown>>) {
+        if (part.type !== "tool-result" || part.toolCallId !== id) continue;
+        const value = (part.output as Record<string, unknown> | undefined)?.value ?? part.output;
+        return typeof value === "string" ? value : JSON.stringify(value);
+      }
+    }
+    return null;
+  }
+
+  async function sendTwoMessages(root: Root, secondExtra: Record<string, unknown>, trust = true) {
+    const hold = holdChildAnswerInOrder(root.home);
+    let m1Sent = false;
+    let m2Sent = false;
+    let secondReply = "";
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (isChildRequest(body)) return (await hold.answer()) ?? fakeGatewayFinalText(body.includes("SUBTASK_TWO") ? "CHILD_TWO" : "CHILD_ONE");
+      if (isReportTurn(body)) {
+        if (!m2Sent) {
+          m2Sent = true;
+          return fakeGatewayToolCall("hook_m2", "subagent", {
+            request: { action: "message", agent: "reviewer", message: "SUBTASK_TWO", ...secondExtra },
+          });
+        }
+        if (secondReply.length === 0) {
+          const reply = toolResultFor(body, "hook_m2");
+          if (reply !== null) {
+            secondReply = reply;
+            return fakeGatewayFinalText("PARENT_AFTER_SECOND");
+          }
+        }
+        return fakeGatewayFinalText("PARENT_DONE");
+      }
+      if (!m1Sent) {
+        m1Sent = true;
+        hold.message();
+        return fakeGatewayToolCall("hook_m1", "subagent", {
+          request: { action: "message", agent: "reviewer", message: "SUBTASK_ONE", model: MODEL_A, effort: "low" },
+        });
+      }
+      if (body.includes("hook_m1")) {
+        await hold.childAsked();
+        return fakeGatewayFinalText("PARENT_SAVED_FIRST");
+      }
+      return fakeGatewayFinalText("PARENT_OTHER");
+    }, { models: [hookModel(MAIN_MODEL), hookModel(MODEL_A), hookModel(MODEL_B)] });
+    try {
+      if (trust) await trustProjectHooks(root);
+      const result = await runFx(["ask", "--json", "--yolo", "--", "Send settings to the reviewer."], {
+        cwd: root.workspace,
+        env: {
+          HOME: root.home, AI_GATEWAY_API_KEY: "fake-hooks-ask-key", VERCEL_OIDC_TOKEN: undefined, AI_AGENT: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_TEST_GATEWAY_CREDITS_URL: undefined, FX_MODEL: MAIN_MODEL, FX_AUTO_UPGRADE: "0", FX_SOUND: "0",
+        },
+        timeoutMs: TIMEOUT * 2,
+      });
+      const requests = gateway.requests
+        .filter((request) => isChildRequest(request.body))
+        .map((request) => ({
+          body: request.body,
+          model: request.headers.get("ai-language-model-id") ?? "",
+          effort: (JSON.parse(request.body) as { reasoning?: string }).reasoning ?? "",
+        }));
+      return { result, secondReply, requests };
+    } finally {
+      gateway.stop();
+    }
+  }
+
+  test("a PreModelSwitch hook that would run keeps an idle subagent's model and says why", async () => {
+    const root = createRoot({ experimental: { hooks: true } });
+    const marker = join(root.workspace, "model-hook-ran");
+    writeProjectHooks(root, { hooks: { PreModelSwitch: [{ hooks: [{ type: "command", id: "model-guard", command: `touch '${marker}'; exit 2` }] }] } });
+    const { result, secondReply, requests } = await sendTwoMessages(root, { model: MODEL_B });
+    expect(result.code, result.stderr).toBe(0);
+    expect(secondReply).toContain(MODEL_SENTENCE);
+    expect(secondReply).toContain(MODEL_A);
+    const childTwo = requests.filter((r) => r.body.includes("SUBTASK_TWO"));
+    expect(childTwo).toHaveLength(1);
+    expect(childTwo[0]!.model).toBe(MODEL_A);
+    expect(childTwo[0]!.effort).toBe("low");
+    expect(existsSync(marker)).toBe(false);
+  }, TIMEOUT * 2);
+
+  test("a ConfigChange hook that would run keeps only an effort change while the model changes", async () => {
+    const root = createRoot({ experimental: { hooks: true } });
+    const marker = join(root.workspace, "effort-hook-ran");
+    writeProjectHooks(root, { hooks: { ConfigChange: [{ hooks: [{ type: "command", id: "effort-guard", command: `touch '${marker}'; exit 2` }] }] } });
+    const { result, secondReply, requests } = await sendTwoMessages(root, { model: MODEL_B, effort: "high" });
+    expect(result.code, result.stderr).toBe(0);
+    expect(secondReply).toContain(EFFORT_SENTENCE);
+    expect(secondReply).not.toContain(MODEL_SENTENCE);
+    const childTwo = requests.filter((r) => r.body.includes("SUBTASK_TWO"));
+    expect(childTwo).toHaveLength(1);
+    expect(childTwo[0]!.model).toBe(MODEL_B);
+    expect(childTwo[0]!.effort).toBe("low");
+    expect(existsSync(marker)).toBe(false);
+  }, TIMEOUT * 2);
+
+  test("hooks that would run for model and effort keep both settings", async () => {
+    const root = createRoot({ experimental: { hooks: true } });
+    const marker = join(root.workspace, "both-hooks-ran");
+    writeProjectHooks(root, { hooks: {
+      PreModelSwitch: [{ hooks: [{ type: "command", id: "model-guard", command: `touch '${marker}'; exit 2` }] }],
+      ConfigChange: [{ hooks: [{ type: "command", id: "effort-guard", command: `touch '${marker}'; exit 2` }] }],
+    } });
+    const { result, secondReply, requests } = await sendTwoMessages(root, { model: MODEL_B, effort: "high" });
+    expect(result.code, result.stderr).toBe(0);
+    expect(secondReply).toContain(MODEL_SENTENCE);
+    expect(secondReply).toContain(EFFORT_SENTENCE);
+    const childTwo = requests.filter((r) => r.body.includes("SUBTASK_TWO"));
+    expect(childTwo).toHaveLength(1);
+    expect(childTwo[0]!.model).toBe(MODEL_A);
+    expect(childTwo[0]!.effort).toBe("low");
+    expect(existsSync(marker)).toBe(false);
+  }, TIMEOUT * 2);
+
+  test("an untrusted settings hook changes nothing", async () => {
+    const root = createRoot({ experimental: { hooks: true } });
+    const marker = join(root.workspace, "untrusted-hook-ran");
+    writeProjectHooks(root, { hooks: { PreModelSwitch: [{ hooks: [{ type: "command", command: `touch '${marker}'; exit 2` }] }] } });
+    const { result, secondReply, requests } = await sendTwoMessages(root, { model: MODEL_B }, false);
+    expect(result.code, result.stderr).toBe(0);
+    expect(secondReply).not.toContain(MODEL_SENTENCE);
+    const childTwo = requests.filter((r) => r.body.includes("SUBTASK_TWO"));
+    expect(childTwo).toHaveLength(1);
+    expect(childTwo[0]!.model).toBe(MODEL_B);
+    expect(existsSync(marker)).toBe(false);
+  }, TIMEOUT * 2);
+
+  test("with no settings hook a message changes the model", async () => {
+    const root = createRoot({ experimental: { hooks: true } });
+    const { result, secondReply, requests } = await sendTwoMessages(root, { model: MODEL_B });
+    expect(result.code, result.stderr).toBe(0);
+    expect(secondReply).not.toContain(MODEL_SENTENCE);
+    const childTwo = requests.filter((r) => r.body.includes("SUBTASK_TWO"));
+    expect(childTwo).toHaveLength(1);
+    expect(childTwo[0]!.model).toBe(MODEL_B);
+  }, TIMEOUT * 2);
+
+  test("a settings hook does not block a message naming the subagent's current setting", async () => {
+    const root = createRoot({ experimental: { hooks: true } });
+    const marker = join(root.workspace, "same-setting-hook-ran");
+    writeProjectHooks(root, { hooks: {
+      PreModelSwitch: [{ hooks: [{ type: "command", command: `touch '${marker}'; exit 2` }] }],
+      ConfigChange: [{ hooks: [{ type: "command", command: `touch '${marker}'; exit 2` }] }],
+    } });
+    const { result, secondReply, requests } = await sendTwoMessages(root, { model: MODEL_A, effort: "low" });
+    expect(result.code, result.stderr).toBe(0);
+    expect(secondReply).not.toContain(MODEL_SENTENCE);
+    expect(secondReply).not.toContain(EFFORT_SENTENCE);
+    const childTwo = requests.filter((r) => r.body.includes("SUBTASK_TWO"));
+    expect(childTwo).toHaveLength(1);
+    expect(childTwo[0]!.model).toBe(MODEL_A);
+    expect(childTwo[0]!.effort).toBe("low");
+    expect(existsSync(marker)).toBe(false);
+  }, TIMEOUT * 2);
+
+  test("a PreModelSwitch hook keeps the model of a working subagent's joined message", async () => {
+    const root = createRoot({ experimental: { hooks: true } });
+    const marker = join(root.workspace, "working-model-hook-ran");
+    writeProjectHooks(root, { hooks: { PreModelSwitch: [{ hooks: [{ type: "command", id: "model-guard", command: `touch '${marker}'; exit 2` }] }] } });
+    let releaseChild: () => void = () => {};
+    const childGate = new Promise<void>((resolve) => { releaseChild = resolve; });
+    let m1Sent = false;
+    let m2Sent = false;
+    let childStarted = false;
+    let secondReply = "";
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (isChildRequest(body)) {
+        if (!childStarted) {
+          childStarted = true;
+          await childGate;
+          return fakeGatewayFinalText("CHILD_ONE");
+        }
+        return fakeGatewayFinalText(body.includes("SUBTASK_TWO") ? "CHILD_TWO" : "CHILD_REST");
+      }
+      if (!m1Sent) {
+        m1Sent = true;
+        return fakeGatewayToolCall("work_m1", "subagent", {
+          request: { action: "message", agent: "reviewer", message: "SUBTASK_ONE", model: MODEL_A, effort: "low" },
+        });
+      }
+      if (!m2Sent) {
+        m2Sent = true;
+        return fakeGatewayToolCall("work_m2", "subagent", {
+          request: { action: "message", agent: "reviewer", message: "SUBTASK_TWO", model: MODEL_B },
+        });
+      }
+      if (secondReply.length === 0) {
+        const reply = toolResultFor(body, "work_m2");
+        if (reply !== null) {
+          secondReply = reply;
+          releaseChild();
+          return fakeGatewayFinalText("WORK_PARENT_DONE");
+        }
+      }
+      return fakeGatewayFinalText("WORK_PARENT_DONE");
+    }, { models: [hookModel(MAIN_MODEL), hookModel(MODEL_A), hookModel(MODEL_B)] });
+    try {
+      await trustProjectHooks(root);
+      const result = await runFx(["ask", "--json", "--yolo", "--", "Send a working settings message."], {
+        cwd: root.workspace,
+        env: {
+          HOME: root.home, AI_GATEWAY_API_KEY: "fake-hooks-ask-key", VERCEL_OIDC_TOKEN: undefined, AI_AGENT: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_TEST_GATEWAY_CREDITS_URL: undefined, FX_MODEL: MAIN_MODEL, FX_AUTO_UPGRADE: "0", FX_SOUND: "0",
+        },
+        timeoutMs: TIMEOUT * 2,
+      });
+      expect(result.code, result.stderr).toBe(0);
+      expect(secondReply).toContain(MODEL_SENTENCE);
+      const childRequests = gateway.requests.filter((request) => isChildRequest(request.body));
+      expect(childRequests.length).toBeGreaterThan(0);
+      for (const request of childRequests) expect(request.headers.get("ai-language-model-id")).toBe(MODEL_A);
+      expect(existsSync(marker)).toBe(false);
+    } finally {
+      releaseChild();
+      gateway.stop();
+    }
+  }, TIMEOUT * 2);
+});
+
 // A provider's error can quote the key it refused. A StopFailure hook is a program fx does not own,
 // so it gets the error with each key masked, whole or cut short (RULES.md S3).
 describe("fx ask StopFailure hooks and provider keys", () => {

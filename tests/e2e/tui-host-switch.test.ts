@@ -6,7 +6,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFile
 import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, makeSkillFixtureRoot, runTeardown } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, makeSkillFixtureRoot, runFx, runTeardown } from "../evals/eval-helpers";
 import { startFakeIssuer, unauthorized, writeFxLogin } from "./fx-login-fakes";
 import {
   FAKE_GATEWAY_MODEL,
@@ -11264,3 +11264,687 @@ describe.skipIf(!tmuxAvailable())("TUI subagent turns that main did not send are
     TIMEOUT,
   );
 });
+
+// Messages to an existing subagent on its screen, with the person's own choice.
+
+function tuiSettingsCatalogModel(id: string) {
+  return {
+    id,
+    type: "language",
+    tags: ["tool-use", "reasoning"],
+    reasoning_options: [{ type: "effort", values: ["low", "high"] }],
+  };
+}
+
+function tuiChildSettings(requests: Array<{ body: string; headers: Headers }>, marker: string) {
+  return requests
+    .filter((request) => !isMainRequest(request.body) && latestUserText(request.body).includes(marker))
+    .map((request) => ({
+      model: request.headers.get("ai-language-model-id") ?? "",
+      effort: (JSON.parse(request.body) as { reasoning?: string }).reasoning,
+    }));
+}
+
+type SettingsToolReply = { ok: boolean; result: string; error_code?: string | null };
+
+/** The tool call's JSON reply. `toolResultText` puts the output type before the JSON. */
+function settingsToolReply(text: string): SettingsToolReply {
+  const start = text.indexOf("{");
+  const end = text.lastIndexOf("}");
+  if (start < 0 || end < start) throw new Error(`no JSON reply in ${JSON.stringify(text)}`);
+  return JSON.parse(text.slice(start, end + 1)) as SettingsToolReply;
+}
+
+/** The user or the person as the chooser, not "you", "the agent" or a bare "was chosen". */
+const PERSON_CHOSE_REPLY = /\b(?:the\s+)?(?:user|person)(?:['’]s)?(?:\s+\w+){0,4}\s+(?:chose|chosen|choice|picked|set|selected)\b|\b(?:chose|chosen|picked|set|selected)\b\s+by\s+(?:the\s+)?(?:user|person)\b|\b(?:choice|selection)\b\s+of\s+(?:the\s+)?(?:user|person)\b/i;
+
+test.skipIf(!tmuxAvailable())(
+  "subagent settings: a message to an idle subagent changes its effort and model, and its own screen shows the new ones",
+  async () => {
+    const MODEL_A = "google/gemini-4-neon";
+    const MODEL_B = "deepseek/deepseek-v4.1-flash";
+    const results: Record<string, string> = {};
+    await withFx(
+      async (body) => {
+        if (!isMainRequest(body)) {
+          const latest = latestUserText(body);
+          if (latest.includes("DELIVER_TUI_TASK_ONE")) return text("deliver_tui_child1", "DELIVER_TUI_CHILD_ONE");
+          if (latest.includes("DELIVER_TUI_TASK_TWO")) return text("deliver_tui_child2", "DELIVER_TUI_CHILD_TWO");
+          if (latest.includes("DELIVER_TUI_TASK_THREE")) return text("deliver_tui_child3", "DELIVER_TUI_CHILD_THREE");
+          return text("deliver_tui_childx", "DELIVER_TUI_CHILD_UNKNOWN");
+        }
+        for (const id of ["deliver_tui_m3", "deliver_tui_m2", "deliver_tui_m1"]) {
+          if (!(id in results)) {
+            const value = toolResultText(body, id);
+            if (value) {
+              results[id] = value;
+              return text(`deliver_tui_s_${id}`, id === "deliver_tui_m1" ? "DELIVER_TUI_SENT_ONE" : id === "deliver_tui_m2" ? "DELIVER_TUI_SENT_TWO" : "DELIVER_TUI_SENT_THREE");
+            }
+          }
+        }
+        const latest = latestUserText(body);
+        if (latest.includes(REPORT_HEADER)) {
+          if (latest.includes("DELIVER_TUI_CHILD_ONE")) {
+            return toolCall("deliver_tui_m2", "subagent", { request: { action: "message", agent: "reviewer", message: "DELIVER_TUI_TASK_TWO", effort: "high" } });
+          }
+          if (latest.includes("DELIVER_TUI_CHILD_TWO")) {
+            return toolCall("deliver_tui_m3", "subagent", { request: { action: "message", agent: "reviewer", message: "DELIVER_TUI_TASK_THREE", model: MODEL_B } });
+          }
+          return text("deliver_tui_done", "DELIVER_TUI_MAIN_DONE");
+        }
+        if (latest.includes("DELIVER_TUI_START")) {
+          return toolCall("deliver_tui_m1", "subagent", { request: { action: "message", agent: "reviewer", message: "DELIVER_TUI_TASK_ONE", model: MODEL_A, effort: "low" } });
+        }
+        return text("deliver_tui_other", "DELIVER_TUI_OTHER");
+      },
+      async (session, context) => {
+        await session.sendText("SWITCH_USER DELIVER_TUI_START");
+        await session.waitForPane((pane) => pane.includes("DELIVER_TUI_SENT_TWO") || pane.includes("DELIVER_TUI_MAIN_DONE"), 45_000);
+        // The reason first: the effort change was delivered.
+        expect(results.deliver_tui_m2, results.deliver_tui_m2).toContain('"ok":true');
+        await session.waitForPane((pane) => pane.includes("DELIVER_TUI_MAIN_DONE"), 45_000);
+        expect(results.deliver_tui_m3, results.deliver_tui_m3).toContain('"ok":true');
+        const second = tuiChildSettings(context.requests, "DELIVER_TUI_TASK_TWO");
+        expect(second.length, "the effort message reached the subagent once").toBe(1);
+        expect(second[0]!.model, "the effort message kept the model").toBe(MODEL_A);
+        expect(second[0]!.effort, "the effort message changed the effort").toBe("high");
+        const third = tuiChildSettings(context.requests, "DELIVER_TUI_TASK_THREE");
+        expect(third.length, "the model message reached the subagent once").toBe(1);
+        expect(third[0]!.model, "the model message changed the model").toBe(MODEL_B);
+        expect(third[0]!.effort, "the model message kept the effort").toBe("high");
+        // The subagent's own screen shows the new effort and model.
+        await showAgent(session, "reviewer");
+        await session.waitForPane((pane) => pane.includes("DELIVER_TUI_CHILD_THREE"), 15_000);
+        await session.sendText("/effort");
+        await session.waitForPane((pane) => /\bhigh\b.*\bcurrent\b/.test(pane), 10_000);
+        await session.sendKeys("Escape");
+        await session.waitForPane((pane) => !/\bhigh\b.*\bcurrent\b/.test(pane) && /^┃ *$/m.test(pane), 10_000);
+        const footerModel = MODEL_B.split("/")[1]!;
+        const footer = await session.waitForPane(
+          (pane) => pane.includes(`auto · ${footerModel} · high`) && /reviewer · done/.test(pane),
+          15_000,
+        );
+        const footerLine = footer.split("\n").find((line) => line.includes("auto · ") && line.includes("reviewer · done")) ?? "";
+        expect(footerLine, "the subagent's footer names its current model").toContain(footerModel);
+        expect(footerLine, "the subagent's footer names its current effort").toContain("high");
+        expect(footerLine, "the subagent's footer no longer names its old model").not.toContain(MODEL_A.split("/")[1]!);
+      },
+      undefined,
+      false,
+      {},
+      {
+        models: [
+          tuiSettingsCatalogModel(FAKE_GATEWAY_MODEL),
+          tuiSettingsCatalogModel(MODEL_A),
+          tuiSettingsCatalogModel(MODEL_B),
+        ],
+      },
+    );
+  },
+  TIMEOUT,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "[dev-experiment:hooks] subagent settings: a PreModelSwitch hook keeps an idle subagent's model on its screen",
+  async () => {
+    const MODEL_A = "google/gemini-4-neon";
+    const MODEL_B = "deepseek/deepseek-v4.1-flash";
+    const SENTENCE = "A hook checks model changes, and a message cannot ask it, so the model stays.";
+    const results: Record<string, string> = {};
+    await withFx(
+      async (body) => {
+        if (!isMainRequest(body)) {
+          const latest = latestUserText(body);
+          if (latest.includes("DELIVER_HOOK_TASK_ONE")) return text("deliver_hook_child1", "DELIVER_HOOK_CHILD_ONE");
+          if (latest.includes("DELIVER_HOOK_TASK_TWO")) return text("deliver_hook_child2", "DELIVER_HOOK_CHILD_TWO");
+          return text("deliver_hook_childx", "DELIVER_HOOK_CHILD_UNKNOWN");
+        }
+        for (const id of ["deliver_hook_m2", "deliver_hook_m1"]) {
+          if (!(id in results)) {
+            const value = toolResultText(body, id);
+            if (value) {
+              results[id] = value;
+              return text(`deliver_hook_s_${id}`, id === "deliver_hook_m1" ? "DELIVER_HOOK_SENT_ONE" : "DELIVER_HOOK_SENT_TWO");
+            }
+          }
+        }
+        const latest = latestUserText(body);
+        if (latest.includes(REPORT_HEADER)) {
+          if (latest.includes("DELIVER_HOOK_CHILD_ONE")) {
+            return toolCall("deliver_hook_m2", "subagent", { request: { action: "message", agent: "reviewer", message: "DELIVER_HOOK_TASK_TWO", model: MODEL_B } });
+          }
+          return text("deliver_hook_done", "DELIVER_HOOK_MAIN_DONE");
+        }
+        if (latest.includes("DELIVER_HOOK_START")) {
+          return toolCall("deliver_hook_m1", "subagent", { request: { action: "message", agent: "reviewer", message: "DELIVER_HOOK_TASK_ONE", model: MODEL_A, effort: "low" } });
+        }
+        return text("deliver_hook_other", "DELIVER_HOOK_OTHER");
+      },
+      async (session, context) => {
+        mkdirSync(join(context.workspace, ".fx"), { recursive: true });
+        const marker = join(context.workspace, "tui-model-hook-ran");
+        writeFileSync(join(context.workspace, ".fx", "hooks.json"), JSON.stringify({
+          hooks: { PreModelSwitch: [{ hooks: [{ type: "command", id: "tui-model-guard", command: `touch '${marker}'; exit 2` }] }] },
+        }));
+        const trust = await runFx(["hook", "trust", "--json"], {
+          cwd: context.workspace,
+          env: { HOME: context.home, AI_AGENT: undefined },
+          timeoutMs: TIMEOUT,
+        });
+        expect(trust.code, trust.stderr).toBe(0);
+        await session.sendText("SWITCH_USER DELIVER_HOOK_START");
+        await session.waitForPane((pane) => pane.includes("DELIVER_HOOK_SENT_TWO") || pane.includes("DELIVER_HOOK_MAIN_DONE"), 45_000);
+        expect(results.deliver_hook_m2, results.deliver_hook_m2).toContain(SENTENCE);
+        expect(results.deliver_hook_m2, results.deliver_hook_m2).toContain(MODEL_A);
+        await session.waitForPane((pane) => pane.includes("DELIVER_HOOK_MAIN_DONE"), 45_000);
+        const second = tuiChildSettings(context.requests, "DELIVER_HOOK_TASK_TWO");
+        expect(second.length, "the model message reached the subagent once").toBe(1);
+        expect(second[0]!.model, "the hook kept the old model").toBe(MODEL_A);
+        expect(second[0]!.effort, "the hook kept the effort").toBe("low");
+        expect(existsSync(marker)).toBe(false);
+        await showAgent(session, "reviewer");
+        await session.waitForPane((pane) => pane.includes("DELIVER_HOOK_CHILD_TWO"), 15_000);
+        const footerModel = MODEL_A.split("/")[1]!;
+        const footer = await session.waitForPane(
+          (pane) => pane.includes(`auto · ${footerModel} · low`) && /reviewer · done/.test(pane),
+          15_000,
+        );
+        const footerLine = footer.split("\n").find((line) => line.includes("auto · ") && line.includes("reviewer · done")) ?? "";
+        expect(footerLine, "the subagent's screen keeps the old model").toContain(footerModel);
+        expect(footerLine, "the subagent's screen does not show the refused model").not.toContain(MODEL_B.split("/")[1]!);
+      },
+      (home) => {
+        writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", experimental: { hooks: true } }));
+      },
+      false,
+      {},
+      {
+        models: [
+          tuiSettingsCatalogModel(FAKE_GATEWAY_MODEL),
+          tuiSettingsCatalogModel(MODEL_A),
+          tuiSettingsCatalogModel(MODEL_B),
+        ],
+      },
+    );
+  },
+  TIMEOUT,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "[dev-experiment:hooks] subagent settings: a resumed session's first host keeps an existing subagent's model when a trusted hook matches",
+  async () => {
+    const MODEL_A = "google/gemini-4-neon";
+    const MODEL_B = "deepseek/deepseek-v4.1-flash";
+    const SENTENCE = "A hook checks model changes, and a message cannot ask it, so the model stays.";
+    const results: Record<string, string> = {};
+    await withFx(
+      async (body) => {
+        if (!isMainRequest(body)) {
+          const latest = latestUserText(body);
+          if (latest.includes("DELIVER_MOVE_TASK_ONE")) return text("deliver_move_child1", "DELIVER_MOVE_CHILD_ONE");
+          if (latest.includes("DELIVER_MOVE_TASK_TWO")) return text("deliver_move_child2", "DELIVER_MOVE_CHILD_TWO");
+          return text("deliver_move_childx", "DELIVER_MOVE_CHILD_UNKNOWN");
+        }
+        for (const id of ["deliver_move_m2", "deliver_move_m1"]) {
+          if (!(id in results) && toolResultText(body, id)) {
+            results[id] = toolResultText(body, id);
+            return text(`deliver_move_s_${id}`, id === "deliver_move_m1" ? "DELIVER_MOVE_START_DONE" : "DELIVER_MOVE_SENT_TWO");
+          }
+        }
+        const latest = latestUserText(body);
+        if (latest.includes(REPORT_HEADER)) {
+          if (latest.includes("DELIVER_MOVE_CHILD_ONE")) return text("deliver_move_after", "DELIVER_MOVE_AFTER_REPORT");
+          if (latest.includes("DELIVER_MOVE_CHILD_TWO")) return text("deliver_move_done", "DELIVER_MOVE_DONE");
+          return text("deliver_move_other_report", "DELIVER_MOVE_OTHER_REPORT");
+        }
+        if (latest.includes("DELIVER_MOVE_START")) {
+          return toolCall("deliver_move_m1", "subagent", { request: { action: "message", agent: "reviewer", message: "DELIVER_MOVE_TASK_ONE", model: MODEL_A, effort: "low" } });
+        }
+        if (latest.includes("DELIVER_MOVE_FOLLOWUP")) {
+          return toolCall("deliver_move_m2", "subagent", { request: { action: "message", agent: "reviewer", message: "DELIVER_MOVE_TASK_TWO", model: MODEL_B } });
+        }
+        return text("deliver_move_other", "DELIVER_MOVE_OTHER");
+      },
+      async (session, context) => {
+        await session.sendText("SWITCH_USER DELIVER_MOVE_START");
+        await session.waitForPane((pane) => pane.includes("DELIVER_MOVE_START_DONE") && pane.includes("DELIVER_MOVE_AFTER_REPORT"), 45_000);
+        mkdirSync(join(context.workspace, ".fx"), { recursive: true });
+        const marker = join(context.workspace, "resume-model-hook-ran");
+        writeFileSync(join(context.workspace, ".fx", "hooks.json"), JSON.stringify({
+          hooks: { PreModelSwitch: [{ hooks: [{ type: "command", id: "resume-model-guard", command: `touch '${marker}'; exit 2` }] }] },
+        }));
+        const trust = await runFx(["hook", "trust", "--json"], {
+          cwd: context.workspace,
+          env: { HOME: context.home, AI_AGENT: undefined },
+          timeoutMs: TIMEOUT,
+        });
+        expect(trust.code, trust.stderr).toBe(0);
+        await session.sendText("/quit");
+        expect(await session.waitForSessionEnd(15_000)).toBe(true);
+        const resumed = await context.launch("--resume last");
+        await resumed.waitForComposer(30_000);
+        await resumed.sendText("SWITCH_USER DELIVER_MOVE_FOLLOWUP");
+        await resumed.waitForPane((pane) => pane.includes("DELIVER_MOVE_SENT_TWO") || pane.includes("DELIVER_MOVE_DONE"), 45_000);
+        expect(results.deliver_move_m2, results.deliver_move_m2).toBeDefined();
+        const reply = settingsToolReply(results.deliver_move_m2!);
+        expect(reply.ok, results.deliver_move_m2).toBe(true);
+        expect(reply.result, "the reply says why the model stays").toContain(SENTENCE);
+        expect(reply.result, "the reply names the old model").toContain(MODEL_A);
+        await resumed.waitForPane((pane) => pane.includes("DELIVER_MOVE_DONE"), 45_000);
+        const second = tuiChildSettings(context.requests, "DELIVER_MOVE_TASK_TWO");
+        expect(second.length, "the model message reached the subagent once").toBe(1);
+        expect(second[0]!.model, "the resumed host kept the old model").toBe(MODEL_A);
+        expect(second[0]!.effort, "the resumed host kept the effort").toBe("low");
+        expect(existsSync(marker)).toBe(false);
+      },
+      (home) => {
+        writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", experimental: { hooks: true } }));
+      },
+      false,
+      {},
+      {
+        models: [
+          tuiSettingsCatalogModel(FAKE_GATEWAY_MODEL),
+          tuiSettingsCatalogModel(MODEL_A),
+          tuiSettingsCatalogModel(MODEL_B),
+        ],
+      },
+    );
+  },
+  TIMEOUT,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "subagent settings: an effort the person chose on the subagent's screen stays when a message asks for another model and effort, and it stays for the next message too",
+  async () => {
+    const MODEL_A = "google/gemini-4-neon";
+    const MODEL_B = "deepseek/deepseek-v4.1-flash";
+    const results: Record<string, string> = {};
+    await withFx(
+      async (body) => {
+        if (!isMainRequest(body)) {
+          const latest = latestUserText(body);
+          if (latest.includes("DELIVER_TUI4_TASK_ONE")) return text("deliver_tui4_child1", "DELIVER_TUI4_CHILD_ONE");
+          if (latest.includes("DELIVER_TUI4_TASK_TWO")) return text("deliver_tui4_child2", "DELIVER_TUI4_CHILD_TWO");
+          if (latest.includes("DELIVER_TUI4_TASK_THREE")) return text("deliver_tui4_child3", "DELIVER_TUI4_CHILD_THREE");
+          return text("deliver_tui4_childx", "DELIVER_TUI4_CHILD_UNKNOWN");
+        }
+        for (const id of ["deliver_tui4_m3", "deliver_tui4_m2", "deliver_tui4_m1"]) {
+          if (!(id in results) && toolResultText(body, id)) {
+            results[id] = toolResultText(body, id);
+            return text(`deliver_tui4_sent_${id}`, id === "deliver_tui4_m1" ? "DELIVER_TUI4_START_DONE" : id === "deliver_tui4_m2" ? "DELIVER_TUI4_SENT_TWO" : "DELIVER_TUI4_SENT_THREE");
+          }
+        }
+        const latest = latestUserText(body);
+        if (latest.includes(REPORT_HEADER)) {
+          if (latest.includes("DELIVER_TUI4_CHILD_ONE")) return text("deliver_tui4_after", "DELIVER_TUI4_AFTER_REPORT");
+          if (latest.includes("DELIVER_TUI4_CHILD_TWO")) {
+            return toolCall("deliver_tui4_m3", "subagent", { request: { action: "message", agent: "reviewer", message: "DELIVER_TUI4_TASK_THREE", model: MODEL_A, effort: "low" } });
+          }
+          return text("deliver_tui4_done", "DELIVER_TUI4_DONE");
+        }
+        if (latest.includes("DELIVER_TUI4_START")) {
+          return toolCall("deliver_tui4_m1", "subagent", { request: { action: "message", agent: "reviewer", message: "DELIVER_TUI4_TASK_ONE", model: MODEL_A, effort: "low" } });
+        }
+        if (latest.includes("DELIVER_TUI4_FOLLOWUP")) {
+          return toolCall("deliver_tui4_m2", "subagent", { request: { action: "message", agent: "reviewer", message: "DELIVER_TUI4_TASK_TWO", model: MODEL_B, effort: "low" } });
+        }
+        return text("deliver_tui4_other", "DELIVER_TUI4_OTHER");
+      },
+      async (session, context) => {
+        await session.sendText("SWITCH_USER DELIVER_TUI4_START");
+        await session.waitForPane((pane) => pane.includes("DELIVER_TUI4_START_DONE") && pane.includes("DELIVER_TUI4_AFTER_REPORT"), 45_000);
+        // The person sets the effort on the subagent's own screen, before any message asks for another.
+        await showAgent(session, "reviewer");
+        await session.waitForPane((pane) => pane.includes("DELIVER_TUI4_CHILD_ONE"), 15_000);
+        await session.sendText("/effort high");
+        await session.waitForPane((pane) => /Reasoning effort set to high/.test(pane), 10_000);
+        // Order: no message asking for another model or effort has been sent yet.
+        expect("deliver_tui4_m2" in results, "the message is not sent before the person sets the effort").toBe(false);
+        expect(context.requests.some((request) => request.body.includes("deliver_tui4_m2")), "no request for the message before the person sets the effort").toBe(false);
+        await showAgent(session, "main");
+        await session.waitForComposer(15_000);
+        await session.sendText("SWITCH_USER DELIVER_TUI4_FOLLOWUP");
+        await session.waitForPane((pane) => pane.includes("DELIVER_TUI4_SENT_TWO") || pane.includes("DELIVER_TUI4_DONE"), 45_000);
+        // The reason first: the message was delivered.
+        expect(results.deliver_tui4_m2, results.deliver_tui4_m2).toBeDefined();
+        const first = settingsToolReply(results.deliver_tui4_m2!);
+        expect(first.ok, results.deliver_tui4_m2).toBe(true);
+        expect(first.result, "the reply names the new model").toContain(MODEL_B);
+        expect(first.result, "the reply names the effort the subagent keeps").toMatch(/\bhigh\b/i);
+        expect(first.result, "the reply says it starts now").toMatch(/\bnow\b/i);
+        expect(first.result, "the reply says the person chose it").toMatch(PERSON_CHOSE_REPLY);
+        await session.waitForPane((pane) => pane.includes("DELIVER_TUI4_SENT_THREE") || pane.includes("DELIVER_TUI4_DONE"), 45_000);
+        // One more message asks for another effort: the person's effort stays, and the reply says so again.
+        const second = settingsToolReply(results.deliver_tui4_m3!);
+        expect(second.ok, results.deliver_tui4_m3).toBe(true);
+        expect(second.result, "the second reply names the new model").toContain(MODEL_A);
+        expect(second.result, "the second reply names the effort the subagent keeps").toMatch(/\bhigh\b/i);
+        expect(second.result, "the second reply says it starts now").toMatch(/\bnow\b/i);
+        expect(second.result, "the second reply says the person chose it").toMatch(PERSON_CHOSE_REPLY);
+        await session.waitForPane((pane) => pane.includes("DELIVER_TUI4_DONE"), 45_000);
+        const secondTask = tuiChildSettings(context.requests, "DELIVER_TUI4_TASK_TWO");
+        expect(secondTask.length, "the first message reached the subagent once").toBe(1);
+        expect(secondTask[0]!.model, "the first message changed the model").toBe(MODEL_B);
+        expect(secondTask[0]!.effort, "the person's effort stayed").toBe("high");
+        const thirdTask = tuiChildSettings(context.requests, "DELIVER_TUI4_TASK_THREE");
+        expect(thirdTask.length, "the second message reached the subagent once").toBe(1);
+        expect(thirdTask[0]!.model, "the second message changed the model").toBe(MODEL_A);
+        expect(thirdTask[0]!.effort, "the person's effort still stayed").toBe("high");
+      },
+      undefined,
+      false,
+      {},
+      {
+        models: [
+          tuiSettingsCatalogModel(FAKE_GATEWAY_MODEL),
+          tuiSettingsCatalogModel(MODEL_A),
+          tuiSettingsCatalogModel(MODEL_B),
+        ],
+      },
+    );
+  },
+  TIMEOUT,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "subagent settings: an effort the person chose on the subagent's screen stays after a restart when a message asks for another model and effort",
+  async () => {
+    const MODEL_A = "google/gemini-4-neon";
+    const MODEL_B = "deepseek/deepseek-v4.1-flash";
+    const results: Record<string, string> = {};
+    await withFx(
+      async (body) => {
+        if (!isMainRequest(body)) {
+          const latest = latestUserText(body);
+          if (latest.includes("DELIVER_TUI5_TASK_ONE")) return text("deliver_tui5_child1", "DELIVER_TUI5_CHILD_ONE");
+          if (latest.includes("DELIVER_TUI5_TASK_TWO")) return text("deliver_tui5_child2", "DELIVER_TUI5_CHILD_TWO");
+          if (latest.includes("DELIVER_TUI5_TASK_THREE")) return text("deliver_tui5_child3", "DELIVER_TUI5_CHILD_THREE");
+          return text("deliver_tui5_childx", "DELIVER_TUI5_CHILD_UNKNOWN");
+        }
+        for (const id of ["deliver_tui5_m3", "deliver_tui5_m2", "deliver_tui5_m1"]) {
+          if (!(id in results) && toolResultText(body, id)) {
+            results[id] = toolResultText(body, id);
+            return text(`deliver_tui5_sent_${id}`, id === "deliver_tui5_m1" ? "DELIVER_TUI5_START_DONE" : id === "deliver_tui5_m2" ? "DELIVER_TUI5_SENT_TWO" : "DELIVER_TUI5_SENT_THREE");
+          }
+        }
+        const latest = latestUserText(body);
+        if (latest.includes(REPORT_HEADER)) {
+          if (latest.includes("DELIVER_TUI5_CHILD_ONE")) return text("deliver_tui5_after", "DELIVER_TUI5_AFTER_REPORT");
+          if (latest.includes("DELIVER_TUI5_CHILD_TWO")) {
+            return toolCall("deliver_tui5_m3", "subagent", { request: { action: "message", agent: "reviewer", message: "DELIVER_TUI5_TASK_THREE", model: MODEL_A, effort: "low" } });
+          }
+          return text("deliver_tui5_done", "DELIVER_TUI5_DONE");
+        }
+        if (latest.includes("DELIVER_TUI5_START")) {
+          return toolCall("deliver_tui5_m1", "subagent", { request: { action: "message", agent: "reviewer", message: "DELIVER_TUI5_TASK_ONE", model: MODEL_A, effort: "low" } });
+        }
+        if (latest.includes("DELIVER_TUI5_FOLLOWUP")) {
+          return toolCall("deliver_tui5_m2", "subagent", { request: { action: "message", agent: "reviewer", message: "DELIVER_TUI5_TASK_TWO", model: MODEL_B, effort: "low" } });
+        }
+        return text("deliver_tui5_other", "DELIVER_TUI5_OTHER");
+      },
+      async (session, context) => {
+        await session.sendText("SWITCH_USER DELIVER_TUI5_START");
+        await session.waitForPane((pane) => pane.includes("DELIVER_TUI5_START_DONE") && pane.includes("DELIVER_TUI5_AFTER_REPORT"), 45_000);
+        await showAgent(session, "reviewer");
+        await session.waitForPane((pane) => pane.includes("DELIVER_TUI5_CHILD_ONE"), 15_000);
+        await session.sendText("/effort high");
+        await session.waitForPane((pane) => /Reasoning effort set to high/.test(pane), 10_000);
+        // Order: no message asking for another model or effort has been sent yet.
+        expect("deliver_tui5_m2" in results, "the message is not sent before the person sets the effort").toBe(false);
+        expect(context.requests.some((request) => request.body.includes("deliver_tui5_m2")), "no request for the message before the person sets the effort").toBe(false);
+        await showAgent(session, "main");
+        await session.waitForComposer(15_000);
+        await session.sendText("/quit");
+        expect(await session.waitForSessionEnd(15_000)).toBe(true);
+        const resumed = await context.launch("--resume last");
+        await resumed.waitForComposer(30_000);
+        await resumed.sendText("SWITCH_USER DELIVER_TUI5_FOLLOWUP");
+        await resumed.waitForPane((pane) => pane.includes("DELIVER_TUI5_SENT_TWO") || pane.includes("DELIVER_TUI5_DONE"), 45_000);
+        // The reason first: the message was delivered after the restart.
+        expect(results.deliver_tui5_m2, results.deliver_tui5_m2).toBeDefined();
+        const first = settingsToolReply(results.deliver_tui5_m2!);
+        expect(first.ok, results.deliver_tui5_m2).toBe(true);
+        expect(first.result, "the reply names the new model").toContain(MODEL_B);
+        expect(first.result, "the reply names the effort the subagent keeps").toMatch(/\bhigh\b/i);
+        expect(first.result, "the reply says it starts now").toMatch(/\bnow\b/i);
+        expect(first.result, "the reply says the person chose it").toMatch(PERSON_CHOSE_REPLY);
+        await resumed.waitForPane((pane) => pane.includes("DELIVER_TUI5_SENT_THREE") || pane.includes("DELIVER_TUI5_DONE"), 45_000);
+        // One more message after the restart asks for another effort: the person's effort stays.
+        const second = settingsToolReply(results.deliver_tui5_m3!);
+        expect(second.ok, results.deliver_tui5_m3).toBe(true);
+        expect(second.result, "the second reply names the new model").toContain(MODEL_A);
+        expect(second.result, "the second reply names the effort the subagent keeps").toMatch(/\bhigh\b/i);
+        expect(second.result, "the second reply says it starts now").toMatch(/\bnow\b/i);
+        expect(second.result, "the second reply says the person chose it").toMatch(PERSON_CHOSE_REPLY);
+        await resumed.waitForPane((pane) => pane.includes("DELIVER_TUI5_DONE"), 45_000);
+        const secondTask = tuiChildSettings(context.requests, "DELIVER_TUI5_TASK_TWO");
+        expect(secondTask.length, "the first message reached the subagent once").toBe(1);
+        expect(secondTask[0]!.model, "the first message changed the model").toBe(MODEL_B);
+        expect(secondTask[0]!.effort, "the person's effort stayed after the restart").toBe("high");
+        const thirdTask = tuiChildSettings(context.requests, "DELIVER_TUI5_TASK_THREE");
+        expect(thirdTask.length, "the second message reached the subagent once").toBe(1);
+        expect(thirdTask[0]!.model, "the second message changed the model").toBe(MODEL_A);
+        expect(thirdTask[0]!.effort, "the person's effort still stayed after the restart").toBe("high");
+      },
+      undefined,
+      false,
+      {},
+      {
+        models: [
+          tuiSettingsCatalogModel(FAKE_GATEWAY_MODEL),
+          tuiSettingsCatalogModel(MODEL_A),
+          tuiSettingsCatalogModel(MODEL_B),
+        ],
+      },
+    );
+  },
+  TIMEOUT,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "subagent settings: a model the person chose on the subagent's card stays when a message asks for another model, while the effort changes",
+  async () => {
+    const PICKED_MODEL = "openai/gpt-5-mini";
+    const results: Record<string, string> = {};
+    let childOneRequests = 0;
+    await withFx(
+      async (body) => {
+        if (!isMainRequest(body)) {
+          const latest = latestUserText(body);
+          if (latest.includes("DELIVER_TUI6_TASK_ONE")) {
+            childOneRequests += 1;
+            if (childOneRequests === 1) return outOfCredits();
+            return text("deliver_tui6_child1", "DELIVER_TUI6_CHILD_ONE");
+          }
+          if (latest.includes("DELIVER_TUI6_TASK_TWO")) return text("deliver_tui6_child2", "DELIVER_TUI6_CHILD_TWO");
+          if (latest.includes("DELIVER_TUI6_TASK_THREE")) return text("deliver_tui6_child3", "DELIVER_TUI6_CHILD_THREE");
+          return text("deliver_tui6_childx", "DELIVER_TUI6_CHILD_UNKNOWN");
+        }
+        for (const id of ["deliver_tui6_m3", "deliver_tui6_m2", "deliver_tui6_m1"]) {
+          if (!(id in results) && toolResultText(body, id)) {
+            results[id] = toolResultText(body, id);
+            if (id === "deliver_tui6_m1") return text("deliver_tui6_wait", "DELIVER_TUI6_MAIN_WAIT");
+            return text(`deliver_tui6_sent_${id}`, id === "deliver_tui6_m2" ? "DELIVER_TUI6_SENT_TWO" : "DELIVER_TUI6_SENT_THREE");
+          }
+        }
+        const latest = latestUserText(body);
+        if (latest.includes(REPORT_HEADER)) {
+          if (latest.includes("DELIVER_TUI6_CHILD_ONE")) {
+            return toolCall("deliver_tui6_m2", "subagent", { request: { action: "message", agent: "payer", message: "DELIVER_TUI6_TASK_TWO", model: FAKE_GATEWAY_MODEL, effort: "high" } });
+          }
+          if (latest.includes("DELIVER_TUI6_CHILD_TWO")) {
+            return toolCall("deliver_tui6_m3", "subagent", { request: { action: "message", agent: "payer", message: "DELIVER_TUI6_TASK_THREE", model: FAKE_GATEWAY_MODEL, effort: "low" } });
+          }
+          return text("deliver_tui6_done", "DELIVER_TUI6_DONE");
+        }
+        if (latest.includes("DELIVER_TUI6_START")) {
+          return toolCall("deliver_tui6_m1", "subagent", { request: { action: "message", agent: "payer", message: "DELIVER_TUI6_TASK_ONE" } });
+        }
+        return text("deliver_tui6_other", "DELIVER_TUI6_OTHER");
+      },
+      async (session, context) => {
+        await session.sendText("SWITCH_USER DELIVER_TUI6_START");
+        const card = await session.waitForPane(
+          (pane) => pane.includes("payer: Out of credits") || (pane.includes("Out of credits. What should fx do?") && pane.includes("Switch to another model")),
+          30_000,
+        );
+        const option = card.includes("Switch to another model") ? cardDigit(card, "Switch to another model") : cardDigit(card, "Change model");
+        await session.sendKeys(option);
+        await session.waitForPane((pane) => pane.includes("/model"), 15_000);
+        await session.sendKeys("Down");
+        await session.sendKeys("Enter");
+        // A model with effort levels asks for the effort after the model; Enter keeps the default.
+        const afterModel = await session.waitForPane(
+          (pane) => pane.includes(`payer continues with ${PICKED_MODEL}`) || (pane.includes(PICKED_MODEL) && /^┃ \/model /m.test(pane) && /\bdefault\b/.test(pane)),
+          25_000,
+        );
+        if (!afterModel.includes(`payer continues with ${PICKED_MODEL}`)) {
+          await session.sendKeys("Enter");
+        }
+        await session.waitForPane((pane) => pane.includes(`payer continues with ${PICKED_MODEL}`), 25_000);
+        await session.waitForPane((pane) => pane.includes("DELIVER_TUI6_SENT_TWO") || pane.includes("DELIVER_TUI6_DONE"), 45_000);
+        // The reason first: the message asking for another model was delivered.
+        expect(results.deliver_tui6_m2, results.deliver_tui6_m2).toBeDefined();
+        const first = settingsToolReply(results.deliver_tui6_m2!);
+        expect(first.ok, results.deliver_tui6_m2).toBe(true);
+        expect(first.result, "the reply names the model the person chose").toContain(PICKED_MODEL);
+        expect(first.result, "the reply names the new effort").toMatch(/\bhigh\b/i);
+        expect(first.result, "the reply says it starts now").toMatch(/\bnow\b/i);
+        expect(first.result, "the reply says the person chose the model").toMatch(PERSON_CHOSE_REPLY);
+        await session.waitForPane((pane) => pane.includes("DELIVER_TUI6_SENT_THREE") || pane.includes("DELIVER_TUI6_DONE"), 45_000);
+        // One more message asks for another effort: the person's model still stays, and the reply says so again.
+        const second = settingsToolReply(results.deliver_tui6_m3!);
+        expect(second.ok, results.deliver_tui6_m3).toBe(true);
+        expect(second.result, "the second reply names the model the person chose").toContain(PICKED_MODEL);
+        expect(second.result, "the second reply names the new effort").toMatch(/\blow\b/i);
+        expect(second.result, "the second reply says it starts now").toMatch(/\bnow\b/i);
+        expect(second.result, "the second reply says the person chose the model").toMatch(PERSON_CHOSE_REPLY);
+        await session.waitForPane((pane) => pane.includes("DELIVER_TUI6_DONE"), 45_000);
+        // Control: the card's pick resumed the subagent on the picked model.
+        const firstTask = tuiChildSettings(context.requests, "DELIVER_TUI6_TASK_ONE");
+        expect(firstTask.length, "the card's retry requests").toBeGreaterThanOrEqual(2);
+        expect(firstTask.at(-1)?.model, "the card's pick resumed the subagent on the picked model").toBe(PICKED_MODEL);
+        const secondTask = tuiChildSettings(context.requests, "DELIVER_TUI6_TASK_TWO");
+        expect(secondTask.length, "the first message reached the subagent once").toBe(1);
+        expect(secondTask[0]!.model, "the person's model stayed").toBe(PICKED_MODEL);
+        expect(secondTask[0]!.effort, "the first message changed the effort").toBe("high");
+        const thirdTask = tuiChildSettings(context.requests, "DELIVER_TUI6_TASK_THREE");
+        expect(thirdTask.length, "the second message reached the subagent once").toBe(1);
+        expect(thirdTask[0]!.model, "the person's model still stayed").toBe(PICKED_MODEL);
+        expect(thirdTask[0]!.effort, "the second message changed the effort again").toBe("low");
+      },
+      undefined,
+      false,
+      {},
+      {
+        models: [
+          tuiSettingsCatalogModel(FAKE_GATEWAY_MODEL),
+          tuiSettingsCatalogModel(PICKED_MODEL),
+        ],
+      },
+    );
+  },
+  TIMEOUT,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "subagent settings: a model the person chose with /model on the subagent's screen stays when a message asks for another model and effort, while the effort changes",
+  async () => {
+    const MODEL_A = "google/gemini-4-neon";
+    const MODEL_B = "deepseek/deepseek-v4.1-flash";
+    const MODEL_C = "openai/gpt-5-mini";
+    const results: Record<string, string> = {};
+    await withFx(
+      async (body) => {
+        if (!isMainRequest(body)) {
+          const latest = latestUserText(body);
+          if (latest.includes("DELIVER_TUI12_TASK_ONE")) return text("deliver_tui12_child1", "DELIVER_TUI12_CHILD_ONE");
+          if (latest.includes("DELIVER_TUI12_TASK_TWO")) return text("deliver_tui12_child2", "DELIVER_TUI12_CHILD_TWO");
+          if (latest.includes("DELIVER_TUI12_TASK_THREE")) return text("deliver_tui12_child3", "DELIVER_TUI12_CHILD_THREE");
+          return text("deliver_tui12_childx", "DELIVER_TUI12_CHILD_UNKNOWN");
+        }
+        for (const id of ["deliver_tui12_m3", "deliver_tui12_m2", "deliver_tui12_m1"]) {
+          if (!(id in results) && toolResultText(body, id)) {
+            results[id] = toolResultText(body, id);
+            return text(`deliver_tui12_sent_${id}`, id === "deliver_tui12_m1" ? "DELIVER_TUI12_START_DONE" : id === "deliver_tui12_m2" ? "DELIVER_TUI12_SENT_TWO" : "DELIVER_TUI12_SENT_THREE");
+          }
+        }
+        const latest = latestUserText(body);
+        if (latest.includes(REPORT_HEADER)) {
+          if (latest.includes("DELIVER_TUI12_CHILD_ONE")) return text("deliver_tui12_after", "DELIVER_TUI12_AFTER_REPORT");
+          if (latest.includes("DELIVER_TUI12_CHILD_TWO")) {
+            return toolCall("deliver_tui12_m3", "subagent", { request: { action: "message", agent: "reviewer", message: "DELIVER_TUI12_TASK_THREE", model: MODEL_A, effort: "low" } });
+          }
+          return text("deliver_tui12_done", "DELIVER_TUI12_DONE");
+        }
+        if (latest.includes("DELIVER_TUI12_START")) {
+          return toolCall("deliver_tui12_m1", "subagent", { request: { action: "message", agent: "reviewer", message: "DELIVER_TUI12_TASK_ONE", model: MODEL_A, effort: "low" } });
+        }
+        if (latest.includes("DELIVER_TUI12_FOLLOWUP")) {
+          return toolCall("deliver_tui12_m2", "subagent", { request: { action: "message", agent: "reviewer", message: "DELIVER_TUI12_TASK_TWO", model: MODEL_C, effort: "high" } });
+        }
+        return text("deliver_tui12_other", "DELIVER_TUI12_OTHER");
+      },
+      async (session, context) => {
+        await session.sendText("SWITCH_USER DELIVER_TUI12_START");
+        await session.waitForPane((pane) => pane.includes("DELIVER_TUI12_START_DONE") && pane.includes("DELIVER_TUI12_AFTER_REPORT"), 45_000);
+        // The person chooses the model on the subagent's own screen.
+        await showAgent(session, "reviewer");
+        await session.waitForPane((pane) => pane.includes("DELIVER_TUI12_CHILD_ONE"), 15_000);
+        await session.sendText(`/model ${MODEL_B}`);
+        // A model with effort levels asks for the effort after the model; Enter keeps the default.
+        const modelMenu = await session.waitForPane(
+          (pane) => (pane.includes("Switched to") && pane.includes(MODEL_B)) || (pane.includes(MODEL_B) && /^┃ \/model /m.test(pane) && /\bdefault\b/.test(pane)),
+          15_000,
+        );
+        if (!modelMenu.includes("Switched to")) {
+          await session.sendKeys("Enter");
+        }
+        await session.waitForPane((pane) => pane.includes("Switched to") && pane.includes(MODEL_B), 15_000);
+        await showAgent(session, "main");
+        await session.waitForComposer(15_000);
+        await session.sendText("SWITCH_USER DELIVER_TUI12_FOLLOWUP");
+        await session.waitForPane((pane) => pane.includes("DELIVER_TUI12_SENT_TWO") || pane.includes("DELIVER_TUI12_DONE"), 45_000);
+        // The reason first: the message was delivered.
+        expect(results.deliver_tui12_m2, results.deliver_tui12_m2).toBeDefined();
+        const first = settingsToolReply(results.deliver_tui12_m2!);
+        expect(first.ok, results.deliver_tui12_m2).toBe(true);
+        expect(first.result, "the reply names the model the person chose").toContain(MODEL_B);
+        expect(first.result, "the reply names the new effort").toMatch(/\bhigh\b/i);
+        expect(first.result, "the reply says it starts now").toMatch(/\bnow\b/i);
+        expect(first.result, "the reply says the person chose the model").toMatch(PERSON_CHOSE_REPLY);
+        await session.waitForPane((pane) => pane.includes("DELIVER_TUI12_SENT_THREE") || pane.includes("DELIVER_TUI12_DONE"), 45_000);
+        // One more message asks for another model and effort: the person's model stays, and the reply says so again.
+        const second = settingsToolReply(results.deliver_tui12_m3!);
+        expect(second.ok, results.deliver_tui12_m3).toBe(true);
+        expect(second.result, "the second reply names the model the person chose").toContain(MODEL_B);
+        expect(second.result, "the second reply names the new effort").toMatch(/\blow\b/i);
+        expect(second.result, "the second reply says it starts now").toMatch(/\bnow\b/i);
+        expect(second.result, "the second reply says the person chose the model").toMatch(PERSON_CHOSE_REPLY);
+        await session.waitForPane((pane) => pane.includes("DELIVER_TUI12_DONE"), 45_000);
+        const secondTask = tuiChildSettings(context.requests, "DELIVER_TUI12_TASK_TWO");
+        expect(secondTask.length, "the first message reached the subagent once").toBe(1);
+        expect(secondTask[0]!.model, "the person's model stayed").toBe(MODEL_B);
+        expect(secondTask[0]!.effort, "the first message changed the effort").toBe("high");
+        const thirdTask = tuiChildSettings(context.requests, "DELIVER_TUI12_TASK_THREE");
+        expect(thirdTask.length, "the second message reached the subagent once").toBe(1);
+        expect(thirdTask[0]!.model, "the person's model still stayed").toBe(MODEL_B);
+        expect(thirdTask[0]!.effort, "the second message changed the effort again").toBe("low");
+      },
+      undefined,
+      false,
+      {},
+      {
+        models: [
+          tuiSettingsCatalogModel(FAKE_GATEWAY_MODEL),
+          tuiSettingsCatalogModel(MODEL_A),
+          tuiSettingsCatalogModel(MODEL_B),
+          tuiSettingsCatalogModel(MODEL_C),
+        ],
+      },
+    );
+  },
+  TIMEOUT,
+);

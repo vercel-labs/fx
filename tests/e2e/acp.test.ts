@@ -11974,6 +11974,70 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "[dev-experiment:hooks] a PreModelSwitch hook keeps a subagent message's model over ACP",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-subagent-model-hook-");
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
+      mkdirSync(join(root.workspace, ".fx"), { recursive: true });
+      const marker = join(root.workspace, "acp-subagent-model-hook-ran");
+      writeFileSync(join(root.workspace, ".fx", "hooks.json"), JSON.stringify({
+        hooks: { PreModelSwitch: [{ hooks: [{ type: "command", id: "acp-model-guard", command: `touch '${marker}'; exit 2` }] }] },
+      }));
+      await trustProjectHooks(root);
+      const MODEL_A = "anthropic/claude-opus-4.6";
+      const MODEL_B = "google/gemini-4-neon";
+      const model = (id: string) => ({ id, type: "language", owned_by: id.split("/")[0], tags: ["tool-use", "reasoning"], reasoning_options: [{ type: "effort", values: ["low", "high"] }] });
+      let m1Sent = false;
+      let m2Sent = false;
+      let reply = "";
+      const gateway = startDynamicFakeGateway((body) => {
+        if (!body.includes('"name":"subagent"')) {
+          return finalText(body.includes("ACP_TASK_TWO") ? "ACP_CHILD_TWO" : "ACP_CHILD_ONE");
+        }
+        if (acpLatestUserIsReport(body)) return finalText("ACP_REPORT_DONE");
+        if (!m1Sent) {
+          m1Sent = true;
+          return fakeGatewayToolCall("acp_hook_m1", "subagent", {
+            request: { action: "message", agent: "reviewer", message: "ACP_TASK_ONE", model: MODEL_A, effort: "low" },
+          });
+        }
+        if (!m2Sent) {
+          m2Sent = true;
+          return fakeGatewayToolCall("acp_hook_m2", "subagent", {
+            request: { action: "message", agent: "reviewer", message: "ACP_TASK_TWO", model: MODEL_B },
+          });
+        }
+        if (reply.length === 0) {
+          const text = acpToolResultText(body, "acp_hook_m2");
+          if (text.length > 0) {
+            reply = text;
+            return finalText("ACP_HOOK_DONE");
+          }
+        }
+        return finalText("ACP_HOOK_DONE");
+      }, { models: [model(FAKE_GATEWAY_MODEL), model(MODEL_A), model(MODEL_B)] });
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0" }, args: ["acp"] });
+        await startAutoSession(client);
+        const result = await runPrompt(client, "Send ACP subagent settings.", TIMEOUT);
+        expect(result.promptResult.result.stopReason).toBe("end_turn");
+        expect(reply).toContain("A hook checks model changes, and a message cannot ask it, so the model stays.");
+        expect(reply).toContain(MODEL_A);
+        const childRequests = gateway.requests.filter((request) => !request.body.includes('"name":"subagent"'));
+        expect(childRequests.length).toBeGreaterThan(0);
+        for (const request of childRequests) expect(request.headers.get("ai-language-model-id")).toBe(MODEL_A);
+        expect(existsSync(marker)).toBe(false);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
     "[dev-experiment:hooks] a cancel stops a running PreToolUse hook over ACP",
     async () => {
       const root = createIsolatedRoot("fx-acp-hook-cancel-");
@@ -32291,6 +32355,114 @@ test(
     } finally {
       await client?.close();
       google.stop();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT,
+);
+
+test(
+  "subagent settings: an ACP message to an idle subagent changes its effort, and the subagent's next request uses it",
+  async () => {
+    const root = createIsolatedRoot("fx-acp-subagent-settings-");
+    const MODEL_A = "google/gemini-4-neon";
+    const results: Record<string, string> = {};
+    let client: AcpClient | null = null;
+    let m1Sent = false;
+    let m2Sent = false;
+    const resultFor = (raw: string, id: string): string | null => {
+      const request = JSON.parse(raw) as { prompt?: Array<{ content?: unknown }> };
+      for (const message of request.prompt ?? []) {
+        if (!Array.isArray(message.content)) continue;
+        for (const part of message.content as Array<Record<string, unknown>>) {
+          if (part.type === "tool-result" && part.toolCallId === id) {
+            const value = (part.output as Record<string, unknown> | undefined)?.value ?? part.output;
+            return typeof value === "string" ? value : JSON.stringify(value);
+          }
+        }
+      }
+      return null;
+    };
+    const latestChildTask = (raw: string) => {
+      const request = JSON.parse(raw) as { prompt?: Array<{ role?: string; content?: unknown }> };
+      return acpContentText(request.prompt?.filter((message) => message.role === "user").at(-1)?.content ?? "");
+    };
+    const gateway = startDynamicFakeGateway(
+      (body) => {
+        if (body.includes("You are the subagent")) {
+          const task = latestChildTask(body);
+          if (task.includes("DELIVER_ACP_TASK_ONE")) return finalText("DELIVER_ACP_CHILD_ONE");
+          if (task.includes("DELIVER_ACP_TASK_TWO")) return finalText("DELIVER_ACP_CHILD_TWO");
+          return finalText("DELIVER_ACP_CHILD_OTHER");
+        }
+        if (!("deliver_acp_m2" in results)) {
+          const value = resultFor(body, "deliver_acp_m2");
+          if (value !== null) {
+            results.deliver_acp_m2 = value;
+            return finalText("DELIVER_ACP_SENT_TWO");
+          }
+        }
+        if (!("deliver_acp_m1" in results)) {
+          const value = resultFor(body, "deliver_acp_m1");
+          if (value !== null) {
+            results.deliver_acp_m1 = value;
+            return finalText("DELIVER_ACP_SENT_ONE");
+          }
+        }
+        if (acpLatestUserIsReport(body)) {
+          const output = String(acpLatestReport(body)?.output ?? "");
+          if (output.includes("DELIVER_ACP_CHILD_ONE")) {
+            if (!m2Sent) {
+              m2Sent = true;
+              return fakeGatewayToolCall("deliver_acp_m2", "subagent", {
+                request: { action: "message", agent: "reviewer", message: "DELIVER_ACP_TASK_TWO", effort: "high" },
+              });
+            }
+            return finalText("DELIVER_ACP_ALREADY_SENT");
+          }
+          return finalText("DELIVER_ACP_DONE");
+        }
+        if (!m1Sent) {
+          m1Sent = true;
+          return fakeGatewayToolCall("deliver_acp_m1", "subagent", {
+            request: { action: "message", agent: "reviewer", message: "DELIVER_ACP_TASK_ONE", model: MODEL_A, effort: "low" },
+          });
+        }
+        return finalText("DELIVER_ACP_OTHER");
+      },
+      {
+        models: [
+          { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use", "reasoning"], reasoning_options: [{ type: "effort", values: ["low", "high"] }] },
+          { id: MODEL_A, type: "language", tags: ["tool-use", "reasoning"], reasoning_options: [{ type: "effort", values: ["low", "high"] }] },
+        ],
+      },
+    );
+    try {
+      client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+      await startAutoSession(client);
+      const result = await runPrompt(client, "Delegate the effort change.", TIMEOUT);
+      expect(result.promptResult.result.stopReason).toBe("end_turn");
+      // The reason first: the message that changes the effort was delivered.
+      expect(results.deliver_acp_m2, results.deliver_acp_m2).toContain('"ok":true');
+      const childRequests = gateway.requests
+        .filter((request) => request.body.includes("You are the subagent"))
+        .map((request) => ({
+          model: request.headers.get("ai-language-model-id") ?? "",
+          effort: (JSON.parse(request.body) as { reasoning?: string }).reasoning,
+          task: latestChildTask(request.body),
+        }));
+      const first = childRequests.filter((request) => request.task.includes("DELIVER_ACP_TASK_ONE"));
+      expect(first.length, "the first task reached the subagent once").toBe(1);
+      expect(first[0]!.model, "the first task model").toBe(MODEL_A);
+      expect(first[0]!.effort, "the first task effort").toBe("low");
+      const second = childRequests.filter((request) => request.task.includes("DELIVER_ACP_TASK_TWO"));
+      expect(second.length, "the effort message reached the subagent once").toBe(1);
+      expect(second[0]!.model, "the next turn kept the model").toBe(MODEL_A);
+      expect(second[0]!.effort, "the next turn used the new effort").toBe("high");
+      expect(client.stderr).toBe("");
+    } finally {
+      await client?.close();
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });
     }

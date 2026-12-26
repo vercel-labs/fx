@@ -21,7 +21,7 @@ EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANT MaxLen
 
-HostKinds == {"start", "item", "compacted", "commit", "interrupt", "set", "mark"}
+HostKinds == {"start", "item", "compacted", "commit", "interrupt", "set", "child_choice", "mark"}
 Kinds == HostKinds \cup {"created", "closed"}
 
 VARIABLES
@@ -54,6 +54,7 @@ Valid(l, k) ==
       [] k = "interrupt" -> IsOpen(l)
       [] k = "compacted" -> TRUE
       [] k = "set"       -> TRUE
+      [] k = "child_choice" -> TRUE
       [] k = "mark"      -> IsOpen(l) /\ ~Marked(l)
 
 TypeOK ==

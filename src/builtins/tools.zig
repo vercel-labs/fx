@@ -343,9 +343,9 @@ const subagent_properties = [_]model_tool_schema.Property{
     .{ .name = "message", .json_type = .string, .description = "For message: its task, or a message for its turn. For deny: why." },
     .{ .name = "instructions", .json_type = .string, .description = "For message: system instructions for this child." },
     .{ .name = "report", .json_type = .string, .shape = &.{ .enum_values = &.{ "final", "every_turn", "never" } }, .description = "For message: when it reports back. final, the default, when your work ends; every_turn after each turn; never only on failure." },
-    .{ .name = "model", .json_type = .string, .description = "Exact model ID for a new child. Run `fx models ls --json` when unsure. Defaults to yours." },
-    .{ .name = "effort", .json_type = .string, .description = "Reasoning effort for a new child." },
-    .{ .name = "profile", .json_type = .string, .description = "Agent profile for a new child, from the subagent guidance. Without one, it starts in the main profile." },
+    .{ .name = "model", .json_type = .string, .description = "Exact model ID for a new child, or changes an existing child. Run `fx models ls --json` when unsure. Defaults to yours. A model or effort the person chose stays." },
+    .{ .name = "effort", .json_type = .string, .description = "Reasoning effort for a new child, or changes an existing child's effort. A working subagent uses new settings on its next turn." },
+    .{ .name = "profile", .json_type = .string, .description = "Agent profile for a new child, from the subagent guidance. Without one, it starts in the main profile. A different profile on an existing child is refused." },
 };
 const vision_description =
     "Look at images and return what is visible. Pass exactly one source, image_ids for images the user attached or paths for image files the user named, plus focus.";
@@ -1005,9 +1005,9 @@ test "built-in model-facing tool contract stays byte exact" {
     const actual_hex = std.fmt.bytesToHex(hasher.finalResult(), .lower);
     try std.testing.expectEqualStrings(
         if (builtin.target.os.tag.isDarwin())
-            "fbdd44882a04191d46cf3eaf1d74c30906b1fdc20f7a0b95ca0f8b326e55fa81"
+            "61e700574b2998153362df02fab7ac3c6ea7c1be1476c43c46ad36671dace0c1"
         else
-            "5de4def37b7ac0ba57a107fcaf3c4797b057c102cf1800305a5cdee0987047bc",
+            "fc76aa37da28cb57479970a70c01686f982b1e0ded3a3988a0bdb41a81e5a355",
         &actual_hex,
     );
 }
@@ -1510,7 +1510,7 @@ test "built-in subagent owns product metadata schema and callbacks" {
     // Creation-time routing overrides are advertised on both actions.
     try std.testing.expect(std.mem.find(u8, schema_json, "\"model\":") != null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"effort\":") != null);
-    try std.testing.expect(std.mem.find(u8, schema_json, "Exact model ID for a new child. Run `fx models ls --json` when unsure. Defaults to yours.") != null);
+    try std.testing.expect(std.mem.find(u8, schema_json, "Exact model ID for a new child, or changes an existing child. Run `fx models ls --json` when unsure. Defaults to yours. A model or effort the person chose stays.") != null);
     for ([_][]const u8{
         "\"command\":",
         "\"relationship\":",

@@ -23237,6 +23237,649 @@ test("fx ask --json joins a completed answer with a delivery=joined report and s
   }
 }, 90_000);
 
+// Messages to an existing subagent with settings (ask).
+const SETTINGS_MAIN_MODEL = MODEL;
+const SETTINGS_MODEL_A = "anthropic/claude-opus-4.6";
+const SETTINGS_MODEL_B = "google/gemini-4-neon";
+const SETTINGS_MODEL_C = "deepseek/deepseek-v4.1-flash";
+
+function settingsCatalogModel(id: string, options: { efforts?: string[]; fast?: boolean } = {}) {
+  return {
+    id,
+    type: "language",
+    owned_by: id.split("/")[0],
+    tags: ["tool-use", "reasoning"],
+    reasoning_options: [{ type: "effort", values: options.efforts ?? ["low", "high"] }],
+    ...(options.fast
+      ? {
+          fast_options: [{ type: "toggle" }],
+          pricing: {
+            input_cache_read: "0.000001",
+            service_tiers: { priority: { input: "0.00003", output: "0.00015", input_cache_read: "0.000003" } },
+          },
+        }
+      : {}),
+  };
+}
+
+type SettingsChildNote = { body: string; final: boolean };
+
+/** Groups the subagent's requests into turns, in order, using the answers the
+ * test's gateway gave: a request after a final answer starts a new turn. */
+function childTurns(notes: SettingsChildNote[], requests: Array<{ body: string; headers: Headers }>) {
+  const childRequests = requests.filter((request) => request.body.includes("You are the subagent"));
+  const turns: Array<Array<{ model: string; effort: string | undefined; speed: string | undefined; latest: string; body: string }>> = [];
+  for (const [index, note] of notes.entries()) {
+    if (index === 0 || notes[index - 1]!.final) turns.push([]);
+    const request = childRequests[index];
+    if (!request) throw new Error(`no gateway request for subagent request ${index + 1}`);
+    const parsed = JSON.parse(request.body) as { reasoning?: string; providerOptions?: { gateway?: { speed?: string } } };
+    turns.at(-1)!.push({
+      model: request.headers.get("ai-language-model-id") ?? "",
+      effort: parsed.reasoning,
+      speed: parsed.providerOptions?.gateway?.speed,
+      latest: latestUserText(request.body),
+      body: request.body,
+    });
+  }
+  return turns;
+}
+
+/** Whether advice says the subagent takes the main agent's model, ignoring negated advice. */
+function adviceTakesMainModel(text: string): boolean {
+  const patterns = [/inherit/gi, /parent['’]s model/gi, /main agent['’]s model/gi, /main['’]s model/gi, /your model/gi];
+  for (const pattern of patterns) {
+    for (const match of text.matchAll(pattern)) {
+      const before = text.slice(Math.max(0, (match.index ?? 0) - 40), match.index ?? 0);
+      const negated = /\b(not|never|no longer|doesn't|does not|do not|isn't|is not|won't|will not)\b[^.;]{0,25}$/i.test(before);
+      if (!negated) return true;
+    }
+  }
+  return false;
+}
+
+function writeProfile(workspace: string, name: string, tools: string[]) {
+  const dir = join(workspace, ".fx", "agents", name);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "profile.json"), JSON.stringify({ description: `A ${name} helper for the settings test`, tools }));
+  writeFileSync(join(dir, "prompt.md"), `You are the ${name} profile helper.\n`);
+}
+
+test("subagent settings: a message to an idle subagent changes its effort, its model, and both, the change stays, and a model change turns fast mode off", async () => {
+  const root = createFixtureRoot("subagent-settings-idle");
+  const child: string[] = [];
+  const results: Record<string, string> = {};
+  const childAnswers: Record<string, string> = {
+    DELIVER_TASK_ONE: "DELIVER_CHILD_ONE",
+    DELIVER_TASK_TWO: "DELIVER_CHILD_TWO",
+    DELIVER_TASK_THREE: "DELIVER_CHILD_THREE",
+    DELIVER_TASK_FOUR: "DELIVER_CHILD_FOUR",
+    DELIVER_TASK_FIVE: "DELIVER_CHILD_FIVE",
+  };
+  const childAnswer = (body: string) => {
+    const latest = latestUserText(body);
+    for (const [task, answer] of Object.entries(childAnswers)) {
+      if (latest.includes(task)) return answer;
+    }
+    return "DELIVER_CHILD_UNKNOWN";
+  };
+  const send = (id: string, message: string, extra: Record<string, unknown> = {}) =>
+    fakeGatewayToolCall(id, "subagent", { request: { action: "message", agent: "reviewer", message, ...extra } });
+  const gateway = startDynamicFakeGateway((body) => {
+    if (body.includes("You are the subagent")) return fakeGatewayFinalText(childAnswer(body));
+    for (const id of ["deliver_m1", "deliver_m2", "deliver_m3", "deliver_m4", "deliver_m5"]) {
+      if (hasCurrentToolResult(body, id)) {
+        results[id] = toolResultText(body, id);
+        if (id === "deliver_m1") return fakeGatewayFinalText("DELIVER_SENT_ONE");
+        if (id === "deliver_m2") return fakeGatewayFinalText("DELIVER_SENT_TWO");
+        if (id === "deliver_m3") return fakeGatewayFinalText("DELIVER_SENT_THREE");
+        if (id === "deliver_m4") return fakeGatewayFinalText("DELIVER_SENT_FOUR");
+        return fakeGatewayFinalText("DELIVER_SENT_FIVE");
+      }
+    }
+    const report = latestReport(body);
+    if (report) {
+      const output = String(report.output);
+      if (output === "DELIVER_CHILD_ONE") return send("deliver_m2", "DELIVER_TASK_TWO", { effort: "high" });
+      if (output === "DELIVER_CHILD_TWO") return send("deliver_m3", "DELIVER_TASK_THREE", { model: SETTINGS_MODEL_B });
+      if (output === "DELIVER_CHILD_THREE") return send("deliver_m4", "DELIVER_TASK_FOUR", { model: SETTINGS_MODEL_C, effort: "low" });
+      if (output === "DELIVER_CHILD_FOUR") return send("deliver_m5", "DELIVER_TASK_FIVE");
+      return fakeGatewayFinalText("DELIVER_ALL_DONE");
+    }
+    return send("deliver_m1", "DELIVER_TASK_ONE", { model: SETTINGS_MAIN_MODEL, effort: "low" });
+  }, {
+    classifierDecision: "clear",
+    models: [
+      settingsCatalogModel(SETTINGS_MAIN_MODEL, { efforts: ["low", "high"], fast: true }),
+      settingsCatalogModel(SETTINGS_MODEL_B),
+      settingsCatalogModel(SETTINGS_MODEL_C),
+    ],
+  });
+  try {
+    const result = await runFx(["ask", "--full-access", "--fast", "--json", "--", "Send settings to the reviewer."], {
+      cwd: root.workspace,
+      env: fixtureEnv(root, gateway, join(root.root, "trace.log")),
+      timeoutMs: 70_000,
+    });
+    expect(result.code, result.stderr).toBe(0);
+    // The reason first: the message that changes the effort must be delivered, not refused.
+    expect(results.deliver_m2, results.deliver_m2).toContain('"ok":true');
+    expect(results.deliver_m3, results.deliver_m3).toContain('"ok":true');
+    expect(results.deliver_m4, results.deliver_m4).toContain('"ok":true');
+    expect(results.deliver_m5, results.deliver_m5).toContain('"ok":true');
+    for (const [task, extra] of [
+      ["DELIVER_TASK_ONE", { model: SETTINGS_MAIN_MODEL, effort: "low" }],
+      ["DELIVER_TASK_TWO", { model: SETTINGS_MAIN_MODEL, effort: "high" }],
+      ["DELIVER_TASK_THREE", { model: SETTINGS_MODEL_B, effort: "high" }],
+      ["DELIVER_TASK_FOUR", { model: SETTINGS_MODEL_C, effort: "low" }],
+      ["DELIVER_TASK_FIVE", { model: SETTINGS_MODEL_C, effort: "low" }],
+    ] as const) {
+      const requests = gateway.requests
+        .filter((request) => request.body.includes("You are the subagent") && latestUserText(request.body).includes(task))
+        .map((request) => ({
+          model: request.headers.get("ai-language-model-id") ?? "",
+          effort: (JSON.parse(request.body) as { reasoning?: string }).reasoning,
+        }));
+      expect(requests.length, `${task} must reach the subagent once`).toBe(1);
+      expect(requests[0]!.model, `${task} model`).toBe(extra.model);
+      expect(requests[0]!.effort, `${task} effort`).toBe(extra.effort);
+    }
+    // Fast mode is on before the model changes, and off after it.
+    const speed = (task: string) => {
+      const requests = gateway.requests.filter((request) => request.body.includes("You are the subagent") && latestUserText(request.body).includes(task));
+      expect(requests.length, `${task} reaches the subagent once`).toBe(1);
+      return (JSON.parse(requests[0]!.body) as { providerOptions?: { gateway?: { speed?: string } } }).providerOptions?.gateway?.speed;
+    };
+    expect(speed("DELIVER_TASK_ONE")).toBe("fast");
+    expect(speed("DELIVER_TASK_THREE")).not.toBe("fast");
+    expect(speed("DELIVER_TASK_FIVE")).not.toBe("fast");
+    expect(parseAskJson(result.stdout).output).toContain("DELIVER_ALL_DONE");
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 90_000);
+
+test("subagent settings: a message to a working subagent arrives at once, its running turn keeps the old settings, and the next turn uses the new ones", async () => {
+  const root = createFixtureRoot("subagent-settings-working");
+  const results: Record<string, string> = {};
+  const notes: SettingsChildNote[] = [];
+  let releaseAfterM2: () => void = () => {};
+  const afterM2 = new Promise<void>((resolve) => { releaseAfterM2 = resolve; });
+  let childSecondAtGateway: () => void = () => {};
+  const childSecond = new Promise<void>((resolve) => { childSecondAtGateway = resolve; });
+  const send = (id: string, message: string, extra: Record<string, unknown> = {}) =>
+    fakeGatewayToolCall(id, "subagent", { request: { action: "message", agent: "reviewer", message, ...extra } });
+  let turnOneEnded = false;
+  const gateway = startDynamicFakeGateway(async (body) => {
+    if (body.includes("You are the subagent")) {
+      if (!hasToolResult(body, "deliver_run_step1")) {
+        const response = fakeGatewayToolCall("deliver_run_step1", "shell", { request: { action: "run", command: "true" } });
+        notes.push({ body, final: false });
+        return response;
+      }
+      if (!hasToolResult(body, "deliver_run_step2")) {
+        childSecondAtGateway();
+        await afterM2;
+        const response = fakeGatewayToolCall("deliver_run_step2", "shell", { request: { action: "run", command: "true" } });
+        notes.push({ body, final: false });
+        return response;
+      }
+      if (!turnOneEnded) {
+        turnOneEnded = true;
+        notes.push({ body, final: true });
+        return fakeGatewayFinalText("DELIVER_RUN_CHILD_ONE");
+      }
+      notes.push({ body, final: true });
+      return fakeGatewayFinalText("DELIVER_RUN_CHILD_TWO");
+    }
+    for (const id of ["deliver_run_m3", "deliver_run_m2", "deliver_run_m1"]) {
+      if (!(id in results)) {
+        const value = toolResultText(body, id);
+        if (toolResultAnywhere(body, id) !== null) {
+          results[id] = value;
+          if (id === "deliver_run_m3") return fakeGatewayFinalText("DELIVER_RUN_SENT_THREE");
+          if (id === "deliver_run_m2") {
+            releaseAfterM2();
+            return fakeGatewayFinalText("DELIVER_RUN_SENT_TWO");
+          }
+          await childSecond;
+          return send("deliver_run_m2", "DELIVER_RUN_TASK_TWO", { effort: "high" });
+        }
+      }
+    }
+    const report = latestReport(body);
+    if (report) {
+      const output = String(report.output);
+      if (output === "DELIVER_RUN_CHILD_ONE") return send("deliver_run_m3", "DELIVER_RUN_TASK_THREE");
+      if (output === "DELIVER_RUN_CHILD_TWO") return fakeGatewayFinalText("DELIVER_RUN_DONE");
+      return fakeGatewayFinalText("DELIVER_RUN_REPORT_SEEN");
+    }
+    return send("deliver_run_m1", "DELIVER_RUN_TASK_ONE", { model: SETTINGS_MODEL_A, effort: "low" });
+  }, {
+    classifierDecision: "clear",
+    models: [
+      settingsCatalogModel(SETTINGS_MAIN_MODEL),
+      settingsCatalogModel(SETTINGS_MODEL_A),
+    ],
+  });
+  try {
+    const result = await runFx(["ask", "--full-access", "--json", "--", "Message the working reviewer."], {
+      cwd: root.workspace,
+      env: fixtureEnv(root, gateway, join(root.root, "trace.log")),
+      timeoutMs: 70_000,
+    });
+    expect(result.code, result.stderr).toBe(0);
+    // The reason first: the message to the working subagent must be accepted.
+    expect(results.deliver_run_m2, results.deliver_run_m2).toContain('"ok":true');
+    expect(results.deliver_run_m3, results.deliver_run_m3).toContain('"ok":true');
+    const turns = childTurns(notes, gateway.requests);
+    expect(turns.length, "the subagent's turns").toBe(2);
+    // The running turn keeps the old settings, including the request that carries the message.
+    for (const request of turns[0]!) {
+      expect(request.model, "running turn model").toBe(SETTINGS_MODEL_A);
+      expect(request.effort, "running turn effort").toBe("low");
+    }
+    expect(turns[0]!.some((request) => request.latest.includes("DELIVER_RUN_TASK_TWO")), "the running turn carried the message").toBe(true);
+    expect(turns[0]!.some((request) => request.body.includes("parent_agent_steering")), "the message joined the running turn as steering").toBe(true);
+    // After the report, a message with no settings starts a turn at the new effort.
+    expect(turns[1]![0]!.latest, "the later turn's task").toContain("DELIVER_RUN_TASK_THREE");
+    for (const request of turns[1]!) {
+      expect(request.model, "later turn model").toBe(SETTINGS_MODEL_A);
+      expect(request.effort, "later turn effort").toBe("high");
+    }
+  } finally {
+    releaseAfterM2();
+    childSecondAtGateway();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 90_000);
+
+test("subagent settings: the reply to a message that names a model and effort names them, says if they start now or with the next turn, and names the effort that is used", async () => {
+  const root = createFixtureRoot("subagent-settings-reply");
+  const results: Record<string, string> = {};
+  const notes: SettingsChildNote[] = [];
+  let releaseAfterM3: () => void = () => {};
+  const afterM3 = new Promise<void>((resolve) => { releaseAfterM3 = resolve; });
+  let childTurnTwoAtGateway: () => void = () => {};
+  const childTurnTwo = new Promise<void>((resolve) => { childTurnTwoAtGateway = resolve; });
+  const send = (id: string, message: string, extra: Record<string, unknown> = {}) =>
+    fakeGatewayToolCall(id, "subagent", { request: { action: "message", agent: "reviewer", message, ...extra } });
+  const gateway = startDynamicFakeGateway(async (body) => {
+    if (body.includes("You are the subagent")) {
+      if (!hasToolResult(body, "deliver_reply_step")) {
+        if (latestUserText(body).includes("DELIVER_REPLY_TASK_TWO") && !body.includes("DELIVER_REPLY_TASK_THREE")) {
+          childTurnTwoAtGateway();
+          await afterM3;
+          const response = fakeGatewayToolCall("deliver_reply_step", "shell", { request: { action: "run", command: "true" } });
+          notes.push({ body, final: false });
+          return response;
+        }
+        if (latestUserText(body).includes("DELIVER_REPLY_TASK_ONE")) {
+          notes.push({ body, final: true });
+          return fakeGatewayFinalText("DELIVER_REPLY_CHILD_ONE");
+        }
+        notes.push({ body, final: true });
+        return fakeGatewayFinalText("DELIVER_REPLY_CHILD_FOUR");
+      }
+      notes.push({ body, final: true });
+      if (latestUserText(body).includes("DELIVER_REPLY_TASK_FOUR")) return fakeGatewayFinalText("DELIVER_REPLY_CHILD_FOUR");
+      return fakeGatewayFinalText("DELIVER_REPLY_CHILD_TWO");
+    }
+    for (const id of ["deliver_reply_m4", "deliver_reply_m3", "deliver_reply_m2", "deliver_reply_m1"]) {
+      if (!(id in results) && toolResultAnywhere(body, id) !== null) {
+        results[id] = toolResultText(body, id);
+        if (id === "deliver_reply_m4") return fakeGatewayFinalText("DELIVER_REPLY_SENT_FOUR");
+        if (id === "deliver_reply_m3") {
+          releaseAfterM3();
+          return fakeGatewayFinalText("DELIVER_REPLY_SENT_THREE");
+        }
+        if (id === "deliver_reply_m2") {
+          if (!JSON.parse(results[id]!).ok) return fakeGatewayFinalText("DELIVER_REPLY_SENT_TWO");
+          await childTurnTwo;
+          return send("deliver_reply_m3", "DELIVER_REPLY_TASK_THREE", { model: SETTINGS_MODEL_C, effort: "low" });
+        }
+        return fakeGatewayFinalText("DELIVER_REPLY_SENT_ONE");
+      }
+    }
+    const report = latestReport(body);
+    if (report) {
+      const output = String(report.output);
+      if (output === "DELIVER_REPLY_CHILD_ONE") return send("deliver_reply_m2", "DELIVER_REPLY_TASK_TWO", { model: SETTINGS_MODEL_B, effort: "xhigh" });
+      if (output === "DELIVER_REPLY_CHILD_TWO") return send("deliver_reply_m4", "DELIVER_REPLY_TASK_FOUR");
+      if (output === "DELIVER_REPLY_CHILD_FOUR") return fakeGatewayFinalText("DELIVER_REPLY_DONE");
+      return fakeGatewayFinalText("DELIVER_REPLY_REPORT_SEEN");
+    }
+    return send("deliver_reply_m1", "DELIVER_REPLY_TASK_ONE", { model: SETTINGS_MODEL_A, effort: "low" });
+  }, {
+    classifierDecision: "clear",
+    models: [
+      settingsCatalogModel(SETTINGS_MAIN_MODEL),
+      settingsCatalogModel(SETTINGS_MODEL_A, { efforts: ["low", "high"] }),
+      settingsCatalogModel(SETTINGS_MODEL_B, { efforts: ["low", "high"] }),
+      settingsCatalogModel(SETTINGS_MODEL_C, { efforts: ["low", "high"] }),
+    ],
+  });
+  try {
+    const result = await runFx(["ask", "--full-access", "--json", "--", "Tell the reviewer about new settings."], {
+      cwd: root.workspace,
+      env: fixtureEnv(root, gateway, join(root.root, "trace.log")),
+      timeoutMs: 70_000,
+    });
+    expect(result.code, result.stderr).toBe(0);
+    // The reason first: both messages must be accepted.
+    expect(results.deliver_reply_m2, results.deliver_reply_m2).toContain('"ok":true');
+    expect(results.deliver_reply_m3, results.deliver_reply_m3).toContain('"ok":true');
+    expect(results.deliver_reply_m4, results.deliver_reply_m4).toContain('"ok":true');
+    // The idle message: model B, and the effort high that is used in place of xhigh, starting now.
+    const idleReply = results.deliver_reply_m2!;
+    expect(idleReply, "the idle reply names the model").toContain(SETTINGS_MODEL_B);
+    expect(idleReply, "the idle reply names the effort that is used").toMatch(/\bhigh\b/i);
+    expect(idleReply, "the idle reply says it starts now").toMatch(/\bnow\b/i);
+    // The working subagent's message: model C, low, with the next turn.
+    const nextReply = results.deliver_reply_m3!;
+    expect(nextReply, "the next-turn reply names the model").toContain(SETTINGS_MODEL_C);
+    expect(nextReply, "the next-turn reply names the effort").toMatch(/\blow\b/i);
+    expect(nextReply, "the next-turn reply says the next turn").toMatch(/next turn/i);
+    const turns = childTurns(notes, gateway.requests);
+    expect(turns.length, "the subagent's turns").toBe(3);
+    for (const request of turns[1]!) {
+      expect(request.model, "running turn model").toBe(SETTINGS_MODEL_B);
+      expect(request.effort, "running turn effort").toBe("high");
+    }
+    expect(turns[1]!.some((request) => request.latest.includes("DELIVER_REPLY_TASK_THREE")), "the running turn carried the message").toBe(true);
+    expect(turns[1]!.some((request) => request.body.includes("parent_agent_steering")), "the message joined the running turn as steering").toBe(true);
+    expect(turns[2]!.length, "the later turn's requests").toBeGreaterThan(0);
+    expect(turns[2]![0]!.latest, "the later turn's task").toContain("DELIVER_REPLY_TASK_FOUR");
+    expect(turns[2]![0]!.model, "the later turn model").toBe(SETTINGS_MODEL_C);
+    expect(turns[2]![0]!.effort, "the later turn effort").toBe("low");
+  } finally {
+    releaseAfterM3();
+    childTurnTwoAtGateway();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 90_000);
+
+test("subagent settings: an unknown or ambiguous model is refused and the advice does not say the subagent takes the main agent's model", async () => {
+  const root = createFixtureRoot("subagent-settings-unknown-model");
+  const results: Record<string, string> = {};
+  const notes: SettingsChildNote[] = [];
+  const send = (id: string, message: string, extra: Record<string, unknown> = {}) =>
+    fakeGatewayToolCall(id, "subagent", { request: { action: "message", agent: "reviewer", message, ...extra } });
+  const gateway = startDynamicFakeGateway((body) => {
+    if (body.includes("You are the subagent")) {
+      const latest = latestUserText(body);
+      notes.push({ body, final: true });
+      if (latest.includes("DELIVER_UNKNOWN_TASK_ONE")) return fakeGatewayFinalText("DELIVER_UNKNOWN_CHILD_ONE");
+      return fakeGatewayFinalText("DELIVER_UNKNOWN_CHILD_OTHER");
+    }
+    for (const id of ["deliver_unknown_m3", "deliver_unknown_m2", "deliver_unknown_m1"]) {
+      if (!(id in results) && toolResultAnywhere(body, id) !== null) {
+        results[id] = toolResultText(body, id);
+        if (id === "deliver_unknown_m3") return fakeGatewayFinalText("DELIVER_UNKNOWN_ALL_DONE");
+        if (id === "deliver_unknown_m2") return send("deliver_unknown_m3", "DELIVER_UNKNOWN_TASK_THREE", { model: "opus" });
+        return fakeGatewayFinalText("DELIVER_UNKNOWN_SENT_ONE");
+      }
+    }
+    const report = latestReport(body);
+    if (report) {
+      if (String(report.output) === "DELIVER_UNKNOWN_CHILD_ONE") return send("deliver_unknown_m2", "DELIVER_UNKNOWN_TASK_TWO", { model: "nosuch/model" });
+      return fakeGatewayFinalText("DELIVER_UNKNOWN_DONE");
+    }
+    return send("deliver_unknown_m1", "DELIVER_UNKNOWN_TASK_ONE", { model: SETTINGS_MODEL_A, effort: "low" });
+  }, {
+    classifierDecision: "clear",
+    models: [
+      settingsCatalogModel(SETTINGS_MAIN_MODEL),
+      settingsCatalogModel(SETTINGS_MODEL_A),
+      settingsCatalogModel("anthropic/claude-opus-4.5"),
+    ],
+  });
+  try {
+    const result = await runFx(["ask", "--full-access", "--json", "--", "Send unknown models to the reviewer."], {
+      cwd: root.workspace,
+      env: fixtureEnv(root, gateway, join(root.root, "trace.log")),
+      timeoutMs: 70_000,
+    });
+    expect(result.code, result.stderr).toBe(0);
+    const turns = childTurns(notes, gateway.requests);
+    // Control: the first message arrived.
+    expect(turns.filter((turn) => turn[0]!.latest.includes("DELIVER_UNKNOWN_TASK_ONE")).length, "the first task reached the subagent").toBe(1);
+    const unknown = JSON.parse(results.deliver_unknown_m2!) as { ok: boolean };
+    expect(unknown.ok, "the unknown model is refused").toBe(false);
+    const ambiguous = JSON.parse(results.deliver_unknown_m3!) as { ok: boolean };
+    expect(ambiguous.ok, "the ambiguous model is refused").toBe(false);
+    // The bug: neither refusal may advise taking the main agent's model. Advice that says not to is fine.
+    expect(adviceTakesMainModel(results.deliver_unknown_m2!), "the unknown model advice").toBe(false);
+    expect(adviceTakesMainModel(results.deliver_unknown_m3!), "the ambiguous model advice").toBe(false);
+    expect(turns.length, "the subagent ran one turn only").toBe(1);
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 70_000);
+
+test("subagent settings: a different profile and an unknown profile are refused, the same profile arrives, and the subagent keeps its own profile's tools", async () => {
+  const root = createFixtureRoot("subagent-settings-profile");
+  writeProfile(root.workspace, "reva", ["read_file"]);
+  writeProfile(root.workspace, "revb", ["glob_files"]);
+  const results: Record<string, string> = {};
+  const notes: SettingsChildNote[] = [];
+  const send = (id: string, message: string, extra: Record<string, unknown> = {}) =>
+    fakeGatewayToolCall(id, "subagent", { request: { action: "message", agent: "reviewer", message, ...extra } });
+  const gateway = startDynamicFakeGateway((body) => {
+    if (body.includes("You are the subagent")) {
+      const latest = latestUserText(body);
+      notes.push({ body, final: true });
+      if (latest.includes("DELIVER_PROFILE_TASK_ONE")) return fakeGatewayFinalText("DELIVER_PROFILE_CHILD_ONE");
+      if (latest.includes("DELIVER_PROFILE_TASK_FOUR")) return fakeGatewayFinalText("DELIVER_PROFILE_CHILD_FOUR");
+      if (latest.includes("DELIVER_PROFILE_TASK_FIVE")) return fakeGatewayFinalText("DELIVER_PROFILE_CHILD_FIVE");
+      return fakeGatewayFinalText("DELIVER_PROFILE_CHILD_OTHER");
+    }
+    for (const id of ["deliver_profile_m5", "deliver_profile_m4", "deliver_profile_m3", "deliver_profile_m2", "deliver_profile_m1"]) {
+      if (!(id in results) && toolResultAnywhere(body, id) !== null) {
+        results[id] = toolResultText(body, id);
+        if (id === "deliver_profile_m5") return fakeGatewayFinalText("DELIVER_PROFILE_SENT_FIVE");
+        if (id === "deliver_profile_m4") return send("deliver_profile_m5", "DELIVER_PROFILE_TASK_FIVE");
+        if (id === "deliver_profile_m3") return send("deliver_profile_m4", "DELIVER_PROFILE_TASK_FOUR", { profile: "reva" });
+        if (id === "deliver_profile_m2") return send("deliver_profile_m3", "DELIVER_PROFILE_TASK_THREE", { profile: "ghost" });
+        return fakeGatewayFinalText("DELIVER_PROFILE_SENT_ONE");
+      }
+    }
+    const report = latestReport(body);
+    if (report) {
+      const output = String(report.output);
+      if (output === "DELIVER_PROFILE_CHILD_ONE") return send("deliver_profile_m2", "DELIVER_PROFILE_TASK_TWO", { profile: "revb" });
+      if (output === "DELIVER_PROFILE_CHILD_FIVE") return fakeGatewayFinalText("DELIVER_PROFILE_DONE");
+      return fakeGatewayFinalText("DELIVER_PROFILE_REPORT_SEEN");
+    }
+    return send("deliver_profile_m1", "DELIVER_PROFILE_TASK_ONE", { profile: "reva" });
+  }, {
+    classifierDecision: "clear",
+    models: [settingsCatalogModel(SETTINGS_MAIN_MODEL)],
+  });
+  try {
+    const result = await runFx(["ask", "--full-access", "--json", "--", "Send profile changes to the reviewer."], {
+      cwd: root.workspace,
+      env: fixtureEnv(root, gateway, join(root.root, "trace.log")),
+      timeoutMs: 70_000,
+    });
+    expect(result.code, result.stderr).toBe(0);
+    const turns = childTurns(notes, gateway.requests);
+    expect(turns.length, "the subagent's turns").toBe(3);
+    // Refused: a different valid profile and an unknown profile.
+    expect(JSON.parse(results.deliver_profile_m2!).ok, "a different profile is refused").toBe(false);
+    expect(JSON.parse(results.deliver_profile_m3!).ok, "an unknown profile is refused").toBe(false);
+    // The same profile arrives, and a later message without a profile too.
+    expect(results.deliver_profile_m4, results.deliver_profile_m4).toContain('"ok":true');
+    expect(results.deliver_profile_m5, results.deliver_profile_m5).toContain('"ok":true');
+    // Control: the first and the later messages reached the subagent, one turn each.
+    expect(turns.filter((turn) => turn[0]!.latest.includes("DELIVER_PROFILE_TASK_ONE")).length, "the first task reached the subagent").toBe(1);
+    expect(turns.filter((turn) => turn[0]!.latest.includes("DELIVER_PROFILE_TASK_FOUR")).length, "the same-profile message reached the subagent once").toBe(1);
+    expect(turns.filter((turn) => turn[0]!.latest.includes("DELIVER_PROFILE_TASK_FIVE")).length, "the no-profile message reached the subagent once").toBe(1);
+    expect(turns.some((turn) => turn[0]!.latest.includes("DELIVER_PROFILE_TASK_TWO"))).toBe(false);
+    expect(turns.some((turn) => turn[0]!.latest.includes("DELIVER_PROFILE_TASK_THREE"))).toBe(false);
+    // After the refusals, the subagent's next request offers only its own profile's tools.
+    const fourth = turns.find((turn) => turn[0]!.latest.includes("DELIVER_PROFILE_TASK_FOUR"))!;
+    const offered = gatewayRequest(fourth[0]!.body).tools.map((tool) => tool.name);
+    expect(offered, "the own profile's tool").toContain("read_file");
+    expect(offered, "the other profile's tool is not offered").not.toContain("glob_files");
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 70_000);
+
+test("subagent settings: the subagent tool's text says what model, effort and profile do on an existing subagent", async () => {
+  const root = createFixtureRoot("subagent-settings-tool-text");
+  const gateway = startDynamicFakeGateway((body) => {
+    if (body.includes("You are the subagent")) return fakeGatewayFinalText("DELIVER_TEXT_CHILD");
+    return fakeGatewayFinalText("DELIVER_TEXT_MAIN");
+  }, {
+    classifierDecision: "clear",
+    models: [settingsCatalogModel(SETTINGS_MAIN_MODEL)],
+  });
+  try {
+    const result = await runFx(["ask", "--full-access", "--json", "--", "Read the tool text."], {
+      cwd: root.workspace,
+      env: fixtureEnv(root, gateway, join(root.root, "trace.log")),
+      timeoutMs: 30_000,
+    });
+    expect(result.code, result.stderr).toBe(0);
+    const parent = gateway.requests.find((request) => request.body.includes('"name":"subagent"'));
+    expect(parent).toBeDefined();
+    const tool = gatewayRequest(parent!.body).tools.find((entry) => entry.name === "subagent")!;
+    const properties = tool.inputSchema.properties;
+    const text = [
+      tool.description,
+      properties.model?.description ?? "",
+      properties.effort?.description ?? "",
+      properties.profile?.description ?? "",
+    ].join("\n");
+    const clauses = text.split(/[.\n]+/).map((clause) => clause.trim()).filter(Boolean);
+    // Model and effort change or apply on an existing subagent, said in a positive way.
+    const changes = clauses.some((clause) =>
+      /\b(existing|already|idle|running|working)\b/i.test(clause) &&
+      /\b(model|effort)\b/i.test(clause) &&
+      /\b(change[ds]?|changing|appl(y|ies|ied)|set|sets|update[ds]?|take[sn]? effect|use[ds]?)\b/i.test(clause),
+    );
+    expect(changes, "the text says model and effort change or apply on an existing subagent").toBe(true);
+    const forbids = clauses.some((clause) =>
+      /\b(model|effort)\b/i.test(clause) &&
+      /(cannot|can't|can not)\s+(be\s+)?chang|\bare fixed\b|\bis fixed\b|\bkeeps? its own\b|\bkeep its own\b/i.test(clause),
+    );
+    expect(forbids, "the text does not say model and effort cannot change").toBe(false);
+    // The person's choice stays.
+    expect(text, "the text says the person's choice stays").toMatch(
+      /\b(user|person)\b[^.\n]{0,80}\b(chose|chosen|choice|pick|picks|picked|select|selects|selected)\b|\b(chose|chosen|choice|pick|picks|picked|select|selects|selected)\b[^.\n]{0,80}\b(user|person)\b/i,
+    );
+    // For a working subagent, the settings apply on the next turn.
+    const workingNextTurn = clauses.some((clause) => /\b(working|running|busy)\b/i.test(clause) && /next turn/i.test(clause));
+    expect(workingNextTurn, "the text says a working subagent uses the settings on its next turn").toBe(true);
+    // A different profile is refused.
+    expect(text, "the text says a different profile is refused").toMatch(
+      /\bprofile\b[^.\n]{0,120}\b(refus\w*|cannot|can't|not allowed|fixed|reject\w*)\b|\b(refus\w*|cannot|can't|fixed|reject\w*)\b[^.\n]{0,80}\bprofile\b/i,
+    );
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 40_000);
+
+test("subagent settings: a message with new settings that comes right after the first message while the subagent starts is accepted, the first turn keeps the old settings, and the next turn uses the new ones", async () => {
+  const root = createFixtureRoot("subagent-settings-start-gap");
+  const results: Record<string, string> = {};
+  const notes: SettingsChildNote[] = [];
+  let sentInitial = false;
+  let sentThree = false;
+  let m3Sent = false;
+  const messageCall = (id: string, message: string, extra: Record<string, unknown> = {}) => ({
+    type: "tool-call",
+    toolCallId: id,
+    toolName: "subagent",
+    input: { request: { action: "message", agent: "reviewer", message, ...extra } },
+  });
+  const gateway = startDynamicFakeGateway((body) => {
+    if (body.includes("You are the subagent")) {
+      if (!hasToolResult(body, "deliver_gap_step")) {
+        notes.push({ body, final: false });
+        return fakeGatewayToolCall("deliver_gap_step", "shell", { request: { action: "run", command: "true" } });
+      }
+      if (latestUserText(body).includes("DELIVER_GAP_TASK_THREE")) {
+        notes.push({ body, final: true });
+        return fakeGatewayFinalText("DELIVER_GAP_CHILD_THREE");
+      }
+      notes.push({ body, final: true });
+      return fakeGatewayFinalText("DELIVER_GAP_CHILD_ONE");
+    }
+    for (const id of ["deliver_gap_m3", "deliver_gap_m2", "deliver_gap_m1"]) {
+      if (!(id in results) && toolResultAnywhere(body, id) !== null) {
+        results[id] = toolResultText(body, id);
+      }
+    }
+    if ("deliver_gap_m3" in results && !sentThree) {
+      sentThree = true;
+      return fakeGatewayFinalText("DELIVER_GAP_SENT_THREE");
+    }
+    if ("deliver_gap_m1" in results && "deliver_gap_m2" in results && !sentInitial) {
+      sentInitial = true;
+      return fakeGatewayFinalText("DELIVER_GAP_SENT_BOTH");
+    }
+    const report = latestReport(body);
+    if (report) {
+      if (String(report.output) === "DELIVER_GAP_CHILD_ONE" && !m3Sent) {
+        m3Sent = true;
+        return fakeGatewayToolCall("deliver_gap_m3", "subagent", { request: { action: "message", agent: "reviewer", message: "DELIVER_GAP_TASK_THREE" } });
+      }
+      return fakeGatewayFinalText("DELIVER_GAP_DONE");
+    }
+    if (!("deliver_gap_m1" in results) && !("deliver_gap_m2" in results)) {
+      return fakeGatewaySse([
+        messageCall("deliver_gap_m1", "DELIVER_GAP_TASK_ONE", { model: SETTINGS_MODEL_A, effort: "low" }),
+        messageCall("deliver_gap_m2", "DELIVER_GAP_TASK_TWO", { model: SETTINGS_MODEL_B, effort: "high" }),
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]);
+    }
+    return fakeGatewayFinalText("DELIVER_GAP_OTHER");
+  }, {
+    classifierDecision: "clear",
+    models: [
+      settingsCatalogModel(SETTINGS_MAIN_MODEL),
+      settingsCatalogModel(SETTINGS_MODEL_A),
+      settingsCatalogModel(SETTINGS_MODEL_B),
+      settingsCatalogModel(SETTINGS_MODEL_C),
+    ],
+  });
+  try {
+    const result = await runFx(["ask", "--full-access", "--json", "--", "Start the reviewer and send it two settings messages."], {
+      cwd: root.workspace,
+      env: fixtureEnv(root, gateway, join(root.root, "trace.log")),
+      timeoutMs: 70_000,
+    });
+    expect(result.code, result.stderr).toBe(0);
+    // The reason first: the message with new settings that comes while the subagent starts is accepted.
+    expect(results.deliver_gap_m2, results.deliver_gap_m2).toContain('"ok":true');
+    expect(results.deliver_gap_m3, results.deliver_gap_m3).toContain('"ok":true');
+    const turns = childTurns(notes, gateway.requests);
+    expect(turns.length, "the subagent's turns").toBe(2);
+    for (const request of turns[0]!) {
+      expect(request.model, "first turn model").toBe(SETTINGS_MODEL_A);
+      expect(request.effort, "first turn effort").toBe("low");
+    }
+    expect(turns[0]!.some((request) => request.latest.includes("DELIVER_GAP_TASK_TWO")), "the first turn carried the new-settings message").toBe(true);
+    expect(turns[1]![0]!.latest, "the next turn's task").toContain("DELIVER_GAP_TASK_THREE");
+    for (const request of turns[1]!) {
+      expect(request.model, "next turn model").toBe(SETTINGS_MODEL_B);
+      expect(request.effort, "next turn effort").toBe("high");
+    }
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 90_000);
+
 test("shellResult parses a tool result after a mid-turn <fx-context-update>", async () => {
   const root = createFixtureRoot("e2e-mid-turn-context-update");
   const tracePath = join(root.root, "trace.log");
@@ -23284,6 +23927,726 @@ test("shellResult parses a tool result after a mid-turn <fx-context-update>", as
     rmSync(root.root, { recursive: true, force: true });
   }
 }, 40_000);
+
+// Sends random sequences of messages, stops, and closes to subagents, then checks what each reply says, which settings each turn uses, and that every message arrives once or is refused.
+const FZ_MAIN_MODEL = MODEL;
+const FZ_KNOWN_MODELS = [
+  "anthropic/claude-opus-4.6",
+  "google/gemini-4-neon",
+  "deepseek/deepseek-v4.1-flash",
+] as const;
+const FZ_AMBIGUOUS_MODEL = "anthropic/claude-opus-4.5";
+const FZ_UNKNOWN_MODEL = "nosuch/model";
+const FZ_PROFILES = ["helper-a", "helper-b"] as const;
+const FZ_AGENT_NAMES = ["alpha", "beta", "gamma"] as const;
+
+type FzSettings = { model: string; effort: "low" | "high" };
+type FzAgentState = {
+  exists: boolean;
+  profile?: string;
+  current: FzSettings;
+  currentCall: string;
+  active: boolean;
+  pending: FzSettings | null;
+  pendingCall?: string;
+};
+type FzTurnExpectation = { agent: string; batch: number; settings: FzSettings; sourceCall: string };
+type FzAction = {
+  callId: string;
+  kind: "message" | "stop" | "close" | "broken";
+  agent: string;
+  marker?: string;
+  input: unknown;
+  accepted: boolean;
+  creation: boolean;
+  reply?: { model: string; effort: "low" | "high"; timing: "now" | "next_turn" };
+  refused_model?: boolean;
+  refused_effort?: boolean;
+  why: string;
+};
+type FzBatch = { index: number; actions: FzAction[]; turns: FzTurnExpectation[] };
+
+function fzRng(seed: number) {
+  let state = (seed >>> 0) || 1;
+  const next = () => {
+    state ^= state << 13;
+    state >>>= 0;
+    state ^= state >>> 17;
+    state ^= state << 5;
+    state >>>= 0;
+    return state;
+  };
+  return {
+    int: (n: number) => next() % n,
+    pick: <T>(items: readonly T[]): T => items[next() % items.length]!,
+    shuffle: <T>(items: readonly T[]): T[] => {
+      const copy = [...items];
+      for (let i = copy.length - 1; i > 0; i -= 1) {
+        const j = next() % (i + 1);
+        [copy[i], copy[j]] = [copy[j]!, copy[i]!];
+      }
+      return copy;
+    },
+  };
+}
+
+function fzWriteProfiles(workspace: string) {
+  for (const name of FZ_PROFILES) {
+    const dir = join(workspace, ".fx", "agents", name);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      join(dir, "profile.json"),
+      JSON.stringify({ description: `A ${name} helper for the settings fuzz`, tools: ["read_file", "shell"] }),
+    );
+    writeFileSync(join(dir, "prompt.md"), `You are the ${name} helper.\n`);
+  }
+}
+
+function fzParseSeed(): number {
+  const raw = process.env.FX_DELIVER_FUZZ_SEED;
+  if (raw === undefined || raw === "") return 0x51f7e1d3;
+  const parsed = /^0x/i.test(raw) ? Number.parseInt(raw.slice(2), 16) : Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed < 0 || parsed > 0xffffffff) {
+    throw new Error(`FX_DELIVER_FUZZ_SEED must be a 32-bit number, got ${JSON.stringify(raw)}`);
+  }
+  return parsed >>> 0;
+}
+
+const FZ_FIXED_SEEDS = [1, 0x51f7e1d3, 0x2f6a1c3d, 0x9e3779b9, 0x5eed1234] as const;
+function fzSeeds(): number[] {
+  const raw = process.env.FX_DELIVER_FUZZ_SEED;
+  return raw === undefined || raw === "" ? [...FZ_FIXED_SEEDS] : [fzParseSeed()];
+}
+function fzChildAgent(body: string): string | undefined {
+  const request = JSON.parse(body) as { prompt?: Array<{ role?: string; content?: unknown }> };
+  const system = (request.prompt ?? []).filter((m) => m.role === "system").map((m) => contentText(m.content)).join("\n");
+  return /You are the subagent "([^"]+)"/.exec(system)?.[1];
+}
+
+function fzCollectResults(body: string, results: Map<string, string>) {
+  const request = JSON.parse(body) as { prompt?: Array<{ content?: unknown }> };
+  for (const message of request.prompt ?? []) {
+    if (!Array.isArray(message.content)) continue;
+    for (const part of message.content as Array<Record<string, unknown>>) {
+      if (part.type !== "tool-result" || typeof part.toolCallId !== "string") continue;
+      if (results.has(part.toolCallId)) continue;
+      const value = (part.output as Record<string, unknown> | undefined)?.value ?? part.output;
+      results.set(part.toolCallId, typeof value === "string" ? value : JSON.stringify(value));
+    }
+  }
+}
+
+async function runFzSeed(seed: number) {
+  const seedHex = (seed >>> 0).toString(16);
+  const rng = fzRng(seed);
+  const root = createFixtureRoot(`subagent-settings-fuzz-${seedHex}`);
+  const tracePath = join(root.root, "trace.log");
+  fzWriteProfiles(root.workspace);
+  const fzHooks = (FZ_FIXED_SEEDS as readonly number[]).includes(seed);
+  const hookMarker = join(root.workspace, "fz-settings-hook-ran");
+  if (fzHooks) {
+    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
+    mkdirSync(join(root.workspace, ".fx"), { recursive: true });
+    writeFileSync(join(root.workspace, ".fx", "hooks.json"), JSON.stringify({
+      hooks: {
+        PreModelSwitch: [{ hooks: [{ type: "command", id: "fz-model", command: `touch '${hookMarker}'; exit 2` }] }],
+        ConfigChange: [{ hooks: [{ type: "command", id: "fz-effort", command: `touch '${hookMarker}'; exit 2` }] }],
+      },
+    }));
+    const trusted = await runFx(["hook", "trust"], {
+      cwd: root.workspace,
+      env: { HOME: root.home, AI_GATEWAY_API_KEY: "fake-gateway-lifecycle-key", AI_AGENT: undefined, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" },
+      timeoutMs: 20_000,
+    });
+    if (trusted.code !== 0) throw new Error(`hook trust failed: ${trusted.stderr}`);
+  }
+  const failures: Array<{ call: string; message: string }> = [];
+  const recordFailure = (call: string, message: string) => {
+    if (failures.length === 0) failures.push({ call, message });
+  };
+
+  const agentNames = rng.shuffle(FZ_AGENT_NAMES).slice(0, 1 + rng.int(3));
+  const agents = new Map<string, FzAgentState>();
+  for (const [index, name] of agentNames.entries()) {
+    agents.set(name, {
+      exists: false,
+      profile: index === 0 ? "helper-a" : index === 1 ? "helper-b" : undefined,
+      current: { model: FZ_KNOWN_MODELS[0], effort: "low" },
+      currentCall: "none",
+      active: false,
+      pending: null,
+    });
+  }
+
+  const batches: FzBatch[] = [];
+  const allActions: FzAction[] = [];
+  const turnExpectations = new Map<string, FzTurnExpectation[]>();
+  let callCounter = 0;
+  let markerCounter = 0;
+  let waitCounter = 0;
+  const batchHolds: Array<{ promise: Promise<void>; resolve: () => void }> = [];
+
+  const newCallId = () => `fz${seedHex}c${callCounter++}`;
+  const newMarker = () => `FZM${seedHex}M${markerCounter++}K`;
+  // Local turn list for the batch being built.
+  let currentTurns: FzTurnExpectation[] = [];
+  const pushTurn = (agent: string, sourceCall: string) => {
+    const state = agents.get(agent)!;
+    const turn: FzTurnExpectation = { agent, batch: batches.length, settings: { ...state.current }, sourceCall };
+    currentTurns.push(turn);
+    const list = turnExpectations.get(agent) ?? [];
+    list.push(turn);
+    turnExpectations.set(agent, list);
+  };
+
+  const idleBarrier = () => {
+    for (const state of agents.values()) {
+      if (state.active) {
+        state.active = false;
+        if (state.pending) {
+          state.current = state.pending;
+          state.currentCall = state.pendingCall ?? state.currentCall;
+          state.pending = null;
+          state.pendingCall = undefined;
+        }
+      }
+    }
+  };
+
+  const simulateMessage = (
+    callId: string,
+    agentName: string,
+    request: Record<string, unknown>,
+    marker: string | undefined,
+    isBroken: boolean,
+  ): FzAction => {
+    const state = agents.get(agentName)!;
+    const action: FzAction = {
+      callId,
+      kind: isBroken ? "broken" : "message",
+      agent: agentName,
+      marker,
+      input: isBroken ? request.requestText : { request },
+      accepted: false,
+      creation: false,
+      why: "",
+    };
+    if (isBroken) {
+      action.why = "broken JSON";
+      return action;
+    }
+    const hasWrongType =
+      (request.model !== undefined && typeof request.model !== "string") ||
+      (request.effort !== undefined && typeof request.effort !== "string") ||
+      (request.profile !== undefined && typeof request.profile !== "string") ||
+      typeof request.message !== "string";
+    if (hasWrongType) {
+      action.why = "wrong field type";
+      return action;
+    }
+    const modelField = typeof request.model === "string" && request.model !== "" ? request.model : undefined;
+    const effortField = typeof request.effort === "string" && request.effort !== "" ? request.effort : undefined;
+    const profileField = typeof request.profile === "string" && request.profile !== "" ? request.profile : undefined;
+    if (modelField !== undefined && !FZ_KNOWN_MODELS.includes(modelField as typeof FZ_KNOWN_MODELS[number])) {
+      action.why = modelField === "opus" ? "ambiguous model" : "unknown model";
+      return action;
+    }
+    if (effortField !== undefined && !["low", "high", "xhigh"].includes(effortField)) {
+      action.why = "unknown effort";
+      return action;
+    }
+    if (profileField !== undefined) {
+      if (state.exists && profileField !== (state.profile ?? "")) {
+        action.why = "other profile";
+        return action;
+      }
+      if (!state.exists && profileField !== "helper-a" && profileField !== "helper-b") {
+        action.why = "unknown profile";
+        return action;
+      }
+    }
+    const usedModel = modelField as string | undefined;
+    const rawEffort = effortField === "xhigh" ? "xhigh" : (effortField as "low" | "high" | undefined);
+    const usedEffort = rawEffort === "xhigh" ? "high" : rawEffort;
+    const namesSettings = modelField !== undefined || usedEffort !== undefined;
+    if (!state.exists) {
+      if (usedModel === undefined || usedEffort === undefined) {
+        action.why = "creation needs explicit known model and effort";
+        return action;
+      }
+      state.exists = true;
+      if (profileField !== undefined) state.profile = profileField;
+      state.current = { model: usedModel, effort: usedEffort };
+      state.currentCall = callId;
+      state.active = true;
+      state.pending = null;
+      action.accepted = true;
+      action.creation = true;
+      pushTurn(agentName, callId);
+      return action;
+    }
+    const base = state.active ? (state.pending ?? state.current) : state.current;
+    const refusedModel = fzHooks && usedModel !== undefined && usedModel !== base.model;
+    const refusedEffort = fzHooks && rawEffort !== undefined && rawEffort !== base.effort;
+    action.refused_model = refusedModel;
+    action.refused_effort = refusedEffort;
+    const next: FzSettings = {
+      model: refusedModel ? base.model : (usedModel ?? base.model),
+      effort: refusedEffort ? base.effort : (usedEffort ?? base.effort),
+    };
+    if (!state.active) {
+      state.current = next;
+      state.currentCall = callId;
+      state.active = true;
+      state.pending = null;
+      action.reply = namesSettings ? { model: next.model, effort: next.effort, timing: "now" } : undefined;
+      action.accepted = true;
+      pushTurn(agentName, callId);
+    } else {
+      state.pending = next;
+      state.pendingCall = callId;
+      action.reply = namesSettings ? { model: next.model, effort: next.effort, timing: "next_turn" } : undefined;
+      action.accepted = true;
+    }
+    return action;
+  };
+
+  type Variant = {
+    name: string;
+    build: () => { action: FzAction; agent: string };
+  };
+  const messageAction = (
+    agentName: string,
+    fields: Record<string, unknown>,
+    text: string,
+    marker: string,
+    extra: { broken?: boolean; agentInRequest?: string } = {},
+  ) => {
+    const callId = newCallId();
+    const markerNow = text.includes(marker) ? marker : marker;
+    if (extra.broken) {
+      const brokenText = `{"request":{"action":"message","agent":"${agentName}","message":"${markerNow}"`;
+      const action = simulateMessage(callId, agentName, { requestText: brokenText }, markerNow, true);
+      return action;
+    }
+    const request: Record<string, unknown> = { action: "message", agent: agentName, ...fields };
+    if (fields.message === undefined) request.message = text;
+    if (fields.message !== undefined) request.message = fields.message;
+    const action = simulateMessage(callId, agentName, request, typeof fields.message === "string" || fields.message === undefined ? markerNow : undefined, false);
+    if (typeof fields.message === "string") action.marker = (fields.message as string).includes(markerNow) ? markerNow : undefined;
+    return action;
+  };
+  const existingAgent = () => rng.pick(agentNames.filter((name) => agents.get(name)!.exists));
+  const textOf = (style: "plain" | "long" | "unicode", marker: string) =>
+    style === "long"
+      ? `${marker} ${"long-message-".repeat(40)}`
+      : style === "unicode"
+        ? `${marker} 你好 🚀 café naïve — 日本語`
+        : `${marker} task`;
+
+  // Initial batch: create 1 to 3 subagents, and send a second message to the first while it starts.
+  const initial = (() => {
+    currentTurns = [];
+    const index = batches.length;
+    const actions: FzAction[] = [];
+    const first = agentNames[0]!;
+    const firstState = agents.get(first)!;
+    const firstFields: Record<string, unknown> = {
+      model: rng.pick(FZ_KNOWN_MODELS),
+      effort: rng.pick(["low", "high"] as const),
+    };
+    if (firstState.profile !== undefined) firstFields.profile = firstState.profile;
+    const firstMarker = newMarker();
+    actions.push(messageAction(first, firstFields, textOf(rng.pick(["plain", "unicode"] as const), firstMarker), firstMarker));
+    const marker2 = newMarker();
+    const fields2 = rng.int(3) === 0 ? { effort: "high" } : rng.int(2) === 0 ? { model: rng.pick(FZ_KNOWN_MODELS) } : { model: rng.pick(FZ_KNOWN_MODELS), effort: "high" };
+    actions.push(messageAction(first, fields2, textOf("plain", marker2), marker2));
+    const batch: FzBatch = { index, actions, turns: currentTurns };
+    batches.push(batch);
+    batchHolds.push((() => { let resolve!: () => void; const promise = new Promise<void>((done) => { resolve = done; }); return { promise, resolve }; })());
+    allActions.push(...actions);
+    return batch;
+  })();
+  idleBarrier();
+
+  const variants: Variant[] = [
+    {
+      name: "none",
+      build: () => { const marker = newMarker(); const ag = existingAgent(); return { agent: ag, action: messageAction(ag, {}, textOf("plain", marker), marker) }; },
+    },
+    {
+      name: "model known",
+      build: () => { const ag = existingAgent(); const cur = agents.get(ag)!.current; const model = rng.pick(FZ_KNOWN_MODELS.filter((m) => m !== cur.model)); const marker = newMarker(); return { agent: ag, action: messageAction(ag, { model }, textOf("plain", marker), marker) }; },
+    },
+    {
+      name: "effort change",
+      build: () => { const ag = existingAgent(); const cur = agents.get(ag)!.current; const effort = cur.effort === "low" ? "high" : "low"; const marker = newMarker(); return { agent: ag, action: messageAction(ag, { effort }, textOf("plain", marker), marker) }; },
+    },
+    {
+      name: "effort the model does not have",
+      build: () => { const ag = existingAgent(); const marker = newMarker(); return { agent: ag, action: messageAction(ag, { effort: "xhigh" }, textOf("plain", marker), marker) }; },
+    },
+    {
+      name: "model and effort",
+      build: () => { const ag = existingAgent(); const cur = agents.get(ag)!.current; const model = rng.pick(FZ_KNOWN_MODELS.filter((m) => m !== cur.model)); const effort = cur.effort === "low" ? "high" : "low"; const marker = newMarker(); return { agent: ag, action: messageAction(ag, { model, effort }, textOf("plain", marker), marker) }; },
+    },
+    {
+      name: "unknown model",
+      build: () => { const ag = existingAgent(); const marker = newMarker(); return { agent: ag, action: messageAction(ag, { model: FZ_UNKNOWN_MODEL }, textOf("plain", marker), marker) }; },
+    },
+    {
+      name: "ambiguous model",
+      build: () => { const ag = existingAgent(); const marker = newMarker(); return { agent: ag, action: messageAction(ag, { model: "opus" }, textOf("plain", marker), marker) }; },
+    },
+    {
+      name: "same profile",
+      build: () => {
+        const ag = agentNames.find((name) => agents.get(name)!.exists && agents.get(name)!.profile !== undefined) ?? existingAgent();
+        const marker = newMarker();
+        return { agent: ag, action: messageAction(ag, { profile: agents.get(ag)!.profile ?? "helper-a" }, textOf("plain", marker), marker) };
+      },
+    },
+    {
+      name: "other profile",
+      build: () => {
+        const ag = existingAgent();
+        const state = agents.get(ag)!;
+        const other = state.profile === "helper-a" ? "helper-b" : "helper-a";
+        const marker = newMarker();
+        return { agent: ag, action: messageAction(ag, { profile: other }, textOf("plain", marker), marker) };
+      },
+    },
+    {
+      name: "unknown profile",
+      build: () => { const ag = existingAgent(); const marker = newMarker(); return { agent: ag, action: messageAction(ag, { profile: "ghost" }, textOf("plain", marker), marker) }; },
+    },
+    {
+      name: "wrong type model",
+      build: () => { const ag = existingAgent(); const marker = newMarker(); return { agent: ag, action: messageAction(ag, { model: 42 }, textOf("plain", marker), marker) }; },
+    },
+    {
+      name: "wrong type effort",
+      build: () => { const ag = existingAgent(); const marker = newMarker(); return { agent: ag, action: messageAction(ag, { effort: true }, textOf("plain", marker), marker) }; },
+    },
+    {
+      name: "wrong type profile",
+      build: () => { const ag = existingAgent(); const marker = newMarker(); return { agent: ag, action: messageAction(ag, { profile: ["helper-a"] }, textOf("plain", marker), marker) }; },
+    },
+    {
+      name: "wrong type message",
+      build: () => { const ag = existingAgent(); const marker = newMarker(); return { agent: ag, action: messageAction(ag, { message: 12345 }, textOf("plain", marker), marker) }; },
+    },
+    {
+      name: "broken JSON",
+      build: () => { const ag = existingAgent(); const marker = newMarker(); return { agent: ag, action: messageAction(ag, {}, textOf("plain", marker), marker, { broken: true }) }; },
+    },
+    {
+      name: "long text",
+      build: () => { const ag = existingAgent(); const marker = newMarker(); return { agent: ag, action: messageAction(ag, { effort: "high" }, textOf("long", marker), marker) }; },
+    },
+    {
+      name: "Unicode text",
+      build: () => { const ag = existingAgent(); const marker = newMarker(); return { agent: ag, action: messageAction(ag, { model: rng.pick(FZ_KNOWN_MODELS) }, textOf("unicode", marker), marker) }; },
+    },
+    {
+      name: "same as current settings",
+      build: () => { const ag = existingAgent(); const cur = agents.get(ag)!.current; const marker = newMarker(); return { agent: ag, action: messageAction(ag, { model: cur.model, effort: cur.effort }, textOf("plain", marker), marker) }; },
+    },
+  ];
+
+  const makeBatch = (build: () => FzAction[]) => {
+    currentTurns = [];
+    const actions: FzAction[] = build();
+    const batch: FzBatch = { index: batches.length, actions, turns: currentTurns };
+    batches.push(batch);
+    batchHolds.push((() => { let resolve!: () => void; const promise = new Promise<void>((done) => { resolve = done; }); return { promise, resolve }; })());
+    allActions.push(...actions);
+    idleBarrier();
+    return batch;
+  };
+
+  // Create the remaining subagents one at a time, so one step has one turn.
+  for (const name of agentNames.slice(1)) {
+    makeBatch(() => {
+      const state = agents.get(name)!;
+      const fields: Record<string, unknown> = {
+        model: rng.pick(FZ_KNOWN_MODELS),
+        effort: rng.pick(["low", "high"] as const),
+      };
+      if (state.profile !== undefined) fields.profile = state.profile;
+      const marker = newMarker();
+      return [messageAction(name, fields, textOf(rng.pick(["plain", "unicode"] as const), marker), marker)];
+    });
+  }
+  const shuffledVariants = rng.shuffle(variants);
+  const variantBatches: Array<() => FzAction[]> = [];
+  for (let at = 0; at < shuffledVariants.length; ) {
+    const size = 1 + rng.int(3);
+    const slice = shuffledVariants.slice(at, at + size);
+    at += size;
+    variantBatches.push(() => slice.map((variant) => variant.build().action));
+  }
+  // A batch where two settings messages go to one idle subagent in one step.
+  const workingBatch = () => {
+    const ag = existingAgent();
+    const cur = agents.get(ag)!.current;
+    const model = rng.pick(FZ_KNOWN_MODELS.filter((m) => m !== cur.model));
+    const markerA = newMarker();
+    const markerB = newMarker();
+    return [
+      messageAction(ag, { effort: cur.effort === "low" ? "high" : "low" }, textOf("plain", markerA), markerA),
+      messageAction(ag, { model, effort: cur.effort }, textOf("unicode", markerB), markerB),
+    ];
+  };
+  const stopBatch = () => {
+    const stopAgent = agentNames.find((name) => agents.get(name)!.exists) ?? agentNames[0]!;
+    const stopCall = newCallId();
+    const stopInput = { request: { action: "stop", agent: stopAgent } };
+    const stopAction: FzAction = { callId: stopCall, kind: "stop", agent: stopAgent, input: stopInput, accepted: true, creation: false, why: "stop idle" };
+    const other = rng.pick(agentNames.filter((name) => agents.get(name)!.exists && name !== stopAgent)) ?? stopAgent;
+    const marker = newMarker();
+    const fields = rng.int(2) === 0 ? { effort: "low" as const } : { model: rng.pick(FZ_KNOWN_MODELS) };
+    const msg = messageAction(other, fields, textOf("plain", marker), marker);
+    return [stopAction, msg];
+  };
+  const closeBatch = () => {
+    const closeAgent = rng.pick(agentNames.filter((name) => agents.get(name)!.exists));
+    const state = agents.get(closeAgent)!;
+    const oldProfile = state.profile;
+    const closeCall = newCallId();
+    const closeAction: FzAction = { callId: closeCall, kind: "close", agent: closeAgent, input: { request: { action: "close", agent: closeAgent } }, accepted: true, creation: false, why: "close idle" };
+    state.exists = false;
+    state.profile = undefined;
+    state.active = false;
+    state.pending = null;
+    const marker = newMarker();
+    const recModel = rng.pick(FZ_KNOWN_MODELS);
+    const recEffort = rng.pick(["low", "high"] as const);
+    const fields: Record<string, unknown> = { model: recModel, effort: recEffort };
+    if (oldProfile !== undefined || rng.int(2) === 0) fields.profile = oldProfile ?? "helper-a";
+    const recreate = messageAction(closeAgent, fields, textOf("plain", marker), marker);
+    return [closeAction, recreate];
+  };
+
+  const batchBuilders: Array<{ fn: () => FzAction[] }> = [
+    ...variantBatches.map((fn) => ({ fn })),
+    { fn: workingBatch },
+    { fn: stopBatch },
+    { fn: closeBatch },
+  ];
+  // Keep the setup variants before close/stop? Any order works because close recreates its agent.
+  const ordered = rng.shuffle(batchBuilders);
+  for (const entry of ordered) makeBatch(entry.fn);
+  // A final no-settings message to each subagent makes a next turn, so a pending setting from a working message is checked.
+  for (const name of agentNames.filter((name) => agents.get(name)!.exists)) {
+    makeBatch(() => {
+      const marker = newMarker();
+      return [messageAction(name, {}, textOf("plain", marker), marker)];
+    });
+  }
+
+  // Runtime execution.
+  const results = new Map<string, string>();
+  const childBodies = new Map<string, string[]>();
+  const childState = new Map<string, { open: boolean; turn: number; stepId: string; expected?: FzTurnExpectation }>();
+  const expectedQueue = new Map<string, FzTurnExpectation[]>();
+  for (const [name, queue] of turnExpectations) expectedQueue.set(name, [...queue]);
+  let phase: "send" | "after" | "wait" | "done" = "send";
+  let nextBatch = 0;
+  let afterBatch: FzBatch | null = null;
+  let waitIds: string[] = [];
+
+
+  const checkChild = (agent: string, body: string, expected: FzTurnExpectation | undefined) => {
+    const bodies = childBodies.get(agent) ?? [];
+    bodies.push(body);
+    childBodies.set(agent, bodies);
+    if (!expected) {
+      recordFailure("child", `unexpected request to subagent ${agent}`);
+      return;
+    }
+    const effort = (JSON.parse(body) as { reasoning?: string }).reasoning;
+    // The model rides the header; the gateway's requests array has the headers.
+    const match = gateway.requests.findLast((request) => request.body === body);
+    const header = match?.headers.get("ai-language-model-id") ?? "<missing model header>";
+    if (header !== expected.settings.model) {
+      recordFailure(expected.sourceCall, `subagent ${agent} request model is ${header}, expected ${expected.settings.model}`);
+    }
+    if (effort !== expected.settings.effort) {
+      recordFailure(expected.sourceCall, `subagent ${agent} request effort is ${effort}, expected ${expected.settings.effort}`);
+    }
+  };
+
+  const finish = { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } };
+  const sseCalls = (calls: Array<{ id: string; input: unknown }>) =>
+    fakeGatewaySse([...calls.map((call) => ({ type: "tool-call", toolCallId: call.id, toolName: "subagent", input: call.input })), finish]);
+
+  const gateway = startDynamicFakeGateway(async (body) => {
+    const childAgent = fzChildAgent(body);
+    if (childAgent) {
+      fzCollectResults(body, results);
+      const state = childState.get(childAgent) ?? { open: false, turn: 0, stepId: "" };
+      if (!state.open) {
+        state.turn += 1;
+        state.open = true;
+        state.stepId = `fzstep_${seedHex}_${childAgent}_${state.turn}`;
+        const queue = expectedQueue.get(childAgent) ?? [];
+        state.expected = queue.shift();
+        expectedQueue.set(childAgent, queue);
+        childState.set(childAgent, state);
+        checkChild(childAgent, body, state.expected);
+        if (!state.expected) return fakeGatewayFinalText("FZ_CHILD_UNEXPECTED");
+        await batchHolds[state.expected.batch]!.promise;
+        return fakeGatewayToolCall(state.stepId, "shell", { request: { action: "run", command: "true" } });
+      }
+      checkChild(childAgent, body, state.expected);
+      state.open = false;
+      return fakeGatewayFinalText(`FZ_CHILD_DONE_${childAgent}_${state.turn}`);
+    }
+    fzCollectResults(body, results);
+    for (;;) {
+      if (phase === "done") return fakeGatewayFinalText(`FZ_DONE_${seedHex}`);
+      if (phase === "wait") {
+        for (const id of waitIds) {
+          if (!results.has(id)) {
+            recordFailure("wait", `wait result ${id} missing before the next step`);
+            break;
+          }
+        }
+        waitIds = [];
+        phase = "send";
+      }
+      if (phase === "after") {
+        const batch = afterBatch!;
+        for (const action of batch.actions) {
+          if (!results.has(action.callId)) {
+            recordFailure(action.callId, `tool result missing for ${action.callId}`);
+          }
+        }
+        batchHolds[batch.index]!.resolve();
+        if (batch.turns.length > 0) {
+          waitIds = [];
+          const waits = batch.turns.map((turn, i) => {
+            const id = `fzw${seedHex}_${batch.index}_${i}_${waitCounter++}`;
+            waitIds.push(id);
+            return { id, input: { request: { action: "wait" } } };
+          });
+          phase = "wait";
+          return sseCalls(waits);
+        }
+        phase = "send";
+        afterBatch = null;
+      }
+      if (phase === "send") {
+        if (nextBatch >= batches.length) {
+          phase = "done";
+          return fakeGatewayFinalText(`FZ_DONE_${seedHex}`);
+        }
+        const batch = batches[nextBatch++]!;
+        afterBatch = batch;
+        phase = "after";
+        return sseCalls(batch.actions.map((action) => ({ id: action.callId, input: action.input })));
+      }
+    }
+  }, {
+    classifierDecision: "clear",
+    models: [
+      { id: FZ_MAIN_MODEL, type: "language", tags: ["tool-use", "reasoning"], reasoning_options: [{ type: "effort", values: ["low", "high"] }] },
+      ...FZ_KNOWN_MODELS.map((id) => ({ id, type: "language", tags: ["tool-use", "reasoning"], reasoning_options: [{ type: "effort", values: ["low", "high"] }] })),
+      { id: FZ_AMBIGUOUS_MODEL, type: "language", tags: ["tool-use", "reasoning"], reasoning_options: [{ type: "effort", values: ["low", "high"] }] },
+    ],
+  });
+
+  try {
+    const result = await runFx(["ask", "--json", "--full-access", "--", `Fuzz messages to subagents, seed ${seed}.`], {
+      cwd: root.workspace,
+      env: { ...fixtureEnv(root, gateway, tracePath), FX_SOUND: "0" },
+      timeoutMs: 12_000,
+    });
+    const fail = (call: string, message: string): never => {
+      throw new Error(`seed=${seed} call=${call}: ${message}`);
+    };
+    if (failures.length > 0) fail(failures[0]!.call, failures[0]!.message);
+    if (result.code !== 0) {
+      fail("run", `fx exited ${result.code ?? "timed out"}; stderr=${JSON.stringify(result.stderr.slice(0, 400))}; stdout=${JSON.stringify(result.stdout.slice(0, 200))}`);
+    }
+    if (/panic:|error:|unreachable/.test(result.stderr)) fail("run", `fx stderr reported a failure: ${result.stderr.slice(0, 400)}`);
+    const json = parseAskJson(result.stdout);
+    if (!String(json.output).includes(`FZ_DONE_${seedHex}`)) fail("run", `final output lacks FZ_DONE_${seedHex}: ${JSON.stringify(json.output.slice(0, 200))}`);
+    const askToolCalls = (JSON.parse(result.stdout) as { tool_calls?: Array<{ call_id?: string; status?: string }> }).tool_calls ?? [];
+    const statusOf = (id: string) => askToolCalls.find((call) => call.call_id === id)?.status;
+
+    for (const queue of expectedQueue.values()) {
+      if (queue.length > 0) fail(queue[0]!.sourceCall, `subagent turn never started for accepted message ${queue[0]!.sourceCall}`);
+    }
+    for (const [agent, state] of childState) {
+      if (state.open) fail("child", `subagent ${agent} turn ${state.turn} stayed open`);
+    }
+
+    for (const action of allActions) {
+      const raw = results.get(action.callId);
+      if (raw === undefined) fail(action.callId, "no tool result reached main");
+      let parsed: { ok?: boolean; result?: unknown; error_code?: string | null } | null = null;
+      try { parsed = JSON.parse(raw!) as typeof parsed; } catch { parsed = null; }
+      if (action.kind === "broken") {
+        if (statusOf(action.callId) !== "error") fail(action.callId, `broken JSON call did not end as an error: ${raw!.slice(0, 200)}`);
+      } else if (action.kind === "message") {
+        if (action.accepted) {
+          if (!parsed || parsed.ok !== true) fail(action.callId, `expected an accepted message, got ${raw!.slice(0, 300)}`);
+          if (action.reply) {
+            const reply = String(parsed.result ?? "");
+            const expected = `input=${JSON.stringify(action.input)} expected=${JSON.stringify(action.reply)}`;
+            if (!reply.includes(action.reply.model)) fail(action.callId, `reply lacks model ${action.reply.model}; ${expected}; got: ${reply.slice(0, 240)}`);
+            if (!new RegExp(`\\b${action.reply.effort}\\b`, "i").test(reply)) fail(action.callId, `reply lacks effort ${action.reply.effort}; ${expected}; got: ${reply.slice(0, 240)}`);
+            const timingOk = action.reply.timing === "now" ? /\bnow\b/i.test(reply) : /next turn/i.test(reply);
+            if (!timingOk) fail(action.callId, `reply lacks "${action.reply.timing}"; ${expected}; got: ${reply.slice(0, 240)}`);
+            if (action.refused_model && !reply.includes("A hook checks model changes, and a message cannot ask it, so the model stays.")) {
+              fail(action.callId, `reply lacks the model hook sentence; ${expected}; got: ${reply.slice(0, 240)}`);
+            }
+            if (action.refused_effort && !reply.includes("A hook checks effort changes, and a message cannot ask it, so the effort stays.")) {
+              fail(action.callId, `reply lacks the effort hook sentence; ${expected}; got: ${reply.slice(0, 240)}`);
+            }
+          }
+        } else if (!parsed || parsed.ok !== false) {
+          fail(action.callId, `expected refusal (${action.why}), got ${raw!.slice(0, 300)}`);
+        }
+      } else if (parsed && parsed.ok === false) {
+        fail(action.callId, `${action.kind} was refused: ${raw!.slice(0, 200)}`);
+      }
+
+      if (action.marker !== undefined) {
+        const marker = action.marker;
+        for (const [agent, bodies] of childBodies) {
+          for (const childBody of bodies) {
+            const count = occurrenceCount(childBody, marker);
+            if (agent !== action.agent || !action.accepted) {
+              if (count > 0) fail(action.callId, `${action.accepted ? "message went to wrong subagent" : "refused message reached"} ${agent} (target ${action.agent}, marker ${marker})`);
+            } else if (count > 1) {
+              fail(action.callId, `accepted message appeared ${count} times in one request of ${agent} (marker ${marker})`);
+            }
+          }
+        }
+        if (action.accepted) {
+          const bodies = childBodies.get(action.agent) ?? [];
+          if (!bodies.some((childBody) => occurrenceCount(childBody, marker) > 0)) {
+            fail(action.callId, `accepted message never reached subagent ${action.agent}`);
+          }
+        }
+      }
+    }
+    if (fzHooks && existsSync(hookMarker)) recordFailure("<harness>", "settings hook process ran");
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith(`seed=${seed}`)) throw err;
+    throw new Error(`seed=${seed} call=<harness>: ${err instanceof Error ? err.message : String(err)}`);
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}
+
+test("subagent settings: random messages to idle and working subagents obey delivery, next-turn settings, replies, and arrivals", async () => {
+  for (const seed of fzSeeds()) await runFzSeed(seed);
+}, 20_000);
 
 test("read_tool_result clamps 65536-byte reads to fit the wrapper without nested preview artifacts or resume collapse, and documents byte_count default and max", async () => {
   const root = createFixtureRoot("rtr-b19a");

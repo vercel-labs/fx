@@ -53,6 +53,7 @@ const cancel_marker = @import("cancel_marker.zig");
 const turn_marks = @import("turn_marks.zig");
 pub const TurnMarks = turn_marks.TurnMarks;
 const io_mod = @import("../shared/io.zig");
+const host_target = @import("../hosts/target.zig");
 const testing_tmpfs = @import("../shared/testing_tmpfs.zig");
 const close_latch = @import("../shared/close_latch.zig");
 const types = @import("../shared/types.zig");
@@ -92,6 +93,7 @@ const durable_sessions_enabled = runtime_profile.host.durable_sessions;
 
 const Allocator = std.mem.Allocator;
 const Event = session_event.ConversationEvent;
+pub const ChildChoice = sm.Body.ChildChoice;
 
 /// One piece of a yielded turn that its log already holds, by kind and, for a
 /// tool call or result, its call id (owned).
@@ -292,6 +294,9 @@ fn processId() i64 {
 // Store: one per process
 
 pub const Store = struct {
+    pub var test_choice_reads: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {};
+    pub var test_choice_error: if (builtin.is_test) ?anyerror else void = if (builtin.is_test) null else {};
+    pub var test_preferences_error: if (builtin.is_test) ?anyerror else void = if (builtin.is_test) null else {};
     manager: *sm.Manager,
     /// `$HOME`, owned: the base of `~/.fx/sessions/v2` and of the side folders.
     home: []u8,
@@ -625,6 +630,25 @@ pub const Store = struct {
         return found.yielded or found.closed;
     }
 
+    pub noinline fn childChoices(store: *Store, child_id: []const u8) !ChildChoice {
+        if (builtin.is_test) {
+            test_choice_reads += 1;
+            if (test_choice_error) |err| return err;
+        }
+        var from: sm.From = .end;
+        while (true) {
+            var page = store.manager.read(store.manager.gpa, child_id, from, .backward, replay_page_lines) catch |err| switch (err) {
+                error.NotFound => return .{},
+                else => return err,
+            };
+            defer page.deinit();
+            for (page.entries) |entry| {
+                const body = entry.body orelse continue;
+                if (body == .child_choice) return body.child_choice;
+            }
+            from = .{ .at = page.next orelse return .{} };
+        }
+    }
     /// A child's newest preferences, read without its lock. Caller owns.
     /// Each page is read in the store's allocator and freed before the next.
     pub fn childPreferences(store: *Store, alloc: Allocator, child_id: []const u8) !session_codec.DurableSessionPreferences {
@@ -2667,6 +2691,9 @@ pub const Session = struct {
         return decodePreferences(alloc, state.prefs orelse return error.InvalidSessionFormat);
     }
 
+    pub fn childChoice(self: *Session) !ChildChoice {
+        return self.store.childChoices(self.id());
+    }
     /// A child's instructions (D34), or empty. Borrowed until `close`.
     pub fn childInstructions(self: *const Session) []const u8 {
         return self.instructions orelse "";
@@ -5492,9 +5519,24 @@ pub const Session = struct {
     // -- settings ------------------------------------------------------------
 
     pub fn setPreferences(self: *Session, preferences: session_codec.DurableSessionPreferences) !void {
+        if (builtin.is_test) if (Store.test_preferences_error) |err| return err;
+        return self.writePreferences(preferences, null);
+    }
+    pub fn setPreferencesWithChildChoice(self: *Session, preferences: session_codec.DurableSessionPreferences, choice: ChildChoice) !void {
+        return self.writePreferences(preferences, choice);
+    }
+    noinline fn writePreferences(self: *Session, preferences: session_codec.DurableSessionPreferences, choice: ?ChildChoice) !void {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
-        _ = try self.write(&.{.{ .set = .{ .key = .prefs, .value = try encodePreferences(arena.allocator(), preferences, self.instructions) } }});
+        const set = sm.Event{ .set = .{ .key = .prefs, .value = try encodePreferences(arena.allocator(), preferences, self.instructions) } };
+        if (comptime host_target.is_wasm) {
+            _ = try self.write(&.{set});
+            return;
+        }
+        _ = if (choice) |value|
+            try self.write(&.{ set, .{ .child_choice = value } })
+        else
+            try self.write(&.{set});
     }
 
     // -- children (D22) ------------------------------------------------------
@@ -9566,7 +9608,7 @@ noinline fn replay(
                 },
                 // A cancel mark decides nothing here: the turn's own end, or
                 // the reopen's, follows it (D108).
-                .session_created, .turn_committed, .set, .child_spawned, .child_finished, .snapshot, .closed, .input_accepted, .input_delivered, .input_withdrawn, .turn_cancelling => {},
+                .session_created, .turn_committed, .set, .child_spawned, .child_finished, .snapshot, .closed, .input_accepted, .input_delivered, .input_withdrawn, .turn_cancelling, .child_choice => {},
             }
         }
         // Only a replay that reads past the last good line loses lines: one
@@ -12931,6 +12973,99 @@ fn childPreferencesPeak(pages: usize) !usize {
     return p.live.peak - before;
 }
 
+test "child_choice record is written, read back, and skipped by the fold" {
+    const alloc = testing.allocator;
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "test-model".*;
+    const parent = try Session.create(alloc, &t.store, "/w", .ask, testSeed(&model));
+    defer parent.close();
+    try parent.commitTurn(assistantTurn("delegate", "done"), types.ConversationLanguage.default());
+    const child_id = "1786460757753-choice";
+    try parent.appendChildLines(&.{.{ .spawned = .{ .child = child_id, .work_id = "w1", .data = "{\"kind\":\"persistent\"}" } }});
+    {
+        const child = try Session.openChild(alloc, &t.store, parent.id(), child_id, "/w", childSeed(&model, "Be brief."));
+        defer child.close();
+        try child.commitTurn(assistantTurn("one", "done"), types.ConversationLanguage.default());
+        // A log without the record reads as no choice.
+        try testing.expectEqual(sm.Body.ChildChoice{}, try t.store.childChoices(child_id));
+        var prefs = try child.currentPreferences(alloc);
+        defer prefs.deinit(alloc);
+        try child.setPreferencesWithChildChoice(prefs, .{ .model_by_person = true, .effort_by_person = false });
+    }
+    const choice = try t.store.childChoices(child_id);
+    try testing.expect(choice.model_by_person);
+    try testing.expect(!choice.effort_by_person);
+    // The choice line changes no folded state: prefs stay what the child saved.
+    const resumed = try Session.openChild(alloc, &t.store, parent.id(), child_id, "/w", childSeed(&model, ""));
+    defer resumed.close();
+    var restored = try resumed.restore(alloc);
+    defer restored.deinit(alloc);
+    try testing.expectEqualStrings("test-model", restored.preferences.?.model);
+    try testing.expectEqual(@as(usize, 1), restored.history.len);
+    const newest = try t.store.childChoices(child_id);
+    try testing.expectEqual(choice, newest);
+}
+test "preferences and the child choice are written in one batch" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var recorder = WriteBatchRecorder{ .alloc = testing.allocator };
+    recorder.install();
+    defer recorder.uninstall();
+    var model = "test-model".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    try s.commitTurn(assistantTurn("one", "done"), types.ConversationLanguage.default());
+    var prefs = try s.currentPreferences(testing.allocator);
+    defer prefs.deinit(testing.allocator);
+    const before = recorder.batches.items.len;
+    try s.setPreferencesWithChildChoice(prefs, .{ .model_by_person = false, .effort_by_person = true });
+    try testing.expectEqual(before + 1, recorder.batches.items.len);
+    const batch = recorder.batches.items[before];
+    var saw_set = false;
+    var saw_choice = false;
+    for (batch.entries) |entry| {
+        if (entry.kind == .set) saw_set = true;
+        if (entry.kind == .child_choice) saw_choice = true;
+    }
+    try testing.expect(saw_set and saw_choice);
+}
+test "a log with a record kind this fx does not know still opens" {
+    const io = io_mod.getIo();
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    try commitPlainTurn(s, "first");
+    const id = try closeForId(s);
+    defer testing.allocator.free(id);
+    const path = try savedLogPath(testing.allocator, id);
+    defer testing.allocator.free(path);
+    const base = try t.tmp.dir.readFileAlloc(io, path, testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(base);
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(testing.allocator);
+    var line_count: u64 = 0;
+    for (base) |byte| if (byte == '\n') {
+        line_count += 1;
+    };
+    const payload = try testing.allocator.print("{{\"v\":1,\"seq\":{d},\"ts\":1,\"kind\":\"future_record\",\"value\":true", .{line_count + 1});
+    defer testing.allocator.free(payload);
+    try line.appendSlice(testing.allocator, payload);
+    const crc = std.hash.crc.@"CRC-32/ISCSI".hash(payload);
+    try line.print(testing.allocator, ",\"crc\":\"{x:0>8}\"}}\n", .{crc});
+    const joined = try std.mem.concat(testing.allocator, u8, &.{ base, line.items });
+    defer testing.allocator.free(joined);
+    try t.tmp.dir.writeFile(io, .{ .sub_path = path, .data = joined });
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+    defer r.close();
+    var restored = try r.restore(testing.allocator);
+    defer restored.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), restored.history.len);
+}
 test "a read of a child's newest preferences holds one page of its log at a time, however far back they are" {
     const short = try childPreferencesPeak(2);
     const long = try childPreferencesPeak(8);
@@ -14633,7 +14768,7 @@ fn turnLines(a: Allocator, manager: *sm.Manager, id: []const u8) ![]const []cons
                 try a.print("item {s}", .{piece.type}),
             .turn_interrupted => |ended| try a.print("turn_interrupted {t}", .{ended.reason}),
             .turn_started, .turn_committed, .turn_cancelling => @tagName(body),
-            .session_created, .compacted, .set, .child_spawned, .child_finished, .snapshot, .closed, .input_accepted, .input_delivered, .input_withdrawn => continue,
+            .session_created, .compacted, .set, .child_spawned, .child_finished, .snapshot, .closed, .input_accepted, .input_delivered, .input_withdrawn, .child_choice => continue,
         };
         try lines.append(a, line);
     }

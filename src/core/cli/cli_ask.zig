@@ -1447,6 +1447,7 @@ const AskContext = struct {
         self.subagent_host.?.authority_resolver.toolbox_behind = &self.toolbox_behind;
         self.v2_children = children;
         self.subagent_host.?.report_sink = .{ .context = self, .post_fn = postAskReport };
+        if (comptime experiment_build.included and !host_target.is_wasm) self.subagent_host.?.hooks_runtime = if (self.user_hooks) |*rt| rt else null;
         // The result lists what each subagent that works in this run uses.
         self.subagent_host.?.trackUsage();
         // What a restart left owed runs as this run's next turns.

@@ -562,7 +562,7 @@ pub const Session = struct {
     /// settings or input records; they wait in memory, already framed (seq 2 onward).
     fn hold(session: *Session, bodies: []const schema.Body, ts: u64) AppendError!void {
         for (bodies) |body| switch (body) {
-            .set, .input_accepted, .input_delivered, .input_withdrawn => {},
+            .set, .input_accepted, .input_delivered, .input_withdrawn, .child_choice => {},
             else => return error.InvalidTransition,
         };
         const gpa = session.env.gpa;
@@ -7907,6 +7907,126 @@ const session_tests = struct {
         defer page.deinit();
         try testing.expect(!page.damaged);
         try testing.expectEqual(schema.Kind.closed, page.entries[page.entries.len - 1].kind.?);
+    }
+
+    test "child_choice lines open safely, the last good choice wins, and the rest reads as without them" {
+        try testing.fuzz({}, fuzzChildChoiceLines, .{ .corpus = &(.{""} ++ @import("build_options").fuzz_corpus_session_child_choice.*) });
+    }
+
+    test "every saved input of the session_child_choice fuzz target starts with the length of the bytes it holds, within its buffer" {
+        try testing_corpus.expectSavedSlicesWithin(@import("build_options").fuzz_corpus_session_child_choice, child_choice_lines_buffer_bytes);
+    }
+
+    const child_choice_lines_buffer_bytes = 512;
+
+    fn fuzzChildChoiceLines(_: void, smith: *testing.Smith) anyerror!void {
+        var buffer: [child_choice_lines_buffer_bytes]u8 = undefined;
+        const len = smith.slice(&buffer);
+        const bytes = buffer[0..len];
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var log: std.ArrayList(u8) = .empty;
+        defer log.deinit(arena);
+        const Record = struct { seq: u64, body: ?schema.Body };
+        var records: [64]Record = undefined;
+        var count: usize = 0;
+        var seq: u64 = 1;
+        var at: usize = 0;
+        const broken_bodies = [_][]const u8{
+            ",\"model_by_person\":true",
+            ",\"model_by_person\":\"yes\",\"effort_by_person\":true",
+            ",\"effort_by_person\":true,\"model_by_person\":false",
+            ",\"model_by_person\":true,\"effort_by_person\":false,\"model_by_person\":false",
+            ",\"model_by_person\":1,\"effort_by_person\":0",
+            ",\"model_by_person\":true,\"effort_by_person\":false,\"future\":1",
+        };
+        while (at < bytes.len and count < records.len) {
+            const op = bytes[at] % 7;
+            at += 1;
+            const start = log.items.len;
+            switch (op) {
+                0, 1 => {
+                    const flags: u8 = if (at < bytes.len) bytes[at] else 0;
+                    at += 1;
+                    const body = if (flags & 1 != 0)
+                        ",\"model_by_person\":true,\"effort_by_person\":true"
+                    else if (flags & 2 != 0)
+                        ",\"model_by_person\":true,\"effort_by_person\":false"
+                    else if (flags & 4 != 0)
+                        ",\"model_by_person\":false,\"effort_by_person\":true"
+                    else
+                        ",\"model_by_person\":false,\"effort_by_person\":false";
+                    try log_mod.appendLine(arena, &log, schema.first_version, seq, 0, .child_choice, body);
+                },
+                2 => {
+                    const which: u8 = if (at < bytes.len) bytes[at] else 0;
+                    at += 1;
+                    try log_mod.appendLine(arena, &log, schema.first_version, seq, 0, .child_choice, broken_bodies[which % broken_bodies.len]);
+                },
+                3 => {
+                    var raw: [32]u8 = undefined;
+                    var n: usize = 0;
+                    while (at < bytes.len and n < raw.len and bytes[at] != '\n') : (at += 1) {
+                        raw[n] = if (bytes[at] == '\r') 'r' else bytes[at];
+                        n += 1;
+                    }
+                    try log.appendSlice(arena, raw[0..n]);
+                    try log.append(arena, '\n');
+                },
+                4 => try log_mod.appendLine(arena, &log, schema.first_version, seq, 0, .set, ",\"key\":\"title\",\"value\":\"t\""),
+                5 => try log_mod.appendLine(arena, &log, schema.first_version, seq, 0, .set, ",\"key\":\"title\",\"value\":\"u\""),
+                else => {
+                    const flags: u8 = if (at < bytes.len) bytes[at] else 0;
+                    at += 1;
+                    const body = if (flags & 1 != 0)
+                        ",\"model_by_person\":false,\"effort_by_person\":false"
+                    else
+                        ",\"model_by_person\":true,\"effort_by_person\":true";
+                    try log_mod.appendLine(arena, &log, schema.first_version, seq, 0, .child_choice, body);
+                },
+            }
+            const line = log.items[start..];
+            const body: ?schema.Body = blk: {
+                const header = log_mod.checkLine(line) catch break :blk null;
+                const kind = header.kind orelse break :blk null;
+                break :blk schema.parseLineBody(arena, kind, line) catch |err| switch (err) {
+                    error.BadBody => null,
+                    error.OutOfMemory => return error.OutOfMemory,
+                };
+            };
+            records[count] = .{ .seq = seq, .body = body };
+            count += 1;
+            seq += 1;
+        }
+        var last: ?schema.Body.ChildChoice = null;
+        var without: fold.State = .{};
+        defer without.deinit(gpa);
+        var with: fold.State = .{};
+        defer with.deinit(gpa);
+        for (records[0..count]) |record| {
+            const body = record.body orelse continue;
+            if (body == .child_choice) {
+                last = body.child_choice;
+                try fold.apply(gpa, &with, 0, .{ .seq = record.seq, .offset = 0, .body = body });
+            } else if (body == .set) {
+                try fold.apply(gpa, &with, 0, .{ .seq = record.seq, .offset = 0, .body = body });
+                try fold.apply(gpa, &without, 0, .{ .seq = record.seq, .offset = 0, .body = body });
+            }
+        }
+        var backward: ?schema.Body.ChildChoice = null;
+        var index = count;
+        while (index > 0) {
+            index -= 1;
+            const body = records[index].body orelse continue;
+            if (body == .child_choice) {
+                backward = body.child_choice;
+                break;
+            }
+        }
+        try testing.expectEqual(last, backward);
+        with.last_seq = without.last_seq;
+        try testing.expect(with.eql(&without));
     }
 
     test "a fork whose child copy fails is not made, so it never has some of its copies (D97)" {

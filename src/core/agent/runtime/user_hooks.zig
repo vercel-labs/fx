@@ -1369,11 +1369,11 @@ fn decideChange(
 /// Whether an enabled hook the person trusted, or one that changed since, listens for this event, so the change must
 /// wait for its answer. It picks up an edited hook file first, as the synchronous paths do. False means no such hook
 /// runs: the change applies at once.
-fn wouldRunFor(lifecycle: runtime_lifecycle.LifecycleContext, name: hooks_engine.EventName, match_value: ?[]const u8) bool {
+pub fn wouldRunFor(runtime: ?*runtime_lifecycle.UserHooksRuntime, name: hooks_engine.EventName, match_value: ?[]const u8) bool {
     if (comptime !file_hooks_included) return false;
-    const runtime = lifecycle.user_hooks orelse return false;
-    runtime.refresh();
-    return runtime.hasTrustedMatch(name, match_value) catch |err| blk: {
+    const hooks_runtime = runtime orelse return false;
+    hooks_runtime.refresh();
+    return hooks_runtime.hasTrustedMatch(name, match_value) catch |err| blk: {
         debug_trace.logf("hooks", "could not check for a {s} hook: {s}; the change waits for its answer", .{ name.fileName(), @errorName(err) });
         break :blk true;
     };
@@ -1391,7 +1391,7 @@ pub fn beginConfigChange(
     new_value: []const u8,
 ) !bool {
     if (comptime !file_hooks_included) return false;
-    if (!wouldRunFor(lifecycle, .config_change, source)) return false;
+    if (!wouldRunFor(lifecycle.user_hooks, .config_change, source)) return false;
     const runtime = lifecycle.user_hooks orelse return false;
     const fields = [_]hooks_engine.Field{
         .{ .key = "source", .value = .{ .string = source } },
@@ -1632,7 +1632,7 @@ pub fn queueObservedContext(runtime: *runtime_lifecycle.UserHooksRuntime, sessio
 /// once this returns. Errors when the gate cannot start.
 pub fn beginPreModelSwitch(gate: *HookGate, lifecycle: runtime_lifecycle.LifecycleContext, old_model: []const u8, new_model: []const u8) !bool {
     if (comptime !file_hooks_included) return false;
-    if (!wouldRunFor(lifecycle, .pre_model_switch, null)) return false;
+    if (!wouldRunFor(lifecycle.user_hooks, .pre_model_switch, null)) return false;
     const runtime = lifecycle.user_hooks orelse return false;
     const fields = modelSwitchFields(old_model, new_model);
     try gate.start(runtime, .model, modelSwitchEvent(lifecycle, .pre_model_switch, &fields), lifecycle.trust_required);
@@ -1644,7 +1644,7 @@ pub fn beginPreModelSwitch(gate: *HookGate, lifecycle: runtime_lifecycle.Lifecyc
 /// would run. The gate copies the event, as `beginPreModelSwitch` describes.
 pub fn beginPostModelSwitch(gate: *HookGate, lifecycle: runtime_lifecycle.LifecycleContext, old_model: []const u8, new_model: []const u8) !bool {
     if (comptime !file_hooks_included) return false;
-    if (!wouldRunFor(lifecycle, .post_model_switch, null)) return false;
+    if (!wouldRunFor(lifecycle.user_hooks, .post_model_switch, null)) return false;
     const runtime = lifecycle.user_hooks orelse return false;
     const fields = modelSwitchFields(old_model, new_model);
     try gate.start(runtime, .observed, modelSwitchEvent(lifecycle, .post_model_switch, &fields), lifecycle.trust_required);
@@ -4111,15 +4111,6 @@ fn trustFixtureHooks(alloc: std.mem.Allocator, fixture: *const HookFixtures) !vo
     _ = try hooks_host.folder_trust.apply(alloc, fixture.home, &listed);
 }
 
-fn gateLifecycle(alloc: std.mem.Allocator, fixture: *const HookFixtures, runtime: *runtime_lifecycle.UserHooksRuntime) runtime_lifecycle.LifecycleContext {
-    return .{
-        .view = old_hooks.RuntimeView.empty(),
-        .scope = .{ .kind = .interactive, .workspace_root = fixture.workspace },
-        .outcome_allocator = alloc,
-        .user_hooks = runtime,
-    };
-}
-
 test "a gate copies its event, so the caller may overwrite its buffers" {
     const alloc = std.testing.allocator;
     var fixture = try HookFixtures.init(alloc);
@@ -4309,18 +4300,18 @@ test "wouldRunFor is true only for an enabled, trusted hook that listens for the
     try writeHookFile(alloc, &fixture, "{}");
     var none = try startRuntime(alloc, &fixture);
     defer none.deinit();
-    try std.testing.expect(!wouldRunFor(gateLifecycle(alloc, &fixture, &none), .config_change, "settings"));
+    try std.testing.expect(!wouldRunFor(&none, .config_change, "settings"));
 
     // A hook that nobody trusted waits for trust, so a run would not wait for it: the change applies at once.
     try writeHookFile(alloc, &fixture, hook_text);
     var untrusted = try startRuntime(alloc, &fixture);
     defer untrusted.deinit();
-    try std.testing.expect(!wouldRunFor(gateLifecycle(alloc, &fixture, &untrusted), .config_change, "settings"));
+    try std.testing.expect(!wouldRunFor(&untrusted, .config_change, "settings"));
 
     try trustFixtureHooks(alloc, &fixture);
     var trusted = try startRuntime(alloc, &fixture);
     defer trusted.deinit();
-    try std.testing.expect(wouldRunFor(gateLifecycle(alloc, &fixture, &trusted), .config_change, "settings"));
+    try std.testing.expect(wouldRunFor(&trusted, .config_change, "settings"));
 }
 
 test "a PostModelSwitch hook's context is queued for the session's next turn only" {
