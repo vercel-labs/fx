@@ -18,11 +18,12 @@
 //! allowance. Holding the person's prompt on fx's copy of the state could
 //! lock them out for days when that copy is wrong.
 //!
-//! `decide` is the rule and reads nothing else. The process keeps one copy of
-//! the state, shared by every agent in it, behind `mutex`.
+//! `decide` is the rule and reads nothing else. The process keeps its default
+//! entry in `default_store` (`plan_pause_store.Store`), shared by every agent
+//! in it.
 
 const std = @import("std");
-const io_mod = @import("../shared/io.zig");
+const plan_pause_store = @import("plan_pause_store.zig");
 
 pub const Sender = enum {
     /// The first step of a turn the person started.
@@ -51,7 +52,7 @@ pub fn decide(state: State, sender: Sender, now_ms: i64) Decision {
 
 /// The state after a monthly allowance 429 at `now_ms`. `reset_after_s` is
 /// set only for a Retry-After of 300 seconds or more (`gemini_errors.zig`).
-fn pausedAt(now_ms: i64, reset_after_s: ?u64) State {
+pub fn pausedAt(now_ms: i64, reset_after_s: ?u64) State {
     const seconds = reset_after_s orelse return .{ .paused = true };
     const wait_ms: i64 = std.math.cast(i64, seconds *| std.time.ms_per_s) orelse std.math.maxInt(i64);
     return .{ .paused = true, .reset_at_ms = now_ms +| wait_ms };
@@ -71,31 +72,21 @@ fn resetPassed(state: State, now_ms: i64) bool {
     return now_ms >= reset_at;
 }
 
-var mutex: std.Io.Mutex = .init;
-var shared: State = .{};
+var default_store: plan_pause_store.Store = .init();
 
 /// The process's pause as it is now.
 pub fn current() State {
-    const io = io_mod.getIo();
-    mutex.lockUncancelable(io);
-    defer mutex.unlock(io);
-    return shared;
+    return default_store.currentFor(plan_pause_store.default_key);
 }
 
 /// Pauses every plan request after a monthly allowance 429.
 pub fn pause(now_ms: i64, reset_after_s: ?u64) void {
-    const io = io_mod.getIo();
-    mutex.lockUncancelable(io);
-    defer mutex.unlock(io);
-    shared = pausedAt(now_ms, reset_after_s);
+    default_store.pauseFor(plan_pause_store.default_key, now_ms, reset_after_s);
 }
 
 /// Ends the pause: a plan request succeeded, so the allowance is back.
 pub fn clear() void {
-    const io = io_mod.getIo();
-    mutex.lockUncancelable(io);
-    defer mutex.unlock(io);
-    shared = .{};
+    default_store.clearFor(plan_pause_store.default_key);
 }
 
 const testing = std.testing;
