@@ -1693,9 +1693,21 @@
       "iterations": 120000
     },
     {
+      "name": "instruction_read_rules",
+      "module": "fx",
+      "test": "instruction_read_rules: InstructionReadRules evaluates fuzzed patterns and paths safely",
+      "iterations": 400000
+    },
+    {
       "name": "sensitive_auto_write_target",
       "module": "fx",
       "test": "sensitive auto write target matcher recognizes git and control paths without crashing on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
+      "name": "control_file_fx_folder",
+      "module": "fx",
+      "test": "fx home folder path check matches the folder and its children without matching siblings, on fuzzed bytes",
       "iterations": 200000
     },
     {

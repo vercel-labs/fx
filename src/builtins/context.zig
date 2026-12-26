@@ -265,6 +265,7 @@ const RenderedRule = struct {
 const RuleLoad = union(enum) {
     missing,
     blank,
+    denied,
     body: RuleBody,
     omitted: context_contract.OmissionReason,
 };
@@ -290,8 +291,8 @@ const SelectionOptions = struct {
     instruction_files: context_contract.InstructionFiles = .filesystem,
     /// Asked before each instruction file loads. Null loads every file.
     instruction_filter: ?context_contract.InstructionFilter = null,
-    /// Asked before each instruction file outside the workspace loads. Null
-    /// loads none of them.
+    /// Asked before each instruction file outside the workspace loads (null loads
+    /// none), and before each filesystem rule file or its symlink target loads.
     outside_read_policy: ?context_contract.InstructionReadPolicy = null,
     active_root: ?context_contract.ActiveRootRule = null,
     replaced_sources: []const []const u8 = &.{},
@@ -338,6 +339,12 @@ const SelectionScratch = struct {
             if (std.mem.eql(u8, entry.source, source)) return;
         }
         try self.read_stamps.append(self.arena, .{ .source = source, .stamp = options.instruction_files.sourceStamp(self.arena, source) });
+    }
+
+    fn dropLastStamp(self: *SelectionScratch, source: []const u8) void {
+        if (self.read_stamps.items.len > 0 and std.mem.eql(u8, self.read_stamps.items[self.read_stamps.items.len - 1].source, source)) {
+            _ = self.read_stamps.pop();
+        }
     }
 
     fn addDelivered(self: *SelectionScratch, source: []const u8) !void {
@@ -415,6 +422,7 @@ fn gatherProjectContextWithHome(
         .initial = true,
         .instruction_files = input.instruction_files,
         .instruction_filter = input.instruction_filter,
+        .outside_read_policy = input.read_policy,
         .context_limits = input.context_limits,
     });
 }
@@ -522,14 +530,16 @@ fn selectProjectContext(alloc: Allocator, options: SelectionOptions) context_con
         }
 
         for (scratch.candidates.items) |*candidate| {
-            if (!outsideReadAllowed(options, candidate.*)) {
+            const outside = candidate.class == .target and !pathing.pathInside(options.workspace_root, candidate.source);
+            if (!rulePathAllowed(options.outside_read_policy, files, outside, candidate.source)) {
                 candidate.outcome = .omitted_or_denied;
+                debug_trace.logf("context", "rule load skipped: read policy refuses path={s}", .{candidate.source});
                 continue;
             }
             // Launch ancestors are found only at the initial gather, so they load at session start.
             const load_reason: context_contract.InstructionLoadReason = if (candidate.class == .ancestor) .session_start else .nested_traversal;
             try scratch.stampBeforeRead(options, candidate.source);
-            switch (try loadRuleFrom(arena, files, candidate.source, options.context_limits.project_instruction_file_bytes, null)) {
+            switch (try loadRuleFrom(arena, files, candidate.source, options.context_limits.project_instruction_file_bytes, null, options.outside_read_policy)) {
                 .body => |body| {
                     if (!try mayLoadInstruction(arena, &scratch, options, candidate.source, load_reason)) {
                         candidate.outcome = .omitted_or_denied;
@@ -544,6 +554,11 @@ fn selectProjectContext(alloc: Allocator, options: SelectionOptions) context_con
                     try usable.append(arena, candidate);
                 },
                 .missing, .blank => candidate.outcome = .empty,
+                .denied => {
+                    scratch.dropLastStamp(candidate.source);
+                    candidate.outcome = .omitted_or_denied;
+                    debug_trace.logf("context", "rule load skipped: read policy refuses path={s}", .{candidate.source});
+                },
                 .omitted => |reason| {
                     candidate.outcome = .omitted_or_denied;
                     try scratch.addOmission(candidate.source, reason);
@@ -993,7 +1008,7 @@ fn selectRuleUpdatesWithHome(
             }
             // The policy judges the file by its own path, also when it is gone.
             const outside = kind == .folder and !pathing.pathInside(input.workspace_root, held.path);
-            if (outside and !readPolicyAllows(input.outside_read_policy, held.path)) {
+            if (!rulePathAllowed(input.outside_read_policy, files, outside, held.path)) {
                 debug_trace.logf("context", "rule update skipped: the read policy refuses path={s}", .{held.path});
                 continue;
             }
@@ -1031,7 +1046,7 @@ fn selectRuleUpdatesWithHome(
                     }
                 },
             }
-            const body = switch (try loadRuleFrom(arena, files, held.path, limit, if (kind == .profile) home_root else null)) {
+            const body = switch (try loadRuleFrom(arena, files, held.path, limit, if (kind == .profile) home_root else null, input.outside_read_policy)) {
                 .body => |body| body,
                 .missing, .blank => {
                     if (held.text != null or held.stamp != 0 or held.root_ref != .none) {
@@ -1039,6 +1054,10 @@ fn selectRuleUpdatesWithHome(
                             current_root_digest = null;
                         }
                     }
+                    continue;
+                },
+                .denied => {
+                    debug_trace.logf("context", "rule update skipped: read policy refuses path={s}", .{held.path});
                     continue;
                 },
                 .omitted => |reason| {
@@ -1145,6 +1164,11 @@ fn selectRuleUpdatesWithHome(
 fn readPolicyAllows(read_policy: ?context_contract.InstructionReadPolicy, path: []const u8) bool {
     const policy = read_policy orelse return false;
     return policy.allows(policy.context, path);
+}
+
+fn rulePathAllowed(read_policy: ?context_contract.InstructionReadPolicy, files: RuleFiles, outside: bool, path: []const u8) bool {
+    if (outside) return readPolicyAllows(read_policy, path);
+    return files != .filesystem or read_policy == null or readPolicyAllows(read_policy, path);
 }
 
 /// The update notes of one turn, within the total instructions limit, with
@@ -1271,17 +1295,6 @@ fn ownedRuleCopies(alloc: Allocator, entries: []const context_contract.HeldRule)
     return result;
 }
 
-/// A rule file outside the workspace that a target reaches loads only when the
-/// read policy allows this agent to read it, and the policy is asked before
-/// fx touches the file. A refused file is skipped like a missing one, so
-/// nothing about it, not even whether it exists, reaches the model. Without a
-/// policy none of them loads.
-fn outsideReadAllowed(options: SelectionOptions, candidate: RuleCandidate) bool {
-    if (candidate.class != .target or pathing.pathInside(options.workspace_root, candidate.source)) return true;
-    const policy = options.outside_read_policy orelse return false;
-    return policy.allows(policy.context, candidate.source);
-}
-
 /// Asks the caller's instruction filter whether `path` may load. A "no" records a `hook_denied`
 /// omission for it and returns false. With no filter every file may load, and nothing is read.
 fn mayLoadInstruction(
@@ -1310,8 +1323,12 @@ fn loadRuleForSelection(
     limit: context_limits.Resolved,
     link_authority: ?[]const u8,
 ) !?LoadedRule {
+    if (!rulePathAllowed(options.outside_read_policy, files, false, source)) {
+        debug_trace.logf("context", "rule load skipped: read policy refuses path={s}", .{source});
+        return null;
+    }
     try scratch.stampBeforeRead(options, source);
-    switch (try loadRuleFrom(arena, files, source, limit, link_authority)) {
+    switch (try loadRuleFrom(arena, files, source, limit, link_authority, options.outside_read_policy)) {
         .body => |body| {
             if (filter_reason) |reason| {
                 if (!try mayLoadInstruction(arena, scratch, options, source, reason)) return null;
@@ -1326,6 +1343,11 @@ fn loadRuleForSelection(
             };
         },
         .missing, .blank => return null,
+        .denied => {
+            scratch.dropLastStamp(source);
+            debug_trace.logf("context", "rule load skipped: read policy refuses path={s}", .{source});
+            return null;
+        },
         .omitted => |reason| {
             try scratch.addOmission(source, reason);
             return null;
@@ -1416,14 +1438,26 @@ fn collectTargetCandidates(
         .file => std.Io.Dir.path.dirname(target.path) orelse target.path,
         .directory => target.path,
     };
-    const endpoint = if (raw_endpoint.len > 0) raw_endpoint else target.path;
-    if (containsString(options.evaluated_endpoints, endpoint) or
-        containsString(scratch.evaluated_endpoints.items, endpoint)) return;
+    const logical_endpoint = if (raw_endpoint.len > 0) raw_endpoint else target.path;
+    if (containsString(options.evaluated_endpoints, logical_endpoint) or
+        containsString(scratch.evaluated_endpoints.items, logical_endpoint)) return;
 
-    try scratch.addEvaluated(endpoint);
-    if (!std.Io.Dir.path.isAbsolute(endpoint)) {
+    try scratch.addEvaluated(logical_endpoint);
+    if (!std.Io.Dir.path.isAbsolute(logical_endpoint)) {
         try scratch.addOmission(if (target.path.len > 0) target.path else "(empty target)", .unsafe_target);
         return;
+    }
+    const endpoint = if (files == .filesystem)
+        pathing.resolveAbsoluteCreateTargetPath(arena, logical_endpoint) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return,
+        }
+    else
+        logical_endpoint;
+    if (!std.mem.eql(u8, endpoint, logical_endpoint)) {
+        if (containsString(options.evaluated_endpoints, endpoint) or
+            containsString(scratch.evaluated_endpoints.items, endpoint)) return;
+        try scratch.addEvaluated(endpoint);
     }
     const top = try targetWalkTop(arena, options, files, home, endpoint) orelse return;
 
@@ -1464,7 +1498,7 @@ fn appendRuleCandidate(
 }
 
 fn loadRule(arena: Allocator, path: []const u8, limit: context_limits.Resolved) Allocator.Error!RuleLoad {
-    return loadFilesystemRule(arena, path, limit, null);
+    return loadFilesystemRule(arena, path, limit, null, null);
 }
 
 /// `link_authority` is a canonical directory that a symlinked filesystem rule
@@ -1475,9 +1509,10 @@ fn loadRuleFrom(
     path: []const u8,
     limit: context_limits.Resolved,
     link_authority: ?[]const u8,
+    read_policy: ?context_contract.InstructionReadPolicy,
 ) Allocator.Error!RuleLoad {
     return switch (files) {
-        .filesystem => loadFilesystemRule(arena, path, limit, link_authority),
+        .filesystem => loadFilesystemRule(arena, path, limit, link_authority, read_policy),
         .host => |reader| loadHostRule(arena, reader, path, limit),
     };
 }
@@ -1546,12 +1581,24 @@ fn classifyHostRule(file: context_contract.InstructionFile, limit: context_limit
     return ruleBody(file.bytes, observed_bytes, limit, content_sha256);
 }
 
+fn openCanonicalRegularFile(canonical_target: []const u8) !std.Io.File {
+    const target_parent = std.Io.Dir.path.dirname(canonical_target) orelse return error.BadPathName;
+    const target_name = std.Io.Dir.path.basename(canonical_target);
+    if (target_name.len == 0) return error.BadPathName;
+    var parent_dir = try io_mod.openDirAbsoluteNoFollow(target_parent, .{});
+    defer parent_dir.close(io_mod.getIo());
+    return io_mod.openExistingReadOnlyRegularFile(parent_dir, target_name, .no_follow);
+}
+
 fn loadFilesystemRule(
     arena: Allocator,
     path: []const u8,
     limit: context_limits.Resolved,
     link_authority: ?[]const u8,
+    read_policy: ?context_contract.InstructionReadPolicy,
 ) Allocator.Error!RuleLoad {
+    // Callers check `read_policy` against the logical `path` before stamping;
+    // this function checks the canonical target whenever `path` or a parent is a symlink.
     const stat = std.Io.Dir.cwd().statFile(io_mod.getIo(), path, .{ .follow_symlinks = false }) catch |err| {
         return switch (err) {
             error.FileNotFound, error.NotDir => .missing,
@@ -1573,23 +1620,34 @@ fn loadFilesystemRule(
         const inside_authority = pathing.pathInside(authority, canonical_target) or
             (if (link_authority) |extra| pathing.pathInside(extra, canonical_target) else false);
         if (!inside_authority) return .{ .omitted = .symlink };
+        if (read_policy != null and !readPolicyAllows(read_policy, canonical_target)) return .denied;
 
-        const target_parent = std.Io.Dir.path.dirname(canonical_target) orelse return .{ .omitted = .symlink };
-        const target_name = std.Io.Dir.path.basename(canonical_target);
-        if (target_name.len == 0) return .{ .omitted = .symlink };
-        var parent_dir = io_mod.openDirAbsoluteNoFollow(target_parent, .{}) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
+        break :blk openCanonicalRegularFile(canonical_target) catch {
             return .{ .omitted = .symlink };
         };
-        defer parent_dir.close(io_mod.getIo());
-        break :blk io_mod.openExistingReadOnlyRegularFile(parent_dir, target_name, .no_follow) catch {
-            return .{ .omitted = .symlink };
-        };
-    } else io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), path, .no_follow) catch |err| {
-        return switch (err) {
-            error.FileNotFound, error.NotDir => .missing,
-            error.DurablePathUnsafe => .{ .omitted = .non_regular },
-            else => .{ .omitted = .unreadable },
+    } else blk: {
+        const opened = if (read_policy != null) parent_blk: {
+            const logical_parent = std.Io.Dir.path.dirname(path) orelse return .{ .omitted = .unreadable };
+            const canonical_parent = io_mod.realpathAlloc(arena, logical_parent) catch |err| {
+                return switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    error.FileNotFound, error.NotDir => .missing,
+                    else => .{ .omitted = .unreadable },
+                };
+            };
+            const canonical_target = if (std.mem.eql(u8, canonical_parent, logical_parent))
+                path
+            else
+                try std.Io.Dir.path.join(arena, &.{ canonical_parent, std.Io.Dir.path.basename(path) });
+            if (!std.mem.eql(u8, canonical_target, path) and !readPolicyAllows(read_policy, canonical_target)) return .denied;
+            break :parent_blk openCanonicalRegularFile(canonical_target);
+        } else io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), path, .no_follow);
+        break :blk opened catch |err| {
+            return switch (err) {
+                error.FileNotFound, error.NotDir => .missing,
+                error.DurablePathUnsafe => .{ .omitted = .non_regular },
+                else => .{ .omitted = .unreadable },
+            };
         };
     };
     defer file.close(io_mod.getIo());
@@ -5722,7 +5780,7 @@ test "a rules file linked to a FIFO is omitted at once instead of waiting for a 
     try guard.start(fifo.ptr);
     defer guard.finish();
 
-    const loaded = try loadFilesystemRule(arena, rules, rule_limit, null);
+    const loaded = try loadFilesystemRule(arena, rules, rule_limit, null, null);
     if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
     try std.testing.expectEqual(RuleLoad{ .omitted = .symlink }, loaded);
 }
@@ -5749,7 +5807,7 @@ test "a rules file that is itself a FIFO is omitted at once" {
     try guard.start(rules.ptr);
     defer guard.finish();
 
-    const loaded = try loadFilesystemRule(arena, rules, rule_limit, null);
+    const loaded = try loadFilesystemRule(arena, rules, rule_limit, null, null);
     if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
     try std.testing.expectEqual(RuleLoad{ .omitted = .non_regular }, loaded);
 }
@@ -7354,4 +7412,234 @@ test "scoped rules gate: reused_only and hasUnseenRules hold on seeded random dr
         random.bytes(buf[0..len]);
         try driveScopedRulesHasUnseen(buf[0..len]);
     }
+}
+
+test "scoped selection and updates respect read policy for symlinked instruction files" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try writeTestFile(tmp.dir, "home/work/sub/restricted.env", "DENIED_SUB_TARGET");
+    try createSymlinkOrSkip(tmp.dir, "restricted.env", "home/work/sub/hop.md");
+    try createSymlinkOrSkip(tmp.dir, "hop.md", "home/work/sub/AGENTS.md");
+    try writeTestFile(tmp.dir, "home/work/sub/item.txt", "ok");
+
+    try writeTestFile(tmp.dir, "home/work/ok/GUIDE.md", "ALLOWED_SUB_TARGET");
+    try createSymlinkOrSkip(tmp.dir, "GUIDE.md", "home/work/ok/AGENTS.md");
+    try writeTestFile(tmp.dir, "home/work/ok/item.txt", "ok");
+
+    try writeTestFile(tmp.dir, "home/outside/AGENTS.md", "OUTSIDE_LINKED_DIR_RULE");
+    try writeTestFile(tmp.dir, "home/outside/pic.png", "png");
+    const outside_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/outside");
+    defer alloc.free(outside_dir);
+    try createSymlinkOrSkip(tmp.dir, outside_dir, "home/work/linked");
+
+    try writeTestFile(tmp.dir, "home/work/private/AGENTS.md", "DENIED_PARENT_LINK_RULE");
+    const private_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/work/private");
+    defer alloc.free(private_dir);
+    try createSymlinkOrSkip(tmp.dir, private_dir, "home/work/alias_private");
+    try writeTestFile(tmp.dir, "home/work/private/item.txt", "x");
+
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/work");
+    defer alloc.free(workspace);
+    const denied_target = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/work/sub/restricted.env");
+    defer alloc.free(denied_target);
+    const denied_parent_rule = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/work/private/AGENTS.md");
+    defer alloc.free(denied_parent_rule);
+
+    const DenyTwo = struct {
+        a: []const u8,
+        b: []const u8,
+        fn allows(raw: *anyopaque, path: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return !std.mem.eql(u8, path, self.a) and !std.mem.eql(u8, path, self.b);
+        }
+    };
+    var deny_two: DenyTwo = .{ .a = denied_target, .b = denied_parent_rule };
+    const policy: context_contract.InstructionReadPolicy = .{ .context = &deny_two, .allows = DenyTwo.allows };
+
+    const sub_item = try std.Io.Dir.path.join(alloc, &.{ workspace, "sub", "item.txt" });
+    defer alloc.free(sub_item);
+    const ok_item = try std.Io.Dir.path.join(alloc, &.{ workspace, "ok", "item.txt" });
+    defer alloc.free(ok_item);
+    const linked_pic = try std.Io.Dir.path.join(alloc, &.{ workspace, "linked", "pic.png" });
+    defer alloc.free(linked_pic);
+    const alias_item = try std.Io.Dir.path.join(alloc, &.{ workspace, "alias_private", "item.txt" });
+    defer alloc.free(alias_item);
+
+    const targets = [_]context_contract.ApplicableTarget{
+        .{ .path = sub_item, .kind = .file },
+        .{ .path = ok_item, .kind = .file },
+        .{ .path = linked_pic, .kind = .file },
+        .{ .path = alias_item, .kind = .file },
+    };
+    var later = try selectApplicableProjectContextWithHome(alloc, .{
+        .workspace_root = workspace,
+        .targets = &targets,
+        .delivered_sources = &.{},
+        .evaluated_endpoints = &.{},
+        .outside_read_policy = policy,
+    }, home);
+    defer later.deinit(alloc);
+
+    const visible = later.modelVisibleBytes();
+    try std.testing.expect(std.mem.find(u8, visible, "ALLOWED_SUB_TARGET") != null);
+    try std.testing.expect(std.mem.find(u8, visible, "DENIED_SUB_TARGET") == null);
+    try std.testing.expect(std.mem.find(u8, visible, "OUTSIDE_LINKED_DIR_RULE") == null);
+    try std.testing.expect(std.mem.find(u8, visible, "DENIED_PARENT_LINK_RULE") == null);
+    try std.testing.expect(std.mem.find(u8, visible, "project-rules-omitted") == null);
+
+    // Mid-session replacement of a previously loaded rule with a symlink to a denied file.
+    const sub_rules = try std.Io.Dir.path.join(alloc, &.{ workspace, "sub", "AGENTS.md" });
+    defer alloc.free(sub_rules);
+    const held = [_]context_contract.HeldRule{.{
+        .path = sub_rules,
+        .stamp = 1,
+        .text = "OLD_RULE",
+    }};
+    var updates = try selectRuleUpdatesWithHome(alloc, .{
+        .workspace_root = workspace,
+        .held = &held,
+        .outside_read_policy = policy,
+    }, home);
+    defer updates.deinit(alloc);
+    if (updates.content) |content| {
+        try std.testing.expect(std.mem.find(u8, content, "DENIED_SUB_TARGET") == null);
+        try std.testing.expect(std.mem.find(u8, content, "deleted or emptied") == null);
+    }
+    try std.testing.expectEqual(@as(usize, 0), updates.removed.len);
+}
+
+test "scoped selection read policy holds on seeded random layouts" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/work");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/work");
+    defer alloc.free(workspace);
+
+    var prng: std.Random.DefaultPrng = .init(0x52c1a40b);
+    const random = prng.random();
+    const DenyOne = struct {
+        denied: ?[]const u8,
+        fn allows(raw: *anyopaque, path: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.denied) |d| return !std.mem.eql(u8, path, d);
+            return true;
+        }
+    };
+    var dir_buf: [64]u8 = undefined;
+    var target_buf: [64]u8 = undefined;
+    var link_buf: [64]u8 = undefined;
+    var hop_buf: [64]u8 = undefined;
+    var sentinel_buf: [64]u8 = undefined;
+    var item_buf: [64]u8 = undefined;
+
+    for (0..120) |i| {
+        const sub_rel = try std.mem.print(&dir_buf, "home/work/d{d}", .{i});
+        try tmp.dir.createDirPath(io_mod.getIo(), sub_rel);
+        const sentinel = try std.mem.print(&sentinel_buf, "TOK_SEED_{d}", .{i});
+        const kind = random.uintLessThan(u8, 3);
+        const deny = random.boolean();
+        const rules_rel = try std.mem.print(&link_buf, "home/work/d{d}/AGENTS.md", .{i});
+        const item_rel = try std.mem.print(&item_buf, "home/work/d{d}/item.txt", .{i});
+        try writeTestFile(tmp.dir, item_rel, "x");
+        var denied_path: ?[]u8 = null;
+        defer if (denied_path) |p| alloc.free(p);
+        if (kind == 0) {
+            try writeTestFile(tmp.dir, rules_rel, sentinel);
+            if (deny) denied_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, rules_rel);
+        } else if (kind == 1) {
+            const t_rel = try std.mem.print(&target_buf, "home/work/d{d}/t.txt", .{i});
+            try writeTestFile(tmp.dir, t_rel, sentinel);
+            try createSymlinkOrSkip(tmp.dir, "t.txt", rules_rel);
+            if (deny) denied_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, t_rel);
+        } else {
+            const t_rel = try std.mem.print(&target_buf, "home/work/d{d}/t.txt", .{i});
+            const h_rel = try std.mem.print(&hop_buf, "home/work/d{d}/h.md", .{i});
+            try writeTestFile(tmp.dir, t_rel, sentinel);
+            try createSymlinkOrSkip(tmp.dir, "t.txt", h_rel);
+            try createSymlinkOrSkip(tmp.dir, "h.md", rules_rel);
+            if (deny) denied_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, t_rel);
+        }
+        var ctx: DenyOne = .{ .denied = denied_path };
+        const abs_item = try io_mod.dirRealpathAlloc(alloc, tmp.dir, item_rel);
+        defer alloc.free(abs_item);
+        const targets = [_]context_contract.ApplicableTarget{.{ .path = abs_item, .kind = .file }};
+        var later = try selectApplicableProjectContextWithHome(alloc, .{
+            .workspace_root = workspace,
+            .targets = &targets,
+            .delivered_sources = &.{},
+            .evaluated_endpoints = &.{},
+            .outside_read_policy = .{ .context = &ctx, .allows = DenyOne.allows },
+        }, home);
+        defer later.deinit(alloc);
+        const present = std.mem.find(u8, later.modelVisibleBytes(), sentinel) != null;
+        try std.testing.expectEqual(!deny, present);
+    }
+}
+
+test "initial gather respects read policy for profile, ancestor, and project symlinks" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try writeTestFile(tmp.dir, "home/private/key.txt", "DENIED_PROFILE_TARGET");
+    const private_key = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/private/key.txt");
+    defer alloc.free(private_key);
+    try createSymlinkOrSkip(tmp.dir, private_key, "home/.fx/AGENTS.md");
+
+    try writeTestFile(tmp.dir, "home/org/restricted.txt", "DENIED_ANCESTOR_TARGET");
+    try createSymlinkOrSkip(tmp.dir, "restricted.txt", "home/org/AGENTS.md");
+
+    try writeTestFile(tmp.dir, "home/org/work/.env", "DENIED_ROOT_TARGET");
+    try createSymlinkOrSkip(tmp.dir, ".env", "home/org/work/AGENTS.md");
+
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/org/work");
+    defer alloc.free(workspace);
+    const denied_ancestor = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/org/restricted.txt");
+    defer alloc.free(denied_ancestor);
+    const denied_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/org/work/.env");
+    defer alloc.free(denied_root);
+
+    const DenyList = struct {
+        denied: []const []const u8,
+        fn allows(raw: *anyopaque, path: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            for (self.denied) |item| if (std.mem.eql(u8, item, path)) return false;
+            return true;
+        }
+    };
+    const denied = [_][]const u8{ private_key, denied_ancestor, denied_root };
+    var list: DenyList = .{ .denied = &denied };
+    var context = try gatherProjectContextWithHome(alloc, .{
+        .workspace_root = workspace,
+        .read_policy = .{ .context = &list, .allows = DenyList.allows },
+    }, home);
+    defer context.deinit(alloc);
+
+    const visible = context.modelVisibleBytes();
+    try std.testing.expect(std.mem.find(u8, visible, "DENIED_PROFILE_TARGET") == null);
+    try std.testing.expect(std.mem.find(u8, visible, "DENIED_ANCESTOR_TARGET") == null);
+    try std.testing.expect(std.mem.find(u8, visible, "DENIED_ROOT_TARGET") == null);
+    try std.testing.expectEqual(@as(usize, 0), context.delivered_sources.len);
+    try std.testing.expectEqual(@as(usize, 0), context.rule_stamps.len);
+
+    // Replacing the root symlink with a link to an allowed file loads it normally.
+    try writeTestFile(tmp.dir, "home/org/work/CLAUDE.md", "ALLOWED_ROOT_TARGET");
+    try tmp.dir.deleteFile(io_mod.getIo(), "home/org/work/AGENTS.md");
+    try createSymlinkOrSkip(tmp.dir, "CLAUDE.md", "home/org/work/AGENTS.md");
+    var allowed_ctx = try gatherProjectContextWithHome(alloc, .{
+        .workspace_root = workspace,
+        .read_policy = .{ .context = &list, .allows = DenyList.allows },
+    }, home);
+    defer allowed_ctx.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, allowed_ctx.modelVisibleBytes(), "ALLOWED_ROOT_TARGET") != null);
+    try std.testing.expectEqual(@as(usize, 1), allowed_ctx.delivered_sources.len);
 }
