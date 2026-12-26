@@ -81,7 +81,7 @@ fi
 # checked first, and letter classes stand in for the slower -i. A scan exits 1
 # when nothing matches; any other failure stops the check, so a broken scan
 # never passes.
-code_paths=(src tests scripts benchmarks sdk build.zig build_test_env.zig build_cold_blobs.zig
+code_paths=(src tests scripts benchmarks sdk build.zig build_test_env.zig build_cold_blobs.zig build_std_tls.zig
   ':(exclude)scripts/check-public-surface.sh' ':(exclude)sdk/AGENTS.md')
 history_status=0
 history_notes="$(clean_git . grep -n -I -E \

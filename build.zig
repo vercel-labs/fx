@@ -1,5 +1,6 @@
 const std = @import("std");
 const test_env = @import("build_test_env.zig");
+const std_tls = @import("build_std_tls.zig");
 
 const UpdateChannel = enum { stable, dev };
 
@@ -582,6 +583,7 @@ pub fn build(b: *std.Build) void {
 
     addTestCompileStep(b, exe, test_step);
     addInstallTestBundleStep(b, exe, test_step, test_fx_step, test_filters);
+    std_tls.attach(b);
     refuseTestRunsWithTmux(b);
 }
 

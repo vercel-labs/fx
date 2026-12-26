@@ -1,0 +1,306 @@
+//! Builds a cached overlay of Zig 0.17.1's `lib/` directory with TLS
+//! certificate chain constraint checks wired into `std.crypto.Certificate` and
+//! `std.crypto.tls.Client`.
+//!
+//! Each upstream file is checked against its exact SHA-256 before patching so
+//! a Zig upgrade fails loudly instead of silently changing or skipping checks.
+//! `src/core/shared/cert_chain_check.zig` is copied directly into the overlay
+//! as `std/crypto/Certificate/chain_check.zig` so production handshakes and
+//! unit/fuzz tests compile the same file.
+const std = @import("std");
+
+const certificate_rel = "std/crypto/Certificate.zig";
+const tls_client_rel = "std/crypto/tls/Client.zig";
+const chain_check_rel = "std/crypto/Certificate/chain_check.zig";
+
+const expected_certificate_sha256 = "df5db175d5194c460bb1465817a046734b0420528c5cb9778442d8df71061918";
+const expected_tls_client_sha256 = "c6fbf80138bcf5cf5e46090294e94159815e2e175df56256679ddec87cf64d2c";
+
+const Replacement = struct {
+    old: []const u8,
+    new: []const u8,
+};
+
+const certificate_replacements = [_]Replacement{
+    .{
+        .old =
+        \\pub const Bundle = @import("Certificate/Bundle.zig");
+        \\
+        ,
+        .new =
+        \\pub const Bundle = @import("Certificate/Bundle.zig");
+        \\pub const chain_check = @import("Certificate/chain_check.zig");
+        \\
+        ,
+    },
+    .{
+        .old =
+        \\        switch (parsed_subject.signature_algorithm) {
+        \\            inline .sha1WithRSAEncryption,
+        \\            .sha224WithRSAEncryption,
+        \\
+        ,
+        .new =
+        \\        switch (parsed_subject.signature_algorithm) {
+        \\            inline .sha224WithRSAEncryption,
+        \\
+        ,
+    },
+    .{
+        .old =
+        \\            .md2WithRSAEncryption, .md5WithRSAEncryption => {
+        \\                return error.CertificateSignatureAlgorithmUnsupported;
+        \\            },
+        \\
+        ,
+        .new =
+        \\            .sha1WithRSAEncryption, .md2WithRSAEncryption, .md5WithRSAEncryption => {
+        \\                return error.CertificateSignatureAlgorithmUnsupported;
+        \\            },
+        \\
+        ,
+    },
+};
+
+const tls_client_replacements = [_]Replacement{
+    .{
+        .old =
+        \\    var cert_index: usize = 0;
+        \\
+        ,
+        .new =
+        \\    var cert_index: usize = 0;
+        \\    var non_self_issued_intermediates: usize = 0;
+        \\
+        ,
+    },
+    .{
+        .old =
+        \\                        while (!certs_decoder.eof()) {
+        \\                            try certs_decoder.ensure(3);
+        \\                            const cert_size = certs_decoder.decode(u24);
+        \\                            const certd = try certs_decoder.sub(cert_size);
+        \\
+        ,
+        .new =
+        \\                        while (!certs_decoder.eof()) {
+        \\                            if (options.ca == .bundle and cert_index >= Certificate.chain_check.max_chain_certs) {
+        \\                                return error.TlsCertificateNotVerified;
+        \\                            }
+        \\                            try certs_decoder.ensure(3);
+        \\                            const cert_size = certs_decoder.decode(u24);
+        \\                            const certd = try certs_decoder.sub(cert_size);
+        \\                            const subject_der = certd.rest();
+        \\
+        ,
+    },
+    .{
+        .old =
+        \\                                // Keep track of the public key for the
+        \\                                // certificate_verify message later.
+        \\                                try main_cert_pub_key.init(subject.pub_key_algo, subject.pubKey());
+        \\                            } else {
+        \\                                try prev_cert.verify(subject, now_sec);
+        \\                            }
+        \\
+        ,
+        .new =
+        \\                                if (options.ca == .bundle) {
+        \\                                    Certificate.chain_check.checkLeaf(subject_der, subject.pub_key_algo == .rsaEncryption) catch {
+        \\                                        return error.TlsCertificateNotVerified;
+        \\                                    };
+        \\                                }
+        \\
+        \\                                // Keep track of the public key for the
+        \\                                // certificate_verify message later.
+        \\                                try main_cert_pub_key.init(subject.pub_key_algo, subject.pubKey());
+        \\                            } else {
+        \\                                try prev_cert.verify(subject, now_sec);
+        \\                                if (options.ca == .bundle) {
+        \\                                    Certificate.chain_check.checkIntermediate(subject_der, non_self_issued_intermediates) catch {
+        \\                                        return error.TlsCertificateNotVerified;
+        \\                                    };
+        \\                                    if (!mem.eql(u8, subject.subject(), subject.issuer())) {
+        \\                                        non_self_issued_intermediates += 1;
+        \\                                    }
+        \\                                }
+        \\                            }
+        \\
+        ,
+    },
+    .{
+        .old =
+        \\                                .bundle => |ca| if (verify: {
+        \\                                    try ca.lock.lockShared(ca.io);
+        \\                                    defer ca.lock.unlockShared(ca.io);
+        \\                                    break :verify ca.bundle.verify(subject, now_sec);
+        \\                                }) {
+        \\
+        ,
+        .new =
+        \\                                .bundle => |ca| if (verify: {
+        \\                                    try ca.lock.lockShared(ca.io);
+        \\                                    defer ca.lock.unlockShared(ca.io);
+        \\                                    const res: (Certificate.Bundle.VerifyError || error{TlsCertificateNotVerified})!void = if (ca.bundle.verify(subject, now_sec)) |_| blk: {
+        \\                                        const anchor_index = ca.bundle.find(subject.issuer()) orelse break :blk error.TlsCertificateNotVerified;
+        \\                                        const anchor_der = Certificate.chain_check.outerSlice(ca.bundle.bytes.items, anchor_index) orelse break :blk error.TlsCertificateNotVerified;
+        \\                                        if (!(cert_index == 0 and mem.eql(u8, subject_der, anchor_der))) {
+        \\                                            Certificate.chain_check.checkTrustAnchor(anchor_der, non_self_issued_intermediates) catch {
+        \\                                                break :blk error.TlsCertificateNotVerified;
+        \\                                            };
+        \\                                        }
+        \\                                    } else |err| err;
+        \\                                    break :verify res;
+        \\                                }) {
+        \\
+        ,
+    },
+};
+
+/// Wires the patched `zig_lib_dir` onto every compile step reachable from any
+/// top-level step except the host overlay tool itself.
+pub fn attach(b: *std.Build) void {
+    const tool = b.addExecutable(.{
+        .name = "std-tls-overlay",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("build_std_tls.zig"),
+            .target = b.graph.host,
+            .optimize = .debug,
+        }),
+    });
+    const run = b.addRunArtifact(tool);
+    run.addDirectoryArg(.zig_lib);
+    run.addFileArg(b.path("src/core/shared/cert_chain_check.zig"));
+    const out_dir = run.addOutputDirectoryArg("zig-lib");
+
+    var seen: std.ArrayList(*std.Build.Step) = .empty;
+    var pending: std.ArrayList(*std.Build.Step) = .empty;
+    for (b.top_level_steps.values()) |top| pending.append(b.allocator, &top.step) catch @panic("OOM");
+    pending.append(b.allocator, b.default_step) catch @panic("OOM");
+    pending.append(b.allocator, b.getInstallStep()) catch @panic("OOM");
+
+    while (pending.pop()) |step| {
+        if (step == &tool.step or step == &run.step) continue;
+        if (std.mem.findScalar(*std.Build.Step, seen.items, step) != null) continue;
+        seen.append(b.allocator, step) catch @panic("OOM");
+        pending.appendSlice(b.allocator, step.dependencies.items) catch @panic("OOM");
+        const compile = step.cast(std.Build.Step.Compile) orelse continue;
+        if (compile.zig_lib_dir != null) continue;
+        compile.zig_lib_dir = out_dir.dupe(b.graph);
+        out_dir.addStepDependencies(&compile.step);
+    }
+}
+
+pub fn main(init: std.process.Init) !void {
+    const gpa = init.gpa;
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len != 4) std.process.fatal("usage: std-tls-overlay <zig-lib> <chain-check.zig> <out-dir>", .{});
+
+    const src_lib = try std.Io.Dir.cwd().realPathFileAlloc(io, args[1], gpa);
+    defer gpa.free(src_lib);
+    const checker_src = args[2];
+    const out_lib = args[3];
+
+    var src = try std.Io.Dir.openDirAbsolute(io, src_lib, .{ .iterate = true });
+    defer src.close(io);
+    try std.Io.Dir.cwd().createDirPath(io, out_lib);
+    var out = try std.Io.Dir.cwd().openDir(io, out_lib, .{});
+    defer out.close(io);
+
+    try symlinkExcept(gpa, io, src_lib, src, out, "", &.{"std"});
+    try symlinkExcept(gpa, io, src_lib, src, out, "std", &.{"crypto"});
+    try symlinkExcept(gpa, io, src_lib, src, out, "std/crypto", &.{ "Certificate.zig", "Certificate", "tls" });
+    try symlinkExcept(gpa, io, src_lib, src, out, "std/crypto/Certificate", &.{"chain_check.zig"});
+    try symlinkExcept(gpa, io, src_lib, src, out, "std/crypto/tls", &.{"Client.zig"});
+
+    const checker_bytes = try std.Io.Dir.cwd().readFileAlloc(io, checker_src, gpa, .limited(2 * 1024 * 1024));
+    defer gpa.free(checker_bytes);
+    try writeFile(io, out, chain_check_rel, checker_bytes);
+
+    try patchFile(gpa, io, src, out, certificate_rel, expected_certificate_sha256, &certificate_replacements);
+    try patchFile(gpa, io, src, out, tls_client_rel, expected_tls_client_sha256, &tls_client_replacements);
+}
+
+fn symlinkExcept(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    src_lib: []const u8,
+    src_root: std.Io.Dir,
+    out_root: std.Io.Dir,
+    sub: []const u8,
+    skip: []const []const u8,
+) !void {
+    if (sub.len > 0) try out_root.createDirPath(io, sub);
+    var dir = if (sub.len > 0) try src_root.openDir(io, sub, .{ .iterate = true }) else src_root;
+    defer if (sub.len > 0) dir.close(io);
+
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (containsName(skip, entry.name)) continue;
+        const target = if (sub.len > 0)
+            try std.Io.Dir.path.join(gpa, &.{ src_lib, sub, entry.name })
+        else
+            try std.Io.Dir.path.join(gpa, &.{ src_lib, entry.name });
+        defer gpa.free(target);
+        const dest = if (sub.len > 0)
+            try std.Io.Dir.path.join(gpa, &.{ sub, entry.name })
+        else
+            try gpa.dupe(u8, entry.name);
+        defer gpa.free(dest);
+        try out_root.symLink(io, target, dest, .{ .is_directory = entry.kind == .directory });
+    }
+}
+
+fn containsName(list: []const []const u8, name: []const u8) bool {
+    for (list) |item| {
+        if (std.mem.eql(u8, item, name)) return true;
+    }
+    return false;
+}
+
+fn patchFile(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    src_root: std.Io.Dir,
+    out_root: std.Io.Dir,
+    rel: []const u8,
+    expected_hex: []const u8,
+    replacements: []const Replacement,
+) !void {
+    var current = try src_root.readFileAlloc(io, rel, gpa, .limited(4 * 1024 * 1024));
+    defer gpa.free(current);
+
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(current, &digest, .{});
+    const actual_hex = std.fmt.bytesToHex(digest, .lower);
+    if (!std.mem.eql(u8, &actual_hex, expected_hex)) {
+        std.process.fatal(
+            "build_std_tls: unexpected SHA-256 for {s}: got {s}, expected {s}; update or retire the patch for this Zig version",
+            .{ rel, &actual_hex, expected_hex },
+        );
+    }
+
+    for (replacements, 0..) |rep, idx| {
+        const count = std.mem.count(u8, current, rep.old);
+        if (count != 1) {
+            std.process.fatal(
+                "build_std_tls: replacement {d} for {s} matched {d} times (expected 1)",
+                .{ idx, rel, count },
+            );
+        }
+        const new_len = std.mem.replacementSize(u8, current, rep.old, rep.new);
+        const next = try gpa.alloc(u8, new_len);
+        _ = std.mem.replace(u8, current, rep.old, rep.new, next);
+        gpa.free(current);
+        current = next;
+    }
+
+    try writeFile(io, out_root, rel, current);
+}
+
+fn writeFile(io: std.Io, dir: std.Io.Dir, rel: []const u8, bytes: []const u8) !void {
+    var file = try dir.createFile(io, rel, .{ .truncate = true });
+    defer file.close(io);
+    try file.writeStreamingAll(io, bytes);
+}
