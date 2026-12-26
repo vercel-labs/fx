@@ -5237,7 +5237,9 @@ test "removePermissionRule removes empty category" {
     defer parsed.deinit();
 
     const workspace_obj = try workspaceOverrideObject(&parsed.value, workspace_root);
-    try std.testing.expect(workspace_obj.getPtr("permission") == null);
+    const permission = workspace_obj.getPtr("permission") orelse return error.TestExpectedEqual;
+    if (permission.* != .object) return error.TestExpectedEqual;
+    try std.testing.expect(permission.object.get("bash") == null);
 }
 
 test "user effort preference preserves unrelated workspace override keys" {

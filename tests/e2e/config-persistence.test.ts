@@ -638,7 +638,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         const afterB = JSON.parse(
           readFileSync(join(home, ".fx", "settings.json"), "utf8"),
         );
-        expect(afterB.permission).toBeUndefined();
+        expect(afterB.permission).toEqual({});
         expect(afterB.workspaces[workspaceARoot].permission.bash["local-a *"]).toBe(
           "allow",
         );
@@ -5444,7 +5444,7 @@ describe("startup settings guard", () => {
     } finally { fx.cleanup(); }
   }, 120_000);
 
-  serialTest.skipIf(!tmuxAvailable())("allowlist slash commands keep global deny and ask rules and drop empty permission blocks", async () => {
+  serialTest.skipIf(!tmuxAvailable())("allowlist slash commands keep global deny and ask rules without re-enabling global allows", async () => {
     const fx = makeCase();
     try {
       const tracePath = join(fx.home, "trace-perm-allowlist-tui.log");
@@ -5491,7 +5491,35 @@ describe("startup settings guard", () => {
       const saved = JSON.parse(readFileSync(fx.settingsPath, "utf8"));
       expect(saved.permission.bash["touch *denied-marker*"], `trace=${tracePath}`).toBe("deny");
       expect(saved.permission.bash["touch *asked-marker*"], `trace=${tracePath}`).toBe("ask");
-      expect(saved.workspaces?.[fx.workspace]?.permission, `trace=${tracePath}`).toBeUndefined();
+      expect(saved.workspaces?.[fx.workspace]?.permission, `trace=${tracePath}`).toEqual({});
+      const afterPerms = await cli(["permissions", "--json"], fx, { FX_HOME: fx.profile });
+      expect(afterPerms.code, afterPerms.stderr).toBe(0);
+      const afterRules = (JSON.parse(afterPerms.stdout) as { rules: PermRule[] }).rules;
+      expect(hasRule(afterRules, "bash", "touch *denied-marker*", "deny"), `trace=${tracePath}`).toBe(true);
+      expect(hasRule(afterRules, "bash", "touch *asked-marker*", "ask"), `trace=${tracePath}`).toBe(true);
+
+      // Removing the last workspace allow also must not silently re-enable a shadowed global allow.
+      fx.writeSettings({
+        permission_mode: "ask",
+        permission: { bash: { "echo global-allow": "allow" } },
+        workspaces: { [fx.workspace]: { permission: { bash: { "echo ok": "allow" } } } },
+      });
+      activeSession = await TmuxSession.create({
+        cwd: fx.workspace,
+        env: {
+          HOME: fx.home, FX_HOME: fx.profile, FX_AUTO_UPGRADE: "0", FX_SOUND: "0",
+          FX_DISABLE_KEYCHAIN: "1", FX_TEST_SKIP_ONBOARDING: "1",
+          AI_GATEWAY_API_KEY: "perm-global-test-key",
+        },
+        stderrPath: fx.stderrPath,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText('/allowlist remove command "echo ok"');
+      await activeSession.waitForText("removed command", TIMEOUT);
+      await closeTui();
+      const keptShadow = await cli(["permissions", "--json"], fx, { FX_HOME: fx.profile });
+      expect(keptShadow.code, keptShadow.stderr).toBe(0);
+      expect(hasRule((JSON.parse(keptShadow.stdout) as { rules: PermRule[] }).rules, "bash", "echo global-allow", "allow")).toBe(false);
     } finally { fx.cleanup(); }
   }, 120_000);
 

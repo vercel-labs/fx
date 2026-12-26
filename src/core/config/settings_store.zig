@@ -2325,7 +2325,9 @@ fn applyPermissionPatch(
             const permission = try permissionObject(arena, workspace, false) orelse break :blk .{};
             var removed: usize = 0;
             while (removeOneAllowRule(&permission.object, remove.category, remove.pattern)) removed += 1;
-            if (removed > 0 and permission.object.count() == 0) _ = workspace.orderedRemove("permission");
+            // Keep an empty "permission": {} block so removing the last workspace allow
+            // cannot silently re-enable shadowed global allow rules; mergePermissionRules
+            // still keeps global deny and ask rules active under an empty block.
             break :blk .{ .changed = removed > 0, .permission_rules_removed = removed };
         },
         .reset => |scope| blk: {
@@ -5578,7 +5580,7 @@ test "stable patches refuse experimental writes and preserve existing dev profil
     try std.testing.expectEqualStrings("web", root.object.get("sandbox_project").?.string);
 }
 
-test "permission allowlist mutations leave deny and ask rules untouched and remove empty permission block" {
+test "permission allowlist mutations leave deny and ask rules untouched and keep empty permission block" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -5641,7 +5643,7 @@ test "permission allowlist mutations leave deny and ask rules untouched and remo
     defer alloc.free(after_noop);
     try std.testing.expectEqualStrings(before, after_noop);
 
-    // Removing the last workspace allow rule (including padded duplicate) removes the empty permission key.
+    // Removing the last workspace allow rule (including padded duplicate) removes the category and keeps an empty permission block so global allows stay shadowed.
     var rem = try store.applyPermissionPatch(alloc, .{
         .scope = .local,
         .workspace_root = workspace,
@@ -5649,15 +5651,17 @@ test "permission allowlist mutations leave deny and ask rules untouched and remo
     });
     defer rem.deinit(alloc);
     try std.testing.expect(rem == .committed);
+    try std.testing.expectEqual(@as(usize, 2), rem.committed.permission_rules_removed);
     const after_rem = try store.readPrimaryForTest(alloc);
     defer alloc.free(after_rem);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, after_rem, .{});
     defer parsed.deinit();
     const ws_obj = parsed.value.object.get("workspaces").?.object.get(workspace).?.object;
-    try std.testing.expect(ws_obj.get("permission") == null);
+    const perm_after = ws_obj.get("permission") orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(@as(usize, 0), perm_after.object.count());
 }
 
-test "fixed-seed permission patch sequences keep deny and ask rules and drop empty permission blocks" {
+test "fixed-seed permission patch sequences preserve deny and ask rules verbatim" {
     const alloc = std.testing.allocator;
     const cats = [_][]const u8{ "bash", " bash ", "edit", "read" };
     const raw_cats = [_][]const u8{ "bash", "edit", "read" };
@@ -5687,28 +5691,42 @@ test "fixed-seed permission patch sequences keep deny and ask rules and drop emp
         var ws: std.json.ObjectMap = .empty;
         try ws.put(a, "permission", .{ .object = perm_obj });
 
-        const hasRestricted = struct {
-            fn count(map: *const std.json.ObjectMap) usize {
-                const p = map.get("permission") orelse return 0;
-                if (p != .object) return 0;
+        const restrictedDigest = struct {
+            fn fold(acc: *u64, cat: []const u8, pat: []const u8, act: []const u8) void {
+                var h = std.hash.Wyhash.init(0);
+                h.update(cat);
+                h.update("\x00");
+                h.update(pat);
+                h.update("\x00");
+                h.update(act);
+                acc.* +%= h.final();
+            }
+            fn of(map: *const std.json.ObjectMap) struct { usize, u64 } {
+                const p = map.get("permission") orelse return .{ 0, 0 };
+                if (p != .object) return .{ 0, 0 };
                 var total: usize = 0;
+                var acc: u64 = 0;
                 var it = p.object.iterator();
                 while (it.next()) |e| switch (e.value_ptr.*) {
                     .string => |s| if (!std.ascii.eqlIgnoreCase(s, "allow")) {
                         total += 1;
+                        fold(&acc, e.key_ptr.*, "*", s);
                     },
                     .object => |obj| {
                         var pit = obj.iterator();
                         while (pit.next()) |pe| {
-                            if (pe.value_ptr.* == .string and !std.ascii.eqlIgnoreCase(pe.value_ptr.string, "allow")) total += 1;
+                            if (pe.value_ptr.* == .string and !std.ascii.eqlIgnoreCase(pe.value_ptr.string, "allow")) {
+                                total += 1;
+                                fold(&acc, e.key_ptr.*, pe.key_ptr.*, pe.value_ptr.string);
+                            }
                         }
                     },
                     else => {},
                 };
-                return total;
+                return .{ total, acc };
             }
-        }.count;
-        const before_restricted = hasRestricted(&ws);
+        }.of;
+        const before_restricted = restrictedDigest(&ws);
 
         for (0..8) |_| {
             const cat = raw_cats[rng.uintLessThan(usize, raw_cats.len)];
@@ -5722,9 +5740,9 @@ test "fixed-seed permission patch sequences keep deny and ask rules and drop emp
                 1 => try applyPermissionPatch(a, &ws, .{ .remove = .{ .category = cat, .pattern = pat } }),
                 else => try applyPermissionPatch(a, &ws, .{ .reset = .all }),
             };
-            try std.testing.expectEqual(before_restricted, hasRestricted(&ws));
+            try std.testing.expectEqual(before_restricted, restrictedDigest(&ws));
             if (applied) |app| {
-                if (app.changed and op != 0) {
+                if (app.changed and op == 2) {
                     if (ws.get("permission")) |p| try std.testing.expect(p.object.count() > 0);
                 }
             }
