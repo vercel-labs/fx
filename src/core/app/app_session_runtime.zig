@@ -2876,16 +2876,20 @@ pub fn Runtime(comptime App: type) type {
         pub const UpgradeRestartArgsError = Allocator.Error || error{InstancePermissionModeConflict};
 
         /// Copies the resumed instance's restart flags, or returns `InstancePermissionModeConflict`
-        /// if the resulting permission override is looser than any open instance or the explicit
-        /// launch profile differs from the resumed instance's profile (RULES S1, RULES S7).
+        /// if a launch workspace directory was removed, the explicit launch profile differs from
+        /// the resumed instance's profile, or any open instance or explicitly overridden subagent
+        /// runs in a stricter permission mode than the restart (RULES S1, RULES S7).
         /// Caller frees with `cli_surface.freeArgs`.
         pub fn upgradeRestartArgs(app: *App, alloc: Allocator) UpgradeRestartArgsError![][]u8 {
+            if (comptime @hasField(App, "workspace") and @hasField(@FieldType(App, "workspace"), "launch_dir_removed")) {
+                if (app.workspace.launch_dir_removed) return error.InstancePermissionModeConflict;
+            }
             const target = upgradeResumeTarget(app);
             if (hasLaunchProfileMismatch(app, target)) return error.InstancePermissionModeConflict;
             const chosen_mode = chosenPermissionMode(app, target);
             const override_mode: ?types.PermissionMode = chosen_mode orelse
                 if (comptime @hasField(App, "launch_permission_override")) app.launch_permission_override else null;
-            if (override_mode) |mode| if (hasStricterOpenInstance(app, mode)) return error.InstancePermissionModeConflict;
+            if (hasStricterOpenAgent(app, target, override_mode)) return error.InstancePermissionModeConflict;
             return restartArgs(app, target, alloc);
         }
 
@@ -2919,19 +2923,26 @@ pub fn Runtime(comptime App: type) type {
             return if (comptime @hasField(App, "screen_owner") or @hasDecl(App, "agent")) agents.screenAgentOf(app) else &app.main_agent;
         }
 
-        fn hasStricterOpenInstance(app: *App, override_mode: types.PermissionMode) bool {
+        fn hasStricterOpenAgent(app: *App, target: *AppAgent, override_mode: ?types.PermissionMode) bool {
             if (comptime !agents.hasAgentField(App, "permission_mode")) return false;
             const Permission = app_permission_runtime.Runtime(App);
-            const limit = modeRank(override_mode);
+            const subagent_limit = modeRank(override_mode orelse Permission.viewOf(app, target).mode);
             if (comptime @hasField(App, "child_agents")) {
-                if (@import("app_agents_runtime.zig").Runtime(App).firstOpen(app) and
-                    modeRank(Permission.viewOf(app, &app.main_agent).mode) < limit) return true;
+                if (override_mode) |mode| {
+                    const limit = modeRank(mode);
+                    if (@import("app_agents_runtime.zig").Runtime(App).firstOpen(app) and
+                        modeRank(Permission.viewOf(app, &app.main_agent).mode) < limit) return true;
+                    for (app.child_agents.items) |child| {
+                        if (child.agent.role == .instance and modeRank(Permission.viewOf(app, &child.agent).mode) < limit) return true;
+                    }
+                }
                 for (app.child_agents.items) |child| {
-                    if (child.agent.role == .instance and modeRank(Permission.viewOf(app, &child.agent).mode) < limit) return true;
+                    if (child.agent.role == .subagent) if (child.agent.permission_mode) |own| if (modeRank(own) < subagent_limit) return true;
                 }
                 return false;
             }
-            return modeRank(Permission.viewOf(app, &app.main_agent).mode) < limit;
+            const mode = override_mode orelse return false;
+            return modeRank(Permission.viewOf(app, &app.main_agent).mode) < modeRank(mode);
         }
 
         fn modeRank(mode: types.PermissionMode) u8 {

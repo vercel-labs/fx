@@ -13750,7 +13750,7 @@ test.skipIf(!tmuxAvailable())(
       await active.sendHexBytes(["07"]);
       await waitForCondition(() => active!.paneStatus().dead, "fx exits instead of relaunching", UPGRADE_TIMEOUT);
       expect(existsSync(argvLogPath)).toBe(false);
-      expect(readFileSync(stderrPath, "utf8")).toContain("open instances use a stricter permission mode or different profile");
+      expect(readFileSync(stderrPath, "utf8")).toContain("permission modes, profile, or workspace folders changed from the restart flags");
       passed = true;
     } finally {
       await active?.kill();
@@ -13758,6 +13758,60 @@ test.skipIf(!tmuxAvailable())(
       gateway.stop();
       if (passed) rmSync(root, { recursive: true, force: true });
       else console.error(`retained mixed-mode trace at ${tracePath}`);
+    }
+  },
+  UPGRADE_TIMEOUT * 2,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "update restart skips relaunch when a launch --add-dir folder was removed",
+  async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-upd-add-dir-rm-")));
+    const home = join(root, "home");
+    const workspace = join(root, "ws");
+    const shared = join(root, "shared");
+    const installDir = join(root, "install");
+    const argvLogPath = join(root, "upgrade-argv.log");
+    const stderrPath = join(root, "stderr.log");
+    const tracePath = join(root, "trace.log");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(shared, { recursive: true });
+    mkdirSync(installDir, { recursive: true });
+    writeFileSync(stderrPath, "");
+    writeFileSync(tracePath, "");
+    const installedFx = join(installDir, "fx");
+    copyFileSync(FX_BIN, installedFx);
+    chmodSync(installedFx, 0o755);
+    const gateway = startFakeGateway([]);
+    const release = startUpgradeServer(root, argvLogPath);
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      active = await TmuxSession.create({
+        cmd: [installedFx, "--add-dir", shared].map(shellQuote).join(" "),
+        cwd: workspace,
+        remainOnExit: true,
+        env: { ...manualUpgradeEnv(home, gateway, release), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "core,session,upgrade" },
+        stderrPath,
+        width: 110,
+        height: 32,
+      });
+      await active.waitForComposer(TIMEOUT);
+      await active.sendText(`/workspace remove ${shared}`);
+      await active.waitForText("additional directories: (none)", TIMEOUT);
+      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.sendHexBytes(["07"]);
+      await waitForCondition(() => active!.paneStatus().dead, "fx exits instead of relaunching", UPGRADE_TIMEOUT);
+      expect(existsSync(argvLogPath)).toBe(false);
+      expect(readFileSync(stderrPath, "utf8")).toContain("permission modes, profile, or workspace folders changed from the restart flags");
+      passed = true;
+    } finally {
+      await active?.kill();
+      release.stop();
+      gateway.stop();
+      if (passed) rmSync(root, { recursive: true, force: true });
+      else console.error(`retained add-dir-rm trace at ${tracePath}`);
     }
   },
   UPGRADE_TIMEOUT * 2,

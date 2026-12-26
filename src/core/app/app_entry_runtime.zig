@@ -457,7 +457,7 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
     if (relaunch_request != null) {
         upgrade_args = app_session_runtime.Runtime(App).upgradeRestartArgs(app, alloc) catch |err| blk: {
             const msg = switch (err) {
-                error.InstancePermissionModeConflict => "fx: update installed, but open instances use a stricter permission mode or different profile than the restart flags, so fx quit instead of restarting.\n",
+                error.InstancePermissionModeConflict => "fx: update installed, but the session's permission modes, profile, or workspace folders changed from the restart flags, so fx quit instead of restarting.\n",
                 error.OutOfMemory => "fx: update installed, but fx could not copy its launch flags to the new version, so it quit instead of restarting.\n",
             };
             debug_trace.logf("upgrade", "event=relaunch_skipped reason=restart_args_failed err={s}", .{@errorName(err)});
@@ -799,6 +799,7 @@ test "upgradeRestartArgs preserves chosen owner mode and refuses widening siblin
         permission_state: struct {} = .{},
         launch_args: []const []const u8 = &.{},
         launch_permission_override: ?types.PermissionMode = null,
+        workspace: struct { launch_dir_removed: bool = false } = .{},
         instances: struct { first_open: bool = true, seed: struct { profile_name: ?[]const u8 = null } = .{} } = .{},
         child_agents: struct { items: []const *ChosenChild = &.{} } = .{},
         main_agent: ChosenAgent = .{},
@@ -873,6 +874,20 @@ test "upgradeRestartArgs preserves chosen owner mode and refuses widening siblin
     defer cli_surface.freeArgs(alloc, same_profile);
     try std.testing.expectEqual(@as(usize, 1), same_profile.len);
     try std.testing.expectEqualStrings("--profile=writer", same_profile[0]);
+
+    // A subagent with an explicit stricter mode blocks restart under a looser
+    // override or profile-derived target mode; an inheriting subagent does not.
+    var narrowed_sub: ChosenChild = .{ .agent = .{ .permission_mode = .ask, .role = .subagent, .root_instance = &restricted_sibling.agent } };
+    app.child_agents = .{ .items = &.{ &restricted_sibling, &narrowed_sub } };
+    try std.testing.expectError(error.InstancePermissionModeConflict, Session.upgradeRestartArgs(&app, alloc));
+    narrowed_sub.agent.permission_mode = null;
+    const inheriting_sub = try Session.upgradeRestartArgs(&app, alloc);
+    defer cli_surface.freeArgs(alloc, inheriting_sub);
+    try std.testing.expectEqual(@as(usize, 1), inheriting_sub.len);
+
+    // Removing a launch --add-dir directory during the session blocks restart.
+    app.workspace.launch_dir_removed = true;
+    try std.testing.expectError(error.InstancePermissionModeConflict, Session.upgradeRestartArgs(&app, alloc));
 }
 
 test "an upgrade relaunch refuses to restart instead of dropping flags when allocation fails" {
