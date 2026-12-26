@@ -711,4 +711,106 @@ describe("generic permission typed errors", () => {
       );
     }
   });
+
+  function rawShellToolCallSse(id: string, command: string, rawTimeoutMs: string) {
+    const event = `{"type":"tool-call","toolCallId":${JSON.stringify(id)},"toolName":"shell","input":{"action":"run","command":${JSON.stringify(command)},"profile":"clean","yield_time_ms":30000,"timeout_ms":${rawTimeoutMs}}}`;
+    const finish = `{"type":"finish","finishReason":{"unified":"tool-calls","raw":"tool-calls"}}`;
+    return new Response(`data: ${event}\n\ndata: ${finish}\n\ndata: [DONE]\n\n`, {
+      headers: { "content-type": "text/event-stream" },
+    });
+  }
+
+  test(
+    "direct read-only shell command completes when timeout_ms exceeds max int64",
+    async () => {
+      const root = createIsolatedRoot("fx-large-timeout-");
+      const traceLog = join(root.root, "trace.log");
+      let called = false;
+      const gateway = startDynamicFakeGateway((body) => {
+        if (!called) {
+          called = true;
+          return rawShellToolCallSse("call_big_timeout", "pwd", "9223372036854775808");
+        }
+        expect(body).toContain(root.workspace);
+        return fakeGatewayFinalText("LARGE_TIMEOUT_OK");
+      });
+      try {
+        const result = await runFx(["ask", "--json", "Print working directory."], {
+          cwd: root.workspace,
+          env: {
+            ...permissionEnv(root.home, gateway),
+            FX_TRACE_LOG: traceLog,
+          },
+          timeoutMs: TIMEOUT,
+        });
+        expect(result.code, `trace=${traceLog}\nstderr=${result.stderr}`).toBe(0);
+        const parsed = parseFxJson(result);
+        expect(parsed.output).toBe("LARGE_TIMEOUT_OK");
+        expect(existsSync(join(root.home, ".fx", "diagnostics", "last-crash.jsonl"))).toBe(false);
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "outside fuzz (fixed seed): large shell timeout_ms values above max int64 never crash fx",
+    async () => {
+      const SEED = 6282026;
+      let state = SEED;
+      const nextU32 = (): number => {
+        state = (state + 0x6d2b79f5) | 0;
+        let t = Math.imul(state ^ (state >>> 15), 1 | state);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return (t ^ (t >>> 14)) >>> 0;
+      };
+      const base = 1n << 63n;
+      const mask = (1n << 63n) - 1n;
+      const values = [
+        "9223372036854775808",
+        "18446744073709551615",
+      ];
+      for (let i = 0; i < 4; i += 1) {
+        const hi = BigInt(nextU32());
+        const lo = BigInt(nextU32());
+        values.push((base + (((hi << 32n) | lo) & mask)).toString());
+      }
+      const root = createIsolatedRoot("fx-large-timeout-fuzz-");
+      const traceLog = join(root.root, "trace.log");
+      let step = 0;
+      const gateway = startDynamicFakeGateway(() => {
+        if (step < values.length) {
+          const raw = values[step]!;
+          const id = `call_fuzz_timeout_${step}`;
+          step += 1;
+          return rawShellToolCallSse(id, "pwd", raw);
+        }
+        return fakeGatewayFinalText("FUZZ_TIMEOUT_OK");
+      });
+      try {
+        const result = await runFx(
+          ["ask", "--json", "--timeout", "9223372036854776", "Check directory with large timeouts."],
+          {
+            cwd: root.workspace,
+            env: {
+              ...permissionEnv(root.home, gateway),
+              FX_TRACE_LOG: traceLog,
+            },
+            timeoutMs: TIMEOUT,
+          },
+        );
+        expect(result.code, `seed=${SEED} trace=${traceLog}\nstderr=${result.stderr}`).toBe(0);
+        const parsed = parseFxJson(result);
+        expect(parsed.output).toBe("FUZZ_TIMEOUT_OK");
+        expect(step).toBe(values.length);
+        expect(existsSync(join(root.home, ".fx", "diagnostics", "last-crash.jsonl"))).toBe(false);
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
 });
