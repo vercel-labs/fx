@@ -20353,6 +20353,85 @@ test "cancel after late command output freezes partial live reply once and ignor
     try std.testing.expectEqual(@as(usize, 0), try countRowsContaining(&h, "STALE_FAILED_ATTEMPT_TAIL"));
 }
 
+test "agent preview footer uses blank screen rows without consuming shell rows" {
+    const alloc = std.testing.allocator;
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    try input.edit_state.input.appendSlice(alloc, "draft");
+    input.edit_state.cursor = 2;
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    const rows: []const render_input.AgentsMenuRow = &.{
+        .{ .name = "fx 1", .title = "", .state = "idle", .model = "" },
+        .{ .name = "fx 2", .title = "", .state = "idle", .model = "" },
+    };
+    var ctx: render_input.RenderContext = .{
+        .stream = .{},
+        .has_api_key = true,
+        .model = "gpt-5.1",
+        .input = &input,
+    };
+    var h = try Harness.init(alloc, 100, 40, 4);
+    defer h.deinit();
+    try h.vt.feed("\x1b[1;1H$ shell row\x1b[2;1Hshell output");
+    try h.shell.shadow_vt.?.feed("\x1b[1;1H$ shell row\x1b[2;1Hshell output");
+    try h.shell.initViewport(&h.metrics, 3);
+    _ = try h.shell.appendRawTranscriptEntryClassified(alloc, "short 界 e\u{301} preview\n", .unknown_raw);
+    try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
+    try h.flush();
+    const compact_cursor = h.vt.cursor_row;
+    const compact_col = h.vt.cursor_col;
+    const history_before = h.shell.transcriptCommitDiagnostic().history_visual_offset;
+
+    ctx.agents_menu = .{ .rows = rows };
+    try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
+    try h.flush();
+    const heading = try findRowContaining(&h, "Agents 2");
+    try std.testing.expectEqual(@as(u16, 40), h.shell.committed_frame_layout.footer_area.bottom);
+    try std.testing.expectEqual(@as(u16, 3), h.shell.owned_top_row);
+    try std.testing.expectEqual(@as(u16, 0), h.last_frame.committed_scroll_rows);
+    try expectRowTrimmedEquals(&h, 1, "$ shell row");
+    try expectRowTrimmedEquals(&h, 2, "shell output");
+    for (h.shell.committed_frame_layout.transcript_area.bottom + 1..h.shell.committed_frame_layout.footer_area.top) |row| {
+        try expectRowEmpty(&h, @intCast(row));
+    }
+    try std.testing.expectEqual(history_before, h.shell.transcriptCommitDiagnostic().history_visual_offset);
+
+    // A different number of filtered results changes the footer's height, not its bottom.
+    ctx.agents_menu = .{ .rows = rows[0..1], .search = "1" };
+    try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
+    try h.flush();
+    try std.testing.expect((try findRowContaining(&h, "Agents 1")) > heading);
+    try std.testing.expectEqual(@as(u16, 40), h.shell.committed_frame_layout.footer_area.bottom);
+    ctx.agents_menu = .{ .rows = rows };
+    try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
+    try h.flush();
+    try std.testing.expectEqual(heading, try findRowContaining(&h, "Agents 2"));
+    try std.testing.expectEqual(history_before, h.shell.transcriptCommitDiagnostic().history_visual_offset);
+
+    ctx.agents_menu = .{};
+    try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
+    try h.flush();
+    try std.testing.expectEqual(compact_cursor, h.vt.cursor_row);
+    try std.testing.expectEqual(compact_col, h.vt.cursor_col);
+    try std.testing.expectEqual(compact_cursor, try findRowContaining(&h, "draft"));
+    try expectRowEmpty(&h, heading);
+    try std.testing.expectEqual(history_before, h.shell.transcriptCommitDiagnostic().history_visual_offset);
+
+    for (0..12) |_| {
+        _ = try h.shell.appendRawTranscriptEntryClassified(alloc, "additional preview row\n", .unknown_raw);
+    }
+    ctx.agents_menu = .{ .rows = rows, .selected = 1 };
+    try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
+    try h.flush();
+    try expectGridContains(&h, "additional preview row");
+    try std.testing.expectEqual(heading, try findRowContaining(&h, "Agents 2"));
+    try resizeLiveThenSettled(&h, &approval, ctx, 100, 32);
+    try std.testing.expectEqual(heading - 8, try findRowContaining(&h, "Agents 2"));
+    try resizeLiveThenSettled(&h, &approval, ctx, 100, 40);
+    try std.testing.expectEqual(heading, try findRowContaining(&h, "Agents 2"));
+}
+
 test "agents menu empty search renders cleanly in 5 to 11 row terminals and after resizing into them" {
     const alloc = std.testing.allocator;
     var input = InputRuntime{};
@@ -20379,6 +20458,7 @@ test "agents menu empty search renders cleanly in 5 to 11 row terminals and afte
         try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
         try h.flush();
         try expectGridContains(&h, "Agents 0");
+        try std.testing.expectEqual(size[1], h.shell.committed_frame_layout.footer_area.bottom);
     }
 
     // Start roomy at 80x24 with the empty search open, then resize into 60x11 and 20x5.
@@ -20394,6 +20474,7 @@ test "agents menu empty search renders cleanly in 5 to 11 row terminals and afte
     try expectGridContains(&h, "Agents 0");
     try resizeLiveThenSettled(&h, &approval, ctx, 20, 5);
     try expectGridContains(&h, "Agents 0");
+    try std.testing.expectEqual(@as(u16, 5), h.shell.committed_frame_layout.footer_area.bottom);
 }
 
 const FullTranscriptCloseAfterResizeCase = struct {

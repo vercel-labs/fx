@@ -1086,6 +1086,7 @@ pub const SurfaceFooterMeasurement = struct {
             3;
         const natural_rows = input_rows +| banner_rows +| picker_block_rows;
         return .{
+            .placement_policy = if (self.show_picker and self.picker_kind == .agents) .anchor_bottom else .compact_until_full,
             .natural_rows = natural_rows,
             .min_rows = 1,
             .max_rows = natural_rows,

@@ -2200,10 +2200,11 @@ pub fn Runtime(comptime App: type) type {
                         .cursor_col = presentation_shell.cursor_col,
                         .replaceable_row = presentation_shell.replaceable_row,
                     };
-                const neutral_footer = if (footer_measurement) |*measurement|
+                var neutral_footer = if (footer_measurement) |*measurement|
                     measurement.frameLayoutMeasurement()
                 else
                     footerMeasurementFromRows(footer_frame.paint.footer);
+                if (render_reconciliation.alternate_screen_owns_rendering) neutral_footer.placement_policy = .compact_until_full;
                 var frame_activity = if (footer_measurement) |*measurement|
                     frameActivityStateFromMeasurement(presentation_shell, measurement)
                 else

@@ -10,6 +10,7 @@ const Layout = types.Layout;
 
 const FramePlacementPolicy = enum {
     compact_until_full,
+    anchor_bottom,
 };
 
 pub const FrameRect = struct {
@@ -40,6 +41,7 @@ pub const FrameRect = struct {
 };
 
 pub const FooterMeasurement = struct {
+    placement_policy: FramePlacementPolicy = .compact_until_full,
     natural_rows: u16,
     min_rows: u16,
     max_rows: u16,
@@ -156,7 +158,6 @@ pub const CommittedLayoutSnapshot = struct {
             .blank_area = rectFromBand(plan.blank_band),
             .footer_gap_area = rectFromBand(plan.footer_gap_band),
             .solved_frame_height = owned_band.height(),
-            .placement_policy = .compact_until_full,
         };
         layout.layout_id = layoutId(layout);
         return fromLayout(layout);
@@ -181,7 +182,6 @@ pub const SolveInput = struct {
     prompt_turn: PromptTurnReservation = .{},
     body_mode: BodyMode = .transcript,
     prior: CommittedLayoutSnapshot = .{},
-    placement_policy: FramePlacementPolicy = .compact_until_full,
 };
 
 const PreservedRowReleasePlan = struct {
@@ -203,7 +203,6 @@ pub const FrameLayout = struct {
     blank_area: FrameRect,
     footer_gap_area: FrameRect,
     solved_frame_height: u16,
-    placement_policy: FramePlacementPolicy,
 
     pub fn toPaintPlan(self: FrameLayout, options: PaintPlanOptions) paint_plan.PaintPlan {
         const footer_rows = shiftFooterRows(options.footer_rows, self.footer_area.top);
@@ -288,7 +287,7 @@ pub fn solve(input: SolveInput) FrameLayout {
     const transcript_height = @min(natural_body_rows, body_capacity);
     const natural_content_rows = transcript_height +| reserved_activity_rows +| footer_height;
     const transition_rows = solvePromptTurnReservation(input, footer_height, available_rows);
-    const solved_frame_height = if (keepsBottomRow(input, owned_top, footer_height))
+    const solved_frame_height = if (input.footer.placement_policy == .anchor_bottom or keepsBottomRow(input, owned_top, footer_height))
         available_rows
     else
         @min(available_rows, @max(natural_content_rows, transition_rows));
@@ -336,7 +335,6 @@ pub fn solve(input: SolveInput) FrameLayout {
         .blank_area = blank_area,
         .footer_gap_area = footer_gap_area,
         .solved_frame_height = solved_frame_height,
-        .placement_policy = input.placement_policy,
     };
     result.layout_id = layoutId(result);
     return result;
@@ -350,6 +348,8 @@ pub fn solveWithPreservedRowRelease(input: SolveInput, release_floor_rows: u16) 
 
     var maximum_input = input;
     maximum_input.owned_top = 1;
+    // Presentation padding does not make room by scrolling shell rows.
+    maximum_input.footer.placement_policy = .compact_until_full;
     if (input.owned_top == 1) maximum_input.prompt_turn = .{};
     const maximum = solve(maximum_input);
     const geometry_top = if (maximum.solved_frame_height == 0)
@@ -519,7 +519,6 @@ fn layoutId(layout: FrameLayout) u64 {
     hashRect(&hasher, layout.blank_area);
     hashRect(&hasher, layout.footer_gap_area);
     hashU16(&hasher, layout.solved_frame_height);
-    hashU16(&hasher, @backingInt(layout.placement_policy));
     const value = hasher.final();
     return if (value == 0) 1 else value;
 }
