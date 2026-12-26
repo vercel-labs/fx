@@ -586,7 +586,7 @@ pub const Client = struct {
         // An answer can quote the credential its request carried.
         var transfer: [64]u8 = undefined;
         defer std.crypto.secureZero(u8, &transfer);
-        const reader = response.reader(&transfer);
+        const reader = responseBodyReader(&response, &transfer);
         if (std.ascii.startsWithIgnoreCase(content_type, "text/event-stream")) {
             if (status / 100 == 2) try c.put(.{ .opened = key });
             return c.readEvents(key, status, reader, req.connection);
@@ -802,7 +802,7 @@ pub const Client = struct {
         // A fetch's answer can be the tokens themselves.
         var transfer: [64]u8 = undefined;
         defer std.crypto.secureZero(u8, &transfer);
-        got.body = response.reader(&transfer).allocRemaining(c.wiping.allocator(), .limited(1 << 20)) catch |err| {
+        got.body = responseBodyReader(&response, &transfer).allocRemaining(c.wiping.allocator(), .limited(1 << 20)) catch |err| {
             if (err == error.ReadFailed and req.connection != null and connectionCanceled(req.connection.?)) return error.Canceled;
             return got;
         };
@@ -916,6 +916,27 @@ fn takeWiped(gpa: std.mem.Allocator, list: *std.ArrayList(u8)) std.mem.Allocator
     @memcpy(out, list.items);
     freeWiped(gpa, list);
     return out;
+}
+
+/// Standalone copy of `core/shared/http_response.bodyReader` because `src/mcp/`
+/// compiles as an independent Zig module (`-Mmcp=src/mcp/mcp.zig`). Returns
+/// `.ending` without waiting for EOF on `HEAD`, `1xx`, `204`, and `304`.
+fn responseBodyReader(response: *std.http.Client.Response, transfer_buffer: []u8) *std.Io.Reader {
+    const status = response.head.status;
+    if (response.request.method == .HEAD or
+        status.class() == .informational or
+        status == .no_content or
+        status == .not_modified)
+    {
+        if (status.class() == .informational or response.request.payload_pending) {
+            if (response.request.connection) |conn| conn.closing = true;
+        }
+        response.request.response_transfer_encoding = .none;
+        response.request.response_content_length = 0;
+        response.request.reader.state = .ready;
+        return .ending;
+    }
+    return response.reader(transfer_buffer);
 }
 
 /// Ends `req`, closing its connection when it sent a body and its answer was
