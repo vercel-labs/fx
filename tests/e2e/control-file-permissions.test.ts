@@ -1275,6 +1275,43 @@ describe("auto mode reviews writes inside fx's home folder", () => {
       const throughRes = await runProbe(root, root.workspace, through, "caution");
       expect(throughRes.gw.classifierRequests, "symlinked subdir").toHaveLength(1);
       expect(existsSync(join(linkedTarget, "item.json"))).toBe(false);
+
+      // Combined: symlinked HOME + write through real path into symlinked subdir (both absent and existing).
+      const combinedExisting = join(linkedTarget, "group.json");
+      writeFileSync(combinedExisting, "before\n");
+      const combinedRes = await runProbe(root, root.home, join(root.fxDir, "linked", "group.json"), "caution", { HOME: homeLink }, "edit_file");
+      expect(combinedRes.gw.classifierRequests, "symlinked home + subdir edit").toHaveLength(1);
+      expect(readFileSync(combinedExisting, "utf8")).toBe("before\n");
+
+      // Symlink alias into ~/.fx followed by symlinked subdir outside ~/.fx.
+      const aliasFx = join(root.home, "alias-fx");
+      symlinkSync(root.fxDir, aliasFx);
+      const aliasRes = await runProbe(root, root.home, join(aliasFx, "linked", "via-alias.json"), "caution");
+      expect(aliasRes.gw.classifierRequests, "alias-fx + subdir").toHaveLength(1);
+      expect(existsSync(join(linkedTarget, "via-alias.json"))).toBe(false);
+
+      // FX_HOME containing `..` combined with a symlinked subdir.
+      const customFx = join(root.workspace, ".dot-fx");
+      const customParent = join(root.workspace, "a");
+      const customOut = join(root.workspace, "out");
+      mkdirSync(customFx, { recursive: true, mode: 0o700 });
+      mkdirSync(customParent, { recursive: true });
+      mkdirSync(customOut, { recursive: true });
+      writeFileSync(join(customFx, "settings.json"), JSON.stringify(SETTINGS));
+      symlinkSync(customOut, join(customFx, "linked"));
+      const dotdotRes = await runProbe(root, root.workspace, ".dot-fx/linked/x.json", "caution", { FX_HOME: `${customParent}/../.dot-fx` });
+      expect(dotdotRes.gw.classifierRequests, "FX_HOME with .. + subdir").toHaveLength(1);
+      expect(existsSync(join(customOut, "x.json"))).toBe(false);
+
+      // Direct edit to the destination of a top-level symlinked subdir inside ~/.fx (such as hosts).
+      const hostsReal = join(root.top, "dotfiles", "hosts");
+      mkdirSync(hostsReal, { recursive: true });
+      const hostFile = join(hostsReal, "group.json");
+      writeFileSync(hostFile, "before\n");
+      symlinkSync(hostsReal, join(root.fxDir, "hosts"));
+      const directHostRes = await runProbe(root, join(root.top, "dotfiles"), "hosts/group.json", "caution", {}, "edit_file");
+      expect(directHostRes.gw.classifierRequests, "direct write to symlinked hosts target").toHaveLength(1);
+      expect(readFileSync(hostFile, "utf8")).toBe("before\n");
     }
   }, TIMEOUT * 3);
 
@@ -1352,9 +1389,14 @@ describe("auto mode reviews writes inside fx's home folder", () => {
             },
             timeoutMs: TIMEOUT,
           });
-          const diag = `seed=${SEED} iter=${j} layout=${layout} inside=${inside} existing=${existing} target=${target} code=${res.code}`;
+          const diag = `seed=${SEED} iter=${j} layout=${layout} inside=${inside} existing=${existing} target=${target} code=${res.code} trace=${tracePath}`;
           expect(res.code, diag).toBe(0);
           expect(/panic/i.test(res.stderr), diag).toBe(false);
+          expect(existsSync(tracePath), diag).toBe(true);
+          for (const match of readFileSync(tracePath, "utf8").matchAll(/https?:\/\/[^\s"'<>]+/g)) {
+            const host = new URL(match[0]!.replace(/[),.;]+$/, "")).hostname.toLowerCase();
+            expect(host === "127.0.0.1" || host === "localhost" || host === "::1", `${diag} url=${match[0]}`).toBe(true);
+          }
           if (inside) {
             expect(gw.classifierRequests, diag).toHaveLength(1);
             if (existing) expect(readFileSync(target, "utf8"), diag).toBe("before\n");

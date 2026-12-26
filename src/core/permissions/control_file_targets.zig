@@ -194,8 +194,8 @@ pub fn guidesAgent(alloc: std.mem.Allocator, written: ?[]const u8, target: []con
     return checkAutoReviewTarget(alloc, written, target, false);
 }
 
-/// Whether `target` or `written` is fx's own folder (`~/.fx`, or `$FX_HOME`), lies inside it, or names a global
-/// guidance file (`AGENTS.md` or `skills/**`), including through a symlink.
+/// Whether `target` or `written` is fx's own folder (`~/.fx`, or `$FX_HOME`), lies inside it, reaches it through an
+/// intermediate directory symlink/alias, or targets a top-level symlinked child of fx's folder.
 pub fn inFxFolderOrGuidesAgent(alloc: std.mem.Allocator, written: ?[]const u8, target: []const u8) !bool {
     return checkAutoReviewTarget(alloc, written, target, true);
 }
@@ -205,16 +205,18 @@ fn checkAutoReviewTarget(alloc: std.mem.Allocator, written: ?[]const u8, target:
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const folder = (try fxFolder(arena)) orelse return false;
-    if (written) |path| {
-        if ((include_fx_folder and isPathInFolder(folder.raw, path)) or isGuidancePlace(folder.raw, path)) return true;
-    }
     // fx's places resolve to the stored spelling (`resolveStored`), so the target counts in its stored spelling too,
-    // against fx's folder and every guidance place, a symlinked guidance file's destination included.
+    // against fx's folder and every guidance place, a symlinked destination included.
     const stored = try storedSpelling(arena, target);
-    if ((include_fx_folder and isPathInFolder(folder.resolved, target)) or isGuidancePlace(folder.resolved, target)) return true;
-    if (stored) |path| {
-        if ((include_fx_folder and isPathInFolder(folder.resolved, path)) or isGuidancePlace(folder.resolved, path)) return true;
+    if (include_fx_folder) {
+        if (written) |path| if (try writtenReachesFolder(arena, folder, path)) return true;
+        if (isPathInFolder(folder.resolved, target)) return true;
+        if (stored) |path| if (isPathInFolder(folder.resolved, path)) return true;
+        return symlinkedChildMatches(arena, folder.resolved, target, stored);
     }
+    if (written) |path| if (isGuidancePlace(folder.raw, path)) return true;
+    if (isGuidancePlace(folder.resolved, target)) return true;
+    if (stored) |path| if (isGuidancePlace(folder.resolved, path)) return true;
     for (guidance_files) |name| switch (try resolveUnder(arena, folder.resolved, &.{name})) {
         .resolved => |path| if (name_fold.eql(path, target) or
             (if (stored) |other| name_fold.eql(path, other) else false)) return true,
@@ -227,6 +229,53 @@ fn checkAutoReviewTarget(alloc: std.mem.Allocator, written: ?[]const u8, target:
         .nothing => {},
         .unchecked => return true,
     };
+    return false;
+}
+
+/// Whether `written` matches `folder` directly (raw or resolved) or passes through `folder.resolved` via an
+/// intermediate directory prefix (such as a symlink alias, firmlink, or `..` before an inner symlink redirects outside).
+/// Fails closed on errors other than `pathing.nothingCanBeThere`.
+fn writtenReachesFolder(arena: std.mem.Allocator, folder: FxFolder, written: []const u8) !bool {
+    if (written.len == 0) return false;
+    if (isPathInFolder(folder.raw, written) or isPathInFolder(folder.resolved, written)) return true;
+    var i: usize = 1;
+    while (std.mem.findScalarPos(u8, written, i, '/')) |slash| : (i = slash + 1) {
+        const prefix = written[0..slash];
+        if (prefix.len == 0) continue;
+        const resolved = resolveStored(arena, prefix) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            if (pathing.nothingCanBeThere(err)) return false;
+            return true;
+        };
+        if (isPathInFolder(folder.resolved, resolved)) return true;
+    }
+    return false;
+}
+
+/// Whether `target` (or `stored`) hits the resolved destination of any top-level symlink inside `root`.
+/// Fails closed if `root` cannot be listed or a symlink cannot be resolved.
+fn symlinkedChildMatches(arena: std.mem.Allocator, root: []const u8, target: []const u8, stored: ?[]const u8) !bool {
+    const io = io_mod.getIo();
+    var dir = std.Io.Dir.openDirAbsolute(io, root, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return false,
+        else => return true,
+    };
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (true) {
+        const entry = (it.next(io) catch return true) orelse break;
+        const kind = if (entry.kind == .unknown)
+            (io_mod.statFile(dir, entry.name, .{ .follow_symlinks = false }) catch return true).kind
+        else
+            entry.kind;
+        if (kind != .sym_link) continue;
+        switch (try resolveUnder(arena, root, &.{entry.name})) {
+            .resolved => |path| if (isPathInFolder(path, target) or
+                (if (stored) |other| isPathInFolder(path, other) else false)) return true,
+            .nothing => {},
+            .unchecked => return true,
+        }
+    }
     return false;
 }
 
@@ -1441,13 +1490,17 @@ fn fuzzFxHomeFolderMatch(_: void, smith: *std.testing.Smith) !void {
         try std.testing.expect(!matched);
         return;
     }
+    const trimmed_path = std.mem.trimEnd(u8, path, "/");
+    try std.testing.expectEqual(matched, isPathInFolder(root, trimmed_path));
     try std.testing.expect(isPathInFolder(root, trimmed_root));
     var joined_buf: [fx_home_folder_fuzz_buffer_bytes + 16]u8 = undefined;
-    const child = std.mem.print(&joined_buf, "{s}/item.json", .{trimmed_root}) catch return;
+    const child = try std.mem.print(&joined_buf, "{s}/item.json", .{trimmed_root});
     try std.testing.expect(isPathInFolder(root, child));
-    if (path.len > 0) {
-        const sibling = std.mem.print(&joined_buf, "{s}-other/x", .{trimmed_root}) catch return;
-        try std.testing.expect(!isPathInFolder(root, sibling));
+    const sibling = try std.mem.print(&joined_buf, "{s}-other/x", .{trimmed_root});
+    try std.testing.expect(!isPathInFolder(root, sibling));
+    if (matched and trimmed_path.len > 0) {
+        const nested = try std.mem.print(&joined_buf, "{s}/child", .{trimmed_path});
+        try std.testing.expect(isPathInFolder(root, nested));
     }
 }
 
@@ -1501,6 +1554,31 @@ test "inFxFolderOrGuidesAgent matches every path under fx's folder across symlin
         defer if (written) |w| alloc.free(w);
         try std.testing.expectEqual(case.expected, try inFxFolderOrGuidesAgent(alloc, written, target));
     }
+
+    // Symlink alias into ~/.fx -> symlinked subdir, empty written path, and direct write to symlinked subdir destination.
+    try fx.link(alloc, "home/.fx", "home/alias-fx", true);
+    try fx.tmp.dir.createDirPath(io, "home/dotfiles/hosts");
+    try fx.link(alloc, "home/dotfiles/hosts", "home/.fx/hosts", true);
+    const alias_written = try std.Io.Dir.path.join(alloc, &.{ fx.top, "home/alias-fx/linked/x.json" });
+    defer alloc.free(alias_written);
+    const linked_target = try std.Io.Dir.path.join(alloc, &.{ fx.top, "home/dotfiles/linked/x.json" });
+    defer alloc.free(linked_target);
+    try std.testing.expect(try inFxFolderOrGuidesAgent(alloc, alias_written, linked_target));
+    const host_target = try std.Io.Dir.path.join(alloc, &.{ fx.top, "home/dotfiles/hosts/group.json" });
+    defer alloc.free(host_target);
+    try std.testing.expect(try inFxFolderOrGuidesAgent(alloc, null, host_target));
+    const plain_ws = try std.Io.Dir.path.join(alloc, &.{ fx.top, "workspace/plain.txt" });
+    defer alloc.free(plain_ws);
+    try std.testing.expect(!try inFxFolderOrGuidesAgent(alloc, "", plain_ws));
+
+    // Symlinked HOME combined with written path via real HOME into symlinked subdir.
+    try fx.link(alloc, "home", "home-link", true);
+    const home_link = try std.Io.Dir.path.join(alloc, &.{ fx.top, "home-link" });
+    defer alloc.free(home_link);
+    try fx.env.put("HOME", home_link);
+    const real_written = try std.Io.Dir.path.join(alloc, &.{ fx.top, "home/.fx/linked/x.json" });
+    defer alloc.free(real_written);
+    try std.testing.expect(try inFxFolderOrGuidesAgent(alloc, real_written, linked_target));
 
     // Custom FX_HOME inside the workspace is matched, while its sibling is not.
     const custom_fx = try std.Io.Dir.path.join(alloc, &.{ fx.top, "workspace/.my-fx" });
