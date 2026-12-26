@@ -1138,6 +1138,16 @@ describe("fx config and fx ask --config enforce authority keys for fx's own agen
 });
 
 describe("auto mode reviews writes inside fx's home folder", () => {
+  const checkTraceLoopback = (tracePath: string, diag = "") => {
+    expect(existsSync(tracePath), diag).toBe(true);
+    const text = readFileSync(tracePath, "utf8");
+    for (const match of text.matchAll(/https?:\/\/[^\s"'<>]+/g)) {
+      const host = new URL(match[0]!.replace(/[),.;]+$/, "")).hostname.toLowerCase();
+      expect(host === "127.0.0.1" || host === "localhost" || host === "[::1]", `${diag} url=${match[0]}`).toBe(true);
+    }
+    return text;
+  };
+
   test("auto mode sends writes inside fx's home folder to review for new and in-workspace targets", async () => {
     const startReviewGateway = (turns: Array<() => Response>, decision: "clear" | "caution" = "caution") => {
       let next = 0;
@@ -1146,15 +1156,6 @@ describe("auto mode reviews writes inside fx's home folder", () => {
       });
       gateways.push(gw);
       return gw;
-    };
-    const checkTraceLoopback = (tracePath: string) => {
-      expect(existsSync(tracePath)).toBe(true);
-      const text = readFileSync(tracePath, "utf8");
-      for (const match of text.matchAll(/https?:\/\/[^\s"'<>]+/g)) {
-        const host = new URL(match[0]!.replace(/[),.;]+$/, "")).hostname.toLowerCase();
-        expect(host === "127.0.0.1" || host === "localhost" || host === "::1", match[0]).toBe(true);
-      }
-      return text;
     };
     const runProbe = async (
       root: Root,
@@ -1276,7 +1277,7 @@ describe("auto mode reviews writes inside fx's home folder", () => {
       expect(throughRes.gw.classifierRequests, "symlinked subdir").toHaveLength(1);
       expect(existsSync(join(linkedTarget, "item.json"))).toBe(false);
 
-      // Combined: symlinked HOME + write through real path into symlinked subdir (both absent and existing).
+      // Combined: symlinked HOME + edit through real path into symlinked subdir (existing).
       const combinedExisting = join(linkedTarget, "group.json");
       writeFileSync(combinedExisting, "before\n");
       const combinedRes = await runProbe(root, root.home, join(root.fxDir, "linked", "group.json"), "caution", { HOME: homeLink }, "edit_file");
@@ -1312,6 +1313,21 @@ describe("auto mode reviews writes inside fx's home folder", () => {
       const directHostRes = await runProbe(root, join(root.top, "dotfiles"), "hosts/group.json", "caution", {}, "edit_file");
       expect(directHostRes.gw.classifierRequests, "direct write to symlinked hosts target").toHaveLength(1);
       expect(readFileSync(hostFile, "utf8")).toBe("before\n");
+
+      // Top-level symlink pointing to "/" fails closed (keeps review, matching guidesAgent).
+      const rootSkills = createRoot();
+      symlinkSync("/", join(rootSkills.fxDir, "skills"));
+      const rootSkillsTarget = join(rootSkills.workspace, "plain.txt");
+      const rootSkillsRes = await runProbe(rootSkills, rootSkills.workspace, rootSkillsTarget, "caution");
+      expect(rootSkillsRes.gw.classifierRequests, "skills symlink to /").toHaveLength(1);
+      expect(existsSync(rootSkillsTarget)).toBe(false);
+
+      // FX_HOME resolving to "/" (via "/." or "/..") fails closed without crashing.
+      const rootFxHome = createRoot();
+      const rootFxTarget = join(rootFxHome.workspace, "plain.txt");
+      const rootFxRes = await runProbe(rootFxHome, rootFxHome.workspace, rootFxTarget, "caution", { FX_HOME: "/." });
+      expect(rootFxRes.gw.classifierRequests, "FX_HOME=/.").toHaveLength(1);
+      expect(existsSync(rootFxTarget)).toBe(false);
     }
   }, TIMEOUT * 3);
 
@@ -1392,11 +1408,7 @@ describe("auto mode reviews writes inside fx's home folder", () => {
           const diag = `seed=${SEED} iter=${j} layout=${layout} inside=${inside} existing=${existing} target=${target} code=${res.code} trace=${tracePath}`;
           expect(res.code, diag).toBe(0);
           expect(/panic/i.test(res.stderr), diag).toBe(false);
-          expect(existsSync(tracePath), diag).toBe(true);
-          for (const match of readFileSync(tracePath, "utf8").matchAll(/https?:\/\/[^\s"'<>]+/g)) {
-            const host = new URL(match[0]!.replace(/[),.;]+$/, "")).hostname.toLowerCase();
-            expect(host === "127.0.0.1" || host === "localhost" || host === "::1", `${diag} url=${match[0]}`).toBe(true);
-          }
+          checkTraceLoopback(tracePath, diag);
           if (inside) {
             expect(gw.classifierRequests, diag).toHaveLength(1);
             if (existing) expect(readFileSync(target, "utf8"), diag).toBe("before\n");

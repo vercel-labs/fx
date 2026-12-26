@@ -241,7 +241,6 @@ fn writtenReachesFolder(arena: std.mem.Allocator, folder: FxFolder, written: []c
     var i: usize = 1;
     while (std.mem.findScalarPos(u8, written, i, '/')) |slash| : (i = slash + 1) {
         const prefix = written[0..slash];
-        if (prefix.len == 0) continue;
         const resolved = resolveStored(arena, prefix) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             if (pathing.nothingCanBeThere(err)) return false;
@@ -255,6 +254,7 @@ fn writtenReachesFolder(arena: std.mem.Allocator, folder: FxFolder, written: []c
 /// Whether `target` (or `stored`) hits the resolved destination of any top-level symlink inside `root`.
 /// Fails closed if `root` cannot be listed or a symlink cannot be resolved.
 fn symlinkedChildMatches(arena: std.mem.Allocator, root: []const u8, target: []const u8, stored: ?[]const u8) !bool {
+    if (!std.Io.Dir.path.isAbsolute(root)) return true;
     const io = io_mod.getIo();
     var dir = std.Io.Dir.openDirAbsolute(io, root, .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound, error.NotDir => return false,
@@ -270,7 +270,8 @@ fn symlinkedChildMatches(arena: std.mem.Allocator, root: []const u8, target: []c
             entry.kind;
         if (kind != .sym_link) continue;
         switch (try resolveUnder(arena, root, &.{entry.name})) {
-            .resolved => |path| if (isPathInFolder(path, target) or
+            // `resolve` trims "/" to "", so an empty resolved path represents the filesystem root.
+            .resolved => |path| if (path.len == 0 or isPathInFolder(path, target) or
                 (if (stored) |other| isPathInFolder(path, other) else false)) return true,
             .nothing => {},
             .unchecked => return true,
@@ -1591,6 +1592,14 @@ test "inFxFolderOrGuidesAgent matches every path under fx's folder across symlin
     defer alloc.free(sibling);
     try std.testing.expect(try inFxFolderOrGuidesAgent(alloc, inside, inside));
     try std.testing.expect(!try inFxFolderOrGuidesAgent(alloc, sibling, sibling));
+
+    // A top-level symlink pointing to "/" fails closed (matching guidesAgent), and an FX_HOME resolving to "/"
+    // (trimmed to "" by fxFolder) fails closed without calling openDirAbsolute on an empty path.
+    profile_paths.resetFxHomeForTest();
+    try fx.tmp.dir.symLink(io, "/", "home/.fx/skills", .{ .is_directory = true });
+    try std.testing.expect(try inFxFolderOrGuidesAgent(alloc, plain_ws, plain_ws));
+    try profile_paths.useFxHome("/.", null);
+    try std.testing.expect(try inFxFolderOrGuidesAgent(alloc, plain_ws, plain_ws));
 }
 
 test "fixed-seed fuzz: isPathInFolder matches case-folded children and rejects siblings" {
