@@ -11,6 +11,7 @@ const process_group = @import("../shared/process_group.zig");
 const testing_close_hold = @import("../shared/testing_close_hold.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const process_tree = @import("../execution/process_tree.zig");
+const runner = @import("../shared/rex_cli_runner.zig");
 
 /// A `rex` call talks to a local socket; a slower one is treated as failed.
 pub const default_deadline_ms: u64 = 5000;
@@ -31,269 +32,18 @@ pub const Cli = struct {
         if (args.len + 1 > argv_buf.len) return null;
         argv_buf[0] = self.rex_path;
         @memcpy(argv_buf[1 .. args.len + 1], args);
-        return self.run(argv_buf[0 .. args.len + 1], out);
-    }
-
-    fn run(self: *const Cli, argv: []const []const u8, out: []u8) ?[]const u8 {
-        if (self.cancel.load(.acquire)) return null;
-        const io = io_mod.getIo();
-        const spawned = process_group.spawn(io, .{
-            .argv = argv,
-            .stdin = .ignore,
-            .stdout = .pipe,
-            .stderr = .ignore,
-            .pgid = 0,
-        }, .{}) catch |err| {
-            traceFailure("spawn", err);
-            return null;
-        };
-        var child = spawned.child;
-        defer reap(io, &child, spawned.slot);
-
-        const pid = child.id orelse return null;
-        const stdout = child.stdout orelse return null;
-        const budget_ms: i64 = std.math.cast(i64, self.deadline_ms) orelse std.math.maxInt(i64);
-        const deadline_at_ms = io_mod.awakeMilliTimestamp() +| budget_ms;
-        var watch: Watch = .{
-            .pid = pid,
-            .deadline_at_ms = deadline_at_ms,
+        return runner.capture(.{
+            .scope = .rex_rename,
+            .wait_step = "wait for exit",
+            .check_cancel_before_spawn = true,
+            .log_non_zero_exit = true,
+            .deadline_ms = self.deadline_ms,
             .cancel = self.cancel,
-        };
-        var watcher = startWatch(io, &watch) catch |err| {
-            traceFailure("watch task", err);
-            return null;
-        };
-        const bytes = readBounded(stdout, out, deadline_at_ms, self.cancel);
-        // Output over the cap, a failed read, the deadline, or a cancel ends
-        // the call now.
-        if (bytes == null) killGroup(pid);
-        // The watcher still enforces the deadline and the cancel flag while
-        // the child finishes after closing its output. The child stays
-        // uncollected, so its group id stays reserved for the kill below.
-        waitForExit(pid, deadline_at_ms, self.cancel);
-        watch.done.store(true, .release);
-        watcher.await(io);
-
-        // Anything the child left running in its group goes with it.
-        killGroup(pid);
-        const captured = bytes orelse return null;
-        if (process_tree.kernelCollectsExitedChildren()) {
-            // The kernel collected the child, and its exit code with it.
-            debug_trace.logf(trace_scope, "rex call failed step=exit reason=kernel_collects_children", .{});
-            return null;
-        }
-        const term = child.wait(io) catch |err| {
-            traceFailure("wait", err);
-            return null;
-        };
-        return switch (term) {
-            .exited => |code| if (code == 0) captured else blk: {
-                debug_trace.logf(trace_scope, "rex call failed step=exit code={d}", .{code});
-                break :blk null;
-            },
-            .signal, .stopped, .unknown => blk: {
-                debug_trace.logf(trace_scope, "rex call failed step=exit reason=signal", .{});
-                break :blk null;
-            },
-        };
+        }, argv_buf[0 .. args.len + 1], out);
     }
 };
 
-/// Kills the child's process group when the deadline passes or the cancel
-/// flag turns true. The read ends by itself then (`readBounded`), so the kill
-/// only ends what the call left running, and a child that closed its output
-/// and hangs. It runs as its own task, and the caller awaits it before the
-/// group is killed again, so no pid is signalled after it was reaped.
-const Watch = struct {
-    pid: std.process.Child.Id,
-    deadline_at_ms: i64,
-    cancel: *const std.atomic.Value(bool),
-    done: std.atomic.Value(bool) = .init(false),
-
-    fn run(self: *Watch) void {
-        while (!self.done.load(.acquire)) {
-            if (self.cancel.load(.acquire) or io_mod.awakeMilliTimestamp() >= self.deadline_at_ms) {
-                killGroup(self.pid);
-                return;
-            }
-            // A child that closed its output can hang after the read ended, so
-            // the watcher checks the clock and the cancel flag in short steps
-            // until the child has exited.
-            io_mod.sleep(poll_step_ms * std.time.ns_per_ms);
-        }
-    }
-};
-
-/// Starts the call's watch. A test can make the start fail, as a lack of
-/// threads does.
-fn startWatch(io: std.Io, watch: *Watch) std.Io.ConcurrentError!std.Io.Future(void) {
-    if (builtin.is_test and test_watch_start_fails) return error.ConcurrencyUnavailable;
-    return io.concurrent(Watch.run, .{watch});
-}
-
-/// Waits until `pid` has exited, and leaves it for `child.wait` to collect.
-/// When the wait cannot run, the group is killed so `child.wait` returns.
-/// While the kernel collects fx's children, it looks at the child in steps
-/// instead (`waitWhileRunning`).
-fn waitForExit(pid: std.process.Child.Id, deadline_at_ms: i64, cancel: *const std.atomic.Value(bool)) void {
-    if (process_tree.kernelCollectsExitedChildren()) return waitWhileRunning(pid, deadline_at_ms, cancel);
-    _ = process_tree.waitUntilExitedUncollected(pid) catch |err| {
-        traceFailure("wait for exit", err);
-        killGroup(pid);
-    };
-}
-
-/// How long a step-by-step wait gives the child to go after its group was
-/// killed. The kernel collects it after SIGKILL either way.
-const leader_exit_grace_ms: i64 = 200;
-
-/// How a step-by-step wait for the child ended.
-const WaitEnd = enum { exited, deadline, cancel };
-
-/// Waits while `pid` runs, for as long as the call may last. While the kernel
-/// collects fx's children, macOS answers a blocking wait for one child only
-/// once every child of fx has ended, so the child is looked at every
-/// `poll_step_ms` instead. On the deadline or a cancel the group is killed,
-/// which the guard allows while the child runs, and the child gets
-/// `leader_exit_grace_ms` to go.
-fn waitWhileRunning(pid: std.process.Child.Id, deadline_at_ms: i64, cancel: *const std.atomic.Value(bool)) void {
-    const end = stepWhileRunning(pid, deadline_at_ms, cancel);
-    if (end == .exited) return;
-    debug_trace.logf(trace_scope, "rex call failed step=wait for exit reason={s}", .{@tagName(end)});
-    killGroup(pid);
-    _ = stepWhileRunning(pid, io_mod.awakeMilliTimestamp() +| leader_exit_grace_ms, null);
-}
-
-/// Looks at `pid` every `poll_step_ms` until it has exited, `until_ms` passes,
-/// or `cancel` turns true.
-fn stepWhileRunning(pid: std.process.Child.Id, until_ms: i64, cancel: ?*const std.atomic.Value(bool)) WaitEnd {
-    while (process_tree.childIsRunning(pid)) {
-        if (cancel) |flag| if (flag.load(.acquire)) return .cancel;
-        if (io_mod.awakeMilliTimestamp() >= until_ms) return .deadline;
-        io_mod.sleep(poll_step_ms * std.time.ns_per_ms);
-    }
-    return .exited;
-}
-
-/// Kills every process in the group that the child leads. The child was
-/// spawned with `pgid = 0`, so the group id is the child's pid, but only while
-/// fx holds the child or the child still runs. Once the kernel has collected
-/// an exited child itself (an inherited ignored SIGCHLD) and its group is
-/// empty, the pid can name another program's group, which fx cannot tell
-/// from this one, so the group is left alone.
-fn killGroup(pid: std.process.Child.Id) void {
-    if (!process_tree.childHeldUntilCollected(pid) and !process_tree.childIsRunning(pid)) {
-        debug_trace.logf(trace_scope, "rex group kill skipped pid={d} reason=leader_not_held", .{pid});
-        return;
-    }
-    if (builtin.is_test) if (test_signal_sent) |hook| hook(.group, pid);
-    std.posix.kill(-pid, std.posix.SIG.KILL) catch |err| switch (err) {
-        // The group is gone. macOS returns EPERM for a group whose only
-        // member has exited but is not reaped yet.
-        error.ProcessNotFound, error.PermissionDenied => {},
-        else => traceFailure("kill group", err),
-    };
-}
-
-/// Ends the call's process group, ends the child's listing at the process
-/// door, then reaps the child. The group goes first, so a close that waits
-/// for the door to empty finds no process of the call left
-/// (`tests/tla/recovery/HeadlessClose.tla` CloseStop). A child that was
-/// already waited for has no id, so its pid is not signalled once it is free.
-/// While the kernel collects fx's children, std's `kill` and `wait` find no
-/// child, and `kill` sends SIGTERM to a pid that may be free, so the child is
-/// only given up.
-fn reap(io: std.Io, child: *std.process.Child, slot: process_group.Slot) void {
-    const pid = child.id orelse {
-        process_group.release(slot);
-        return;
-    };
-    killGroup(pid);
-    process_group.release(slot);
-    if (process_tree.kernelCollectsExitedChildren()) return forget(io, child);
-    if (builtin.is_test) if (test_signal_sent) |hook| hook(.leader, pid);
-    child.kill(io);
-}
-
-/// Gives up a child that the kernel collects itself: closes its pipes and
-/// drops its id, so nothing waits for its pid or signals it later.
-fn forget(io: std.Io, child: *std.process.Child) void {
-    debug_trace.logf(trace_scope, "rex child given up pid={d} reason=kernel_collects_children", .{child.id.?});
-    if (child.stdin) |file| file.close(io);
-    if (child.stdout) |file| file.close(io);
-    if (child.stderr) |file| file.close(io);
-    child.stdin = null;
-    child.stdout = null;
-    child.stderr = null;
-    child.id = null;
-}
-
-/// What `test_signal_sent` reports.
-const Sent = enum {
-    /// SIGKILL to the child's process group.
-    group,
-    /// std's `Child.kill`, which sends SIGTERM to the child's pid.
-    leader,
-};
-
-/// Test builds only: a test sets it to see each signal a call sends, with the
-/// child's pid.
-var test_signal_sent: if (builtin.is_test) ?*const fn (Sent, std.process.Child.Id) void else void =
-    if (builtin.is_test) null else {};
-
-/// Test builds only: a test sets it to make the call's watch fail to start.
-var test_watch_start_fails: if (builtin.is_test) bool else void = if (builtin.is_test) false else {};
-
-/// Reads at most `out.len` bytes. Null when the output is longer, on a read
-/// error, or when the deadline passes or the cancel flag turns true first. The
-/// read ends by itself then, so a process that keeps the output open cannot
-/// hold the call, not even one that no group kill may reach. It waits for the
-/// output in steps of at most `poll_step_ms` and reads only what poll
-/// reported, so no read blocks.
-fn readBounded(
-    file: std.Io.File,
-    out: []u8,
-    deadline_at_ms: i64,
-    cancel: *const std.atomic.Value(bool),
-) ?[]const u8 {
-    var got: usize = 0;
-    var spare: [1]u8 = undefined;
-    while (true) {
-        if (cancel.load(.acquire)) {
-            debug_trace.logf(trace_scope, "rex call failed step=read reason=cancel", .{});
-            return null;
-        }
-        const left_ms = deadline_at_ms - io_mod.awakeMilliTimestamp();
-        if (left_ms <= 0) {
-            debug_trace.logf(trace_scope, "rex call failed step=read reason=deadline", .{});
-            return null;
-        }
-        var fds = [_]std.posix.pollfd{.{ .fd = file.handle, .events = std.posix.POLL.IN, .revents = 0 }};
-        const step_ms: i32 = @intCast(@min(left_ms, @as(i64, poll_step_ms)));
-        const ready = std.posix.poll(&fds, step_ms) catch |err| {
-            traceFailure("read", err);
-            return null;
-        };
-        if (ready == 0) continue;
-        // Output, its end, or an error waits, so the read returns at once.
-        // Once `out` is full, one more byte shows that the output is longer.
-        const room = if (got < out.len) out[got..] else spare[0..];
-        const count = std.posix.read(file.handle, room) catch |err| {
-            traceFailure("read", err);
-            return null;
-        };
-        if (count == 0) return out[0..got];
-        if (got == out.len) {
-            debug_trace.logf(trace_scope, "rex output over the cap bytes={d}", .{out.len});
-            return null;
-        }
-        got += count;
-    }
-}
-
-fn traceFailure(step: []const u8, err: anyerror) void {
-    debug_trace.logf(trace_scope, "rex call failed step={s} error={s}", .{ step, @errorName(err) });
-}
+const Sent = runner.Sent;
 
 const testing = std.testing;
 const testing_fifo = @import("../shared/testing_fifo.zig");
@@ -436,11 +186,11 @@ const SentSignals = struct {
     fn arm() void {
         group.store(0, .seq_cst);
         leader.store(0, .seq_cst);
-        test_signal_sent = &record;
+        runner.test_signal_sent = &record;
     }
 
     fn disarm() void {
-        test_signal_sent = null;
+        runner.test_signal_sent = null;
     }
 
     fn record(sent: Sent, _: std.process.Child.Id) void {
@@ -731,11 +481,11 @@ const KillWhileListed = struct {
         kills.store(0, .seq_cst);
         unlisted_kills.store(0, .seq_cst);
         pid.store(0, .seq_cst);
-        test_signal_sent = &record;
+        runner.test_signal_sent = &record;
     }
 
     fn disarm() void {
-        test_signal_sent = null;
+        runner.test_signal_sent = null;
     }
 
     fn record(sent: Sent, child: std.process.Child.Id) void {
@@ -752,8 +502,8 @@ test "a rex call that fails after its start keeps its child listed until its gro
     defer fake.deinit();
     var out: [64]u8 = undefined;
     const cli: Cli = .{ .rex_path = fake.rex_path, .cancel = &cancel };
-    test_watch_start_fails = true;
-    defer test_watch_start_fails = false;
+    runner.test_watch_start_fails = true;
+    defer runner.test_watch_start_fails = false;
     KillWhileListed.arm();
     defer KillWhileListed.disarm();
     try testing.expect(cli.capture(&.{"ls"}, &out) == null);
