@@ -319,6 +319,10 @@ const ChatMessageAdapter = struct {
         return value.tool_call_id;
     }
 
+    fn permissionFeedbackToolCallId(value: Message) ?[]const u8 {
+        return value.permission_feedback_tool_call_id;
+    }
+
     fn toolName(value: Message) ?[]const u8 {
         return value.tool_name;
     }
@@ -377,6 +381,10 @@ const MessageAdapter = struct {
 
     fn toolCallId(value: Message) ?[]const u8 {
         return value.tool_call_id;
+    }
+
+    fn permissionFeedbackToolCallId(value: Message) ?[]const u8 {
+        return value.permission_feedback_tool_call_id;
     }
 
     fn toolName(value: Message) ?[]const u8 {
@@ -498,7 +506,7 @@ fn buildNormalExecutionMemory(
             if (!Adapter.isPermissionFeedback(feedback_msg)) continue;
             const text = Adapter.content(feedback_msg) orelse
                 return error.MissingPermissionFeedbackContent;
-            const index = if (Adapter.toolCallId(feedback_msg)) |tool_call_id|
+            const index = if (Adapter.permissionFeedbackToolCallId(feedback_msg)) |tool_call_id|
                 findResultIndexBySourceCallId(result_source_call_ids.items, tool_call_id) orelse continue
             else
                 last_result_index orelse return error.PermissionFeedbackWithoutResult;
@@ -2051,9 +2059,9 @@ test "normal execution memory scans the deferred user tail by source call" {
         .{ .role = .assistant, .tool_calls = calls[0..] },
         .{ .role = .tool, .content = "first command completed", .tool_call_id = calls[0].id, .tool_name = calls[0].name, .tool_result_status = .success },
         .{ .role = .tool, .content = "second command completed", .tool_call_id = calls[1].id, .tool_name = calls[1].name, .tool_result_status = .success },
-        .{ .role = .user, .content = "first command feedback marker", .tool_call_id = calls[0].id, .permission_feedback = true },
+        .{ .role = .user, .content = "first command feedback marker", .permission_feedback = true, .permission_feedback_tool_call_id = calls[0].id },
         .{ .role = .user, .content = "custom hint", .permission_feedback = false },
-        .{ .role = .user, .content = "second command feedback marker", .tool_call_id = calls[1].id, .permission_feedback = true },
+        .{ .role = .user, .content = "second command feedback marker", .permission_feedback = true, .permission_feedback_tool_call_id = calls[1].id },
     };
 
     const memory = try buildNormalChatExecutionMemory(alloc, &messages);
@@ -2123,8 +2131,8 @@ test "normal execution-memory builders produce identical durable projection" {
         .{
             .role = .user,
             .content = "after reading, summarize the file",
-            .tool_call_id = first_calls[0].id,
             .permission_feedback = true,
+            .permission_feedback_tool_call_id = first_calls[0].id,
         },
         .{ .role = .user, .content = "separator" },
         .{
@@ -2175,8 +2183,8 @@ test "normal execution-memory builders produce identical durable projection" {
         .{
             .role = .user,
             .content = .{ .text = "after reading, summarize the file" },
-            .tool_call_id = first_calls[0].id,
             .permission_feedback = true,
+            .permission_feedback_tool_call_id = first_calls[0].id,
         },
         message.Message.userText("separator"),
         message.Message.assistantBorrowed(null, second_calls[0..]),
