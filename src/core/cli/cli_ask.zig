@@ -2943,11 +2943,17 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     if (startup.context_enabled) {
         try ctx.checkCancellation();
         var instructions: runtime_user_hooks.InstructionFilterState = .{ .lifecycle = ctx.lifecycleContext() };
+        const read_rules: permissions.InstructionReadRules = .{
+            .mode = ctx.permission_mode,
+            .rules = ctx.permission_rules,
+            .workspace_root = startup.workspace_root,
+        };
         ctx.context_snapshot = try ctx.deps.context_registry.gatherDefaultSnapshot(alloc, .{
             .workspace_root = startup.workspace_root,
             .access_scope = ctx.workspace_access.scope(ctx.workspace_root),
             .context_limits = ctx.context_limits,
             .instruction_filter = instructions.filter(),
+            .read_policy = read_rules.policy(),
         });
         try ctx.checkCancellation();
         for (ctx.context_snapshot.notices) |notice| try pushContextNotice(@ptrCast(&ctx), notice);

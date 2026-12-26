@@ -1811,6 +1811,12 @@
       "module": "fx",
       "test": "terminal checkpoint restore and replay stay bounded on fuzzed bytes",
       "iterations": 100000
+    },
+    {
+      "name": "instruction_read_rules",
+      "module": "fx",
+      "test": "instruction_read_rules: InstructionReadRules evaluates fuzzed patterns and paths safely",
+      "iterations": 400000
     }
   ]
 }

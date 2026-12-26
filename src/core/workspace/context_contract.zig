@@ -371,6 +371,8 @@ pub const InitialContextInput = struct {
     instruction_files: InstructionFiles = .filesystem,
     /// Asked before each instruction file loads. Null loads every file.
     instruction_filter: ?InstructionFilter = null,
+    /// Asked before each filesystem instruction file loads. Null imposes no extra read rule.
+    read_policy: ?InstructionReadPolicy = null,
 };
 
 pub const LaterContextInput = struct {
