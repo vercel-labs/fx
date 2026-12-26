@@ -476,7 +476,7 @@ pub fn Commands(comptime App: type) type {
 
         pub fn handleModel(app: *App, agent: *AppAgent, query: []const u8) !void {
             if (query.len == 0) {
-                // A catalog's model id is outside text (R4.6).
+                // A catalog's model id is outside text (RULES S8).
                 const body = try app.alloc.print("{f}", .{text_utils.terminalSafe(provider_runtime.modelOf(app, agent))});
                 defer app.alloc.free(body);
                 try app.writeDomainNotice(.{ .topic = "model", .tone = .neutral, .body = body }, true);
@@ -955,7 +955,7 @@ pub fn Commands(comptime App: type) type {
             };
         }
 
-        /// Sets fast mode as `/fast` does. A change asks ConfigChange first (R2.1), and turning fast mode on needs a model
+        /// Sets fast mode as `/fast` does. A change asks ConfigChange first (RULES H3), and turning fast mode on needs a model
         /// that supports it. A value that already matches applies at once, as before.
         pub fn setFastMode(app: *App, agent: *AppAgent, enabled: bool) !void {
             if (enabled == fastModeOf(app, agent)) return applyFastMode(app, agent, enabled, true, true);
@@ -998,7 +998,7 @@ pub fn Commands(comptime App: type) type {
             return false;
         }
 
-        /// Sets ultrafast mode as `/ultrafast on|off` does. A change asks ConfigChange first (R2.1). A model without
+        /// Sets ultrafast mode as `/ultrafast on|off` does. A change asks ConfigChange first (RULES H3). A model without
         /// ultrafast mode gets the refusal notice and no check, because nothing changes. One availability read
         /// decides both, so a catalog that lands between them cannot turn Ultrafast on unchecked.
         pub fn setUltrafastMode(app: *App, agent: *AppAgent, enabled: bool) !void {
@@ -1192,7 +1192,7 @@ pub fn Commands(comptime App: type) type {
             none,
         };
 
-        /// Holds an effort change for its ConfigChange hooks (R2.1). True when it must not apply now: a hook refused it or
+        /// Holds an effort change for its ConfigChange hooks (RULES H3). True when it must not apply now: a hook refused it or
         /// its check waits, or the check could not start. Compares labels, since a ReasoningEffort holds a name. `pick` is a
         /// model pick whose model changes once the effort is allowed.
         fn holdEffortChange(
@@ -1424,7 +1424,7 @@ pub fn Commands(comptime App: type) type {
             // never drops it and its end never touches a newer picker.
             endPickerOnSubmit(app);
             // A refused effort refuses the whole pick, so the model stays as it was too. The effort is checked first, and the
-            // model changes with it: from the effort's finish when a hook asks, or here when none does (R2.1).
+            // model changes with it: from the effort's finish when a hook asks, or here when none does (RULES H3).
             const sets_effort = picked.reasoning_efforts.len > 0 or stamped_pick.effort_stands;
             if (sets_effort and try holdEffortChange(app, target, effort, .none, stamped_pick)) return;
             try continuePickedModel(app, target, stamped_pick, effort, picked);
@@ -1453,7 +1453,7 @@ pub fn Commands(comptime App: type) type {
             return null;
         }
 
-        /// Holds a picker pick's speed change for its ConfigChange check (R2.1). True when the pick must wait.
+        /// Holds a picker pick's speed change for its ConfigChange check (RULES H3). True when the pick must wait.
         /// `capabilities` is the picked model's, read once by `continuePickedModel`.
         fn holdPickedSpeed(app: *App, agent: *AppAgent, pick: setting_change.PickedModel, effort: types.ReasoningEffort, capabilities: model_capabilities.Capabilities) !bool {
             const change = pickedSpeedChange(app, agent, pick, capabilities) orelse return false;
@@ -1464,7 +1464,7 @@ pub fn Commands(comptime App: type) type {
         }
 
         /// The steps of a picker pick after its effort, once the effort's check allows it or none asks: the speed's check,
-        /// then the model (R2.1). A half-applied pick never shows: the speed and the effort apply with the model.
+        /// then the model (RULES H3). A half-applied pick never shows: the speed and the effort apply with the model.
         pub fn continuePickedModel(app: *App, agent: *AppAgent, pick: setting_change.PickedModel, effort: types.ReasoningEffort, picked: ?model_capabilities.Capabilities) !void {
             const capabilities = picked orelse model_capabilities.resolveForApp(App, app, pick.model);
             if (try holdPickedSpeed(app, agent, pick, effort, capabilities)) return;
@@ -1642,7 +1642,7 @@ pub fn Commands(comptime App: type) type {
 
         /// The model `query` names, or null when it must wait for the catalog
         /// to load. An app that can hold the query never fetches the list here,
-        /// on the input loop (RULES.md R2.1). Caller owns the returned text.
+        /// on the input loop (RULES.md H3). Caller owns the returned text.
         fn resolveModelQuery(app: *App, query: []const u8) !?[]u8 {
             if (comptime @hasDecl(App, "holdModelQueryForCatalog")) return resolveModelQueryFromCache(app, query);
             if (try app.snapshotCachedModelIds(app.alloc)) |snapshot| {
@@ -1766,7 +1766,7 @@ pub fn Commands(comptime App: type) type {
         }
 
         /// Changes the model: at once when no trusted PreModelSwitch hook would run, and otherwise on the hook gate, which
-        /// the tick finishes (R2.1). A busy gate, or a gate that cannot start, refuses the change with a notice (R4.2).
+        /// the tick finishes (RULES H3). A busy gate, or a gate that cannot start, refuses the change with a notice (RULES S1).
         /// `picked` is the capabilities of a picker pick's model, read once by the pick. It is used only when the change applies
         /// now; a change that a hook holds reads them again when it finishes.
         fn startModelChange(app: *App, agent: *AppAgent, change: app_hook_gate_runtime.ModelChange, picked: ?model_capabilities.Capabilities) !void {
@@ -1924,7 +1924,7 @@ pub fn Commands(comptime App: type) type {
             agent.worker.requestRecoveryModelPick();
         }
 
-        /// Applies or shows a finished PreModelSwitch check (R2.1). The model changes only when the change still reaches
+        /// Applies or shows a finished PreModelSwitch check (RULES H3). The model changes only when the change still reaches
         /// the agent it was made for (`gatedTarget`), and no hook refused it; a drop names its cause.
         pub fn finishGatedModelChange(app: *App, taken: *app_hook_gate_runtime.Taken) !void {
             const target = switch (app_agent_runtime.gatedTarget(app, taken)) {
@@ -1950,7 +1950,7 @@ pub fn Commands(comptime App: type) type {
             }
         }
 
-        /// Shows a finished PostModelSwitch check (R2.1): its notices, and its context for the next turn of the session
+        /// Shows a finished PostModelSwitch check (RULES H3): its notices, and its context for the next turn of the session
         /// that switched, wherever the screen is. An agent that closed or changed session meanwhile drops it, with a
         /// trace that names the cause. A cancelled check keeps no context.
         pub fn finishObservedSwitch(app: *App, taken: *app_hook_gate_runtime.Taken) void {
@@ -2033,7 +2033,7 @@ pub fn Commands(comptime App: type) type {
             const runs_at = if (effort_stands) agent.effort else model_capabilities.effectiveEffort(capabilities, agent.effort);
             const active_response = if (comptime agents.hasAgentField(App, "stream")) agent.stream.active else false;
             // A catalog's model id and a subagent's name are outside text, so
-            // their escapes show as text (R4.6).
+            // their escapes show as text (RULES S8).
             if (agent != agents.screenAgentOf(app)) {
                 var name_buf: [32]u8 = undefined;
                 const subagent = if (comptime agents.hasAgentField(App, "role")) agent.role == .subagent else true;

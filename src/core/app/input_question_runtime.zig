@@ -42,7 +42,7 @@ pub fn QuestionRuntime(comptime App: type) type {
         ) !edit_contract.ByteResult {
             // Never let `Enter` or a digit ordinal submit a question option
             // right after an earlier byte/action was dropped by the replay
-            // guard, CPR fence, or orphan discard (`RULES.md` R4.1).
+            // guard, CPR fence, or orphan discard (`RULES.md` S1).
             if (comptime @hasField(App, "terminal_input_runtime")) {
                 const blocks_answer = switch (action) {
                     .submit, .select_ordinal => true,

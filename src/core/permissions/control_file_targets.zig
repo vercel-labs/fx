@@ -1,5 +1,5 @@
 //! fx's own control files as file-tool targets: the files that hold the person's trust and limits, which only the
-//! person changes (`RULES.md` R4.3). A file tool that targets one always asks the person, in every permission mode,
+//! person changes (`RULES.md` S7). A file tool that targets one always asks the person, in every permission mode,
 //! and never runs where no person can answer. This file only names the targets and words the refusal; the admission
 //! in `tool_admission.zig` applies the rule. It reads no file and keeps no state.
 
@@ -87,7 +87,7 @@ const person_only_folder = "monitors";
 /// one file-tool call at a time.
 ///
 /// When fx cannot resolve a control location, such as one inside a folder it may not search, a link there can lead
-/// anywhere, so the target is `unchecked` and every change needs the person until fx can check it (`RULES.md` R4.2).
+/// anywhere, so the target is `unchecked` and every change needs the person until fx can check it (`RULES.md` S1).
 pub fn classify(alloc: std.mem.Allocator, workspace_root: []const u8, written: ?[]const u8, target: []const u8) !Control {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -164,7 +164,7 @@ const guidance_folders = [_][]const u8{"skills"};
 /// `skills`. These are not control files: the agent may change them, and no person is asked for that alone.
 /// In auto mode a change to one goes to the automatic review even when the file is new or in the workspace, so text
 /// that would steer later sessions is checked first (`tool_admission.zig`). The three forms `classify` reads count
-/// here too. A location fx cannot resolve counts, so the review checks it (`RULES.md` R4.2).
+/// here too. A location fx cannot resolve counts, so the review checks it (`RULES.md` S1).
 /// `absolute` resolved as `pathing.resolveAbsoluteCreateTargetPath` resolves a target, with the part that exists
 /// written as the file system stores it (`io.onDiskPathAlloc`), so two spellings of one of fx's folders, such as
 /// through a firmlink or in another Unicode form, resolve to the same text. Every control place resolves this way, and

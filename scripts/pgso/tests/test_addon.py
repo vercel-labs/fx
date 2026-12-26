@@ -942,7 +942,7 @@ class AddonRunTests(unittest.TestCase):
 
     def assert_error_on_stderr(self, stdout: str, stderr: str, text: str) -> None:
         """The run's error, which names `text`, is a diagnostic, so it is on
-        stderr and not on stdout (RULES.md R5.2)."""
+        stderr and not on stdout (RULES.md H2)."""
         self.assertIn("[pgso] error: ", stderr, stdout + stderr)
         self.assertIn(text, stderr)
         self.assertNotIn("[pgso] error: ", stdout)

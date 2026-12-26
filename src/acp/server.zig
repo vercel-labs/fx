@@ -1451,7 +1451,7 @@ pub const QueuedReport = struct {
 
 /// Fixed-capacity batch of trailing queued ACP reports returned by
 /// `takeQueuedReportContinuations` without heap allocation, so popping after
-/// copying can never fail mid-batch (`RULES.md` R3.8).
+/// copying can never fail mid-batch (`RULES.md` D9).
 pub const QueuedReportBatch = struct {
     items: [worker_runtime.max_absorbed_continuations]QueuedReport = undefined,
     len: usize = 0,
@@ -1495,7 +1495,7 @@ pub fn takeQueuedReport(state: *ServerState) ?QueuedReport {
 /// (matching `postAcpReport`'s lock order `report_mutex -> worker_mutex`).
 /// Queued `.message` entries never coalesce with `.report` entries so each
 /// message keeps its own ACP turn. An allocation failure in `arena` leaves both
-/// the worker queue and `report_calls` untouched (`RULES.md` R3.8).
+/// the worker queue and `report_calls` untouched (`RULES.md` D9).
 pub fn takeQueuedReportContinuations(
     state: *ServerState,
     arena: Allocator,
@@ -4175,7 +4175,7 @@ fn launchStartModel(state: *const ServerState) bool {
 /// Before a new session replaces the active one: settles the launch
 /// credential that `awaitTokenPassForSessionStart` will wait for, so a read
 /// that fails, EOF, or a cancel refuses the request while the active prompt
-/// still runs (R2.4, R3.8). A start model that nothing chose follows the
+/// still runs (RULES D6, RULES D9). A start model that nothing chose follows the
 /// team's Token Pass check, and a client that reads the models only from the
 /// reply waits for the catalog; both need the credential.
 pub fn settleStartupCredentialForSessionStart(state: *ServerState, start_model: bool) !void {
@@ -6080,7 +6080,7 @@ const cancel_not_taken_closing: jsonrpc.RpcError = .{
 
 /// The client cancelled the running turn: the session's cancel marker writes
 /// the turn's durable cancel mark, off this reader thread, so the next
-/// launch never continues it (D108, `RULES.md` R2.1), and the turn stops.
+/// launch never continues it (D108, `RULES.md` H3), and the turn stops.
 /// Returns whether fx took the cancel.
 fn handleUserCancel(state: *ServerState) bool {
     // After a close signal or the end of input, the closer saves the turn

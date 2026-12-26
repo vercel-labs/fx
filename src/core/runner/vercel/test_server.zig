@@ -126,7 +126,7 @@ pub const Server = struct {
 
     /// Waits until `count` requests are counted. Each count wakes the waiter. When they are not
     /// all counted within `served_wait_seconds` of the call, the wait fails, so a broken run fails
-    /// its test instead of hanging it (R2.3).
+    /// its test instead of hanging it (RULES D10).
     pub fn waitServed(self: *Server, count: usize) !void {
         const zio = self.io();
         self.served_lock.lockUncancelable(zio);

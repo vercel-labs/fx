@@ -7366,7 +7366,7 @@ pub const TranscriptRuntime = struct {
     provisional_launch: ?render_engine.terminal_diff.ProvisionalRelativeState = null,
     /// Scoped flag set only during `commitStartupResumeReplayAnchor` so the
     /// startup resume first frame is not aborted by unread launch query replies
-    /// sitting in stdin before the event loop starts (R2.1, R2.2).
+    /// sitting in stdin before the event loop starts (RULES H3, RULES P1).
     suppress_input_pending_abort: bool = false,
     /// Set when a resize leaves no drawable rows below `owned_top_row`.
     /// The next successful repaint uses natural terminal scroll to
@@ -7411,7 +7411,7 @@ pub const TranscriptRuntime = struct {
     /// its earliest transient row (`activity_row`, `tool_activity_row`, or
     /// footer top). Retained across resize invalidation (`footer_viewport.has_frame
     /// = false`) so unanchored exit cleanup erases stale activity rows without
-    /// touching completed conversation lines above (UI-7.1, R1.8).
+    /// touching completed conversation lines above (UI-7.1, RULES A4).
     last_primary_cursor_to_cleanup_rows: u16 = 0,
     /// A reprint skipped while a surface opens is owed to the next plain composer frame.
     footer_close_reset_owed: bool = false,
@@ -7546,7 +7546,7 @@ pub const TranscriptRuntime = struct {
     flow_unwritten: bool = false,
     /// Scrollback prefix already written to the terminal before a job-control
     /// suspend (`Ctrl+Z`), so `fg` does not re-write those rows when reanchoring
-    /// without `ESC[3J]` (`RULES.md` R1.8).
+    /// without `ESC[3J]` (`RULES.md` A4).
     resume_committed_history: ?ResumeCommittedHistory = null,
     /// The most history bytes one frame writes while rows are owed. Null uses
     /// `FX_TEST_HISTORY_SLICE_BYTES` (resolved once on viewport init) or
@@ -7608,7 +7608,7 @@ pub const TranscriptRuntime = struct {
     /// Bytes accepted from the start of `bytes` during the most recent
     /// `writeScreenFrame` call when `resume_at == 0` (0 when resumed or blocked
     /// before writing). Lets `renderApprovalScreen` know with wire accuracy
-    /// whether a prepended DA1 fence crossed the PTY before `WouldBlock` (R4.1).
+    /// whether a prepended DA1 fence crossed the PTY before `WouldBlock` (RULES S1).
     last_screen_write_accepted_bytes: usize = 0,
     /// Detached presentations share a physical terminal shadow with their
     /// owning surface, but retain independent transcript commit state.
@@ -7800,8 +7800,8 @@ pub const TranscriptRuntime = struct {
     }
 
     /// Merges `oldest.prefix_delta` ahead of `next.prefix_delta` while bounding
-    /// the combined slice to `notebook.max_transcript_bytes` (`RULES.md` R3.7).
-    /// Logs dropped bytes on cap trim or allocation failure (`RULES.md` R3.1, R3.8).
+    /// the combined slice to `notebook.max_transcript_bytes` (`RULES.md` D8).
+    /// Logs dropped bytes on cap trim or allocation failure (`RULES.md` S6, RULES D9).
     fn mergeEvictedStagedPrefix(
         self: *TranscriptRuntime,
         oldest: StagedAssistantTail,
@@ -11391,7 +11391,7 @@ pub const TranscriptRuntime = struct {
     /// Ctrl+O opened, or history catch-up is pending). A resize or job-control
     /// reanchor alone with unchanged content returns false so exit keeps the
     /// primary screen intact without clearing row 1 or duplicating rows that
-    /// were already committed above the shell (UI-7.1, R1.8).
+    /// were already committed above the shell (UI-7.1, RULES A4).
     pub fn fullTranscriptOwesPrimaryRows(self: *const TranscriptRuntime) bool {
         if (self.historyCatchupPending()) return true;
         const open_revision = self.full_transcript_open_content_revision orelse return true;
@@ -12043,7 +12043,7 @@ pub const TranscriptRuntime = struct {
     }
 
     /// Adopts a late launch cursor row that arrived while an alternate screen
-    /// owned the terminal, once the primary screen is active again (R1.8).
+    /// owned the terminal, once the primary screen is active again (RULES A4).
     pub fn adoptPendingLaunchCursor(self: *TranscriptRuntime) void {
         if (comptime @import("builtin").target.os.tag == .wasi) return;
         const state = self.provisional_launch orelse return;
@@ -12285,7 +12285,7 @@ pub const TranscriptRuntime = struct {
 
     /// Records the scrollback and committed on-screen prefix already written to
     /// the terminal before a job-control suspend (`Ctrl+Z`) so `fg` resumes from
-    /// that point without duplicating rows already on the terminal (`RULES.md` R1.8).
+    /// that point without duplicating rows already on the terminal (`RULES.md` A4).
     /// Returns which primary-screen rows are uncommitted (provisional tail,
     /// running/pending-approval tool rows, or out-of-order mid-drain preview)
     /// and should be erased before `SIGTSTP`, leaving every final committed row
@@ -12414,7 +12414,7 @@ pub const TranscriptRuntime = struct {
         // Starting a fresh non-reset inline viewport after resume has written
         // none of the current flow at this anchor, so delegate to the single
         // viewport-init owner (`flow_unwritten = true`) so every row above the
-        // live viewport is owed and written into scrollback in order (R1.8).
+        // live viewport is owed and written into scrollback in order (RULES A4).
         try self.initViewportWithReservedRows(metrics, requested_start_row, 0);
     }
 
@@ -13815,7 +13815,7 @@ pub const TranscriptRuntime = struct {
         // flow order.
         // While a Ctrl+O open waits for its page, a frame writes none of
         // them: the full transcript takes the screen next, and rows written
-        // meanwhile only hold it back (RULES.md R2.1). The fill goes on once
+        // meanwhile only hold it back (RULES.md H3). The fill goes on once
         // the open ends (`endFullTranscriptOpenRequest`). A recovery still
         // restores the rows a frame the terminal took part of displaced.
         const fill_paused_for_open = history_behind_viewport and
@@ -15301,7 +15301,7 @@ pub const TranscriptRuntime = struct {
     /// `[anchor.history_visual_offset .. target_end_row)` with the exact bytes
     /// of `prepared.bytes` (not a partial or mutated tail) and the shadow proves
     /// them cell for cell. Only then may a stable frame scroll those rows into
-    /// native scrollback without a `document_append` (`RULES.md` R1.8, R6.6).
+    /// native scrollback without a `document_append` (`RULES.md` A4, RULES W4).
     fn screenAlreadyMatchesTargetPrefix(
         self: *const TranscriptRuntime,
         prepared: *const transcript_painter.PreparedTranscriptSurfacePaint,

@@ -3195,7 +3195,7 @@ test "an append after a full row writes no link close while no link is open" {
 
 /// The OSC 8 closes and the closes written with no link open in `bytes`,
 /// for a terminal that holds a link before them when `link_open`. Each
-/// sequence is read by the one OSC 8 parser (R1.8), so a BEL ends it as ESC \
+/// sequence is read by the one OSC 8 parser (RULES A4), so a BEL ends it as ESC \
 /// does, and one with no second `;` is no link at all.
 fn countLinkCloses(bytes: []const u8, link_open: bool) struct { all: usize, lone: usize } {
     const display_width = @import("../../core/shared/display_width.zig");

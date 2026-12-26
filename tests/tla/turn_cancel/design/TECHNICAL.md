@@ -107,7 +107,7 @@ Each rule is an invariant of `../TurnCancel.tla`.
 - Copy the id-named stop from `WorkerRuntime.stopTurn` (`worker_runtime.zig:1569`) and the take from `beginPromptTurnCancelsLocked` (`:1617`). Keep them.
 - Keep the `cancel requested processing=` trace line; four E2E tests wait for it.
 - `TurnMarks.request` must stay safe in a signal handler (`cli_ask.zig`'s Ctrl+C).
-- No input thread waits for the disk (RULES.md R2.1).
+- No input thread waits for the disk (RULES.md H3).
 - Do not touch `src/core/recovery/` or the session manager, but for the log's reserve for the cancel mark (D117, `SPACE.md`).
 
 ## Done when

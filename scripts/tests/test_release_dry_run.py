@@ -63,7 +63,7 @@ def release() -> str:
 def chmod_before_version(smoke: str) -> bool:
     """Whether the Intel smoke job makes the binary runnable before it first
     runs it: the first line that names each command and is not a comment, in
-    any form, so a second real use still counts (R7.4)."""
+    any form, so a second real use still counts (RULES M2)."""
     chmod = first_code_line(smoke, "chmod +x zig-out/bin/fx")
     version = first_code_line(smoke, "./zig-out/bin/fx --version")
     return chmod != -1 and version != -1 and chmod < version

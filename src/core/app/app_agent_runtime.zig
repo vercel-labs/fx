@@ -92,7 +92,7 @@ const PermissionMode = types.PermissionMode;
 const ToolCall = types.ToolCall;
 const ToolPermissionDecision = types.ToolPermissionDecision;
 
-/// Holds a setting change for its ConfigChange hooks (R2.1, R4.2). True when the change must not apply now: its check
+/// Holds a setting change for its ConfigChange hooks (RULES H3, RULES S1). True when the change must not apply now: its check
 /// waits, or the check could not start (a notice says so). False when no trusted hook would run for it: the caller
 /// applies the change now. A refusal arrives when the check finishes (`finishGatedSetting`). An App without a hook gate
 /// never asks. The gate copies the change, so its strings may go away once this returns.
@@ -120,7 +120,7 @@ pub fn holdScreenConfigChange(app: anytype, change: setting_change.SettingChange
     return holdConfigChange(app, agents.screenAgentOf(app), change);
 }
 
-/// Holds an on/off change of a screen setting for its ConfigChange hooks (R2.1). True when it must not apply now. The
+/// Holds an on/off change of a screen setting for its ConfigChange hooks (RULES H3). True when it must not apply now. The
 /// settings menu, the typed settings commands, and the picker's speed all ask through this one shape.
 pub fn holdOnOffSetting(app: anytype, setting: settings_catalog.SettingId, enabled: bool) !bool {
     return holdScreenConfigChange(app, setting_change.onOffSettingChange(setting, enabled));
@@ -143,7 +143,7 @@ pub fn showHookNotices(app: anytype, notices: []const runtime_user_hooks.HookNot
     }
 }
 
-/// Starts the PostModelSwitch check for a model change that already applied, on the hook gate (R2.1). Its notices show
+/// Starts the PostModelSwitch check for a model change that already applied, on the hook gate (RULES H3). Its notices show
 /// when the check ends, and its context waits for the session's next turn. The gate is idle here, because the model
 /// change either applied with no check pending or finished its own check first. An App without a hook gate never asks.
 pub fn announceModelSwitch(app: anytype, agent: anytype, old_model: []const u8, new_model: []const u8) void {
@@ -165,7 +165,7 @@ fn GatedTarget(comptime Agent: type) type {
     };
 }
 
-/// The one decision of where a finished hook check lands (R2.1), so every finish applies it to the right agent or
+/// The one decision of where a finished hook check lands (RULES H3), so every finish applies it to the right agent or
 /// names why it was dropped. A screen change is the screen agent's, in the session it was made in. A pick and the
 /// PostModelSwitch check of a switch are the agent the check started for (`Taken.agent_key`), whatever opened, closed,
 /// or showed while its hooks ran, found by the one lookup of open agents (`openAgentAt`); an agent or instance that
@@ -676,7 +676,7 @@ pub fn Runtime(comptime App: type) type {
         /// agent may call, by name, and where a first menu reads their tools
         /// its rules let it see. All of it lives in `arena`. A subagent's come from its run's
         /// admission, its captured MCP view and its rules under its own mode,
-        /// as its calls are decided (`RULES.md` R4.3); a headless subagent's
+        /// as its calls are decided (`RULES.md` S7); a headless subagent's
         /// menu names the same servers (`subagent_agent_adapter.viewServerNames`).
         fn toolboxMcpMenu(app: *App, agent: *AppAgent, arena: Allocator) !ToolboxMcpMenu {
             if (comptime !@hasDecl(App, "mcpServerNames")) return .{};
@@ -5931,7 +5931,7 @@ test "monitor readmission app adapter restarts without a rule, an agent, or a re
     const sched_10m: ToolCall = .{ .id = "m2", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"every\":\"10m\",\"command\":\"git push\"}" };
 
     // 1-2. With no rule, ask and auto mode restart the saved monitor: the
-    // approval its start got covers it (R4.2). No agent, no review.
+    // approval its start got covers it (RULES S1). No agent, no review.
     for ([_]PermissionMode{ .ask, .auto }) |mode| {
         app.permission_engine.mode = mode;
         const out = try Runtime(FakeApp).monitorStartReadmissionOutcome(&app, app.agent(), arena, sched_5m, null);

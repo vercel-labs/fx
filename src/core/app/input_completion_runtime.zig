@@ -1801,7 +1801,7 @@ pub fn CompletionRuntime(comptime App: type) type {
         /// with its code entry, team search, and key field, is the app's,
         /// not the agent's, and takes every key typed on screen, so it
         /// closes here as Esc closes it (`closeAuthPicker`): nothing typed on
-        /// the next agent's screen reaches a field opened on this one (R4.8).
+        /// the next agent's screen reaches a field opened on this one (RULES S3).
         /// The key column's line leaves the draft that leaves, even while its
         /// key saves: the save goes on, and its end touches no composer. The
         /// `/provider` picker's team list goes too

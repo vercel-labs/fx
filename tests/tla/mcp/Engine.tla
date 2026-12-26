@@ -379,7 +379,7 @@ StayedBeforeFreshTries == \A s \in Servers: phase[s] = "ready" /\ attempts[s] = 
 \* A server that gave up still takes every new call and tool list need, and
 \* each makes it try exactly once more, so it is never refused for a failure
 \* that may be over, and a demand never starts a new round of tries in a row
-\* (Rejoin, R3.3).
+\* (Rejoin, RULES D5).
 GaveUpTakesDemand ==
     \A s \in Servers: phase[s] = "failed" =>
         /\ ENABLED (Need(s) /\ phase'[s] = "idle" /\ attempts'[s] = MaxAttempts - 1)

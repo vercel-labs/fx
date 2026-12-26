@@ -3783,7 +3783,7 @@ scenario("monitor recovery keeps a legacy record untouched and preserves malform
   await malformedShell.quit();
   expect(readFileSync(file, "utf8")).toBe(badJson);
 
-  // 3. Unknown newer schema_version is opened read-only without restoring or rewriting (R3.5).
+  // 3. Unknown newer schema_version is opened read-only without restoring or rewriting (RULES H2).
   const newerText = JSON.stringify({
     schema_version: 99,
     session_id: id,

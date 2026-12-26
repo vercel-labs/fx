@@ -296,7 +296,7 @@ pub const no_work: NoWork = .{};
 /// `prefixByWidthIgnoringAnsi` that hands the bytes of each escape sequence
 /// and display unit it reads to `work.consume(bytes)`, which can end the scan
 /// with an error. So a caller can stop a long run of zero-width units, which
-/// take no width (`transcript_blocks`, R2.1).
+/// take no width (`transcript_blocks`, RULES H3).
 pub fn countedPrefixByWidthIgnoringAnsi(text: []const u8, max_width: usize, work: anytype) ![]const u8 {
     if (max_width == 0) return "";
 
@@ -516,7 +516,7 @@ pub noinline fn suffixByWidthIgnoringAnsi(text: []const u8, max_width: usize) []
 }
 
 /// How many display units tests have read, so a test can pin how much work
-/// a layout does without reading a clock (`RULES.md` R7.3).
+/// a layout does without reading a clock (`RULES.md` V6).
 threadlocal var test_unit_reads: usize = 0;
 
 pub fn unitReadsForTest() usize {
@@ -1018,7 +1018,7 @@ fn isCombining(codepoint: u21) bool {
 /// DerivedGeneralCategory.txt (such as soft hyphen U+00AD, Arabic format
 /// controls, Mongolian vowel separator U+180E, and bidi/tag controls).
 /// One owner shared by display width (where every Cf except U+00AD takes zero
-/// cells) and link-address validation (`RULES.md` R1.8).
+/// cells) and link-address validation (`RULES.md` A4).
 pub fn isFormatCodepoint(codepoint: u21) bool {
     return switch (codepoint) {
         0x00ad,

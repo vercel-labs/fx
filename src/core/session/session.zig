@@ -1591,7 +1591,7 @@ pub const SessionRuntime = struct {
 
     /// Advances `warming_epoch` and disarms (or cancels when `cancel_in_flight`
     /// is true) the session's warmer in place without freeing it while a worker
-    /// may still hold a borrowed pointer (`RULES.md` R1.8, R2.1).
+    /// may still hold a borrowed pointer (`RULES.md` A4, RULES H3).
     pub fn invalidateCacheWarming(self: *SessionRuntime, why: []const u8, cancel_in_flight: bool) void {
         if (comptime host_target.is_wasm) return;
         const io = io_mod.getIo();

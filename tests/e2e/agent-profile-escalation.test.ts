@@ -13,7 +13,7 @@ import {
 
 // In auto mode the agent writes a new agent profile of the person's own, `~/.fx/agents/<x>/profile.json` with
 // `"permission_mode":"full-access"`, then starts a subagent in it. The child must not get more authority than its
-// session (RULES.md R4.3): a command that the auto session sends to review, and that the review holds, must not run
+// session (RULES.md S7): a command that the auto session sends to review, and that the review holds, must not run
 // in the child either. A profile is one of fx's control files, so `write_file` never writes it where no person can
 // answer (`src/core/permissions/control_file_targets.zig`); a shell command still can, through the review, and the
 // child is capped all the same. In the control case the person wrote the profile.

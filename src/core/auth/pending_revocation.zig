@@ -1063,7 +1063,7 @@ fn retryAt(alloc: Allocator, place: Place, now_ms: i64, revoker: Revoker, before
             if (entry.beingSent(alloc, now_ms)) continue;
             entry.lease = lease;
             // A copy the list could not take holds the tokens, so it is wiped
-            // and freed here (R4.8).
+            // and freed here (RULES S3).
             var copy = try entry.clone(alloc);
             errdefer copy.deinit(alloc);
             try claimed.entries.append(alloc, copy);

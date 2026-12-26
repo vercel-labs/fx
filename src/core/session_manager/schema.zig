@@ -18,11 +18,11 @@ const testing_corpus = @import("testing_corpus.zig");
 ///    that kept a turn in progress whose text only the compactor's part
 ///    records hold (`OpenTurn.last_part`). Its lines mean what lines of 1
 ///    mean. fx reads them and never writes them, because a released fx that
-///    knows only 1 refuses a session whose last lines have 2 (R3.5).
+///    knows only 1 refuses a session whose last lines have 2 (RULES H2).
 pub const version: u32 = 2;
 
 /// The version of every line this manager writes, so every released fx
-/// reads every session (R3.5). An older fx that compacts a turn whose text
+/// reads every session (RULES H2). An older fx that compacts a turn whose text
 /// only part records hold saves a record that says it is partial
 /// (`checkpoint.open_turn_marker`); the log keeps the whole turn. A session
 /// whose last lines have 2 opens in an older fx again once two lines of 1
@@ -85,7 +85,7 @@ pub fn appendHeader(
 
 /// The largest seq a line may hold, and the largest turn number. One below
 /// the top of `u64`, so the next value always exists. Readers refuse a larger
-/// one, and writers never write one, so what fx writes it can read (R3.1).
+/// one, and writers never write one, so what fx writes it can read (RULES S6).
 pub const max_seq: u64 = std.math.maxInt(u64) - 1;
 pub const max_turn: u64 = std.math.maxInt(u64) - 1;
 
@@ -2140,7 +2140,7 @@ test "input_accepted, input_delivered, and input_withdrawn headers parse as know
     }
 }
 
-test "a line whose seq or turn has no next value is refused (R3.1)" {
+test "a line whose seq or turn has no next value is refused (RULES S6)" {
     try testing.expectError(error.BadHeader, parseHeader("{\"v\":1,\"seq\":18446744073709551615,\"ts\":0,\"kind\":\"closed\"}"));
     _ = try parseHeader("{\"v\":1,\"seq\":18446744073709551614,\"ts\":0,\"kind\":\"closed\"}");
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);

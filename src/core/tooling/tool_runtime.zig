@@ -3653,7 +3653,7 @@ const SubagentApprovalCheck = struct {
         // `requestPermissionOutcome` allows a name it has no contract for as
         // its not-registered default, and the child's own admission runs the
         // action, so allowing it would grant what main never saw (RULES.md
-        // R4.3). An MCP tool main does not advertise is such a name, since
+        // S7). An MCP tool main does not advertise is such a name, since
         // the child's profile may select servers main never did.
         if (ctx.tool_registry.lookup(call.name) == null and
             !containsName(ctx.advertised_dynamic_tool_names, call.name))
@@ -4456,7 +4456,7 @@ test "a safety review never gets a sign-in its provider does not take" {
     // A ChatGPT token never goes to AI Gateway's reviewer.
     ctx.provider = .gateway;
     try std.testing.expect(ctx.admissionInput().auto_classifier.provider.?.review_fn != unexpectedTestReview);
-    // That review is unavailable, so it never approves (R4.2).
+    // That review is unavailable, so it never approves (RULES S1).
     const refused = try ctx.admissionInput().auto_classifier.review(std.testing.allocator, undefined);
     try std.testing.expectEqual(permission_auto_classifier.ParseOutcome{ .invalid = .provider_context_missing }, refused);
 

@@ -1783,7 +1783,7 @@ const max_shown_occurrences = 3;
 /// Lines shown before and after each occurrence of a not-unique old_string.
 const context_lines_before = 2;
 const context_lines_after = 2;
-/// Maximum distinct differing replacement/control codepoints noted on a near-match (`RULES.md` R3.7).
+/// Maximum distinct differing replacement/control codepoints noted on a near-match (`RULES.md` D8).
 const max_noted_codepoints = 4;
 /// Bounds the line comparison on large files; a longer old_string still
 /// places its window by its first lines.

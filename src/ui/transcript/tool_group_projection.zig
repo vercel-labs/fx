@@ -414,7 +414,7 @@ fn commandProcessTimedOut(record: *const ToolDetailRecord) bool {
 }
 
 /// Single canonical outcome classification for every tool call in a group
-/// (R1.8): header counts, marks, and row failure predicates read from here so
+/// (RULES A4): header counts, marks, and row failure predicates read from here so
 /// timeouts and failures never disagree or double-count across tool kinds.
 const CallDisposition = enum {
     pending,
@@ -700,7 +700,7 @@ test "a clipped tool group summary closes only a link it holds, at every width" 
 }
 
 // The clip reads the summary only up to its columns to see that it fits, so
-// a long one costs a clip no more than a short one (R2.1).
+// a long one costs a clip no more than a short one (RULES H3).
 test "a clipped tool group summary reads a long text only up to the columns it has" {
     const alloc = std.testing.allocator;
     var reads: [2]usize = undefined;
@@ -1498,7 +1498,7 @@ test "a failed command's reason leaves out escapes with intermediate bytes and O
         defer alloc.free(want);
         try expectLiveAndResumedRowsForTest(alloc, &entries, &details, want);
 
-        // No escape from the output reaches the row's bytes (R4.6).
+        // No escape from the output reaches the row's bytes (RULES S8).
         var projection = try build(alloc, &entries, &details, 120);
         defer projection.deinit(alloc);
         const row = projection.entry_actions.items[0].override.bytes;
@@ -1835,7 +1835,7 @@ const StoryTally = struct {
     deferred: usize = 0,
     /// Failed rows across all tool kinds (excluding timeouts, which count in
     /// `timed_out_rows`). Single source of truth for the header `✗` mark and
-    /// `· N failed` count (R1.8).
+    /// `· N failed` count (RULES A4).
     failed_rows: usize = 0,
     /// Timed-out rows in the group (mutually exclusive with `failed_rows`).
     timed_out_rows: usize = 0,
@@ -2950,7 +2950,7 @@ fn querySearchSite(scratch: std.mem.Allocator, words: []const []const u8) !?Sear
     return null;
 }
 
-/// What a web search looked for, as its rows say it (R6.6).
+/// What a web search looked for, as its rows say it (RULES W4).
 const WebSearchSubject = struct {
     /// The words of its query, one space apart, terminal-safe, without
     /// quotes, `site:`, OR and AND, and without the site's own host or word
@@ -10874,7 +10874,7 @@ fn knownLabelPrefix(phrase: []const u8) ?usize {
 /// syntax colored, else the phrase terminal-safe. The phrase is core's status
 /// line, which can hold a model's words, such as a search's query, so a C1
 /// control or another byte the terminal acts on shows as its escape (RULES.md
-/// R4.6). Code that reads the phrase, to match a label or a command, reads it
+/// S8). Code that reads the phrase, to match a label or a command, reads it
 /// as core wrote it.
 fn shownStatusPhrase(
     scratch: std.mem.Allocator,
@@ -11406,7 +11406,7 @@ pub fn materializeExpandedRelationshipsRangeInterruptible(
 /// Fits one expanded override to `cols` without hiding any of it. The full
 /// transcript exists to show everything, so rows word-wrap instead of
 /// clipping, and each wrapped row continues under the detail indent. Each
-/// line's wrap counts its work for `checkpoint` (R2.1).
+/// line's wrap counts its work for `checkpoint` (RULES H3).
 fn materializeExpandedOverride(
     alloc: std.mem.Allocator,
     bytes: []const u8,
@@ -11783,7 +11783,7 @@ fn statusDetail(
 }
 
 /// Single canonical group-boundary predicate for both live and resumed
-/// transcripts (R1.8): any visible non-tool entry (including assistant prose,
+/// transcripts (RULES A4): any visible non-tool entry (including assistant prose,
 /// tables, code blocks, thematic rules, questions, user turns, compact-visible
 /// notices) or turn end/cancel breaks a tool group (UI-4.10).
 fn breaksToolGroup(entry: TranscriptEntry) bool {
@@ -20915,7 +20915,7 @@ test "B1879 U3: checkStoryRows structured batch close agents arm produces bounde
 }
 
 // The expanded overrides' wrap takes checkpoints, so a pending key never
-// waits for a long row or for many empty lines (R2.1).
+// waits for a long row or for many empty lines (RULES H3).
 test "a pending key stops the expanded overrides while they wrap a long row or many empty lines" {
     const alloc = std.testing.allocator;
     const Probe = struct {

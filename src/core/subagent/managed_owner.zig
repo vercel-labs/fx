@@ -1503,7 +1503,7 @@ fn postTestPrompt(alloc: Allocator, worker: *worker_runtime.WorkerRuntime, text:
     });
 }
 
-test "a stop of a hosted work whose start failed before its prompt was queued leaves the child's next turn alone (R2.4)" {
+test "a stop of a hosted work whose start failed before its prompt was queued leaves the child's next turn alone (RULES D6)" {
     const alloc = std.testing.allocator;
     var worker = worker_runtime.WorkerRuntime{};
     defer worker.deinit(alloc);
@@ -1527,7 +1527,7 @@ test "a stop of a hosted work whose start failed before its prompt was queued le
     worker.finishProcessing();
 }
 
-test "a parent's stop of a hosted work stops the work's own prompt turn from its take, and no other turn of the child's (R2.4, D108)" {
+test "a parent's stop of a hosted work stops the work's own prompt turn from its take, and no other turn of the child's (RULES D6; D108)" {
     const alloc = std.testing.allocator;
     var worker = worker_runtime.WorkerRuntime{};
     defer worker.deinit(alloc);
@@ -1570,7 +1570,7 @@ test "a parent's stop of a hosted work stops the work's own prompt turn from its
     worker.finishProcessing();
 }
 
-test "a parent's stop of a hosted work whose prompt turn runs cancels that turn (R2.4, D108)" {
+test "a parent's stop of a hosted work whose prompt turn runs cancels that turn (RULES D6; D108)" {
     const alloc = std.testing.allocator;
     var worker = worker_runtime.WorkerRuntime{};
     defer worker.deinit(alloc);

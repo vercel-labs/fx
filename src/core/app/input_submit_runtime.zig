@@ -416,7 +416,7 @@ pub fn SubmitRuntime(comptime App: type) type {
         /// The picker the launch opened closed without opening a session
         /// (D112): the prompt waits in the composer, unsent. A composer that
         /// holds the person's own text keeps it, and a notice says the
-        /// prompt was not sent (R3.8).
+        /// prompt was not sent (RULES D9).
         fn placeLaunchPromptInComposer(app: *App, prompt: []const u8) !void {
             if (app.input_runtime.edit_state.input.items.len != 0) return noteComposerHeldText(app, prompt);
             debug_trace.logf("input", "event=launch_prompt_to_composer prompt_bytes={d}", .{prompt.len});
@@ -427,7 +427,7 @@ pub fn SubmitRuntime(comptime App: type) type {
 
         /// The composer holds the person's own text, such as keys typed
         /// before fx started, so the launch prompt is neither sent nor put
-        /// over it, and a notice says so (R3.8).
+        /// over it, and a notice says so (RULES D9).
         fn noteComposerHeldText(app: *App, prompt: []const u8) !void {
             debug_trace.logf("input", "event=launch_prompt_dropped reason=composer_not_empty prompt_bytes={d}", .{prompt.len});
             return app.writeDomainNotice(.{
@@ -440,7 +440,7 @@ pub fn SubmitRuntime(comptime App: type) type {
         /// The first instance closes while its launch prompt still waits,
         /// because a menu held its composer or another instance was shown:
         /// the prompt is freed, and the instance that takes over says it was
-        /// not sent (R3.8).
+        /// not sent (RULES D9).
         pub fn dropLaunchPromptOnFirstClose(app: *App) void {
             if (comptime !agents.hasAgentField(App, "submission")) return;
             if (app.main_agent.submission.launch_prompt == null) return;
@@ -492,7 +492,7 @@ pub fn SubmitRuntime(comptime App: type) type {
         /// Clears the passed credential check of `agent`'s waiting prompt when its agent leaves the screen and the
         /// check holds only on screen, as a configured connection's does, so the prompt checks its credential
         /// again when it shows. It holds by the switch, not by a later hidden tick, which a pending scrollback
-        /// handoff can hold back (R4.8).
+        /// handoff can hold back (RULES S3).
         pub fn noteLeftScreen(app: *App, agent: *AppAgent) void {
             clearStaleCredentialCheck(app, agent, .off_screen);
         }
@@ -535,7 +535,7 @@ pub fn SubmitRuntime(comptime App: type) type {
                 pending = &agent.submission.pending.?;
             }
             // A prompt that parked for a setting change's hook check continues once the check has finished. The gate
-            // clears its pending change only in `take`, and the finish applies the result before this runs (R2.1).
+            // clears its pending change only in `take`, and the finish applies the result before this runs (RULES H3).
             if (pending.phase == .awaiting_hook_check) {
                 if (holdsForHookCheck(app)) return;
                 pending.phase = .adopted;
@@ -625,7 +625,7 @@ pub fn SubmitRuntime(comptime App: type) type {
                 }
             }
 
-            // A setting change waits for its hooks (R2.1). The prompt waits with it, and nothing starts. The turn-start hold
+            // A setting change waits for its hooks (RULES H3). The prompt waits with it, and nothing starts. The turn-start hold
             // stays with the prompt, so no turn begins before the check is applied.
             if (holdsForHookCheck(app)) {
                 pending.phase = .awaiting_hook_check;
@@ -686,7 +686,7 @@ pub fn SubmitRuntime(comptime App: type) type {
 
         /// Clears the waiting prompt's passed credential check when it no longer holds in `view`, so the check
         /// runs again on screen before the prompt is queued. The worker gets the app's credential when the prompt
-        /// is queued (R4.8).
+        /// is queued (RULES S3).
         fn clearStaleCredentialCheck(app: *App, agent: *AppAgent, view: PromptView) void {
             if (comptime !agents.hasAgentField(App, "submission")) return;
             const pending = if (agent.submission.pending) |*value| value else return;
@@ -702,7 +702,7 @@ pub fn SubmitRuntime(comptime App: type) type {
         }
 
         /// Whether the waiting prompt's passed credential check still holds for the credential the worker will
-        /// get with it (R4.8). An App with no credentials of its own always holds it.
+        /// get with it (RULES S3). An App with no credentials of its own always holds it.
         fn credentialCheckHolds(app: *App, agent: *AppAgent, view: PromptView) bool {
             if (comptime !@hasDecl(App, "waitingPromptCredentialHolds")) return true;
             return App.waitingPromptCredentialHolds(app, agent, view);
@@ -732,7 +732,7 @@ pub fn SubmitRuntime(comptime App: type) type {
         }
 
         /// Frees held prompts the worker never got and withdraws their records. Their image snapshot files go
-        /// too, unless Up history names them. Traces each prompt's kind and size, never its text (R3.8); the
+        /// too, unless Up history names them. Traces each prompt's kind and size, never its text (RULES D9); the
         /// caller tells the person.
         fn discardHeldDrafts(app: *App, agent: *AppAgent, drafts: []PendingPromptDraft, reason: []const u8) void {
             for (drafts) |*draft| {
@@ -860,7 +860,7 @@ pub fn SubmitRuntime(comptime App: type) type {
 
         /// Frees the pending prompt and the prompts held behind it, as at shutdown, and withdraws the records of
         /// the ones the worker never had, so no resume gives them back. Returns how many it dropped that the
-        /// worker never had, so the caller says they were not sent (R3.8); a queued prompt is the worker's.
+        /// worker never had, so the caller says they were not sent (RULES D9); a queued prompt is the worker's.
         pub fn discardSubmissions(app: *App, agent: *AppAgent, reason: []const u8) usize {
             var dropped: usize = 0;
             if (comptime agents.hasAgentField(App, "submission")) {
@@ -877,7 +877,7 @@ pub fn SubmitRuntime(comptime App: type) type {
 
         /// Returns how many prompts it dropped that the worker never had: the
         /// pending prompt and the ones held behind it. Their records are
-        /// withdrawn, so the caller says they were not sent (R3.8).
+        /// withdrawn, so the caller says they were not sent (RULES D9).
         pub fn clearPendingSubmissionForSessionTransition(app: *App, agent: *AppAgent) usize {
             if (comptime agents.hasAgentField(App, "submission")) {
                 clear_context_compaction(app, agent, "session_transition");
@@ -990,7 +990,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             return true;
         }
 
-        /// The draft's prompt left the composer, so the session log keeps it from now on (R3.4), through the
+        /// The draft's prompt left the composer, so the session log keeps it from now on (RULES H1), through the
         /// worker's own writer, until the worker takes it with this id or it leaves before that
         /// (`tests/tla/submit_gate/SubmitRecord.tla` KeptAcrossCrash, OneRecord).
         fn recordDraftAccepted(agent: *AppAgent, draft: *PendingPromptDraft) void {
@@ -1487,7 +1487,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             return true;
         }
 
-        /// Whether a setting change waits for its ConfigChange check, so a submitted prompt waits too (R2.1). An App
+        /// Whether a setting change waits for its ConfigChange check, so a submitted prompt waits too (RULES H3). An App
         /// without a hook gate never waits.
         fn holdsForHookCheck(app: *App) bool {
             if (comptime !@hasField(App, "hook_gate")) return false;
@@ -1697,7 +1697,7 @@ pub fn SubmitRuntime(comptime App: type) type {
         }
 
         /// Clears the composer's text with its pasted blocks and its images,
-        /// which are one draft (R3.9), then puts back `image_prefix`, the
+        /// which are one draft (RULES D7), then puts back `image_prefix`, the
         /// image placeholders typed before a command, with their image
         /// tokens, so those images stay for the next prompt. Every other
         /// image leaves with its placeholder, as an edit that deletes a
@@ -1877,7 +1877,7 @@ pub fn SubmitRuntime(comptime App: type) type {
         }
 
         /// Holds a new prompt behind `waiting`, which the worker does not have yet, with its own copy of the
-        /// staged images and skill spans (R3.8).
+        /// staged images and skill spans (RULES D9).
         fn holdBehindPending(
             app: *App,
             agent: *AppAgent,
@@ -4371,7 +4371,7 @@ fn promptWaitingForSkillRefresh(turn_id: u64) !PendingLifecycleFake {
 
 test "a configured prompt waiting on screen checks its credential again when a change on that screen replaced it" {
     // A source choice, `/auth` Automatic, or an adoption replaced the credential while the prompt waited on its own
-    // screen: it must not be queued with that credential, nor fail for want of its own (R4.8).
+    // screen: it must not be queued with that credential, nor fail for want of its own (RULES S3).
     const Runtime = SubmitRuntime(PendingLifecycleFake);
     var app = try promptWaitingForSkillRefresh(702);
     defer app.deinit();
@@ -4385,7 +4385,7 @@ test "a configured prompt waiting on screen checks its credential again when a c
 
 test "a waiting prompt whose credential another agent's check replaced checks it again before it is queued" {
     // The person showed another agent, whose check chose a credential for another provider, and came back: the
-    // prompt must not go out with that credential (R4.8).
+    // prompt must not go out with that credential (RULES S3).
     const Runtime = SubmitRuntime(PendingLifecycleFake);
     var app = try promptWaitingForSkillRefresh(701);
     defer app.deinit();
@@ -4456,7 +4456,7 @@ test "off screen, a waiting prompt checks no credential and is adopted only on i
 
 test "a prompt hidden while it waits for a hook check checks its credential again when shown" {
     // Another agent's check chose a credential for another provider, or for another configured connection,
-    // while this prompt waited hidden; it must not go out with that credential (R4.8).
+    // while this prompt waited hidden; it must not go out with that credential (RULES S3).
     const Runtime = SubmitRuntime(PendingLifecycleFake);
     for ([_]bool{ false, true }) |configured| {
         var app = try pendingLifecycleFake(std.testing.allocator, 790);

@@ -810,7 +810,7 @@ fn writeMatchLine(
     try writeClippedLine(arena, writer, match.line, max_read_file_line_len);
 }
 
-// File text can hold escape sequences that the terminal would act on (RULES.md R4.6).
+// File text can hold escape sequences that the terminal would act on (RULES.md S8).
 fn writeClippedLine(arena: Allocator, writer: *std.Io.Writer, line: []const u8, max_read_file_line_len: usize) error{OutOfMemory}!void {
     const clipped_len = text_utils.utf8BackwardBoundary(line, max_read_file_line_len);
     var safe_line: std.ArrayList(u8) = .empty;

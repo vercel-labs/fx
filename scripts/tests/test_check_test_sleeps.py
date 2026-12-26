@@ -180,7 +180,7 @@ class TreeTests(unittest.TestCase):
         problems = sleeps.check(self.root)
         self.assertIn("sleep 5 times", problems[0])
         self.assertIn("allows 4", problems[0])
-        self.assertIn("R7.3", problems[0])
+        self.assertIn("RULES.md V6", problems[0])
         self.assertEqual(problems[1:], ["src/core/c.zig: 1 sleeps, 0 allowed, on lines 2"])
 
     def test_write_refuses_a_new_sleep(self) -> None:

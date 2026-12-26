@@ -162,7 +162,7 @@ pub const StartupState = struct {
     /// Interactive startup wrote `theme_background_query_with_fence` without
     /// blocking so `terminal_theme_monitor` owns its asynchronous reply.
     /// True when startup's launch theme background probe failed/partially wrote
-    /// its DA1 fence query so the interactive DA1 ledger starts unknown (R4.1).
+    /// its DA1 fence query so the interactive DA1 ledger starts unknown (RULES S1).
     theme_background_probe_write_uncertain: bool = false,
     theme_background_probe_asked: bool = false,
     theme: ?[]const u8 = null,
@@ -832,7 +832,7 @@ fn loadStartupStateWithKeychainRead(
     // A provider the settings name with no model, which fx has none of its
     // own for, starts a new session with that provider and no model
     // (`session_codec.no_model`): never with this run's FX_MODEL, and never
-    // on another provider (R4.7).
+    // on another provider (RULES H7).
     const seed_provider = detailed.profile_provider orelse .gateway;
     const seed = config_runtime.selectProviderModel(default_model, &detailed.settings, seed_provider, null) catch
         model_provider.ProviderSelection{ .provider = seed_provider, .model = model_provider.no_model };

@@ -241,7 +241,7 @@ pub fn describe(alloc: Allocator, entry: *const Entry) ![]const u8 {
 
 /// The catalog a running fx shows. It starts with the themes that need no
 /// file, scans the folders as an Io task when asked, and takes a finished
-/// scan in `poll`, so no scan runs on the input path (R2.1).
+/// scan in `poll`, so no scan runs on the input path (RULES H3).
 pub const Live = struct {
     /// Null until the first `collect`, which lists the themes that need no
     /// file.

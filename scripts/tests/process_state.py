@@ -8,7 +8,7 @@ import os
 import pathlib
 import subprocess
 
-# How long `ps` may take to print one state (RULES.md R2.3).
+# How long `ps` may take to print one state (RULES.md D10).
 PS_TIMEOUT_SECONDS = 10
 
 # The states of a process that has exited: a zombie, and a dead one that

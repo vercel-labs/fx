@@ -170,7 +170,7 @@ test "a call of a tool fx does not know names it as visible text, and a plain na
     };
     for (cases) |case| {
         const shown = (try unsupportedOutputTexts(arena, case.name, null, null)).model;
-        // Some cases hold control bytes, which `expectEqualStrings` would print raw (R4.6).
+        // Some cases hold control bytes, which `expectEqualStrings` would print raw (RULES S8).
         @import("fuzz_seed").expectEqualEscaped(case.shown, shown) catch |failure| {
             std.debug.print("name: \"{f}\"\n", .{@import("fuzz_seed").preview(case.name)});
             return failure;

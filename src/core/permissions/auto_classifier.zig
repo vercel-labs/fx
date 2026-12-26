@@ -712,7 +712,7 @@ fn retrySleepMs(ms: u64) void {
         return;
     }
     // A review waits here between tries, at most `retry_cancel_poll_ms` at a
-    // time, so Esc and the retry budget still end the wait (RULES.md R2.3). A
+    // time, so Esc and the retry budget still end the wait (RULES.md D10). A
     // sleep that fails only ends early: the caller reads the clock and the
     // cancel flag again.
     io_mod.getIo().sleep(.fromNanoseconds(@as(i96, ms) * std.time.ns_per_ms), .awake) catch {};
@@ -2053,7 +2053,7 @@ pub const Classifier = struct {
 
     /// Reviews on `reviewer`, the reviewer of `owner`. When `owner` does not
     /// take the sign-in in `provider_input`, a stand-in makes each review
-    /// unavailable before any request (R4.2, R4.8).
+    /// unavailable before any request (RULES S1, RULES S3).
     pub fn withProvider(owner: model_provider.ProviderId, reviewer: Provider, provider_input: ProviderInput) Classifier {
         return .{
             .provider = if (model_provider.authorizesCredential(owner, provider_input.credential_source))
@@ -2109,8 +2109,8 @@ pub const Classifier = struct {
 };
 
 /// The outcome for a reviewer of `owner` that gets a sign-in `owner` does
-/// not take: unavailable, which never approves (R4.2), and sent nowhere
-/// (R4.8). Null when `owner` takes `source`. A reviewer calls this before
+/// not take: unavailable, which never approves (RULES S1), and sent nowhere
+/// (RULES S3). Null when `owner` takes `source`. A reviewer calls this before
 /// any request, so a caller that skips `Classifier.withProvider` is held too.
 pub fn refusedSignIn(owner: model_provider.ProviderId, source: ?types.CredentialSource) ?ParseOutcome {
     if (model_provider.authorizesCredential(owner, source)) return null;

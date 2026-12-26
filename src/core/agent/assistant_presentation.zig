@@ -341,7 +341,7 @@ test "a tail cut keeps whole word pieces and closes the style and link it leaves
     try std.testing.expectEqualStrings(&link_text, whole[2].text);
 }
 
-// The cut reads its links by `link_rows`, the one rule of every writer (R1.8).
+// The cut reads its links by `link_rows`, the one rule of every writer (RULES A4).
 test "a tail cut leaves out a link close that closes nothing and an opener after its last cell" {
     const alloc = std.testing.allocator;
     var lone_close = ("one " ++ link_rows.link_close ++ "two three").*;
@@ -5578,7 +5578,7 @@ fn stripEscapes(alloc: Allocator, bytes: []const u8) ![]u8 {
             continue;
         }
         if (i + 1 < bytes.len and bytes[i + 1] == ']') {
-            // The OSC ends where the terminal ends it (R1.8).
+            // The OSC ends where the terminal ends it (RULES A4).
             i = display_width.ansiSequenceEnd(bytes, i);
             continue;
         }
@@ -5746,7 +5746,7 @@ fn styledBytes(alloc: Allocator, display: []const u8) ![]StyledByte {
         }
         if (i + 1 < display.len and display[i + 1] == ']') {
             // The OSC ends where the terminal ends it, and an OSC 8 that it
-            // reads as no link changes nothing (R1.8).
+            // reads as no link changes nothing (RULES A4).
             const end = display_width.ansiSequenceEnd(display, i);
             if (link_rows.linkSequence(display[i..end])) |effect| switch (effect) {
                 .open => style |= 1 << 63,

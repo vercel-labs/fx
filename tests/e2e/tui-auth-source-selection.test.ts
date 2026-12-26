@@ -2720,7 +2720,7 @@ tmuxTest("/provider takes Tab, Right, Left, and Space while a refused request wa
 
 // A sign-in that /login opens during the wait shows over it, so it takes
 // the keys and pastes: a pasted code goes to its masked field, never to the
-// composer, where Enter could send it (R4.8).
+// composer, where Enter could send it (RULES S3).
 tmuxTest("a sign-in opened while a refused request waits takes the pasted code, and the switch puts the prompt back", async () => {
   const grok = startFakeGrokOAuth();
   try {
@@ -5832,7 +5832,7 @@ for (const key of ["Enter", "Escape"] as const) {
 
 // Ctrl+C on that sign-in steps it back one stage and goes no further: it arms
 // no exit and stops no turn, not even the request that waits for the sign-in,
-// and the search help holds in the composer under it stays (R3.8).
+// and the search help holds in the composer under it stays (RULES D9).
 tmuxTest(
   "Ctrl+C on a sign-in that opens over help steps it back, stops no turn, and keeps help's search",
   async () => {
@@ -9430,7 +9430,7 @@ async function expectStaleSaveLeftNoTrace(testHome: string): Promise<void> {
 // The inline key field asks the save to switch to the gateway, but a choice
 // the person makes while the save still runs is the newer one: the save only
 // stores the key, and that choice keeps its provider, credential, and any
-// switch it started (R4.7).
+// switch it started (RULES H7).
 tmuxTest(
   "an inline key save that lands after a local provider pick keeps the local provider and sends nothing to the gateway",
   async () => {
@@ -9631,7 +9631,7 @@ tmuxTest(
 );
 
 // A sign-out that leaves the credential fx uses as it was is still the
-// person's choice: the save only stores its key (R4.7).
+// person's choice: the save only stores its key (RULES H7).
 for (const signedOut of ["on a local provider", "on the gateway's environment key"] as const) {
   tmuxTest(
     `an inline key save that lands after /logout ${signedOut} keeps the provider and credential in use`,
@@ -9756,7 +9756,7 @@ function lastComposerRow(pane: string): string | undefined {
 
 // Ctrl+U took the key line while the key saved, which closes the key column,
 // so a `/provider` or `/login` command typed after it is the person's and the
-// save's end keeps it (R3.8).
+// save's end keeps it (RULES D9).
 for (const typed of ["/provider vercel", "/login vercel"] as const) {
   tmuxTest(
     `${typed.split(" ")[0]} typed after Ctrl+U took the key line while the key saved stays when the save ends`,
@@ -9788,7 +9788,7 @@ for (const typed of ["/provider vercel", "/login vercel"] as const) {
 }
 
 // Ctrl+C and text typed after it reach fx in one read: the key field closes
-// with its line on Ctrl+C, so the text lands in the composer (R3.8).
+// with its line on Ctrl+C, so the text lands in the composer (RULES D9).
 tmuxTest(
   "Ctrl+C on the /provider key field and text in the same read keeps the text and saves no key",
   async () => {
@@ -18767,7 +18767,7 @@ tmuxTest(
 );
 
 // In auto mode the instance's safety review never uses the first instance's
-// reviewer, AI Gateway's, which would get the ChatGPT token (R4.8).
+// reviewer, AI Gateway's, which would get the ChatGPT token (RULES S3).
 tmuxTest(
   "a Codex instance beside an AI Gateway first instance reviews on Codex and never sends AI Gateway its ChatGPT token",
   async () => {

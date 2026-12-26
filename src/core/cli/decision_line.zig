@@ -400,7 +400,7 @@ const close_signals = if (has_terminal) struct {
     const signals = [_]std.posix.SIG{ .INT, .TERM, .HUP };
     var old: [signals.len]?std.posix.Sigaction = @splat(null);
     /// Set while a prompt reads an open paste to its end: a close signal
-    /// does not wait for it (R2.5) and drops its queued rest, so the shell
+    /// does not wait for it (RULES P2) and drops its queued rest, so the shell
     /// runs none of it. A Ctrl+C's own flush drops it too.
     var drops_input: std.atomic.Value(bool) = .init(false);
 
