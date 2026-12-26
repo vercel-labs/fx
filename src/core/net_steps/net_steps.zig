@@ -53,8 +53,8 @@ pub const Result = union(enum) {
 };
 
 pub const Step = struct {
-    kind: Kind = .open,
-    target_bytes: [max_target_len]u8 = undefined,
+    kind: Kind = .lookup,
+    target_bytes: [max_target_len]u8 = @splat(0),
     target_len: u16 = 0,
     /// Wall-clock start, in milliseconds since the epoch.
     started_at_ms: i64 = 0,
@@ -81,16 +81,17 @@ const Slot = struct {
 /// The kept steps. Every time comes in as an argument, so the ring reads no
 /// clock and takes no lock.
 const Ring = struct {
-    slots: [capacity]Slot = @splat(.{}),
+    slots: [capacity]Slot = undefined,
     head: usize = 0,
     stored: usize = 0,
-    next_id: Id = 1,
+    next_id: Id = 0,
     /// Steps begun this session, including those no longer kept.
     total: u64 = 0,
 
     fn begin(self: *Ring, kind: Kind, target: []const u8, started_at_ms: i64, started_awake_ms: i64) Id {
-        const id = self.next_id;
         self.next_id +%= 1;
+        if (self.next_id == 0) self.next_id = 1;
+        const id = self.next_id;
         const slot = &self.slots[self.head];
         slot.* = .{ .id = id, .started_awake_ms = started_awake_ms, .step = .{ .kind = kind, .started_at_ms = started_at_ms } };
         const safe_target = if (kind != .connect and text_utils.textHoldsDelimitedKey(target)) redacted_host else target;
@@ -136,7 +137,6 @@ const Ring = struct {
         self.head = 0;
         self.stored = 0;
         self.total = 0;
-        for (&self.slots) |*slot| slot.* = .{};
     }
 };
 
@@ -331,4 +331,13 @@ test "net steps redact key-bearing hostnames before storage while keeping addres
     try std.testing.expectEqualStrings("192.0.2.1:443", out[2].target());
     try std.testing.expectEqualStrings("gateway.example", out[3].target());
     try std.testing.expectEqualStrings("[redacted]", out[4].target());
+}
+
+test "net steps zero-initialized ring assigns positive ids" {
+    var steps: Ring = .{};
+    try std.testing.expectEqual(@as(Id, 0), steps.next_id);
+    const first = steps.begin(.open, "gateway.example", 1, 1);
+    const second = steps.begin(.lookup, "gateway.example", 2, 2);
+    try std.testing.expectEqual(@as(Id, 1), first);
+    try std.testing.expectEqual(@as(Id, 2), second);
 }
