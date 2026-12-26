@@ -23,7 +23,7 @@
 //
 // Exit codes: 0 every walk matched, 1 a mismatch (or a self-check that was
 // not rejected), 2 a toolchain or build failure.
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseValue } from "../graph.mjs";
 import { REPO_ROOT, TLA_ROOT, outDir, runTlc } from "../lib/tlc";
@@ -262,6 +262,12 @@ function runLab(bin: string, walks: Walk[], out: string, name: string): Result[]
   if (run.exitCode !== 0) fail(2, `${name} exited ${run.exitCode}:\n${new TextDecoder().decode(run.stderr)}`);
   const results = readFileSync(resultsPath, "utf8").trim().split("\n").map((line) => JSON.parse(line) as Result);
   if (results.length !== lines.length) fail(2, `${name} answered ${results.length} of ${lines.length} operations`);
+  // Each lab's files hold every step of every walk, about a gigabyte, and a
+  // self-check runs one lab per planted bug, so keeping them all fills the
+  // disk. The results are in memory now; a lab that failed above keeps its
+  // files for a look.
+  rmSync(opsPath);
+  rmSync(resultsPath);
   return results;
 }
 
