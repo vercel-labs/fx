@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { makePrivateCa } from "./fixtures/private-ca";
 import { waitForPath } from "./fixtures/shared-helpers";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
@@ -1097,29 +1097,14 @@ describe("web_fetch DNS answer draining", () => {
   );
 });
 
-describe("the ACP test client's reader", () => {
-  test("a read that timed out does not take the next line", async () => {
-    // A stand-in for `fx acp`: no fx runs.
-    const proc = Object.assign(new EventEmitter(), {
-      stdout: new EventEmitter(),
-      stderr: new EventEmitter(),
-      stdin: { write() {} },
-    });
-    const client = new (AcpClient as any)(proc);
-    await expect(client.readLine(30)).rejects.toThrow("ACP read timeout");
-    proc.stdout.emit("data", Buffer.from(`${JSON.stringify({ id: 7, result: {} })}\n`));
-    expect(await client.readLine(500)).toEqual({ id: 7, result: {} });
-  });
-});
-
-const WRAP_PRELOAD_KEY = process.platform === "darwin" ? "DYLD_INSERT_LIBRARIES" : "LD_PRELOAD";
-const SUPPORTS_WRAP_INTERPOSER =
+const PRELOAD_KEY = process.platform === "darwin" ? "DYLD_INSERT_LIBRARIES" : "LD_PRELOAD";
+const SUPPORTS_NET_INTERPOSER =
   (process.platform === "darwin" || process.platform === "linux") &&
   loadsPreloadedLibraries(FX_BIN);
-const WRAP_CRASH_STDERR_RE =
+const CRASH_STDERR_RE =
   /panic:|reached unreachable|Segmentation fault|SIGSEGV|SIGABRT|Assertion failed|Bus error/i;
 
-const WRAP_LOOPBACK_INTERPOSER_C = `
+const LOOPBACK_HTTPS_INTERPOSER_C = `
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -1228,7 +1213,7 @@ static int wrapped_connect(int fd, const struct sockaddr *addr, socklen_t len) {
 
 #ifdef __APPLE__
 __attribute__((used, section("__DATA,__interpose")))
-static const struct { const void *replacement; const void *original; } fx_wrap_interpose[] = {
+static const struct { const void *replacement; const void *original; } fx_net_interpose[] = {
     { (const void *)wrapped_getaddrinfo, (const void *)getaddrinfo },
     { (const void *)wrapped_freeaddrinfo, (const void *)freeaddrinfo },
     { (const void *)wrapped_connect, (const void *)connect },
@@ -1241,6 +1226,208 @@ void freeaddrinfo(struct addrinfo *ai) { wrapped_freeaddrinfo(ai); }
 int connect(int fd, const struct sockaddr *addr, socklen_t len) { return wrapped_connect(fd, addr, len); }
 #endif
 `;
+
+function nextU32(state: { value: number }): number {
+  let x = state.value >>> 0;
+  x ^= x << 13;
+  x ^= x >>> 17;
+  x ^= x << 5;
+  state.value = x >>> 0;
+  return state.value;
+}
+
+describe("web_fetch loopback zstd responses", () => {
+  let fixtureDir: string | null = null;
+  let interposerLib: string | null = null;
+  let caPath: string | null = null;
+  let tlsCert = "";
+  let tlsKey = "";
+
+  beforeAll(() => {
+    if (!SUPPORTS_NET_INTERPOSER) return;
+    fixtureDir = mkdtempSync(join(tmpdir(), "fx-web-fetch-zstd-"));
+    const ca = makePrivateCa(fixtureDir, "DNS:example.com");
+    caPath = ca.caPath;
+    tlsCert = ca.cert;
+    tlsKey = ca.key;
+    const isDarwin = process.platform === "darwin";
+    const srcPath = join(fixtureDir, "net-interposer.c");
+    interposerLib = join(fixtureDir, isDarwin ? "libnet-interposer.dylib" : "libnet-interposer.so");
+    writeFileSync(srcPath, LOOPBACK_HTTPS_INTERPOSER_C);
+    const args = isDarwin
+      ? ["cc", "-dynamiclib", "-O2", "-Wall", "-Wextra", srcPath, "-o", interposerLib]
+      : ["cc", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", srcPath, "-o", interposerLib, "-ldl"];
+    const built = Bun.spawnSync(args, { stdout: "pipe", stderr: "pipe" });
+    if (built.exitCode !== 0) {
+      throw new Error(`failed to compile loopback net interposer: ${built.stderr.toString("utf8")}`);
+    }
+  });
+
+  afterAll(() => {
+    if (fixtureDir) rmSync(fixtureDir, { recursive: true, force: true });
+    fixtureDir = null;
+  });
+
+  test.skipIf(!SUPPORTS_NET_INTERPOSER)(
+    "web_fetch decodes a zstd response whose first three literal streams pass 64 KiB",
+    async () => {
+      const vecPath = resolve(dirname(import.meta.path), "../../src/core/shared/testdata/large_literals.zst");
+      const payload = new Uint8Array(readFileSync(vecPath));
+      const root = createIsolatedRoot({ webFetchPermission: "allow" });
+      const tracePath = join(root.root, "trace.jsonl");
+      const tlsServer = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        tls: { cert: tlsCert, key: tlsKey },
+        fetch() {
+          return new Response(payload, {
+            headers: { "content-type": "text/plain", "content-encoding": "zstd" },
+          });
+        },
+      });
+      const gateway = startFakeGateway([
+        outerWebFetchCall({ url: "https://example.com/large-literals" }),
+        outerText("decoded ok"),
+      ]);
+      try {
+        const result = await runFx(
+          ["ask", "--auto", "--json", "--no-save", "Fetch the zstd page."],
+          {
+            cwd: root.workspace,
+            timeoutMs: TIMEOUT,
+            env: fakeGatewayEnv(root, gateway, {
+              FX_HOME: join(root.home, ".fx"),
+              FX_SOUND: "0",
+              FX_AUTO_UPGRADE: "0",
+              FX_DISABLE_KEYCHAIN: "1",
+              FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+              FX_TEST_GEMINI_BASE_URL: gateway.baseUrl,
+              FX_TRACE_LOG: tracePath,
+              SSL_CERT_FILE: caPath!,
+              FX_TEST_LOOPBACK_TLS_PORT: String(tlsServer.port),
+              [PRELOAD_KEY]: interposerLib!,
+            }),
+          },
+        );
+        expect(result.stderr, `trace: ${tracePath}`).not.toMatch(CRASH_STDERR_RE);
+        const parsed = parseFxJson(result);
+        expect(parsed.output).toBe("decoded ok");
+        const toolRes = gateway.requests[1]?.body.match(/"tool-result".{0,800}/)?.[0] ?? "";
+        expect(parsed.tool_calls[0]?.status, `tool_result=${toolRes} stderr=${result.stderr} trace=${tracePath}`).toBe("success");
+        expect(parsed.tool_calls[0]?.web_fetch?.bytes).toBe(131_072);
+        expect(gateway.requests).toHaveLength(2);
+      } finally {
+        gateway.stop();
+        tlsServer.stop(true);
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!SUPPORTS_NET_INTERPOSER)(
+    "web_fetch handles large four-stream zstd responses with fixed-seed splits and mutations",
+    async () => {
+      const vecPath = resolve(dirname(import.meta.path), "../../src/core/shared/testdata/large_literals.zst");
+      const base = new Uint8Array(readFileSync(vecPath));
+      const rng = { value: 0x7096f00d };
+      const payloads: Uint8Array[] = [];
+      for (let i = 0; i < 8; i++) {
+        const copy = new Uint8Array(base);
+        if (i > 0) {
+          // Mutate a byte past the 6-byte jump table so the header still selects large streams.
+          const offset = 64 + (nextU32(rng) % (copy.length - 64));
+          copy[offset] ^= 1 + (nextU32(rng) % 254);
+        }
+        payloads.push(i === 7 ? copy.subarray(0, copy.length - 17) : copy);
+      }
+
+      const root = createIsolatedRoot({ webFetchPermission: "allow" });
+      const tracePath = join(root.root, "trace.jsonl");
+      const tlsServer = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        tls: { cert: tlsCert, key: tlsKey },
+        fetch(req) {
+          const idx = Number(new URL(req.url).searchParams.get("i") ?? "0");
+          const data = payloads[idx] ?? base;
+          const split = 1 + (nextU32(rng) % Math.max(1, data.length - 1));
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(data.subarray(0, split));
+              controller.enqueue(data.subarray(split));
+              controller.close();
+            },
+          });
+          return new Response(stream, {
+            headers: { "content-type": "text/plain", "content-encoding": "zstd" },
+          });
+        },
+      });
+      const responses = [
+        ...payloads.map((_, i) =>
+          outerToolCalls([{ id: `call_${i}`, name: "web_fetch", input: { url: `https://example.com/p?i=${i}` } }]),
+        ),
+        outerText("all handled"),
+      ];
+      const gateway = startFakeGateway(responses);
+      try {
+        const result = await runFx(
+          ["ask", "--auto", "--json", "--no-save", "Fetch the test pages."],
+          {
+            cwd: root.workspace,
+            timeoutMs: TIMEOUT,
+            env: fakeGatewayEnv(root, gateway, {
+              FX_HOME: join(root.home, ".fx"),
+              FX_SOUND: "0",
+              FX_AUTO_UPGRADE: "0",
+              FX_DISABLE_KEYCHAIN: "1",
+              FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+              FX_TEST_GEMINI_BASE_URL: gateway.baseUrl,
+              FX_TRACE_LOG: tracePath,
+              SSL_CERT_FILE: caPath!,
+              FX_TEST_LOOPBACK_TLS_PORT: String(tlsServer.port),
+              [PRELOAD_KEY]: interposerLib!,
+            }),
+          },
+        );
+        expect(result.stderr, `trace: ${tracePath}`).not.toMatch(CRASH_STDERR_RE);
+        const parsed = parseFxJson(result);
+        expect(parsed.output).toBe("all handled");
+        expect(parsed.tool_calls.map((c) => c.status), `tool_result=${gateway.requests[1]?.body.match(/"tool-result".{0,400}/)?.[0] ?? ""}`).toEqual([
+          "success",
+          "error",
+          "error",
+          "error",
+          "error",
+          "error",
+          "error",
+          "error",
+        ]);
+      } finally {
+        gateway.stop();
+        tlsServer.stop(true);
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+});
+
+describe("the ACP test client's reader", () => {
+  test("a read that timed out does not take the next line", async () => {
+    // A stand-in for `fx acp`: no fx runs.
+    const proc = Object.assign(new EventEmitter(), {
+      stdout: new EventEmitter(),
+      stderr: new EventEmitter(),
+      stdin: { write() {} },
+    });
+    const client = new (AcpClient as any)(proc);
+    await expect(client.readLine(30)).rejects.toThrow("ACP read timeout");
+    proc.stdout.emit("data", Buffer.from(`${JSON.stringify({ id: 7, result: {} })}\n`));
+    expect(await client.readLine(500)).toEqual({ id: 7, result: {} });
+  });
+});
 
 function concatBytes(parts: Uint8Array[]): Uint8Array {
   const out = new Uint8Array(parts.reduce((acc, p) => acc + p.length, 0));
@@ -1298,7 +1485,7 @@ describe("web_fetch zstd window wrapping", () => {
   let tlsKey = "";
 
   beforeAll(() => {
-    if (!SUPPORTS_WRAP_INTERPOSER) return;
+    if (!SUPPORTS_NET_INTERPOSER) return;
     fixtureDir = mkdtempSync(join(tmpdir(), "fx-web-fetch-wrap-"));
     const ca = makePrivateCa(fixtureDir, "DNS:example.com");
     caPath = ca.caPath;
@@ -1307,7 +1494,7 @@ describe("web_fetch zstd window wrapping", () => {
     const isDarwin = process.platform === "darwin";
     const srcPath = join(fixtureDir, "wrap-interposer.c");
     interposerLib = join(fixtureDir, isDarwin ? "libwrap-interposer.dylib" : "libwrap-interposer.so");
-    writeFileSync(srcPath, WRAP_LOOPBACK_INTERPOSER_C);
+    writeFileSync(srcPath, LOOPBACK_HTTPS_INTERPOSER_C);
     const args = isDarwin
       ? ["cc", "-dynamiclib", "-O2", "-Wall", "-Wextra", srcPath, "-o", interposerLib]
       : ["cc", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", srcPath, "-o", interposerLib, "-ldl"];
@@ -1322,7 +1509,7 @@ describe("web_fetch zstd window wrapping", () => {
     fixtureDir = null;
   });
 
-  test.skipIf(!SUPPORTS_WRAP_INTERPOSER)(
+  test.skipIf(!SUPPORTS_NET_INTERPOSER)(
     "web_fetch decodes many small zstd blocks past an 8 MiB window promptly",
     async () => {
       // 65 * 128 KiB + 180,000 = 8,699,680 B (> 8 MiB + 128 KiB buffer, so wrapping triggers; <= 10 MiB cap).
@@ -1353,11 +1540,11 @@ describe("web_fetch zstd window wrapping", () => {
               FX_TRACE_LOG: tracePath,
               SSL_CERT_FILE: caPath!,
               FX_TEST_LOOPBACK_TLS_PORT: String(tlsServer.port),
-              [WRAP_PRELOAD_KEY]: interposerLib!,
+              [PRELOAD_KEY]: interposerLib!,
             }),
           },
         );
-        expect(result.stderr, `trace: ${tracePath}`).not.toMatch(WRAP_CRASH_STDERR_RE);
+        expect(result.stderr, `trace: ${tracePath}`).not.toMatch(CRASH_STDERR_RE);
         expect(result.code, `stderr: ${result.stderr} trace: ${tracePath}`).toBe(0);
         const parsed = parseFxJson(result);
         expect(parsed.output).toBe("wrapped ok");
@@ -1372,7 +1559,7 @@ describe("web_fetch zstd window wrapping", () => {
     TIMEOUT + 10_000,
   );
 
-  test.skipIf(!SUPPORTS_WRAP_INTERPOSER)(
+  test.skipIf(!SUPPORTS_NET_INTERPOSER)(
     "web_fetch handles fixed-seed split and multi-block windowed zstd frames without stalling or crashing",
     async () => {
       const payloads = [
@@ -1424,11 +1611,11 @@ describe("web_fetch zstd window wrapping", () => {
               FX_TRACE_LOG: tracePath,
               SSL_CERT_FILE: caPath!,
               FX_TEST_LOOPBACK_TLS_PORT: String(tlsServer.port),
-              [WRAP_PRELOAD_KEY]: interposerLib!,
+              [PRELOAD_KEY]: interposerLib!,
             }),
           },
         );
-        expect(result.stderr, `trace: ${tracePath}`).not.toMatch(WRAP_CRASH_STDERR_RE);
+        expect(result.stderr, `trace: ${tracePath}`).not.toMatch(CRASH_STDERR_RE);
         expect(result.code, `stderr: ${result.stderr} trace: ${tracePath}`).toBe(0);
         const parsed = parseFxJson(result);
         expect(parsed.output).toBe("all wrapped");

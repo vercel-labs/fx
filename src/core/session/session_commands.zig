@@ -700,11 +700,14 @@ pub fn Commands(comptime App: type) type {
                 target.pattern,
                 .allow,
             ) catch |err| {
-                const notice_rule_write_fail = try fmt_rt.allocPrint(
-                    app.alloc,
-                    "failed to add rule to settings (scope={s}, error={s})",
-                    .{ allowlistScopeWord(permission_scope), @errorName(err) },
-                );
+                const notice_rule_write_fail = if (err == error.PermissionRuleNotAllow)
+                    try fmt_rt.allocPrint(app.alloc, "cannot overwrite an existing deny or ask rule (scope={s}); edit settings.json directly", .{allowlistScopeWord(permission_scope)})
+                else
+                    try fmt_rt.allocPrint(
+                        app.alloc,
+                        "failed to add rule to settings (scope={s}, error={s})",
+                        .{ allowlistScopeWord(permission_scope), @errorName(err) },
+                    );
                 defer app.alloc.free(notice_rule_write_fail);
                 try app.writeDomainNotice(.{ .topic = "allowlist", .tone = .@"error", .body = notice_rule_write_fail }, true);
                 debug_trace.logf(
@@ -862,7 +865,7 @@ pub fn Commands(comptime App: type) type {
                     removed,
                     if (removed == 1) "" else "s",
                     allowlistScopeWord(permission_scope),
-                    if (shadow.len > 0) "; global rules shadowed by " else "",
+                    if (shadow.len > 0) "; global allow rules shadowed by " else "",
                     shadow,
                 },
             );
@@ -1567,7 +1570,7 @@ pub fn Commands(comptime App: type) type {
 
             const shadow = permissionShadowLabel(detailed.permission_sources, permission_scope);
             const detail = if (shadow.len > 0)
-                try fmt_rt.allocPrint(app.alloc, "global rules shadowed by {s}", .{shadow})
+                try fmt_rt.allocPrint(app.alloc, "global allow rules shadowed by {s}", .{shadow})
             else
                 try app.alloc.dupe(u8, "");
             defer app.alloc.free(detail);
@@ -2301,8 +2304,8 @@ fn renderAllowlistStatus(alloc: std.mem.Allocator, view: AllowlistView, loaded: 
                 try fmt_rt.print(&out.writer, "{s} persistent allow rules: (none)\n", .{allowlistViewWord(view)});
             }
             const shadow = permissionShadowLabel(snap.sources, .user);
-            if ((view == .effective or view == .user) and snap.sources.user.rules.len > 0 and shadow.len > 0) {
-                try fmt_rt.print(&out.writer, "global rules are shadowed by {s}\n", .{shadow});
+            if ((view == .effective or view == .user) and shadow.len > 0) {
+                try fmt_rt.print(&out.writer, "global allow rules are shadowed by {s}\n", .{shadow});
             }
             const web_fetch_warning_count = permissions.webFetchRuleWarningCount(rules);
             if (web_fetch_warning_count > 0) {
@@ -2359,7 +2362,7 @@ fn permissionShadowLabel(
     views: config_runtime.PermissionSourceViews,
     permission_scope: config_runtime.PermissionScope,
 ) []const u8 {
-    if (permission_scope != .user or views.user.rules.len == 0) return "";
+    if (permission_scope != .user or !hasAllowlistRules(views.user.rules)) return "";
     if (views.user_shadowed_by_local) return "workspace settings";
     return "";
 }
@@ -3531,7 +3534,7 @@ test "session_commands allowlist scopes expose and mutate hidden user rules inde
     try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "view global");
     try expectTranscriptContains(&app, "» allowlist: global persistent allow rules:");
     try expectTranscriptContains(&app, "user *");
-    try expectTranscriptContains(&app, "global rules are shadowed by workspace settings");
+    try expectTranscriptContains(&app, "global allow rules are shadowed by workspace settings");
 
     app.clearTranscript();
     try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "view workspace");
@@ -5815,4 +5818,174 @@ test "fuzz allowlist view settings" {
 
 test "every saved input of the allowlist_view fuzz target fits its buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").allowlist_view, allowlist_view_fuzz_max_bytes);
+}
+
+test "allowlist keeps global deny and ask rules active and refuses non-allow changes" {
+    const alloc = std.testing.allocator;
+    var fx = try AllowlistTestFixture.init(alloc);
+    defer fx.deinit(alloc);
+
+    try fx.writeSettings(
+        "{\"permission\":{\"bash\":{\"git push *\":\"deny\",\"curl *\":\"ask\"},\"edit\":{\".env\":\"deny\"}}}\n",
+    );
+
+    fx.app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&fx.app, fx.app.agent(), "add command \"git *\"");
+    try expectTranscriptContains(&fx.app, "(scope=workspace)");
+    try std.testing.expectEqual(
+        types.RuleDecision.allow,
+        permissions.ruleDecisionForPermissionPattern(fx.app.permission_engine.rules, "bash", "git status", .none),
+    );
+    try std.testing.expectEqual(
+        types.RuleDecision.deny,
+        permissions.ruleDecisionForPermissionPattern(fx.app.permission_engine.rules, "bash", "git push origin main", .none),
+    );
+    try std.testing.expectEqual(
+        types.RuleDecision.ask,
+        permissions.ruleDecisionForPermissionPattern(fx.app.permission_engine.rules, "bash", "curl https://example.com", .none),
+    );
+
+    // No global allow rules exist, so view does not claim global rules are shadowed.
+    fx.app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&fx.app, fx.app.agent(), "view global");
+    try std.testing.expect(std.mem.find(u8, fx.app.text(), "shadowed") == null);
+
+    // Removing or overwriting global deny/ask rules leaves them unchanged.
+    fx.app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&fx.app, fx.app.agent(), "global remove command \"git push *\"");
+    try expectTranscriptContains(&fx.app, "no matching rule");
+    fx.app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&fx.app, fx.app.agent(), "global remove command \"curl *\"");
+    try expectTranscriptContains(&fx.app, "no matching rule");
+    fx.app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&fx.app, fx.app.agent(), "global add command \"git push *\"");
+    try std.testing.expectEqual(@as(?types.NoticeTone, .@"error"), fx.app.last_tone);
+
+    // Workspace deny is not weakened by a broader global ask rule.
+    const ws_deny_raw = try alloc.print(
+        "{{\"permission\":{{\"*\":\"ask\"}},\"workspaces\":{{\"{s}\":{{\"permission\":{{\"bash\":{{\"rm *\":\"deny\"}}}}}}}}}}\n",
+        .{fx.workspace_root},
+    );
+    defer alloc.free(ws_deny_raw);
+    var loaded = try config_runtime.parseProfilePermissions(alloc, ws_deny_raw, fx.workspace_root, .resolve, null);
+    defer loaded.deinit(alloc);
+    try std.testing.expectEqual(
+        types.RuleDecision.deny,
+        permissions.ruleDecisionForPermissionPattern(loaded.ok.effective, "bash", "rm file", .none),
+    );
+    try std.testing.expectEqual(
+        types.RuleDecision.ask,
+        permissions.ruleDecisionForPermissionPattern(loaded.ok.effective, "bash", "ls", .none),
+    );
+}
+
+test "fixed-seed permission evaluation matches stricter of workspace and global restrictions" {
+    const alloc = std.testing.allocator;
+    const tools = [_][]const u8{ "*", "bash", "edit", "web_fetch", "mcp_files_read" };
+    const patterns = [_][]const u8{ "*", "git *", "git push *", "docs/*", "domain:a.example" };
+    const actions = [_][]const u8{ "allow", "ask", "deny" };
+    const probes = [_]struct { []const u8, []const u8 }{
+        .{ "bash", "git status" },
+        .{ "bash", "git push main" },
+        .{ "edit", "docs/a" },
+        .{ "edit", "src/a" },
+        .{ "web_fetch", "domain:a.example" },
+    };
+    const rank = struct {
+        fn of(d: types.RuleDecision) u2 {
+            return switch (d) {
+                .none => 0,
+                .allow => 1,
+                .ask => 2,
+                .deny => 3,
+            };
+        }
+    }.of;
+    const writePermJson = struct {
+        fn write(w: *std.Io.Writer, only_non_allow: bool, entries: []const [3]usize) !void {
+            try w.writeByte('{');
+            var first = true;
+            for (entries) |e| {
+                if (only_non_allow and e[2] == 0) continue;
+                if (!first) try w.writeByte(',');
+                first = false;
+                try w.print("\"{s}\":{{\"{s}\":\"{s}\"}}", .{ tools[e[0]], patterns[e[1]], actions[e[2]] });
+            }
+            try w.writeByte('}');
+        }
+    }.write;
+
+    var prng: std.Random.DefaultPrng = .init(0x7A14_0703);
+    const rng = prng.random();
+    const mcp_names: permissions.McpNames = .{ .alias = "mcp_files_read", .permission = "mcp_files_read" };
+
+    for (0..400) |_| {
+        var g_buf: [5][3]usize = undefined;
+        var w_buf: [5][3]usize = undefined;
+        const g_len = rng.uintLessThan(usize, 6);
+        const w_len = rng.uintLessThan(usize, 6);
+        var g_used: [5]bool = @splat(false);
+        var g_n: usize = 0;
+        for (0..g_len) |_| {
+            const t = rng.uintLessThan(usize, tools.len);
+            if (g_used[t]) continue;
+            g_used[t] = true;
+            g_buf[g_n] = .{ t, rng.uintLessThan(usize, patterns.len), rng.uintLessThan(usize, actions.len) };
+            g_n += 1;
+        }
+        var w_used: [5]bool = @splat(false);
+        var w_n: usize = 0;
+        for (0..w_len) |_| {
+            const t = rng.uintLessThan(usize, tools.len);
+            if (w_used[t]) continue;
+            w_used[t] = true;
+            w_buf[w_n] = .{ t, rng.uintLessThan(usize, patterns.len), rng.uintLessThan(usize, actions.len) };
+            w_n += 1;
+        }
+        var combined_buf: std.Io.Writer.Allocating = .init(alloc);
+        defer combined_buf.deinit();
+        try combined_buf.writer.writeAll("{\"permission\":");
+        try writePermJson(&combined_buf.writer, false, g_buf[0..g_n]);
+        try combined_buf.writer.writeAll(",\"workspaces\":{\"/w\":{\"permission\":");
+        try writePermJson(&combined_buf.writer, false, w_buf[0..w_n]);
+        try combined_buf.writer.writeAll("}}}");
+
+        var g_only_buf: std.Io.Writer.Allocating = .init(alloc);
+        defer g_only_buf.deinit();
+        try g_only_buf.writer.writeAll("{\"permission\":");
+        try writePermJson(&g_only_buf.writer, true, g_buf[0..g_n]);
+        try g_only_buf.writer.writeByte('}');
+
+        var w_only_buf: std.Io.Writer.Allocating = .init(alloc);
+        defer w_only_buf.deinit();
+        try w_only_buf.writer.writeAll("{\"permission\":");
+        try writePermJson(&w_only_buf.writer, false, w_buf[0..w_n]);
+        try w_only_buf.writer.writeByte('}');
+
+        var c_res = try config_runtime.parseProfilePermissions(alloc, combined_buf.written(), "/w", .resolve, null);
+        defer c_res.deinit(alloc);
+        var g_res = try config_runtime.parseProfilePermissions(alloc, g_only_buf.written(), "/w", .resolve, null);
+        defer g_res.deinit(alloc);
+        var w_res = try config_runtime.parseProfilePermissions(alloc, w_only_buf.written(), "/w", .resolve, null);
+        defer w_res.deinit(alloc);
+
+        for (probes) |p| {
+            const gd = permissions.ruleDecisionForPermissionPattern(g_res.ok.effective, p[0], p[1], .none);
+            const wd = permissions.ruleDecisionForPermissionPattern(w_res.ok.effective, p[0], p[1], .none);
+            const expected = if (rank(gd) > rank(wd)) gd else wd;
+            try std.testing.expectEqual(expected, permissions.ruleDecisionForPermissionPattern(c_res.ok.effective, p[0], p[1], .none));
+        }
+        const gm = permissions.mcpRuleDecision(g_res.ok.effective, null, mcp_names);
+        const wm = permissions.mcpRuleDecision(w_res.ok.effective, null, mcp_names);
+        const expected_m = if (rank(gm) > rank(wm)) gm else wm;
+        try std.testing.expectEqual(expected_m, permissions.mcpRuleDecision(c_res.ok.effective, null, mcp_names));
+        try std.testing.expectEqual(
+            permissions.mcpRulesHide(g_res.ok.effective, mcp_names) or permissions.mcpRulesHide(w_res.ok.effective, mcp_names),
+            permissions.mcpRulesHide(c_res.ok.effective, mcp_names),
+        );
+        try std.testing.expectEqual(
+            permissions.rulesHideTool(g_res.ok.effective, "edit_file") or permissions.rulesHideTool(w_res.ok.effective, "edit_file"),
+            permissions.rulesHideTool(c_res.ok.effective, "edit_file"),
+        );
+    }
 }
