@@ -815,6 +815,11 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
         OwnImports("src/core/recovery", "The recovery module may import only std and its own files:"),
         Scan("src/core/recovery", ACTS, "The recovery module decides and never acts: no I/O, clocks, threads, allocation, or mutable globals outside its tests:", globals=True),
     ),
+    "routing": (
+        FrontDoor("src/core/routing", "routing.zig", "Only src/core/routing/routing.zig may be imported from outside the routing module:"),
+        OwnImports("src/core/routing", "The routing module may import only std and its own files:"),
+        Scan("src/core/routing", ACTS, "The routing module decides and never acts: no I/O, clocks, threads, allocation, or mutable globals outside its tests:", globals=True),
+    ),
     "request-door": (
         DoorScan(
             "src",
