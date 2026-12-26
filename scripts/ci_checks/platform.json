@@ -195,6 +195,7 @@
         "tests/e2e/tui-tool-story.test.ts",
         "tests/e2e/tui-wait-wakeups.test.ts",
         "tests/e2e/vision-route-fake-gateway.test.ts",
+        "tests/e2e/web-fetch-fake-network.test.ts",
         "tests/e2e/yolo-permission-mode.test.ts",
         "tests/tla/drivers/mcp_host/store-lock-budget.test.ts",
         "tests/tla/mcp_host/StoreLockBudget.cfg",
