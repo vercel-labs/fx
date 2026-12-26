@@ -1681,6 +1681,12 @@
       "iterations": 120000
     },
     {
+      "name": "control_file_fx_folder",
+      "module": "fx",
+      "test": "fx home folder path check matches the folder and its children without matching siblings, on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
       "name": "project_settings_profile_only",
       "module": "fx",
       "test": "project settings never populate provider_order or provider_strict on fuzzed JSON",

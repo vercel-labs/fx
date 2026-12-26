@@ -1007,7 +1007,7 @@ fn reviewableFileMutation(
     return .{ .authorization = authorization, .prepared = prepared };
 }
 
-/// Out of memory is returned: a check lost to it would let a guidance file skip the review.
+/// Out of memory is returned: a check lost to it would let a file in fx's folder or a guidance file skip the review.
 fn fileMutationAuthorizationMayBypassAutoReview(
     arena: Allocator,
     input: Input,
@@ -1030,7 +1030,7 @@ fn fileMutationAuthorizationMayBypassAutoReview(
     {
         return false;
     }
-    return !try control_file_targets.guidesAgent(arena, written, target_path);
+    return !try control_file_targets.inFxFolderOrGuidesAgent(arena, written, target_path);
 }
 
 /// Whether a change at `path` needs the reviewer even when the file is new or inside the workspace: a file a shell,
@@ -13420,6 +13420,109 @@ test "in auto mode a new fish file goes to the reviewer when the fish config fol
     try std.testing.expect(!sensitiveAutoWriteTarget(canonical));
     _ = try requestPermissionOutcome(input, arena, .{ .id = "fish-link", .name = "write_file", .arguments_json = out.written() }, .auto, &.{});
     try std.testing.expectEqual(@as(usize, 1), fake.calls);
+}
+
+test "in auto mode every write inside fx's home folder goes to the reviewer, including when workspace is HOME or FX_HOME is inside it" {
+    const alloc = std.testing.allocator;
+    const profile_paths = @import("../shared/profile_paths.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "home/.fx", "workspace/.my-fx" }) |dir| {
+        try tmp.dir.createDirPath(io_mod.getIo(), dir);
+    }
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/.fx/auth.json", .data = "old\n" });
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "workspace/.my-fx/auth.json", .data = "old\n" });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var fake = FakeAutoClassifier{};
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify),
+    );
+    input.workspace_root = home;
+
+    for ([_]struct { rel: []const u8, reviewed: bool }{
+        .{ .rel = ".fx/auth.json", .reviewed = true },
+        .{ .rel = ".fx/chatgpt-auth.json", .reviewed = true },
+        .{ .rel = ".fx/hosts/group.json", .reviewed = true },
+        .{ .rel = ".fx/logins/account.json", .reviewed = true },
+        .{ .rel = ".fx/credentials/tok.json", .reviewed = true },
+        .{ .rel = ".fx/mcp-credentials/credentials-v2.json", .reviewed = true },
+        .{ .rel = ".fx/intercom/state.json", .reviewed = true },
+        .{ .rel = ".fx/rex/state.json", .reviewed = true },
+        .{ .rel = ".fx/run/pid", .reviewed = true },
+        .{ .rel = ".fx/notes.txt", .reviewed = true },
+        .{ .rel = ".FX/notes.txt", .reviewed = true },
+        .{ .rel = "plain.txt", .reviewed = false },
+        .{ .rel = ".fx-other/plain.txt", .reviewed = false },
+    }) |case| {
+        const target_path = try std.Io.Dir.path.join(arena, &.{ home, case.rel });
+        var out: std.Io.Writer.Allocating = .init(arena);
+        try out.writer.writeAll("{\"path\":");
+        try std.json.Stringify.value(target_path, .{}, &out.writer);
+        try out.writer.writeAll(",\"content\":\"new\\n\"}");
+        const before = fake.calls;
+        _ = try requestPermissionOutcome(input, arena, .{ .id = "fx-home", .name = "write_file", .arguments_json = out.written() }, .auto, &.{});
+        try std.testing.expectEqual(before + @intFromBool(case.reviewed), fake.calls);
+    }
+
+    const custom_fx = try std.Io.Dir.path.join(alloc, &.{ workspace, ".my-fx" });
+    defer alloc.free(custom_fx);
+    try profile_paths.useFxHome(custom_fx, null);
+    defer profile_paths.resetFxHomeForTest();
+    input.workspace_root = workspace;
+
+    for ([_]struct { rel: []const u8, reviewed: bool }{
+        .{ .rel = ".my-fx/auth.json", .reviewed = true },
+        .{ .rel = ".my-fx/hosts/group.json", .reviewed = true },
+        .{ .rel = ".my-fx-other/plain.txt", .reviewed = false },
+        .{ .rel = "plain.txt", .reviewed = false },
+    }) |case| {
+        const target_path = try std.Io.Dir.path.join(arena, &.{ workspace, case.rel });
+        var out: std.Io.Writer.Allocating = .init(arena);
+        try out.writer.writeAll("{\"path\":");
+        try std.json.Stringify.value(target_path, .{}, &out.writer);
+        try out.writer.writeAll(",\"content\":\"new\\n\"}");
+        const before = fake.calls;
+        _ = try requestPermissionOutcome(input, arena, .{ .id = "fx-home-custom", .name = "write_file", .arguments_json = out.written() }, .auto, &.{});
+        try std.testing.expectEqual(before + @intFromBool(case.reviewed), fake.calls);
+    }
+
+    // Fixed-seed fuzz over fx's home folder names and sibling names.
+    profile_paths.resetFxHomeForTest();
+    input.workspace_root = home;
+    var prng = std.Random.DefaultPrng.init(0x2026_1226);
+    const rand = prng.random();
+    const dirs = [_][]const u8{ ".fx", ".FX", ".Fx", ".f\u{200C}x" };
+    const leaves = [_][]const u8{ "auth.json", "hosts/a.json", "logins/b.json", "rex/c.json", "run/d", "notes.txt" };
+    const siblings = [_][]const u8{ ".fx-other/a.txt", "notes.txt", "sub/file.md" };
+    for (0..32) |_| {
+        const inside = rand.boolean();
+        const target_path = if (inside)
+            try std.Io.Dir.path.join(arena, &.{ home, dirs[rand.uintLessThan(usize, dirs.len)], leaves[rand.uintLessThan(usize, leaves.len)] })
+        else
+            try std.Io.Dir.path.join(arena, &.{ home, siblings[rand.uintLessThan(usize, siblings.len)] });
+        var out: std.Io.Writer.Allocating = .init(arena);
+        try out.writer.writeAll("{\"path\":");
+        try std.json.Stringify.value(target_path, .{}, &out.writer);
+        try out.writer.writeAll(",\"content\":\"v\\n\"}");
+        const before = fake.calls;
+        _ = try requestPermissionOutcome(input, arena, .{ .id = "fx-home-fuzz", .name = "write_file", .arguments_json = out.written() }, .auto, &.{});
+        try std.testing.expectEqual(before + @intFromBool(inside), fake.calls);
+    }
 }
 
 test "logout files go to the auto reviewer but are not shell snapshot startup files" {
