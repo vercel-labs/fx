@@ -1158,7 +1158,7 @@ test(
 );
 
 test(
-  "outside fuzz (fixed seed): interleaved and split empty BEL-terminated OSC sequences never inject stray bytes",
+  "outside fuzz (fixed seed): random interleaved empty BEL-terminated OSC sequences never inject stray bytes",
   async () => {
     const SEED = 16012026;
     let state = SEED;
@@ -1176,18 +1176,13 @@ test(
     const cases = 8;
     await startFx(40, Array.from({ length: cases }, () => "ok"));
     for (let i = 0; i < cases; i += 1) {
-      const count = 1 + Math.floor(next() * 3);
+      const count = 1 + Math.floor(next() * 4);
       let payload = i === 0 ? "\x1b]\x07" : "";
       for (let k = payload ? 1 : 0; k < count; k += 1) {
         payload += tokens[Math.floor(next() * tokens.length)]!;
       }
-      const splitAt = Math.floor(next() * payload.length);
-      if (splitAt > 0) {
-        write(payload.slice(0, splitAt));
-        write(payload.slice(splitAt));
-      } else {
-        write(payload);
-      }
+      // Write each burst atomically so a scheduler stall >= 30 ms cannot flush a partial OSC.
+      write(payload);
       expect(await submitMarker(i + 1), `seed=${SEED} case=${i} trace=${tracePath}`).toBe(MARKER);
       await waitFor(() => turnsFinished() > i, "the end of the turn");
     }

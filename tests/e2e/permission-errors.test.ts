@@ -712,8 +712,9 @@ describe("generic permission typed errors", () => {
     }
   });
 
-  function rawShellToolCallSse(id: string, command: string, rawTimeoutMs: string) {
-    const event = `{"type":"tool-call","toolCallId":${JSON.stringify(id)},"toolName":"shell","input":{"action":"run","command":${JSON.stringify(command)},"profile":"clean","yield_time_ms":30000,"timeout_ms":${rawTimeoutMs}}}`;
+  function rawShellToolCallSse(id: string, command: string, rawTimeoutMs: string | null) {
+    const timeoutField = rawTimeoutMs === null ? "" : `,"timeout_ms":${rawTimeoutMs}`;
+    const event = `{"type":"tool-call","toolCallId":${JSON.stringify(id)},"toolName":"shell","input":{"action":"run","command":${JSON.stringify(command)},"profile":"clean","yield_time_ms":30000${timeoutField}}}`;
     const finish = `{"type":"finish","finishReason":{"unified":"tool-calls","raw":"tool-calls"}}`;
     return new Response(`data: ${event}\n\ndata: ${finish}\n\ndata: [DONE]\n\n`, {
       headers: { "content-type": "text/event-stream" },
@@ -768,7 +769,8 @@ describe("generic permission typed errors", () => {
       };
       const base = 1n << 63n;
       const mask = (1n << 63n) - 1n;
-      const values = [
+      const values: Array<string | null> = [
+        null,
         "9223372036854775808",
         "18446744073709551615",
       ];
@@ -805,6 +807,15 @@ describe("generic permission typed errors", () => {
         const parsed = parseFxJson(result);
         expect(parsed.output).toBe("FUZZ_TIMEOUT_OK");
         expect(step).toBe(values.length);
+        expect(parsed.tool_calls.map((c) => c.status), `seed=${SEED}`).toEqual(values.map(() => "success"));
+        const rawParsed = JSON.parse(result.stdout.trim()) as {
+          tool_calls: Array<{ result?: { text?: string } }>;
+        };
+        for (let i = 0; i < values.length; i += 1) {
+          expect(rawParsed.tool_calls[i]?.result?.text ?? "", `seed=${SEED} i=${i} timeout=${values[i]}`).toContain(
+            root.workspace,
+          );
+        }
         expect(existsSync(join(root.home, ".fx", "diagnostics", "last-crash.jsonl"))).toBe(false);
       } finally {
         gateway.stop();
