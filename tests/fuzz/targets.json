@@ -1561,6 +1561,12 @@
       "iterations": 100000
     },
     {
+      "name": "cert_chain_check",
+      "module": "fx",
+      "test": "cert_chain_check: decoders accept or refuse arbitrary bytes without crashing",
+      "iterations": 200000
+    },
+    {
       "name": "cert_der_check",
       "module": "fx",
       "test": "certificateFits accepts only DER that std parses without a panic, for fuzzed bytes",
@@ -1816,6 +1822,12 @@
       "name": "cli_acp_launch_modifiers",
       "module": "fx",
       "test": "cli_acp_launch_modifiers: hasOnlyUltrafastOverride never allows permission or other agent-run overrides on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
+      "name": "compactor_ledger_read",
+      "module": "fx",
+      "test": "compactor ledger read handles malformed earlier entries and fuzzed replies without panicking",
       "iterations": 200000
     },
     {
