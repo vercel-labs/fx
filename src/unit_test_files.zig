@@ -189,6 +189,7 @@ test {
     _ = @import("core/auth/oauth_transport.zig");
     _ = @import("core/auth/pending_revocation.zig");
     _ = @import("core/auth/plan.zig");
+    _ = @import("core/auth/plan_pause_store.zig");
     _ = @import("core/auth/provider_catalog.zig");
     _ = @import("core/auth/provider_picker_catalog.zig");
     _ = @import("core/auth/save_gate.zig");
@@ -284,6 +285,7 @@ test {
     _ = @import("core/gateway/token_pass.zig");
     _ = @import("core/gateway/token_pass_check.zig");
     _ = @import("core/gateway/token_pass_memory.zig");
+    _ = @import("core/gateway/token_pass_store.zig");
     _ = @import("core/gateway/token_pass_team.zig");
     _ = @import("core/gateway_endpoint/gateway_endpoint.zig");
     _ = @import("core/gateway_endpoint/key_file.zig");

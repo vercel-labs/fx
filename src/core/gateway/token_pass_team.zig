@@ -1,64 +1,37 @@
 //! What the process knows of its AI Gateway team's Token Pass: whether the
 //! team has one, and the models AI Gateway marks as paid by it in the model
-//! catalog. A process has one AI Gateway credential at a time, so one value
-//! serves all its sessions and threads. The owners of the answer and of the
-//! catalog publish each change; any thread reads, such as the permission
-//! reviewer and the vision tool, which run off the main thread.
+//! catalog. This facade holds a single default entry in `default_store`
+//! (`token_pass_store.Store`), serving callers that still track one AI Gateway
+//! credential at a time; any thread reads, such as the permission reviewer and
+//! the vision tool, which run off the main thread.
 const std = @import("std");
-const debug_trace = @import("../shared/debug_trace.zig");
-const io_mod = @import("../shared/io.zig");
 const model_catalog = @import("model_catalog.zig");
 const token_pass = @import("token_pass.zig");
+const token_pass_store = @import("token_pass_store.zig");
 
 /// The source an owner names for an answer it reads from the catalog's
 /// marks, which is fx's reading rather than AI Gateway answering.
 pub const catalog_source = "catalog";
 
-var mutex: std.Io.Mutex = .init;
-/// The team's answer: the one saved from an earlier run, then the ones AI
-/// Gateway gives in this run.
-var answer: ?token_pass.Answer = null;
-/// Whether AI Gateway answered in this run: the credits check, `/credits`, a
-/// response Token Pass served, or a no-pass denial.
-var heard_this_run = false;
-/// The models the catalog marks as paid by the team's Token Pass.
-var models: token_pass.TeamModels = .{};
-/// Whether `models` came from a catalog fetched in this run, not from a copy
-/// an earlier run saved.
-var marks_fetched_this_run = false;
+var default_store: token_pass_store.Store = .init();
 
 /// Takes the team's answer. `heard` is true for one AI Gateway gave in this
 /// run, and false for the answer saved from an earlier run.
 pub fn publishAnswer(new_answer: ?token_pass.Answer, heard: bool) void {
-    mutex.lockUncancelable(io_mod.getIo());
-    defer mutex.unlock(io_mod.getIo());
-    answer = new_answer;
-    if (heard) heard_this_run = true;
+    default_store.publishAnswerFor(token_pass_store.default_key, new_answer, heard);
 }
 
 /// Takes the Token Pass models an AI Gateway catalog fetched in this run
 /// marks. It does not set the answer; see `catalogAnswers`.
 pub fn publishCatalog(entries: []const model_catalog.ModelCatalogEntry) void {
-    publishMarks(entries, true);
+    default_store.publishCatalogFor(token_pass_store.default_key, entries);
 }
 
 /// Takes the Token Pass models a catalog copy an earlier run saved marks.
 /// They name the models, but answer for the team only once this run fetches
 /// a catalog, so the answer saved for the team stands until then.
 pub fn publishSavedCatalog(entries: []const model_catalog.ModelCatalogEntry) void {
-    publishMarks(entries, false);
-}
-
-fn publishMarks(entries: []const model_catalog.ModelCatalogEntry, fetched_this_run: bool) void {
-    var marked: token_pass.TeamModels = .{};
-    for (entries) |entry| {
-        if (!entry.token_pass) continue;
-        if (!marked.add(entry.id)) debug_trace.logf("token_pass", "catalog mark dropped id_len={d} reason=set_full_or_id_too_long", .{entry.id.len});
-    }
-    mutex.lockUncancelable(io_mod.getIo());
-    defer mutex.unlock(io_mod.getIo());
-    models = marked;
-    marks_fetched_this_run = fetched_this_run;
+    default_store.publishSavedCatalogFor(token_pass_store.default_key, entries);
 }
 
 /// Whether the catalog's marks answer for the team: AI Gateway marks models
@@ -67,57 +40,39 @@ fn publishMarks(entries: []const model_catalog.ModelCatalogEntry, fetched_this_r
 /// from this run wins when the two disagree, and a catalog without marks, or
 /// a copy an earlier run saved, says nothing.
 pub fn catalogAnswers() bool {
-    mutex.lockUncancelable(io_mod.getIo());
-    defer mutex.unlock(io_mod.getIo());
-    return catalogAnswersLocked();
-}
-
-fn catalogAnswersLocked() bool {
-    return !heard_this_run and marks_fetched_this_run and models.count > 0;
+    return default_store.catalogAnswersFor(token_pass_store.default_key);
 }
 
 /// Forgets the team, for a new credential or provider.
 pub fn clear() void {
-    mutex.lockUncancelable(io_mod.getIo());
-    defer mutex.unlock(io_mod.getIo());
-    answer = null;
-    heard_this_run = false;
-    models = .{};
-    marks_fetched_this_run = false;
+    default_store.clearFor(token_pass_store.default_key);
 }
 
 /// A copy of what the process knows of the team.
 pub fn snapshot() token_pass.Team {
-    mutex.lockUncancelable(io_mod.getIo());
-    defer mutex.unlock(io_mod.getIo());
-    return .{ .has_pass = answer == .has_pass or catalogAnswersLocked(), .models = models };
+    return default_store.snapshotFor(token_pass_store.default_key);
 }
 
 /// Whether the process's team has Token Pass, as `snapshot` says.
 pub fn hasPass() bool {
-    mutex.lockUncancelable(io_mod.getIo());
-    defer mutex.unlock(io_mod.getIo());
-    return answer == .has_pass or catalogAnswersLocked();
+    return default_store.hasPassFor(token_pass_store.default_key);
 }
 
 /// fx's Token Pass model for a side call, as `token_pass.modelForSideCall`
 /// chooses it for the process's team.
 pub fn modelForSideCall(call: token_pass.SideCall, session_model: []const u8, fallback_model: []const u8) []const u8 {
-    const current = snapshot();
-    return token_pass.modelForSideCall(call, session_model, fallback_model, &current);
+    return default_store.modelForSideCall(token_pass_store.default_key, call, session_model, fallback_model);
 }
 
 /// The Token Pass model that retries a summary, as
 /// `token_pass.compactionFallback` chooses it for the process's team.
 pub fn compactionFallback(primary: []const u8) ?[]const u8 {
-    const current = snapshot();
-    return token_pass.compactionFallback(primary, &current);
+    return default_store.compactionFallback(token_pass_store.default_key, primary);
 }
 
 /// Whether the team's Token Pass pays for `model`.
 pub fn paysFor(model: []const u8) bool {
-    const current = snapshot();
-    return current.paysFor(model);
+    return default_store.paysFor(token_pass_store.default_key, model);
 }
 
 test "token pass team: marks answer until AI Gateway does, and an answer from this run wins" {
