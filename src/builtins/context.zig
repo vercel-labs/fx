@@ -1626,19 +1626,22 @@ fn loadFilesystemRule(
             return .{ .omitted = .symlink };
         };
     } else blk: {
-        const canonical_target = io_mod.realpathAlloc(arena, path) catch |err| {
-            return switch (err) {
-                error.OutOfMemory => error.OutOfMemory,
-                error.FileNotFound, error.NotDir => .missing,
-                else => .{ .omitted = .unreadable },
+        const opened = if (read_policy != null) parent_blk: {
+            const logical_parent = std.Io.Dir.path.dirname(path) orelse return .{ .omitted = .unreadable };
+            const canonical_parent = io_mod.realpathAlloc(arena, logical_parent) catch |err| {
+                return switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    error.FileNotFound, error.NotDir => .missing,
+                    else => .{ .omitted = .unreadable },
+                };
             };
-        };
-        const changed = !std.mem.eql(u8, canonical_target, path);
-        if (changed and read_policy != null and !readPolicyAllows(read_policy, canonical_target)) return .denied;
-        const opened = if (changed)
-            openCanonicalRegularFile(canonical_target)
-        else
-            io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), path, .no_follow);
+            const canonical_target = if (std.mem.eql(u8, canonical_parent, logical_parent))
+                path
+            else
+                try std.Io.Dir.path.join(arena, &.{ canonical_parent, std.Io.Dir.path.basename(path) });
+            if (!std.mem.eql(u8, canonical_target, path) and !readPolicyAllows(read_policy, canonical_target)) return .denied;
+            break :parent_blk openCanonicalRegularFile(canonical_target);
+        } else io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), path, .no_follow);
         break :blk opened catch |err| {
             return switch (err) {
                 error.FileNotFound, error.NotDir => .missing,
@@ -7537,13 +7540,13 @@ test "scoped selection read policy holds on seeded random layouts" {
     var item_buf: [64]u8 = undefined;
 
     for (0..120) |i| {
-        const sub_rel = try std.fmt.bufPrint(&dir_buf, "home/work/d{d}", .{i});
+        const sub_rel = try std.mem.print(&dir_buf, "home/work/d{d}", .{i});
         try tmp.dir.createDirPath(io_mod.getIo(), sub_rel);
-        const sentinel = try std.fmt.bufPrint(&sentinel_buf, "TOK_SEED_{d}", .{i});
+        const sentinel = try std.mem.print(&sentinel_buf, "TOK_SEED_{d}", .{i});
         const kind = random.uintLessThan(u8, 3);
         const deny = random.boolean();
-        const rules_rel = try std.fmt.bufPrint(&link_buf, "home/work/d{d}/AGENTS.md", .{i});
-        const item_rel = try std.fmt.bufPrint(&item_buf, "home/work/d{d}/item.txt", .{i});
+        const rules_rel = try std.mem.print(&link_buf, "home/work/d{d}/AGENTS.md", .{i});
+        const item_rel = try std.mem.print(&item_buf, "home/work/d{d}/item.txt", .{i});
         try writeTestFile(tmp.dir, item_rel, "x");
         var denied_path: ?[]u8 = null;
         defer if (denied_path) |p| alloc.free(p);
@@ -7551,13 +7554,13 @@ test "scoped selection read policy holds on seeded random layouts" {
             try writeTestFile(tmp.dir, rules_rel, sentinel);
             if (deny) denied_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, rules_rel);
         } else if (kind == 1) {
-            const t_rel = try std.fmt.bufPrint(&target_buf, "home/work/d{d}/t.txt", .{i});
+            const t_rel = try std.mem.print(&target_buf, "home/work/d{d}/t.txt", .{i});
             try writeTestFile(tmp.dir, t_rel, sentinel);
             try createSymlinkOrSkip(tmp.dir, "t.txt", rules_rel);
             if (deny) denied_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, t_rel);
         } else {
-            const t_rel = try std.fmt.bufPrint(&target_buf, "home/work/d{d}/t.txt", .{i});
-            const h_rel = try std.fmt.bufPrint(&hop_buf, "home/work/d{d}/h.md", .{i});
+            const t_rel = try std.mem.print(&target_buf, "home/work/d{d}/t.txt", .{i});
+            const h_rel = try std.mem.print(&hop_buf, "home/work/d{d}/h.md", .{i});
             try writeTestFile(tmp.dir, t_rel, sentinel);
             try createSymlinkOrSkip(tmp.dir, "t.txt", h_rel);
             try createSymlinkOrSkip(tmp.dir, "h.md", rules_rel);
