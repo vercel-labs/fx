@@ -478,6 +478,27 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
+  "adds the rule when fx is opened in the home folder that holds rex",
+  async () => {
+    const created = createFixtureRoot("home");
+    const fixture: FixtureRoot = { ...created, workspace: created.home, rexBin: join(created.home, "Library", "rex", "bin") };
+    const files = runFiles(fixture, "run");
+    installFakeRex(fixture.rexBin);
+    const gateway = answerGateway([[FIRST_PROMPT, FIRST_ANSWER]]);
+    try {
+      await addRuleOnFirstRun(fixture, gateway, files);
+      expect(readFileSync(initPath(fixture), "utf8")).toBe(REQUIRE_TEXT);
+      expect(addedFolders(fixture)).toEqual([fixture.configRex]);
+      expect(readFileSync(files.stderr, "utf8")).toBe("");
+    } finally {
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  },
+  TEST_TIMEOUT,
+);
+
+test.skipIf(!tmuxAvailable())(
   "writes the require line once when three fx run at once",
   async () => {
     const fixture = createFixtureRoot("three");
