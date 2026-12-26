@@ -13818,6 +13818,79 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
+  "upgrade relaunch refuses to start when an inherited --add-dir folder was retargeted to a symlink",
+  async () => {
+    const fixture = resumeFixture("fx-upd-add-dir-retarget-");
+    const shared = join(fixture.root, "shared");
+    const victim = join(fixture.root, "victim");
+    const tracePath = join(fixture.root, "relaunch-trace.log");
+    const stderrPath = join(fixture.root, "relaunch-stderr.log");
+    mkdirSync(shared, { recursive: true });
+    mkdirSync(victim, { recursive: true });
+    writeFileSync(tracePath, "");
+    writeFileSync(stderrPath, "");
+    const gateway = startFakeGateway([fakeGatewayFinalText("RETARGET_SEED_OK")]);
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      const first = await launchFx(fixture, gateway, `--add-dir ${shellQuote(shared)}`, "seed");
+      active = first.session;
+      await active.sendText("Seed session for retargeted add-dir check");
+      await active.waitForReplyAndTurnEnd("RETARGET_SEED_OK", TIMEOUT);
+      const sessionId = onlySessionId(fixture.home);
+      await active.sendText("/exit");
+      expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);
+      await active.kill();
+      active = null;
+
+      // Simulate a local swap between pre-shutdown validation and restart exec:
+      // replace the approved canonical --add-dir folder with a symlink to an
+      // unapproved directory.
+      rmSync(shared, { recursive: true, force: true });
+      symlinkSync(victim, shared);
+
+      active = await TmuxSession.create({
+        cmd: [
+          FX_BIN,
+          `--add-dir=${shared}`,
+          "resume",
+          sessionId,
+          "--upgrade-relaunch",
+        ].map(shellQuote).join(" "),
+        cwd: fixture.workspace,
+        remainOnExit: true,
+        env: {
+          HOME: fixture.home,
+          AI_GATEWAY_API_KEY: "test-key",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "core,session,upgrade",
+        },
+        stderrPath,
+        width: 110,
+        height: 32,
+      });
+      await waitForCondition(() => active!.paneStatus().dead, "retargeted upgrade relaunch exits immediately", TIMEOUT);
+      expect(active.paneStatus().status).toBe(1);
+      expect(readFileSync(stderrPath, "utf8")).toContain("inherited --add-dir folder changed during update restart");
+      expect(gateway.requests).toHaveLength(1);
+      passed = true;
+    } finally {
+      await active?.kill();
+      gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained add-dir-retarget trace at ${tracePath}`);
+    }
+  },
+  TIMEOUT * 2,
+);
+
+test.skipIf(!tmuxAvailable())(
   "control sequences in a model reply show as text, live and after resume",
   async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-model-control-")));

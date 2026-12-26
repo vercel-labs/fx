@@ -310,6 +310,10 @@ fn initFailure(deps: RunDeps, launch: *cli_surface.InteractiveLaunch, alloc: All
             writeStderr(deps, "fx: saved session uses an unsupported version and cannot be resumed by this fx build.\n");
             return .{ .exit = 1 };
         },
+        error.RetargetedAdditionalDirectory => {
+            writeStderr(deps, "fx: an inherited --add-dir folder changed during update restart, so fx quit instead of restarting.\n");
+            return .{ .exit = 1 };
+        },
         else => {
             // A storage fault is named (D29).
             if (v2StorageFaultMessage(err)) |message| {
@@ -3457,4 +3461,15 @@ test "upgrade_relaunch_args: fixed-seed random launch flags round-trip through U
         const chosen = modes[rng.uintLessThan(usize, modes.len)];
         try checkUpgradeRelaunchRoundTrip(alloc, buf[0..n], chosen, rng.boolean(), rng.boolean());
     }
+}
+
+test "initFailure exits with code 1 on retargeted upgrade add-dir" {
+    const alloc = std.testing.allocator;
+    var capture = TestCapture.init(.handled_success);
+    defer capture.deinit();
+    var launch: cli_surface.InteractiveLaunch = .{};
+    defer launch.deinit(alloc);
+    const outcome = try initFailure(capture.deps(), &launch, alloc, error.RetargetedAdditionalDirectory);
+    try std.testing.expectEqual(RunOutcome{ .exit = 1 }, outcome);
+    try std.testing.expect(std.mem.find(u8, capture.stderr.written(), "inherited --add-dir folder changed during update restart") != null);
 }
