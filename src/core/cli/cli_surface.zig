@@ -290,16 +290,36 @@ pub fn dupeArgs(alloc: Allocator, args: []const []const u8) ![][]u8 {
 }
 
 /// One launch flag as one argv word: `--ask`, or `--model=x`, which keeps a
-/// value that starts with `-` from reading as a flag. A relative `--add-dir`
-/// joins `launch_folder`, when known. Caller owns the word.
+/// value that starts with `-` from reading as a flag. `--add-dir` resolves to
+/// its canonical path when it exists so a later symlink retarget cannot redirect
+/// a restart; otherwise a relative path joins `launch_folder`, when known.
+/// Caller owns the word.
 fn relaunchWord(alloc: Allocator, name: []const u8, value: ?[]const u8, add_dir: bool, launch_folder: ?[]const u8) ![]u8 {
     const text = value orelse return alloc.dupe(u8, name);
-    if (add_dir and !std.Io.Dir.path.isAbsolute(text)) if (launch_folder) |folder| {
-        const absolute = try std.Io.Dir.path.join(alloc, &.{ folder, text });
-        defer alloc.free(absolute);
-        return std.mem.concat(alloc, u8, &.{ name, "=", absolute });
-    };
+    if (add_dir) {
+        if (io_mod.realpathAlloc(alloc, text)) |canonical| {
+            defer alloc.free(canonical);
+            return std.mem.concat(alloc, u8, &.{ name, "=", canonical });
+        } else |err| if (err == error.OutOfMemory) return err;
+        if (!std.Io.Dir.path.isAbsolute(text)) if (launch_folder) |folder| {
+            const absolute = try std.Io.Dir.path.join(alloc, &.{ folder, text });
+            defer alloc.free(absolute);
+            return std.mem.concat(alloc, u8, &.{ name, "=", absolute });
+        };
+    }
     return std.mem.concat(alloc, u8, &.{ name, "=", text });
+}
+
+/// Returns the path of an `--add-dir=<path>` word from `relaunch_args`, using
+/// `builtin_commands.launch_options` so no flag spelling is repeated by hand.
+pub fn addDirFromRelaunchWord(word: []const u8) ?[]const u8 {
+    for (launch_flag_ids, 0..) |maybe_id, idx| {
+        if (maybe_id != .add_dir) continue;
+        const name = cli_flags.flagName(builtin_commands.launch_options.flag(idx));
+        if (!std.mem.startsWith(u8, word, name) or word.len <= name.len or word[name.len] != '=') return null;
+        return word[name.len + 1 ..];
+    }
+    return null;
 }
 
 pub const InteractiveLaunch = struct {

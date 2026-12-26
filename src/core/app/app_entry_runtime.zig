@@ -455,7 +455,12 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
     var upgrade_args: [][]u8 = &.{};
     defer cli_surface.freeArgs(alloc, upgrade_args);
     if (relaunch_request != null) {
-        upgrade_args = app_session_runtime.Runtime(App).upgradeRestartArgs(app, alloc) catch |err| blk: {
+        const copied: app_session_runtime.Runtime(App).UpgradeRestartArgsError![][]u8 =
+            if (comptime @hasField(App, "launch_args")) blk: {
+                validateUpgradeAddDirs(App, app, alloc, app.launch_args) catch |err| break :blk err;
+                break :blk app_session_runtime.Runtime(App).upgradeRestartArgs(app, alloc);
+            } else app_session_runtime.Runtime(App).upgradeRestartArgs(app, alloc);
+        upgrade_args = copied catch |err| blk: {
             const msg = switch (err) {
                 error.InstancePermissionModeConflict => "fx: update installed, but the session's permission modes, profile, or workspace folders changed from the restart flags, so fx quit instead of restarting.\n",
                 error.OutOfMemory => "fx: update installed, but fx could not copy its launch flags to the new version, so it quit instead of restarting.\n",
@@ -627,6 +632,31 @@ test "a relaunch marks inherited fds close-on-exec" {
     markFdsCloseOnExec();
     const after = linux.fcntl(fd, linux.F.GETFD, 0);
     try std.testing.expect(after & linux.FD_CLOEXEC != 0);
+}
+
+/// Confirms every `--add-dir=<path>` word in `args` still names the same
+/// canonical directory as an available command-line entry in `app.workspace.access`.
+fn validateUpgradeAddDirs(
+    comptime App: type,
+    app: *const App,
+    alloc: Allocator,
+    args: []const []const u8,
+) app_session_runtime.Runtime(App).UpgradeRestartArgsError!void {
+    if (comptime !@hasField(App, "workspace") or !@hasField(@FieldType(App, "workspace"), "access")) return;
+    for (args) |word| {
+        const path = cli_surface.addDirFromRelaunchWord(word) orelse continue;
+        const canonical = (try io_mod.realFolderAlloc(alloc, path)) orelse return error.InstancePermissionModeConflict;
+        defer alloc.free(canonical);
+        if (!std.mem.eql(u8, canonical, path)) return error.InstancePermissionModeConflict;
+        var matched = false;
+        for (app.workspace.access.entries) |entry| {
+            if (entry.command_line and entry.available and std.mem.eql(u8, entry.path, canonical)) {
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) return error.InstancePermissionModeConflict;
+    }
 }
 
 const UpgradeArgs = struct {
@@ -897,6 +927,53 @@ test "upgradeRestartArgs preserves chosen owner mode and refuses widening siblin
     // Removing a launch --add-dir directory during the session blocks restart.
     app.workspace.launch_dir_removed = true;
     try std.testing.expectError(error.InstancePermissionModeConflict, Session.upgradeRestartArgs(&app, alloc));
+}
+
+test "validateUpgradeAddDirs rejects symlink aliases, missing folders, and unmatched roots" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(std.testing.io, "approved", .default_dir);
+    try tmp.dir.symLink(std.testing.io, "approved", "alias", .{ .is_directory = true });
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const approved = try std.Io.Dir.path.join(alloc, &.{ root, "approved" });
+    defer alloc.free(approved);
+    const alias = try std.Io.Dir.path.join(alloc, &.{ root, "alias" });
+    defer alloc.free(alias);
+    const alias_z = try alloc.dupeSentinel(u8, alias, 0);
+    defer alloc.free(alias_z);
+
+    // `parseInteractiveLaunch` stores the canonical path for an existing symlink `--add-dir`.
+    var parsed = try cli_surface.parseInteractiveLaunch(alloc, &.{ "--add-dir", alias_z }, test_builtin_commands.top_level_registry);
+    var launch = switch (parsed) {
+        .interactive => |v| v,
+        .noninteractive => |*v| {
+            v.deinit(alloc);
+            return error.TestExpectedInteractiveLaunch;
+        },
+    };
+    defer launch.deinit(alloc);
+    try std.testing.expectEqualStrings(approved, cli_surface.addDirFromRelaunchWord(launch.modifiers.relaunch_args[0]).?);
+    try std.testing.expectEqual(@as(?[]const u8, null), cli_surface.addDirFromRelaunchWord("--ask"));
+
+    const Entry = struct { path: []const u8, command_line: bool, available: bool };
+    const WsApp = struct {
+        workspace: struct { access: struct { entries: []const Entry } },
+    };
+    const approved_arg = try std.mem.concat(alloc, u8, &.{ "--add-dir=", approved });
+    defer alloc.free(approved_arg);
+    const alias_arg = try std.mem.concat(alloc, u8, &.{ "--add-dir=", alias });
+    defer alloc.free(alias_arg);
+
+    const ok_app: WsApp = .{ .workspace = .{ .access = .{ .entries = &.{.{ .path = approved, .command_line = true, .available = true }} } } };
+    try validateUpgradeAddDirs(WsApp, &ok_app, alloc, &.{ "--ask", approved_arg });
+    try std.testing.expectError(error.InstancePermissionModeConflict, validateUpgradeAddDirs(WsApp, &ok_app, alloc, &.{alias_arg}));
+    const saved_only: WsApp = .{ .workspace = .{ .access = .{ .entries = &.{.{ .path = approved, .command_line = false, .available = true }} } } };
+    try std.testing.expectError(error.InstancePermissionModeConflict, validateUpgradeAddDirs(WsApp, &saved_only, alloc, &.{approved_arg}));
+    const unavailable: WsApp = .{ .workspace = .{ .access = .{ .entries = &.{.{ .path = approved, .command_line = true, .available = false }} } } };
+    try std.testing.expectError(error.InstancePermissionModeConflict, validateUpgradeAddDirs(WsApp, &unavailable, alloc, &.{approved_arg}));
+    try std.testing.expectError(error.InstancePermissionModeConflict, validateUpgradeAddDirs(WsApp, &ok_app, alloc, &.{"--add-dir=/no/such/fx-dir"}));
 }
 
 test "an upgrade relaunch refuses to restart instead of dropping flags when allocation fails" {
