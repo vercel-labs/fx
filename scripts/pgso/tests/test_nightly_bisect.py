@@ -13,7 +13,7 @@ from scripts.pgso import nightly_bisect, stale
 from scripts.pgso.nightly_bisect import BAD, GOOD, SKIP
 from scripts.pgso.model import PgsoError
 from scripts.tests.git_env import run_git
-from scripts.tests.workflow_text import trigger_blocks
+from scripts.tests.workflow_text import run_script, step_index, trigger_blocks, workflow_jobs, workflow_step
 
 
 def shas(count: int) -> list[str]:
@@ -190,7 +190,7 @@ class RangeTests(unittest.TestCase):
             if args[0] == "rev-parse":
                 ref = args[2].removesuffix("^{commit}")
                 return {"good": line[-1], "bad": line[0]}.get(ref, ref) + "\n"
-            self.assertEqual(["rev-list", "--first-parent", "origin/main"], list(args))
+            self.assertEqual(["rev-list", "--first-parent", "refs/remotes/origin/main", "--"], list(args))
             return "\n".join(line) + "\n"
 
         return run
@@ -207,7 +207,7 @@ class RangeTests(unittest.TestCase):
 
     def test_a_bad_commit_off_main_or_invalid_ref_is_refused(self) -> None:
         main_line = ["c" * 40, "b" * 40, "a" * 40]
-        with self.assertRaisesRegex(PgsoError, "not on origin/main's first-parent line"):
+        with self.assertRaisesRegex(PgsoError, "not on refs/remotes/origin/main's first-parent line"):
             nightly_bisect.first_parent_range("a" * 40, "f" * 40, self.git(main_line))
         for bad_ref in ("", "--all", "-n"):
             with self.subTest(bad_ref=bad_ref), self.assertRaisesRegex(PgsoError, "invalid"):
@@ -252,12 +252,14 @@ class RangeTests(unittest.TestCase):
 
             run_git(repo, "checkout", "main")
             run_git(repo, "update-ref", "refs/remotes/origin/main", m3)
+            run_git(repo, "update-ref", "refs/tags/origin/main", topic)
+            run_git(repo, "update-ref", "refs/heads/origin/main", topic)
 
             def git(args):
                 return run_git(repo, *args)
 
             self.assertEqual([m1, m2, m3], nightly_bisect.first_parent_range(m1, m3, git))
-            for good, bad in ((m2, topic), (m2, side), (side, m3)):
+            for good, bad in ((m2, topic), (m2, side), (side, m3), (m3, m1)):
                 with self.subTest(good=good, bad=bad), self.assertRaises(PgsoError):
                     nightly_bisect.first_parent_range(good, bad, git)
 
@@ -348,11 +350,24 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("      max-parallel: ${{ inputs.width }}\n", self.round)
 
     def test_prepare_refreshes_origin_main_before_listing_commits(self) -> None:
-        fetch_cmd = 'git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"'
-        fetch_pos = self.dispatch.find(fetch_cmd)
-        commits_pos = self.dispatch.find("python3 -m scripts.pgso.nightly_bisect commits")
-        self.assertGreater(fetch_pos, 0, "prepare must fetch origin/main before listing commits")
-        self.assertLess(fetch_pos, commits_pos)
+        fetch_cmd = 'timeout 60 git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"'
+        for text, job_name in (
+            (self.dispatch, "prepare"),
+            ((WORKFLOWS.parent / "release-draft" / "release.yml").read_text(encoding="utf-8"), "bisect-prepare"),
+        ):
+            with self.subTest(job=job_name):
+                job = workflow_jobs(text)[job_name]
+                checkout_line = "      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4\n"
+                list_line = "      - name: List the first-parent commits from good to bad\n"
+                self.assertLess(step_index(job, checkout_line), step_index(job, list_line))
+                script = run_script(workflow_step(job, list_line), "        ")
+                lines = [line.strip() for line in script.splitlines()]
+                self.assertIn("set -euo pipefail", lines)
+                fetch_idx = lines.index(fetch_cmd)
+                commits_idx = next(
+                    i for i, line in enumerate(lines) if line.startswith("python3 -m scripts.pgso.nightly_bisect commits ")
+                )
+                self.assertLess(fetch_idx, commits_idx)
 
 
 RUN_WHILE_PREPARED = "${{ !cancelled() && needs.prepare.result == 'success' }}"

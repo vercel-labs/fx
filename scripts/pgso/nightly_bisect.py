@@ -324,7 +324,7 @@ def check_rounds(commits: Sequence[str], width: int) -> None:
         raise PgsoError(f"{len(commits) - 1} commits can take {needed} rounds at width {width}, past the {ROUNDS} the workflow runs; raise the width")
 
 
-MAIN_REF = "origin/main"
+MAIN_REF = "refs/remotes/origin/main"
 
 
 def first_parent_range(good: str, bad: str, git: Git = _git) -> list[str]:
@@ -337,7 +337,7 @@ def first_parent_range(good: str, bad: str, git: Git = _git) -> list[str]:
     good_sha, bad_sha = (git(["rev-parse", "--verify", f"{ref}^{{commit}}"]).strip() for ref in (good, bad))
     if good_sha == bad_sha:
         raise PgsoError("the good and the bad commit are the same")
-    main_line = git(["rev-list", "--first-parent", MAIN_REF]).split()
+    main_line = git(["rev-list", "--first-parent", MAIN_REF, "--"]).split()
     if bad_sha not in main_line:
         raise PgsoError(f"{bad_sha} is not on {MAIN_REF}'s first-parent line")
     line = main_line[main_line.index(bad_sha) :]
