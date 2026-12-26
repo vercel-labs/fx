@@ -216,7 +216,7 @@ pub fn main(init: std.process.Init) !void {
 
     const checker_bytes = try std.Io.Dir.cwd().readFileAlloc(io, checker_src, gpa, .limited(2 * 1024 * 1024));
     defer gpa.free(checker_bytes);
-    try writeFile(io, out, chain_check_rel, checker_bytes);
+    try writeFileIfChanged(gpa, io, out, chain_check_rel, checker_bytes);
 
     try patchFile(gpa, io, src, out, certificate_rel, expected_certificate_sha256, &certificate_replacements);
     try patchFile(gpa, io, src, out, tls_client_rel, expected_tls_client_sha256, &tls_client_replacements);
@@ -248,8 +248,24 @@ fn symlinkExcept(
         else
             try gpa.dupe(u8, entry.name);
         defer gpa.free(dest);
-        try out_root.symLink(io, target, dest, .{ .is_directory = entry.kind == .directory });
+        try ensureSymlink(io, out_root, target, dest, entry.kind == .directory);
     }
+}
+
+fn ensureSymlink(io: std.Io, out_root: std.Io.Dir, target: []const u8, dest: []const u8, is_directory: bool) !void {
+    // Zig may re-run a build tool into an existing cached output directory;
+    // keep matching symlinks intact so downstream compile caches stay warm.
+    var link_buf: [4096]u8 = undefined;
+    if (out_root.readLink(io, dest, &link_buf)) |len| {
+        if (std.mem.eql(u8, link_buf[0..len], target)) return;
+        try out_root.deleteFile(io, dest);
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        error.NotLink => try out_root.deleteTree(io, dest),
+        error.NameTooLong => try out_root.deleteFile(io, dest),
+        else => return err,
+    }
+    try out_root.symLink(io, target, dest, .{ .is_directory = is_directory });
 }
 
 fn containsName(list: []const []const u8, name: []const u8) bool {
@@ -296,10 +312,17 @@ fn patchFile(
         current = next;
     }
 
-    try writeFile(io, out_root, rel, current);
+    try writeFileIfChanged(gpa, io, out_root, rel, current);
 }
 
-fn writeFile(io: std.Io, dir: std.Io.Dir, rel: []const u8, bytes: []const u8) !void {
+fn writeFileIfChanged(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, rel: []const u8, bytes: []const u8) !void {
+    if (dir.readFileAlloc(io, rel, gpa, .limited(4 * 1024 * 1024))) |existing| {
+        defer gpa.free(existing);
+        if (std.mem.eql(u8, existing, bytes)) return;
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
     var file = try dir.createFile(io, rel, .{ .truncate = true });
     defer file.close(io);
     try file.writeStreamingAll(io, bytes);
