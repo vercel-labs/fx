@@ -1831,6 +1831,12 @@
       "iterations": 200000
     },
     {
+      "name": "shells_file_contains",
+      "module": "fx",
+      "test": "shells_file_contains: shellsFileContains parses fuzzed entries safely",
+      "iterations": 400000
+    },
+    {
       "name": "pty_partial_write_outcome",
       "module": "fx",
       "test": "pty_partial_write_outcome: writeNonblocking stops on WouldBlock with exact prefix and bounds calls on fuzzed input",
