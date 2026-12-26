@@ -1298,7 +1298,7 @@ fn checkNestedCall(ctx: Context, arena: Allocator, call: ToolCall, mcp: ?tool_mc
         check.expected_mcp_binding = resolved.mcp_binding;
     }
     const peer_tainted = ctx.peer_tainted or for (ctx.current_turn_messages) |msg| {
-        if (msg.role == .user and msg.author == .peer) break true;
+        if (msg.role == .user and (msg.author == .peer or msg.peer_tainted)) break true;
     } else false;
     check.peer_tainted = peer_tainted;
     const pending_calls = try arena.dupe(ToolCall, &.{call});

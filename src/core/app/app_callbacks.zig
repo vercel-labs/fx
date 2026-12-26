@@ -1118,8 +1118,16 @@ pub fn Bindings(comptime App: type) type {
                 kind,
             );
             return switch (result) {
-                .continue_turn => |owned| .{
-                    .continue_turn = try copyOwnedSteering(arena, owned),
+                .continue_turn => |owned| blk: {
+                    if (comptime agents.hasAgentField(App, "child_run")) {
+                        if (agent.worker.turnWasPeerTainted(turn_id)) {
+                            if (agent.child_run) |*run| {
+                                run.markPeerTainted();
+                                _ = run.authority_resolver.markRunningPeerTainted(run.child_id, null);
+                            }
+                        }
+                    }
+                    break :blk .{ .continue_turn = try copyOwnedSteering(arena, owned) };
                 },
                 .none => .none,
                 .handoff => .handoff,
@@ -1146,6 +1154,7 @@ pub fn Bindings(comptime App: type) type {
                 dest.* = .{
                     .text = text,
                     .author = message.author,
+                    .peer_tainted = message.peer_tainted,
                     .input_id = message.input_id,
                     .peer_mentions = if (comptime experiment_build.native and !host_target.is_wasm)
                         try agent_mentions.dupeRefs(arena, message.peer_mentions)

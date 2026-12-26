@@ -57,7 +57,6 @@ pub const SentReceiptCache = core.SentReceiptCache;
 pub const SendPreflight = core.SendPreflight;
 pub const evalSendPreflight = core.evalSendPreflight;
 pub const ToolInfo = core.ToolInfo;
-pub const OpenScopeResult = core.OpenScopeResult;
 pub const IdleDebounce = core.IdleDebounce;
 pub const WatchState = core.WatchState;
 pub const WatchEvent = core.WatchEvent;
@@ -77,6 +76,7 @@ pub const max_doorbell_bytes = contact.max_doorbell_bytes;
 
 pub const stem_buffer_bytes = contacts.stem_buffer_bytes;
 pub const ScopeDirs = contacts.ScopeDirs;
+pub const OpenScopeResult = contacts.OpenScopeResult;
 pub const openScopeFolder = contacts.openScopeFolder;
 pub const openScopeFolderReadOnly = contacts.openScopeFolderReadOnly;
 pub const unlinkOfferStem = contacts.unlinkOfferStem;

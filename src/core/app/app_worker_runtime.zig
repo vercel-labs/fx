@@ -2190,6 +2190,11 @@ pub fn Runtime(comptime App: type) type {
                         // A subagent's message draws as its card, and a
                         // linked session's as the peer's.
                         try handlers.write_user_prompt(handlers.ctx, .{ .text = msg.text, .author = msg.author });
+                        if (comptime agents.hasAgentField(App, "child_run")) {
+                            if (agent.child_run != null and agent.worker.activeTurnIsPeerTainted()) {
+                                app_agents_runtime.Runtime(App).promoteChildPeerTaint(app, agent);
+                            }
+                        }
                         // The model has not read the message yet, so the
                         // row says Working until it thinks or writes
                         // (`tests/tla/activity_row/ActivityRow.tla` ThinkingNeedsReason).

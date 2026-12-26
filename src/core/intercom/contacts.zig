@@ -59,6 +59,13 @@ pub const ScopeDirs = struct {
     }
 };
 
+/// Result of opening an independent descriptor for the intercom scope folder.
+pub const OpenScopeResult = union(enum) {
+    dir: Io.Dir,
+    missing,
+    failed,
+};
+
 /// Opens or creates `<home>/intercom/v2/<scope>/` (and its `.tmp/` child) with
 /// mode `0o700`, verifying `O_NOFOLLOW`, effective-UID ownership, and `0o077 == 0`
 /// on each component.

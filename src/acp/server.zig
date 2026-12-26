@@ -1334,7 +1334,7 @@ fn postAcpReport(
     const alloc = std.heap.c_allocator;
     const text = switch (delivery) {
         .report => |report| try subagent_reports.message(alloc, report, state.turn_settings.max_tool_result_bytes),
-        .message => |message| try subagent_reports.messageText(alloc, message.agent, message.child_id, message.text, state.turn_settings.max_tool_result_bytes, null, message.user_typed),
+        .message => |message| try subagent_reports.messageTextWithTaint(alloc, message.agent, message.child_id, message.text, state.turn_settings.max_tool_result_bytes, null, message.user_typed, message.peer_tainted),
     };
     var owns_text = true;
     defer if (owns_text) alloc.free(text);

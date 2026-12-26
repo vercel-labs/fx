@@ -10508,7 +10508,12 @@ pub fn processAgentPrompt(
         effective_job.turn_id = debug_trace.nextTurnId();
     }
     var effective_config = config;
-    if (effective_job.peer_tainted) effective_config.peer_tainted = true;
+    if (effective_job.peer_tainted or
+        (effective_job.author != .user and agent_frame.isPeerTaintedFrameNoAlloc(effective_job.prompt)) or
+        (if (effective_job.resumed.checkpoint) |checkpoint| checkpoint.execution.peer_tainted_prefix else false))
+    {
+        effective_config.peer_tainted = true;
+    }
     if (effective_config.origin == .subagent and effective_config.subagent_id == 0) {
         effective_config.subagent_id = debug_trace.nextSubagentId();
     }
@@ -11726,6 +11731,7 @@ fn processQueuedPromptInner(
     // closes.
     inner_scope.settle_workspace_capture = true;
 
+    const current_author = if (!job.delivery.isContinuation() and resumed_request) .user else job.author;
     const current_user_message: ChatMessage = .{
         .role = .user,
         .content = if (job.delivery.isContinuation())
@@ -11735,7 +11741,8 @@ fn processQueuedPromptInner(
         else
             job.prompt,
         .human_prompt = isHumanPrompt(job),
-        .author = if (!job.delivery.isContinuation() and resumed_request) .user else job.author,
+        .author = current_author,
+        .peer_tainted = current_author == .peer or (current_author != .user and (config.peer_tainted or job.peer_tainted or agent_frame.isPeerTaintedFrameNoAlloc(job.prompt))),
         .images = job.images,
         .effort_update = finalization.effort_update,
     };
@@ -11919,9 +11926,23 @@ fn containsImageId(image_ids: []const usize, candidate: usize) bool {
 
 fn hasPeerMessage(messages: []const ChatMessage) bool {
     for (messages) |message| {
-        if (message.role == .user and (message.author == .peer or message.peer_tainted)) return true;
+        if (message.role != .user) continue;
+        if (message.author == .peer or message.peer_tainted) return true;
+        if (message.author != .user) {
+            if (message.content) |content| {
+                if (agent_frame.isPeerTaintedFrameNoAlloc(content)) return true;
+            }
+        }
     }
     return false;
+}
+
+test "hasPeerMessage detects tainted child frames and ignores user messages quoting them" {
+    const tainted = agent_frame.report_header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"work_id\":\"w1\",\"outcome\":\"completed\",\"output\":\"ok\",\"peer_tainted\":true}\n";
+    const clean = agent_frame.report_header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"work_id\":\"w2\",\"outcome\":\"completed\",\"output\":\"ok\"}\n";
+    try std.testing.expect(hasPeerMessage(&.{.{ .role = .user, .author = .child, .content = tainted }}));
+    try std.testing.expect(!hasPeerMessage(&.{.{ .role = .user, .author = .child, .content = clean }}));
+    try std.testing.expect(!hasPeerMessage(&.{.{ .role = .user, .author = .user, .content = tainted }}));
 }
 
 const max_peer_turn_steps: usize = 16;
@@ -13846,7 +13867,7 @@ fn processQueuedPromptLoop(
     else
         null;
     var step: usize = 0;
-    var is_peer_turn = job.author == .peer or hasPeerMessage(within_turn_suffix.items);
+    var is_peer_turn = job.author == .peer or finalization.peer_tainted_prefix or hasPeerMessage(within_turn_suffix.items);
     // Set when steering that came before the step's model replied joins the
     // step: the loop runs the step again with the steering, as a fresh first
     // attempt, and the step is not spent, nor does the host see a new one.
@@ -15043,6 +15064,9 @@ fn processQueuedPromptLoop(
                             .tool_steps = finalization.compacted_execution.tool_steps + active_cut.tool_steps,
                             .steering = finalization.compacted_execution.steering + active_cut.steering,
                         };
+                        if (active_cut.steering > 0 and (config.peer_tainted or job.peer_tainted)) {
+                            finalization.peer_tainted_prefix = true;
+                        }
                         if (overflow_pending) {
                             context_overflow_recovery = .used;
                             // The shorter history can fit more images than the

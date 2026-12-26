@@ -111,7 +111,7 @@ pub const PendingFold = struct {
                     .outcome = child_state.fxOutcome(finished.outcome),
                     .end = owed.end,
                     .failure = child_state.finishFailure(finished.data),
-                    .peer_tainted = if (started) |item| item.peer_tainted else false,
+                    .peer_tainted = (if (started) |item| item.peer_tainted else false) or child_state.finishPeerTainted(finished.data),
                 });
             },
             .taken => |taken| if (self.findPending(taken.child, taken.work_id)) |index| {
@@ -239,6 +239,12 @@ pub const Message = struct {
 /// fx writes in its own field, so the sender's text can't add one. Caller
 /// owns the result.
 pub fn messageText(alloc: Allocator, agent: []const u8, child_id: []const u8, text: []const u8, max_output_bytes: usize, started_by: ?StartedBy, user_typed: []const []const u8) error{OutOfMemory}![]u8 {
+    return messageTextWithTaint(alloc, agent, child_id, text, max_output_bytes, started_by, user_typed, false);
+}
+
+/// As `messageText`, emitting `"peer_tainted":true` when `peer_tainted` is set
+/// so resume preserves taint without altering clean frames or log schema.
+pub fn messageTextWithTaint(alloc: Allocator, agent: []const u8, child_id: []const u8, text: []const u8, max_output_bytes: usize, started_by: ?StartedBy, user_typed: []const []const u8, peer_tainted: bool) error{OutOfMemory}![]u8 {
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();
     const body = try tool_result_limits.prepareModelOutput(scratch.allocator(), "subagent", text, max_output_bytes);
@@ -255,6 +261,7 @@ pub fn messageText(alloc: Allocator, agent: []const u8, child_id: []const u8, te
         // The user's own words, so the parent can check what the sender
         // says the user asked.
         .user_typed = if (user_typed.len > 0) @as(?[]const []const u8, user_typed) else null,
+        .peer_tainted = if (peer_tainted) @as(?bool, true) else null,
     }, .{ .emit_null_optional_fields = false }, &out.writer) catch return error.OutOfMemory;
     out.writer.writeByte('\n') catch return error.OutOfMemory;
     return out.toOwnedSlice();
@@ -287,6 +294,7 @@ pub fn message(alloc: Allocator, report: Report, max_output_bytes: usize) error{
         // the finished ones idle; this keeps the one it has in view, and
         // asks for its judgment on it.
         .next = if (report.idle) @as(?[]const u8, try idleNote(scratch.allocator(), report.agent)) else null,
+        .peer_tainted = if (report.peer_tainted) @as(?bool, true) else null,
     }, .{ .emit_null_optional_fields = false }, &out.writer) catch return error.OutOfMemory;
     out.writer.writeByte('\n') catch return error.OutOfMemory;
     return out.toOwnedSlice();
@@ -316,6 +324,49 @@ test "a report says its subagent is idle only when it is" {
     defer without_note.deinit(alloc);
     try std.testing.expectEqualStrings(without_note.status, with_note.status);
     try std.testing.expectEqualStrings(without_note.text, with_note.text);
+}
+
+test "peer_tainted is omitted on clean report and message frames and emitted and resumed when true" {
+    const alloc = std.testing.allocator;
+    const clean_report = try message(alloc, .{ .agent = "reviewer", .child_id = "c1", .work_id = "w1", .outcome = .completed, .output = "ok" }, 4096);
+    defer alloc.free(clean_report);
+    try std.testing.expect(std.mem.find(u8, clean_report, "peer_tainted") == null);
+    try std.testing.expect(!agent_frame.isPeerTaintedFrameNoAlloc(clean_report));
+
+    const tainted_report = try message(alloc, .{ .agent = "reviewer", .child_id = "c1", .work_id = "w1", .outcome = .completed, .output = "ok", .peer_tainted = true }, 4096);
+    defer alloc.free(tainted_report);
+    try std.testing.expect(std.mem.find(u8, tainted_report, "\"peer_tainted\":true") != null);
+    try std.testing.expect(agent_frame.isPeerTaintedFrameNoAlloc(tainted_report));
+    const sender = (try agent_frame.reportSender(alloc, tainted_report)).?;
+    defer sender.deinit();
+    try std.testing.expectEqualStrings("w1", sender.value.work_id);
+    var parsed_row = (try row(alloc, .{ .text = tainted_report, .author = .child })).?;
+    defer parsed_row.deinit(alloc);
+    try std.testing.expectEqualStrings("ok", parsed_row.text);
+
+    const clean_msg = try messageText(alloc, "reviewer", "c1", "hi", 4096, null, &.{});
+    defer alloc.free(clean_msg);
+    const clean_msg_explicit = try messageTextWithTaint(alloc, "reviewer", "c1", "hi", 4096, null, &.{}, false);
+    defer alloc.free(clean_msg_explicit);
+    try std.testing.expectEqualStrings(clean_msg, clean_msg_explicit);
+    try std.testing.expect(std.mem.find(u8, clean_msg, "peer_tainted") == null);
+
+    const tainted_msg = try messageTextWithTaint(alloc, "reviewer", "c1", "hi", 4096, null, &.{}, true);
+    defer alloc.free(tainted_msg);
+    try std.testing.expect(std.mem.find(u8, tainted_msg, "\"peer_tainted\":true") != null);
+    try std.testing.expect(agent_frame.isPeerTaintedFrameNoAlloc(tainted_msg));
+    var parsed_msg_row = (try row(alloc, .{ .text = tainted_msg, .author = .child })).?;
+    defer parsed_msg_row.deinit(alloc);
+    try std.testing.expectEqualStrings("hi", parsed_msg_row.text);
+
+    const lines = [_]session_adapter.ReportLine{
+        .{ .spawned = .{ .child = "c1", .work_id = "w1", .data = "{\"agent\":\"reviewer\",\"fingerprint\":\"ab\",\"report\":\"final\"}" } },
+        .{ .finished = .{ .child = "c1", .work_id = "w1", .outcome = .ok, .data = "{\"report\":true,\"peer_tainted\":true}" } },
+    };
+    const pending = try pendingReports(alloc, &lines);
+    defer alloc.free(pending);
+    try std.testing.expectEqual(@as(usize, 1), pending.len);
+    try std.testing.expect(pending[0].peer_tainted);
 }
 
 /// Traces a report when the agent it was sent to takes it into its history:

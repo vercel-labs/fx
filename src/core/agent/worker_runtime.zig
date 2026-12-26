@@ -1357,6 +1357,10 @@ pub const WorkerRuntime = struct {
     /// True when the most recently begun turn opened from or absorbed
     /// peer-tainted mail. Guarded by `worker_mutex`.
     last_begun_turn_peer_tainted: bool = false,
+    /// Id of the most recent turn that opened from or absorbed peer-tainted
+    /// mail, kept across a later clean turn so completion paths can still read
+    /// the finished turn's exact taint without racing. Guarded by `worker_mutex`.
+    last_tainted_turn_id: u64 = 0,
     /// The last turn a boundary ended so a waiting image or `$skill` could
     /// run as the next turn (`handedOff`).
     handed_off_turn_id: u64 = 0,
@@ -2059,12 +2063,40 @@ pub const WorkerRuntime = struct {
         return self.last_begun_turn_peer_tainted;
     }
 
+    pub fn activeTurnIsPeerTainted(self: *WorkerRuntime) bool {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        return self.worker_processing and self.last_begun_turn_peer_tainted;
+    }
+
+    pub fn turnWasPeerTainted(self: *WorkerRuntime, turn_id: u64) bool {
+        if (turn_id == 0) return false;
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        return self.last_tainted_turn_id == turn_id or
+            (self.last_begun_turn_id == turn_id and self.last_begun_turn_peer_tainted);
+    }
+
+    fn promptIsPeerTainted(prompt: QueuedPrompt) bool {
+        if (prompt.peer_tainted or prompt.author == .peer) return true;
+        if (prompt.author != .user and agent_frame.isPeerTaintedFrameNoAlloc(prompt.prompt)) return true;
+        if (prompt.resumed.checkpoint) |checkpoint| {
+            if (checkpoint.execution.peer_tainted_prefix) return true;
+            for (checkpoint.execution.steering) |item| {
+                if (item.peer_tainted or agent_frame.isPeerTaintedFrameNoAlloc(item.text)) return true;
+            }
+        }
+        return false;
+    }
+
     /// Turn `turn_id` begins now. Caller holds `worker_mutex`.
     fn beginActiveTurnLocked(self: *WorkerRuntime, turn_id: u64, author: MessageAuthor, peer_tainted: bool) void {
+        const tainted = peer_tainted or author == .peer;
         self.active_turn_id = turn_id;
         self.active_turn_author = author;
         self.last_begun_turn_id = turn_id;
-        self.last_begun_turn_peer_tainted = peer_tainted or author == .peer;
+        self.last_begun_turn_peer_tainted = tainted;
+        if (tainted and turn_id != 0) self.last_tainted_turn_id = turn_id;
     }
 
     pub fn isCancelRequested(self: *const WorkerRuntime) bool {
@@ -2725,7 +2757,7 @@ pub const WorkerRuntime = struct {
         self.worker_processing = true;
         self.began_work = true;
         self.noteTurnBegins();
-        self.beginActiveTurnLocked(turn_id, prompt.author, prompt.peer_tainted);
+        self.beginActiveTurnLocked(turn_id, prompt.author, promptIsPeerTainted(prompt));
         self.tool_phase_step_id = null;
         self.clearToolYieldLocked();
         debug_trace.eventf("worker", "queued_prompt_taken", .{ .turn_id = turn_id }, "worker={x} mail={s} remaining={d} marked=true", .{ @intFromPtr(self), @tagName(prompt.mail), self.queued_prompts.items.len });
@@ -3594,7 +3626,7 @@ pub const WorkerRuntime = struct {
             messages[copied] = .{
                 .text = steer_text,
                 .author = prompt.author,
-                .peer_tainted = prompt.peer_tainted,
+                .peer_tainted = prompt.peer_tainted or prompt.author == .peer or (prompt.author != .user and agent_frame.isPeerTaintedFrameNoAlloc(prompt.prompt)),
                 .input_id = prompt.input_id,
                 .peer_mentions = steer_mentions,
             };
@@ -3624,8 +3656,9 @@ pub const WorkerRuntime = struct {
                 receipt.state.store(.applied, .seq_cst);
                 debug_trace.eventf("subagent", "feedback_applied", .{}, "operation={s}", .{receipt.operation_id});
             }
-            if (prompt.peer_tainted or prompt.author == .peer) {
+            if (prompt.peer_tainted or prompt.author == .peer or (prompt.author != .user and agent_frame.isPeerTaintedFrameNoAlloc(prompt.prompt))) {
                 self.last_begun_turn_peer_tainted = true;
+                if (turn_id != 0) self.last_tainted_turn_id = turn_id;
             }
             if (typedByUser(prompt)) self.noteTypedLocked(alloc, turn_id, prompt.prompt);
             self.noteSteeringUnsentLocked(prompt);
@@ -4514,7 +4547,7 @@ pub const WorkerRuntime = struct {
         self.noteTurnBegins();
         // Before the main loop can take the begin event, under the lock it takes it with.
         self.turn_wait.begin(io_mod.milliTimestamp());
-        self.beginActiveTurnLocked(job.turn_id, job.author, job.peer_tainted);
+        self.beginActiveTurnLocked(job.turn_id, job.author, promptIsPeerTainted(job));
         self.tool_phase_step_id = null;
         self.clearToolYieldLocked();
         if (typedByUser(job)) self.noteTypedLocked(alloc, job.turn_id, job.prompt);

@@ -3011,8 +3011,8 @@ const App = struct {
         // task gives it. An instance's turn uses its own model and provider:
         // the app's selection for the first, a launched one's own session
         // choice.
-        const child_run = agent.child_run;
-        const titled_like_main = if (child_run) |current| current.credential == null and !current.peer_tainted else true;
+        const child_run = if (agent.child_run) |*current| current else null;
+        const titled_like_main = if (child_run) |current| current.credential == null and !current.isPeerTainted() else true;
         if (recovery_checkpoint == null and titled_like_main and !author.framedBySender()) {
             SessionAppRuntime.maybeStartSessionTitleGeneration(self, agent, prompt);
         }
@@ -3121,10 +3121,20 @@ const App = struct {
         const prompt_turn_id = if (given_turn_id != 0) given_turn_id else debug_trace.nextTurnId();
         agent.last_prompt_turn_id = prompt_turn_id;
         if (agent.prompt_turn_note) |note| note.note_fn(note.context, prompt_turn_id);
+        const peer_tainted = author == .peer or
+            (author != .user and agent_frame.isPeerTaintedFrameNoAlloc(prompt)) or
+            if (recovery_checkpoint) |checkpoint| blk: {
+                if (checkpoint.execution.peer_tainted_prefix) break :blk true;
+                for (checkpoint.execution.steering) |item| {
+                    if (item.peer_tainted or agent_frame.isPeerTaintedFrameNoAlloc(item.text)) break :blk true;
+                }
+                break :blk false;
+            } else false;
         return .{
             .turn_id = prompt_turn_id,
             .work_id = work_id_copy,
             .author = author,
+            .peer_tainted = peer_tainted,
             .prompt = prompt_copy,
             .images = images_copy,
             .authorized_image_catalog = authorized_image_catalog,
@@ -3666,7 +3676,7 @@ const App = struct {
         var owned = true;
         defer if (owned) worker_runtime.freeQueuedPrompt(std.heap.c_allocator, prompt);
         prompt.mail = mail;
-        prompt.peer_tainted = peer_tainted;
+        prompt.peer_tainted = peer_tainted or prompt.peer_tainted;
         try self.startWorkerForWork(agent);
         if (mail == .message) {
             place_held = false;

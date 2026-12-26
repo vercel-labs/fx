@@ -39,6 +39,13 @@ pub const ChildRun = struct {
     root_user_messages: [][]u8 = &.{},
     root_user_evidence_complete: bool = false,
     peer_tainted: bool = false,
+    /// Atomic latch set when the active turn acquires peer taint mid-turn (such
+    /// as delayed tainted steering), so both worker and main loop observe it
+    /// without racing.
+    acquired_peer_taint: std.atomic.Value(bool) = .init(false),
+    /// The worker turn id queued for this managed run's prompt, or 0 when not
+    /// yet named.
+    prompt_turn_id: u64 = 0,
     /// The run's work id, stamped on its turn in the child's log, where the
     /// parent finds the answer. Owned.
     work_id: []u8 = &.{},
@@ -66,6 +73,8 @@ pub const ChildRun = struct {
     /// report woke. Never `work_id`, which only the parent's works fill.
     /// Owned.
     turn_work_id: []u8 = &.{},
+    /// The worker turn id associated with `turn_work_id`, or 0 when unnamed.
+    turn_work_turn_id: u64 = 0,
     /// The chat at the top of the subagent's tree when the run was installed,
     /// for the programs its tools start (`programIdentity`). Empty when that
     /// instance has no session. Owned.
@@ -81,6 +90,16 @@ pub const ChildRun = struct {
             .session_id = if (self.program_chat_id.len > 0) self.program_chat_id else null,
             .agent = if (self.program_agent_path.len > 0) self.program_agent_path else null,
         };
+    }
+
+    /// True when the run started peer-tainted or acquired taint mid-turn.
+    pub fn isPeerTainted(self: *const ChildRun) bool {
+        return self.peer_tainted or self.acquired_peer_taint.load(.acquire);
+    }
+
+    /// Latches peer taint acquired during the active turn.
+    pub fn markPeerTainted(self: *ChildRun) void {
+        self.acquired_peer_taint.store(true, .release);
     }
 
     /// True while the run's turn is in flight on the child agent.

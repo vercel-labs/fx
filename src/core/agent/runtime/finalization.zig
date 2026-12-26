@@ -57,6 +57,9 @@ pub const TurnFinalizationGuard = struct {
     /// once the host has said so; `processAgentPrompt` runs the user's Interrupt hooks for it.
     ended_by_user: bool = false,
     compacted_execution: execution_memory.CompactedExecutionBoundary = .{},
+    /// True when the turn already lost peer-tainted steering to an earlier
+    /// compaction (either before resume or when cutting steering in this run).
+    peer_tainted_prefix: bool = false,
     /// The runtime context this turn captured for the session, if it did.
     /// Every save of the turn carries it, so a streamed turn keeps one prefix
     /// (D94). Borrowed from the turn's arena.
@@ -126,6 +129,10 @@ pub const TurnFinalizationGuard = struct {
     pub fn noteOpeningPrompt(self: *TurnFinalizationGuard, job: QueuedPrompt) void {
         self.monitor_events_only = isMonitorEvent(job.author, job.prompt);
         const checkpoint = job.resumed.checkpoint orelse return;
+        if (checkpoint.execution.peer_tainted_prefix) {
+            self.peer_tainted_prefix = true;
+            self.monitor_events_only = false;
+        }
         for (checkpoint.execution.steering) |saved| {
             if (joinedFromSomeoneElse(saved.text)) self.monitor_events_only = false;
         }
@@ -186,6 +193,7 @@ pub const TurnFinalizationGuard = struct {
         with_records.turn_effort = self.turn_effort;
         with_records.effort_update = self.effort_update;
         with_records.sent_rules = self.saved_sent_rules;
+        with_records.peer_tainted_prefix = execution.peer_tainted_prefix or self.peer_tainted_prefix;
         return with_records;
     }
 

@@ -526,6 +526,9 @@ pub const CompactedExecutionBoundary = struct {
         std.debug.assert(self.tool_steps <= execution.tool_steps.len);
         std.debug.assert(self.steering <= execution.steering.len);
         var projected = execution;
+        if (!projected.peer_tainted_prefix and history_range.steeringHasPeerTaint(execution.steering[0..self.steering])) {
+            projected.peer_tainted_prefix = true;
+        }
         projected.tool_steps = execution.tool_steps[self.tool_steps..];
         projected.steering = execution.steering[self.steering..];
         const covered_notes = history_range.coveredContextNotes(execution, self.tool_steps, self.steering);
@@ -612,6 +615,7 @@ pub fn buildExecutionMemory(alloc: Allocator, within_turn_suffix: []const ChatMe
             .assistant_prefix = prefix_copy,
             .after_tool_step_count = tool_step_count,
             .input_id = message.input_id,
+            .peer_tainted = message.peer_tainted or message.author == .peer or (message.author != .user and agent_frame.isPeerTaintedFrameNoAlloc(copy)),
         }) catch |err| {
             alloc.free(copy);
             if (prefix_copy) |prefix| alloc.free(prefix);
@@ -3200,6 +3204,49 @@ test "execution memory records each context note boundary, before that boundary'
     try std.testing.expectEqual(@as(usize, 1), (try (CompactedExecutionBoundary{ .tool_steps = 2, .steering = 1 }).project(arena, execution)).context_notes.len);
 }
 
+test "CompactedExecutionBoundary.project records peer_tainted_prefix when dropping tainted steering" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const peer_frame = try agent_frame.peerMessage(alloc, .{
+        .name = "alpha",
+        .peer_id = "peer-1",
+        .message_id = "m1",
+        .text = "hello",
+    });
+    defer alloc.free(peer_frame);
+
+    var tainted_flag = [_]types.PersistedSteering{
+        .{ .text = @constCast("note"), .after_tool_step_count = 0, .peer_tainted = true },
+        .{ .text = @constCast("clean"), .after_tool_step_count = 0 },
+    };
+    const projected_flag = try (CompactedExecutionBoundary{ .steering = 1 }).project(arena, .{ .steering = &tainted_flag });
+    try std.testing.expect(projected_flag.peer_tainted_prefix);
+    try std.testing.expectEqual(@as(usize, 1), projected_flag.steering.len);
+
+    var framed = [_]types.PersistedSteering{
+        .{ .text = peer_frame, .after_tool_step_count = 0 },
+        .{ .text = @constCast("clean"), .after_tool_step_count = 0 },
+    };
+    const projected_framed = try (CompactedExecutionBoundary{ .steering = 1 }).project(arena, .{ .steering = &framed });
+    try std.testing.expect(projected_framed.peer_tainted_prefix);
+
+    var clean = [_]types.PersistedSteering{
+        .{ .text = @constCast("one"), .after_tool_step_count = 0 },
+        .{ .text = @constCast("two"), .after_tool_step_count = 0 },
+    };
+    const projected_clean = try (CompactedExecutionBoundary{ .steering = 1 }).project(arena, .{ .steering = &clean });
+    try std.testing.expect(!projected_clean.peer_tainted_prefix);
+
+    const projected_again = try (CompactedExecutionBoundary{ .steering = 1 }).project(arena, .{
+        .steering = &clean,
+        .peer_tainted_prefix = true,
+    });
+    try std.testing.expect(projected_again.peer_tainted_prefix);
+}
+
 test "restored context notes survive execution memory round trips (D93)" {
     const alloc = std.testing.allocator;
     const session = @import("../../session/session.zig");
@@ -3657,6 +3704,25 @@ test "eb03: buildExecutionMemory carries ChatMessage.input_id to PersistedSteeri
     try std.testing.expectEqual(@as(usize, 2), interrupted.steering.len);
     try std.testing.expectEqual(@as(?u64, 55), interrupted.steering[0].input_id);
     try std.testing.expectEqual(@as(?u64, null), interrupted.steering[1].input_id);
+}
+
+test "buildExecutionMemory preserves peer_tainted for child and peer steering without tainting user quotes" {
+    const alloc = std.testing.allocator;
+    const tainted_report = agent_frame.report_header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"work_id\":\"w1\",\"outcome\":\"completed\",\"output\":\"ok\",\"peer_tainted\":true}\n";
+    const clean_report = agent_frame.report_header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"work_id\":\"w2\",\"outcome\":\"completed\",\"output\":\"ok\"}\n";
+    const messages = [_]ChatMessage{
+        .{ .role = .user, .author = .child, .content = tainted_report, .restored_steering = true },
+        .{ .role = .user, .author = .child, .content = clean_report, .restored_steering = true, .peer_tainted = true },
+        .{ .role = .user, .author = .child, .content = clean_report, .restored_steering = true },
+        .{ .role = .user, .author = .user, .content = tainted_report, .restored_steering = true },
+    };
+    const execution = try buildExecutionMemory(alloc, &messages);
+    defer types.freeExecutionMemory(alloc, execution);
+    try std.testing.expectEqual(@as(usize, 4), execution.steering.len);
+    try std.testing.expect(execution.steering[0].peer_tainted);
+    try std.testing.expect(execution.steering[1].peer_tainted);
+    try std.testing.expect(!execution.steering[2].peer_tainted);
+    try std.testing.expect(!execution.steering[3].peer_tainted);
 }
 
 test "saved and unsaved views match across per-tool caps" {

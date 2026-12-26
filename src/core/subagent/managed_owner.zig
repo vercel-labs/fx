@@ -119,6 +119,9 @@ const Slot = struct {
     /// True for this single work when it continues a child's yielded turn
     /// instead of sending a new message; cleared once this work ends.
     continues_yielded: bool = false,
+    /// True when this work's attached worker acquired peer taint before detach.
+    /// Guarded by `owner.mutex`; cleared in `markNext` and after `finish`.
+    peer_tainted: bool = false,
     worker: ?*worker_runtime.WorkerRuntime = null,
     /// True when `worker` is the child agent's own, which runs its later
     /// turns too: stopping the turn cancels it instead of shutting it down.
@@ -508,6 +511,18 @@ pub const Owner = struct {
         };
     }
 
+    /// Promotes `child_id`'s running work to peer-tainted in the live registry
+    /// without writing a log line; takes the registry lock only, matching
+    /// `setRunningReportRule`.
+    pub fn promoteRunningPeerTaint(self: *Owner, child_id: []const u8, expected_work_id: ?[]const u8) bool {
+        var lock = self.state_store.acquireLock();
+        defer lock.release();
+        return self.state_store.markRunningPeerTainted(child_id, expected_work_id) catch |err| {
+            debug_trace.logf("subagent", "peer taint not promoted child_id={s} err={s}", .{ child_id, @errorName(err) });
+            return false;
+        };
+    }
+
     pub fn hasRunningChild(self: *Owner, child_id: []const u8) bool {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -712,6 +727,7 @@ pub const Owner = struct {
             slot.stopped_by_user = false;
             slot.closed_by_user = false;
             slot.continues_yielded = false;
+            slot.peer_tainted = false;
             slot.ended = false;
             slot.unstarted = messages;
             slot.turn_begun = false;
@@ -788,13 +804,14 @@ pub const Owner = struct {
         outcome: child_state.Outcome,
         started_by: reports.StartedBy,
         stopped_by: StoppedBy,
+        peer_tainted: bool,
     ) TurnWorkEnd {
         // Only the user, the parent, or fx's quit cancels a turn the user
         // started, so one with no stop recorded is the user's.
         const cause: ?child_state.Cause = if (stopped_by == .parent) null else self.cancelCause(outcome, stopped_by == .user) orelse
             if (outcome == .cancelled and started_by == .user) .user_stop else null;
         const end: child_state.EndFacts = .{ .started_by = started_by, .cause = cause };
-        const finished = self.finish(child_id, work_id, outcome, null, stopped_by == .parent, end);
+        const finished = self.finish(child_id, work_id, outcome, null, stopped_by == .parent, end, peer_tainted);
         return .{ .report_owed = finished.report_owed, .end = end, .peer_tainted = finished.peer_tainted };
     }
 
@@ -1202,6 +1219,7 @@ pub const Owner = struct {
         failure: ?types.ModelFailureDiagnostic,
         stopped_by_parent: bool,
         end: child_state.EndFacts,
+        extra_peer_tainted: bool,
     ) Finished {
         var lock = self.state_store.acquireLock();
         defer lock.release();
@@ -1212,7 +1230,10 @@ pub const Owner = struct {
         defer registry.deinit(self.alloc);
         const existing = registry.findById(child_id);
         const rule = if (existing) |child| child.report_rule else .final;
-        const peer_tainted = if (existing) |child| child.isPeerTainted() else false;
+        if (existing) |child| if (extra_peer_tainted) if (child.active) |*active| {
+            if (std.mem.eql(u8, active.id, work_id)) active.peer_tainted = true;
+        };
+        const peer_tainted = extra_peer_tainted or (if (existing) |child| child.isPeerTainted() else false);
         const owed = !self.tree_closed and reports.reportable(rule, end.started_by, outcome, stopped_by_parent);
         registry.finishWithReport(self.alloc, child_id, work_id, outcome, failure, owed, end) catch |err| {
             debugFailure(child_id, "state_finish", err);
@@ -1970,7 +1991,8 @@ fn slotMain(slot: *Slot) void {
             else
                 owner.cancelCause(outcome.outcome, slot.stopped_by_user),
         };
-        const finished = owner.finish(slot.child_id, outcome.work_id, outcome.outcome, outcome.failure, slot.stopped_by_parent, end);
+        const finished = owner.finish(slot.child_id, outcome.work_id, outcome.outcome, outcome.failure, slot.stopped_by_parent, end, slot.peer_tainted);
+        slot.peer_tainted = false;
         slot.ended = true;
         slot.metrics.clearActivity();
         // The end accounts for the work's messages: it ran them, or its report
@@ -2467,6 +2489,13 @@ fn detachWorker(slot: *Slot, active: *const child_state.ActiveWork) void {
         slot.route_changed.waitUncancelable(io_mod.getIo(), &owner.mutex);
     }
     if (slot.worker) |worker| {
+        const worker_tainted = if (!slot.hosted)
+            worker.lastTurnIsPeerTainted()
+        else if (slot.turn_begun) switch (slot.prompt_turn) {
+            .id => |turn_id| worker.turnWasPeerTainted(turn_id),
+            else => false,
+        } else false;
+        if (worker_tainted) slot.peer_tainted = true;
         keepLeftovers(owner.alloc, slot, worker, active);
         worker.watchTurnBegins(null);
         // A stop of a turn that never began, as when the start failed after
@@ -3680,4 +3709,94 @@ test "phaseTransition is a no-op when child is already in the target phase" {
         try std.testing.expectEqual(gen_initial + 1, after_repeat.generation);
         try std.testing.expectEqual(child_state.Phase.awaiting_approval, after_repeat.findById("child").?.phase);
     }
+}
+
+test "detachWorker snapshots mid-turn peer taint without tainting an unstarted or later clean hosted turn" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const store = parent.stateStore();
+    {
+        var registry = try child_state.Registry.init(alloc, parent.parent.id());
+        defer registry.deinit(alloc);
+        try registry.appendPersistent(alloc, "child", "reviewer", "", .{
+            .id = @constCast("work-1"),
+            .message = @constCast("clean"),
+            .created_at_ms = 1,
+        });
+        try store.save(alloc, registry);
+    }
+    var approvals = approval_registry.Registry{ .alloc = alloc };
+    defer approvals.deinit();
+    var owner = Owner{
+        .alloc = alloc,
+        .children = &parent.children,
+        .state_store = store,
+        .services = undefined,
+        .authority_resolver = undefined,
+        .approvals = &approvals,
+    };
+    defer owner.deinit();
+
+    var worker = worker_runtime.WorkerRuntime{};
+    defer worker.deinit(alloc);
+    try std.testing.expect(worker.beginDirectProcessing(10));
+    const steer_prompt = try alloc.dupe(u8, "delayed tainted report");
+    var owns_prompt = true;
+    errdefer if (owns_prompt) alloc.free(steer_prompt);
+    try std.testing.expect(try worker.admitActiveSteering(alloc, .{
+        .prompt = steer_prompt,
+        .images = &.{},
+        .model = &.{},
+        .api_key = &.{},
+        .permission_mode = .ask,
+        .history = &.{},
+        .grants = &.{},
+        .author = .child,
+        .peer_tainted = true,
+    }));
+    owns_prompt = false;
+    _ = try worker.takeSteeringBoundaryInto(alloc, arena_state.allocator(), 10, .model);
+    try std.testing.expect(worker.turnWasPeerTainted(10));
+    worker.finishProcessing();
+
+    // Unstarted hosted slot must not inherit an earlier turn's taint.
+    const active = child_state.ActiveWork{ .id = @constCast("work-1"), .message = @constCast(""), .created_at_ms = 1 };
+    var unstarted = Slot{ .owner = &owner, .child_id = @constCast("child"), .worker = &worker, .hosted = true, .turn_begun = false };
+    detachWorker(&unstarted, &active);
+    try std.testing.expect(!unstarted.peer_tainted);
+
+    // Direct slot (and hosted slot whose turn ran) snapshots the taint before detach.
+    var tainted_slot = Slot{ .owner = &owner, .child_id = @constCast("child"), .worker = &worker, .hosted = true, .turn_begun = true, .prompt_turn = .{ .id = 10 } };
+    // Even if a fresh clean turn begins first, turn 10's taint is preserved.
+    try std.testing.expect(worker.beginDirectProcessing(11));
+    try std.testing.expect(!worker.lastTurnIsPeerTainted());
+    try std.testing.expect(!worker.turnWasPeerTainted(11));
+    detachWorker(&tainted_slot, &active);
+    try std.testing.expect(tainted_slot.peer_tainted);
+    const ended = owner.finish("child", "work-1", .completed, null, false, .{}, tainted_slot.peer_tainted);
+    try std.testing.expect(ended.peer_tainted);
+
+    // Next fresh clean turn (11) ends untainted.
+    {
+        var lock = store.acquireLock();
+        defer lock.release();
+        var registry = try store.load(alloc);
+        defer registry.deinit(alloc);
+        _ = try registry.startPersistentWork(alloc, "reviewer", null, .{
+            .id = @constCast("work-2"),
+            .message = @constCast("clean 2"),
+            .created_at_ms = 2,
+        });
+        try store.save(alloc, registry);
+    }
+    var clean_slot = Slot{ .owner = &owner, .child_id = @constCast("child"), .worker = &worker, .hosted = true, .turn_begun = true, .prompt_turn = .{ .id = 11 } };
+    detachWorker(&clean_slot, &active);
+    try std.testing.expect(!clean_slot.peer_tainted);
+    const clean_ended = owner.finish("child", "work-2", .completed, null, false, .{}, clean_slot.peer_tainted);
+    try std.testing.expect(!clean_ended.peer_tainted);
+    worker.finishProcessing();
 }
