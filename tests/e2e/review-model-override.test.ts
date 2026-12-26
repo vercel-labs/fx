@@ -508,9 +508,10 @@ describe("review model override", () => {
           fakeGatewayFinalText("Review unavailable, holding."),
         ],
         {
-          evaluationResponse: new Response("upstream unavailable", {
-            status: 500,
-          }),
+          evaluationResponse: () =>
+            new Response("upstream unavailable", {
+              status: 500,
+            }),
         },
       );
       gateways.push(gateway);

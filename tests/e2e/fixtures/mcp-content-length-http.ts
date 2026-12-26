@@ -22,7 +22,10 @@ export async function startContentLengthMcpHttpFixture(
   const server = createServer((socket) => {
     sockets.add(socket);
     socket.on("close", () => sockets.delete(socket));
-    socket.on("error", (error) => {
+    socket.on("error", (error: NodeJS.ErrnoException) => {
+      // A client that finished reading its SSE answer and exited can close
+      // while trailing keep-alive bytes are still in flight (ECONNRESET/EPIPE).
+      if (error.code === "ECONNRESET" || error.code === "EPIPE") return;
       failure ??= error;
     });
 
