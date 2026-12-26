@@ -7659,10 +7659,9 @@ test "core.app_render_runtime keeps configured controls visible while model capa
         80,
         &hint_buf,
     );
-    try std.testing.expectEqualStrings(
-        "run /login · ask · opus 4.8 · xhigh · ⚡︎",
-        line,
-    );
+    var expected_buf: [128]u8 = undefined;
+    const expected = try std.mem.print(&expected_buf, "run /login · ask · opus 4.8 · xhigh {s}⚡︎{s}fast", .{ ui_render.hint_style, ui_render.statusline_style });
+    try std.testing.expectEqualStrings(expected, line);
 }
 
 test "core.app_render_runtime hides an effort a listed model does not offer while its catalog reloads" {
