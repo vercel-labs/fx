@@ -1,4 +1,5 @@
 const std = @import("std");
+const packed_blob = @import("../shared/packed_blob.zig");
 const text_utils = @import("../shared/text_utils.zig");
 
 pub const description_max_bytes: usize = 1024;
@@ -146,11 +147,19 @@ const PackedObject = struct {
     additional_properties: AdditionalProps = .unset,
 };
 
+fn emptyBlob() []const u8 {
+    return "";
+}
+
 const PackedSchemaPool = struct {
-    blob: []const u8 = "",
+    blob_fn: *const fn () []const u8 = emptyBlob,
     properties: []const PackedProperty = &.{},
     objects: []const PackedObject = &.{},
     bounds: []const PropertyBounds = &.{},
+
+    fn blobBytes(self: *const PackedSchemaPool) []const u8 {
+        return self.blob_fn();
+    }
 };
 
 pub const ObjectSchema = struct {
@@ -169,13 +178,13 @@ pub const ObjectSchema = struct {
     pub fn propertyName(self: ObjectSchema, index: usize) []const u8 {
         const p = self.pool.?;
         const obj = p.objects[self.object_index];
-        return p.properties[obj.props_start + index].name.slice(p.blob);
+        return p.properties[obj.props_start + index].name.slice(p.blobBytes());
     }
 
     pub fn propertyDescription(self: ObjectSchema, index: usize) []const u8 {
         const p = self.pool.?;
         const obj = p.objects[self.object_index];
-        return p.properties[obj.props_start + index].description.slice(p.blob);
+        return p.properties[obj.props_start + index].description.slice(p.blobBytes());
     }
 
     pub fn propertyBounds(self: ObjectSchema, index: usize) ?PropertyBounds {
@@ -216,7 +225,7 @@ pub const ObjectSchema = struct {
 
     pub fn requires(self: ObjectSchema, name: []const u8) bool {
         const p = self.pool orelse return false;
-        var words: PackedWordIter = .{ .bytes = p.objects[self.object_index].required.slice(p.blob) };
+        var words: PackedWordIter = .{ .bytes = p.objects[self.object_index].required.slice(p.blobBytes()) };
         while (words.next()) |word| {
             if (std.mem.eql(u8, word, name)) return true;
         }
@@ -468,12 +477,12 @@ pub fn packMany(comptime specs: anytype) SchemaSetType(@TypeOf(specs)) {
         const final_bounds = bounds_buf[0..bounds_len].*;
         const final_roots = root_indices;
         break :blk struct {
-            const blob = final_blob;
+            const Blob = packed_blob.LazyBlob(&final_blob);
             const properties = final_props;
             const objects = final_objs;
             const bounds = final_bounds;
             const pool: PackedSchemaPool = .{
-                .blob = &blob,
+                .blob_fn = Blob.get,
                 .properties = &properties,
                 .objects = &objects,
                 .bounds = &bounds,
@@ -640,11 +649,12 @@ fn writeDescribedObjectSchema(
         return;
     }
 
+    const blob = pool.blobBytes();
     try writer.writeAll("{\"type\":\"object\",\"properties\":{");
     for (0..obj.props_len) |index| {
         const property = pool.properties[obj.props_start + index];
         if (index > 0) try writer.writeByte(',');
-        try text_utils.writeJsonCompact(property.name.slice(pool.blob), writer);
+        try text_utils.writeJsonCompact(property.name.slice(blob), writer);
         try writer.writeByte(':');
         try writePropertySchema(alloc, writer, pool, property);
     }
@@ -657,7 +667,7 @@ fn writeDescribedObjectSchema(
     if (obj.max_properties != no_u32_bound) try writer.print(",\"maxProperties\":{d}", .{obj.max_properties});
     if (obj.required.len > 0) {
         try writer.writeAll(",\"required\":[");
-        var req_iter: PackedWordIter = .{ .bytes = obj.required.slice(pool.blob) };
+        var req_iter: PackedWordIter = .{ .bytes = obj.required.slice(blob) };
         var index: usize = 0;
         while (req_iter.next()) |name| : (index += 1) {
             if (index > 0) try writer.writeByte(',');
@@ -685,7 +695,8 @@ fn writePropertySchema(
     pool: *const PackedSchemaPool,
     property: PackedProperty,
 ) anyerror!void {
-    const desc = property.description.slice(pool.blob);
+    const blob = pool.blobBytes();
+    const desc = property.description.slice(blob);
     if (property.shape_kind == .object) {
         try writeDescribedObjectSchema(alloc, writer, .{
             .pool = pool,
@@ -697,7 +708,7 @@ fn writePropertySchema(
     try text_utils.writeJsonCompact(@tagName(property.json_type), writer);
     if (property.shape_kind == .enum_values) {
         try writer.writeAll(",\"enum\":[");
-        var val_iter: PackedWordIter = .{ .bytes = property.shape_payload.slice(pool.blob) };
+        var val_iter: PackedWordIter = .{ .bytes = property.shape_payload.slice(blob) };
         var index: usize = 0;
         while (val_iter.next()) |value| : (index += 1) {
             if (index > 0) try writer.writeByte(',');
@@ -719,7 +730,7 @@ fn writePropertySchema(
             try text_utils.writeJsonCompact(@tagName(property.array_item_type), writer);
             if (property.shape_payload.len > 0) {
                 try writer.writeAll(",\"enum\":[");
-                var val_iter: PackedWordIter = .{ .bytes = property.shape_payload.slice(pool.blob) };
+                var val_iter: PackedWordIter = .{ .bytes = property.shape_payload.slice(blob) };
                 var index: usize = 0;
                 while (val_iter.next()) |value| : (index += 1) {
                     if (index > 0) try writer.writeByte(',');
