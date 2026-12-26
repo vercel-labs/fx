@@ -947,6 +947,19 @@
       },
       "why": "Fuzz target control_dir_command covering src/core/app/app_control_runtime.zig."
     },
+    "fuzz:control_file_fx_folder": {
+      "covers": [
+        "src/core/permissions/control_file_targets.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/control_file_fx_folder/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "control_file_fx_folder"
+      },
+      "why": "Fuzz target control_file_fx_folder covering src/core/permissions/control_file_targets.zig."
+    },
     "fuzz:control_file_settings": {
       "covers": [
         "src/core/permissions/control_file_targets.zig"

@@ -1136,3 +1136,236 @@ describe("fx config and fx ask --config enforce authority keys for fx's own agen
     expect(existsSync(settingsPath)).toBe(true);
   }, TIMEOUT * 3);
 });
+
+describe("auto mode reviews writes inside fx's home folder", () => {
+  test("auto mode sends writes inside fx's home folder to review for new and in-workspace targets", async () => {
+    const startReviewGateway = (turns: Array<() => Response>, decision: "clear" | "caution" = "caution") => {
+      let next = 0;
+      const gw = startDynamicFakeGateway(() => (turns[next++] ?? (() => fakeGatewayFinalText("DONE")))(), {
+        classifierDecision: decision,
+      });
+      gateways.push(gw);
+      return gw;
+    };
+    const checkTraceLoopback = (tracePath: string) => {
+      expect(existsSync(tracePath)).toBe(true);
+      const text = readFileSync(tracePath, "utf8");
+      for (const match of text.matchAll(/https?:\/\/[^\s"'<>]+/g)) {
+        const host = new URL(match[0]!.replace(/[),.;]+$/, "")).hostname.toLowerCase();
+        expect(host === "127.0.0.1" || host === "localhost" || host === "::1", match[0]).toBe(true);
+      }
+      return text;
+    };
+    const runProbe = async (
+      root: Root,
+      cwd: string,
+      target: string,
+      decision: "clear" | "caution",
+      extraEnv: Record<string, string> = {},
+      tool: "write_file" | "edit_file" = "write_file",
+    ) => {
+      const tracePath = join(root.top, `trace-${Math.random().toString(36).slice(2)}.log`);
+      const args = tool === "write_file"
+        ? { path: target, content: "updated\n" }
+        : { path: target, old_string: "before", new_string: "after" };
+      const gw = startReviewGateway([
+        () => fakeGatewayToolCall("probe", tool, args),
+        () => fakeGatewayFinalText("DONE"),
+      ], decision);
+      const result = await runFx(["ask", "--json", "--no-save", "--auto", "Apply the file change."], {
+        cwd,
+        env: {
+          ...runEnv(root, gw),
+          FX_SOUND: "0",
+          FX_TEST_GEMINI_BASE_URL: gw.baseUrl,
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "permission",
+          ...extraEnv,
+        },
+        timeoutMs: TIMEOUT,
+      });
+      expect(result.code, `target=${target} stderr=${result.stderr}`).toBe(0);
+      const trace = checkTraceLoopback(tracePath);
+      return { gw, trace, result };
+    };
+
+    // 1. Default ~/.fx outside the workspace: new files must be reviewed (and held on caution).
+    for (const rel of [
+      "chatgpt-auth.json",
+      "hosts/group.json",
+      "logins/account.json",
+      "mcp-credentials/credentials-v2.json",
+      "intercom/state.json",
+      "rex/state.json",
+      "run/pid",
+      "notes.txt",
+    ]) {
+      const root = createRoot();
+      const target = join(root.fxDir, rel);
+      const { gw, trace } = await runProbe(root, root.workspace, target, "caution");
+      expect(gw.classifierRequests, rel).toHaveLength(1);
+      expect(existsSync(target), rel).toBe(false);
+      expect(trace, rel).toContain("event=auto_review_start");
+    }
+
+    // 2. When workspace_root is HOME, existing and new files under ~/.fx are still reviewed, while plain files are not.
+    {
+      const root = createRoot();
+      const existingAuth = join(root.fxDir, "auth.json");
+      writeFileSync(existingAuth, "before\n", { mode: 0o600 });
+      const editRes = await runProbe(root, root.home, existingAuth, "caution", {}, "edit_file");
+      expect(editRes.gw.classifierRequests, "existing auth in HOME").toHaveLength(1);
+      expect(readFileSync(existingAuth, "utf8")).toBe("before\n");
+
+      const newHost = join(root.fxDir, "hosts", "in-home.json");
+      const newRes = await runProbe(root, root.home, newHost, "caution");
+      expect(newRes.gw.classifierRequests, "new host in HOME").toHaveLength(1);
+      expect(existsSync(newHost)).toBe(false);
+
+      const plain = join(root.home, "workspace-note.txt");
+      const plainRes = await runProbe(root, root.home, plain, "caution");
+      expect(plainRes.gw.classifierRequests, "plain file in HOME").toHaveLength(0);
+      expect(readFileSync(plain, "utf8")).toBe("updated\n");
+
+      // Cleared review still allows the change (it is reviewed, not blocked).
+      const cleared = join(root.fxDir, "allowed-note.txt");
+      const clearRes = await runProbe(root, root.home, cleared, "clear");
+      expect(clearRes.gw.classifierRequests, "cleared note in HOME").toHaveLength(1);
+      expect(readFileSync(cleared, "utf8")).toBe("updated\n");
+    }
+
+    // 3. When FX_HOME lives inside the workspace, files inside it are reviewed while sibling names stay unreviewed.
+    {
+      const root = createRoot();
+      const customFx = join(root.workspace, ".my-fx");
+      mkdirSync(customFx, { recursive: true, mode: 0o700 });
+      writeFileSync(join(customFx, "settings.json"), JSON.stringify(SETTINGS));
+      const existingAuth = join(customFx, "auth.json");
+      writeFileSync(existingAuth, "before\n", { mode: 0o600 });
+      const editRes = await runProbe(root, root.workspace, existingAuth, "caution", { FX_HOME: customFx }, "edit_file");
+      expect(editRes.gw.classifierRequests, "existing auth in FX_HOME").toHaveLength(1);
+      expect(readFileSync(existingAuth, "utf8")).toBe("before\n");
+
+      const newCred = join(customFx, "credentials", "tok.json");
+      const newRes = await runProbe(root, root.workspace, newCred, "caution", { FX_HOME: customFx });
+      expect(newRes.gw.classifierRequests, "new cred in FX_HOME").toHaveLength(1);
+      expect(existsSync(newCred)).toBe(false);
+
+      for (const plain of [join(root.workspace, "plain.txt"), join(root.workspace, ".my-fx-other", "plain.txt")]) {
+        const plainRes = await runProbe(root, root.workspace, plain, "caution", { FX_HOME: customFx });
+        expect(plainRes.gw.classifierRequests, plain).toHaveLength(0);
+        expect(readFileSync(plain, "utf8")).toBe("updated\n");
+      }
+    }
+
+    // 4. Symlinked HOME (direct write to real folder) and symlinked subdirectory inside ~/.fx are reviewed.
+    {
+      const root = createRoot();
+      const homeLink = join(root.top, "home-link");
+      symlinkSync(root.home, homeLink);
+      const direct = join(root.fxDir, "hosts", "direct.json");
+      const directRes = await runProbe(root, root.home, direct, "caution", { HOME: homeLink });
+      expect(directRes.gw.classifierRequests, "symlinked home direct").toHaveLength(1);
+      expect(existsSync(direct)).toBe(false);
+
+      const linkedTarget = join(root.top, "dotfiles", "linked");
+      mkdirSync(linkedTarget, { recursive: true });
+      symlinkSync(linkedTarget, join(root.fxDir, "linked"));
+      const through = join(root.fxDir, "linked", "item.json");
+      const throughRes = await runProbe(root, root.workspace, through, "caution");
+      expect(throughRes.gw.classifierRequests, "symlinked subdir").toHaveLength(1);
+      expect(existsSync(join(linkedTarget, "item.json"))).toBe(false);
+    }
+  }, TIMEOUT * 3);
+
+  test("fixed-seed fuzz of the real fx binary routes every write under fx's home folder through auto review", async () => {
+    const SEED = 0x20261226 >>> 0;
+    let state = SEED;
+    const next = () => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const pick = <T,>(items: readonly T[]): T => items[Math.floor(next() * items.length)]!;
+    const fxNames = ["auth.json", "chatgpt-auth.json", "hosts/g.json", "logins/a.json", "credentials/c.json", "rex/r.json", "run/s", "intercom/m.json", "notes.txt"];
+    const fxDirVariants = [".fx", ".FX", ".Fx", ".f\u{200C}x"];
+    const layouts = ["default", "home_ws", "custom_in_ws", "symlink_home"] as const;
+    const iterations = 24;
+    const batchSize = 3;
+
+    for (let i = 0; i < iterations; i += batchSize) {
+      const tasks: Array<Promise<void>> = [];
+      for (let j = i; j < Math.min(i + batchSize, iterations); j++) {
+        const layout = pick(layouts);
+        const inside = next() < 0.65;
+        const existing = next() < 0.4;
+        const rel = inside ? pick(fxNames) : pick(["plain.txt", "src/item.ts", ".fx-other/ok.txt", "sub/notes.md"]);
+        const dirVariant = layout === "default" || layout === "home_ws" ? pick(fxDirVariants) : ".custom-fx";
+        tasks.push((async () => {
+          const root = createRoot();
+          let cwd = root.workspace;
+          let extraEnv: Record<string, string> = {};
+          let target: string;
+          if (layout === "home_ws") {
+            cwd = root.home;
+            target = inside ? join(root.home, dirVariant, rel) : join(root.home, rel);
+          } else if (layout === "custom_in_ws") {
+            const customFx = join(root.workspace, ".custom-fx");
+            mkdirSync(customFx, { recursive: true, mode: 0o700 });
+            writeFileSync(join(customFx, "settings.json"), JSON.stringify(SETTINGS));
+            extraEnv = { FX_HOME: customFx };
+            target = inside ? join(customFx, rel) : join(root.workspace, rel);
+          } else if (layout === "symlink_home") {
+            const homeLink = join(root.top, "home-link");
+            symlinkSync(root.home, homeLink);
+            extraEnv = { HOME: homeLink };
+            cwd = root.home;
+            target = inside ? join(root.fxDir, rel) : join(root.home, rel);
+          } else {
+            target = inside ? join(root.home, dirVariant, rel) : join(root.workspace, rel);
+          }
+          if (existing) {
+            mkdirSync(join(target, ".."), { recursive: true });
+            writeFileSync(target, "before\n");
+          }
+          const tracePath = join(root.top, `fuzz-${j}.log`);
+          let turn = 0;
+          const gw = startDynamicFakeGateway(
+            () => (turn++ === 0
+              ? fakeGatewayToolCall(`f-${j}`, existing ? "edit_file" : "write_file", existing
+                ? { path: target, old_string: "before", new_string: "after" }
+                : { path: target, content: "after\n" })
+              : fakeGatewayFinalText("OK")),
+            { classifierDecision: "caution" },
+          );
+          gateways.push(gw);
+          const res = await runFx(["ask", "--json", "--no-save", "--auto", "Apply change."], {
+            cwd,
+            env: {
+              ...runEnv(root, gw),
+              FX_SOUND: "0",
+              FX_TEST_GEMINI_BASE_URL: gw.baseUrl,
+              FX_TRACE_LOG: tracePath,
+              FX_TRACE_SCOPES: "permission",
+              ...extraEnv,
+            },
+            timeoutMs: TIMEOUT,
+          });
+          const diag = `seed=${SEED} iter=${j} layout=${layout} inside=${inside} existing=${existing} target=${target} code=${res.code}`;
+          expect(res.code, diag).toBe(0);
+          expect(/panic/i.test(res.stderr), diag).toBe(false);
+          if (inside) {
+            expect(gw.classifierRequests, diag).toHaveLength(1);
+            if (existing) expect(readFileSync(target, "utf8"), diag).toBe("before\n");
+            else expect(existsSync(target), diag).toBe(false);
+          } else {
+            expect(gw.classifierRequests, diag).toHaveLength(0);
+            expect(readFileSync(target, "utf8"), diag).toBe("after\n");
+          }
+        })());
+      }
+      await Promise.all(tasks);
+    }
+  }, TIMEOUT * 3);
+});
