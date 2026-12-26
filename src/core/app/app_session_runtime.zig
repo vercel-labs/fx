@@ -2877,8 +2877,8 @@ pub fn Runtime(comptime App: type) type {
 
         /// Copies the resumed instance's restart flags, or returns `InstancePermissionModeConflict`
         /// if a launch workspace directory was removed, the explicit launch profile differs from
-        /// the resumed instance's profile, or any open instance or explicitly overridden subagent
-        /// runs in a stricter permission mode than the restart (RULES S1, RULES S7).
+        /// the resumed instance's profile, or an open instance or explicitly overridden subagent
+        /// would lose a stricter permission mode across the restart (RULES S1, RULES S7).
         /// Caller frees with `cli_surface.freeArgs`.
         pub fn upgradeRestartArgs(app: *App, alloc: Allocator) UpgradeRestartArgsError![][]u8 {
             if (comptime @hasField(App, "workspace") and @hasField(@FieldType(App, "workspace"), "launch_dir_removed")) {
@@ -2927,18 +2927,20 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !agents.hasAgentField(App, "permission_mode")) return false;
             const Permission = app_permission_runtime.Runtime(App);
             if (comptime @hasField(App, "child_agents")) {
+                const first_open = @import("app_agents_runtime.zig").Runtime(App).firstOpen(app);
                 if (override_mode) |mode| {
                     const limit = modeRank(mode);
-                    if (@import("app_agents_runtime.zig").Runtime(App).firstOpen(app) and
-                        modeRank(Permission.viewOf(app, &app.main_agent).mode) < limit) return true;
+                    if (first_open and modeRank(Permission.viewOf(app, &app.main_agent).mode) < limit) return true;
                     for (app.child_agents.items) |child| {
-                        if (child.agent.role == .instance and modeRank(Permission.viewOf(app, &child.agent).mode) < limit) return true;
+                        const m = if (child.agent.role == .subagent) child.agent.permission_mode orelse continue else Permission.viewOf(app, &child.agent).mode;
+                        if (modeRank(m) < limit) return true;
                     }
+                    return false;
                 }
+                if (first_open and chosenPermissionMode(app, &app.main_agent) != null) return true;
                 for (app.child_agents.items) |child| {
-                    if (child.agent.role == .subagent) if (child.agent.permission_mode) |own| {
-                        if (modeRank(own) < modeRank(override_mode orelse Permission.viewOf(app, &child.agent).mode)) return true;
-                    };
+                    if (child.agent.role == .instance and chosenPermissionMode(app, &child.agent) != null) return true;
+                    if (child.agent.role == .subagent) if (child.agent.permission_mode) |own| if (own != .yolo) return true;
                 }
                 return false;
             }
