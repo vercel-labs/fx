@@ -2,7 +2,7 @@
 // own providers, whole, cut short, right after a color code, after a line
 // break or a tab, which the raw JSON body spells `\n` and `\t`, and after a
 // C1 CSI written out as text, and the text fx shows for it with each one
-// masked (RULES.md R4.8). Every key is fake.
+// masked (RULES.md S3). Every key is fake.
 
 const ESC = "\x1b";
 

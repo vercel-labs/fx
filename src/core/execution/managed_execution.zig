@@ -39,7 +39,7 @@ const captured_wait_poll_ms: i64 = 10;
 var test_captured_wait_poll_ms: ?i64 = null;
 /// How many captured waits ran a whole poll out in tests, so a test can tell
 /// a wait that the worker woke from one that only its poll ended, without
-/// reading a clock (`RULES.md` R7.3).
+/// reading a clock (`RULES.md` V6).
 var test_wait_poll_timeouts = std.atomic.Value(usize).init(0);
 /// Tests set a long termination grace, so on a loaded runner it runs out only
 /// when a stop grants it where it should kill at once, and the stop's `core`
@@ -3244,7 +3244,7 @@ test "steering yield returns a captured command running and keeps it running" {
     try std.testing.expect(io_mod.awakeMilliTimestamp() - started_ms >= steerYieldGraceMs());
     // Each poll the wait ran out lasted a whole poll, so a wait that yields
     // once the grace has passed runs out no more polls than the grace holds,
-    // on a runner of any speed (`RULES.md` R7.3).
+    // on a runner of any speed (`RULES.md` V6).
     const start_poll_timeouts = test_wait_poll_timeouts.load(.monotonic) - timeouts_before;
     try std.testing.expect(start_poll_timeouts <= @divTrunc(steerYieldGraceMs(), capturedWaitPollMs()) + 1);
     try runtime.commitDelivery(started.snapshot.execution_id, started.reservation_id);
@@ -5280,6 +5280,7 @@ test "startCaptured retains tombstone when worker exits between prepareSnapshot 
 
 test "active quiet crossing is deferred until the first idle wait and fires once" {
     if (comptime builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return;
+    const testing_fifo = @import("../shared/testing_fifo.zig");
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -5287,8 +5288,10 @@ test "active quiet crossing is deferred until the first idle wait and fires once
     defer alloc.free(tmp_path);
     const go_path = try std.Io.Dir.path.join(alloc, &.{ tmp_path, "go-idle" });
     defer alloc.free(go_path);
-    const idled_path = try std.Io.Dir.path.join(alloc, &.{ tmp_path, "idled" });
-    defer alloc.free(idled_path);
+    const fifo_z = try std.Io.Dir.path.joinZ(alloc, &.{ tmp_path, "idle-fifo" });
+    defer alloc.free(fifo_z);
+    const fifo_path: []const u8 = fifo_z;
+    try testing_fifo.makeFifo(fifo_z);
 
     var env = std.process.Environ.Map.init(alloc);
     defer env.deinit();
@@ -5299,9 +5302,11 @@ test "active quiet crossing is deferred until the first idle wait and fires once
     var runtime = Runtime.init(alloc);
     defer runtime.deinit();
 
+    // Block directly inside sh on a FIFO read (no exec/ld.so after signalling idle)
+    // so opening the FIFO write end non-blocking proves sh has exited its busy loop.
     const command = try alloc.print(
-        "sh -c 'while [ ! -f \"{s}\" ]; do :; done; : > \"{s}\"; exec sleep 30'",
-        .{ go_path, idled_path },
+        "sh -c 'while [ ! -f \"{s}\" ]; do :; done; read _ < \"{s}\"'",
+        .{ go_path, fifo_path },
     );
     defer alloc.free(command);
 
@@ -5346,22 +5351,47 @@ test "active quiet crossing is deferred until the first idle wait and fires once
     try std.testing.expect(still_busy.snapshot.quiet_activity.cpu);
     try std.testing.expect(!still_busy.snapshot.quiet_crossed);
 
-    // Tell the command to stop burning CPU and wait until it signals idled.
+    // Tell the command to stop burning CPU and wait until sh opens the FIFO for reading.
     const zio = io_mod.getIo();
     {
         var file = try tmp.dir.createFile(zio, "go-idle", .{});
         file.close(zio);
     }
     const deadline_ms = io_mod.awakeMilliTimestamp() + state_wait_ms;
+    var fifo_write_fd: std.posix.fd_t = -1;
+    defer if (fifo_write_fd >= 0) {
+        _ = std.c.close(fifo_write_fd);
+    };
     while (true) {
-        if (tmp.dir.access(zio, "idled", .{})) |_| break else |_| {
-            // Marker file not created yet; keep waiting until deadline.
+        const fd = std.c.open(fifo_z, .{ .ACCMODE = .WRONLY, .NONBLOCK = true }, @as(c_uint, 0));
+        if (fd >= 0) {
+            fifo_write_fd = fd;
+            break;
         }
         try std.testing.expect(io_mod.awakeMilliTimestamp() < deadline_ms);
         if (runtime.acquireEntry(execution_id)) |entry| {
             defer runtime.releaseEntry(entry);
             entry.waitForWorkerOrPoll(zio, 10);
         }
+    }
+    // Wait for one unchanged activity sample across 30 ms (>1 Linux USER_HZ=100 tick)
+    // so any final tick from exiting the busy loop lands before idle_first samples its baseline.
+    var previous_activity: ?process_tree.ActivitySample = null;
+    while (true) {
+        if (runtime.acquireEntry(execution_id)) |entry| {
+            defer runtime.releaseEntry(entry);
+            entry.mutex.lockUncancelable(zio);
+            const sample = entry.sampleProcessActivityLocked();
+            entry.mutex.unlock(zio);
+            if (sample) |current| {
+                if (previous_activity) |prev| {
+                    if (current.cpu_time == prev.cpu_time and current.write_bytes == prev.write_bytes) break;
+                }
+                previous_activity = current;
+            }
+            entry.waitForWorkerOrPoll(zio, 30);
+        }
+        try std.testing.expect(io_mod.awakeMilliTimestamp() < deadline_ms);
     }
 
     // First idle wait fires quiet_crossed once (and sees inactive process tree).

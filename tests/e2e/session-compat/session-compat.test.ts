@@ -1,6 +1,6 @@
 // Every session this build writes must open in the last stable release, and
 // every session that release writes must open in this build, also after the
-// other one wrote to it (RULES.md R3.5). Each scenario writes a session with
+// other one wrote to it (RULES.md H2). Each scenario writes a session with
 // one fx, then the other fx shows it with `fx session <id>` and resumes it
 // with `fx ask --resume`, and the first fx resumes it once more.
 //
@@ -13,7 +13,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../../evals/eval-helpers";
-import { childWork, endedLogLines, logLines, rewriteLogLines, rootSessionIds } from "../saved-sessions";
+import { childLines, childWork, endedLogLines, logLines, rewriteLogLines, rootSessionIds } from "../saved-sessions";
 
 process.env.FX_E2E_DISABLE_DOTENV = "1";
 const { fakeGatewayFinalText, fakeGatewaySse, fakeGatewayToolCall, startDynamicFakeGateway } = await import("../tmux-helpers");
@@ -266,6 +266,53 @@ const scenarios: Scenario[] = [
       // The child's report starts one more step, which replies again.
       expect(answer.output).toStartWith("PARENT_DONE");
       expect(childWork(w.home, answer.session_id)).toMatchObject({ spawns: 1, outcome: expect.anything() });
+      return answer.session_id;
+    },
+    agents: ["worker"],
+  },
+  {
+    name: "a turn with a subagent that recovered after a retry",
+    async write(w, writer) {
+      let childTries = 0;
+      let sawReport = false;
+      w.script = (request, raw) => {
+        const isWorker = (request.prompt ?? []).some((m: any) => {
+          if (m.role !== "system") return false;
+          const text = typeof m.content === "string"
+            ? m.content
+            : Array.isArray(m.content)
+              ? m.content.map((p: any) => (typeof p?.text === "string" ? p.text : "")).join("")
+              : "";
+          return text.includes('You are the subagent "worker"');
+        });
+        if (isWorker) {
+          childTries += 1;
+          if (childTries === 1) {
+            return new Response(JSON.stringify({ error: { message: "transient retry fixture" } }), {
+              status: 503,
+              headers: { "content-type": "application/json", "retry-after": "0" },
+            });
+          }
+          return fakeGatewayFinalText("CHILD_RECOVERED_DONE");
+        }
+        if (raw.includes("Subagent report (untrusted agent output")) {
+          sawReport = true;
+          return fakeGatewayFinalText("PARENT_RECOVERED_DONE");
+        }
+        if (toolResultSeen(raw, "sub_retry_call")) return fakeGatewayFinalText("PARENT_WAITING");
+        return fakeGatewayToolCall("sub_retry_call", "subagent", { request: { action: "message", agent: "worker", message: "Reply CHILD_RECOVERED_DONE." } });
+      };
+      const answer = await w.ask(writer, ["Ask a subagent that retries once."]);
+      expect(childTries).toBe(2);
+      expect(sawReport).toBe(true);
+      expect(answer.output).toContain("PARENT_RECOVERED_DONE");
+      expect(childWork(w.home, answer.session_id)).toMatchObject({ spawns: 1, outcome: "ok" });
+      const finished = childLines(w.home, answer.session_id).find((line) => line.kind === "child_finished");
+      if (writer.name === "new") {
+        expect(finished?.data?.recovered).toBe(true);
+      } else {
+        expect(finished?.data?.recovered).toBeUndefined();
+      }
       return answer.session_id;
     },
     agents: ["worker"],

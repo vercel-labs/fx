@@ -10,6 +10,7 @@ test {
     _ = @import("acp/history_pages.zig");
     _ = @import("acp/jsonrpc.zig");
     _ = @import("acp/mcp_servers.zig");
+    _ = @import("acp/server.zig");
     _ = @import("builtins/context.zig");
     _ = @import("builtins/gateway/typesafe_permission_reviewer.zig");
     _ = @import("acp/prompt.zig");
@@ -37,7 +38,9 @@ test {
     _ = @import("core/agent/runtime/imitated_turn.zig");
     _ = @import("core/agent/runtime/journal.zig");
     _ = @import("core/agent/runtime/orchestrator.zig");
+    _ = @import("core/agent/runtime/tool_admission.zig");
     _ = @import("core/agent/runtime/parallel_execution.zig");
+    _ = @import("core/agent/runtime/request_image_budget.zig");
     _ = @import("core/agent/runtime/recovery_fuzz.zig");
     _ = @import("core/agent/runtime/response_language.zig");
     _ = @import("core/agent/runtime/vision_contracts.zig");
@@ -45,15 +48,19 @@ test {
     _ = @import("core/auth/grok_oauth.zig");
     _ = @import("core/auth/oauth.zig");
     _ = @import("core/cli/ask_tool_call_json.zig");
+    _ = @import("core/cli/cli_config.zig");
     _ = @import("core/cli/cli_flags.zig");
     _ = @import("core/cli/cli_replay.zig");
+    _ = @import("core/config/config_runtime.zig");
     _ = @import("core/config/configured_provider.zig");
     _ = @import("core/config/fast_talker.zig");
     _ = @import("core/execution/process_tree.zig");
     _ = @import("core/shortcuts/shortcut_map.zig");
     _ = @import("core/app/app_agents_runtime.zig");
     _ = @import("core/app/app_session_runtime.zig");
+    _ = @import("core/app/input_submit_runtime.zig");
     _ = @import("core/session/session_display_metadata.zig");
+    _ = @import("core/session/session_commands.zig");
     _ = @import("core/cli/doctor_child_status.zig");
     _ = @import("core/rex_rename/answers.zig");
     _ = @import("core/upgrade/update_target.zig");
@@ -99,6 +106,7 @@ test {
     _ = @import("core/tool_bridge/wire.zig");
     _ = @import("core/mcp_host/owner_wire.zig");
     _ = @import("core/mcp_host/runtime.zig");
+    _ = @import("core/mcp_host/verbs.zig");
     _ = @import("core/mcp_host/wire_tests.zig");
     _ = @import("core/permissions/auto_classifier.zig");
     _ = @import("core/permissions/control_file_targets.zig");
@@ -134,6 +142,7 @@ test {
     _ = @import("core/subagent/live_metrics.zig");
     _ = @import("core/subagent/reports.zig");
     _ = @import("core/terminal/engine.zig");
+    _ = @import("core/terminal/native_session.zig");
     _ = @import("core/terminal/shell_snapshot.zig");
     _ = @import("core/tooling/command_output_content.zig");
     _ = @import("core/tooling/command_policy.zig");
@@ -164,6 +173,7 @@ test {
     _ = @import("tools/filesystem/grep_files.zig");
     _ = @import("tools/filesystem/read_file.zig");
     _ = @import("tools/session/read_tool_result.zig");
+    _ = @import("tools/shell/shell.zig");
     _ = @import("tools/web/http_fetch.zig");
     _ = @import("tools/web/url_policy.zig");
     _ = @import("ui/assistant/pacer.zig");

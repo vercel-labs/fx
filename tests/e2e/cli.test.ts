@@ -3541,7 +3541,7 @@ describe("cli: closed terminal", () => {
     async () => {
       // With nothing dropped, the hang-up has no count to put back, so it must
       // not look for the store first: on macOS that starts
-      // `/usr/bin/security default-keychain`, which delays the exit (R2.5). In
+      // `/usr/bin/security default-keychain`, which delays the exit (RULES P2). In
       // a temporary HOME that command finds no default Keychain, so fx keeps
       // the file store and traces each look as `availability unavailable`.
       // Linux has no Keychain, so there the trace has no such line at all.
@@ -4397,7 +4397,7 @@ describe("cli: closed terminal", () => {
     TIMEOUT,
   );
 
-  // RULES.md R4.8: a redirect's body is not the issuer's answer, so an
+  // RULES.md S3: a redirect's body is not the issuer's answer, so an
   // authorization_pending in it must not make fx send the device code again.
   test(
     "fx login vercel stops at its first device code poll when the token endpoint answers with a redirect",
@@ -5358,8 +5358,6 @@ describe("cli: status", () => {
           "context",
           "max_agent_steps",
           "max_tool_result_bytes",
-          "provider_order",
-          "provider_strict",
         ]);
 
         const misplaced = await runFx(["config", "list", "--project"], { env });
@@ -20271,7 +20269,14 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
           // The call is released only after the hang-up, so no question can be on screen before it.
           expect(await fileAppears(callHold.started)).toBe(true);
         } else {
-          const shown = await holderErr.waitForOutput((output) => plainText(output).includes(question), 20_000);
+          // Wait until both the question heading and the final input prompt
+          // line have flushed; each line is a separate stderr write in cli_ask,
+          // so hanging up as soon as the title appears can catch the trailing
+          // option/prompt lines in `afterHangUp`.
+          const shown = await holderErr.waitForOutput((output) => {
+            const text = plainText(output);
+            return text.includes(question) && text.includes(`${MCP_QUESTION}:`);
+          }, 20_000);
           expect(shown).toBe(true);
         }
         if (siblingStarted) {
@@ -20291,7 +20296,7 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
           code,
           timedOut,
           elapsedMs,
-          // Escape sequences after the hang-up are the terminal's mode restore on exit (R1.6, R2.5). Only text counts.
+          // Escape sequences after the hang-up are the terminal's mode restore on exit (RULES D7, RULES P2). Only text counts.
           output: plainText(holderErr.output()),
           afterHangUp: plainText(holderErr.output().slice(outputAtHangUp)).trim(),
           questions: countOf(plainText(holderErr.output()), question),

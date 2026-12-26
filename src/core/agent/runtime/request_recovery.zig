@@ -197,6 +197,8 @@ pub const RequestRecovery = struct {
     /// fx's own inside it, such as after a compaction, is none, and the
     /// send's failure, answer or cancel drops one no send took.
     own_resend: ?types.OwnResend = null,
+    /// True once this request issued at least one automatic retry send.
+    auto_retried: bool = false,
     /// The kind of this request's last failed send (`failed`), reported with every status after it.
     last_failure: ?Failure.Kind = null,
     /// The module took a model the person picked, so the request's next send
@@ -813,6 +815,14 @@ pub const RequestRecovery = struct {
         try self.deps.push_route_recovery_status(self.deps.ctx, recovered);
     }
 
+    /// Whether this request issued at least one automatic retry send.
+    pub fn hasAutoRetried(self: *RequestRecovery) bool {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.auto_retried;
+    }
+
     /// Esc or quitting: ends the request and clears its status.
     /// Ends the request for the person's cancel, or for fx's exit. Quitting
     /// is not a cancel of what the person sent: an exit while the request
@@ -1036,7 +1046,7 @@ pub const RequestRecovery = struct {
         if (!self.ticker_enabled or self.ticker != null) return;
         self.ticker_stop = false;
         // An Io task reuses a worker of the process Io instead of starting a
-        // thread for each send (R3.9).
+        // thread for each send (RULES D7).
         self.ticker = io_mod.getIo().concurrent(tickerMain, .{self}) catch |err| {
             // The status then refreshes at the next event instead.
             debug_trace.logf("recovery", "status ticker unavailable err={s}", .{@errorName(err)});
@@ -1137,7 +1147,10 @@ pub const RequestRecovery = struct {
     /// the plan's send, which the caller carries out.
     fn stepLocked(self: *RequestRecovery, value: recovery.Event) !?Send {
         switch (value) {
-            .start => self.budget_exhausted = false,
+            .start => {
+                self.budget_exhausted = false;
+                self.auto_retried = false;
+            },
             .failed => |failure| self.last_failure = failure.kind,
             else => {},
         }
@@ -1165,6 +1178,7 @@ pub const RequestRecovery = struct {
                 .tick, .failed => types.OwnResend.of(&self.state),
                 else => null,
             };
+            if (self.own_resend != null) self.auto_retried = true;
         }
         if (plan.send != null or plan.status != null or plan.finish != null) {
             // `attempt` counts this process's sends; `try` is the try of the
@@ -1972,7 +1986,7 @@ test "Esc and then the request's close while a resend is on the wire stop the ti
     var closed_flag = std.atomic.Value(bool).init(false);
     var request = RequestRecovery.init(&deps, &cancel_flag, .{});
     // An error before the timed close below still ends the ticker, which
-    // holds `request` (R3.9).
+    // holds `request` (RULES D7).
     var closed = false;
     defer if (!closed) request.deinit();
     try startSignInResend(&request, &closed_flag);
@@ -3223,4 +3237,21 @@ test "stageSink updates retry status and backoffSteps reflects module counters" 
     try std.testing.expectEqualStrings("Connecting (0s) · try 2", fake.route_recovery_statuses.items[fake.route_recovery_statuses.items.len - 1].text.slice());
     sink.emit_fn(sink.context, .waiting_for_reply);
     try std.testing.expectEqualStrings("Waiting for reply (0s) · try 2", fake.route_recovery_statuses.items[fake.route_recovery_statuses.items.len - 1].text.slice());
+}
+
+test "RequestRecovery hasAutoRetried tracks only automatic retries and survives succeeded" {
+    var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer fake.deinit();
+    const deps = fake.deps();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+    defer request.deinit();
+
+    _ = (try request.start(false, null)).?;
+    try std.testing.expect(!request.hasAutoRetried());
+    _ = try request.failed(.{ .kind = .dropped });
+    _ = (try request.waitForSend()).?;
+    try std.testing.expect(request.hasAutoRetried());
+    try request.succeeded();
+    try std.testing.expect(request.hasAutoRetried());
 }

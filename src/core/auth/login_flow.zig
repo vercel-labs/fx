@@ -395,7 +395,7 @@ fn checkTeamBatch(
         if (futures[slot] == null) jobs[slot].run();
     }
     // Every job of the batch lives in this frame, so all of them finish
-    // before any failure returns (RULES.md R3.9).
+    // before any failure returns (RULES.md D7).
     for (futures[0..batch.len]) |*slot_future| {
         if (slot_future.*) |*future| future.await(io_mod.getIo());
         slot_future.* = null;
@@ -896,7 +896,7 @@ const LateSignIn = struct {
 /// uses: its flow, its deps and their context, its own cancel flag, and the
 /// tokens it drops. The worker reaches the runtime only to publish, under the
 /// runtime's mutex, while the attempt is still the current one, so a cancel
-/// retires an attempt at once and never waits for its poll (R2.1).
+/// retires an attempt at once and never waits for its poll (RULES H3).
 const Attempt = struct {
     alloc: Allocator,
     deps: SignInRuntimeDeps,
@@ -1195,7 +1195,7 @@ pub const SignInRuntime = struct {
     }
 
     /// Stops the running sign-in and returns at once: its attempt goes on
-    /// `retired` and its worker ends on its own (R2.1). Whatever it gets
+    /// `retired` and its worker ends on its own (RULES H3). Whatever it gets
     /// after this is dropped, and any tokens its provider grants it reach
     /// `takeLate` once it ended, for the caller to revoke. A cancel after the
     /// save passed its gate is too late: it leaves the attempt current, which
@@ -2062,6 +2062,16 @@ pub const LoginCheck = struct {
     kept_text: ?*?[]u8 = null,
 };
 
+/// Formats the CLI device-authorization prompt with terminal-safe escaping on
+/// issuer-supplied URLs and user codes (`RULES.md` S8). Caller owns the
+/// returned bytes and frees them with `alloc`.
+fn formatDevicePrompt(alloc: Allocator, display_url: []const u8, user_code: []const u8) Allocator.Error![]u8 {
+    return alloc.print("Open {f}\nCode: {f}\n\n", .{
+        text_utils.terminalSafe(display_url),
+        text_utils.terminalSafe(user_code),
+    });
+}
+
 pub fn runLogin(
     alloc: Allocator,
     transport: oauth_transport.Provider,
@@ -2074,11 +2084,9 @@ pub fn runLogin(
     defer prepared.deinit(alloc);
 
     const display_url = prepared.device.verification_uri_complete orelse prepared.device.verification_uri;
-    try writeStdout("Open ");
-    try writeStdout(display_url);
-    try writeStdout("\nCode: ");
-    try writeStdout(prepared.device.user_code);
-    try writeStdout("\n\n");
+    const prompt = try formatDevicePrompt(alloc, display_url, prepared.device.user_code);
+    defer alloc.free(prompt);
+    try writeStdout(prompt);
 
     var browser_prompt = try BrowserOpenPrompt.init(display_url);
     try browser_prompt.writeWaitingMessage();
@@ -2889,7 +2897,7 @@ fn realSleepMs(_: ?*anyopaque, ms: u64) void {
 
 /// Reads no input, so it sleeps out the wait and reports no Enter. Returning at
 /// once would spin `waitBetweenPolls` when a caller enables the prompt without
-/// a reader (RULES R3.9).
+/// a reader (RULES D7).
 fn unavailableWaitForEnter(_: ?*anyopaque, timeout_ms: u64) error{TerminalHungUp}!bool {
     realSleepMs(null, timeout_ms);
     return false;
@@ -2990,7 +2998,7 @@ fn fetchTeams(
         const url = if (until) |cursor| try alloc.print("{s}?until={d}", .{ endpoint, cursor }) else try alloc.dupe(u8, endpoint);
         defer alloc.free(url);
         const body = try fetchTeamsPage(alloc, transport, access_token, url);
-        // The page can quote the access token (R4.8).
+        // The page can quote the access token (RULES S3).
         defer secret.zeroAndFree(alloc, body);
         const next = try parseTeamsPage(alloc, body, &teams);
         pages = page + 1;
@@ -3049,7 +3057,7 @@ fn fetchTeamsPage(
 fn parseTeamsPage(alloc: Allocator, bytes: []const u8, teams: *std.ArrayList(Team)) !?i64 {
     // The page can quote the access token, and a JSON escape decodes it
     // only in the parse, so the parse lives on a scratch arena that is wiped
-    // before it gives its blocks back (R4.8). `dupeTeam` copies every field
+    // before it gives its blocks back (RULES S3). `dupeTeam` copies every field
     // a team keeps onto `alloc`, so no team points into the scratch arena.
     var wiping: secret.Wiping = .init(alloc);
     var scratch: std.heap.ArenaAllocator = .init(wiping.allocator());
@@ -4336,6 +4344,24 @@ test "login flow parses teams" {
     try std.testing.expectEqualStrings("team_1", teams.items[0].id);
     try std.testing.expectEqualStrings("Vercel Labs", teams.items[0].name);
     try std.testing.expectEqualStrings("personal", teams.items[1].name);
+}
+
+test "formatDevicePrompt escapes terminal control sequences in verification URLs and user codes" {
+    const alloc = std.testing.allocator;
+    const clean = try formatDevicePrompt(alloc, "https://vercel.test/verify", "ABCD-EFGH");
+    defer alloc.free(clean);
+    try std.testing.expectEqualStrings("Open https://vercel.test/verify\nCode: ABCD-EFGH\n\n", clean);
+
+    const escaped = try formatDevicePrompt(
+        alloc,
+        "https://vercel.test/verify?c=\x1b]52;c;dGVzdA==\x07\xc2\x9b",
+        "AB\x1b[31mCD",
+    );
+    defer alloc.free(escaped);
+    try std.testing.expect(std.mem.findScalar(u8, escaped, '\x1b') == null);
+    try std.testing.expect(std.mem.findScalar(u8, escaped, '\x07') == null);
+    try std.testing.expect(std.mem.find(u8, escaped, "\xc2\x9b") == null);
+    try std.testing.expect(std.mem.find(u8, escaped, "https://vercel.test/verify") != null);
 }
 
 const ScriptedPollResult = enum {

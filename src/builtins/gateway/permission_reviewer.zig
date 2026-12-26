@@ -71,7 +71,7 @@ fn reviewGatewayWithStream(
     stream_fn: StreamFn,
 ) anyerror!permission_auto_classifier.ParseOutcome {
     // AI Gateway gets only a sign-in it takes, even from a caller that
-    // skips `Classifier.withProvider` (R4.8). The Jev route below can send
+    // skips `Classifier.withProvider` (RULES S3). The Jev route below can send
     // the same sign-in through AI Gateway, so the check comes first.
     if (permission_auto_classifier.refusedSignIn(.gateway, input.credential_source)) |refused| return refused;
     // The review_model setting (or FX_REVIEW_MODEL) overrides the reviewer

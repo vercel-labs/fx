@@ -1009,14 +1009,24 @@ class SnapshotTests(Scratch):
             print(error)
         """
     GITS = {
-        "git ignores SIGTERM": "trap '' TERM; echo $$ > \"$FX_TEST_FIFO\"; exec sleep 30",
-        "a grandchild that holds stdout ignores SIGTERM": "(trap '' TERM; exec sleep 30) & echo $! > \"$FX_TEST_FIFO\"; wait",
+        "git ignores SIGTERM": ("trap '' TERM; echo $$ > \"$FX_TEST_FIFO\"; exec sleep 30", ((1, 1), (2, 30))),
+        "git and a grandchild that holds stdout ignore SIGTERM": (
+            "trap '' TERM; (trap '' TERM; exec sleep 30) & echo $! > \"$FX_TEST_FIFO\"; wait",
+            ((1, 1), (2, 30)),
+        ),
+        # When git itself ends on SIGTERM, Child.stop() finishes and exits
+        # cancellation_guard() immediately without waiting for STOP_GRACE_SECONDS,
+        # so only a single Ctrl-C applies here.
+        "a grandchild that holds stdout ignores SIGTERM": (
+            "(trap '' TERM; exec sleep 30) & echo $! > \"$FX_TEST_FIFO\"; wait",
+            ((1, 1),),
+        ),
     }
 
     def test_ctrl_c_ends_the_snapshot_once_the_stop_has_its_grace_and_twice_at_once(self) -> None:
-        for name, body in self.GITS.items():
+        for name, (body, cases) in self.GITS.items():
             self.fake("git", body)
-            for count, grace in ((1, 1), (2, 30)):
+            for count, grace in cases:
                 with self.subTest(git=name, ctrl_c=count):
                     fifo = self.fifo(f"{len(self.pids)}")
                     with mock.patch.dict(os.environ, {"FX_TEST_FIFO": str(fifo)}):

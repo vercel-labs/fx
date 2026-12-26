@@ -1499,7 +1499,7 @@ test "a fs/write answer of Cannot open repairs the root once and sends the push 
     try testing.expectEqualStrings("hello", findEntry(entries, "a.txt").?.content);
 }
 
-test "a 400 Cannot open answer and a refused push that quote the token plain leave no copy in the arena (V5, R4.8)" {
+test "a 400 Cannot open answer and a refused push that quote the token plain leave no copy in the arena (V5, RULES S3)" {
     const testing_allocator = @import("../../shared/testing_allocator.zig");
     var seed_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer seed_state.deinit();
@@ -1673,7 +1673,7 @@ test "a chunk left by a crash is removed at the next push, before any request (V
     try expectNoChunk(&state_dir);
 }
 
-test "a cancel during the push ends it as Cancelled, and the upload does not hang (R2.4)" {
+test "a cancel during the push ends it as Cancelled, and the upload does not hang (RULES D6)" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

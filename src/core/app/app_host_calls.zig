@@ -1,10 +1,10 @@
 //! The host calls the terminal app makes for the person that can wait on a
 //! child process: opening the sign-in page or https://fx.sh/feedback in the
 //! browser, and `/copy`. Each runs as a `loop_job.Job` off the input loop
-//! (`RULES.md` R2.1), and the tick shows its result once it ends: the sign-in
+//! (`RULES.md` H3), and the tick shows its result once it ends: the sign-in
 //! page that did not open stays on screen to copy, and `/feedback` and
 //! `/copy` say how they went. The App owns the jobs, and its shutdown leaves
-//! and frees them (R3.9). The clipboard text read for a paste runs in the
+//! and frees them (RULES D7). The clipboard text read for a paste runs in the
 //! clipboard read's own task instead (`images/clipboard_read.zig`).
 
 const std = @import("std");

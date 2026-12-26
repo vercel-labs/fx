@@ -32,6 +32,7 @@ const credentials = @import("../auth/credentials.zig");
 const gateway_endpoint = @import("../gateway_endpoint/gateway_endpoint.zig");
 const model_provider = @import("../config/model_provider.zig");
 const mcp_runtime = @import("../mcp_host/runtime.zig");
+const mcp_project_config = @import("../mcp/project_config.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const process_tree = @import("../execution/process_tree.zig");
 const command_lex = @import("../shell_command/command_lex.zig");
@@ -507,7 +508,7 @@ pub fn endBySignal(sig: std.posix.SIG) void {
 /// with "-" as an option, and take no "--" before a name, so such a server
 /// gets no child and no command in its fix.
 fn readsAsOption(name: []const u8) bool {
-    return name.len > 0 and name[0] == '-';
+    return mcp_project_config.serverNameReadsAsOption(name);
 }
 
 /// How many MCP server checks run at once on this machine (`serverCapFor`).
@@ -825,7 +826,7 @@ fn reportCompleted(
 
 /// One line for stderr when a single probe finishes in time, such as
 /// `checked MCP server slack (1/13)\n`. Outside names are escaped for terminal
-/// safety (RULES.md R4.6). The caller owns it.
+/// safety (RULES.md S8). The caller owns it.
 pub fn completionNotice(alloc: Allocator, event: Completion, provider: model_provider.ProviderId) Allocator.Error![]u8 {
     return switch (event.kind) {
         .provider => fmt_rt.allocPrint(alloc, "checked {s} ({d}/{d})\n", .{ providerLabel(provider), event.done, event.total }),

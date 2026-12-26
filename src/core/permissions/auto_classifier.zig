@@ -712,7 +712,7 @@ fn retrySleepMs(ms: u64) void {
         return;
     }
     // A review waits here between tries, at most `retry_cancel_poll_ms` at a
-    // time, so Esc and the retry budget still end the wait (RULES.md R2.3). A
+    // time, so Esc and the retry budget still end the wait (RULES.md D10). A
     // sleep that fails only ends early: the caller reads the clock and the
     // cancel flag again.
     io_mod.getIo().sleep(.fromNanoseconds(@as(i96, ms) * std.time.ns_per_ms), .awake) catch {};
@@ -2053,7 +2053,7 @@ pub const Classifier = struct {
 
     /// Reviews on `reviewer`, the reviewer of `owner`. When `owner` does not
     /// take the sign-in in `provider_input`, a stand-in makes each review
-    /// unavailable before any request (R4.2, R4.8).
+    /// unavailable before any request (RULES S1, RULES S3).
     pub fn withProvider(owner: model_provider.ProviderId, reviewer: Provider, provider_input: ProviderInput) Classifier {
         return .{
             .provider = if (model_provider.authorizesCredential(owner, provider_input.credential_source))
@@ -2109,8 +2109,8 @@ pub const Classifier = struct {
 };
 
 /// The outcome for a reviewer of `owner` that gets a sign-in `owner` does
-/// not take: unavailable, which never approves (R4.2), and sent nowhere
-/// (R4.8). Null when `owner` takes `source`. A reviewer calls this before
+/// not take: unavailable, which never approves (RULES S1), and sent nowhere
+/// (RULES S3). Null when `owner` takes `source`. A reviewer calls this before
 /// any request, so a caller that skips `Classifier.withProvider` is held too.
 pub fn refusedSignIn(owner: model_provider.ProviderId, source: ?types.CredentialSource) ?ParseOutcome {
     if (model_provider.authorizesCredential(owner, source)) return null;
@@ -3813,13 +3813,13 @@ test "question tool answers are user answers in review evidence" {
     const cancelled = "(user cancelled the question)";
     // Marked as fx marks a result where it makes it (`types.isUserAnswer`).
     const messages = [_]types.ChatMessage{
-        .{ .role = .tool, .content = answered, .tool_call_id = "ask-1", .tool_name = "ask_user_question", .tool_result_status = .success, .user_answer = try types.isUserAnswer(alloc, "ask_user_question", .success, answered) },
-        .{ .role = .tool, .content = "ASK_FAILED", .tool_call_id = "ask-2", .tool_name = "ask_user_question", .tool_result_status = .failure, .user_answer = try types.isUserAnswer(alloc, "ask_user_question", .failure, "ASK_FAILED") },
+        .{ .role = .tool, .content = answered, .tool_call_id = "ask-1", .tool_name = "ask_user_question", .tool_result_status = .success, .user_answer = try types.isUserAnswer(alloc, "ask_user_question", .fx_local, .success, answered) },
+        .{ .role = .tool, .content = "ASK_FAILED", .tool_call_id = "ask-2", .tool_name = "ask_user_question", .tool_result_status = .failure, .user_answer = try types.isUserAnswer(alloc, "ask_user_question", .fx_local, .failure, "ASK_FAILED") },
         .{ .role = .tool, .content = "FILE_TEXT", .tool_call_id = "read-1", .tool_name = "read_file" },
         // A question asked through toolbox: its result goes back as toolbox's.
-        .{ .role = .tool, .content = answered, .tool_call_id = "ask-3", .tool_name = "toolbox", .tool_result_status = .success, .user_answer = try types.isUserAnswer(alloc, "ask_user_question", .success, answered) },
+        .{ .role = .tool, .content = answered, .tool_call_id = "ask-3", .tool_name = "toolbox", .tool_result_status = .success, .user_answer = try types.isUserAnswer(alloc, "ask_user_question", .fx_local, .success, answered) },
         // fx's note for a cancelled question is a success, but no answer.
-        .{ .role = .tool, .content = cancelled, .tool_call_id = "ask-4", .tool_name = "ask_user_question", .tool_result_status = .success, .user_answer = try types.isUserAnswer(alloc, "ask_user_question", .success, cancelled) },
+        .{ .role = .tool, .content = cancelled, .tool_call_id = "ask-4", .tool_name = "ask_user_question", .tool_result_status = .success, .user_answer = try types.isUserAnswer(alloc, "ask_user_question", .fx_local, .success, cancelled) },
         .{ .role = .assistant, .tool_calls = &pending_calls },
     };
     const selected = try selectPriorToolResults(alloc, &messages, "pending");

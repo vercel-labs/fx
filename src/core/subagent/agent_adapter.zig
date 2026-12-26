@@ -385,7 +385,7 @@ pub fn run(
     defer turn.workerRuntime().finishProcessing();
     // The run's worker runs only this work, and its begin spent the worker's
     // own cancel: a stop that came first still holds the work's flag, so
-    // the turn begins stopped (R2.4). The child's session keeps the stop
+    // the turn begins stopped (RULES D6). The child's session keeps the stop
     // by the slot's flag (`watchChildCancel`).
     if (cancel.load(.seq_cst)) turn.workerRuntime().requestCancel();
     var context = Context{
@@ -1067,6 +1067,9 @@ fn optionalCredentialFieldEqual(left: ?[]const u8, right: ?[]const u8) bool {
 fn finalizeTurn(raw: *anyopaque, finished: types.TurnFinished) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
     context.turn_outcome = finished.outcome;
+    if (finished.outcome == .completed and finished.recovered_from_retry) {
+        context.turn.recovered_from_retry = true;
+    }
     // The parent hears why, such as the provider's refusal or a reply cut off
     // at the output limit, in place of `agent_turn_failed`; a failure set
     // earlier stays first.

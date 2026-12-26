@@ -47,7 +47,7 @@ pub const Decoder = struct {
     control_string_started_ms: i64 = 0,
     cancel_pending: bool = false,
     /// True if any byte accumulated in the currently pending escape/CSI/SS3/
-    /// Kitty/mouse sequence carried untrusted replay provenance (`RULES.md` R4.1).
+    /// Kitty/mouse sequence carried untrusted replay provenance (`RULES.md` S1).
     pending_untrusted: bool = false,
     /// True if any byte in the currently pending escape sequence came directly
     /// from an upstream reply-hold replay (`context.from_reply_hold`), so a
@@ -62,13 +62,13 @@ pub const Decoder = struct {
     /// surface so a partial bracketed-paste start marker never quiet-expires.
     paste_marker_no_idle_timeout: bool = false,
     /// Set when an incomplete CSI (`ESC [` + optional params) was aborted by a
-    /// fresh `0x1b` on a focused decision/auth surface (`RULES.md` R4.1): if
+    /// fresh `0x1b` on a focused decision/auth surface (`RULES.md` S1): if
     /// the interrupting escape sequence resolves to `.ignore` or quiet-expires,
     /// transitions into timing-independent `orphan_csi` so following CPR tail
     /// bytes (`21;1R`) cannot act as trusted keys.
     aborted_csi_pending: bool = false,
     /// True once an incomplete CSI sequence has remained pending across a read
-    /// delivery boundary or >= 30 ms quiet gap (`RULES.md` R3.8, R4.1). If it
+    /// delivery boundary or >= 30 ms quiet gap (`RULES.md` D9, RULES S1). If it
     /// later completes on a decision/auth surface into an unrecognized `.ignore`
     /// sequence (such as user `'n'` completing a stalled `ESC[?`), the decoder
     /// marks the discard so the sticky `decision_dropped_input_guard` latches.
@@ -79,13 +79,13 @@ pub const Decoder = struct {
     /// Captures the bytes of an in-flight escape/CSI sequence (up to 32 bytes)
     /// so untrusted CSI completion on a focused decision surface can
     /// distinguish exact canonical replies (DA1/DECRPM/DEC-2031) from replies
-    /// that could have absorbed a user key (`RULES.md` R3.8, R4.1).
+    /// that could have absorbed a user key (`RULES.md` D9, RULES S1).
     csi_buf: [32]u8 = undefined,
     csi_len: u8 = 0,
     csi_overflow: bool = false,
     /// True while feeding bytes deferred from a timed-out private `cursor_probe`
     /// prefix so composer-side quiet expiry tracks provenance separately from an
-    /// unrelated stalled private CSI (`RULES.md` R4.1).
+    /// unrelated stalled private CSI (`RULES.md` S1).
     receiving_private_cursor_probe_deferred: bool = false,
     csi_from_private_cursor_probe: bool = false,
     late_marker: LateMarker = .{},
@@ -104,18 +104,18 @@ pub const Decoder = struct {
     pending_double_escape_then_untrusted: bool = false,
     /// Retains protocol ownership when a control-string introducer (`ESC ]`,
     /// `ESC P`, `ESC _`, `ESC ^`, `ESC X`) stalls on a decision/auth surface so
-    /// fragmented tails cannot arrive as raw approval/answer keys (R4.1).
+    /// fragmented tails cannot arrive as raw approval/answer keys (RULES S1).
     orphan_control_string: OrphanControlString = .{},
     /// Retains protocol ownership when an incomplete CSI (`ESC [` + optional
     /// parameter/intermediate bytes) expires on quiet timeout while a decision
-    /// or auth surface is focused (`RULES.md` R4.1). Timing-independent: no
+    /// or auth surface is focused (`RULES.md` S1). Timing-independent: no
     /// idle timeout while the decision/auth surface remains focused.
     orphan_csi: OrphanCsi = .{},
     /// Remaining UTF-8 continuation bytes expected for an in-progress
     /// multi-byte character so valid UTF-8 continuations in `0x80..0x9F`
     /// (`国` = `E5 9B BD`, `😀` = `F0 9F 98 80`, `ě` = `C4 9B`) stay trusted
     /// while bare 8-bit C1 controls outside UTF-8 (`0x9B` CSI, `0x9D` OSC,
-    /// etc.) are treated as untrusted terminal output (`RULES.md` R4.1, R3.8).
+    /// etc.) are treated as untrusted terminal output (`RULES.md` S1, RULES D9).
     utf8_continuations_remaining: u8 = 0,
 
     const OrphanCsi = struct {
@@ -129,7 +129,7 @@ pub const Decoder = struct {
         /// Set when `consumeOrphanCsiByte` exited on a non-CSI byte (`\r`, Ctrl+C)
         /// without observing a CSI final byte (`0x40..0x7E`), so closing the
         /// decision surface preserves unterminated private-CSI provenance for any
-        /// later decision surface (`RULES.md` R4.1).
+        /// later decision surface (`RULES.md` S1).
         ended_without_final: bool = false,
         ended_without_final_from_cursor_probe: bool = false,
 
@@ -144,7 +144,7 @@ pub const Decoder = struct {
         saw_escape: bool = false,
         /// When true (entered during a decision/auth surface's strict window or
         /// from an abandoned fx-query reply), orphan discard has NO quiet-timeout
-        /// exit even after the DA1 fence reply clears the strict window (R4.1).
+        /// exit even after the DA1 fence reply clears the strict window (RULES S1).
         no_idle_timeout: bool = false,
         /// Saturating drop counter for trace logs only (no byte-cap release).
         dropped_bytes: u32 = 0,
@@ -165,7 +165,7 @@ pub const Decoder = struct {
         /// control string is interrupted in `control_string_escape_stage`.
         buf: [capacity + 1]u8 = undefined,
         /// Per-byte provenance for `buf`; every byte buffered in an unclosed
-        /// control string replays as untrusted (`RULES.md` R4.1).
+        /// control string replays as untrusted (`RULES.md` S1).
         buf_untrusted: [capacity + 1]bool = @splat(false),
         introducer_untrusted: bool = false,
         len: u16 = 0,
@@ -203,7 +203,7 @@ pub const Decoder = struct {
         /// and `Esc` or `Ctrl+C` discards them instead of replaying raw digits.
         no_idle_timeout: bool = false,
         /// True when opened from an untrusted bare `ESC` on a decision/auth
-        /// surface (`RULES.md` R4.1): if `'['` matches and a non-paste CSI byte
+        /// surface (`RULES.md` S1): if `'['` matches and a non-paste CSI byte
         /// arrives (`[21;1R`), transitions into timing-independent `orphan_csi`
         /// so neither held digits nor trailing `;1R` bytes can become keys.
         origin_untrusted: bool = false,
@@ -235,7 +235,7 @@ pub const Decoder = struct {
     }
 
     /// Marks any incomplete CSI still open at the end of a terminal read
-    /// delivery as held across a read boundary (`RULES.md` R3.8, R4.1).
+    /// delivery as held across a read boundary (`RULES.md` D9, RULES S1).
     pub fn noteDeliveryEnd(self: *Decoder) void {
         if (escape_parser.isCsiStage(self.stage)) {
             self.csi_held_across_gap = true;
@@ -268,7 +268,7 @@ pub const Decoder = struct {
 
     /// Clears a stale ambiguous paste-start prefix (`ESC[`, `ESC[2`, `ESC[20`,
     /// `ESC[200`) once `cursor_probe` proves the bytes were a late split CPR
-    /// reply (`RULES.md` R1.8, R3.8).
+    /// reply (`RULES.md` A4, RULES D9).
     pub fn discardPendingPastePrefixForConsumedCpr(self: *Decoder) void {
         if (self.stage != 0 and self.pendingMayStartPaste()) {
             self.reset();
@@ -340,7 +340,7 @@ pub const Decoder = struct {
             {
                 // Outside decision/auth surfaces only: recover typing after 1.5 s
                 // quiet. While a decision or auth surface owns input, there is NO
-                // quiet-timeout exit (R4.1): orphan ends only on BEL (OSC), ST,
+                // quiet-timeout exit (RULES S1): orphan ends only on BEL (OSC), ST,
                 // CAN/SUB, an ESC-prefixed key, or when the surface closes.
                 debug_trace.logf(
                     "input",
@@ -416,7 +416,7 @@ pub const Decoder = struct {
                 // On decision/auth surfaces, `0x9B` starts timing-independent
                 // `orphan_csi`, C1 control-string introducers start
                 // `orphan_control_string`, and any other bare C1 is dropped
-                // (`RULES.md` R4.1).
+                // (`RULES.md` S1).
                 if (context.decision_surface_focused) {
                     if (byte == 0x9B) {
                         self.orphan_csi = .{ .active = true, .paste_next = null };
@@ -645,7 +645,7 @@ pub const Decoder = struct {
                 if (escape_parser.isDoubleBareEscapeStage(prior_stage)) {
                     // Third (or later) consecutive raw ESC: emit the oldest ESC
                     // immediately while keeping `\x1b\x1b` pending for Option+arrow
-                    // or double-Esc flush (F-T7224-01, R3.8).
+                    // or double-Esc flush (F-T7224-01, RULES D9).
                     const was_cancel_pending = self.cancel_pending;
                     const oldest_untrusted = self.pending_untrusted;
                     self.cancel_pending = context.cancel_pending;
@@ -711,7 +711,7 @@ pub const Decoder = struct {
                 // cursor probe) cannot be cleanly separated from a reply tail:
                 // treat the whole sequence as untrusted and emit cancel-only
                 // `.escape`, discarding the trailing byte so a following Enter
-                // can never affirm the unchanged default (`RULES.md` R4.1, R3.8).
+                // can never affirm the unchanged default (`RULES.md` S1, RULES D9).
                 const was_cancel_pending = self.takeCancelPending();
                 self.finishEscape();
                 ingress.discarded = .all;
@@ -853,7 +853,7 @@ pub const Decoder = struct {
     /// `ESC [ 2...`, `ESC [ ?...`, `ESC [ >...`, etc.) whose quiet timeout is
     /// disabled on an active decision or auth surface so neither split
     /// bracketed-paste start markers nor fragmented terminal CSI replies
-    /// (DECRPM, DA1, DA2, CPR) can expire into raw input (R4.1).
+    /// (DECRPM, DA1, DA2, CPR) can expire into raw input (RULES S1).
     fn holdsNoIdleDecisionCsi(self: *const Decoder, surface_no_idle_timeout: bool) bool {
         if (!(self.paste_marker_no_idle_timeout or surface_no_idle_timeout)) return false;
         return escape_parser.isCsiStage(self.stage);
@@ -1029,7 +1029,7 @@ pub const Decoder = struct {
 
     /// True while orphan control-string or orphan-CSI discard has dropped at
     /// least one byte and is still active, so the UI shows a non-silent
-    /// recovery hint (R3.8, R4.1).
+    /// recovery hint (RULES D9, RULES S1).
     pub fn orphanDiscardHintActive(self: *const Decoder) bool {
         return (self.orphan_control_string.active and self.orphan_control_string.dropped_bytes > 0) or
             (self.orphan_csi.active and self.orphan_csi.dropped_bytes > 0);
@@ -1037,7 +1037,7 @@ pub const Decoder = struct {
 
     /// Enters orphan control-string discard directly after an upstream monitor
     /// dropped or handed off a stalled control-string introducer so its late
-    /// tail cannot become decision input (R4.1).
+    /// tail cannot become decision input (RULES S1).
     pub fn enterOrphanForIntroducer(self: *Decoder, allow_bel: bool, now_ms: i64) void {
         self.reset();
         self.orphan_control_string = .{
@@ -1234,7 +1234,7 @@ pub const Decoder = struct {
             } else if (is_private_csi) {
                 // Retain abandoned private-CSI provenance across composer-side
                 // expiry so a later decision surface adopts fail-closed orphan
-                // CSI before delayed status digits can select an option (R4.1).
+                // CSI before delayed status digits can select an option (RULES S1).
                 if (from_cursor_probe) {
                     self.orphan_csi.ended_without_final_from_cursor_probe = true;
                 } else {
@@ -1304,7 +1304,7 @@ pub const Decoder = struct {
             } else if (incomplete_csi and is_private_csi) {
                 // Retain abandoned private-CSI provenance across composer-side
                 // expiry so a later decision surface adopts fail-closed orphan
-                // CSI before delayed status digits can select an option (R4.1).
+                // CSI before delayed status digits can select an option (RULES S1).
                 if (from_cursor_probe) {
                     self.orphan_csi.ended_without_final_from_cursor_probe = true;
                 } else {
@@ -1347,7 +1347,7 @@ pub const Decoder = struct {
         // Keep a trusted user bare `Esc` after an aborted partial CSI (such as
         // `ESC [ 2` + `Esc` on an approval card) trusted so it cancels/denies
         // the surface cleanly; only an untrusted `Esc` enters `orphan_csi`
-        // (`RULES.md` R4.1).
+        // (`RULES.md` S1).
         const first_untrusted = self.pending_untrusted or cpr_fence_active;
         const second_untrusted = self.second_escape_untrusted or cpr_fence_active;
         const no_idle = self.paste_marker_no_idle_timeout or paste_marker_no_idle_timeout;
@@ -1471,7 +1471,7 @@ pub const Decoder = struct {
             // `ESC[200`) survives an interleaved ignored terminal CSI reply
             // (such as a late CPR `\x1b[3;1R` arriving after the probe's late
             // window closed) instead of dropping bracketed-paste framing before
-            // the delayed `00~` / `0~` / `~` suffix arrives (`RULES.md` R3.8, R4.1).
+            // the delayed `00~` / `0~` / `~` suffix arrives (`RULES.md` D9, RULES S1).
             if (byte == 0x1b and lm.held_from >= 1) return false;
             self.late_marker = .{};
             return false;
@@ -1491,10 +1491,10 @@ pub const Decoder = struct {
             // followed by `'['` (and optional `'2'`/`'0'`) and now a non-paste
             // CSI byte (e.g. `[21;1R`): absorb the rest of the orphaned CSI
             // without releasing held digits or trailing `;1R` as trusted keys
-            // (`RULES.md` R4.1). Once the surface has closed (`!keep_open`),
+            // (`RULES.md` S1). Once the surface has closed (`!keep_open`),
             // `LateMarker` gives back non-paste bytes to `ComposerCprDrain` so
             // exact `[row;colR` tails within 400 ms are absorbed while normal
-            // user typing like `[foo` stays intact (`RULES.md` R3.8).
+            // user typing like `[foo` stays intact (`RULES.md` D9).
             self.late_marker = .{};
             self.orphan_csi = .{ .active = true, .paste_next = null };
             debug_trace.logf("input", "orphan csi entered late_marker_origin_untrusted=true", .{});
@@ -1513,7 +1513,7 @@ pub const Decoder = struct {
 
     /// Gives back the next held byte as the key it was. The routing replays
     /// the byte after it, the next held byte or the one that broke the match,
-    /// carrying each byte's own untrusted provenance bit (`RULES.md` R4.1).
+    /// carrying each byte's own untrusted provenance bit (`RULES.md` S1).
     fn giveBackHeld(self: *Decoder, ingress: *input_action.TerminalInputIngress, now_ms: i64) void {
         const lm = &self.late_marker;
         const at = lm.give_back.?;
@@ -2153,7 +2153,7 @@ test "complete terminal replies never insert text or fire shortcuts" {
         try std.testing.expect(!shortcut_fired);
     }
 
-    // Real user input preservation (R3.8): plain text, UTF-8, arrows, Kitty keys,
+    // Real user input preservation (RULES D9): plain text, UTF-8, arrows, Kitty keys,
     // modifyOtherKeys, standalone Alt+], Alt+_, and an arrow key right after an
     // unterminated OSC sequence all still work.
     {
@@ -2272,7 +2272,7 @@ fn fuzzInputEscapeParser(_: void, smith: *std.testing.Smith) !void {
 
     // 1. Arbitrary raw stream: never crashes, never loops on replay, never
     // leaks ESC as raw, settles cleanly after quiet expiry, and preserves
-    // plain input without ESC verbatim (R3.2, R3.8).
+    // plain input without ESC verbatim (RULES H8, RULES D9).
     {
         var decoder = Decoder{};
         var raw_out: [input_escape_parser_buffer_bytes + 32]u8 = undefined;
@@ -2310,7 +2310,7 @@ fn fuzzInputEscapeParser(_: void, smith: *std.testing.Smith) !void {
             try std.testing.expectEqualSlices(u8, expected_raw[0..expected_raw_len], raw_out[0..raw_len]);
         }
 
-        // Invariant: printable bytes fed after a gap longer than the timeout are never dropped (R3.8).
+        // Invariant: printable bytes fed after a gap longer than the timeout are never dropped (RULES D9).
         const probe = "hello/exit 123";
         var probe_out: [probe.len + 8]u8 = undefined;
         var probe_len: usize = 0;
@@ -2362,7 +2362,7 @@ fn fuzzInputEscapeParser(_: void, smith: *std.testing.Smith) !void {
     // 3. Complete well-formed control strings (OSC BEL/ST, DCS, APC, PM, SOS)
     // within buffer capacity never leak bytes or fire shortcuts, while
     // unterminated control strings replay every buffered byte without dropping
-    // user input (R3.8).
+    // user input (RULES D9).
     if (bytes.len > 0) {
         var payload_buf: [input_escape_parser_buffer_bytes]u8 = undefined;
         const payload = sanitizeControlStringPayload(bytes, &payload_buf);

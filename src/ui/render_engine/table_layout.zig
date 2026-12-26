@@ -49,7 +49,7 @@ pub const Column = struct {
 
     /// `cell` starts a new line at each `line_break`. The bytes each step of
     /// its passes over the cell reads, and each line, count as work for
-    /// `checkpoint`, so a pending key stops a huge cell (R2.1).
+    /// `checkpoint`, so a pending key stops a huge cell (RULES H3).
     pub fn addCell(column: *Column, cell: []const u8, is_body: bool, checkpoint: ?*build_checkpoint.BuildCheckpoint) !void {
         const words = try countedCellWords(cell, checkpoint);
         var lines = std.mem.splitScalar(u8, cell, line_break);
@@ -554,7 +554,7 @@ test "leftover cells go to the open prose column, not to a settled token-heavy c
 }
 
 // The pass for a cell's widest line counts each empty line too, so a huge
-// cell of line breaks does not run that pass between two polls (R2.1).
+// cell of line breaks does not run that pass between two polls (RULES H3).
 test "a column counts each line of a cell as it measures the cell's widest line" {
     const Probe = struct {
         polls: usize = 0,

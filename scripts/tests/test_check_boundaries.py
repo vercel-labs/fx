@@ -2724,7 +2724,7 @@ def decoys(count: int, last: str) -> str:
 
 class CappedJoinTests(unittest.TestCase):
     """A ++ that could give more names than zig_facts keeps fails the check
-    (RULES.md R4.2): the names past the cap could hold the
+    (RULES.md S1): the names past the cap could hold the
     one a rule looks for, so a capped result never reads as whole."""
 
     def cyclic_decoys(self, name: str) -> str:

@@ -6,7 +6,7 @@ const text_utils = @import("../../core/shared/text_utils.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
 
 /// How many steps the measuring loops have taken in tests, so a test can pin
-/// how much work a measure does without reading a clock (`RULES.md` R7.3).
+/// how much work a measure does without reading a clock (`RULES.md` V6).
 threadlocal var test_measure_steps: usize = 0;
 
 pub fn measureStepsForTest() usize {

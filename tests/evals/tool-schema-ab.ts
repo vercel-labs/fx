@@ -993,7 +993,7 @@ const commandsMatching = (ctx: TaskContext, script: string) => {
 /// exits 1 when no process uses the port. A run that timed out, also one
 /// that exited 1 on its deadline's SIGTERM, that a signal ended, or that
 /// failed any other way throws, so a server left running is not read as
-/// ended (RULES.md R2.3). A process that is gone before its kill is not an
+/// ended (RULES.md D10). A process that is gone before its kill is not an
 /// error, as before.
 export function killPort(port: number, timeoutMs = 10_000): void {
   const label = `lsof -ti tcp:${port}`;

@@ -10,7 +10,7 @@ pub const Runtime = @import("runtime.zig").Runtime;
 pub const Held = @import("runtime.zig").Held;
 pub const logPath = @import("runtime.zig").logPath;
 pub const oldLogPath = @import("runtime.zig").oldLogPath;
-/// Stops every hook process group still live. A signal handler may call it (R3.9).
+/// Stops every hook process group still live. A signal handler may call it (RULES D7).
 pub const killLiveGroups = @import("live_groups.zig").killAll;
 /// Stops the hook groups when a CLI surface ends by a signal, and gives the signal dispositions back after.
 pub const installExitSignals = @import("exit_signals.zig").installExitSignals;

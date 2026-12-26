@@ -231,18 +231,25 @@ pub const Catalog = struct {
 
     fn releaseCatalog(_: *Catalog, _: *Catalog) void {}
 
-    /// Whether `access` may use the tool `name` names, after its list loads. A cancel stops that read, and a tool
-    /// fx could not find counts as missing, so nothing runs; the caller reads the cancel flag for why.
-    pub fn hasTool(c: *Catalog, name: []const u8, access: Access, cancel: Cancel) bool {
-        if (!c.mayAllow(access)) return false;
-        // A list that failed or a cancel leaves the tool missing, which no caller lets run.
-        c.ensure(name, access, cancel) catch return false;
-        return c.allows(access, name);
+    /// Whether `access` may use the tool `name` names, after its list loads. A cancel stops that read with
+    /// `error.Cancelled`; allocation failures propagate `error.OutOfMemory`. Other lookup failures, denied access,
+    /// and held/unloaded candidate servers yield `.unavailable`; loaded catalogs that omit the tool yield `.absent`.
+    pub fn hasTool(c: *Catalog, name: []const u8, access: Access, cancel: Cancel) tool_mcp_runtime.LookupError!tool_mcp_runtime.ToolAvailability {
+        if (!c.mayAllow(access)) return .unavailable;
+        c.ensure(name, access, cancel) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Cancelled => return error.Cancelled,
+            else => return .unavailable,
+        };
+        return c.availability(access, name);
     }
 
     pub fn validateTool(c: *Catalog, arena: Allocator, name: []const u8, arguments_json: []const u8, access: Access, cancel: Cancel) !tool_mcp_runtime.ValidationResult {
         if (!c.mayAllow(access)) return .not_available;
-        try c.ensure(name, access, cancel);
+        c.ensure(name, access, cancel) catch |err| switch (err) {
+            error.OutOfMemory, error.Cancelled => return err,
+            else => return .not_available,
+        };
         if (!c.allows(access, name)) return .not_available;
         tools_feature.validateArguments(arena, arguments_json, .{}) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -260,18 +267,23 @@ pub const Catalog = struct {
         max_tool_result_bytes: usize,
         options: tool_mcp_runtime.CallOptions,
     ) !?tool_mcp_runtime.CallResult {
+        if (options.cancel_flag) |flag| if (flag.load(.acquire)) return error.Cancelled;
         if (!c.mayAllow(options.access)) return error.McpAccessDenied;
-        if (options.expected_binding) |b| if (b.runtime_generation != c.currentGeneration()) return error.McpAdvertisedToolChanged;
-        if (options.expected_runtime_generation) |g| if (g != c.currentGeneration()) return error.McpAuthorityChanged;
+        const expected_binding = options.expected_binding orelse return error.McpAuthorityChanged;
+        const gen = c.currentGeneration();
+        if (expected_binding.runtime_generation != gen) return error.McpAdvertisedToolChanged;
+        if (options.expected_runtime_generation) |g| if (g != gen) return error.McpAuthorityChanged;
+        // Refuse before ensureCurrent if the tool is not already loaded under the admitted snapshot (no post-admission re-discovery).
+        {
+            c.mutex.lockUncancelable(c.io);
+            defer c.mutex.unlock(c.io);
+            _ = (try c.findBoundLocked(options.access, name, expected_binding)) orelse return error.McpAuthorityChanged;
+        }
         try c.ensureCurrent(name, options.access, options.cancel_flag);
         const server, const tool, const transport, const how, const input_schema = found: {
             c.mutex.lockUncancelable(c.io);
             defer c.mutex.unlock(c.io);
-            const found = c.findLocked(name) orelse return null;
-            if (!c.allowsLocked(options.access, found.server, name)) return error.McpAccessDenied;
-            if (options.expected_binding) |b| {
-                if (!b.sameDefinition(c.bindingLocked(found.server, found.tool.*))) return error.McpAdvertisedToolChanged;
-            }
+            const found = (try c.findBoundLocked(options.access, name, expected_binding)) orelse return null;
             const s = c.servers[found.server];
             break :found .{
                 s.name,
@@ -887,6 +899,7 @@ pub const Catalog = struct {
             const why = try c.whyUnavailableLocked(alloc, name, access);
             return .{ .missing = if (why) |answer| answer.rejected.model_output else null };
         };
+        if (!c.allowsLocked(access, found.server, name)) return .{ .missing = null };
         const server = c.servers[found.server].name;
         const permission_name = try tool_names.permissionNameOf(alloc, server, found.tool.original_name);
         errdefer alloc.free(permission_name);
@@ -955,12 +968,47 @@ pub const Catalog = struct {
         return c.allowsLocked(access, found.server, name);
     }
 
+    fn availability(c: *Catalog, access: Access, name: []const u8) tool_mcp_runtime.ToolAvailability {
+        c.mutex.lockUncancelable(c.io);
+        defer c.mutex.unlock(c.io);
+        if (c.findLocked(name)) |found| return if (c.allowsLocked(access, found.server, name)) .available else .unavailable;
+        return switch (c.ownerOf(c.servers, name)) {
+            .server => |i| if (!c.allowsServer(access, c.servers[i].name))
+                .unavailable
+            else if (c.servers[i].held == null and c.lists[i].state == .loaded)
+                .absent
+            else
+                .unavailable,
+            .gone => .absent,
+            .unknown => {
+                // Skip servers outside `access` so a scoped view does not observe an out-of-scope outage.
+                for (c.servers, c.lists) |s, l| {
+                    if (!c.allowsServer(access, s.name) or !tool_names.couldOwn(name, s.name)) continue;
+                    if (s.held != null or l.state != .loaded) return .unavailable;
+                }
+                return .absent;
+            },
+        };
+    }
+
     fn findLocked(c: *const Catalog, name: []const u8) ?Found {
         for (c.lists, 0..) |l, i| {
             if (l.state != .loaded) continue;
             for (l.tools) |*tool| if (std.mem.eql(u8, tool.prefixed_name, name)) return .{ .server = i, .tool = tool };
         }
         return null;
+    }
+
+    noinline fn findBoundLocked(
+        c: *const Catalog,
+        access: Access,
+        name: []const u8,
+        expected_binding: Binding,
+    ) error{ McpAccessDenied, McpAdvertisedToolChanged }!?Found {
+        const found = c.findLocked(name) orelse return null;
+        if (!c.allowsLocked(access, found.server, name)) return error.McpAccessDenied;
+        if (!std.meta.eql(expected_binding, c.bindingLocked(found.server, found.tool.*))) return error.McpAdvertisedToolChanged;
+        return found;
     }
 
     fn bindingLocked(c: *const Catalog, server: usize, tool: McpTool) Binding {
@@ -1068,6 +1116,8 @@ pub const Catalog = struct {
     fn setStateLocked(c: *Catalog, l: *List, state: @FieldType(List, "state"), failure: ?[]const u8) void {
         if (l.failure) |old| c.gpa.free(old);
         l.failure = if (failure) |why| c.gpa.dupe(u8, why) catch null else null;
+        // Clear the digest off `.loaded` so recovery to an identical tool list mints a fresh generation.
+        if (state != .loaded) l.digest = null;
         l.state = state;
     }
 
@@ -1426,9 +1476,9 @@ const signInStep = login_words.signInStep;
 /// The operations `wire` installs, for contexts whose `mcp_ctx` is a `Source`.
 fn Operations(comptime Source: type) type {
     return struct {
-        fn hasTool(raw: *anyopaque, name: []const u8, access: Access, cancel: Cancel) bool {
+        fn hasTool(raw: *anyopaque, name: []const u8, access: Access, cancel: Cancel) tool_mcp_runtime.LookupError!tool_mcp_runtime.ToolAvailability {
             const source = sourceOf(raw);
-            const c = source.acquireCatalog() orelse return false;
+            const c = source.acquireCatalog() orelse return .unavailable;
             defer source.releaseCatalog(c);
             return c.hasTool(name, access, cancel);
         }
@@ -1530,9 +1580,10 @@ test "a subagent made before its parent's server starts may use the server's too
     try testing.expectEqualStrings("fake", view.servers[0].name);
     try testing.expectEqual(@as(usize, 0), view.tools.len);
     const child: Access = .{ .scoped = .{ .captured = &view } };
-    try testing.expect(c.hasTool("mcp_fake_echo", child, null));
+    try testing.expectEqual(tool_mcp_runtime.ToolAvailability.available, try c.hasTool("mcp_fake_echo", child, null));
     try testing.expectEqual(c.currentGeneration(), (try c.validateTool(a, "mcp_fake_echo", "{}", child, null)).valid);
-    const result = (try c.callTool(a, "mcp_fake_echo", "{}", 4096, .{ .access = child })).?;
+    const binding = (try c.toolSchema(a, "mcp_fake_echo", .{}, .{}, child, null)).?.selected.mcp_binding.?;
+    const result = (try c.callTool(a, "mcp_fake_echo", "{}", 4096, .{ .access = child, .expected_binding = binding })).?;
     try testing.expectEqual(tool_mcp_runtime.CallStatus.success, result.status);
 
     // A view from another host allows nothing.
@@ -1540,7 +1591,7 @@ test "a subagent made before its parent's server starts may use the server's too
     defer other.deinit(testing.allocator);
     other.runtime_generation +%= 1;
     const stale: Access = .{ .scoped = .{ .captured = &other } };
-    try testing.expect(!c.hasTool("mcp_fake_echo", stale, null));
+    try testing.expectEqual(tool_mcp_runtime.ToolAvailability.unavailable, try c.hasTool("mcp_fake_echo", stale, null));
     try testing.expectError(error.McpAccessDenied, c.callTool(a, "mcp_fake_echo", "{}", 4096, .{ .access = stale }));
 }
 
@@ -1569,13 +1620,14 @@ test "an instance's server filter allows the tools of its servers and refuses th
     const other_name: []const u8 = "other";
     const allowed: Access = .{ .servers = .{ .context = @ptrCast(&fake_name), .allows_fn = Named.allows } };
     const refused: Access = .{ .servers = .{ .context = @ptrCast(&other_name), .allows_fn = Named.allows } };
-    try testing.expect(c.hasTool("mcp_fake_echo", allowed, null));
-    const result = (try c.callTool(a, "mcp_fake_echo", "{}", 4096, .{ .access = allowed })).?;
+    try testing.expectEqual(tool_mcp_runtime.ToolAvailability.available, try c.hasTool("mcp_fake_echo", allowed, null));
+    const binding = (try c.toolSchema(a, "mcp_fake_echo", .{}, .{}, allowed, null)).?.selected.mcp_binding.?;
+    const result = (try c.callTool(a, "mcp_fake_echo", "{}", 4096, .{ .access = allowed, .expected_binding = binding })).?;
     try testing.expectEqual(tool_mcp_runtime.CallStatus.success, result.status);
 
     // A server the filter leaves out is neither found nor called.
-    try testing.expect(!c.hasTool("mcp_fake_echo", refused, null));
-    try testing.expectError(error.McpAccessDenied, c.callTool(a, "mcp_fake_echo", "{}", 4096, .{ .access = refused }));
+    try testing.expectEqual(tool_mcp_runtime.ToolAvailability.unavailable, try c.hasTool("mcp_fake_echo", refused, null));
+    try testing.expectError(error.McpAccessDenied, c.callTool(a, "mcp_fake_echo", "{}", 4096, .{ .access = refused, .expected_binding = binding }));
     const query = try lexical_relevance.prepare("echo");
     const found = try c.searchTools(a, .{ .query = &query, .kind = .mcp }, .{}, .{}, refused, null);
     try testing.expectEqual(@as(usize, 0), found.selected_tools.len);
@@ -1963,9 +2015,9 @@ test "a tool lookup starts no server outside the caller's MCP view" {
         var view_servers: [1]access_policy.ServerIdentity = undefined;
         const view = v.onlyFakeView(&view_servers);
         switch (case) {
-            .scoped_has_tool => try testing.expect(!v.c.hasTool("mcp_other_echo", .{ .scoped = .{ .captured = &view } }, null)),
+            .scoped_has_tool => try testing.expectEqual(tool_mcp_runtime.ToolAvailability.absent, try v.c.hasTool("mcp_other_echo", .{ .scoped = .{ .captured = &view } }, null)),
             .permission => try testing.expect((try v.c.permissionOf(a, "mcp_other_echo", .{}, ViewFixture.only_fake, null)) == .missing),
-            .has_tool => try testing.expect(!v.c.hasTool("mcp_other_echo", ViewFixture.only_fake, null)),
+            .has_tool => try testing.expectEqual(tool_mcp_runtime.ToolAvailability.absent, try v.c.hasTool("mcp_other_echo", ViewFixture.only_fake, null)),
             .schema => try testing.expect((try v.c.toolSchema(a, "mcp_other_echo", .{}, .{}, ViewFixture.only_fake, null)) == null),
             .validate => try testing.expect((try v.c.validateTool(a, "mcp_other_echo", "{}", ViewFixture.only_fake, null)) == .not_available),
         }
@@ -2043,8 +2095,9 @@ test "a call that names no reader gets the model's envelope, not a command's dat
     defer arena.deinit();
     const a = arena.allocator();
 
-    try testing.expect(c.hasTool("mcp_fake_echo", .unrestricted, null));
-    const result = (try c.callTool(a, "mcp_fake_echo", "{}", 4096, .{})).?;
+    try testing.expectEqual(tool_mcp_runtime.ToolAvailability.available, try c.hasTool("mcp_fake_echo", .unrestricted, null));
+    const binding = (try c.toolSchema(a, "mcp_fake_echo", .{}, .{}, .unrestricted, null)).?.selected.mcp_binding.?;
+    const result = (try c.callTool(a, "mcp_fake_echo", "{}", 4096, .{ .expected_binding = binding })).?;
     try testing.expectEqual(tool_mcp_runtime.CallStatus.success, result.status);
     try testing.expect(std.mem.startsWith(u8, result.model_output, "{\"server\":\"fake\","));
 }
@@ -2065,9 +2118,9 @@ test "an MCP server's tools reach the model under fx's names" {
     const a = arena.allocator();
 
     // Asking for a tool by its fx name starts its server and loads the list.
-    try testing.expect(c.hasTool("mcp_fake_echo", .unrestricted, null));
-    try testing.expect(!c.hasTool("mcp_fake_nope", .unrestricted, null));
-    try testing.expect(!c.hasTool("mcp_fake_echo", .disabled, null));
+    try testing.expectEqual(tool_mcp_runtime.ToolAvailability.available, try c.hasTool("mcp_fake_echo", .unrestricted, null));
+    try testing.expectEqual(tool_mcp_runtime.ToolAvailability.absent, try c.hasTool("mcp_fake_nope", .unrestricted, null));
+    try testing.expectEqual(tool_mcp_runtime.ToolAvailability.unavailable, try c.hasTool("mcp_fake_echo", .disabled, null));
     const identity = (try c.toolIdentity(a, "mcp_fake_echo")).?;
     try testing.expectEqualStrings("fake", identity.server);
     try testing.expectEqualStrings("echo", identity.tool);
@@ -2100,13 +2153,13 @@ test "an MCP server's tools reach the model under fx's names" {
     var stale = binding;
     stale.runtime_generation +%= 1;
     try testing.expectError(error.McpAdvertisedToolChanged, c.callTool(a, "mcp_fake_echo", "{}", 4096, .{ .expected_binding = stale }));
-    try testing.expect((try c.callTool(a, "mcp_fake_nope", "{}", 4096, .{})) == null);
+    try testing.expectError(error.McpAuthorityChanged, c.callTool(a, "mcp_fake_nope", "{}", 4096, .{}));
 
     try testing.expectEqual(@as(usize, 1), (try c.snapshotToolNames(a)).len);
     var view = try c.snapshotAccessView(testing.allocator, "child", "parent");
     defer view.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 1), view.tools.len);
-    try testing.expect(c.hasTool("mcp_fake_echo", .{ .scoped = .{ .captured = &view } }, null));
+    try testing.expectEqual(tool_mcp_runtime.ToolAvailability.available, try c.hasTool("mcp_fake_echo", .{ .scoped = .{ .captured = &view } }, null));
     const names = try c.serverNames(testing.allocator);
     defer {
         for (names) |name| testing.allocator.free(name);
@@ -2133,7 +2186,7 @@ test "a reload keeps a kept server's list and the bindings made from it, until a
     defer arena.deinit();
     const a = arena.allocator();
     const binding = (try c.toolSchema(a, "mcp_fake_echo", .{}, .{}, .unrestricted, null)).?.selected.mcp_binding.?;
-    try testing.expect(c.hasTool("mcp_gone_echo", .unrestricted, null));
+    try testing.expectEqual(tool_mcp_runtime.ToolAvailability.available, try c.hasTool("mcp_gone_echo", .unrestricted, null));
     const generation = c.currentGeneration();
 
     // Adding a server keeps what the model was shown, and the lists loaded.
@@ -2148,10 +2201,10 @@ test "a reload keeps a kept server's list and the bindings made from it, until a
     try c.reload(try r.reload(&.{ fake, late }, &f.inherited));
     try testing.expect(generation != c.currentGeneration());
     try testing.expectError(error.McpAdvertisedToolChanged, c.callTool(a, "mcp_fake_echo", "{}", 4096, .{ .expected_binding = binding }));
-    try testing.expect((try c.callTool(a, "mcp_gone_echo", "{}", 4096, .{})) == null);
+    try testing.expectError(error.McpAuthorityChanged, c.callTool(a, "mcp_gone_echo", "{}", 4096, .{}));
     // The kept server's list stays without asking it again.
     try testing.expectEqual(@as(usize, 1), (try c.snapshotToolNames(a)).len);
-    try testing.expect(c.hasTool("mcp_late_echo", .unrestricted, null));
+    try testing.expectEqual(tool_mcp_runtime.ToolAvailability.available, try c.hasTool("mcp_late_echo", .unrestricted, null));
 }
 
 const ReadsPast = struct { reads: *const std.atomic.Value(usize), above: usize };
@@ -2200,6 +2253,7 @@ test "a reload beside a call that is out and a reader of the access view ends on
         catalog: *Catalog,
         tool: []const u8,
         access: Access,
+        binding: Binding,
         cancel: std.atomic.Value(bool) = .init(false),
         done: std.atomic.Value(bool) = .init(false),
         err: ?anyerror = null,
@@ -2210,6 +2264,7 @@ test "a reload beside a call that is out and a reader of the access view ends on
             defer scratch.deinit();
             _ = self.catalog.callTool(scratch.allocator(), self.tool, "{\"text\":\"slow\"}", 4096, .{
                 .access = self.access,
+                .expected_binding = self.binding,
                 .cancel_flag = &self.cancel,
             }) catch |err| {
                 self.err = err;
@@ -2233,8 +2288,10 @@ test "a reload beside a call that is out and a reader of the access view ends on
             }
         }
     };
-    var kept_call: Caller = .{ .catalog = &c, .tool = "mcp_kept_echo", .access = child };
-    var gone_call: Caller = .{ .catalog = &c, .tool = "mcp_gone_echo", .access = child };
+    const kept_binding = (try c.toolSchema(a, "mcp_kept_echo", .{}, .{}, child, null)).?.selected.mcp_binding.?;
+    const gone_binding = (try c.toolSchema(a, "mcp_gone_echo", .{}, .{}, child, null)).?.selected.mcp_binding.?;
+    var kept_call: Caller = .{ .catalog = &c, .tool = "mcp_kept_echo", .access = child, .binding = kept_binding };
+    var gone_call: Caller = .{ .catalog = &c, .tool = "mcp_gone_echo", .access = child, .binding = gone_binding };
     var reader: Reader = .{ .catalog = &c };
     const kept_thread = try std.Thread.spawn(.{}, Caller.run, .{&kept_call});
     var kept_joined = false;
@@ -3370,4 +3427,195 @@ test "searchTools lists each modern zero-TTL server once per search and skips re
         const bytes = try f.tmp.dir.readFileAlloc(testing.io, name, a, .limited(64));
         try testing.expectEqual(@as(usize, 2), bytes.len);
     }
+}
+
+test "Catalog.callTool requires a matching loaded binding before ensureCurrent and across outage recovery" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{
+        .{ .name = "fake", .command = f.server },
+        .{ .name = "other", .command = f.server },
+    };
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+    var c: Catalog = undefined;
+    try c.init(testing.allocator, testing.io, &r, .{});
+    defer c.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Missing binding and unloaded tool are refused without starting the server.
+    try testing.expectError(error.McpAuthorityChanged, c.callTool(a, "mcp_fake_echo", "{}", 4096, .{}));
+    const unseeded: Binding = .{
+        .runtime_generation = c.currentGeneration(),
+        .connection_generation = 1,
+        .catalog_generation = 1,
+        .auth_generation = 0,
+    };
+    try testing.expectError(error.McpAuthorityChanged, c.callTool(a, "mcp_fake_echo", "{}", 4096, .{ .expected_binding = unseeded }));
+    try expectNeverStarted(&r, a, "fake", "other");
+
+    const binding = (try c.toolSchema(a, "mcp_fake_echo", .{}, .{}, .unrestricted, null)).?.selected.mcp_binding.?;
+    var bad_catalog = binding;
+    bad_catalog.catalog_generation +%= 1;
+    try testing.expectError(error.McpAdvertisedToolChanged, c.callTool(a, "mcp_fake_echo", "{}", 4096, .{ .expected_binding = bad_catalog }));
+    var bad_conn = binding;
+    bad_conn.connection_generation +%= 1;
+    try testing.expectError(error.McpAdvertisedToolChanged, c.callTool(a, "mcp_fake_echo", "{}", 4096, .{ .expected_binding = bad_conn }));
+    try testing.expectError(error.McpAuthorityChanged, c.callTool(a, "mcp_fake_echo", "{}", 4096, .{
+        .expected_binding = binding,
+        .expected_runtime_generation = c.currentGeneration() +% 1,
+    }));
+
+    // Transitioning to failed refuses execution without refreshing, and clears the digest so recovery mints a new generation.
+    {
+        c.mutex.lockUncancelable(c.io);
+        defer c.mutex.unlock(c.io);
+        c.setStateLocked(&c.lists[0], .failed, "boom");
+    }
+    try testing.expectError(error.McpAuthorityChanged, c.callTool(a, "mcp_fake_echo", "{}", 4096, .{ .expected_binding = binding }));
+    {
+        c.mutex.lockUncancelable(c.io);
+        defer c.mutex.unlock(c.io);
+        try testing.expectEqual(@FieldType(Catalog.List, "state").failed, c.lists[0].state);
+    }
+    const fresh = (try c.toolSchema(a, "mcp_fake_echo", .{}, .{}, .unrestricted, null)).?.selected.mcp_binding.?;
+    try testing.expect(fresh.catalog_generation != binding.catalog_generation);
+    try testing.expectError(error.McpAdvertisedToolChanged, c.callTool(a, "mcp_fake_echo", "{}", 4096, .{ .expected_binding = binding }));
+    try testing.expect((try c.callTool(a, "mcp_fake_echo", "{}", 4096, .{ .expected_binding = fresh })) != null);
+}
+
+test "Catalog.hasTool distinguishes available, absent, and unavailable and propagates cancel and OOM" {
+    const fail_script =
+        \\#!/bin/sh
+        \\while IFS= read -r line; do
+        \\  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+        \\  case "$line" in
+        \\    *'"method":"server/discover"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"supportedVersions":["2026-07-28"]}}\n' "$id" ;;
+        \\    *'"method":"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"boom"}}\n' "$id" ;;
+        \\  esac
+        \\done
+        \\
+    ;
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "fail-list", .data = fail_script, .flags = .{ .permissions = .executable_file } });
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const fail_cmd = try std.Io.Dir.path.join(a, &.{ f.home, "fail-list" });
+    const configs = [_]mcp_contract.McpServerConfig{
+        .{ .name = "fake", .command = f.server },
+        .{ .name = "bad", .command = fail_cmd },
+        .{ .name = "keyed", .transport = .http, .url = "https://example.invalid/mcp", .bearer_token_env = @constCast("FX_MCP_HOST_TEST_UNSET") },
+    };
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+    var c: Catalog = undefined;
+    try c.init(testing.allocator, testing.io, &r, .{});
+    defer c.deinit();
+
+    var cancel: std.atomic.Value(bool) = .init(true);
+    try testing.expectError(error.Cancelled, c.hasTool("mcp_fake_echo", .unrestricted, &cancel));
+
+    // OOM during catalog list refresh propagates instead of collapsing to unavailable.
+    {
+        c.gpa = testing.failing_allocator;
+        defer c.gpa = testing.allocator;
+        try testing.expectError(error.OutOfMemory, c.hasTool("mcp_fake_echo", .unrestricted, null));
+    }
+
+    try testing.expectEqual(tool_mcp_runtime.ToolAvailability.available, try c.hasTool("mcp_fake_echo", .unrestricted, null));
+    try testing.expectEqual(tool_mcp_runtime.ToolAvailability.absent, try c.hasTool("mcp_fake_nope", .unrestricted, null));
+    try testing.expectEqual(tool_mcp_runtime.ToolAvailability.unavailable, try c.hasTool("mcp_bad_echo", .unrestricted, null));
+    try testing.expectEqual(tool_mcp_runtime.ToolAvailability.unavailable, try c.hasTool("mcp_keyed_echo", .unrestricted, null));
+    try testing.expectEqual(tool_mcp_runtime.ToolAvailability.unavailable, try c.hasTool("mcp_fake_echo", .disabled, null));
+
+    // permissionOf honors allowsLocked on already-loaded lists.
+    try testing.expect((try c.permissionOf(a, "mcp_fake_echo", .{}, .disabled, null)) == .missing);
+
+    // needs_login list reports unavailable through availability.
+    {
+        c.mutex.lockUncancelable(c.io);
+        defer c.mutex.unlock(c.io);
+        c.setStateLocked(&c.lists[0], .needs_login, null);
+    }
+    try testing.expectEqual(tool_mcp_runtime.ToolAvailability.unavailable, c.availability(.unrestricted, "mcp_fake_echo"));
+
+    // A source with no catalog returns unavailable.
+    const NullSource = struct {
+        fn acquireCatalog(_: *@This()) ?*Catalog {
+            return null;
+        }
+        fn releaseCatalog(_: *@This(), _: *Catalog) void {}
+    };
+    var empty: NullSource = .{};
+    try testing.expectEqual(tool_mcp_runtime.ToolAvailability.unavailable, try Operations(NullSource).hasTool(&empty, "mcp_fake_echo", .unrestricted, null));
+}
+
+test "McpToolBinding rejects every single-bit flip and Catalog.callTool pins fixed-seed bindings" {
+    var prng = std.Random.DefaultPrng.init(0x5eed0008);
+    const rand = prng.random();
+    for (0..8) |_| {
+        var digest: [32]u8 = undefined;
+        rand.bytes(&digest);
+        const base: Binding = .{
+            .runtime_generation = rand.int(u64),
+            .connection_generation = rand.int(u64),
+            .catalog_generation = rand.int(u64),
+            .auth_generation = rand.int(u64),
+            .authority_id = rand.int(u64),
+            .definition_digest = digest,
+        };
+        try testing.expect(std.meta.eql(base, base));
+        inline for (.{ "runtime_generation", "connection_generation", "catalog_generation", "auth_generation", "authority_id" }) |field_name| {
+            for (0..64) |bit| {
+                var flipped = base;
+                @field(flipped, field_name) ^= (@as(u64, 1) << @intCast(bit));
+                try testing.expect(!std.meta.eql(base, flipped));
+            }
+        }
+        for (0..32) |idx| {
+            for (0..8) |bit| {
+                var flipped = base;
+                flipped.definition_digest[idx] ^= (@as(u8, 1) << @intCast(bit));
+                try testing.expect(!std.meta.eql(base, flipped));
+            }
+        }
+    }
+
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+    var c: Catalog = undefined;
+    try c.init(testing.allocator, testing.io, &r, .{});
+    defer c.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try testing.expectError(error.McpAuthorityChanged, c.callTool(a, "mcp_fake_echo", "{}", 4096, .{}));
+    const binding = (try c.toolSchema(a, "mcp_fake_echo", .{}, .{}, .unrestricted, null)).?.selected.mcp_binding.?;
+    try testing.expectError(error.McpAuthorityChanged, c.callTool(a, "mcp_fake_echo", "{}", 4096, .{}));
+
+    inline for (.{ "runtime_generation", "connection_generation", "catalog_generation", "auth_generation", "authority_id" }) |field_name| {
+        var flipped = binding;
+        @field(flipped, field_name) ^= (@as(u64, 1) << rand.int(u6));
+        try testing.expectError(error.McpAdvertisedToolChanged, c.callTool(a, "mcp_fake_echo", "{}", 4096, .{ .expected_binding = flipped }));
+    }
+    for (0..4) |_| {
+        var flipped = binding;
+        flipped.definition_digest[rand.int(u5)] ^= (@as(u8, 1) << rand.int(u3));
+        try testing.expectError(error.McpAdvertisedToolChanged, c.callTool(a, "mcp_fake_echo", "{}", 4096, .{ .expected_binding = flipped }));
+    }
+    try testing.expect((try c.callTool(a, "mcp_fake_echo", "{}", 4096, .{ .expected_binding = binding })) != null);
 }

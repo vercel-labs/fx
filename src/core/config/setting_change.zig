@@ -11,7 +11,7 @@ const types = @import("../shared/types.zig");
 pub const SettingFeedback = enum { none, announce, silent, saved, named };
 
 /// The model a picker pick chose, with the speed it chose. It waits behind the effort's check: once the effort is
-/// allowed, the model changes with it (R2.1).
+/// allowed, the model changes with it (RULES H3).
 pub const PickedModel = struct {
     model: []const u8,
     fast_mode: bool,

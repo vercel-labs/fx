@@ -285,7 +285,7 @@ pub const Task = struct {
         // One checkpoint for the whole build, from the projection on: a
         // close, a resize, or a newer page stops the build at its next
         // checkpoint, also in the wrap of a retained command block of up to
-        // 1 MiB, so neither Task.deinit nor the next page waits for it (R2.1).
+        // 1 MiB, so neither Task.deinit nor the next page waits for it (RULES H3).
         var checkpoint = build_checkpoint.BuildCheckpoint.init(
             self,
             Task.cancelled,
@@ -556,7 +556,7 @@ pub const Load = struct {
     }
 
     /// Starts a build. A test asks for its stop at once with `stopped`, so the
-    /// build ends at its first checkpoint however fast the machine is (R7.3).
+    /// build ends at its first checkpoint however fast the machine is (RULES V6).
     fn start(self: *Load, source: Source, stopped: bool) !void {
         const task = try std.heap.c_allocator.create(Task);
         task.* = .{ .source = source, .cancel_requested = .init(stopped) };
@@ -566,7 +566,7 @@ pub const Load = struct {
             return;
         }
         // An Io task reuses a worker of the process Io instead of starting a
-        // thread for each page build (R3.9).
+        // thread for each page build (RULES D7).
         task.future = io_mod.getIo().concurrent(Task.run, .{task}) catch |err| {
             task.source.deinit(std.heap.c_allocator);
             std.heap.c_allocator.destroy(task);

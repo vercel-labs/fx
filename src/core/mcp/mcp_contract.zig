@@ -310,7 +310,7 @@ pub fn freeHttpHeaderEnv(alloc: Allocator, headers: []const McpHttpHeaderEnv) vo
 }
 
 /// Frees `vars`. A value can be a credential written in the config, such as
-/// an API key, so each goes back wiped (`RULES.md` R4.8).
+/// an API key, so each goes back wiped (`RULES.md` S3).
 pub fn freeEnvVars(alloc: Allocator, vars: []const McpEnvVar) void {
     if (vars.len == 0) return;
     for (vars) |entry| {
@@ -321,7 +321,7 @@ pub fn freeEnvVars(alloc: Allocator, vars: []const McpEnvVar) void {
 }
 
 /// Frees `headers`. A value can be a credential written in the config, such
-/// as a bearer token, so each goes back wiped (`RULES.md` R4.8).
+/// as a bearer token, so each goes back wiped (`RULES.md` S3).
 pub fn freeHttpHeaders(alloc: Allocator, headers: []const McpHttpHeader) void {
     if (headers.len == 0) return;
     for (headers) |header| {

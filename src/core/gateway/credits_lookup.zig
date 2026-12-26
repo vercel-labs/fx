@@ -128,7 +128,7 @@ pub const Lookup = struct {
     }
 
     /// Asks a running lookup to stop and returns at once, so the input loop
-    /// never waits for it (R2.1). The task goes on `retired` until it ended,
+    /// never waits for it (RULES H3). The task goes on `retired` until it ended,
     /// and nothing reads its result: `take` sees only a newer lookup.
     pub fn cancel(self: *Lookup) void {
         const task = self.task orelse return;

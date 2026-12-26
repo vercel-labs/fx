@@ -62,6 +62,7 @@ pub const agent_stream_provider = stream_provider.Provider{
     // GPT's from before a switch, and fx's own summary here keeps none of them.
     .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
     .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
+    .image_limits_fn = vercel_model_policy.geminiStudioImageLimits,
     .fixed_efforts_fn = fixedEfforts,
     .fallback_models = &google_gemini_models.fallback_models,
 };
@@ -324,6 +325,8 @@ const HttpFailurePlan = struct {
     daily_limit: bool = false,
     needs_account_change: bool = false,
     message: []u8,
+    /// Every class but `.other` names its own cause.
+    image_refusal: stream_provider.ImageRefusal = .other_cause,
     interactive_message: ?[]u8 = null,
     retry_after_seconds: ?u64,
     resend_waits_ms: ?[]const u32 = null,
@@ -360,7 +363,7 @@ pub fn classifyHttpFailure(
     // The classify cuts the body's message at spaces and can quote a model
     // name from it, so the held key is masked over the whole body first: a
     // cut of a key that holds a space would leave a half no mask finds
-    // (RULES.md R4.8). Every step below reads this copy.
+    // (RULES.md S3). Every step below reads this copy.
     var key_slot: [1][]const u8 = undefined;
     const masked_body = try chat_completions_protocol.maskedForCut(alloc, raw_body, chat_completions_protocol.secretList(&key_slot, credential_secret));
     defer secret.zeroAndFree(alloc, masked_body);
@@ -418,16 +421,27 @@ pub fn classifyHttpFailure(
             .retry_after_seconds = parsed_retry_after,
             .resend_waits_ms = resendWaitsForServerError(route, status),
         },
+        .context_overflow => .{
+            .kind = .invalid_request,
+            .message = try alloc.dupe(u8, gemini_interactions_protocol.context_overflow_message),
+            .retry_after_seconds = parsed_retry_after,
+        },
+        .request_too_large => .{
+            .kind = .request_too_large,
+            .message = try alloc.dupe(u8, "Gemini request is too large."),
+            .retry_after_seconds = parsed_retry_after,
+        },
         .other => |other| blk: {
             const kind = stream_provider.FailureKind.fromHttpStatus(status);
             const message = if (kind == .invalid_request and
                 stream_provider.isContextOverflow(.{ .kind = .invalid_request, .detail = @constCast(body) }))
-                try alloc.dupe(u8, "Gemini request exceeds the context window.")
+                try alloc.dupe(u8, gemini_interactions_protocol.context_overflow_message)
             else
                 try alloc.print("Gemini request failed (HTTP {d}).", .{other.status});
             break :blk .{
                 .kind = kind,
                 .message = message,
+                .image_refusal = other.image,
                 .retry_after_seconds = parsed_retry_after,
             };
         },
@@ -546,7 +560,7 @@ fn extractRedactedRefusalDetail(
     const masked_body = try chat_completions_protocol.maskedForCut(alloc, body, secrets);
     defer secret.zeroAndFree(alloc, masked_body);
     // The bound keeps no start of a key fx does not hold, which only a mask
-    // of the shown text can find, and only whole (R4.8). The cut below adds
+    // of the shown text can find, and only whole (RULES S3). The cut below adds
     // a `...` marker, by which that mask finds a key the cut splits.
     const bounded = masked_body[0..text_utils.secretSafePrefixLen(masked_body, max_refusal_parse_bytes)];
     // The parse decodes escapes, so it and the message it copies out can
@@ -831,6 +845,7 @@ pub fn streamPrepared(
                 .interactive_detail = interactive_detail,
                 .retry_after_seconds = plan.retry_after_seconds,
                 .resend_waits_ms = plan.resend_waits_ms,
+                .image_refusal = plan.image_refusal,
                 .ownership = .owned,
             },
         };
@@ -1678,6 +1693,12 @@ test "Google Gemini classifyHttpFailure covers every gemini_errors Classificatio
             .body = "{\"error\":{\"message\":\"Invalid argument.\"}}",
             .kind = .invalid_request,
             .needle = "HTTP 400",
+        },
+        .{
+            .status = .bad_request,
+            .body = "{\"error\":{\"code\":\"invalid_request\",\"message\":\"The input token count (1200000) exceeds the maximum number of tokens allowed (1048576).\"}}",
+            .kind = .invalid_request,
+            .needle = "exceeds the context window",
         },
         .{
             .status = .bad_request,

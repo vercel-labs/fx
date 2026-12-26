@@ -1,8 +1,8 @@
 //! The words fx shows when a provider switch stops because the target's model
 //! list did not load: what failed, the HTTP status when there is one, and
 //! what to do next. The TUI, `fx login`, `fx provider` and ACP share them, so
-//! each surface gives the same reason for the same failure (RULES.md R1.4,
-//! R2.3).
+//! each surface gives the same reason for the same failure (RULES.md A1,
+//! RULES D10).
 
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");

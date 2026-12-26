@@ -1570,7 +1570,7 @@ class CiTests(CiCase):
 
     def test_planted_unlabeled_pull_request_with_a_hostile_name_shows_it_escaped(self) -> None:
         # The lane check reads git's paths with surrogateescape, and a path
-        # is outside text (RULES.md R3.1, R4.6).
+        # is outside text (RULES.md S6, RULES S8).
         self.repo.stage(f"src/host/{HOSTILE_NAME}.zig", "const x = 1;\n")
         self.head = self.repo.commit_index()
         self.assertEqual(1, self.ci([], "no lines"))

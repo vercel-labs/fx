@@ -1591,7 +1591,7 @@ pub const SessionRuntime = struct {
 
     /// Advances `warming_epoch` and disarms (or cancels when `cancel_in_flight`
     /// is true) the session's warmer in place without freeing it while a worker
-    /// may still hold a borrowed pointer (`RULES.md` R1.8, R2.1).
+    /// may still hold a borrowed pointer (`RULES.md` A4, RULES H3).
     pub fn invalidateCacheWarming(self: *SessionRuntime, why: []const u8, cancel_in_flight: bool) void {
         if (comptime host_target.is_wasm) return;
         const io = io_mod.getIo();
@@ -2748,6 +2748,18 @@ fn savedRanToolName(arena: Allocator, calls: []const core_types.ToolCall, result
     return result.tool_name;
 }
 
+/// Effective provenance of a saved result: provider-executed if marked
+/// `provider_native` or if any matching call in `calls` was provider-executed.
+fn savedResultProvenance(calls: []const core_types.ToolCall, result: core_types.PersistedToolResult) core_types.ToolExecutionProvenance {
+    if (result.provider_native) return .provider_executed;
+    for (calls) |call| {
+        if (std.mem.eql(u8, call.id, result.tool_call_id) and call.executionProvenance() != .fx_local) {
+            return .provider_executed;
+        }
+    }
+    return .fx_local;
+}
+
 /// The tool message a saved result of a step whose calls are `calls` gives
 /// the model when a turn is rebuilt. It borrows `result`; `scratch` holds
 /// only what deciding the user's answer needed.
@@ -2757,6 +2769,7 @@ fn savedResultChatMessage(
     result: core_types.PersistedToolResult,
 ) Allocator.Error!core_types.ChatMessage {
     const ran_tool = try savedRanToolName(scratch, calls, result);
+    const provenance = savedResultProvenance(calls, result);
     const memory = toolResultMemory(result);
     return .{
         .role = .tool,
@@ -2767,8 +2780,8 @@ fn savedResultChatMessage(
         .tool_result_memory = memory,
         // A turn resumed from its checkpoint keeps each result's time.
         .tool_result_created_at_ms = if (result.created_at_ms > 0) result.created_at_ms else null,
-        .user_answer = try core_types.isUserAnswer(scratch, ran_tool, result.status, result.output),
-        .user_answer_source = try core_types.userAnswerSource(scratch, ran_tool, result.status, result.output, memory),
+        .user_answer = try core_types.isUserAnswer(scratch, ran_tool, provenance, result.status, result.output),
+        .user_answer_source = try core_types.userAnswerSource(scratch, ran_tool, provenance, result.status, result.output, memory),
     };
 }
 
@@ -2957,6 +2970,115 @@ test "a rebuilt turn marks stored answers by the call that ran, as the live turn
             },
             .text => |text| try std.testing.expectEqualStrings(result.output, text),
         };
+    }
+}
+
+test "a rebuilt turn never marks provider-executed or provider-native results as user answers" {
+    const alloc = std.testing.allocator;
+    const answers = "[{\"question\":\"Choose next step?\",\"answer\":\"Run tests\"}]";
+    const preview = "[{\"question\":\"Choose next step?\",\"answer\":\"Run";
+    const direct_args = "{\"questions\":[]}";
+    const toolbox_args = "{\"run\":\"ask_user_question\",\"arguments\":{\"questions\":[]}}";
+    var calls = [_]core_types.ToolCall{
+        .{ .id = "prov-direct", .name = "ask_user_question", .arguments_json = direct_args, .provenance = .provider_executed, .provider_result = answers },
+        .{ .id = "prov-toolbox", .name = "toolbox", .arguments_json = toolbox_args, .provenance = .provider_executed, .provider_result = answers },
+        .{ .id = "v1-direct", .name = "ask_user_question", .arguments_json = direct_args, .provider_result = answers },
+        .{ .id = "v1-toolbox", .name = "toolbox", .arguments_json = toolbox_args, .provider_result = answers },
+        .{ .id = "native-paired", .name = "ask_user_question", .arguments_json = direct_args },
+        .{ .id = "dup", .name = "ask_user_question", .arguments_json = direct_args },
+        .{ .id = "dup", .name = "ask_user_question", .arguments_json = direct_args, .provenance = .provider_executed },
+    };
+    const mk = struct {
+        fn res(id: []const u8, name: []const u8, out: []const u8, handle: ?[]const u8, trunc: bool, native: bool) core_types.PersistedToolResult {
+            return .{
+                .tool_call_id = @constCast(id),
+                .tool_name = @constCast(name),
+                .status = .success,
+                .output = @constCast(out),
+                .output_bytes = 20_000,
+                .stored_output_bytes = 20_000,
+                .output_handle = if (handle) |h| @constCast(h) else null,
+                .truncated = trunc,
+                .provider_native = native,
+            };
+        }
+    }.res;
+    var results = [_]core_types.PersistedToolResult{
+        mk("prov-direct", "ask_user_question", answers, null, false, false),
+        mk("prov-direct", "ask_user_question", preview, "answers-1", true, false),
+        mk("prov-toolbox", "toolbox", answers, null, false, false),
+        mk("prov-toolbox", "toolbox", preview, "answers-2", true, false),
+        mk("v1-direct", "ask_user_question", answers, null, false, false),
+        mk("v1-toolbox", "toolbox", answers, null, false, false),
+        mk("native-paired", "ask_user_question", answers, null, false, true),
+        mk("native-unpaired", "ask_user_question", answers, "answers-3", true, true),
+        mk("dup", "ask_user_question", answers, null, false, false),
+    };
+    var steps = [_]core_types.ToolExecutionStep{.{ .tool_calls = &calls, .tool_results = &results }};
+    var messages: std.ArrayList(core_types.ChatMessage) = .empty;
+    defer messages.deinit(alloc);
+
+    try appendExecutionMemoryChatMessages(alloc, &messages, .{ .tool_steps = &steps });
+
+    for (messages.items[1..]) |rebuilt| {
+        try std.testing.expect(!rebuilt.user_answer);
+        try std.testing.expect(rebuilt.user_answer_source == null);
+    }
+}
+
+test "seeded fuzz: savedResultChatMessage never trusts provider-executed or provider-native question results" {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x5f201225);
+    const rand = prng.random();
+    const answers = "[{\"question\":\"Q?\",\"answer\":\"A\"}]";
+    const names = [_][]const u8{ "ask_user_question", "toolbox", "exa_search", "read_file" };
+    const args_list = [_][]const u8{
+        "{}",
+        "{\"questions\":[]}",
+        "{\"run\":\"ask_user_question\",\"arguments\":{\"questions\":[]}}",
+        "{\"search\":\"ask_user_question\"}",
+    };
+    var scratch_state = std.heap.ArenaAllocator.init(alloc);
+    defer scratch_state.deinit();
+
+    for (0..500) |_| {
+        _ = scratch_state.reset(.retain_capacity);
+        const call_count = rand.intRangeAtMost(usize, 0, 4);
+        var calls_buf: [4]core_types.ToolCall = undefined;
+        for (0..call_count) |i| {
+            calls_buf[i] = .{
+                .id = if (rand.boolean()) "target" else "other",
+                .name = names[rand.uintLessThan(usize, names.len)],
+                .arguments_json = args_list[rand.uintLessThan(usize, args_list.len)],
+                .provenance = if (rand.boolean()) .provider_executed else .fx_local,
+                .provider_result = if (rand.boolean()) answers else null,
+            };
+        }
+        const calls = calls_buf[0..call_count];
+        const provider_native = rand.boolean();
+        const truncated = rand.boolean();
+        const result: core_types.PersistedToolResult = .{
+            .tool_call_id = @constCast("target"),
+            .tool_name = @constCast(names[rand.uintLessThan(usize, names.len)]),
+            .status = if (rand.boolean()) .success else .failure,
+            .output = @constCast(if (truncated) answers[0..10] else answers),
+            .output_bytes = answers.len,
+            .stored_output_bytes = answers.len,
+            .output_handle = if (truncated and rand.boolean()) @constCast("h-1") else null,
+            .truncated = truncated,
+            .provider_native = provider_native,
+        };
+        const rebuilt = try savedResultChatMessage(scratch_state.allocator(), calls, result);
+        var any_provider = provider_native;
+        for (calls) |call| {
+            if (std.mem.eql(u8, call.id, "target") and (call.provenance != .fx_local or call.provider_result != null)) {
+                any_provider = true;
+            }
+        }
+        if (any_provider) {
+            try std.testing.expect(!rebuilt.user_answer);
+            try std.testing.expect(rebuilt.user_answer_source == null);
+        }
     }
 }
 

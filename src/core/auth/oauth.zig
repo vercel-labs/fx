@@ -31,6 +31,7 @@ pub fn missingGrantedScope(requested: []const u8, granted: []const u8) ?[]const 
 }
 pub const OAuthError = error{
     InvalidIssuer,
+    InvalidOAuthEndpoint,
     InvalidOAuthResponse,
     AuthorizationPending,
     SlowDown,
@@ -235,11 +236,24 @@ pub fn configuredEndpoint(
     return alloc.dupe(u8, candidate);
 }
 
+/// Validates an OAuth discovery endpoint or device verification URL using the
+/// shared opener rule. Loopback `http://` is allowed only when the issuer is
+/// itself a loopback `http://` URL; cross-host `https://` endpoints stay
+/// allowed because the default issuer (`https://vercel.com`) serves endpoints
+/// on `https://api.vercel.com`.
+fn isAllowedOAuthUrl(url: []const u8, allow_loopback_http: bool) bool {
+    return url_authority.isAllowedOpenUrl(url) and
+        (allow_loopback_http or std.mem.startsWith(u8, url, "https://"));
+}
+
 pub fn discover(
     alloc: Allocator,
     transport: oauth_transport.Provider,
     issuer_url: []const u8,
 ) !Metadata {
+    if (!url_authority.isAllowedOpenUrl(issuer_url) or std.mem.findAny(u8, issuer_url, "?#") != null) {
+        return OAuthError.InvalidIssuer;
+    }
     const url = try alloc.print("{s}/.well-known/openid-configuration", .{issuer_url});
     defer alloc.free(url);
     const bytes = try fetchMetadata(alloc, transport, url);
@@ -270,7 +284,9 @@ pub fn requestDeviceAuthorization(
         .{},
     );
     defer secret.zeroAndFree(alloc, bytes);
-    return parseDeviceAuthorization(alloc, bytes);
+    const allow_loopback = std.mem.startsWith(u8, metadata.issuer, "http://") and
+        url_authority.isAllowedOpenUrl(metadata.issuer);
+    return parseDeviceAuthorizationForIssuer(alloc, bytes, allow_loopback);
 }
 
 pub fn pollDeviceTokenBounded(
@@ -428,6 +444,12 @@ pub fn parseMetadata(alloc: Allocator, bytes: []const u8) !Metadata {
     errdefer if (revocation_endpoint) |value| alloc.free(value);
     const userinfo_endpoint = try dupeOptionalString(alloc, object, "userinfo_endpoint");
     errdefer if (userinfo_endpoint) |value| alloc.free(value);
+    if (!url_authority.isAllowedOpenUrl(issuer_value)) return OAuthError.InvalidOAuthResponse;
+    const allow_loopback = std.mem.startsWith(u8, issuer_value, "http://");
+    if (!isAllowedOAuthUrl(device_authorization_endpoint, allow_loopback)) return OAuthError.InvalidOAuthResponse;
+    if (!isAllowedOAuthUrl(token_endpoint, allow_loopback)) return OAuthError.InvalidOAuthResponse;
+    if (revocation_endpoint) |endpoint| if (!isAllowedOAuthUrl(endpoint, allow_loopback)) return OAuthError.InvalidOAuthEndpoint;
+    if (userinfo_endpoint) |endpoint| if (!isAllowedOAuthUrl(endpoint, allow_loopback)) return OAuthError.InvalidOAuthResponse;
     return .{
         .issuer = issuer_value,
         .device_authorization_endpoint = device_authorization_endpoint,
@@ -438,6 +460,10 @@ pub fn parseMetadata(alloc: Allocator, bytes: []const u8) !Metadata {
 }
 
 pub fn parseDeviceAuthorization(alloc: Allocator, bytes: []const u8) !DeviceAuthorization {
+    return parseDeviceAuthorizationForIssuer(alloc, bytes, false);
+}
+
+fn parseDeviceAuthorizationForIssuer(alloc: Allocator, bytes: []const u8, allow_loopback_http: bool) !DeviceAuthorization {
     var wiping: secret.Wiping = .init(alloc);
     var parsed = try std.json.parseFromSlice(std.json.Value, wiping.allocator(), bytes, .{});
     defer parsed.deinit();
@@ -449,10 +475,13 @@ pub fn parseDeviceAuthorization(alloc: Allocator, bytes: []const u8) !DeviceAuth
     errdefer secret.zeroAndFree(alloc, device_code);
     const user_code = try dupeRequiredString(alloc, object, "user_code");
     errdefer alloc.free(user_code);
+    for (user_code) |byte| if (byte < 0x20 or byte == 0x7f) return OAuthError.InvalidOAuthResponse;
     const verification_uri = try dupeRequiredString(alloc, object, "verification_uri");
     errdefer alloc.free(verification_uri);
+    if (!isAllowedOAuthUrl(verification_uri, allow_loopback_http)) return OAuthError.InvalidOAuthResponse;
     const verification_uri_complete = try dupeOptionalString(alloc, object, "verification_uri_complete");
     errdefer if (verification_uri_complete) |value| alloc.free(value);
+    if (verification_uri_complete) |complete| if (!isAllowedOAuthUrl(complete, allow_loopback_http)) return OAuthError.InvalidOAuthResponse;
     return .{
         .device_code = device_code,
         .user_code = user_code,
@@ -572,7 +601,7 @@ fn fetchJson(
     defer response.deinit(alloc);
 
     // A redirect's body, such as `authorization_pending`, must not keep a
-    // device code poll going (RULES.md R4.8).
+    // device code poll going (RULES.md S3).
     if (response.redirected()) return OAuthError.OAuthRequestFailed;
     if (response.disposition == .accepted) return response.takeBody();
     try mapOAuthHttpError(alloc, response.body);
@@ -592,7 +621,7 @@ fn fetchMetadata(alloc: Allocator, transport: oauth_transport.Provider, url: []c
 
 fn mapOAuthHttpError(alloc: Allocator, body: []const u8) !void {
     // A refused reply can quote the device code or token it refused, so
-    // every block the parse gives back is wiped (R4.8).
+    // every block the parse gives back is wiped (RULES S3).
     var wiping: secret.Wiping = .init(alloc);
     var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), body, .{}) catch return OAuthError.OAuthRequestFailed;
     defer parsed.deinit();
@@ -1547,7 +1576,7 @@ const UserInfoProbe = struct {
 
 test "an access token's account comes from the issuer's userinfo, without a refresh" {
     const alloc = std.testing.allocator;
-    var metadata = try parseMetadata(alloc, "{\"issuer\":\"https://vercel.com\",\"device_authorization_endpoint\":\"d\",\"token_endpoint\":\"t\",\"userinfo_endpoint\":\"https://vercel.com/userinfo\"}");
+    var metadata = try parseMetadata(alloc, "{\"issuer\":\"https://vercel.com\",\"device_authorization_endpoint\":\"https://vercel.com/device\",\"token_endpoint\":\"https://vercel.com/token\",\"userinfo_endpoint\":\"https://vercel.com/userinfo\"}");
     defer metadata.deinit(alloc);
     try std.testing.expectEqualStrings("https://vercel.com/userinfo", metadata.userinfo_endpoint.?);
 
@@ -1574,7 +1603,7 @@ test "an access token's account comes from the issuer's userinfo, without a refr
         try std.testing.expectError(error.UserInfoUnavailable, accountOfAccessToken(alloc, probe.provider(), metadata, "access"));
     }
 
-    var without = try parseMetadata(alloc, "{\"issuer\":\"https://vercel.com\",\"device_authorization_endpoint\":\"d\",\"token_endpoint\":\"t\"}");
+    var without = try parseMetadata(alloc, "{\"issuer\":\"https://vercel.com\",\"device_authorization_endpoint\":\"https://vercel.com/device\",\"token_endpoint\":\"https://vercel.com/token\"}");
     defer without.deinit(alloc);
     try std.testing.expect((try accountOfAccessToken(alloc, probe.provider(), without, "access")) == null);
 }
@@ -1620,4 +1649,135 @@ test "OAuth token parsers reject CR/LF, control bytes, non-ASCII, and whitespace
     defer ok.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("ya29.a-b_c~d+e/f=g:h", ok.access_token);
     try std.testing.expectEqualStrings("openid offline_access", ok.scope);
+}
+
+test "OAuth discovery and device authorization validate URLs and user codes" {
+    const alloc = std.testing.allocator;
+    // Cross-host https endpoints match Vercel discovery.
+    var cross_host = try parseMetadata(
+        alloc,
+        "{\"issuer\":\"https://vercel.com\",\"device_authorization_endpoint\":\"https://api.vercel.com/login/oauth/device-authorization\",\"token_endpoint\":\"https://api.vercel.com/login/oauth/token\",\"revocation_endpoint\":\"https://api.vercel.com/login/oauth/revoke\"}",
+    );
+    defer cross_host.deinit(alloc);
+
+    // An https issuer refuses loopback http and non-loopback http endpoints.
+    try std.testing.expectError(OAuthError.InvalidIssuer, discover(alloc, oauth_transport.unavailable_provider, "http://other.test"));
+    try std.testing.expectError(OAuthError.InvalidIssuer, discover(alloc, oauth_transport.unavailable_provider, "https://vercel.test?a=1"));
+    try std.testing.expectError(OAuthError.InvalidIssuer, discover(alloc, oauth_transport.unavailable_provider, "https://vercel.test#frag"));
+    var https_to_loopback: ReplyTransport = .{
+        .reply = "{\"issuer\":\"https://vercel.test\",\"device_authorization_endpoint\":\"https://vercel.test/device\",\"token_endpoint\":\"http://127.0.0.1:43123/token\"}",
+    };
+    try std.testing.expectError(OAuthError.InvalidOAuthResponse, discover(alloc, https_to_loopback.provider(), "https://vercel.test"));
+    try std.testing.expectError(
+        OAuthError.InvalidOAuthEndpoint,
+        parseMetadata(alloc, "{\"issuer\":\"https://vercel.test\",\"device_authorization_endpoint\":\"https://vercel.test/device\",\"token_endpoint\":\"https://vercel.test/token\",\"revocation_endpoint\":\"http://other.test/revoke\"}"),
+    );
+    try std.testing.expectError(
+        OAuthError.InvalidOAuthResponse,
+        parseMetadata(alloc, "{\"issuer\":\"https://vercel.test\",\"device_authorization_endpoint\":\"https://vercel.test/device\",\"token_endpoint\":\"https://vercel.test/token\",\"userinfo_endpoint\":\"http://127.0.0.1:43123/userinfo\"}"),
+    );
+
+    // A loopback issuer allows loopback http metadata and verification URLs.
+    var loopback_issuer: ReplyTransport = .{
+        .reply = "{\"issuer\":\"http://127.0.0.1:43123\",\"device_authorization_endpoint\":\"http://127.0.0.1:43123/device\",\"token_endpoint\":\"http://127.0.0.1:43124/token\"}",
+    };
+    var metadata = try discover(alloc, loopback_issuer.provider(), "http://127.0.0.1:43123");
+    defer metadata.deinit(alloc);
+
+    var loopback_device: ReplyTransport = .{
+        .reply = "{\"device_code\":\"d\",\"user_code\":\"ABCD EFGH\",\"verification_uri\":\"http://127.0.0.1:43123/verify\",\"verification_uri_complete\":\"http://127.0.0.1:43123/verify?code=U\",\"expires_in\":60,\"interval\":1}",
+    };
+    var device = try requestDeviceAuthorization(alloc, loopback_device.provider(), metadata, "client");
+    defer device.deinit(alloc);
+    try std.testing.expectError(OAuthError.InvalidOAuthResponse, requestDeviceAuthorization(alloc, loopback_device.provider(), redirect_test_metadata, "client"));
+
+    // Invalid verification URLs and control bytes in user_code fail and wipe device_code.
+    for ([_][]const u8{
+        "{\"device_code\":\"SECRET_MARK_dev\",\"user_code\":\"U\",\"verification_uri\":\"file:///tmp/probe\",\"expires_in\":60}",
+        "{\"device_code\":\"SECRET_MARK_dev\",\"user_code\":\"U\",\"verification_uri\":\"-xFLAG\",\"expires_in\":60}",
+        "{\"device_code\":\"SECRET_MARK_dev\",\"user_code\":\"U\",\"verification_uri\":\"https://vercel.test/v\",\"verification_uri_complete\":\"javascript:void(0)\",\"expires_in\":60}",
+        "{\"device_code\":\"SECRET_MARK_dev\",\"user_code\":\"U\",\"verification_uri\":\"https://user@vercel.test/v\",\"expires_in\":60}",
+        "{\"device_code\":\"SECRET_MARK_dev\",\"user_code\":\"AB\\u001b[31mCD\",\"verification_uri\":\"https://vercel.test/v\",\"expires_in\":60}",
+        "{\"device_code\":\"SECRET_MARK_dev\",\"user_code\":\"AB\\u007fCD\",\"verification_uri\":\"https://vercel.test/v\",\"expires_in\":60}",
+    }) |bad| {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        try std.testing.expectError(OAuthError.InvalidOAuthResponse, parseDeviceAuthorization(scan.allocator(), bad));
+        try scan.expectWiped();
+    }
+}
+
+/// The most bytes of an input that `fuzzSignInUrlValidation` reads. A saved
+/// input past it reads as empty.
+const oauth_signin_url_validation_buffer_bytes = 1024;
+
+fn fuzzSignInUrlValidation(_: void, smith: *std.testing.Smith) anyerror!void {
+    var buffer: [oauth_signin_url_validation_buffer_bytes]u8 = undefined;
+    const input = buffer[0..@intCast(smith.slice(&buffer))];
+    const alloc = std.testing.allocator;
+
+    if (url_authority.isAllowedOpenUrl(input)) {
+        try std.testing.expect(input.len > 0 and input[0] != '-');
+        try std.testing.expect(!url_authority.hasSpaceOrControl(input));
+        const sep = std.mem.find(u8, input, "://") orelse return error.TestUnexpectedResult;
+        const after = input[sep + 3 ..];
+        const authority = after[0 .. std.mem.findAny(u8, after, "/?#") orelse after.len];
+        try std.testing.expect(authority.len > 0);
+        try std.testing.expect(std.mem.findAny(u8, authority, "@\\") == null);
+        const uri = try std.Uri.parse(input);
+        try std.testing.expect(uri.host != null and uri.user == null and uri.password == null);
+        if (uri.port) |port| try std.testing.expect(port != 0);
+        if (std.mem.startsWith(u8, input, "http://")) {
+            try std.testing.expect(
+                std.mem.startsWith(u8, authority, "127.0.0.1:") or
+                    std.mem.startsWith(u8, authority, "[::1]:") or
+                    std.mem.startsWith(u8, authority, "localhost:"),
+            );
+        } else {
+            try std.testing.expect(std.mem.startsWith(u8, input, "https://"));
+        }
+    }
+
+    if (parseMetadata(alloc, input)) |value| {
+        var metadata = value;
+        defer metadata.deinit(alloc);
+        try std.testing.expect(url_authority.isAllowedOpenUrl(metadata.issuer));
+        const allow_loopback = std.mem.startsWith(u8, metadata.issuer, "http://");
+        try std.testing.expect(isAllowedOAuthUrl(metadata.device_authorization_endpoint, allow_loopback));
+        try std.testing.expect(isAllowedOAuthUrl(metadata.token_endpoint, allow_loopback));
+        if (metadata.revocation_endpoint) |endpoint| try std.testing.expect(isAllowedOAuthUrl(endpoint, allow_loopback));
+        if (metadata.userinfo_endpoint) |endpoint| try std.testing.expect(isAllowedOAuthUrl(endpoint, allow_loopback));
+    } else |_| {}
+
+    if (parseDeviceAuthorization(alloc, input)) |value| {
+        var device = value;
+        defer device.deinit(alloc);
+        try std.testing.expect(url_authority.isAllowedOpenUrl(device.verification_uri));
+        try std.testing.expect(std.mem.startsWith(u8, device.verification_uri, "https://"));
+        if (device.verification_uri_complete) |complete| {
+            try std.testing.expect(url_authority.isAllowedOpenUrl(complete));
+            try std.testing.expect(std.mem.startsWith(u8, complete, "https://"));
+        }
+        for (device.user_code) |byte| try std.testing.expect(byte >= 0x20 and byte != 0x7f);
+    } else |_| {}
+}
+
+test "OAuth sign-in URL validation enforces scheme, authority, and control-byte invariants on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzSignInUrlValidation, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "https://vercel.com/oauth/device",
+            "http://127.0.0.1:8080/callback",
+            "http://[::1]:8080/callback",
+            "http://localhost:8080/callback",
+            "http://example.invalid/token",
+            "https://user:pass@example.test/token",
+            "-xflag",
+            "{\"device_code\":\"d\",\"user_code\":\"ABCD-EFGH\",\"verification_uri\":\"https://vercel.com/verify\",\"expires_in\":60}",
+            "{\"issuer\":\"https://vercel.com\",\"device_authorization_endpoint\":\"https://api.vercel.com/device\",\"token_endpoint\":\"https://api.vercel.com/token\"}",
+        }) ++ @import("fuzz_corpus").oauth_signin_url_validation.*),
+    });
+}
+
+test "every saved input of the oauth_signin_url_validation fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").oauth_signin_url_validation, oauth_signin_url_validation_buffer_bytes);
 }

@@ -352,7 +352,7 @@ fn callStartScheduledCommand(ctx: tool_dispatch.DispatchContext, registry: *moni
         else => return .{ .failure = try ctx.allocator.dupe(u8, "monitor scheduled command refused by sandbox policy.") },
     };
 
-    // Record the first check before the process can start (R3.3).
+    // Record the first check before the process can start (RULES D5).
     const mon_id = registry.start(ctx.allocator, startDefinition(ctx, input), .{ .scheduled_command = run_cfg }, io_mod.milliTimestamp()) catch |err| return startFailure(ctx, input, err);
     defer ctx.allocator.free(mon_id);
 

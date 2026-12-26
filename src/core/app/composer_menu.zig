@@ -1,5 +1,5 @@
 //! The one list of the menus that hold the composer, and the one order of
-//! every surface the footer draws in its menu block (R1.8).
+//! every surface the footer draws in its menu block (RULES A4).
 //!
 //! While a menu here is open, the composer is its search box: typing filters
 //! it, the draft waits aside, and its close gives the draft back. Which menu

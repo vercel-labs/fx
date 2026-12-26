@@ -219,7 +219,7 @@ pub const LateRest = struct {
 
     /// Whether no byte came for `paste_stall_ms` up to `now_ms`. A decision's
     /// hold is never quiet, in any block: a quiet gap never tells that its
-    /// paste ended. A cancel key keeps it live (R2.1).
+    /// paste ended. A cancel key keeps it live (RULES H3).
     /// Nor is a drop after its late end marker: it ends with that marker's
     /// delivery, once the decoder ends the sequence the delivery cut
     /// (`sequenceTimeoutMs`), which may be a kept Esc, not a dropped byte.

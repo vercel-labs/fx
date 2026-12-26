@@ -687,7 +687,7 @@ const ComposerCprDrain = struct {
 
     /// Absorbs ONLY a complete orphaned CPR tail starting with `[` (`[row;colR`
     /// or `[?row;colR`) within the <= 400 ms post-cancel window (`RULES.md`
-    /// R3.8, R4.1). Any byte that does not continue that exact grammar (such as
+    /// D9, RULES S1). Any byte that does not continue that exact grammar (such as
     /// a bare digit `3`, a letter, or Enter) ends the drain immediately and
     /// replays any held prefix so real user typing is never swallowed.
     pub fn feed(self: *ComposerCprDrain, byte: u8, now_ms: i64) FeedResult {
@@ -812,23 +812,23 @@ pub const Runtime = struct {
     /// off if the terminal denies clipboard access (`EPERM`) for a paste event.
     paste_events_enabled: bool = true,
     /// Temporary suppression of DEC mode 5522 committed to the terminal while a
-    /// decision or auth surface is visible (R4.1, R1.8).
+    /// decision or auth surface is visible (RULES S1, RULES A4).
     paste_events_suppressed_for_decision: bool = false,
     /// Desired DEC mode 5522 suppression state for the next committed frame.
     decision_paste_events_desired_suppressed: bool = false,
     /// True while the footer shows the orphan control-string recovery hint on a
-    /// decision or auth surface so bytes are never dropped silently (R3.8).
+    /// decision or auth surface so bytes are never dropped silently (RULES D9).
     orphan_discard_hint_shown: bool = false,
     /// True once the currently visible decision/auth surface has committed its
     /// frame-attached DA1 fence (either via `.disable` or `.fence_only`).
     decision_cpr_fence_committed: bool = false,
     /// True after a CPR byte was dropped by the active CPR drain fence on a
     /// decision/auth surface; cleared on arrow key, DA1 fence completion, or
-    /// surface close (`RULES.md` R3.8, R4.1).
+    /// surface close (`RULES.md` D9, RULES S1).
     cpr_fence_hint_active: bool = false,
     /// Sticky dropped-input guard set when a decision surface discards a byte
     /// via orphan CSI, abrupt orphan control string (`BEL`/`CAN`/`SUB`), bare
-    /// C1, or non-fence replay give-back (`RULES.md` R3.8, R4.1). Blocks
+    /// C1, or non-fence replay give-back (`RULES.md` D9, RULES S1). Blocks
     /// affirmative submissions and displays the recovery hint; cleared ONLY on
     /// explicit trusted arrow navigation or decision-surface closure, never on
     /// DA1 response-fence completion or orphan exit.
@@ -841,7 +841,7 @@ pub const Runtime = struct {
     osc11_active_decision_guard: bool = false,
     /// Bounded exact-grammar (`[row;colR`) composer drain armed after an
     /// untrusted `Esc` cancels a decision surface while a probe/fence reply is
-    /// outstanding (`RULES.md` R3.8, R4.1).
+    /// outstanding (`RULES.md` D9, RULES S1).
     composer_cpr_drain: ComposerCprDrain = .{},
     /// Set once the terminal has sent a paste-event listing, which proves it
     /// has mode 5522 on. Ctrl+V on a local Linux session asks the terminal
@@ -865,7 +865,7 @@ pub const Runtime = struct {
     /// (`cursor_probe`, `theme_monitor`) so `decodeTerminalByte` /
     /// `decodeReplayedTerminalByte` mark `context.from_reply_hold = true`
     /// and released bytes can never authorize a decision or auth surface
-    /// (`RULES.md` R1.8, R4.1).
+    /// (`RULES.md` A4, RULES S1).
     reply_hold_replay_active: bool = false,
     terminal_action_decoder: terminal_action_decoder.Decoder = .{},
     /// One-shot flag set when a quiet escape timeout flushes a user action
@@ -881,7 +881,7 @@ pub const Runtime = struct {
 
     /// True when DEC mode 5522 should currently be active on the terminal:
     /// enabled for the session and not suppressed for a visible decision/auth
-    /// surface (R1.8).
+    /// surface (RULES A4).
     pub fn pasteEventsActiveOnTerminal(self: *const Runtime) bool {
         return self.paste_events_enabled and !self.decision_paste_events_desired_suppressed;
     }
@@ -902,7 +902,7 @@ pub const Runtime = struct {
 
     /// Computes the frame-attached DEC mode 5522 / DA1 decision-fence
     /// transition needed to reconcile the terminal's committed state with the
-    /// desired decision/auth suppression state (R1.8, R4.1).
+    /// desired decision/auth suppression state (RULES A4, RULES S1).
     pub fn pendingPasteEventsTransition(
         self: *const Runtime,
         tmux: ?[]const u8,
@@ -919,7 +919,7 @@ pub const Runtime = struct {
         }
         // Under tmux or when DEC mode 5522 is not enabled, attach a lightweight
         // standalone DA1 (`CSI c`) CPR drain fence to the decision surface's
-        // first frame whenever a cursor probe was issued (`RULES.md` R4.1).
+        // first frame whenever a cursor probe was issued (`RULES.md` S1).
         if (self.decision_paste_events_desired_suppressed and
             !self.decision_cpr_fence_committed and
             self.cursorProbePendingSinceFence())
@@ -1181,7 +1181,7 @@ pub const Runtime = struct {
     }
 
     /// One-line recovery hints shown on a decision or auth surface so input is
-    /// never dropped silently (`RULES.md` R1.8, R3.8). Distinguishes active
+    /// never dropped silently (`RULES.md` A4, RULES D9). Distinguishes active
     /// orphan terminal-sequence discard from the sticky dropped-input guard so
     /// the footer does not blame "terminal data" when a user key was ignored
     /// while terminal input was settling.
@@ -1205,7 +1205,7 @@ pub const Runtime = struct {
     }
 
     /// Sticky affirmative-submission gate for decision surfaces (`RULES.md`
-    /// R4.1). Intentionally excludes the DA1-clearable `cpr_fence_hint_active`:
+    /// S1). Intentionally excludes the DA1-clearable `cpr_fence_hint_active`:
     /// any dropped byte on a decision surface (CPR fence, orphan CSI, abrupt
     /// orphan control string, bare C1, or replay give-back) latches
     /// `decision_dropped_input_guard`, which clears ONLY on explicit trusted
