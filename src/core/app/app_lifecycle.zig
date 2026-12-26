@@ -55,16 +55,12 @@ const abnormal_exit_restore = abnormal_exit_restore_head ++ "\x1b[<u\x1b[?1049l"
 const progress_abnormal_exit_restore = abnormal_exit_restore_head ++ "\x1b[<u\x1b[?1049l" ++ abnormal_exit_restore_tail ++ terminal_progress.clear_sequence ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m\n";
 const tmux_abnormal_exit_restore = abnormal_exit_restore_head ++ "\x1b[?1049l" ++ abnormal_exit_restore_tail ++ "\x1b[>4;0m\n";
 const normal_exit_mode_restore = ui_terminal.theme_notification_disable_sequence ++ "\x1b[?2026l\x1b[?1000l\x1b[?1002l\x1b[?1004l\x1b[?1006l\x1b[?1l\x1b>\x1b[4l\x1b[?6l\x1b[?2004l" ++ ui_terminal.foreground_reset_sequence ++ ui_terminal.background_reset_sequence;
-const normal_exit_restore_prefix = normal_exit_mode_restore ++ program_status.clear_sequence;
-const normal_exit_restore = normal_exit_restore_prefix ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m";
-const progress_normal_exit_restore = normal_exit_restore_prefix ++ terminal_progress.clear_sequence ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m";
-const tmux_normal_exit_restore = normal_exit_restore_prefix ++ "\x1b[>4;0m";
-/// The normal exit's restore, but the root status record stays for the next
-/// fx that an update restart starts (`ExitRecords.keep_root`).
-const restart_exit_restore_prefix = normal_exit_mode_restore ++ program_status.subagent_records_clear_sequence;
-const restart_exit_restore = restart_exit_restore_prefix ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m";
-const progress_restart_exit_restore = restart_exit_restore_prefix ++ terminal_progress.clear_sequence ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m";
-const tmux_restart_exit_restore = restart_exit_restore_prefix ++ "\x1b[>4;0m";
+const normal_exit_restore_suffix = "\x1b[?5522l\x1b[<u\x1b[>4;0m";
+const tmux_exit_restore_suffix = "\x1b[>4;0m";
+const normal_exit_restore_max_len = normal_exit_mode_restore.len +
+    @max(program_status.clear_sequence.len, program_status.subagent_records_clear_sequence.len) +
+    terminal_progress.clear_sequence.len +
+    @max(normal_exit_restore_suffix.len, tmux_exit_restore_suffix.len);
 const alternate_mouse_tracking_enter = "\x1b[?1000h\x1b[?1006h";
 
 /// Original handlers, written at bootstrap and restored at shutdown. Null
@@ -1120,10 +1116,11 @@ fn shutdownInteractiveShellWithOptions(
             }
         } else |_| {}
     }
+    var restore_buf: [normal_exit_restore_max_len]u8 = undefined;
     restoreTerminalModesOnLeave(
         shell,
         metrics,
-        exitRestoreSequence(records, io_mod.getenv("TMUX"), terminal_progress.supported()),
+        exitRestoreSequence(&restore_buf, records, io_mod.getenv("TMUX"), terminal_progress.supported()),
     );
     if (records == .keep_root) status_record_kept.store(true, .release);
     terminal_title.clear();
@@ -1607,10 +1604,11 @@ fn suspendTerminalForJobControlWithInput(
         _ = shell.captureResumeCommittedHistory();
         break :blk .keep_committed;
     };
+    var restore_buf: [normal_exit_restore_max_len]u8 = undefined;
     restoreTerminalModesOnLeave(
         shell,
         metrics,
-        normalExitRestoreSequenceWithProgress(io_mod.getenv("TMUX"), terminal_progress.supported()),
+        normalExitRestoreSequenceWithProgress(&restore_buf, io_mod.getenv("TMUX"), terminal_progress.supported()),
     );
     finishLeavingInteractiveModeForSuspend(terminal, shell, metrics, suspend_cleanup, keep_input);
     return suspended;
@@ -1886,26 +1884,43 @@ fn enableInteractiveTerminalModes(shell: *TranscriptRuntime, metrics: *Metrics, 
     );
 }
 
-fn normalExitRestoreSequence(tmux: ?[]const u8) []const u8 {
-    return normalExitRestoreSequenceWithProgress(tmux, false);
+fn normalExitRestoreSequence(buf: *[normal_exit_restore_max_len]u8, tmux: ?[]const u8) []const u8 {
+    return exitRestoreSequence(buf, .clear_all, tmux, false);
 }
 
-fn normalExitRestoreSequenceWithProgress(tmux: ?[]const u8, progress_enabled: bool) []const u8 {
-    if (tmux != null) return tmux_normal_exit_restore;
-    return if (progress_enabled)
-        progress_normal_exit_restore
-    else
-        normal_exit_restore;
+fn normalExitRestoreSequenceWithProgress(
+    buf: *[normal_exit_restore_max_len]u8,
+    tmux: ?[]const u8,
+    progress_enabled: bool,
+) []const u8 {
+    return exitRestoreSequence(buf, .clear_all, tmux, progress_enabled);
 }
 
-fn exitRestoreSequence(records: ExitRecords, tmux: ?[]const u8, progress_enabled: bool) []const u8 {
-    switch (records) {
-        .clear_all => return normalExitRestoreSequenceWithProgress(tmux, progress_enabled),
-        .keep_root => {
-            if (tmux != null) return tmux_restart_exit_restore;
-            return if (progress_enabled) progress_restart_exit_restore else restart_exit_restore;
+/// Assembles a normal or update-restart exit restore sequence from shared
+/// fragments so the binary ships one copy of each fragment instead of six
+/// concatenated literals. For `ExitRecords.keep_root`, the root status record
+/// stays for the next fx that an update restart starts.
+fn exitRestoreSequence(
+    buf: *[normal_exit_restore_max_len]u8,
+    records: ExitRecords,
+    tmux: ?[]const u8,
+    progress_enabled: bool,
+) []const u8 {
+    const parts = [_][]const u8{
+        normal_exit_mode_restore,
+        switch (records) {
+            .clear_all => program_status.clear_sequence,
+            .keep_root => program_status.subagent_records_clear_sequence,
         },
+        if (tmux == null and progress_enabled) terminal_progress.clear_sequence else "",
+        if (tmux != null) tmux_exit_restore_suffix else normal_exit_restore_suffix,
+    };
+    var len: usize = 0;
+    for (parts) |part| {
+        @memcpy(buf[len..][0..part.len], part);
+        len += part.len;
     }
+    return buf[0..len];
 }
 
 /// Full transcript steady state is `active`: the terminal owns the
@@ -2968,19 +2983,21 @@ test "full transcript drift recovery is explicit and scoped to lifecycle" {
 }
 
 test "abnormal exit restoration leaves the alternate screen" {
+    var normal_buf: [normal_exit_restore_max_len]u8 = undefined;
+    const normal_restore = normalExitRestoreSequence(&normal_buf, null);
     try std.testing.expect(std.mem.startsWith(u8, abnormal_exit_restore, "\x1b[?2026l"));
     try std.testing.expect(std.mem.find(u8, abnormal_exit_restore, "\x1b[?2026l").? <
         std.mem.find(u8, abnormal_exit_restore, ui_terminal.alternate_screen_leave_sequence).?);
     try std.testing.expect(std.mem.startsWith(
         u8,
-        normal_exit_restore,
+        normal_restore,
         ui_terminal.theme_notification_disable_sequence ++ "\x1b[?2026l",
     ));
     try std.testing.expect(std.mem.find(u8, abnormal_exit_restore, "\x1b[?1000l") != null);
     try std.testing.expect(std.mem.find(u8, abnormal_exit_restore, "\x1b[?1006l") != null);
     try std.testing.expect(std.mem.find(u8, abnormal_exit_restore, "\x1b[?1049l") != null);
     try std.testing.expect(std.mem.find(u8, abnormal_exit_restore, "\x1b[?2031l") != null);
-    try std.testing.expect(std.mem.find(u8, normal_exit_restore, "\x1b[?2031l") != null);
+    try std.testing.expect(std.mem.find(u8, normal_restore, "\x1b[?2031l") != null);
 }
 
 /// The close signals in the order of `startCloseSignalsForTest`.
@@ -3251,10 +3268,13 @@ test "shutdownInteractiveShellForProcessExit keeps TERM and HUP close handlers u
 }
 
 test "every exit and suspend gives the terminal its own background back" {
+    var normal_buf: [normal_exit_restore_max_len]u8 = undefined;
+    var progress_buf: [normal_exit_restore_max_len]u8 = undefined;
+    var tmux_buf: [normal_exit_restore_max_len]u8 = undefined;
     for ([_][]const u8{
-        normal_exit_restore,
-        progress_normal_exit_restore,
-        tmux_normal_exit_restore,
+        normalExitRestoreSequence(&normal_buf, null),
+        normalExitRestoreSequenceWithProgress(&progress_buf, null, true),
+        normalExitRestoreSequence(&tmux_buf, "tmux"),
         abnormal_exit_restore,
         progress_abnormal_exit_restore,
         tmux_abnormal_exit_restore,
@@ -3397,10 +3417,13 @@ test "a resume into another size records it on the tape, and one fx keeps or ref
 }
 
 test "exit and suspend restoration clear the program status record" {
+    var normal_buf: [normal_exit_restore_max_len]u8 = undefined;
+    var progress_buf: [normal_exit_restore_max_len]u8 = undefined;
+    var tmux_buf: [normal_exit_restore_max_len]u8 = undefined;
     for ([_][]const u8{
-        normal_exit_restore,
-        progress_normal_exit_restore,
-        tmux_normal_exit_restore,
+        normalExitRestoreSequence(&normal_buf, null),
+        normalExitRestoreSequenceWithProgress(&progress_buf, null, true),
+        normalExitRestoreSequence(&tmux_buf, "tmux"),
         abnormal_exit_restore,
         progress_abnormal_exit_restore,
         tmux_abnormal_exit_restore,
@@ -3411,10 +3434,12 @@ test "exit and suspend restoration clear the program status record" {
 
 test "an update restart's exit restore keeps the root status record and restores the rest as a quit does" {
     const alloc = std.testing.allocator;
+    var restart_buf: [normal_exit_restore_max_len]u8 = undefined;
+    var quit_buf: [normal_exit_restore_max_len]u8 = undefined;
     for ([_]?[]const u8{ null, "tmux" }) |tmux| {
         for ([_]bool{ false, true }) |progress_enabled| {
-            const restart = exitRestoreSequence(.keep_root, tmux, progress_enabled);
-            const quit = exitRestoreSequence(.clear_all, tmux, progress_enabled);
+            const restart = exitRestoreSequence(&restart_buf, .keep_root, tmux, progress_enabled);
+            const quit = exitRestoreSequence(&quit_buf, .clear_all, tmux, progress_enabled);
             try std.testing.expect(std.mem.find(u8, restart, program_status.clear_sequence) == null);
             const expected = try std.mem.replaceOwned(u8, alloc, quit, program_status.clear_sequence, program_status.subagent_records_clear_sequence);
             defer alloc.free(expected);
@@ -3457,9 +3482,10 @@ test "an update restart's exit gives the terminal back with the root status reco
 }
 
 test "exit restoration clears OSC 9;4 only when progress reporting is enabled outside tmux and abnormal exits clear OSC 0 title" {
-    try std.testing.expect(std.mem.find(u8, normalExitRestoreSequenceWithProgress(null, true), terminal_progress.clear_sequence) != null);
-    try std.testing.expect(std.mem.find(u8, normalExitRestoreSequenceWithProgress(null, false), terminal_progress.clear_sequence) == null);
-    try std.testing.expect(std.mem.find(u8, normalExitRestoreSequenceWithProgress("tmux", true), terminal_progress.clear_sequence) == null);
+    var buf: [normal_exit_restore_max_len]u8 = undefined;
+    try std.testing.expect(std.mem.find(u8, normalExitRestoreSequenceWithProgress(&buf, null, true), terminal_progress.clear_sequence) != null);
+    try std.testing.expect(std.mem.find(u8, normalExitRestoreSequenceWithProgress(&buf, null, false), terminal_progress.clear_sequence) == null);
+    try std.testing.expect(std.mem.find(u8, normalExitRestoreSequenceWithProgress(&buf, "tmux", true), terminal_progress.clear_sequence) == null);
 
     try std.testing.expect(std.mem.find(u8, progress_abnormal_exit_restore, terminal_progress.clear_sequence) != null);
     try std.testing.expect(std.mem.find(u8, abnormal_exit_restore, terminal_progress.clear_sequence) == null);
@@ -3475,12 +3501,14 @@ test "exit restoration clears OSC 9;4 only when progress reporting is enabled ou
 }
 
 test "terminal keyboard stack restore stays paired with enable policy" {
-    try std.testing.expect(std.mem.find(u8, normalExitRestoreSequence(null), "\x1b[<u") != null);
+    var buf: [normal_exit_restore_max_len]u8 = undefined;
+    const normal_restore = normalExitRestoreSequence(&buf, null);
+    try std.testing.expect(std.mem.find(u8, normal_restore, "\x1b[<u") != null);
     try std.testing.expect(std.mem.find(u8, abnormal_exit_restore, "\x1b[<u") != null);
-    try std.testing.expect(std.mem.find(u8, normalExitRestoreSequence(null), "\x1b[?5522l") != null);
+    try std.testing.expect(std.mem.find(u8, normal_restore, "\x1b[?5522l") != null);
     try std.testing.expect(std.mem.find(u8, abnormal_exit_restore, "\x1b[?5522l") != null);
 
-    const tmux_restore = normalExitRestoreSequence("");
+    const tmux_restore = normalExitRestoreSequence(&buf, "");
     try std.testing.expect(std.mem.find(u8, tmux_restore, "\x1b[<u") == null);
     try std.testing.expect(std.mem.find(u8, tmux_abnormal_exit_restore, "\x1b[<u") == null);
     try std.testing.expect(std.mem.find(u8, tmux_restore, "\x1b[?5522l") == null);
@@ -3490,13 +3518,36 @@ test "terminal keyboard stack restore stays paired with enable policy" {
 }
 
 test "every exit returns the default text color a theme set" {
+    var normal_buf: [normal_exit_restore_max_len]u8 = undefined;
+    var tmux_buf: [normal_exit_restore_max_len]u8 = undefined;
     for ([_][]const u8{
-        normalExitRestoreSequence(null),
-        normalExitRestoreSequence(""),
+        normalExitRestoreSequence(&normal_buf, null),
+        normalExitRestoreSequence(&tmux_buf, ""),
         abnormal_exit_restore,
         tmux_abnormal_exit_restore,
     }) |restore| {
         try std.testing.expect(std.mem.find(u8, restore, ui_terminal.foreground_reset_sequence) != null);
+    }
+}
+
+test "normal and restart exit restore sequences match their concatenated fragments" {
+    const clear_prefix = normal_exit_mode_restore ++ program_status.clear_sequence;
+    const keep_prefix = normal_exit_mode_restore ++ program_status.subagent_records_clear_sequence;
+    const full_suffix = "\x1b[?5522l\x1b[<u\x1b[>4;0m";
+    const tmux_suffix = "\x1b[>4;0m";
+    const cases = [_]struct { records: ExitRecords, tmux: ?[]const u8, progress: bool, expected: []const u8 }{
+        .{ .records = .clear_all, .tmux = null, .progress = false, .expected = clear_prefix ++ full_suffix },
+        .{ .records = .clear_all, .tmux = null, .progress = true, .expected = clear_prefix ++ terminal_progress.clear_sequence ++ full_suffix },
+        .{ .records = .clear_all, .tmux = "tmux", .progress = false, .expected = clear_prefix ++ tmux_suffix },
+        .{ .records = .clear_all, .tmux = "tmux", .progress = true, .expected = clear_prefix ++ tmux_suffix },
+        .{ .records = .keep_root, .tmux = null, .progress = false, .expected = keep_prefix ++ full_suffix },
+        .{ .records = .keep_root, .tmux = null, .progress = true, .expected = keep_prefix ++ terminal_progress.clear_sequence ++ full_suffix },
+        .{ .records = .keep_root, .tmux = "tmux", .progress = false, .expected = keep_prefix ++ tmux_suffix },
+        .{ .records = .keep_root, .tmux = "tmux", .progress = true, .expected = keep_prefix ++ tmux_suffix },
+    };
+    var buf: [normal_exit_restore_max_len]u8 = undefined;
+    for (cases) |c| {
+        try std.testing.expectEqualStrings(c.expected, exitRestoreSequence(&buf, c.records, c.tmux, c.progress));
     }
 }
 

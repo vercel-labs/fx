@@ -537,7 +537,10 @@ const App = struct {
 
     pub fn promptPolicy(_: *const Self, agent: *const agents.Agent) prompt_policy.Policy {
         var policy = builtin_context.prompt_policy;
-        if (agent.profile.system_prompt) |system_prompt| policy.system_prompt = system_prompt;
+        if (agent.profile.system_prompt) |system_prompt| {
+            policy.system_prompt = system_prompt;
+            policy.system_prompt_fn = null;
+        }
         return policy;
     }
 
@@ -1039,7 +1042,7 @@ const App = struct {
 
         if (launch.modifiers.profile_name) |name| {
             if (comptime host_profile.tools) {
-                try ProfileAppRuntime.applyLaunchProfile(&app, name, builtin_context.prompt_policy.system_prompt, builtin_tools.advertisement_set);
+                try ProfileAppRuntime.applyLaunchProfile(&app, name, builtin_context.prompt_policy.systemPrompt(), builtin_tools.advertisement_set);
             }
         }
         const launch_profile = &app.main_agent.profile.profile;
@@ -5706,7 +5709,7 @@ const App = struct {
     /// Applies profile `name` to instance `agent`.
     pub fn applyInstanceProfile(self: *App, agent: *agents.Agent, name: []const u8) !void {
         if (comptime host_profile.tools) {
-            try ProfileAppRuntime.applyProfile(self, agent, name, builtin_context.prompt_policy.system_prompt, builtin_tools.advertisement_set);
+            try ProfileAppRuntime.applyProfile(self, agent, name, builtin_context.prompt_policy.systemPrompt(), builtin_tools.advertisement_set);
             try ProfileAppRuntime.reportProfile(self, agent, "instance");
             try ProfileAppRuntime.noticeProfileWarnings(self, agent);
         }
@@ -5716,7 +5719,7 @@ const App = struct {
     /// `--profile` would have: its tools, prompt, and permission mode.
     pub fn applyFirstInstanceProfile(self: *App, name: []const u8) !void {
         if (comptime host_profile.tools) {
-            try ProfileAppRuntime.applyLaunchProfile(self, name, builtin_context.prompt_policy.system_prompt, builtin_tools.advertisement_set);
+            try ProfileAppRuntime.applyLaunchProfile(self, name, builtin_context.prompt_policy.systemPrompt(), builtin_tools.advertisement_set);
             try ProfileAppRuntime.applyLaunchMode(self);
         }
     }

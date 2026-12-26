@@ -8626,7 +8626,7 @@ test "ACP command routes parsed options and launch config through the injected r
                 ) and
                 std.mem.eql(u8, cfg.gateway_models_path, expected.models_path) and
                 cfg.gateway_provider.chat_url.resolve_fn == expected.gateway_provider.chat_url.resolve_fn and
-                std.mem.eql(u8, cfg.prompt_policy.system_prompt, expected.prompt_policy.system_prompt) and
+                std.mem.eql(u8, cfg.prompt_policy.systemPrompt(), expected.prompt_policy.systemPrompt()) and
                 cfg.ignored_list_entries.len == expected.ignored_list_entries.len and
                 cfg.max_list_entries == expected.max_list_entries and
                 cfg.max_read_file_bytes == expected.max_read_file_bytes and

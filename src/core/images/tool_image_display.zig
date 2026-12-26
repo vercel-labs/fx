@@ -20,6 +20,7 @@
 
 const builtin = @import("builtin");
 const std = @import("std");
+const base64_decode = @import("../shared/base64_decode.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const image_data = @import("image_data.zig");
 const io_mod = @import("../shared/io.zig");
@@ -167,7 +168,7 @@ pub const Store = struct {
     fn viewOf(self: *Store, arena: Allocator, image: types.ToolImage) !types.ToolImageView {
         if (image.data.len > image_data.max_encoded_image_bytes) return error.ImageTooLarge;
         if (image.data.len < header_encoded_bytes) return error.NotPng;
-        const decoder = std.base64.standard.Decoder;
+        const decoder = base64_decode.standard;
         var header: [header_bytes]u8 = undefined;
         try decoder.decode(&header, image.data[0..header_encoded_bytes]);
         // The bytes decide, not the type the tool named.

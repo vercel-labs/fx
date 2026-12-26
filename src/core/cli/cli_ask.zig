@@ -389,7 +389,7 @@ fn runAskChild(
         .host = ctx.subagent_host orelse return error.ProviderFailed,
         .tool_context = tool_context,
         .provider_set = ctx.cfg.provider_set,
-        .system_prompt = ctx.cfg.prompt_policy.system_prompt,
+        .system_prompt = ctx.cfg.prompt_policy.systemPrompt(),
         .model_prompt_overlay = ctx.cfg.prompt_policy.modelPromptOverlay(admission.model),
         .skill_catalog = .{ .skills = ctx.loaded_skills.skills, .diagnostics = ctx.loaded_skills.diagnostics },
         .advertised_tool_names = child_projection.advertised_names,
@@ -2093,6 +2093,7 @@ fn runWithParsedOptions(
     if (directories) |list| effective_cfg.additional_directories = list;
     if (options.system_prompt_override) |sp| {
         effective_cfg.prompt_policy.system_prompt = sp;
+        effective_cfg.prompt_policy.system_prompt_fn = null;
     }
 
     // NO_COLOR and TERM=dumb turn color off, like --no-color.
@@ -3021,7 +3022,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     const toolbox_mcp_servers = try toolboxMcpServerNames(toolbox_arena_state.allocator(), &ctx);
     const toolbox_mcp_tools = try toolboxMcpTools(toolbox_arena_state.allocator(), &ctx);
     const turn_config: agent_runtime.Config = .{
-        .system_prompt = cfg.prompt_policy.system_prompt,
+        .system_prompt = cfg.prompt_policy.systemPrompt(),
         .model_prompt_overlay = cfg.prompt_policy.modelPromptOverlay(ctx.model),
         .skill_catalog = .{ .skills = loaded_skills.skills, .diagnostics = loaded_skills.diagnostics },
         .toolbox_mcp_servers = toolbox_mcp_servers,

@@ -133,7 +133,13 @@ fn basicAuthorization(uri: std.Uri, out: *[basic.max_value_len]u8) ?[]const u8 {
     if (user.len > basic.max_user_len or password.len > basic.max_password_len) return null;
     var pair_buf: [basic.max_user_len + 1 + basic.max_password_len]u8 = undefined;
     const pair = fmt_rt.bufPrint(&pair_buf, "{s}:{s}", .{ user, password }) catch return null;
-    return std.mem.print(out, "Basic {b64}", .{pair}) catch null;
+    const prefix = "Basic ";
+    const encoder = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=');
+    const encoded_len = encoder.calcSize(pair.len);
+    if (prefix.len + encoded_len > out.len) return null;
+    @memcpy(out[0..prefix.len], prefix);
+    _ = encoder.encode(out[prefix.len .. prefix.len + encoded_len], pair);
+    return out[0 .. prefix.len + encoded_len];
 }
 
 fn defaultPort(protocol: Protocol) u16 {

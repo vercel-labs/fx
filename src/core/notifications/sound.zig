@@ -1,4 +1,5 @@
 const std = @import("std");
+const cold_blob = @import("../shared/cold_blob.zig");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const notification_contract = @import("notification_contract.zig");
@@ -21,9 +22,11 @@ pub const Kind = notification_contract.Kind;
 
 // Chimes derived from cuelume's MIT-licensed recipes by Daniel Belyi, rendered
 // at 48kHz, encoded as AAC, and muxed into minimal CAF containers without
-// filler chunks. `click` stays the original IMA4 CAF without filler/info chunks.
+// filler chunks. `click` stays the original IMA4 CAF (stored deflated in
+// `cold_blob`) without filler/info chunks.
 fn embeddedChime(cue: Cue) []const u8 {
     return switch (cue) {
+        .click => cold_blob.click_caf.get(),
         inline else => |named_cue| @embedFile(@tagName(named_cue) ++ ".caf"),
     };
 }
@@ -160,9 +163,13 @@ pub const Player = struct {
     }
 
     pub fn play(self: *Player, cue: Cue) void {
-        switch (self.dependencies.platform) {
-            .macos => self.playMacos(cue, true),
-            .linux, .unsupported => self.emitBell(),
+        if (comptime builtin.target.os.tag == .macos or builtin.is_test) {
+            switch (self.dependencies.platform) {
+                .macos => self.playMacos(cue, true),
+                .linux, .unsupported => self.emitBell(),
+            }
+        } else {
+            self.emitBell();
         }
     }
 
@@ -170,8 +177,10 @@ pub const Player = struct {
     // can mark the pane, even when macOS also plays the configured chime.
     pub fn playAttention(self: *Player, cue: Cue) void {
         self.emitBell();
-        if (self.dependencies.platform == .macos) {
-            self.playMacos(cue, false);
+        if (comptime builtin.target.os.tag == .macos or builtin.is_test) {
+            if (self.dependencies.platform == .macos) {
+                self.playMacos(cue, false);
+            }
         }
     }
 
@@ -555,4 +564,8 @@ test "a sound's player holds at the process door once a close saved" {
         }
     };
     try std.testing.expect(try testing_close_hold.heldAfterSave(Play.run, .{}));
+}
+
+test "click chime inflates byte for byte from cold_blob" {
+    try std.testing.expectEqualStrings(@embedFile("click.caf"), embeddedChime(.click));
 }
