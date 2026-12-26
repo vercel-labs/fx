@@ -13650,9 +13650,11 @@ test.skipIf(!tmuxAvailable())(
       const workspace = join(root, "ws");
       const installDir = join(root, "install");
       const argvLogPath = join(root, "upgrade-argv.log");
+      const tracePath = join(root, "trace.log");
       mkdirSync(join(home, ".fx"), { recursive: true });
       mkdirSync(join(workspace, "rel-extra"), { recursive: true });
       mkdirSync(installDir, { recursive: true });
+      writeFileSync(tracePath, "");
       const workspaceRoot = realpathSync(workspace);
       const installedFx = join(installDir, "fx");
       copyFileSync(FX_BIN, installedFx);
@@ -13660,11 +13662,12 @@ test.skipIf(!tmuxAvailable())(
       const gateway = startFakeGateway([]);
       const release = startUpgradeServer(root, argvLogPath);
       let active: TmuxSession | null = null;
+      let passed = false;
       try {
         active = await TmuxSession.create({
           cmd: [installedFx, ...chosen.flatMap((f) => f.cli)].map(shellQuote).join(" "),
           cwd: workspaceRoot,
-          env: manualUpgradeEnv(home, gateway, release),
+          env: { ...manualUpgradeEnv(home, gateway, release), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "core,session,upgrade" },
           width: 110,
           height: 32,
         });
@@ -13687,15 +13690,77 @@ test.skipIf(!tmuxAvailable())(
           i,
           chosen.map((f) => f.canonical(workspaceRoot)),
         ]);
+        passed = true;
       } finally {
         await active?.kill();
         release.stop();
         gateway.stop();
-        rmSync(root, { recursive: true, force: true });
+        if (passed) rmSync(root, { recursive: true, force: true });
+        else console.error(`retained fuzz-${i} trace at ${tracePath}`);
       }
     }
   },
   UPGRADE_TIMEOUT * 4,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "update restart skips relaunch when an open sibling instance uses a stricter permission mode",
+  async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-upd-mixed-mode-")));
+    const home = join(root, "home");
+    const workspace = join(root, "ws");
+    const installDir = join(root, "install");
+    const argvLogPath = join(root, "upgrade-argv.log");
+    const stderrPath = join(root, "stderr.log");
+    const tracePath = join(root, "trace.log");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(installDir, { recursive: true });
+    writeFileSync(stderrPath, "");
+    writeFileSync(tracePath, "");
+    const installedFx = join(installDir, "fx");
+    copyFileSync(FX_BIN, installedFx);
+    chmodSync(installedFx, 0o755);
+    const gateway = startFakeGateway([fakeGatewayFinalText("MAIN_SAVED_OK")]);
+    const release = startUpgradeServer(root, argvLogPath);
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      active = await TmuxSession.create({
+        cmd: [installedFx, "--full-access"].map(shellQuote).join(" "),
+        cwd: workspace,
+        remainOnExit: true,
+        env: { ...manualUpgradeEnv(home, gateway, release), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "core,session,upgrade,host" },
+        stderrPath,
+        width: 110,
+        height: 32,
+      });
+      await active.waitForComposer(TIMEOUT);
+      await active.sendText("Save main turn");
+      await active.waitForReplyAndTurnEnd("MAIN_SAVED_OK", TIMEOUT);
+      // Open a second unsaved instance and switch it to ask mode, then trigger
+      // Ctrl+G from fx 2: liftResumeIntent targets saved main (full-access),
+      // which is looser than fx 2 (ask), so fx quits instead of restarting.
+      await active.sendText("/launch");
+      await active.waitForPane((pane) => pane.includes("fx 2/2"), TIMEOUT);
+      await active.waitForComposer(TIMEOUT);
+      await active.sendText("/permissions ask");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("ask · "), TIMEOUT);
+      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.sendHexBytes(["07"]);
+      await waitForCondition(() => active!.paneStatus().dead, "fx exits instead of relaunching", UPGRADE_TIMEOUT);
+      expect(existsSync(argvLogPath)).toBe(false);
+      expect(readFileSync(stderrPath, "utf8")).toContain("another open instance runs in a stricter permission mode");
+      passed = true;
+    } finally {
+      await active?.kill();
+      release.stop();
+      gateway.stop();
+      if (passed) rmSync(root, { recursive: true, force: true });
+      else console.error(`retained mixed-mode trace at ${tracePath}`);
+    }
+  },
+  UPGRADE_TIMEOUT * 2,
 );
 
 test.skipIf(!tmuxAvailable())(

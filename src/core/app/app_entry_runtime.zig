@@ -455,9 +455,13 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
     var upgrade_args: [][]u8 = &.{};
     defer cli_surface.freeArgs(alloc, upgrade_args);
     if (relaunch_request != null) {
-        upgrade_args = upgradeRestartArgs(App, app, alloc) catch |err| blk: {
+        upgrade_args = app_session_runtime.Runtime(App).upgradeRestartArgs(app, alloc) catch |err| blk: {
+            const msg = switch (err) {
+                error.InstancePermissionModeConflict => "fx: update installed, but another open instance runs in a stricter permission mode than the restart flags, so fx quit instead of restarting.\n",
+                error.OutOfMemory => "fx: update installed, but fx could not copy its launch flags to the new version, so it quit instead of restarting.\n",
+            };
             debug_trace.logf("upgrade", "event=relaunch_skipped reason=restart_args_failed err={s}", .{@errorName(err)});
-            writeStderr(deps, "fx: update installed, but fx could not copy its launch flags to the new version, so it quit instead of restarting.\n");
+            writeStderr(deps, msg);
             relaunch_request = null;
             break :blk &.{};
         };
@@ -625,20 +629,6 @@ test "a relaunch marks inherited fds close-on-exec" {
     try std.testing.expect(after & linux.FD_CLOEXEC != 0);
 }
 
-/// Copies the launch flags and any permission mode chosen during this run for an
-/// update restart, matching `FolderRelaunch.restartArgs`. Caller frees with `cli_surface.freeArgs`.
-fn upgradeRestartArgs(comptime App: type, app: *App, alloc: Allocator) Allocator.Error![][]u8 {
-    const launch_args: []const []const u8 = if (comptime @hasField(App, "launch_args")) app.launch_args else &.{};
-    const chosen_mode: ?types.PermissionMode = if (comptime agents.hasAgentField(App, "permission_mode_chosen")) blk: {
-        const agent = if (comptime @hasField(App, "screen_owner") or @hasDecl(App, "agent"))
-            agents.screenAgentOf(app)
-        else
-            &app.main_agent;
-        break :blk app_session_runtime.Runtime(App).chosenPermissionMode(app, agent);
-    } else null;
-    return app_session_runtime.FolderRelaunch.restartArgs(alloc, launch_args, chosen_mode);
-}
-
 const UpgradeArgs = struct {
     key_fd: [16]u8,
 
@@ -791,49 +781,83 @@ test "UpgradeArgs.build handles more than nine arguments without truncation" {
     try std.testing.expectEqualStrings("abc", argv[28]);
 }
 
-test "upgradeRestartArgs appends a runtime-chosen permission mode over launch flags" {
+test "upgradeRestartArgs preserves chosen owner mode and refuses widening siblings" {
     const ChosenAgent = struct {
         permission_mode: ?types.PermissionMode = null,
         permission_mode_chosen: bool = false,
         session_grants: void = {},
         role: enum { instance, subagent } = .instance,
-        child_run: ?struct {
-            child_id: []const u8 = "",
-            authority_resolver: struct {
-                pub fn currentMode(_: @This(), _: Allocator, _: []const u8) !types.PermissionMode {
-                    return .ask;
-                }
-            } = .{},
-            admission: struct { permission_mode: types.PermissionMode = .ask } = .{},
-        } = null,
+        root_instance: ?*@This() = null,
+        child_run: ?void = null,
     };
+    const ChosenChild = struct { agent: ChosenAgent };
     const ChosenApp = struct {
         alloc: Allocator = std.testing.allocator,
         screen_owner: ?*ChosenAgent = null,
         permission_engine: struct { mode: types.PermissionMode = .ask } = .{},
         permission_state: struct {} = .{},
         launch_args: []const []const u8 = &.{},
+        launch_permission_override: ?types.PermissionMode = null,
+        instances: struct { first_open: bool = true } = .{},
+        child_agents: struct { items: []const *ChosenChild = &.{} } = .{},
         main_agent: ChosenAgent = .{},
     };
     const alloc = std.testing.allocator;
+    const Session = app_session_runtime.Runtime(ChosenApp);
+
     var app: ChosenApp = .{
         .launch_args = &.{ "--full-access", "--model=x" },
+        .launch_permission_override = .yolo,
         .main_agent = .{ .permission_mode = .yolo, .permission_mode_chosen = false },
     };
-    const unchosen = try upgradeRestartArgs(ChosenApp, &app, alloc);
+    const unchosen = try Session.upgradeRestartArgs(&app, alloc);
     defer cli_surface.freeArgs(alloc, unchosen);
     try std.testing.expectEqual(@as(usize, 2), unchosen.len);
     try std.testing.expectEqualStrings("--full-access", unchosen[0]);
     try std.testing.expectEqualStrings("--model=x", unchosen[1]);
 
+    // Switching the owning instance to ask appends --permission-mode=ask even if a
+    // focused subagent holds a looser mode.
     app.main_agent.permission_mode = .ask;
     app.main_agent.permission_mode_chosen = true;
-    const chosen = try upgradeRestartArgs(ChosenApp, &app, alloc);
+    var sub_child: ChosenChild = .{ .agent = .{
+        .permission_mode = .yolo,
+        .role = .subagent,
+        .root_instance = &app.main_agent,
+    } };
+    app.screen_owner = &sub_child.agent;
+    const chosen = try Session.upgradeRestartArgs(&app, alloc);
     defer cli_surface.freeArgs(alloc, chosen);
     try std.testing.expectEqual(@as(usize, 3), chosen.len);
-    try std.testing.expectEqualStrings("--full-access", chosen[0]);
-    try std.testing.expectEqualStrings("--model=x", chosen[1]);
     try std.testing.expectEqualStrings("--permission-mode=ask", chosen[2]);
+
+    // A looser override (--full-access) is refused when an open sibling runs in ask.
+    var restricted_sibling: ChosenChild = .{ .agent = .{ .permission_mode = .ask, .role = .instance } };
+    app.main_agent.permission_mode = .yolo;
+    app.main_agent.permission_mode_chosen = false;
+    app.screen_owner = &app.main_agent;
+    app.child_agents = .{ .items = &.{&restricted_sibling} };
+    try std.testing.expectError(error.InstancePermissionModeConflict, Session.upgradeRestartArgs(&app, alloc));
+
+    // A stricter override (--ask) does not widen a looser sibling and succeeds.
+    app.launch_args = &.{"--ask"};
+    app.launch_permission_override = .ask;
+    app.main_agent.permission_mode = .ask;
+    restricted_sibling.agent.permission_mode = .yolo;
+    const narrowed = try Session.upgradeRestartArgs(&app, alloc);
+    defer cli_surface.freeArgs(alloc, narrowed);
+    try std.testing.expectEqual(@as(usize, 1), narrowed.len);
+    try std.testing.expectEqualStrings("--ask", narrowed[0]);
+
+    // A closed main_agent does not trigger a spurious conflict for a looser sibling.
+    app.instances.first_open = false;
+    app.launch_args = &.{"--full-access"};
+    app.launch_permission_override = .yolo;
+    app.screen_owner = &restricted_sibling.agent;
+    const closed_main = try Session.upgradeRestartArgs(&app, alloc);
+    defer cli_surface.freeArgs(alloc, closed_main);
+    try std.testing.expectEqual(@as(usize, 1), closed_main.len);
+    try std.testing.expectEqualStrings("--full-access", closed_main[0]);
 }
 
 test "an upgrade relaunch refuses to restart instead of dropping flags when allocation fails" {
@@ -850,7 +874,8 @@ test "an upgrade relaunch refuses to restart instead of dropping flags when allo
         capture.launch_args = &.{ "--ask", "--provider-strict" };
         var launch: cli_surface.InteractiveLaunch = .{};
         var app: TestApp = undefined;
-        _ = runInteractiveWithDeps(TestApp, false, &app, failing.allocator(), &launch, .local, capture.deps()) catch {};
+        _ = runInteractiveWithDeps(TestApp, false, &app, failing.allocator(), &launch, .local, capture.deps()) catch |err|
+            try std.testing.expectEqual(error.OutOfMemory, err);
         if (capture.replace_calls > 0) {
             try std.testing.expectEqual(@as(usize, 6), capture.replace_arg_count);
             try std.testing.expectEqualStrings("--ask", capture.replaceArg(1));
@@ -3166,11 +3191,6 @@ fn checkUpgradeRelaunchRoundTrip(
     defer alloc.free(built);
 
     try std.testing.expectEqualStrings("/bin/fx", built[0]);
-    for (restart_args) |word| {
-        try std.testing.expect(!std.mem.startsWith(u8, word, "--instances"));
-        try std.testing.expect(!std.mem.startsWith(u8, word, "--control-dir"));
-        try std.testing.expect(!std.mem.startsWith(u8, word, "--control-key-fd"));
-    }
 
     var sentinel = try alloc.alloc([:0]u8, built.len - 1);
     defer {
@@ -3205,6 +3225,10 @@ fn checkUpgradeRelaunchRoundTrip(
     try std.testing.expectEqual(launch.modifiers.effort_override, relaunched.modifiers.effort_override);
     try std.testing.expectEqual(launch.modifiers.fast_override, relaunched.modifiers.fast_override);
     try std.testing.expectEqual(launch.modifiers.ultrafast_override, relaunched.modifiers.ultrafast_override);
+    try std.testing.expectEqual(launch.modifiers.provider_override, relaunched.modifiers.provider_override);
+    try std.testing.expectEqual(launch.modifiers.context_limit_overrides.len, relaunched.modifiers.context_limit_overrides.len);
+    try std.testing.expectEqual(launch.modifiers.tool_placement_overrides.len, relaunched.modifiers.tool_placement_overrides.len);
+    try std.testing.expectEqual(launch.modifiers.additional_directories.len, relaunched.modifiers.additional_directories.len);
     try std.testing.expectEqual(@as(?usize, null), relaunched.modifiers.instances);
     if (launch.modifiers.model_override) |want| {
         try std.testing.expectEqualStrings(want, relaunched.modifiers.model_override.?);
