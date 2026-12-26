@@ -133,7 +133,7 @@ test "hook configuration OOM is not converted to an ACP parameter error" {
     }
 }
 
-pub fn handleNewLibfxSession(
+pub noinline fn handleNewLibfxSession(
     state: *server.ServerState,
     alloc: Allocator,
     msg: *jsonrpc.Message,
@@ -191,7 +191,7 @@ pub fn handleNewLibfxSession(
     try writeNewSessionResponse(state, alloc, msg, session_id, observer_hooks);
 }
 
-pub fn handleNewWasmSession(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
+pub noinline fn handleNewWasmSession(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
     const observer_hooks = libfx_hooks.parseConfig(alloc, msg.params_raw) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Invalid hooks" }),
@@ -402,7 +402,7 @@ test "ACP ultrafast WASM saves preserve baselines and failed preference writes r
     try std.testing.expect(active.sink.savedSnapshot().?.preferences.effort.eql(.literal("high")));
 }
 
-pub fn handleNewSession(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
+pub noinline fn handleNewSession(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
     const observer_hooks = libfx_hooks.parseConfig(alloc, msg.params_raw) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Invalid hooks" }),
@@ -697,7 +697,7 @@ fn takeCatalogForSetupReply(state: *server.ServerState) !void {
     try server.refreshModelCatalogForOptions(state);
 }
 
-pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
+pub noinline fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
     const observer_hooks = libfx_hooks.parseConfig(alloc, msg.params_raw) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Invalid hooks" }),
@@ -796,7 +796,7 @@ pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: 
     try writeLoadSessionResponse(state, alloc, msg, state.active_session.?.model, observer_hooks, null);
 }
 
-pub fn handleListWasmSessions(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
+pub noinline fn handleListWasmSessions(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
     const entries = session_sink.SessionSink.listSnapshots(alloc, state.cfg.snapshot_door) catch
         return state.writer.writeResponse(alloc, msg.id, "{\"sessions\":[]}");
     defer {
@@ -823,7 +823,7 @@ pub fn handleListWasmSessions(state: *server.ServerState, alloc: Allocator, msg:
     try state.writer.writeResponse(alloc, msg.id, out.writer.buffered());
 }
 
-pub fn handleRemoveWasmSession(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
+pub noinline fn handleRemoveWasmSession(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
     const params = msg.params_raw orelse return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Missing params" });
     const parsed = std.json.parseFromSlice(std.json.Value, alloc, params, .{}) catch
         return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Invalid params" });
@@ -846,11 +846,11 @@ const RestoreKind = enum {
     }
 };
 
-pub fn handleLoadSession(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
+pub noinline fn handleLoadSession(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
     return handleRestoreSession(state, alloc, msg, .load);
 }
 
-pub fn handleResumeSession(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
+pub noinline fn handleResumeSession(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
     return handleRestoreSession(state, alloc, msg, .reconnect);
 }
 
@@ -1724,7 +1724,7 @@ fn handleLoadFailure(
     });
 }
 
-pub fn handleListSessions(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
+pub noinline fn handleListSessions(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
     var params_arena = std.heap.ArenaAllocator.init(alloc);
     defer mem_utils.deinit_arena(params_arena);
     const params = parseListSessionsParams(params_arena.allocator(), msg) catch

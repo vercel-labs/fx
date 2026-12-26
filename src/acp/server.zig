@@ -2514,7 +2514,7 @@ fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void 
     };
 }
 
-fn handleSessionUsage(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
+noinline fn handleSessionUsage(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
     const report = state.cfg.google_usage orelse return state.writer.writeError(alloc, msg.id, .{
         .code = ErrorCode.method_not_found,
         .message = "Method not found",
@@ -2570,7 +2570,7 @@ fn requestIdFromValue(value: std.json.Value) ?jsonrpc.RequestId {
     };
 }
 
-fn handleRequestCancellation(
+noinline fn handleRequestCancellation(
     state: *ServerState,
     alloc: Allocator,
     params: ?[]const u8,
@@ -2667,7 +2667,7 @@ fn queueLibfxSteering(
 
 /// Takes back a libfx steer the running turn has not handed to the model:
 /// `withdrawn`, recorded in the journal, or `already_placed`.
-fn handleKernelWithdraw(
+noinline fn handleKernelWithdraw(
     state: *ServerState,
     alloc: Allocator,
     msg: *const jsonrpc.Message,
@@ -2703,7 +2703,7 @@ fn handleKernelWithdraw(
 
 /// A libfx steer that cannot join the running turn, such as one with images,
 /// ends that turn at its next safe point so the host can run it next.
-fn handleKernelHandoff(
+noinline fn handleKernelHandoff(
     state: *ServerState,
     alloc: Allocator,
     msg: *const jsonrpc.Message,
@@ -2728,7 +2728,7 @@ fn handleKernelHandoff(
 /// before a model request after the turn's first, so a later process continues
 /// it (`tests/tla/sdk/DurableHandOff.tla` Yield). Only a journal can keep the
 /// turn, so a session without one cannot yield.
-fn handleKernelYield(
+noinline fn handleKernelYield(
     state: *ServerState,
     alloc: Allocator,
     msg: *const jsonrpc.Message,
@@ -2869,7 +2869,7 @@ fn writeSteeringEnqueueError(
 /// prompt without the opt-in keeps the in-progress rejection. Steering closes
 /// only after the turn has fully returned, so joining the finishing worker
 /// here never waits on work that needs this reader.
-fn handleSteeringPrompt(state: *ServerState, alloc: Allocator, msg: *const jsonrpc.Message) !void {
+noinline fn handleSteeringPrompt(state: *ServerState, alloc: Allocator, msg: *const jsonrpc.Message) !void {
     // libfx kernel hosts steer through `libfx/steer`.
     if (state.cfg.minimalKernel()) return writePromptInProgress(state, alloc, msg.id);
     if (state.active_prompt) |active| if (!active.accepts_steering) {
@@ -2995,7 +2995,7 @@ const invalid_checkpoint_meta: jsonrpc.RpcError = .{
     .message = "Invalid libfx checkpoint meta",
 };
 
-fn handleKernelCheckpoint(
+noinline fn handleKernelCheckpoint(
     state: *ServerState,
     alloc: Allocator,
     msg: *const jsonrpc.Message,
@@ -3029,7 +3029,7 @@ fn handleKernelCheckpoint(
     try state.writer.writeResponse(alloc, msg.id, written);
 }
 
-fn handleKernelRestore(
+noinline fn handleKernelRestore(
     state: *ServerState,
     alloc: Allocator,
     msg: *const jsonrpc.Message,
@@ -3093,7 +3093,7 @@ fn handleKernelRestore(
 
 /// Opens a new libfx session's journal from the events its host stored,
 /// passed as one JSON array attachment. No attachment is an empty journal.
-fn handleKernelJournalOpen(
+noinline fn handleKernelJournalOpen(
     state: *ServerState,
     alloc: Allocator,
     msg: *const jsonrpc.Message,
@@ -3338,7 +3338,7 @@ fn imageWindowParam(value: ?std.json.Value) ?session_codec.ImageWindow {
 /// Stages images from the host's store for the journal the session opens
 /// next. `images` is `[{name, attachment}]`; each attachment holds the bytes
 /// whose SHA-256 is the name.
-fn handleKernelJournalImages(
+noinline fn handleKernelJournalImages(
     state: *ServerState,
     alloc: Allocator,
     msg: *const jsonrpc.Message,
@@ -3406,7 +3406,7 @@ fn handleKernelJournalImages(
 /// waiting for it, which the snapshot then carries. `null` otherwise; the
 /// host asks again after a later turn. The snapshot covers every event
 /// through `atSeq`.
-fn handleKernelSnapshot(
+noinline fn handleKernelSnapshot(
     state: *ServerState,
     alloc: Allocator,
     msg: *const jsonrpc.Message,
@@ -3458,7 +3458,7 @@ fn writeSnapshotSkipped(state: *ServerState, alloc: Allocator, id: ?jsonrpc.Requ
 
 /// Records a follow-up the host queued behind the running turn, so a journal
 /// keeps it across a crash. The host runs it; its turn places it.
-fn handleKernelFollowUp(
+noinline fn handleKernelFollowUp(
     state: *ServerState,
     alloc: Allocator,
     msg: *const jsonrpc.Message,
@@ -3489,7 +3489,7 @@ fn handleKernelFollowUp(
     try state.writer.writeResponse(alloc, msg.id, "null");
 }
 
-fn handleKernelSteer(
+noinline fn handleKernelSteer(
     state: *ServerState,
     alloc: Allocator,
     msg: *const jsonrpc.Message,
@@ -3603,7 +3603,7 @@ fn preparePrompt(state: *ServerState, alloc: Allocator, command: ?prompt_handler
     return null;
 }
 
-fn startPrompt(state: *ServerState, alloc: Allocator, msg: *const jsonrpc.Message) !void {
+noinline fn startPrompt(state: *ServerState, alloc: Allocator, msg: *const jsonrpc.Message) !void {
     return startPromptWithInputId(state, alloc, msg, null);
 }
 
@@ -3885,7 +3885,7 @@ pub fn noteSteeringTool(state: *ServerState, call_id: []const u8, started: bool)
     }
 }
 
-fn publishPromptOutcome(active: *ActivePrompt, outcome: prompt_handler.TerminalOutcome) !void {
+noinline fn publishPromptOutcome(active: *ActivePrompt, outcome: prompt_handler.TerminalOutcome) !void {
     switch (outcome) {
         .stop_reason => |stop_reason| {
             var response: std.Io.Writer.Allocating = .init(active.alloc);
@@ -3908,7 +3908,7 @@ fn publishPromptOutcome(active: *ActivePrompt, outcome: prompt_handler.TerminalO
 /// Delivered steering shares the turn's outcome. Undelivered steering is
 /// reported as cancelled when the turn was cancelled, otherwise as an error
 /// so the client can send it again.
-fn publishSteeringOutcomes(
+noinline fn publishSteeringOutcomes(
     active: *ActivePrompt,
     outcome: prompt_handler.TerminalOutcome,
     finished: libfx_steering.Finished,
@@ -4770,7 +4770,7 @@ fn configureUltrafastStartup(state: *ServerState, startup: *const startup_state.
     state.turn_settings.ultrafast_mode = state.process_ultrafast_override orelse state.configured_ultrafast_mode;
 }
 
-fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
+noinline fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
     if (state.initialized) {
         return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_request,
@@ -5167,7 +5167,7 @@ fn acceptedAuthMethod(state: *const ServerState, method_id: []const u8) bool {
 /// the method's args in a terminal and reconnect instead of calling this, so
 /// the answer takes a sign-in saved since `initialize`, for a client that
 /// sends the request anyway.
-fn handleAuthenticate(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
+noinline fn handleAuthenticate(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
     const method_id = parseAuthenticateMethodId(alloc, msg.params_raw) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return state.writer.writeError(alloc, msg.id, .{
@@ -6147,7 +6147,7 @@ pub fn cancelAndReapActivePrompt(state: *ServerState) void {
     reapActivePrompt(state, true);
 }
 
-fn handleCloseSession(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
+noinline fn handleCloseSession(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
     const params = msg.params_raw orelse return state.writer.writeError(alloc, msg.id, .{
         .code = ErrorCode.invalid_params,
         .message = "Missing params",
@@ -6200,7 +6200,7 @@ fn handleCloseSession(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Messa
 /// Handles `session/set_config_option`. The `mode` option is modeled in
 /// `tests/tla/acp/AcpPermissionModes.tla`, and `fast` and `ultrafast` in
 /// `tests/tla/acp/AcpSpeed.tla`.
-fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
+noinline fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
     const params = msg.params_raw orelse return state.writer.writeError(alloc, msg.id, .{
         .code = ErrorCode.invalid_params,
         .message = "Missing params",
@@ -6962,7 +6962,7 @@ pub fn commitActiveSessionUltrafast(
 
 /// Handles the older `session/set_mode`, modeled with the `mode` option in
 /// `tests/tla/acp/AcpPermissionModes.tla`.
-fn handleSetMode(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
+noinline fn handleSetMode(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
     const params = msg.params_raw orelse return state.writer.writeError(alloc, msg.id, .{
         .code = ErrorCode.invalid_params,
         .message = "Missing params",
