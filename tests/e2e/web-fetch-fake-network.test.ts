@@ -1361,7 +1361,13 @@ describe("web_fetch zstd window wrapping", () => {
         expect(result.code, `stderr: ${result.stderr} trace: ${tracePath}`).toBe(0);
         const parsed = parseFxJson(result);
         expect(parsed.output).toBe("wrapped ok");
-        expect(parsed.tool_calls[0]?.status).toBe("success");
+        if (parsed.tool_calls[0]?.status !== "success") {
+          const osslVer = Bun.spawnSync(["openssl", "version"]).stdout.toString("utf8").trim();
+          const caInfo = Bun.spawnSync(["openssl", "x509", "-in", caPath!, "-noout", "-text"]).stdout.toString("utf8").slice(0, 1200);
+          const srvInfo = Bun.spawnSync(["openssl", "x509", "-noout", "-text"], { stdin: Buffer.from(tlsCert) }).stdout.toString("utf8").slice(0, 1200);
+          const toolRes = gateway.requests[1]?.body.match(/"tool-result".{0,800}/)?.[0] ?? "";
+          throw new Error(`status=${parsed.tool_calls[0]?.status} tool_result=${toolRes} openssl=${osslVer} ca=${caInfo} srv=${srvInfo}`);
+        }
       } finally {
         gateway.stop();
         tlsServer.stop(true);
