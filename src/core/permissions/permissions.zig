@@ -9,6 +9,7 @@ const name_fold = @import("../shared/name_fold.zig");
 const hooks_host = @import("../hooks_host/hooks_host.zig");
 const control_file_targets = @import("control_file_targets.zig");
 const pathing = @import("../workspace/pathing.zig");
+const context_contract = @import("../workspace/context_contract.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const url_reader = @import("../shared/url_reader.zig");
@@ -1042,6 +1043,33 @@ fn boundedResolutionValid(resolution: pathing.BoundedFileTargetResolution) bool 
     }
     return resolution.relative_components[resolution.relative_components.len - 1].end == resolution.canonical_target_path.len;
 }
+
+/// Allocation-free read-rule check for session-start instruction files.
+/// Denies any path whose configured read rule is `deny` or `ask`, or when
+/// `read_file` is hidden by a deny rule. Full access (`.yolo`) ignores rules.
+pub const InstructionReadRules = struct {
+    mode: PermissionMode,
+    rules: types.PermissionRuleSet,
+    workspace_root: []const u8,
+
+    pub fn allowsPath(self: *const InstructionReadRules, path: []const u8) bool {
+        if (self.mode == .yolo) return true;
+        if (rulesHideTool(self.rules, "read_file")) return false;
+        return switch (fileTargetRuleDecision(self.rules, self.workspace_root, "read_file", path)) {
+            .allow, .none => true,
+            .deny, .ask => false,
+        };
+    }
+
+    fn allows(raw: *anyopaque, path: []const u8) bool {
+        const self: *const InstructionReadRules = @ptrCast(@alignCast(raw));
+        return self.allowsPath(path);
+    }
+
+    pub fn policy(self: *const InstructionReadRules) context_contract.InstructionReadPolicy {
+        return .{ .context = @constCast(self), .allows = allows };
+    }
+};
 
 fn fileTargetRuleDecision(
     rules: types.PermissionRuleSet,
@@ -5064,4 +5092,81 @@ test "a non-bash approval made again after a shell refresh adds no second row" {
 
     try std.testing.expectEqual(@as(usize, 1), grants.items.len);
     try std.testing.expect(sessionGrantAllowed(grants.items, "edit_file", "/tmp/workspace/a.zig"));
+}
+
+test "InstructionReadRules enforces deny, ask, tool-hide, folded paths, and full-access exemption" {
+    var rules_buf = [_]types.PermissionRule{
+        pathRule("read", ".env", .deny),
+        pathRule("read", "private/**", .ask),
+        pathRule("read", "/tmp/ext/**", .deny),
+    };
+    const auto_rules: InstructionReadRules = .{ .mode = .auto, .rules = .{ .rules = &rules_buf }, .workspace_root = "/tmp/ws" };
+    try std.testing.expect(!auto_rules.allowsPath("/tmp/ws/.env"));
+    try std.testing.expect(!auto_rules.allowsPath("/tmp/ws/.ENV"));
+    try std.testing.expect(!auto_rules.allowsPath("/tmp/ws/private/note.md"));
+    try std.testing.expect(!auto_rules.allowsPath("/tmp/ext/key.txt"));
+    try std.testing.expect(auto_rules.allowsPath("/tmp/ws/CLAUDE.md"));
+    try std.testing.expect(auto_rules.allowsPath("/tmp/other/guide.md"));
+
+    const yolo_rules: InstructionReadRules = .{ .mode = .yolo, .rules = .{ .rules = &rules_buf }, .workspace_root = "/tmp/ws" };
+    try std.testing.expect(yolo_rules.allowsPath("/tmp/ws/.env"));
+
+    var hide_buf = [_]types.PermissionRule{pathRule("read_file", "*", .deny)};
+    const hidden: InstructionReadRules = .{ .mode = .ask, .rules = .{ .rules = &hide_buf }, .workspace_root = "/tmp/ws" };
+    try std.testing.expect(!hidden.allowsPath("/tmp/ws/AGENTS.md"));
+}
+
+const instruction_read_rules_fuzz_buffer_bytes: usize = 512;
+
+fn driveInstructionReadRulesFuzz(input: []const u8) !void {
+    if (input.len < 2) return;
+    const mode: PermissionMode = switch (input[0] % 3) {
+        0 => .ask,
+        1 => .auto,
+        else => .yolo,
+    };
+    const action: types.PermissionAction = switch (input[1] % 3) {
+        0 => .allow,
+        1 => .ask,
+        else => .deny,
+    };
+    const rest = input[2..];
+    const split = std.mem.findScalar(u8, rest, 0) orelse rest.len / 2;
+    const pattern = rest[0..split];
+    const path = if (split < rest.len) rest[split + 1 ..] else "";
+    if (path.len == 0 or !std.Io.Dir.path.isAbsolute(path)) return;
+    var rule_buf = [_]types.PermissionRule{.{
+        .permission = @constCast("read"),
+        .pattern = @constCast(pattern),
+        .action = action,
+    }};
+    const rules: InstructionReadRules = .{
+        .mode = mode,
+        .rules = .{ .rules = &rule_buf },
+        .workspace_root = "/tmp/ws",
+    };
+    const allowed = rules.allowsPath(path);
+    if (mode == .yolo) try std.testing.expect(allowed);
+}
+
+fn fuzzInstructionReadRules(_: void, smith: *std.testing.Smith) anyerror!void {
+    var buffer: [instruction_read_rules_fuzz_buffer_bytes]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    try driveInstructionReadRulesFuzz(buffer[0..len]);
+}
+
+test "instruction_read_rules: InstructionReadRules evaluates fuzzed patterns and paths safely" {
+    try std.testing.fuzz({}, fuzzInstructionReadRules, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "\x01\x02.env\x00/tmp/ws/.env",
+            "\x01\x02.env\x00/tmp/ws/.ENV",
+            "\x00\x01**\x00/tmp/ws/AGENTS.md",
+            "\x02\x02*\x00/tmp/ws/.env",
+        }) ++ @import("fuzz_corpus").instruction_read_rules.*),
+    });
+}
+
+test "instruction_read_rules: every saved input starts with its length" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").instruction_read_rules, instruction_read_rules_fuzz_buffer_bytes);
 }

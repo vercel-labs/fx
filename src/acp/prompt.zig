@@ -3842,11 +3842,17 @@ fn refreshProjectContext(
     var instructions: runtime_user_hooks.InstructionFilterState = .{
         .lifecycle = if (session) |active| server.connectionLifecycle(state, active, alloc) else null,
     };
+    const read_rules: ?permissions.InstructionReadRules = if (session) |active| .{
+        .mode = active.permission_mode,
+        .rules = active.permission_rules,
+        .workspace_root = state.workspace_root,
+    } else null;
     const gathered = state.cfg.context_registry.gatherDefaultSnapshot(alloc, .{
         .workspace_root = state.workspace_root,
         .access_scope = state.workspace_access.scope(state.workspace_root),
         .context_limits = state.context_limits,
         .instruction_filter = instructions.filter(),
+        .read_policy = if (read_rules) |*rules| rules.policy() else null,
     }) catch |err| {
         debug_trace.logf("context", "acp gather failed err={s}", .{@errorName(err)});
         return err;

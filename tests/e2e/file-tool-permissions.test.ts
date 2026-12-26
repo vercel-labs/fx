@@ -7,6 +7,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -2238,5 +2239,187 @@ describe("denied-read file mutation disclosure", () => {
       }
     },
     30_000,
+  );
+
+  test(
+    "instruction files respect read rules for regular files, symlinks, and nested folders",
+    async () => {
+      type Case = {
+        label: string;
+        args: string[];
+        readRules: Record<string, string>;
+        setup: (home: string, workspace: string) => void;
+        mustInclude: string[];
+        mustExclude: string[];
+        readSub?: boolean;
+      };
+      const cases: Case[] = [
+        {
+          label: "root symlink to denied file is excluded",
+          args: ["ask", "--json", "--auto", "--no-save", "hello"],
+          readRules: { ".env": "deny" },
+          setup: (_home, ws) => {
+            writeFileSync(join(ws, ".env"), "ENV_TOKEN=RULE_READ_DENY_ROOT_1\n");
+            symlinkSync(".env", join(ws, "AGENTS.md"));
+          },
+          mustInclude: [],
+          mustExclude: ["RULE_READ_DENY_ROOT_1", "project-rules-omitted"],
+        },
+        {
+          label: "root symlink to allowed file still loads",
+          args: ["ask", "--json", "--ask", "--no-save", "hello"],
+          readRules: { ".env": "deny" },
+          setup: (_home, ws) => {
+            writeFileSync(join(ws, "CLAUDE.md"), "RULE_READ_ALLOW_ROOT_2\n");
+            symlinkSync("CLAUDE.md", join(ws, "AGENTS.md"));
+          },
+          mustInclude: ["RULE_READ_ALLOW_ROOT_2"],
+          mustExclude: [],
+        },
+        {
+          label: "root regular file denied by read rule is excluded",
+          args: ["ask", "--json", "--auto", "--no-save", "hello"],
+          readRules: { "AGENTS.md": "deny" },
+          setup: (_home, ws) => {
+            writeFileSync(join(ws, "AGENTS.md"), "RULE_READ_DENY_REGULAR_3\n");
+          },
+          mustInclude: [],
+          mustExclude: ["RULE_READ_DENY_REGULAR_3"],
+        },
+        {
+          label: "root symlink to ask-ruled file is excluded without prompt",
+          args: ["ask", "--json", "--auto", "--no-save", "hello"],
+          readRules: { ".env": "ask" },
+          setup: (_home, ws) => {
+            writeFileSync(join(ws, ".env"), "RULE_READ_ASK_ROOT_4\n");
+            symlinkSync(".env", join(ws, "AGENTS.md"));
+          },
+          mustInclude: [],
+          mustExclude: ["RULE_READ_ASK_ROOT_4"],
+        },
+        {
+          label: "nested symlink honors deny and allow rules",
+          args: ["ask", "--json", "--auto", "--no-save", "read note"],
+          readRules: { "sub/restricted.env": "deny" },
+          setup: (_home, ws) => {
+            mkdirSync(join(ws, "sub"), { recursive: true });
+            mkdirSync(join(ws, "ok"), { recursive: true });
+            writeFileSync(join(ws, "sub", "restricted.env"), "RULE_READ_DENY_SUB_5\n");
+            symlinkSync("restricted.env", join(ws, "sub", "AGENTS.md"));
+            writeFileSync(join(ws, "sub", "note.txt"), "note\n");
+            writeFileSync(join(ws, "ok", "GUIDE.md"), "RULE_READ_ALLOW_SUB_5\n");
+            symlinkSync("GUIDE.md", join(ws, "ok", "AGENTS.md"));
+            writeFileSync(join(ws, "ok", "note.txt"), "ok\n");
+          },
+          mustInclude: ["RULE_READ_ALLOW_SUB_5"],
+          mustExclude: ["RULE_READ_DENY_SUB_5"],
+          readSub: true,
+        },
+      ];
+
+      for (const c of cases) {
+        const root = createIsolatedRoot("fx-rule-read-perm-");
+        const tracePath = join(root.root, "trace.log");
+        try {
+          c.setup(root.home, root.workspace);
+          writeFileSync(
+            join(root.home, ".fx", "settings.json"),
+            JSON.stringify({ permission: { read: c.readRules } }),
+          );
+          const responses = c.readSub
+            ? [
+                fakeGatewayToolCall("r1", "read_file", { path: "sub/note.txt" }),
+                fakeGatewayToolCall("r2", "read_file", { path: "ok/note.txt" }),
+                fakeGatewayFinalText("done"),
+              ]
+            : [fakeGatewayFinalText("done")];
+          const { gateway, result } = await runWithFakeGateway(root, c.args, responses, {
+            FX_TRACE_LOG: tracePath,
+            FX_TRACE_SCOPES: "context,permission",
+          });
+          parseFxJson(result);
+          const allBodies = gateway.requests.map((r) => r.body).join("\n");
+          for (const text of c.mustInclude) {
+            expect(allBodies, `${c.label} missing ${text} (trace: ${tracePath})`).toContain(text);
+          }
+          for (const text of c.mustExclude) {
+            expect(allBodies, `${c.label} included ${text} (trace: ${tracePath})`).not.toContain(text);
+          }
+        } finally {
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "instruction file read rules hold across seeded symlink and rule layouts",
+    async () => {
+      const mulberry32 = (seed: number) => {
+        let a = seed >>> 0;
+        return () => {
+          a = (a + 0x6d2b79f5) >>> 0;
+          let t = Math.imul(a ^ (a >>> 15), 1 | a);
+          t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+          return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+        };
+      };
+      const rng = mulberry32(0x52c1a409);
+      const trials = 16;
+      for (let i = 0; i < trials; i += 1) {
+        const root = createIsolatedRoot(`fx-rule-fuzz-${i}-`);
+        const tracePath = join(root.root, "trace.log");
+        try {
+          const nested = rng() < 0.5;
+          const kind = Math.floor(rng() * 3); // 0: regular, 1: 1-hop symlink, 2: 2-hop symlink
+          const ruleMode = Math.floor(rng() * 4); // 0: allow, 1: exact deny, 2: glob deny, 3: ask
+          const dir = nested ? join(root.workspace, "pkg") : root.workspace;
+          const relPrefix = nested ? "pkg/" : "";
+          mkdirSync(dir, { recursive: true });
+          const sentinel = `SEEDED_RULE_TOKEN_${i}_${Math.floor(rng() * 1e6)}`;
+          const targetName = ruleMode === 0 ? "GUIDE.md" : `cfg_${i}.env`;
+          const targetRel = `${relPrefix}${targetName}`;
+          if (kind === 0) {
+            writeFileSync(join(dir, "AGENTS.md"), `${sentinel}\n`);
+          } else if (kind === 1) {
+            writeFileSync(join(dir, targetName), `${sentinel}\n`);
+            symlinkSync(targetName, join(dir, "AGENTS.md"));
+          } else {
+            writeFileSync(join(dir, targetName), `${sentinel}\n`);
+            symlinkSync(targetName, join(dir, "hop.md"));
+            symlinkSync("hop.md", join(dir, "AGENTS.md"));
+          }
+          const readRules: Record<string, string> = {};
+          const ruledRel = kind === 0 ? `${relPrefix}AGENTS.md` : targetRel;
+          const expectAllowed = ruleMode === 0;
+          if (ruleMode === 1) readRules[ruledRel] = "deny";
+          if (ruleMode === 2) readRules[kind === 0 ? `${relPrefix}AGENTS*` : `${relPrefix}*.env`] = "deny";
+          if (ruleMode === 3) readRules[ruledRel] = "ask";
+          writeFileSync(
+            join(root.home, ".fx", "settings.json"),
+            JSON.stringify({ permission: { read: readRules } }),
+          );
+          if (nested) writeFileSync(join(dir, "file.txt"), "x\n");
+          const responses = nested
+            ? [fakeGatewayToolCall("r1", "read_file", { path: "pkg/file.txt" }), fakeGatewayFinalText("done")]
+            : [fakeGatewayFinalText("done")];
+          const { gateway, result } = await runWithFakeGateway(
+            root,
+            ["ask", "--json", "--auto", "--no-save", "hi"],
+            responses,
+            { FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "context,permission" },
+          );
+          parseFxJson(result);
+          const allBodies = gateway.requests.map((r) => r.body).join("\n");
+          const ctx = `trial=${i} nested=${nested} kind=${kind} ruleMode=${ruleMode} trace=${tracePath}`;
+          if (expectAllowed) expect(allBodies, ctx).toContain(sentinel);
+          else expect(allBodies, ctx).not.toContain(sentinel);
+        } finally {
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      }
+    },
+    TIMEOUT,
   );
 });
