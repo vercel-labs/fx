@@ -1076,7 +1076,7 @@ describe("web_fetch loopback zstd responses", () => {
         expect(result.stderr, `trace: ${tracePath}`).not.toMatch(CRASH_STDERR_RE);
         const parsed = parseFxJson(result);
         expect(parsed.output).toBe("decoded ok");
-        expect(parsed.tool_calls[0]?.status).toBe("success");
+        expect(parsed.tool_calls[0]?.status, `tool_result=${gateway.requests[1]?.body ?? ""} stderr=${result.stderr}`).toBe("success");
         expect(gateway.requests).toHaveLength(2);
       } finally {
         gateway.stop();
@@ -1157,6 +1157,7 @@ describe("web_fetch loopback zstd responses", () => {
         const parsed = parseFxJson(result);
         expect(parsed.output).toBe("all handled");
         expect(parsed.tool_calls).toHaveLength(payloads.length);
+        expect(parsed.tool_calls[0]?.status, `tool_result=${gateway.requests[1]?.body ?? ""}`).toBe("success");
       } finally {
         gateway.stop();
         tlsServer.stop(true);
