@@ -811,7 +811,7 @@ pub fn isTerminalSafe(raw: []const u8) bool {
 
 /// Returns true when `raw` draws as it is under `appendTerminalSafeText`:
 /// line breaks and tabs are its only control bytes, and the rest is valid
-/// UTF-8 with no C1 control.
+/// UTF-8 with no C1 or bidirectional control.
 pub fn isTerminalSafeText(raw: []const u8) bool {
     var index: usize = 0;
     while (index < raw.len) {
@@ -830,11 +830,11 @@ pub fn isTerminalSafeText(raw: []const u8) bool {
 
 /// Appends prose of any number of lines, such as a prompt or a model's reply,
 /// ready to draw: line breaks and tabs stay, a carriage return before a line
-/// break is dropped, and every other control byte, C1 control, and invalid
-/// UTF-8 byte becomes the visible escape `encodeTerminalSafe` writes. Unlike
-/// `appendTerminalSafeLine`, it keeps zero-width joiners, direction marks,
-/// and other invisible format characters, which emoji sequences and some
-/// scripts need.
+/// break is dropped, and every other control byte, C1 control, bidirectional
+/// control, and invalid UTF-8 byte becomes the visible escape
+/// `encodeTerminalSafe` writes. Unlike `appendTerminalSafeLine`, it keeps
+/// zero-width joiners and other invisible format characters that emoji
+/// sequences and some scripts need.
 pub fn appendTerminalSafeText(
     alloc: std.mem.Allocator,
     out: *std.ArrayList(u8),
@@ -1025,15 +1025,36 @@ test "terminal-safe text keeps its lines and tabs and shows every other control 
 
     try std.testing.expect(isTerminalSafeText("one\ttwo\nthree caf\xc3\xa9"));
 
-    // A joined emoji, a zero-width non-joiner, and a right-to-left mark stay.
-    const joined = "team \u{1f469}\u{200d}\u{1f4bb} \u{200c}\u{200f}";
+    // A joined emoji, a zero-width non-joiner, and RTL/CJK text stay.
+    const joined = "team \u{1f469}\u{200d}\u{1f4bb} \u{200c} \u{0645}\u{0631}\u{062d}\u{0628}\u{0627} \u{05e9}\u{05dc}\u{05d5}\u{05dd} \u{65e5}\u{672c}\u{8a9e}";
     try std.testing.expect(isTerminalSafeText(joined));
     out.clearRetainingCapacity();
     try appendTerminalSafeText(alloc, &out, joined);
     try std.testing.expectEqualStrings(joined, out.items);
-    for ([_][]const u8{ "a\x1bb", "a\xc2\x9bb", "a\r\nb", "a\x7fb", "a\xffb" }) |raw| {
+    for ([_][]const u8{ "a\x1bb", "a\xc2\x9bb", "a\r\nb", "a\x7fb", "a\xffb", "a\u{061c}b", "a\u{200e}b", "a\u{200f}b", "a\u{202e}b", "a\u{2066}b" }) |raw| {
         try std.testing.expect(!isTerminalSafeText(raw));
     }
+}
+
+test "terminal-safe text escapes every bidirectional control and keeps adjacent code points" {
+    const alloc = std.testing.allocator;
+    const raw = "a\u{061c}b\u{200e}\u{200f}c\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}d\u{2066}\u{2067}\u{2068}\u{2069}e";
+    const escaped = "a\\u{061c}b\\u{200e}\\u{200f}c\\u{202a}\\u{202b}\\u{202c}\\u{202d}\\u{202e}d\\u{2066}\\u{2067}\\u{2068}\\u{2069}e";
+    try std.testing.expect(!isTerminalSafeText(raw));
+    const text = try dupeTerminalSafeText(alloc, raw);
+    defer alloc.free(text);
+    try std.testing.expectEqualStrings(escaped, text);
+    try std.testing.expect(isTerminalSafeText(text));
+
+    const line = try alloc.print("{f}", .{terminalSafeTextLine(raw)});
+    defer alloc.free(line);
+    try std.testing.expectEqualStrings(escaped, line);
+
+    const kept = "\u{061b}\u{061d}\u{200b}\u{200c}\u{200d}\u{2010}\u{2029}\u{202f}\u{2065}\u{206a} \u{1f469}\u{200d}\u{1f4bb} \u{0645}\u{0631}\u{062d}\u{0628}\u{0627} \u{05e9}\u{05dc}\u{05d5}\u{05dd}";
+    try std.testing.expect(isTerminalSafeText(kept));
+    const kept_text = try dupeTerminalSafeText(alloc, kept);
+    defer alloc.free(kept_text);
+    try std.testing.expectEqualStrings(kept, kept_text);
 }
 
 /// Returns true when `url` can be an OSC 8 link target as it is: printable
@@ -3581,7 +3602,7 @@ const TerminalSafeToken = struct {
 };
 
 /// The code points a token writes as an escape: every non-printing one, or
-/// only the C1 controls a terminal acts on.
+/// only the C1 and bidirectional controls a terminal acts on.
 const EscapedCodepoints = enum { non_printing, controls };
 
 fn terminalSafeToken(raw: []const u8, index: usize, buf: *[12]u8) TerminalSafeToken {
@@ -3615,7 +3636,7 @@ fn escapedToken(
     };
     const escape = switch (codepoints) {
         .non_printing => isNonPrintingCodepoint(codepoint),
-        .controls => isC1Control(codepoint),
+        .controls => isC1Control(codepoint) or isBidiControl(codepoint),
     };
     if (escape) {
         return .{ .source_len = sequence_len, .bytes = writeCodepointEscape(buf, codepoint) };
@@ -3665,17 +3686,27 @@ fn isC1Control(codepoint: u21) bool {
     return codepoint >= 0x80 and codepoint <= 0x9f;
 }
 
+/// Unicode bidirectional controls: ALM (U+061C), LRM and RLM (U+200E to
+/// U+200F), embeddings and overrides (U+202A to U+202E), and isolates (U+2066
+/// to U+2069). Terminals can reorder text around them, so `escapedToken` writes
+/// them as visible escapes while keeping joiners such as U+200D intact.
+fn isBidiControl(codepoint: u21) bool {
+    return codepoint == 0x061c or
+        (codepoint >= 0x200e and codepoint <= 0x200f) or
+        (codepoint >= 0x202a and codepoint <= 0x202e) or
+        (codepoint >= 0x2066 and codepoint <= 0x2069);
+}
+
 /// The tags block (U+E0000 to U+E007F) and the supplementary variation
 /// selectors (U+E0100 to U+E01EF) draw nothing, so text can hide words in
-/// them, such as in an approval's command; they show as escapes too. The
-/// Arabic letter mark (U+061C) is a bidirectional control like the marks
-/// from U+200E, so it shows as an escape with them.
+/// them, such as in an approval's command; they show as escapes too.
 fn isNonPrintingCodepoint(codepoint: u21) bool {
     return isC1Control(codepoint) or
-        codepoint == 0x061c or
-        (codepoint >= 0x200b and codepoint <= 0x200f) or
-        (codepoint >= 0x2028 and codepoint <= 0x202e) or
-        (codepoint >= 0x2060 and codepoint <= 0x206f) or
+        isBidiControl(codepoint) or
+        (codepoint >= 0x200b and codepoint <= 0x200d) or
+        (codepoint >= 0x2028 and codepoint <= 0x2029) or
+        (codepoint >= 0x2060 and codepoint <= 0x2065) or
+        (codepoint >= 0x206a and codepoint <= 0x206f) or
         codepoint == 0xfeff or
         (codepoint >= 0xe0000 and codepoint <= 0xe007f) or
         (codepoint >= 0xe0100 and codepoint <= 0xe01ef);

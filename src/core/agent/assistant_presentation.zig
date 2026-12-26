@@ -2229,11 +2229,11 @@ test "non-URL and unsafe inline code stays literal" {
 
 // No part of a link's address may turn around or hide from the
 // reader, who sees only its text in the reply.
-test "a link whose address holds a character that draws nothing or turns text around stays text" {
+test "a link whose address holds a character that draws nothing stays text" {
     const alloc = std.testing.allocator;
     const forms = [_][]const u8{ "See [x](https://a.example/{s}y) now.\n", "See <https://a.example/{s}y> now.\n", "See https://a.example/{s}y now.\n" };
     // From U+00AD on, format characters that the escapes' list lacks.
-    const hidden_characters = [_][]const u8{ "\u{202e}", "\u{200b}", "\u{feff}", "\u{00ad}", "\u{180e}", "\u{0600}", "\u{fff9}", "\u{110bd}", "\u{1d173}" };
+    const hidden_characters = [_][]const u8{ "\u{200b}", "\u{feff}", "\u{00ad}", "\u{180e}", "\u{0600}", "\u{fff9}", "\u{110bd}", "\u{1d173}" };
     for (hidden_characters) |hidden| for (forms) |form| {
         const input = try std.mem.replaceOwned(u8, alloc, form, "{s}", hidden);
         defer alloc.free(input);
@@ -2260,6 +2260,7 @@ test "prose shows a control in a link's address as its escape, so the link holds
         .{ .control = "\x07", .shown = "\\x07" },
         .{ .control = "\x7f", .shown = "\\x7f" },
         .{ .control = "\u{9b}", .shown = "\\u{009b" },
+        .{ .control = "\u{202e}", .shown = "\\u{202e" },
     };
     for (cases) |case| for (forms) |form| {
         const input = try std.mem.replaceOwned(u8, alloc, form, "{s}", case.control);
@@ -2285,6 +2286,7 @@ test "prose shows a control in a link's address as its escape, so the link holds
             try std.testing.expect(byte != 0x7f);
         }
         try std.testing.expect(std.mem.find(u8, out.items, "\u{9b}") == null);
+        try std.testing.expect(std.mem.find(u8, out.items, "\u{202e}") == null);
     };
 }
 
