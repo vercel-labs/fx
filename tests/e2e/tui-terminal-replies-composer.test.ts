@@ -1144,3 +1144,54 @@ describe.skipIf(typeof Bun.Terminal !== "function")("expected DECXCPR after resi
     TIMEOUT * 2,
   );
 });
+
+test(
+  "empty BEL-terminated OSC never injects stray bytes into the composer",
+  async () => {
+    await startFx(40, ["ok"]);
+    // Exercise a prior non-empty OSC before the empty one so any reused buffer byte would surface.
+    write("1\x1b]Q\x072\x1b]\x073");
+    expect(await submitMarker(1), `trace=${tracePath}`).toBe(`1Q23${MARKER}`);
+    expect(ptyFx!.exitCode).toBeNull();
+  },
+  TIMEOUT,
+);
+
+test(
+  "outside fuzz (fixed seed): interleaved and split empty BEL-terminated OSC sequences never inject stray bytes",
+  async () => {
+    const SEED = 16012026;
+    let state = SEED;
+    const next = (): number => {
+      state = (state + 0x6d2b79f5) | 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const tokens = [
+      "\x1b]\x07",
+      "\x1b]11;rgb:1111/2222/3333\x1b\\",
+      "\x1b]0;title\x07",
+    ] as const;
+    const cases = 8;
+    await startFx(40, Array.from({ length: cases }, () => "ok"));
+    for (let i = 0; i < cases; i += 1) {
+      const count = 1 + Math.floor(next() * 3);
+      let payload = i === 0 ? "\x1b]\x07" : "";
+      for (let k = payload ? 1 : 0; k < count; k += 1) {
+        payload += tokens[Math.floor(next() * tokens.length)]!;
+      }
+      const splitAt = Math.floor(next() * payload.length);
+      if (splitAt > 0) {
+        write(payload.slice(0, splitAt));
+        write(payload.slice(splitAt));
+      } else {
+        write(payload);
+      }
+      expect(await submitMarker(i + 1), `seed=${SEED} case=${i} trace=${tracePath}`).toBe(MARKER);
+      await waitFor(() => turnsFinished() > i, "the end of the turn");
+    }
+    expect(ptyFx!.exitCode).toBeNull();
+  },
+  TIMEOUT,
+);
