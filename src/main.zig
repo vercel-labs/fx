@@ -2791,12 +2791,11 @@ const App = struct {
         if (debug_trace.isScopeEnabled("prompt")) {
             debug_trace.logf(
                 "prompt",
-                "enqueue bytes={d} stream_active={s} queued_before={d} preview=\"{s}\"",
+                "enqueue bytes={d} stream_active={s} queued_before={d}",
                 .{
                     prompt.len,
                     if (agent.stream.active) "true" else "false",
                     agent.worker.queuedPromptCount(),
-                    debug_trace.preview(prompt, 120),
                 },
             );
         }
