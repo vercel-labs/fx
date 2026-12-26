@@ -2326,6 +2326,8 @@ describe("denied-read file mutation disclosure", () => {
         ".git/linked.inc",
         "mirror.git/info/attributes",
         "mirror.git/HEAD",
+        "mirror.git/commondir",
+        "mirror.git/refs/heads/main",
         ".gitmodules",
         "sub/.gitmodules",
         ".gitattributes",
@@ -2333,6 +2335,7 @@ describe("denied-read file mutation disclosure", () => {
         ".HUSKY/post-merge",
         ".config/rex/fx.lua",
         ".config/systemd/user/app.service",
+        ".config/systemd/user-generators/gen",
       ];
       for (let i = 0; i < workspaceControlPaths.length; i += 3) {
         await Promise.all(
@@ -2370,6 +2373,76 @@ describe("denied-read file mutation disclosure", () => {
         decision: "caution",
         expectedReviews: 1,
       });
+
+      await Promise.all([
+        runCase({
+          label: "multi-hop-alias-husky-scripts",
+          setup: (s) => {
+            mkdirSync(join(s.workspace, "scripts"), { recursive: true });
+            symlinkSync(join(s.workspace, "scripts"), join(s.workspace, ".husky"));
+            symlinkSync(join(s.workspace, ".husky"), join(s.workspace, "alias"));
+          },
+          path: (s) => join(s.workspace, "alias", "pre-commit"),
+          checkPath: (s) => join(s.workspace, "scripts", "pre-commit"),
+          decision: "caution",
+          expectedReviews: 1,
+        }),
+        runCase({
+          label: "direct-write-husky-symlink-target",
+          setup: (s) => {
+            mkdirSync(join(s.workspace, "scripts"), { recursive: true });
+            symlinkSync(join(s.workspace, "scripts"), join(s.workspace, ".husky"));
+          },
+          path: (s) => join(s.workspace, "scripts", "pre-commit"),
+          decision: "caution",
+          expectedReviews: 1,
+        }),
+        runCase({
+          label: "external-written-symlink-into-workspace",
+          setup: (s) => {
+            mkdirSync(join(s.home, ".local"), { recursive: true });
+            mkdirSync(join(s.workspace, "bin"), { recursive: true });
+            symlinkSync(join(s.workspace, "bin"), join(s.home, ".local", "bin"));
+          },
+          path: (s) => join(s.home, ".local", "bin", "helper"),
+          checkPath: (s) => join(s.workspace, "bin", "helper"),
+          decision: "caution",
+          expectedReviews: 1,
+        }),
+      ]);
+
+      await Promise.all([
+        runCase({
+          label: "multi-hop-config-rex",
+          setup: (s) => {
+            mkdirSync(join(s.workspace, ".config"), { recursive: true });
+            mkdirSync(join(s.workspace, "rex-real"), { recursive: true });
+            symlinkSync(join(s.workspace, "rex-real"), join(s.workspace, ".config", "rex"));
+            symlinkSync(join(s.workspace, ".config"), join(s.workspace, "c"));
+          },
+          path: (s) => join(s.workspace, "c", "rex", "fx.lua"),
+          checkPath: (s) => join(s.workspace, "rex-real", "fx.lua"),
+          decision: "caution",
+          expectedReviews: 1,
+        }),
+        runCase({
+          label: "direct-write-git-hooks-symlink-target",
+          setup: (s) => {
+            mkdirSync(join(s.workspace, ".git"), { recursive: true });
+            mkdirSync(join(s.workspace, "my-hooks"), { recursive: true });
+            symlinkSync(join(s.workspace, "my-hooks"), join(s.workspace, ".git", "hooks"));
+          },
+          path: (s) => join(s.workspace, "my-hooks", "pre-commit"),
+          decision: "caution",
+          expectedReviews: 1,
+        }),
+        runCase({
+          label: "bare-repo-commondir-and-refs",
+          path: (s) => join(s.workspace, "mirror.git", "worktrees", "side", "commondir"),
+          decision: "caution",
+          expectedReviews: 1,
+        }),
+      ]);
 
       const externalNewPaths: Array<[string, (s: DisclosureSandbox) => string]> = [
         ["external/new-note.txt", (s) => join(s.external, "new-note.txt")],
@@ -2452,7 +2525,9 @@ describe("denied-read file mutation disclosure", () => {
       };
       const pick = <T,>(items: readonly T[]): T => items[Math.floor(next() * items.length)]!;
       const flipCase = (text: string) =>
-        [...text].map((ch) => (/[a-z]/i.test(ch) && next() < 0.35 ? ch.toUpperCase() : ch)).join("");
+        [...text]
+          .map((ch) => (/[a-z]/i.test(ch) && next() < 0.35 ? (ch === ch.toUpperCase() ? ch.toLowerCase() : ch.toUpperCase()) : ch))
+          .join("");
 
       const controlTemplates = [
         ".git",

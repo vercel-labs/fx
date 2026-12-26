@@ -1023,8 +1023,11 @@ fn fileMutationAuthorizationMayBypassAutoReview(
     if (intent != .mutation or
         authorization.read_disclosure_required or
         !accessScope(input).contains(target_path) or
+        !accessScope(input).contains(written) or
         sensitiveAutoWriteTarget(target_path) or
         sensitiveAutoWriteTarget(written) or
+        try writtenPassesSensitiveSymlink(arena, written) or
+        try workspaceControlLinkMatches(arena, input.workspace_root, target_path) or
         fileMutationTargetsContainConfiguredAsk(authorization.policy_targets))
     {
         return false;
@@ -1032,40 +1035,87 @@ fn fileMutationAuthorizationMayBypassAutoReview(
     return !try control_file_targets.guidesAgent(arena, written, target_path);
 }
 
-const sensitive_auto_write_sequences = [_][]const []const u8{
-    &.{".gitconfig"},
-    &.{".gitmodules"},
-    &.{".gitattributes"},
-    &.{".husky"},
-    &.{ ".config", "git" },
-    &.{ ".config", "rex" },
-    &.{ ".config", "systemd", "user" },
-    &.{".ssh"},
-    &.{ "Library", "LaunchAgents" },
-    &.{ "Library", "LaunchDaemons" },
-    &.{ ".config", "autostart" },
-    &.{ ".config", "fish" },
-    &.{ ".fx", "mcp.json" },
-    &.{ ".fx", "agents" },
+/// Expands directory symlinks in `written` one hop at a time (up to `pathing.max_create_target_links`) so a chain
+/// passing through a sensitive directory (such as `alias -> .husky -> scripts`) is caught. Fails closed on unexpected
+/// errors or chains past the cap.
+fn writtenPassesSensitiveSymlink(arena: Allocator, written: []const u8) !bool {
+    var current = written;
+    var hops: usize = 0;
+    while (true) {
+        var i: usize = 1;
+        var expanded = false;
+        while (i < current.len) {
+            const slash = std.mem.findScalarPos(u8, current, i, '/') orelse break;
+            i = slash + 1;
+            const link = pathing.symlinkTargetAbsolute(arena, current[0..slash]) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.FileNotFound, error.NotDir => return false,
+                else => return true,
+            } orelse continue;
+            hops += 1;
+            if (hops > pathing.max_create_target_links) return true;
+            current = try std.mem.concat(arena, u8, &.{ link, current[slash..] });
+            if (sensitiveAutoWriteTarget(current)) return true;
+            expanded = true;
+            break;
+        }
+        if (!expanded) return false;
+    }
+}
+
+const git_workspace_control_links = [_][]const []const u8{
+    &.{".git"}, &.{ ".git", "hooks" }, &.{ ".git", "info" }, &.{ ".git", "config" }, &.{ ".git", "config.worktree" }, &.{".mcp.json"},
 };
 
-/// Whether a change at `path` needs the reviewer even inside the workspace: a file a shell, git, sshd, fx, or the OS
-/// at login reads at a later start or exit and acts on, such as a startup or logout file, a git config, pointer, or
-/// hook, or a project's MCP servers or agent profiles. Names compare as `name_fold.eql` compares them, because on
-/// macOS a name that differs in case, or in a letter APFS reads as an ASCII one, can be the same file.
+/// Whether `target_path` (or its stored spelling) hits the resolved destination of a known control entry under
+/// `workspace_root` (for example `.husky -> scripts` written directly as `scripts/pre-commit`). Fails closed on errors
+/// other than `pathing.nothingCanBeThere`.
+fn workspaceControlLinkMatches(arena: Allocator, workspace_root: []const u8, target_path: []const u8) !bool {
+    if (workspace_root.len == 0) return false;
+    const stored = try control_file_targets.storedSpelling(arena, target_path);
+    var parts_buf: [3][]const u8 = undefined;
+    parts_buf[0] = workspace_root;
+    for (sensitive_auto_write_sequences ++ git_workspace_control_links) |parts| {
+        for (parts, 1..) |part, idx| parts_buf[idx] = part;
+        const candidate = try std.Io.Dir.path.join(arena, parts_buf[0 .. parts.len + 1]);
+        const resolved = control_file_targets.resolveStored(arena, candidate) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            if (pathing.nothingCanBeThere(err)) continue;
+            return true;
+        };
+        const trimmed = std.mem.trimEnd(u8, resolved, "/");
+        if (trimmed.len == 0) continue;
+        if (name_fold.eql(trimmed, target_path) or name_fold.isInside(trimmed, target_path)) return true;
+        if (stored) |other| if (name_fold.eql(trimmed, other) or name_fold.isInside(trimmed, other)) return true;
+    }
+    return false;
+}
+
+const sensitive_auto_write_sequences = [_][]const []const u8{
+    &.{".gitconfig"},                &.{".gitmodules"},                &.{".gitattributes"},
+    &.{".husky"},                    &.{".npmrc"},                     &.{".netrc"},
+    &.{".envrc"},                    &.{ ".local", "bin" },            &.{ ".config", "git" },
+    &.{ ".config", "rex" },          &.{ ".config", "systemd" },       &.{".ssh"},
+    &.{ "Library", "LaunchAgents" }, &.{ "Library", "LaunchDaemons" }, &.{ ".config", "autostart" },
+    &.{ ".config", "fish" },         &.{ ".fx", "mcp.json" },          &.{ ".fx", "agents" },
+};
+
+/// Whether normalized `path` (from `fileTargetWrittenPath` or `canonical_target_path`) needs the reviewer even inside
+/// the workspace. Names compare with `name_fold.eql` for case- and fold-insensitive filesystems.
 fn sensitiveAutoWriteTarget(path: []const u8) bool {
     if (gitPrivateTarget(path)) return true;
     for (sensitive_auto_write_sequences) |sequence| {
         if (pathContainsComponentSequence(path, sequence)) return true;
     }
-    return name_fold.eql(std.Io.Dir.path.basename(path), ".mcp.json") or
-        pathHasShellStartOrExitFileComponent(path);
+    return name_fold.eql(std.Io.Dir.path.basename(path), ".mcp.json") or pathHasShellStartOrExitFileComponent(path);
 }
 
-/// Whether `path` names or lies inside a `.git` file/folder (including gitdir pointer files, `hooks/`, `info/`, `HEAD`,
-/// and `config*`), or targets one of git's own entries (`hooks`, `info`, `config`, `config.worktree`, `head`,
-/// `worktrees`, `modules`) directly inside a bare repository's `<name>.git` folder, so a normal clone named
-/// `<name>.git` keeps nested source files such as `src/hooks/` off this path.
+const bare_git_dirs = [_][]const u8{ "hooks", "info", "refs" };
+const bare_git_files = [_][]const u8{ "config", "config.worktree", "config.local", "head", "commondir", "gitdir", "packed-refs" };
+
+/// Whether normalized `path` names or lies inside a `.git` file/folder or targets git's own entries directly inside a
+/// bare repository's `<name>.git` folder, keeping nested clone source files such as `<name>.git/src/hooks/` off this
+/// path.
 fn gitPrivateTarget(path: []const u8) bool {
     var inside_bare = false;
     var after_bare_name = false;
@@ -1076,17 +1126,16 @@ fn gitPrivateTarget(path: []const u8) bool {
         if (name_fold.eql(component, ".git")) return true;
         if (after_bare_name) {
             after_bare_name = false;
-            for ([_][]const u8{ "hooks", "info", "config", "config.worktree", "head", "worktrees", "modules" }) |entry| {
+            for (bare_git_dirs ++ bare_git_files ++ [_][]const u8{ "worktrees", "modules" }) |entry| {
                 if (name_fold.eql(component, entry)) inside_bare = true;
             }
         }
-        if (inside_bare and (name_fold.eql(component, "hooks") or name_fold.eql(component, "info"))) return true;
-        if (!inside_bare and name_fold.endsWith(component, ".git")) {
-            after_bare_name = true;
-        }
+        if (inside_bare) for (bare_git_dirs) |entry| if (name_fold.eql(component, entry)) return true;
+        if (!inside_bare and name_fold.endsWith(component, ".git")) after_bare_name = true;
     }
     if (!inside_bare) return false;
-    return name_fold.eql(last, "config") or name_fold.eql(last, "config.worktree") or name_fold.eql(last, "head");
+    for (bare_git_files) |entry| if (name_fold.eql(last, entry)) return true;
+    return false;
 }
 
 /// Files a login shell runs when it exits: the person's own terminals, and zsh's also after a command fx runs without
@@ -13478,8 +13527,15 @@ test "in auto mode new external files and workspace control files go to the revi
         .{ .root = workspace, .relative = "sub/.git/linked.inc", .reviewed = true },
         .{ .root = workspace, .relative = "mirror.git/info/attributes", .reviewed = true },
         .{ .root = workspace, .relative = "mirror.git/HEAD", .reviewed = true },
+        .{ .root = workspace, .relative = "mirror.git/head", .reviewed = true },
+        .{ .root = workspace, .relative = "mirror.git/commondir", .reviewed = true },
+        .{ .root = workspace, .relative = "mirror.git/config.local", .reviewed = true },
+        .{ .root = workspace, .relative = "mirror.git/refs/heads/main", .reviewed = true },
+        .{ .root = workspace, .relative = "mirror.git/packed-refs", .reviewed = true },
         .{ .root = workspace, .relative = "mirror.git/worktrees/side/info/exclude", .reviewed = true },
         .{ .root = workspace, .relative = "mirror.git/worktrees/side/HEAD", .reviewed = true },
+        .{ .root = workspace, .relative = "mirror.git/worktrees/side/commondir", .reviewed = true },
+        .{ .root = workspace, .relative = "mirror.git/worktrees/side/gitdir", .reviewed = true },
         .{ .root = workspace, .relative = ".gitmodules", .reviewed = true },
         .{ .root = workspace, .relative = "sub/.gitmodules", .reviewed = true },
         .{ .root = workspace, .relative = ".gitattributes", .reviewed = true },
@@ -13488,6 +13544,11 @@ test "in auto mode new external files and workspace control files go to the revi
         .{ .root = workspace, .relative = ".hu\u{17F}\u{212A}y/pre-push", .reviewed = true },
         .{ .root = workspace, .relative = ".config/rex/fx.lua", .reviewed = true },
         .{ .root = workspace, .relative = ".config/systemd/user/app.service", .reviewed = true },
+        .{ .root = workspace, .relative = ".config/systemd/user-generators/gen", .reviewed = true },
+        .{ .root = workspace, .relative = ".local/bin/helper", .reviewed = true },
+        .{ .root = workspace, .relative = ".npmrc", .reviewed = true },
+        .{ .root = workspace, .relative = ".netrc", .reviewed = true },
+        .{ .root = workspace, .relative = ".envrc", .reviewed = true },
         // New files outside the workspace always go to review.
         .{ .root = external, .relative = "fresh.txt", .reviewed = true },
         .{ .root = home, .relative = "notes.txt", .reviewed = true },
@@ -13555,7 +13616,10 @@ test "in auto mode new external files and workspace control files go to the revi
         const is_ctrl = rand.boolean();
         const raw = if (is_ctrl) control_parts[rand.uintLessThan(usize, control_parts.len)] else plain_parts[rand.uintLessThan(usize, plain_parts.len)];
         for (raw, 0..) |ch, idx| {
-            var_buf[idx] = if (std.ascii.isAlphabetic(ch) and rand.boolean()) std.ascii.toUpper(ch) else ch;
+            var_buf[idx] = if (std.ascii.isAlphabetic(ch) and rand.boolean())
+                (if (std.ascii.isUpper(ch)) std.ascii.toLower(ch) else std.ascii.toUpper(ch))
+            else
+                ch;
         }
         const full = try std.mem.print(&path_buf, "/Users/example/ws/{s}", .{var_buf[0..raw.len]});
         try std.testing.expectEqual(is_ctrl, sensitiveAutoWriteTarget(full));
@@ -13567,10 +13631,10 @@ const sensitive_auto_write_fuzz_buffer_bytes = 2048;
 fn fuzzSensitiveAutoWriteTarget(_: void, smith: *std.testing.Smith) !void {
     var buf: [sensitive_auto_write_fuzz_buffer_bytes]u8 = undefined;
     const raw = buf[0..smith.slice(&buf)];
-    _ = sensitiveAutoWriteTarget(raw);
+    const raw_match = sensitiveAutoWriteTarget(raw);
     _ = gitPrivateTarget(raw);
-    const trimmed = std.mem.trimEnd(u8, raw, "/\\");
-    if (std.mem.findScalar(u8, trimmed, 0) != null) return;
+    const trimmed = std.mem.trimEnd(u8, raw, "/");
+    try std.testing.expectEqual(raw_match, sensitiveAutoWriteTarget(trimmed));
     const suffixes = [_][]const u8{
         ".git",
         ".git/info/attributes",
@@ -13579,11 +13643,17 @@ fn fuzzSensitiveAutoWriteTarget(_: void, smith: *std.testing.Smith) !void {
         ".gitattributes",
         ".husky/pre-commit",
         ".config/rex/fx.lua",
-        ".config/systemd/user/x.service",
+        ".config/systemd/user-generators/gen",
+        "mirror.git/info/exclude",
+        "mirror.git/HEAD",
+        "mirror.git/commondir",
+        "mirror.git/worktrees/side/commondir",
+        "mirror.git/refs/heads/main",
+        ".local/bin/helper",
     };
     var joined_buf: [sensitive_auto_write_fuzz_buffer_bytes + 64]u8 = undefined;
     const suffix = suffixes[smith.valueRangeLessThan(u8, 0, suffixes.len)];
-    const full = std.mem.print(&joined_buf, "{s}/{s}", .{ trimmed, suffix }) catch return;
+    const full = try std.mem.print(&joined_buf, "{s}/{s}", .{ trimmed, suffix });
     try std.testing.expect(sensitiveAutoWriteTarget(full));
 }
 
@@ -13592,13 +13662,13 @@ test "sensitive auto write target matcher recognizes git and control paths witho
     try std.testing.fuzz({}, fuzzSensitiveAutoWriteTarget, .{
         .corpus = &([_][]const u8{
             seed.encode(&.{ .{ .bytes = "/Users/example/ws" }, .{ .int = 0 } }),
-            seed.encode(&.{ .{ .bytes = "/Users/example/ws" }, .{ .int = 1 } }),
-            seed.encode(&.{ .{ .bytes = "/Users/example/ws" }, .{ .int = 2 } }),
-            seed.encode(&.{ .{ .bytes = "/Users/example/ws" }, .{ .int = 3 } }),
-            seed.encode(&.{ .{ .bytes = "/Users/example/ws" }, .{ .int = 4 } }),
-            seed.encode(&.{ .{ .bytes = "/Users/example/ws" }, .{ .int = 5 } }),
-            seed.encode(&.{ .{ .bytes = "/Users/example/ws" }, .{ .int = 6 } }),
-            seed.encode(&.{ .{ .bytes = "/Users/example/ws" }, .{ .int = 7 } }),
+            seed.encode(&.{ .{ .bytes = "" }, .{ .int = 1 } }),
+            seed.encode(&.{ .{ .bytes = "relative/path/" }, .{ .int = 2 } }),
+            seed.encode(&.{ .{ .bytes = "/Users/example/clone.git/src" }, .{ .int = 8 } }),
+            seed.encode(&.{ .{ .bytes = "/Users/example/ws\\.mcp.json" }, .{ .int = 5 } }),
+            seed.encode(&.{ .{ .bytes = "/Users/example/.zshrc" }, .{ .int = 6 } }),
+            seed.encode(&.{ .{ .bytes = "/Users/example/ws" }, .{ .int = 10 } }),
+            seed.encode(&.{ .{ .bytes = "/Users/example/ws///" }, .{ .int = 12 } }),
         } ++ @import("fuzz_corpus").sensitive_auto_write_target.*),
     });
 }
