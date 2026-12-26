@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import unittest
 import unittest.mock
 import hashlib
@@ -2854,27 +2855,29 @@ class DifferentialAndRefreshRegressionTests(unittest.TestCase):
                     "--target", "aarch64-macos",
                     "--corpus", str(corpus_path),
                 ])
-                with (
-                    mock.patch.object(pgso_main, "build_workers", return_value=1),
-                    mock.patch.object(pgso_main.Toolchain, "discover", return_value=fake_tc),
-                    mock.patch.object(pgso_main, "_runtime_versions", return_value=(pathlib.Path("bun"), pathlib.Path("hyperfine"), {})),
-                    mock.patch.object(pgso_main, "load_corpus", return_value=fake_corpus),
-                    mock.patch.object(pgso_main, "_git_output", side_effect=["a" * 40, ""]),
-                    mock.patch.object(pgso_main, "build_control_and_bitcode", return_value=(control, "b" * 64)),
-                    mock.patch.object(pgso_main, "emit_bitcode", return_value="b" * 64),
-                    mock.patch.object(pgso_main, "build_instrumented", return_value=()),
-                    mock.patch.object(pgso_main, "merge_profile_batch", side_effect=fake_merge),
-                    mock.patch.object(pgso_main, "read_sha256", return_value="e" * 64),
-                    mock.patch.object(pgso_main, "profile_evidence", return_value={}),
-                    mock.patch.object(pgso_main, "run_corpus", side_effect=fake_corpus_run),
-                    mock.patch.object(pgso_main, "_profile_summary", return_value="summary"),
-                    mock.patch.object(pgso_main.dataclasses, "asdict", return_value={}),
-                    mock.patch.object(pgso_main, "build_profile_linked_benchmarks", return_value=linked),
-                    mock.patch.object(pgso_main, "exempt_cold_startup_functions", side_effect=fake_exempt),
-                    mock.patch.object(pgso_main, "collect_no_merge_functions", side_effect=fake_no_merge),
-                    self.assertRaises(_Stop),
-                ):
-                    pgso_main.run_command(args)
+                with contextlib.ExitStack() as stack:
+                    for cm in (
+                        mock.patch.object(pgso_main, "build_workers", return_value=1),
+                        mock.patch.object(pgso_main.Toolchain, "discover", return_value=fake_tc),
+                        mock.patch.object(pgso_main, "_runtime_versions", return_value=(pathlib.Path("bun"), pathlib.Path("hyperfine"), {})),
+                        mock.patch.object(pgso_main, "load_corpus", return_value=fake_corpus),
+                        mock.patch.object(pgso_main, "_git_output", side_effect=["a" * 40, ""]),
+                        mock.patch.object(pgso_main, "build_control_and_bitcode", return_value=(control, "b" * 64)),
+                        mock.patch.object(pgso_main, "emit_bitcode", return_value="b" * 64),
+                        mock.patch.object(pgso_main, "build_instrumented", return_value=()),
+                        mock.patch.object(pgso_main, "merge_profile_batch", side_effect=fake_merge),
+                        mock.patch.object(pgso_main, "read_sha256", return_value="e" * 64),
+                        mock.patch.object(pgso_main, "profile_evidence", return_value={}),
+                        mock.patch.object(pgso_main, "run_corpus", side_effect=fake_corpus_run),
+                        mock.patch.object(pgso_main, "_profile_summary", return_value="summary"),
+                        mock.patch.object(pgso_main.dataclasses, "asdict", return_value={}),
+                        mock.patch.object(pgso_main, "build_profile_linked_benchmarks", return_value=linked),
+                        mock.patch.object(pgso_main, "exempt_cold_startup_functions", side_effect=fake_exempt),
+                        mock.patch.object(pgso_main, "collect_no_merge_functions", side_effect=fake_no_merge),
+                    ):
+                        stack.enter_context(cm)
+                    with self.assertRaises(_Stop):
+                        pgso_main.run_command(args)
                 self.assertEqual(1, len(captured))
                 if write_proftext:
                     self.assertEqual({"shared_fn", "startup_cold"}, captured[0]["allowed_functions"])

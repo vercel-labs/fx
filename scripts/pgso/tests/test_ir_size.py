@@ -1332,6 +1332,104 @@ declare fastcc i16 @append(ptr, i64)
 attributes #0 = { nocallback nofree nounwind willreturn memory(argmem: readwrite) }
 """
 
+# Three identical multi-exit regions where region 0/1 have outputs only on exits
+# 0 and 2 while region 2 also has an output on exit 1. LLVM's IROutliner emits
+# `i32 0 -> output_block_2_1` on exit 1 instead of `i32 1`, dropping region 2's
+# output store and overflowing region 0/1's output slot.
+MISMATCHED_OUTPUT_SWITCH = """
+target triple = "x86_64-unknown-linux-musl"
+
+declare i32 @callee(ptr, i32, i32, i32)
+declare i32 @check(i32, ptr)
+
+define i64 @caller_pair(ptr %p0, ptr %p1, ptr %p2, i32 %sel) minsize cold {
+entry:
+  switch i32 %sel, label %regB [
+    i32 0, label %regA0
+    i32 1, label %regA1
+  ]
+
+regA0:
+  %a1 = call i32 @callee(ptr %p0, i32 1, i32 2, i32 3)
+  %a2 = call i32 @check(i32 %a1, ptr %p0)
+  %a3 = icmp eq i32 %a2, 0
+  br i1 %a3, label %regA0_ok, label %regA0_err
+
+regA0_err:
+  %a_e = add i32 %a2, 1
+  br label %err
+
+regA0_ok:
+  %a0 = getelementptr inbounds i8, ptr %p0, i64 24
+  %a4 = load i8, ptr %a0, align 1
+  %a5 = icmp eq i8 %a4, 1
+  br i1 %a5, label %regA0_done, label %regA0_bad
+
+regA0_bad:
+  %a6 = zext i8 %a4 to i64
+  br label %bad
+
+regA0_done:
+  ret i64 10
+
+regA1:
+  %c1 = call i32 @callee(ptr %p1, i32 1, i32 2, i32 3)
+  %c2 = call i32 @check(i32 %c1, ptr %p1)
+  %c3 = icmp eq i32 %c2, 0
+  br i1 %c3, label %regA1_ok, label %regA1_err
+
+regA1_err:
+  %c_e = add i32 %c2, 1
+  br label %err
+
+regA1_ok:
+  %c0 = getelementptr inbounds i8, ptr %p1, i64 24
+  %c4 = load i8, ptr %c0, align 1
+  %c5 = icmp eq i8 %c4, 1
+  br i1 %c5, label %regA1_done, label %regA1_bad
+
+regA1_bad:
+  %c6 = zext i8 %c4 to i64
+  br label %bad
+
+regA1_done:
+  ret i64 20
+
+regB:
+  %b1 = call i32 @callee(ptr %p2, i32 1, i32 2, i32 3)
+  %b2 = call i32 @check(i32 %b1, ptr %p2)
+  %b3 = icmp eq i32 %b2, 0
+  br i1 %b3, label %regB_ok, label %regB_err
+
+regB_err:
+  %b_e = add i32 %b2, 1
+  br label %err
+
+regB_ok:
+  %b0 = getelementptr inbounds i8, ptr %p2, i64 24
+  %b4 = load i8, ptr %b0, align 1
+  %b5 = icmp eq i8 %b4, 1
+  br i1 %b5, label %regB_done, label %regB_bad
+
+regB_bad:
+  %b6 = zext i8 %b4 to i64
+  br label %bad
+
+regB_done:
+  %b7 = ptrtoint ptr %b0 to i64
+  ret i64 %b7
+
+err:
+  %e = phi i32 [ %a_e, %regA0_err ], [ %c_e, %regA1_err ], [ %b_e, %regB_err ]
+  %e64 = zext i32 %e to i64
+  ret i64 %e64
+
+bad:
+  %v = phi i64 [ %a6, %regA0_bad ], [ %c6, %regA1_bad ], [ %b6, %regB_bad ]
+  ret i64 %v
+}
+"""
+
 
 @unittest.skipUnless(AVAILABLE, "pinned LLVM with libLLVM is not installed")
 class OutlinedConstantTests(LlvmCase):
@@ -1394,6 +1492,112 @@ class OutlinedConstantTests(LlvmCase):
         summary = self.dropped(self.outline(widened))
 
         self.assertEqual({"callers": [], "instances": [], "outlined_functions": 1, "pass": "dropped-outputs"}, summary)
+
+    def test_dropped_outputs_flags_inconsistent_output_switch_cases(self) -> None:
+        source = self.assemble("mismatched_switch", MISMATCHED_OUTPUT_SWITCH)
+        outlined = self.outline(source)
+        ir = self.text(outlined)
+        self.assertIn("i32 0, label %output_block_2_1", ir)
+        self.assertIn("i32 1, label %output_block_2_0", ir)
+
+        summary = self.dropped(outlined)
+        self.assertEqual(1, summary["outlined_functions"])
+        self.assertEqual(["caller_pair"], summary["callers"])
+        [instance] = summary["instances"]
+        self.assertEqual("outlined_ir_func_0", instance["function"])
+        self.assertIn("output_block_2_1", instance["blocks"])
+        self.assertTrue(instance["stores_to_parameter"])
+        self.assertEqual(["caller_pair"], instance["callers"])
+
+        check = self.check(outlined)
+        self.assertEqual(1, check.returncode, check.stdout)
+        self.assertIn("outlined_ir_func_0", check.stderr)
+        self.assertIn("caller_pair", check.stderr)
+
+        # Marking the flagged caller `nooutline` and re-outlining clears it.
+        excl = self.root / "excl.txt"
+        excl.write_text("caller_pair\n", encoding="utf-8")
+        no_out = self.root / "mismatched_switch.noout.bc"
+        res = subprocess.run(
+            [
+                sys.executable,
+                str(IR_SIZE_SCRIPT),
+                "--libllvm",
+                str(LIBLLVM),
+                "--functions",
+                str(excl),
+                "no-outline",
+                str(source),
+                str(no_out),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(0, res.returncode, res.stderr)
+        reoutlined = self.outline(no_out)
+        self.assertEqual([], self.dropped(reoutlined)["instances"])
+        self.assertEqual(0, self.check(reoutlined).returncode)
+
+    def test_dropped_outputs_flags_null_and_small_alloca_output_slots(self) -> None:
+        base_fn = (
+            'target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"\n'
+            'target triple = "x86_64-unknown-linux-musl"\n'
+            "define internal void @outlined_ir_func_0(ptr %in, ptr %out, i32 %sel) {\n"
+            "entry:\n"
+            "  switch i32 %sel, label %final_block_0 [\n"
+            "    i32 0, label %output_block_0_0\n"
+            "  ]\n"
+            "output_block_0_0:\n"
+            "  store ptr %in, ptr %out, align 8\n"
+            "  br label %final_block_0\n"
+            "final_block_0:\n"
+            "  ret void\n"
+            "}\n"
+        )
+        # Safe caller: valid 8-byte alloca for case 0, null only on default (-1).
+        safe_ir = base_fn + (
+            "define void @safe_caller(ptr %p) {\n"
+            "entry:\n"
+            "  %slot = alloca ptr, align 8\n"
+            "  call void @outlined_ir_func_0(ptr %p, ptr %slot, i32 0)\n"
+            "  call void @outlined_ir_func_0(ptr %p, ptr null, i32 -1)\n"
+            "  ret void\n"
+            "}\n"
+        )
+        safe_bc = self.assemble("switch_slot_safe", safe_ir)
+        self.assertEqual([], self.dropped(safe_bc)["instances"])
+        self.assertEqual(0, self.check(safe_bc).returncode)
+
+        for label, bad_caller in (
+            (
+                "null_output_slot",
+                "define void @bad_caller(ptr %p) {\n"
+                "entry:\n"
+                "  call void @outlined_ir_func_0(ptr %p, ptr null, i32 0)\n"
+                "  ret void\n"
+                "}\n",
+            ),
+            (
+                "small_alloca_slot",
+                "define void @bad_caller(ptr %p) {\n"
+                "entry:\n"
+                "  %slot = alloca i16, align 2\n"
+                "  call void @outlined_ir_func_0(ptr %p, ptr %slot, i32 0)\n"
+                "  ret void\n"
+                "}\n",
+            ),
+        ):
+            with self.subTest(case=label):
+                bad_bc = self.assemble(f"switch_slot_{label}", base_fn + bad_caller)
+                summary = self.dropped(bad_bc)
+                self.assertEqual(["bad_caller"], summary["callers"], summary)
+                self.assertEqual(1, len(summary["instances"]), summary)
+                self.assertEqual("outlined_ir_func_0", summary["instances"][0]["function"])
+                self.assertIn("output_block_0_0", summary["instances"][0]["blocks"])
+                check = self.check(bad_bc)
+                self.assertEqual(1, check.returncode, check.stdout)
+                self.assertIn("outlined_ir_func_0", check.stderr)
+                self.assertIn("bad_caller", check.stderr)
 
     def test_check_rejects_a_nested_constant_the_outliner_folded_into_a_parameter(self) -> None:
         outlined = self.outline(self.assemble("nested", NESTED_CONSTANT))
@@ -8529,6 +8733,37 @@ class LazyInflateSideEffectStrippingTests(LlvmCase):
                     self.assertEqual([], self.CLI._forbidden_metadata_in_body(dis, body))
                 else:
                     self.assertIn("!invariant.load", body)
+
+    def test_compress_cold_rodata_excludes_live_startup_network_prefixes(self) -> None:
+        live_fns = (
+            ("s_tls", "crypto.tls.Client.init", "tls_handshake_payload_"),
+            ("s_25519", "crypto.25519.curve25519.Curve25519.clampedMul", "curve25519_payload_"),
+            ("s_cat", "core.gateway.model_catalog.modelTierRank", "model_catalog_payload_"),
+            ("s_gwerr", "core.shared.gateway_error_format.formatFallbackBounded", "gateway_err_payload_"),
+            ("s_diff", "core.output.diff.reviewElisionText", "diff_elision_payload_"),
+            ("s_http", "http.Client.connect", "http_client_payload_"),
+            ("s_float", "fmt.parse_float.parseFloat__func_1", "parse_float_payload_"),
+            ("s_print", "mem.print__func_1", "mem_print_payload_"),
+        )
+        globals_ir = "".join(
+            self.CLI._cold_cstr(sym, text * 16) for sym, _, text in live_fns
+        ) + self.CLI._cold_cstr("s_cold", "unrelated_cold_payload_" * 16)
+        fns_ir = "".join(
+            f'define internal ptr @"{fn_name}"() cold minsize noinline {{\n  ret ptr @{sym}\n}}\n'
+            for sym, fn_name, _ in live_fns
+        ) + 'define internal ptr @"cold.unrelated.helper"() cold minsize noinline {\n  ret ptr @s_cold\n}\n'
+        ir = self.CLI.INFLATE_RO_STUB + globals_ir + fns_ir
+        _, summary, dis = self._run_checked(
+            "live_startup_rodata_exclude", "compress-cold-rodata", ir
+        )
+        self.assertEqual(1, summary["chunks"], summary)
+        self.assertEqual(1, summary["items"], summary)
+        self.assertEqual(1, summary["guard_calls"], summary)
+        self.assertEqual(len(live_fns), summary.get("excluded_live_startup"), summary)
+        parsed = self.CLI._parse_functions(dis)
+        for _, fn_name, _ in live_fns:
+            self.assertNotIn("pgso.ensure_cold_rodata", parsed[fn_name][2], fn_name)
+        self.assertIn("pgso.ensure_cold_rodata", parsed["cold.unrelated.helper"][2])
 
 
 class _FakeStripLlvm:
