@@ -1217,3 +1217,31 @@ export function parseStreamToolCalls(stream: string): ResponseToolCall[] {
   }
   return calls.map(({ state: _, ...call }) => call);
 }
+
+export type SubagentCall = {
+  action?: string;
+  agent?: string;
+  agents?: string[];
+  message?: string;
+};
+
+/** Subagent names targeted by a `close` call (singular `agent` or batch `agents`). */
+export function closedSubagentNames(call: SubagentCall): string[] {
+  // fx refuses the whole call when it sets both fields or any name is invalid.
+  if (call.action !== "close" || (call.agent !== undefined && call.agents !== undefined)) return [];
+  const names = call.agent !== undefined ? [call.agent] : Array.isArray(call.agents) ? call.agents : [];
+  return names.every((name) => typeof name === "string" && name.length > 0 && name !== "parent") ? names : [];
+}
+
+/** Subagents still open after a sequence of `subagent` calls (ignoring `"parent"`). */
+export function openSubagents(calls: readonly SubagentCall[]): string[] {
+  const open = new Set<string>();
+  for (const call of calls) {
+    if (call.action === "message" && call.agent && call.agent !== "parent") {
+      open.add(call.agent);
+    } else if (call.action === "close") {
+      for (const name of closedSubagentNames(call)) open.delete(name);
+    }
+  }
+  return [...open];
+}

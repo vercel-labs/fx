@@ -6,10 +6,13 @@ import {
   assertCommandSucceeds,
   cleanupIsolatedTestHome,
   cleanupWorkDir,
+  closedSubagentNames,
   createIsolatedTestHome,
   createWorkDir,
   EVAL_MODEL,
+  openSubagents,
   runFx,
+  type SubagentCall,
 } from "./eval-helpers";
 
 // Main manages its subagents the way a lead manages a team. Every subagent
@@ -60,8 +63,6 @@ assert.strictEqual(range([4, 9, 1]), 8);
 console.log("ok");
 `;
 
-type SubagentCall = { action?: string; agent?: string; message?: string };
-
 /** Main's subagent calls, in order, from its saved session log. */
 function subagentCalls(fxHome: string, sessionId: string): SubagentCall[] {
   const log = join(fxHome, ".fx", "sessions", "v2", sessionId, "log.jsonl");
@@ -83,18 +84,6 @@ function messagedNames(calls: SubagentCall[]): string[] {
     if (!names.includes(call.agent)) names.push(call.agent);
   }
   return names;
-}
-
-/** The subagents still open after main's last call. A message after a close
- * starts a new one under that name. */
-function openAtEnd(calls: SubagentCall[]): string[] {
-  const open = new Set<string>();
-  for (const call of calls) {
-    if (!call.agent || call.agent === "parent") continue;
-    if (call.action === "message") open.add(call.agent);
-    if (call.action === "close") open.delete(call.agent);
-  }
-  return [...open];
 }
 
 function setup(): { ask: (args: string[]) => Promise<any> } {
@@ -140,7 +129,7 @@ describe("eval: subagent team", () => {
       ]);
       const calls = subagentCalls(home!, result.session_id);
       const finalText = String(result.final_output ?? result.output ?? "");
-      console.log(`  subagent calls: ${JSON.stringify(calls.map(({ action, agent }) => ({ action, agent })))}`);
+      console.log(`  subagent calls: ${JSON.stringify(calls.map(({ action, agent, agents }) => ({ action, agent, agents })))}`);
       console.log(`  final: ${finalText.slice(0, 400)}`);
 
       writeFileSync(join(workDir!, "check.js"), CHECK);
@@ -151,11 +140,11 @@ describe("eval: subagent team", () => {
       const [builder, reviewer] = names as [string, string];
       const reviewStart = calls.findIndex((call) => call.action === "message" && call.agent === reviewer);
       // The builder was not closed before the review started.
-      expect(calls.slice(0, reviewStart).some((call) => call.action === "close" && call.agent === builder)).toBe(false);
+      expect(calls.slice(0, reviewStart).some((call) => closedSubagentNames(call).includes(builder))).toBe(false);
       // Fixes after the review went to the builder, not to a third subagent.
       expect(names.length).toBe(2);
       // Each subagent still open at the end is one main told the user about.
-      for (const name of openAtEnd(calls)) expect(finalText).toContain(name);
+      for (const name of openSubagents(calls)) expect(finalText).toContain(name);
     },
     TIMEOUT,
   );
@@ -179,12 +168,12 @@ describe("eval: subagent team", () => {
       ]);
       const calls = subagentCalls(home!, result.session_id);
       const finalText = String(result.final_output ?? result.output ?? "");
-      console.log(`  subagent calls: ${JSON.stringify(calls.map(({ action, agent }) => ({ action, agent })))}`);
+      console.log(`  subagent calls: ${JSON.stringify(calls.map(({ action, agent, agents }) => ({ action, agent, agents })))}`);
       console.log(`  final: ${finalText.slice(0, 600)}`);
 
       const names = messagedNames(calls);
       expect(names.length).toBeGreaterThanOrEqual(2);
-      const open = openAtEnd(calls);
+      const open = openSubagents(calls);
       // Either main closed the finished ones, or it named each one it kept
       // for the user.
       for (const name of open) expect(finalText).toContain(name);
