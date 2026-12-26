@@ -35,7 +35,7 @@
 //
 // On Linux a third child creates an engine with a session, which starts the
 // cancel marker, then closes and destroys it: the host's process keeps no
-// pipe of the engine's (`RULES.md` R3.9). The marker holds no descriptor, and
+// pipe of the engine's (`RULES.md` D7). The marker holds no descriptor, and
 // the end of the engine's last session stops its task (`session_adapter.zig`
 // test "the end of the session that watches a cancel stops the cancel marker
 // it started").

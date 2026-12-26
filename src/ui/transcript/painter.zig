@@ -960,7 +960,7 @@ const FlowOffsetProjection = struct {
 /// Counts visible non-whitespace bytes in `bytes`, skipping ANSI CSI/OSC/ESC
 /// sequences and ASCII whitespace (`' '`, `'\t'`, `'\r'`, `'\n'`). This count
 /// is invariant across width rewrapping where soft line breaks, indentation,
-/// and SGR/OSC continuation sequences are inserted or removed (`RULES.md` R1.8).
+/// and SGR/OSC continuation sequences are inserted or removed (`RULES.md` A4).
 pub fn countVisibleNonSpaceBytes(bytes: []const u8) usize {
     var count: usize = 0;
     var i: usize = 0;
@@ -1016,7 +1016,7 @@ pub fn visualRowsInBytes(bytes: []const u8, cols: u16) u32 {
 
 /// Maps a committed visible-non-whitespace byte count onto the starting visual
 /// row in `flow` at width `cols` so the resume floor stays exact even when a
-/// width change while stopped rewraps lines and inserts indentation (`RULES.md` R1.8).
+/// width change while stopped rewraps lines and inserts indentation (`RULES.md` A4).
 pub fn visualOffsetAfterVisibleNonSpaceBytesInFlow(
     flow: []const u8,
     cols: u16,
@@ -1062,7 +1062,7 @@ pub fn visualOffsetAfterVisibleNonSpaceBytesInFlow(
 
 /// Returns the byte offset in `bytes` where visual row `target_visual_offset`
 /// starts at width `cols`, using the same wrapping measurement as the painter
-/// (`RULES.md` R1.8).
+/// (`RULES.md` A4).
 pub fn flowOffsetForVisualOffsetInBytes(
     bytes: []const u8,
     cols: u16,

@@ -227,6 +227,8 @@ export type FakeVercelOptions = {
   testToken?: string;
   /// Called once a request has its status, before its body streams.
   afterRequest?: (entry: FakeVercelLogEntry) => void | Promise<void>;
+  /// When false, defer the macOS GNU sandbox-tools check until a sandbox command actually runs.
+  requireSandboxTools?: boolean;
 };
 
 export type FakeVercelApi = {
@@ -469,7 +471,7 @@ function classify(body: CommandBody, args: string[]): FakeVercelCommandKind {
 }
 
 export function startFakeVercelApi(options: FakeVercelOptions): FakeVercelApi {
-  requireSandboxTools();
+  if (options.requireSandboxTools !== false) requireSandboxTools();
   const privateRoot = resolve(options.privateRoot);
   const macRoots = [...(options.macRoots ?? [])].map((root) => resolve(root)).sort((a, b) => b.length - a.length);
   for (const root of macRoots) {
@@ -638,6 +640,7 @@ export function startFakeVercelApi(options: FakeVercelOptions): FakeVercelApi {
       end(0);
       return state;
     }
+    requireSandboxTools();
     // bsdtar on macOS adds AppleDouble ._ entries for files with extended attributes; the Linux sandbox has none.
     const env: Record<string, string> = { PATH: sandboxPath(), HOME: home, LANG: "C.UTF-8", COPYFILE_DISABLE: "1" };
     if (body.env && typeof body.env === "object") {

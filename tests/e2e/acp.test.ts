@@ -1734,7 +1734,7 @@ describe("configured provider ACP --provider with no model flag", () => {
 // A session's pair comes from its own sources: the flags, the environment,
 // its saved pair, and the settings of its workspace. A refusal names only
 // what failed, and a refused request changes nothing, least of all a
-// running prompt (R2.4, R3.8).
+// running prompt (RULES D6, RULES D9).
 describe("configured provider ACP session pairs from their own sources", () => {
   const chats = (fixture: ReturnType<typeof createConfiguredProviderFixture>, since: number) =>
     fixture.requests.slice(since).filter((request) => request.path === "/v1/chat/completions").map((request) => `${request.body?.model} ${request.authorization}`);
@@ -25259,7 +25259,7 @@ describe("acp: model-independent", () => {
 
         expect(run.promptResult.result.stopReason).toBe("end_turn");
         // The client is asked about the child's waiting call, which main's own
-        // check put in front of it (RULES.md R4.1, R4.3).
+        // check put in front of it (RULES.md S1, RULES S7).
         const permissions = run.messages.filter(
           (message: any) => message.method === "session/request_permission",
         );

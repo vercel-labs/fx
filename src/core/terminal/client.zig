@@ -3187,7 +3187,7 @@ const TerminalAtExit = enum { open, closed };
 /// The terminal's command leaves a process in its session and ends by itself
 /// before fx exits, so the exit close finds the terminal ended and hangs
 /// nothing up. The host kept the launcher for that process, and the close
-/// must still end it and collect the launcher (`RULES.md` R3.9;
+/// must still end it and collect the launcher (`RULES.md` D7;
 /// `tests/tla/terminal/TerminalLifecycle.tla` NoHolderAfterCleanExit).
 fn expectExitEndsWhatAnEndedTerminalLeft(left: LeftProcess, at_exit: TerminalAtExit) !void {
     var fixture: LiveTerminalFixture = undefined;

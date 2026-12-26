@@ -726,7 +726,7 @@ pub const TurnHooks = struct {
         if (!self.wants(.stop_failure, null)) return;
 
         // A provider's error can quote the key it refused, whole or cut short,
-        // and a hook is a program fx does not own (R4.8).
+        // and a hook is a program fx does not own (RULES S3).
         const masked_detail = text_utils.maskSecretsCutShort(arena, detail) catch |err| {
             debug_trace.logf("hooks", "dropped StopFailure hooks: {s}", .{@errorName(err)});
             return;
@@ -920,7 +920,7 @@ fn withPermissionName(buffer: []hooks_engine.Field, count: usize, mcp: ?types.Mc
 
 /// The warning a PreToolUse deny shows on screen: the hook, the tool it stopped, and its reason
 /// when it gave one. The model gets the bare reason separately, unescaped. The hook's id, its reason,
-/// and the tool's name are outside text, so they are escaped here, where the person's text is built (R4.6).
+/// and the tool's name are outside text, so they are escaped here, where the person's text is built (RULES S8).
 fn denyNoticeText(arena: std.mem.Allocator, hook_id: []const u8, tool: []const u8, reason: ?[]const u8) std.mem.Allocator.Error![]u8 {
     if (reason) |text| {
         if (text.len > 0) return arena.print("Hook {f} blocked {f}: {f}", .{ text_utils.terminalSafe(hook_id), text_utils.terminalSafe(tool), text_utils.terminalSafe(text) });
@@ -1017,7 +1017,7 @@ fn denyNoticeFor(arena: std.mem.Allocator, outcome: *const hooks_engine.Outcome,
 }
 
 /// The notice a PreToolUse hook's stop shows the person: the reason the hook gave, escaped as the
-/// other hook notices are (R4.6). The model's copy of the reason is a tool result, built elsewhere.
+/// other hook notices are (RULES S8). The model's copy of the reason is a tool result, built elsewhere.
 pub fn stopNoticeText(arena: std.mem.Allocator, reason: []const u8) std.mem.Allocator.Error![]u8 {
     if (comptime !file_hooks_included) return arena.dupe(u8, "");
     return arena.print("A hook ended the turn: {f}", .{text_utils.terminalSafe(reason)});
@@ -1341,7 +1341,7 @@ const ChangeKind = enum {
     }
 };
 
-/// The one decision for a ConfigChange or PreModelSwitch event (R1.8). It runs the hooks that listen for `event`
+/// The one decision for a ConfigChange or PreModelSwitch event (RULES A4). It runs the hooks that listen for `event`
 /// with `cancel` (null when nothing can cancel it), and returns the refusal (null when no hook refused) and the
 /// notices. The synchronous callers and the HookGate thread both call it, so they decide alike. A dispatch error
 /// lets the change go ahead.
@@ -1444,11 +1444,11 @@ fn dupeOptional(arena: std.mem.Allocator, text: ?[]const u8) std.mem.Allocator.E
     return try arena.dupe(u8, value);
 }
 
-/// Runs one ConfigChange or PreModelSwitch decision on a thread, so the UI thread never waits for a hook (R2.1).
+/// Runs one ConfigChange or PreModelSwitch decision on a thread, so the UI thread never waits for a hook (RULES H3).
 /// The hook adapter owns it. `start` copies the event into the gate's own arena, so the caller may reuse its buffers.
-/// `requestCancel` sets the flag the hooks poll (R2.4). `take` returns the result once the task has finished, and
+/// `requestCancel` sets the flag the hooks poll (RULES D6). `take` returns the result once the task has finished, and
 /// never waits for it. A gate cancelled while its task still runs stays open until the task ends, and the next
-/// `take` frees it. `deinit` cancels and awaits a gate that is still open, for exit (R3.9).
+/// `take` frees it. `deinit` cancels and awaits a gate that is still open, for exit (RULES D7).
 pub const HookGate = struct {
     alloc: std.mem.Allocator,
     current: ?*Job = null,
@@ -1729,7 +1729,7 @@ fn decidedNotices(arena: std.mem.Allocator, notices: []const hooks_engine.answer
     };
 }
 
-/// The text a person reads for a hook notice. Hook text is escaped here, where the notice is built (R4.6),
+/// The text a person reads for a hook notice. Hook text is escaped here, where the notice is built (RULES S8),
 /// so every consumer (the screen, `fx ask`, ACP) gets safe text and must not escape it again.
 /// Allocated with `arena`.
 fn noticeText(arena: std.mem.Allocator, notice: hooks_engine.answer.Notice) std.mem.Allocator.Error![]u8 {
@@ -1778,7 +1778,7 @@ const HeldNotices = struct {
     }
 };
 
-/// The notices for `held`, worded for `hint`. Paths are outside text, so they are escaped here (R4.6). Allocated with
+/// The notices for `held`, worded for `hint`. Paths are outside text, so they are escaped here (RULES S8). Allocated with
 /// `arena`.
 fn heldNotices(arena: std.mem.Allocator, held: hooks_host.Held, hint: TrustHint, folder: []const u8) std.mem.Allocator.Error!HeldNotices {
     var notices: HeldNotices = .{};
@@ -3421,7 +3421,7 @@ test "a StopFailure hook gets the provider's error with every key masked, and no
     );
 
     // The mask's own allocation fails: the hook gets nothing rather than the
-    // unmasked text, though later allocations would succeed (R4.8).
+    // unmasked text, though later allocations would succeed (RULES S3).
     try fixture.tmp.dir.deleteFile(io_mod.getIo(), "workspace/stop-failure.json");
     var one_shot = testing_allocator.OneShotFailure{ .child = arena, .fail_index = 0 };
     turn.stopFailure(one_shot.allocator(), 403, detail);
@@ -3558,7 +3558,7 @@ test "a Notification hook runs in the background with its type" {
         .trust_required = false,
     };
     notification(lifecycle, "permission_prompt", "fx needs your permission to continue");
-    // The run is in the background. deinit cancels a background run at exit (R2.5), so wait for it first.
+    // The run is in the background. deinit cancels a background run at exit (RULES P2), so wait for it first.
     runtime.waitDetached();
     runtime.deinit();
     runtime_live = false;
@@ -4074,7 +4074,7 @@ test "a PreModelSwitch hook refuses a model change" {
     try std.testing.expectEqualStrings("A hook refused the model change: pinned", notice);
 }
 
-/// Gate tests wait for a decision or a pid with a deadline, and never sleep (R7.3).
+/// Gate tests wait for a decision or a pid with a deadline, and never sleep (RULES V6).
 const gate_wait_ms = 5000;
 
 /// Waits for the gate's check to finish, then takes its decision. A gate that never finishes fails the test.

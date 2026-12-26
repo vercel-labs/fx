@@ -264,7 +264,7 @@ pub const CapabilityResolver = struct {
     /// Cancels pending and abandoned catalog loads and waits up to
     /// `exit_discard_budget_ms` for them to end before returning. Any load
     /// still running (for example blocked in DNS) stays on `abandoned_loads`
-    /// unjoined and unfreed so process exit never stalls or UAFs it (`RULES.md` R2.5).
+    /// unjoined and unfreed so process exit never stalls or UAFs it (`RULES.md` P2).
     pub fn discardForExit(self: *CapabilityResolver, alloc: Allocator) void {
         self.discardWithin(alloc, exit_discard_budget_ms);
     }
@@ -1087,7 +1087,7 @@ fn publishTokenPassModels(provider: model_catalog.Provider, entries: []const mod
 pub const catalog_connect_wait_ms: i64 = 2_000;
 /// Maximum time `CapabilityResolver.discardForExit` waits for cancelled
 /// catalog loads before leaving any still-running thread to end with the
-/// process (`RULES.md` R2.5).
+/// process (`RULES.md` P2).
 const exit_discard_budget_ms: i64 = 500;
 
 /// How often `CapabilityResolver.loadWithin` checks its cancel flag and connect

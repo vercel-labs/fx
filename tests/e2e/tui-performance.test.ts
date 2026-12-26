@@ -538,7 +538,7 @@ test.skipIf(!tmuxAvailable())(
       await active.sendText("Submit without an optional home directory.");
       const pane = await active.waitForText("MISSING_HOME_PROMPT_OK", 5_000);
       expect(pane).not.toContain("HomeNotSet");
-      // With no HOME the chat cannot be saved, and fx says so in words (RULES R3.8).
+      // With no HOME the chat cannot be saved, and fx says so in words (RULES D9).
       expect(pane).toContain("Sessions are not saved: HOME is not set");
       expect(noHomeGateway.requestCount()).toBe(1);
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");

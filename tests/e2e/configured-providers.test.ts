@@ -2027,7 +2027,7 @@ describe("automatic permission review on a custom connection", () => {
   }, 45000);
 
   // The trace's error message is the provider's words with the held key masked
-  // over the whole body before it is decoded and cut (RULES.md R4.8). The key's
+  // over the whole body before it is decoded and cut (RULES.md S3). The key's
   // first byte is a JSON escape, so only the decoded message spells it: once
   // across the 200 bytes a trace keeps of the message, once across the 600 the
   // message is clipped to.
@@ -4025,7 +4025,7 @@ describe("a custom connection as a run's choice", () => {
 
   // `--provider local` wins over an inherited FX_PROVIDER, and a `/model`
   // choice since then is the person's own: FX_PROVIDER never moves a session
-  // this launch resumes to its provider (R4.7).
+  // this launch resumes to its provider (RULES H7).
   test.skipIf(!tmuxAvailable())("under FX_PROVIDER=remote, after --provider local and /model, or /provider local, an in-app /resume of a local session sends nothing to remote", async () => {
     const f = fixture();
     let tui: TmuxSession | null = null;
@@ -4165,7 +4165,7 @@ describe("a custom connection as a run's choice", () => {
 
   // A new session keeps the settings' provider with no model when the
   // settings name no model for it: never this run's FX_MODEL, and never AI
-  // Gateway (R4.7). A resume then acts as a new run with the same settings.
+  // Gateway (RULES H7). A resume then acts as a new run with the same settings.
   test("FX_MODEL under a settings provider with no saved model leaves a new session on that provider with no model, and a resume takes the model a new run takes for that provider", async () => {
     const f = fixture();
     try {

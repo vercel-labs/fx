@@ -41,7 +41,7 @@ pub const Context = struct {
     /// The CLI reads it from the environment when it starts; the TUI's `/hook` job reads it on the UI thread
     /// when the job is created.
     agent_is_fx: bool,
-    /// Stops the hooks of `test` when set, as Esc does in the TUI. The CLI passes null: its signal handler ends the hook groups (R3.9).
+    /// Stops the hooks of `test` when set, as Esc does in the TUI. The CLI passes null: its signal handler ends the hook groups (RULES D7).
     cancel: ?*const std.atomic.Value(bool) = null,
 };
 

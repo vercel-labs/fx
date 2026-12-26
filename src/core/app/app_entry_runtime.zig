@@ -555,7 +555,7 @@ fn writeLastWords(deps: RunDeps, prompts: app_lifecycle.ExitPrompts) void {
 }
 
 /// Says which prompts the exit dropped, on the resume line's stream and
-/// before it, so none is dropped in silence (R3.8).
+/// before it, so none is dropped in silence (RULES D9).
 fn writeUnsentPrompts(deps: RunDeps, prompts: app_lifecycle.ExitPrompts) void {
     var buffer: [app_lifecycle.exit_prompts_line_max_bytes]u8 = undefined;
     const text = app_lifecycle.unsentPromptsLine(&buffer, prompts) orelse return;
@@ -748,7 +748,7 @@ test "a relaunch keeps only the key pipe's read end across the exec" {
 /// permission mode in use (`FolderRelaunch.restartArgs`). Returns only when
 /// the start failed, after it says how to resume by hand.
 fn relaunchInSessionFolder(comptime App: type, alloc: Allocator, deps: RunDeps, relaunch: *const app_session_runtime.FolderRelaunch) void {
-    // First, so every way the restart can fail prints it too (R3.8).
+    // First, so every way the restart can fail prints it too (RULES D9).
     writeUnsentLaunchPrompt(alloc, deps, relaunch);
     const zio = io_mod.getIo();
     var exe_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -776,7 +776,7 @@ fn relaunchInSessionFolder(comptime App: type, alloc: Allocator, deps: RunDeps, 
 /// The launch's first prompt was for another session than the one the
 /// restart opens, or for none (D112), so the restart does not send it. It
 /// goes to stderr, which stays in the terminal's scrollback, so it is not
-/// lost (R3.8).
+/// lost (RULES D9).
 fn writeUnsentLaunchPrompt(alloc: Allocator, deps: RunDeps, relaunch: *const app_session_runtime.FolderRelaunch) void {
     const prompt = relaunch.unsent_prompt orelse return;
     debug_trace.logf("input", "event=launch_prompt_unsent_on_restart named_session={} prompt_bytes={d}", .{ relaunch.unsent_named_session, prompt.len });
@@ -793,7 +793,7 @@ fn writeUnsentLaunchPrompt(alloc: Allocator, deps: RunDeps, relaunch: *const app
 /// The exit does not run the folder restart the question asked for (D112),
 /// for `reason`, so it says what a failed restart says: the launch prompt it
 /// would not have sent, how to resume the session from its folder, and that
-/// the prompt it would have sent was not sent (R3.8).
+/// the prompt it would have sent was not sent (RULES D9).
 fn writeFolderRelaunchSkipped(alloc: Allocator, deps: RunDeps, relaunch: *const app_session_runtime.FolderRelaunch, reason: anyerror) void {
     writeUnsentLaunchPrompt(alloc, deps, relaunch);
     writeFolderRelaunchFailure(deps, reason, relaunch);
@@ -1799,7 +1799,7 @@ fn folderRestartSkippedText(comptime kind: FolderRestartPrompt, comptime reason:
     };
 }
 
-test "a save failure that stops the folder restart says what became of the launch prompt, and how to resume (R3.8, D112)" {
+test "a save failure that stops the folder restart says what became of the launch prompt, and how to resume (RULES D9; D112)" {
     const alloc = std.testing.allocator;
     inline for (.{ FolderRestartPrompt.prints, FolderRestartPrompt.sends }) |kind| {
         var capture = TestCapture.init(.{ .interactive = .{} });
@@ -1818,7 +1818,7 @@ test "a save failure that stops the folder restart says what became of the launc
     }
 }
 
-test "an update relaunch that goes ahead of a folder restart says first what became of the launch prompt (R3.8, D112)" {
+test "an update relaunch that goes ahead of a folder restart says first what became of the launch prompt (RULES D9; D112)" {
     const alloc = std.testing.allocator;
     inline for (.{ FolderRestartPrompt.prints, FolderRestartPrompt.sends }) |kind| {
         var capture = TestCapture.init(.{ .interactive = .{} });
@@ -1840,7 +1840,7 @@ test "an update relaunch that goes ahead of a folder restart says first what bec
     }
 }
 
-test "an update relaunch with no handoff that goes ahead of a folder restart says first what became of the launch prompt (R3.8, D112)" {
+test "an update relaunch with no handoff that goes ahead of a folder restart says first what became of the launch prompt (RULES D9; D112)" {
     const alloc = std.testing.allocator;
     inline for (.{ FolderRestartPrompt.prints, FolderRestartPrompt.sends }) |kind| {
         var capture = TestCapture.init(.{ .interactive = .{} });
@@ -1895,7 +1895,7 @@ test "a folder restart the exit never takes, because the run failed, is freed wi
     try std.testing.expect(capture.folder_relaunch != null);
 }
 
-test "a folder restart that fails to start prints the launch prompt it would not have sent once (R3.8)" {
+test "a folder restart that fails to start prints the launch prompt it would not have sent once (RULES D9)" {
     const alloc = std.testing.allocator;
     var capture = TestCapture.init(.{ .interactive = .{} });
     defer capture.deinit();

@@ -179,7 +179,7 @@ fn listPageOf(scratch: Allocator, bytes: []const u8) reply.ParseError!ListPage {
     return .{ .items = items.items, .next = try cursorOf(scratch, object.get("pagination")) };
 }
 
-/// The `next` cursor of a page, at most `api.max_cursor_bytes` (R3.7). An empty string is no cursor: a
+/// The `next` cursor of a page, at most `api.max_cursor_bytes` (RULES D8). An empty string is no cursor: a
 /// page that names no next page ends the list.
 fn cursorOf(scratch: Allocator, pagination: ?std.json.Value) reply.ParseError!?[]const u8 {
     const object = try reply.objectOf(pagination orelse return null);
@@ -195,7 +195,7 @@ fn cursorOf(scratch: Allocator, pagination: ?std.json.Value) reply.ParseError!?[
 /// I1: a leftover is swept only when its name has this host's prefix, its status is known and is not
 /// `running`, and it was created more than an hour before `now_ms`. A sandbox that is still live is
 /// never swept, even when it is old: a run whose runner died stops at its own timeout. The reply
-/// names `created_ms`, so its age is held at the ends of i64 rather than overflowing (R3.1).
+/// names `created_ms`, so its age is held at the ends of i64 rather than overflowing (RULES S6).
 fn shouldDelete(item: Listed, prefix: []const u8, now_ms: i64) bool {
     const status = item.status orelse return false;
     return std.mem.startsWith(u8, item.name, prefix) and
@@ -520,7 +520,7 @@ test "a run folder with a time far in the future is kept as the newest, and one 
     try testing.expectEqual(std.Io.File.Kind.directory, (try home.dir.statFile(io, runs_dir ++ "/run-03", .{})).kind);
 }
 
-// --- Wiped reply parses (R4.8) ------------------------------------------------
+// --- Wiped reply parses (RULES S3) ------------------------------------------------
 // The token below is JSON-escaped, so the reply's bytes never hold it: only the parse that
 // decodes it does. These pin that the parse is wiped, in ReleaseFast, where a free does not
 // overwrite a block.
@@ -528,7 +528,7 @@ test "a run folder with a time far in the future is kept as the newest, and one 
 const escaped_token = "\\u0066" ++ transport.test_token[1..];
 const quoted_escaped = "invalid token " ++ escaped_token;
 
-test "a list page that quotes the token leaves no decoded copy in the arena (I1, R4.8)" {
+test "a list page that quotes the token leaves no decoded copy in the arena (I1, RULES S3)" {
     const testing_allocator = @import("../../shared/testing_allocator.zig");
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -568,7 +568,7 @@ test "a list page that quotes the token leaves no decoded copy in the arena (I1,
     try scan.expectWiped();
 }
 
-test "a list page or a list refusal that quotes the token plain leaves no copy in the arena (I1, R4.8)" {
+test "a list page or a list refusal that quotes the token plain leaves no copy in the arena (I1, RULES S3)" {
     const testing_allocator = @import("../../shared/testing_allocator.zig");
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -613,7 +613,7 @@ test "a list page or a list refusal that quotes the token plain leaves no copy i
     try scan.expectWiped();
 }
 
-test "a list page refused for a later field leaves no copy of an earlier name or status in the arena (I1, R4.8)" {
+test "a list page refused for a later field leaves no copy of an earlier name or status in the arena (I1, RULES S3)" {
     const testing_allocator = @import("../../shared/testing_allocator.zig");
     inline for (.{ transport.test_token, escaped_token }) |token| {
         const entry = "{\"name\":\"invalid token " ++ token ++ "\",\"createdAt\":1,\"status\":\"invalid token " ++ token ++ "\"}";
@@ -637,7 +637,7 @@ test "a list page refused for a later field leaves no copy of an earlier name or
     }
 }
 
-test "a list page's string cursor is at most max_cursor_bytes, and a longer one is refused and leaves no copy in the arena (I1, R3.7, R4.8)" {
+test "a list page's string cursor is at most max_cursor_bytes, and a longer one is refused and leaves no copy in the arena (I1, RULES D8, RULES S3)" {
     const testing_allocator = @import("../../shared/testing_allocator.zig");
     const filler: [api.max_cursor_bytes]u8 = @splat('x');
     inline for (.{ transport.test_token, escaped_token }) |token| {
@@ -657,7 +657,7 @@ test "a list page's string cursor is at most max_cursor_bytes, and a longer one 
     try testing.expectEqualStrings(&filler, longest.next orelse return error.TestUnexpectedResult);
 }
 
-test "every field a list page gives stays readable after its parse is wiped (I1, R4.8)" {
+test "every field a list page gives stays readable after its parse is wiped (I1, RULES S3)" {
     // Each value is JSON-escaped, so the parse decodes it into its own memory: a result that
     // still pointed there would read as wiped bytes.
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);

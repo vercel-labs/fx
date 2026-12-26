@@ -180,7 +180,7 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
         // After a close signal, the closer saves the turn open and ends fx by that signal. A cancel now would end
         // the turn the close leaves open for the next launch (`tests/tla/recovery/HeadlessClose.tla` CloseResumes).
         if (closer.closeTaken()) return;
-        // Stops the hook groups too, so a hook that runs after the cancel (SessionEnd) ends with the turn (R3.9). A
+        // Stops the hook groups too, so a hook that runs after the cancel (SessionEnd) ends with the turn (RULES D7). A
         // cancel stops only what the turns own: fx's own children, a terminal or a server, are left to fx's exit,
         // which ends each by its own stop (`tests/tla/recovery/HeadlessClose.tla` CancelScope).
         hooks_host.killLiveGroups();
@@ -190,7 +190,7 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
         // stores and one write(2) (D108).
         turn_marks.request(ask_turn.load(.seq_cst));
         // A wait of the presentation for a terminal that does not read ends
-        // too, so the cancel ends fx ask at once (R2.5).
+        // too, so the cancel ends fx ask at once (RULES P2).
         ask_presentation.stopWaitingForTerminal();
     }
 
@@ -198,7 +198,7 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
     /// set, as at the normal end, then fx ends by the signal. Async-signal-safe,
     /// as both steps are (`tests/tla/theme/TerminalColors.tla` GivesBack).
     fn closeFinish(sig: std.posix.SIG) callconv(.c) void {
-        // A close waits for no paste's end (R2.5); its queued rest is dropped.
+        // A close waits for no paste's end (RULES P2); its queued rest is dropped.
         // On the closer thread this is plain code, and the drop is traced.
         ask_presentation.dropOpenPasteAtClose(closer.onCloserThread());
         ask_presentation.giveBackTerminal();
@@ -1198,7 +1198,7 @@ const AskContext = struct {
     /// Ends the work that runs beside the run and reads its state, the
     /// credential the run routes with included, and waits for it: the
     /// commands' `fx mcp call` requests and the subagents. The run's exit
-    /// calls it before it frees any of that state (R3.9).
+    /// calls it before it frees any of that state (RULES D7).
     fn endWorkBesideRun(self: *AskContext) void {
         // Terminals end with this process. Ending them first also releases
         // any subagent still waiting on one.
@@ -1545,7 +1545,7 @@ const AskContext = struct {
     /// life: a check and a call built for each request from the run's state
     /// then. A check that needs a person asks on the terminal when this run
     /// may, as the run's own prompts do, and is refused as a direct call's is
-    /// when it may not (R5.2).
+    /// when it may not (RULES H2).
     fn mcpCallAgent(self: *AskContext) mcp_call_capability.AgentCapability {
         return .{ .context = @ptrCast(self), .id = self.mcpCallAgentId(), .open_fn = openMcpCall };
     }
@@ -1691,7 +1691,7 @@ const AskContext = struct {
     }
 
     /// Writes a line that names files of a v1 session folder, which is
-    /// outside text, as terminal-safe text (R4.6). A failed write drops it:
+    /// outside text, as terminal-safe text (RULES S8). A failed write drops it:
     /// stderr is the only place it could go.
     fn writeSafeLine(self: *AskContext, text: []const u8) void {
         const safe = text_utils.dupeTerminalSafeText(self.alloc, text) catch |err| {
@@ -1943,7 +1943,8 @@ fn runWithDeps(alloc: Allocator, args: []const [:0]const u8, cfg: Config, deps: 
     defer interrupt_scope.restoreAndRedeliver();
 
     var problem: AskUsageProblem = .none;
-    var options = parseAskOptions(alloc, args, deps.stdin_source, &problem) catch |err| {
+    const agent_is_fx = hooks_host.trust.refusedForAgent(io_mod.getenv("AI_AGENT"));
+    var options = parseAskOptions(alloc, args, deps.stdin_source, agent_is_fx, &problem) catch |err| {
         return handleParseAskError(alloc, args, cfg, deps, problem, err);
     };
     defer options.deinit(alloc);
@@ -1957,7 +1958,7 @@ fn runWithDeps(alloc: Allocator, args: []const [:0]const u8, cfg: Config, deps: 
 /// Makes the session `id` last worked in this process's folder, before the
 /// run reads its settings, instructions, and tools from the folder, and says
 /// so on stderr. A folder that is gone leaves the run here with a warning
-/// (`resume_folder.zig`). No terminal can answer a question here (R5.2), so
+/// (`resume_folder.zig`). No terminal can answer a question here (RULES H2), so
 /// the run takes the default the terminal app offers: the session's folder.
 /// Returns the folder the run started in when the run moved away from it,
 /// so paths the person typed keep naming what they named there; the caller
@@ -2840,7 +2841,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
                 cfg.provider_set.select(.gateway).credits orelse gateway_provider.unavailable_credits_provider,
                 .{ .credential = ctx.api_key, .credential_source = source, .tenant = ctx.gateway_team },
             );
-            // Overlap `/models` with `/credits` on cold startup (RULES.md R2.2).
+            // Overlap `/models` with `/credits` on cold startup (RULES.md P1).
             startCatalogLoad(&ctx);
             const nothing_chose_model = startup.model_source == .compiled_default and
                 options.model_override == null and
@@ -3076,7 +3077,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
                 const refused = tree.refuseUnansweredApprovals();
                 if (refused == 0) {
                     // Nothing could be refused, so the next check would see the
-                    // same state at once: wait one poll first (RULES.md R3.8).
+                    // same state at once: wait one poll first (RULES.md D9).
                     debug_trace.eventf("mailbox", "approvals_refusal_empty", .{}, "reason=nothing_refused", .{});
                     if (ctx.cancelFlag().load(.seq_cst)) break;
                     _ = ctx.worker.waitForPostOrNudgeTimeout(subagent_tool_host.Runtime.cancel_poll);
@@ -5915,7 +5916,7 @@ const command_status_min_interval_ms: i64 = 1000;
 /// terminal view shows it on the call's row, as the TUI does; plain text
 /// output shows it on stderr, at most once a second for each command;
 /// `--stream-events` emits a `command_status` event; `--json` and `--quiet`
-/// show nothing. A status that is not shown is traced (R3.8).
+/// show nothing. A status that is not shown is traced (RULES D9).
 fn onCommandStatus(raw_ctx: *anyopaque, lifecycle_id: types.ToolLifecycleId, text: []const u8) void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     const shown = switch (ctx.output_mode) {
@@ -6062,7 +6063,7 @@ fn askTerminalMcpQuestionAnswers(
     var keep = false;
     var drop_reason: []const u8 = "error";
     defer if (!keep) {
-        // Answers the user typed are dropped, so the trace names how many and why, never what (RULES.md R3.8).
+        // Answers the user typed are dropped, so the trace names how many and why, never what (RULES.md D9).
         if (answered > 0) debug_trace.logf("cli_ask", "dropped mcp question answers count={d} reason={s}", .{ answered, drop_reason });
         for (answers[0..answered]) |answer| alloc.free(answer);
         alloc.free(answers);
@@ -6160,7 +6161,7 @@ fn readAskMcpAnswers(
         if (!choice and rest_dropped > 0) {
             // A free-text answer is one line: the rest of the paste would
             // answer the next question or decision, so it is dropped, and
-            // the person is told (R3.8). Never its bytes in the trace.
+            // the person is told (RULES D9). Never its bytes in the trace.
             debug_trace.logf("cli_ask", "free-text answer took the first line of a paste: rest_bytes={d} dropped", .{rest_dropped});
             try ctx.writeStderr("Only the first line of the paste was used.\n");
         }
@@ -6176,7 +6177,7 @@ fn readAskMcpAnswers(
     return true;
 }
 
-/// Writes an MCP server's question text as the terminal shows it (R4.6),
+/// Writes an MCP server's question text as the terminal shows it (RULES S8),
 /// whatever the server's own checks left in it: `.one_line` shows a line
 /// break as its escape too.
 fn writeServerText(ctx: *AskContext, alloc: Allocator, raw: []const u8, shape: enum { lines, one_line }) !void {
@@ -6423,13 +6424,13 @@ const ask_flag_ids = cli_flags.idTable(AskFlag, builtin_commands.ask_options);
 
 fn parseOptionsWithStdin(alloc: Allocator, args: []const [:0]const u8, stdin: StdinSource) !AskOptions {
     var problem: AskUsageProblem = .none;
-    return parseAskOptions(alloc, args, stdin, &problem);
+    return parseAskOptions(alloc, args, stdin, false, &problem);
 }
 
 /// Parses `fx ask` arguments. On `error.InvalidAskArgs`, `problem` says why;
 /// its slices borrow from `args`. When a flag repeats or conflicts with
 /// another, the last one wins.
-fn parseAskOptions(alloc: Allocator, args: []const [:0]const u8, stdin: StdinSource, problem: *AskUsageProblem) !AskOptions {
+fn parseAskOptions(alloc: Allocator, args: []const [:0]const u8, stdin: StdinSource, agent_is_fx: bool, problem: *AskUsageProblem) !AskOptions {
     var opts: AskOptions = .{ .prompt = &.{} };
     errdefer opts.deinit(alloc);
 
@@ -6490,7 +6491,7 @@ fn parseAskOptions(alloc: Allocator, args: []const [:0]const u8, stdin: StdinSou
             .resume_id => unreachable,
             .config => {
                 var override_problem: cli_config.OverrideProblem = .none;
-                const override = cli_config.parseOverride(value, &override_problem) catch {
+                const override = cli_config.parseOverride(value, agent_is_fx, &override_problem) catch {
                     problem.* = .{ .config = override_problem };
                     return error.InvalidAskArgs;
                 };
@@ -7009,7 +7010,7 @@ fn promptRealPermissionApproval(
     if (!stdin_tty) return .unavailable;
     // A command's request ends at its own cancel or the run's. The turn's
     // own prompt, with no cancel of its own, ends at fx ask's Ctrl+C, at once
-    // (R2.5): a blocking read would start again after the signal. It is also
+    // (RULES P2): a blocking read would start again after the signal. It is also
     // the way out of a paste whose end marker never comes.
     const stop: ?PromptCancel = cancel orelse if (ctrlCFlag()) |flag| PromptCancel{ .run = flag } else null;
     if (stop) |ends| if (ends.isSet()) return error.Cancelled;
@@ -8495,7 +8496,7 @@ test "fx ask never hands a safety review a sign-in the reviewer's provider does 
     };
 
     // A ChatGPT token never goes to AI Gateway's reviewer, and the review
-    // is unavailable, which never approves (R4.2, R4.8).
+    // is unavailable, which never approves (RULES S1, RULES S3).
     ctx.provider = .gateway;
     ctx.api_key = "tok_test_chatgpt";
     ctx.credential_source = .chatgpt_subscription;
@@ -9110,9 +9111,9 @@ test "preflightAskImages draws a refused image path terminal-safe" {
 
 test "fx ask refuses an agent-run flag's value with the rule its global launch flag says" {
     var problem: AskUsageProblem = .none;
-    try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(std.testing.allocator, &.{ "--provider-order", ",", "prompt" }, .tty, &problem));
+    try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(std.testing.allocator, &.{ "--provider-order", ",", "prompt" }, .tty, false, &problem));
     try std.testing.expectEqualStrings(agent_run_flags.valueRule(.provider_order).?, problem.invalid_value.rule.?);
-    try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(std.testing.allocator, &.{ "--effort", "high effort", "prompt" }, .tty, &problem));
+    try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(std.testing.allocator, &.{ "--effort", "high effort", "prompt" }, .tty, false, &problem));
     try std.testing.expect(problem.invalid_value.rule == null);
 }
 
@@ -9120,13 +9121,13 @@ test "parse options rejects unknown flags and bad timeouts and accepts dash prom
     var problem: AskUsageProblem = .none;
     try std.testing.expectError(
         error.InvalidAskArgs,
-        parseAskOptions(std.testing.allocator, &.{ "--timeout", "5", "--not-a-flag", "prompt" }, .tty, &problem),
+        parseAskOptions(std.testing.allocator, &.{ "--timeout", "5", "--not-a-flag", "prompt" }, .tty, false, &problem),
     );
     try std.testing.expectEqualStrings("--not-a-flag", problem.flag.unknown.flag);
 
     try std.testing.expectError(
         error.InvalidAskArgs,
-        parseAskOptions(std.testing.allocator, &.{ "--timeout", "nope", "prompt" }, .tty, &problem),
+        parseAskOptions(std.testing.allocator, &.{ "--timeout", "nope", "prompt" }, .tty, false, &problem),
     );
     try std.testing.expectEqualStrings("--timeout", problem.invalid_value.flag);
 
@@ -9140,7 +9141,7 @@ test "parse options rejects unknown flags and bad timeouts and accepts dash prom
 test "parse options names a missing flag value and reports empty tty input as missing prompt" {
     for ([_][:0]const u8{ "--image", "--system", "--timeout" }) |flag| {
         var problem: AskUsageProblem = .none;
-        try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(std.testing.allocator, &.{flag}, .tty, &problem));
+        try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(std.testing.allocator, &.{flag}, .tty, false, &problem));
         try std.testing.expectEqualStrings(flag, problem.flag.missing_value);
     }
     try std.testing.expectError(error.MissingPrompt, parseOptionsWithStdin(std.testing.allocator, &.{}, .tty));
@@ -11702,7 +11703,7 @@ test "fx ask --resume refuses a folder that is not a session folder in the profi
     var problem: AskUsageProblem = .none;
     try std.testing.expectError(
         error.InvalidAskArgs,
-        parseAskOptions(std.testing.allocator, &.{ "--resume", "/Users/example/outside/session-789", "continue" }, .tty, &problem),
+        parseAskOptions(std.testing.allocator, &.{ "--resume", "/Users/example/outside/session-789", "continue" }, .tty, false, &problem),
     );
     try std.testing.expectEqualStrings("/Users/example/outside/session-789", problem.resume_folder);
 }
@@ -11711,9 +11712,29 @@ test "the removed --resume-id spelling fails with a hint" {
     var problem: AskUsageProblem = .none;
     try std.testing.expectError(
         error.InvalidAskArgs,
-        parseAskOptions(std.testing.allocator, &.{ "--resume-id", "session.v3", "continue" }, .tty, &problem),
+        parseAskOptions(std.testing.allocator, &.{ "--resume-id", "session.v3", "continue" }, .tty, false, &problem),
     );
     try std.testing.expectEqualStrings("use --resume <id>", problem.flag.removed.replacement);
+}
+
+test "fx ask --config refuses authority keys for fx's own agent and allows them for a person" {
+    const alloc = std.testing.allocator;
+    var problem: AskUsageProblem = .none;
+    try std.testing.expectError(
+        error.InvalidAskArgs,
+        parseAskOptions(alloc, &.{ "--config", "auto_upgrade=false", "hi" }, .tty, true, &problem),
+    );
+    const message = try cli_config.formatOverrideProblem(alloc, problem.config);
+    defer alloc.free(message);
+    try std.testing.expect(std.mem.find(u8, message, "only a person can change this setting, not fx's own agent") != null);
+
+    var person = try parseAskOptions(alloc, &.{ "--config", "auto_upgrade=false", "hi" }, .tty, false, &problem);
+    defer person.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), person.settings_overrides.items.len);
+
+    var harmless = try parseAskOptions(alloc, &.{ "--config", "fast_mode=on", "hi" }, .tty, true, &problem);
+    defer harmless.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), harmless.settings_overrides.items.len);
 }
 
 test "parse options keeps the last resume target and rejects no-save resume" {

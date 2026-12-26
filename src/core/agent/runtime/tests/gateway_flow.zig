@@ -4125,7 +4125,7 @@ test "a GPT-6 turn at the default effort looks up the efforts the model lists, s
     try expectSavedEffort(&hooks, "auto", "medium");
 }
 
-test "a GPT-6 turn whose model still lists no efforts after the lookup traces the saved effort state its request leaves out (D106, R3.8)" {
+test "a GPT-6 turn whose model still lists no efforts after the lookup traces the saved effort state its request leaves out (D106, RULES D9)" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -7697,7 +7697,7 @@ test "steering while a non-gateway request waits to resend saves the turn with t
     try expectBodyContains(&gateway, 1, "STEER_DURING_CODEX_WAIT");
     // The message left the queue during the wait, so a crash then keeps it
     // only through a save before the resend, with one send spent
-    // (`RULES.md` R3.4).
+    // (`RULES.md` H1).
     const saved = found: {
         for (hooks.recovery_checkpoints.items) |checkpoint| {
             if (checkpoint.consumed_provider_attempts != 1) continue;
@@ -22221,7 +22221,7 @@ test "streaming repetition breaker: does not flush held imitated prefix and pres
     }
 
     // A provider-executed tool arriving after `own_reply.cut` still marks the attempt
-    // uncertain when a repetition cut follows, so retry uses `toolChoice: none` (RULES.md R3.3).
+    // uncertain when a repetition cut follows, so retry uses `toolChoice: none` (RULES.md D5).
     {
         var prov_call = toolCall("p_after_im", "code_execution", "{\"code\":\"1\"}");
         prov_call.provenance = .provider_executed;
@@ -22834,7 +22834,7 @@ test "interrupted provider search parity across cancel, retry, steering, handoff
         }
     }
 
-    // 2. Round-trip saved session (including pre-fix R3.5 log without tool_call) matches live with zero synthesis.
+    // 2. Round-trip saved session (including pre-fix RULES H2 log without tool_call) matches live with zero synthesis.
     {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();

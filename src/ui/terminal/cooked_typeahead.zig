@@ -30,7 +30,7 @@
 //! typed right after raw mode, or the tail of a paste that raw mode cut.
 //! Their text, up to the first byte that is no text, joins the paste, so a
 //! key typed then is not lost as the paste's suffix and a tail's carriage
-//! returns send nothing (`RULES.md` R3.8). The byte that is no text, such as
+//! returns send nothing (`RULES.md` D9). The byte that is no text, such as
 //! the ESC of a key or of a terminal reply, and every byte after it, come
 //! right after the paste's end marker, as they came.
 

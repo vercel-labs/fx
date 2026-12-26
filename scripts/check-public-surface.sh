@@ -71,7 +71,7 @@ fi
 
 # Which ticket, pull request, or review led to a line is history: it goes in
 # the commit and the pull request, not in code, a comment, or a test name
-# (R4.9, R6.4). The patterns, in any case: a ticket ID with or without its
+# (RULES W9). The patterns, in any case: a ticket ID with or without its
 # dash; a review stage; a pull request named as the source of a line; a
 # security finding ID; a #number in a comment, which reads as a pull request,
 # so a comment writes "the 100th event", not "event #100"; and a #number in

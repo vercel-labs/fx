@@ -35,7 +35,7 @@ pub const Answer = enum {
 pub const Recorded = enum { recorded, unrecorded };
 
 /// A call keeps the result recorded as it finished. Any other may have
-/// partly run, so the model decides whether to run it again (RULES.md R3.3).
+/// partly run, so the model decides whether to run it again (RULES.md D5).
 pub fn answer(recorded: Recorded) Answer {
     return switch (recorded) {
         .recorded => .recorded,
@@ -53,7 +53,7 @@ const OpenQuestion = enum {
     /// call's result. Asking has no effect outside fx (D118).
     ask_again,
     /// Keep the answer that it may have partly run: a message to a parent
-    /// may have gone out, and is not safe to send twice (RULES.md R3.3).
+    /// may have gone out, and is not safe to send twice (RULES.md D5).
     keep_answer,
 };
 

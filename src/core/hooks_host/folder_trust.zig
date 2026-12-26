@@ -1,6 +1,6 @@
 //! The one step that trusts a folder's hooks: what it would turn on (`review`), recording exactly that (`apply`), and
 //! taking a folder's trust back (`untrust`). `fx hook trust` and the TUI's `/trust` both call it, so the two record the
-//! same thing (R1.4). The step lists every hook it turns on, and `apply` refuses when a listed file's hooks changed in
+//! same thing (RULES A1). The step lists every hook it turns on, and `apply` refuses when a listed file's hooks changed in
 //! between, so the person trusts only what they were shown.
 
 const std = @import("std");
@@ -58,7 +58,7 @@ pub const Review = struct {
 };
 
 /// The command line a hook runs: the shell text, or the argv items joined by spaces, each quoted as a shell would
-/// need it, so the list shows exactly what runs (R4.6). Allocated with `arena`, or borrowed from `command`.
+/// need it, so the list shows exactly what runs (RULES S8). Allocated with `arena`, or borrowed from `command`.
 pub fn commandText(arena: std.mem.Allocator, command: hooks.config.Command) std.mem.Allocator.Error![]const u8 {
     return switch (command) {
         .shell => |text| text,
@@ -218,7 +218,7 @@ fn traceNotSaved(step: []const u8, err: anyerror) void {
 ///     .fx/hooks.json
 ///       guard  PreToolUse shell: ./guard.sh
 ///
-/// Text from the files is made terminal-safe (R4.6).
+/// Text from the files is made terminal-safe (RULES S8).
 pub fn writeListing(writer: *std.Io.Writer, files: []const ListedFile) std.Io.Writer.Error!void {
     for (files) |file| {
         try writer.print("  {f}\n", .{text_utils.terminalSafe(file.shown)});

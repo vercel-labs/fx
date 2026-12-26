@@ -35,7 +35,7 @@
 (* Rules:                                                                  *)
 (*   KeptAcrossCrash: after a crash, every prompt the person sent that no  *)
 (*     turn delivered and that did not leave with a notice or a Ctrl+C has *)
-(*     an open record, or was given back already (R3.4).                   *)
+(*     an open record, or was given back already (RULES H1).                   *)
 (*   OneRecord: no prompt has two `input_accepted` lines.                  *)
 (*   DeliveredOnce: no prompt is delivered twice, and a delivered prompt   *)
 (*     never comes back in the composer.                                   *)

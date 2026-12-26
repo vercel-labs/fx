@@ -1,8 +1,8 @@
-//! `/trace` off the terminal's thread (`RULES.md` R2.1). The command takes a snapshot of what fx holds in memory on
+//! `/trace` off the terminal's thread (`RULES.md` H3). The command takes a snapshot of what fx holds in memory on
 //! that thread, with reads that never wait (`trace_report.snapshot`), and starts one job: an `std.Io` task that runs
 //! `ps` and git, writes the trace file, and copies it to the clipboard. The footer says "Preparing trace…" while it runs,
 //! and the tick shows the result when it ends. One job runs at a time. The App owns the job: it starts it, takes its
-//! result, and cancels and awaits it on shutdown (R3.9). The job owns copies of all it reads, so a session or screen
+//! result, and cancels and awaits it on shutdown (RULES D7). The job owns copies of all it reads, so a session or screen
 //! switch leaves it be, and its result shows on the screen then in view.
 
 const std = @import("std");
@@ -224,7 +224,7 @@ pub const State = struct {
     /// nothing, since the process ends next. A job that ended by then is joined. One that has not, such as one whose
     /// git does not end, is left to the exit: its git and `ps` stop with every other child (`process_group.stopEvery`),
     /// and the close latch holds its write, so it never publishes a trace. A `.partial` file it may leave is removed
-    /// by a later `/trace` (R3.9, `tests/tla/tui_close/TuiClose.tla` ExitWithinBudget).
+    /// by a later `/trace` (RULES D7, `tests/tla/tui_close/TuiClose.tla` ExitWithinBudget).
     pub fn leaveForExit(self: *State, deadline_ms: i64) void {
         const job = self.job orelse return;
         self.cancel();

@@ -1253,7 +1253,7 @@ const LoginStore = struct {
     /// in `logins/`, with no last key, and its bytes are kept beside it in
     /// `logins.json.unreadable`; the change then writes the rebuilt index.
     /// A newer fx's index or one larger than fx reads stays as it is and
-    /// fails the change (R3.5). The caller owns the result.
+    /// fails the change (RULES H2). The caller owns the result.
     fn readIndexForChange(self: *LoginStore, alloc: Allocator) !login_store.Index {
         const bytes = (try self.readIndexBytes(alloc)) orelse return .{};
         defer alloc.free(bytes);
@@ -1616,7 +1616,7 @@ const LoginStore = struct {
             // An index fx cannot use names no key, but the entry filed under
             // exactly `key` still serves it: a process bound to a key keeps
             // its login while the index waits for a change to rebuild it
-            // (`readIndexForChange`), or stays a newer fx's (R3.5). An entry
+            // (`readIndexForChange`), or stays a newer fx's (RULES H2). An entry
             // holds no secret and is read-only here.
             error.InvalidLoginIndex, error.NewerLoginIndex, error.LoginIndexTooLarge => {
                 debug_trace.logf("auth", "login index unusable, key served by its entry err={t}", .{err});
@@ -1809,7 +1809,7 @@ fn dropEmptyOldRecord(alloc: Allocator) void {
 
 /// Why a sign-in is refused for the login index, with the file's place and
 /// what to do, held in `buffer`, at least `store_file.fix_text_bytes`: a
-/// newer fx's index (R3.5), one larger than fx reads, or one that is not a
+/// newer fx's index (RULES H2), one larger than fx reads, or one that is not a
 /// plain file of one link. Null when the index reads, is missing, or is one
 /// a sign-in rebuilds (`LoginStore.readIndexForChange`).
 pub fn loginIndexRefusalText(buffer: []u8) ?[]const u8 {
@@ -1853,7 +1853,7 @@ fn fileNewLogin(alloc: Allocator, store: *LoginStore, session: Session, gate: sa
         try store.writeCredential(alloc, credential.slice(), session);
         store.fileEntry(alloc, key.slice(), entryOf(session, credential.slice()), true, null) catch |err| {
             // No entry names the credential just written, so its live
-            // tokens go with the failed sign-in (R4.8).
+            // tokens go with the failed sign-in (RULES S3).
             const named = store.credentialNamed(alloc, credential.slice()) catch true;
             if (!named) _ = store.deleteCredential(alloc, credential.slice()) catch |delete_err| {
                 debug_trace.logf("auth", "unfiled login credential kept err={s}", .{@errorName(delete_err)});
@@ -1862,7 +1862,7 @@ fn fileNewLogin(alloc: Allocator, store: *LoginStore, session: Session, gate: sa
         };
     }
     // The key's earlier login, now named by no entry, holds a live refresh
-    // token: it goes, so no copy of it outlives its use (R4.8).
+    // token: it goes, so no copy of it outlives its use (RULES S3).
     if (previous) |old| if (!std.mem.eql(u8, old.slice(), credential.slice())) try store.dropUnusedCredential(alloc, old.slice());
     return key;
 }

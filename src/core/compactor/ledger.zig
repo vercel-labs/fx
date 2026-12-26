@@ -980,7 +980,7 @@ fn usedBy(arena: Allocator, call: Call, toolbox: ?Toolbox) Allocator.Error!?Foun
     }
     // The v1 client's `mcp_features` tool is gone, but sessions saved
     // before it was removed still hold its calls, and a compaction of one must
-    // keep counting them as MCP use (R3.5).
+    // keep counting them as MCP use (RULES H2).
     if (std.mem.eql(u8, call.name, "mcp_features")) {
         const server = try stringArgument(arena, call.arguments, "server") orelse "";
         const action = try stringArgument(arena, call.arguments, "action") orelse "";

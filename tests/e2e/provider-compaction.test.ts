@@ -1485,7 +1485,7 @@ describe("provider compaction", () => {
   }
 
   const injected = "anthropic/claude-sonnet-4.6\x1b[31mINJECTED\x1b[0m";
-  // What fx shows for it: each ESC as the four characters `\x1b` (R4.6).
+  // What fx shows for it: each ESC as the four characters `\x1b` (RULES S8).
   const injectedShown = "anthropic/claude-sonnet-4.6\\x1b[31mINJECTED\\x1b[0m";
 
   test("[dev-experiment:hooks] a saved model with terminal escapes shows escaped in the notice of a turn a PreCompact hook stops", async () => {
@@ -1640,7 +1640,7 @@ describe("provider compaction", () => {
     expect(summaries.length).toBeGreaterThan(0);
     for (const one of summaries) expect(JSON.stringify(one.body.prompt)).not.toMatch(/SIG_/);
     expect(compactions()).toBe(compactionsBefore + 1);
-    // Nothing saved before is rewritten (RULES R3.5).
+    // Nothing saved before is rewritten (RULES H2).
     expect(readFileSync(log, "utf8").startsWith(saved)).toBe(true);
   }
 

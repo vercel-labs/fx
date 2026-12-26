@@ -1893,7 +1893,7 @@ const REOPEN_LARGE_ROWS: ReopenScenario = {
 
 // MCP tool names whose part after `mcp_<server>_` holds a color change and
 // a link, and a provider's own web search. The rows name each, and show the
-// escapes as text (RULES.md R4.6).
+// escapes as text (RULES.md S8).
 const COLORED_MCP_TOOL = "mcp_s_\x1b[31mboom";
 const LINKED_MCP_TOOL = "mcp_s_\x1b]8;;https://evil.example\x07click\x1b]8;;\x07";
 const HOSTILE_SEED: ReopenTurn = {

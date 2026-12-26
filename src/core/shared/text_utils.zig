@@ -494,7 +494,7 @@ pub fn encodeTerminalSafeInline(
 /// Like `encodeTerminalSafe`, except raw `\n`, `\r`, and `\t` stay literal so
 /// multi-line tool output remains readable while NUL, other C0 controls, ESC,
 /// DEL, C1 controls, non-printing/BIDI code points, and invalid UTF-8 still
-/// become the exact escapes `terminalSafeToken` writes (R4.6, R6.5).
+/// become the exact escapes `terminalSafeToken` writes (RULES S8, RULES A7).
 /// Caller owns `EncodedText.bytes`.
 pub fn encodeTerminalSafePreservingWhitespace(
     alloc: std.mem.Allocator,
@@ -4022,7 +4022,7 @@ pub fn hostHoldsKey(host: []const u8) bool {
 /// key-bearing segment starting at byte 0 or immediately after a common
 /// delimiter (`.`, `-`, `_`, `:`, `/`, `=`, `?`, `&`, `,`, or whitespace).
 /// Reuses `hasSecretTokenCutShort` and `hostHoldsKey` so token shapes live in
-/// one place (R1.8, R4.8).
+/// one place (RULES A4, RULES S3).
 pub fn textHoldsDelimitedKey(value: []const u8) bool {
     if (value.len == 0) return false;
     if (hasSecretTokenCutShort(value)) return true;
@@ -4067,7 +4067,7 @@ fn copyRedacted(out: []u8) []const u8 {
 /// Sanitizes an edge/request ID header (such as `x-vercel-id`) for `/trace`
 /// using a strict printable-ASCII token allowlist (`[A-Za-z0-9:._-]`, at most
 /// 4096 bytes) and checking the full value for embedded secrets *before*
-/// truncating to `out.len` (R1.8, R4.8). Any whitespace, ASCII/C1 control
+/// truncating to `out.len` (RULES A4, RULES S3). Any whitespace, ASCII/C1 control
 /// byte, ANSI escape, non-ASCII byte (including `U+00A0` and `U+200B`),
 /// punctuation outside `:._-`, or secret-shaped value fails closed to
 /// `[redacted]`.
@@ -4185,7 +4185,7 @@ pub fn hasSecretTokenCutShort(text: []const u8) bool {
 /// own, with no key in front: an AWS access key ID, an API key with a known
 /// prefix, a Slack, GitHub, Vercel, or Google token, or a `Bearer ` token. It uses the
 /// matchers and prefix lists that `findSecretSpan` uses, so the token shapes
-/// live in one place (R1.8).
+/// live in one place (RULES A4).
 fn hasSecretToken(text: []const u8) bool {
     for (0..text.len) |start| {
         if (matchesAwsAccessKey(text, start) != null) return true;
@@ -4223,7 +4223,7 @@ const TokenShape = struct {
 };
 
 /// Every key and token `matchesInlineKey` finds by its start, the one list of
-/// them (R1.8). Each rule keeps ordinary words that share the start unmasked.
+/// them (RULES A4). Each rule keeps ordinary words that share the start unmasked.
 const inline_token_shapes = [_]TokenShape{
     .{ .prefix = "sk-", .body = .undotted, .min_bytes = 16 },
     .{ .prefix = "sk_live_", .body = .undotted, .min_bytes = 16 },
@@ -5846,7 +5846,7 @@ fn beforeQuoteEscape(text: []const u8, start: usize, end: usize) usize {
 }
 
 /// Whether `key`, the name before an `=`, names a secret value: the one key
-/// rule that `maskSecrets` and `url_reader` share (R1.8). Compared in any
+/// rule that `maskSecrets` and `url_reader` share (RULES A4). Compared in any
 /// case: the key is one of `secret_key_names`, or holds one of
 /// `secret_key_parts`.
 pub fn isSecretKey(key: []const u8) bool {

@@ -445,7 +445,7 @@ pub const Client = struct {
     fn sendOn(c: *Client, stream: std.Io.net.Stream, message: wire.ClientMessage) (Error || std.Io.Cancelable)!void {
         // A registration's frame holds the server's environment and client
         // secret: each block its encoding grows through, and the frame once
-        // written, goes back wiped (`RULES.md` R4.8).
+        // written, goes back wiped (`RULES.md` S3).
         var wiping: secret.Wiping = .init(c.gpa);
         const frame = wire.encode(wiping.allocator(), message) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -673,7 +673,7 @@ fn readOwnerFrame(io: std.Io, arena: Allocator, stream: std.Io.net.Stream, deadl
 
 /// Fills `buffer` from an owner's reply. Each chunk waits first, as
 /// `waitReadable` does, so a peer that sends part of a frame and stalls ends
-/// at `deadline` like one that sends nothing (`RULES.md` R2.3). A cancel
+/// at `deadline` like one that sends nothing (`RULES.md` D10). A cancel
 /// stays a cancel, and any other end of the read means the peer is no owner
 /// to talk to.
 fn readReply(io: std.Io, stream: std.Io.net.Stream, buffer: []u8, deadline: i64) (Error || std.Io.Cancelable)!void {
@@ -861,7 +861,7 @@ fn wakeEvent(context: *anyopaque) void {
 
 /// Waits for `client.isClosed()` using its `Wake` event. `markClosed` sets
 /// `closed` under `client.mutex` before calling `wake`, and we reset `woken`
-/// before calling `isClosed`, so a wake can never be lost (RULES.md R7.3).
+/// before calling `isClosed`, so a wake can never be lost (RULES.md V6).
 fn waitClosed(client: *Client, woken: *std.Io.Event, limit_ms: i64, err: anyerror) !void {
     const deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + limit_ms;
     while (true) {

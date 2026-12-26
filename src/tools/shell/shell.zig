@@ -474,20 +474,26 @@ fn classifyAction(value: std.json.Value) ActionClassification {
 }
 
 fn invalidActionProblem(arena: Allocator, value: std.json.Value, classification: ActionClassification) Allocator.Error![]const u8 {
-    var preview_buf: [action_preview_max_bytes]u8 = undefined;
-    const preview = if (value == .string)
-        text_utils.writeTerminalSafePrefix(&preview_buf, std.mem.trim(u8, value.string, &std.ascii.whitespace))
-    else
-        "";
     return switch (classification) {
         .valid => unreachable, // Caller extracts `.valid` before formatting a rejection.
         .non_string => |kind| try arena.print("action must be a string (run, interact, or stop), not {s}.", .{kind}),
         .empty => "action must not be empty; use run, interact, or stop, and put the shell command in command.",
         .too_long => try arena.print("action exceeds {d} bytes; use run, interact, or stop, and put the shell command in command.", .{terminal_contracts.max_command_bytes}),
-        .nul_byte => try arena.print("action \"{s}\" contains a NUL byte; use run, interact, or stop, and put the shell command in command.", .{preview}),
-        .leaked_markup => |token| try arena.print("action \"{s}\" contains leaked tool-call markup ({s}); put the shell command in command.", .{ preview, token }),
-        .known_prefix => |prefix| try arena.print("action \"{s}\" starts with {s} followed by unexpected punctuation; use {s} and put the shell command in command.", .{ preview, @tagName(prefix), @tagName(prefix) }),
-        .bare_word, .command_line => try arena.print("action \"{s}\" is not run, interact, or stop; put the shell command in command.", .{preview}),
+        .nul_byte, .leaked_markup, .known_prefix, .bare_word, .command_line => blk: {
+            var preview_buf: [action_preview_max_bytes]u8 = undefined;
+            const preview = if (value == .string) preview: {
+                const trimmed = std.mem.trim(u8, value.string, &std.ascii.whitespace);
+                const masked = try text_utils.maskToolSecrets(arena, trimmed);
+                break :preview text_utils.writeTerminalSafePrefix(&preview_buf, masked);
+            } else "";
+            break :blk switch (classification) {
+                .nul_byte => try arena.print("action \"{s}\" contains a NUL byte; use run, interact, or stop, and put the shell command in command.", .{preview}),
+                .leaked_markup => |token| try arena.print("action \"{s}\" contains leaked tool-call markup ({s}); put the shell command in command.", .{ preview, token }),
+                .known_prefix => |prefix| try arena.print("action \"{s}\" starts with {s} followed by unexpected punctuation; use {s} and put the shell command in command.", .{ preview, @tagName(prefix), @tagName(prefix) }),
+                .bare_word, .command_line => try arena.print("action \"{s}\" is not run, interact, or stop; put the shell command in command.", .{preview}),
+                else => unreachable,
+            };
+        },
     };
 }
 
@@ -4680,6 +4686,34 @@ test "shell action correction names the invalid action problem across all five f
     try std.testing.expect(std.mem.findScalar(u8, p_nul, 0) == null and std.mem.find(u8, p_nul, "NUL") != null);
     const p_cmd = try actionProblemFor(a, "{\"action\":\"cd src && make\",\"session_id\":\"s1\"}");
     try std.testing.expect(std.mem.find(u8, p_cmd, "cd src && make") != null);
+}
+
+test "invalid shell action preview masks secrets before truncating" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const pat_body = text_utils.repeat("A", 36);
+    const pat = "ghp_" ++ pat_body;
+
+    // A full GitHub PAT as `action` must be masked before the 32-byte preview
+    // cut, so no truncated token prefix survives into diagnostic reports.
+    const p_bare = try actionProblemFor(a, "{\"action\":\"" ++ pat ++ "\"}");
+    try std.testing.expect(std.mem.find(u8, p_bare, "AAAAAA") == null);
+    try std.testing.expect(std.mem.find(u8, p_bare, "ghp_") == null);
+
+    // Same across leaked markup, known prefix, NUL byte, and Bearer tokens.
+    const p_markup = try actionProblemFor(a, "{\"action\":\"" ++ pat ++ "<arg_key>\"}");
+    try std.testing.expect(std.mem.find(u8, p_markup, "AAAAAA") == null);
+    try std.testing.expect(std.mem.find(u8, p_markup, "<arg_key>") != null);
+
+    const p_prefix = try actionProblemFor(a, "{\"action\":\"run>" ++ pat ++ "\"}");
+    try std.testing.expect(std.mem.find(u8, p_prefix, "AAAAAA") == null);
+
+    const p_nul = try actionProblemFor(a, "{\"action\":\"" ++ pat ++ "\\u0000x\"}");
+    try std.testing.expect(std.mem.find(u8, p_nul, "AAAAAA") == null);
+
+    const p_bearer = try actionProblemFor(a, "{\"action\":\"Bearer " ++ text_utils.repeat("B", 32) ++ "\"}");
+    try std.testing.expect(std.mem.find(u8, p_bearer, "BBBBBB") == null);
 }
 
 test "shell intake drops a placeholder for a field the action does not take" {

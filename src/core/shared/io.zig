@@ -1771,7 +1771,7 @@ pub noinline fn nanoTimestamp() i128 {
 /// A file time in milliseconds on the real clock, held at the ends of `i64`.
 /// A file system can report any time, also one whose milliseconds do not fit
 /// an `i64`, so a time far in the past stays the oldest and one far in the
-/// future stays the newest when files are sorted by it (R3.1).
+/// future stays the newest when files are sorted by it (RULES S6).
 pub fn fileTimeMs(time: std.Io.Timestamp) i64 {
     const ms = @divFloor(time.nanoseconds, std.time.ns_per_ms);
     return std.math.cast(i64, ms) orelse if (ms < 0) std.math.minInt(i64) else std.math.maxInt(i64);
@@ -1802,7 +1802,7 @@ pub fn addMillis(now_ms: i64, duration_ms: i64) i64 {
 /// How long before `now_ms`, on the real clock, a file was last changed at
 /// `modified`, in milliseconds, held at the ends of `i64`. A file system can
 /// report any time, also one whose milliseconds do not fit an `i64`, so the
-/// difference is taken in nanoseconds, where it always fits (R3.1). A time
+/// difference is taken in nanoseconds, where it always fits (RULES S6). A time
 /// after `now_ms` gives a negative age.
 pub fn fileAgeMs(now_ms: i64, modified: std.Io.Timestamp) i64 {
     const age_ns = @as(i128, now_ms) * std.time.ns_per_ms - modified.nanoseconds;
@@ -2394,7 +2394,7 @@ pub fn lockWithin(mutex: *std.Io.Mutex, ms: u64) bool {
     while (!mutex.tryLock()) {
         if (awakeMilliTimestamp() - started_ms >= budget_ms) return false;
         // Dropped on purpose: the clock check above ends the wait, so a failed
-        // sleep cannot stretch it (RULES R3.1).
+        // sleep cannot stretch it (RULES S6).
         getIo().sleep(.fromNanoseconds(5 * std.time.ns_per_ms), .awake) catch {};
     }
     return true;
@@ -3779,7 +3779,7 @@ const SeenReadBuffer = struct {
 const read_buffer_needle = "SECRET_MARK_read_buffer";
 const read_buffer_filler: [read_chunk_bytes]u8 = @splat('x');
 
-test "readFileToEnd leaves no byte past its limit in the reader's buffer when the file is too long (R4.8)" {
+test "readFileToEnd leaves no byte past its limit in the reader's buffer when the file is too long (RULES S3)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try writeTempFile(tmp.dir, "login.json", "8 bytes " ++ read_buffer_needle ++ "\n");
@@ -3793,7 +3793,7 @@ test "readFileToEnd leaves no byte past its limit in the reader's buffer when th
     try std.testing.expect(!SeenReadBuffer.holds(read_buffer_needle));
 }
 
-test "readFileToEnd leaves none of a file's bytes in the reader's buffer after a whole read (R4.8)" {
+test "readFileToEnd leaves none of a file's bytes in the reader's buffer after a whole read (RULES S3)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     // The first step takes the filler, so the needle after it goes to the reader's buffer.

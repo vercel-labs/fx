@@ -2084,7 +2084,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
     async () => {
       // The subagent's turn runs a command that waits until the test ends, so the prompt typed on its screen waits
       // in its queue behind the turn. The exit says that prompt was not sent, once, before the resume line, and
-      // promises nothing more (R3.8).
+      // promises nothing more (RULES D9).
       let mainCalls = 0;
       let childCalls = 0;
       const child = held();

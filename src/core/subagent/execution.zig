@@ -612,7 +612,7 @@ pub const TurnContext = struct {
         ) catch |err| switch (err) {
             // A request whose note went nowhere, or that fx could not hold for
             // an answer, is refused at once with the reason the subagent reads
-            // (RULES.md R4.2): waiting would be for ever.
+            // (RULES.md S1): waiting would be for ever.
             error.PermissionRegistrationFailed, error.PermissionCapacityExceeded => return permission_request.OwnedPermissionResponse.init(
                 alloc,
                 .deny,
@@ -656,7 +656,7 @@ pub const TurnContext = struct {
             // The request is registered first, so the parent's answer finds it.
             // Only a posted note counts as noted (`ParentApproval.tla` `Note`),
             // and a note that could not be posted refuses the request at once
-            // (RULES.md R4.2), so the subagent never waits on a note nobody got.
+            // (RULES.md S1), so the subagent never waits on a note nobody got.
             if (self.turn.approval_note_fn) |note| {
                 const child_id = self.turn.child_id orelse return;
                 const context = self.turn.approval_note_context orelse return;
