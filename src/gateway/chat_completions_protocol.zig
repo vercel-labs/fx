@@ -122,9 +122,14 @@ fn check_json_depth(text: []const u8) Error!void {
 /// server that quotes a key back must not put it there. A host-managed
 /// request holds no credential, and its body is masked all the same.
 pub fn redactOwnedErrorBody(alloc: Allocator, body: []u8, credential: ?[]const u8) Allocator.Error![]u8 {
-    defer secret_wipe.zeroAndFree(alloc, body);
     var slot: [1][]const u8 = undefined;
-    return redact_error_detail(alloc, body, secretList(&slot, credential));
+    return redactOwnedErrorBodyKeys(alloc, body, secretList(&slot, credential));
+}
+
+/// Like `redactOwnedErrorBody`, masking every secret in `secrets` together.
+pub fn redactOwnedErrorBodyKeys(alloc: Allocator, body: []u8, secrets: []const []const u8) Allocator.Error![]u8 {
+    defer secret_wipe.zeroAndFree(alloc, body);
+    return redact_error_detail(alloc, body, secrets);
 }
 
 /// Masks `credential` in the provider failure detail that `completion` owns,
@@ -133,9 +138,15 @@ pub fn redactOwnedErrorBody(alloc: Allocator, body: []u8, credential: ?[]const u
 /// transcript, the trace, and `fx ask --json`. The unmasked detail goes back
 /// wiped, on failure too, which leaves the completion without one.
 pub fn redactCompletionFailureDetail(alloc: Allocator, completion: *types.ModelCompletion, credential: ?[]const u8) Allocator.Error!void {
+    var slot: [1][]const u8 = undefined;
+    return redactCompletionFailureDetailKeys(alloc, completion, secretList(&slot, credential));
+}
+
+/// Like `redactCompletionFailureDetail`, masking every secret in `secrets` together.
+pub fn redactCompletionFailureDetailKeys(alloc: Allocator, completion: *types.ModelCompletion, secrets: []const []const u8) Allocator.Error!void {
     const detail = completion.provider_failure_detail orelse return;
     completion.provider_failure_detail = null;
-    completion.provider_failure_detail = try redactOwnedErrorBody(alloc, @constCast(detail), credential);
+    completion.provider_failure_detail = try redactOwnedErrorBodyKeys(alloc, @constCast(detail), secrets);
 }
 
 test "an owned error body loses the credential it quotes, and stays bounded" {
@@ -212,6 +223,18 @@ pub fn redact_error_detail(alloc: Allocator, raw: []const u8, secrets: []const [
     defer held.deinit(alloc);
     var scratch: std.heap.ArenaAllocator = .init(wiped);
     defer scratch.deinit();
+    // Mask held secrets across decoded escapes before rewriting raw JSON string
+    // literals holding `\u00` so escapes like `\u0027` or `\u0020` cannot split
+    // a secret and general patterns cannot partially rewrite a held secret.
+    if (parsed) |*value| if (try preMaskJsonStrings(wiped, &scratch, raw, held.forms)) |rewritten| {
+        defer wiped.free(rewritten);
+        value.deinit();
+        parsed = null;
+        parsed = std.json.parseFromSlice(std.json.Value, wiped, rewritten, .{ .duplicate_field_behavior = .use_last }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return alloc.dupe(u8, "Provider error details could not be decoded"),
+        };
+    };
     const detail = if (parsed) |*value| detail: {
         try maskJsonSecrets(value.arena.allocator(), &scratch, &value.value, held.forms);
         break :detail try std.json.Stringify.valueAlloc(wiped, value.value, .{});
@@ -267,9 +290,257 @@ fn isSecretField(key: []const u8, value: std.json.Value) bool {
 fn maskSecretText(alloc: Allocator, scratch: *std.heap.ArenaAllocator, text: []const u8, forms: []const []const u8) Allocator.Error![]u8 {
     defer _ = scratch.reset(.retain_capacity);
     const work = scratch.allocator();
-    const copy = try work.dupe(u8, text);
-    try maskHeldForms(work, copy, forms);
-    return alloc.dupe(u8, try text_utils.maskSecretsCutShort(work, try url_reader.hideUrlsWithKeyHosts(work, copy)));
+    return alloc.dupe(u8, try maskStagedUnicode(work, text, forms, false));
+}
+
+const UnicodeMode = enum { word, no_space, non_quote, all };
+
+fn anyTrue(slice: []const bool) bool {
+    for (slice) |v| if (v) return true;
+    return false;
+}
+
+fn parseHex(slice: []const u8) ?u16 {
+    var value: u16 = 0;
+    for (slice) |c| {
+        const digit: u16 = switch (c) {
+            '0'...'9' => c - '0',
+            'a'...'f' => c - 'a' + 10,
+            'A'...'F' => c - 'A' + 10,
+            else => return null,
+        };
+        value = (value << 4) | digit;
+    }
+    return value;
+}
+
+/// Returns whether a validated JSON string inner literal contains an unescaped
+/// `\u00XX` escape sequence.
+fn hasJsonAsciiUnicodeEscape(inner: []const u8) bool {
+    var i: usize = 0;
+    while (i < inner.len) {
+        if (inner[i] == '\\' and i + 1 < inner.len) {
+            if (inner[i + 1] == 'u' and i + 6 <= inner.len and std.mem.eql(u8, inner[i + 2 .. i + 4], "00") and parseHex(inner[i + 4 .. i + 6]) != null) {
+                return true;
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+/// Masks every `form` in `forms` matching `text` either literally or after
+/// decoding escapes (full JSON escapes when `json`, printable ASCII `\u00XX`
+/// otherwise), writing `*` across the matching raw span while leaving all other
+/// escape sequences untouched.
+noinline fn maskHeldAcrossEscapes(work: Allocator, text: []const u8, forms: []const []const u8, json: bool) Allocator.Error![]const u8 {
+    if (text.len == 0 or forms.len == 0) return text;
+    if (std.mem.findScalar(u8, text, '\\') == null) {
+        const copy = try work.dupe(u8, text);
+        try maskHeldForms(work, copy, forms);
+        return copy;
+    }
+    const decoded = try work.alloc(u8, text.len);
+    const tok_raw_start = try work.alloc(u32, text.len);
+    const tok_raw_end = try work.alloc(u32, text.len);
+    const tok_dec_len = try work.alloc(u8, text.len);
+    var tok_count: usize = 0;
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) {
+        const raw_start = i;
+        var out_buf: [4]u8 = undefined;
+        var out_len: usize = 0;
+        if (json and text[i] == '\\' and i + 1 < text.len) {
+            const esc = text[i + 1];
+            switch (esc) {
+                '"', '\\', '/' => {
+                    out_buf[0] = esc;
+                    out_len = 1;
+                    i += 2;
+                },
+                'b', 'f', 'n', 'r', 't' => {
+                    out_buf[0] = switch (esc) {
+                        'b' => 0x08,
+                        'f' => 0x0c,
+                        'n' => '\n',
+                        'r' => '\r',
+                        't' => '\t',
+                        else => unreachable,
+                    };
+                    out_len = 1;
+                    i += 2;
+                },
+                'u' => if (i + 6 <= text.len) if (parseHex(text[i + 2 .. i + 6])) |hi| {
+                    var cp: u21 = hi;
+                    var step: usize = 6;
+                    if (std.unicode.utf16IsHighSurrogate(hi) and i + 12 <= text.len and std.mem.startsWith(u8, text[i + 6 ..], "\\u")) {
+                        if (parseHex(text[i + 8 .. i + 12])) |lo| {
+                            if (std.unicode.utf16DecodeSurrogatePair(&.{ hi, lo }) catch null) |pair| {
+                                cp = pair;
+                                step = 12;
+                            }
+                        }
+                    }
+                    if (std.unicode.utf8Encode(cp, &out_buf) catch null) |len| {
+                        out_len = len;
+                        i += step;
+                    }
+                },
+                else => {},
+            }
+        } else if (!json and i + 6 <= text.len and std.mem.startsWith(u8, text[i..], "\\u00")) {
+            if (parseHex(text[i + 4 .. i + 6])) |val| {
+                if (val >= 0x20 and val <= 0x7e) {
+                    out_buf[0] = @intCast(val);
+                    out_len = 1;
+                    i += 6;
+                }
+            }
+        }
+        if (out_len == 0) {
+            out_buf[0] = text[i];
+            out_len = 1;
+            i += 1;
+        }
+        @memcpy(decoded[n..][0..out_len], out_buf[0..out_len]);
+        tok_raw_start[tok_count] = @intCast(raw_start);
+        tok_raw_end[tok_count] = @intCast(i);
+        tok_dec_len[tok_count] = @intCast(out_len);
+        tok_count += 1;
+        n += out_len;
+    }
+    const view = decoded[0..n];
+    const dec_mask = try work.alloc(bool, n);
+    @memset(dec_mask, false);
+    const raw_mask = try work.alloc(bool, text.len);
+    @memset(raw_mask, false);
+    var any_masked = false;
+    for (forms) |form| {
+        if (form.len == 0) continue;
+        var pos: usize = 0;
+        while (std.mem.findPos(u8, text, pos, form)) |at| : (pos = at + 1) {
+            @memset(raw_mask[at..][0..form.len], true);
+            any_masked = true;
+        }
+        pos = 0;
+        while (std.mem.findPos(u8, view, pos, form)) |at| : (pos = at + 1) {
+            @memset(dec_mask[at..][0..form.len], true);
+            any_masked = true;
+        }
+    }
+    if (!any_masked) return text;
+    // Emit one `*` per masked decoded byte (matching `maskHeldForms` length on
+    // decoded escapes), or per raw byte when only the literal span matched.
+    const out = try work.alloc(u8, text.len);
+    var out_n: usize = 0;
+    var dec_i: usize = 0;
+    for (0..tok_count) |t| {
+        const s: usize = tok_raw_start[t];
+        const e: usize = tok_raw_end[t];
+        const c: usize = tok_dec_len[t];
+        if (anyTrue(dec_mask[dec_i..][0..c])) {
+            @memset(out[out_n..][0..c], '*');
+            out_n += c;
+        } else if (anyTrue(raw_mask[s..e])) {
+            @memset(out[out_n..][0 .. e - s], '*');
+            out_n += e - s;
+        } else {
+            @memcpy(out[out_n..][0 .. e - s], text[s..e]);
+            out_n += e - s;
+        }
+        dec_i += c;
+    }
+    return out[0..out_n];
+}
+
+noinline fn decodeAsciiUnicode(work: Allocator, text: []const u8, mode: UnicodeMode, json: bool) Allocator.Error!?[]u8 {
+    if ((mode == .all and json) or std.mem.find(u8, text, "\\u00") == null) return null;
+    const out = try work.alloc(u8, text.len);
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) {
+        if (json and text[i] == '\\' and i + 1 < text.len and text[i + 1] != 'u') {
+            out[n..][0..2].* = text[i..][0..2].*;
+            n += 2;
+            i += 2;
+            continue;
+        }
+        if (i + 6 <= text.len and std.mem.startsWith(u8, text[i..], "\\u00")) {
+            if (parseHex(text[i + 4 .. i + 6])) |val| {
+                const b: u8 = @intCast(val);
+                const delim = b == '"' or b == '\'' or b == '`' or b == '\\';
+                const ok = b >= 0x20 and b <= 0x7e and switch (mode) {
+                    .word => std.ascii.isAlphanumeric(b) or b == '_' or b == '-',
+                    .no_space => b != ' ' and !delim,
+                    .non_quote => !delim,
+                    .all => true,
+                };
+                if (ok) {
+                    out[n] = b;
+                    n += 1;
+                    i += 6;
+                    continue;
+                }
+            }
+        }
+        out[n] = text[i];
+        n += 1;
+        i += 1;
+    }
+    return if (n < text.len) out[0..n] else null;
+}
+
+/// Masks held secrets across decoded escapes first, then masks across
+/// progressively decoded printable ASCII `\u00XX` escapes so escaped prefixes
+/// match before escaped quotes or spaces split a secret.
+noinline fn maskStagedUnicode(work: Allocator, text: []const u8, forms: []const []const u8, json: bool) Allocator.Error![]const u8 {
+    var current = try maskHeldAcrossEscapes(work, text, forms, json);
+    for ([_]?UnicodeMode{ .word, null, .no_space, .non_quote, .all }) |maybe_mode| {
+        const candidate = if (maybe_mode) |mode|
+            (try decodeAsciiUnicode(work, current, mode, json)) orelse continue
+        else
+            current;
+        const input = if (maybe_mode != null) try maskHeldAcrossEscapes(work, candidate, forms, json) else candidate;
+        const masked = try text_utils.maskSecretsCutShort(work, try url_reader.hideUrlsWithKeyHosts(work, input));
+        if (maybe_mode == null or !std.mem.eql(u8, masked, candidate)) current = masked;
+    }
+    return current;
+}
+
+/// Rewrites validated JSON text when any string holding an unescaped `\u00XX`
+/// changes under staged masking, masking held secrets across decoded escapes
+/// before general patterns run.
+noinline fn preMaskJsonStrings(wiped: Allocator, scratch: *std.heap.ArenaAllocator, raw: []const u8, forms: []const []const u8) Allocator.Error!?[]u8 {
+    if (std.mem.find(u8, raw, "\\u00") == null) return null;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(wiped);
+    var changed = false;
+    var i: usize = 0;
+    while (i < raw.len) {
+        if (raw[i] != '"') {
+            try out.append(wiped, raw[i]);
+            i += 1;
+            continue;
+        }
+        const start = i + 1;
+        i = start;
+        while (i < raw.len and raw[i] != '"') : (i += if (raw[i] == '\\' and i + 1 < raw.len) 2 else 1) {}
+        const inner = raw[start..i];
+        if (i < raw.len) i += 1;
+        defer _ = scratch.reset(.retain_capacity);
+        const masked = if (hasJsonAsciiUnicodeEscape(inner))
+            try maskStagedUnicode(scratch.allocator(), inner, forms, true)
+        else
+            inner;
+        if (!std.mem.eql(u8, masked, inner)) changed = true;
+        try out.append(wiped, '"');
+        try out.appendSlice(wiped, masked);
+        try out.append(wiped, '"');
+    }
+    return if (changed) try out.toOwnedSlice(wiped) else null;
 }
 
 /// Each held secret in both forms a server can quote one: as sent and
@@ -352,6 +623,19 @@ pub fn maskedForCut(alloc: Allocator, text: []const u8, secrets: []const []const
 pub fn secretList(slot: *[1][]const u8, key: ?[]const u8) []const []const u8 {
     slot[0] = key orelse return &.{};
     return slot;
+}
+
+/// Up to two distinct non-empty secrets in `slots`, for masking both a current
+/// and prior credential after rotation.
+pub fn secretPair(slots: *[2][]const u8, first: ?[]const u8, second: ?[]const u8) []const []const u8 {
+    var count: usize = 0;
+    for ([_]?[]const u8{ first, second }) |maybe| {
+        const key = maybe orelse continue;
+        if (key.len == 0 or (count == 1 and std.mem.eql(u8, slots[0], key))) continue;
+        slots[count] = key;
+        count += 1;
+    }
+    return slots[0..count];
 }
 
 test "a copy for a cut masks a secret the cut splits, and leaves text without one as it is" {
@@ -569,6 +853,80 @@ test "chat completions error masking releases partial allocations" {
         }
     };
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Probe.run, .{});
+}
+
+test "redact_error_detail masks escaped quotes, escaped prefixes, plain-text escapes, and rotated key pairs" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { raw: []const u8, secrets: []const []const u8, hidden: []const []const u8 }{
+        .{
+            .raw = "{\"error\":{\"message\":\"password: 'secret\\u0027suffix'\"}}",
+            .secrets = &.{},
+            .hidden = &.{ "secret", "suffix" },
+        },
+        .{
+            .raw = "{\"error\":{\"message\":\"\\u0070assword\\u003a\\u0020'alphaCanary99\\u0027omegaCanary88'\"}}",
+            .secrets = &.{},
+            .hidden = &.{ "alphaCanary99", "omegaCanary88" },
+        },
+        .{
+            .raw = "{\"error\":{\"message\":\"\\u0070assword: alphaCanary77\\u0020omegaCanary66\"}}",
+            .secrets = &.{},
+            .hidden = &.{ "alphaCanary77", "omegaCanary66" },
+        },
+        .{
+            .raw = "refused tok\\u005fa and \\u0076\\u0063\\u0072_CanaryEsc1234567890",
+            .secrets = &.{"tok_a"},
+            .hidden = &.{ "tok_a", "CanaryEsc1234567890" },
+        },
+        .{
+            .raw = "{\"error\":{\"message\":\"vcp_12345678901234567890/tailCanary99 \\u0020 password: 'pwLeft\\u0027pwRight'\"}}",
+            .secrets = &.{"vcp_12345678901234567890/tailCanary99"},
+            .hidden = &.{ "12345678901234567890", "tailCanary99", "pwLeft", "pwRight" },
+        },
+        .{
+            .raw = "{\"error\":{\"message\":\"vcp_12345678901234567890\\/tailCanary88 \\u0020\"}}",
+            .secrets = &.{"vcp_12345678901234567890/tailCanary88"},
+            .hidden = &.{ "12345678901234567890", "tailCanary88" },
+        },
+        .{
+            .raw = "{\"error\":{\"message\":\"vcp_12345678901234567890\\u002ftailCanary77\"}}",
+            .secrets = &.{"vcp_12345678901234567890/tailCanary77"},
+            .hidden = &.{ "12345678901234567890", "tailCanary77" },
+        },
+        .{
+            .raw = "{\"error\":{\"message\":\"Bearer opaque_left/tailCanary66 \\u0020\"}}",
+            .secrets = &.{"opaque_left/tailCanary66"},
+            .hidden = &.{ "opaque_left", "tailCanary66" },
+        },
+        .{
+            .raw = "{\"error\":{\"message\":\"tok\\u002ftailCanary55\"}}",
+            .secrets = &.{ "tok", "tok/tailCanary55" },
+            .hidden = &.{"tailCanary55"},
+        },
+        .{
+            .raw = "{\"error\":{\"message\":\"a\\\"b/tailCanary44\\\\c \\u0020\"}}",
+            .secrets = &.{"a\"b/tailCanary44\\c"},
+            .hidden = &.{"tailCanary44"},
+        },
+        .{
+            .raw = "refused vcp_12345678901234567890\\u002ftailCanary33 \\u0041",
+            .secrets = &.{"vcp_12345678901234567890/tailCanary33"},
+            .hidden = &.{ "12345678901234567890", "tailCanary33" },
+        },
+    };
+    for (cases) |case| {
+        const detail = try redact_error_detail(alloc, case.raw, case.secrets);
+        defer alloc.free(detail);
+        for (case.hidden) |needle| try std.testing.expect(std.mem.find(u8, detail, needle) == null);
+    }
+    var slots: [2][]const u8 = undefined;
+    const pair = secretPair(&slots, "opaque_old_01", "opaque_new_02");
+    const body = try redactOwnedErrorBodyKeys(alloc, try alloc.dupe(u8, "both opaque_old_01 and opaque_new_02"), pair);
+    defer alloc.free(body);
+    try std.testing.expect(std.mem.find(u8, body, "opaque_old_01") == null);
+    try std.testing.expect(std.mem.find(u8, body, "opaque_new_02") == null);
+    try std.testing.expectEqual(@as(usize, 1), secretPair(&slots, "same", "same").len);
+    try std.testing.expectEqual(@as(usize, 0), secretPair(&slots, null, "").len);
 }
 
 fn validate_arguments(alloc: Allocator, text: []const u8) Error!void {
@@ -3432,6 +3790,88 @@ test "chat completions streams give the same result however they are cut into ev
     try std.testing.fuzz({}, fuzzChunkedStream, .{
         .corpus = &(.{""} ++ @import("fuzz_corpus").chat_completions_stream.*),
     });
+}
+
+const error_text_secret_redaction_buffer_bytes = 256;
+
+fn fuzzErrorTextSecretRedaction(_: void, smith: *std.testing.Smith) anyerror!void {
+    const prior_key = "opaque_prior_fuzz_01";
+    const current_key = "opaque_curr_fuzz_02";
+    const slash_key = "vcp_12345678901234567890/slashFuzzTail42";
+    const opaque_slash = "opaque_left/slashOpaqueTail91";
+    const secrets = [_][]const u8{ prior_key, current_key, slash_key, opaque_slash };
+    const canaries = [_][]const u8{
+        prior_key,
+        "prior_fuzz_01",
+        current_key,
+        "curr_fuzz_02",
+        "12345678901234567890",
+        "slashFuzzTail42",
+        "slashOpaqueTail91",
+        "sigFuzzJwtCanary99",
+        "pwFuzzLeft99",
+        "pwFuzzRight88",
+        "VcrFuzzCanary77123456",
+    };
+    var buf: [error_text_secret_redaction_buffer_bytes]u8 = undefined;
+    const recipe = buf[0..@intCast(smith.slice(&buf))];
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    const w = &out.writer;
+    const envelope: u8 = if (recipe.len > 0) recipe[0] % 4 else 0;
+    const is_json = envelope != 2;
+    const fragments = [_][]const u8{
+        prior_key,
+        "opaque\\u005fprior_fuzz_01",
+        current_key,
+        "opaque\\u005fcurr_fuzz_02",
+        "password: 'pwFuzzLeft99\\u0027pwFuzzRight88'",
+        "\\u0070assword\\u003a\\u0020'pwFuzzLeft99\\u0027pwFuzzRight88'",
+        "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.sigFuzzJwtCanary99",
+        "\\u0076\\u0063\\u0072_VcrFuzzCanary77123456",
+        "ok",
+        "status=400",
+        "\\u0020",
+        "\\u0041",
+        slash_key,
+        if (is_json) "vcp_12345678901234567890\\/slashFuzzTail42" else slash_key,
+        "vcp_12345678901234567890\\u002fslashFuzzTail42",
+        "Bearer " ++ opaque_slash,
+    };
+    switch (envelope) {
+        0 => try w.writeAll("{\"error\":{\"message\":\""),
+        1 => try w.writeAll("{\"detail\":\""),
+        3 => try w.writeAll("{\"error\":{\"message\":\""),
+        else => {},
+    }
+    const items = if (recipe.len > 1) recipe[1..] else &[_]u8{};
+    for (items, 0..) |b, idx| {
+        if (idx != 0) try w.writeAll(if ((b & 0x80) != 0) ", " else " ");
+        try w.writeAll(fragments[b % fragments.len]);
+    }
+    switch (envelope) {
+        0 => try w.writeAll("\"}}"),
+        1 => try w.writeAll("\",\"k\":\"v\"}"),
+        else => {},
+    }
+    const redacted = try redact_error_detail(std.testing.allocator, out.written(), &secrets);
+    defer std.testing.allocator.free(redacted);
+    for (canaries) |canary| try std.testing.expect(std.mem.find(u8, redacted, canary) == null);
+}
+
+test "error text redaction never panics, leaks, or leaves canary secrets on fuzzed bodies" {
+    try std.testing.fuzz({}, fuzzErrorTextSecretRedaction, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "\x00\x00\x01\x02\x03\x04",
+            "\x01\x04\x05\x06\x07",
+            "\x02\x01\x03\x05\x06\x07",
+            "\x03\x00\x04\x06",
+        }) ++ @import("fuzz_corpus").error_text_secret_redaction.*),
+    });
+}
+
+test "every saved input of the error_text_secret_redaction fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").error_text_secret_redaction, error_text_secret_redaction_buffer_bytes);
 }
 
 test "chat completions streams that end after the finished choice keep every finish rule" {

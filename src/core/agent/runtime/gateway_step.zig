@@ -690,7 +690,7 @@ fn traceErrorMessage(alloc: Allocator, status: std.http.Status, detail: []const 
 
 /// `detail` with `credential` and every token of a known shape masked. The
 /// caller owns the result.
-fn maskedErrorDetail(alloc: Allocator, detail: []const u8, credential: ?[]const u8) ![]u8 {
+pub fn maskedErrorDetail(alloc: Allocator, detail: []const u8, credential: ?[]const u8) ![]u8 {
     var key_slot: [1][]const u8 = undefined;
     return chat_completions_protocol.redact_error_detail(alloc, detail, chat_completions_protocol.secretList(&key_slot, credential));
 }

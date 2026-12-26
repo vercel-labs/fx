@@ -19,8 +19,9 @@ pub fn of(
     status: std.http.Status,
     body: ?[]const u8,
     api_key: ?[]const u8,
+    prior_api_key: ?[]const u8,
 ) std.mem.Allocator.Error!permission_auto_classifier.GatewayReason {
-    return format(alloc, status, body, api_key) catch |err| switch (err) {
+    return format(alloc, status, body, api_key, prior_api_key) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => .{},
     };
@@ -31,11 +32,12 @@ fn format(
     status: std.http.Status,
     body: ?[]const u8,
     api_key: ?[]const u8,
+    prior_api_key: ?[]const u8,
 ) !permission_auto_classifier.GatewayReason {
     const raw = body orelse return .{};
     if (std.mem.trim(u8, raw, " \t\r\n").len == 0) return .{};
-    var key_slot: [1][]const u8 = undefined;
-    const masked = try chat_completions_protocol.redact_error_detail(alloc, raw, chat_completions_protocol.secretList(&key_slot, api_key));
+    var key_slots: [2][]const u8 = undefined;
+    const masked = try chat_completions_protocol.redact_error_detail(alloc, raw, chat_completions_protocol.secretPair(&key_slots, api_key, prior_api_key));
     defer secret.zeroAndFree(alloc, masked);
     const notice = try gateway_error_format.formatHttpErrorNotice(alloc, status, masked);
     defer notice.deinit(alloc);
@@ -50,7 +52,12 @@ test "a secret the provider cut short leaves no piece when the reason is cut" {
     // The token crosses the reason's byte limit, so the cut would drop its
     // `...` and leave a start that no later mask can find.
     const body = "{\"error\":{\"message\":\"" ++ text_utils.repeat("x", 148) ++ " ghp_SplitSecret123456... tail\"}}";
-    const reason = try of(std.testing.allocator, .payment_required, body, "fake-key");
+    const reason = try of(std.testing.allocator, .payment_required, body, "fake-key", null);
     try std.testing.expect(std.mem.find(u8, reason.text(), "ghp_Sp") == null);
     try std.testing.expect(std.mem.find(u8, reason.text(), "[redacted]") != null);
+
+    const rotated = try of(std.testing.allocator, .bad_request, "{\"error\":{\"message\":\"rejected orig-key-111 and next-key-222\"}}", "next-key-222", "orig-key-111");
+    try std.testing.expect(std.mem.find(u8, rotated.text(), "orig-key-111") == null);
+    try std.testing.expect(std.mem.find(u8, rotated.text(), "next-key-222") == null);
+    try std.testing.expect(std.mem.find(u8, rotated.text(), "rejected") != null);
 }

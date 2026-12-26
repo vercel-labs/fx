@@ -67,6 +67,8 @@ pub const Request = struct {
     /// `window_unknown`, a refusal that names no cause of a larger request
     /// counts as too long (`agent_stream_provider.refusedForLength`).
     last_taken_bytes: ?usize = null,
+    /// Prior credential retained across a 401 retry so echoed errors still mask it.
+    prior_api_key: ?[]const u8 = null,
 };
 
 /// The bytes of text `request` sends. Its serialized body is larger, so a
@@ -225,7 +227,10 @@ fn sendAndRead(alloc: Allocator, request: Request) Error!Outcome {
             // finds only whole; the preview's cut could also drop its `...`.
             var mask_arena = std.heap.ArenaAllocator.init(alloc);
             defer mask_arena.deinit();
-            const masked = try text_utils.maskSecretsCutShort(mask_arena.allocator(), detail);
+            const masked = if (request.prior_api_key) |prior|
+                try runtime_gateway_step.maskedErrorDetail(mask_arena.allocator(), detail, prior)
+            else
+                try text_utils.maskSecretsCutShort(mask_arena.allocator(), detail);
             var detail_buf: [512]u8 = undefined;
             const safe_detail = debug_trace.preview(debug_trace.terminalPreview(&detail_buf, masked), 240);
             var outcome = try failed(alloc, .provider, "kind={s} detail={s}", .{ @tagName(failure.kind), safe_detail });
@@ -467,6 +472,7 @@ pub const CompactorCaller = struct {
     /// renewed, in `std.heap.c_allocator`, and how it was renewed. `deinit`
     /// frees it unless `takeRenewed` took it.
     renewed: ?Renewed = null,
+    prior_api_key: ?[]u8 = null,
     renewal_tried: bool = false,
 
     pub const Renewed = struct {
@@ -486,7 +492,9 @@ pub const CompactorCaller = struct {
 
     pub fn deinit(self: *CompactorCaller) void {
         if (self.renewed) |renewed| credential_renewal.free(std.heap.c_allocator, renewed.credential);
+        if (self.prior_api_key) |key| secret.zeroAndFree(std.heap.c_allocator, key);
         self.renewed = null;
+        self.prior_api_key = null;
     }
 
     /// The renewed credential, now the caller's, in `std.heap.c_allocator`:
@@ -759,6 +767,7 @@ pub const CompactorCaller = struct {
             .model_calls = self.model_calls,
             .window_unknown = self.capabilities_fn(self.capabilities_context, call.model).context_window == null,
             .last_taken_bytes = if (own) self.last_taken_bytes else null,
+            .prior_api_key = self.prior_api_key,
         });
     }
 
@@ -785,6 +794,11 @@ pub const CompactorCaller = struct {
         if (renewal.forced != null) if (renewal.stored) |stored| credential_renewal.free(alloc, stored);
         const newest = renewal.newest() orelse return false;
         self.renewed = .{ .credential = newest, .mode = if (renewal.forced != null) .force else .reload };
+        if (rejected.len > 0 and !std.mem.eql(u8, rejected, newest.token)) {
+            if (self.prior_api_key) |old| secret.zeroAndFree(alloc, old);
+            self.prior_api_key = null;
+            self.prior_api_key = try alloc.dupe(u8, rejected);
+        }
         self.api_key = newest.token;
         // A team the host now sends with the login, such as one the user
         // picked, goes with the next send too.
