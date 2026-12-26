@@ -11677,7 +11677,10 @@ pub fn processAgentPrompt(
         effective_job.turn_id = debug_trace.nextTurnId();
     }
     var effective_config = config;
-    if (effective_job.peer_tainted or (effective_job.author != .user and agent_frame.isPeerTaintedFrameNoAlloc(effective_job.prompt))) {
+    if (effective_job.peer_tainted or
+        (effective_job.author != .user and agent_frame.isPeerTaintedFrameNoAlloc(effective_job.prompt)) or
+        (if (effective_job.resumed.checkpoint) |checkpoint| checkpoint.execution.peer_tainted_prefix else false))
+    {
         effective_config.peer_tainted = true;
     }
     if (effective_config.origin == .subagent and effective_config.subagent_id == 0) {
@@ -15077,7 +15080,7 @@ fn processQueuedPromptLoop(
     else
         null;
     var step: usize = 0;
-    var is_peer_turn = job.author == .peer or hasPeerMessage(within_turn_suffix.items);
+    var is_peer_turn = job.author == .peer or finalization.peer_tainted_prefix or hasPeerMessage(within_turn_suffix.items);
     // Set when steering that came before the step's model replied joins the
     // step: the loop runs the step again with the steering, as a fresh first
     // attempt, and the step is not spent, nor does the host see a new one.
@@ -16226,6 +16229,9 @@ fn processQueuedPromptLoop(
                             .tool_steps = finalization.compacted_execution.tool_steps + active_cut.tool_steps,
                             .steering = finalization.compacted_execution.steering + active_cut.steering,
                         };
+                        if (active_cut.steering > 0 and (config.peer_tainted or job.peer_tainted)) {
+                            finalization.peer_tainted_prefix = true;
+                        }
                         if (overflow_pending) {
                             context_overflow_recovery = .used;
                             // The shorter history can fit more images than the

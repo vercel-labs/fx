@@ -2227,7 +2227,7 @@ test "fixed-seed fuzz of change and parseOverride keeps authority keys locked fo
         "review_model",                    "additional_directories",           "skill_symlink_authorities",  "env_allow",
         "yolo_acknowledged",               "gateway_endpoint",                 "credential_source",          "sandbox_team",
         "sandbox_project",                 "enableAllProjectMcpServers",       "enabledMcpjsonServers",      "disabledMcpjsonServers",
-        "experimental.hooks",              "experimental.monitor",             "experimental.intercom",      "experimental.sandbox_execution",
+        "experimental.hooks",              "experimental.monitor",             "experimental.walkie_talkie", "experimental.sandbox_execution",
         "experimental.remove_env_secrets", "experimental.child_cooperation",   "experimental.live_steering", "experimental.provider_usage",
         "experimental.inline_tool_images", "experimental.respond_style_short", "provider_strict",            "theme",
         "fast_mode",                       "effort",                           "workspaces",                 "notifications.max",

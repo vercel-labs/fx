@@ -2618,6 +2618,9 @@ pub const ExecutionMemory = struct {
     files: []FileEvidence = &.{},
     /// User guidance consumed between model steps, with its chronological tool boundary.
     steering: []PersistedSteering = &.{},
+    /// True when an in-turn compaction dropped steering carrying peer taint from
+    /// the prefix of `steering`, so resume keeps the turn tainted.
+    peer_tainted_prefix: bool = false,
     /// Context notes the turn took, in order. At one boundary they come
     /// before that boundary's steering.
     context_notes: []PersistedContextNote = &.{},
@@ -5045,6 +5048,7 @@ pub fn dupeExecutionMemory(alloc: std.mem.Allocator, memory: ExecutionMemory) !E
         .tool_steps = tool_steps,
         .files = files,
         .steering = steering,
+        .peer_tainted_prefix = memory.peer_tainted_prefix,
         .context_notes = context_notes,
         .runtime_context = runtime_context,
         .toolbox_menu = toolbox_menu,

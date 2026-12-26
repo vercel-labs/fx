@@ -2531,6 +2531,9 @@ pub const Session = struct {
     /// compaction inside the turn cut steps, so it holds fx's view after the
     /// cut; every later write of the turn keeps to that view (`TurnView`).
     open_cut_copy: bool = false,
+    /// The open log turn already carries a `peer_tainted_prefix` marker, so
+    /// later progress writes and its commit do not write a second one.
+    open_peer_tainted_prefix: bool = false,
     /// How many open turns this session closed as superseded. A write
     /// compares it before and after its checks to tell that it starts its
     /// turn afresh.
@@ -3316,7 +3319,8 @@ pub const Session = struct {
         var skip = try self.continuedSkip(all.events);
         const piece_count = all.events.len - 1;
         var start = try self.streamedPrefix(all.encoded[0..piece_count], .commit, countResults(all.events[0..piece_count]));
-        if (view.copiesCut(self)) {
+        const copies_cut = view.copiesCut(self);
+        if (copies_cut) {
             self.traceCutCopy("commit", whole.?, executionOf(turn));
             all = cut_pieces;
             skip = try self.continuedSkip(all.events);
@@ -3365,7 +3369,8 @@ pub const Session = struct {
         errdefer if (owned_language) |owned| self.alloc.free(owned);
 
         const written = try withoutSkipped(a, all.events, all.encoded, skip);
-        try self.writePieces(a, written.events[start..], written.encoded[start..], tail.items, openingAuthor(turn), owner);
+        const written_execution = if (view.keepsCut() or copies_cut) executionOf(turn) else whole orelse executionOf(turn);
+        try self.writePieces(a, written.events[start..], written.encoded[start..], tail.items, openingAuthor(turn), written_execution.peer_tainted_prefix, owner);
         // Its end is synced: no launch resumes the turn.
         self.noteFinal(if (self.open_owner != 0) self.open_owner else self.writing_for);
         // An `extends` continuation numbers its turn as its chain's first turn
@@ -3380,6 +3385,7 @@ pub const Session = struct {
         self.open_extends = false;
         self.open_continued = false;
         self.open_cut_copy = false;
+        self.open_peer_tainted_prefix = false;
         self.turn_token = 0;
         self.clearStreamed();
         if (owned_language) |owned| {
@@ -3612,10 +3618,11 @@ pub const Session = struct {
         if (discard_running) {
             try tail.append(a, .{ .item = .{ .type = running_discarded_type, .data = "{}" } });
         }
+        const written_peer_tainted_prefix = (if (view.keepsCut() or copies_cut) execution else whole).peer_tainted_prefix;
         if (!self.turn_open or write_start < pieces.encoded.len) {
             // A skip happens only before the first write, so `write_start` is 0 then.
             const written = try withoutSkipped(a, pieces.events, pieces.encoded, skip);
-            try self.writePieces(a, written.events[write_start..], written.encoded[write_start..], tail.items, user.author, self.capture_turn);
+            try self.writePieces(a, written.events[write_start..], written.encoded[write_start..], tail.items, user.author, written_peer_tainted_prefix, self.capture_turn);
             self.clearContinuedBase();
             // The skipped pieces are streamed too, so a later rebuild still matches the log.
             const added = pieces.encoded.len - write_start;
@@ -3625,8 +3632,11 @@ pub const Session = struct {
                 self.streamed.appendAssumeCapacity(try self.alloc.dupe(u8, bytes));
                 self.streamed_digests.appendAssumeCapacity(digest);
             }
-        } else if (tail.items.len > 0) {
-            _ = try self.write(tail.items);
+        } else {
+            const mark_tainted = written_peer_tainted_prefix and !self.open_peer_tainted_prefix;
+            if (mark_tainted) try tail.append(a, .{ .item = .{ .type = peer_tainted_prefix_type, .data = "{}" } });
+            if (tail.items.len > 0) _ = try self.write(tail.items);
+            if (mark_tainted) self.open_peer_tainted_prefix = true;
         }
         if (discard_running) self.clearRunning();
         if (copies_cut) self.open_cut_copy = true;
@@ -4875,7 +4885,7 @@ pub const Session = struct {
     /// each piece once, and a superseded turn is written afresh.
     /// `opener` is the capture token of the turn written, as for
     /// `openTurnLocked`.
-    fn writePieces(self: *Session, a: Allocator, events: []const Event, encoded: []const []u8, tail: []const sm.Event, author: types.MessageAuthor, opener: u64) !void {
+    fn writePieces(self: *Session, a: Allocator, events: []const Event, encoded: []const []u8, tail: []const sm.Event, author: types.MessageAuthor, peer_tainted_prefix: bool, opener: u64) !void {
         const io = io_mod.getIo();
         self.host.write_lock.lockUncancelable(io);
         defer self.host.write_lock.unlock(io);
@@ -4911,6 +4921,7 @@ pub const Session = struct {
                 batch.clearRetainingCapacity();
             }
         }
+        var emit_peer_tainted_prefix = peer_tainted_prefix and (opens or !self.open_peer_tainted_prefix);
         for (events, encoded, reviews, displays, pending_running) |event, bytes, review, display, pending_calls| {
             // Before the interruption, which ends the turn when replay reads it.
             for (pending_calls) |call_bytes| {
@@ -4927,6 +4938,10 @@ pub const Session = struct {
             }
             if (cancelAskedNothing(event)) {
                 try batch.append(a, .{ .item = try self.itemAs(a, cancel_question_type, try a.dupe(u8, cancel_asked_nothing_data)) });
+            }
+            if (emit_peer_tainted_prefix and (event == .turn_completed or event == .interrupted)) {
+                try batch.append(a, .{ .item = .{ .type = peer_tainted_prefix_type, .data = "{}" } });
+                emit_peer_tainted_prefix = false;
             }
             try batch.append(a, .{ .item = try self.item(a, std.meta.activeTag(event), bytes) });
             if (comptime durable_sessions_enabled) {
@@ -4952,9 +4967,17 @@ pub const Session = struct {
             if (event == .user and author != .user) {
                 try batch.append(a, .{ .item = try self.itemAs(a, author_type, try encodeAuthor(a, author)) });
             }
+            if (emit_peer_tainted_prefix and event == .user) {
+                try batch.append(a, .{ .item = .{ .type = peer_tainted_prefix_type, .data = "{}" } });
+                emit_peer_tainted_prefix = false;
+            }
             if (try takenReportData(a, event, author)) |data| {
                 try batch.append(a, .{ .item = try self.itemAs(a, child_report_type, data) });
             }
+        }
+        if (emit_peer_tainted_prefix) {
+            try batch.append(a, .{ .item = .{ .type = peer_tainted_prefix_type, .data = "{}" } });
+            emit_peer_tainted_prefix = false;
         }
         try batch.appendSlice(a, tail);
         if (batch.items.len == 0) return;
@@ -4964,6 +4987,7 @@ pub const Session = struct {
         } else if (!opens) {
             self.wroteIntoOpenTurn();
         }
+        if (peer_tainted_prefix) self.open_peer_tainted_prefix = true;
     }
 
     /// A write of `writing_for` landed in a log turn that was open before
@@ -5006,6 +5030,7 @@ pub const Session = struct {
         self.open_extends = if (marked) |continuation| continuation.extends() else false;
         self.open_continued = marked != null;
         self.open_cut_copy = false;
+        self.open_peer_tainted_prefix = false;
         if (marked) |continuation| continuation.marker_pending = false;
         if (opener != 0) self.markStartsWritten(opener);
     }
@@ -5101,7 +5126,7 @@ pub const Session = struct {
     fn importFramed(self: *Session, a: Allocator, events: []const Event, open: bool) !void {
         const all = if (open) try std.mem.concat(a, Event, &.{ events, &.{.{ .interrupted = .{ .reason = .failed } }} }) else events;
         // v1 had subagent results only as tool results: every turn is the user's.
-        try self.importTurn(a, all, .user);
+        try self.importTurn(a, all, .user, false);
     }
 
     /// Writes a whole turn with its bodies as blobs, as a commit does.
@@ -5118,7 +5143,7 @@ pub const Session = struct {
         try session_log.externalizeConversationTurnResults(a, &copy, try self.capabilityLocked());
         var events: std.ArrayList(Event) = .empty;
         try session_event.appendHistoryTurnConversationEvents(a, &events, copy);
-        try self.importTurn(a, events.items, openingAuthor(copy));
+        try self.importTurn(a, events.items, openingAuthor(copy), executionOf(copy).peer_tainted_prefix);
     }
 
     /// Saves each image of `events`' user items as this session's blob, as
@@ -5141,7 +5166,7 @@ pub const Session = struct {
     }
 
     /// `events`, a turn's pieces, ended by the last one.
-    fn importTurn(self: *Session, a: Allocator, turn_events: []const Event, author: types.MessageAuthor) !void {
+    fn importTurn(self: *Session, a: Allocator, turn_events: []const Event, author: types.MessageAuthor, peer_tainted_prefix: bool) !void {
         if (turn_events.len < 2) return error.InvalidConversationFrame;
         const events = try a.dupe(Event, turn_events);
         try self.saveImportedImages(events);
@@ -5155,7 +5180,7 @@ pub const Session = struct {
             } },
             else => return error.InvalidConversationFrame,
         };
-        try self.writePieces(a, events, encoded, &.{end}, author, 0);
+        try self.writePieces(a, events, encoded, &.{end}, author, peer_tainted_prefix, 0);
         self.turn_open = false;
         unregisterOpenTurn(self);
         self.open_owner = 0;
@@ -5163,6 +5188,7 @@ pub const Session = struct {
         self.open_extends = false;
         self.open_continued = false;
         self.open_cut_copy = false;
+        self.open_peer_tainted_prefix = false;
         self.turn_token = 0;
     }
 
@@ -5354,6 +5380,7 @@ pub const Session = struct {
         self.open_extends = false;
         self.open_continued = false;
         self.open_cut_copy = false;
+        self.open_peer_tainted_prefix = false;
         self.turn_token = 0;
         self.clearStreamed();
         for (self.captures.items) |*capture| capture.written = false;
@@ -9073,6 +9100,7 @@ fn mergeContinued(alloc: Allocator, earlier: types.HistoryTurn, later: types.His
         .tool_steps = tool_steps,
         .files = files,
         .steering = steering,
+        .peer_tainted_prefix = head.execution.peer_tainted_prefix or tail.peer_tainted_prefix,
         .context_notes = context_notes,
         .runtime_context = runtime_context,
         .toolbox_menu = toolbox_menu,
@@ -9208,6 +9236,7 @@ noinline fn replay(
     defer builder.deinit();
     var interrupted_item = false;
     var steering_handoff = false;
+    var peer_tainted_prefix = false;
     var superseded = false;
     // The open turn's newest item is the yield marker, and the open turn
     // started with the marker that it continues a held turn.
@@ -9273,6 +9302,7 @@ noinline fn replay(
                     copy_prompt = false;
                     interrupted_item = false;
                     steering_handoff = false;
+                    peer_tainted_prefix = false;
                     superseded = false;
                     yield_item = false;
                     continues = false;
@@ -9368,6 +9398,10 @@ noinline fn replay(
                     }
                     if (std.mem.eql(u8, piece.type, steering_handoff_type)) {
                         steering_handoff = steeringHandoffItem(src, &builder, piece);
+                        continue;
+                    }
+                    if (std.mem.eql(u8, piece.type, peer_tainted_prefix_type)) {
+                        if (peerTaintedPrefixItem(src, &builder, piece)) peer_tainted_prefix = true;
                         continue;
                     }
                     if (std.mem.eql(u8, piece.type, cancel_question_type)) {
@@ -9478,7 +9512,9 @@ noinline fn replay(
                         .sent_rules => |value| try builder.setSentRules(value),
                         .turn_completed => |value| {
                             dropReplaced(alloc, &replaced);
-                            const finished = try presentStoredResults(src, alloc, try builder.finishAssistant(value));
+                            var finished = try presentStoredResults(src, alloc, try builder.finishAssistant(value));
+                            if (peer_tainted_prefix) finished.assistant.execution.peer_tainted_prefix = true;
+                            peer_tainted_prefix = false;
                             forgetKeptCopy(&kept_copy, &copy_prompt, &copy_arena);
                             // Numbered as its chain's first turn when it continues one (RULES A4).
                             try endStayingTurn(alloc, sink, &held, &waiting, &continues_held, finished, lastStarted(entry), !passed_skip or open_kept, .final);
@@ -9489,6 +9525,8 @@ noinline fn replay(
                             var interruption = value;
                             interruption.steering_handoff = steering_handoff;
                             var turn = try builder.finishInterrupted(interruption);
+                            if (peer_tainted_prefix) turn.interrupted.execution.peer_tainted_prefix = true;
+                            peer_tainted_prefix = false;
                             if (interruption.reason == .cancelled) {
                                 _ = answerRunning(alloc, &turn.interrupted, running.items, represented.items, prefixes.items, .recorded_only) catch |err| {
                                     types.freeHistoryTurn(alloc, turn);
@@ -9523,6 +9561,7 @@ noinline fn replay(
                         builder = session_log.ConversationTurnBuilder.init(alloc);
                         continues_held = false;
                         superseded = false;
+                        peer_tainted_prefix = false;
                         // The held turn this copy replaced stands again.
                         if (replaced) |value| {
                             replaced = null;
@@ -9543,6 +9582,8 @@ noinline fn replay(
                         .crash, .closed => true,
                         .cancel, .failed => false,
                     };
+                    if (peer_tainted_prefix) turn.interrupted.execution.peer_tainted_prefix = true;
+                    peer_tainted_prefix = false;
                     const answered = answerRunning(alloc, &turn.interrupted, running.items, represented.items, prefixes.items, .all) catch |err| {
                         types.freeHistoryTurn(alloc, turn);
                         return err;
@@ -10081,6 +10122,24 @@ const superseded_type = "superseded";
 /// A marker before the interruption, not a new reason in the strict wire
 /// format. Older releases skip unknown items and can still open the log.
 const steering_handoff_type = "steering_handoff";
+/// A marker inside a turn whose saved steering prefix was cut after carrying
+/// peer taint (for example in a superseded cut copy or resumed continuation).
+/// Older releases skip unknown items and can still open the log.
+const peer_tainted_prefix_type = "peer_tainted_prefix";
+
+/// Whether a `peer_tainted_prefix` item marks the open turn as having dropped
+/// peer-tainted steering before its saved prefix. Outside a turn it is
+/// dropped; inside a turn, an unexpected payload is traced and fails closed.
+fn peerTaintedPrefixItem(src: Source, builder: *const session_log.ConversationTurnBuilder, piece: sm.Body.Piece) bool {
+    if (builder.isIdle()) {
+        debug_trace.logf("session", "event=sessions_v2_peer_tainted_prefix_outside_turn session={s} dropped=peer_tainted_prefix", .{src.id});
+        return false;
+    }
+    if (!std.mem.eql(u8, piece.data, "{}")) {
+        debug_trace.logf("session", "event=sessions_v2_peer_tainted_prefix_invalid session={s} bytes={d}", .{ src.id, piece.data.len });
+    }
+    return true;
+}
 
 /// Whether a `steering_handoff` item marks the open turn's interruption as a
 /// handoff: it is `{}`, inside a turn. Another item is dropped, so the turn
@@ -30868,5 +30927,87 @@ test "discarding running calls clears prior tool_running and assistant_running o
         try builder.begin(.{ .text = "hi" });
         try testing.expect(!discardRunningItem(src, &builder, .{ .turn = 1, .type = running_discarded_type, .data = "{\"x\":1}" }));
         try testing.expect(discardRunningItem(src, &builder, .{ .turn = 1, .type = running_discarded_type, .data = "{}" }));
+    }
+}
+
+test "peer_tainted_prefix survives compaction trim and superseded cut-copy reload" {
+    const peer_frame = try agent_frame.peerMessage(testing.allocator, .{
+        .name = "alpha",
+        .peer_id = "peer-1",
+        .message_id = "m1",
+        .text = "hi",
+    });
+    defer testing.allocator.free(peer_frame);
+
+    const Mode = enum { clean, trimmed, cut_copy_interrupted, cut_copy_committed };
+    for ([_]Mode{ .clean, .trimmed, .cut_copy_interrupted, .cut_copy_committed }) |mode| {
+        var t: TestHome = undefined;
+        try t.init();
+        defer t.deinit();
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var model = "m".*;
+        const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+        var closed = false;
+        defer if (!closed) s.close();
+
+        const user: types.UserTurn = .{ .text = @constCast("work") };
+        const steps = try stepsUpTo(a, 2);
+        var steering = [_]types.PersistedSteering{.{
+            .text = if (mode == .clean) @constCast("clean steer") else peer_frame,
+            .after_tool_step_count = 1,
+        }};
+        try s.appendProgress(user, .{ .tool_steps = steps[0..2], .steering = &steering }, .{});
+        const id = try testing.allocator.dupe(u8, s.id());
+        defer testing.allocator.free(id);
+
+        if (mode != .clean) {
+            var summary = "summary".*;
+            try s.commitCompaction(
+                .{ .summary = &summary, .removed_turn_count = 0, .compaction_count = 1 },
+                true,
+                .{ .turns = 0, .tool_steps = 1, .steering = 1 },
+            );
+        }
+
+        if (mode == .cut_copy_interrupted or mode == .cut_copy_committed) {
+            const drifted = try a.dupe(types.ToolExecutionStep, steps[0..2]);
+            drifted[0].tool_calls = try a.dupe(types.ToolCall, &.{.{
+                .id = drifted[0].tool_calls[0].id,
+                .name = "read_file",
+                .arguments_json = "{\"path\":\"cut\"}",
+            }});
+            const cut: types.ExecutionMemory = .{ .tool_steps = steps[1..2], .peer_tainted_prefix = true };
+            const whole: types.ExecutionMemory = .{ .tool_steps = drifted, .steering = &steering };
+            try s.appendProgressWithRecord(user, cut, whole, .{}, .keep);
+            try testing.expect(s.open_cut_copy);
+            try s.appendProgressWithRecord(user, cut, whole, .{}, .keep);
+            try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, id, peer_tainted_prefix_type));
+            if (mode == .cut_copy_committed) {
+                try s.commitTurn(.{ .assistant = .{
+                    .user = user,
+                    .assistant = @constCast("done"),
+                    .execution = cut,
+                    .saved_execution = whole,
+                } }, types.ConversationLanguage.default());
+                try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, id, peer_tainted_prefix_type));
+            }
+        } else {
+            try testing.expectEqual(@as(usize, 0), try countItems(t.store.manager, id, peer_tainted_prefix_type));
+        }
+
+        s.close();
+        closed = true;
+
+        const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+        defer r.close();
+        var restored = try r.restore(testing.allocator);
+        defer restored.deinit(testing.allocator);
+        switch (mode) {
+            .clean => try testing.expect(!restored.history[0].interrupted.execution.peer_tainted_prefix),
+            .trimmed, .cut_copy_interrupted => try testing.expect(restored.history[1].interrupted.execution.peer_tainted_prefix),
+            .cut_copy_committed => try testing.expect(restored.history[1].assistant.execution.peer_tainted_prefix),
+        }
     }
 }

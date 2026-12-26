@@ -2102,6 +2102,7 @@ pub const WorkerRuntime = struct {
         if (prompt.peer_tainted or prompt.author == .peer) return true;
         if (prompt.author != .user and agent_frame.isPeerTaintedFrameNoAlloc(prompt.prompt)) return true;
         if (prompt.resumed.checkpoint) |checkpoint| {
+            if (checkpoint.execution.peer_tainted_prefix) return true;
             for (checkpoint.execution.steering) |item| {
                 if (item.peer_tainted or agent_frame.isPeerTaintedFrameNoAlloc(item.text)) return true;
             }

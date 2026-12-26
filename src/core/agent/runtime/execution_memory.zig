@@ -529,6 +529,9 @@ pub const CompactedExecutionBoundary = struct {
         std.debug.assert(self.tool_steps <= execution.tool_steps.len);
         std.debug.assert(self.steering <= execution.steering.len);
         var projected = execution;
+        if (!projected.peer_tainted_prefix and history_range.steeringHasPeerTaint(execution.steering[0..self.steering])) {
+            projected.peer_tainted_prefix = true;
+        }
         projected.tool_steps = execution.tool_steps[self.tool_steps..];
         projected.steering = execution.steering[self.steering..];
         const covered_notes = history_range.coveredContextNotes(execution, self.tool_steps, self.steering);
@@ -3497,6 +3500,49 @@ test "execution memory records each context note boundary, before that boundary'
     // Compacting the whole turn so far keeps the notes that end it.
     try std.testing.expectEqual(@as(usize, 7), try retainedMessageOffset(&live, .{ .tool_steps = 2, .steering = 1 }));
     try std.testing.expectEqual(@as(usize, 1), (try (CompactedExecutionBoundary{ .tool_steps = 2, .steering = 1 }).project(arena, execution)).context_notes.len);
+}
+
+test "CompactedExecutionBoundary.project records peer_tainted_prefix when dropping tainted steering" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const peer_frame = try agent_frame.peerMessage(alloc, .{
+        .name = "alpha",
+        .peer_id = "peer-1",
+        .message_id = "m1",
+        .text = "hello",
+    });
+    defer alloc.free(peer_frame);
+
+    var tainted_flag = [_]types.PersistedSteering{
+        .{ .text = @constCast("note"), .after_tool_step_count = 0, .peer_tainted = true },
+        .{ .text = @constCast("clean"), .after_tool_step_count = 0 },
+    };
+    const projected_flag = try (CompactedExecutionBoundary{ .steering = 1 }).project(arena, .{ .steering = &tainted_flag });
+    try std.testing.expect(projected_flag.peer_tainted_prefix);
+    try std.testing.expectEqual(@as(usize, 1), projected_flag.steering.len);
+
+    var framed = [_]types.PersistedSteering{
+        .{ .text = peer_frame, .after_tool_step_count = 0 },
+        .{ .text = @constCast("clean"), .after_tool_step_count = 0 },
+    };
+    const projected_framed = try (CompactedExecutionBoundary{ .steering = 1 }).project(arena, .{ .steering = &framed });
+    try std.testing.expect(projected_framed.peer_tainted_prefix);
+
+    var clean = [_]types.PersistedSteering{
+        .{ .text = @constCast("one"), .after_tool_step_count = 0 },
+        .{ .text = @constCast("two"), .after_tool_step_count = 0 },
+    };
+    const projected_clean = try (CompactedExecutionBoundary{ .steering = 1 }).project(arena, .{ .steering = &clean });
+    try std.testing.expect(!projected_clean.peer_tainted_prefix);
+
+    const projected_again = try (CompactedExecutionBoundary{ .steering = 1 }).project(arena, .{
+        .steering = &clean,
+        .peer_tainted_prefix = true,
+    });
+    try std.testing.expect(projected_again.peer_tainted_prefix);
 }
 
 test "restored context notes survive execution memory round trips (D93)" {
