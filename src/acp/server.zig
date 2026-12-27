@@ -10902,7 +10902,7 @@ test "cache warming stop: ACP credential and config commits stop stale warming" 
                 .model = "anthropic/claude-opus-5.5",
                 .session_id = "s-warm",
                 .agent_trace = .{ .kind = .main },
-                .body = armBody,
+                .body = @import("../core/agent/runtime/cache_warmer.zig").OwnedBody.dupe(std.testing.allocator, armBody) catch @panic("oom"),
                 .api_key = "tok-old",
                 .credential_source = .fx_login,
                 .account_id = "acct-1",
