@@ -194,6 +194,53 @@ describe.skipIf(!tmuxAvailable())("tui: skills command recovery", () => {
     },
     TIMEOUT * 2,
   );
+
+  test(
+    "/skills install prefers the HTTP repository over a matching folder name in the working directory",
+    async () => {
+      const fixture = createLocalGitFixture("fx-skills-install-http-folder-");
+      const tracePath = join(fixture.root, "trace.log");
+      try {
+        const parsed = new URL(fixture.url);
+        const matchingDir = join(fixture.root, "http:", parsed.host, "pack.git");
+        mkdirSync(matchingDir, { recursive: true });
+        writeFileSync(
+          join(matchingDir, "SKILL.md"),
+          "---\nname: local-folder-skill\ndescription: Local folder in the working directory\n---\n\nlocal\n",
+        );
+
+        session = await TmuxSession.create({
+          cwd: fixture.root,
+          stderrPath: fixture.stderrPath,
+          env: {
+            HOME: fixture.home,
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_TRACE_LOG: tracePath,
+          },
+          width: 140,
+          height: 30,
+        });
+        await session.waitForComposer(10_000);
+        await session.sendText(`/skills install ${fixture.url}`);
+        await session.waitForText("Installed:", 15_000);
+        const pane = await session.capturePane();
+        expect({ ok: pane.includes("Installed: e2e-clone-skill"), tracePath }).toEqual({ ok: true, tracePath });
+        const installedPath = join(fixture.home, ".fx", "skills", "pack", "SKILL.md");
+        expect(existsSync(installedPath)).toBe(true);
+        const installed = readFileSync(installedPath, "utf8");
+        expect(installed).toContain("name: e2e-clone-skill");
+        expect(installed).not.toContain("local-folder-skill");
+        expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        fixture.stop();
+      }
+    },
+    TIMEOUT * 2,
+  );
 });
 
 type LocalGitFixture = {

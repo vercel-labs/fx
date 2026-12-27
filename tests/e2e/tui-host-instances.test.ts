@@ -724,6 +724,10 @@ const exitOf = (workspace: string, n: number) => {
   const path = join(workspace, `mcp-exit-${n}.txt`);
   return existsSync(path) ? readFileSync(path, "utf8").trim() : "";
 };
+const errOf = (workspace: string, n: number) => {
+  const path = join(workspace, `mcp-err-${n}.txt`);
+  return existsSync(path) ? readFileSync(path, "utf8").trim() : "";
+};
 
 // Which prompt of main's an open approval is: the MCP tool's, or the one of
 // the command whose file `mcp-exit-<n>.txt` it names.
@@ -3068,17 +3072,17 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
   );
 
   test(
-    "a subagent's command's fx mcp call asks the person on main's screen in a run main started and after it ends, and Allow for this session lets its next call run with no prompt",
+    "a subagent's command's fx mcp call asks the person on main's screen while its run is in flight, reuses Allow for this session, and is refused after the run ends",
     async () => {
       const hold = held();
       const seen = { childDone: false, reported: false };
-      const command = [mcpCallStep(1, "go1"), mcpCallStep(2, "go2"), mcpCallStep(3)].join("; ");
+      const command = [mcpCallStep(1, "go1"), mcpCallStep(2, "go2"), mcpCallStep(3), mcpCallStep(4, "go4")].join("; ");
       const trace = join(tmpdir(), `fx-subagent-mcp-call-${process.pid}-${Date.now()}.log`);
       const reportedBlocked = () => existsSync(trace) && /subagent report agent=\S+ activity=blocked/.test(readFileSync(trace, "utf8"));
       // In auto the reviewer clears the command, and the rule makes each call
       // of the tool need a person.
       try {
-        await withHost(subagentCalls(command, hold, seen), { settings: { permission: { mcp_fixture_echo: "ask" } }, env: { FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "program_status" } }, async ({ home, workspace, session }) => {
+        await withHost(subagentCalls(command, hold, seen), { settings: { permission: { mcp_fixture_echo: "ask" } }, env: { FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "program_status,host,mcp-call" } }, async ({ home, workspace, session }) => {
           useMcpCallFixture(home);
           await session.waitForComposer(15_000);
           await session.sendText("SUBCALL_1 start alpha");
@@ -3095,20 +3099,317 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
           await session.sendKeys("1");
           await waitUntil("the first call", () => exitOf(workspace, 1) !== "", 30_000, session);
           expect(exitOf(workspace, 1)).toBe("exit=0");
-          // The run ends, and main hears alpha's report.
-          hold.release();
-          await waitUntil("alpha's report to main", () => seen.reported, 45_000, session);
-          // The command's next call comes after the run ended: it asks the
-          // person on main's screen again, through alpha's own worker.
+          // A second in-run call asks again; Allow for this session lets the
+          // third in-run call proceed without another prompt.
           writeFileSync(join(workspace, "go2"), "");
-          await waitShows(session, "alpha's call prompt after its run", (pane) => pane.includes("Subagent alpha needs permission") && pane.includes(MCP_PROMPT), 45_000);
+          await waitShows(session, "alpha's second call prompt in its run", (pane) => pane.includes("Subagent alpha needs permission") && pane.includes(MCP_PROMPT), 45_000);
           await session.sendKeys("2");
           await waitUntil("the second and third calls", () => exitOf(workspace, 3) !== "", 30_000, session);
           expect(exitOf(workspace, 2)).toBe("exit=0");
-          // Allow for this session holds for the command's next call.
           expect(exitOf(workspace, 3)).toBe("exit=0");
           expect(approvalOpen(await session.capturePane())).toBe(false);
+          // Once the run ends, main hears alpha's report and a later call from
+          // the same command is refused without opening a prompt.
+          hold.release();
+          await waitUntil("alpha's report to main", () => seen.reported, 45_000, session);
+          await waitUntil("alpha's run ended trace", () => traceHas(trace, "child_run_ended"), 20_000, session);
+          writeFileSync(join(workspace, "go4"), "");
+          await waitUntil("the post-run call", () => exitOf(workspace, 4) !== "", 30_000, session);
+          expect(exitOf(workspace, 4), `trace=${trace} err=${errOf(workspace, 4)}`).toBe("exit=5");
+          expect(errOf(workspace, 4), `trace=${trace}`).toContain("has ended");
+          expect(approvalOpen(await session.capturePane())).toBe(false);
         });
+      } finally {
+        rmSync(trace, { force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a subagent's command's fx mcp call follows a parent mode downgrade to a mode with a deny rule",
+    async () => {
+      const hold = held();
+      const seen = { childDone: false, reported: false };
+      const command = [mcpCallStep(1), mcpCallStep(2, "go2")].join("; ");
+      const trace = join(tmpdir(), `fx-subagent-mcp-downgrade-${process.pid}-${Date.now()}.log`);
+      try {
+        await withHost(
+          subagentCalls(command, hold, seen),
+          {
+            settings: { permission: { mcp_fixture_echo: "deny" } },
+            env: { FX_PERMISSION_MODE: "full-access", FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "mcp-call,host,subagent,permission" },
+          },
+          async ({ home, workspace, session }) => {
+            useMcpCallFixture(home);
+            // Omit permission_mode so alpha inherits main's live mode.
+            writeProfile(home, "caller", { description: "Calls the fixture from a command", tools: ["shell"], mcp_servers: ["fixture"] });
+            await session.waitForComposer(15_000);
+            await session.sendText("SUBCALL_1 start alpha");
+            await waitUntil("the call before downgrade", () => exitOf(workspace, 1) !== "", 45_000, session);
+            expect(exitOf(workspace, 1), `trace=${trace}`).toBe("exit=0");
+            await session.waitForComposer(15_000);
+            await session.sendText("/permissions auto");
+            await session.waitForText("mode set to auto", 15_000);
+            expect(seen.childDone).toBe(false);
+            writeFileSync(join(workspace, "go2"), "");
+            await waitUntil("the call after downgrade", () => exitOf(workspace, 2) !== "", 30_000, session);
+            expect(exitOf(workspace, 2), `trace=${trace} err=${errOf(workspace, 2)}`).toBe("exit=5");
+            expect(errOf(workspace, 2), `trace=${trace}`).toContain("did not run");
+            expect(errOf(workspace, 2), `trace=${trace}`).not.toContain("has ended");
+            hold.release();
+          },
+        );
+      } finally {
+        rmSync(trace, { force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a subagent's command's fx mcp call follows a reloaded deny rule while its run is in flight",
+    async () => {
+      const hold = held();
+      const seen = { childDone: false, reported: false };
+      const command = [mcpCallStep(1), mcpCallStep(2, "go2")].join("; ");
+      const trace = join(tmpdir(), `fx-subagent-mcp-reload-${process.pid}-${Date.now()}.log`);
+      try {
+        await withHost(
+          subagentCalls(command, hold, seen),
+          {
+            settings: { permission: { mcp_fixture_echo: "allow", bash: { "*": "allow" } } },
+            env: { FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "mcp-call,host,subagent,permission" },
+          },
+          async ({ home, workspace, session }) => {
+            useMcpCallFixture(home);
+            await session.waitForComposer(15_000);
+            await session.sendText("SUBCALL_1 start alpha");
+            await waitUntil("the call before reload", () => exitOf(workspace, 1) !== "", 45_000, session);
+            expect(exitOf(workspace, 1), `trace=${trace}`).toBe("exit=0");
+            await session.waitForComposer(15_000);
+            writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission: { mcp_fixture_echo: "deny", bash: { "*": "allow" } } }));
+            await session.sendText('/allowlist global add command "echo reload-trigger"');
+            await waitShows(session, "the allowlist update notice", (pane) => pane.includes("reload-trigger"), 20_000);
+            expect(seen.childDone).toBe(false);
+            writeFileSync(join(workspace, "go2"), "");
+            await waitUntil("the call after reload", () => exitOf(workspace, 2) !== "", 30_000, session);
+            expect(exitOf(workspace, 2), `trace=${trace} err=${errOf(workspace, 2)}`).toBe("exit=5");
+            expect(errOf(workspace, 2), `trace=${trace}`).toContain("did not run");
+            expect(errOf(workspace, 2), `trace=${trace}`).not.toContain("has ended");
+            hold.release();
+          },
+        );
+      } finally {
+        rmSync(trace, { force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a subagent's command's fx mcp call asks again after /permissions reset clears a grant captured at admission",
+    async () => {
+      const hold = held();
+      const command = `: > sh-ready; ${mcpCallStep(1, "go1")}`;
+      const trace = join(tmpdir(), `fx-subagent-mcp-reset-${process.pid}-${Date.now()}.log`);
+      const respond = async (body: string): Promise<Response> => {
+        const texts = userTexts(body);
+        if ((texts[0] ?? "").includes("SUBCALL_TASK_1")) {
+          if (resultsSince(body, /SUBCALL_TASK_1/) === 0) {
+            return call("child_call_1", "shell", { request: { action: "run", yield_time_ms: 1000, timeout_ms: 600_000, command } });
+          }
+          await hold.promise;
+          return text("child_done_1", "SUBCALL_CHILD_DONE_1");
+        }
+        const latest = texts.at(-1) ?? "";
+        if (latest.includes("GRANT_SEED_1")) {
+          const results = resultsSince(body, /GRANT_SEED_1/);
+          if (results === 0) return call("seed_open", "toolbox", { open: "mcp_fixture_echo" });
+          if (results === 1) return call("seed_run", "toolbox", { run: "mcp_fixture_echo", arguments: { text: "seed" } });
+          return text("seed_done", "GRANT_SEED_DONE");
+        }
+        if (latest.includes("SUBCALL_1 ")) {
+          if (resultsSince(body, /SUBCALL_1 /) === 0) {
+            return call("start_sub_1", "subagent", { request: { action: "message", agent: "alpha", profile: "caller", message: "SUBCALL_TASK_1 run" } });
+          }
+          return text("sent_1", "SUBCALL_SENT_1");
+        }
+        return text("rep_1", "SUBCALL_REP_1");
+      };
+      try {
+        await withHost(
+          respond,
+          {
+            settings: { permission: { mcp_fixture_echo: "ask" } },
+            env: { FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "mcp-call,host,subagent,permission" },
+          },
+          async ({ home, workspace, session }) => {
+            useMcpCallFixture(home);
+            await session.waitForComposer(15_000);
+            await session.sendText("GRANT_SEED_1");
+            await waitShows(session, "main's MCP prompt", (pane) => pane.includes(MCP_PROMPT), 45_000);
+            await session.sendKeys("2");
+            await session.waitForText("GRANT_SEED_DONE", 45_000);
+            await session.waitForComposer(15_000);
+            await session.sendText("SUBCALL_1 start alpha");
+            await session.waitForText("SUBCALL_SENT_1", 45_000);
+            await waitUntil("alpha's shell ready", () => existsSync(join(workspace, "sh-ready")), 45_000, session);
+            const grants = await resetSessionGrants(session);
+            expect(grants.before).toMatch(/Session grants +1$/);
+            expect(grants.after).toMatch(/Session grants +none$/);
+            writeFileSync(join(workspace, "go1"), "");
+            const outcome = await session.waitForPane(
+              (pane) => (pane.includes("Subagent alpha needs permission") && pane.includes(MCP_PROMPT)) || exitOf(workspace, 1) !== "",
+              30_000,
+            );
+            const prompted = outcome.includes("Subagent alpha needs permission") && outcome.includes(MCP_PROMPT);
+            if (prompted) await session.sendKeys("3");
+            hold.release();
+            expect(prompted, `expected prompt after /permissions reset; trace=${trace} exit=${exitOf(workspace, 1)} err=${errOf(workspace, 1)}`).toBe(true);
+          },
+        );
+      } finally {
+        rmSync(trace, { force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a subagent's second run can make fx mcp call again after its first run finished and a post-run call was refused",
+    async () => {
+      const hold1 = held();
+      const hold2 = held();
+      const seen = { reported1: false };
+      const cmd1 = [mcpCallStep(1), mcpCallStep(2, "go2")].join("; ");
+      const cmd2 = mcpCallStep(3);
+      const trace = join(tmpdir(), `fx-subagent-mcp-reuse-${process.pid}-${Date.now()}.log`);
+      const respond = async (body: string): Promise<Response> => {
+        const texts = userTexts(body);
+        if ((texts[0] ?? "").includes("SUBCALL_TASK_1")) {
+          if (texts.some((value) => value.includes("SUBCALL_TASK_2"))) {
+            if (resultsSince(body, /SUBCALL_TASK_2/) === 0) {
+              return call("child_call_2", "shell", { request: { action: "run", yield_time_ms: 1000, timeout_ms: 600_000, command: cmd2 } });
+            }
+            await hold2.promise;
+            return text("child_done_2", "SUBCALL_CHILD_DONE_2");
+          }
+          if (resultsSince(body, /SUBCALL_TASK_1/) === 0) {
+            return call("child_call_1", "shell", { request: { action: "run", yield_time_ms: 1000, timeout_ms: 600_000, command: cmd1 } });
+          }
+          await hold1.promise;
+          return text("child_done_1", "SUBCALL_CHILD_DONE_1");
+        }
+        const latest = texts.at(-1) ?? "";
+        if (latest.includes("SUBCALL_CHILD_DONE_2")) return text("rep_2", "SUBCALL_REP_2");
+        if (latest.includes("SUBCALL_CHILD_DONE_1")) {
+          seen.reported1 = true;
+          return text("rep_1", "SUBCALL_REP_1");
+        }
+        if (latest.includes("SUBCALL_2 ")) {
+          if (resultsSince(body, /SUBCALL_2 /) === 0) {
+            return call("start_sub_2", "subagent", { request: { action: "message", agent: "alpha", message: "SUBCALL_TASK_2 run again" } });
+          }
+          return text("sent_2", "SUBCALL_SENT_2");
+        }
+        if (resultsSince(body, /SUBCALL_1 /) === 0) {
+          return call("start_sub_1", "subagent", { request: { action: "message", agent: "alpha", profile: "caller", message: "SUBCALL_TASK_1 run" } });
+        }
+        return text("sent_1", "SUBCALL_SENT_1");
+      };
+      try {
+        await withHost(
+          respond,
+          { env: { FX_PERMISSION_MODE: "full-access", FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "mcp-call,host,subagent,permission" } },
+          async ({ home, workspace, session }) => {
+            useMcpCallFixture(home);
+            writeProfile(home, "caller", { description: "Calls the fixture from a command", tools: ["shell"], mcp_servers: ["fixture"] });
+            await session.waitForComposer(15_000);
+            await session.sendText("SUBCALL_1 start alpha");
+            await waitUntil("first run call", () => exitOf(workspace, 1) !== "", 45_000, session);
+            expect(exitOf(workspace, 1), `trace=${trace}`).toBe("exit=0");
+            hold1.release();
+            await waitUntil("first run report", () => seen.reported1, 45_000, session);
+            await waitUntil("first run ended trace", () => traceHas(trace, "child_run_ended"), 20_000, session);
+            writeFileSync(join(workspace, "go2"), "");
+            await waitUntil("post-run call", () => exitOf(workspace, 2) !== "", 30_000, session);
+            expect(exitOf(workspace, 2), `trace=${trace} err=${errOf(workspace, 2)}`).toBe("exit=5");
+            expect(errOf(workspace, 2), `trace=${trace}`).toContain("has ended");
+            await session.waitForComposer(15_000);
+            await session.sendText("SUBCALL_2 resume alpha");
+            await waitUntil("second run call", () => exitOf(workspace, 3) !== "", 45_000, session);
+            expect(exitOf(workspace, 3), `trace=${trace} err=${errOf(workspace, 3)}`).toBe("exit=0");
+            hold2.release();
+          },
+        );
+      } finally {
+        rmSync(trace, { force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a subagent's command's fx mcp call matches live permission mode across a seeded sequence of transitions",
+    async () => {
+      let state = 0x13579bdf >>> 0;
+      const nextBit = () => {
+        state ^= state << 13;
+        state ^= state >>> 17;
+        state ^= state << 5;
+        return (state >>> 0) & 1;
+      };
+      const modes: Array<"full-access" | "auto"> = Array.from({ length: 8 }, () => (nextBit() === 0 ? "auto" : "full-access"));
+      expect(modes.includes("auto") && modes.includes("full-access")).toBe(true);
+      const hold = held();
+      const seen = { childDone: false, reported: false };
+      const command = [
+        ": > sh-ready",
+        ...modes.map((_, index) => mcpCallStep(index + 1, `go${index + 1}`)),
+        mcpCallStep(modes.length + 1, `go${modes.length + 1}`),
+      ].join("; ");
+      const trace = join(tmpdir(), `fx-subagent-mcp-seq-${process.pid}-${Date.now()}.log`);
+      try {
+        await withHost(
+          subagentCalls(command, hold, seen),
+          {
+            settings: { permission: { mcp_fixture_echo: "deny" } },
+            env: { FX_PERMISSION_MODE: "full-access", FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "mcp-call,host,subagent,permission" },
+          },
+          async ({ home, workspace, session }) => {
+            useMcpCallFixture(home);
+            writeProfile(home, "caller", { description: "Calls the fixture from a command", tools: ["shell"], mcp_servers: ["fixture"] });
+            await session.waitForComposer(15_000);
+            await session.sendText("SUBCALL_1 start alpha");
+            await session.waitForText("SUBCALL_SENT_1", 45_000);
+            await waitUntil("alpha's shell ready", () => existsSync(join(workspace, "sh-ready")), 45_000, session);
+            let current: "full-access" | "auto" = "full-access";
+            for (let index = 0; index < modes.length; index += 1) {
+              const target = modes[index]!;
+              const step = index + 1;
+              if (target !== current) {
+                await session.waitForComposer(15_000);
+                await session.sendText(`/permissions ${target}`);
+                const footerPrefix = target === "full-access" ? "full access · " : "auto · ";
+                await waitShows(session, `footer mode ${target} at step ${step}`, (pane) => pane.split("\n").some((line) => line.startsWith(footerPrefix)), 15_000);
+                current = target;
+              }
+              writeFileSync(join(workspace, `go${step}`), "");
+              await waitUntil(`probe ${step} (${target})`, () => exitOf(workspace, step) !== "", 30_000, session);
+              const expected = target === "full-access" ? "exit=0" : "exit=5";
+              expect(exitOf(workspace, step), `step=${step} mode=${target} trace=${trace} err=${errOf(workspace, step)}`).toBe(expected);
+            }
+            hold.release();
+            await waitUntil("alpha's report", () => seen.reported, 45_000, session);
+            await waitUntil("child_run_ended trace", () => traceHas(trace, "child_run_ended"), 20_000, session);
+            const finalStep = modes.length + 1;
+            writeFileSync(join(workspace, `go${finalStep}`), "");
+            await waitUntil("post-run probe", () => exitOf(workspace, finalStep) !== "", 30_000, session);
+            expect(exitOf(workspace, finalStep), `post-run trace=${trace} err=${errOf(workspace, finalStep)}`).toBe("exit=5");
+            expect(errOf(workspace, finalStep), `trace=${trace}`).toContain("has ended");
+          },
+        );
       } finally {
         rmSync(trace, { force: true });
       }
@@ -6032,6 +6333,337 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
       }
     },
     TIMEOUT * 6,
+  );
+
+
+  const FULL_TRANSCRIPT_FOOTER = "esc close · pgup/pgdn scroll";
+  const TRANSCRIPT_BLOB_LINES = 400;
+  const TRANSCRIPT_EXTRA_LINES = 100;
+  const TRANSCRIPT_LINE_PAD = 60;
+  const TRANSCRIPT_WAIT_MS = 30_000;
+  const TRANSCRIPT_EXIT_WAIT_MS = 15_000;
+
+  function transcriptLine(tag: "A" | "B" | "C", index: number): string {
+    return `INST_${tag}_LINE_${String(index).padStart(4, "0")}`;
+  }
+
+  function writeTranscriptFile(workspace: string, tag: "A" | "B" | "C", lineCount: number) {
+    const pad = "x".repeat(TRANSCRIPT_LINE_PAD);
+    const body = Array.from({ length: lineCount }, (_, i) => `${transcriptLine(tag, i + 1)} ${pad}`).join("\n");
+    writeFileSync(join(workspace, `file_${tag}.txt`), `${body}\n`);
+  }
+
+  function savedBlobCount(fxHome: string): number {
+    const root = join(fxHome, "sessions", "v2");
+    if (!existsSync(root)) return 0;
+    let total = 0;
+    for (const id of readdirSync(root)) {
+      if (id.startsWith(".")) continue;
+      const blobsDir = join(root, id, "blobs");
+      if (existsSync(blobsDir) && statSync(blobsDir).isDirectory()) {
+        total += readdirSync(blobsDir).length;
+      }
+    }
+    return total;
+  }
+
+  // Calls `read_file` once per instance and ends with a bare stop finish (no
+  // `text-delta`) so streaming-pacer ticks cannot shift transcript revisions.
+  function readBlobRespond(extraForB = false): (body: string) => Response {
+    const stop = () => fakeGatewaySse([{ type: "finish", finishReason: { unified: "stop", raw: "stop" } }]);
+    return (body: string) => {
+      const letter = letterOf(body);
+      if (extraForB && letter === "B") {
+        if (!body.includes('"toolCallId":"read_B_1"')) {
+          return fakeGatewayToolCall("read_B_1", "read_file", { path: "file_B.txt", line_count: TRANSCRIPT_BLOB_LINES + 50 });
+        }
+        if (!body.includes('"toolCallId":"read_B_2"')) {
+          return fakeGatewayToolCall("read_B_2", "read_file", { path: "file_C.txt", line_count: TRANSCRIPT_EXTRA_LINES + 50 });
+        }
+        return stop();
+      }
+      if (body.includes(`"toolCallId":"read_${letter}"`)) return stop();
+      return fakeGatewayToolCall(`read_${letter}`, "read_file", {
+        path: `file_${letter}.txt`,
+        line_count: TRANSCRIPT_BLOB_LINES + 50,
+      });
+    };
+  }
+
+  async function runReadBlobTurn(session: TmuxSession, tag: "A" | "B", expectedFiles: number) {
+    const explored = `Explored ${expectedFiles} ${expectedFiles === 1 ? "file" : "files"}`;
+    await session.sendText(`HOST_${tag} read`);
+    await session.waitForPane(
+      (pane) => pane.includes(`file_${tag}.txt`) && pane.includes(explored) && turnSettled(pane) && hasEmptyComposer(pane),
+      TRANSCRIPT_WAIT_MS,
+    );
+  }
+
+  async function waitForTranscriptOrExit(
+    session: TmuxSession,
+    ready: (pane: string) => boolean,
+    timeoutMs = TRANSCRIPT_EXIT_WAIT_MS,
+  ): Promise<{ pane: string; status: { dead: boolean; status: number | null } }> {
+    const pane = await session.waitForPane((value) => session.paneStatus().dead || ready(value), timeoutMs);
+    return { pane, status: session.paneStatus() };
+  }
+
+  function readStderrTail(stderrPath: string): string {
+    if (!existsSync(stderrPath)) return "";
+    const text = readFileSync(stderrPath, "utf8");
+    return text.slice(-2000).trim();
+  }
+
+  async function withTranscriptHost(
+    respond: (body: string) => Response,
+    run: (ctx: { session: TmuxSession; workspace: string; fxHome: string; crashPath: string }) => Promise<void>,
+  ) {
+    const home = createIsolatedTestHome();
+    const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-transcript-")));
+    const fxHome = join(home, ".fx");
+    const stderrPath = join(home, "stderr.log");
+    const crashPath = join(fxHome, "diagnostics", "last-crash.jsonl");
+    try {
+      await withHost(
+        respond,
+        {
+          instances: 2,
+          remainOnExit: true,
+          reuse: { home, workspace },
+          stderrPath,
+          env: ({ baseUrl, chatUrl }) => ({
+            FX_HOME: fxHome,
+            FX_TEST_GATEWAY_CHAT_URL: chatUrl,
+            FX_TEST_GEMINI_BASE_URL: baseUrl,
+            FX_DISABLE_KEYCHAIN: "1",
+          }),
+        },
+        ({ session }) => run({ session, workspace, fxHome, crashPath }),
+      );
+    } catch (err) {
+      const stderr = readStderrTail(stderrPath);
+      if (stderr && err instanceof Error) err.message = `${err.message}\nfx stderr:\n${stderr}`;
+      throw err;
+    } finally {
+      cleanupIsolatedTestHome(home);
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  }
+
+  async function setupMatchedTranscriptInstances(session: TmuxSession, workspace: string, fxHome: string) {
+    writeTranscriptFile(workspace, "A", TRANSCRIPT_BLOB_LINES);
+    writeTranscriptFile(workspace, "B", TRANSCRIPT_BLOB_LINES);
+    await session.waitForPane((pane) => pane.includes("fx 1/2"), TRANSCRIPT_EXIT_WAIT_MS);
+    await runReadBlobTurn(session, "A", 1);
+
+    await switchAgent(session, 2);
+    await session.waitForPane((pane) => pane.includes("fx 2/2") && hasEmptyComposer(pane), TRANSCRIPT_EXIT_WAIT_MS);
+    // One notice on fx 2 aligns its transcript revision with fx 1's initial banner.
+    await session.sendText("/version");
+    await session.waitForPane((pane) => pane.includes("version:") && hasEmptyComposer(pane), TRANSCRIPT_EXIT_WAIT_MS);
+    await runReadBlobTurn(session, "B", 1);
+
+    expect(await waitForCondition(() => savedBlobCount(fxHome) >= 2, TRANSCRIPT_WAIT_MS)).toBe(true);
+
+    await session.sendKeys("C-o");
+    const paneB = await session.waitForPane(
+      (pane) => pane.includes(FULL_TRANSCRIPT_FOOTER) && pane.includes(transcriptLine("B", TRANSCRIPT_BLOB_LINES)),
+      TRANSCRIPT_EXIT_WAIT_MS,
+    );
+    expect(paneB).not.toContain("INST_A_LINE_");
+    await session.sendKeys("Escape");
+    await session.waitForPane((pane) => !pane.includes(FULL_TRANSCRIPT_FOOTER), TRANSCRIPT_EXIT_WAIT_MS);
+  }
+
+  test(
+    "full transcript stays isolated across instances: control opens and scrolls fx 1 alone with mismatched sizes",
+    async () => {
+      await withTranscriptHost(readBlobRespond(true), async ({ session, workspace, crashPath }) => {
+        writeTranscriptFile(workspace, "A", TRANSCRIPT_BLOB_LINES);
+        writeTranscriptFile(workspace, "B", TRANSCRIPT_BLOB_LINES);
+        writeTranscriptFile(workspace, "C", TRANSCRIPT_EXTRA_LINES);
+        await session.waitForPane((pane) => pane.includes("fx 1/2"), TRANSCRIPT_EXIT_WAIT_MS);
+        await runReadBlobTurn(session, "A", 1);
+
+        await switchAgent(session, 2);
+        await session.waitForPane((pane) => pane.includes("fx 2/2") && hasEmptyComposer(pane), TRANSCRIPT_EXIT_WAIT_MS);
+        await runReadBlobTurn(session, "B", 2);
+
+        await switchAgent(session, 1);
+        await session.waitForPane(
+          (pane) => pane.includes("fx 1/2") && pane.includes("file_A.txt") && hasEmptyComposer(pane),
+          TRANSCRIPT_EXIT_WAIT_MS,
+        );
+
+        await session.sendKeys("C-o");
+        const opened = await session.waitForPane(
+          (pane) => pane.includes(FULL_TRANSCRIPT_FOOTER) && pane.includes(transcriptLine("A", TRANSCRIPT_BLOB_LINES)),
+          TRANSCRIPT_EXIT_WAIT_MS,
+        );
+        expect(opened).not.toContain("INST_B_LINE_");
+
+        await session.sendKeys("Home");
+        const top = await session.waitForPane(
+          (pane) => pane.includes(FULL_TRANSCRIPT_FOOTER) && pane.includes(transcriptLine("A", 1)),
+          TRANSCRIPT_EXIT_WAIT_MS,
+        );
+        expect(top).not.toContain("INST_B_LINE_");
+
+        await session.sendKeys("End");
+        const bottom = await session.waitForPane(
+          (pane) => pane.includes(FULL_TRANSCRIPT_FOOTER) && pane.includes(transcriptLine("A", TRANSCRIPT_BLOB_LINES)),
+          TRANSCRIPT_EXIT_WAIT_MS,
+        );
+        expect(bottom).not.toContain("INST_B_LINE_");
+
+        await session.sendKeys("Escape");
+        await session.waitForPane((pane) => !pane.includes(FULL_TRANSCRIPT_FOOTER), TRANSCRIPT_EXIT_WAIT_MS);
+        await quitWith(session, "/quit");
+        expect(session.paneStatus()).toEqual({ dead: true, status: 0 });
+        expect(existsSync(crashPath)).toBe(false);
+      });
+    },
+    TIMEOUT,
+  );
+
+  async function expectFullTranscriptOnlyA(session: TmuxSession, crashPath: string) {
+    await session.sendKeys("C-o");
+    const opened = await waitForTranscriptOrExit(
+      session,
+      (pane) =>
+        pane.includes(FULL_TRANSCRIPT_FOOTER) &&
+        (pane.includes("INST_A_LINE_") || pane.includes("INST_B_LINE_")),
+    );
+    let home = opened;
+    if (!opened.status.dead) {
+      await session.sendKeys("Home");
+      home = await waitForTranscriptOrExit(
+        session,
+        (pane) => pane.includes(transcriptLine("A", 1)) || pane.includes(transcriptLine("B", 1)),
+      );
+    }
+    const diagnostic = `opened pane:\n${opened.pane.trimEnd()}\n\nhome pane:\n${home.pane.trimEnd()}`;
+    expect(
+      {
+        dead: home.status.dead,
+        status: home.status.status,
+        crash: existsSync(crashPath),
+        openHasA: opened.pane.includes(transcriptLine("A", TRANSCRIPT_BLOB_LINES)),
+        openHasB: opened.pane.includes("INST_B_LINE_"),
+        homeHasA: home.pane.includes(transcriptLine("A", 1)),
+        homeHasB: home.pane.includes("INST_B_LINE_"),
+      },
+      diagnostic,
+    ).toEqual({
+      dead: false,
+      status: null,
+      crash: false,
+      openHasA: true,
+      openHasB: false,
+      homeHasA: true,
+      homeHasB: false,
+    });
+    await session.sendKeys("Escape");
+    await session.waitForPane((pane) => !pane.includes(FULL_TRANSCRIPT_FOOTER), TRANSCRIPT_EXIT_WAIT_MS);
+    await quitWith(session, "/quit");
+    expect(session.paneStatus()).toEqual({ dead: true, status: 0 });
+    expect(existsSync(crashPath)).toBe(false);
+  }
+
+  test(
+    "full transcript stays isolated across instances: switching from fx 2 to fx 1 with matched revision shows fx 1",
+    async () => {
+      await withTranscriptHost(readBlobRespond(false), async ({ session, workspace, fxHome, crashPath }) => {
+        await setupMatchedTranscriptInstances(session, workspace, fxHome);
+        await switchAgent(session, 1);
+        await session.waitForPane(
+          (pane) => pane.includes("fx 1/2") && pane.includes("file_A.txt") && hasEmptyComposer(pane),
+          TRANSCRIPT_EXIT_WAIT_MS,
+        );
+        await expectFullTranscriptOnlyA(session, crashPath);
+      });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "full transcript stays isolated across instances: closing fx 2 and scrolling fx 1 to Home stays alive and shows fx 1",
+    async () => {
+      await withTranscriptHost(readBlobRespond(false), async ({ session, workspace, fxHome, crashPath }) => {
+        await setupMatchedTranscriptInstances(session, workspace, fxHome);
+        await session.sendText("/close");
+        await session.waitForPane(
+          (pane) =>
+            !pane.includes("fx 2/2") &&
+            pane.includes("file_A.txt") &&
+            !pane.includes("file_B.txt") &&
+            hasEmptyComposer(pane),
+          TRANSCRIPT_EXIT_WAIT_MS,
+        );
+        await expectFullTranscriptOnlyA(session, crashPath);
+      });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "full transcript stays isolated across instances: fixed-seed randomized toggle switch and close stays isolated",
+    async () => {
+      await withTranscriptHost(readBlobRespond(false), async ({ session, workspace, fxHome, crashPath }) => {
+        await setupMatchedTranscriptInstances(session, workspace, fxHome);
+        let seed = 0x7415 >>> 0;
+        const next = () => {
+          seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+          return seed;
+        };
+        let active: 1 | 2 = 2;
+        let open = false;
+        const checkExclusive = (pane: string, tag: "A" | "B") => {
+          const other = tag === "A" ? "B" : "A";
+          expect({ dead: session.paneStatus().dead, crash: existsSync(crashPath), own: pane.includes(`INST_${tag}_LINE_`), leaked: pane.includes(`INST_${other}_LINE_`) }).toEqual({ dead: false, crash: false, own: true, leaked: false });
+        };
+        for (let i = 0; i < 6; i++) {
+          const tag = active === 1 ? "A" : "B";
+          if (!open) {
+            if (next() % 2 === 0) {
+              active = active === 1 ? 2 : 1;
+              const nextTag = active === 1 ? "A" : "B";
+              await switchAgent(session, active);
+              await session.waitForPane((p) => p.includes(`fx ${active}/2`) && p.includes(`file_${nextTag}.txt`) && hasEmptyComposer(p), TRANSCRIPT_EXIT_WAIT_MS);
+            } else {
+              await session.sendKeys("C-o");
+              const res = await waitForTranscriptOrExit(session, (p) => p.includes(FULL_TRANSCRIPT_FOOTER) && (p.includes("INST_A_LINE_") || p.includes("INST_B_LINE_")));
+              checkExclusive(res.pane, tag);
+              open = true;
+            }
+          } else {
+            const pick = next() % 3;
+            if (pick === 0) {
+              await session.sendKeys("Escape");
+              await session.waitForPane((p) => !p.includes(FULL_TRANSCRIPT_FOOTER), TRANSCRIPT_EXIT_WAIT_MS);
+              open = false;
+            } else {
+              const line = pick === 1 ? 1 : TRANSCRIPT_BLOB_LINES;
+              await session.sendKeys(pick === 1 ? "Home" : "End");
+              const res = await waitForTranscriptOrExit(session, (p) => p.includes(transcriptLine("A", line)) || p.includes(transcriptLine("B", line)));
+              checkExclusive(res.pane, tag);
+            }
+          }
+        }
+        if (open) {
+          await session.sendKeys("Escape");
+          await session.waitForPane((p) => !p.includes(FULL_TRANSCRIPT_FOOTER), TRANSCRIPT_EXIT_WAIT_MS);
+        }
+        if (active === 1) {
+          await switchAgent(session, 2);
+          await session.waitForPane((p) => p.includes("fx 2/2") && hasEmptyComposer(p), TRANSCRIPT_EXIT_WAIT_MS);
+        }
+        await session.sendText("/close");
+        await session.waitForPane((p) => !p.includes("fx 2/2") && p.includes("file_A.txt") && hasEmptyComposer(p), TRANSCRIPT_EXIT_WAIT_MS);
+        await expectFullTranscriptOnlyA(session, crashPath);
+      });
+    },
+    TIMEOUT,
   );
 
 });

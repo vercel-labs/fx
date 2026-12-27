@@ -13,6 +13,7 @@ test {
     _ = @import("acp/server.zig");
     _ = @import("builtins/context.zig");
     _ = @import("builtins/gateway/typesafe_permission_reviewer.zig");
+    _ = @import("builtins/skills.zig");
     _ = @import("acp/prompt.zig");
     _ = @import("core/agent/assistant_presentation.zig");
     _ = @import("core/agent/execution_memory.zig");
@@ -194,6 +195,7 @@ test {
     _ = @import("ui/terminal/owed_replies.zig");
     _ = @import("ui/terminal/paste_marks.zig");
     _ = @import("ui/terminal/cooked_typeahead.zig");
+    _ = @import("core/cli/cli_ask.zig");
     _ = @import("core/cli/decision_exit_fuzz.zig");
     _ = @import("ui/terminal/theme_detection.zig");
     _ = @import("ui/transcript/frozen_prefix_tests.zig");
