@@ -3,15 +3,21 @@
 # model, and one small disk for each fx in builds/*.gz. With no build there, it
 # takes the latest release. Needs Ubuntu 24.04 or later and sudo.
 set -euo pipefail
-cd "$(dirname "$0")/.."
-out=${BOX:-/tmp/box}
+CDPATH='' cd -- "$(dirname -- "$0")/.."
+out=${BOX:-$HOME/.cache/fx-sim}
+# sudo runs programs from this folder, so no other user may change it.
 mkdir -p "$out"
+if [ -L "$out" ] || [ ! -O "$out" ]; then
+  echo "$out must be a folder of your own" >&2
+  exit 1
+fi
+chmod 700 "$out"
 if ! command -v qemu-system-x86_64 >/dev/null; then
   sudo apt-get update -qq
   sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends qemu-system-x86 qemu-utils >/dev/null
 fi
 if [ ! -f "$out/kernel" ]; then
-  (cd "$out" && apt-get download -qq "$(apt-cache depends linux-image-virtual | awk '/Depends: linux-image-[0-9]/{print $2; exit}')" && dpkg -x linux-image-*.deb k)
+  (CDPATH='' cd -- "$out" && apt-get download -qq "$(apt-cache depends linux-image-virtual | awk '/Depends: linux-image-[0-9]/{print $2; exit}')" && dpkg -x linux-image-*.deb k)
   cp "$out"/k/boot/vmlinuz-* "$out/kernel"
 fi
 root=$out/root
@@ -52,7 +58,7 @@ if ! compgen -G 'builds/*.gz' >/dev/null && [ ! -f "$out/fx-release.img" ]; then
   curl -fsSL https://github.com/vercel-labs/fx/releases/latest/download/fx-linux-x86_64.tar.gz | tar xzO --wildcards '*fx' | disk release
 fi
 for f in builds/*.gz; do
-  name=$(basename "$f" .gz)
+  name=$(basename -- "$f" .gz)
   [ ! -f "$f" ] || [ "$out/fx-$name.img" -nt "$f" ] || gunzip -c "$f" | disk "$name"
 done
 echo "fx to test:" "$out"/fx-*.img

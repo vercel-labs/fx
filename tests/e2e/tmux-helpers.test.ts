@@ -4243,8 +4243,9 @@ test("the tmux call scan catches the cases the tmux-door rule catches", () => {
 
 // The files that run tmux themselves: the helpers and their own tests, which
 // check the commands the helpers build, and the CI runner, which names only
-// the sockets under each file's own TMUX_TMPDIR.
-const TMUX_DOORS = new Set(["tests/e2e/tmux-helpers.ts", "tests/e2e/tmux-helpers.test.ts", "tests/e2e/ci-run-files.sh"]);
+// the sockets under each file's own TMUX_TMPDIR. The simulator's tmux runs
+// only inside its virtual machine, which holds no session of the host.
+const TMUX_DOORS = new Set(["tests/e2e/tmux-helpers.ts", "tests/e2e/tmux-helpers.test.ts", "tests/e2e/ci-run-files.sh", "tests/sim/fx.ts"]);
 
 test("the helpers refuse a server that is not the caller's own, however a call names it", () => {
   for (const server of ["", "default", "../tmux-1000/default", "/tmp/tmux-1000/default"]) {

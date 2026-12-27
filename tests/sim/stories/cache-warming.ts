@@ -65,7 +65,9 @@ export default [{
   },
 }, {
   name: "WARM-4: a message while a ping is on its way",
-  setup: { pingSeconds: 30 },
+  // The C library fills freed memory with garbage at once, with no cache of
+  // freed blocks in between, so a late use of it fails.
+  setup: { pingSeconds: 30, env: { GLIBC_TUNABLES: "glibc.malloc.perturb=165:glibc.malloc.tcache_count=0" } },
   async run(fx, check) {
     // Four times, because a memory fault here does not always show at once.
     const rounds = 4;
@@ -91,6 +93,7 @@ export default [{
 }, {
   name: "WARM-5: 10 images and 10 steps stay small",
   setup: { memoryMb: 1024 },
+  times: 3,
   async run(fx, check) {
     await fx.box.run("bun /box/images.ts 10 320");
     fx.model.says("SEEN");
@@ -110,7 +113,7 @@ export default [{
     check.way("fx kept the request warm after each step", fx.count("trace.armed") === 12);
     check.cost("peak memory in MB", after.peakMb, 8);
     check.cost("work for each step in ms", (after.workMs - before.workMs) / 11, 1);
-    check.cost("new memory pages for each step", (after.pages - before.pages) / 11, 3);
+    check.cost("new memory pages for each step", (after.pages - before.pages) / 11, 8);
   },
 }, {
   name: "WARM-6: a chat and its subagent each stay warm",

@@ -9,7 +9,9 @@ import { Fx, type Setup } from "./fx";
 /// `cost` keeps a number, such as memory, to compare between versions of fx.
 /// `limit` is how many percent it may grow, a bit above what it moves alone.
 export type Check = { result(what: string, ok: boolean): void; way(what: string, ok: boolean): void; cost(what: string, value: number, limit: number): void };
-export type Story = { name: string; setup?: Setup; run(fx: Fx, check: Check): Promise<void> };
+/// `times` is how often a story runs with --against, which compares the middle
+/// value of its costs.
+export type Story = { name: string; setup?: Setup; times?: number; run(fx: Fx, check: Check): Promise<void> };
 
 const option = (name: string, other: string) => { const i = process.argv.indexOf(`--${name}`); return i < 0 ? other : process.argv.splice(i, 2)[1]!; };
 const builds = option("fx", "release").split(","), times = Number(option("times", "1")), jobs = Number(option("jobs", "7")), against = option("against", "");
@@ -48,7 +50,7 @@ const began = Date.now(), runs: Run[] = [];
 const word = (r: Run) => (r.ok ? "holds" : r.error ? "ERROR" : "BROKEN");
 const middle = (all: number[]) => all.sort((a, b) => a - b)[all.length >> 1]!;
 const limits: Record<string, number> = {}, problems: string[] = [], id = (s: Story) => s.name.split(":")[0]!;
-const todo = builds.flatMap((fx) => stories.flatMap((story) => Array.from({ length: times }, () => ({ fx, story }))));
+const todo = builds.flatMap((fx) => stories.flatMap((story) => Array.from({ length: Math.max(times, against ? (story.times ?? 1) : 1) }, () => ({ fx, story }))));
 let next = 0;
 await Promise.all(Array.from({ length: Math.min(jobs, todo.length) }, async () => {
   while (next < todo.length) {
@@ -61,7 +63,7 @@ await Promise.all(Array.from({ length: Math.min(jobs, todo.length) }, async () =
 
 if (todo.length > 1) {
   console.log(`${"fx".padEnd(26)}${stories.map((s) => id(s).padEnd(10)).join("")}`);
-  for (const fx of builds) console.log(`${fx.padEnd(26)}${stories.map((s) => { const all = runs.filter((r) => r.fx === fx && r.story === s), good = all.filter((r) => r.ok).length; return (times > 1 ? `${good}/${all.length}` : word(all[0]!)).padEnd(10); }).join("")}`);
+  for (const fx of builds) console.log(`${fx.padEnd(26)}${stories.map((s) => { const all = runs.filter((r) => r.fx === fx && r.story === s), good = all.filter((r) => r.ok).length; return (all.length > 1 ? `${good}/${all.length}` : word(all[0]!)).padEnd(10); }).join("")}`);
   for (const what of new Set(runs.flatMap((r) => Object.keys(r.costs)))) {
     console.log(`\n${what}`);
     for (const fx of builds) {

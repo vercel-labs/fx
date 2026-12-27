@@ -38,19 +38,21 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
+          # A fork's branch can be named main too, so main's fx must come from
+          # this repository.
           newest() {
-            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=fx-linux-x86_64&per_page=100" \
-              --jq "[.artifacts[] | select(.expired | not) | select(.workflow_run.$1 == \"$2\")][0].id // empty"
+            gh api --paginate "repos/$GITHUB_REPOSITORY/actions/artifacts?name=fx-linux-x86_64&per_page=100" \
+              --jq ".artifacts[] | select(.expired | not) | select(.workflow_run | $1) | .id" | head -n 1
           }
           fetch() {
             gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$2/zip" >"$RUNNER_TEMP/$1.zip"
             mkdir -p tests/sim/builds
             unzip -p "$RUNNER_TEMP/$1.zip" fx | gzip -1 >"tests/sim/builds/$1.gz"
           }
-          main=$(newest head_branch main)
+          main=$(newest '.head_branch == "main" and .head_repository_id == .repository_id')
           test -n "$main" || { echo "::warning title=Simulator::main has no saved fx to compare with"; exit 1; }
           fetch main "$main"
-          until pr=$(newest head_sha "$HEAD_SHA"); test -n "$pr"; do sleep 20; done
+          until pr=$(newest ".head_sha == \"$HEAD_SHA\""); test -n "$pr"; do sleep 20; done
           fetch pr "$pr"
 
       - name: Setup Bun

@@ -2,9 +2,11 @@
 // from outside. Every control is one QEMU option or one QEMU command.
 import { existsSync, renameSync, rmSync } from "node:fs";
 import { connect, type Socket } from "node:net";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
 
-const files = process.env.BOX ?? "/tmp/box";
+const files = process.env.BOX ?? join(homedir(), ".cache/fx-sim");
 const firstSecond = Date.UTC(2027, 0, 4, 10) / 1000;
 export type Options = { memoryMb?: number; diskMb?: number; fx?: string };
 
