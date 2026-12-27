@@ -420,7 +420,7 @@ for (const refuseFirst of [false, true]) test(`automatic compaction clips a tool
   const summaries: string[] = [];
   let agentRequests = 0;
   const run = await toolboxRun("fixture/compaction", `big argument${refuseFirst ? " refused" : ""}`, [
-    { phase: "seed", prompt: "Write big.txt.", resume: false },
+    { phase: "seed", prompt: "Write big.txt.", resume: false, before: (home) => writeProfileSkill(home, "menu-first") },
   ], (_request, raw, phase) => {
     if (phase === "summary") {
       summaries.push(raw);
