@@ -4461,7 +4461,7 @@ test "an issuer outage during an account check spends no refresh token and pause
     try std.testing.expectEqualStrings("team_a", credential.gatewayTeam().?);
 }
 
-test "loadStoredSource and sourceExists resolve a bound team-slug login after another fx signs in by team id" {
+test "loadStoredSource and sourceExists do not rebind a bound team-slug login after another fx signs in by team id without a verified account" {
     const alloc = std.testing.allocator;
     var fixture = try SavedLoginFixture.install(alloc, "credentials/cold.json", .{
         .version = 2,
@@ -4495,8 +4495,6 @@ test "loadStoredSource and sourceExists resolve a bound team-slug login after an
     try fixture.writeProfileFile("logins/team_fixture.json", "{\"version\":2,\"team_id\":\"team_fixture\",\"team_slug\":\"example-team\",\"credential\":\"cnew\"}\n");
     try fixture.writeProfileFile("logins.json", "{\"version\":2,\"last\":\"team_fixture\",\"keys\":[\"team_fixture\"]}\n");
 
-    try std.testing.expect(try sourceExists(alloc, host.unavailable_secret_store, .fx_login));
-    var resolved = (try loadStoredSource(alloc, .fx_login)) orelse return error.TestExpectedCredential;
-    defer resolved.deinit(alloc);
-    try std.testing.expectEqualStrings("new-id-token", resolved.token);
+    try std.testing.expect(!(try sourceExists(alloc, host.unavailable_secret_store, .fx_login)));
+    try std.testing.expect((try loadStoredSource(alloc, .fx_login)) == null);
 }

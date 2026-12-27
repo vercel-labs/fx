@@ -1195,6 +1195,12 @@
       "iterations": 200000
     },
     {
+      "name": "resolve_key_account_guard",
+      "module": "fx",
+      "test": "resolve_key_account_guard: LoginStore.resolveKey and processKeyFor never rebind accountless keys without a unique matching account on fuzzed stores",
+      "iterations": 10000
+    },
+    {
       "name": "teams_page",
       "module": "fx",
       "test": "a teams page gives teams with valid names and a positive cursor, or an error, on fuzzed bytes",

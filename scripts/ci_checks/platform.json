@@ -2746,6 +2746,19 @@
       },
       "why": "Fuzz target request_wrapper_text covering src/core/agent/runtime/orchestrator.zig."
     },
+    "fuzz:resolve_key_account_guard": {
+      "covers": [
+        "src/core/auth/oauth_session.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/resolve_key_account_guard/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "resolve_key_account_guard"
+      },
+      "why": "Fuzz target resolve_key_account_guard covering src/core/auth/oauth_session.zig."
+    },
     "fuzz:response_language_expectation": {
       "covers": [
         "src/core/agent/runtime/response_language.zig"

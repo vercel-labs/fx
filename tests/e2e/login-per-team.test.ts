@@ -8,12 +8,13 @@
 //
 // Tokens are named `tok-<login>-<generation>`: `tok-a1-1` is login a1 as
 // issued, `tok-a1-2` is its first renewal. A new sign-in is a new login.
-import { afterEach, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { afterEach, describe, expect, test } from "bun:test";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runFx } from "../evals/eval-helpers";
 import { bearer, unauthorized } from "./fx-login-fakes";
 import { anyFxLoginStored, signInKeyedFxLogin } from "./fx-login-store";
+import { bunSpawnFx } from "./fx-spawn";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -717,7 +718,7 @@ tmuxTest(
 );
 
 tmuxTest(
-  "a chat whose old login saved only its team slug goes on after another fx signs in to that team by id and slug",
+  "a chat whose unowned old login saved only its team slug does not silently rebind after another fx signs in without a matching account",
   async () => {
     const world = startWorld([TEAM_A, TEAM_B]);
     await withReport(world, async () => {
@@ -736,11 +737,8 @@ tmuxTest(
 
       world.acceptedLogins.add("a2");
       await signInFromAnotherFx(world, "login-a", { login: "a2" }, 1);
-      const answered = await chat.waitForReplyAndTurnEnd("ANSWER-c1-2", PICKUP_MS).then(() => true, () => false);
-      const resent = lastSent(world, "Q-c1-2");
-      expect(resent?.token).toBe("tok-a2-1");
-      expect([TEAM_A.id, TEAM_A.slug]).toContain(resent?.team ?? "-");
-      expect(answered).toBe(true);
+      await Bun.sleep(NOTHING_SENT_MS);
+      expect(lastSent(world, "Q-c1-2")?.token).toBe("tok-a1-1");
     });
   },
   TEST_TIMEOUT,
@@ -1312,3 +1310,326 @@ for (const [label, bytes, why] of [
     TEST_TIMEOUT,
   );
 }
+
+describe("accountless login fallback across reloads", () => {
+  const SEED = 20261227;
+  const SEEDED_ITERATIONS = 12;
+  const ACP_REQUEST_TIMEOUT_MS = 15_000;
+  const ACP_EXIT_TIMEOUT_MS = 5_000;
+  const SEEDED_TEST_TIMEOUT_MS = 120_000;
+
+  const SLUG_REPLACEMENT_TEAM_ID = "team_a_id";
+  const FALLBACK_KINDS = [
+    "delete_auth_foreign_v2",
+    "move_auth_team2_foreign_v2",
+    "learned_mismatch_foreign_v2",
+    "slug_only_unlearned_to_id",
+    "learned_same_account_rebind",
+  ] as const;
+
+  type FallbackKind = (typeof FALLBACK_KINDS)[number];
+  type RpcMessage = { id?: number | string; result?: Record<string, unknown>; error?: { code?: number; message?: string } };
+
+  function mulberry32(seed: number): () => number {
+    let state = seed >>> 0;
+    return () => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = state;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function fileKeyedLogin(
+    world: World,
+    login: { access: string; refresh: string },
+    meta: { team_id?: string; team_slug?: string; account_id?: string },
+  ): string {
+    return signInKeyedFxLogin(world.home, {
+      issuer: world.issuer.url,
+      client_id: CLIENT_ID,
+      access_token: login.access,
+      refresh_token: login.refresh,
+      expires_at_ms: Date.now() + 60 * 60 * 1000,
+      scope: "openid offline_access use:ai-gateway",
+      token_type: "Bearer",
+      ...meta,
+    });
+  }
+
+  function allGatewayTokens(world: World): string[] {
+    const buckets = [
+      ...world.gateway.requests,
+      ...world.gateway.classifierRequests,
+      ...world.gateway.confirmationRequests,
+      ...world.gateway.evaluationRequests,
+      ...world.gateway.titleRequests,
+      ...world.gateway.modelRequests,
+    ];
+    return buckets.map((req) => bearer(req.headers)).filter((token) => token.length > 0);
+  }
+
+  function traceTail(trace: string): string {
+    if (trace.length === 0) return "";
+    const lines = trace
+      .split("\n")
+      .filter((line) => /\[(auth|gateway|acp)\]/.test(line) && /login|credential|refresh|team|key|stored|old|auth/i.test(line));
+    return lines.slice(-20).join(" | ");
+  }
+
+  function disposeWorld(world: World): void {
+    const idx = worlds.indexOf(world);
+    if (idx >= 0) worlds.splice(idx, 1);
+    world.gateway.stop();
+    world.issuer.stop();
+    cleanupIsolatedTestHome(world.home);
+  }
+
+  async function raceTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<{ timedOut: true } | { timedOut: false; value: T }> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<{ timedOut: true }>((resolve) => {
+      timer = setTimeout(() => resolve({ timedOut: true }), timeoutMs);
+    });
+    try {
+      return await Promise.race([promise.then((value) => ({ timedOut: false as const, value })), deadline]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
+  async function runFallbackCase(kind: FallbackKind, label: string, tag: string, flipOrder = false): Promise<void> {
+    const world = startWorld([TEAM_A, TEAM_B]);
+    const workspace = join(world.home, "workspace");
+    mkdirSync(workspace, { recursive: true, mode: 0o700 });
+    chmodSync(workspace, 0o700);
+    const traceName = `acp-${tag}`;
+    const tracePath = join(world.home, `${traceName}-trace.log`);
+
+    const loginAName = `a${tag}`;
+    const loginBName = `b${tag}`;
+    const loginANewName = `anew${tag}`;
+    const loginMovedName = `m${tag}`;
+    const isLearned = kind === "learned_mismatch_foreign_v2" || kind === "learned_same_account_rebind";
+    const loginA = world.issuer.seed(loginAName, isLearned ? "acct_a" : undefined);
+    const loginB = world.issuer.seed(loginBName, kind === "slug_only_unlearned_to_id" ? undefined : "acct_b");
+    const loginANew = kind === "learned_same_account_rebind" ? world.issuer.seed(loginANewName, "acct_a") : undefined;
+    const loginMoved = kind === "move_auth_team2_foreign_v2" ? world.issuer.seed(loginMovedName) : undefined;
+
+    if (kind === "slug_only_unlearned_to_id") {
+      writeOldRecord(world, loginA, { team_slug: TEAM_A.slug });
+    } else if (isLearned) {
+      writeOldRecord(world, loginA, { team_id: TEAM_A.id, team_slug: TEAM_A.slug, fx_account: "acct_a" });
+    } else {
+      writeOldRecord(world, loginA, { team_id: TEAM_A.id, team_slug: TEAM_A.slug });
+    }
+    world.acceptedLogins.add(loginAName);
+
+    const proc = bunSpawnFx(["acp"], {
+      cwd: workspace,
+      env: {
+        ...fxEnv(world, traceName),
+        FX_SOUND: "0",
+        FX_TRACE_SCOPES: "auth,gateway,acp",
+        NO_COLOR: "1",
+      },
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+
+    const stderrPromise = new Response(proc.stderr).text();
+    const reader = proc.stdout.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    const pendingLines: string[] = [];
+    let timedOut = false;
+    let firstReply: RpcMessage | null = null;
+    let secondReply: RpcMessage | null = null;
+
+    const readNextLine = async (): Promise<string | null> => {
+      while (pendingLines.length === 0) {
+        const { done, value } = await reader.read();
+        if (done) {
+          const rest = buffer + decoder.decode();
+          buffer = "";
+          if (rest.trim().length > 0) return rest;
+          return null;
+        }
+        buffer += decoder.decode(value, { stream: true });
+        const parts = buffer.split("\n");
+        buffer = parts.pop() ?? "";
+        for (const part of parts) {
+          if (part.trim().length > 0) pendingLines.push(part);
+        }
+      }
+      return pendingLines.shift()!;
+    };
+
+    const request = async (id: number, method: string, params: Record<string, unknown>): Promise<RpcMessage | null> => {
+      proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+      proc.stdin.flush();
+      const waitForId = async (): Promise<RpcMessage | null> => {
+        while (true) {
+          const line = await readNextLine();
+          if (line === null) return null;
+          const parsed = JSON.parse(line) as RpcMessage;
+          if (parsed.id === id) return parsed;
+        }
+      };
+      const outcome = await raceTimeout(waitForId(), ACP_REQUEST_TIMEOUT_MS);
+      if (outcome.timedOut) {
+        timedOut = true;
+        return null;
+      }
+      return outcome.value;
+    };
+
+    const diag = (stderr: string, exitCode: number | null, signal: NodeJS.Signals | null, trace: string) =>
+      `${label} kind=${kind} exit=${exitCode} signal=${signal} timedOut=${timedOut} ` +
+      `sent=${JSON.stringify(world.sent.map((entry) => `${entry.prompt}:${entry.token}:${entry.team}`))} ` +
+      `first=${JSON.stringify(firstReply)} second=${JSON.stringify(secondReply)} ` +
+      `tracePath=${tracePath} traceTail=${JSON.stringify(traceTail(trace))} stderr=${JSON.stringify(stderr)}`;
+
+    let signal: NodeJS.Signals | null = null;
+    let exitCode: number | null = null;
+    let stderr = "";
+    try {
+      const init = await request(1, "initialize", { protocolVersion: 1, clientCapabilities: {} });
+      expect(init?.error, `${label} initialize failed: ${JSON.stringify(init)}`).toBeUndefined();
+      const created = await request(2, "session/new", { cwd: workspace, mcpServers: [] });
+      expect(created?.error, `${label} session/new failed: ${JSON.stringify(created)}`).toBeUndefined();
+      const sessionId = typeof created?.result?.sessionId === "string" ? created.result.sessionId : "";
+      expect(sessionId.length, `${label} missing sessionId`).toBeGreaterThan(0);
+
+      firstReply = await request(3, "session/prompt", {
+        sessionId,
+        prompt: [{ type: "text", text: "Q-c1-1 first prompt." }],
+      });
+
+      const authPath = join(world.home, ".fx", "auth.json");
+      if (kind === "move_auth_team2_foreign_v2") {
+        writeOldRecord(world, loginMoved!, { team_id: TEAM_B.id, team_slug: TEAM_B.slug });
+      } else {
+        rmSync(authPath, { force: true });
+      }
+
+      if (kind === "slug_only_unlearned_to_id") {
+        // Distinct byte length from TEAM_A.slug so a trace rebind is unambiguous
+        // even when ACP's reload layer rejects a differing gateway team header.
+        fileKeyedLogin(world, loginB, { team_id: SLUG_REPLACEMENT_TEAM_ID, team_slug: TEAM_A.slug });
+      } else if (kind === "learned_same_account_rebind") {
+        const writeA = () => fileKeyedLogin(world, loginANew!, { team_id: TEAM_A.id, team_slug: TEAM_A.slug, account_id: "acct_a" });
+        const writeB = () => fileKeyedLogin(world, loginB, { team_id: TEAM_A.id, team_slug: TEAM_A.slug, account_id: "acct_b" });
+        if (flipOrder) {
+          writeB();
+          writeA();
+        } else {
+          writeA();
+          writeB();
+        }
+        world.acceptedLogins.add(loginANewName);
+      } else {
+        fileKeyedLogin(world, loginB, { team_id: TEAM_A.id, team_slug: TEAM_A.slug, account_id: "acct_b" });
+      }
+
+      world.acceptedLogins.add(loginBName);
+      world.acceptedLogins.delete(loginAName);
+      world.refusedTokens.add(loginA.access);
+      world.issuer.refuseRenewals();
+
+      secondReply = await request(4, "session/prompt", {
+        sessionId,
+        prompt: [{ type: "text", text: "Q-c1-2 second prompt." }],
+      });
+
+      try {
+        proc.stdin.end();
+      } catch {}
+      const exited = await raceTimeout(proc.exited, ACP_EXIT_TIMEOUT_MS);
+      if (exited.timedOut) {
+        timedOut = true;
+        try {
+          proc.kill("SIGKILL");
+        } catch {}
+        exitCode = await proc.exited;
+      } else {
+        exitCode = exited.value;
+      }
+      signal = proc.signalCode;
+      stderr = await stderrPromise;
+      const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+
+      const info = diag(stderr, exitCode, signal, trace);
+      expect(timedOut, info).toBe(false);
+      expect(signal, info).toBeNull();
+      expect(stderr, info).not.toContain("panic:");
+      expect(stderr, info).not.toContain("reached unreachable");
+
+      expect(firstReply?.error, info).toBeUndefined();
+      expect(sentFor(world, "Q-c1-1").some((entry) => entry.token === loginA.access), info).toBe(true);
+
+      const observed = allGatewayTokens(world);
+      expect(observed.filter((token) => token === loginB.access), info).toEqual([]);
+      if (loginMoved) {
+        expect(observed.filter((token) => token === loginMoved.access), info).toEqual([]);
+      }
+      if (kind === "learned_same_account_rebind") {
+        expect(secondReply?.error, info).toBeUndefined();
+        expect(secondReply?.result?.stopReason, info).toBe("end_turn");
+        expect(sentFor(world, "Q-c1-2").some((entry) => entry.token === loginANew!.access), info).toBe(true);
+      } else {
+        expect(secondReply?.error !== undefined || secondReply?.result?.stopReason === "refusal", info).toBe(true);
+        expect(secondReply?.result?.stopReason, info).not.toBe("end_turn");
+        if (kind === "slug_only_unlearned_to_id") {
+          expect(trace, info).not.toContain(`login key bound key_bytes=${SLUG_REPLACEMENT_TEAM_ID.length} account=false`);
+        }
+      }
+    } finally {
+      try {
+        proc.stdin.end();
+      } catch {}
+      if (proc.exitCode === null && proc.signalCode === null) {
+        try {
+          proc.kill("SIGKILL");
+        } catch {}
+      }
+      await reader.cancel().catch(() => {});
+      await proc.exited.catch(() => {});
+      disposeWorld(world);
+    }
+  }
+
+  for (const [index, [kind, title]] of (
+    [
+      ["delete_auth_foreign_v2", "does not switch to a foreign account entry after an unlearned old login file is deleted"],
+      ["move_auth_team2_foreign_v2", "does not switch to a foreign account entry after an unlearned old login file moves to another team"],
+      ["learned_mismatch_foreign_v2", "does not switch to a foreign account entry when the learned account does not match"],
+      ["slug_only_unlearned_to_id", "does not switch an unlearned slug-only old login to an accountless team-id entry"],
+      ["learned_same_account_rebind", "adopts the unique matching-account entry when the learned old login file is deleted alongside a foreign entry"],
+    ] as const
+  ).entries()) {
+    test(
+      title,
+      async () => {
+        await runFallbackCase(kind, `case=${index}`, `d${index}`);
+      },
+      SEEDED_TEST_TIMEOUT_MS,
+    );
+  }
+
+  test(
+    `keeps accountless fallback guarded across seeded reload mutations (seed ${SEED})`,
+    async () => {
+      const rng = mulberry32(SEED);
+      const seenKinds = new Set<FallbackKind>();
+      for (let iter = 0; iter < SEEDED_ITERATIONS; iter += 1) {
+        const kind = FALLBACK_KINDS[Math.floor(rng() * FALLBACK_KINDS.length)]!;
+        seenKinds.add(kind);
+        await runFallbackCase(kind, `seed=${SEED} iter=${iter}`, `s${iter}`, iter % 2 === 1);
+      }
+      expect(seenKinds.size).toBe(FALLBACK_KINDS.length);
+    },
+    SEEDED_TEST_TIMEOUT_MS,
+  );
+});

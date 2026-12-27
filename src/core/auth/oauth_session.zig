@@ -1607,10 +1607,12 @@ const LoginStore = struct {
     }
 
     /// The key whose entry serves `key`: `key` itself when the index lists
-    /// it; else, for a key with no account part, the listed entry whose team
-    /// slug is `key` (an old login saved only its team's slug), or the one
-    /// listed entry of that team that names an account. Null when none does.
-    fn resolveKey(self: *LoginStore, alloc: Allocator, key: []const u8) !?login_store.KeyBuffer {
+    /// it; else, for a key with no account part and a verified
+    /// `expected_old_account`, the one listed entry whose account matches
+    /// `expected_old_account` and whose team slug or team id is `key`. Null
+    /// when none does, when no verified account is known, or when more than
+    /// one entry qualifies.
+    fn resolveKey(self: *LoginStore, alloc: Allocator, key: []const u8, expected_old_account: ?[]const u8) !?login_store.KeyBuffer {
         var resolved: login_store.KeyBuffer = .{};
         var index = self.readIndex(alloc) catch |err| switch (err) {
             // An index fx cannot use names no key, but the entry filed under
@@ -1632,6 +1634,7 @@ const LoginStore = struct {
             return resolved;
         }
         if (login_store.hasAccount(key)) return null;
+        const expected = expected_old_account orelse return null;
         var matches: usize = 0;
         for (index.keys.items) |listed| {
             // An entry fx cannot read serves no key.
@@ -1640,13 +1643,11 @@ const LoginStore = struct {
                 else => continue,
             }) orelse continue;
             defer entry.deinit(alloc);
+            const account = entry.account_id orelse continue;
+            if (!std.mem.eql(u8, account, expected)) continue;
             const same_slug = entry.team_slug != null and std.mem.eql(u8, entry.team_slug.?, key);
-            if (same_slug and entry.account_id == null) {
-                try resolved.set(listed);
-                return resolved;
-            }
             const same_team = same_slug or (entry.team_id != null and std.mem.eql(u8, entry.team_id.?, key));
-            if (!same_team or entry.account_id == null) continue;
+            if (!same_team) continue;
             matches += 1;
             try resolved.set(listed);
         }
@@ -1658,7 +1659,9 @@ const LoginStore = struct {
     fn processKeyFor(self: *LoginStore, alloc: Allocator) !?login_store.KeyBuffer {
         var bound: login_store.KeyBuffer = .{};
         if (boundKey(&bound)) {
-            const resolved = (try self.resolveKey(alloc, bound.slice())) orelse return bound;
+            const expected_buf = processOldAccount();
+            const expected: ?[]const u8 = if (expected_buf) |*value| value.slice() else null;
+            const resolved = (try self.resolveKey(alloc, bound.slice(), expected)) orelse return bound;
             if (std.mem.eql(u8, resolved.slice(), bound.slice())) return resolved;
             // The old record serves its own key in place, as an entry of that
             // key would, so another account's sign-in to its team does not
@@ -2862,7 +2865,9 @@ fn beginKeyMutation(alloc: Allocator, wanted: ?[]const u8) !?StoreMutation {
     };
     if (opened_store) |opened| {
         var store = opened;
-        const found = if (wanted) |key| store.resolveKey(alloc, key) else store.processKeyFor(alloc);
+        const expected_buf = if (wanted != null) processOldAccount() else null;
+        const expected: ?[]const u8 = if (expected_buf) |*value| value.slice() else null;
+        const found = if (wanted) |key| store.resolveKey(alloc, key, expected) else store.processKeyFor(alloc);
         const key = (found catch |err| {
             store.close();
             return err;
@@ -5101,15 +5106,18 @@ test "a team pick moves the sign-in's login from no team to the picked team's ke
     try expectLoadedToken(alloc, "token-new");
 }
 
-test "a chat on an old login saved with only its team's slug takes a sign-in for that team saved with its id" {
+test "a chat on an old login saved with only its team's slug requires a matching verified account before taking a sign-in saved with its id" {
     const alloc = std.testing.allocator;
     var home = try StoreTestHome.init(alloc);
     defer home.deinit(alloc);
     home.install();
+    defer forgetProcessOldLogin();
     var slug_only = try testLogin(alloc, "token-old", null, "example-team", null);
     defer slug_only.deinit(alloc);
     var by_id = try testLogin(alloc, "token-new", "team_fixture", "example-team", null);
     defer by_id.deinit(alloc);
+    var with_account = try testLogin(alloc, "token-acct", "team_fixture", "example-team", "acct_test_1");
+    defer with_account.deinit(alloc);
     try saveNewSession(alloc, slug_only);
     // The slug-only login is retired, and another fx signs in to the team.
     {
@@ -5118,7 +5126,11 @@ test "a chat on an old login saved with only its team's slug takes a sign-in for
         _ = try mutation.delete(alloc);
     }
     try signInAsAnotherFx(alloc, by_id);
-    try expectLoadedToken(alloc, "token-new");
+    try std.testing.expect((try load(alloc)) == null);
+    try signInAsAnotherFx(alloc, with_account);
+    try std.testing.expect((try load(alloc)) == null);
+    noteProcessOldAccount("acct_test_1");
+    try expectLoadedToken(alloc, "token-acct");
 }
 
 test "a sign-out removes only this process's key" {
@@ -5369,15 +5381,18 @@ test "a sign-in of another account leaves the first account's credential and ent
     try std.testing.expect(home.exists(".fx/credentials/user_y.json"));
 }
 
-test "a chat on an old login with no account takes the one sign-in of its team that names an account" {
+test "a chat on an old login with no account takes a named-account sign-in of its team only when the verified account matches" {
     const alloc = std.testing.allocator;
     var home = try StoreTestHome.init(alloc);
     defer home.deinit(alloc);
     home.install();
+    defer forgetProcessOldLogin();
     var old = try testLogin(alloc, "token-old", "team_a", null, null);
     defer old.deinit(alloc);
-    var with_account = try testLogin(alloc, "token-new", "team_a", null, "user_x");
+    var with_account = try testLogin(alloc, "token-new", "team_a", null, "acct_test_1");
     defer with_account.deinit(alloc);
+    var other_account = try testLogin(alloc, "token-other", "team_a", null, "acct_test_2");
+    defer other_account.deinit(alloc);
     try saveNewSession(alloc, old);
     {
         var mutation = (try beginExistingMutation(alloc)).?;
@@ -5385,6 +5400,11 @@ test "a chat on an old login with no account takes the one sign-in of its team t
         _ = try mutation.delete(alloc);
     }
     try signInAsAnotherFx(alloc, with_account);
+    try std.testing.expect((try load(alloc)) == null);
+    noteProcessOldAccount("acct_test_2");
+    try std.testing.expect((try load(alloc)) == null);
+    try signInAsAnotherFx(alloc, other_account);
+    noteProcessOldAccount("acct_test_1");
     try expectLoadedToken(alloc, "token-new");
 }
 
@@ -6009,4 +6029,292 @@ test "old_login_swap_digest: unlearned legacy auth.json digest and raw team chec
 
 test "every saved input of the old_login_swap_digest fuzz target starts with the length of the bytes it holds, within its buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").old_login_swap_digest, max_old_login_swap_fuzz_bytes);
+}
+
+test "beginKeyMutation resolves a missing accountless key only for a matching verified account" {
+    if (comptime host_target.is_wasm or without_login_store) return;
+    const alloc = std.testing.allocator;
+    var home = try StoreTestHome.init(alloc);
+    defer home.deinit(alloc);
+    home.install();
+    defer forgetProcessOldLogin();
+    var acct_a = try testLogin(alloc, "token-a", "team_fixture", "example-team", "acct_test_1");
+    defer acct_a.deinit(alloc);
+    var acct_b = try testLogin(alloc, "token-b", "team_fixture", "example-team", "acct_test_2");
+    defer acct_b.deinit(alloc);
+    try signInAsAnotherFx(alloc, acct_a);
+    try signInAsAnotherFx(alloc, acct_b);
+    try bindKey("example-team");
+
+    {
+        var mutation = (try beginKeyMutation(alloc, "example-team")).?;
+        defer mutation.deinit();
+        try std.testing.expect(mutation == .old_record);
+        try std.testing.expect((try mutation.load(alloc)) == null);
+    }
+    noteProcessOldAccount("acct_test_1");
+    {
+        var mutation = (try beginKeyMutation(alloc, "example-team")).?;
+        defer mutation.deinit();
+        try std.testing.expect(mutation == .key);
+        var loaded = (try mutation.load(alloc)).?;
+        defer loaded.deinit(alloc);
+        try std.testing.expectEqualStrings("token-a", loaded.access_token);
+    }
+}
+
+/// The bytes one saved input of the resolve_key_account_guard fuzz target holds at most.
+const max_resolve_key_fuzz_bytes = 16;
+
+const FuzzResolveEntry = struct {
+    key: []const u8,
+    team_id: ?[]const u8,
+    team_slug: ?[]const u8,
+    account_id: ?[]const u8,
+    credential: []const u8,
+    token: []const u8,
+};
+
+fn writeFuzzResolveEntry(alloc: Allocator, store: *LoginStore, spec: FuzzResolveEntry) !void {
+    var session = try testLogin(alloc, spec.token, spec.team_id, spec.team_slug, spec.account_id);
+    defer session.deinit(alloc);
+    var tokens = session;
+    tokens.team_id = null;
+    tokens.team_slug = null;
+    const cred_bytes = try stringifyCredential(alloc, tokens);
+    defer secret.zeroAndFree(alloc, cred_bytes);
+    const cred_name = StoreName.of(spec.credential, json_suffix);
+    try store.credentials_dir.dir.writeFile(std.testing.io, .{
+        .sub_path = cred_name.slice(),
+        .data = cred_bytes,
+        .flags = .{ .permissions = .fromMode(0o600) },
+    });
+    const entry_bytes = try login_store.stringifyEntry(alloc, entryOf(session, spec.credential));
+    defer alloc.free(entry_bytes);
+    const entry_name = StoreName.of(spec.key, json_suffix);
+    try store.logins_dir.dir.writeFile(std.testing.io, .{
+        .sub_path = entry_name.slice(),
+        .data = entry_bytes,
+        .flags = .{ .permissions = .fromMode(0o600) },
+    });
+}
+
+fn fuzzResolveKeyAccountGuard(_: void, smith: *std.testing.Smith) anyerror!void {
+    var raw_buf: [max_resolve_key_fuzz_bytes]u8 = undefined;
+    const raw_len: usize = @intCast(smith.slice(&raw_buf));
+    if (comptime host_target.is_wasm or without_login_store) return;
+    const raw = raw_buf[0..raw_len];
+    if (raw.len < 4) return;
+
+    const flags = raw[0];
+    const entry_mask = raw[1];
+    const old_acct: ?[]const u8 = switch (raw[2] % 3) {
+        0 => null,
+        1 => "acct_a",
+        else => "acct_b",
+    };
+    const call_mode = raw[3] & 3;
+
+    const bound_has_exact_entry = (flags & 1) != 0;
+    const bound_kind: u2 = @truncate(flags >> 1);
+    const bound: []const u8 = switch (bound_kind) {
+        0 => "team_1",
+        1 => "team-one",
+        2 => "acct_a.team_1",
+        3 => login_store.no_team,
+    };
+    const old_record_present = (flags & (1 << 3)) != 0;
+    const old_record_same_team = (flags & (1 << 4)) != 0;
+    const expected_kind: u2 = @truncate(flags >> 5);
+    const expected_acct: ?[]const u8 = switch (expected_kind) {
+        0 => null,
+        1 => "acct_a",
+        2 => "acct_b",
+        3 => "acct_c",
+    };
+    const unreadable_index = (flags & (1 << 7)) != 0;
+
+    const alloc = std.testing.allocator;
+    var home = try StoreTestHome.init(alloc);
+    defer home.deinit(alloc);
+    home.install();
+    defer forgetProcessOldLogin();
+
+    var store = (try LoginStore.open(true)).?;
+    defer store.close();
+
+    const specs = [_]FuzzResolveEntry{
+        .{ .key = "team_1", .team_id = "team_1", .team_slug = "team-one", .account_id = null, .credential = "c_t1", .token = "tok-team1" },
+        .{ .key = "acct_a.team_1", .team_id = "team_1", .team_slug = "team-one", .account_id = "acct_a", .credential = "c_at1", .token = "tok-acct-a-t1" },
+        .{ .key = "acct_a.team-one", .team_id = null, .team_slug = "team-one", .account_id = "acct_a", .credential = "c_ats", .token = "tok-acct-a-slug" },
+        .{ .key = "acct_b.team_1", .team_id = "team_1", .team_slug = "team-one", .account_id = "acct_b", .credential = "c_bt1", .token = "tok-acct-b-t1" },
+        .{ .key = "acct_a.team_2", .team_id = "team_2", .team_slug = "team-two", .account_id = "acct_a", .credential = "c_at2", .token = "tok-acct-a-t2" },
+        .{ .key = "acct_b.team_2", .team_id = "team_2", .team_slug = "team-two", .account_id = "acct_b", .credential = "c_bt2", .token = "tok-acct-b-t2" },
+        .{ .key = "acct_a._", .team_id = null, .team_slug = null, .account_id = "acct_a", .credential = "c_an", .token = "tok-acct-a-none" },
+    };
+
+    var index: login_store.Index = .{};
+    defer index.deinit(alloc);
+    var bound_token: ?[]const u8 = null;
+    for (specs, 0..) |spec, i| {
+        const bit: u8 = @as(u8, 1) << @intCast(i);
+        if ((entry_mask & bit) == 0) continue;
+        try writeFuzzResolveEntry(alloc, &store, spec);
+        try index.add(alloc, spec.key, true);
+        if (std.mem.eql(u8, spec.key, bound)) bound_token = spec.token;
+    }
+    if ((entry_mask & 0x80) != 0) {
+        try store.logins_dir.dir.writeFile(std.testing.io, .{
+            .sub_path = "corrupt.team_1" ++ json_suffix,
+            .data = "{bad",
+            .flags = .{ .permissions = .fromMode(0o600) },
+        });
+        try index.add(alloc, "corrupt.team_1", false);
+    }
+    if (bound_has_exact_entry and bound_token == null) {
+        const exact_spec: FuzzResolveEntry = switch (bound_kind) {
+            0 => .{ .key = "team_1", .team_id = "team_1", .team_slug = "team-one", .account_id = null, .credential = "c_exact", .token = "tok-exact-t1" },
+            1 => .{ .key = "team-one", .team_id = null, .team_slug = "team-one", .account_id = null, .credential = "c_exact", .token = "tok-exact-slug" },
+            2 => .{ .key = "acct_a.team_1", .team_id = "team_1", .team_slug = "team-one", .account_id = "acct_a", .credential = "c_exact", .token = "tok-exact-acct-a" },
+            3 => .{ .key = login_store.no_team, .team_id = null, .team_slug = null, .account_id = null, .credential = "c_exact", .token = "tok-exact-none" },
+        };
+        try writeFuzzResolveEntry(alloc, &store, exact_spec);
+        try index.add(alloc, exact_spec.key, true);
+        bound_token = exact_spec.token;
+    }
+    if (unreadable_index) {
+        try writeTestIndex(&home, "{bad");
+    } else {
+        const index_bytes = try login_store.stringifyIndex(alloc, &index);
+        defer alloc.free(index_bytes);
+        try writeTestIndex(&home, index_bytes);
+    }
+
+    if (old_record_present) {
+        const old_team_id: []const u8 = if (old_record_same_team) "team_1" else "team_2";
+        const old_team_slug: []const u8 = if (old_record_same_team) "team-one" else "team-two";
+        var old_session = try testLogin(alloc, "tok-old", old_team_id, old_team_slug, null);
+        defer old_session.deinit(alloc);
+        if (old_acct) |acct| old_session.fx_account = try alloc.dupe(u8, acct);
+        const old_bytes = try stringify(alloc, old_session);
+        defer secret.zeroAndFree(alloc, old_bytes);
+        try writeTestAuthFile(store.fx_dir.dir, old_bytes);
+    }
+
+    try bindKey(bound);
+    if (expected_acct) |acct| noteProcessOldAccount(acct);
+
+    const bound_file_present = bound_token != null;
+    var oracle_resolve: ?[]const u8 = null;
+    var oracle_token: ?[]const u8 = null;
+    if (unreadable_index) {
+        if (bound_file_present) oracle_resolve = bound;
+    } else if (bound_file_present) {
+        oracle_resolve = bound;
+    } else if (!login_store.hasAccount(bound)) {
+        if (expected_acct) |expected| {
+            var matches: usize = 0;
+            for (specs, 0..) |spec, i| {
+                const bit: u8 = @as(u8, 1) << @intCast(i);
+                if ((entry_mask & bit) == 0) continue;
+                const acct = spec.account_id orelse continue;
+                if (!std.mem.eql(u8, acct, expected)) continue;
+                const same_slug = spec.team_slug != null and std.mem.eql(u8, spec.team_slug.?, bound);
+                const same_team = same_slug or (spec.team_id != null and std.mem.eql(u8, spec.team_id.?, bound));
+                if (!same_team) continue;
+                matches += 1;
+                oracle_resolve = spec.key;
+                oracle_token = spec.token;
+            }
+            if (matches != 1) {
+                oracle_resolve = null;
+                oracle_token = null;
+            }
+        }
+    }
+
+    const old_holds = old_record_present and old_record_same_team and !login_store.hasAccount(bound) and !std.mem.eql(u8, bound, login_store.no_team);
+    const oracle_process: []const u8 = if (oracle_resolve) |want|
+        (if (std.mem.eql(u8, want, bound) or old_holds) bound else want)
+    else
+        bound;
+
+    if (call_mode == 0 or call_mode == 3) {
+        const resolved = try store.resolveKey(alloc, bound, expected_acct);
+        if (oracle_resolve) |want| {
+            try std.testing.expect(resolved != null);
+            const got = resolved.?;
+            try std.testing.expectEqualStrings(want, got.slice());
+            if (!unreadable_index and !bound_file_present) {
+                const split = std.mem.findScalar(u8, got.slice(), '.') orelse return error.TestUnexpectedResult;
+                try std.testing.expectEqualStrings(expected_acct.?, got.slice()[0..split]);
+            }
+        } else {
+            try std.testing.expect(resolved == null);
+        }
+    }
+
+    if (call_mode == 1 or call_mode == 3) {
+        const got_opt = try store.processKeyFor(alloc);
+        try std.testing.expect(got_opt != null);
+        const got = got_opt.?;
+        try std.testing.expectEqualStrings(oracle_process, got.slice());
+        var current: login_store.KeyBuffer = .{};
+        try std.testing.expect(boundKey(&current));
+        try std.testing.expectEqualStrings(oracle_process, current.slice());
+    }
+
+    if (call_mode == 2) {
+        const checked = try loadChecked(alloc);
+        switch (checked) {
+            .use, .learn => |loaded| {
+                var owned = loaded;
+                defer owned.deinit(alloc);
+                if (std.mem.eql(u8, owned.access_token, "tok-old")) {
+                    try std.testing.expect(old_holds);
+                    // With no verified process account yet, an initial read of the
+                    // same-team old record legitimately yields `.use`/`.learn`.
+                    if (expected_acct) |expected| {
+                        try std.testing.expect(old_acct != null);
+                        try std.testing.expectEqualStrings(expected, old_acct.?);
+                    }
+                } else if (bound_file_present and std.mem.eql(u8, oracle_process, bound)) {
+                    try std.testing.expectEqualStrings(bound_token.?, owned.access_token);
+                } else {
+                    try std.testing.expect(oracle_token != null);
+                    try std.testing.expectEqualStrings(oracle_token.?, owned.access_token);
+                }
+            },
+            .verify, .changed, .none => {
+                try std.testing.expect(!bound_file_present);
+                if (oracle_token != null and !old_holds) return error.TestUnexpectedResult;
+                if (old_holds and expected_acct != null and old_acct != null and !std.mem.eql(u8, expected_acct.?, old_acct.?)) {
+                    try std.testing.expect(checked == .changed);
+                }
+                if (old_holds and expected_acct != null and old_acct == null) {
+                    try std.testing.expect(checked == .verify);
+                }
+            },
+        }
+    }
+}
+
+test "resolve_key_account_guard: LoginStore.resolveKey and processKeyFor never rebind accountless keys without a unique matching account on fuzzed stores" {
+    const seeds = @import("fuzz_seed").slices(.{
+        "\x81\x00\x00\x03",
+        "\x80\x02\x00\x02",
+        "\x24\x01\x00\x03",
+        "\x26\x40\x00\x03",
+        "\x38\x02\x01\x03",
+        "\x18\x08\x02\x02",
+        "\x38\x08\x02\x02",
+        "\x38\x02\x00\x02",
+    });
+    try std.testing.fuzz({}, fuzzResolveKeyAccountGuard, .{
+        .corpus = &(seeds ++ @import("fuzz_corpus").resolve_key_account_guard.*),
+    });
+}
+
+test "every saved input of the resolve_key_account_guard fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").resolve_key_account_guard, max_resolve_key_fuzz_bytes);
 }
