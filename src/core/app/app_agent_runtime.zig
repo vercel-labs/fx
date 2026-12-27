@@ -1426,15 +1426,52 @@ pub fn Runtime(comptime App: type) type {
             return .{ .context = @ptrCast(agent), .id = agent.mcp_call.agentId(), .open_fn = openMcpCall };
         }
 
-        /// Runs on a bridge thread: waits for the app's thread to build the
-        /// request's context, then opens its check and call over it.
+        const ChildMcpCallResolve = struct {
+            resolver: *subagent_authority.Resolver,
+            child_id: []const u8,
+            user_mode: ?PermissionMode,
+        };
+
+        const BuiltMcpCall = struct {
+            bridge: tool_runtime.BridgeContext,
+            child: ?ChildMcpCallResolve = null,
+        };
+
+        /// Runs on a bridge thread: waits for the app's thread to capture the
+        /// request's inputs without blocking, resolves a subagent's live
+        /// authority off the input loop, then opens its check and call over it.
         fn openMcpCall(raw: *anyopaque, arena: Allocator, opening: mcp_call_capability.Opening) anyerror!mcp_call_capability.Capability {
             const agent: *AppAgent = @ptrCast(@alignCast(raw));
             var build: agents.McpCallBuild = .{ .arena = arena };
             try agent.mcp_call.request(&build);
             if (build.failure) |err| return err;
-            const built: *const tool_runtime.BridgeContext = @ptrCast(@alignCast(build.result.?));
-            return tool_runtime.openBridgeRequest(arena, built.*, opening);
+            const built: *const BuiltMcpCall = @ptrCast(@alignCast(build.result.?));
+            var bridge = built.bridge;
+            if (built.child) |child| {
+                if (opening.cancel) |cancel| if (cancel.load(.acquire)) return error.AgentEnded;
+                try resolveChildMcpCall(arena, &bridge.ctx, child);
+                if (opening.cancel) |cancel| if (cancel.load(.acquire)) return error.AgentEnded;
+            }
+            return tool_runtime.openBridgeRequest(arena, bridge, opening);
+        }
+
+        /// Runs on a bridge thread, off the input loop: resolves a subagent's
+        /// live authority snapshot into `arena` and populates `ctx`.
+        fn resolveChildMcpCall(arena: Allocator, ctx: *tool_runtime.Context, child: ChildMcpCallResolve) !void {
+            const snapshot = (if (child.user_mode) |mode|
+                child.resolver.resolveForUser(arena, child.child_id, mode)
+            else
+                child.resolver.resolve(arena, child.child_id)) catch |err|
+                return if (err == error.ChildNotAttached) error.AgentEnded else err;
+            ctx.permission_mode = snapshot.permission_mode;
+            ctx.permission_rules = snapshot.rules;
+            ctx.permission_grants = snapshot.grants;
+            ctx.session_grants = snapshot.grants;
+            const state = try arena.create(session_permission_state.State);
+            state.* = snapshot.permission_state;
+            ctx.permission_state_override = state;
+            ctx.advertised_dynamic_tool_names = snapshot.integrations;
+            if (snapshot.mcp_view == null) ctx.mcp_access = .disabled;
         }
 
         /// On the app's thread, at each pass of its loop: builds the context of
@@ -1455,7 +1492,7 @@ pub fn Runtime(comptime App: type) type {
             while (next) |build| {
                 // Read before `finish`: the waiting request owns `build`.
                 next = build.next;
-                const owned: anyerror!*tool_runtime.BridgeContext = owned: {
+                const owned: anyerror!*BuiltMcpCall = owned: {
                     const ctx = toolContext(app, agent, build.arena, ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url) catch |err| break :owned err;
                     break :owned ownMcpCallContext(app, agent, build.arena, ctx);
                 };
@@ -1469,46 +1506,39 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// `ctx` with its own copy, in `arena`, of every value the app or a
-        /// subagent's run can change or free while the request runs: the model,
-        /// the sign-in, and the rules and approvals. A subagent resolves live
-        /// authority from its resolver only while its run or turn is active,
-        /// keeping its admitted MCP view while the host still has one, and
-        /// fails with `error.AgentEnded` when inactive or detached. Prompts go
-        /// to the agent's own worker (`mcpCallPrompter`), with no turn cancel
-        /// or observer attached.
-        fn ownMcpCallContext(app: *App, agent: *AppAgent, arena: Allocator, base: tool_runtime.Context) !*tool_runtime.BridgeContext {
+        /// Captures `base` into `arena` on the input loop without blocking on
+        /// subagent authority resolution: copies the model, settings, sign-in,
+        /// and any values the app or run can change or free. For a subagent,
+        /// checks that a run or user turn is currently active with a live
+        /// worker turn (failing with `error.AgentEnded` otherwise), seeds
+        /// fail-closed authority defaults, clones the admitted MCP view, and
+        /// returns resolver inputs for `openMcpCall` to resolve on the bridge
+        /// thread (never retaining `*ChildRun`).
+        fn ownMcpCallContext(app: *App, agent: *AppAgent, arena: Allocator, base: tool_runtime.Context) !*BuiltMcpCall {
             var ctx = base;
             const run_opt = childRun(agent);
             const is_subagent = run_opt != null or if (comptime agents.hasAgentField(App, "role")) agent.role == .subagent else false;
+            var child: ?ChildMcpCallResolve = null;
             if (is_subagent) {
                 const run = run_opt orelse return error.AgentEnded;
-                const snapshot = switch (childMcpCallBasis(run.ended_as != null, run.inFlight(), run.turn_work_id.len > 0)) {
-                    .inactive => return error.AgentEnded,
-                    .work => run.authority_resolver.resolve(arena, run.child_id),
-                    .user => run.authority_resolver.resolveForUser(arena, run.child_id, run.admission.permission_mode),
-                } catch |err| switch (err) {
-                    error.ChildNotAttached => return error.AgentEnded,
-                    else => return err,
+                if (run.ended_as != null or agent.worker.activeTurnId() == 0) return error.AgentEnded;
+                const user_mode: ?PermissionMode = if (run.inFlight()) null else if (run.turn_work_id.len > 0) run.admission.permission_mode else return error.AgentEnded;
+                ctx.permission_mode = .ask;
+                ctx.permission_rules = .{};
+                ctx.permission_grants = &.{};
+                ctx.session_grants = &.{};
+                ctx.permission_state_override = null;
+                ctx.advertised_dynamic_tool_names = &.{};
+                ctx.mcp_access = if (run.admission.mcp_view) |*view| blk: {
+                    const copy = try arena.create(@TypeOf(view.*));
+                    copy.* = try view.clone(arena);
+                    break :blk .{ .scoped = .{ .captured = copy } };
+                } else .disabled;
+                child = .{
+                    .resolver = run.authority_resolver,
+                    .child_id = try arena.dupe(u8, run.child_id),
+                    .user_mode = user_mode,
                 };
-                ctx.permission_mode = snapshot.permission_mode;
-                ctx.permission_rules = snapshot.rules;
-                ctx.permission_grants = snapshot.grants;
-                ctx.session_grants = snapshot.grants;
-                const state = try arena.create(session_permission_state.State);
-                state.* = snapshot.permission_state;
-                ctx.permission_state_override = state;
-                const names = try arena.alloc([]const u8, snapshot.integrations.len);
-                for (snapshot.integrations, names) |name, *copy| copy.* = name;
-                ctx.advertised_dynamic_tool_names = names;
-                ctx.mcp_access = if (run.admission.mcp_view) |*view|
-                    if (snapshot.mcp_view != null) blk: {
-                        const copy = try arena.create(@TypeOf(view.*));
-                        copy.* = try view.clone(arena);
-                        break :blk .{ .scoped = .{ .captured = copy } };
-                    } else .disabled
-                else
-                    .disabled;
             } else {
                 ctx.permission_rules = try types.dupePermissionRuleSet(arena, ctx.permission_rules);
                 ctx.permission_grants = try types.dupePermissionGrantSlice(arena, ctx.permission_grants);
@@ -1536,8 +1566,8 @@ pub fn Runtime(comptime App: type) type {
                     ctx.account_id = if (app.auth.accountId()) |id| try arena.dupe(u8, id) else null;
                 }
             }
-            const built = try arena.create(tool_runtime.BridgeContext);
-            built.* = .{ .ctx = ctx };
+            const built = try arena.create(BuiltMcpCall);
+            built.* = .{ .bridge = .{ .ctx = ctx }, .child = child };
             return built;
         }
 
@@ -2507,15 +2537,6 @@ pub fn Runtime(comptime App: type) type {
             return agents.traceChatOf(agent, &app.main_agent);
         }
     };
-}
-
-const ChildMcpCallBasis = enum { inactive, work, user };
-
-fn childMcpCallBasis(ended: bool, in_flight: bool, user_work_open: bool) ChildMcpCallBasis {
-    if (ended) return .inactive;
-    if (in_flight) return .work;
-    if (user_work_open) return .user;
-    return .inactive;
 }
 
 const ToolActionState = enum { active, completed, denied };
@@ -5425,9 +5446,11 @@ test "a command's fx mcp call of a subagent in a run main started asks on the su
     try std.testing.expectEqual(@as(*anyopaque, @ptrCast(&turn)), ctx.permission_prompter.?.context);
     try std.testing.expectEqualStrings("", ctx.api_key);
 
+    try std.testing.expect(app.main_agent.worker.beginDirectProcessing(1));
+    defer app.main_agent.worker.finishProcessing();
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    const built = try Runtime(FakeApp).ownMcpCallContext(&app, app.agent(), arena_state.allocator(), ctx);
+    const built = try buildMcpCallContext(&app, arena_state.allocator(), ctx);
     const prompter = built.ctx.permission_prompter.?;
     try std.testing.expectEqual(@as(*anyopaque, @ptrCast(app.agent())), prompter.context);
     try std.testing.expect(prompter.person_answers);
@@ -5453,9 +5476,10 @@ test "a command's fx mcp call of main reviews with main's sign-in and its accoun
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const built = try Runtime(FakeApp).ownMcpCallContext(&app, app.agent(), arena_state.allocator(), try testToolContext(&app));
-    try std.testing.expectEqualStrings("main-key", built.ctx.api_key);
-    try std.testing.expectEqualStrings("acct_main", built.ctx.account_id orelse "");
-    try std.testing.expectEqual(@as(*anyopaque, @ptrCast(app.agent())), built.ctx.permission_prompter.?.context);
+    try std.testing.expect(built.child == null);
+    try std.testing.expectEqualStrings("main-key", built.bridge.ctx.api_key);
+    try std.testing.expectEqualStrings("acct_main", built.bridge.ctx.account_id orelse "");
+    try std.testing.expectEqual(@as(*anyopaque, @ptrCast(app.agent())), built.bridge.ctx.permission_prompter.?.context);
 }
 
 test "a command's fx mcp call keeps its own copy of the turn's settings" {
@@ -5473,12 +5497,13 @@ test "a command's fx mcp call keeps its own copy of the turn's settings" {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const built = try Runtime(FakeApp).ownMcpCallContext(&app, app.agent(), arena_state.allocator(), ctx);
+    try std.testing.expect(built.child == null);
     // The app can change or free the turn's lists while the request runs.
     @memset(&slug, 'x');
     @memset(&review_model, 'x');
-    try std.testing.expectEqualStrings("azure", built.ctx.agent_settings.provider_order[0]);
-    try std.testing.expect(built.ctx.agent_settings.provider_strict);
-    try std.testing.expectEqualStrings("openai/test-review-model", built.ctx.agent_settings.review_model);
+    try std.testing.expectEqualStrings("azure", built.bridge.ctx.agent_settings.provider_order[0]);
+    try std.testing.expect(built.bridge.ctx.agent_settings.provider_strict);
+    try std.testing.expectEqualStrings("openai/test-review-model", built.bridge.ctx.agent_settings.review_model);
 }
 
 test "a cancel during a child's expired Codex login refresh ends the child's run as a cancel" {
@@ -6135,17 +6160,22 @@ const LiveMcpAuthHost = struct {
     const authority = @import("../subagent/authority.zig");
 
     mode: types.PermissionMode = .ask,
+    integrations: []const []const u8 = &.{},
     rules: types.PermissionRuleSet = .{},
     grants: []const types.PermissionGrant = &.{},
     permission_state: session_permission_state.State = .{},
     mcp_view: ?mcp_access.View = null,
+    resolve_calls: usize = 0,
+    note_blocking: bool = false,
 
     fn resolve(raw: ?*anyopaque, a: Allocator, _: []const u8) authority.HostResolveError!authority.HostAuthority {
         const self: *@This() = @ptrCast(@alignCast(raw.?));
+        self.resolve_calls += 1;
+        if (self.note_blocking) @import("../shared/input_loop_guard.zig").noteBlockingWork(.thread_join);
         return authority.HostAuthority.captureWithPermissionStateAndMcpView(
             a,
             &.{},
-            &.{},
+            self.integrations,
             self.rules,
             self.grants,
             self.permission_state,
@@ -6158,6 +6188,13 @@ const LiveMcpAuthHost = struct {
         return self.mode;
     }
 };
+
+fn buildMcpCallContext(app: *FakeApp, arena: Allocator, base: tool_runtime.Context) !tool_runtime.BridgeContext {
+    const built = try Runtime(FakeApp).ownMcpCallContext(app, app.agent(), arena, base);
+    var bridge = built.bridge;
+    if (built.child) |child| try Runtime(FakeApp).resolveChildMcpCall(arena, &bridge.ctx, child);
+    return bridge;
+}
 
 fn makeDenyPermissionStateForTest(
     alloc: Allocator,
@@ -6203,7 +6240,7 @@ fn seedLiveMcpAuthChildren(alloc: Allocator, parent: *@import("../subagent/child
     try store.save(alloc, registry);
 }
 
-test "subagent ownMcpCallContext uses live mode, rules, grants, permission state, and narrows mcp_view" {
+test "subagent ownMcpCallContext uses live mode, rules, grants, permission state, keeps admission mcp_view and disables on null" {
     const alloc = std.testing.allocator;
     const authority = @import("../subagent/authority.zig");
     const child_state = @import("../subagent/child_state.zig");
@@ -6263,8 +6300,10 @@ test "subagent ownMcpCallContext uses live mode, rules, grants, permission state
         .tools = &.{},
     };
 
+    const live_integrations = [_][]const u8{"mcp_docs_search"};
     var host_state = LiveMcpAuthHost{
         .mode = .ask,
+        .integrations = &live_integrations,
         .rules = .{ .rules = &live_rules },
         .grants = &live_grants,
         .permission_state = live_state,
@@ -6304,9 +6343,11 @@ test "subagent ownMcpCallContext uses live mode, rules, grants, permission state
         app.main_agent.child_run = null;
     }
 
+    try std.testing.expect(app.main_agent.worker.beginDirectProcessing(1));
+    defer app.main_agent.worker.finishProcessing();
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    const built = try Runtime(FakeApp).ownMcpCallContext(&app, app.agent(), arena_state.allocator(), try testToolContext(&app));
+    const built = try buildMcpCallContext(&app, arena_state.allocator(), try testToolContext(&app));
     try std.testing.expectEqual(PermissionMode.ask, built.ctx.permission_mode);
     try std.testing.expectEqual(@as(usize, 1), built.ctx.permission_rules.rules.len);
     try std.testing.expectEqualStrings("mcp_fixture_echo", built.ctx.permission_rules.rules[0].permission);
@@ -6315,6 +6356,8 @@ test "subagent ownMcpCallContext uses live mode, rules, grants, permission state
     try std.testing.expectEqualStrings("/tmp/workspace::g2", built.ctx.permission_grants[0].target_path);
     try std.testing.expectEqual(@as(usize, 1), built.ctx.session_grants.len);
     try std.testing.expectEqualStrings("/tmp/workspace::g2", built.ctx.session_grants[0].target_path);
+    try std.testing.expectEqual(@as(usize, 1), built.ctx.advertised_dynamic_tool_names.len);
+    try std.testing.expectEqualStrings("mcp_docs_search", built.ctx.advertised_dynamic_tool_names[0]);
     const override = built.ctx.permission_state_override orelse return error.TestExpectedEqual;
     try std.testing.expectEqual(session_permission_state.StateDecision.deny, session_permission_state.decide(override.*, live_key));
     try std.testing.expectEqual(session_permission_state.StateDecision.unresolved, session_permission_state.decide(override.*, stale_key));
@@ -6332,7 +6375,7 @@ test "subagent ownMcpCallContext uses live mode, rules, grants, permission state
     host_state.mcp_view = null;
     _ = arena_state.reset(.retain_capacity);
     _ = app.context_arena.reset(.retain_capacity);
-    const disabled = try Runtime(FakeApp).ownMcpCallContext(&app, app.agent(), arena_state.allocator(), try testToolContext(&app));
+    const disabled = try buildMcpCallContext(&app, arena_state.allocator(), try testToolContext(&app));
     try std.testing.expect(disabled.ctx.mcp_access == .disabled);
 }
 
@@ -6380,17 +6423,23 @@ test "subagent ownMcpCallContext rejects finished run and allows a fresh active 
         app.main_agent.child_run = null;
     };
 
+    var processing = false;
+    defer if (processing) app.main_agent.worker.finishProcessing();
+    try std.testing.expect(app.main_agent.worker.beginDirectProcessing(1));
+    processing = true;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    const first = try Runtime(FakeApp).ownMcpCallContext(&app, app.agent(), arena_state.allocator(), try testToolContext(&app));
+    const first = try buildMcpCallContext(&app, arena_state.allocator(), try testToolContext(&app));
     try std.testing.expectEqual(PermissionMode.auto, first.ctx.permission_mode);
 
     app.main_agent.child_run.?.finish(.completed);
+    app.main_agent.worker.finishProcessing();
+    processing = false;
     _ = arena_state.reset(.retain_capacity);
     _ = app.context_arena.reset(.retain_capacity);
     try std.testing.expectError(
         error.AgentEnded,
-        Runtime(FakeApp).ownMcpCallContext(&app, app.agent(), arena_state.allocator(), try testToolContext(&app)),
+        buildMcpCallContext(&app, arena_state.allocator(), try testToolContext(&app)),
     );
 
     const admission2 = try subagent_domain.captureAdmission(alloc, .{
@@ -6409,9 +6458,11 @@ test "subagent ownMcpCallContext rejects finished run and allows a fresh active 
         .completion = &completion2,
     };
     host_state.mode = .ask;
+    try std.testing.expect(app.main_agent.worker.beginDirectProcessing(2));
+    processing = true;
     _ = arena_state.reset(.retain_capacity);
     _ = app.context_arena.reset(.retain_capacity);
-    const second = try Runtime(FakeApp).ownMcpCallContext(&app, app.agent(), arena_state.allocator(), try testToolContext(&app));
+    const second = try buildMcpCallContext(&app, arena_state.allocator(), try testToolContext(&app));
     try std.testing.expectEqual(PermissionMode.ask, second.ctx.permission_mode);
 }
 
@@ -6457,9 +6508,11 @@ test "subagent ownMcpCallContext handles active user turn, pending finish, and d
         app.main_agent.child_run = null;
     }
 
+    try std.testing.expect(app.main_agent.worker.beginDirectProcessing(1));
+    defer app.main_agent.worker.finishProcessing();
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    const user_ctx = try Runtime(FakeApp).ownMcpCallContext(&app, app.agent(), arena_state.allocator(), try testToolContext(&app));
+    const user_ctx = try buildMcpCallContext(&app, arena_state.allocator(), try testToolContext(&app));
     try std.testing.expectEqual(PermissionMode.ask, user_ctx.ctx.permission_mode);
 
     // Pending finish rejects even while turn_work_id is still populated.
@@ -6494,15 +6547,17 @@ test "subagent ownMcpCallContext handles active user turn, pending finish, and d
         Runtime(FakeApp).ownMcpCallContext(&app, app.agent(), arena_state.allocator(), try testToolContext(&app)),
     );
 
-    // A detached child id fails closed with AgentEnded.
+    // A detached child id passes the non-blocking capture and fails closed off-loop with AgentEnded.
     app.main_agent.child_run.?.ended_as = null;
     alloc.free(app.main_agent.child_run.?.child_id);
     app.main_agent.child_run.?.child_id = try alloc.dupe(u8, "child-missing");
     _ = arena_state.reset(.retain_capacity);
     _ = app.context_arena.reset(.retain_capacity);
+    const detached = try Runtime(FakeApp).ownMcpCallContext(&app, app.agent(), arena_state.allocator(), try testToolContext(&app));
+    var detached_bridge = detached.bridge;
     try std.testing.expectError(
         error.AgentEnded,
-        Runtime(FakeApp).ownMcpCallContext(&app, app.agent(), arena_state.allocator(), try testToolContext(&app)),
+        Runtime(FakeApp).resolveChildMcpCall(arena_state.allocator(), &detached_bridge.ctx, detached.child.?),
     );
 }
 
@@ -6563,8 +6618,12 @@ test "subagent ownMcpCallContext preserves live authority invariant across seede
         const has_live_grant = rand.boolean();
         const has_live_deny = rand.boolean();
         const ended = rand.boolean();
+        const has_active_turn = rand.boolean();
         const in_flight = rand.boolean();
         const user_work_open = rand.boolean();
+
+        if (has_active_turn) try std.testing.expect(app.main_agent.worker.beginDirectProcessing(1));
+        defer if (has_active_turn) app.main_agent.worker.finishProcessing();
 
         host_state.mode = live_mode;
         host_state.grants = if (has_live_grant) &g2 else &.{};
@@ -6595,8 +6654,8 @@ test "subagent ownMcpCallContext preserves live authority invariant across seede
 
         _ = arena_state.reset(.retain_capacity);
         _ = app.context_arena.reset(.retain_capacity);
-        const result = Runtime(FakeApp).ownMcpCallContext(&app, app.agent(), arena_state.allocator(), try testToolContext(&app));
-        if (ended or (!in_flight and !user_work_open)) {
+        const result = buildMcpCallContext(&app, arena_state.allocator(), try testToolContext(&app));
+        if (ended or !has_active_turn or (!in_flight and !user_work_open)) {
             try std.testing.expectError(error.AgentEnded, result);
             continue;
         }
@@ -6618,23 +6677,178 @@ test "subagent ownMcpCallContext preserves live authority invariant across seede
     }
 }
 
-test "childMcpCallBasis matches all eight activity states" {
+test "subagent ownMcpCallContext enforces activity matrix, compaction turn_id 0, and fail-closed defaults" {
+    const alloc = std.testing.allocator;
+    const authority = @import("../subagent/authority.zig");
+    var app = try FakeApp.init(alloc);
+    defer app.deinit();
+    var stale_rules = [_]types.PermissionRule{.{
+        .permission = @constCast("mcp_fixture_echo"),
+        .pattern = @constCast("*"),
+        .action = .allow,
+    }};
+    const stale_grants = [_]types.PermissionGrant{.{
+        .shell_epoch = 1,
+        .tool_name = @constCast("mcp_fixture_echo"),
+        .target_path = @constCast("/tmp/workspace::g1"),
+    }};
+    const stale_integrations = [_][]const u8{"mcp_stale"};
+    var stale_state = try makeDenyPermissionStateForTest(alloc, "command\x00stale", "stale");
+    defer stale_state.deinit(alloc);
+    // Resolver must never be dereferenced during ownMcpCallContext.
+    var resolver: authority.Resolver = undefined;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
     const bools = [_]bool{ false, true };
     for (bools) |ended| {
-        for (bools) |in_flight| {
-            for (bools) |user_work_open| {
-                const expected: ChildMcpCallBasis = if (ended)
-                    .inactive
-                else if (in_flight)
-                    .work
-                else if (user_work_open)
-                    .user
-                else
-                    .inactive;
-                try std.testing.expectEqual(expected, childMcpCallBasis(ended, in_flight, user_work_open));
+        for (bools) |active_turn| {
+            for (bools) |in_flight| {
+                for (bools) |user_work_open| {
+                    if (active_turn) try std.testing.expect(app.main_agent.worker.beginDirectProcessing(7));
+                    defer if (active_turn) app.main_agent.worker.finishProcessing();
+                    const admission = try subagent_domain.captureAdmission(alloc, .{
+                        .parent_id = "parent",
+                        .source_id = "parent",
+                        .model = "test-model",
+                        .effort = .auto,
+                        .permission_mode = .yolo,
+                        .rules = .{ .rules = &stale_rules },
+                        .grants = &stale_grants,
+                        .permission_state = stale_state,
+                        .integration_names = &stale_integrations,
+                    });
+                    var completion: agents.ChildRunCompletion = .{};
+                    app.main_agent.child_run = .{
+                        .child_id = try alloc.dupe(u8, "child-work"),
+                        .admission = admission,
+                        .authority_resolver = &resolver,
+                        .completion = if (in_flight) &completion else null,
+                        .turn_work_id = if (user_work_open) try alloc.dupe(u8, "user-work") else &.{},
+                        .ended_as = if (ended) .completed else null,
+                    };
+                    defer {
+                        app.main_agent.child_run.?.deinit(alloc);
+                        app.main_agent.child_run = null;
+                    }
+                    _ = arena_state.reset(.retain_capacity);
+                    _ = app.context_arena.reset(.retain_capacity);
+                    const result = Runtime(FakeApp).ownMcpCallContext(&app, app.agent(), arena_state.allocator(), try testToolContext(&app));
+                    if (ended or !active_turn or (!in_flight and !user_work_open)) {
+                        try std.testing.expectError(error.AgentEnded, result);
+                        continue;
+                    }
+                    const built = try result;
+                    const child = built.child orelse return error.TestExpectedEqual;
+                    try std.testing.expectEqual(@as(?PermissionMode, if (in_flight) null else .yolo), child.user_mode);
+                    try std.testing.expectEqual(PermissionMode.ask, built.bridge.ctx.permission_mode);
+                    try std.testing.expectEqual(@as(usize, 0), built.bridge.ctx.permission_rules.rules.len);
+                    try std.testing.expectEqual(@as(usize, 0), built.bridge.ctx.permission_grants.len);
+                    try std.testing.expectEqual(@as(usize, 0), built.bridge.ctx.session_grants.len);
+                    try std.testing.expect(built.bridge.ctx.permission_state_override == null);
+                    try std.testing.expectEqual(@as(usize, 0), built.bridge.ctx.advertised_dynamic_tool_names.len);
+                }
             }
         }
     }
+    // Standalone compaction runs with worker_processing=true and active_turn_id=0.
+    try std.testing.expect(app.main_agent.worker.beginDirectProcessing(0));
+    defer app.main_agent.worker.finishProcessing();
+    try std.testing.expect(app.main_agent.worker.isProcessing());
+    try std.testing.expectEqual(@as(u64, 0), app.main_agent.worker.activeTurnId());
+    const compaction_admission = try subagent_domain.captureAdmission(alloc, .{
+        .parent_id = "parent",
+        .source_id = "parent",
+        .model = "test-model",
+        .effort = .auto,
+        .permission_mode = .yolo,
+    });
+    var completion: agents.ChildRunCompletion = .{};
+    app.main_agent.child_run = .{
+        .child_id = try alloc.dupe(u8, "child-work"),
+        .admission = compaction_admission,
+        .authority_resolver = &resolver,
+        .completion = &completion,
+        .turn_work_id = try alloc.dupe(u8, "user-work"),
+    };
+    defer {
+        app.main_agent.child_run.?.deinit(alloc);
+        app.main_agent.child_run = null;
+    }
+    _ = arena_state.reset(.retain_capacity);
+    _ = app.context_arena.reset(.retain_capacity);
+    try std.testing.expectError(
+        error.AgentEnded,
+        Runtime(FakeApp).ownMcpCallContext(&app, app.agent(), arena_state.allocator(), try testToolContext(&app)),
+    );
+}
+
+test "subagent ownMcpCallContext skips resolver under input_loop_guard and survives ChildRun deinit" {
+    const alloc = std.testing.allocator;
+    const authority = @import("../subagent/authority.zig");
+    const child_state = @import("../subagent/child_state.zig");
+    const input_loop_guard = @import("../shared/input_loop_guard.zig");
+    var app = try FakeApp.init(alloc);
+    defer app.deinit();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    try seedLiveMcpAuthChildren(alloc, &parent);
+    const live_integrations = [_][]const u8{"mcp_docs_get"};
+    var host_state = LiveMcpAuthHost{
+        .mode = .auto,
+        .integrations = &live_integrations,
+        .note_blocking = true,
+    };
+    var resolver = authority.Resolver{
+        .children = &parent.children,
+        .root_id = parent.parent.id(),
+        .host = .{
+            .context = &host_state,
+            .resolve_fn = LiveMcpAuthHost.resolve,
+            .parent_permission_mode_fn = LiveMcpAuthHost.parentMode,
+        },
+    };
+    const admission = try subagent_domain.captureAdmission(alloc, .{
+        .parent_id = parent.parent.id(),
+        .source_id = parent.parent.id(),
+        .model = "test-model",
+        .effort = .auto,
+        .permission_mode = .yolo,
+    });
+    var completion: agents.ChildRunCompletion = .{};
+    app.main_agent.child_run = .{
+        .child_id = try alloc.dupe(u8, "child-work"),
+        .admission = admission,
+        .authority_resolver = &resolver,
+        .work_id = try alloc.dupe(u8, "work-active"),
+        .completion = &completion,
+    };
+    defer if (app.main_agent.child_run) |*run| {
+        run.deinit(alloc);
+        app.main_agent.child_run = null;
+    };
+    try std.testing.expect(app.main_agent.worker.beginDirectProcessing(3));
+    defer app.main_agent.worker.finishProcessing();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const base = try testToolContext(&app);
+    input_loop_guard.enter();
+    const reports_before = input_loop_guard.reportCountForTest();
+    const built = try Runtime(FakeApp).ownMcpCallContext(&app, app.agent(), arena_state.allocator(), base);
+    const reports_after = input_loop_guard.reportCountForTest();
+    input_loop_guard.leave();
+    try std.testing.expectEqual(reports_before, reports_after);
+    try std.testing.expectEqual(@as(usize, 0), host_state.resolve_calls);
+
+    // Free ChildRun and its owned child_id before resolving on the bridge thread.
+    app.main_agent.child_run.?.deinit(alloc);
+    app.main_agent.child_run = null;
+    var bridge = built.bridge;
+    try Runtime(FakeApp).resolveChildMcpCall(arena_state.allocator(), &bridge.ctx, built.child.?);
+    try std.testing.expectEqual(@as(usize, 1), host_state.resolve_calls);
+    try std.testing.expectEqual(PermissionMode.auto, bridge.ctx.permission_mode);
+    try std.testing.expectEqual(@as(usize, 1), bridge.ctx.advertised_dynamic_tool_names.len);
+    try std.testing.expectEqualStrings("mcp_docs_get", bridge.ctx.advertised_dynamic_tool_names[0]);
 }
 
 test "subagent ownMcpCallContext rejects a subagent role with no child_run" {

@@ -3150,6 +3150,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
             await waitUntil("the call after downgrade", () => exitOf(workspace, 2) !== "", 30_000, session);
             expect(exitOf(workspace, 2), `trace=${trace} err=${errOf(workspace, 2)}`).toBe("exit=5");
             expect(errOf(workspace, 2), `trace=${trace}`).toContain("did not run");
+            expect(errOf(workspace, 2), `trace=${trace}`).not.toContain("has ended");
             hold.release();
           },
         );
@@ -3189,6 +3190,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
             await waitUntil("the call after reload", () => exitOf(workspace, 2) !== "", 30_000, session);
             expect(exitOf(workspace, 2), `trace=${trace} err=${errOf(workspace, 2)}`).toBe("exit=5");
             expect(errOf(workspace, 2), `trace=${trace}`).toContain("did not run");
+            expect(errOf(workspace, 2), `trace=${trace}`).not.toContain("has ended");
             hold.release();
           },
         );
