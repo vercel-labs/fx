@@ -2979,6 +2979,7 @@ if "--output" in sys.argv:
     pathlib.Path(sys.argv[sys.argv.index("--output") + 1]).write_text(json.dumps(payload), encoding="utf-8")
 print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
         )
+        self.patch_insert_lifetime_pass(actions)
         return dataclasses.replace(
             self.toolchain,
             opt=opt,
@@ -2987,6 +2988,21 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
             ir_merge_similar=ir_merge_similar,
             ir_cold_pre_minsize=ir_cold_pre_minsize,
         )
+
+    def patch_insert_lifetime_pass(self, actions: pathlib.Path) -> None:
+        from scripts.pgso import pipeline
+
+        script = self.write_executable(
+            f"fake-ir-lifetime-{actions.stem}",
+            f"""import pathlib, sys
+with pathlib.Path({str(actions)!r}).open('a') as stream:
+    stream.write('insert-lifetime ' + ' '.join(sys.argv[1:]) + '\\n')
+pathlib.Path(sys.argv[-1]).write_bytes(b'BC\\xc0\\xdelifetime')
+print('{{"pass": "insert-lifetime"}}')""",
+        )
+        patcher = mock.patch.object(pipeline, "IR_LIFETIME_SCRIPT", script)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def test_listed_functions_are_marked_nooutline_before_outlining(self) -> None:
         actions = self.root / "profile-actions"
@@ -3004,7 +3020,7 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
         )
 
         lines = actions.read_text().splitlines()
-        self.assertEqual(24, len(lines))
+        self.assertEqual(25, len(lines))
         self.assertIn(f"-passes={PROFILE_PREPARATION_PASSES}", lines[0])
         self.assertTrue(lines[1].startswith("opt "))
         self.assertEqual("nm", lines[2])
@@ -3035,7 +3051,7 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
         self.assertEqual(self.paths.profile_use_bitcode, result)
         self.assertEqual(b"bitcode", result.read_bytes())
         lines = actions.read_text().splitlines()
-        self.assertEqual(23, len(lines))
+        self.assertEqual(24, len(lines))
         self.assertIn(f"-passes={PROFILE_PREPARATION_PASSES}", lines[0])
         self.assertIn("-passes=default<O2>,mergefunc", lines[1])
         self.assertNotIn("iroutliner", lines[1])
@@ -3072,12 +3088,14 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
         self.assertTrue(lines[17].startswith("merge-similar-cold --libllvm "))
         self.assertIn("compress-cold-rodata ", lines[18])
         self.assertIn("overlay-pointer-constants ", lines[19])
-        self.assertIn("cold-frame-pointer ", lines[20])
-        self.assertIn("--mode non-leaf", lines[20])
-        self.assertIn("-passes=globaldce ", lines[21])
-        self.assertTrue(lines[21].endswith(f"-o {self.paths.profile_use_bitcode}"))
-        self.assertEqual("nm", lines[22])
-        for suffix in (".sparse", ".overlaid", ".zero-filled", ".compacted", ".tail-merged", ".memops", ".merged-similar", ".cold-rodata", ".ptr-overlaid", ".cold-fp"):
+        self.assertTrue(lines[20].startswith("insert-lifetime --libllvm "))
+        self.assertIn("--min-bytes 32", lines[20])
+        self.assertIn("cold-frame-pointer ", lines[21])
+        self.assertIn("--mode non-leaf", lines[21])
+        self.assertIn("-passes=globaldce ", lines[22])
+        self.assertTrue(lines[22].endswith(f"-o {self.paths.profile_use_bitcode}"))
+        self.assertEqual("nm", lines[23])
+        for suffix in (".sparse", ".overlaid", ".zero-filled", ".compacted", ".tail-merged", ".memops", ".merged-similar", ".cold-rodata", ".ptr-overlaid", ".lifetime", ".cold-fp"):
             self.assertFalse(
                 self.paths.profile_use_bitcode.with_name(
                     self.paths.profile_use_bitcode.name + suffix
@@ -3105,19 +3123,53 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
                     lines = actions.read_text().splitlines()
                     compress_idx = next(i for i, line in enumerate(lines) if "compress-cold-rodata " in line)
                     overlay_idx = next(i for i, line in enumerate(lines) if "overlay-pointer-constants " in line)
+                    lifetime_idx = next(i for i, line in enumerate(lines) if line.startswith("insert-lifetime "))
                     fp_idx = next(i for i, line in enumerate(lines) if "cold-frame-pointer " in line)
                     verify_idx = next(i for i, line in enumerate(lines) if "-passes=globaldce " in line)
                     self.assertLess(compress_idx, overlay_idx, lines)
-                    self.assertLess(overlay_idx, fp_idx, lines)
+                    self.assertLess(overlay_idx, lifetime_idx, lines)
+                    self.assertLess(lifetime_idx, fp_idx, lines)
                     self.assertLess(fp_idx, verify_idx, lines)
                     if target == "aarch64-linux":
                         sched_idx = next(i for i, line in enumerate(lines) if "cold-arm64-scheduling " in line)
                         self.assertLess(overlay_idx, sched_idx, lines)
-                        self.assertLess(sched_idx, fp_idx, lines)
-                    for suffix in (".cold-rodata", ".ptr-overlaid", ".cold-fp"):
+                        self.assertLess(sched_idx, lifetime_idx, lines)
+                    for suffix in (".cold-rodata", ".ptr-overlaid", ".lifetime", ".cold-fp"):
                         self.assertFalse(
                             paths.profile_use_bitcode.with_name(
                                 paths.profile_use_bitcode.name + suffix
+                            ).exists()
+                        )
+
+    def test_insert_lifetime_runs_only_for_fx_and_unit_tests_on_all_targets(self) -> None:
+        from scripts.pgso import linux
+        from scripts.pgso.pipeline import rewrite_sparse_constants
+
+        for target, plat in (
+            ("aarch64-linux", linux.ARM64),
+            ("x86_64-linux", linux.X86_64),
+            ("aarch64-macos", macos),
+        ):
+            for selector, expected in (("fx", True), ("unit_tests", True), ("file_index", False)):
+                with self.subTest(target=target, selector=selector):
+                    actions = self.root / f"lifetime-actions-{target}-{selector}"
+                    paths = PipelinePaths.create(self.root / f"lifetime-{target}-{selector}", selector=selector)
+                    paths.profile_use_bitcode.write_bytes(b"BC\xc0\xde" + b"bitcode")
+                    toolchain = dataclasses.replace(
+                        self.profile_use_toolchain(actions),
+                        target=target,
+                        platform=plat,
+                    )
+                    rewrite_sparse_constants(toolchain, paths)
+                    lines = actions.read_text().splitlines()
+                    lifetime_lines = [line for line in lines if line.startswith("insert-lifetime ")]
+                    self.assertEqual(1 if expected else 0, len(lifetime_lines), lines)
+                    self.assertEqual(expected, (paths.logs / "insert-lifetime.json").is_file())
+                    if expected:
+                        self.assertIn("--min-bytes 32", lifetime_lines[0])
+                        self.assertFalse(
+                            paths.profile_use_bitcode.with_name(
+                                paths.profile_use_bitcode.name + ".lifetime"
                             ).exists()
                         )
 
@@ -3346,6 +3398,7 @@ if "--output" in sys.argv:
     pathlib.Path(sys.argv[sys.argv.index("--output") + 1]).write_text(json.dumps(payload), encoding="utf-8")
 print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
         )
+        self.patch_insert_lifetime_pass(actions)
         toolchain = self.make_toolchain(
             opt=opt,
             llvm_nm=llvm_nm,
