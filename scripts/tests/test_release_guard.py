@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import hashlib
 import io
@@ -177,9 +178,9 @@ def make_binary(
     return bytes(raw)
 
 
-_REAL_TRAINING_SCENARIOS = tuple(
-    s.name for s in rg.pgso_corpus.load_corpus(rg.DEFAULT_CORPUS, repo_root=REPO_ROOT).scenarios
-)
+_REAL_CORPUS = rg.pgso_corpus.load_corpus(rg.DEFAULT_CORPUS, repo_root=REPO_ROOT)
+_REAL_TRAINING_SCENARIOS = tuple(s.name for s in _REAL_CORPUS.scenarios)
+_REAL_CANDIDATE_SCENARIOS = tuple(s.name for s in _REAL_CORPUS.candidate_scenarios)
 
 
 def make_measurement_dict(name: str, *, phase: str, passed: bool = True) -> dict[str, object]:
@@ -231,7 +232,8 @@ def make_manifest(
         }
         for name in rg.FAST_INTERACTIVE_WORKLOADS
     }
-    scenario_results = [{"name": s, "status": "passed"} for s in _REAL_TRAINING_SCENARIOS]
+    training_results = [{"name": s, "status": "passed"} for s in _REAL_TRAINING_SCENARIOS]
+    candidate_results = [{"name": s, "status": "passed"} for s in _REAL_CANDIDATE_SCENARIOS]
     evidence: dict[str, object] = {
         "identity": {
             "source_sha": commit,
@@ -260,8 +262,8 @@ def make_manifest(
         "profile": {"sha256": "c" * 64, "size_bytes": 128, "merged_raw_profiles": 1},
         "corpus": {
             "manifest_sha256": corpus_sha,
-            "training": {"passed": len(scenario_results), "failed": 0, "skipped": 0, "results": list(scenario_results)},
-            "candidate": {"passed": len(scenario_results), "failed": 0, "skipped": 0, "results": list(scenario_results)},
+            "training": {"passed": len(training_results), "failed": 0, "skipped": 0, "results": list(training_results)},
+            "candidate": {"passed": len(candidate_results), "failed": 0, "skipped": 0, "results": list(candidate_results)},
         },
         "startup": startup,
         "heavy_workloads": heavy,
@@ -1090,6 +1092,10 @@ class FastReleaseGuardTests(unittest.TestCase):
         m["fast_release"] = True
         ev = m["evidence"]
         assert isinstance(ev, dict)
+        corpus_ev = ev["corpus"]
+        assert isinstance(corpus_ev, dict)
+        fast_results = [{"name": s, "status": "passed"} for s in _REAL_TRAINING_SCENARIOS]
+        corpus_ev["candidate"] = {"passed": len(fast_results), "failed": 0, "skipped": 0, "results": list(fast_results)}
         profile = ev["profile"]
         assert isinstance(profile, dict)
         profile["supplements"] = self._make_supplements()
@@ -1926,12 +1932,19 @@ class FastReleaseGuardTests(unittest.TestCase):
 
     def test_check_release_supports_fast_mode_with_macos_signing_proofs(self) -> None:
         archives, manifests, proofs, intel_sha = stage_good_release(self.root, corpus_path=self.corpus)
+        fast_results = [{"name": s, "status": "passed"} for s in _REAL_TRAINING_SCENARIOS]
         for target in rg.PGSO_TARGETS:
             mpath = manifests / target / "manifest.json"
             full = json.loads(mpath.read_text(encoding="utf-8"))
             full["command"] = "fast-train"
             full["eligible"] = False
             full["fast_release"] = True
+            full["evidence"]["corpus"]["candidate"] = {
+                "passed": len(fast_results),
+                "failed": 0,
+                "skipped": 0,
+                "results": list(fast_results),
+            }
             full["evidence"]["profile"]["supplements"] = self._make_supplements()
             full["evidence"]["interactive_workloads"] = self._make_interactive_results(passed=True)
             full["evidence"]["differential"] = self._make_differential_evidence()
@@ -1960,6 +1973,167 @@ class FastReleaseGuardTests(unittest.TestCase):
                 corpus_path=self.corpus,
                 mode="full",
             )
+
+    def test_scenario_list_enforcement_distinguishes_full_and_fast_modes(self) -> None:
+        self.assertGreater(len(_REAL_CANDIDATE_SCENARIOS), len(_REAL_TRAINING_SCENARIOS))
+        binary = make_binary("aarch64-linux", 4096)
+        bpath = self.root / "fx-scenarios"
+        bpath.write_bytes(binary)
+        mpath = self.root / "manifest-scenarios.json"
+
+        def make_results(names: Sequence[str], *, diff: bool = False) -> dict[str, object]:
+            if diff:
+                return {
+                    "status": "passed",
+                    "passed": len(names),
+                    "failed": 0,
+                    "mismatches": 0,
+                    "results": [{"name": name, "status": "passed", "mismatches": []} for name in names],
+                }
+            return {
+                "passed": len(names),
+                "failed": 0,
+                "skipped": 0,
+                "results": [{"name": name, "status": "passed"} for name in names],
+            }
+
+        def run_check(manifest: dict[str, object], mode: str) -> dict[str, object]:
+            mpath.write_text(json.dumps(manifest), encoding="utf-8")
+            return rg.check_candidate(
+                manifest_path=mpath,
+                binary_path=bpath,
+                target="aarch64-linux",
+                commit_sha=COMMIT,
+                version=VERSION,
+                corpus_path=self.corpus,
+                mode=mode,
+            )
+
+        # Full mode passes with training=18, candidate=33, differential=33.
+        full_ok = make_manifest(
+            target="aarch64-linux",
+            binary=binary,
+            corpus_sha=self.corpus_sha,
+            eligible=True,
+            extra_evidence={"differential": make_results(_REAL_CANDIDATE_SCENARIOS, diff=True)},
+        )
+        self.assertEqual("passed", run_check(full_ok, "full")["status"])
+
+        # Fast mode passes with training=18, candidate=18, differential=18.
+        fast_ok = self._make_fast_manifest(target="aarch64-linux", binary=binary)
+        self.assertEqual("passed", run_check(fast_ok, "fast")["status"])
+
+        full_bad_cases: list[tuple[str, str, Sequence[str], str]] = [
+            ("full_candidate_missing_one", "candidate", _REAL_CANDIDATE_SCENARIOS[:-1], r"corpus\.candidate.*missing="),
+            ("full_candidate_extra_one", "candidate", (*_REAL_CANDIDATE_SCENARIOS, "extra-scenario"), r"corpus\.candidate.*extra="),
+            ("full_candidate_duplicate_same_len", "candidate", (*_REAL_CANDIDATE_SCENARIOS[:-1], _REAL_CANDIDATE_SCENARIOS[0]), r"corpus\.candidate.*duplicates="),
+            ("full_candidate_duplicate_extra_len", "candidate", (*_REAL_CANDIDATE_SCENARIOS, _REAL_CANDIDATE_SCENARIOS[0]), r"corpus\.candidate.*duplicates="),
+            ("full_candidate_fast_list_rejected", "candidate", _REAL_TRAINING_SCENARIOS, r"corpus\.candidate.*missing="),
+            ("full_diff_missing_one", "differential", _REAL_CANDIDATE_SCENARIOS[:-1], r"evidence\.differential.*missing="),
+            ("full_diff_extra_one", "differential", (*_REAL_CANDIDATE_SCENARIOS, "extra-scenario"), r"evidence\.differential.*extra="),
+            ("full_diff_duplicate", "differential", (*_REAL_CANDIDATE_SCENARIOS[:-1], _REAL_CANDIDATE_SCENARIOS[0]), r"evidence\.differential.*duplicates="),
+            ("full_diff_fast_list_rejected", "differential", _REAL_TRAINING_SCENARIOS, r"evidence\.differential.*missing="),
+        ]
+        for name, field, names, pattern in full_bad_cases:
+            with self.subTest(case=name):
+                bad = copy.deepcopy(full_ok)
+                if field == "candidate":
+                    bad["evidence"]["corpus"]["candidate"] = make_results(names)  # type: ignore[index]
+                else:
+                    bad["evidence"]["differential"] = make_results(names, diff=True)  # type: ignore[index]
+                with self.assertRaisesRegex(rg.ReleaseGuardError, pattern):
+                    run_check(bad, "full")
+
+        fast_bad_cases: list[tuple[str, str, Sequence[str], str]] = [
+            ("fast_candidate_missing_one", "candidate", _REAL_TRAINING_SCENARIOS[:-1], r"corpus\.candidate.*missing="),
+            ("fast_candidate_extra_one", "candidate", (*_REAL_TRAINING_SCENARIOS, "extra-scenario"), r"corpus\.candidate.*extra="),
+            ("fast_candidate_duplicate", "candidate", (*_REAL_TRAINING_SCENARIOS[:-1], _REAL_TRAINING_SCENARIOS[0]), r"corpus\.candidate.*duplicates="),
+            ("fast_candidate_full_list_rejected", "candidate", _REAL_CANDIDATE_SCENARIOS, r"corpus\.candidate.*extra="),
+            ("fast_diff_missing_one", "differential", _REAL_TRAINING_SCENARIOS[:-1], r"evidence\.differential.*missing="),
+            ("fast_diff_extra_one", "differential", (*_REAL_TRAINING_SCENARIOS, "extra-scenario"), r"evidence\.differential.*extra="),
+            ("fast_diff_duplicate", "differential", (*_REAL_TRAINING_SCENARIOS[:-1], _REAL_TRAINING_SCENARIOS[0]), r"evidence\.differential.*duplicates="),
+            ("fast_diff_full_list_rejected", "differential", _REAL_CANDIDATE_SCENARIOS, r"evidence\.differential.*extra="),
+        ]
+        for name, field, names, pattern in fast_bad_cases:
+            with self.subTest(case=name):
+                bad = copy.deepcopy(fast_ok)
+                if field == "candidate":
+                    bad["evidence"]["corpus"]["candidate"] = make_results(names)  # type: ignore[index]
+                else:
+                    bad["evidence"]["differential"] = make_results(names, diff=True)  # type: ignore[index]
+                with self.assertRaisesRegex(rg.ReleaseGuardError, pattern):
+                    run_check(bad, "fast")
+
+        # Also verify check_release fails closed on fast-list, missing, extra, and duplicate in full mode.
+        rel_bad_cases: list[tuple[str, Sequence[str], str]] = [
+            ("fast_list", _REAL_TRAINING_SCENARIOS, r"aarch64-macos: corpus\.candidate.*missing="),
+            ("missing_one", _REAL_CANDIDATE_SCENARIOS[:-1], r"aarch64-macos: corpus\.candidate.*missing="),
+            ("extra_one", (*_REAL_CANDIDATE_SCENARIOS, "extra-scenario"), r"aarch64-macos: corpus\.candidate.*extra="),
+            ("duplicate", (*_REAL_CANDIDATE_SCENARIOS[:-1], _REAL_CANDIDATE_SCENARIOS[0]), r"aarch64-macos: corpus\.candidate.*duplicates="),
+        ]
+        for case_name, names, pattern in rel_bad_cases:
+            with self.subTest(check_release_case=case_name):
+                rel_root = self.root / f"rel-full-{case_name}"
+                rel_root.mkdir()
+                archives, manifests, proofs, intel_sha = stage_good_release(rel_root, corpus_path=self.corpus)
+                mac_mpath = manifests / "aarch64-macos" / "manifest.json"
+                mac_m = json.loads(mac_mpath.read_text(encoding="utf-8"))
+                mac_m["evidence"]["corpus"]["candidate"] = make_results(names)
+                mac_mpath.write_text(json.dumps(mac_m), encoding="utf-8")
+                with self.assertRaisesRegex(rg.ReleaseGuardError, pattern):
+                    rg.check_release(
+                        archives_dir=archives,
+                        manifests_dir=manifests,
+                        proofs_dir=proofs,
+                        intel_sha256=intel_sha,
+                        commit_sha=COMMIT,
+                        version=f"v{VERSION}",
+                        corpus_path=self.corpus,
+                        mode="full",
+                    )
+
+        # Strict differential item validation: reject bad `mismatches` types/values, missing key, and non-empty `error`.
+        _MISSING = object()
+        bad_mm_cases: list[tuple[str, object]] = [
+            ("str_3", "3"),
+            ("float_1_5", 1.5),
+            ("dict", {"a": 1}),
+            ("bool_false", False),
+            ("bool_true", True),
+            ("none", None),
+            ("missing_key", _MISSING),
+            ("nonempty_list", ["diff"]),
+            ("nonzero_int", 2),
+        ]
+        for mode_name, base_manifest in (("full", full_ok), ("fast", fast_ok)):
+            # Both int 0 and [] are accepted as valid zero-mismatch values.
+            for ok_mm in (0, []):
+                ok_copy = copy.deepcopy(base_manifest)
+                ok_copy["evidence"]["differential"]["results"][0]["mismatches"] = ok_mm  # type: ignore[index]
+                ok_copy["evidence"]["differential"]["results"][0]["error"] = None  # type: ignore[index]
+                self.assertEqual("passed", run_check(ok_copy, mode_name)["status"])
+            for case_name, bad_val in bad_mm_cases:
+                with self.subTest(mode=mode_name, mismatches=case_name):
+                    bad = copy.deepcopy(base_manifest)
+                    item = bad["evidence"]["differential"]["results"][0]  # type: ignore[index]
+                    if bad_val is _MISSING:
+                        item.pop("mismatches", None)
+                    else:
+                        item["mismatches"] = bad_val
+                    with self.assertRaisesRegex(rg.ReleaseGuardError, r"evidence\.differential has non-passing scenarios"):
+                        run_check(bad, mode_name)
+            with self.subTest(mode=mode_name, case="passed_with_nonempty_error"):
+                bad = copy.deepcopy(base_manifest)
+                bad["evidence"]["differential"]["results"][0]["error"] = "boom"  # type: ignore[index]
+                with self.assertRaisesRegex(rg.ReleaseGuardError, r"evidence\.differential has non-passing scenarios"):
+                    run_check(bad, mode_name)
+
+        # Corpus-load fail-closed path when neither corpus_path nor DEFAULT_CORPUS can load scenario names.
+        with mock.patch.object(rg, "_expected_corpus_scenario_names", return_value=None):
+            with self.assertRaisesRegex(rg.ReleaseGuardError, r"could not load expected PGSO corpus scenario names"):
+                run_check(full_ok, "full")
+            with self.assertRaisesRegex(rg.ReleaseGuardError, r"could not load expected PGSO corpus scenario names"):
+                run_check(fast_ok, "fast")
 
     def test_fast_verify_stages_evidence_strips_secret_and_fails_on_bad_rerun(self) -> None:
         import os as _os
