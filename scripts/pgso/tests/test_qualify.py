@@ -1443,6 +1443,42 @@ class PgsoQualificationTests(unittest.TestCase):
         self.assertNotIn("production_flags", apply.call_args.kwargs)
         self.assertNotIn("production_flags", link.call_args.kwargs)
 
+    def test_build_benchmark_pair_uses_shared_global_cache_when_provided(self) -> None:
+        plan = BENCHMARK_PLANS[0]
+        output = self.root / "bench-shared-pair"
+        shared_global = self.root / "production-global"
+        external = output / "external-control" / plan.profile_module
+        candidate = output / "candidate" / plan.profile_module
+        raw_profile = output / "profiles" / "raw" / "training-1.profraw"
+        seen_global_caches: list[pathlib.Path] = []
+
+        def fake_emit(_toolchain, _spec, paths, **_kwargs):
+            seen_global_caches.append(paths.global_cache)
+            paths.bitcode.write_bytes(b"BC\xc0\xde")
+            return "a" * 64
+
+        with (
+            mock.patch("scripts.pgso.qualify.emit_bitcode", side_effect=fake_emit),
+            mock.patch("scripts.pgso.qualify.build_external_o2_control", return_value=external),
+            mock.patch.object(macos, "read_control_identity", return_value={"minimum_macos": "15.0"}),
+            mock.patch("scripts.pgso.qualify.build_instrumented", return_value=(raw_profile,)),
+            mock.patch("scripts.pgso.qualify.merge_profile_batch", return_value=1),
+            mock.patch("scripts.pgso.qualify.apply_profile"),
+            mock.patch("scripts.pgso.qualify.link_candidate", return_value=candidate),
+        ):
+            build_benchmark_pair(
+                types.SimpleNamespace(platform=macos, target=macos.TARGET),
+                self.root,
+                output,
+                plan,
+                global_cache=shared_global,
+            )
+
+        self.assertEqual(
+            [shared_global.resolve(), shared_global.resolve()],
+            seen_global_caches,
+        )
+
     @mock.patch.dict(os.environ, {"PGSO_BUILD_WORKERS": "1"})
     def test_builds_all_profile_linked_benchmarks_before_candidate_link(self) -> None:
         paths = PipelinePaths.create(self.root / "run")
@@ -1450,7 +1486,8 @@ class PgsoQualificationTests(unittest.TestCase):
         built_selectors: list[str] = []
         supplement_events: list[str] = []
 
-        def fake_build(_toolchain, _repo_root, output_dir, plan):
+        def fake_build(_toolchain, _repo_root, output_dir, plan, *, global_cache=None):
+            self.assertEqual(paths.global_cache, global_cache)
             built_selectors.append(plan.selector)
             control = output_dir / "external-control" / plan.profile_module
             candidate = output_dir / "candidate" / plan.profile_module
@@ -1781,7 +1818,8 @@ class PgsoQualificationTests(unittest.TestCase):
         ready[selectors[-1]].set()
         events = []
 
-        def build(_toolchain, _repo_root, output_dir, plan):
+        def build(_toolchain, _repo_root, output_dir, plan, *, global_cache=None):
+            self.assertEqual(paths.global_cache, global_cache)
             barrier.wait()
             return types.SimpleNamespace(merged_profile=output_dir / "profile", profile_use_ir=output_dir / "ir")
 
@@ -1862,7 +1900,8 @@ class PgsoQualificationTests(unittest.TestCase):
         started = threading.Barrier(2, timeout=5)
         cancelled = threading.Event()
 
-        def build(_toolchain, _repo_root, _output_dir, plan):
+        def build(_toolchain, _repo_root, _output_dir, plan, *, global_cache=None):
+            self.assertEqual(paths.global_cache, global_cache)
             self.assertIn(plan.selector, ("file_index", "ui_activity"))
             started.wait()
             if plan.selector == "ui_activity":

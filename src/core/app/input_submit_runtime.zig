@@ -87,6 +87,110 @@ fn buildPendingPromptDraft(
     };
 }
 
+const collapsed_paste_slash_command_notice = "Slash commands can't include a collapsed paste.";
+
+const CollapsedPasteSubmit = enum {
+    allow_commands,
+    refuse_known_command,
+    prompt,
+};
+
+const Span = struct {
+    start: usize,
+    end: usize,
+};
+
+fn validRawImageToken(
+    raw_input: []const u8,
+    token: entity_spans.ImageTokenSpan,
+) bool {
+    if (!token.span.isValid(raw_input.len)) return false;
+    const match = image_attachments.matchImagePlaceholder(
+        raw_input,
+        token.span.raw_start,
+    ) orelse return false;
+    return match.id == token.id and
+        token.span.raw_start + match.length == token.span.raw_end;
+}
+
+fn projectedImageTokenAt(
+    raw_input: []const u8,
+    pasted_blocks: []const paste_blocks.PastedBlock,
+    image_tokens: []const entity_spans.ImageTokenSpan,
+    images: []const types.ImageAttachment,
+    expanded_start: usize,
+) ?Span {
+    for (image_tokens) |token| {
+        if (!validRawImageToken(raw_input, token)) continue;
+        if (image_attachments.findImageIndexById(images, token.id) == null) continue;
+        const start = paste_blocks.projectOffsetThroughExpansion(
+            raw_input,
+            pasted_blocks,
+            token.span.raw_start,
+        ) orelse continue;
+        if (start < expanded_start) continue;
+        if (start > expanded_start) return null;
+        const end = paste_blocks.projectOffsetThroughExpansion(
+            raw_input,
+            pasted_blocks,
+            token.span.raw_end,
+        ) orelse return null;
+        return .{ .start = start, .end = end };
+    }
+    return null;
+}
+
+fn pendingImagesPrefixEnd(
+    raw_input: []const u8,
+    expanded_text: []const u8,
+    pasted_blocks: []const paste_blocks.PastedBlock,
+    image_tokens: []const entity_spans.ImageTokenSpan,
+    images: []const types.ImageAttachment,
+) ?usize {
+    var index: usize = 0;
+    while (index < expanded_text.len and std.ascii.isWhitespace(expanded_text[index])) : (index += 1) {}
+
+    var saw_placeholder = false;
+    while (projectedImageTokenAt(
+        raw_input,
+        pasted_blocks,
+        image_tokens,
+        images,
+        index,
+    )) |projected| {
+        saw_placeholder = true;
+        index = projected.end;
+        while (index < expanded_text.len and std.ascii.isWhitespace(expanded_text[index])) : (index += 1) {}
+    }
+    if (!saw_placeholder) return null;
+    return index;
+}
+
+fn lookupSlashCommand(registry: command_specs.SlashRegistry, text: []const u8) ?*const command_specs.PackedSlashSpec {
+    if (text.len == 0 or text[0] != '/') return null;
+    var command_end: usize = 1;
+    while (command_end < text.len and !std.ascii.isWhitespace(text[command_end])) : (command_end += 1) {}
+    return registry.lookup(text[0..command_end]);
+}
+
+/// Inspects only unexpanded `raw_input` (never expanded paste text or autocomplete)
+/// when a registered collapsed paste is present.
+fn classifyCollapsedPasteSubmit(
+    registry: command_specs.SlashRegistry,
+    raw_input: []const u8,
+    expanded_owned: bool,
+    image_tokens: []const entity_spans.ImageTokenSpan,
+    images: []const types.ImageAttachment,
+) CollapsedPasteSubmit {
+    if (!expanded_owned) return .allow_commands;
+    const left_trimmed = std.mem.trimStart(u8, raw_input, " \t\r\n");
+    if (lookupSlashCommand(registry, left_trimmed) != null) return .refuse_known_command;
+    if (pendingImagesPrefixEnd(raw_input, raw_input, &.{}, image_tokens, images)) |command_start| {
+        if (lookupSlashCommand(registry, raw_input[command_start..]) != null) return .refuse_known_command;
+    }
+    return .prompt;
+}
+
 pub fn SubmitRuntime(comptime App: type) type {
     return struct {
         const AppAgent = if (@hasField(App, "main_agent")) @FieldType(App, "main_agent") else struct {};
@@ -319,7 +423,7 @@ pub fn SubmitRuntime(comptime App: type) type {
         /// The picker the launch opened closed without opening a session
         /// (D112): the prompt waits in the composer, unsent. A composer that
         /// holds the person's own text keeps it, and a notice says the
-        /// prompt was not sent (R3.8).
+        /// prompt was not sent (RULES D9).
         fn placeLaunchPromptInComposer(app: *App, prompt: []const u8) !void {
             if (app.input_runtime.edit_state.input.items.len != 0) return noteComposerHeldText(app, prompt);
             debug_trace.logf("input", "event=launch_prompt_to_composer prompt_bytes={d}", .{prompt.len});
@@ -330,7 +434,7 @@ pub fn SubmitRuntime(comptime App: type) type {
 
         /// The composer holds the person's own text, such as keys typed
         /// before fx started, so the launch prompt is neither sent nor put
-        /// over it, and a notice says so (R3.8).
+        /// over it, and a notice says so (RULES D9).
         fn noteComposerHeldText(app: *App, prompt: []const u8) !void {
             debug_trace.logf("input", "event=launch_prompt_dropped reason=composer_not_empty prompt_bytes={d}", .{prompt.len});
             return app.writeDomainNotice(.{
@@ -343,7 +447,7 @@ pub fn SubmitRuntime(comptime App: type) type {
         /// The first instance closes while its launch prompt still waits,
         /// because a menu held its composer or another instance was shown:
         /// the prompt is freed, and the instance that takes over says it was
-        /// not sent (R3.8).
+        /// not sent (RULES D9).
         pub fn dropLaunchPromptOnFirstClose(app: *App) void {
             if (comptime !agents.hasAgentField(App, "submission")) return;
             if (app.main_agent.submission.launch_prompt == null) return;
@@ -395,7 +499,7 @@ pub fn SubmitRuntime(comptime App: type) type {
         /// Clears the passed credential check of `agent`'s waiting prompt when its agent leaves the screen and the
         /// check holds only on screen, as a configured connection's does, so the prompt checks its credential
         /// again when it shows. It holds by the switch, not by a later hidden tick, which a pending scrollback
-        /// handoff can hold back (R4.8).
+        /// handoff can hold back (RULES S3).
         pub fn noteLeftScreen(app: *App, agent: *AppAgent) void {
             clearStaleCredentialCheck(app, agent, .off_screen);
         }
@@ -438,7 +542,7 @@ pub fn SubmitRuntime(comptime App: type) type {
                 pending = &agent.submission.pending.?;
             }
             // A prompt that parked for a setting change's hook check continues once the check has finished. The gate
-            // clears its pending change only in `take`, and the finish applies the result before this runs (R2.1).
+            // clears its pending change only in `take`, and the finish applies the result before this runs (RULES H3).
             if (pending.phase == .awaiting_hook_check) {
                 if (holdsForHookCheck(app)) return;
                 pending.phase = .adopted;
@@ -528,7 +632,7 @@ pub fn SubmitRuntime(comptime App: type) type {
                 }
             }
 
-            // A setting change waits for its hooks (R2.1). The prompt waits with it, and nothing starts. The turn-start hold
+            // A setting change waits for its hooks (RULES H3). The prompt waits with it, and nothing starts. The turn-start hold
             // stays with the prompt, so no turn begins before the check is applied.
             if (holdsForHookCheck(app)) {
                 pending.phase = .awaiting_hook_check;
@@ -589,7 +693,7 @@ pub fn SubmitRuntime(comptime App: type) type {
 
         /// Clears the waiting prompt's passed credential check when it no longer holds in `view`, so the check
         /// runs again on screen before the prompt is queued. The worker gets the app's credential when the prompt
-        /// is queued (R4.8).
+        /// is queued (RULES S3).
         fn clearStaleCredentialCheck(app: *App, agent: *AppAgent, view: PromptView) void {
             if (comptime !agents.hasAgentField(App, "submission")) return;
             const pending = if (agent.submission.pending) |*value| value else return;
@@ -605,7 +709,7 @@ pub fn SubmitRuntime(comptime App: type) type {
         }
 
         /// Whether the waiting prompt's passed credential check still holds for the credential the worker will
-        /// get with it (R4.8). An App with no credentials of its own always holds it.
+        /// get with it (RULES S3). An App with no credentials of its own always holds it.
         fn credentialCheckHolds(app: *App, agent: *AppAgent, view: PromptView) bool {
             if (comptime !@hasDecl(App, "waitingPromptCredentialHolds")) return true;
             return App.waitingPromptCredentialHolds(app, agent, view);
@@ -635,7 +739,7 @@ pub fn SubmitRuntime(comptime App: type) type {
         }
 
         /// Frees held prompts the worker never got and withdraws their records. Their image snapshot files go
-        /// too, unless Up history names them. Traces each prompt's kind and size, never its text (R3.8); the
+        /// too, unless Up history names them. Traces each prompt's kind and size, never its text (RULES D9); the
         /// caller tells the person.
         fn discardHeldDrafts(app: *App, agent: *AppAgent, drafts: []PendingPromptDraft, reason: []const u8) void {
             for (drafts) |*draft| {
@@ -763,7 +867,7 @@ pub fn SubmitRuntime(comptime App: type) type {
 
         /// Frees the pending prompt and the prompts held behind it, as at shutdown, and withdraws the records of
         /// the ones the worker never had, so no resume gives them back. Returns how many it dropped that the
-        /// worker never had, so the caller says they were not sent (R3.8); a queued prompt is the worker's.
+        /// worker never had, so the caller says they were not sent (RULES D9); a queued prompt is the worker's.
         pub fn discardSubmissions(app: *App, agent: *AppAgent, reason: []const u8) usize {
             var dropped: usize = 0;
             if (comptime agents.hasAgentField(App, "submission")) {
@@ -780,7 +884,7 @@ pub fn SubmitRuntime(comptime App: type) type {
 
         /// Returns how many prompts it dropped that the worker never had: the
         /// pending prompt and the ones held behind it. Their records are
-        /// withdrawn, so the caller says they were not sent (R3.8).
+        /// withdrawn, so the caller says they were not sent (RULES D9).
         pub fn clearPendingSubmissionForSessionTransition(app: *App, agent: *AppAgent) usize {
             if (comptime agents.hasAgentField(App, "submission")) {
                 clear_context_compaction(app, agent, "session_transition");
@@ -893,7 +997,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             return true;
         }
 
-        /// The draft's prompt left the composer, so the session log keeps it from now on (R3.4), through the
+        /// The draft's prompt left the composer, so the session log keeps it from now on (RULES H1), through the
         /// worker's own writer, until the worker takes it with this id or it leaves before that
         /// (`tests/tla/submit_gate/SubmitRecord.tla` KeptAcrossCrash, OneRecord).
         fn recordDraftAccepted(agent: *AppAgent, draft: *PendingPromptDraft) void {
@@ -1099,13 +1203,37 @@ pub fn SubmitRuntime(comptime App: type) type {
                 return;
             }
 
-            const expanded = try paste_blocks.expand(app.alloc, app.input_runtime.edit_state.input.items, app.input_runtime.entities.pasted_blocks.items);
+            const raw_input = app.input_runtime.edit_state.input.items;
+            const expanded = try paste_blocks.expand(app.alloc, raw_input, app.input_runtime.entities.pasted_blocks.items);
             defer if (expanded.owned) app.alloc.free(expanded.text);
 
+            const collapsed_decision = classifyCollapsedPasteSubmit(
+                app.slashRegistry(),
+                raw_input,
+                expanded.owned,
+                app.input_runtime.entities.image_tokens.items,
+                agents.screenAgentOf(app).pending_images.items,
+            );
+            if (collapsed_decision == .refuse_known_command) {
+                debug_trace.logf(
+                    "input",
+                    "submit refused reason=slash_command_collapsed_paste input_bytes={d} expanded_bytes={d} paste_blocks={d}",
+                    .{ raw_input.len, expanded.text.len, app.input_runtime.entities.pasted_blocks.items.len },
+                );
+                app.shell.render_requests.request(.footer);
+                try status_note.showOn(app, .{
+                    .topic = "input",
+                    .tone = .@"error",
+                    .body = collapsed_paste_slash_command_notice,
+                });
+                return;
+            }
+            const allow_slash_commands = collapsed_decision == .allow_commands;
+
             if (comptime agents.hasAgentField(App, "submission")) {
-                if (agents.screenAgentOf(app).submission.compaction_pending and composerOnEnter(app, agents.screenAgentOf(app), expanded.text) != .local_command) return;
+                if (agents.screenAgentOf(app).submission.compaction_pending and composerOnEnter(app, agents.screenAgentOf(app), expanded.text, allow_slash_commands) != .local_command) return;
                 if (agents.screenAgentOf(app).submission.pending) |pending| {
-                    const composer = composerOnEnter(app, agents.screenAgentOf(app), expanded.text);
+                    const composer = composerOnEnter(app, agents.screenAgentOf(app), expanded.text, allow_slash_commands);
                     // The Enter sends nothing, so its blanks and an image
                     // staged without a placeholder leave, as they do below
                     // when no prompt waits.
@@ -1132,16 +1260,18 @@ pub fn SubmitRuntime(comptime App: type) type {
                 }
             }
 
-            if (enteredCommand(app, agents.screenAgentOf(app), expanded.text)) |entered| {
-                if (try refuseSessionCommandOnSubagentScreen(app, agents.screenAgentOf(app), entered.command, entered.image_prefix)) return;
-                if (requiresPromptCredential(entered.command, entered.submission) and !try preflightQueuedPrompt(app, agents.screenAgentOf(app))) return;
-                try submitSlashCommand(app, agents.screenAgentOf(app), entered.text, entered.image_prefix, max_prompt_history);
-                return;
-            }
-            const left_trimmed = std.mem.trimStart(u8, expanded.text, " \t\r\n");
-            if (shouldRouteUnknownSlashCommand(app, resolvedSlashSubmission(app, agents.screenAgentOf(app), left_trimmed))) {
-                try submitSlashCommand(app, agents.screenAgentOf(app), left_trimmed, null, max_prompt_history);
-                return;
+            if (allow_slash_commands) {
+                if (enteredCommand(app, agents.screenAgentOf(app), expanded.text)) |entered| {
+                    if (try refuseSessionCommandOnSubagentScreen(app, agents.screenAgentOf(app), entered.command, entered.image_prefix)) return;
+                    if (requiresPromptCredential(entered.command, entered.submission) and !try preflightQueuedPrompt(app, agents.screenAgentOf(app))) return;
+                    try submitSlashCommand(app, agents.screenAgentOf(app), entered.text, entered.image_prefix, max_prompt_history);
+                    return;
+                }
+                const left_trimmed = std.mem.trimStart(u8, expanded.text, " \t\r\n");
+                if (shouldRouteUnknownSlashCommand(app, resolvedSlashSubmission(app, agents.screenAgentOf(app), left_trimmed))) {
+                    try submitSlashCommand(app, agents.screenAgentOf(app), left_trimmed, null, max_prompt_history);
+                    return;
+                }
             }
 
             // Nothing to send: no turn is readied for it. Each image the
@@ -1386,7 +1516,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             return true;
         }
 
-        /// Whether a setting change waits for its ConfigChange check, so a submitted prompt waits too (R2.1). An App
+        /// Whether a setting change waits for its ConfigChange check, so a submitted prompt waits too (RULES H3). An App
         /// without a hook gate never waits.
         fn holdsForHookCheck(app: *App) bool {
             if (comptime !@hasField(App, "hook_gate")) return false;
@@ -1437,9 +1567,11 @@ pub fn SubmitRuntime(comptime App: type) type {
         /// slash command that needs no prompt credential runs even while a prompt waits to start. Images alone
         /// are a prompt, since each shows as its placeholder, so an Enter on them never retries a sign-in; a
         /// composer that sends nothing is empty (`composerSendsNothing`).
-        fn composerOnEnter(app: *App, agent: *AppAgent, expanded_text: []const u8) submission_state.Composer {
-            if (enteredCommand(app, agent, expanded_text)) |entered| {
-                return if (requiresPromptCredential(entered.command, entered.submission)) .credential_command else .local_command;
+        fn composerOnEnter(app: *App, agent: *AppAgent, expanded_text: []const u8, allow_slash_commands: bool) submission_state.Composer {
+            if (allow_slash_commands) {
+                if (enteredCommand(app, agent, expanded_text)) |entered| {
+                    return if (requiresPromptCredential(entered.command, entered.submission)) .credential_command else .local_command;
+                }
             }
             if (composerSendsNothing(app)) return .empty;
             return .prompt;
@@ -1476,10 +1608,7 @@ pub fn SubmitRuntime(comptime App: type) type {
         }
 
         fn knownSlashCommand(app: *const App, text: []const u8) ?*const command_specs.PackedSlashSpec {
-            if (text.len == 0 or text[0] != '/') return null;
-            var command_end: usize = 1;
-            while (command_end < text.len and !std.ascii.isWhitespace(text[command_end])) : (command_end += 1) {}
-            return app.slashRegistry().lookup(text[0..command_end]);
+            return lookupSlashCommand(app.slashRegistry(), text);
         }
 
         const ExternalPromptResult = enum {
@@ -1570,59 +1699,6 @@ pub fn SubmitRuntime(comptime App: type) type {
             return std.mem.trim(u8, submission[command_end..], " \t\r\n").len > 0;
         }
 
-        fn pendingImagesPrefixEnd(
-            raw_input: []const u8,
-            expanded_text: []const u8,
-            pasted_blocks: []const paste_blocks.PastedBlock,
-            image_tokens: []const entity_spans.ImageTokenSpan,
-            images: []const types.ImageAttachment,
-        ) ?usize {
-            var index: usize = 0;
-            while (index < expanded_text.len and std.ascii.isWhitespace(expanded_text[index])) : (index += 1) {}
-
-            var saw_placeholder = false;
-            while (projectedImageTokenAt(
-                raw_input,
-                pasted_blocks,
-                image_tokens,
-                images,
-                index,
-            )) |projected| {
-                saw_placeholder = true;
-                index = projected.end;
-                while (index < expanded_text.len and std.ascii.isWhitespace(expanded_text[index])) : (index += 1) {}
-            }
-            if (!saw_placeholder) return null;
-            return index;
-        }
-
-        fn projectedImageTokenAt(
-            raw_input: []const u8,
-            pasted_blocks: []const paste_blocks.PastedBlock,
-            image_tokens: []const entity_spans.ImageTokenSpan,
-            images: []const types.ImageAttachment,
-            expanded_start: usize,
-        ) ?Span {
-            for (image_tokens) |token| {
-                if (!validRawImageToken(raw_input, token)) continue;
-                if (image_attachments.findImageIndexById(images, token.id) == null) continue;
-                const start = paste_blocks.projectOffsetThroughExpansion(
-                    raw_input,
-                    pasted_blocks,
-                    token.span.raw_start,
-                ) orelse continue;
-                if (start < expanded_start) continue;
-                if (start > expanded_start) return null;
-                const end = paste_blocks.projectOffsetThroughExpansion(
-                    raw_input,
-                    pasted_blocks,
-                    token.span.raw_end,
-                ) orelse return null;
-                return .{ .start = start, .end = end };
-            }
-            return null;
-        }
-
         fn submitSlashCommand(
             app: *App,
             agent: *AppAgent,
@@ -1650,7 +1726,7 @@ pub fn SubmitRuntime(comptime App: type) type {
         }
 
         /// Clears the composer's text with its pasted blocks and its images,
-        /// which are one draft (R3.9), then puts back `image_prefix`, the
+        /// which are one draft (RULES D7), then puts back `image_prefix`, the
         /// image placeholders typed before a command, with their image
         /// tokens, so those images stay for the next prompt. Every other
         /// image leaves with its placeholder, as an edit that deletes a
@@ -1851,7 +1927,7 @@ pub fn SubmitRuntime(comptime App: type) type {
         }
 
         /// Holds a new prompt behind `waiting`, which the worker does not have yet, with its own copy of the
-        /// staged images and skill spans (R3.8).
+        /// staged images and skill spans (RULES D9).
         fn holdBehindPending(
             app: *App,
             agent: *AppAgent,
@@ -2367,19 +2443,6 @@ pub fn SubmitRuntime(comptime App: type) type {
             }
         }
 
-        fn validRawImageToken(
-            raw_input: []const u8,
-            token: entity_spans.ImageTokenSpan,
-        ) bool {
-            if (!token.span.isValid(raw_input.len)) return false;
-            const match = image_attachments.matchImagePlaceholder(
-                raw_input,
-                token.span.raw_start,
-            ) orelse return false;
-            return match.id == token.id and
-                token.span.raw_start + match.length == token.span.raw_end;
-        }
-
         fn mapSubmittedImages(
             alloc: std.mem.Allocator,
             text: []const u8,
@@ -2570,11 +2633,6 @@ pub fn SubmitRuntime(comptime App: type) type {
             }
             return std.math.add(usize, output_cursor, source_offset - source_cursor) catch null;
         }
-
-        const Span = struct {
-            start: usize,
-            end: usize,
-        };
 
         fn projectSkillTokensForSubmit(
             alloc: std.mem.Allocator,
@@ -4410,7 +4468,7 @@ fn promptWaitingForSkillRefresh(turn_id: u64) !PendingLifecycleFake {
 
 test "a configured prompt waiting on screen checks its credential again when a change on that screen replaced it" {
     // A source choice, `/auth` Automatic, or an adoption replaced the credential while the prompt waited on its own
-    // screen: it must not be queued with that credential, nor fail for want of its own (R4.8).
+    // screen: it must not be queued with that credential, nor fail for want of its own (RULES S3).
     const Runtime = SubmitRuntime(PendingLifecycleFake);
     var app = try promptWaitingForSkillRefresh(702);
     defer app.deinit();
@@ -4424,7 +4482,7 @@ test "a configured prompt waiting on screen checks its credential again when a c
 
 test "a waiting prompt whose credential another agent's check replaced checks it again before it is queued" {
     // The person showed another agent, whose check chose a credential for another provider, and came back: the
-    // prompt must not go out with that credential (R4.8).
+    // prompt must not go out with that credential (RULES S3).
     const Runtime = SubmitRuntime(PendingLifecycleFake);
     var app = try promptWaitingForSkillRefresh(701);
     defer app.deinit();
@@ -4495,7 +4553,7 @@ test "off screen, a waiting prompt checks no credential and is adopted only on i
 
 test "a prompt hidden while it waits for a hook check checks its credential again when shown" {
     // Another agent's check chose a credential for another provider, or for another configured connection,
-    // while this prompt waited hidden; it must not go out with that credential (R4.8).
+    // while this prompt waited hidden; it must not go out with that credential (RULES S3).
     const Runtime = SubmitRuntime(PendingLifecycleFake);
     for ([_]bool{ false, true }) |configured| {
         var app = try pendingLifecycleFake(std.testing.allocator, 790);
@@ -4865,4 +4923,273 @@ test "submit preserves immutable peer session_id without re-resolving and gates 
     try std.testing.expectEqual(@as(usize, 0), app.agent().submission.held.items[1].peerMentionsSlice().len);
 
     _ = Runtime.discardSubmissions(&app, app.agent(), "cancel");
+}
+
+test "classifyCollapsedPasteSubmit classifies collapsed pastes from unexpanded input only" {
+    const builtin_commands = @import("../../builtins/commands.zig");
+    const registry = builtin_commands.slash_registry;
+    const p1 = "[Pasted text #1, 1 line]";
+    const img1 = "[Image #1]";
+    const image = types.ImageAttachment{
+        .id = 1,
+        .path = @constCast("/tmp/image.png"),
+        .media_type = @constCast("image/png"),
+    };
+    const img_tokens = [_]entity_spans.ImageTokenSpan{
+        .{ .id = 1, .span = .{ .raw_start = 0, .raw_end = img1.len } },
+    };
+    const images = [_]types.ImageAttachment{image};
+
+    const Case = struct {
+        raw: []const u8,
+        owned: bool = true,
+        with_image: bool = false,
+        expected: CollapsedPasteSubmit,
+    };
+    const cases = [_]Case{
+        .{ .raw = "/version", .owned = false, .expected = .allow_commands },
+        .{ .raw = "/permissions " ++ p1, .owned = false, .expected = .allow_commands },
+        .{ .raw = "/permissions " ++ p1, .expected = .refuse_known_command },
+        .{ .raw = "/permissions\t" ++ p1, .expected = .refuse_known_command },
+        .{ .raw = "/permissions\n" ++ p1, .expected = .refuse_known_command },
+        .{ .raw = "/mcp approve " ++ p1, .expected = .refuse_known_command },
+        .{ .raw = "/model " ++ p1, .expected = .refuse_known_command },
+        .{ .raw = "/exit " ++ p1, .expected = .refuse_known_command },
+        .{ .raw = "\n/permissions " ++ p1, .expected = .refuse_known_command },
+        .{ .raw = img1 ++ " /permissions " ++ p1, .with_image = true, .expected = .refuse_known_command },
+        .{ .raw = img1 ++ "\x0b/permissions " ++ p1, .with_image = true, .expected = .refuse_known_command },
+        .{ .raw = img1 ++ " /permissions " ++ p1, .with_image = false, .expected = .prompt },
+        .{ .raw = "/per" ++ p1, .expected = .prompt },
+        .{ .raw = "/version" ++ p1, .expected = .prompt },
+        .{ .raw = "/path/to/file " ++ p1, .expected = .prompt },
+        .{ .raw = p1, .expected = .prompt },
+        .{ .raw = "   " ++ p1, .expected = .prompt },
+        .{ .raw = img1 ++ " " ++ p1, .with_image = true, .expected = .prompt },
+        .{ .raw = "\x0b/permissions " ++ p1, .expected = .prompt },
+        .{ .raw = p1 ++ " " ++ img1 ++ " /permissions", .with_image = false, .expected = .prompt },
+    };
+    for (cases) |case| {
+        const got = classifyCollapsedPasteSubmit(
+            registry,
+            case.raw,
+            case.owned,
+            if (case.with_image) &img_tokens else &.{},
+            if (case.with_image) &images else &.{},
+        );
+        try std.testing.expectEqual(case.expected, got);
+    }
+}
+
+const collapsed_paste_slash_command_buffer_bytes = 512;
+
+fn oracleCollapsedPasteSubmit(
+    registry: command_specs.SlashRegistry,
+    raw_input: []const u8,
+    expanded_owned: bool,
+    image_tokens: []const entity_spans.ImageTokenSpan,
+    images: []const types.ImageAttachment,
+) CollapsedPasteSubmit {
+    if (!expanded_owned) return .allow_commands;
+    const trimmed = std.mem.trimStart(u8, raw_input, " \t\r\n");
+    if (trimmed.len > 0 and trimmed[0] == '/') {
+        var end: usize = 1;
+        while (end < trimmed.len and !std.ascii.isWhitespace(trimmed[end])) : (end += 1) {}
+        if (registry.lookup(trimmed[0..end]) != null) return .refuse_known_command;
+    }
+    var idx: usize = 0;
+    while (idx < raw_input.len and std.ascii.isWhitespace(raw_input[idx])) : (idx += 1) {}
+    var saw_image = false;
+    while (true) {
+        var matched: ?entity_spans.Span = null;
+        for (image_tokens) |token| {
+            if (!token.span.isValid(raw_input.len)) continue;
+            const m = image_attachments.matchImagePlaceholder(raw_input, token.span.raw_start) orelse continue;
+            if (m.id != token.id or token.span.raw_start + m.length != token.span.raw_end) continue;
+            if (image_attachments.findImageIndexById(images, token.id) == null) continue;
+            if (token.span.raw_start < idx) continue;
+            if (token.span.raw_start > idx) break;
+            matched = token.span;
+            break;
+        }
+        const span = matched orelse break;
+        saw_image = true;
+        idx = span.raw_end;
+        while (idx < raw_input.len and std.ascii.isWhitespace(raw_input[idx])) : (idx += 1) {}
+    }
+    if (saw_image and idx < raw_input.len and raw_input[idx] == '/') {
+        var end: usize = idx + 1;
+        while (end < raw_input.len and !std.ascii.isWhitespace(raw_input[end])) : (end += 1) {}
+        if (registry.lookup(raw_input[idx..end]) != null) return .refuse_known_command;
+    }
+    return .prompt;
+}
+
+fn fuzzCollapsedPasteSlashCommand(registry: command_specs.SlashRegistry, smith: *std.testing.Smith) !void {
+    const alloc = std.testing.allocator;
+    var buffer: [collapsed_paste_slash_command_buffer_bytes]u8 = undefined;
+    const input = buffer[0..smith.slice(&buffer)];
+
+    const b0: u8 = if (input.len > 0) input[0] else 0;
+    const b1: u8 = if (input.len > 1) input[1] else 0;
+    const b2: u8 = if (input.len > 2) input[2] else 0;
+    const b3: u8 = if (input.len > 3) input[3] else 0;
+    const b4: u8 = if (input.len > 4) input[4] else 0;
+    const tail = if (input.len > 5) input[5..] else &[_]u8{};
+
+    // Arbitrary raw bytes with no registered blocks must never trigger collapsed-paste mode.
+    try std.testing.expect(!paste_blocks.hasRegisteredBlock(input, &.{}));
+    try std.testing.expectEqual(
+        CollapsedPasteSubmit.allow_commands,
+        classifyCollapsedPasteSubmit(registry, input, false, &.{}, &.{}),
+    );
+
+    const ws_table = [_][]const u8{ "", " ", "   ", "\t", "\r\n", "\n", "\x0b", "\x0c" };
+    const prefix_table = [_][]const u8{
+        "",
+        "/",
+        "/permissions",
+        "/permissions ",
+        "/permissions\t",
+        "/permissions\n",
+        "/mcp approve ",
+        "/model ",
+        "/version",
+        "/version ",
+        "/exit ",
+        "/monitor ",
+        "/img ",
+        "/per",
+        "/path/to/file ",
+        "/unknown ",
+        "hello ",
+    };
+    const payloads = [_][]const u8{
+        "/permissions full-access",
+        "/mcp approve --all",
+        "/quit",
+        "   ",
+        "",
+    };
+    const known_cmds = [_][]const u8{ "/permissions", "/mcp", "/model", "/version", "/exit", "/monitor" };
+
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(alloc);
+    var img_tokens: std.ArrayList(entity_spans.ImageTokenSpan) = .empty;
+    defer img_tokens.deinit(alloc);
+    var images: std.ArrayList(types.ImageAttachment) = .empty;
+    defer images.deinit(alloc);
+    var blocks: std.ArrayList(paste_blocks.PastedBlock) = .empty;
+    defer blocks.deinit(alloc);
+
+    try raw.appendSlice(alloc, ws_table[b0 & 7]);
+    const img_count: usize = (b0 >> 3) % 3;
+    const img_labels = [_][]const u8{ "[Image #1]", "[Image #2]" };
+    for (0..img_count) |i| {
+        const start = raw.items.len;
+        const label = img_labels[i];
+        try raw.appendSlice(alloc, label);
+        const mode = (b1 >> @intCast(i * 2)) & 3;
+        if (mode == 1 or mode == 3) {
+            try img_tokens.append(alloc, .{ .id = i + 1, .span = .{ .raw_start = start, .raw_end = start + label.len } });
+        } else if (mode == 2) {
+            try img_tokens.append(alloc, .{ .id = i + 1, .span = .{ .raw_start = start, .raw_end = start + label.len - 1 } });
+        }
+        if (mode == 1) {
+            try images.append(alloc, .{
+                .id = i + 1,
+                .path = @constCast("/tmp/image.png"),
+                .media_type = @constCast("image/png"),
+            });
+        }
+        try raw.appendSlice(alloc, ws_table[(b2 >> @intCast(i * 3)) & 7]);
+    }
+
+    try raw.appendSlice(alloc, prefix_table[b2 % prefix_table.len]);
+
+    const paste_count: usize = b3 % 3;
+    const paste_labels = [_][]const u8{ "[Pasted text #1, 1 line]", "[Pasted text #2, 2 lines]" };
+    const paste_lines = [_]usize{ 1, 2 };
+    for (0..paste_count) |i| {
+        if (i > 0) try raw.appendSlice(alloc, ws_table[(b3 >> 5) & 7]);
+        const start = raw.items.len;
+        const label = paste_labels[i];
+        try raw.appendSlice(alloc, label);
+        const mode = (b4 >> @intCast(i * 2)) & 3;
+        if (mode == 1) {
+            try blocks.append(alloc, .{
+                .id = i + 1,
+                .text = @constCast(payloads[b4 % payloads.len]),
+                .line_count = paste_lines[i],
+                .span = .{ .raw_start = start, .raw_end = start + label.len },
+            });
+        } else if (mode == 2) {
+            // Stale line count must not match as a registered block.
+            try blocks.append(alloc, .{
+                .id = i + 1,
+                .text = @constCast(payloads[0]),
+                .line_count = paste_lines[i] + 5,
+                .span = .{ .raw_start = start, .raw_end = start + label.len },
+            });
+        }
+    }
+    try raw.appendSlice(alloc, tail);
+
+    const expanded = try paste_blocks.expand(alloc, raw.items, blocks.items);
+    defer if (expanded.owned) alloc.free(expanded.text);
+    const has_block = paste_blocks.hasRegisteredBlock(raw.items, blocks.items);
+    try std.testing.expectEqual(expanded.owned, has_block);
+
+    const decision = classifyCollapsedPasteSubmit(registry, raw.items, expanded.owned, img_tokens.items, images.items);
+    const oracle = oracleCollapsedPasteSubmit(registry, raw.items, expanded.owned, img_tokens.items, images.items);
+    try std.testing.expectEqual(oracle, decision);
+    if (!expanded.owned) {
+        try std.testing.expectEqual(CollapsedPasteSubmit.allow_commands, decision);
+    } else {
+        try std.testing.expect(decision != .allow_commands);
+        // Payload invariance: replacing registered block bodies never changes classification.
+        for (payloads) |payload| {
+            for (blocks.items) |*block| block.text = @constCast(payload);
+            const again = classifyCollapsedPasteSubmit(registry, raw.items, true, img_tokens.items, images.items);
+            try std.testing.expectEqual(decision, again);
+        }
+    }
+
+    // Adjacency: a placeholder glued directly to a known command is not separated by whitespace.
+    const cmd = known_cmds[(b0 ^ b3) % known_cmds.len];
+    if (registry.lookup(cmd) != null) {
+        var glued_buf: [64]u8 = undefined;
+        @memcpy(glued_buf[0..cmd.len], cmd);
+        @memcpy(glued_buf[cmd.len .. cmd.len + paste_labels[0].len], paste_labels[0]);
+        const glued = glued_buf[0 .. cmd.len + paste_labels[0].len];
+        try std.testing.expectEqual(
+            CollapsedPasteSubmit.prompt,
+            classifyCollapsedPasteSubmit(registry, glued, true, &.{}, &.{}),
+        );
+
+        var spaced_buf: [64]u8 = undefined;
+        @memcpy(spaced_buf[0..cmd.len], cmd);
+        spaced_buf[cmd.len] = ' ';
+        @memcpy(spaced_buf[cmd.len + 1 .. cmd.len + 1 + paste_labels[0].len], paste_labels[0]);
+        const spaced = spaced_buf[0 .. cmd.len + 1 + paste_labels[0].len];
+        try std.testing.expectEqual(
+            CollapsedPasteSubmit.refuse_known_command,
+            classifyCollapsedPasteSubmit(registry, spaced, true, &.{}, &.{}),
+        );
+    }
+}
+
+test "collapsed paste submit never routes expanded text as a slash command on fuzzed inputs" {
+    const builtin_commands = @import("../../builtins/commands.zig");
+    try std.testing.fuzz(builtin_commands.slash_registry, fuzzCollapsedPasteSlashCommand, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "\x02\x00\x00\x01\x01/permissions full-access",
+            "\x00\x00\x03\x01\x01hidden",
+            "\x09\x01\x03\x01\x01\x0b/mcp",
+        }) ++ @import("fuzz_corpus").collapsed_paste_slash_command.*),
+    });
+}
+
+test "every saved input of the collapsed_paste_slash_command fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").collapsed_paste_slash_command, collapsed_paste_slash_command_buffer_bytes);
 }
