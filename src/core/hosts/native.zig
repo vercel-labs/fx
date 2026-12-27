@@ -272,7 +272,7 @@ const ClipboardReadResult = struct {
 
 // Both pipes are drained before the child is waited on: a child that fills a
 // pipe cannot exit until it is read, so waiting first would time out large text.
-// The text may be a key the person copied (`RULES.md` R4.8), so the buffers
+// The text may be a key the person copied (`RULES.md` S3), so the buffers
 // grow through `secret.Wiping`: every block they give back is wiped first. The
 // caller frees `text` with `secret.zeroAndFree`.
 fn collect_clipboard_read_output(
@@ -475,7 +475,7 @@ test "native clipboard read returns stdout bytes unchanged" {
 
 test "native clipboard read gives back no buffer that held the clipboard text, on success or failure" {
     const testing_allocator = @import("../shared/testing_allocator.zig");
-    // The text may be a key the person copied (`RULES.md` R4.8). It is long,
+    // The text may be a key the person copied (`RULES.md` S3). It is long,
     // so the reader's buffer grows while it reads.
     const print_key = "printf 'sk-NATIVE-CLIPBOARD-6089'; head -c 16384 /dev/zero | tr '\\0' x";
     {

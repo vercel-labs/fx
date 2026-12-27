@@ -574,7 +574,7 @@ pub const Dashboard = struct {
     /// Waits for the fetch in flight, if any, until `stop` is set or the
     /// wait is cancelled. Returns whether the fetch ended. Neither cancels
     /// the fetch nor joins its worker, so an owner of several dashboards can
-    /// cancel every fetch before it joins any (RULES.md R2.4).
+    /// cancel every fetch before it joins any (RULES.md D6).
     pub fn awaitFetchUnless(self: *Dashboard, stop: *const std.atomic.Value(bool)) bool {
         self.runQueuedFetch();
         while (self.fetchInFlight()) {

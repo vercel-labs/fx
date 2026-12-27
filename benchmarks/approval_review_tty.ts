@@ -276,7 +276,7 @@ async function waitForTapeLatency(
   throw new Error(`timed out waiting for tape output ${JSON.stringify(outputNeedle)}`);
 }
 
-// How long `ps`, `lsof` or `pgrep` may take for one process (RULES.md R2.3).
+// How long `ps`, `lsof` or `pgrep` may take for one process (RULES.md D10).
 const PS_TIMEOUT_MS = 10_000;
 
 function resourceSample(pid: number): ResourceSample {

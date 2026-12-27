@@ -5,7 +5,7 @@ const unicode_classes = @import("../shared/unicode_classes.zig");
 const text_utils = @import("../shared/text_utils.zig");
 
 /// How many characters tests have stepped over, so a test can pin how much
-/// work a scan does without reading a clock (`RULES.md` R7.3).
+/// work a scan does without reading a clock (`RULES.md` V6).
 threadlocal var test_character_steps: usize = 0;
 
 pub fn characterStepsForTest() usize {

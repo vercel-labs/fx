@@ -4,10 +4,10 @@ Each child starts in its own process group, so stopping the group also stops
 what the child started, such as the fuzzer processes of `zig build fuzz` or a
 grandchild that holds the output pipes open. `started` gives a `Child` for a
 `with` block. The `Child` owns the group, the child's pipes, and, on the main
-thread, the script's handlers of Ctrl-C, SIGTERM, and SIGHUP (R3.9). It starts
+thread, the script's handlers of Ctrl-C, SIGTERM, and SIGHUP (RULES D7). It starts
 no thread: while the block waits in the Child (`wait`, `stop`, `finish`, or a
 read of `stream`), one pump on the block's own thread moves the child's output
-and input and sees the child end. `run` needs a time limit (R2.3), and every
+and input and sees the child end. `run` needs a time limit (RULES D10), and every
 time limit holds whatever the child writes: the pump looks at its deadline
 before each wait, and `wait(0)`, the one look that does not wait, is a call of
 its own. Every time limit of a script is checked by `check_time_limit`.
@@ -93,7 +93,7 @@ def _step(name: str) -> None:
 
 
 def check_time_limit(seconds: object) -> float:
-    """`seconds`, when it is a time limit of some seconds (R2.3); else
+    """`seconds`, when it is a time limit of some seconds (RULES D10); else
     ValueError, for None, a bool, NaN, infinity, zero, or less. Every time
     limit of a script is checked here: a child's, and each option and file
     value that gives one (`time_limit_option`)."""

@@ -152,7 +152,7 @@ pub const Accounts = struct {
     }
 
     /// Cancels every fetch at once, so they all end together rather than one
-    /// after another (RULES.md R2.4, R2.5).
+    /// after another (RULES.md D6, RULES P2).
     fn cancelFetches(self: *Accounts) void {
         for (&self.dashboards.values) |*dashboard| dashboard.cancelFetch();
     }
@@ -307,13 +307,28 @@ const FakeProviders = struct {
     }
 
     fn noteCancelled(self: *FakeProviders, cancelled: Service) void {
+        const deadline = std.Io.Clock.awake.now(testing.io).addDuration(.fromMilliseconds(500));
+        while (true) {
+            if (self.allHeldCancelled(cancelled)) return;
+            if (std.Io.Clock.awake.now(testing.io).nanoseconds >= deadline.nanoseconds) {
+                self.cancelled_alone.store(true, .release);
+                return;
+            }
+            // Yielding is a best-effort scheduling hint; if the platform rejects it,
+            // the deadline loop re-checks immediately without hanging.
+            std.Thread.yield() catch {};
+        }
+    }
+
+    fn allHeldCancelled(self: *FakeProviders, cancelled: Service) bool {
         self.mutex.lockUncancelable(testing.io);
         defer self.mutex.unlock(testing.io);
         for (std.enums.values(Service)) |service| {
             if (service == cancelled or !self.held.getPtr(service).load(.acquire)) continue;
             const other = self.cancels.get(service) orelse continue;
-            if (!other.load(.acquire)) self.cancelled_alone.store(true, .release);
+            if (!other.load(.acquire)) return false;
         }
+        return true;
     }
 
     fn count(self: *FakeProviders, service: Service) usize {

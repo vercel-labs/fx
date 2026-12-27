@@ -26,7 +26,7 @@ fn permissionRank(mode: types.PermissionMode) u2 {
 }
 
 /// The mode a child that asks for `requested` runs in: never above `parent`, the mode of the session it works
-/// for, whoever wrote the profile that asks (`RULES.md` R4.3).
+/// for, whoever wrote the profile that asks (`RULES.md` S7).
 pub fn capChildMode(parent: types.PermissionMode, requested: types.PermissionMode) types.PermissionMode {
     return if (permissionRank(requested) > permissionRank(parent)) parent else requested;
 }
@@ -517,7 +517,7 @@ pub const Resolver = struct {
             user_peer_tainted or (if (child.active) |work| work.started_by != .user and work.peer_tainted else false)
         else
             child.isPeerTainted();
-        // A read for the screen and the tool checks: it traces nothing (`RULES.md` R1.8), so a frame that asks for
+        // A read for the screen and the tool checks: it traces nothing (`RULES.md` A4), so a frame that asks for
         // the mode writes no line; the resolve that works the mode out does (`resolveWith`).
         return self.modeFor(child_id, try self.profileOf(child_id, child.*), parent_mode orelse sent, peer_tainted).mode;
     }
@@ -847,7 +847,7 @@ fn hostGeneration(
     mcp_view: ?*const mcp_access.View,
 ) u64 {
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    hash.update("fx.subagent.host-authority.v5\x00");
+    hash.update("fx.subagent.host-authority.v6\x00");
     hashU64(&hash, tools.len);
     for (tools) |tool| hashString(&hash, tool);
     hashU64(&hash, integrations.len);
@@ -857,6 +857,7 @@ fn hostGeneration(
         hashString(&hash, rule.permission);
         hashString(&hash, rule.pattern);
         hashString(&hash, @tagName(rule.action));
+        hashU64(&hash, @intFromBool(rule.inherited));
     }
     hashU64(&hash, grants.len);
     for (grants) |grant| {
@@ -2657,6 +2658,17 @@ test "hostGeneration hashes every authority input, frames slices, and includes p
     var diff_rule_act = base_rules;
     diff_rule_act[0].action = .deny;
     try std.testing.expect(base_gen != hostGeneration(&base_tools, &base_integrations, .{ .rules = &diff_rule_act }, &base_grants, base_state, &base_view));
+    var diff_rule_inherited = base_rules;
+    diff_rule_inherited[0].inherited = true;
+    try std.testing.expect(base_gen != hostGeneration(&base_tools, &base_integrations, .{ .rules = &diff_rule_inherited }, &base_grants, base_state, &base_view));
+    var flat_pair = [_]types.PermissionRule{
+        .{ .permission = @constCast("edit"), .pattern = @constCast(".env"), .action = .deny },
+        .{ .permission = @constCast("edit"), .pattern = @constCast("*"), .action = .ask },
+    };
+    var split_pair = flat_pair;
+    split_pair[1].inherited = true;
+    try std.testing.expect(hostGeneration(&base_tools, &base_integrations, .{ .rules = &flat_pair }, &base_grants, base_state, &base_view) !=
+        hostGeneration(&base_tools, &base_integrations, .{ .rules = &split_pair }, &base_grants, base_state, &base_view));
 
     var diff_grant_tool = base_grants;
     diff_grant_tool[0].tool_name = @constCast("read_file");
