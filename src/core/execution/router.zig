@@ -218,7 +218,6 @@ test "router keeps direct grammar on the safer route for every shell source" {
         .js_host,
         .interactive_once,
         .interactive_always,
-        .auto_mode,
         .auto_classifier,
         .yolo,
         .hook,
