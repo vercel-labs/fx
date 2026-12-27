@@ -2261,8 +2261,27 @@ test("small context windows keep shell requests within context_window and honor 
       expect(errText, `${sc.label}: trace=${tracePath}`).not.toContain("panic:");
       expect(existsSync(join(home, ".fx", "diagnostics", "last-crash.jsonl"))).toBe(false);
       expect(code, `${sc.label}: exit=${code} out=${outText.slice(0, 500)} err=${errText.slice(0, 500)} stats=${JSON.stringify(stats)} trace=${tracePath}`).toBe(0);
-      const answer = JSON.parse(outText.split("\n").at(-1)!) as { output?: string; final_output?: string };
+      const answer = JSON.parse(outText.split("\n").at(-1)!) as {
+        session_id: string;
+        output?: string;
+        final_output?: string;
+      };
       expect(answer.output ?? answer.final_output).toBe(`SMALL_${sc.label}_DONE`);
+      expect(existsSync(tracePath), `${sc.label}: missing trace log at ${tracePath}`).toBe(true);
+      const traceText = readFileSync(tracePath, "utf8");
+      expect(traceText.length, `${sc.label}: empty trace log at ${tracePath}`).toBeGreaterThan(0);
+      expect(traceText, `${sc.label}: trace=${tracePath}`).not.toContain("model-facing tool result truncated label=shell");
+      const logText = readFileSync(join(sessionDir(home, answer.session_id), "log.jsonl"), "utf8");
+      expect(logText, `${sc.label}: trace=${tracePath}`).not.toContain('"type":"tool_result_view_cap"');
+      if (sc.maxToolResultBytes === undefined) {
+        expect(traceText, `${sc.label}: trace=${tracePath}`).toContain("decision=compact");
+        expect(traceText, `${sc.label}: trace=${tracePath}`).toContain("committed");
+      }
+      if (sc.label === "ctx-32k") {
+        expect(firstResultBytes, `${sc.label}: trace=${tracePath}`).toBeGreaterThan(48 * 1024);
+        expect(firstResultBytes, `${sc.label}: trace=${tracePath}`).toBeLessThanOrEqual(64 * 1024);
+        expect(firstResultTruncated, `${sc.label}: trace=${tracePath}`).toBe(false);
+      }
       if (sc.maxToolResultBytes !== undefined) {
         expect(firstResultBytes, `${sc.label}: expected capped result`).toBeGreaterThan(0);
         expect(firstResultBytes).toBeLessThanOrEqual(sc.maxToolResultBytes);

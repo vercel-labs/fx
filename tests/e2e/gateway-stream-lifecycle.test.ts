@@ -7814,7 +7814,7 @@ describe("gateway stream lifecycle", () => {
     try {
       const env = {
         ...fixtureEnv(root, gateway, tracePath),
-        FX_TRACE_SCOPES: "tool,shell,session,agent,core,gateway,stream",
+        FX_TRACE_SCOPES: "tool,shell,session,context_compaction,agent,core,gateway,stream",
         FX_DISABLE_KEYCHAIN: "1",
         FX_AUTO_UPGRADE: "0",
         FX_SOUND: "0",
@@ -7845,7 +7845,9 @@ describe("gateway stream lifecycle", () => {
 
       const logText = readFileSync(join(sessionDir(root.home, sid), "log.jsonl"), "utf8");
       expect(logText, `trace=${tracePath}`).not.toContain('"type":"tool_result_view_cap"');
-      const traceText = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+      expect(existsSync(tracePath), `missing trace=${tracePath}`).toBe(true);
+      const traceText = readFileSync(tracePath, "utf8");
+      expect(traceText.length, `empty trace=${tracePath}`).toBeGreaterThan(0);
       expect(traceText, `trace=${tracePath}`).not.toContain("model-facing tool result truncated label=shell");
     } finally {
       gateway.stop();
@@ -7911,7 +7913,7 @@ describe("gateway stream lifecycle", () => {
     try {
       const env = {
         ...fixtureEnv(root, gateway, tracePath),
-        FX_TRACE_SCOPES: "tool,shell,session,agent,core,gateway,stream",
+        FX_TRACE_SCOPES: "tool,shell,session,context_compaction,agent,core,gateway,stream",
         FX_DISABLE_KEYCHAIN: "1",
         FX_AUTO_UPGRADE: "0",
         FX_SOUND: "0",
@@ -7952,7 +7954,9 @@ describe("gateway stream lifecycle", () => {
 
       const logText = readFileSync(join(sessionDir(root.home, sid), "log.jsonl"), "utf8");
       expect(logText).not.toContain('"type":"tool_result_view_cap"');
-      const traceText = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+      expect(existsSync(tracePath), `missing trace=${tracePath}`).toBe(true);
+      const traceText = readFileSync(tracePath, "utf8");
+      expect(traceText.length, `empty trace=${tracePath}`).toBeGreaterThan(0);
       expect(traceText).not.toContain("model-facing tool result truncated label=shell");
     } finally {
       gateway.stop();
@@ -8019,7 +8023,7 @@ describe("gateway stream lifecycle", () => {
       const failures: string[] = [];
       let trialIdx = 0;
       for (const cfgCap of caps) {
-        const trials: Array<{ id: string; cmd: string; expectsEscaped: boolean; splitUtf8Streams: boolean; label: string }> = [];
+        const trials: Array<{ id: string; cmd: string; rawLen: number; byteClass: number; expectsEscaped: boolean; splitUtf8Streams: boolean; label: string }> = [];
         for (let b = 0; b < 4; b++) {
           const [lo, hi] = sizeBands[b]!;
           const len = randInt(lo, hi);
@@ -8048,6 +8052,8 @@ describe("gateway stream lifecycle", () => {
           trials.push({
             id: `fz_${trialIdx}`,
             cmd,
+            rawLen: len,
+            byteClass,
             expectsEscaped: !isModelSafe(payload),
             splitUtf8Streams: splitMode === 2 && byteClass === 2,
             label: `t=${trialIdx} cap=${cfgCap} len=${len} cls=${byteClass} split=${splitMode}@${splitAt}`,
@@ -8079,7 +8085,7 @@ describe("gateway stream lifecycle", () => {
               cwd: root.workspace,
               env: {
                 ...fixtureEnv(root, gateway, tracePath),
-                FX_TRACE_SCOPES: "tool,shell,session,agent,core,gateway,stream",
+                FX_TRACE_SCOPES: "tool,shell,session,context_compaction,agent,core,gateway,stream",
                 FX_DISABLE_KEYCHAIN: "1",
                 FX_AUTO_UPGRADE: "0",
                 FX_SOUND: "0",
@@ -8110,6 +8116,9 @@ describe("gateway stream lifecycle", () => {
               if (hasHandle !== expectHandle) {
                 failures.push(`${trial.label} noSave=${noSave}: hasHandle=${hasHandle} expected=${expectHandle} truncated=${truncated} escaped=${trial.expectsEscaped}`);
               }
+              if (trial.byteClass === 0 && trial.rawLen <= inlineCap - 512 && truncated) {
+                failures.push(`${trial.label} noSave=${noSave}: plain ASCII under inlineCap unexpectedly truncated`);
+              }
               const bound = truncated ? (hasHandle ? previewCap : inlineCap) : inlineCap;
               if (bytes > bound) {
                 failures.push(`${trial.label} noSave=${noSave}: bytes=${bytes} > bound=${bound} truncated=${truncated}`);
@@ -8118,7 +8127,9 @@ describe("gateway stream lifecycle", () => {
                 failures.push(`${trial.label} noSave=${noSave}: output_delta not string`);
               }
             }
-            const traceText = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+            expect(existsSync(tracePath), `cap=${cfgCap} noSave=${noSave}: missing trace=${tracePath}`).toBe(true);
+            const traceText = readFileSync(tracePath, "utf8");
+            expect(traceText.length, `cap=${cfgCap} noSave=${noSave}: empty trace=${tracePath}`).toBeGreaterThan(0);
             if (traceText.includes("model-facing tool result truncated label=shell")) {
               failures.push(`cap=${cfgCap} noSave=${noSave}: unexpected shell truncation trace=${tracePath}`);
             }
