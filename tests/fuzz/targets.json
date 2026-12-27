@@ -1877,6 +1877,12 @@
       "module": "fx",
       "test": "upgrade_relaunch_args: UpgradeArgs.build preserves launch flags and round-trips through parseInteractiveLaunch on fuzzed bytes",
       "iterations": 200000
+    },
+    {
+      "name": "permission_label_safe",
+      "module": "fx",
+      "test": "permission_label_safe: formatPermissionLabelWithRiskNote returns terminal-safe idempotent labels on fuzzed bytes",
+      "iterations": 200000
     }
   ]
 }

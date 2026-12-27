@@ -2574,33 +2574,45 @@ pub const PermissionLabel = struct {
 };
 
 /// `formatPermissionLabel` with the risk note the label ends with, so a
-/// renderer never reads the note out of label text. The caller owns both
-/// allocations and must free them with `alloc`.
+/// renderer never reads the note out of label text. The returned `text` is
+/// always terminal-safe (RULES S8) with URL secrets redacted via
+/// `shownLabelValue` (RULES S3). The caller owns both allocations and must
+/// free them with `alloc`.
 pub fn formatPermissionLabelWithRiskNote(alloc: Allocator, registry: tool_dispatch.Registry, call: ToolCall) !PermissionLabel {
-    // A toolbox open or search asks in its row's words, since its own name
-    // says nothing a person knows.
-    if (toolbox.isCall(call.name)) return .{ .text = try formatPlainAction(alloc, .{ .tool_registry = registry, .call = call }) };
     var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
     defer mem_utils.deinit_arena(scratch_state);
-    const scratch = scratch_state.allocator();
+    const raw = try rawPermissionLabelWithRiskNote(scratch_state.allocator(), alloc, registry, call);
+    errdefer if (raw.risk_note) |note| alloc.free(note);
+    return .{
+        .text = try alloc.print("{f}", .{text_utils.terminalSafe(raw.text)}),
+        .risk_note = raw.risk_note,
+    };
+}
 
+/// Builds the unencoded permission label with `.text` in `scratch` (or
+/// borrowed from `call`) and `.risk_note`, when present, owned by the caller
+/// and freed with `alloc`.
+fn rawPermissionLabelWithRiskNote(scratch: Allocator, alloc: Allocator, registry: tool_dispatch.Registry, call: ToolCall) !PermissionLabel {
+    // A toolbox open or search asks in its row's words, since its own name
+    // says nothing a person knows.
+    if (toolbox.isCall(call.name)) return .{ .text = try formatPlainAction(scratch, .{ .tool_registry = registry, .call = call }) };
     if (try runCommandCompatibilitySource(scratch, registry, call)) |source| {
-        return .{ .text = try alloc.print("{s} {s}", .{ source.tool.name, source.command }) };
+        return .{ .text = try scratch.print("{s} {s}", .{ source.tool.name, source.command }) };
     }
-    if (registry.lookup(call.name) == null) if (try mcpRunWords(scratch, call)) |words| return .{ .text = try alloc.dupe(u8, words) };
+    if (registry.lookup(call.name) == null) if (try mcpRunWords(scratch, call)) |words| return .{ .text = words };
     const args = tool_args.parseToolArgsObject(scratch, call.arguments_json) catch {
-        return .{ .text = try alloc.dupe(u8, call.name) };
+        return .{ .text = call.name };
     };
     if (isCapturedCommandCall(registry, call, args)) {
         const command = capturedCommand(args) orelse
-            return .{ .text = try alloc.dupe(u8, call.name) };
+            return .{ .text = call.name };
         const risk_note = try commandApprovalRiskNote(alloc, "shell", command);
         errdefer if (risk_note) |note| alloc.free(note);
-        return .{ .text = try formatRunCommandPermissionLabel(alloc, command), .risk_note = risk_note };
+        return .{ .text = try formatRunCommandPermissionLabel(scratch, command), .risk_note = risk_note };
     }
-    const spec = registry.lookup(call.name) orelse return .{ .text = try alloc.dupe(u8, call.name) };
+    const spec = registry.lookup(call.name) orelse return .{ .text = call.name };
     if (file_mutation_contract.isToolName(call.name)) {
-        return .{ .text = try alloc.print(
+        return .{ .text = try scratch.print(
             "{s} {s}",
             .{ call.name, spec.label_arg_default },
         ) };
@@ -2613,19 +2625,20 @@ pub fn formatPermissionLabelWithRiskNote(alloc: Allocator, registry: tool_dispat
     else
         tool_dispatch.staticPresentation(spec.*);
     const label_kind = presentation.label_arg_kind;
-    const value = tool_dispatch.presentationLabelValue(presentation, args) orelse return .{ .text = try alloc.dupe(u8, call.name) };
+    const value = tool_dispatch.presentationLabelValue(presentation, args) orelse return .{ .text = call.name };
 
     if (label_kind == .command) {
         const suffix = try commandApprovalLabelSuffix(scratch, call.name, value);
         const risk_note = try commandApprovalRiskNote(alloc, call.name, value);
         errdefer if (risk_note) |note| alloc.free(note);
         if (tool_args.nullablePlaceholderStringArg(args, "cwd")) |cwd| {
-            return .{ .text = try alloc.print("{s} {s} @ {s}{s}", .{ call.name, value, cwd, suffix }), .risk_note = risk_note };
+            return .{ .text = try scratch.print("{s} {s} @ {s}{s}", .{ call.name, value, cwd, suffix }), .risk_note = risk_note };
         }
-        return .{ .text = try alloc.print("{s} {s}{s}", .{ call.name, value, suffix }), .risk_note = risk_note };
+        return .{ .text = try scratch.print("{s} {s}{s}", .{ call.name, value, suffix }), .risk_note = risk_note };
     }
 
-    return .{ .text = try alloc.print("{s} {s}", .{ call.name, value }) };
+    const shown = try shownLabelValue(scratch, label_kind, value);
+    return .{ .text = try scratch.print("{s} {s}", .{ call.name, shown }) };
 }
 
 /// The caller owns the returned allocation and must free it with `alloc`.
@@ -4131,4 +4144,338 @@ test "tool requests use action labels with and without a target, without trailin
         try std.testing.expect(!std.mem.startsWith(u8, got, "Pending"));
         try std.testing.expect(!std.mem.endsWith(u8, got, "."));
     }
+}
+
+test "ask-safe-labels: formatPermissionLabelWithRiskNote escapes control bytes across tool fields" {
+    const Checker = struct {
+        fn isBidi(cp: u21) bool {
+            return cp == 0x061c or
+                (cp >= 0x200e and cp <= 0x200f) or
+                (cp >= 0x202a and cp <= 0x202e) or
+                (cp >= 0x2066 and cp <= 0x2069);
+        }
+
+        fn expectSingleLineSafe(case_name: []const u8, text: []const u8) !void {
+            if (!std.unicode.utf8ValidateSlice(text)) {
+                std.debug.print("case={s}: invalid UTF-8 in label: {any}\n", .{ case_name, text });
+                return error.UnsafeTerminalLabel;
+            }
+            var it = std.unicode.Utf8View.initUnchecked(text).iterator();
+            while (it.nextCodepoint()) |cp| {
+                if (cp < 0x20 or cp == 0x7f or (cp >= 0x80 and cp <= 0x9f) or isBidi(cp)) {
+                    std.debug.print("case={s}: unsafe codepoint U+{x:0>4}\n", .{ case_name, cp });
+                    return error.UnsafeTerminalLabel;
+                }
+            }
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    const builtin_registry = test_builtin_tools.advertisement_set.registry;
+    const payload = "a\x1b[31m\x07\r\n\xc2\x9b\x7f\x00\u{202e}b";
+    const json_payload = try alloc.print("{f}", .{std.json.fmt(payload, .{})});
+    defer alloc.free(json_payload);
+
+    const path_args = try alloc.print("{{\"path\":{s}}}", .{json_payload});
+    defer alloc.free(path_args);
+    const grep_args = try alloc.print("{{\"pattern\":{s}}}", .{json_payload});
+    defer alloc.free(grep_args);
+    const ctrl_url_raw = try alloc.print("https://example.com/p/{s}", .{payload});
+    defer alloc.free(ctrl_url_raw);
+    const ctrl_url_args = try alloc.print("{{\"url\":{f}}}", .{std.json.fmt(ctrl_url_raw, .{})});
+    defer alloc.free(ctrl_url_args);
+    const compat_cmd_raw = try alloc.print("npx skills add vercel-labs/agent-skills {s}", .{payload});
+    defer alloc.free(compat_cmd_raw);
+    const compat_args = try alloc.print("{{\"command\":{f}}}", .{std.json.fmt(compat_cmd_raw, .{})});
+    defer alloc.free(compat_args);
+    const cmd_args = try alloc.print("{{\"command\":\"echo ok\",\"cwd\":{s}}}", .{json_payload});
+    defer alloc.free(cmd_args);
+    const cmd_val_args = try alloc.print("{{\"command\":{s},\"cwd\":\"/Users/example/ws\"}}", .{json_payload});
+    defer alloc.free(cmd_val_args);
+    const mcp_name = "mcp_demo_run_" ++ payload;
+    const toolbox_run_args = try alloc.print("{{\"run\":{f}}}", .{std.json.fmt(mcp_name, .{})});
+    defer alloc.free(toolbox_run_args);
+    const toolbox_open_args = try alloc.print("{{\"open\":{s}}}", .{json_payload});
+    defer alloc.free(toolbox_open_args);
+
+    const command_labeled = comptime blk: {
+        var tool = test_builtin_tools.shell;
+        tool.name = "cmd_labeled";
+        tool.label_arg_kind = .command;
+        tool.captured_command_action = null;
+        break :blk tool;
+    };
+    const ctrl_named_tool = comptime blk: {
+        var tool = test_builtin_tools.read_file;
+        tool.name = "read_\x1b[31m\x07\u{202e}custom";
+        break :blk tool;
+    };
+    const custom_registry: tool_dispatch.Registry = .{ .tools = &.{ command_labeled, ctrl_named_tool } };
+
+    const Case = struct {
+        name: []const u8,
+        registry: tool_dispatch.Registry,
+        call: ToolCall,
+    };
+    const cases = [_]Case{
+        .{ .name = "unknown_tool_name", .registry = builtin_registry, .call = .{ .id = "c1", .name = "unknown_" ++ payload, .arguments_json = "{}" } },
+        .{ .name = "unknown_tool_invalid_json", .registry = builtin_registry, .call = .{ .id = "c2", .name = "unknown_" ++ payload, .arguments_json = "{" } },
+        .{ .name = "unknown_tool_invalid_utf8", .registry = builtin_registry, .call = .{ .id = "c3", .name = "unknown_\xff\xfe", .arguments_json = "{}" } },
+        .{ .name = "mcp_tool_name", .registry = builtin_registry, .call = .{ .id = "c4", .name = mcp_name, .arguments_json = "{}" } },
+        .{ .name = "toolbox_run_mcp", .registry = builtin_registry, .call = .{ .id = "c5", .name = toolbox.tool_name, .arguments_json = toolbox_run_args } },
+        .{ .name = "toolbox_open", .registry = builtin_registry, .call = .{ .id = "c6", .name = toolbox.tool_name, .arguments_json = toolbox_open_args } },
+        .{ .name = "read_file_path", .registry = builtin_registry, .call = .{ .id = "c7", .name = "read_file", .arguments_json = path_args } },
+        .{ .name = "grep_files_pattern", .registry = builtin_registry, .call = .{ .id = "c8", .name = "grep_files", .arguments_json = grep_args } },
+        .{ .name = "web_fetch_url_ctrl", .registry = builtin_registry, .call = .{ .id = "c9", .name = "web_fetch", .arguments_json = ctrl_url_args } },
+        .{ .name = "compat_command", .registry = test_tool_registry, .call = .{ .id = "c10", .name = "run_command", .arguments_json = compat_args } },
+        .{ .name = "command_labeled_cwd", .registry = custom_registry, .call = .{ .id = "c11", .name = command_labeled.name, .arguments_json = cmd_args } },
+        .{ .name = "command_labeled_value", .registry = custom_registry, .call = .{ .id = "c12", .name = command_labeled.name, .arguments_json = cmd_val_args } },
+        .{ .name = "custom_ctrl_tool_name", .registry = custom_registry, .call = .{ .id = "c13", .name = ctrl_named_tool.name, .arguments_json = "{\"path\":\"/Users/example/a.txt\"}" } },
+    };
+
+    var failures: usize = 0;
+    for (cases) |case| {
+        const result = try formatPermissionLabelWithRiskNote(alloc, case.registry, case.call);
+        defer alloc.free(result.text);
+        defer if (result.risk_note) |note| alloc.free(note);
+        Checker.expectSingleLineSafe(case.name, result.text) catch {
+            failures += 1;
+        };
+        if (result.risk_note) |note| {
+            Checker.expectSingleLineSafe(case.name, note) catch {
+                failures += 1;
+            };
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), failures);
+}
+
+test "ask-safe-labels: formatPermissionLabel redacts URL credentials and query secrets" {
+    const alloc = std.testing.allocator;
+    const registry = test_builtin_tools.advertisement_set.registry;
+    const cases = [_]struct {
+        url: []const u8,
+        forbidden: []const u8,
+        expected: []const u8,
+    }{
+        .{
+            .url = "https://user:example-pass@example.com/a",
+            .forbidden = "example-pass",
+            .expected = "web_fetch https://[redacted]@example.com/a",
+        },
+        .{
+            .url = "https://user:tok_example_1@example.com/docs?token=tok_example_2&q=zig",
+            .forbidden = "tok_example_2",
+            .expected = "web_fetch https://[redacted]@example.com/docs?token=[redacted]&q=zig",
+        },
+        .{
+            .url = "https://user:example-pass@host:tok_example_3/x",
+            .forbidden = "tok_example_3",
+            .expected = "web_fetch [redacted URL]",
+        },
+    };
+    for (cases) |case| {
+        const args = try alloc.print("{{\"url\":{f}}}", .{std.json.fmt(case.url, .{})});
+        defer alloc.free(args);
+        const label = try formatPermissionLabel(alloc, registry, .{
+            .id = "fetch",
+            .name = "web_fetch",
+            .arguments_json = args,
+        });
+        defer alloc.free(label);
+        try std.testing.expect(std.mem.find(u8, label, case.forbidden) == null);
+        try std.testing.expectEqualStrings(case.expected, label);
+    }
+}
+
+test "ask-safe-labels: formatPermissionLabel seeded fuzz leaves no unsafe control bytes" {
+    const Checker = struct {
+        fn isBidi(cp: u21) bool {
+            return cp == 0x061c or
+                (cp >= 0x200e and cp <= 0x200f) or
+                (cp >= 0x202a and cp <= 0x202e) or
+                (cp >= 0x2066 and cp <= 0x2069);
+        }
+
+        fn isSafe(text: []const u8) bool {
+            if (!std.unicode.utf8ValidateSlice(text)) return false;
+            var it = std.unicode.Utf8View.initUnchecked(text).iterator();
+            while (it.nextCodepoint()) |cp| {
+                if (cp < 0x20 or cp == 0x7f or (cp >= 0x80 and cp <= 0x9f) or isBidi(cp)) return false;
+            }
+            return true;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    const registry = test_builtin_tools.advertisement_set.registry;
+    const command_labeled = comptime blk: {
+        var tool = test_builtin_tools.shell;
+        tool.name = "cmd_labeled";
+        tool.label_arg_kind = .command;
+        tool.captured_command_action = null;
+        break :blk tool;
+    };
+    const custom_registry: tool_dispatch.Registry = .{ .tools = &.{command_labeled} };
+    const fragments = [_][]const u8{
+        "alpha",
+        "/",
+        " ",
+        "\x00",
+        "\x07",
+        "\r",
+        "\n",
+        "\t",
+        "\x1b[31m",
+        "\x1b]0;title\x07",
+        "\x7f",
+        "\xc2\x80",
+        "\xc2\x9b2J",
+        "\xc2\x9f",
+        "\u{061c}",
+        "\u{200e}",
+        "\u{202e}",
+        "\u{2066}",
+        "ok",
+    };
+    var prng = std.Random.DefaultPrng.init(0x2026_1227);
+    const rand = prng.random();
+    var buf_a: std.ArrayList(u8) = .empty;
+    defer buf_a.deinit(alloc);
+    var buf_b: std.ArrayList(u8) = .empty;
+    defer buf_b.deinit(alloc);
+
+    for (0..256) |trial| {
+        buf_a.clearRetainingCapacity();
+        buf_b.clearRetainingCapacity();
+        const count_a = rand.uintAtMost(usize, 6);
+        for (0..count_a) |_| try buf_a.appendSlice(alloc, fragments[rand.uintLessThan(usize, fragments.len)]);
+        const count_b = rand.uintAtMost(usize, 6);
+        for (0..count_b) |_| try buf_b.appendSlice(alloc, fragments[rand.uintLessThan(usize, fragments.len)]);
+
+        const kind = rand.uintLessThan(u8, 6);
+        const args = switch (kind) {
+            0 => try alloc.print("{{\"path\":{f}}}", .{std.json.fmt(buf_a.items, .{})}),
+            1 => try alloc.print("{{\"pattern\":{f}}}", .{std.json.fmt(buf_a.items, .{})}),
+            2 => try alloc.print("{{\"url\":{f}}}", .{std.json.fmt(buf_a.items, .{})}),
+            3 => try alloc.print("{{\"command\":{f},\"cwd\":{f}}}", .{ std.json.fmt(buf_a.items, .{}), std.json.fmt(buf_b.items, .{}) }),
+            4 => try alloc.print("{{\"run\":{f}}}", .{std.json.fmt(buf_a.items, .{})}),
+            else => try alloc.dupe(u8, if (rand.boolean()) "{}" else "{"),
+        };
+        defer alloc.free(args);
+
+        const active_registry = if (kind == 3) custom_registry else registry;
+        const tool_name: []const u8 = switch (kind) {
+            0 => "read_file",
+            1 => "grep_files",
+            2 => "web_fetch",
+            3 => command_labeled.name,
+            4 => toolbox.tool_name,
+            else => buf_a.items,
+        };
+        const label = try formatPermissionLabel(alloc, active_registry, .{
+            .id = "fuzz",
+            .name = tool_name,
+            .arguments_json = args,
+        });
+        defer alloc.free(label);
+        if (!Checker.isSafe(label)) {
+            std.debug.print("trial={d} kind={d} produced unsafe label bytes\n", .{ trial, kind });
+            return error.UnsafeTerminalLabel;
+        }
+    }
+}
+
+const permission_label_safe_buffer_bytes = 512;
+
+fn fuzzPermissionLabelSafe(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [permission_label_safe_buffer_bytes]u8 = undefined;
+    const len = smith.slice(&buffer);
+    const data = buffer[0..len];
+    const alloc = std.testing.allocator;
+    const registry = test_builtin_tools.advertisement_set.registry;
+    const command_labeled = comptime blk: {
+        var tool = test_builtin_tools.shell;
+        tool.name = "cmd_labeled";
+        tool.label_arg_kind = .command;
+        tool.captured_command_action = null;
+        break :blk tool;
+    };
+    const custom_registry: tool_dispatch.Registry = .{ .tools = &.{command_labeled} };
+
+    const kind: u8 = if (data.len == 0) 0 else data[0] % 8;
+    const rest = if (data.len == 0) data else data[1..];
+    const mid = rest.len / 2;
+    const raw_a = rest[0..mid];
+    const raw_b = rest[mid..];
+    const utf8_a = try text_utils.dupeValidUtf8(alloc, raw_a);
+    defer alloc.free(utf8_a);
+    const utf8_b = try text_utils.dupeValidUtf8(alloc, raw_b);
+    defer alloc.free(utf8_b);
+    const utf8_rest = try text_utils.dupeValidUtf8(alloc, rest);
+    defer alloc.free(utf8_rest);
+
+    const args_owned: []u8 = switch (kind) {
+        0 => try alloc.dupe(u8, raw_b),
+        1 => try alloc.print("{{\"url\":{f}}}", .{std.json.fmt(utf8_rest, .{})}),
+        2 => try alloc.print("{{\"path\":{f}}}", .{std.json.fmt(utf8_rest, .{})}),
+        3 => try alloc.print("{{\"pattern\":{f}}}", .{std.json.fmt(utf8_rest, .{})}),
+        4 => try alloc.print("{{\"command\":{f}}}", .{std.json.fmt(utf8_rest, .{})}),
+        5 => try alloc.print("{{\"command\":{f},\"cwd\":{f}}}", .{ std.json.fmt(utf8_a, .{}), std.json.fmt(utf8_b, .{}) }),
+        6 => try alloc.print("{{\"run\":{f},\"arguments\":{{\"url\":{f}}}}}", .{ std.json.fmt(utf8_a, .{}), std.json.fmt(utf8_b, .{}) }),
+        else => try alloc.print("{{\"action\":\"stop\",\"id\":{f},\"command\":{f}}}", .{ std.json.fmt(utf8_a, .{}), std.json.fmt(utf8_b, .{}) }),
+    };
+    defer alloc.free(args_owned);
+
+    const active_registry = switch (kind) {
+        4 => test_tool_registry,
+        5 => custom_registry,
+        else => registry,
+    };
+    const tool_name: []const u8 = switch (kind) {
+        0 => raw_a,
+        1 => "web_fetch",
+        2 => "read_file",
+        3 => "grep_files",
+        4 => "run_command",
+        5 => command_labeled.name,
+        6 => toolbox.tool_name,
+        else => "monitor",
+    };
+    const label = try formatPermissionLabelWithRiskNote(alloc, active_registry, .{
+        .id = "fuzz",
+        .name = tool_name,
+        .arguments_json = args_owned,
+    });
+    defer alloc.free(label.text);
+    defer if (label.risk_note) |note| alloc.free(note);
+    try std.testing.expect(text_utils.isTerminalSafe(label.text));
+    const reencoded = try alloc.print("{f}", .{text_utils.terminalSafe(label.text)});
+    defer alloc.free(reencoded);
+    try std.testing.expectEqualStrings(label.text, reencoded);
+    if (label.risk_note) |note| {
+        try std.testing.expect(text_utils.isTerminalSafe(note));
+        try std.testing.expect(permission_request.labelWithoutRiskNote(label.text, note).len < label.text.len);
+    }
+}
+
+test "permission_label_safe: formatPermissionLabelWithRiskNote returns terminal-safe idempotent labels on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzPermissionLabelSafe, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "\x00\x1b[31m\xff{",
+            "\x01https://user:example-pass@example.com/a?token=tok_example_1",
+            "\x01https://example.com/\xc2\x9b2J\u{202e}",
+            "\x02/Users/example/a\x1b[2J\u{202e}.txt",
+            "\x03needle\x07\r\x7f",
+            "\x04npx skills add example/pkg \x1b[31m",
+            "\x05echo ok\x1b/tmp\u{2066}",
+            "\x06web_fetchhttps://user:pass@example.com/x",
+            "\x07m1\x1brm -rf /tmp/x",
+        }) ++ @import("fuzz_corpus").permission_label_safe.*),
+    });
+}
+
+test "every saved input of the permission_label_safe fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").permission_label_safe, permission_label_safe_buffer_bytes);
 }
