@@ -12,7 +12,6 @@ pub const default_max_tool_result_bytes: usize = 64 * 1024;
 pub const default_max_query_line_bytes: usize = 2000;
 pub const line_clip_ellipsis = "...";
 const unsized_tool_view_max_bytes: usize = 16 * 1024;
-const shell_tool_view_max_bytes: usize = 64 * 1024;
 pub const min_configured_tool_result_bytes: usize = 1024;
 
 /// Whether a tool's output size is chosen by the model (file reads, fetches),
@@ -33,7 +32,8 @@ fn toolOutputSizing(tool_name: []const u8) ToolOutputSizing {
 pub fn effectiveInlineCap(max_tool_result_bytes: usize, sizing: ToolOutputSizing) usize {
     return switch (sizing) {
         .model_sized => max_tool_result_bytes,
-        .shell => @min(max_tool_result_bytes, shell_tool_view_max_bytes),
+        // Stay tied to the default cap so raising max_tool_result_bytes only widens .model_sized tools.
+        .shell => @min(max_tool_result_bytes, default_max_tool_result_bytes),
         .unsized_external => @min(max_tool_result_bytes, unsized_tool_view_max_bytes),
     };
 }
