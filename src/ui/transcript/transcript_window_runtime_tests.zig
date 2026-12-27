@@ -2644,7 +2644,7 @@ test "unsaved runtime retains hidden command output entries and full Ctrl+O outp
     try std.testing.expect(std.mem.find(u8, full_rendered, "NOSAVE_L000") != null);
     try std.testing.expect(std.mem.find(u8, full_rendered, "NOSAVE_L050") != null);
     try std.testing.expect(std.mem.find(u8, full_rendered, "NOSAVE_L199") != null);
-    try std.testing.expect(std.mem.find(u8, full_rendered, "full output unavailable") == null);
+    try std.testing.expect(std.mem.find(u8, full_rendered, "Full output unavailable") == null);
 
     // Split page: detail is on the page while the deferred command anchor entry is past range.end.
     var split_entries = [_]transcript_blocks.TranscriptEntry{full_source.entries.items[0]};
@@ -2672,7 +2672,7 @@ test "unsaved runtime retains hidden command output entries and full Ctrl+O outp
     try std.testing.expect(std.mem.find(u8, split_rendered, "NOSAVE_L000") != null);
     try std.testing.expect(std.mem.find(u8, split_rendered, "NOSAVE_L050") != null);
     try std.testing.expect(std.mem.find(u8, split_rendered, "NOSAVE_L199") != null);
-    try std.testing.expect(std.mem.find(u8, split_rendered, "full output unavailable") == null);
+    try std.testing.expect(std.mem.find(u8, split_rendered, "Full output unavailable") == null);
 }
 
 test "a viewport that starts holds the drops of entries no frame has written until its first stable commit writes them" {

@@ -656,6 +656,10 @@ pub const Runtime = struct {
         return runtime;
     }
 
+    pub fn setCollapseToolCalls(self: *Runtime, enabled: bool) void {
+        self.shell.collapse_tool_calls = enabled;
+    }
+
     /// Why `fx ask` shows fx's own colors in place of the configured theme,
     /// or null when the theme shows.
     pub fn themeNotice(self: *const Runtime) ?[]const u8 {
@@ -684,7 +688,7 @@ pub const Runtime = struct {
         cursor: shell_runtime.CursorPosition,
         sync_updates_enabled: bool,
     ) !Runtime {
-        var self = try initBare(alloc, no_color, stdout_file, layout, cursor, sync_updates_enabled, .{}, null);
+        var self = try initBare(alloc, no_color, stdout_file, layout, cursor, sync_updates_enabled, false, .{}, null);
         errdefer self.deinit();
         self.activity_row = .working;
         // `self` moves when it returns, so no task may hold its address yet:
@@ -723,6 +727,7 @@ pub const Runtime = struct {
         layout: types.Layout,
         cursor: shell_runtime.CursorPosition,
         sync_updates_enabled: bool,
+        collapse_tool_calls: bool,
         held: HeldColors,
         owed: ?*transcript_io.OwedBytes,
     ) !Runtime {
@@ -731,6 +736,7 @@ pub const Runtime = struct {
             .shell = .{
                 .stdout_file = stdout_file,
                 .sync_updates_enabled = sync_updates_enabled,
+                .collapse_tool_calls = collapse_tool_calls,
                 .history_reset_uses_ris = shell_runtime.detectHistoryResetUsesRis(alloc),
                 .frame_presentation = if (no_color) .neutral else .styled,
                 .layout = layout,
@@ -826,7 +832,12 @@ pub const Runtime = struct {
         try self.checkPendingError();
         if (self.finished) return;
         self.shown_phase = activity_status.shownTurnPhase(self.shown_phase, next);
-        const row: ActivityRow = switch (self.shown_phase) {
+        const display_phase = activity_status.displayTurnPhase(
+            self.shown_phase,
+            self.shell.collapse_tool_calls,
+            self.shell.activeToolActivityCount(),
+        );
+        const row: ActivityRow = switch (display_phase) {
             .working => .working,
             .thinking => .thinking,
             .generating => if (self.activity_row == .held_block) self.activity_row else .hidden,
@@ -842,9 +853,14 @@ pub const Runtime = struct {
         defer self.unlock();
         try self.checkPendingError();
         if (self.finished) return;
+        const display_phase = activity_status.displayTurnPhase(
+            self.shown_phase,
+            self.shell.collapse_tool_calls,
+            self.shell.activeToolActivityCount(),
+        );
         const row: ActivityRow = if (held) |progress|
             .{ .held_block = progress }
-        else switch (self.shown_phase) {
+        else switch (display_phase) {
             .working => .working,
             .thinking => .thinking,
             .generating, .running, .waiting_for_subagent => .hidden,
@@ -1555,7 +1571,7 @@ pub const Runtime = struct {
             self.shell.layout.cols,    self.shell.layout.rows,   layout.cols,
             layout.rows,
         });
-        var next = try initBare(self.alloc, self.no_color, self.shell.stdout_file, layout, start, self.shell.sync_updates_enabled, self.heldColors(), &self.shell.terminal_owed);
+        var next = try initBare(self.alloc, self.no_color, self.shell.stdout_file, layout, start, self.shell.sync_updates_enabled, self.shell.collapse_tool_calls, self.heldColors(), &self.shell.terminal_owed);
         errdefer next.shell.deinit(self.alloc);
         try next.shell.takeTranscriptFrom(self.alloc, &self.shell, self.split.kept);
         self.shell.deinit(self.alloc);
@@ -1875,7 +1891,7 @@ pub const Runtime = struct {
     /// changes. The lock, the pending error and the shared flags stay as they
     /// are, so the caller's lock still covers the new area.
     fn restartBelow(self: *Runtime, layout: types.Layout, cursor: shell_runtime.CursorPosition, held: HeldColors) !void {
-        const next = try initBare(self.alloc, self.no_color, self.shell.stdout_file, layout, cursor, self.shell.sync_updates_enabled, held, null);
+        const next = try initBare(self.alloc, self.no_color, self.shell.stdout_file, layout, cursor, self.shell.sync_updates_enabled, self.shell.collapse_tool_calls, held, null);
         self.shell.deinit(self.alloc);
         self.shell = next.shell;
         self.metrics = next.metrics;
@@ -4143,4 +4159,33 @@ test "ask presentation semantic text_and_tail commits and replaces tail in one f
         if (std.mem.find(u8, buf.items, "Line three") != null) saw_three = true;
     }
     try std.testing.expect(saw_one and saw_two and saw_three);
+}
+
+test "ask presentation preserves collapse_tool_calls across restartBelow" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output = try tmp.dir.createFile(std.testing.io, "ask-collapse.log", .{ .read = true });
+    defer output.close(io_mod.getIo());
+
+    const layout = zeroFooterLayout(.{
+        .rows = 12,
+        .cols = 60,
+        .content_bottom = 12,
+        .divider_top_row = 12,
+        .input_row = 12,
+        .divider_bottom_row = 12,
+        .hint_row = 12,
+    });
+    var runtime = try Runtime.initConfigured(alloc, .{ .model = "openai/gpt-5" }, false, output, layout, .{ .row = 1, .col = 1 }, true);
+    defer runtime.deinit();
+
+    runtime.setCollapseToolCalls(true);
+    try runtime.restartBelow(layout, .{ .row = 1, .col = 1 }, .{});
+    try std.testing.expect(runtime.shell.collapse_tool_calls);
+
+    // In collapsed mode, a held running phase with zero active tools displays .thinking.
+    try runtime.showTurnPhase(.running);
+    try runtime.showTurnPhase(.working);
+    try std.testing.expectEqual(ActivityRow.thinking, runtime.activity_row);
 }

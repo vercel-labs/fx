@@ -24269,6 +24269,404 @@ test("read_tool_result query returns short matching lines whole on result_store 
   }
 }, 40_000);
 
+function parseCommandReplayPage(raw: string): {
+  startByte: number;
+  endByte: number;
+  totalBytes: number;
+  body: string;
+} {
+  const match = /^<command_output handle="[^"]+" start_byte="(\d+)" end_byte="(\d+)" total_bytes="(\d+)">\n([\s\S]*)<\/command_output>$/.exec(raw);
+  if (!match) throw new Error(`Invalid <command_output> wrapper: ${raw.slice(0, 200)}`);
+  return {
+    startByte: Number(match[1]),
+    endByte: Number(match[2]),
+    totalBytes: Number(match[3]),
+    body: match[4]!,
+  };
+}
+
+function replayMulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+test("read_tool_result command-replay whitespace preservation and escape-boundary safety", async () => {
+  const root = createFixtureRoot("rtr-ws-safety");
+  const tracePath = join(root.root, "trace.log");
+
+  const headRaw = Buffer.concat([
+    Buffer.from("HEAD_A\nHEAD_B\r\n\tTAB_C", "utf8"),
+    Buffer.from([0x00, 0x07, 0x1b]),
+    Buffer.from("[31mRED", "utf8"),
+    Buffer.from([0x1b]),
+    Buffer.from("[0m", "utf8"),
+    Buffer.from([0x7f, 0xc2, 0x9b]),
+    Buffer.from("\u202e", "utf8"),
+    Buffer.from([0xff]),
+    Buffer.from("\u2603\n", "utf8"),
+  ]);
+  const queryRaw = Buffer.concat([
+    Buffer.from("QUERY_ROW\talpha\r", "utf8"),
+    Buffer.from([0x1b]),
+    Buffer.from("[33m\u202e\n", "utf8"),
+  ]);
+  const padRaw = Buffer.from("a".repeat(65_200), "utf8");
+  const escZoneRaw = Buffer.from("\u202e".repeat(200), "utf8");
+  const tailRaw = Buffer.from(`${"Z".repeat(2_000)}\n`, "utf8");
+  writeFileSync(join(root.workspace, "payload.bin"), Buffer.concat([headRaw, queryRaw, padRaw, escZoneRaw, tailRaw]));
+
+  const expectedHead = "HEAD_A\nHEAD_B\r\n\tTAB_C\\x00\\x07\\x1b[31mRED\\x1b[0m\\x7f\\u{009b}\\u{202e}\\xff\u2603\n";
+  const expectedQuery = "QUERY_ROW\talpha\r\\x1b[33m\\u{202e}\n";
+  const expectedPrefixBuf = Buffer.from(`[stdout]\n${expectedHead}${expectedQuery}`, "utf8");
+  const escIdx = expectedPrefixBuf.indexOf(Buffer.from("\\x1b", "utf8"));
+  const bidiIdx = expectedPrefixBuf.indexOf(Buffer.from("\\u{202e}", "utf8"));
+  const escZoneStart = expectedPrefixBuf.length + padRaw.length;
+  const expectedTotal = escZoneStart + 200 * 8 + tailRaw.length + Buffer.byteLength("\n[/stdout]\n", "utf8");
+
+  let step = 0;
+  let shHandle = "";
+  let rangeOut = "";
+  let queryOut = "";
+  let escEndOut = "";
+  let escNextOut = "";
+  let escStartOut = "";
+  let escTinyOut = "";
+  let bidiEndOut = "";
+  let bidiNextOut = "";
+  let bidiStartOut = "";
+  let bidiTinyOut = "";
+  let capOut = "";
+  let capStartByte = 1;
+  let capExpectedEnd = 0;
+
+  const gateway = startDynamicFakeGateway((body) => {
+    if (body.includes(TITLE_GENERATION_MARKER)) return fakeGatewayFinalText("Replay whitespace test");
+    switch (step++) {
+      case 0:
+        return fakeGatewayToolCall("ws_sh", "shell", {
+          action: "run",
+          command: "cat payload.bin",
+          profile: "clean",
+        });
+      case 1: {
+        const parsed = shellResult(body, "ws_sh");
+        expect(parsed.exit_code).toBe(0);
+        shHandle = parsed.full_output_handle ?? "";
+        expect(shHandle).toMatch(/^fx-command-replay-[a-f0-9]+-[a-f0-9]{64}\.bin$/);
+        const wrapperLen = Buffer.byteLength(
+          `<command_output handle="${shHandle}" start_byte="1" end_byte="65000" total_bytes="${expectedTotal}">\n</command_output>`,
+          "utf8",
+        );
+        const budget = 65_536 - wrapperLen;
+        for (let s = 1; s <= 9; s++) {
+          const cut = s - 1 + budget;
+          if (cut > escZoneStart && (cut - escZoneStart) % 8 === 3) {
+            capStartByte = s;
+            capExpectedEnd = cut - 3;
+            break;
+          }
+        }
+        return fakeGatewaySse([
+          { type: "tool-call", toolCallId: "ws_range", toolName: "read_tool_result", input: { handle: shHandle, start_byte: 1, byte_count: 512 } },
+          { type: "tool-call", toolCallId: "ws_query", toolName: "read_tool_result", input: { handle: shHandle, query: "QUERY_ROW" } },
+          { type: "tool-call", toolCallId: "ws_esc_end", toolName: "read_tool_result", input: { handle: shHandle, start_byte: 1, byte_count: escIdx + 2 } },
+          { type: "tool-call", toolCallId: "ws_esc_next", toolName: "read_tool_result", input: { handle: shHandle, start_byte: escIdx + 1, byte_count: 32 } },
+          { type: "tool-call", toolCallId: "ws_esc_start", toolName: "read_tool_result", input: { handle: shHandle, start_byte: escIdx + 3, byte_count: 32 } },
+          { type: "tool-call", toolCallId: "ws_esc_tiny", toolName: "read_tool_result", input: { handle: shHandle, start_byte: escIdx + 1, byte_count: 2 } },
+          { type: "tool-call", toolCallId: "ws_bidi_end", toolName: "read_tool_result", input: { handle: shHandle, start_byte: 1, byte_count: bidiIdx + 4 } },
+          { type: "tool-call", toolCallId: "ws_bidi_next", toolName: "read_tool_result", input: { handle: shHandle, start_byte: bidiIdx + 1, byte_count: 32 } },
+          { type: "tool-call", toolCallId: "ws_bidi_start", toolName: "read_tool_result", input: { handle: shHandle, start_byte: bidiIdx + 5, byte_count: 32 } },
+          { type: "tool-call", toolCallId: "ws_bidi_tiny", toolName: "read_tool_result", input: { handle: shHandle, start_byte: bidiIdx + 1, byte_count: 4 } },
+          { type: "tool-call", toolCallId: "ws_cap", toolName: "read_tool_result", input: { handle: shHandle, start_byte: capStartByte, byte_count: 65_536 } },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+      }
+      case 2:
+        rangeOut = toolResultOutput(body, "ws_range");
+        queryOut = toolResultOutput(body, "ws_query");
+        escEndOut = toolResultOutput(body, "ws_esc_end");
+        escNextOut = toolResultOutput(body, "ws_esc_next");
+        escStartOut = toolResultOutput(body, "ws_esc_start");
+        escTinyOut = toolResultOutput(body, "ws_esc_tiny");
+        bidiEndOut = toolResultOutput(body, "ws_bidi_end");
+        bidiNextOut = toolResultOutput(body, "ws_bidi_next");
+        bidiStartOut = toolResultOutput(body, "ws_bidi_start");
+        bidiTinyOut = toolResultOutput(body, "ws_bidi_tiny");
+        capOut = toolResultOutput(body, "ws_cap");
+        return fakeGatewayFinalText("WS_SAFETY_DONE");
+      default:
+        return new Response("unexpected request", { status: 500 });
+    }
+  }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+
+  try {
+    const result = await runFx(["ask", "--json", "--yolo", "Inspect replay whitespace and escape boundaries."], {
+      cwd: root.workspace,
+      env: fixtureEnv(root, gateway, tracePath),
+      timeoutMs: 30_000,
+    });
+    expect(result.code, `${result.stderr}\ntrace: ${tracePath}`).toBe(0);
+    expect(parseAskJson(result.stdout).output).toContain("WS_SAFETY_DONE");
+    expect(capExpectedEnd, `failed to align 64 KiB boundary (trace: ${tracePath})`).toBeGreaterThan(escZoneStart);
+
+    // (a) Range read preserves real whitespace and escapes hazards.
+    const rangePage = parseCommandReplayPage(rangeOut);
+    expect(rangePage.totalBytes).toBe(expectedTotal);
+    expect(rangePage.body).toContain(expectedHead);
+    expect(rangePage.body).not.toContain("\\x0a");
+    expect(rangePage.body).not.toContain("\\x09");
+    expect(rangePage.body).not.toContain("\\x0d");
+
+    // (b) Query read preserves real whitespace and escapes hazards.
+    expect(queryOut).toContain(`[stdout]\n${expectedQuery}\n[/stdout]\n`);
+    expect(queryOut).not.toContain("\\x0a");
+    expect(queryOut).not.toContain("\\x09");
+    expect(queryOut).not.toContain("\\x0d");
+
+    // (c) Split-escape end, next, start, and tiny cuts around \x1b and \u{202e}.
+    const escEnd = parseCommandReplayPage(escEndOut);
+    expect(escEnd.endByte).toBe(escIdx);
+    expect(escEnd.body.endsWith("\\x07")).toBe(true);
+    const escNext = parseCommandReplayPage(escNextOut);
+    expect(escNext.startByte).toBe(escIdx + 1);
+    expect(escNext.body.startsWith("\\x1b[31m")).toBe(true);
+    const escStart = parseCommandReplayPage(escStartOut);
+    expect(escStart.startByte).toBe(escIdx + 5);
+    expect(escStart.body.startsWith("[31m")).toBe(true);
+    const escTiny = parseCommandReplayPage(escTinyOut);
+    expect(escTiny.startByte).toBe(escIdx + 1);
+    expect(escTiny.endByte).toBe(escIdx);
+    expect(escTiny.body).toBe("");
+
+    const bidiEnd = parseCommandReplayPage(bidiEndOut);
+    expect(bidiEnd.endByte).toBe(bidiIdx);
+    expect(bidiEnd.body.endsWith("\\u{009b}")).toBe(true);
+    const bidiNext = parseCommandReplayPage(bidiNextOut);
+    expect(bidiNext.startByte).toBe(bidiIdx + 1);
+    expect(bidiNext.body.startsWith("\\u{202e}\\xff\u2603\n")).toBe(true);
+    const bidiStart = parseCommandReplayPage(bidiStartOut);
+    expect(bidiStart.startByte).toBe(bidiIdx + 9);
+    expect(bidiStart.body.startsWith("\\xff\u2603\n")).toBe(true);
+    const bidiTiny = parseCommandReplayPage(bidiTinyOut);
+    expect(bidiTiny.startByte).toBe(bidiIdx + 1);
+    expect(bidiTiny.endByte).toBe(bidiIdx);
+    expect(bidiTiny.body).toBe("");
+
+    // (d) Wrapper-capped 65536-byte read snaps backward cleanly without splitting \u{202e}.
+    expect(Buffer.byteLength(capOut, "utf8")).toBeLessThanOrEqual(65_536);
+    expect(capOut.endsWith("</command_output>")).toBe(true);
+    const capPage = parseCommandReplayPage(capOut);
+    expect(capPage.startByte).toBe(capStartByte);
+    expect(capPage.endByte).toBe(capExpectedEnd);
+    expect(capPage.body.endsWith("\\u{202e}")).toBe(true);
+  } catch (err) {
+    console.error(`FX_TRACE_LOG=${tracePath}`);
+    throw err;
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 40_000);
+
+test("read_tool_result command-replay whitespace deterministic seeded fuzz paging", async () => {
+  const root = createFixtureRoot("rtr-ws-fuzz");
+  const tracePath = join(root.root, "trace.log");
+  const rng = replayMulberry32(0x7a31d9e5);
+  const randInt = (min: number, max: number) => min + Math.floor(rng() * (max - min + 1));
+
+  // No literal backslash so every backslash in the projected body is an emitted escape.
+  const tokens: Array<{ raw: Buffer; proj: Buffer; isEscape: boolean }> = [
+    { raw: Buffer.from("a"), proj: Buffer.from("a"), isEscape: false },
+    { raw: Buffer.from("b"), proj: Buffer.from("b"), isEscape: false },
+    { raw: Buffer.from("0"), proj: Buffer.from("0"), isEscape: false },
+    { raw: Buffer.from("["), proj: Buffer.from("["), isEscape: false },
+    { raw: Buffer.from("]"), proj: Buffer.from("]"), isEscape: false },
+    { raw: Buffer.from(" "), proj: Buffer.from(" "), isEscape: false },
+    { raw: Buffer.from("\n"), proj: Buffer.from("\n"), isEscape: false },
+    { raw: Buffer.from("\t"), proj: Buffer.from("\t"), isEscape: false },
+    { raw: Buffer.from("\r"), proj: Buffer.from("\r"), isEscape: false },
+    { raw: Buffer.from([0x00]), proj: Buffer.from("\\x00"), isEscape: true },
+    { raw: Buffer.from([0x07]), proj: Buffer.from("\\x07"), isEscape: true },
+    { raw: Buffer.from([0x1b]), proj: Buffer.from("\\x1b"), isEscape: true },
+    { raw: Buffer.from([0x7f]), proj: Buffer.from("\\x7f"), isEscape: true },
+    { raw: Buffer.from("\u202e", "utf8"), proj: Buffer.from("\\u{202e}"), isEscape: true },
+    { raw: Buffer.from("\u2603", "utf8"), proj: Buffer.from("\u2603", "utf8"), isEscape: false },
+    { raw: Buffer.from([0xff]), proj: Buffer.from("\\xff"), isEscape: true },
+  ];
+
+  const rawParts: Buffer[] = [];
+  const projParts: Buffer[] = [Buffer.from("[stdout]\n", "utf8")];
+  const escapeSpans: Array<{ start: number; end: number }> = [];
+  let rawLen = 0;
+  let projLen = projParts[0]!.length;
+  while (rawLen < 22_000) {
+    const tok = tokens[Math.floor(rng() * tokens.length)]!;
+    rawParts.push(tok.raw);
+    rawLen += tok.raw.length;
+    if (tok.isEscape) escapeSpans.push({ start: projLen, end: projLen + tok.proj.length });
+    projParts.push(tok.proj);
+    projLen += tok.proj.length;
+  }
+  const closeTag = Buffer.from("\n[/stdout]\n", "utf8");
+  projParts.push(closeTag);
+  projLen += closeTag.length;
+
+  writeFileSync(join(root.workspace, "fuzz.bin"), Buffer.concat(rawParts));
+  const expectedProjected = Buffer.concat(projParts);
+
+  const randomQueries: Array<{ id: string; startByte: number; byteCount: number }> = [];
+  for (let i = 0; i < 20; i++) {
+    randomQueries.push({ id: `fz_r_${i}`, startByte: randInt(1, projLen), byteCount: randInt(12, 512) });
+  }
+  for (let i = 0; i < 12; i++) {
+    const sp = escapeSpans[Math.floor(rng() * escapeSpans.length)]!;
+    randomQueries.push({ id: `fz_m_${i}`, startByte: sp.start + randInt(2, sp.end - sp.start), byteCount: randInt(12, 64) });
+  }
+  for (let i = 0; i < 8; i++) {
+    const sp = escapeSpans[Math.floor(rng() * escapeSpans.length)]!;
+    randomQueries.push({ id: `fz_t_${i}`, startByte: sp.start + 1, byteCount: randInt(1, 11) });
+  }
+
+  const windowStart = randInt(100, projLen - 3_000);
+  const windowTargetEnd = windowStart + 2_048;
+  let windowCursor = windowStart;
+  let windowStep = 0;
+  let lastWindowCallId = "";
+  const windowPages: Array<{ startByte: number; endByte: number; body: string }> = [];
+  const randomOutputs = new Map<string, string>();
+  let shHandle = "";
+  let phase = 0;
+
+  const gateway = startDynamicFakeGateway((body) => {
+    if (body.includes(TITLE_GENERATION_MARKER)) return fakeGatewayFinalText("Replay fuzz test");
+    if (phase === 0) {
+      phase = 1;
+      return fakeGatewayToolCall("fz_sh", "shell", { action: "run", command: "cat fuzz.bin", profile: "clean" });
+    }
+    if (phase === 1) {
+      const parsed = shellResult(body, "fz_sh");
+      expect(parsed.exit_code).toBe(0);
+      shHandle = parsed.full_output_handle ?? "";
+      expect(shHandle).toMatch(/^fx-command-replay-[a-f0-9]+-[a-f0-9]{64}\.bin$/);
+      phase = 2;
+      return fakeGatewaySse([
+        ...randomQueries.slice(0, 20).map((q) => ({
+          type: "tool-call",
+          toolCallId: q.id,
+          toolName: "read_tool_result",
+          input: { handle: shHandle, start_byte: q.startByte, byte_count: q.byteCount },
+        })),
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]);
+    }
+    if (phase === 2) {
+      for (const q of randomQueries.slice(0, 20)) randomOutputs.set(q.id, toolResultOutput(body, q.id));
+      phase = 3;
+      return fakeGatewaySse([
+        ...randomQueries.slice(20).map((q) => ({
+          type: "tool-call",
+          toolCallId: q.id,
+          toolName: "read_tool_result",
+          input: { handle: shHandle, start_byte: q.startByte, byte_count: q.byteCount },
+        })),
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]);
+    }
+    if (phase === 3) {
+      for (const q of randomQueries.slice(20)) randomOutputs.set(q.id, toolResultOutput(body, q.id));
+      phase = 4;
+    } else if (lastWindowCallId) {
+      const page = parseCommandReplayPage(toolResultOutput(body, lastWindowCallId));
+      windowPages.push({ startByte: page.startByte, endByte: page.endByte, body: page.body });
+      if (page.endByte < windowCursor || page.endByte >= windowTargetEnd || windowStep >= 40) {
+        return fakeGatewayFinalText("WS_FUZZ_DONE");
+      }
+      windowCursor = page.endByte + 1;
+    }
+    lastWindowCallId = `fz_w_${windowStep++}`;
+    return fakeGatewayToolCall(lastWindowCallId, "read_tool_result", {
+      handle: shHandle,
+      start_byte: windowCursor,
+      byte_count: randInt(128, 384),
+    });
+  }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+
+  const isInsideEscape = (pos: number): boolean => {
+    let lo = 0;
+    let hi = escapeSpans.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const sp = escapeSpans[mid]!;
+      if (pos <= sp.start) hi = mid - 1;
+      else if (pos >= sp.end) lo = mid + 1;
+      else return true;
+    }
+    return false;
+  };
+
+  const assertBodySafe = (body: string, label: string) => {
+    expect(body, `${label} had escaped newline (trace: ${tracePath})`).not.toContain("\\x0a");
+    expect(body, `${label} had escaped tab (trace: ${tracePath})`).not.toContain("\\x09");
+    expect(body, `${label} had escaped CR (trace: ${tracePath})`).not.toContain("\\x0d");
+    expect(body, `${label} had raw BIDI override (trace: ${tracePath})`).not.toContain("\u202e");
+    const buf = Buffer.from(body, "utf8");
+    for (const b of buf) {
+      if (b === 0x0a || b === 0x0d || b === 0x09) continue;
+      if (b < 0x20 || b === 0x7f) {
+        throw new Error(`${label}: raw control byte 0x${b.toString(16)} (trace: ${tracePath})`);
+      }
+    }
+  };
+
+  try {
+    const result = await runFx(["ask", "--json", "--yolo", "Run seeded replay paging checks."], {
+      cwd: root.workspace,
+      env: fixtureEnv(root, gateway, tracePath),
+      timeoutMs: 40_000,
+    });
+    expect(result.code, `${result.stderr}\ntrace: ${tracePath}`).toBe(0);
+    expect(parseAskJson(result.stdout).output).toContain("WS_FUZZ_DONE");
+
+    for (const q of randomQueries) {
+      const raw = randomOutputs.get(q.id)!;
+      const page = parseCommandReplayPage(raw);
+      expect(page.totalBytes, q.id).toBe(expectedProjected.length);
+      expect(isInsideEscape(page.startByte - 1), `${q.id} start split`).toBe(false);
+      expect(isInsideEscape(page.endByte), `${q.id} end split`).toBe(false);
+      assertBodySafe(page.body, q.id);
+      expect(Buffer.from(page.body, "utf8").equals(expectedProjected.subarray(page.startByte - 1, page.endByte)), q.id).toBe(true);
+    }
+
+    expect(windowPages.length).toBeGreaterThan(0);
+    const firstStart = windowPages[0]!.startByte;
+    let prevEnd = firstStart - 1;
+    const joined: Buffer[] = [];
+    for (let i = 0; i < windowPages.length; i++) {
+      const p = windowPages[i]!;
+      expect(p.startByte, `window[${i}] contiguous`).toBe(prevEnd + 1);
+      expect(p.endByte, `window[${i}] progress`).toBeGreaterThanOrEqual(p.startByte);
+      expect(isInsideEscape(p.startByte - 1), `window[${i}] start split`).toBe(false);
+      expect(isInsideEscape(p.endByte), `window[${i}] end split`).toBe(false);
+      assertBodySafe(p.body, `window[${i}]`);
+      joined.push(Buffer.from(p.body, "utf8"));
+      prevEnd = p.endByte;
+    }
+    expect(prevEnd).toBeGreaterThanOrEqual(windowTargetEnd);
+    expect(Buffer.concat(joined).equals(expectedProjected.subarray(firstStart - 1, prevEnd))).toBe(true);
+  } catch (err) {
+    console.error(`FX_TRACE_LOG=${tracePath}`);
+    throw err;
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 50_000);
+
 describe("streaming repetition breaker", () => {
   const ENCODER = new TextEncoder();
   const STEP_TIMEOUT_MS = 25_000;

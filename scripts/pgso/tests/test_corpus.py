@@ -68,6 +68,7 @@ VERIFICATION_E2E_TESTS = (
     "review-model-override.test.ts",
     "oauth-keychain-migration.test.ts",
     "mcp-subagent-bridge.test.ts",
+    "subagent-authority-memory.test.ts",
     "compaction-policy.test.ts",
     "poisoned-repository.test.ts",
     "agent-profile-escalation.test.ts",

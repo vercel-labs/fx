@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
 import { ignoresFileModes } from "./file-modes";
+import { SeededRng } from "./net-sandbox/prng";
 import { pidWrittenTo, processAlive, signalProcess } from "./process-alive";
 import { Profile } from "./shell-sessions";
 import { fakeGatewayFinalText, fakeGatewayToolCall, heldFakeGatewayFinalText, startUpgradeServer, tmuxAvailable } from "./tmux-helpers";
@@ -204,7 +205,7 @@ scenario("a monitor's output wakes an idle agent, at most once every ten seconds
   await shell.session.sendText("Watch the poller.");
   await shell.session.waitForReplyAndTurnEnd("WATCHING_STARTED", 30_000);
   const started = await shell.session.waitForPane((pane) =>
-    /waiting on 1 monitor \([^)]+\) · ↓ to view/.test(pane) && /^full access · gpt-5 {2,}main ↓$/.test(footerRow(pane)), 10_000);
+    /Waiting on 1 monitor \([^)]+\) · ↓ to view/.test(pane) && /^full access · gpt-5 {2,}main ↓$/.test(footerRow(pane)), 10_000);
   expect(started.match(/\b1 monitor\b/g)).toHaveLength(1);
   expect(started).toContain("Started monitor");
   // No one typed again: the first line starts a turn by itself.
@@ -258,11 +259,11 @@ scenario("the footer shows a running monitor beside a working subagent, and a sh
     const shell = await profile.launch({ env: TRACED });
     await shell.session.sendText(prompt);
     await shell.session.waitForReplyAndTurnEnd("BOTH_STARTED", 30_000);
-    const wide = await shell.session.waitForPane((pane) => pane.includes("waiting on 1 subagent and 1 monitor") && footerRow(pane).endsWith("1 subagent working · main ↓"), 15_000);
+    const wide = await shell.session.waitForPane((pane) => pane.includes("Waiting on 1 subagent and 1 monitor") && footerRow(pane).endsWith("1 subagent working · main ↓"), 15_000);
     expect(footerRow(wide)).toMatch(/^full access · gpt-5 {2,}1 subagent working · main ↓$/);
     expect(wide).toContain("↓ to view");
     await shell.session.resizeWindow(44, 48);
-    const short = await shell.session.waitForPane((pane) => pane.includes("waiting on 1 subagent and 1 monitor") && footerRow(pane).includes("main ↓") && !pane.includes("↓ to view"), 15_000);
+    const short = await shell.session.waitForPane((pane) => pane.includes("Waiting on 1 subagent and 1 monitor") && footerRow(pane).includes("main ↓") && !pane.includes("↓ to view"), 15_000);
     expect(footerRow(short)).toMatch(/^gpt-5 +1 subagent working · main ↓$/);
     expect(short.match(/\b1 monitor\b/g)).toHaveLength(1);
     expect(shell.stderrText()).toBe("");
@@ -285,10 +286,10 @@ scenario("the mixed wait row keeps both counts and a long model name", async (pr
     const shell = await profile.launch({ env: { ...TRACED, FX_MODEL: "openai/gpt-6-astra" } });
     await shell.session.sendText(prompt);
     await shell.session.waitForReplyAndTurnEnd("BOTH_STARTED", 30_000);
-    await shell.session.waitForPane((pane) => pane.includes("waiting on 1 subagent and 1 monitor") && footerRow(pane).endsWith("1 subagent working · main ↓"), 15_000);
+    await shell.session.waitForPane((pane) => pane.includes("Waiting on 1 subagent and 1 monitor") && footerRow(pane).endsWith("1 subagent working · main ↓"), 15_000);
     // The mixed activity row shortens without cutting the model name.
     await shell.session.resizeWindow(50, 48);
-    const short = await shell.session.waitForPane((pane) => pane.includes("waiting on 1 subagent and 1 monitor") && footerRow(pane).includes("main ↓") && !pane.includes("↓ to view"), 15_000);
+    const short = await shell.session.waitForPane((pane) => pane.includes("Waiting on 1 subagent and 1 monitor") && footerRow(pane).includes("main ↓") && !pane.includes("↓ to view"), 15_000);
     expect(footerRow(short)).toMatch(/^gpt-6-astra +1 subagent working · main ↓$/);
     expect(short.match(/\b1 monitor\b/g)).toHaveLength(1);
     expect(shell.stderrText()).toBe("");
@@ -574,7 +575,7 @@ scenario("quitting with /exit confirms stop in the v2 snapshot and fx -r restore
   const requestsBefore = profile.gateway.requests.length;
   const second = await profile.launch({ args: ["-r", id], env: TRACED });
   await waitFor(() => monitorTrace(profile, "event=restored id=mon-1 kind=stream").length >= 1, "stream restored after /exit");
-  await second.session.waitForPane((pane) => pane.includes("waiting on 1 monitor") && !footerRow(pane).includes("1 monitor"), 30_000);
+  await second.session.waitForPane((pane) => pane.includes("Waiting on 1 monitor") && !footerRow(pane).includes("1 monitor"), 30_000);
   const restartedPid = await pidOf(profile, pid);
   expect(restartedPid).not.toBe(pid);
   expect(processAlive(restartedPid)).toBe(true);
@@ -831,7 +832,7 @@ scenario("a monitor started right before quit (under 1 second) is flushed into t
   const requestsBefore = profile.gateway.requests.length;
   const second = await profile.launch({ args: ["-r", id], env: TRACED });
   await waitFor(() => monitorTrace(profile, "event=restored id=mon-1 kind=stream").length >= 1, "fast-flushed stream restored");
-  await second.session.waitForPane((pane) => pane.includes("waiting on 1 monitor") && !footerRow(pane).includes("1 monitor"), 30_000);
+  await second.session.waitForPane((pane) => pane.includes("Waiting on 1 monitor") && !footerRow(pane).includes("1 monitor"), 30_000);
   const newPid = await pidOf(profile, pid);
   expect(newPid).not.toBe(pid);
   expect(processAlive(newPid)).toBe(true);
@@ -887,7 +888,7 @@ scenario("/resume to another session and back stops the monitors and restores th
   const requestsBefore = profile.gateway.requests.length;
   expect(await shell.resume("Session Alpha")).toBe(alphaId);
   await waitFor(() => monitorTrace(profile, "event=restored id=mon-1 kind=stream").length >= 1, "Alpha monitor restored on return");
-  await shell.session.waitForPane((pane) => pane.includes("waiting on 1 monitor") && !footerRow(pane).includes("1 monitor"), 30_000);
+  await shell.session.waitForPane((pane) => pane.includes("Waiting on 1 monitor") && !footerRow(pane).includes("1 monitor"), 30_000);
   const newPid = await pidOf(profile, pid);
   expect(newPid).not.toBe(pid);
   expect(processAlive(newPid)).toBe(true);
@@ -1030,7 +1031,7 @@ scenario("a new conversation stops the monitors of the old one, keeps their v2 s
   const requestsBefore = profile.gateway.requests.length;
   expect(await shell.resume("Watch the quiet job.")).toBe(id);
   await waitFor(() => monitorTrace(profile, "event=restored id=mon-1 kind=stream").length >= 1, "restored back from /new");
-  await shell.session.waitForPane((pane) => pane.includes("waiting on 1 monitor") && !footerRow(pane).includes("1 monitor"), 30_000);
+  await shell.session.waitForPane((pane) => pane.includes("Waiting on 1 monitor") && !footerRow(pane).includes("1 monitor"), 30_000);
   const newPid = await pidOf(profile, pid);
   expect(newPid).not.toBe(pid);
   expect(processAlive(newPid)).toBe(true);
@@ -1359,7 +1360,7 @@ const UPGRADE_TIMEOUT = 120_000;
 async function waitPastUpgradeWindow(session: { waitForPane: (test: (pane: string) => boolean, ms: number) => Promise<string> }) {
   const ready = Date.now();
   await session.waitForPane(pane => {
-    const row = pane.match(/waiting on 1 monitor \([^)]+\)/)?.[0] ?? "";
+    const row = pane.match(/Waiting on 1 monitor \([^)]+\)/)?.[0] ?? "";
     return Date.now() - ready >= 3_000 && parseElapsedSeconds(row) >= 3;
   }, 15_000);
 }
@@ -1409,7 +1410,7 @@ upgradeScenario("Ctrl+G upgrade cleanly stops a stream monitor and restores it s
   await waitFor(() => existsSync(recordPath(profile, id)), "the monitor record");
   const oldPid = await pidOf(profile);
   expect(processAlive(oldPid)).toBe(true);
-  await shell.session.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+  await shell.session.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
   const requestsBefore = profile.gateway.requests.length;
 
   await shell.session.sendHexBytes(["07"]);
@@ -1496,7 +1497,7 @@ upgradeScenario("monitor auto-update waits while a scheduled check is in flight 
   await shell.session.waitForReplyAndTurnEnd("GATED_SCHED_STARTED", 30_000);
   const checkPid = await pidWrittenTo(join(profile.workspace, "sched.pid"));
   expect(processAlive(checkPid)).toBe(true);
-  await shell.session.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+  await shell.session.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
   // Stay past the 1500ms quiet window while the check is still in flight: auto-update must hold.
   await waitPastUpgradeWindow(shell.session);
@@ -1532,7 +1533,7 @@ upgradeScenario("monitor auto-update stays blocked while a continuous watch runs
   await waitFor(() => existsSync(recordPath(profile, id)), "stream snapshot saved");
   const oldPid = await pidOf(profile);
   expect(processAlive(oldPid)).toBe(true);
-  await shell.session.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+  await shell.session.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
   // Any running command blocks an idle auto-update, a monitor's too.
   await waitPastUpgradeWindow(shell.session);
@@ -1579,7 +1580,7 @@ upgradeScenario("monitor auto-update stays blocked while a continuous watch appr
   await shell.session.waitForReplyAndTurnEnd("ASK_STREAM_STARTED", 30_000);
   const oldPid = await pidOf(profile);
   expect(processAlive(oldPid)).toBe(true);
-  await shell.session.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+  await shell.session.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
   // Past the quiet window, auto-update must remain blocked and never strand the running stream.
   await waitPastUpgradeWindow(shell.session);
@@ -1845,7 +1846,7 @@ scenario("a monitor's id in the trace holds no label, command, or prompt text, a
   await shell.session.resizeWindow(120, 30, 150);
   await shell.session.sendText("Start both.");
   await shell.session.waitForReplyAndTurnEnd("BOTH_STARTED", 30_000);
-  await shell.session.waitForPane((pane) => pane.includes("waiting on 1 monitor") && footerRow(pane).includes("1 reminder"), 30_000);
+  await shell.session.waitForPane((pane) => pane.includes("Waiting on 1 monitor") && footerRow(pane).includes("1 reminder"), 30_000);
   expect(stopIdOf(toolResult(profile, "r1"))).not.toBe("");
   expect(stopIdOf(toolResult(profile, "c1"))).not.toBe("");
 
@@ -1854,7 +1855,7 @@ scenario("a monitor's id in the trace holds no label, command, or prompt text, a
   await shell.session.waitForText("Monitors 2", 30_000);
   const listed = (await shell.session.capturePane()).replace(/\s+/g, " ");
   await shell.session.sendKeys("Escape");
-  await shell.session.waitForPane((pane) => pane.includes("waiting on 1 monitor") && footerRow(pane).includes("1 reminder"), 30_000);
+  await shell.session.waitForPane((pane) => pane.includes("Waiting on 1 monitor") && footerRow(pane).includes("1 reminder"), 30_000);
 
   await shell.session.sendText("Stop both.");
   await shell.session.waitForReplyAndTurnEnd("BOTH_STOPPED", 30_000);
@@ -1884,7 +1885,7 @@ scenario("/monitor opens an inline menu with list, 40-column fit, detail, stop a
   await shell.session.resizeWindow(100, 24, 150);
   await shell.session.sendText("Start both monitors.");
   await shell.session.waitForReplyAndTurnEnd("BOTH_STARTED", 30_000);
-  await shell.session.waitForPane((pane) => pane.includes("waiting on 1 monitor") && footerRow(pane).includes("1 reminder"), 30_000);
+  await shell.session.waitForPane((pane) => pane.includes("Waiting on 1 monitor") && footerRow(pane).includes("1 reminder"), 30_000);
   const pid = await pidWrittenTo(pidFile);
   expect(processAlive(pid)).toBe(true);
 
@@ -2062,7 +2063,7 @@ scenario("quit and resume restores v2 scheduled command and reminder in place, a
   const requestsBefore = profile.gateway.requests.length;
   const second = await profile.launch({ args: ["-r", id], env: TRACED });
   await waitFor(() => monitorTrace(profile, "event=restored ").length >= 2, "both v2 monitors restored", 30_000);
-  await second.session.waitForPane((pane) => pane.includes("waiting on 1 monitor") && footerRow(pane).includes("1 reminder"), 30_000);
+  await second.session.waitForPane((pane) => pane.includes("Waiting on 1 monitor") && footerRow(pane).includes("1 reminder"), 30_000);
   expect(profile.gateway.requests.length).toBe(requestsBefore);
   await second.session.sendText("/monitor stop mon-1");
   await second.session.waitForText("Monitor mon-1 stopped.", 30_000);
@@ -2370,7 +2371,7 @@ scenario("monitor switcher opens on Down with active monitors alone, preserves C
   await shell.session.resizeWindow(100, 24, 150);
   await shell.session.sendText("Start two monitors for picker.");
   await shell.session.waitForReplyAndTurnEnd("PICKER_MONITORS_LIVE", 30_000);
-  await shell.session.waitForText("waiting on 1 monitor", 30_000);
+  await shell.session.waitForText("Waiting on 1 monitor", 30_000);
 
   // 1. Empty composer Down opens the combined list even with no other agents.
   await shell.session.sendKeys("Down");
@@ -2448,7 +2449,7 @@ scenario("monitor switcher lists monitor rows alongside subagents without accide
     await shell.session.resizeWindow(100, 24, 150);
     await shell.session.sendText(prompt);
     await shell.session.waitForReplyAndTurnEnd("SWITCHER_BOTH_LIVE", 30_000);
-    await shell.session.waitForPane((pane) => pane.includes("waiting on 1 subagent and 1 monitor") && footerRow(pane).endsWith("1 subagent working · main ↓"), 15_000);
+    await shell.session.waitForPane((pane) => pane.includes("Waiting on 1 subagent and 1 monitor") && footerRow(pane).endsWith("1 subagent working · main ↓"), 15_000);
 
     // Open combined picker with Down: main, helper, and mon-1 all appear.
     await shell.session.sendKeys("Down");
@@ -2478,7 +2479,7 @@ scenario("monitor switcher lists monitor rows alongside subagents without accide
     await shell.session.sendKeys("Escape");
     await shell.session.waitForText("Agents 2 · Monitors 1", 15_000);
     await shell.session.sendKeys("Escape");
-    await shell.session.waitForPane((pane) => pane.includes("waiting on 1 subagent and 1 monitor") && footerRow(pane).endsWith("1 subagent working · main ↓"), 15_000);
+    await shell.session.waitForPane((pane) => pane.includes("Waiting on 1 subagent and 1 monitor") && footerRow(pane).endsWith("1 subagent working · main ↓"), 15_000);
     expect(shell.stderrText()).toBe("");
     await shell.quit();
   } finally {
@@ -2519,11 +2520,11 @@ scenario("monitor activity: active stream and scheduled command show wait row, s
   await shell.session.sendText("Watch quiet stream.");
   await shell.session.waitForReplyAndTurnEnd("STREAM_STARTED", 30_000);
   await shell.session.waitForPane(
-    (pane) => /waiting on 1 monitor \(\d+s\) · ↓ to view/.test(pane) && !footerRow(pane).includes("Full access enabled"),
+    (pane) => /Waiting on 1 monitor \(\d+s\) · ↓ to view/.test(pane) && !footerRow(pane).includes("Full access enabled"),
     15_000,
   );
   const streamGrid = await shell.session.capturePaneGrid();
-  const streamWaitRow = streamGrid.find((row) => /waiting on 1 monitor \(\d+s\) · ↓ to view/.test(row));
+  const streamWaitRow = streamGrid.find((row) => /Waiting on 1 monitor \(\d+s\) · ↓ to view/.test(row));
   expect(streamWaitRow).toBeDefined();
   expect(footerRow(streamGrid.join("\n"))).toEndWith("main ↓");
   expect(footerRow(streamGrid.join("\n"))).not.toContain("1 monitor");
@@ -2533,11 +2534,11 @@ scenario("monitor activity: active stream and scheduled command show wait row, s
 
   // 2. Draft in composer switches key hint to ctrl+x, and 40-col grid drops the key hint so it stays on one row.
   await shell.session.sendKeys("d", "r", "a", "f", "t");
-  await shell.session.waitForPane((pane) => /waiting on 1 monitor \([^)]+\) · ctrl\+x to view/.test(pane), 10_000);
+  await shell.session.waitForPane((pane) => /Waiting on 1 monitor \([^)]+\) · ctrl\+x to view/.test(pane), 10_000);
   await shell.session.resizeWindow(40, 28, 150);
-  await shell.session.waitForPane((pane) => /waiting on 1 monitor \([^)]+\)/.test(pane) && !pane.includes("to view"), 10_000);
+  await shell.session.waitForPane((pane) => /Waiting on 1 monitor \([^)]+\)/.test(pane) && !pane.includes("to view"), 10_000);
   const narrowGrid = await shell.session.capturePaneGrid();
-  const narrowRow = narrowGrid.find((row) => /waiting on 1 monitor \([^)]+\)/.test(row));
+  const narrowRow = narrowGrid.find((row) => /Waiting on 1 monitor \([^)]+\)/.test(row));
   expect(narrowRow).toBeDefined();
   expect(narrowRow!.trimEnd().length).toBeLessThanOrEqual(40);
   expect(narrowRow).not.toContain("to view");
@@ -2545,27 +2546,27 @@ scenario("monitor activity: active stream and scheduled command show wait row, s
   await shell.session.sendKeys("C-u");
   await shell.session.waitForPane((pane) => footerRow(pane).endsWith("main ↓"), 10_000);
   await shell.session.resizeWindow(100, 28, 150);
-  await shell.session.waitForPane((pane) => /waiting on 1 monitor \([^)]+\) · ↓ to view/.test(pane), 10_000);
+  await shell.session.waitForPane((pane) => /Waiting on 1 monitor \([^)]+\) · ↓ to view/.test(pane), 10_000);
 
   // 4. Elapsed spans across turns: wait until >= 2s, wake via event, verify elapsed did not reset.
-  await shell.session.waitForPane((pane) => parseElapsedSeconds(pane.match(/waiting on 1 monitor \([^)]+\)/)?.[0] ?? "") >= 2, 10_000);
+  await shell.session.waitForPane((pane) => parseElapsedSeconds(pane.match(/Waiting on 1 monitor \([^)]+\)/)?.[0] ?? "") >= 2, 10_000);
   openGate(profile);
   await shell.session.waitForReplyAndTurnEnd("STREAM_EVENT_SEEN", 30_000);
-  const afterEventPane = await shell.session.waitForPane((pane) => /waiting on 1 monitor \([^)]+\) · ↓ to view/.test(pane), 10_000);
-  const afterEventSeconds = parseElapsedSeconds(afterEventPane.match(/waiting on 1 monitor \([^)]+\)/)?.[0] ?? "");
+  const afterEventPane = await shell.session.waitForPane((pane) => /Waiting on 1 monitor \([^)]+\) · ↓ to view/.test(pane), 10_000);
+  const afterEventSeconds = parseElapsedSeconds(afterEventPane.match(/Waiting on 1 monitor \([^)]+\)/)?.[0] ?? "");
   expect(afterEventSeconds).toBeGreaterThanOrEqual(2);
   expect(programStatusTrace(profile).at(-1)).toContain("activity=working");
 
   // 5. Stopping the stream monitor clears the wait row and settles program_status.
   await shell.session.sendText("/monitor stop mon-1");
   await shell.session.waitForText("Monitor mon-1 stopped.", 30_000);
-  await shell.session.waitForPane((pane) => !pane.includes("waiting on 1 monitor"), 10_000);
+  await shell.session.waitForPane((pane) => !pane.includes("Waiting on 1 monitor"), 10_000);
   await waitFor(() => programStatusTrace(profile).at(-1)?.includes("activity=settled") ?? false, "program_status settled after stream stop", 10_000);
 
   // 6. Scheduled command monitor shows wait row and keeps program_status working between runs, then clears on stop.
   await shell.session.sendText("Start scheduled watch.");
   await shell.session.waitForReplyAndTurnEnd("SCHED_STARTED", 30_000);
-  await shell.session.waitForPane((pane) => /waiting on 1 monitor \([^)]+\) · ↓ to view/.test(pane), 15_000);
+  await shell.session.waitForPane((pane) => /Waiting on 1 monitor \([^)]+\) · ↓ to view/.test(pane), 15_000);
   const schedGrid = await shell.session.capturePaneGrid();
   expect(footerRow(schedGrid.join("\n"))).toEndWith("main ↓");
   expect(footerRow(schedGrid.join("\n"))).not.toContain("1 monitor");
@@ -2573,7 +2574,7 @@ scenario("monitor activity: active stream and scheduled command show wait row, s
 
   await shell.session.sendText("/monitor stop mon-2");
   await shell.session.waitForText("Monitor mon-2 stopped.", 30_000);
-  await shell.session.waitForPane((pane) => !pane.includes("waiting on 1 monitor"), 10_000);
+  await shell.session.waitForPane((pane) => !pane.includes("Waiting on 1 monitor"), 10_000);
   await waitFor(() => programStatusTrace(profile).at(-1)?.includes("activity=settled") ?? false, "program_status settled after scheduled stop", 10_000);
   expect(footerRow(await shell.session.capturePane())).not.toContain("main ↓");
   await shell.quit();
@@ -2596,7 +2597,7 @@ scenario("monitor activity: mixed subagent and monitor shows combined row, fits 
     await shell.session.waitForReplyAndTurnEnd("MIXED_STARTED", 30_000);
 
     await shell.session.waitForPane(
-      (pane) => /waiting on 1 subagent and 1 monitor \([^)]+\) · ↓ to view/.test(pane) && footerRow(pane).includes("1 subagent working"),
+      (pane) => /Waiting on 1 subagent and 1 monitor \([^)]+\) · ↓ to view/.test(pane) && footerRow(pane).includes("1 subagent working"),
       15_000,
     );
     const wideGrid = await shell.session.capturePaneGrid();
@@ -2607,24 +2608,53 @@ scenario("monitor activity: mixed subagent and monitor shows combined row, fits 
     // 40 cols drops key hint and clock so mixed row stays on one line.
     await shell.session.resizeWindow(40, 28, 150);
     await shell.session.waitForPane(
-      (pane) => pane.includes("waiting on 1 subagent and 1 monitor") && !pane.includes("↓ to view"),
+      (pane) => pane.includes("Waiting on 1 subagent and 1 monitor") && !pane.includes("↓ to view"),
       10_000,
     );
     const narrowGrid = await shell.session.capturePaneGrid();
-    const mixedNarrowRow = narrowGrid.find((row) => row.includes("waiting on 1 subagent and 1 monitor"));
+    const mixedNarrowRow = narrowGrid.find((row) => row.includes("Waiting on 1 subagent and 1 monitor"));
     expect(mixedNarrowRow).toBeDefined();
     expect(mixedNarrowRow!.trimEnd().length).toBeLessThanOrEqual(40);
+    const rng = new SeededRng(0x57616974);
+    const widths = [30, 36, 37, 24];
+    while (widths.length < 16) {
+      const next = rng.int(24, 110);
+      if (next !== widths.at(-1)) widths.push(next);
+    }
+    const tier4 = /^1 subagent and 1 monitor\s*$/;
+    const tier3 = /^(?:• |  )Waiting on 1 subagent and 1 monitor\s*$/;
+    const tier2 = /^(?:• |  )Waiting on 1 subagent and 1 monitor \(((?:\d+m)?\d+s)\)\s*$/;
+    const tier1 = /^(?:• |  )Waiting on 1 subagent and 1 monitor \(((?:\d+m)?\d+s)\) · ↓ to view\s*$/;
+    for (const w of widths) {
+      await shell.session.resizeWindow(w, 28, 150);
+      const matchedPane = await shell.session.waitForPane((pane) => {
+        if (pane.includes("waiting on")) return false;
+        if (w <= 36 && pane.includes("Waiting on")) return false;
+        return pane.split("\n").some((row) => {
+          if (row.trimEnd().length > w) return false;
+          if (w <= 36) return tier4.test(row);
+          const m1 = row.match(tier1);
+          if (m1) return 52 + m1[1]!.length <= w;
+          const m2 = row.match(tier2);
+          if (m2) return 40 + m2[1]!.length <= w && w < 52 + m2[1]!.length;
+          if (tier3.test(row)) return w < 46;
+          return false;
+        });
+      }, 10_000);
+      expect(matchedPane).not.toContain("waiting on");
+      if (w <= 36) expect(matchedPane).not.toContain("Waiting on");
+    }
     await shell.session.resizeWindow(100, 28, 150);
 
     // Finish the subagent: monitor alone still holds the wait row and program_status working.
     child.release("CHILD_FINISHED");
     await shell.session.waitForReplyAndTurnEnd("MAIN_SAW_CHILD_DONE", 30_000);
-    await shell.session.waitForPane((pane) => /waiting on 1 monitor \([^)]+\) · ↓ to view/.test(pane), 15_000);
+    await shell.session.waitForPane((pane) => /Waiting on 1 monitor \([^)]+\) · ↓ to view/.test(pane), 15_000);
     expect(programStatusTrace(profile).at(-1)).toContain("activity=working");
 
     await shell.session.sendText("/monitor stop mon-1");
     await shell.session.waitForText("Monitor mon-1 stopped.", 30_000);
-    await shell.session.waitForPane((pane) => !pane.includes("waiting on 1 monitor"), 10_000);
+    await shell.session.waitForPane((pane) => !pane.includes("Waiting on 1 monitor"), 10_000);
     await waitFor(() => programStatusTrace(profile).at(-1)?.includes("activity=settled") ?? false, "program_status settled after mixed stop", 10_000);
     await shell.quit();
   } finally {
@@ -2647,7 +2677,7 @@ scenario("monitor activity: reminder-only settles without waiting row and keeps 
   await shell.session.waitForPane((pane) => footerRow(pane).includes("1 reminder"), 10_000);
   const grid = await shell.session.capturePaneGrid();
   const joined = grid.join("\n");
-  expect(joined).not.toContain("waiting on");
+  expect(joined).not.toContain("Waiting on");
   expect(footerRow(joined)).toContain("1 reminder");
   await shell.quit();
 });
@@ -2666,7 +2696,7 @@ scenario("monitor activity: child view inherits parent monitor working state whi
   await shell.session.resizeWindow(100, 28, 150);
   await shell.session.sendText(prompt);
   await shell.session.waitForReplyAndTurnEnd("PARENT_GOT_HELPER", 30_000);
-  await shell.session.waitForPane((pane) => /waiting on 1 monitor \([^)]+\) · ↓ to view/.test(pane), 15_000);
+  await shell.session.waitForPane((pane) => /Waiting on 1 monitor \([^)]+\) · ↓ to view/.test(pane), 15_000);
   expect(programStatusTrace(profile).at(-1)).toContain("activity=working");
 
   // Open agent list: fx 1 shows "monitoring", not "finished" or "idle".
@@ -2681,7 +2711,7 @@ scenario("monitor activity: child view inherits parent monitor working state whi
   await shell.session.sendKeys("Enter");
   await shell.session.waitForPane((pane) => footerRow(pane).includes("helper"), 10_000);
   const childGrid = await shell.session.capturePaneGrid();
-  expect(childGrid.join("\n")).not.toContain("waiting on 1 monitor");
+  expect(childGrid.join("\n")).not.toContain("Waiting on 1 monitor");
   expect(programStatusTrace(profile).at(-1)).toContain("activity=working");
 
   // Switch to second top-level instance `fx 2`: no monitor leakage, no premature "fx 1 finished", program_status settles.
@@ -2693,7 +2723,7 @@ scenario("monitor activity: child view inherits parent monitor working state whi
   await waitFor(() => programStatusTrace(profile).at(-1)?.includes("activity=settled") ?? false, "second instance settled", 10_000);
   const inst2Grid = await shell.session.capturePaneGrid();
   const inst2Joined = inst2Grid.join("\n");
-  expect(inst2Joined).not.toContain("waiting on 1 monitor");
+  expect(inst2Joined).not.toContain("Waiting on 1 monitor");
   expect(footerRow(inst2Joined)).not.toContain("finished");
 
   // Switch back to fx 1: working status and wait row return, then clear on stop.
@@ -2702,12 +2732,12 @@ scenario("monitor activity: child view inherits parent monitor working state whi
   await shell.session.sendKeys("Up");
   await shell.session.sendKeys("Up");
   await shell.session.sendKeys("Enter");
-  await shell.session.waitForPane((pane) => /waiting on 1 monitor \([^)]+\) · ↓ to view/.test(pane), 15_000);
+  await shell.session.waitForPane((pane) => /Waiting on 1 monitor \([^)]+\) · ↓ to view/.test(pane), 15_000);
   await waitFor(() => programStatusTrace(profile).at(-1)?.includes("activity=working") ?? false, "fx 1 working again", 10_000);
 
   await shell.session.sendText("/monitor stop mon-1");
   await shell.session.waitForText("Monitor mon-1 stopped.", 30_000);
-  await shell.session.waitForPane((pane) => !pane.includes("waiting on 1 monitor"), 10_000);
+  await shell.session.waitForPane((pane) => !pane.includes("Waiting on 1 monitor"), 10_000);
   await waitFor(() => programStatusTrace(profile).at(-1)?.includes("activity=settled") ?? false, "fx 1 settled after stop", 10_000);
   await shell.quit();
 });
@@ -2739,7 +2769,7 @@ scenario("a full session restores all 16 long reminders twice and rejects the 17
   for (const width of [40, 100]) {
     const next = await profile.launch({ args: ["-r", id], width, env: TRACED_STATUS });
     await next.session.waitForText("16 reminders", 15_000);
-    expect(await next.session.capturePane()).not.toContain("waiting on");
+    expect(await next.session.capturePane()).not.toContain("Waiting on");
     await next.session.sendKeys("Down");
     await next.session.waitForText("Monitors 16", 15_000);
     await next.session.sendKeys("Escape");
@@ -2911,7 +2941,7 @@ scenario("monitor controls: pause/resume, check now without overlap, and a stop 
   await shell.session.sendKeys("Escape");
   await shell.session.waitForText("paused · every 5m", 15_000);
   await shell.session.sendKeys("Escape");
-  await shell.session.waitForPane((pane) => pane.includes("waiting on 1 monitor") && !footerRow(pane).includes("1 monitor"), 15_000);
+  await shell.session.waitForPane((pane) => pane.includes("Waiting on 1 monitor") && !footerRow(pane).includes("1 monitor"), 15_000);
 
   // 3. Re-open /monitor and resume scheduled command mon-1 via permission gate.
   await shell.session.sendText("/monitor");
@@ -2966,7 +2996,7 @@ scenario("monitor controls: pause/resume, check now without overlap, and a stop 
 
   // 7. Esc closes the menu cleanly; footer shows only mon-1.
   await shell.session.sendKeys("Escape");
-  await shell.session.waitForPane((pane) => pane.includes("waiting on 1 monitor") && !footerRow(pane).includes("1 monitor"), 15_000);
+  await shell.session.waitForPane((pane) => pane.includes("Waiting on 1 monitor") && !footerRow(pane).includes("1 monitor"), 15_000);
   await shell.quit();
 });
 
@@ -3259,7 +3289,7 @@ scenario("monitor details show live states, timing, countdowns, latest output, r
   await shell.session.resizeWindow(100, 28, 150);
   await shell.session.sendText("Start all three monitors.");
   await shell.session.waitForReplyAndTurnEnd("THREE_STARTED", 30_000);
-  await shell.session.waitForPane((pane) => pane.includes("waiting on 2 monitors") && footerRow(pane).includes("1 reminder"), 30_000);
+  await shell.session.waitForPane((pane) => pane.includes("Waiting on 2 monitors") && footerRow(pane).includes("1 reminder"), 30_000);
 
   openGate(profile);
   await shell.session.waitForReplyAndTurnEnd("SAW_STREAM_HELLO", 30_000);
@@ -3504,7 +3534,7 @@ scenario("monitor log: retained log path, terminal-safe preview, and file bytes 
   await shell.session.resizeWindow(100, 28, 150);
   await shell.session.sendText("Start watch and reminder for retained log checks.");
   await shell.session.waitForReplyAndTurnEnd("LOG_MONITORS_STARTED", 30_000);
-  await shell.session.waitForPane((pane) => pane.includes("waiting on 1 monitor") && footerRow(pane).includes("1 reminder"), 30_000);
+  await shell.session.waitForPane((pane) => pane.includes("Waiting on 1 monitor") && footerRow(pane).includes("1 reminder"), 30_000);
   const sessionId = shell.current()!;
 
   openGate(profile);
@@ -3944,7 +3974,7 @@ scenario("monitor recovery restores full-access scheduled echo green every 5m wi
   const first = await profile.launch({ env: TRACED });
   await first.session.sendText("Schedule echo green.");
   await first.session.waitForReplyAndTurnEnd("GREEN_SCHEDULED", 30_000);
-  await first.session.waitForPane((pane) => pane.includes("waiting on 1 monitor"), 30_000);
+  await first.session.waitForPane((pane) => pane.includes("Waiting on 1 monitor"), 30_000);
   const id = first.current()!;
   const file = recordPath(profile, id);
   await waitFor(() => {
@@ -3983,7 +4013,7 @@ scenario("monitor recovery restores full-access scheduled echo green every 5m wi
   const reqsBeforeReopen = profile.gateway.requests.length;
   const second = await profile.launch({ args: ["-r", id], env: TRACED });
   await waitFor(() => monitorTrace(profile, "event=restored id=mon-1 kind=scheduled_command").length >= 1, "scheduled echo green restore", 30_000);
-  await second.session.waitForPane((pane) => pane.includes("waiting on 1 monitor"), 30_000);
+  await second.session.waitForPane((pane) => pane.includes("Waiting on 1 monitor"), 30_000);
   await second.session.sendText("/monitor");
   await second.session.waitForText("Monitors 1", 30_000);
   const menuPane = await second.session.capturePane();
@@ -4007,7 +4037,7 @@ scenario("monitor recovery restores full-access scheduled echo green every 5m wi
   await waitFor(() => monitorTrace(profile, "event=restored id=mon-1 kind=scheduled_command").length >= 2, "second restore before stop", 30_000);
   await third.session.sendText("/monitor stop mon-1");
   await third.session.waitForText("Monitor mon-1 stopped.", 30_000);
-  await third.session.waitForPane((pane) => !pane.includes("waiting on 1 monitor"), 30_000);
+  await third.session.waitForPane((pane) => !pane.includes("Waiting on 1 monitor"), 30_000);
   await third.quit();
   expect(existsSync(file)).toBe(false);
 
@@ -4180,7 +4210,7 @@ scenario("monitor recovery handles overdue single check, ask-mode restart, a per
   const reqsBeforeAsk = profile.gateway.requests.length;
   const s3 = await profile.launch({ args: ["-r", id], env: { ...TRACED, FX_PERMISSION_MODE: "ask" } });
   await waitFor(() => monitorTrace(profile, "event=restored id=mon-1 kind=scheduled_command").length >= 2, "ask mode restarts the schedule", 30_000);
-  await s3.session.waitForPane((pane) => pane.includes("waiting on 1 monitor"), 30_000);
+  await s3.session.waitForPane((pane) => pane.includes("Waiting on 1 monitor"), 30_000);
   expect(await s3.session.capturePane()).not.toContain("Would you like");
   expect(monitorTrace(profile, "event=restore_paused")).toHaveLength(0);
   expect(profile.gateway.requests.length).toBe(reqsBeforeAsk);
@@ -4239,7 +4269,7 @@ scenario("monitor recovery handles overdue single check, ask-mode restart, a per
   const repeatsBeforeCrashStream = monitorTrace(profile, "reason=repeat").length;
   const s5 = await profile.launch({ args: ["-r", id], env: TRACED });
   await waitFor(() => monitorTrace(profile, "event=restored id=mon-2 kind=stream").length === 1, "crashed stream restarted", 30_000);
-  await s5.session.waitForPane((pane) => pane.includes("waiting on 1 monitor"), 30_000);
+  await s5.session.waitForPane((pane) => pane.includes("Waiting on 1 monitor"), 30_000);
   const restartedPid1 = await pidWrittenTo(pid1File, { stale: pid1 });
   expect(processAlive(restartedPid1)).toBe(true);
   await waitFor(() => monitorTrace(profile, "reason=repeat").length > repeatsBeforeCrashStream, "the repeated line to be suppressed", 30_000);
@@ -4276,7 +4306,7 @@ scenario("monitor recovery handles overdue single check, ask-mode restart, a per
   const reqsBeforeCleanRestart = profile.gateway.requests.length;
   const s6 = await profile.launch({ args: ["-r", id], env: TRACED });
   await waitFor(() => monitorTrace(profile, "event=restored id=mon-3 kind=stream").length >= 1, "clean stream restored", 30_000);
-  await s6.session.waitForPane((pane) => pane.includes("waiting on 1 monitor"), 30_000);
+  await s6.session.waitForPane((pane) => pane.includes("Waiting on 1 monitor"), 30_000);
   const newPid2 = await pidWrittenTo(pid2File, { stale: pid2 });
   expect(newPid2).not.toBe(pid2);
   expect(processAlive(newPid2)).toBe(true);
@@ -4305,7 +4335,7 @@ test.skipIf(!tmuxAvailable())("monitor recovery restores stream first, schedule 
     const first = await profile.launch({ env: TRACED });
     await first.session.sendText("Start stream, schedule, and reminder in order.");
     await first.session.waitForReplyAndTurnEnd("ALL_THREE_STARTED", 30_000);
-    await first.session.waitForPane((pane) => pane.includes("waiting on 2 monitors") && footerRow(pane).includes("1 reminder"), 30_000);
+    await first.session.waitForPane((pane) => pane.includes("Waiting on 2 monitors") && footerRow(pane).includes("1 reminder"), 30_000);
     const id = first.current()!;
     const file = recordPath(profile, id);
     const pid1 = await pidWrittenTo(pidFile);
@@ -4331,7 +4361,7 @@ test.skipIf(!tmuxAvailable())("monitor recovery restores stream first, schedule 
     const reqsBefore1 = profile.gateway.requests.length;
     const second = await profile.launch({ args: ["-r", id], env: TRACED });
     await waitFor(() => monitorTrace(profile, "event=restored ").length >= 3, "reopen 1 restores all three", 30_000);
-    await second.session.waitForPane((pane) => pane.includes("waiting on 2 monitors") && footerRow(pane).includes("1 reminder"), 30_000);
+    await second.session.waitForPane((pane) => pane.includes("Waiting on 2 monitors") && footerRow(pane).includes("1 reminder"), 30_000);
     const pid2 = await pidWrittenTo(pidFile, { stale: pid1 });
     expect(processAlive(pid2)).toBe(true);
     const liveDisk1 = JSON.parse(readFileSync(file, "utf8"));
@@ -4347,7 +4377,7 @@ test.skipIf(!tmuxAvailable())("monitor recovery restores stream first, schedule 
     const reqsBefore2 = profile.gateway.requests.length;
     const third = await profile.launch({ args: ["-r", id], env: TRACED });
     await waitFor(() => monitorTrace(profile, "event=restored ").length >= 6, "reopen 2 restores all three", 30_000);
-    await third.session.waitForPane((pane) => pane.includes("waiting on 2 monitors") && footerRow(pane).includes("1 reminder"), 30_000);
+    await third.session.waitForPane((pane) => pane.includes("Waiting on 2 monitors") && footerRow(pane).includes("1 reminder"), 30_000);
     const pid3 = await pidWrittenTo(pidFile, { stale: pid2 });
     expect(processAlive(pid3)).toBe(true);
     const liveDisk2 = JSON.parse(readFileSync(file, "utf8"));
