@@ -2221,6 +2221,187 @@ test "stopping background loads joins a full transcript load still running" {
     runtime.stopBackgroundLoads();
 }
 
+fn emptyInstalledPage(req: full_transcript_page.Request) InstalledFullTranscriptPage {
+    return .{ .source = .{ .request = req, .range = .{ .start = 0, .end = 0 } }, .projection = .{ .styles = .{} }, .measured_total_rows = 200, .measurement_snapshot_ready = true };
+}
+
+test "full transcript screen isolation: stopBackgroundLoads frees installed page" {
+    var runtime = TranscriptRuntime{ .layout = testLayoutWithRows(24), .full_transcript_installed_page = emptyInstalledPage(.{ .content_revision = 0, .cols = 80, .anchor = .tail }) };
+    defer runtime.deinit(std.testing.allocator);
+    runtime.stopBackgroundLoads();
+    try std.testing.expect(runtime.full_transcript_installed_page == null and !runtime.full_transcript_installed_page_retired);
+}
+
+test "full transcript screen isolation: retired page blocks empty open and ignores scroll" {
+    var runtime = TranscriptRuntime{
+        .layout = testLayoutWithRows(24),
+        .full_transcript = .{ .depth = .full, .scroll_rows = 3, .follow_tail = false },
+        .full_transcript_installed_page = emptyInstalledPage(.{ .content_revision = 0, .cols = 80, .anchor = .tail }),
+        .full_transcript_installed_page_retired = true,
+    };
+    runtime.full_transcript_installed_page.?.source.range = .{ .start = 10, .end = 20 };
+    runtime.layout.cols = 80;
+    defer runtime.deinit(std.testing.allocator);
+
+    try std.testing.expect(!runtime.fullTranscriptPreparedForOpen());
+    runtime.scrollFullTranscript(.down, .edge);
+    try std.testing.expectEqual(@as(u32, 3), runtime.full_transcript.scroll_rows);
+    try std.testing.expect(!runtime.full_transcript.follow_tail);
+    runtime.scrollFullTranscript(.up, .edge);
+    try std.testing.expectEqual(full_transcript_page.Anchor.tail, runtime.full_transcript_page_anchor);
+}
+
+test "full transcript screen isolation: clearFullTranscriptDetails clears failures and open state and drops stale loads" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{ .layout = testLayoutWithRows(24) };
+    runtime.layout.cols = 80;
+    defer runtime.deinit(alloc);
+    const req = runtime.desiredFullTranscriptPageRequest();
+    runtime.full_transcript = .{ .depth = .full };
+    runtime.full_transcript_open_content_revision = 0;
+    runtime.full_transcript_open_cols = 80;
+    runtime.full_transcript_open_rows = 24;
+    runtime.full_transcript_primary_reanchored = true;
+    runtime.full_transcript_open_request = req;
+    runtime.full_transcript_failed_request = req;
+    runtime.full_transcript_failure_pending = true;
+    runtime.full_transcript_installed_page = emptyInstalledPage(req);
+
+    const stale_task = try std.heap.c_allocator.create(full_transcript_worker.Task);
+    stale_task.* = .{ .source = .{ .request = req, .range = .{ .start = 0, .end = 0 }, .styles = .{} }, .failure = error.OutOfMemory };
+    runtime.full_transcript_page_load.task = stale_task;
+
+    runtime.clearFullTranscriptDetails(alloc);
+    try std.testing.expect(runtime.full_transcript_installed_page == null and runtime.full_transcript.depth == .inline_mode);
+    try std.testing.expect(runtime.full_transcript_open_request == null and runtime.full_transcript_open_content_revision == null);
+    try std.testing.expectEqual(@as(u16, 0), runtime.full_transcript_open_cols | runtime.full_transcript_open_rows);
+    try std.testing.expect(!runtime.full_transcript_primary_reanchored and runtime.full_transcript_failed_request == null and !runtime.full_transcript_failure_pending);
+
+    stale_task.done.store(true, .release);
+    try std.testing.expect(!try runtime.pollFullTranscriptPageLoad());
+    try std.testing.expect(runtime.full_transcript_failed_request == null and !runtime.full_transcript_failure_pending and runtime.full_transcript_installed_page == null);
+}
+
+test "full transcript screen isolation: discard retires busy window_load and blocks stale page install" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{ .layout = testLayoutWithRows(24) };
+    runtime.layout.cols = 80;
+    defer runtime.deinit(alloc);
+    const epoch0_req = runtime.desiredFullTranscriptPageRequest();
+    try std.testing.expectEqual(@as(u64, 0), epoch0_req.screen_epoch);
+
+    runtime.discardFullTranscriptForScreenChange();
+    try std.testing.expectEqual(@as(u64, 1), runtime.full_transcript_screen_epoch);
+    try std.testing.expectEqual(@as(u64, 1), runtime.desiredFullTranscriptPageRequest().screen_epoch);
+
+    // Even an uncancelled stale-epoch page completion is rejected by sameSurface(screen_epoch).
+    const stale_page = try std.heap.c_allocator.create(full_transcript_worker.Task);
+    stale_page.* = .{
+        .source = .{ .request = epoch0_req, .range = .{ .start = 0, .end = 0 }, .styles = .{} },
+        .projection = .{ .styles = .{} },
+    };
+    stale_page.done.store(true, .release);
+    runtime.full_transcript_page_load.task = stale_page;
+    try std.testing.expect(!try runtime.pollFullTranscriptPageLoad());
+    try std.testing.expect(runtime.full_transcript_installed_page == null);
+
+    // Busy window_load retires the installed page until the worker completes.
+    runtime.full_transcript_installed_page = emptyInstalledPage(runtime.desiredFullTranscriptPageRequest());
+    const live_win = try std.heap.c_allocator.create(full_transcript_worker.WindowTask);
+    live_win.* = .{
+        .request = full_transcript_worker.preparedWindowRequest(runtime.desiredFullTranscriptPageRequest(), 100, 4, 20),
+        .projection = &runtime.full_transcript_installed_page.?.projection,
+        .capability = null,
+    };
+    runtime.full_transcript_window_load.task = live_win;
+    runtime.discardFullTranscriptForScreenChange();
+    try std.testing.expectEqual(@as(u64, 2), runtime.full_transcript_screen_epoch);
+    try std.testing.expect(runtime.full_transcript_installed_page != null);
+    try std.testing.expect(runtime.full_transcript_installed_page_retired);
+    try std.testing.expect(live_win.cancel_requested.load(.acquire));
+    try std.testing.expect(runtime.preparedFullTranscriptPageCapability() == null);
+    live_win.done.store(true, .release);
+    try std.testing.expect(!try runtime.pollFullTranscriptPageLoad());
+    try std.testing.expect(runtime.full_transcript_installed_page == null);
+    try std.testing.expect(!runtime.full_transcript_installed_page_retired);
+}
+
+test "full transcript screen isolation: randomized sequence preserves invariants" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{ .layout = testLayoutWithRows(24) };
+    runtime.layout.cols = 80;
+    defer runtime.deinit(alloc);
+    var prng = std.Random.DefaultPrng.init(0x7415_beef);
+    const rng = prng.random();
+    var page_epoch: u64 = 0;
+    for (0..500) |_| {
+        switch (rng.uintLessThan(u8, 8)) {
+            0 => runtime.discardFullTranscriptForScreenChange(),
+            1 => runtime.clearFullTranscriptDetails(alloc),
+            2 => if (!runtime.full_transcript_installed_page_retired and !runtime.full_transcript_window_load.busy() and runtime.full_transcript_installed_page == null) {
+                runtime.full_transcript_installed_page = emptyInstalledPage(runtime.desiredFullTranscriptPageRequest());
+            },
+            3 => if (!runtime.full_transcript_page_load.busy() and !runtime.full_transcript_window_load.busy() and !runtime.full_transcript_installed_page_retired) {
+                const task = try std.heap.c_allocator.create(full_transcript_worker.Task);
+                const fail = rng.boolean();
+                task.* = .{
+                    .source = .{ .request = runtime.desiredFullTranscriptPageRequest(), .range = .{ .start = 0, .end = 0 }, .styles = .{} },
+                    .failure = if (fail) error.OutOfMemory else null,
+                    .projection = if (fail) null else .{ .styles = .{} },
+                    .prepared_window = if (fail) null else .{
+                        .source = try source_preparation.prepareIndexedFullTranscriptWindowSourceInterruptible(
+                            std.heap.c_allocator,
+                            try std.heap.c_allocator.dupe(u8, "p\n"),
+                            runtime.layout.cols,
+                            null,
+                        ),
+                        .start_row = 0,
+                    },
+                };
+                page_epoch = runtime.full_transcript_screen_epoch;
+                runtime.full_transcript_page_load.task = task;
+            },
+            4 => if (runtime.full_transcript_page_load.task) |task| {
+                const stale = page_epoch != runtime.full_transcript_screen_epoch;
+                const had_fail = runtime.full_transcript_failure_pending;
+                task.done.store(true, .release);
+                _ = try runtime.pollFullTranscriptPageLoad();
+                if (stale) try std.testing.expectEqual(had_fail, runtime.full_transcript_failure_pending);
+            },
+            5 => if (runtime.full_transcript_installed_page != null and !runtime.full_transcript_installed_page_retired and !runtime.full_transcript_window_load.busy()) {
+                const win = try std.heap.c_allocator.create(full_transcript_worker.WindowTask);
+                win.* = .{
+                    .request = full_transcript_worker.preparedWindowRequest(runtime.desiredFullTranscriptPageRequest(), 200, rng.uintLessThan(u32, 100), 20),
+                    .projection = &runtime.full_transcript_installed_page.?.projection,
+                    .capability = null,
+                    .failure = if (rng.boolean()) error.OutOfMemory else null,
+                };
+                runtime.full_transcript_window_load.task = win;
+            },
+            6 => if (runtime.full_transcript_window_load.task) |win| {
+                win.done.store(true, .release);
+                _ = try runtime.pollFullTranscriptPageLoad();
+            },
+            else => {
+                const before_scroll = runtime.full_transcript.scroll_rows;
+                const before_anchor = runtime.full_transcript_page_anchor;
+                runtime.scrollFullTranscript(if (rng.boolean()) .up else .down, .edge);
+                if (runtime.full_transcript_installed_page_retired) {
+                    try std.testing.expectEqual(before_scroll, runtime.full_transcript.scroll_rows);
+                    try std.testing.expectEqual(before_anchor, runtime.full_transcript_page_anchor);
+                }
+            },
+        }
+        if (runtime.full_transcript_installed_page_retired) {
+            try std.testing.expect(runtime.full_transcript_installed_page != null);
+            try std.testing.expect(!runtime.fullTranscriptPreparedForOpen());
+            try std.testing.expect(runtime.preparedFullTranscriptPageCapability() == null);
+        } else if (runtime.full_transcript_installed_page) |page| {
+            try std.testing.expectEqual(runtime.full_transcript_screen_epoch, page.source.request.screen_epoch);
+        }
+    }
+}
+
 test "cancelled full transcript page completion is never installed" {
     var runtime = TranscriptRuntime{ .layout = testLayoutWithRows(12) };
     runtime.layout.cols = 60;
@@ -7190,6 +7371,7 @@ const transcript_screen_fields = [_][:0]const u8{
     "pending_session_scrollback_handoff",
     "terminal_dimensions_invalid",
     "full_transcript",
+    "full_transcript_screen_epoch",
     "full_transcript_open_content_revision",
     "full_transcript_primary_reanchored",
     "full_transcript_open_cols",
@@ -7466,6 +7648,7 @@ pub const TranscriptRuntime = struct {
     /// Viewer state used only while Ctrl-O owns the alternate screen.
     /// The compact transcript keeps its independent viewport selection.
     full_transcript: transcript_presentation.State = .{},
+    full_transcript_screen_epoch: u64 = 0,
     full_transcript_open_content_revision: ?u64 = null,
     full_transcript_primary_reanchored: bool = false,
     full_transcript_open_cols: u16 = 0,
@@ -7682,6 +7865,7 @@ pub const TranscriptRuntime = struct {
         self.full_transcript_page_load.cancelActive();
         self.full_transcript_window_load.deinit();
         self.full_transcript_page_load.deinit();
+        self.discardInstalledFullTranscriptPage();
     }
 
     /// Puts `slot`'s transcript on the screen and keeps the one that was
@@ -10739,19 +10923,30 @@ pub const TranscriptRuntime = struct {
         self.notebook.tool_details.items.len = write_index;
     }
 
-    pub fn clearFullTranscriptDetails(self: *TranscriptRuntime, alloc: Allocator) void {
-        self.notebook.compact_transcript_source_cache.deinit(alloc);
-        self.invalidateTranscriptArchive("cleared");
+    pub fn discardFullTranscriptForScreenChange(self: *TranscriptRuntime) void {
+        self.full_transcript_screen_epoch +%= 1;
+        self.full_transcript_open_content_revision = null;
+        self.full_transcript_primary_reanchored = false;
+        self.full_transcript_open_cols = 0;
+        self.full_transcript_open_rows = 0;
+        self.full_transcript_failed_request = null;
+        self.full_transcript_failure_pending = false;
         self.resetFullTranscriptPageNavigation();
-        self.transcript_archive_damaged = false;
         if (self.full_transcript_window_load.busy()) {
             self.full_transcript_installed_page_retired =
                 self.full_transcript_installed_page != null;
         } else {
             self.discardInstalledFullTranscriptPage();
         }
-        self.clearToolDetails(alloc);
         self.full_transcript = self.full_transcript.closed();
+    }
+
+    pub fn clearFullTranscriptDetails(self: *TranscriptRuntime, alloc: Allocator) void {
+        self.notebook.compact_transcript_source_cache.deinit(alloc);
+        self.invalidateTranscriptArchive("cleared");
+        self.transcript_archive_damaged = false;
+        self.discardFullTranscriptForScreenChange();
+        self.clearToolDetails(alloc);
     }
 
     fn discardInstalledFullTranscriptPage(self: *TranscriptRuntime) void {
@@ -11917,8 +12112,9 @@ pub const TranscriptRuntime = struct {
         direction: input_action.MouseWheel,
         unit: FullTranscriptScrollUnit,
     ) void {
-        if (self.full_transcript_page_load.busy() and
-            self.installedFullTranscriptPageProjection() == null)
+        if (self.full_transcript_installed_page_retired or
+            (self.full_transcript_page_load.busy() and
+                self.installedFullTranscriptPageProjection() == null))
         {
             debug_trace.logf(
                 "full_transcript_cache",
@@ -18457,8 +18653,8 @@ pub const TranscriptRuntime = struct {
     }
 
     pub fn fullTranscriptPreparedForOpen(self: *const TranscriptRuntime) bool {
-        if (self.notebook.entries.items.len == 0 and self.assistant_tail.items.len == 0) return true;
         if (self.full_transcript_installed_page_retired) return false;
+        if (self.notebook.entries.items.len == 0 and self.assistant_tail.items.len == 0) return true;
         const page = if (self.full_transcript_installed_page) |*value| value else return false;
         return page.prepared_window != null and
             full_transcript_page.sameRequest(
@@ -18646,6 +18842,7 @@ pub const TranscriptRuntime = struct {
         self: *const TranscriptRuntime,
     ) full_transcript_page.Request {
         return .{
+            .screen_epoch = self.full_transcript_screen_epoch,
             .content_revision = self.notebook.full_transcript_content_revision,
             .cols = self.layout.cols,
             .anchor = self.full_transcript_page_anchor,

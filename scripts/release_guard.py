@@ -448,21 +448,50 @@ def _check_manifest_size(reported: object, actual_size: int, target: str, label:
     return errors
 
 
-def _expected_training_scenario_names(corpus_path: pathlib.Path | None) -> tuple[str, ...] | None:
+def _expected_corpus_scenario_names(
+    corpus_path: pathlib.Path | None,
+) -> tuple[tuple[str, ...], tuple[str, ...]] | None:
     path = corpus_path if corpus_path is not None else DEFAULT_CORPUS
     if not path.is_file():
         return None
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        loaded = pgso_corpus.load_corpus(path, repo_root=REPO_ROOT)
+    except (OSError, ValueError, model.PgsoError):
         return None
-    if not isinstance(raw, dict):
+    training = tuple(scenario.name for scenario in loaded.scenarios)
+    candidate = tuple(scenario.name for scenario in loaded.candidate_scenarios)
+    if not training or not candidate:
         return None
-    scenarios = raw.get("scenarios")
-    if not isinstance(scenarios, list) or not scenarios:
-        return None
-    names = [item.get("name") for item in scenarios if isinstance(item, dict) and isinstance(item.get("name"), str)]
-    return tuple(names) if len(names) == len(scenarios) else None
+    return training, candidate
+
+
+def _check_scenario_names(
+    actual_names: Sequence[str],
+    results_len: int,
+    expected_names: Sequence[str],
+    section_label: str,
+    label: str,
+) -> list[str]:
+    expected_set = set(expected_names)
+    seen: set[str] = set()
+    duplicates: list[str] = []
+    for name in actual_names:
+        if name in seen and name not in duplicates:
+            duplicates.append(name)
+        seen.add(name)
+    missing = sorted(expected_set - seen)
+    extra = sorted(seen - expected_set)
+    if len(actual_names) != results_len or len(actual_names) != len(expected_names) or duplicates or missing or extra:
+        details: list[str] = []
+        if missing:
+            details.append(f"missing={missing[:5]}")
+        if extra:
+            details.append(f"extra={extra[:5]}")
+        if duplicates:
+            details.append(f"duplicates={duplicates[:5]}")
+        suffix = f" ({'; '.join(details)})" if details else ""
+        return [f"{label}: {section_label} scenarios ({len(actual_names)}) != expected {len(expected_names)}{suffix}"]
+    return []
 
 
 def _is_finite_number(value: object) -> bool:
@@ -501,10 +530,7 @@ def _check_scenario_section(
             errors.append(f"{label}: corpus.{phase} has non-passing scenarios: {', '.join(str(x) for x in bad[:5])}")
         if expected_names is not None:
             actual_names = [item.get("name") for item in results if isinstance(item, dict) and isinstance(item.get("name"), str)]
-            if len(results) != len(expected_names) or set(actual_names) != set(expected_names):
-                errors.append(
-                    f"{label}: corpus.{phase} scenarios ({len(actual_names)}) != expected {len(expected_names)}"
-                )
+            errors.extend(_check_scenario_names(actual_names, len(results), expected_names, f"corpus.{phase}", label))
     return errors
 
 
@@ -651,6 +677,65 @@ def _check_aa_noise_section(
                 )
             if not _is_finite_number(entry.get("p50_change")) or not _is_finite_number(entry.get("p95_change")):
                 errors.append(f"{label}: evidence.aa_noise.{group_key}.{wname} missing finite p50_change/p95_change")
+    return errors
+
+
+def _is_passing_differential_item(item: object) -> bool:
+    if not isinstance(item, dict) or item.get("status") != "passed":
+        return False
+    if "mismatches" not in item:
+        return False
+    mismatches = item["mismatches"]
+    valid_mismatches = _is_exact_int(mismatches, 0) or (isinstance(mismatches, list) and len(mismatches) == 0)
+    if not valid_mismatches:
+        return False
+    err = item.get("error")
+    if err is not None and err != "":
+        return False
+    return True
+
+
+def _check_differential_results(
+    diff_sec: Mapping[str, object],
+    *,
+    expected_names: Sequence[str] | None,
+    require_top_mismatches: bool,
+    label: str,
+) -> list[str]:
+    errors: list[str] = []
+    passed = diff_sec.get("passed")
+    if type(passed) is not int or passed <= 0:
+        errors.append(f"{label}: evidence.differential.passed must be a positive int, got {passed!r}")
+    if require_top_mismatches and not _is_exact_int(diff_sec.get("mismatches"), 0):
+        errors.append(
+            f"{label}: evidence.differential.mismatches is {diff_sec.get('mismatches')!r}, expected 0"
+        )
+    diff_results = diff_sec.get("results")
+    if not isinstance(diff_results, list) or type(passed) is not int or len(diff_results) != passed:
+        errors.append(
+            f"{label}: evidence.differential.results count does not match passed ({passed!r})"
+        )
+    else:
+        bad_diff = [
+            item.get("name") if isinstance(item, dict) else repr(item)
+            for item in diff_results
+            if not _is_passing_differential_item(item)
+        ]
+        if bad_diff:
+            errors.append(
+                f"{label}: evidence.differential has non-passing scenarios: {', '.join(str(x) for x in bad_diff[:5])}"
+            )
+        if expected_names is not None:
+            diff_names = [
+                item.get("name")
+                for item in diff_results
+                if isinstance(item, dict) and isinstance(item.get("name"), str)
+            ]
+            errors.extend(
+                _check_scenario_names(
+                    diff_names, len(diff_results), expected_names, "evidence.differential", label
+                )
+            )
     return errors
 
 
@@ -968,9 +1053,16 @@ def verify_manifest(
     )
     errors.extend(ia_errors)
 
-    expected_scenarios = _expected_training_scenario_names(corpus_path)
-    if expected_scenarios is None and corpus_path is not DEFAULT_CORPUS:
-        expected_scenarios = _expected_training_scenario_names(DEFAULT_CORPUS)
+    expected_pair = _expected_corpus_scenario_names(corpus_path)
+    if expected_pair is None and corpus_path is not DEFAULT_CORPUS:
+        expected_pair = _expected_corpus_scenario_names(DEFAULT_CORPUS)
+    if expected_pair is None:
+        errors.append(f"{label}: could not load expected PGSO corpus scenario names")
+        expected_training: tuple[str, ...] | None = None
+        expected_candidate: tuple[str, ...] | None = None
+    else:
+        expected_training, expected_full_candidate = expected_pair
+        expected_candidate = expected_full_candidate if mode == "full" else expected_training
 
     corpus_ev = evidence.get("corpus")
     if not isinstance(corpus_ev, dict):
@@ -980,8 +1072,8 @@ def verify_manifest(
             errors.append(
                 f"{label}: corpus.manifest_sha256 {corpus_ev.get('manifest_sha256')!r} != expected {corpus_sha256!r}"
             )
-        errors.extend(_check_scenario_section(corpus_ev.get("training"), "training", label, expected_names=expected_scenarios))
-        errors.extend(_check_scenario_section(corpus_ev.get("candidate"), "candidate", label, expected_names=expected_scenarios))
+        errors.extend(_check_scenario_section(corpus_ev.get("training"), "training", label, expected_names=expected_training))
+        errors.extend(_check_scenario_section(corpus_ev.get("candidate"), "candidate", label, expected_names=expected_candidate))
 
     startup_names = tuple(f"startup-{name}" for name, _ in qualify.STARTUP_COMMANDS)
     heavy_names = tuple(w.name for plan in qualify.BENCHMARK_PLANS for w in plan.workloads)
@@ -1006,6 +1098,16 @@ def verify_manifest(
                     startup_names=(),
                     heavy_names=(),
                     interactive_names=FAST_INTERACTIVE_WORKLOADS,
+                    label=label,
+                )
+            )
+        diff_sec = evidence.get("differential")
+        if isinstance(diff_sec, dict) and "results" in diff_sec:
+            errors.extend(
+                _check_differential_results(
+                    diff_sec,
+                    expected_names=expected_candidate,
+                    require_top_mismatches=False,
                     label=label,
                 )
             )
@@ -1037,43 +1139,14 @@ def verify_manifest(
         if not isinstance(diff_sec, dict):
             errors.append(f"{label}: evidence.differential is missing")
         else:
-            passed = diff_sec.get("passed")
-            if type(passed) is not int or passed <= 0:
-                errors.append(f"{label}: evidence.differential.passed must be a positive int, got {passed!r}")
-            if not _is_exact_int(diff_sec.get("mismatches"), 0):
-                errors.append(
-                    f"{label}: evidence.differential.mismatches is {diff_sec.get('mismatches')!r}, expected 0"
+            errors.extend(
+                _check_differential_results(
+                    diff_sec,
+                    expected_names=expected_candidate,
+                    require_top_mismatches=True,
+                    label=label,
                 )
-            diff_results = diff_sec.get("results")
-            if not isinstance(diff_results, list) or type(passed) is not int or len(diff_results) != passed:
-                errors.append(
-                    f"{label}: evidence.differential.results count does not match passed ({passed!r})"
-                )
-            else:
-                bad_diff = [
-                    item.get("name") if isinstance(item, dict) else repr(item)
-                    for item in diff_results
-                    if (
-                        not isinstance(item, dict)
-                        or item.get("status") != "passed"
-                        or (isinstance(item.get("mismatches"), list) and len(item["mismatches"]) != 0)
-                        or (isinstance(item.get("mismatches"), int) and item["mismatches"] != 0)
-                    )
-                ]
-                if bad_diff:
-                    errors.append(
-                        f"{label}: evidence.differential has non-passing scenarios: {', '.join(str(x) for x in bad_diff[:5])}"
-                    )
-                if expected_scenarios is not None:
-                    diff_names = [
-                        item.get("name")
-                        for item in diff_results
-                        if isinstance(item, dict) and isinstance(item.get("name"), str)
-                    ]
-                    if len(diff_results) != len(expected_scenarios) or set(diff_names) != set(expected_scenarios):
-                        errors.append(
-                            f"{label}: evidence.differential scenarios ({len(diff_names)}) != expected {len(expected_scenarios)}"
-                        )
+            )
 
     errors.extend(_check_optional_guard_sections(evidence, label))
     return cand_sha, cand_size, errors
