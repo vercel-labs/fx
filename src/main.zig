@@ -22439,7 +22439,7 @@ test "the agent list holds a subagent among the working ones until its finished 
     try std.testing.expectEqualStrings("idle", applied.rows[1].state);
 }
 
-/// What main's "waiting on N subagents" row counts, with `children` owned by
+/// What main's "Waiting on N subagents" row counts, with `children` owned by
 /// main. The host is only compared, never read, so it is set for this call
 /// alone: the list reads a host it is given.
 fn waitCountOwnedByMain(app: *App, children: []const *app_agents_runtime.ChildAgent) usize {
@@ -22521,8 +22521,8 @@ fn screenRowsForTest(alloc: std.mem.Allocator, app: *App) ![]u8 {
     for (1..grid.rows + 1) |row| {
         row_text.clearRetainingCapacity();
         try grid.rowTextTrimmed(@intCast(row), &row_text);
-        if (std.mem.startsWith(u8, row_text.items, "  waiting on ")) row_text.items[0] = '*';
-        if (std.mem.startsWith(u8, row_text.items, "• waiting on ")) try row_text.replaceRange(alloc, 0, "•".len, "*");
+        if (std.mem.startsWith(u8, row_text.items, "  Waiting on ")) row_text.items[0] = '*';
+        if (std.mem.startsWith(u8, row_text.items, "• Waiting on ")) try row_text.replaceRange(alloc, 0, "•".len, "*");
         for ([_][]const u8{ "Working", "Thinking" }) |word| {
             if (std.mem.startsWith(u8, row_text.items, "  ") and std.mem.startsWith(u8, row_text.items[2..], word)) row_text.items[0] = '*';
             if (std.mem.startsWith(u8, row_text.items, "• ") and std.mem.startsWith(u8, row_text.items["• ".len..], word)) try row_text.replaceRange(alloc, 0, "•".len, "*");
@@ -22596,7 +22596,7 @@ test "main's waiting row holds its place until the turn a subagent's message sta
         "\n" ++
         "  6m 25s (↑14 ↓30k)\n" ++
         "\n" ++
-        "* waiting on 1 subagent · ↓ to view\n";
+        "* Waiting on 1 subagent · ↓ to view\n";
     try std.testing.expectEqualStrings(
         text_utils.repeat("previous answer\n", 4) ++ summary_to_wait ++ "\n" ++ "┃\n" ++ "\n" ++ footer,
         idle,
@@ -34152,7 +34152,7 @@ test "monitor activity: VT grid renders single and mixed wait rows, switchKey fo
     try flushFrameForTest(&app);
     const rem_screen = try screenRowsForTest(alloc, &app);
     defer alloc.free(rem_screen);
-    try std.testing.expect(std.mem.find(u8, rem_screen, "waiting on") == null);
+    try std.testing.expect(std.mem.find(u8, rem_screen, "Waiting on") == null);
     try std.testing.expect(std.mem.find(u8, rem_screen, "1 reminder") != null);
     try std.testing.expect(std.mem.find(u8, rem_screen, "1 monitor") == null);
 
@@ -34170,13 +34170,13 @@ test "monitor activity: VT grid renders single and mixed wait rows, switchKey fo
 
     const single_wait = app.subagentWaitStatus();
     try std.testing.expectEqual(1, single_wait.monitors.count);
-    try std.testing.expect(std.mem.startsWith(u8, single_wait.label, "• waiting on 1 monitor (18m4"));
+    try std.testing.expect(std.mem.startsWith(u8, single_wait.label, "• Waiting on 1 monitor (18m4"));
     try std.testing.expect(std.mem.endsWith(u8, single_wait.label, ") · ↓ to view"));
 
     try flushFrameForTest(&app);
     const mon_screen = try screenRowsForTest(alloc, &app);
     defer alloc.free(mon_screen);
-    try std.testing.expect(std.mem.find(u8, mon_screen, "* waiting on 1 monitor (18m4") != null);
+    try std.testing.expect(std.mem.find(u8, mon_screen, "* Waiting on 1 monitor (18m4") != null);
     try std.testing.expect(std.mem.find(u8, mon_screen, ") · ↓ to view") != null);
     // Hint row must not duplicate "1 monitor".
     const mon_hint_start = std.mem.find(u8, mon_screen, "run /login · ask").?;
@@ -34205,13 +34205,13 @@ test "monitor activity: VT grid renders single and mixed wait rows, switchKey fo
 
     const mixed_wait = app.subagentWaitStatus();
     try std.testing.expectEqual(1, mixed_wait.monitors.count);
-    try std.testing.expect(std.mem.startsWith(u8, mixed_wait.label, "• waiting on 1 subagent and 1 monitor (18m4"));
+    try std.testing.expect(std.mem.startsWith(u8, mixed_wait.label, "• Waiting on 1 subagent and 1 monitor (18m4"));
     try std.testing.expect(std.mem.endsWith(u8, mixed_wait.label, ") · ↓ to view"));
 
     try flushFrameForTest(&app);
     const mixed_screen = try screenRowsForTest(alloc, &app);
     defer alloc.free(mixed_screen);
-    try std.testing.expect(std.mem.find(u8, mixed_screen, "* waiting on 1 subagent and 1 monitor (18m4") != null);
+    try std.testing.expect(std.mem.find(u8, mixed_screen, "* Waiting on 1 subagent and 1 monitor (18m4") != null);
     const mixed_hint_start = std.mem.find(u8, mixed_screen, "run /login · ask").?;
     const mixed_hint_end = std.mem.findPos(u8, mixed_screen, mixed_hint_start, "\n") orelse mixed_screen.len;
     try std.testing.expect(std.mem.find(u8, mixed_screen[mixed_hint_start..mixed_hint_end], "1 subagent working") != null);
@@ -34225,8 +34225,25 @@ test "monitor activity: VT grid renders single and mixed wait rows, switchKey fo
     try flushFrameForTest(&app);
     const narrow_screen = try screenRowsForTest(alloc, &app);
     defer alloc.free(narrow_screen);
-    try std.testing.expect(std.mem.find(u8, narrow_screen, "* waiting on 1 subagent and 1 monitor\n") != null);
+    try std.testing.expect(std.mem.find(u8, narrow_screen, "* Waiting on 1 subagent and 1 monitor\n") != null);
     try std.testing.expect(std.mem.find(u8, narrow_screen, "to view") == null);
+
+    // At 30 cols, mixed wait row drops the "• Waiting on " prefix too.
+    app.shell.disableShadowVt();
+    app.shell.layout.cols = 30;
+    try app.shell.enableShadowVt(alloc);
+    app.shell.render_requests.request(.first_frame);
+    try flushFrameForTest(&app);
+    const ultra_screen = try screenRowsForTest(alloc, &app);
+    defer alloc.free(ultra_screen);
+    var saw_compact = false;
+    var ultra_lines = std.mem.splitScalar(u8, ultra_screen, '\n');
+    while (ultra_lines.next()) |line| {
+        if (std.mem.eql(u8, std.mem.trim(u8, line, " "), "1 subagent and 1 monitor")) saw_compact = true;
+    }
+    try std.testing.expect(saw_compact);
+    try std.testing.expect(std.mem.find(u8, ultra_screen, "Waiting on") == null);
+    try std.testing.expect(std.mem.find(u8, ultra_screen, "waiting on") == null);
 
     // 6. Clearing the stream monitor leaves only the reminder: wait row clears.
     try std.testing.expect(app.main_agent.monitors.remove(mon_id));
