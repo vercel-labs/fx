@@ -70,6 +70,7 @@ const input_loop_guard = @import("input_loop_guard.zig");
 const io_mod = @import("io.zig");
 const close_latch = @import("close_latch.zig");
 const child_wait = @import("child_wait.zig");
+const darwin_spawn = @import("darwin_process_spawn.zig");
 const signal_disposition = @import("signal_disposition.zig");
 const child_env = @import("../child_env/child_env.zig");
 const experiments = @import("../config/experiments.zig");
@@ -242,6 +243,7 @@ fn spawnUnreported(io: std.Io, options: std.process.SpawnOptions, how: How) Spaw
 const can_start = builtin.target.os.tag != .wasi and @bitSizeOf(Word) >= 64;
 
 fn spawnListed(io: std.Io, given: std.process.SpawnOptions, how: How) SpawnError!Spawned {
+    try darwin_spawn.rejectNulBytes(given);
     var environment_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer environment_arena.deinit();
     const options = try withoutInheritedBridgeNames(environment_arena.allocator(), given);
@@ -433,6 +435,7 @@ const Outlives = enum {
 /// an unreaped zombie keeps its pid.
 pub fn spawnOutliving(io: std.Io, given: std.process.SpawnOptions, why: Outlives) std.process.SpawnError!std.process.Child {
     input_loop_guard.noteBlockingWork(.process_spawn_outliving);
+    try darwin_spawn.rejectNulBytes(given);
     var environment_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer environment_arena.deinit();
     const options = try withoutInheritedBridgeNames(environment_arena.allocator(), given);
@@ -2164,4 +2167,128 @@ test "every child the door starts gets the close signals at their default, and f
         // `handler` is an untagged C union, so compare the handler pointer.
         try std.testing.expect(now.handler.handler == std.posix.SIG.IGN);
     }
+}
+
+test "embedded NUL: process_group entry points reject NUL in argv, cwd, and environ_map" {
+    if (comptime !can_start) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const testing_io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp_path = path_buffer[0..try tmp.dir.realPath(testing_io, &path_buffer)];
+    const bad_cwd = try std.fmt.allocPrint(alloc, "{s}\x00extra", .{tmp_path});
+    defer alloc.free(bad_cwd);
+    const bad_cmd = try std.fmt.allocPrint(alloc, "touch {s}/before.txt\x00 && echo tail", .{tmp_path});
+    defer alloc.free(bad_cmd);
+    const cwd_cmd = try std.fmt.allocPrint(alloc, "touch {s}/cwd_out.txt", .{tmp_path});
+    defer alloc.free(cwd_cmd);
+
+    var bad_key_env = std.process.Environ.Map.init(alloc);
+    defer bad_key_env.deinit();
+    // Environ.Map.put asserts no NUL in keys; populate the backing map directly to test spawn validation.
+    {
+        const bad_key = try alloc.dupe(u8, "FOO\x00BAR");
+        errdefer alloc.free(bad_key);
+        const bad_key_val = try alloc.dupe(u8, "1");
+        errdefer alloc.free(bad_key_val);
+        try bad_key_env.array_hash_map.put(alloc, bad_key, bad_key_val);
+    }
+
+    var bad_val_env = std.process.Environ.Map.init(alloc);
+    defer bad_val_env.deinit();
+    try bad_val_env.put("FOO", "ok\x00tail");
+
+    const Case = struct {
+        label: []const u8,
+        argv: []const []const u8,
+        cwd: std.process.Child.Cwd = .inherit,
+        env: ?*const std.process.Environ.Map = null,
+    };
+    const cases = [_]Case{
+        .{ .label = "argv0", .argv = &.{ "/bin/sh\x00extra", "-c", cwd_cmd } },
+        .{ .label = "argv2", .argv = &.{ "/bin/sh", "-c", bad_cmd } },
+        .{ .label = "cwd_path", .argv = &.{ "/bin/sh", "-c", cwd_cmd }, .cwd = .{ .path = bad_cwd } },
+        .{ .label = "env_key", .argv = &.{ "/bin/sh", "-c", cwd_cmd }, .env = &bad_key_env },
+        .{ .label = "env_value", .argv = &.{ "/bin/sh", "-c", cwd_cmd }, .env = &bad_val_env },
+    };
+
+    const ios = [_]struct { name: []const u8, io: std.Io }{
+        .{ .name = "testing_io", .io = testing_io },
+        .{ .name = "app_io", .io = io_mod.getIo() },
+    };
+
+    for (ios) |entry| {
+        for (cases) |case| {
+            const count_before = listedCount();
+            errdefer std.debug.print("process_group NUL case failed: io={s} case={s}\n", .{ entry.name, case.label });
+
+            if (spawn(entry.io, .{
+                .argv = case.argv,
+                .cwd = case.cwd,
+                .environ_map = case.env,
+                .stdin = .ignore,
+                .stdout = .ignore,
+                .stderr = .ignore,
+            }, .{})) |spawned_val| {
+                var spawned = spawned_val;
+                killAndReap(&spawned.child, spawned.slot, "embedded NUL test");
+                closePipes(entry.io, &spawned.child);
+                std.debug.print("spawn unexpectedly succeeded: io={s} case={s}\n", .{ entry.name, case.label });
+                return error.TestExpectedError;
+            } else |err| {
+                try std.testing.expectEqual(error.BadPathName, err);
+            }
+            try std.testing.expectEqual(count_before, listedCount());
+
+            if (run(alloc, entry.io, .{
+                .argv = case.argv,
+                .cwd = case.cwd,
+                .environ_map = case.env,
+            })) |res| {
+                alloc.free(res.stdout);
+                alloc.free(res.stderr);
+                std.debug.print("run unexpectedly succeeded: io={s} case={s}\n", .{ entry.name, case.label });
+                return error.TestExpectedError;
+            } else |err| {
+                try std.testing.expectEqual(error.BadPathName, err);
+            }
+            try std.testing.expectEqual(count_before, listedCount());
+
+            if (runChild(alloc, entry.io, .{
+                .argv = case.argv,
+                .cwd = case.cwd,
+                .environ_map = case.env,
+            })) |res| {
+                alloc.free(res.stdout);
+                alloc.free(res.stderr);
+                std.debug.print("runChild unexpectedly succeeded: io={s} case={s}\n", .{ entry.name, case.label });
+                return error.TestExpectedError;
+            } else |err| {
+                try std.testing.expectEqual(error.BadPathName, err);
+            }
+            try std.testing.expectEqual(count_before, listedCount());
+
+            if (spawnOutliving(entry.io, .{
+                .argv = case.argv,
+                .cwd = case.cwd,
+                .environ_map = case.env,
+                .stdin = .ignore,
+                .stdout = .ignore,
+                .stderr = .ignore,
+            }, .mcp_stop_helper)) |child_val| {
+                var child = child_val;
+                child.kill(entry.io);
+                std.debug.print("spawnOutliving unexpectedly succeeded: io={s} case={s}\n", .{ entry.name, case.label });
+                return error.TestExpectedError;
+            } else |err| {
+                try std.testing.expectEqual(error.BadPathName, err);
+            }
+            try std.testing.expectEqual(count_before, listedCount());
+        }
+    }
+
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(testing_io, "before.txt", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(testing_io, "cwd_out.txt", .{}));
 }
