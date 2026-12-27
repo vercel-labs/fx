@@ -1325,7 +1325,7 @@ fn reloadActiveSession(
         active.permission_mode = start.permission_mode;
         active.observer_hooks = observer_hooks;
     }
-    if (comptime !host_target.is_wasm) if (stop_previous) previous_host.?.stop();
+    if (comptime !host_target.is_wasm) if (state.cfg.allowsAcpMcp() and stop_previous) previous_host.?.stop();
     // A session whose host did not build when it opened gets one now, as
     // every reload gave it before.
     const owed_later = paged and state.subagent_host == null;
