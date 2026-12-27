@@ -1,6 +1,6 @@
 //! The decisions for fx's Rex resume rule.
 //!
-//! fx adds one `require("fx")` line to Rex's init.lua and writes fx.lua, which
+//! fx adds one `pcall(require, "fx")` line to Rex's init.lua and writes fx.lua, which
 //! names fx's resume command. `decide` turns what fx observed into one `Step`,
 //! and the caller carries it out. This file performs no I/O, reads no clock,
 //! and never allocates: the edits and the fx.lua text go into buffers that the
@@ -9,7 +9,12 @@
 const std = @import("std");
 
 pub const max_init_bytes: usize = 1024 * 1024;
-pub const require_line = "require(\"fx\") -- fx resume rule; turn it off with the rex_resume_rule setting";
+const line_comment = " -- fx resume rule; turn it off with the rex_resume_rule setting";
+/// A linked init.lua can reach a computer without fx.lua, where a bare require
+/// would stop Rex from loading the rest of the file.
+pub const require_line = "pcall(require, \"fx\")" ++ line_comment;
+/// The line that fx 0.0.21 and older wrote. fx still owns it.
+const old_require_line = "require(\"fx\")" ++ line_comment;
 const fx_lua_first_line = "-- Written by fx. fx owns this file and its Rex resume rule.";
 
 pub const InitState = enum { missing, plain, not_plain, read_only, too_big, not_text };
@@ -60,6 +65,8 @@ const foreign_prefixes = [_][]const u8{
     "require 'fx'",
     "require\"fx\"",
     "require'fx'",
+    "pcall(require, \"fx\")",
+    "pcall(require, 'fx')",
 };
 
 pub fn decide(obs: Observation) Step {
@@ -158,6 +165,14 @@ pub fn fxLua(out: []u8, exe_path: ?[]const u8, sessions_dir: []const u8) ?[]cons
     return out[0..sink.len];
 }
 
+/// Writes the rule that a person adds to init.lua by hand into `out`, or returns
+/// null when `out` is too small.
+pub fn manualRule(out: []u8, sessions_dir: []const u8) ?[]const u8 {
+    var sink: Sink = .{ .out = out };
+    writeResumeRule(&sink, fx_rule_key, fx_program, sessions_dir) catch return null;
+    return std.mem.trimEnd(u8, out[0..sink.len], "\n");
+}
+
 const SinkError = error{NoSpace};
 
 /// A fixed buffer that reports when a write does not fit.
@@ -210,7 +225,8 @@ fn isPlainLuaByte(byte: u8) bool {
 }
 
 fn isOurLine(line: []const u8) bool {
-    return std.mem.eql(u8, withoutCr(line), require_line);
+    const text = withoutCr(line);
+    return std.mem.eql(u8, text, require_line) or std.mem.eql(u8, text, old_require_line);
 }
 
 fn isForeignLine(line: []const u8) bool {
@@ -401,6 +417,23 @@ test "scanLine finds our line, with or without a CR" {
     try std.testing.expectEqual(LineState.ours, scanLine("a\r\n" ++ require_line ++ "\r\nb\n"));
 }
 
+test "the line an older fx wrote stays ours and is not added twice" {
+    const text = "a\n" ++ old_require_line ++ "\nb\n";
+    var out: [512]u8 = undefined;
+    try std.testing.expectEqual(LineState.ours, scanLine(text));
+    try std.testing.expectEqualStrings(text, addLine(text, &out));
+    try std.testing.expectEqualStrings("a\nb\n", removeLine(text, &out));
+}
+
+test "manualRule writes one line, or null when it does not fit" {
+    var out: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "rex.set(\"resume.trust.fx\", { command = { \"fx\", \"--resume\", rex.match.under(\"/Users/example/.fx/sessions/v2\") } })",
+        manualRule(&out, "/Users/example/.fx/sessions/v2").?,
+    );
+    try std.testing.expect(manualRule(out[0..20], "/Users/example/.fx/sessions/v2") == null);
+}
+
 test "scanLine finds every foreign spelling of require fx" {
     const spellings = [_][]const u8{
         "require(\"fx\")\n",
@@ -409,6 +442,8 @@ test "scanLine finds every foreign spelling of require fx" {
         "require 'fx'\n",
         "require\"fx\"\n",
         "require'fx'\n",
+        "pcall(require, \"fx\")\n",
+        "pcall(require, 'fx')\n",
         "  \trequire \"fx\" -- mine\n",
     };
     for (spellings) |text| {

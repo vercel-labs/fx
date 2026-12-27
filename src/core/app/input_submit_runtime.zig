@@ -1257,12 +1257,12 @@ pub fn SubmitRuntime(comptime App: type) type {
                 if (enteredCommand(app, agents.screenAgentOf(app), expanded.text)) |entered| {
                     if (try refuseSessionCommandOnSubagentScreen(app, agents.screenAgentOf(app), entered.command, entered.image_prefix)) return;
                     if (requiresPromptCredential(entered.command, entered.submission) and !try preflightQueuedPrompt(app, agents.screenAgentOf(app))) return;
-                    try submitSlashCommand(app, agents.screenAgentOf(app), entered.text, entered.image_prefix, max_prompt_history);
+                    try submitSlashCommand(app, entered.text, entered.image_prefix, max_prompt_history);
                     return;
                 }
                 const left_trimmed = std.mem.trimStart(u8, expanded.text, " \t\r\n");
                 if (shouldRouteUnknownSlashCommand(app, resolvedSlashSubmission(app, agents.screenAgentOf(app), left_trimmed))) {
-                    try submitSlashCommand(app, agents.screenAgentOf(app), left_trimmed, null, max_prompt_history);
+                    try submitSlashCommand(app, left_trimmed, null, max_prompt_history);
                     return;
                 }
             }
@@ -1672,18 +1672,18 @@ pub fn SubmitRuntime(comptime App: type) type {
 
         fn submitSlashCommand(
             app: *App,
-            agent: *AppAgent,
             text: []const u8,
             retained_prefix: ?[]const u8,
             max_prompt_history: usize,
         ) !void {
-            const command_text = resolvedSlashSubmission(app, agent, text);
+            const command_text = resolvedSlashSubmission(app, agents.screenAgentOf(app), text);
             const command_copy = try app.alloc.dupe(u8, command_text);
             defer app.alloc.free(command_copy);
-            try clearComposerKeepingImagePrefix(app, agent, retained_prefix);
+            try clearComposerKeepingImagePrefix(app, agents.screenAgentOf(app), retained_prefix);
             app.shell.render_requests.request(.footer);
-            defer if (retained_prefix != null) {
-                if (agent.pending_images.items.len == 0) {
+            const origin: ?agents.ScreenToken = if (retained_prefix != null) agents.screenTokenOf(app) else null;
+            defer if (origin) |token| if (agents.screenAgentIfSame(app, token)) |current| {
+                if (current.pending_images.items.len == 0) {
                     app.input_runtime.inputResetState().clearCurrent(app.alloc);
                 }
                 app.shell.render_requests.request(.footer);
@@ -5039,4 +5039,313 @@ test "collapsed paste submit never routes expanded text as a slash command on fu
 
 test "every saved input of the collapsed_paste_slash_command fuzz target starts with the length of the bytes it holds, within its buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").collapsed_paste_slash_command, collapsed_paste_slash_command_buffer_bytes);
+}
+
+const SlashCloseFakeAgent = struct {
+    screen_id: u64 = 0,
+    pending_images: std.ArrayList(types.ImageAttachment) = .empty,
+
+    fn deinit(self: *SlashCloseFakeAgent, alloc: std.mem.Allocator) void {
+        for (self.pending_images.items) |image| types.freeImageAttachment(alloc, image);
+        self.pending_images.deinit(alloc);
+        self.* = .{};
+    }
+};
+
+const slash_close_specs = [_]command_specs.SlashSpec{
+    .{ .kind = .close_instance, .command = "/close", .help_entry = "/close", .completion_description = "close instance", .presentation_category = .general },
+    .{ .kind = .launch_instance, .command = "/launch", .help_entry = "/launch", .completion_description = "launch instance", .presentation_category = .general },
+    .{ .kind = .images, .command = "/images", .help_entry = "/images [clear]", .completion_description = "manage images", .presentation_category = .media, .has_args = true, .accepts_payload = true },
+    .{ .kind = .clear_screen, .command = "/clear", .help_entry = "/clear", .completion_description = "clear screen", .presentation_category = .general },
+};
+const slash_close_registry = command_specs.SlashRegistry.fromSpecs(slash_close_specs[0..]);
+
+const SlashCloseFakeApp = struct {
+    const Mode = enum {
+        close_first,
+        close_child_zeroed,
+        close_child_freed,
+        close_child_aba,
+        close_last,
+        launch,
+        launch_clear_origin,
+        images_clear,
+        images_clear_fail,
+        clear_screen,
+    };
+
+    alloc: std.mem.Allocator,
+    workspace_root: []const u8 = "/tmp/workspace",
+    input_runtime: @import("../input/runtime.zig").Runtime = .{},
+    main_agent: SlashCloseFakeAgent = .{},
+    screen_owner: ?*SlashCloseFakeAgent = null,
+    next_screen_id: u64 = 1,
+    next_image_id_counter: usize = 1,
+    shell: struct { render_requests: @import("../../ui/render_request.zig").RenderRequestState = .{} } = .{},
+    child_owned: ?*SlashCloseFakeAgent = null,
+    survivor: ?*SlashCloseFakeAgent = null,
+    survivor_with_image: bool = false,
+    survivor_text: []const u8 = "KEEP",
+    should_exit: bool = false,
+    last_command: ?[]u8 = null,
+    aba_old_addr: usize = 0,
+    aba_new_addr: usize = 0,
+    mode: Mode,
+
+    fn deinit(self: *SlashCloseFakeApp) void {
+        self.screen_owner = null;
+        if (self.child_owned) |child| {
+            child.deinit(self.alloc);
+            self.alloc.destroy(child);
+        }
+        self.main_agent.deinit(self.alloc);
+        self.input_runtime.deinit(self.alloc);
+        if (self.last_command) |cmd| self.alloc.free(cmd);
+    }
+
+    fn takeScreenId(self: *SlashCloseFakeApp) u64 {
+        const id = self.next_screen_id;
+        self.next_screen_id += 1;
+        return id;
+    }
+
+    fn appendImage(self: *SlashCloseFakeApp, target: *SlashCloseFakeAgent, id: usize, path_src: []const u8) !void {
+        const path = try self.alloc.dupe(u8, path_src);
+        errdefer self.alloc.free(path);
+        const media = try self.alloc.dupe(u8, "image/png");
+        errdefer self.alloc.free(media);
+        try target.pending_images.append(self.alloc, .{ .id = id, .path = path, .media_type = media });
+    }
+
+    fn setPrefixedInput(self: *SlashCloseFakeApp, target: *SlashCloseFakeAgent, input: []const u8) !void {
+        self.input_runtime.inputResetState().clearCurrent(self.alloc);
+        paste_blocks.clearBlocks(self.alloc, &self.input_runtime.entities.pasted_blocks);
+        try self.input_runtime.edit_state.input.appendSlice(self.alloc, input);
+        self.input_runtime.edit_state.cursor = input.len;
+        for ([_]struct { id: usize, tag: []const u8, path: []const u8 }{
+            .{ .id = 1, .tag = "[Image #1]", .path = "/tmp/one.png" },
+            .{ .id = 2, .tag = "[Image #2]", .path = "/tmp/two.png" },
+        }) |spec| {
+            if (std.mem.find(u8, input, spec.tag)) |pos| {
+                try self.appendImage(target, spec.id, spec.path);
+                try self.input_runtime.entities.image_tokens.append(self.alloc, .{
+                    .id = spec.id,
+                    .span = .{ .raw_start = pos, .raw_end = pos + spec.tag.len },
+                });
+            }
+        }
+    }
+
+    fn loadSurvivorDraft(self: *SlashCloseFakeApp) !void {
+        const paste_label = "[Pasted text #1, 2 lines]";
+        const edit = &self.input_runtime.edit_state;
+        self.input_runtime.inputResetState().clearCurrent(self.alloc);
+        paste_blocks.clearBlocks(self.alloc, &self.input_runtime.entities.pasted_blocks);
+        if (self.survivor_with_image) {
+            try edit.input.appendSlice(self.alloc, "[Image #9] ");
+            try self.input_runtime.entities.image_tokens.append(self.alloc, .{ .id = 9, .span = .{ .raw_start = 0, .raw_end = "[Image #9]".len } });
+        }
+        const skill_start = edit.input.items.len;
+        try edit.input.appendSlice(self.alloc, "$demo ");
+        const skill_name = try self.alloc.dupe(u8, "demo");
+        errdefer self.alloc.free(skill_name);
+        const skill_path = try self.alloc.dupe(u8, "/tmp/demo/SKILL.md");
+        errdefer self.alloc.free(skill_path);
+        try self.input_runtime.entities.skill_tokens.append(self.alloc, .{ .raw_start = skill_start, .raw_end = skill_start + "$demo".len, .name = skill_name, .path = skill_path });
+        const paste_start = edit.input.items.len;
+        try edit.input.appendSlice(self.alloc, paste_label);
+        const paste_text = try self.alloc.dupe(u8, "line1\nline2");
+        errdefer self.alloc.free(paste_text);
+        try self.input_runtime.entities.pasted_blocks.append(self.alloc, .{ .id = 1, .text = paste_text, .line_count = 2, .span = .{ .raw_start = paste_start, .raw_end = paste_start + paste_label.len } });
+        try edit.input.append(self.alloc, ' ');
+        try edit.input.appendSlice(self.alloc, self.survivor_text);
+        edit.cursor = edit.input.items.len;
+    }
+
+    pub fn slashRegistry(_: *const SlashCloseFakeApp) command_specs.SlashRegistry {
+        return slash_close_registry;
+    }
+
+    pub fn clearPendingImages(self: *SlashCloseFakeApp, target: *SlashCloseFakeAgent) void {
+        self.input_runtime.entities.image_tokens.clearRetainingCapacity();
+        for (target.pending_images.items) |image| types.freeImageAttachment(self.alloc, image);
+        target.pending_images.clearRetainingCapacity();
+    }
+
+    pub fn handleCommand(self: *SlashCloseFakeApp, text: []const u8) !void {
+        if (self.last_command) |old| self.alloc.free(old);
+        self.last_command = try self.alloc.dupe(u8, text);
+        switch (self.mode) {
+            .close_first => {
+                self.screen_owner = self.survivor.?;
+                try self.loadSurvivorDraft();
+                self.main_agent.deinit(self.alloc);
+            },
+            .close_child_zeroed, .close_child_freed => {
+                const child = self.screen_owner.?;
+                self.screen_owner = null;
+                try self.loadSurvivorDraft();
+                child.deinit(self.alloc);
+                if (self.mode == .close_child_freed) {
+                    self.alloc.destroy(child);
+                    self.child_owned = null;
+                } else {
+                    @memset(std.mem.asBytes(child), 0);
+                }
+            },
+            .close_child_aba => {
+                const child = self.screen_owner.?;
+                self.aba_old_addr = @intFromPtr(child);
+                child.deinit(self.alloc);
+                @memset(std.mem.asBytes(child), 0);
+                child.* = .{ .screen_id = self.takeScreenId() };
+                self.aba_new_addr = @intFromPtr(child);
+                self.survivor = child;
+                try self.loadSurvivorDraft();
+            },
+            .close_last => {
+                self.should_exit = true;
+                return;
+            },
+            .launch, .launch_clear_origin => {
+                if (self.mode == .launch_clear_origin) self.clearPendingImages(&self.main_agent);
+                self.screen_owner = self.survivor.?;
+                try self.loadSurvivorDraft();
+            },
+            .images_clear, .images_clear_fail => {
+                self.clearPendingImages(&self.main_agent);
+                self.shell.render_requests = .{};
+                if (self.mode == .images_clear_fail) return error.InjectedCommandFailure;
+                return;
+            },
+            .clear_screen => {
+                self.input_runtime.inputResetState().clearCurrent(self.alloc);
+                self.clearPendingImages(&self.main_agent);
+            },
+        }
+        self.shell.render_requests = .{};
+    }
+
+    pub fn writeDomainNotice(_: *SlashCloseFakeApp, _: types.SemanticNotice, _: bool) !void {}
+    pub fn enqueuePrompt(_: *SlashCloseFakeApp, _: []const u8) !bool {
+        return true;
+    }
+    pub fn nextImageId(self: *SlashCloseFakeApp, _: anytype) usize {
+        return image_attachments.allocateImageId(&self.next_image_id_counter);
+    }
+    pub fn peekNextImageId(self: *const SlashCloseFakeApp, _: anytype) usize {
+        return self.next_image_id_counter;
+    }
+    pub fn captureImageAttachment(_: *SlashCloseFakeApp, _: anytype, _: *types.ImageAttachment) !void {
+        return error.MissingImageSnapshot;
+    }
+};
+
+fn runSlashCloseCase(alloc: std.mem.Allocator, mode: SlashCloseFakeApp.Mode, input: []const u8, with_image: bool, tag: []const u8) !void {
+    const Runtime = SubmitRuntime(SlashCloseFakeApp);
+    const expect_img = with_image and mode != .close_child_aba;
+    var app: SlashCloseFakeApp = .{ .alloc = alloc, .mode = mode, .survivor_with_image = expect_img, .survivor_text = tag };
+    defer app.deinit();
+
+    const origin: *SlashCloseFakeAgent = switch (mode) {
+        .close_child_zeroed, .close_child_freed, .close_child_aba => blk: {
+            const child = try alloc.create(SlashCloseFakeAgent);
+            child.* = .{ .screen_id = app.takeScreenId() };
+            app.child_owned = child;
+            app.screen_owner = child;
+            if (with_image and mode != .close_child_aba) try app.appendImage(&app.main_agent, 9, "/tmp/main.png");
+            break :blk child;
+        },
+        .close_first, .launch, .launch_clear_origin => blk: {
+            const surv = try alloc.create(SlashCloseFakeAgent);
+            surv.* = .{ .screen_id = app.takeScreenId() };
+            app.child_owned = surv;
+            app.survivor = surv;
+            if (with_image) try app.appendImage(surv, 9, "/tmp/surv.png");
+            break :blk &app.main_agent;
+        },
+        .close_last, .images_clear, .images_clear_fail, .clear_screen => &app.main_agent,
+    };
+    try app.setPrefixedInput(origin, input);
+
+    if (mode == .images_clear_fail) {
+        try std.testing.expectError(error.InjectedCommandFailure, Runtime.submit(&app, 100));
+    } else {
+        try Runtime.submit(&app, 100);
+    }
+    try std.testing.expect(app.last_command != null);
+
+    switch (mode) {
+        .close_first, .close_child_zeroed, .close_child_freed, .close_child_aba, .launch, .launch_clear_origin => {
+            const expected_owner: *SlashCloseFakeAgent = if (mode == .close_child_zeroed or mode == .close_child_freed) &app.main_agent else app.survivor.?;
+            var buf: [128]u8 = undefined;
+            const expected_text = try std.mem.print(&buf, "{s}$demo [Pasted text #1, 2 lines] {s}", .{ if (expect_img) "[Image #9] " else "", tag });
+            try std.testing.expectEqual(expected_owner, agents.screenAgentOf(&app));
+            try std.testing.expectEqualStrings(expected_text, app.input_runtime.edit_state.input.items);
+            try std.testing.expectEqual(@as(usize, if (expect_img) 1 else 0), app.input_runtime.entities.image_tokens.items.len);
+            try std.testing.expectEqual(@as(usize, if (expect_img) 1 else 0), expected_owner.pending_images.items.len);
+            try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.skill_tokens.items.len);
+            try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.pasted_blocks.items.len);
+            try std.testing.expect(!app.shell.render_requests.hasReason(.footer));
+            if (mode == .close_child_aba) {
+                try std.testing.expectEqual(app.aba_old_addr, app.aba_new_addr);
+                try std.testing.expectEqual(@as(u64, 2), expected_owner.screen_id);
+            }
+        },
+        .close_last => {
+            try std.testing.expect(app.should_exit);
+            try std.testing.expect(app.main_agent.pending_images.items.len >= 1);
+            try std.testing.expect(std.mem.startsWith(u8, app.input_runtime.edit_state.input.items, "[Image #1]"));
+        },
+        .images_clear, .images_clear_fail, .clear_screen => {
+            try std.testing.expectEqual(@as(usize, 0), app.input_runtime.edit_state.input.items.len);
+            try std.testing.expectEqual(@as(usize, 0), app.main_agent.pending_images.items.len);
+            try std.testing.expect(app.shell.render_requests.hasReason(.footer));
+        },
+    }
+}
+
+test "stale screen agent image-prefixed commands keep survivor draft and clean same screen" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "[Image #1] /close", "[Image #1]/close", "[Image #1] [Image #2] /close" }) |input| {
+        for ([_]bool{ false, true }) |img| try runSlashCloseCase(alloc, .close_first, input, img, "FIRST");
+    }
+    try runSlashCloseCase(alloc, .close_child_zeroed, "[Image #1]/close", true, "ZEROED");
+    try runSlashCloseCase(alloc, .close_child_aba, "[Image #1] /close", false, "ABA");
+    try runSlashCloseCase(alloc, .close_last, "[Image #1] /close", false, "LAST");
+    try runSlashCloseCase(alloc, .launch, "[Image #1] /launch", false, "LAUNCH");
+    try runSlashCloseCase(alloc, .launch_clear_origin, "[Image #1] /launch", true, "LAUNCH_CLR");
+    try runSlashCloseCase(alloc, .images_clear, "[Image #1]/images clear", false, "IMG");
+    try runSlashCloseCase(alloc, .images_clear_fail, "[Image #1]/images clear", false, "IMG_ERR");
+    try runSlashCloseCase(alloc, .clear_screen, "[Image #1] /clear", false, "CLR");
+}
+
+test "stale screen agent child-instance close skips heap-freed agent" {
+    try runSlashCloseCase(std.testing.allocator, .close_child_freed, "[Image #1]/close", true, "FREED");
+}
+
+test "stale screen agent image-prefixed submit matches model across fixed-seed fuzz" {
+    const alloc = std.testing.allocator;
+    const modes = [_]SlashCloseFakeApp.Mode{
+        .close_first,  .close_child_zeroed,  .close_child_aba, .close_last,
+        .launch,       .launch_clear_origin, .images_clear,    .images_clear_fail,
+        .clear_screen,
+    };
+    const prefixes = [_][]const u8{ "[Image #1] ", "[Image #1]", "[Image #1] [Image #2] " };
+    var prng = std.Random.DefaultPrng.init(0x7398_5ab1);
+    const rng = prng.random();
+    for (0..500) |step| {
+        const mode = modes[rng.uintLessThan(usize, modes.len)];
+        const cmd: []const u8 = switch (mode) {
+            .close_first, .close_child_zeroed, .close_child_freed, .close_child_aba, .close_last => "/close",
+            .launch, .launch_clear_origin => "/launch",
+            .images_clear, .images_clear_fail => "/images clear",
+            .clear_screen => "/clear",
+        };
+        var input_buf: [64]u8 = undefined;
+        var tag_buf: [24]u8 = undefined;
+        const input = try std.mem.print(&input_buf, "{s}{s}", .{ prefixes[rng.uintLessThan(usize, prefixes.len)], cmd });
+        const tag = try std.mem.print(&tag_buf, "K{d}", .{step});
+        try runSlashCloseCase(alloc, mode, input, rng.boolean(), tag);
+    }
 }
