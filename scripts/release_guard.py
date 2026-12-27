@@ -680,6 +680,65 @@ def _check_aa_noise_section(
     return errors
 
 
+def _is_passing_differential_item(item: object) -> bool:
+    if not isinstance(item, dict) or item.get("status") != "passed":
+        return False
+    if "mismatches" not in item:
+        return False
+    mismatches = item["mismatches"]
+    valid_mismatches = _is_exact_int(mismatches, 0) or (isinstance(mismatches, list) and len(mismatches) == 0)
+    if not valid_mismatches:
+        return False
+    err = item.get("error")
+    if err is not None and err != "":
+        return False
+    return True
+
+
+def _check_differential_results(
+    diff_sec: Mapping[str, object],
+    *,
+    expected_names: Sequence[str] | None,
+    require_top_mismatches: bool,
+    label: str,
+) -> list[str]:
+    errors: list[str] = []
+    passed = diff_sec.get("passed")
+    if type(passed) is not int or passed <= 0:
+        errors.append(f"{label}: evidence.differential.passed must be a positive int, got {passed!r}")
+    if require_top_mismatches and not _is_exact_int(diff_sec.get("mismatches"), 0):
+        errors.append(
+            f"{label}: evidence.differential.mismatches is {diff_sec.get('mismatches')!r}, expected 0"
+        )
+    diff_results = diff_sec.get("results")
+    if not isinstance(diff_results, list) or type(passed) is not int or len(diff_results) != passed:
+        errors.append(
+            f"{label}: evidence.differential.results count does not match passed ({passed!r})"
+        )
+    else:
+        bad_diff = [
+            item.get("name") if isinstance(item, dict) else repr(item)
+            for item in diff_results
+            if not _is_passing_differential_item(item)
+        ]
+        if bad_diff:
+            errors.append(
+                f"{label}: evidence.differential has non-passing scenarios: {', '.join(str(x) for x in bad_diff[:5])}"
+            )
+        if expected_names is not None:
+            diff_names = [
+                item.get("name")
+                for item in diff_results
+                if isinstance(item, dict) and isinstance(item.get("name"), str)
+            ]
+            errors.extend(
+                _check_scenario_names(
+                    diff_names, len(diff_results), expected_names, "evidence.differential", label
+                )
+            )
+    return errors
+
+
 def _check_optional_guard_sections(evidence: Mapping[str, object], label: str) -> list[str]:
     errors: list[str] = []
     for key in ("differential", "unit_tests"):
@@ -1044,40 +1103,14 @@ def verify_manifest(
             )
         diff_sec = evidence.get("differential")
         if isinstance(diff_sec, dict) and "results" in diff_sec:
-            passed = diff_sec.get("passed")
-            diff_results = diff_sec.get("results")
-            if type(passed) is not int or passed <= 0:
-                errors.append(f"{label}: evidence.differential.passed must be a positive int, got {passed!r}")
-            if not isinstance(diff_results, list) or type(passed) is not int or len(diff_results) != passed:
-                errors.append(
-                    f"{label}: evidence.differential.results count does not match passed ({passed!r})"
+            errors.extend(
+                _check_differential_results(
+                    diff_sec,
+                    expected_names=expected_candidate,
+                    require_top_mismatches=False,
+                    label=label,
                 )
-            else:
-                bad_diff = [
-                    item.get("name") if isinstance(item, dict) else repr(item)
-                    for item in diff_results
-                    if (
-                        not isinstance(item, dict)
-                        or item.get("status") != "passed"
-                        or (isinstance(item.get("mismatches"), list) and len(item["mismatches"]) != 0)
-                        or (isinstance(item.get("mismatches"), int) and item["mismatches"] != 0)
-                    )
-                ]
-                if bad_diff:
-                    errors.append(
-                        f"{label}: evidence.differential has non-passing scenarios: {', '.join(str(x) for x in bad_diff[:5])}"
-                    )
-                if expected_candidate is not None:
-                    diff_names = [
-                        item.get("name")
-                        for item in diff_results
-                        if isinstance(item, dict) and isinstance(item.get("name"), str)
-                    ]
-                    errors.extend(
-                        _check_scenario_names(
-                            diff_names, len(diff_results), expected_candidate, "evidence.differential", label
-                        )
-                    )
+            )
     if mode == "fast":
         artifacts_ev = evidence.get("artifacts")
         control_ev = artifacts_ev.get("control") if isinstance(artifacts_ev, dict) else None
@@ -1106,44 +1139,14 @@ def verify_manifest(
         if not isinstance(diff_sec, dict):
             errors.append(f"{label}: evidence.differential is missing")
         else:
-            passed = diff_sec.get("passed")
-            if type(passed) is not int or passed <= 0:
-                errors.append(f"{label}: evidence.differential.passed must be a positive int, got {passed!r}")
-            if not _is_exact_int(diff_sec.get("mismatches"), 0):
-                errors.append(
-                    f"{label}: evidence.differential.mismatches is {diff_sec.get('mismatches')!r}, expected 0"
+            errors.extend(
+                _check_differential_results(
+                    diff_sec,
+                    expected_names=expected_candidate,
+                    require_top_mismatches=True,
+                    label=label,
                 )
-            diff_results = diff_sec.get("results")
-            if not isinstance(diff_results, list) or type(passed) is not int or len(diff_results) != passed:
-                errors.append(
-                    f"{label}: evidence.differential.results count does not match passed ({passed!r})"
-                )
-            else:
-                bad_diff = [
-                    item.get("name") if isinstance(item, dict) else repr(item)
-                    for item in diff_results
-                    if (
-                        not isinstance(item, dict)
-                        or item.get("status") != "passed"
-                        or (isinstance(item.get("mismatches"), list) and len(item["mismatches"]) != 0)
-                        or (isinstance(item.get("mismatches"), int) and item["mismatches"] != 0)
-                    )
-                ]
-                if bad_diff:
-                    errors.append(
-                        f"{label}: evidence.differential has non-passing scenarios: {', '.join(str(x) for x in bad_diff[:5])}"
-                    )
-                if expected_candidate is not None:
-                    diff_names = [
-                        item.get("name")
-                        for item in diff_results
-                        if isinstance(item, dict) and isinstance(item.get("name"), str)
-                    ]
-                    errors.extend(
-                        _check_scenario_names(
-                            diff_names, len(diff_results), expected_candidate, "evidence.differential", label
-                        )
-                    )
+            )
 
     errors.extend(_check_optional_guard_sections(evidence, label))
     return cand_sha, cand_size, errors

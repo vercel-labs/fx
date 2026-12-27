@@ -2064,25 +2064,76 @@ class FastReleaseGuardTests(unittest.TestCase):
                 with self.assertRaisesRegex(rg.ReleaseGuardError, pattern):
                     run_check(bad, "fast")
 
-        # Also verify check_release fails closed when a full release manifest carries only the 18 fast scenarios.
-        rel_root = self.root / "rel-full-fast-list"
-        rel_root.mkdir()
-        archives, manifests, proofs, intel_sha = stage_good_release(rel_root, corpus_path=self.corpus)
-        mac_mpath = manifests / "aarch64-macos" / "manifest.json"
-        mac_m = json.loads(mac_mpath.read_text(encoding="utf-8"))
-        mac_m["evidence"]["corpus"]["candidate"] = make_results(_REAL_TRAINING_SCENARIOS)
-        mac_mpath.write_text(json.dumps(mac_m), encoding="utf-8")
-        with self.assertRaisesRegex(rg.ReleaseGuardError, r"aarch64-macos: corpus\.candidate.*missing="):
-            rg.check_release(
-                archives_dir=archives,
-                manifests_dir=manifests,
-                proofs_dir=proofs,
-                intel_sha256=intel_sha,
-                commit_sha=COMMIT,
-                version=f"v{VERSION}",
-                corpus_path=self.corpus,
-                mode="full",
-            )
+        # Also verify check_release fails closed on fast-list, missing, extra, and duplicate in full mode.
+        rel_bad_cases: list[tuple[str, Sequence[str], str]] = [
+            ("fast_list", _REAL_TRAINING_SCENARIOS, r"aarch64-macos: corpus\.candidate.*missing="),
+            ("missing_one", _REAL_CANDIDATE_SCENARIOS[:-1], r"aarch64-macos: corpus\.candidate.*missing="),
+            ("extra_one", (*_REAL_CANDIDATE_SCENARIOS, "extra-scenario"), r"aarch64-macos: corpus\.candidate.*extra="),
+            ("duplicate", (*_REAL_CANDIDATE_SCENARIOS[:-1], _REAL_CANDIDATE_SCENARIOS[0]), r"aarch64-macos: corpus\.candidate.*duplicates="),
+        ]
+        for case_name, names, pattern in rel_bad_cases:
+            with self.subTest(check_release_case=case_name):
+                rel_root = self.root / f"rel-full-{case_name}"
+                rel_root.mkdir()
+                archives, manifests, proofs, intel_sha = stage_good_release(rel_root, corpus_path=self.corpus)
+                mac_mpath = manifests / "aarch64-macos" / "manifest.json"
+                mac_m = json.loads(mac_mpath.read_text(encoding="utf-8"))
+                mac_m["evidence"]["corpus"]["candidate"] = make_results(names)
+                mac_mpath.write_text(json.dumps(mac_m), encoding="utf-8")
+                with self.assertRaisesRegex(rg.ReleaseGuardError, pattern):
+                    rg.check_release(
+                        archives_dir=archives,
+                        manifests_dir=manifests,
+                        proofs_dir=proofs,
+                        intel_sha256=intel_sha,
+                        commit_sha=COMMIT,
+                        version=f"v{VERSION}",
+                        corpus_path=self.corpus,
+                        mode="full",
+                    )
+
+        # Strict differential item validation: reject bad `mismatches` types/values, missing key, and non-empty `error`.
+        _MISSING = object()
+        bad_mm_cases: list[tuple[str, object]] = [
+            ("str_3", "3"),
+            ("float_1_5", 1.5),
+            ("dict", {"a": 1}),
+            ("bool_false", False),
+            ("bool_true", True),
+            ("none", None),
+            ("missing_key", _MISSING),
+            ("nonempty_list", ["diff"]),
+            ("nonzero_int", 2),
+        ]
+        for mode_name, base_manifest in (("full", full_ok), ("fast", fast_ok)):
+            # Both int 0 and [] are accepted as valid zero-mismatch values.
+            for ok_mm in (0, []):
+                ok_copy = copy.deepcopy(base_manifest)
+                ok_copy["evidence"]["differential"]["results"][0]["mismatches"] = ok_mm  # type: ignore[index]
+                ok_copy["evidence"]["differential"]["results"][0]["error"] = None  # type: ignore[index]
+                self.assertEqual("passed", run_check(ok_copy, mode_name)["status"])
+            for case_name, bad_val in bad_mm_cases:
+                with self.subTest(mode=mode_name, mismatches=case_name):
+                    bad = copy.deepcopy(base_manifest)
+                    item = bad["evidence"]["differential"]["results"][0]  # type: ignore[index]
+                    if bad_val is _MISSING:
+                        item.pop("mismatches", None)
+                    else:
+                        item["mismatches"] = bad_val
+                    with self.assertRaisesRegex(rg.ReleaseGuardError, r"evidence\.differential has non-passing scenarios"):
+                        run_check(bad, mode_name)
+            with self.subTest(mode=mode_name, case="passed_with_nonempty_error"):
+                bad = copy.deepcopy(base_manifest)
+                bad["evidence"]["differential"]["results"][0]["error"] = "boom"  # type: ignore[index]
+                with self.assertRaisesRegex(rg.ReleaseGuardError, r"evidence\.differential has non-passing scenarios"):
+                    run_check(bad, mode_name)
+
+        # Corpus-load fail-closed path when neither corpus_path nor DEFAULT_CORPUS can load scenario names.
+        with mock.patch.object(rg, "_expected_corpus_scenario_names", return_value=None):
+            with self.assertRaisesRegex(rg.ReleaseGuardError, r"could not load expected PGSO corpus scenario names"):
+                run_check(full_ok, "full")
+            with self.assertRaisesRegex(rg.ReleaseGuardError, r"could not load expected PGSO corpus scenario names"):
+                run_check(fast_ok, "fast")
 
     def test_fast_verify_stages_evidence_strips_secret_and_fails_on_bad_rerun(self) -> None:
         import os as _os
