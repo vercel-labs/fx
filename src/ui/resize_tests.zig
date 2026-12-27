@@ -1116,7 +1116,7 @@ test "responsive compact menus stay inline across the VT width matrix" {
         try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
         try h.flush();
         try expectGridContains(&h, "Usage 25");
-        try expectGridContains(&h, "  model ");
+        try expectGridContains(&h, "  Model ");
         try std.testing.expectEqual(
             @as(usize, 10),
             try countGridOccurrences(&h, "provider/model"),
@@ -10486,8 +10486,17 @@ test "slash main page renders title categories selection and a more row" {
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
     try h.flush();
 
-    try expectGridNotContains(&h, "Commands ");
-    try expectGridContains(&h, "commands");
+    {
+        var row_buf: std.ArrayList(u8) = .empty;
+        defer row_buf.deinit(h.alloc);
+        var r: u16 = 1;
+        while (r <= h.vt.rows) : (r += 1) {
+            row_buf.clearRetainingCapacity();
+            try h.vt.rowTextTrimmed(r, &row_buf);
+            try std.testing.expect(std.mem.find(u8, row_buf.items, "Commands ") == null);
+        }
+    }
+    try expectGridContains(&h, "Commands");
     try expectGridNotContains(&h, "type to filter");
     try expectGridContains(&h, "↓ 40 more");
     try expectGridContains(&h, "/help");
@@ -10530,7 +10539,7 @@ test "slash main page keeps categories and ellipsizes descriptions when narrow" 
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
     try h.flush();
 
-    try expectGridContains(&h, "commands");
+    try expectGridContains(&h, "Commands");
     try expectGridContains(&h, "/model");
     try expectGridContains(&h, "…");
     try expectGridContains(&h, "Model");
@@ -10788,9 +10797,9 @@ test "file picker status rows without results move left instead of being cut off
 
     const Case = struct { loading: bool = false, failed: bool = false, status: ?[]const u8 = null, text: []const u8 };
     const cases = [_]Case{
-        .{ .loading = true, .text = "indexing files..." },
-        .{ .failed = true, .text = "unable to index files" },
-        .{ .text = "no matching files" },
+        .{ .loading = true, .text = "Indexing files..." },
+        .{ .failed = true, .text = "Unable to index files" },
+        .{ .text = "No matching files" },
         .{ .failed = true, .status = "file index unavailable: retry with tab", .text = "file index unavailable: retry with tab" },
     };
     for (cases) |case| {

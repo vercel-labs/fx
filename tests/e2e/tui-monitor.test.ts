@@ -1410,7 +1410,7 @@ upgradeScenario("Ctrl+G upgrade cleanly stops a stream monitor and restores it s
   await waitFor(() => existsSync(recordPath(profile, id)), "the monitor record");
   const oldPid = await pidOf(profile);
   expect(processAlive(oldPid)).toBe(true);
-  await shell.session.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+  await shell.session.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
   const requestsBefore = profile.gateway.requests.length;
 
   await shell.session.sendHexBytes(["07"]);
@@ -1497,7 +1497,7 @@ upgradeScenario("monitor auto-update waits while a scheduled check is in flight 
   await shell.session.waitForReplyAndTurnEnd("GATED_SCHED_STARTED", 30_000);
   const checkPid = await pidWrittenTo(join(profile.workspace, "sched.pid"));
   expect(processAlive(checkPid)).toBe(true);
-  await shell.session.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+  await shell.session.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
   // Stay past the 1500ms quiet window while the check is still in flight: auto-update must hold.
   await waitPastUpgradeWindow(shell.session);
@@ -1533,7 +1533,7 @@ upgradeScenario("monitor auto-update stays blocked while a continuous watch runs
   await waitFor(() => existsSync(recordPath(profile, id)), "stream snapshot saved");
   const oldPid = await pidOf(profile);
   expect(processAlive(oldPid)).toBe(true);
-  await shell.session.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+  await shell.session.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
   // Any running command blocks an idle auto-update, a monitor's too.
   await waitPastUpgradeWindow(shell.session);
@@ -1580,7 +1580,7 @@ upgradeScenario("monitor auto-update stays blocked while a continuous watch appr
   await shell.session.waitForReplyAndTurnEnd("ASK_STREAM_STARTED", 30_000);
   const oldPid = await pidOf(profile);
   expect(processAlive(oldPid)).toBe(true);
-  await shell.session.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+  await shell.session.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
   // Past the quiet window, auto-update must remain blocked and never strand the running stream.
   await waitPastUpgradeWindow(shell.session);

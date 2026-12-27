@@ -437,13 +437,13 @@ fn listRow(alloc: Allocator, arena: Allocator, p: Projection, list: ListFrame, i
     const tail = @as(u16, @intFromBool(has_note)) + @intFromBool(p.reloading);
     if (p.reloading and index == row_count -| (1 + @as(u16, @intFromBool(has_note)))) return reloadingRow(alloc, width, p.marker_phase);
     if (p.rows.len == 0) {
-        if (index == 1) return menu_frame.composeMessageRowAt(alloc, "no MCP servers.", width, row_indent);
+        if (index == 1) return menu_frame.composeMessageRowAt(alloc, "No MCP servers.", width, row_indent);
         const ways = try addServerRows(arena, width);
         if (index - 2 >= ways.len) return .empty;
         return menu_frame.composeMessageRowAt(alloc, ways[index - 2], width, row_indent);
     }
     const body = row_count -| (1 + tail);
-    if (rows.len == 0) return if (index == 1) menu_frame.composeMessageRowAt(alloc, "no matching servers.", width, row_indent) else .empty;
+    if (rows.len == 0) return if (index == 1) menu_frame.composeMessageRowAt(alloc, "No matching servers.", width, row_indent) else .empty;
     const selected = p.state.selectedIndex(rows) orelse 0;
     // The window keeps the selection in view.
     const selected_line = lineOfRow(view, selected);
@@ -471,10 +471,10 @@ fn reloadingRow(alloc: Allocator, width: u16, marker_phase: i16) !Row {
     return row;
 }
 
-const reloading_text = "loading the changed config…";
+const reloading_text = "Loading the changed config…";
 
 /// The two ways to add a server, which the list shows when it has none.
-const add_server_ways = [_][]const u8{ "add one with /mcp add NAME URL", "or /mcp add NAME -- COMMAND." };
+const add_server_ways = [_][]const u8{ "Add one with /mcp add NAME URL", "or /mcp add NAME -- COMMAND." };
 
 /// The rows that say how to add a server, in `arena`: one row where both
 /// ways fit, else each way on rows of its own, wrapped at its spaces
@@ -685,14 +685,14 @@ fn serverLine(alloc: Allocator, arena: Allocator, p: Projection, s: ServerScreen
         return loadingTextRow(alloc, "Signing in…", p.marker_phase, width);
     if (after == 1) {
         const message: []const u8 = switch (menu.toolsFor(r, p.tools)) {
-            .loading => return loadingTextRow(alloc, "loading tools…", p.marker_phase, width),
-            .needs_login => "its tools show here once you log in.",
-            .needs_approval => "its tools show here once you approve it.",
-            .failed => |reason| try arena.print("its tools couldn't load: {s}", .{reason}),
+            .loading => return loadingTextRow(alloc, "Loading tools…", p.marker_phase, width),
+            .needs_login => "Its tools show here once you log in.",
+            .needs_approval => "Its tools show here once you approve it.",
+            .failed => |reason| try arena.print("Its tools couldn't load: {s}", .{reason}),
             .ready => |t| if (t.len == 0)
-                "it has no tools."
+                "It has no tools."
             else if (l.tools == 0)
-                "no matching tools."
+                "No matching tools."
             else
                 return listHeading(alloc, "Tools", width),
         };
@@ -1499,8 +1499,8 @@ test "on a short panel, a tool filter that keeps no tool, or waits for the tools
     };
     const tools = [_]menu.Tool{.{ .name = "echo", .description = "Echo text" }};
     const cases = [_]struct { tools: menu.Tools, filter: []const u8, shows: []const u8 }{
-        .{ .tools = .{ .ready = &tools }, .filter = "zzz", .shows = "  no matching tools.\n" },
-        .{ .tools = .loading, .filter = "echo", .shows = "loading tools…\n" },
+        .{ .tools = .{ .ready = &tools }, .filter = "zzz", .shows = "  No matching tools.\n" },
+        .{ .tools = .loading, .filter = "echo", .shows = "Loading tools…\n" },
         .{ .tools = .{ .ready = &tools }, .filter = "echo", .shows = "  echo " },
     };
     for (servers) |server| {
@@ -2144,7 +2144,7 @@ test "a sign-in that waits links its address in one line, like the transcript" {
     const text = try render(p, 80);
     defer testing.allocator.free(text);
     try testing.expect(std.mem.find(u8, text, "  Waiting for the browser. Didn't open? Open the sign-in page.\n") != null);
-    try testing.expect(std.mem.find(u8, text, "its tools show here once you log in.") == null);
+    try testing.expect(std.mem.find(u8, text, "Its tools show here once you log in.") == null);
     try testing.expect(std.mem.find(u8, text, "https://linear.app/oauth") == null);
     // Title and its blank, three facts and a blank, two choices, a blank and
     // the heading: the address takes no lines of its own.
@@ -2410,7 +2410,7 @@ test "the menu's messages start at the rows' indent" {
     menu.open(&filtered.state);
     const filtered_text = try render(filtered, 88);
     defer testing.allocator.free(filtered_text);
-    try testing.expect(std.mem.find(u8, filtered_text, "no matching servers.") != null);
+    try testing.expect(std.mem.find(u8, filtered_text, "No matching servers.") != null);
     try testing.expectEqual(@as(usize, 1), try expectLinesAtRowIndent(filtered_text));
 
     // A server's screen that says why its tools do not show.
@@ -2422,7 +2422,7 @@ test "the menu's messages start at the rows' indent" {
     _ = menu.press(&server.state, .{ .rows = &server_rows }, .enter);
     const server_text = try render(server, 88);
     defer testing.allocator.free(server_text);
-    const message_start = std.mem.find(u8, server_text, "its tools show here once you log in.").?;
+    const message_start = std.mem.find(u8, server_text, "Its tools show here once you log in.").?;
     const message_line_start = std.mem.findScalarLast(u8, server_text[0..message_start], '\n').? + 1;
     try testing.expectEqual(message_line_start + row_indent, message_start);
 }
@@ -3000,7 +3000,7 @@ test "a login under way says so until its address comes" {
     _ = menu.press(&gh.state, .{ .rows = &gh_rows }, .enter);
     const ready = try render(gh, 80);
     defer testing.allocator.free(ready);
-    try testing.expect(std.mem.find(u8, ready, "it has no tools.") != null);
+    try testing.expect(std.mem.find(u8, ready, "It has no tools.") != null);
     try testing.expect(std.mem.find(u8, ready, "Signing in…") == null);
 }
 
@@ -3146,14 +3146,14 @@ test "a loading server's screen blinks the marker on its status and on Loading t
         \\
         \\  Remove        /mcp remove --global slow
         \\
-        \\  • loading tools…
+        \\  • Loading tools…
         \\
     , loading);
     p.marker_phase = marker_off_phase;
     const off = try render(p, 80);
     defer testing.allocator.free(off);
     try testing.expect(std.mem.find(u8, off, "  status      connecting\n") != null);
-    try testing.expect(std.mem.find(u8, off, "\n    loading tools…\n") != null);
+    try testing.expect(std.mem.find(u8, off, "\n    Loading tools…\n") != null);
     try testing.expect(std.mem.find(u8, off, "•") == null);
 
     slow.state = .ready;
@@ -3216,8 +3216,8 @@ test "no servers points to /mcp add" {
     try testing.expectEqualStrings(
         \\MCP servers
         \\
-        \\  no MCP servers.
-        \\  add one with /mcp add NAME URL or /mcp add NAME -- COMMAND.
+        \\  No MCP servers.
+        \\  Add one with /mcp add NAME URL or /mcp add NAME -- COMMAND.
         \\
     , text);
     try testing.expectEqualStrings("esc close", hintVariants(p)[0]);
@@ -3231,8 +3231,8 @@ test "with no servers, both ways to add one show whole on a narrow terminal, eac
     try testing.expectEqualStrings(
         \\MCP servers
         \\
-        \\  no MCP servers.
-        \\  add one with /mcp add NAME URL
+        \\  No MCP servers.
+        \\  Add one with /mcp add NAME URL
         \\  or /mcp add NAME -- COMMAND.
         \\
     , at_33);
@@ -3241,8 +3241,8 @@ test "with no servers, both ways to add one show whole on a narrow terminal, eac
     try testing.expectEqualStrings(
         \\MCP servers
         \\
-        \\  no MCP servers.
-        \\  add one with /mcp add NAME
+        \\  No MCP servers.
+        \\  Add one with /mcp add NAME
         \\  URL
         \\  or /mcp add NAME -- COMMAND.
         \\
@@ -3253,8 +3253,8 @@ test "with no servers, both ways to add one show whole on a narrow terminal, eac
     try testing.expectEqualStrings(
         \\MCP servers
         \\
-        \\  no MCP servers.
-        \\  add one with /mcp
+        \\  No MCP servers.
+        \\  Add one with /mcp
         \\  add NAME URL
         \\  or /mcp add NAME
         \\  -- COMMAND.
@@ -3282,7 +3282,7 @@ test "while a changed config loads, the list shows the servers it has and a row 
         \\MCP servers
         \\
         \\  context7              ready · 2 tools         profile
-        \\  • loading the changed config…
+        \\  • Loading the changed config…
         \\  1 config note: /mcp list shows it
         \\
     , text);
@@ -3295,9 +3295,9 @@ test "while a changed config loads, the list shows the servers it has and a row 
     try testing.expectEqualStrings(
         \\MCP servers
         \\
-        \\  no MCP servers.
-        \\  add one with /mcp add NAME URL or /mcp add NAME -- COMMAND.
-        \\  • loading the changed config…
+        \\  No MCP servers.
+        \\  Add one with /mcp add NAME URL or /mcp add NAME -- COMMAND.
+        \\  • Loading the changed config…
         \\
     , empty);
 
@@ -3326,7 +3326,7 @@ test "a server that needs a login says so, once" {
         \\  Log in        /mcp login linear
         \\  Remove        /mcp remove --global linear
         \\
-        \\  its tools show here once you log in.
+        \\  Its tools show here once you log in.
         \\
     , text);
 }

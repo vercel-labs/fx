@@ -1568,7 +1568,7 @@ describe("ultrafast fake Gateway", () => {
           await waitForGatewayModelCatalog(gateway);
           await session.sendKeys("C-p");
           const catalog = await session.waitForPane(
-            (pane) => /^models\s/m.test(pane) && pane.includes(ULTRA_MODEL),
+            (pane) => /^Models\s/m.test(pane) && pane.includes(ULTRA_MODEL),
             TIMEOUT,
           );
           expect(catalog).toContain(ULTRA_MODEL);

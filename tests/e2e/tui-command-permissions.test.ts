@@ -2385,7 +2385,7 @@ describe("effect-aware command permissions", () => {
       activeSession.sendKeysImmediate(["-H", "1b", "5b", "39", "37", "3b", "39", "75"]);
       activeSession.sendKeysImmediate(["-H", "1b", "5b", "31", "32", "30", "3b", "39", "75"]);
       activeSession.sendKeysImmediate(["-H", "1b", "5b", "39", "39", "3b", "39", "75"]);
-      await activeSession.waitForText("already copying to clipboard", TIMEOUT);
+      await activeSession.waitForText("Already copying to clipboard", TIMEOUT);
       expect(starts()).toBe(1);
 
       // Once the copy lands, the cut copies the same text and leaves the composer empty.
