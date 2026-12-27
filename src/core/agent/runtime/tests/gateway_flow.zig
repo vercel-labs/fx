@@ -236,6 +236,7 @@ fn runWarmedTurn(
 ) !*cache_warmer.Warmer {
     const warmer = try cache_warmer.Warmer.create();
     errdefer warmer.destroy();
+    warmer.timing = .claude;
     hooks.cache_warmer = warmer;
     var lifecycle = test_support.testLifecycleContext(
         lifecycle_hooks.RuntimeView.empty(),
@@ -286,6 +287,7 @@ test "a completed Claude request arms cache warming with exactly its body" {
     warmer.mutex.lockUncancelable(io);
     defer warmer.mutex.unlock(io);
     try std.testing.expect(warmer.state.armed);
+    try std.testing.expect(warmer.sending == null);
     const armed = warmer.armed.?;
     try std.testing.expect(!armed.ping_ready);
     try std.testing.expectEqualStrings(gateway.request_bodies.items[0], armed.body.bytes());
@@ -384,6 +386,7 @@ test "a subagent's request is kept warm by its own session's warmer" {
     warmer.mutex.lockUncancelable(io);
     defer warmer.mutex.unlock(io);
     try std.testing.expect(warmer.state.armed);
+    try std.testing.expect(warmer.sending == null);
     const armed = warmer.armed.?;
     try std.testing.expectEqualStrings(gateway.request_bodies.items[0], armed.body.bytes());
     const expected = (try cache_warmer.pingBody(alloc, armed.body.bytes())).?;

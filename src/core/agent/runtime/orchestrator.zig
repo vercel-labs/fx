@@ -10122,11 +10122,16 @@ test "a session past its size limit leaves images out a block at a time" {
             .provider_options = .{},
         };
         const sizes = try request_image_budget.imageSizes(arena, request.messages);
-        const first = (try provider.buildRequest(arena, request)).?;
+        const body_alloc = std.testing.allocator;
+        const first = (try provider.buildRequest(body_alloc, request)).?;
         var evicted_for_bytes = false;
-        const fitted = try fitRequestImages(arena, arena, provider, &request, first, limits, &evicted_for_bytes, 4096, .{});
+        const fitted = try fitRequestImages(arena, body_alloc, provider, &request, first, limits, &evicted_for_bytes, 4096, .{});
+        var fitted_owned = true;
+        errdefer if (fitted_owned) body_alloc.free(fitted);
         const minimal = sizes.len - (try request_image_budget.imageSizes(arena, request.messages)).len;
-        const body = try holdImagesToBlocks(arena, arena, provider, &request, fitted, sizes, limits, evicted_for_bytes, 4096, .{});
+        fitted_owned = false;
+        const body = try holdImagesToBlocks(arena, body_alloc, provider, &request, fitted, sizes, limits, evicted_for_bytes, 4096, .{});
+        defer body_alloc.free(body);
         const cut = sizes.len - (try request_image_budget.imageSizes(arena, request.messages)).len;
 
         try std.testing.expect(body.len <= limits.max_request_bytes);
@@ -10202,7 +10207,9 @@ test "Gemini 200 images hitting size limit keeps more than 100 via buildFittedRe
         .provider_options = .{},
     };
     const sizes = try request_image_budget.imageSizes(arena, request.messages);
-    const body = (try buildFittedRequest(arena, arena, provider, &request, sizes, limits, false, 4096, .{})).?;
+    const body_alloc = std.testing.allocator;
+    const body = (try buildFittedRequest(arena, body_alloc, provider, &request, sizes, limits, false, 4096, .{})).?;
+    defer body_alloc.free(body);
     try std.testing.expect(body.len <= limits.max_request_bytes);
     const kept = (try request_image_budget.imageSizes(arena, request.messages)).len;
     try std.testing.expect(kept > 100 and kept < 200);
@@ -10217,7 +10224,8 @@ test "Gemini 200 images hitting size limit keeps more than 100 via buildFittedRe
     };
     const count_sizes: [101]usize = @splat(16);
     const count_limits = request_image_budget.Limits{ .max_request_bytes = 10_000_000, .max_images = 100 };
-    _ = try holdImagesToBlocks(arena, arena, provider, &count_req, try arena.dupe(u8, "ok"), &count_sizes, count_limits, false, 4096, .{});
+    const count_body = try holdImagesToBlocks(arena, body_alloc, provider, &count_req, try body_alloc.dupe(u8, "ok"), &count_sizes, count_limits, false, 4096, .{});
+    defer body_alloc.free(count_body);
     try std.testing.expectEqual(@as(usize, 76), (try request_image_budget.imageSizes(arena, count_req.messages)).len);
     try std.testing.expect(std.mem.find(u8, count_req.messages[0].content.?, "the provider's image limit") != null);
 }
@@ -12467,7 +12475,10 @@ const PromptInnerExitScope = struct {
 };
 
 fn overlayBackingAllocator(comptime os_tag: std.Target.Os.Tag) Allocator {
-    return cache_warmer.pageBackingAllocator(os_tag);
+    return switch (os_tag) {
+        .macos, .linux => std.heap.page_allocator,
+        else => std.heap.c_allocator,
+    };
 }
 
 fn processQueuedPromptInner(

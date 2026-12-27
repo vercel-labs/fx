@@ -44,14 +44,6 @@ pub const OwnedBody = struct {
 
 const large_body_threshold_bytes: usize = 16 * 1024;
 
-/// Page-backed on macOS/Linux so freed large buffers return to the OS.
-pub fn pageBackingAllocator(comptime os_tag: std.Target.Os.Tag) Allocator {
-    return switch (os_tag) {
-        .macos, .linux => std.heap.page_allocator,
-        else => std.heap.c_allocator,
-    };
-}
-
 fn bodyAllocatorFor(comptime os_tag: std.Target.Os.Tag) Allocator {
     return switch (os_tag) {
         .macos, .linux => large_page_allocator,
@@ -827,7 +819,8 @@ fn preparePingBody(snapshot: *Snapshot) error{ OutOfMemory, NoReplyLimit }!void 
             if (value_len == 0) return error.NoReplyLimit;
             snapshot.body.buf[start] = '1';
             if (value_len > 1) {
-                std.mem.copyForwards(u8, snapshot.body.buf[start + 1 ..], snapshot.body.buf[start + value_len .. snapshot.body.len]);
+                const tail = snapshot.body.buf[start + value_len .. snapshot.body.len];
+                @memmove(snapshot.body.buf[start + 1 .. start + 1 + tail.len], tail);
                 snapshot.body.len = snapshot.body.len - (value_len - 1);
             }
         },
@@ -839,7 +832,7 @@ fn preparePingBody(snapshot: *Snapshot) error{ OutOfMemory, NoReplyLimit }!void 
                 const alloc = snapshot.body.alloc orelse return error.OutOfMemory;
                 snapshot.body.buf = try alloc.realloc(snapshot.body.buf, new_len);
             }
-            std.mem.copyBackwards(u8, snapshot.body.buf[absent.close + field.len .. new_len], snapshot.body.buf[absent.close..old_len]);
+            @memmove(snapshot.body.buf[absent.close + field.len .. new_len], snapshot.body.buf[absent.close..old_len]);
             @memcpy(snapshot.body.buf[absent.close .. absent.close + field.len], field);
             snapshot.body.len = new_len;
         },
@@ -1698,10 +1691,6 @@ fn waitForFailedStop(warmer: *Warmer) !void {
 }
 
 test "bodyAllocator routes large bodies to page_allocator and guards boundaries and overflow" {
-    try testing.expectEqual(std.heap.page_allocator.vtable, pageBackingAllocator(.macos).vtable);
-    try testing.expectEqual(std.heap.page_allocator.vtable, pageBackingAllocator(.linux).vtable);
-    try testing.expectEqual(std.heap.c_allocator.vtable, pageBackingAllocator(.windows).vtable);
-    try testing.expectEqual(std.heap.c_allocator.vtable, pageBackingAllocator(.freestanding).vtable);
     try testing.expectEqual(large_page_allocator.vtable, bodyAllocatorFor(.macos).vtable);
     try testing.expectEqual(large_page_allocator.vtable, bodyAllocatorFor(.linux).vtable);
     try testing.expectEqual(std.heap.c_allocator.vtable, bodyAllocatorFor(.windows).vtable);
@@ -1743,6 +1732,37 @@ test "bodyAllocator routes large bodies to page_allocator and guards boundaries 
     try testing.expectEqual(@as(usize, 64 * 1024), slice.len);
     var owned = OwnedBody.take(ba, slice);
     owned.deinit();
+
+    // .absent realloc crossing 16 KiB migrates from c_allocator to page_allocator cleanly.
+    if (comptime threads) {
+        var page_counting: CountingAllocator = .{ .child = large_page_allocator };
+        const pca = page_counting.allocator();
+        const pre = "{\"p\":\"";
+        const suf = "\"}";
+        const init_len = large_body_threshold_bytes - 8;
+        const pad_len = init_len - pre.len - suf.len;
+        const src = try testing.allocator.alloc(u8, init_len);
+        defer testing.allocator.free(src);
+        @memcpy(src[0..pre.len], pre);
+        @memset(src[pre.len .. pre.len + pad_len], 'k');
+        @memcpy(src[pre.len + pad_len ..], suf);
+        const expected = (try pingBody(testing.allocator, src)).?;
+        defer testing.allocator.free(expected);
+        try testing.expect(expected.len > large_body_threshold_bytes);
+        {
+            var fake: FakeProvider = .{};
+            defer fake.deinit();
+            const warmer = try Warmer.create();
+            defer warmer.destroy();
+            warmer.timing = .{ .ttl_ms = 2_000, .cap_ms = 12_000 };
+            warmer.arm(armInput(fake.provider(), try OwnedBody.dupe(pca, src), io_mod.milliTimestamp() - warmer.timing.interval(), 0));
+            try waitForPing(&fake);
+            try waitForSettled(warmer);
+            try testing.expectEqualStrings(expected, fake.bodies.items[0]);
+        }
+        try testing.expectEqual(@as(usize, 0), page_counting.live_allocs.load(.acquire));
+        try testing.expectEqual(@as(usize, 0), page_counting.live_bytes.load(.acquire));
+    }
 }
 
 test "cache warming zero-copy arm, lazy preparePingBody, cancellation, and leave ownership" {
@@ -1928,13 +1948,13 @@ test "cache warming seeded fuzz keeps owned body count bounded and leak-free" {
     };
     var fp: FuzzProvider = .{};
     const prov: agent_stream_provider.Provider = .{ .context = &fp, .stream_fn = FuzzProvider.stream };
-    var warmer = try Warmer.create();
-    warmer.timing = .{ .ttl_ms = 2_000, .cap_ms = 12_000 };
-    fp.warmer = warmer;
-    defer {
+    var warmer: ?*Warmer = try Warmer.create();
+    warmer.?.timing = .{ .ttl_ms = 2_000, .cap_ms = 12_000 };
+    fp.warmer = warmer.?;
+    defer if (warmer) |w| {
         fp.release();
-        warmer.destroy();
-    }
+        w.destroy();
+    };
 
     var scratch = try testing.allocator.alloc(u8, 40 * 1024 + 64);
     defer testing.allocator.free(scratch);
@@ -1943,6 +1963,7 @@ test "cache warming seeded fuzz keeps owned body count bounded and leak-free" {
     var epoch: u64 = 0;
 
     for (0..1_200) |step| {
+        const w = warmer.?;
         switch (rand.uintLessThan(u8, 10)) {
             0, 1, 2, 3 => {
                 const kind = rand.uintLessThan(u8, 5);
@@ -1970,46 +1991,57 @@ test "cache warming seeded fuzz keeps owned body count bounded and leak-free" {
                 };
                 const due_now = rand.boolean();
                 const use_epoch = if (epoch > 0 and rand.uintLessThan(u8, 5) == 0) epoch - 1 else epoch;
-                const started = io_mod.milliTimestamp() - if (due_now) warmer.timing.interval() else @as(i64, 0);
-                warmer.arm(armInput(prov, try OwnedBody.dupe(ca, src), started, use_epoch));
+                const started = io_mod.milliTimestamp() - if (due_now) w.timing.interval() else @as(i64, 0);
+                w.arm(armInput(prov, try OwnedBody.dupe(ca, src), started, use_epoch));
             },
-            4 => warmer.disarm("request"),
-            5 => warmer.disarm("history_compacted"),
+            4 => w.disarm("request"),
+            5 => w.disarm("history_compacted"),
             6 => {
-                warmer.invalidate("model", false);
+                w.invalidate("model", false);
                 epoch += 1;
             },
             7 => {
-                warmer.invalidate("logout", true);
+                w.invalidate("logout", true);
                 epoch += 1;
             },
             8 => {
                 if (fp.hold.load(.acquire)) fp.release() else fp.hold.store(true, .release);
-                _ = warmer.takeUsage();
+                _ = w.takeUsage();
             },
             else => {
+                warmer = null;
                 fp.release();
-                warmer.destroy();
+                if (rand.boolean()) {
+                    w.leave();
+                    awaitLeft();
+                } else {
+                    w.destroy();
+                }
                 try testing.expectEqual(@as(usize, 0), counting.live_allocs.load(.acquire));
-                warmer = try Warmer.create();
-                warmer.timing = .{ .ttl_ms = 2_000, .cap_ms = 12_000 };
-                fp.warmer = warmer;
+                const next = try Warmer.create();
+                next.timing = .{ .ttl_ms = 2_000, .cap_ms = 12_000 };
+                fp.warmer = next;
+                warmer = next;
                 epoch = 0;
             },
         }
         if (step % 32 == 31) {
-            fp.release();
-            try waitForSettled(warmer);
-            warmer.mutex.lockUncancelable(io);
-            const bound: usize = @intFromBool(warmer.armed != null) + @intFromBool(warmer.sending != null and warmer.sending != warmer.armed);
-            warmer.mutex.unlock(io);
+            const cur = warmer.?;
+            if (fp.hold.load(.acquire)) {
+                try waitForCountLe(&counting.live_allocs, 2);
+                fp.release();
+            }
+            try waitForSettled(cur);
+            cur.mutex.lockUncancelable(io);
+            const bound: usize = @intFromBool(cur.armed != null) + @intFromBool(cur.sending != null and cur.sending != cur.armed);
+            cur.mutex.unlock(io);
             try waitForCountLe(&counting.live_allocs, bound);
         }
     }
+    const last = warmer.?;
+    warmer = null;
     fp.release();
-    warmer.destroy();
+    last.destroy();
     try testing.expectEqual(@as(usize, 0), counting.live_allocs.load(.acquire));
     try testing.expectEqual(@as(usize, 0), counting.live_bytes.load(.acquire));
-    warmer = try Warmer.create();
-    fp.warmer = warmer;
 }

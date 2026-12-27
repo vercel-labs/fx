@@ -1116,7 +1116,7 @@ function createMemoryWatchdog(pid: number, abortBytes = ABORT_MEMORY_BYTES) {
   let peakRssBytes = 0, aborted = false, lastRssBytes: number | null = null;
   const poll = () => {
     if (aborted) return lastRssBytes;
-    const ps = Bun.spawnSync(["ps", "-o", "rss=", "-p", String(pid)], { stdout: "pipe", stderr: "ignore" });
+    const ps = Bun.spawnSync(["ps", "-o", "rss=", "-p", String(pid)], { stdout: "pipe", stderr: "ignore", timeout: 5_000 });
     const kib = ps.exitCode === 0 ? Number.parseInt(ps.stdout.toString().trim(), 10) : Number.NaN;
     if (!Number.isSafeInteger(kib) || kib <= 0) return lastRssBytes;
     lastRssBytes = kib * 1024;
@@ -1146,9 +1146,7 @@ async function consumeRequestMetadata(request: Request) {
 
 const traceSummary = (tracePath: string) => {
   const text = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
-  const gens = [...text.matchAll(/event=armed\b[^\n]*generation=(\d+)\b/g)].map((m) => Number(m[1]));
-  const minGen = gens.length > 0 ? Math.min(...gens) : -1;
-  return { armed: gens.length, warmers: gens.filter((g) => g === minGen).length, pings: (text.match(/event=ping\b/g) ?? []).length };
+  return { armed: (text.match(/event=armed\b/g) ?? []).length, pings: (text.match(/event=ping\b/g) ?? []).length };
 };
 
 type RawPost = { isPing: boolean; isControl: boolean; rawBody: Uint8Array; bodyText: string; headers: Headers; traceKind: string; sessionId: string; parsed: { maxOutputTokens?: number; tools?: unknown[] } };
@@ -1338,12 +1336,16 @@ tmuxTest("cache warming stays bounded across concurrent subagent sessions", asyn
       return warmingReply(false, `MAIN_MEM_OK_${mainReqs}`);
     },
     drive: async ({ home, session, tracePath }) => {
+      const stepsPerSub = imgsPerSub + shellsPerSub + 1;
+      const minArms = 1 + subCount * stepsPerSub;
       imgs = writeDeterministicPngs(join(home, "imgs"), "sub", imgsPerSub, 100);
       await session.sendText("SPAWN_MEM_SUBS");
-      await waitUntil(() => subDone >= subCount, "all subagents finished", 120_000);
-      await waitUntil(() => traceSummary(tracePath).warmers >= 1 + subCount, "main and subagent warmers armed", 15_000);
-      expect(traceSummary(tracePath).warmers).toBeGreaterThanOrEqual(1 + subCount);
-      return `subs=${subSteps.size}`;
+      await waitUntil(() => subDone >= subCount && traceSummary(tracePath).armed >= minArms, "all subagents finished and warmers armed", 120_000);
+      expect(mainReqs).toBeGreaterThanOrEqual(1);
+      expect(subSteps.size).toBe(subCount);
+      for (const count of subSteps.values()) expect(count).toBe(stepsPerSub);
+      expect(traceSummary(tracePath).armed).toBeGreaterThanOrEqual(minArms);
+      return `subs=${subSteps.size} mainReqs=${mainReqs}`;
     },
   });
 }, 180_000);
@@ -1518,13 +1520,16 @@ tmuxTest("seeded sequence of steps, pings, cancels, model changes, compaction, a
         currentModel = nextModel;
         armedSinceStep = false;
       } else {
-        const needle = "Context compacted", prev = await scrollbackCount(session, needle);
-        const done = (s: string) => s.includes("No context to compact.") || s.split(needle).length - 1 > prev;
+        const needle = "Context compacted", noCtx = "No context to compact.", confirm = "This compaction will happen locally";
+        const prev = await scrollbackCount(session, needle), prevNoCtx = await scrollbackCount(session, noCtx), prevConfirm = await scrollbackCount(session, confirm);
+        const done = (s: string) => s.split(noCtx).length - 1 > prevNoCtx || s.split(needle).length - 1 > prev;
         await session.sendText("/compact");
-        const first = await session.waitForPane((p) => p.includes("This compaction will happen locally") || (done(p) && turnSettled(p)), TIMEOUT);
-        if (first.includes("This compaction will happen locally")) await session.sendKeys("Enter");
-        if (!first.includes("No context to compact.")) await waitForScrollbackMatch(session, done);
-        await session.waitForPane((p) => !p.includes("No context to compact.") && turnSettled(p), TIMEOUT);
+        const first = withoutEscapes(await waitForScrollbackMatch(session, (s) => s.split(confirm).length - 1 > prevConfirm || done(s)));
+        if (first.split(confirm).length - 1 > prevConfirm) {
+          await session.sendKeys("Enter");
+          await waitForScrollbackMatch(session, done);
+        }
+        await session.waitForPane(turnSettled, TIMEOUT);
         await session.waitForComposer(TIMEOUT);
         compactSeq += 1;
         armedSinceStep = false;
