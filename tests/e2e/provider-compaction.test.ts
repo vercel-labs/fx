@@ -594,6 +594,10 @@ describe("provider compaction", () => {
           acp.kill();
           await acp.exited;
         }
+      }, undefined, (home) => {
+        const skill = join(home, ".fx", "skills", "menu-first");
+        mkdirSync(skill, { recursive: true });
+        writeFileSync(join(skill, "SKILL.md"), "---\nname: menu-first\ndescription: The menu-first steps.\n---\n\n# menu-first\n");
       });
     }, 240_000);
   }
