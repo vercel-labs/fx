@@ -12,6 +12,9 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 // libfx's kernel loads no skills; its hosts send skills as instructions and host tools.
 const skills_built = !build_options.libfx_kernel;
+// libfx's kernel leaves `cache_warmer` null, and single-threaded builds (wasm) run no warmer task.
+const cache_warming_built = !build_options.libfx_kernel and !builtin.single_threaded;
+const own_fitted_body = cache_warming_built or builtin.is_test;
 // libfx artifacts start no subagent host, so `deps.live_tool_authority` is never populated.
 const live_tool_authority_built = !build_options.libfx;
 const agent_steps = @import("../../config/agent_steps.zig");
@@ -66,6 +69,7 @@ const auto_classifier_context = @import("../../permissions/auto_classifier_conte
 const subagent_reports = @import("../../subagent/reports.zig");
 
 const runtime_config = @import("config.zig");
+const cache_warmer = @import("cache_warmer.zig");
 const cache_warming = @import("cache_warming.zig");
 const runtime_finalization = @import("finalization.zig");
 const runtime_deps = @import("deps.zig");
@@ -7632,7 +7636,7 @@ noinline fn discardRunningCalls(
 /// the usage of its pings is saved with the session's.
 fn disarmCacheWarming(deps: *const AgentRuntimeDeps) void {
     // libfx's kernel leaves `cache_warmer` null (`acpCacheWarmer` in `src/acp/prompt.zig`).
-    if (comptime build_options.libfx_kernel) return;
+    if (comptime !cache_warming_built) return;
     const warmer = deps.cache_warmer orelse return;
     warmer.disarm("request");
     const usage = warmer.takeUsage() orelse return;
@@ -7652,7 +7656,7 @@ fn disarmCacheWarming(deps: *const AgentRuntimeDeps) void {
 const CacheWarmingRequest = struct {
     candidate: cache_warming.Candidate,
     provider: agent_stream_provider.Provider,
-    body: ?[]const u8,
+    body: if (cache_warming_built) ?cache_warmer.OwnedBody else void,
     session_id: ?[]const u8,
     agent_trace: agent_stream_provider.AgentTrace,
     trace_chat: u64,
@@ -7664,25 +7668,29 @@ const CacheWarmingRequest = struct {
 };
 
 /// A main request completed: keep its cache entry warm until the next one.
+/// Takes ownership of `request.body` and frees it on every path.
 fn armCacheWarming(deps: *const AgentRuntimeDeps, request: CacheWarmingRequest) void {
     // libfx's kernel leaves `cache_warmer` null (`acpCacheWarmer` in `src/acp/prompt.zig`).
-    if (comptime build_options.libfx_kernel) return;
+    if (comptime !cache_warming_built) return;
+    var body = request.body;
+    defer if (body) |*owned| owned.deinit();
     const warmer = deps.cache_warmer orelse return;
     if (cache_warming.skipReason(request.candidate)) |reason| {
         if (reason != .not_claude) debug_trace.logf("cache_warming", "event=skipped reason={s} model={s}", .{ @tagName(reason), request.candidate.model });
         return;
     }
-    const body = request.body orelse {
+    const owned = body orelse {
         debug_trace.logf("cache_warming", "event=skipped reason=no_prepared_body model={s}", .{request.candidate.model});
         return;
     };
+    body = null;
     warmer.arm(.{
         .provider = request.provider,
         .model = request.candidate.model,
         .session_id = request.session_id,
         .agent_trace = request.agent_trace,
         .trace_chat = request.trace_chat,
-        .body = body,
+        .body = owned,
         .api_key = request.api_key,
         .credential_source = request.credential_source,
         .account_id = request.account_id,
@@ -9941,6 +9949,7 @@ const RebuiltRequestMeasurer = struct {
         next_request.provider_options = provider_opts;
         const body = (try buildFittedRequest(
             arena,
+            arena,
             self.deps.agent_stream_provider,
             &next_request,
             projected_attempt.block_sizes,
@@ -9954,14 +9963,15 @@ const RebuiltRequestMeasurer = struct {
     }
 };
 
-/// The body an attempt sends for `request`: built, with the oldest images
-/// left out until it fits `limits` (`fitRequestImages`) and the cut rounded
-/// to a block (`holdImagesToBlocks`). `request` ends up with the images the
-/// body carries. Null when the provider builds no body. Each build can see
-/// the cancel, so the caller handles `error.Cancelled` from all of them in
-/// one place.
+/// The body an attempt sends for `request`: built with `body_alloc`, with the
+/// oldest images left out until it fits `limits` (`fitRequestImages`) and the
+/// cut rounded to a block (`holdImagesToBlocks`). `request` ends up with the
+/// images the body carries. Caller owns the returned slice on `body_alloc`;
+/// null when the provider builds no body. Each build can see the cancel, so the
+/// caller handles `error.Cancelled` from all of them in one place.
 noinline fn buildFittedRequest(
     arena: Allocator,
+    body_alloc: Allocator,
     provider: agent_stream_provider.Provider,
     request: *agent_stream_provider.RequestData,
     sizes: []const usize,
@@ -9969,27 +9979,31 @@ noinline fn buildFittedRequest(
     prebuild_for_bytes: bool,
     tool_text_limit: usize,
     trace_ctx: TraceContext,
-) !?[]const u8 {
-    const built = (try provider.buildRequest(arena, request.*)) orelse return null;
+) !?[]u8 {
+    const alloc_body = if (comptime own_fitted_body) body_alloc else arena;
+    const built = (try provider.buildRequest(alloc_body, request.*)) orelse return null;
     var evicted_for_bytes = prebuild_for_bytes;
-    const fitted = try fitRequestImages(arena, provider, request, built, limits, &evicted_for_bytes, tool_text_limit, trace_ctx);
-    return try holdImagesToBlocks(arena, provider, request, fitted, sizes, limits, evicted_for_bytes, tool_text_limit, trace_ctx);
+    const fitted = try fitRequestImages(arena, alloc_body, provider, request, built, limits, &evicted_for_bytes, tool_text_limit, trace_ctx);
+    return try holdImagesToBlocks(arena, alloc_body, provider, request, fitted, sizes, limits, evicted_for_bytes, tool_text_limit, trace_ctx);
 }
 
 /// Leaves the oldest images out of `request` until its serialized body fits
 /// `limits`, rebuilding after each change, and returns the body to send.
+/// Takes ownership of `first_body` on `body_alloc` and returns an owned slice.
 /// Every pass leaves out at least one more image, so the loop ends.
 fn fitRequestImages(
     arena: Allocator,
+    body_alloc: Allocator,
     provider: agent_stream_provider.Provider,
     request: *agent_stream_provider.RequestData,
-    first_body: []const u8,
+    first_body: []u8,
     limits: request_image_budget.Limits,
     evicted_for_bytes: *bool,
     tool_text_limit: usize,
     trace_ctx: TraceContext,
-) ![]const u8 {
+) ![]u8 {
     var body = first_body;
+    errdefer if (comptime own_fitted_body) mem_utils.free(body_alloc, body);
     while (true) {
         const projection = try request_image_budget.withholdOldestImages(arena, request.messages, body.len, limits, tool_text_limit);
         if (projection.withheld == 0) return body;
@@ -9997,7 +10011,7 @@ fn fitRequestImages(
         const reason: request_image_budget.EvictionReason = if (projection.for_bytes) .size else .count;
         var smaller = request.*;
         smaller.messages = projection.messages;
-        const rebuilt = (try provider.buildRequest(arena, smaller)) orelse return body;
+        const rebuilt = (try provider.buildRequest(body_alloc, smaller)) orelse return body;
         debug_trace.eventf("images", "request_images_withheld", trace_ctx, "reason={s} count={d} withheld={d} request_bytes_before={d} request_bytes_after={d} limit_bytes={d}", .{
             reason.traceReason(),
             projection.withheld,
@@ -10006,6 +10020,7 @@ fn fitRequestImages(
             rebuilt.len,
             limits.max_request_bytes,
         });
+        if (comptime own_fitted_body) mem_utils.free(body_alloc, body);
         request.* = smaller;
         body = rebuilt;
     }
@@ -10014,20 +10029,23 @@ fn fitRequestImages(
 /// Rounds the images left out of `request` up to the end of a block
 /// (`request_image_budget.blockCut`), so a session past its image limit keeps
 /// the same images in its cached prompt until the cut reaches the next block.
-/// `sizes` holds every image the request had before any was left out. Returns
-/// the body to send: `body` itself when nothing more is left out, or when the
-/// rounded request would not fit.
+/// `sizes` holds every image the request had before any was left out. Takes
+/// ownership of `body` on `body_alloc` and returns the owned body to send:
+/// `body` itself when nothing more is left out, or when the rounded request
+/// would not fit.
 fn holdImagesToBlocks(
     arena: Allocator,
+    body_alloc: Allocator,
     provider: agent_stream_provider.Provider,
     request: *agent_stream_provider.RequestData,
-    body: []const u8,
+    body: []u8,
     sizes: []const usize,
     limits: request_image_budget.Limits,
     evicted_for_bytes: bool,
     tool_text_limit: usize,
     trace_ctx: TraceContext,
-) ![]const u8 {
+) ![]u8 {
+    errdefer if (comptime own_fitted_body) mem_utils.free(body_alloc, body);
     const kept = (try request_image_budget.imageSizes(arena, request.messages)).len;
     const cut = sizes.len -| kept;
     const rounded_cut = request_image_budget.blockCut(sizes, cut, limits);
@@ -10037,7 +10055,7 @@ fn holdImagesToBlocks(
     const projection = try request_image_budget.withhold(arena, request.messages, extra, reason, tool_text_limit);
     var rounded = request.*;
     rounded.messages = projection.messages;
-    const rebuilt = (try provider.buildRequest(arena, rounded)) orelse return body;
+    const rebuilt = (try provider.buildRequest(body_alloc, rounded)) orelse return body;
     if (rebuilt.len > limits.max_request_bytes) {
         debug_trace.eventf("images", "request_images_block_skipped", trace_ctx, "cut={d} block_cut={d} request_bytes={d} limit_bytes={d}", .{
             cut,
@@ -10045,6 +10063,7 @@ fn holdImagesToBlocks(
             rebuilt.len,
             limits.max_request_bytes,
         });
+        if (comptime own_fitted_body) mem_utils.free(body_alloc, rebuilt);
         return body;
     }
     debug_trace.eventf("images", "request_images_withheld_to_block", trace_ctx, "reason={s} count={d} withheld={d} cut={d} block_cut={d} request_bytes_before={d} request_bytes_after={d}", .{
@@ -10056,6 +10075,7 @@ fn holdImagesToBlocks(
         body.len,
         rebuilt.len,
     });
+    if (comptime own_fitted_body) mem_utils.free(body_alloc, body);
     request.* = rounded;
     return rebuilt;
 }
@@ -10111,11 +10131,16 @@ test "a session past its size limit leaves images out a block at a time" {
             .provider_options = .{},
         };
         const sizes = try request_image_budget.imageSizes(arena, request.messages);
-        const first = (try provider.buildRequest(arena, request)).?;
+        const body_alloc = std.testing.allocator;
+        const first = (try provider.buildRequest(body_alloc, request)).?;
         var evicted_for_bytes = false;
-        const fitted = try fitRequestImages(arena, provider, &request, first, limits, &evicted_for_bytes, 4096, .{});
+        const fitted = try fitRequestImages(arena, body_alloc, provider, &request, first, limits, &evicted_for_bytes, 4096, .{});
+        var fitted_owned = true;
+        errdefer if (fitted_owned) body_alloc.free(fitted);
         const minimal = sizes.len - (try request_image_budget.imageSizes(arena, request.messages)).len;
-        const body = try holdImagesToBlocks(arena, provider, &request, fitted, sizes, limits, evicted_for_bytes, 4096, .{});
+        fitted_owned = false;
+        const body = try holdImagesToBlocks(arena, body_alloc, provider, &request, fitted, sizes, limits, evicted_for_bytes, 4096, .{});
+        defer body_alloc.free(body);
         const cut = sizes.len - (try request_image_budget.imageSizes(arena, request.messages)).len;
 
         try std.testing.expect(body.len <= limits.max_request_bytes);
@@ -10191,7 +10216,9 @@ test "Gemini 200 images hitting size limit keeps more than 100 via buildFittedRe
         .provider_options = .{},
     };
     const sizes = try request_image_budget.imageSizes(arena, request.messages);
-    const body = (try buildFittedRequest(arena, provider, &request, sizes, limits, false, 4096, .{})).?;
+    const body_alloc = std.testing.allocator;
+    const body = (try buildFittedRequest(arena, body_alloc, provider, &request, sizes, limits, false, 4096, .{})).?;
+    defer body_alloc.free(body);
     try std.testing.expect(body.len <= limits.max_request_bytes);
     const kept = (try request_image_budget.imageSizes(arena, request.messages)).len;
     try std.testing.expect(kept > 100 and kept < 200);
@@ -10206,7 +10233,8 @@ test "Gemini 200 images hitting size limit keeps more than 100 via buildFittedRe
     };
     const count_sizes: [101]usize = @splat(16);
     const count_limits = request_image_budget.Limits{ .max_request_bytes = 10_000_000, .max_images = 100 };
-    _ = try holdImagesToBlocks(arena, provider, &count_req, "ok", &count_sizes, count_limits, false, 4096, .{});
+    const count_body = try holdImagesToBlocks(arena, body_alloc, provider, &count_req, try body_alloc.dupe(u8, "ok"), &count_sizes, count_limits, false, 4096, .{});
+    defer body_alloc.free(count_body);
     try std.testing.expectEqual(@as(usize, 76), (try request_image_budget.imageSizes(arena, count_req.messages)).len);
     try std.testing.expect(std.mem.find(u8, count_req.messages[0].content.?, "the provider's image limit") != null);
 }
@@ -14152,7 +14180,6 @@ test "automatic compaction interruption persists transport cancellation and pres
 test "compaction activity transaction settles only after publication and preserves failures" {
     const support = @import("tests/support.zig");
     const session_child_store = @import("../../session/session_child_store.zig");
-    const cache_warmer = @import("cache_warmer.zig");
     const Host = struct {
         fake: support.FakeAgentRuntimeDeps,
         worker: worker_runtime.WorkerRuntime = .{},
@@ -14991,6 +15018,12 @@ fn processQueuedPromptLoop(
     // attempt, and the step is not spent, nor does the host see a new one.
     // Steering after a reply starts the next step.
     var steering_joins_step = false;
+    // Insert after `runtime_context` is captured so turn 1's initial write
+    // stays a prefix of later writes (`session_event.zig` D94).
+    var pending_untrusted_context: ?[]const u8 = if (!job.delivery.isSteering() and !isResumedRequest(job) and job.resumed.checkpoint == null) blk: {
+        const note = job.untrusted_context orelse break :blk null;
+        break :blk if (note.len > 0) note else null;
+    } else null;
     agent_steps_loop: while (agent_steps.allowsStep(effectiveStepLimit(config.agent_step_limit, is_peer_turn), step)) : ({
         if (!is_peer_turn and hasPeerMessage(within_turn_suffix.items)) is_peer_turn = true;
         step += @intFromBool(!steering_joins_step or is_peer_turn);
@@ -15067,6 +15100,11 @@ fn processQueuedPromptLoop(
         if (!was_captured and runtime_context.captured != null) {
             finalization.captured_runtime_context = runtime_context.captured;
             debug_trace.logf("context", "runtime context captured step={d} messages={d}", .{ current_step_index, runtime_context.messages().len });
+        }
+        if (pending_untrusted_context) |note| {
+            pending_untrusted_context = null;
+            const untrusted = [_]ChatMessage{.{ .role = .system, .content = note, .context_note = true }};
+            try insertBoundaryNotes(arena, &within_turn_suffix, compacted_suffix_len, &untrusted);
         }
         if (runtime_update) |note| {
             const update = [_]ChatMessage{.{ .role = .system, .content = note, .context_note = true }};
@@ -15744,6 +15782,18 @@ fn processQueuedPromptLoop(
                 .budget = .{ .cancel_flag = config.cancel_flag },
             };
             var prepared_request_body: ?[]const u8 = null;
+            var owned_request_body: if (cache_warming_built) ?cache_warmer.OwnedBody else void = if (comptime cache_warming_built) null else {};
+            defer if (comptime cache_warming_built) if (owned_request_body) |*owned| owned.deinit();
+            const warmable = if (comptime !cache_warming_built)
+                false
+            else
+                deps.cache_warmer != null and cache_warming.skipReason(.{
+                    .gateway_with_direct_credential = job.provider == .gateway and job.credential_source != .host_managed,
+                    .model = gateway_model,
+                    .prompt_caching = request_data.provider_options.prompt_caching,
+                    .reasoning = request_data.provider_options.reasoning != null,
+                    .model_has_efforts = request_capabilities.reasoning_efforts.len > 0,
+                }) == null;
             var request_cost_for_attempt: ?runtime_prompt_context.RequestCost = null;
             var request_images_for_attempt: usize = 0;
             const image_limits: request_image_budget.Limits = .{
@@ -15753,10 +15803,16 @@ fn processQueuedPromptLoop(
                 ),
                 .max_images = provider_limits.max_images,
             };
+            if (comptime cache_warming_built) if (deps.cache_warmer) |warmer| warmer.disarm("request");
+            const body_alloc = if (comptime cache_warming_built)
+                (if (warmable) cache_warmer.bodyAllocator() else attempt_arena)
+            else
+                attempt_arena;
             // A build that sees the cancel ends the step at the attempt's
             // start, as a cancel seen before the build does.
             if (buildFittedRequest(
                 attempt_arena,
+                body_alloc,
                 deps.agent_stream_provider,
                 &request_data,
                 projected_attempt.block_sizes,
@@ -15768,7 +15824,16 @@ fn processQueuedPromptLoop(
                 if (err == error.Cancelled and config.cancel_flag.load(.seq_cst)) continue;
                 return err;
             }) |request_body| {
-                prepared_request_body = request_body;
+                if (comptime cache_warming_built) {
+                    if (warmable) {
+                        owned_request_body = cache_warmer.OwnedBody.take(body_alloc, request_body);
+                        prepared_request_body = owned_request_body.?.bytes();
+                    } else {
+                        prepared_request_body = request_body;
+                    }
+                } else {
+                    prepared_request_body = request_body;
+                }
                 request_images_for_attempt = image_data.countRequestImages(request_data.messages);
                 const measured_request_cost = try runtime_prompt_context.measureProviderRequest(std.heap.c_allocator, request_body, request_data);
                 const applicable_calibration = if (agent.request_token_calibration) |*calibration|
@@ -16797,6 +16862,12 @@ fn processQueuedPromptLoop(
                 if (completion.token_pass_used_up) reply_notices.token_pass_used_up = true;
                 agent.observeUsage(completion.usage);
                 recordReply(deps, &job, &completion.receipt());
+                const warming_body = if (comptime cache_warming_built) blk: {
+                    const moved = owned_request_body;
+                    owned_request_body = null;
+                    break :blk moved;
+                } else {};
+                prepared_request_body = null;
                 armCacheWarming(deps, .{
                     .candidate = .{
                         .gateway_with_direct_credential = job.provider == .gateway and
@@ -16807,7 +16878,7 @@ fn processQueuedPromptLoop(
                         .model_has_efforts = request_capabilities.reasoning_efforts.len > 0,
                     },
                     .provider = deps.agent_stream_provider,
-                    .body = prepared_request_body,
+                    .body = warming_body,
                     .session_id = lifecycle.scope.session_id,
                     .agent_trace = lifecycle.agentTrace(),
                     .trace_chat = config.trace_chat,

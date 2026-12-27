@@ -3681,7 +3681,7 @@ describe("outbound proxy", () => {
   // A CONNECT proxy: it answers 407 unless the request carries `auth` (when
   // set), then 200, and pipes the tunnel to `target` or records what fx sends
   // into it. `extra` goes right after the 200 head, as if part of the tunnel.
-  async function connectProxy(opts: { auth?: string; target?: number; extra?: string }) {
+  async function connectProxy(opts: { auth?: string; target?: number; extra?: string; onlyHead?: string }) {
     const seen = { heads: [] as string[], auth: [] as (string | null)[], tunnelBytes: [] as Buffer[] };
     const sockets = new Set<Socket>();
     const server = createServer(sock => {
@@ -3696,8 +3696,9 @@ describe("outbound proxy", () => {
         sock.off("data", onHead);
         const head = buf.subarray(0, end + 4).toString("latin1");
         const rest = buf.subarray(end + 4);
-        seen.heads.push(head.split("\r\n")[0]);
-        if (!head.startsWith("CONNECT ")) {
+        const headLine = head.split("\r\n")[0];
+        seen.heads.push(headLine);
+        if (!head.startsWith("CONNECT ") || (opts.onlyHead !== undefined && headLine !== opts.onlyHead)) {
           sock.end("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
           return;
         }
@@ -3857,6 +3858,266 @@ describe("outbound proxy", () => {
       expect(proxy.seen.heads.length > 0).toBe(true);
     } finally { proxy.close(); model.close(); f.close(); }
   }, 60000);
+
+  describe("upgrade HTTPS redirect policy", () => {
+    const refusedMessage = "update redirect must stay on the same HTTPS host and port";
+    const allowedHead = "CONNECT releases.fx.sh:443 HTTP/1.1";
+
+    async function startHarness(handler: (pathname: string, trap: { httpPort: number; tlsPort: number }) => Response) {
+      const dir = mkdtempSync(join(tmpdir(), "fx-upgrade-redirect-"));
+      const pki = makePrivateCa(dir, "DNS:releases.fx.sh,DNS:other.invalid,DNS:localhost,IP:127.0.0.1");
+      const served: string[] = [];
+      const trapHttpHits: string[] = [];
+      const trapTlsHits: string[] = [];
+      const trapHttp = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch(req) {
+          trapHttpHits.push(new URL(req.url).pathname);
+          return new Response("99.9.9\n");
+        },
+      });
+      const trapTls = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        tls: { cert: pki.cert, key: pki.key },
+        fetch(req) {
+          trapTlsHits.push(new URL(req.url).pathname);
+          return new Response("99.9.9\n");
+        },
+      });
+      const trap = { httpPort: trapHttp.port!, tlsPort: trapTls.port! };
+      const releases = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        tls: { cert: pki.cert, key: pki.key },
+        fetch(req) {
+          const pathname = new URL(req.url).pathname;
+          served.push(pathname);
+          return handler(pathname, trap);
+        },
+      });
+      const proxy = await connectProxy({ target: releases.port!, onlyHead: allowedHead });
+      const proxyUrl = `http://127.0.0.1:${proxy.port}`;
+      return {
+        served,
+        trapHttpHits,
+        trapTlsHits,
+        proxy,
+        caPath: pki.caPath,
+        proxyUrl,
+        trap,
+        reset() {
+          served.length = 0;
+          trapHttpHits.length = 0;
+          trapTlsHits.length = 0;
+          proxy.seen.heads.length = 0;
+        },
+        close() {
+          proxy.close();
+          releases.stop(true);
+          trapTls.stop(true);
+          trapHttp.stop(true);
+          rmSync(dir, { recursive: true, force: true });
+        },
+      };
+    }
+
+    function redirect(location: string) {
+      return new Response("", { status: 302, headers: { location } });
+    }
+
+    function expectOnlyReleaseOrigin(h: Awaited<ReturnType<typeof startHarness>>, tracePath: string) {
+      expect(h.trapHttpHits, `unexpected plain HTTP hit (trace: ${tracePath})`).toEqual([]);
+      expect(h.trapTlsHits, `unexpected loopback TLS hit (trace: ${tracePath})`).toEqual([]);
+      expect(h.proxy.seen.heads.length, `expected initial CONNECT (trace: ${tracePath})`).toBeGreaterThan(0);
+      for (const head of h.proxy.seen.heads) {
+        expect(head, `unexpected proxy request (trace: ${tracePath})`).toBe(allowedHead);
+      }
+    }
+
+    test.each([
+      ["https to http (same host)", () => "http://releases.fx.sh/v2/latest.txt"],
+      ["https to http (explicit 443)", () => "http://releases.fx.sh:443/v2/latest.txt"],
+      ["https to http (loopback)", (t: { httpPort: number; tlsPort: number }) => `http://127.0.0.1:${t.httpPort}/v2/latest.txt`],
+      ["another host", () => "https://other.invalid/v2/latest.txt"],
+      ["another host (scheme-relative)", () => "//other.invalid/v2/latest.txt"],
+      ["another port", () => "https://releases.fx.sh:8443/v2/latest.txt"],
+      ["localhost", (t: { httpPort: number; tlsPort: number }) => `https://localhost:${t.tlsPort}/v2/latest.txt`],
+      ["localhost IPv4", (t: { httpPort: number; tlsPort: number }) => `https://127.0.0.1:${t.tlsPort}/v2/latest.txt`],
+      ["localhost default port", () => "https://localhost/v2/latest.txt"],
+    ])("refuses HTTPS upgrade redirect: %s", async (_label, makeLocation) => {
+      const h = await startHarness((_path, trap) => redirect(makeLocation(trap)));
+      const f = fixture();
+      const tracePath = join(f.home, "trace.log");
+      try {
+        const result = await runFx(["upgrade", "--channel", "stable", "--json"], {
+          cwd: f.workspace,
+          env: { ...f.env, ...noProxy, HTTPS_PROXY: h.proxyUrl, HTTP_PROXY: h.proxyUrl, SSL_CERT_FILE: h.caPath, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "proxy,upgrade" },
+          timeoutMs: 30000,
+        });
+        expect(result.timedOut, `trace: ${tracePath}`).toBe(false);
+        expect(result.signal, `trace: ${tracePath}`).toBeNull();
+        expect(result.code, `stdout=${result.stdout} stderr=${result.stderr} trace=${tracePath}`).toBe(1);
+        expectOnlyReleaseOrigin(h, tracePath);
+        expect(JSON.parse(result.stdout).error, `trace: ${tracePath}`).toBe(refusedMessage);
+      } finally { h.close(); f.close(); }
+    }, 60000);
+
+    test("allows relative, same-host, explicit :443, and same-origin chains", async () => {
+      const routes: Record<string, Response> = {
+        "/latest.txt": redirect("/hop1"),
+        "/hop1": redirect("https://releases.fx.sh/hop2"),
+        "/hop2": redirect("https://releases.fx.sh:443/final"),
+        "/final": new Response("not a version\n"),
+      };
+      const h = await startHarness(path => routes[path] ?? new Response("missing", { status: 404 }));
+      const f = fixture();
+      const tracePath = join(f.home, "trace.log");
+      try {
+        const result = await runFx(["upgrade", "--channel", "stable", "--json"], {
+          cwd: f.workspace,
+          env: { ...f.env, ...noProxy, HTTPS_PROXY: h.proxyUrl, HTTP_PROXY: h.proxyUrl, SSL_CERT_FILE: h.caPath, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "proxy,upgrade" },
+          timeoutMs: 30000,
+        });
+        expect(result.timedOut).toBe(false);
+        expect(result.signal).toBeNull();
+        expect(h.served, `trace: ${tracePath}`).toEqual(["/latest.txt", "/hop1", "/hop2", "/final"]);
+        expect(JSON.parse(result.stdout).error).toBe("failed to fetch latest version from CDN");
+        expectOnlyReleaseOrigin(h, tracePath);
+      } finally { h.close(); f.close(); }
+    }, 60000);
+
+    test("refuses a redirect chain whose later hop leaves the HTTPS origin", async () => {
+      const h = await startHarness(path => {
+        if (path === "/latest.txt") return redirect("/hop1");
+        if (path === "/hop1") return redirect("https://other.invalid/final");
+        return new Response("unexpected", { status: 500 });
+      });
+      const f = fixture();
+      const tracePath = join(f.home, "trace.log");
+      try {
+        const result = await runFx(["upgrade", "--channel", "stable", "--json"], {
+          cwd: f.workspace,
+          env: { ...f.env, ...noProxy, HTTPS_PROXY: h.proxyUrl, HTTP_PROXY: h.proxyUrl, SSL_CERT_FILE: h.caPath, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "proxy,upgrade" },
+          timeoutMs: 30000,
+        });
+        expect(result.code).toBe(1);
+        expect(result.signal).toBeNull();
+        expect(h.served).toEqual(["/latest.txt", "/hop1"]);
+        expect(JSON.parse(result.stdout).error).toBe(refusedMessage);
+        expectOnlyReleaseOrigin(h, tracePath);
+      } finally { h.close(); f.close(); }
+    }, 60000);
+
+    test("refuses cross-origin redirects on archive, checksum, text output, and __upgrade-check", async () => {
+      let mode: "archive" | "checksum" | "check" = "archive";
+      const h = await startHarness((path, trap) => {
+        if (mode === "check") return redirect(`http://127.0.0.1:${trap.httpPort}/latest.txt`);
+        if (path === "/latest.txt") return new Response("99.0.0\n");
+        if (path.endsWith(".tar.gz")) {
+          return mode === "archive" ? redirect("https://other.invalid/fx.tar.gz") : new Response("not-a-tar");
+        }
+        if (path.endsWith(".tar.gz.sha256")) {
+          return redirect(`http://127.0.0.1:${trap.httpPort}/fx.tar.gz.sha256`);
+        }
+        return new Response("missing", { status: 404 });
+      });
+      const f = fixture();
+      const tracePath = join(f.home, "trace.log");
+      const env = { ...f.env, ...noProxy, HTTPS_PROXY: h.proxyUrl, HTTP_PROXY: h.proxyUrl, SSL_CERT_FILE: h.caPath, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "proxy,upgrade" };
+      try {
+        const archiveRes = await runFx(["upgrade", "--channel", "stable", "--json"], { cwd: f.workspace, env, timeoutMs: 30000 });
+        expect(archiveRes.code).toBe(1);
+        expect(archiveRes.signal).toBeNull();
+        expect(JSON.parse(archiveRes.stdout).error).toBe(refusedMessage);
+        expectOnlyReleaseOrigin(h, tracePath);
+
+        h.reset();
+        mode = "checksum";
+        const textRes = await runFx(["upgrade", "--channel", "stable"], { cwd: f.workspace, env, timeoutMs: 30000 });
+        expect(textRes.code).toBe(1);
+        expect(textRes.signal).toBeNull();
+        expect(textRes.stdout).toContain(`error: ${refusedMessage}`);
+        expectOnlyReleaseOrigin(h, tracePath);
+
+        h.reset();
+        mode = "check";
+        const checkRes = await runFx(["__upgrade-check", "stable"], { cwd: f.workspace, env, timeoutMs: 30000 });
+        expect(checkRes.code).toBe(1);
+        expect(checkRes.signal).toBeNull();
+        expectOnlyReleaseOrigin(h, tracePath);
+      } finally { h.close(); f.close(); }
+    }, 60000);
+
+    test("fixed-seed outside fuzz: real fx never leaves the HTTPS origin across random redirect chains", async () => {
+      let state = 0x5eed0443;
+      const nextU32 = () => {
+        state = (state + 0x6d2b79f5) >>> 0;
+        let t = Math.imul(state ^ (state >>> 15), 1 | state);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return (t ^ (t >>> 14)) >>> 0;
+      };
+      const pick = <T>(items: readonly T[]): T => items[nextU32() % items.length];
+
+      let currentHops: string[] = [];
+      const h = await startHarness(() => {
+        const idx = h.served.length - 1;
+        if (idx < currentHops.length) return redirect(currentHops[idx]);
+        return new Response("not a version\n");
+      });
+      const f = fixture();
+      const tracePath = join(f.home, "trace.log");
+      const env = { ...f.env, ...noProxy, HTTPS_PROXY: h.proxyUrl, HTTP_PROXY: h.proxyUrl, SSL_CERT_FILE: h.caPath, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "proxy,upgrade" };
+      const good = [
+        "/step/next",
+        "sub/next",
+        "https://releases.fx.sh/step/next",
+        "https://releases.fx.sh:443/step/next",
+        "//releases.fx.sh/step/next",
+      ];
+      const bad = [
+        "http://releases.fx.sh/step/bad",
+        "http://releases.fx.sh:443/step/bad",
+        `http://127.0.0.1:${h.trap.httpPort}/step/bad`,
+        "https://other.invalid/step/bad",
+        "//other.invalid/step/bad",
+        "https://releases.fx.sh:8443/step/bad",
+        `https://localhost:${h.trap.tlsPort}/step/bad`,
+        `https://127.0.0.1:${h.trap.tlsPort}/step/bad`,
+        "https://user:pass@releases.fx.sh/step/bad",
+        "https://releases.fx.sh@other.invalid/step/bad",
+        "ftp://releases.fx.sh/step/bad",
+        "https://[::1]/step/bad",
+      ];
+      try {
+        // Seeded 24 chains covering 1-3 hops, both allowed and rejected.
+        for (let i = 0; i < 24; i++) {
+          const len = 1 + (nextU32() % 3);
+          const injectBad = i % 3 !== 0;
+          const badAt = injectBad ? nextU32() % len : -1;
+          currentHops = [];
+          for (let hop = 0; hop < len; hop++) {
+            currentHops.push(hop === badAt ? pick(bad) : pick(good));
+          }
+          h.reset();
+          const res = await runFx(["upgrade", "--channel", "stable", "--json"], { cwd: f.workspace, env, timeoutMs: 30000 });
+          expect(res.timedOut, `case ${i} hops=${JSON.stringify(currentHops)}`).toBe(false);
+          expect(res.signal, `case ${i} hops=${JSON.stringify(currentHops)}`).toBeNull();
+          expect(res.code, `case ${i} hops=${JSON.stringify(currentHops)} stdout=${res.stdout}`).toBe(1);
+          const err = JSON.parse(res.stdout).error;
+          if (injectBad) {
+            expect(err, `case ${i} hops=${JSON.stringify(currentHops)}`).toBe(refusedMessage);
+            expect(h.served.length, `case ${i} hops=${JSON.stringify(currentHops)}`).toBe(badAt + 1);
+          } else {
+            expect(err, `case ${i} hops=${JSON.stringify(currentHops)}`).toBe("failed to fetch latest version from CDN");
+            expect(h.served.length, `case ${i} hops=${JSON.stringify(currentHops)}`).toBe(len + 1);
+          }
+          expectOnlyReleaseOrigin(h, tracePath);
+        }
+      } finally { h.close(); f.close(); }
+    }, 120000);
+  });
 });
 
 // A custom connection's reply can name a model other than the one requested.

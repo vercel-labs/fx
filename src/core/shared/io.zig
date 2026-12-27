@@ -1484,6 +1484,16 @@ pub fn absolutePath(value: ?[]const u8) ?[]const u8 {
     return if (std.Io.Dir.path.isAbsolute(path)) path else null;
 }
 
+/// The real path of the home folder, owned by the caller. Null when `home` is
+/// missing, relative, or cannot be resolved.
+pub fn realHomeAlloc(alloc: std.mem.Allocator, home: ?[]const u8) error{OutOfMemory}!?[]const u8 {
+    const path = absolutePath(home) orelse return null;
+    return realpathAlloc(alloc, path) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => null,
+    };
+}
+
 /// The environment array libc holds now, valid only until the process next
 /// changes its environment.
 fn liveLibcEnviron() ?RawEnviron {
