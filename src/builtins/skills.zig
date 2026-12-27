@@ -2040,11 +2040,6 @@ test "skill source: cloneUrlForSource handles http prefixes and validates scp sy
 test "skill source: installFromSource fails on missing explicit local paths without running git" {
     const builtin = @import("builtin");
     if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi or !builtin.link_libc) return error.SkipZigTest;
-    const libc = struct {
-        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
-        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
-        extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
-    };
     const profile_paths = @import("../core/shared/profile_paths.zig");
     const alloc = std.testing.allocator;
     const io = io_mod.getIo();
@@ -2060,14 +2055,10 @@ test "skill source: installFromSource fails on missing explicit local paths with
     defer alloc.free(root);
     const bin_dir = try std.Io.Dir.path.join(alloc, &.{ root, "bin" });
     defer alloc.free(bin_dir);
-    const bin_dir_z = try alloc.dupeSentinel(u8, bin_dir, 0);
-    defer alloc.free(bin_dir_z);
     const dest_dir = try std.Io.Dir.path.join(alloc, &.{ root, "dest" });
     defer alloc.free(dest_dir);
     const home_dir = try std.Io.Dir.path.join(alloc, &.{ root, "home" });
     defer alloc.free(home_dir);
-    const home_dir_z = try alloc.dupeSentinel(u8, home_dir, 0);
-    defer alloc.free(home_dir_z);
     const cwd_dir = try std.Io.Dir.path.join(alloc, &.{ root, "cwd" });
     defer alloc.free(cwd_dir);
     const cwd_dir_z = try alloc.dupeSentinel(u8, cwd_dir, 0);
@@ -2083,43 +2074,12 @@ test "skill source: installFromSource fails on missing explicit local paths with
         .flags = .{ .permissions = .fromMode(0o755) },
     });
 
-    const saved_path: ?[:0]u8 = if (libc.getenv("PATH")) |p| try alloc.dupeSentinel(u8, std.mem.span(p), 0) else null;
-    defer {
-        if (saved_path) |p| {
-            _ = libc.setenv("PATH", p.ptr, 1);
-            alloc.free(p);
-        } else {
-            _ = libc.unsetenv("PATH");
-        }
-    }
-    const saved_home: ?[:0]u8 = if (libc.getenv("HOME")) |p| try alloc.dupeSentinel(u8, std.mem.span(p), 0) else null;
-    defer {
-        if (saved_home) |p| {
-            _ = libc.setenv("HOME", p.ptr, 1);
-            alloc.free(p);
-        } else {
-            _ = libc.unsetenv("HOME");
-        }
-    }
-    const saved_fx_home: ?[:0]u8 = if (libc.getenv("FX_HOME")) |p| try alloc.dupeSentinel(u8, std.mem.span(p), 0) else null;
-    defer {
-        if (saved_fx_home) |p| {
-            _ = libc.setenv("FX_HOME", p.ptr, 1);
-            alloc.free(p);
-        } else {
-            _ = libc.unsetenv("FX_HOME");
-        }
-    }
     const orig_cwd = try io_mod.realpathAlloc(alloc, ".");
     defer alloc.free(orig_cwd);
     const orig_cwd_z = try alloc.dupeSentinel(u8, orig_cwd, 0);
     defer alloc.free(orig_cwd_z);
     if (std.c.chdir(cwd_dir_z.ptr) != 0) return error.Unexpected;
     defer _ = std.c.chdir(orig_cwd_z.ptr);
-
-    if (libc.setenv("PATH", bin_dir_z.ptr, 1) != 0) return error.Unexpected;
-    if (libc.setenv("HOME", home_dir_z.ptr, 1) != 0) return error.Unexpected;
-    _ = libc.unsetenv("FX_HOME");
 
     profile_paths.resetFxHomeForTest();
     defer profile_paths.resetFxHomeForTest();
@@ -2149,8 +2109,6 @@ test "skill source: installFromSource fails on missing explicit local paths with
     }
 
     // With both HOME and FX_HOME unset, a home-relative source is rejected cleanly.
-    _ = libc.unsetenv("HOME");
-    _ = libc.unsetenv("FX_HOME");
     _ = env_map.swapRemove("HOME");
     profile_paths.resetFxHomeForTest();
     if (installFromSource(alloc, dest_dir, "~/pack", null)) |installed| {
