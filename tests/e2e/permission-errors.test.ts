@@ -1954,5 +1954,102 @@ describe("generic permission typed errors", () => {
       },
       TIMEOUT,
     );
+
+    test.skipIf(!tmuxAvailable())(
+      "redacts multiline JSON, YAML block, and PEM credentials in file diffs on stderr",
+      async () => {
+        const root = createTmpIsolatedRoot("fx-ask-multiline-redact-");
+        const stdoutPath = join(root.root, "ask.stdout");
+        const jsonPath = join(root.workspace, "config.json");
+        const yamlPath = join(root.workspace, "deploy.yaml");
+        const originalJson =
+          '{\r\n' +
+          '  "password" :\r\n' +
+          '    "E2eJsonCrlfPass101",\r\n' +
+          '  "token":\n' +
+          '    "E2eJsonOldToken102",\n' +
+          '  "authorization":\n' +
+          '    "E2eJsonAuthCtx103",\n' +
+          '  "api_key":\n' +
+          '    "E2eJsonApiKeyCtx104",\n' +
+          '  "host": "old.internal"\n' +
+          '}\n';
+        const originalYaml =
+          "password: |\n" +
+          "  E2eYamlBlockOld105\n" +
+          "host: old.example.com\n" +
+          "-----BEGIN RSA PRIVATE KEY-----\n" +
+          "MIIEowIBAAKCAQEAE2ePemOldBody106\n" +
+          "-----END RSA PRIVATE KEY-----\n";
+        writeFileSync(jsonPath, originalJson);
+        writeFileSync(yamlPath, originalYaml);
+        writeFileSync(
+          join(root.home, ".fx", "settings.json"),
+          JSON.stringify({
+            permission_mode: "ask",
+            sandbox: "none",
+          }),
+        );
+
+        const gateway = startFakeGateway([
+          fakeGatewayToolCall("edit_json", "edit_file", {
+            path: "config.json",
+            old_string: '  "token":\n    "E2eJsonOldToken102",\n',
+            new_string: '  "token":\n    "E2eJsonNewToken107",\n',
+          }),
+          fakeGatewayToolCall("edit_yaml", "edit_file", {
+            path: "deploy.yaml",
+            old_string: "host: old.example.com\n",
+            new_string: "host: new.example.com\n",
+          }),
+          fakeGatewayFinalText("denied multiline"),
+        ]);
+
+        let session: TmuxSession | null = null;
+        try {
+          const started = await startCapturedAsk({
+            root,
+            args: ["ask", "--json", "--prompt-permissions", "--no-save", "Edit config files."],
+            gateway,
+            stdoutPath,
+          });
+          session = started.session;
+          const rawPath = started.rawPath;
+
+          for (let i = 0; i < 2; i += 1) {
+            expect(
+              await waitForCondition(() => countPrompts(readRawLatin1(rawPath)) >= i + 1, TIMEOUT),
+              `prompt ${i} missing (trace=${root.traceLog})`,
+            ).toBe(true);
+            await session.sendText("n");
+          }
+          await waitForPaneExit(session, 0);
+
+          const rawAll = normalizeLineEndings(readRawLatin1(rawPath));
+          const forbidden = [
+            "E2eJsonCrlfPass101",
+            "E2eJsonOldToken102",
+            "E2eJsonAuthCtx103",
+            "E2eJsonApiKeyCtx104",
+            "E2eJsonNewToken107",
+            "E2eYamlBlockOld105",
+            "E2ePemOldBody106",
+          ];
+          for (const secretVal of forbidden) {
+            expect(rawAll, `leaked ${secretVal} in stderr (trace=${root.traceLog})\n${rawAll}`).not.toContain(secretVal);
+          }
+          expect(extractPromptBody(rawAll, 0)).toContain("[redacted]");
+          expect(extractPromptBody(rawAll, 1)).toContain("[redacted]");
+          expect(extractPromptBody(rawAll, 1)).toContain("new.example.com");
+          expect(readFileSync(jsonPath, "utf8")).toBe(originalJson);
+          expect(readFileSync(yamlPath, "utf8")).toBe(originalYaml);
+        } finally {
+          if (session) await session.kill();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
   });
 });

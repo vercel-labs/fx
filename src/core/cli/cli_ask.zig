@@ -93,7 +93,6 @@ const subagent_child_state = @import("../subagent/child_state.zig");
 const subagent_model_contract = @import("../subagent/model_contract.zig");
 const subagent_usage = @import("../subagent/usage_ledger.zig");
 const text_utils = @import("../shared/text_utils.zig");
-const url_reader = @import("../shared/url_reader.zig");
 const execution_memory = @import("../agent/execution_memory.zig");
 const local_time = @import("../shared/local_time.zig");
 const ask_tool_call_json = @import("ask_tool_call_json.zig");
@@ -7189,25 +7188,33 @@ noinline fn formatCliPermissionPrompt(
             .workspace_files => try w.writeAll("  scope: workspace\n"),
             .external_tree => |root| try writeSafeField(w, "  scope: outside workspace: ", root, true),
         }
-        const vp = if (review) |r| try r.viewport(alloc, 0, max_prompt_diff_rows) else null;
+        var masked_review = if (review) |r| try diff_mod.OwnedReview.initMaskedDisplay(alloc, r) else null;
+        defer if (masked_review) |*mr| mr.deinit(alloc);
+        const vp = if (masked_review) |*mr| try mr.view().viewport(alloc, 0, max_prompt_diff_rows) else null;
         defer if (vp) |v| v.deinit(alloc);
+        var masked_preview = if (review == null)
+            try diff_mod.maskPreviewLinesForDisplay(alloc, file.preview.lines)
+        else
+            null;
+        defer if (masked_preview) |*mp| mp.deinit(alloc);
         var rem: usize = diff_mod.max_encoded_preview_bytes;
         var cut = false;
         var shown_rows: usize = 0;
-        const total_rows = if (vp) |v| v.total_rows else file.preview.lines.len;
-        const line_count = if (vp) |v| v.lines.len else file.preview.lines.len;
+        const preview_lines = if (masked_preview) |mp| mp.lines else file.preview.lines;
+        const total_rows = if (vp) |v| v.total_rows else preview_lines.len;
+        const line_count = if (vp) |v| v.lines.len else preview_lines.len;
         for (0..line_count) |i| {
             if (rem <= 5) break;
             const row: diff_mod.ReviewLine = if (vp) |v|
                 v.lines[i]
             else
-                .{ .op = file.preview.lines[i].op, .text = file.preview.lines[i].text };
+                .{ .op = preview_lines[i].op, .text = preview_lines[i].text };
             var elision_buf: [48]u8 = undefined;
             const body = if (row.op == .elision and row.elision_count > 0) blk: {
                 var fb = std.Io.Writer.fixed(&elision_buf);
                 writeCount(&fb, "... ", row.elision_count, " unchanged lines") catch break :blk "...";
                 break :blk fb.buffered();
-            } else try url_reader.maskForDisplay(mask_arena, row.text);
+            } else row.text;
             var enc = try text_utils.encodeTerminalSafe(alloc, body, @min(diff_mod.max_encoded_line_bytes, rem - 5));
             defer enc.deinit(alloc);
             const prefix: []const u8 = switch (row.op) {
@@ -17771,6 +17778,187 @@ test "interactive CLI permission prompt masks secrets in file diffs and tool pre
     }) |secret_val| {
         try std.testing.expect(std.mem.find(u8, cap.bytes.items, secret_val) == null);
     }
+}
+
+test "interactive CLI permission prompt masks multiline credentials across line breaks without altering canonical review or normal diffs" {
+    const alloc = std.testing.allocator;
+    var cap: TestCapture = .{};
+    defer cap.deinit(alloc);
+
+    const fallback_lines = [_]diff_mod.PreviewLine{.{ .op = .notice, .text = "unused" }};
+    const makeReq = struct {
+        fn call(path: []const u8, adds: usize, dels: usize) permission_request.PermissionRequest {
+            return .{
+                .label = "edit_file",
+                .file = .{
+                    .kind = .edit,
+                    .intent = .mutation,
+                    .scope = .workspace_files,
+                    .preview = .{ .path = path, .lines = &fallback_lines, .additions = adds, .deletions = dels, .truncated = false },
+                },
+            };
+        }
+    }.call;
+
+    // 1. JSON key/value split across LF + spaces and CRLF, covering password/token/authorization/api_key
+    //    across deleted, context, and added lines.
+    const json_before =
+        "{\r\n" ++
+        "  \"password\" :\r\n" ++
+        "    \"JsonPassContextCrlf901\",\r\n" ++
+        "  \"db_password\":\n" ++
+        "    \"JsonPassDeleted902\",\n" ++
+        "  \"token\":\n" ++
+        "    \"JsonTokenDeleted903\",\n" ++
+        "  \"authorization\":\n" ++
+        "    \"JsonAuthContext904\",\n" ++
+        "  \"api_key\":\n" ++
+        "    \"JsonApiKeyContext905\",\n" ++
+        "  \"name\": \"app-v1\"\n" ++
+        "}\n";
+    const json_after =
+        "{\r\n" ++
+        "  \"password\" :\r\n" ++
+        "    \"JsonPassContextCrlf901\",\r\n" ++
+        "  \"db_password\":\n" ++
+        "    \"JsonPassAdded906\",\n" ++
+        "  \"token\":\n" ++
+        "    \"JsonTokenAdded907\",\n" ++
+        "  \"authorization\":\n" ++
+        "    \"JsonAuthContext904\",\n" ++
+        "  \"api_key\":\n" ++
+        "    \"JsonApiKeyContext905\",\n" ++
+        "  \"name\": \"app-v2\"\n" ++
+        "}\n";
+    var json_rev = try diff_mod.FileReview.init(alloc, json_before, json_after);
+    defer json_rev.deinit(alloc);
+    const json_req = makeReq("secrets.json", json_rev.additions, json_rev.deletions);
+    try writeCliPermissionPrompt(alloc, @ptrCast(&cap), TestCapture.write, &json_req, &json_rev, null);
+    for ([_][]const u8{
+        "JsonPassContextCrlf901",
+        "JsonPassDeleted902",
+        "JsonTokenDeleted903",
+        "JsonAuthContext904",
+        "JsonApiKeyContext905",
+        "JsonPassAdded906",
+        "JsonTokenAdded907",
+    }) |secret_val| {
+        try std.testing.expect(std.mem.find(u8, cap.bytes.items, secret_val) == null);
+    }
+    try std.testing.expect(std.mem.find(u8, cap.bytes.items, "app-v1") != null);
+    try std.testing.expect(std.mem.find(u8, cap.bytes.items, "app-v2") != null);
+
+    // Canonical FileReview contents, ops, line numbers, and counts stay untouched.
+    try std.testing.expectEqual(@as(usize, 3), json_rev.additions);
+    try std.testing.expectEqual(@as(usize, 3), json_rev.deletions);
+    var canonical_vp = try json_rev.viewport(alloc, 0, 20);
+    defer canonical_vp.deinit(alloc);
+    var saw_raw_deleted = false;
+    var saw_raw_added = false;
+    for (canonical_vp.lines) |line| {
+        if (line.op == .deletion and std.mem.find(u8, line.text, "JsonPassDeleted902") != null) saw_raw_deleted = true;
+        if (line.op == .addition and std.mem.find(u8, line.text, "JsonPassAdded906") != null) saw_raw_added = true;
+    }
+    try std.testing.expect(saw_raw_deleted);
+    try std.testing.expect(saw_raw_added);
+
+    // 2. Context value line whose `"password":` key was deleted above it.
+    cap.bytes.clearRetainingCapacity();
+    const key_del_before = "{\n  \"password\":\n    \"OrphanedPass908\",\n  \"x\": 1\n}\n";
+    const key_del_after = "{\n  \"label\":\n    \"OrphanedPass908\",\n  \"x\": 2\n}\n";
+    var key_del_rev = try diff_mod.FileReview.init(alloc, key_del_before, key_del_after);
+    defer key_del_rev.deinit(alloc);
+    const key_del_req = makeReq("orphan.json", key_del_rev.additions, key_del_rev.deletions);
+    try writeCliPermissionPrompt(alloc, @ptrCast(&cap), TestCapture.write, &key_del_req, &key_del_rev, null);
+    try std.testing.expect(std.mem.find(u8, cap.bytes.items, "OrphanedPass908") == null);
+
+    // 3. YAML `password: |` block scalar + PEM private key block across lines.
+    cap.bytes.clearRetainingCapacity();
+    const yaml_pem_before =
+        "password: |\n" ++
+        "  YamlBlockSecretLineOne909\n" ++
+        "  YamlBlockSecretLineTwo910\n" ++
+        "host: old.example.com\n" ++
+        "-----BEGIN RSA PRIVATE KEY-----\n" ++
+        "MIIEowIBAAKCAQEAPemOldBodySecretLine911\n" ++
+        "q0856803307190024923PemOldBodyLine912\n" ++
+        "-----END RSA PRIVATE KEY-----\n";
+    const yaml_pem_after =
+        "password: |\n" ++
+        "  YamlBlockSecretLineOne909\n" ++
+        "  YamlBlockSecretLineNew913\n" ++
+        "host: new.example.com\n" ++
+        "-----BEGIN RSA PRIVATE KEY-----\n" ++
+        "MIIEowIBAAKCAQEAPemOldBodySecretLine911\n" ++
+        "q0856803307190024923PemNewBodyLine914\n" ++
+        "-----END RSA PRIVATE KEY-----\n";
+    var yaml_pem_rev = try diff_mod.FileReview.init(alloc, yaml_pem_before, yaml_pem_after);
+    defer yaml_pem_rev.deinit(alloc);
+    const yaml_pem_req = makeReq("deploy.yaml", yaml_pem_rev.additions, yaml_pem_rev.deletions);
+    try writeCliPermissionPrompt(alloc, @ptrCast(&cap), TestCapture.write, &yaml_pem_req, &yaml_pem_rev, null);
+    for ([_][]const u8{
+        "YamlBlockSecretLineOne909",
+        "YamlBlockSecretLineTwo910",
+        "YamlBlockSecretLineNew913",
+        "PemOldBodySecretLine911",
+        "PemOldBodyLine912",
+        "PemNewBodyLine914",
+    }) |secret_val| {
+        try std.testing.expect(std.mem.find(u8, cap.bytes.items, secret_val) == null);
+    }
+    try std.testing.expect(std.mem.find(u8, cap.bytes.items, "old.example.com") != null);
+    try std.testing.expect(std.mem.find(u8, cap.bytes.items, "new.example.com") != null);
+
+    // 4. Multiline JSON password whose value straddles max_encoded_line_bytes truncation boundary.
+    cap.bytes.clearRetainingCapacity();
+    const pad_len = diff_mod.max_encoded_line_bytes - 20;
+    const pad = try alloc.alloc(u8, pad_len);
+    defer alloc.free(pad);
+    @memset(pad, 'x');
+    const long_secret_before = try alloc.print("{{\n  \"password\":\n    \"{s}BoundaryJsonSecret915\"\n}}\n", .{pad});
+    defer alloc.free(long_secret_before);
+    const long_secret_after = try alloc.print("{{\n  \"password\":\n    \"{s}BoundaryJsonSecret916\"\n}}\n", .{pad});
+    defer alloc.free(long_secret_after);
+    var long_rev = try diff_mod.FileReview.init(alloc, long_secret_before, long_secret_after);
+    defer long_rev.deinit(alloc);
+    const long_req = makeReq("long.json", long_rev.additions, long_rev.deletions);
+    try writeCliPermissionPrompt(alloc, @ptrCast(&cap), TestCapture.write, &long_req, &long_rev, null);
+    try std.testing.expect(std.mem.find(u8, cap.bytes.items, "xxxxxxxx") == null);
+    try std.testing.expect(std.mem.find(u8, cap.bytes.items, "BoundaryJsonSecret915") == null);
+    try std.testing.expect(std.mem.find(u8, cap.bytes.items, "BoundaryJsonSecret916") == null);
+    try std.testing.expect(std.mem.find(u8, cap.bytes.items, "\"[redacted]\"") != null);
+
+    // 5. Normal non-secret diff is completely unchanged.
+    cap.bytes.clearRetainingCapacity();
+    const plain_before = "{\n  \"host\":\n    \"alpha.local\",\n  \"port\": 8080\n}\n";
+    const plain_after = "{\n  \"host\":\n    \"beta.local\",\n  \"port\": 9090\n}\n";
+    var plain_rev = try diff_mod.FileReview.init(alloc, plain_before, plain_after);
+    defer plain_rev.deinit(alloc);
+    const plain_req = makeReq("plain.json", plain_rev.additions, plain_rev.deletions);
+    try writeCliPermissionPrompt(alloc, @ptrCast(&cap), TestCapture.write, &plain_req, &plain_rev, null);
+    try std.testing.expect(std.mem.find(u8, cap.bytes.items, "\"alpha.local\"") != null);
+    try std.testing.expect(std.mem.find(u8, cap.bytes.items, "\"beta.local\"") != null);
+    try std.testing.expect(std.mem.find(u8, cap.bytes.items, "[redacted]") == null);
+
+    // 6. Null review path (file.preview) with multiline JSON password across lines.
+    cap.bytes.clearRetainingCapacity();
+    const multiline_preview = [_]diff_mod.PreviewLine{
+        .{ .op = .context, .old_line = 1, .new_line = 1, .text = "  \"password\":" },
+        .{ .op = .deletion, .old_line = 2, .text = "    \"PreviewSplitOld917\"" },
+        .{ .op = .addition, .new_line = 2, .text = "    \"PreviewSplitNew918\"" },
+    };
+    const preview_split_req: permission_request.PermissionRequest = .{
+        .label = "edit_file partial.json",
+        .file = .{
+            .kind = .edit,
+            .intent = .mutation,
+            .scope = .workspace_files,
+            .preview = .{ .path = "partial.json", .lines = &multiline_preview, .additions = 1, .deletions = 1, .truncated = false },
+        },
+    };
+    try writeCliPermissionPrompt(alloc, @ptrCast(&cap), TestCapture.write, &preview_split_req, null, null);
+    try std.testing.expect(std.mem.find(u8, cap.bytes.items, "PreviewSplitOld917") == null);
+    try std.testing.expect(std.mem.find(u8, cap.bytes.items, "PreviewSplitNew918") == null);
 }
 
 test "interactive CLI permission prompt encodes unsafe bytes across all fields and propagates WriteFn errors and cancel" {

@@ -1189,6 +1189,29 @@ pub fn secretValueCovers(text: []const u8, index: usize) bool {
     return false;
 }
 
+/// One byte range `[start, end)` in a document that `maskSecrets` redacts.
+pub const SecretByteSpan = struct {
+    start: usize,
+    end: usize,
+};
+
+/// Collects every secret value byte range in `text` recognized by `SecretSpans`
+/// in ascending order. Pure; appends into `out`.
+pub fn collectSecretSpans(
+    alloc: std.mem.Allocator,
+    text: []const u8,
+    out: *std.ArrayList(SecretByteSpan),
+) std.mem.Allocator.Error!void {
+    var spans: SecretSpans = .{ .text = text };
+    while (spans.next()) |span| {
+        if (span.value_len == 0) continue;
+        try out.append(alloc, .{
+            .start = span.prefix_end,
+            .end = span.prefix_end + span.value_len,
+        });
+    }
+}
+
 /// The text that replaces each secret span in masked output.
 pub const redaction_marker = "[redacted]";
 

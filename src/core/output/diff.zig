@@ -2,6 +2,7 @@ const std = @import("std");
 const debug_trace = @import("../shared/debug_trace.zig");
 const shared_theme = @import("../shared/theme.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const url_reader = @import("../shared/url_reader.zig");
 const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
@@ -474,7 +475,734 @@ pub const OwnedReview = struct {
     pub fn view(self: *const OwnedReview) *const FileReview {
         return &self.review;
     }
+
+    /// Projects `source` into a display-only copy with secrets masked using
+    /// whole-document context from the complete original preimage and postimage.
+    /// Canonical `FileReview` contents, diff operations, line numbers, and
+    /// addition/deletion counts are never modified.
+    pub fn initMaskedDisplay(alloc: Allocator, source: *const FileReview) Allocator.Error!OwnedReview {
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
+        const arena = scratch.allocator();
+
+        switch (source.mode) {
+            .computed => |lines| {
+                const old_doc = try joinComputedSide(arena, lines, .old);
+                const new_doc = try joinComputedSide(arena, lines, .new);
+                const old_spans = try collectDocumentSecretSpans(arena, old_doc.bytes);
+                const new_spans = try collectDocumentSecretSpans(arena, new_doc.bytes);
+
+                const masked_lines = try arena.alloc([]const u8, lines.len);
+                var total_bytes: usize = 0;
+                var old_idx: usize = 0;
+                var new_idx: usize = 0;
+                for (lines, 0..) |line, i| {
+                    const masked = switch (line.op) {
+                        .remove => blk: {
+                            const range = old_doc.ranges[old_idx];
+                            old_idx += 1;
+                            break :blk try maskLineForDisplay(arena, line.text, old_spans, range, &.{}, null);
+                        },
+                        .add => blk: {
+                            const range = new_doc.ranges[new_idx];
+                            new_idx += 1;
+                            break :blk try maskLineForDisplay(arena, line.text, new_spans, range, &.{}, null);
+                        },
+                        .equal => blk: {
+                            const old_range = old_doc.ranges[old_idx];
+                            const new_range = new_doc.ranges[new_idx];
+                            old_idx += 1;
+                            new_idx += 1;
+                            break :blk try maskLineForDisplay(arena, line.text, old_spans, old_range, new_spans, new_range);
+                        },
+                    };
+                    masked_lines[i] = masked;
+                    total_bytes += masked.len;
+                }
+
+                const text = try alloc.alloc(u8, total_bytes);
+                errdefer alloc.free(text);
+                const copy = try alloc.alloc(DiffLine, lines.len);
+                errdefer alloc.free(copy);
+                var at: usize = 0;
+                for (lines, masked_lines, 0..) |line, masked, index| {
+                    const owned = text[at..][0..masked.len];
+                    @memcpy(owned, masked);
+                    at += masked.len;
+                    copy[index] = line;
+                    copy[index].text = owned;
+                }
+                return .{
+                    .review = .{
+                        .mode = .{ .computed = copy },
+                        .additions = source.additions,
+                        .deletions = source.deletions,
+                    },
+                    .owned = .{ .computed = text },
+                };
+            },
+            .fallback => |fallback| {
+                const old_spans = try collectDocumentSecretSpans(arena, fallback.old_text);
+                const new_spans = try collectDocumentSecretSpans(arena, fallback.new_text);
+
+                const old_text = try buildMaskedFallbackSide(alloc, arena, fallback, old_spans, new_spans, true);
+                errdefer alloc.free(old_text);
+                const new_text = try buildMaskedFallbackSide(alloc, arena, fallback, old_spans, new_spans, false);
+                errdefer alloc.free(new_text);
+
+                const old_starts = try indexLineStarts(alloc, old_text);
+                errdefer alloc.free(old_starts);
+                const new_starts = try indexLineStarts(alloc, new_text);
+                errdefer alloc.free(new_starts);
+
+                var copied = fallback;
+                copied.old_text = old_text;
+                copied.new_text = new_text;
+                copied.old_line_starts = old_starts;
+                copied.new_line_starts = new_starts;
+                return .{
+                    .review = .{
+                        .mode = .{ .fallback = copied },
+                        .additions = source.additions,
+                        .deletions = source.deletions,
+                    },
+                    .owned = .{ .fallback = .{ .old = old_text, .new = new_text } },
+                };
+            },
+        }
+    }
 };
+
+/// Display-only masked preview lines that own their line slice and text storage.
+pub const MaskedPreviewLines = struct {
+    lines: []PreviewLine,
+    storage: []u8,
+
+    pub fn deinit(self: *MaskedPreviewLines, alloc: Allocator) void {
+        alloc.free(self.lines);
+        alloc.free(self.storage);
+        self.* = undefined;
+    }
+};
+
+/// Masks `lines` using whole-document context reconstructed from the preimage
+/// (`context` + `deletion`) and postimage (`context` + `addition`) rows while
+/// preserving exact operations, line numbers, and row count.
+pub fn maskPreviewLinesForDisplay(
+    alloc: Allocator,
+    lines: []const PreviewLine,
+) Allocator.Error!MaskedPreviewLines {
+    var scratch = std.heap.ArenaAllocator.init(alloc);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+
+    const old_doc = try joinPreviewSide(arena, lines, .old);
+    const new_doc = try joinPreviewSide(arena, lines, .new);
+    const old_spans = try collectDocumentSecretSpans(arena, old_doc.bytes);
+    const new_spans = try collectDocumentSecretSpans(arena, new_doc.bytes);
+
+    const masked_texts = try arena.alloc([]const u8, lines.len);
+    var total_bytes: usize = 0;
+    var old_idx: usize = 0;
+    var new_idx: usize = 0;
+    for (lines, 0..) |line, i| {
+        const masked = switch (line.op) {
+            .deletion => blk: {
+                const range = old_doc.ranges[old_idx];
+                old_idx += 1;
+                break :blk try maskLineForDisplay(arena, line.text, old_spans, range, &.{}, null);
+            },
+            .addition => blk: {
+                const range = new_doc.ranges[new_idx];
+                new_idx += 1;
+                break :blk try maskLineForDisplay(arena, line.text, new_spans, range, &.{}, null);
+            },
+            .context => blk: {
+                const old_range = old_doc.ranges[old_idx];
+                const new_range = new_doc.ranges[new_idx];
+                old_idx += 1;
+                new_idx += 1;
+                break :blk try maskLineForDisplay(arena, line.text, old_spans, old_range, new_spans, new_range);
+            },
+            .elision, .notice => line.text,
+        };
+        masked_texts[i] = masked;
+        total_bytes += masked.len;
+    }
+
+    const storage = try alloc.alloc(u8, total_bytes);
+    errdefer alloc.free(storage);
+    const out_lines = try alloc.alloc(PreviewLine, lines.len);
+    errdefer alloc.free(out_lines);
+    var at: usize = 0;
+    for (lines, masked_texts, 0..) |line, masked, i| {
+        const owned = storage[at..][0..masked.len];
+        @memcpy(owned, masked);
+        at += masked.len;
+        out_lines[i] = line;
+        out_lines[i].text = owned;
+    }
+    return .{ .lines = out_lines, .storage = storage };
+}
+
+const JoinedSide = enum { old, new };
+
+const LineByteRange = struct {
+    start: usize,
+    end: usize,
+};
+
+const JoinedDoc = struct {
+    bytes: []u8,
+    ranges: []LineByteRange,
+};
+
+fn joinComputedSide(
+    arena: Allocator,
+    lines: []const DiffLine,
+    side: JoinedSide,
+) Allocator.Error!JoinedDoc {
+    var count: usize = 0;
+    var total_bytes: usize = 0;
+    for (lines) |line| {
+        const include = switch (side) {
+            .old => line.op == .equal or line.op == .remove,
+            .new => line.op == .equal or line.op == .add,
+        };
+        if (!include) continue;
+        if (count > 0) total_bytes += 1;
+        total_bytes += line.text.len;
+        count += 1;
+    }
+    const bytes = try arena.alloc(u8, total_bytes);
+    const ranges = try arena.alloc(LineByteRange, count);
+    var at: usize = 0;
+    var idx: usize = 0;
+    for (lines) |line| {
+        const include = switch (side) {
+            .old => line.op == .equal or line.op == .remove,
+            .new => line.op == .equal or line.op == .add,
+        };
+        if (!include) continue;
+        if (idx > 0) {
+            bytes[at] = '\n';
+            at += 1;
+        }
+        const start = at;
+        @memcpy(bytes[at..][0..line.text.len], line.text);
+        at += line.text.len;
+        ranges[idx] = .{ .start = start, .end = at };
+        idx += 1;
+    }
+    return .{ .bytes = bytes, .ranges = ranges };
+}
+
+fn joinPreviewSide(
+    arena: Allocator,
+    lines: []const PreviewLine,
+    side: JoinedSide,
+) Allocator.Error!JoinedDoc {
+    var count: usize = 0;
+    var total_bytes: usize = 0;
+    for (lines) |line| {
+        const include = switch (side) {
+            .old => line.op == .context or line.op == .deletion,
+            .new => line.op == .context or line.op == .addition,
+        };
+        if (!include) continue;
+        if (count > 0) total_bytes += 1;
+        total_bytes += line.text.len;
+        count += 1;
+    }
+    const bytes = try arena.alloc(u8, total_bytes);
+    const ranges = try arena.alloc(LineByteRange, count);
+    var at: usize = 0;
+    var idx: usize = 0;
+    for (lines) |line| {
+        const include = switch (side) {
+            .old => line.op == .context or line.op == .deletion,
+            .new => line.op == .context or line.op == .addition,
+        };
+        if (!include) continue;
+        if (idx > 0) {
+            bytes[at] = '\n';
+            at += 1;
+        }
+        const start = at;
+        @memcpy(bytes[at..][0..line.text.len], line.text);
+        at += line.text.len;
+        ranges[idx] = .{ .start = start, .end = at };
+        idx += 1;
+    }
+    return .{ .bytes = bytes, .ranges = ranges };
+}
+
+fn fallbackLineRange(text: []const u8, starts: []const usize, index: usize) LineByteRange {
+    const start = starts[index];
+    const end = if (index + 1 < starts.len)
+        starts[index + 1] - 1
+    else if (text.len > 0 and text[text.len - 1] == '\n')
+        text.len - 1
+    else
+        text.len;
+    return .{ .start = start, .end = end };
+}
+
+fn buildMaskedFallbackSide(
+    alloc: Allocator,
+    arena: Allocator,
+    fallback: FallbackReview,
+    old_spans: []const text_utils.SecretByteSpan,
+    new_spans: []const text_utils.SecretByteSpan,
+    old_side: bool,
+) Allocator.Error![]u8 {
+    const primary_text = if (old_side) fallback.old_text else fallback.new_text;
+    const primary_starts = if (old_side) fallback.old_line_starts else fallback.new_line_starts;
+    const other_text = if (old_side) fallback.new_text else fallback.old_text;
+    const other_starts = if (old_side) fallback.new_line_starts else fallback.old_line_starts;
+    const primary_spans = if (old_side) old_spans else new_spans;
+    const other_spans = if (old_side) new_spans else old_spans;
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+
+    const suffix_start = primary_starts.len - fallback.suffix_count;
+    for (0..primary_starts.len) |i| {
+        if (i > 0) try out.append(alloc, '\n');
+        const range = fallbackLineRange(primary_text, primary_starts, i);
+        const line_text = primary_text[range.start..range.end];
+        const paired_range: ?LineByteRange = if (i < fallback.prefix_count)
+            fallbackLineRange(other_text, other_starts, i)
+        else if (i >= suffix_start)
+            fallbackLineRange(other_text, other_starts, other_starts.len - (primary_starts.len - i))
+        else
+            null;
+        const masked = try maskLineForDisplay(
+            arena,
+            line_text,
+            primary_spans,
+            range,
+            if (paired_range != null) other_spans else &.{},
+            paired_range,
+        );
+        try out.appendSlice(alloc, masked);
+    }
+    if (primary_text.len > 0 and primary_text[primary_text.len - 1] == '\n') {
+        try out.append(alloc, '\n');
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+fn maskLineForDisplay(
+    arena: Allocator,
+    line_text: []const u8,
+    primary_spans: []const text_utils.SecretByteSpan,
+    primary_range: LineByteRange,
+    secondary_spans: []const text_utils.SecretByteSpan,
+    secondary_range: ?LineByteRange,
+) Allocator.Error![]const u8 {
+    var local: std.ArrayList(text_utils.SecretByteSpan) = .empty;
+    try appendClippedSpans(arena, &local, primary_spans, primary_range, line_text.len);
+    if (secondary_range) |sec_range| {
+        try appendClippedSpans(arena, &local, secondary_spans, sec_range, line_text.len);
+    }
+    const merged = mergeSortedSpans(&local);
+    if (merged.len == 0) return url_reader.maskForDisplay(arena, line_text);
+
+    var out: std.ArrayList(u8) = .empty;
+    var pos: usize = 0;
+    for (merged) |span| {
+        if (span.start > pos) try out.appendSlice(arena, line_text[pos..span.start]);
+        try out.appendSlice(arena, text_utils.redaction_marker);
+        pos = span.end;
+    }
+    if (pos < line_text.len) try out.appendSlice(arena, line_text[pos..]);
+    return url_reader.maskForDisplay(arena, out.items);
+}
+
+fn appendClippedSpans(
+    arena: Allocator,
+    out: *std.ArrayList(text_utils.SecretByteSpan),
+    spans: []const text_utils.SecretByteSpan,
+    range: LineByteRange,
+    line_len: usize,
+) Allocator.Error!void {
+    if (range.end <= range.start or spans.len == 0) return;
+    // Binary search for the first span that might end after `range.start`.
+    var lo: usize = 0;
+    var hi: usize = spans.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (spans[mid].end <= range.start) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    var idx = lo;
+    while (idx < spans.len and spans[idx].start < range.end) : (idx += 1) {
+        const s = spans[idx];
+        const a = @max(s.start, range.start) - range.start;
+        const b = @min(@min(s.end, range.end) - range.start, line_len);
+        if (b > a) try out.append(arena, .{ .start = a, .end = b });
+    }
+}
+
+fn spanLessThan(_: void, a: text_utils.SecretByteSpan, b: text_utils.SecretByteSpan) bool {
+    if (a.start != b.start) return a.start < b.start;
+    return a.end < b.end;
+}
+
+fn mergeSortedSpans(list: *std.ArrayList(text_utils.SecretByteSpan)) []text_utils.SecretByteSpan {
+    if (list.items.len <= 1) return list.items;
+    std.mem.sort(text_utils.SecretByteSpan, list.items, {}, spanLessThan);
+    var out_len: usize = 1;
+    for (list.items[1..]) |span| {
+        const prev = &list.items[out_len - 1];
+        if (span.start <= prev.end) {
+            if (span.end > prev.end) prev.end = span.end;
+        } else {
+            list.items[out_len] = span;
+            out_len += 1;
+        }
+    }
+    list.items.len = out_len;
+    return list.items;
+}
+
+fn isSensitiveDocumentKey(key: []const u8) bool {
+    if (key.len == 0 or text_utils.isCountKey(key)) return false;
+    return text_utils.isSecretKey(key) or
+        text_utils.hasSecretKeyPart(key) or
+        std.ascii.eqlIgnoreCase(key, "authorization") or
+        std.ascii.eqlIgnoreCase(key, "proxy-authorization") or
+        std.ascii.eqlIgnoreCase(key, "cookie") or
+        std.ascii.eqlIgnoreCase(key, "set-cookie");
+}
+
+fn collectDocumentSecretSpans(
+    arena: Allocator,
+    doc: []const u8,
+) Allocator.Error![]text_utils.SecretByteSpan {
+    var spans: std.ArrayList(text_utils.SecretByteSpan) = .empty;
+    if (doc.len == 0) return spans.items;
+    try text_utils.collectSecretSpans(arena, doc, &spans);
+    try collectMultilineJsonSecretSpans(arena, doc, &spans);
+    try collectYamlSecretSpans(arena, doc, &spans);
+    try collectPemPrivateKeySpans(arena, doc, &spans);
+    return mergeSortedSpans(&spans);
+}
+
+fn isPrecededByOddBackslashes(text: []const u8, pos: usize) bool {
+    var count: usize = 0;
+    var i = pos;
+    while (i > 0 and text[i - 1] == '\\') : (i -= 1) count += 1;
+    return (count & 1) == 1;
+}
+
+fn skipDocWhitespace(text: []const u8, start: usize) usize {
+    var i = start;
+    while (i < text.len and switch (text[i]) {
+        ' ', '\t', '\r', '\n' => true,
+        else => false,
+    }) : (i += 1) {}
+    return i;
+}
+
+fn collectMultilineJsonSecretSpans(
+    arena: Allocator,
+    doc: []const u8,
+    out: *std.ArrayList(text_utils.SecretByteSpan),
+) Allocator.Error!void {
+    var i: usize = 0;
+    while (i < doc.len) {
+        if (doc[i] != '"' or isPrecededByOddBackslashes(doc, i)) {
+            i += 1;
+            continue;
+        }
+        const key_start = i + 1;
+        const max_key_end = @min(doc.len, key_start + 128);
+        var key_end = key_start;
+        while (key_end < max_key_end) : (key_end += 1) {
+            const c = doc[key_end];
+            if (c == '"' or c == '\\' or c == '\n' or c == '\r') break;
+        }
+        if (key_end >= max_key_end or doc[key_end] != '"') {
+            i += 1;
+            continue;
+        }
+        const key = doc[key_start..key_end];
+        if (!isSensitiveDocumentKey(key)) {
+            i = key_end + 1;
+            continue;
+        }
+        const colon = skipDocWhitespace(doc, key_end + 1);
+        if (colon >= doc.len or doc[colon] != ':') {
+            i = key_end + 1;
+            continue;
+        }
+        const val_quote = skipDocWhitespace(doc, colon + 1);
+        if (val_quote >= doc.len or doc[val_quote] != '"') {
+            i = colon + 1;
+            continue;
+        }
+        const val_start = val_quote + 1;
+        var val_end = val_start;
+        while (val_end < doc.len) {
+            if (doc[val_end] == '\\') {
+                val_end = @min(doc.len, val_end + 2);
+                continue;
+            }
+            if (doc[val_end] == '"') break;
+            val_end += 1;
+        }
+        if (val_end > val_start) {
+            try out.append(arena, .{ .start = val_start, .end = val_end });
+        }
+        i = if (val_end < doc.len) val_end + 1 else doc.len;
+    }
+}
+
+const DocLine = struct {
+    start: usize,
+    end: usize, // excludes trailing \r and \n
+    next: usize, // start of next line (after \n) or doc.len
+};
+
+fn nextDocLine(doc: []const u8, pos: usize) ?DocLine {
+    if (pos >= doc.len) return null;
+    const nl = std.mem.findScalarPos(u8, doc, pos, '\n');
+    const raw_end = nl orelse doc.len;
+    const end = if (raw_end > pos and doc[raw_end - 1] == '\r') raw_end - 1 else raw_end;
+    const next = if (nl) |n| n + 1 else doc.len;
+    return .{ .start = pos, .end = end, .next = next };
+}
+
+fn countLeadingSpaces(text: []const u8) usize {
+    var n: usize = 0;
+    while (n < text.len and text[n] == ' ') : (n += 1) {}
+    return n;
+}
+
+fn isYamlKeyChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or c == '.';
+}
+
+fn isYamlBlockScalarHeader(rest: []const u8) bool {
+    if (rest.len == 0 or (rest[0] != '|' and rest[0] != '>')) return false;
+    var i: usize = 1;
+    var saw_chomp = false;
+    var saw_indent = false;
+    while (i < rest.len) : (i += 1) {
+        const c = rest[i];
+        if ((c == '-' or c == '+') and !saw_chomp) {
+            saw_chomp = true;
+        } else if (c >= '1' and c <= '9' and !saw_indent) {
+            saw_indent = true;
+        } else break;
+    }
+    while (i < rest.len and (rest[i] == ' ' or rest[i] == '\t')) : (i += 1) {}
+    return i == rest.len or rest[i] == '#';
+}
+
+fn isYamlTypeOrPlaceholderWord(word: []const u8) bool {
+    const words = [_][]const u8{
+        "string", "str", "int",  "integer", "float", "bool", "boolean",
+        "null",   "nil", "none", "true",    "false", "any",  "object",
+        "number",
+    };
+    for (words) |w| {
+        if (std.ascii.eqlIgnoreCase(word, w)) return true;
+    }
+    return false;
+}
+
+fn looksLikeYamlMappingLine(trimmed: []const u8) bool {
+    if (trimmed.len == 0) return false;
+    if (trimmed[0] == '-' and (trimmed.len == 1 or trimmed[1] == ' ')) return true;
+    var i: usize = 0;
+    while (i < trimmed.len and isYamlKeyChar(trimmed[i])) : (i += 1) {}
+    if (i == 0 or i >= trimmed.len or trimmed[i] != ':') return false;
+    return i + 1 == trimmed.len or trimmed[i + 1] == ' ' or trimmed[i + 1] == '\t';
+}
+
+fn collectYamlSecretSpans(
+    arena: Allocator,
+    doc: []const u8,
+    out: *std.ArrayList(text_utils.SecretByteSpan),
+) Allocator.Error!void {
+    var pos: usize = 0;
+    while (nextDocLine(doc, pos)) |line| {
+        pos = line.next;
+        const text = doc[line.start..line.end];
+        const indent = countLeadingSpaces(text);
+        var cur = indent;
+        if (cur < text.len and text[cur] == '-' and (cur + 1 < text.len and text[cur + 1] == ' ')) {
+            cur += 2;
+            while (cur < text.len and text[cur] == ' ') : (cur += 1) {}
+        }
+        if (cur >= text.len) continue;
+
+        var key: []const u8 = "";
+        if (text[cur] == '"' or text[cur] == '\'') {
+            const q = text[cur];
+            const kstart = cur + 1;
+            var kend = kstart;
+            while (kend < text.len and text[kend] != q) : (kend += 1) {}
+            if (kend >= text.len) continue;
+            key = text[kstart..kend];
+            cur = kend + 1;
+        } else {
+            const kstart = cur;
+            while (cur < text.len and isYamlKeyChar(text[cur])) : (cur += 1) {}
+            if (cur == kstart) continue;
+            key = text[kstart..cur];
+        }
+        if (cur >= text.len or text[cur] != ':') continue;
+        if (!isSensitiveDocumentKey(key)) continue;
+
+        const after_colon = cur + 1;
+        var val_off = after_colon;
+        while (val_off < text.len and (text[val_off] == ' ' or text[val_off] == '\t')) : (val_off += 1) {}
+        const rest = text[val_off..];
+
+        if (isYamlBlockScalarHeader(rest)) {
+            var bpos = pos;
+            while (nextDocLine(doc, bpos)) |bline| {
+                const btext = doc[bline.start..bline.end];
+                const btrim = std.mem.trim(u8, btext, " \t");
+                if (btrim.len == 0) {
+                    bpos = bline.next;
+                    continue;
+                }
+                const bindent = countLeadingSpaces(btext);
+                if (bindent <= indent) break;
+                const cstart = bline.start + bindent;
+                var cend = bline.end;
+                while (cend > cstart and (doc[cend - 1] == ' ' or doc[cend - 1] == '\t')) : (cend -= 1) {}
+                if (cend > cstart) {
+                    try out.append(arena, .{ .start = cstart, .end = cend });
+                }
+                bpos = bline.next;
+            }
+            pos = bpos;
+            continue;
+        }
+
+        if (rest.len == 0 or rest[0] == '#') {
+            var npos = pos;
+            while (nextDocLine(doc, npos)) |nline| {
+                const ntext = doc[nline.start..nline.end];
+                const ntrim = std.mem.trim(u8, ntext, " \t");
+                if (ntrim.len == 0) {
+                    npos = nline.next;
+                    continue;
+                }
+                const nindent = countLeadingSpaces(ntext);
+                if (nindent > indent and !looksLikeYamlMappingLine(ntrim)) {
+                    var cstart = nline.start + nindent;
+                    var cend = nline.end;
+                    while (cend > cstart and (doc[cend - 1] == ' ' or doc[cend - 1] == '\t')) : (cend -= 1) {}
+                    if (cend - cstart >= 2 and ((doc[cstart] == '"' and doc[cend - 1] == '"') or (doc[cstart] == '\'' and doc[cend - 1] == '\''))) {
+                        cstart += 1;
+                        cend -= 1;
+                    }
+                    if (cend > cstart) {
+                        try out.append(arena, .{ .start = cstart, .end = cend });
+                    }
+                    pos = nline.next;
+                }
+                break;
+            }
+            continue;
+        }
+
+        if (val_off == after_colon) continue;
+        // Single-line YAML scalar: quoted or safe plain scalar.
+        if (rest[0] == '"' or rest[0] == '\'') {
+            const q = rest[0];
+            var qend: usize = 1;
+            while (qend < rest.len) {
+                if (q == '"' and rest[qend] == '\\') {
+                    qend = @min(rest.len, qend + 2);
+                    continue;
+                }
+                if (rest[qend] == q) break;
+                qend += 1;
+            }
+            if (qend > 1) {
+                try out.append(arena, .{
+                    .start = line.start + val_off + 1,
+                    .end = line.start + val_off + qend,
+                });
+            }
+            continue;
+        }
+        var vend = rest.len;
+        while (vend > 0 and (rest[vend - 1] == ' ' or rest[vend - 1] == '\t')) : (vend -= 1) {}
+        const scalar = rest[0..vend];
+        if (scalar.len < 3) continue;
+        if (std.mem.findScalar(u8, "{$%<([", scalar[0]) != null) continue;
+        switch (scalar[scalar.len - 1]) {
+            ',', ';', '{', '(', '[' => continue,
+            else => {},
+        }
+        if (isYamlTypeOrPlaceholderWord(scalar)) continue;
+        try out.append(arena, .{
+            .start = line.start + val_off,
+            .end = line.start + val_off + vend,
+        });
+    }
+}
+
+fn containsPrivateKeyLabel(text: []const u8) bool {
+    return std.ascii.findIgnoreCase(text, "PRIVATE KEY") != null;
+}
+
+fn collectPemPrivateKeySpans(
+    arena: Allocator,
+    doc: []const u8,
+    out: *std.ArrayList(text_utils.SecretByteSpan),
+) Allocator.Error!void {
+    var in_pem = false;
+    var pos: usize = 0;
+    while (nextDocLine(doc, pos)) |line| {
+        pos = line.next;
+        const text = doc[line.start..line.end];
+        if (!in_pem) {
+            const begin_pos = std.mem.find(u8, text, "-----BEGIN ") orelse continue;
+            const after_begin = begin_pos + "-----BEGIN ".len;
+            const header_end_rel = std.mem.find(u8, text[after_begin..], "-----") orelse continue;
+            const label = text[after_begin .. after_begin + header_end_rel];
+            if (!containsPrivateKeyLabel(label)) continue;
+            const body_after_header = after_begin + header_end_rel + "-----".len;
+            if (std.mem.find(u8, text[body_after_header..], "-----END ")) |end_rel| {
+                if (end_rel > 0) {
+                    try out.append(arena, .{
+                        .start = line.start + body_after_header,
+                        .end = line.start + body_after_header + end_rel,
+                    });
+                }
+            } else {
+                in_pem = true;
+            }
+            continue;
+        }
+        if (std.mem.find(u8, text, "-----END ")) |end_pos| {
+            if (containsPrivateKeyLabel(text[end_pos..])) {
+                in_pem = false;
+                continue;
+            }
+        }
+        var cstart = line.start;
+        while (cstart < line.end and (doc[cstart] == ' ' or doc[cstart] == '\t')) : (cstart += 1) {}
+        var cend = line.end;
+        while (cend > cstart and (doc[cend - 1] == ' ' or doc[cend - 1] == '\t')) : (cend -= 1) {}
+        if (cend > cstart) {
+            try out.append(arena, .{ .start = cstart, .end = cend });
+        }
+    }
+}
 
 fn captureRowTexts(alloc: Allocator, review: *const FileReview, limit: usize) ![][]u8 {
     const viewport = try review.viewport(alloc, 0, limit);
@@ -3901,4 +4629,51 @@ test "compute trims common prefix and suffix before allocating the LCS matrix" {
         try std.testing.expectEqual(@as(?u32, @intCast(i + 1)), line.old_num);
         try std.testing.expectEqual(@as(?u32, @intCast(i + 1)), line.new_num);
     }
+}
+
+test "OwnedReview.initMaskedDisplay masks multiline secrets in fallback reviews without mutating canonical review" {
+    const alloc = std.testing.allocator;
+    // Exceed canonical_max_matrix_cells (1_000_000) so FileReview chooses `.fallback`.
+    var before: std.ArrayList(u8) = .empty;
+    defer before.deinit(alloc);
+    var after: std.ArrayList(u8) = .empty;
+    defer after.deinit(alloc);
+    try before.appendSlice(alloc, "{\r\n  \"password\":\r\n    \"FallbackPassCtx901\",\r\n  \"token\":\n    \"FallbackTokenDel902\",\n");
+    try after.appendSlice(alloc, "{\r\n  \"password\":\r\n    \"FallbackPassCtx901\",\r\n  \"token\":\n    \"FallbackTokenAdd903\",\n");
+    for (0..1010) |i| {
+        var line_buf: [64]u8 = undefined;
+        const line = try std.fmt.bufPrint(&line_buf, "  \"k{d}\": \"v{d}\",\n", .{ i, i });
+        try before.appendSlice(alloc, line);
+        try after.appendSlice(alloc, line);
+    }
+    try before.appendSlice(alloc, "  \"end\": true\n}\n");
+    try after.appendSlice(alloc, "  \"end\": false\n}\n");
+
+    var canonical = try FileReview.init(alloc, before.items, after.items);
+    defer canonical.deinit(alloc);
+    try std.testing.expect(canonical.mode == .fallback);
+
+    var masked = try OwnedReview.initMaskedDisplay(alloc, &canonical);
+    defer masked.deinit(alloc);
+    try std.testing.expectEqual(canonical.additions, masked.view().additions);
+    try std.testing.expectEqual(canonical.deletions, masked.view().deletions);
+    try std.testing.expectEqual(canonical.rowCount(), masked.view().rowCount());
+
+    var canon_vp = try canonical.viewport(alloc, 0, 20);
+    defer canon_vp.deinit(alloc);
+    var mask_vp = try masked.view().viewport(alloc, 0, 20);
+    defer mask_vp.deinit(alloc);
+    try std.testing.expectEqual(canon_vp.lines.len, mask_vp.lines.len);
+
+    var saw_canonical_secret = false;
+    for (canon_vp.lines, mask_vp.lines) |c, m| {
+        try std.testing.expectEqual(c.op, m.op);
+        try std.testing.expectEqual(c.old_line, m.old_line);
+        try std.testing.expectEqual(c.new_line, m.new_line);
+        if (std.mem.find(u8, c.text, "FallbackTokenDel902") != null) saw_canonical_secret = true;
+        try std.testing.expect(std.mem.find(u8, m.text, "FallbackPassCtx901") == null);
+        try std.testing.expect(std.mem.find(u8, m.text, "FallbackTokenDel902") == null);
+        try std.testing.expect(std.mem.find(u8, m.text, "FallbackTokenAdd903") == null);
+    }
+    try std.testing.expect(saw_canonical_secret);
 }

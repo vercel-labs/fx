@@ -327,7 +327,18 @@ fn paintFileApproval(
         );
     } else {
         const screen_layout = fileScreenLayout(layout.rows, request.explanation != null);
-        const review = try fileReviewSource(approval);
+        const raw_review = try fileReviewSource(approval);
+        var masked_preview: ?diff_mod.MaskedPreviewLines = null;
+        defer if (masked_preview) |*mp| mp.deinit(alloc);
+        const review: FileReviewSource = switch (raw_review) {
+            .full => |r| .{ .full = r },
+            .preview => |p| blk: {
+                masked_preview = try diff_mod.maskPreviewLinesForDisplay(alloc, p.lines);
+                var copy = p;
+                copy.lines = masked_preview.?.lines;
+                break :blk .{ .preview = copy };
+            },
+        };
         const progressive = transcript_document == .progressive;
         const document_result = if (progressive) blk: {
             needs_full_file_projection = true;

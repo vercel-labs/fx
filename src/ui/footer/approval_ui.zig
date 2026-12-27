@@ -996,11 +996,14 @@ fn composeFileApprovalQuestionRow(
 
 fn composeFileApprovalPreviewRow(
     alloc: Allocator,
-    lines: []const diff_mod.PreviewLine,
+    raw_lines: []const diff_mod.PreviewLine,
     index: usize,
     number_width: usize,
     width: u16,
 ) !std.ArrayList(u8) {
+    var masked = try diff_mod.maskPreviewLinesForDisplay(alloc, raw_lines);
+    defer masked.deinit(alloc);
+    const lines = masked.lines;
     const line = lines[index];
     var row: std.ArrayList(u8) = .empty;
     errdefer row.deinit(alloc);
@@ -4096,4 +4099,21 @@ test "file approval amendment resets styles even when tag style is empty" {
         const col_after = display_width.visibleWidthIgnoringAnsi(row.items) + 1;
         try std.testing.expect(grid.cellAt(1, @intCast(col_after)).?.style.eql(.{}));
     }
+}
+
+test "file approval preview row masks multiline JSON credentials across lines" {
+    const alloc = std.testing.allocator;
+    const preview_lines = [_]diff_mod.PreviewLine{
+        .{ .op = .context, .old_line = 1, .new_line = 1, .text = "  \"password\":" },
+        .{ .op = .deletion, .old_line = 2, .text = "    \"TuiFooterOldPass991\"," },
+        .{ .op = .addition, .new_line = 2, .text = "    \"TuiFooterNewPass992\"," },
+    };
+    var del_row = try composeFileApprovalPreviewRow(alloc, &preview_lines, 1, 2, 80);
+    defer del_row.deinit(alloc);
+    var add_row = try composeFileApprovalPreviewRow(alloc, &preview_lines, 2, 2, 80);
+    defer add_row.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, del_row.items, "TuiFooterOldPass991") == null);
+    try std.testing.expect(std.mem.find(u8, add_row.items, "TuiFooterNewPass992") == null);
+    try std.testing.expect(std.mem.find(u8, del_row.items, "[redacted]") != null);
+    try std.testing.expect(std.mem.find(u8, add_row.items, "[redacted]") != null);
 }
