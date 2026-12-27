@@ -22,7 +22,81 @@ const input_loop_guard = @import("../../shared/input_loop_guard.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// The request to keep warm. Borrowed for the call; `arm` copies it.
+/// Owned request body whose logical `len` may be smaller than `buf.len`.
+pub const OwnedBody = struct {
+    buf: []u8 = &.{},
+    len: usize = 0,
+    alloc: ?Allocator = null,
+    pub fn take(alloc: Allocator, buf: []u8) OwnedBody {
+        return .{ .buf = buf, .len = buf.len, .alloc = alloc };
+    }
+    pub fn dupe(alloc: Allocator, src: []const u8) Allocator.Error!OwnedBody {
+        return take(alloc, try alloc.dupe(u8, src));
+    }
+    pub fn bytes(self: OwnedBody) []const u8 {
+        return self.buf[0..self.len];
+    }
+    pub fn deinit(self: *OwnedBody) void {
+        if (self.alloc) |alloc| alloc.free(self.buf);
+        self.* = .{};
+    }
+};
+
+const large_body_threshold_bytes: usize = 16 * 1024;
+
+/// Page-backed on macOS/Linux so freed large buffers return to the OS.
+pub fn pageBackingAllocator(comptime os_tag: std.Target.Os.Tag) Allocator {
+    return switch (os_tag) {
+        .macos, .linux => std.heap.page_allocator,
+        else => std.heap.c_allocator,
+    };
+}
+
+fn bodyAllocatorFor(comptime os_tag: std.Target.Os.Tag) Allocator {
+    return switch (os_tag) {
+        .macos, .linux => large_page_allocator,
+        else => std.heap.c_allocator,
+    };
+}
+
+/// Allocator for request bodies transferred to `Warmer.arm`.
+pub fn bodyAllocator() Allocator {
+    return bodyAllocatorFor(builtin.target.os.tag);
+}
+
+fn exceedsPageAlign(len: usize, alignment: std.mem.Alignment) bool {
+    const unit = @max(alignment.toByteUnits(), std.heap.pageSize());
+    return len > std.math.maxInt(usize) - (unit - 1);
+}
+
+const large_page_allocator: Allocator = .{
+    .ptr = undefined,
+    .vtable = &.{ .alloc = largePageAlloc, .resize = largePageResize, .remap = largePageRemap, .free = largePageFree },
+};
+
+fn largePageAlloc(_: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+    if (len >= large_body_threshold_bytes and exceedsPageAlign(len, alignment)) return null;
+    return (if (len >= large_body_threshold_bytes) std.heap.page_allocator else std.heap.c_allocator).rawAlloc(len, alignment, ret_addr);
+}
+
+fn largePageResize(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+    const large = memory.len >= large_body_threshold_bytes;
+    if (large != (new_len >= large_body_threshold_bytes) or (large and exceedsPageAlign(new_len, alignment))) return false;
+    return (if (large) std.heap.page_allocator else std.heap.c_allocator).rawResize(memory, alignment, new_len, ret_addr);
+}
+
+fn largePageRemap(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+    const large = memory.len >= large_body_threshold_bytes;
+    if (large != (new_len >= large_body_threshold_bytes) or (large and exceedsPageAlign(new_len, alignment))) return null;
+    return (if (large) std.heap.page_allocator else std.heap.c_allocator).rawRemap(memory, alignment, new_len, ret_addr);
+}
+
+fn largePageFree(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+    (if (memory.len >= large_body_threshold_bytes) std.heap.page_allocator else std.heap.c_allocator).rawFree(memory, alignment, ret_addr);
+}
+
+/// The request to keep warm. `arm` takes ownership of `body` and frees it on
+/// every path; all other slices are borrowed for the call and copied.
 const ArmInput = struct {
     provider: agent_stream_provider.Provider,
     model: []const u8,
@@ -31,8 +105,8 @@ const ArmInput = struct {
     agent_trace: agent_stream_provider.AgentTrace,
     /// The chat whose request it was, which each ping's trace record carries.
     trace_chat: u64 = 0,
-    /// The exact body the request sent.
-    body: []const u8,
+    /// The exact body the request sent, owned by `arm` once called.
+    body: OwnedBody,
     api_key: []const u8,
     credential_source: ?types.CredentialSource,
     account_id: ?[]const u8,
@@ -52,7 +126,8 @@ const Snapshot = struct {
     trace_kind: agent_stream_provider.AgentTrace.Kind,
     parent_session_id: ?[]u8,
     trace_chat: u64,
-    ping_body: []u8,
+    body: OwnedBody,
+    ping_ready: bool = false,
     api_key: []u8,
     credential_source: ?types.CredentialSource,
     account_id: ?[]u8,
@@ -61,9 +136,7 @@ const Snapshot = struct {
     /// in-flight ping without freeing the warmer or blocking later epochs.
     cancel: std.atomic.Value(bool) = .init(false),
 
-    fn create(alloc: Allocator, input: ArmInput) !*Snapshot {
-        const ping_body = try pingBody(alloc, input.body) orelse return error.NoReplyLimit;
-        errdefer alloc.free(ping_body);
+    fn create(alloc: Allocator, input: ArmInput, body: *OwnedBody) !*Snapshot {
         const model = try alloc.dupe(u8, input.model);
         errdefer alloc.free(model);
         const session_id = if (input.session_id) |value| try alloc.dupe(u8, value) else null;
@@ -87,12 +160,13 @@ const Snapshot = struct {
             .trace_kind = input.agent_trace.kind,
             .parent_session_id = parent_session_id,
             .trace_chat = input.trace_chat,
-            .ping_body = ping_body,
+            .body = body.*,
             .api_key = api_key,
             .credential_source = input.credential_source,
             .account_id = account_id,
             .gateway_team = gateway_team,
         };
+        body.* = .{};
         return snapshot;
     }
 
@@ -100,7 +174,7 @@ const Snapshot = struct {
         alloc.free(self.model);
         if (self.session_id) |value| alloc.free(value);
         if (self.parent_session_id) |value| alloc.free(value);
-        alloc.free(self.ping_body);
+        self.body.deinit();
         std.crypto.secureZero(u8, self.api_key);
         alloc.free(self.api_key);
         if (self.account_id) |value| alloc.free(value);
@@ -108,6 +182,10 @@ const Snapshot = struct {
         alloc.destroy(self);
     }
 };
+
+fn destroySnapshot(snapshot: ?*Snapshot) void {
+    if (snapshot) |s| s.destroy(std.heap.c_allocator);
+}
 
 /// Pings run on the warmer's own concurrent task, so a build without threads,
 /// such as libfx's WebAssembly core, keeps nothing warm.
@@ -192,13 +270,16 @@ pub const Warmer = struct {
     }
 
     /// Ends warming: the task stops before its next ping, and the ping on
-    /// the wire is cancelled.
+    /// the wire is cancelled. Releases any armed request after unlocking.
     fn stop(self: *Warmer) void {
         const io = io_mod.getIo();
+        var old: ?*Snapshot = null;
+        defer destroySnapshot(old);
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         self.closing = true;
         if (self.sending) |sending| sending.cancel.store(true, .release);
+        old = self.replaceArmed(null);
         self.changed.broadcast(io);
     }
 
@@ -222,43 +303,69 @@ pub const Warmer = struct {
         alloc.destroy(self);
     }
 
-    /// Keeps the entry `input` touched warm. Copies `input`; a request the
-    /// warmer cannot copy or ping exactly is traced and not kept warm.
+    /// Keeps the entry `input` touched warm. Takes ownership of `input.body`
+    /// and frees it on every path; a request the warmer cannot copy or ping is
+    /// traced and not kept warm.
     pub fn arm(self: *Warmer, input: ArmInput) void {
+        var body = input.body;
+        defer body.deinit();
         if (comptime !threads) return;
+        const io = io_mod.getIo();
+        {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            if (self.closing) return;
+            if (self.state.epoch != input.epoch) {
+                debug_trace.logf("cache_warming", "event=not_armed model={s} reason=stale_epoch", .{input.model});
+                return;
+            }
+        }
+        const trimmed = std.mem.trim(u8, body.bytes(), " \t\r\n");
+        if (trimmed.len < 2 or trimmed[0] != '{' or trimmed[trimmed.len - 1] != '}') {
+            debug_trace.logf("cache_warming", "event=not_armed model={s} err=NoReplyLimit", .{input.model});
+            self.disarmIfEpoch("not_armed", input.epoch);
+            return;
+        }
+        const body_bytes = body.len;
         const alloc = std.heap.c_allocator;
-        const snapshot = Snapshot.create(alloc, input) catch |err| {
+        const snapshot = Snapshot.create(alloc, input, &body) catch |err| {
             debug_trace.logf("cache_warming", "event=not_armed model={s} err={s}", .{ input.model, @errorName(err) });
             self.disarmIfEpoch("not_armed", input.epoch);
             return;
         };
-        const io = io_mod.getIo();
+        var drop_a: ?*Snapshot = null;
+        var drop_b: ?*Snapshot = null;
+        defer {
+            destroySnapshot(drop_a);
+            destroySnapshot(drop_b);
+        }
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         if (self.closing) {
-            snapshot.destroy(alloc);
+            drop_a = snapshot;
             return;
         }
         const now_ms = io_mod.milliTimestamp();
         const previous_generation = self.state.generation;
-        self.apply(.{ .armed = .{ .now_ms = now_ms, .started_ms = input.started_ms, .epoch = input.epoch } });
+        drop_a = self.apply(.{ .armed = .{ .now_ms = now_ms, .started_ms = input.started_ms, .epoch = input.epoch } });
         if (self.state.generation == previous_generation) {
             debug_trace.logf("cache_warming", "event=not_armed model={s} reason=stale_epoch", .{input.model});
-            snapshot.destroy(alloc);
+            drop_b = snapshot;
             return;
         }
         if (self.state.armed) {
-            self.replaceArmed(snapshot);
+            std.debug.assert(drop_a == null);
+            drop_a = self.replaceArmed(snapshot);
         } else {
-            snapshot.destroy(alloc);
+            drop_b = snapshot;
         }
         debug_trace.logf("cache_warming", "event=armed model={s} generation={d} body_bytes={d} started_ms={d} age_ms={d}", .{
-            input.model, self.state.generation, input.body.len, input.started_ms, now_ms - input.started_ms,
+            input.model, self.state.generation, body_bytes, input.started_ms, now_ms - input.started_ms,
         });
         if (self.task == null and self.state.armed) {
             self.task = std.Io.concurrent(io, taskMain, .{self}) catch |err| spawn: {
                 debug_trace.logf("cache_warming", "event=task_unavailable err={s}", .{@errorName(err)});
-                self.apply(.{ .disarmed = .{ .now_ms = now_ms } });
+                drop_b = self.apply(.{ .disarmed = .{ .now_ms = now_ms } });
                 break :spawn null;
             };
         }
@@ -269,21 +376,25 @@ pub const Warmer = struct {
     /// Never waits for a ping on the wire.
     pub fn disarm(self: *Warmer, why: []const u8) void {
         const io = io_mod.getIo();
+        var dropped: ?*Snapshot = null;
+        defer destroySnapshot(dropped);
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         const was_armed = self.state.armed;
-        self.apply(.{ .disarmed = .{ .now_ms = io_mod.milliTimestamp() } });
+        dropped = self.apply(.{ .disarmed = .{ .now_ms = io_mod.milliTimestamp() } });
         if (was_armed) debug_trace.logf("cache_warming", "event=disarmed why={s} pings={d}", .{ why, self.state.pings });
         self.changed.signal(io);
     }
 
     fn disarmIfEpoch(self: *Warmer, why: []const u8, epoch: u64) void {
         const io = io_mod.getIo();
+        var dropped: ?*Snapshot = null;
+        defer destroySnapshot(dropped);
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         if (self.state.epoch != epoch) return;
         const was_armed = self.state.armed;
-        self.apply(.{ .disarmed = .{ .now_ms = io_mod.milliTimestamp() } });
+        dropped = self.apply(.{ .disarmed = .{ .now_ms = io_mod.milliTimestamp() } });
         if (was_armed) debug_trace.logf("cache_warming", "event=disarmed why={s} pings={d}", .{ why, self.state.pings });
         self.changed.signal(io);
     }
@@ -294,10 +405,12 @@ pub const Warmer = struct {
     /// (`tests/tla/cache_warming/CacheWarming.tla` NoStaleArm, NoUncanceledInflight).
     pub fn invalidate(self: *Warmer, why: []const u8, cancel_in_flight: bool) void {
         const io = io_mod.getIo();
+        var dropped: ?*Snapshot = null;
+        defer destroySnapshot(dropped);
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         const was_armed = self.state.armed;
-        self.apply(.{ .invalidated = .{ .now_ms = io_mod.milliTimestamp() } });
+        dropped = self.apply(.{ .invalidated = .{ .now_ms = io_mod.milliTimestamp() } });
         if (cancel_in_flight) {
             if (self.sending) |sending| sending.cancel.store(true, .release);
         }
@@ -314,8 +427,9 @@ pub const Warmer = struct {
         return self.usage;
     }
 
-    /// Steps the planner; holds the mutex.
-    fn apply(self: *Warmer, event: cache_warming.Event) void {
+    /// Steps the planner; holds the mutex. Returns a displaced snapshot for
+    /// the caller to destroy after unlocking.
+    fn apply(self: *Warmer, event: cache_warming.Event) ?*Snapshot {
         self.plan = cache_warming.step(&self.state, self.timing, event);
         switch (self.plan) {
             .stopped => |reason| {
@@ -323,14 +437,17 @@ pub const Warmer = struct {
             },
             else => {},
         }
-        if (!self.state.armed) self.replaceArmed(null);
+        if (!self.state.armed) return self.replaceArmed(null);
+        return null;
     }
 
-    /// Holds the mutex. Frees the replaced request unless a ping still uses it.
-    fn replaceArmed(self: *Warmer, snapshot: ?*Snapshot) void {
+    /// Holds the mutex. Returns the replaced request for the caller to destroy
+    /// after unlocking, unless a ping still uses it.
+    fn replaceArmed(self: *Warmer, snapshot: ?*Snapshot) ?*Snapshot {
         const old = self.armed;
         self.armed = snapshot;
-        if (old) |replaced| if (replaced != self.sending) replaced.destroy(std.heap.c_allocator);
+        if (old) |replaced| if (replaced != self.sending) return replaced;
+        return null;
     }
 
     fn taskMain(self: *Warmer) void {
@@ -356,7 +473,11 @@ pub const Warmer = struct {
                         };
                         continue;
                     }
-                    self.apply(.{ .woke = .{ .now_ms = now_ms } });
+                    if (self.apply(.{ .woke = .{ .now_ms = now_ms } })) |dropped| {
+                        self.mutex.unlock(io);
+                        destroySnapshot(dropped);
+                        self.mutex.lockUncancelable(io);
+                    }
                 },
                 .ping => |generation| self.ping(generation),
                 .idle, .wait_for_answer, .stopped => self.changed.waitUncancelable(io, &self.mutex),
@@ -369,7 +490,11 @@ pub const Warmer = struct {
     fn ping(self: *Warmer, generation: u64) void {
         const io = io_mod.getIo();
         const snapshot = self.armed orelse {
-            self.apply(.{ .answered = .{ .now_ms = io_mod.milliTimestamp(), .generation = generation, .outcome = .failed } });
+            if (self.apply(.{ .answered = .{ .now_ms = io_mod.milliTimestamp(), .generation = generation, .outcome = .failed } })) |dropped| {
+                self.mutex.unlock(io);
+                destroySnapshot(dropped);
+                self.mutex.lockUncancelable(io);
+            }
             if (comptime builtin.is_test) self.changed.broadcast(io);
             return;
         };
@@ -379,9 +504,8 @@ pub const Warmer = struct {
         self.mutex.unlock(io);
         const answer = self.sendPingWithStoredCredential(snapshot, generation);
         self.mutex.lockUncancelable(io);
-        defer if (comptime builtin.is_test) self.changed.broadcast(io);
         self.sending = null;
-        if (snapshot != self.armed) snapshot.destroy(std.heap.c_allocator);
+        const stale = if (snapshot != self.armed) snapshot else null;
         if (answer.usage) |usage| {
             if (self.usage) |*pending| pending.add(usage) else self.usage = usage;
         }
@@ -394,8 +518,14 @@ pub const Warmer = struct {
             now_ms - started_ms,
             answer.err,
         });
-        if (self.closing) return;
-        self.apply(.{ .answered = .{ .now_ms = now_ms, .generation = generation, .outcome = answer.outcome } });
+        const dropped = if (!self.closing) self.apply(.{ .answered = .{ .now_ms = now_ms, .generation = generation, .outcome = answer.outcome } }) else null;
+        if (stale != null or dropped != null) {
+            self.mutex.unlock(io);
+            destroySnapshot(stale);
+            destroySnapshot(dropped);
+            self.mutex.lockUncancelable(io);
+        }
+        if (comptime builtin.is_test) self.changed.broadcast(io);
     }
 
     /// Sends a ping without the mutex, and when the gateway refuses its
@@ -409,6 +539,12 @@ pub const Warmer = struct {
     /// move on while the store is read, so the check runs again just before
     /// the resend. Only the ping task reads or writes the snapshot on the wire.
     fn sendPingWithStoredCredential(self: *Warmer, snapshot: *Snapshot, generation: u64) Answer {
+        if (snapshot.cancel.load(.acquire)) return .{ .outcome = .failed, .err = "Cancelled" };
+        if (!snapshot.ping_ready) {
+            preparePingBody(snapshot) catch |err| return .{ .outcome = .failed, .err = @errorName(err) };
+            if (comptime builtin.is_test) if (test_after_prepare_ping) |hook| hook(snapshot);
+            if (snapshot.cancel.load(.acquire)) return .{ .outcome = .failed, .err = "Cancelled" };
+        }
         const first = sendPing(snapshot, &snapshot.cancel);
         if (!first.unauthorized or !self.mayResend(snapshot, generation, .check)) return first;
         if (!adoptStoredCredential(snapshot)) return first;
@@ -534,6 +670,7 @@ pub fn leftAwaitsForTest() u32 {
 
 var test_adopt_credential: if (builtin.is_test) ?*const fn (*Snapshot) bool else void = if (builtin.is_test) null else {};
 var test_after_resend_commit: if (builtin.is_test) ?*const fn (*Warmer) void else void = if (builtin.is_test) null else {};
+var test_after_prepare_ping: if (builtin.is_test) ?*const fn (*Snapshot) void else void = if (builtin.is_test) null else {};
 
 /// Tests only: a closed agent's warmer whose ping holds on the wire until
 /// `release`, whatever its cancel says, so a teardown's test sees whether the
@@ -554,7 +691,7 @@ pub const LeftHeldPingForTest = struct {
             .model = "anthropic/claude-opus-5.5",
             .session_id = "held",
             .agent_trace = .{ .kind = .main },
-            .body = test_body,
+            .body = try OwnedBody.dupe(std.heap.c_allocator, test_body),
             .api_key = "key",
             .credential_source = .ai_gateway_api_key,
             .account_id = null,
@@ -618,7 +755,7 @@ fn sendPing(snapshot: *const Snapshot, cancel: *std.atomic.Value(bool)) Answer {
         .tool_choice = .none,
         .provider_options = .{},
         .max_output_tokens = 1,
-        .prepared_request_body = snapshot.ping_body,
+        .prepared_request_body = snapshot.body.bytes(),
         .trace_ctx = .{ .chat = snapshot.trace_chat },
         .content_capture_limit = 64,
         .deadline = deadline,
@@ -670,6 +807,44 @@ fn outcomeOf(usage: types.Usage) cache_warming.Outcome {
     const read = usage.cache_read_tokens orelse 0;
     const write = usage.cache_write_tokens orelse 0;
     return if (read > 0 and write <= read) .read else .missed;
+}
+
+/// Rewrites `snapshot.body` in place so its top-level `maxOutputTokens` is 1,
+/// or inserts the field when absent, once per snapshot on its first due ping.
+/// Only the single ping task calls this while `snapshot` is in `sending`.
+fn preparePingBody(snapshot: *Snapshot) error{ OutOfMemory, NoReplyLimit }!void {
+    const bytes = snapshot.body.bytes();
+    var scanner = std.json.Scanner.initCompleteInput(std.heap.c_allocator, bytes);
+    defer scanner.deinit();
+    const limit = (findReplyLimit(std.heap.c_allocator, &scanner) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.NoReplyLimit,
+    }) orelse return error.NoReplyLimit;
+    switch (limit) {
+        .value => |value| {
+            const start = @intFromPtr(value.ptr) - @intFromPtr(bytes.ptr);
+            const value_len = value.len;
+            if (value_len == 0) return error.NoReplyLimit;
+            snapshot.body.buf[start] = '1';
+            if (value_len > 1) {
+                std.mem.copyForwards(u8, snapshot.body.buf[start + 1 ..], snapshot.body.buf[start + value_len .. snapshot.body.len]);
+                snapshot.body.len = snapshot.body.len - (value_len - 1);
+            }
+        },
+        .absent => |absent| {
+            const field = if (absent.members) ",\"maxOutputTokens\":1" else "\"maxOutputTokens\":1";
+            const old_len = snapshot.body.len;
+            const new_len = std.math.add(usize, old_len, field.len) catch return error.OutOfMemory;
+            if (new_len > snapshot.body.buf.len) {
+                const alloc = snapshot.body.alloc orelse return error.OutOfMemory;
+                snapshot.body.buf = try alloc.realloc(snapshot.body.buf, new_len);
+            }
+            std.mem.copyBackwards(u8, snapshot.body.buf[absent.close + field.len .. new_len], snapshot.body.buf[absent.close..old_len]);
+            @memcpy(snapshot.body.buf[absent.close .. absent.close + field.len], field);
+            snapshot.body.len = new_len;
+        },
+    }
+    snapshot.ping_ready = true;
 }
 
 /// `body` with its top-level `maxOutputTokens` set to 1, or added when the
@@ -907,6 +1082,10 @@ const test_body =
     \\{"prompt":[{"role":"user","content":[{"type":"text","text":"hi"}]}],"maxOutputTokens":128000,"providerOptions":{"gateway":{"caching":"auto"}}}
 ;
 
+fn testBody(src: []const u8) !OwnedBody {
+    return OwnedBody.dupe(testing.allocator, src);
+}
+
 /// A warmer with a two-second lifetime whose first ping is due at once.
 fn armedForTest(fake: *FakeProvider) !*Warmer {
     return armedForTestAs(fake, "s1", .{ .kind = .main });
@@ -922,7 +1101,7 @@ fn armedForTestAs(fake: *FakeProvider, session_id: []const u8, agent_trace: agen
         .model = "anthropic/claude-opus-5.5",
         .session_id = session_id,
         .agent_trace = agent_trace,
-        .body = test_body,
+        .body = try testBody(test_body),
         .api_key = "key",
         .credential_source = .ai_gateway_api_key,
         .account_id = null,
@@ -1049,7 +1228,7 @@ test "closing while waiting for the next ping does not wait for it" {
         .model = "anthropic/claude-opus-5.5",
         .session_id = null,
         .agent_trace = .{ .kind = .main },
-        .body = test_body,
+        .body = try testBody(test_body),
         .api_key = "key",
         .credential_source = .ai_gateway_api_key,
         .account_id = null,
@@ -1074,7 +1253,7 @@ fn waitingForTest(fake: *FakeProvider) !*Warmer {
         .model = "anthropic/claude-opus-5.5",
         .session_id = null,
         .agent_trace = .{ .kind = .main },
-        .body = test_body,
+        .body = try testBody(test_body),
         .api_key = "key",
         .credential_source = .ai_gateway_api_key,
         .account_id = null,
@@ -1157,7 +1336,7 @@ test "a request whose body is not a JSON object is not armed" {
         .model = "anthropic/claude-opus-5.5",
         .session_id = null,
         .agent_trace = .{ .kind = .main },
-        .body = "[{\"maxOutputTokens\":10}]",
+        .body = try testBody("[{\"maxOutputTokens\":10}]"),
         .api_key = "key",
         .credential_source = .ai_gateway_api_key,
         .account_id = null,
@@ -1189,7 +1368,7 @@ test "cache warming stop: invalidate cancels in-flight ping and keeps warmer reu
         .model = "anthropic/claude-opus-5.5",
         .session_id = "s1",
         .agent_trace = .{ .kind = .main },
-        .body = test_body,
+        .body = try testBody(test_body),
         .api_key = "tok-old",
         .credential_source = .ai_gateway_api_key,
         .account_id = null,
@@ -1220,7 +1399,7 @@ test "cache warming stop: invalidate cancels in-flight ping and keeps warmer reu
         .model = "anthropic/claude-opus-5.5",
         .session_id = "s1",
         .agent_trace = .{ .kind = .main },
-        .body = test_body,
+        .body = try testBody(test_body),
         .api_key = "tok-new",
         .credential_source = .ai_gateway_api_key,
         .account_id = null,
@@ -1241,7 +1420,7 @@ test "cache warming stop: invalidate cancels in-flight ping and keeps warmer reu
         .model = "anthropic/claude-opus-5.5",
         .session_id = "s1",
         .agent_trace = .{ .kind = .main },
-        .body = test_body,
+        .body = try testBody(test_body),
         .api_key = "tok-2",
         .credential_source = .ai_gateway_api_key,
         .account_id = null,
@@ -1255,7 +1434,7 @@ test "cache warming stop: invalidate cancels in-flight ping and keeps warmer reu
         .model = "anthropic/claude-opus-5.5",
         .session_id = "s1",
         .agent_trace = .{ .kind = .main },
-        .body = test_body,
+        .body = try testBody(test_body),
         .api_key = "tok-stale",
         .credential_source = .ai_gateway_api_key,
         .account_id = null,
@@ -1269,7 +1448,7 @@ test "cache warming stop: invalidate cancels in-flight ping and keeps warmer reu
         .model = "anthropic/claude-opus-5.5",
         .session_id = "s1",
         .agent_trace = .{ .kind = .main },
-        .body = "[]",
+        .body = try testBody("[]"),
         .api_key = "tok-stale",
         .credential_source = .ai_gateway_api_key,
         .account_id = null,
@@ -1288,7 +1467,7 @@ test "cache warming stop: invalidate cancels in-flight ping and keeps warmer reu
         .model = "anthropic/claude-opus-5.5",
         .session_id = "s1",
         .agent_trace = .{ .kind = .main },
-        .body = test_body,
+        .body = try testBody(test_body),
         .api_key = "tok-2",
         .credential_source = .ai_gateway_api_key,
         .account_id = null,
@@ -1363,7 +1542,7 @@ test "cache warming stop: 401 resend stops when invalidated before check, during
             .model = "anthropic/claude-opus-5.5",
             .session_id = "s-401",
             .agent_trace = .{ .kind = .main },
-            .body = test_body,
+            .body = try testBody(test_body),
             .api_key = "tok-old",
             .credential_source = .fx_login,
             .account_id = "acct-1",
@@ -1411,7 +1590,7 @@ test "cache warming stop: concurrent arm and invalidate stress loop stays race-f
                     .model = "anthropic/claude-opus-5.5",
                     .session_id = "stress",
                     .agent_trace = .{ .kind = .main },
-                    .body = test_body,
+                    .body = OwnedBody.dupe(testing.allocator, test_body) catch @panic("oom"),
                     .api_key = "tok",
                     .credential_source = .ai_gateway_api_key,
                     .account_id = null,
@@ -1432,4 +1611,405 @@ test "cache warming stop: concurrent arm and invalidate stress loop stays race-f
     warmer.invalidate("done", true);
     try testing.expectEqual(@as(u64, 65), warmer.state.epoch);
     try testing.expect(!warmer.state.armed);
+}
+
+const CountingAllocator = struct {
+    child: Allocator,
+    live_allocs: std.atomic.Value(usize) = .init(0),
+    total_allocs: std.atomic.Value(usize) = .init(0),
+    live_bytes: std.atomic.Value(usize) = .init(0),
+
+    fn allocator(self: *CountingAllocator) Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        const ptr = self.child.rawAlloc(len, alignment, ret_addr) orelse return null;
+        _ = self.live_allocs.fetchAdd(1, .acq_rel);
+        _ = self.total_allocs.fetchAdd(1, .acq_rel);
+        _ = self.live_bytes.fetchAdd(len, .acq_rel);
+        return ptr;
+    }
+
+    fn adjustBytes(self: *CountingAllocator, old_len: usize, new_len: usize) void {
+        if (new_len >= old_len) _ = self.live_bytes.fetchAdd(new_len - old_len, .acq_rel) else _ = self.live_bytes.fetchSub(old_len - new_len, .acq_rel);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        if (!self.child.rawResize(memory, alignment, new_len, ret_addr)) return false;
+        self.adjustBytes(memory.len, new_len);
+        return true;
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        const ptr = self.child.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+        self.adjustBytes(memory.len, new_len);
+        return ptr;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(memory, alignment, ret_addr);
+        _ = self.live_allocs.fetchSub(1, .acq_rel);
+        _ = self.live_bytes.fetchSub(memory.len, .acq_rel);
+    }
+};
+
+fn armInput(provider: agent_stream_provider.Provider, body: OwnedBody, started_ms: i64, epoch: u64) ArmInput {
+    return .{
+        .provider = provider,
+        .model = "anthropic/claude-opus-5.5",
+        .session_id = "s-mem",
+        .agent_trace = .{ .kind = .main },
+        .body = body,
+        .api_key = "key",
+        .credential_source = .ai_gateway_api_key,
+        .account_id = null,
+        .gateway_team = null,
+        .started_ms = started_ms,
+        .epoch = epoch,
+    };
+}
+
+fn waitForCountLe(counter: *std.atomic.Value(usize), max: usize) !void {
+    const deadline = io_mod.awakeMilliTimestamp() + 5_000;
+    while (counter.load(.acquire) > max) {
+        if (io_mod.awakeMilliTimestamp() >= deadline) return error.TestTimedOut;
+        std.atomic.spinLoopHint();
+    }
+}
+
+fn waitForFailedStop(warmer: *Warmer) !void {
+    const io = io_mod.getIo();
+    const deadline = io_mod.awakeMilliTimestamp() + 5_000;
+    warmer.mutex.lockUncancelable(io);
+    defer warmer.mutex.unlock(io);
+    while (warmer.state.stopped != .failed or warmer.state.in_flight != null or warmer.sending != null) {
+        const left = deadline - io_mod.awakeMilliTimestamp();
+        if (left <= 0) return error.TestTimedOut;
+        warmer.changed.waitTimeout(io, &warmer.mutex, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(left) } }) catch |err| switch (err) {
+            error.Timeout => {},
+            error.Canceled => |e| return e,
+        };
+    }
+}
+
+test "bodyAllocator routes large bodies to page_allocator and guards boundaries and overflow" {
+    try testing.expectEqual(std.heap.page_allocator.vtable, pageBackingAllocator(.macos).vtable);
+    try testing.expectEqual(std.heap.page_allocator.vtable, pageBackingAllocator(.linux).vtable);
+    try testing.expectEqual(std.heap.c_allocator.vtable, pageBackingAllocator(.windows).vtable);
+    try testing.expectEqual(std.heap.c_allocator.vtable, pageBackingAllocator(.freestanding).vtable);
+    try testing.expectEqual(large_page_allocator.vtable, bodyAllocatorFor(.macos).vtable);
+    try testing.expectEqual(large_page_allocator.vtable, bodyAllocatorFor(.linux).vtable);
+    try testing.expectEqual(std.heap.c_allocator.vtable, bodyAllocatorFor(.windows).vtable);
+    try testing.expectEqual(std.heap.c_allocator.vtable, bodyAllocatorFor(.freestanding).vtable);
+
+    const ba = large_page_allocator;
+    for ([_]struct { init: usize, same: usize }{
+        .{ .init = 1024, .same = 2048 },
+        .{ .init = large_body_threshold_bytes, .same = large_body_threshold_bytes + 4096 },
+        .{ .init = 24 * 1024, .same = large_body_threshold_bytes },
+    }) |case| {
+        var buf = try ba.alloc(u8, case.init);
+        @memset(buf, 0x5a);
+        if (ba.resize(buf, case.same)) buf = buf.ptr[0..case.same];
+        if (ba.remap(buf, case.init)) |next| buf = next;
+        try testing.expectEqual(@as(u8, 0x5a), buf[0]);
+        ba.free(buf);
+    }
+
+    const small = try ba.alloc(u8, 8 * 1024);
+    defer ba.free(small);
+    try testing.expect(!ba.resize(small, 24 * 1024));
+    try testing.expectEqual(@as(?[]u8, null), ba.remap(small, 24 * 1024));
+
+    const big = try ba.alloc(u8, 24 * 1024);
+    defer ba.free(big);
+    try testing.expect(!ba.resize(big, 8 * 1024));
+    try testing.expectEqual(@as(?[]u8, null), ba.remap(big, 8 * 1024));
+
+    try testing.expectEqual(@as(?[*]u8, null), ba.rawAlloc(std.math.maxInt(usize), .@"1", 0));
+    try testing.expect(!ba.resize(big, std.math.maxInt(usize)));
+    try testing.expectEqual(@as(?[]u8, null), ba.remap(big, std.math.maxInt(usize)));
+
+    var out: std.Io.Writer.Allocating = .init(ba);
+    defer out.deinit();
+    var chunk: [4096]u8 = @splat('x');
+    for (0..16) |_| try out.writer.writeAll(&chunk);
+    const slice = try out.toOwnedSlice();
+    try testing.expectEqual(@as(usize, 64 * 1024), slice.len);
+    var owned = OwnedBody.take(ba, slice);
+    owned.deinit();
+}
+
+test "cache warming zero-copy arm, lazy preparePingBody, cancellation, and leave ownership" {
+    if (comptime !threads) return error.SkipZigTest;
+    const io = io_mod.getIo();
+    var counting: CountingAllocator = .{ .child = testing.allocator };
+    const ca = counting.allocator();
+
+    // Zero-copy arm keeps original buffer pointer and ping_ready == false; disarm frees it.
+    {
+        var fake: FakeProvider = .{};
+        defer fake.deinit();
+        const warmer = try Warmer.create();
+        defer warmer.destroy();
+        const body = try OwnedBody.dupe(ca, test_body);
+        const orig_ptr = body.buf.ptr;
+        const allocs_before = counting.total_allocs.load(.acquire);
+        warmer.arm(armInput(fake.provider(), body, io_mod.milliTimestamp(), 0));
+        {
+            warmer.mutex.lockUncancelable(io);
+            defer warmer.mutex.unlock(io);
+            const armed = warmer.armed.?;
+            try testing.expectEqual(orig_ptr, armed.body.buf.ptr);
+            try testing.expect(!armed.ping_ready);
+        }
+        try testing.expectEqual(allocs_before, counting.total_allocs.load(.acquire));
+        warmer.disarm("request");
+        try testing.expectEqual(@as(usize, 0), counting.live_allocs.load(.acquire));
+    }
+
+    // Due ping .value rewrites in place with 0 extra body allocs (128000 -> 1 and 1 -> 1).
+    for ([_][]const u8{
+        "{\"prompt\":[],\"maxOutputTokens\":128000}",
+        "{\"prompt\":[],\"maxOutputTokens\":1}",
+    }) |src| {
+        var fake: FakeProvider = .{};
+        defer fake.deinit();
+        const warmer = try Warmer.create();
+        defer warmer.destroy();
+        warmer.timing = .{ .ttl_ms = 2_000, .cap_ms = 12_000 };
+        const body = try OwnedBody.dupe(ca, src);
+        const allocs_before = counting.total_allocs.load(.acquire);
+        warmer.arm(armInput(fake.provider(), body, io_mod.milliTimestamp() - warmer.timing.interval(), 0));
+        try waitForPing(&fake);
+        try waitForSettled(warmer);
+        try testing.expectEqualStrings("{\"prompt\":[],\"maxOutputTokens\":1}", fake.bodies.items[0]);
+        {
+            warmer.mutex.lockUncancelable(io);
+            defer warmer.mutex.unlock(io);
+            try testing.expect(warmer.armed.?.ping_ready);
+        }
+        try testing.expectEqual(allocs_before, counting.total_allocs.load(.acquire));
+    }
+    try testing.expectEqual(@as(usize, 0), counting.live_allocs.load(.acquire));
+
+    // Due ping .absent matches pingBody byte-for-byte and frees on destroy.
+    for ([_][]const u8{ "{\"prompt\":[]}", "{}", "{\"a\":{\"maxOutputTokens\":3}} \n" }) |src| {
+        var fake: FakeProvider = .{};
+        defer fake.deinit();
+        const expected = (try pingBody(testing.allocator, src)).?;
+        defer testing.allocator.free(expected);
+        const warmer = try Warmer.create();
+        defer warmer.destroy();
+        warmer.timing = .{ .ttl_ms = 2_000, .cap_ms = 12_000 };
+        warmer.arm(armInput(fake.provider(), try OwnedBody.dupe(ca, src), io_mod.milliTimestamp() - warmer.timing.interval(), 0));
+        try waitForPing(&fake);
+        try waitForSettled(warmer);
+        try testing.expectEqualStrings(expected, fake.bodies.items[0]);
+    }
+    try testing.expectEqual(@as(usize, 0), counting.live_allocs.load(.acquire));
+
+    // Invalid JSON objects arm O(1), fail unsent on due ping, and free body.
+    for ([_][]const u8{ "{\"maxOutputTokens\":\"10\"}", "{\"maxOutputTokens\":10,\"maxOutputTokens\":20}" }) |src| {
+        var fake: FakeProvider = .{};
+        defer fake.deinit();
+        const warmer = try Warmer.create();
+        defer warmer.destroy();
+        warmer.timing = .{ .ttl_ms = 2_000, .cap_ms = 12_000 };
+        warmer.arm(armInput(fake.provider(), try OwnedBody.dupe(ca, src), io_mod.milliTimestamp() - warmer.timing.interval(), 0));
+        try waitForFailedStop(warmer);
+        try waitForCountLe(&counting.live_allocs, 0);
+        try testing.expectEqual(@as(usize, 0), fake.pings());
+    }
+
+    // Non-objects and stale epoch are rejected immediately and freed.
+    {
+        var fake: FakeProvider = .{};
+        defer fake.deinit();
+        const warmer = try Warmer.create();
+        defer warmer.destroy();
+        warmer.invalidate("model", false);
+        for ([_][]const u8{ "[]", "" }) |src| {
+            warmer.arm(armInput(fake.provider(), try OwnedBody.dupe(ca, src), io_mod.milliTimestamp(), 1));
+            try testing.expect(!warmer.state.armed);
+            try testing.expectEqual(@as(usize, 0), counting.live_allocs.load(.acquire));
+        }
+        warmer.arm(armInput(fake.provider(), try OwnedBody.dupe(ca, test_body), io_mod.milliTimestamp(), 0));
+        try testing.expect(!warmer.state.armed);
+        try testing.expectEqual(@as(usize, 0), counting.live_allocs.load(.acquire));
+    }
+
+    // Cancel set in test_after_prepare_ping prevents sending and frees body.
+    {
+        const Hook = struct {
+            var called: std.atomic.Value(bool) = .init(false);
+            fn onPrepared(snapshot: *Snapshot) void {
+                called.store(snapshot.ping_ready, .release);
+                snapshot.cancel.store(true, .release);
+            }
+        };
+        Hook.called.store(false, .release);
+        test_after_prepare_ping = Hook.onPrepared;
+        defer test_after_prepare_ping = null;
+        var fake: FakeProvider = .{};
+        defer fake.deinit();
+        const warmer = try Warmer.create();
+        defer warmer.destroy();
+        warmer.timing = .{ .ttl_ms = 2_000, .cap_ms = 12_000 };
+        warmer.arm(armInput(fake.provider(), try OwnedBody.dupe(ca, test_body), io_mod.milliTimestamp() - warmer.timing.interval(), 0));
+        try waitForFailedStop(warmer);
+        try waitForCountLe(&counting.live_allocs, 0);
+        try testing.expect(Hook.called.load(.acquire));
+        try testing.expectEqual(@as(usize, 0), fake.pings());
+    }
+
+    // leave() frees newer armed body immediately while sending ping is still held.
+    {
+        const Hold = struct {
+            seen: std.Io.Event = .unset,
+            release: std.Io.Event = .unset,
+            fn stream(ctx: ?*anyopaque, _: Allocator, _: agent_stream_provider.ModelRequest) anyerror!agent_stream_provider.Result {
+                const self: *@This() = @ptrCast(@alignCast(ctx.?));
+                self.seen.set(io_mod.getIo());
+                _ = testing_event.setInTime(&self.release);
+                return error.Cancelled;
+            }
+        };
+        var hold: Hold = .{};
+        const prov: agent_stream_provider.Provider = .{ .context = &hold, .stream_fn = Hold.stream };
+        const warmer = try Warmer.create();
+        warmer.timing = .{ .ttl_ms = 2_000, .cap_ms = 12_000 };
+        warmer.arm(armInput(prov, try OwnedBody.dupe(ca, test_body), io_mod.milliTimestamp() - warmer.timing.interval(), 0));
+        try testing.expect(testing_event.setInTime(&hold.seen));
+        warmer.arm(armInput(prov, try OwnedBody.dupe(ca, test_body), io_mod.milliTimestamp(), 0));
+        try testing.expectEqual(@as(usize, 2), counting.live_allocs.load(.acquire));
+        warmer.leave();
+        try testing.expectEqual(@as(usize, 1), counting.live_allocs.load(.acquire));
+        hold.release.set(io);
+        awaitLeft();
+        try testing.expectEqual(@as(usize, 0), counting.live_allocs.load(.acquire));
+    }
+}
+
+test "cache warming seeded fuzz keeps owned body count bounded and leak-free" {
+    if (comptime !threads) return error.SkipZigTest;
+    const io = io_mod.getIo();
+    var counting: CountingAllocator = .{ .child = testing.allocator };
+    const ca = counting.allocator();
+    const FuzzProvider = struct {
+        hold: std.atomic.Value(bool) = .init(false),
+        warmer: *Warmer = undefined,
+        fn stream(ctx: ?*anyopaque, _: Allocator, request: agent_stream_provider.ModelRequest) anyerror!agent_stream_provider.Result {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const w = self.warmer;
+            if (self.hold.load(.acquire)) {
+                const cio = io_mod.getIo();
+                w.mutex.lockUncancelable(cio);
+                defer w.mutex.unlock(cio);
+                while (self.hold.load(.acquire) and !request.cancel_flag.load(.acquire)) {
+                    w.changed.waitTimeout(cio, &w.mutex, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } }) catch return error.TestTimedOut;
+                }
+                if (request.cancel_flag.load(.acquire)) return error.Cancelled;
+            }
+            return .{ .completed = .{ .completion = .{ .usage = .{ .cache_read_tokens = 10, .output_tokens = 1 } } } };
+        }
+        fn release(self: *@This()) void {
+            self.hold.store(false, .release);
+            const cio = io_mod.getIo();
+            self.warmer.mutex.lockUncancelable(cio);
+            self.warmer.changed.broadcast(cio);
+            self.warmer.mutex.unlock(cio);
+        }
+    };
+    var fp: FuzzProvider = .{};
+    const prov: agent_stream_provider.Provider = .{ .context = &fp, .stream_fn = FuzzProvider.stream };
+    var warmer = try Warmer.create();
+    warmer.timing = .{ .ttl_ms = 2_000, .cap_ms = 12_000 };
+    fp.warmer = warmer;
+    defer {
+        fp.release();
+        warmer.destroy();
+    }
+
+    var scratch = try testing.allocator.alloc(u8, 40 * 1024 + 64);
+    defer testing.allocator.free(scratch);
+    var prng = std.Random.DefaultPrng.init(0x51a7c0de);
+    const rand = prng.random();
+    var epoch: u64 = 0;
+
+    for (0..1_200) |step| {
+        switch (rand.uintLessThan(u8, 10)) {
+            0, 1, 2, 3 => {
+                const kind = rand.uintLessThan(u8, 5);
+                const pad_len = if (rand.uintLessThan(u8, 4) == 0) rand.intRangeAtMost(usize, 16 * 1024, 40 * 1024) else rand.intRangeAtMost(usize, 0, 128);
+                const src: []const u8 = switch (kind) {
+                    0 => blk: {
+                        const pre = "{\"p\":\"";
+                        const suf = "\",\"maxOutputTokens\":128000}";
+                        @memcpy(scratch[0..pre.len], pre);
+                        @memset(scratch[pre.len .. pre.len + pad_len], 'a');
+                        @memcpy(scratch[pre.len + pad_len .. pre.len + pad_len + suf.len], suf);
+                        break :blk scratch[0 .. pre.len + pad_len + suf.len];
+                    },
+                    1 => blk: {
+                        const pre = "{\"p\":\"";
+                        const suf = "\"}";
+                        @memcpy(scratch[0..pre.len], pre);
+                        @memset(scratch[pre.len .. pre.len + pad_len], 'b');
+                        @memcpy(scratch[pre.len + pad_len .. pre.len + pad_len + suf.len], suf);
+                        break :blk scratch[0 .. pre.len + pad_len + suf.len];
+                    },
+                    2 => "{\"maxOutputTokens\":\"bad\"}",
+                    3 => "{\"maxOutputTokens\":1,\"maxOutputTokens\":2}",
+                    else => "[]",
+                };
+                const due_now = rand.boolean();
+                const use_epoch = if (epoch > 0 and rand.uintLessThan(u8, 5) == 0) epoch - 1 else epoch;
+                const started = io_mod.milliTimestamp() - if (due_now) warmer.timing.interval() else @as(i64, 0);
+                warmer.arm(armInput(prov, try OwnedBody.dupe(ca, src), started, use_epoch));
+            },
+            4 => warmer.disarm("request"),
+            5 => warmer.disarm("history_compacted"),
+            6 => {
+                warmer.invalidate("model", false);
+                epoch += 1;
+            },
+            7 => {
+                warmer.invalidate("logout", true);
+                epoch += 1;
+            },
+            8 => {
+                if (fp.hold.load(.acquire)) fp.release() else fp.hold.store(true, .release);
+                _ = warmer.takeUsage();
+            },
+            else => {
+                fp.release();
+                warmer.destroy();
+                try testing.expectEqual(@as(usize, 0), counting.live_allocs.load(.acquire));
+                warmer = try Warmer.create();
+                warmer.timing = .{ .ttl_ms = 2_000, .cap_ms = 12_000 };
+                fp.warmer = warmer;
+                epoch = 0;
+            },
+        }
+        if (step % 32 == 31) {
+            fp.release();
+            try waitForSettled(warmer);
+            warmer.mutex.lockUncancelable(io);
+            const bound: usize = @intFromBool(warmer.armed != null) + @intFromBool(warmer.sending != null and warmer.sending != warmer.armed);
+            warmer.mutex.unlock(io);
+            try waitForCountLe(&counting.live_allocs, bound);
+        }
+    }
+    fp.release();
+    warmer.destroy();
+    try testing.expectEqual(@as(usize, 0), counting.live_allocs.load(.acquire));
+    try testing.expectEqual(@as(usize, 0), counting.live_bytes.load(.acquire));
+    warmer = try Warmer.create();
+    fp.warmer = warmer;
 }

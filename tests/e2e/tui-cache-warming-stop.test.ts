@@ -1,10 +1,12 @@
 import { expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { cleanupIsolatedTestHome, createIsolatedTestHome, runTeardownSync } from "../evals/eval-helpers";
+import { deflateSync } from "node:zlib";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runTeardownSync } from "../evals/eval-helpers";
 import { completion as configuredCompletion, createConfiguredProviderFixture } from "./fixtures/chat-completions";
 import { endPending, untilStopped } from "./fixtures/held-replies";
-import { waitForCondition } from "./fixtures/shared-helpers";
+import { pngChunk } from "./fixtures/image-encoding";
+import { waitForCondition, withoutEscapes } from "./fixtures/shared-helpers";
 import { createHeldSseStream, sseData } from "./fixtures/tool-stream-parity";
 import { bearer, unauthorized } from "./fx-login-fakes";
 import { anyFxLoginStored } from "./fx-login-store";
@@ -17,10 +19,12 @@ import {
   TITLE_GENERATION_MARKER,
   TmuxSession,
   tmuxAvailable,
+  turnSettled,
   type FakeGatewayModel,
 } from "./tmux-helpers";
 
 const tmuxTest = test.skipIf(!tmuxAvailable());
+const IS_TSAN = existsSync(FX_BIN) && readFileSync(FX_BIN).includes("__tsan_init");
 const TIMEOUT = 30_000;
 const WARM_TTL_MS = 2_500;
 const MID_TURN_TTL_MS = 4_000;
@@ -1069,3 +1073,479 @@ tmuxTest("logout during a running subagent turn does not re-arm stale warming or
     ]);
   }
 }, 60_000);
+
+const MIB = 1024 * 1024, ABORT_MEMORY_BYTES = 3 * 1024 * MIB;
+const CHAT_A_FINAL_LIMIT_MIB = 384, CHAT_A_PEAK_LIMIT_MIB = 512;
+const CHAT_B_FINAL_LIMIT_MIB = 256, CHAT_B_PEAK_LIMIT_MIB = 320;
+const FUZZ_PEAK_LIMIT_MIB = 300;
+const MEMORY_CATALOG: FakeGatewayModel[] = [{ ...CATALOG[0]!, tags: ["explicit-caching", "reasoning", "tool-use", "vision", "file-input"] }];
+const toMiB = (bytes: number) => Number((bytes / MIB).toFixed(1));
+const shellTool = (id: string, command: string, yieldMs = 30_000) =>
+  fakeGatewayToolCall(id, "shell", { request: { action: "run", command, profile: "clean", yield_time_ms: yieldMs } });
+const make256KiBShell = (tag: string) => `LC_ALL=C awk 'BEGIN{for(k=0;k<4096;k++) printf "${tag}_%06d_${"a".repeat(51)}\\n", k}'`;
+const finishHeld = (stream: ReturnType<typeof createHeldSseStream>, delta: string) => {
+  stream.sendRaw(sseData({ type: "text-delta", id: "answer_1", delta }));
+  stream.sendRaw(sseData({ type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: { inputTokens: { total: 9_000, noCache: 0, cacheRead: 1_000, cacheWrite: 8_000 }, outputTokens: { total: 1 } } }));
+  stream.sendRaw("data: [DONE]\n\n");
+  stream.close();
+};
+const makeXorshift32 = (seed: number) => {
+  let state = seed >>> 0 || 1;
+  return () => { state ^= state << 13; state ^= state >>> 17; state ^= state << 5; return state >>> 0; };
+};
+
+// Writes `count` deterministic ~2.1 MiB valid 8-bit RGB PNGs (incompressible xorshift32 noise rows).
+function writeDeterministicPngs(dir: string, prefix: string, count: number, seedBase: number): string[] {
+  mkdirSync(dir, { recursive: true });
+  const width = 1920, height = 1080, noiseRows = 380, stride = width * 3;
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0); ihdr.writeUInt32BE(height, 4); ihdr[8] = 8; ihdr[9] = 2;
+  const head = Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), pngChunk("IHDR", ihdr)]);
+  const end = pngChunk("IEND", Buffer.alloc(0));
+  return Array.from({ length: count }, (_, idx) => {
+    const raw = Buffer.alloc(height * (1 + stride));
+    const next = makeXorshift32(Math.imul(seedBase + idx, 0x9e3779b1) + 0x85ebca6b);
+    for (let y = 0; y < noiseRows; y++) for (let i = 0; i < stride; i += 4) raw.writeUInt32LE(next(), y * (1 + stride) + 1 + i);
+    const path = join(dir, `${prefix}_${String(idx).padStart(2, "0")}.png`);
+    writeFileSync(path, Buffer.concat([head, pngChunk("IDAT", deflateSync(raw, { level: 1 })), end]));
+    return path;
+  });
+}
+
+function createMemoryWatchdog(pid: number, abortBytes = ABORT_MEMORY_BYTES) {
+  let peakRssBytes = 0, aborted = false, lastRssBytes: number | null = null;
+  const poll = () => {
+    if (aborted) return lastRssBytes;
+    const ps = Bun.spawnSync(["ps", "-o", "rss=", "-p", String(pid)], { stdout: "pipe", stderr: "ignore" });
+    const kib = ps.exitCode === 0 ? Number.parseInt(ps.stdout.toString().trim(), 10) : Number.NaN;
+    if (!Number.isSafeInteger(kib) || kib <= 0) return lastRssBytes;
+    lastRssBytes = kib * 1024;
+    peakRssBytes = Math.max(peakRssBytes, lastRssBytes);
+    if (lastRssBytes > abortBytes) { aborted = true; try { process.kill(pid, "SIGKILL"); } catch { /* exited */ } }
+    return lastRssBytes;
+  };
+  const timer = setInterval(poll, 150);
+  poll();
+  return { poll, aborted: () => aborted, summary: () => ({ aborted, finalRssMiB: toMiB(poll() ?? peakRssBytes), peakRssMiB: toMiB(peakRssBytes) }), stop: () => clearInterval(timer) };
+}
+
+async function consumeRequestMetadata(request: Request) {
+  const reader = request.body?.getReader(), decoder = new TextDecoder("latin1");
+  let totalBytes = 0, tail = "", isPing = false, isSubagent = (request.headers.get("x-ai-trace-kind") ?? "") === "subagent";
+  while (reader) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    totalBytes += value.byteLength;
+    const win = tail + decoder.decode(value);
+    if (!isPing && /"maxOutputTokens"\s*:\s*1(?=[,\s}])/.test(win)) isPing = true;
+    if (!isSubagent && win.includes("You are the subagent")) isSubagent = true;
+    tail = win.length > 64 ? win.slice(-64) : win;
+  }
+  return { totalBytes, isPing, isSubagent };
+}
+
+const traceSummary = (tracePath: string) => {
+  const text = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+  const gens = [...text.matchAll(/event=armed\b[^\n]*generation=(\d+)\b/g)].map((m) => Number(m[1]));
+  const minGen = gens.length > 0 ? Math.min(...gens) : -1;
+  return { armed: gens.length, warmers: gens.filter((g) => g === minGen).length, pings: (text.match(/event=ping\b/g) ?? []).length };
+};
+
+type RawPost = { isPing: boolean; isControl: boolean; rawBody: Uint8Array; bodyText: string; headers: Headers; traceKind: string; sessionId: string; parsed: { maxOutputTokens?: number; tools?: unknown[] } };
+
+async function parseRawPost(request: Request): Promise<RawPost | Response> {
+  const rawBody = new Uint8Array(await request.arrayBuffer()), bodyText = new TextDecoder().decode(rawBody);
+  if (bodyText.includes('"permission_decision"')) return fakeGatewayPermissionDecision("clear");
+  if (bodyText.includes(TITLE_GENERATION_MARKER)) return fakeGatewayTitleDefault();
+  const parsed = JSON.parse(bodyText) as RawPost["parsed"], headers = new Headers(request.headers);
+  return { isPing: parsed.maxOutputTokens === 1, isControl: bearer(headers) === CONTROL_KEY, rawBody, bodyText, headers, traceKind: headers.get("x-ai-trace-kind") ?? "", sessionId: headers.get("x-session-id") ?? "", parsed };
+}
+
+function startCustomWarmingGateway(
+  onPost: (request: Request) => Promise<Response> | Response,
+  options: { models?: FakeGatewayModel[]; controlPings?: () => Array<{ body: string }> } = {},
+) {
+  const pending = new Set<() => void>();
+  let modelsFetched = 0;
+  const server = Bun.serve({
+    hostname: "127.0.0.1", port: 0, idleTimeout: 0, maxRequestBodySize: 256 * MIB,
+    fetch: (request) => untilStopped(pending, (async () => {
+      const path = new URL(request.url).pathname;
+      if (request.method === "GET" && path === "/coding-agent/v1/models") { modelsFetched += 1; return Response.json({ data: options.models ?? CATALOG }); }
+      if (request.method === "GET" && path === "/coding-agent/v1/credits") return Response.json({ balance: "100.00", total_used: "0.00" });
+      return request.method === "POST" ? onPost(request) : new Response("not found", { status: 404 });
+    })(), "custom warming gateway stopped"),
+  });
+  const baseUrl = `http://127.0.0.1:${server.port}`;
+  return {
+    host: { baseUrl, chatUrl: `${baseUrl}/v4/ai/language-model`, stop: () => { server.stop(true); endPending(pending); } },
+    modelsFetched: () => modelsFetched,
+    controlPings: options.controlPings ?? (() => []),
+  } as unknown as ReturnType<typeof startWarmingGateway> & { modelsFetched: () => number };
+}
+
+// Rewrites only the top-level "maxOutputTokens" value in `raw` to `1` (or appends it before `}`).
+function expectedPingBodyBytes(raw: Uint8Array): Uint8Array {
+  const n = raw.length, dec = new TextDecoder();
+  let i = 0, members = 0, valueRange: [number, number] | null = null;
+  const ws = () => { while (i < n && (raw[i] === 32 || raw[i] === 9 || raw[i] === 10 || raw[i] === 13)) i += 1; };
+  const str = (): string => {
+    const start = i++;
+    while (i < n) {
+      const b = raw[i++]!;
+      if (b === 92) i += 1;
+      else if (b === 34) return JSON.parse(dec.decode(raw.subarray(start, i))) as string;
+    }
+    throw new Error("unterminated JSON string");
+  };
+  const val = () => {
+    ws();
+    const b = raw[i]!;
+    if (b === 34) { str(); return; }
+    if (b === 123 || b === 91) {
+      let depth = 0;
+      while (i < n) {
+        const c = raw[i]!;
+        if (c === 34) { str(); continue; }
+        i += 1;
+        if (c === 123 || c === 91) depth += 1;
+        else if ((c === 125 || c === 93) && --depth === 0) return;
+      }
+      throw new Error("unterminated JSON container");
+    }
+    while (i < n && ![44, 125, 93, 32, 9, 10, 13].includes(raw[i]!)) i += 1;
+  };
+  ws();
+  if (raw[i++] !== 123) throw new Error("expected top-level JSON object");
+  for (ws(); i < n && raw[i] !== 125; ws()) {
+    if (members++ > 0) { if (raw[i++] !== 44) throw new Error("expected ','"); ws(); }
+    const key = str();
+    ws();
+    if (raw[i++] !== 58) throw new Error("expected ':'");
+    ws();
+    const start = i;
+    val();
+    if (key === "maxOutputTokens") valueRange = [start, i];
+  }
+  const [s, e, ins] = valueRange ? [valueRange[0], valueRange[1], "1"] : [i, i, `${members ? "," : ""}"maxOutputTokens":1`];
+  return Buffer.concat([raw.subarray(0, s), Buffer.from(ins), raw.subarray(e)]);
+}
+
+const waitForScrollbackMatch = (session: TmuxSession, match: (plain: string) => boolean) =>
+  session.waitForScrollbackEscapes((raw) => match(withoutEscapes(raw)), TIMEOUT);
+const scrollbackCount = async (session: TmuxSession, needle: string) =>
+  withoutEscapes(await session.captureFullScrollbackEscapes()).split(needle).length - 1;
+
+async function runMemorySession(opts: {
+  traceName: string;
+  finalLimitMiB: number;
+  peakLimitMiB: number;
+  onPost: (request: Request, meta: Awaited<ReturnType<typeof consumeRequestMetadata>>) => Response;
+  drive: (ctx: { home: string; session: TmuxSession; watchdog: ReturnType<typeof createMemoryWatchdog>; tracePath: string }) => Promise<string>;
+}) {
+  const subj = makeWorkspaceHome({ provider: "gateway", models: { gateway: WARM_MODEL }, max_agent_steps: 0, cache_warming: true });
+  const tracePath = join(subj.home, opts.traceName);
+  let pings = 0;
+  const gw = startCustomWarmingGateway(async (request) => {
+    const meta = await consumeRequestMetadata(request);
+    if (meta.isPing) { pings += 1; return warmingReply(true); }
+    return opts.onPost(request, meta);
+  }, { models: MEMORY_CATALOG });
+  let session: TmuxSession | null = null;
+  let watchdog: ReturnType<typeof createMemoryWatchdog> | null = null;
+  try {
+    session = await launchTui(subj.home, subj.workspace, gw, {
+      AI_GATEWAY_API_KEY: SUBJECT_KEY, FX_MODEL: WARM_MODEL, FX_TEST_CACHE_WARMING_TTL_MS: undefined,
+      FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "cache_warming",
+    });
+    await waitUntil(() => gw.modelsFetched() > 0, "models catalog fetch", TIMEOUT);
+    watchdog = createMemoryWatchdog(session.processPid());
+    const extraDiag = await opts.drive({ home: subj.home, session, watchdog, tracePath });
+    const mem = watchdog.summary();
+    const diag = `mem=${JSON.stringify(mem)} trace=${JSON.stringify(traceSummary(tracePath))} pings=${pings} ${extraDiag} tracePath=${tracePath}`;
+    await session.sendText("/quit");
+    await waitUntil(() => session!.paneStatus().dead, "fx exit after /quit", TIMEOUT);
+    expect(session.paneStatus(), diag).toEqual({ dead: true, status: 0 });
+    expect(pings, diag).toBe(0);
+    expect(mem.aborted, diag).toBe(false);
+    if (!IS_TSAN) {
+      expect(mem.finalRssMiB, diag).toBeLessThanOrEqual(opts.finalLimitMiB);
+      expect(mem.peakRssMiB, diag).toBeLessThanOrEqual(opts.peakLimitMiB);
+    }
+  } finally {
+    watchdog?.stop();
+    await session?.kill();
+    runTeardownSync([["gateway.stop", () => gw.host.stop()], ["cleanup subject", () => cleanupIsolatedTestHome(subj.home)]]);
+  }
+}
+
+tmuxTest("cache warming stays bounded across 10 images and 50 shell steps", async () => {
+  const imageCount = 10, shellCount = 50;
+  let mainReqs = 0, maxReqBytes = 0;
+  await runMemorySession({
+    traceName: "cache-warming-mem.trace.log",
+    finalLimitMiB: CHAT_A_FINAL_LIMIT_MIB,
+    peakLimitMiB: CHAT_A_PEAK_LIMIT_MIB,
+    onPost: (_req, meta) => {
+      maxReqBytes = Math.max(maxReqBytes, meta.totalBytes);
+      if (++mainReqs <= imageCount) return warmingReply(false, `MEM_IMG_OK_${mainReqs}`);
+      const step = mainReqs - imageCount;
+      return step <= shellCount ? shellTool(`mem_sh_${step}`, make256KiBShell(`P${String(step).padStart(3, "0")}`)) : warmingReply(false, "MEM_SHELLS_DONE");
+    },
+    drive: async ({ home, session, watchdog, tracePath }) => {
+      const imgs = writeDeterministicPngs(join(home, "imgs"), "shot", imageCount, 1);
+      for (let i = 0; i < imageCount; i++) {
+        await session.sendText(`/image ${imgs[i]}`);
+        await session.waitForText(`attached image: shot_${String(i).padStart(2, "0")}.png`, TIMEOUT);
+        await session.sendText(`MEM_IMG_${i + 1}`);
+        await session.waitForReplyAndTurnEnd(`MEM_IMG_OK_${i + 1}`, 60_000);
+        watchdog.poll();
+        expect(watchdog.aborted(), `aborted past 3 GiB at image ${i + 1} (trace=${tracePath})`).toBe(false);
+      }
+      await session.sendText("MEM_SHELLS");
+      await session.waitForReplyAndTurnEnd("MEM_SHELLS_DONE", 240_000);
+      await waitUntil(() => traceSummary(tracePath).armed >= imageCount + shellCount + 1, "all warmer arms traced", 15_000);
+      return `reqs=${mainReqs} maxReqMiB=${toMiB(maxReqBytes)}`;
+    },
+  });
+}, 300_000);
+
+tmuxTest("cache warming stays bounded across concurrent subagent sessions", async () => {
+  const subCount = 3, imgsPerSub = 2, shellsPerSub = 20;
+  const subSteps = new Map<string, number>();
+  let mainReqs = 0, subDone = 0;
+  let imgs: string[] = [];
+  await runMemorySession({
+    traceName: "cache-warming-sub-mem.trace.log",
+    finalLimitMiB: CHAT_B_FINAL_LIMIT_MIB,
+    peakLimitMiB: CHAT_B_PEAK_LIMIT_MIB,
+    onPost: (request, meta) => {
+      if (meta.isSubagent) {
+        const sid = request.headers.get("x-session-id") ?? `sub_${subSteps.size}`;
+        const n = (subSteps.get(sid) ?? 0) + 1;
+        subSteps.set(sid, n);
+        if (n <= imgsPerSub) return fakeGatewayToolCall(`ri_${sid.slice(-6)}_${n}`, "read_file", { path: imgs[n - 1]! });
+        const step = n - imgsPerSub;
+        if (step <= shellsPerSub) return shellTool(`ss_${sid.slice(-6)}_${step}`, make256KiBShell(`S${String(step).padStart(3, "0")}`));
+        return warmingReply(false, `SUB_MEM_DONE_${++subDone}`);
+      }
+      if (++mainReqs === 1) {
+        return fakeGatewaySse([
+          ...Array.from({ length: subCount }, (_, idx) => ({ type: "tool-call", toolCallId: `spawn_mem_${idx + 1}`, toolName: "subagent", input: { request: { action: "message", agent: `worker${idx + 1}`, message: `Run batch ${idx + 1}.` } } })),
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" }, usage: { inputTokens: { total: 12_000, noCache: 1_000, cacheRead: 2_000, cacheWrite: 9_000 }, outputTokens: { total: 16 } } },
+        ]);
+      }
+      return warmingReply(false, `MAIN_MEM_OK_${mainReqs}`);
+    },
+    drive: async ({ home, session, tracePath }) => {
+      imgs = writeDeterministicPngs(join(home, "imgs"), "sub", imgsPerSub, 100);
+      await session.sendText("SPAWN_MEM_SUBS");
+      await waitUntil(() => subDone >= subCount, "all subagents finished", 120_000);
+      await waitUntil(() => traceSummary(tracePath).warmers >= 1 + subCount, "main and subagent warmers armed", 15_000);
+      expect(traceSummary(tracePath).warmers).toBeGreaterThanOrEqual(1 + subCount);
+      return `subs=${subSteps.size}`;
+    },
+  });
+}, 180_000);
+
+// Logout and model-change suppression are covered above; this verifies wire
+// fidelity (body bytes + auth/team/model/trace headers) and new-step suppression.
+tmuxTest("due ping matches last request body byte-for-byte except maxOutputTokens and carries exact headers", async () => {
+  const ttlMs = 3_000;
+  const issuer = startTeamIssuer(), records: RawPost[] = [];
+  const turnTwo = { stream: null as ReturnType<typeof createHeldSseStream> | null, arrived: false };
+  const gw = startCustomWarmingGateway(async (request) => {
+    const rec = await parseRawPost(request);
+    if (rec instanceof Response) return rec;
+    records.push(rec);
+    if (rec.isControl) return rec.isPing ? warmingReply(true) : warmingReply(false, rec.bodyText.match(/CTRL_TICK_(\d+)/g)?.at(-1)?.replace("CTRL_TICK_", "CTRL_DONE_") ?? "CTRL_DONE");
+    if (rec.isPing) return warmingReply(true);
+    if (rec.traceKind === "subagent" || rec.bodyText.includes("You are the subagent")) return warmingReply(false, "FID_CHILD_DONE");
+    if (rec.bodyText.includes("FID_TURN_THREE")) return warmingReply(false, "FID_THREE_DONE");
+    if (rec.bodyText.includes("FID_TURN_TWO")) { turnTwo.arrived = true; turnTwo.stream = createHeldSseStream(); return turnTwo.stream.response; }
+    if (rec.bodyText.includes('"fid_delegate_call"')) return warmingReply(false, "FID_MAIN_DONE");
+    return fakeGatewayToolCall("fid_delegate_call", "subagent", { request: { action: "message", agent: "worker", message: 'Echo "maxOutputTokens":9 and FID_CHILD_DONE.' } });
+  }, { controlPings: () => records.filter((r) => r.isControl && r.isPing).map((r) => ({ body: r.bodyText })) });
+  const subj = makeWorkspaceHome({ provider: "gateway", credential_source: "fx_login", models: { gateway: WARM_MODEL } });
+  const tracePath = join(subj.home, "fidelity.trace.log");
+  seedFxLogin(subj.home, issuer.url, "tok-fidelity-access", "tok-fidelity-refresh");
+  let session: TmuxSession | null = null, control: Awaited<ReturnType<typeof startControlClock>> | null = null;
+  try {
+    session = await launchTui(subj.home, subj.workspace, gw, {
+      FX_TEST_CACHE_WARMING_TTL_MS: String(ttlMs), FX_TEST_OAUTH_ISSUER_URL: issuer.url, FX_OAUTH_CLIENT_ID: CLIENT_ID,
+      FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "cache_warming",
+    });
+    control = await startControlClock(gw, ttlMs);
+    await session.sendText('check "maxOutputTokens":9 FID_TURN_ONE');
+    await session.waitForReplyAndTurnEnd("FID_MAIN_DONE", TIMEOUT);
+    const pings = (kind?: string) => records.filter((r) => !r.isControl && r.isPing && (!kind || r.traceKind === kind));
+    const reqs = (kind: string) => records.filter((r) => !r.isControl && !r.isPing && r.traceKind === kind);
+    await waitUntil(() => pings("main").length > 0 && pings("subagent").length > 0, `fidelity pings (trace=${tracePath})`, ttlMs * 6);
+    for (const kind of ["main", "subagent"] as const) {
+      const ping = pings(kind)[0]!, last = reqs(kind).at(-1)!;
+      expect(Buffer.compare(ping.rawBody, expectedPingBodyBytes(last.rawBody)), `${kind} ping bytes`).toBe(0);
+      expect({ auth: ping.headers.get("authorization"), team: ping.headers.get("x-vercel-ai-gateway-team"), model: ping.headers.get("ai-language-model-id"), sid: ping.sessionId, kind: ping.traceKind, parent: ping.headers.get("x-ai-parent-trace-id") })
+        .toEqual({ auth: "Bearer tok-fidelity-access", team: TEAM_ALPHA.id, model: WARM_MODEL, sid: last.sessionId, kind, parent: last.headers.get("x-ai-parent-trace-id") });
+      expect(ping.sessionId.length).toBeGreaterThan(0);
+      if (kind === "subagent") expect(ping.headers.get("x-ai-parent-trace-id") ?? "").not.toBe("");
+    }
+    const beforeTwo = pings("main").length;
+    await session.sendText("FID_TURN_TWO");
+    await waitUntil(() => turnTwo.arrived, "held turn two request", TIMEOUT);
+    const atHold = pings("main").length;
+    expect(atHold - beforeTwo).toBeLessThanOrEqual(1);
+    await control.waitForPings(1);
+    expect(pings("main").length, `no main ping while turn two runs (trace=${tracePath})`).toBe(atHold);
+    finishHeld(turnTwo.stream!, "FID_TWO_DONE");
+    await session.waitForReplyAndTurnEnd("FID_TWO_DONE", TIMEOUT);
+    const beforeThree = pings("main").length;
+    await session.sendText("FID_TURN_THREE");
+    await session.waitForReplyAndTurnEnd("FID_THREE_DONE", TIMEOUT);
+    await waitUntil(() => pings("main").length > beforeThree, `post-turn-three main ping (trace=${tracePath})`, ttlMs * 6);
+    const postPing = pings("main").at(-1)!;
+    expect(postPing.bodyText).toContain("FID_TURN_THREE");
+    expect(Buffer.compare(postPing.rawBody, expectedPingBodyBytes(reqs("main").at(-1)!.rawBody))).toBe(0);
+  } finally {
+    turnTwo.stream?.close();
+    await session?.kill();
+    await control?.close();
+    runTeardownSync([["gateway.stop", () => gw.host.stop()], ["issuer.stop", () => issuer.stop()], ["cleanup subject", () => cleanupIsolatedTestHome(subj.home)]]);
+  }
+}, 90_000);
+
+tmuxTest("in-flight ping does not block a new step or break warming of the new step", async () => {
+  const ttlMs = 2_000, records: RawPost[] = [];
+  const hold = { arrived: false, aborted: false, first: false, release: () => {} };
+  const heldPromise = new Promise<Response>((resolve) => { hold.release = () => resolve(new Response("stale ping failure", { status: 500 })); });
+  const gw = startCustomWarmingGateway(async (request) => {
+    const rec = await parseRawPost(request);
+    if (rec instanceof Response) return rec;
+    records.push(rec);
+    if (rec.isPing && !hold.first) {
+      hold.first = hold.arrived = true;
+      request.signal.addEventListener("abort", () => { hold.aborted = true; hold.release(); }, { once: true });
+      return heldPromise;
+    }
+    return rec.isPing ? warmingReply(true) : warmingReply(false, rec.bodyText.includes("OVERLAP_STEP_TWO") ? "OVERLAP_TWO_DONE" : "OVERLAP_ONE_DONE");
+  });
+  const subj = makeWorkspaceHome({ provider: "gateway", models: { gateway: WARM_MODEL } });
+  const tracePath = join(subj.home, "overlap.trace.log");
+  let session: TmuxSession | null = null;
+  try {
+    session = await launchTui(subj.home, subj.workspace, gw, {
+      AI_GATEWAY_API_KEY: SUBJECT_KEY, FX_MODEL: WARM_MODEL, FX_TEST_CACHE_WARMING_TTL_MS: String(ttlMs),
+      FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "cache_warming",
+    });
+    await session.sendText("OVERLAP_STEP_ONE");
+    await session.waitForReplyAndTurnEnd("OVERLAP_ONE_DONE", TIMEOUT);
+    await waitUntil(() => hold.arrived, `first ping in flight (trace=${tracePath})`, ttlMs * 6);
+    const pingsBeforeTwo = records.filter((r) => r.isPing).length;
+    await session.sendText("OVERLAP_STEP_TWO");
+    await session.waitForReplyAndTurnEnd("OVERLAP_TWO_DONE", TIMEOUT);
+    if (!hold.aborted) hold.release();
+    await waitUntil(() => records.slice(pingsBeforeTwo).some((r) => r.isPing && r.bodyText.includes("OVERLAP_STEP_TWO")), `step two ping (trace=${tracePath})`, ttlMs * 6);
+    expect(records.filter((r) => r.isPing && !r.bodyText.includes("OVERLAP_STEP_TWO")).length).toBe(1);
+    expect(Buffer.compare(records.filter((r) => r.isPing && r.bodyText.includes("OVERLAP_STEP_TWO")).at(-1)!.rawBody, expectedPingBodyBytes(records.filter((r) => !r.isPing).at(-1)!.rawBody))).toBe(0);
+  } finally {
+    hold.release();
+    await session?.kill();
+    runTeardownSync([["gateway.stop", () => gw.host.stop()], ["cleanup subject", () => cleanupIsolatedTestHome(subj.home)]]);
+  }
+}, 60_000);
+
+tmuxTest("seeded sequence of steps, pings, cancels, model changes, compaction, and close stays healthy", async () => {
+  const seed = 0x51a7c0de, ttlMs = 1_200, rng = makeXorshift32(seed), history: string[] = [];
+  const fuzzCatalog: FakeGatewayModel[] = [{ id: WARM_MODEL, type: "language", owned_by: "anthropic", tags: ["explicit-caching", "tool-use"], context_window: 1_000_000, max_tokens: 64_000, pricing: { input: "0.003", output: "0.015" } }, CATALOG[1]!];
+  let totalPings = 0, altModelPings = 0, compactSeq = 0;
+  const cancel = { marker: null as string | null, arrived: false, aborted: false, release: () => {} };
+  const gw = startCustomWarmingGateway(async (request) => {
+    const rec = await parseRawPost(request);
+    if (rec instanceof Response) return rec;
+    if (rec.isPing) { totalPings += 1; if (rec.headers.get("ai-language-model-id") === ALT_MODEL) altModelPings += 1; return warmingReply(true); }
+    if (rec.traceKind === "compaction" || !rec.parsed.tools?.length || rec.bodyText.includes("compaction summary")) return warmingReply(false, `FUZZ_SUMMARY_${++compactSeq}`);
+    if (cancel.marker && rec.bodyText.includes(cancel.marker) && !cancel.arrived) {
+      cancel.arrived = true;
+      return new Promise<Response>((resolve) => {
+        cancel.release = () => resolve(new Response("cancelled", { status: 499 }));
+        request.signal.addEventListener("abort", () => { cancel.aborted = true; cancel.release(); }, { once: true });
+      });
+    }
+    const latest = [...rec.bodyText.matchAll(/FUZZ_(STEP|TOOL)_(\d+)/g)].at(-1);
+    if (latest?.[1] === "TOOL") return rec.bodyText.includes(`"fuzz_sh_${latest[2]}"`) ? warmingReply(false, `FUZZ_DONE_T${latest[2]}`) : shellTool(`fuzz_sh_${latest[2]}`, `echo fuzz_ok_${latest[2]}`, 15_000);
+    return warmingReply(false, latest ? `FUZZ_DONE_S${latest[2]}` : "FUZZ_DONE_OTHER");
+  }, { models: fuzzCatalog });
+  const subj = makeWorkspaceHome({ provider: "gateway", models: { gateway: WARM_MODEL }, max_agent_steps: 0 });
+  const tracePath = join(subj.home, "fuzz.trace.log");
+  const actions = ["step", "tool_step", "due_ping", "cancel", "model_change", "compact"] as const;
+  let session: TmuxSession | null = null, watchdog: ReturnType<typeof createMemoryWatchdog> | null = null;
+  try {
+    session = await launchTui(subj.home, subj.workspace, gw, {
+      AI_GATEWAY_API_KEY: SUBJECT_KEY, FX_TEST_CACHE_WARMING_TTL_MS: String(ttlMs), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "cache_warming",
+    });
+    watchdog = createMemoryWatchdog(session.processPid());
+    let currentModel = WARM_MODEL, armedSinceStep = false, pingsSinceArm = 0;
+    const schedule = ["step", ...Array.from({ length: 15 }, () => actions[rng() % actions.length]!)] as Array<(typeof actions)[number]>;
+    for (let i = 0; i < schedule.length; i++) {
+      const action = schedule[i] === "due_ping" && (!armedSinceStep || currentModel !== WARM_MODEL || pingsSinceArm >= 4) ? "step" : schedule[i]!;
+      history.push(`${i}:${action}`);
+      if (action === "step" || action === "tool_step") {
+        await session.sendText(`FUZZ_${action === "step" ? "STEP" : "TOOL"}_${i}`);
+        await session.waitForReplyAndTurnEnd(`FUZZ_DONE_${action === "step" ? "S" : "T"}${i}`, TIMEOUT);
+        armedSinceStep = currentModel === WARM_MODEL;
+        pingsSinceArm = 0;
+      } else if (action === "due_ping") {
+        const before = totalPings;
+        await waitUntil(() => totalPings > before, `fuzz ping at ${i}`, ttlMs * 6);
+        pingsSinceArm += totalPings - before;
+      } else if (action === "cancel") {
+        Object.assign(cancel, { marker: `FUZZ_CANCEL_${i}`, arrived: false, aborted: false, release: () => {} });
+        await session.sendText(cancel.marker!);
+        await waitUntil(() => cancel.arrived, `fuzz cancel request ${i}`, TIMEOUT);
+        await session.waitForPane((p) => !turnSettled(p), TIMEOUT);
+        await session.sendKeys("C-c");
+        await waitUntil(() => cancel.aborted, `fuzz cancel abort ${i}`, TIMEOUT);
+        cancel.release();
+        await session.waitForPane(turnSettled, TIMEOUT);
+        await session.waitForComposer(TIMEOUT);
+        cancel.marker = null;
+        armedSinceStep = false;
+      } else if (action === "model_change") {
+        const nextModel = currentModel === WARM_MODEL ? ALT_MODEL : WARM_MODEL, needle = `Switched to ${nextModel}`;
+        const prev = await scrollbackCount(session, needle);
+        await session.sendText(`/model ${nextModel}`);
+        await waitForScrollbackMatch(session, (s) => s.split(needle).length - 1 > prev);
+        await session.waitForComposer(TIMEOUT);
+        currentModel = nextModel;
+        armedSinceStep = false;
+      } else {
+        const needle = "Context compacted", prev = await scrollbackCount(session, needle);
+        const done = (s: string) => s.includes("No context to compact.") || s.split(needle).length - 1 > prev;
+        await session.sendText("/compact");
+        const first = await session.waitForPane((p) => p.includes("This compaction will happen locally") || (done(p) && turnSettled(p)), TIMEOUT);
+        if (first.includes("This compaction will happen locally")) await session.sendKeys("Enter");
+        if (!first.includes("No context to compact.")) await waitForScrollbackMatch(session, done);
+        await session.waitForPane((p) => !p.includes("No context to compact.") && turnSettled(p), TIMEOUT);
+        await session.waitForComposer(TIMEOUT);
+        compactSeq += 1;
+        armedSinceStep = false;
+      }
+      watchdog.poll();
+      expect(watchdog.aborted(), `fuzz OOM seed=0x${seed.toString(16)} history=${history.join(",")}`).toBe(false);
+      expect(session.paneStatus(), `fuzz crash seed=0x${seed.toString(16)} history=${history.join(",")}`).toEqual({ dead: false, status: null });
+    }
+    const mem = watchdog.summary();
+    const diag = `seed=0x${seed.toString(16)} history=${history.join(",")} mem=${JSON.stringify(mem)} pings=${totalPings} altPings=${altModelPings} compacts=${compactSeq} tracePath=${tracePath}`;
+    await session.sendText("/quit");
+    await waitUntil(() => session!.paneStatus().dead, `fuzz exit (${diag})`, TIMEOUT);
+    expect(session.paneStatus(), diag).toEqual({ dead: true, status: 0 });
+    expect(altModelPings, diag).toBe(0);
+    expect(totalPings, diag).toBeGreaterThanOrEqual(1);
+    for (const kind of [":cancel", ":model_change", ":compact"]) expect(history.some((h) => h.endsWith(kind)), diag).toBe(true);
+    if (!IS_TSAN) expect(mem.peakRssMiB, diag).toBeLessThanOrEqual(FUZZ_PEAK_LIMIT_MIB);
+  } finally {
+    cancel.release();
+    await session?.kill();
+    watchdog?.stop();
+    runTeardownSync([["gateway.stop", () => gw.host.stop()], ["cleanup subject", () => cleanupIsolatedTestHome(subj.home)]]);
+  }
+}, 120_000);

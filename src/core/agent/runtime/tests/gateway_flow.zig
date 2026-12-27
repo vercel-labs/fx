@@ -282,13 +282,17 @@ test "a completed Claude request arms cache warming with exactly its body" {
     const warmer = try runWarmedTurn(&gateway, &hooks, fixture.config(), fixture.job(), null);
     defer warmer.destroy();
 
+    const io = io_mod.getIo();
+    warmer.mutex.lockUncancelable(io);
+    defer warmer.mutex.unlock(io);
     try std.testing.expect(warmer.state.armed);
     const armed = warmer.armed.?;
+    try std.testing.expect(!armed.ping_ready);
+    try std.testing.expectEqualStrings(gateway.request_bodies.items[0], armed.body.bytes());
     // The ping differs from the request only in its one-token reply limit.
-    const expected = (try cache_warmer.pingBody(alloc, gateway.request_bodies.items[0])).?;
+    const expected = (try cache_warmer.pingBody(alloc, armed.body.bytes())).?;
     defer alloc.free(expected);
-    try std.testing.expectEqualStrings(expected, armed.ping_body);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, armed.ping_body, .{});
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, expected, .{});
     defer parsed.deinit();
     try std.testing.expectEqual(@as(i64, 1), parsed.value.object.get("maxOutputTokens").?.integer);
     try std.testing.expectEqualStrings("anthropic/claude-opus-4.6", armed.model);
@@ -376,11 +380,17 @@ test "a subagent's request is kept warm by its own session's warmer" {
     const warmer = try runWarmedTurn(&gateway, &hooks, config, fixture.job(), "session-parent");
     defer warmer.destroy();
 
+    const io = io_mod.getIo();
+    warmer.mutex.lockUncancelable(io);
+    defer warmer.mutex.unlock(io);
     try std.testing.expect(warmer.state.armed);
     const armed = warmer.armed.?;
-    const expected = (try cache_warmer.pingBody(alloc, gateway.request_bodies.items[0])).?;
+    try std.testing.expectEqualStrings(gateway.request_bodies.items[0], armed.body.bytes());
+    const expected = (try cache_warmer.pingBody(alloc, armed.body.bytes())).?;
     defer alloc.free(expected);
-    try std.testing.expectEqualStrings(expected, armed.ping_body);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, expected, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(i64, 1), parsed.value.object.get("maxOutputTokens").?.integer);
     try std.testing.expectEqualStrings("session-warm", armed.session_id.?);
     try std.testing.expectEqual(agent_stream_provider.AgentTrace.Kind.subagent, armed.trace_kind);
     try std.testing.expectEqualStrings("session-parent", armed.parent_session_id.?);
