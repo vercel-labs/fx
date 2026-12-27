@@ -293,7 +293,7 @@ fn maskSecretText(alloc: Allocator, scratch: *std.heap.ArenaAllocator, text: []c
     return alloc.dupe(u8, try maskStagedUnicode(work, text, forms, false));
 }
 
-const UnicodeMode = enum { no_space, non_quote, all };
+const UnicodeMode = enum { raw, no_space, non_quote, decoded };
 
 fn anyTrue(slice: []const bool) bool {
     for (slice) |v| if (v) return true;
@@ -302,6 +302,17 @@ fn anyTrue(slice: []const bool) bool {
 
 fn parseHex(slice: []const u8) ?u16 {
     return std.math.cast(u16, text_utils.parseHexChar(slice) orelse return null);
+}
+
+fn isJsonSpace(b: u8) bool {
+    return b == ' ' or b == '\t' or b == '\r' or b == '\n';
+}
+
+/// Index of the closing `"` matching `raw[open_quote]`, or `raw.len` if none.
+fn scanJsonStringEnd(raw: []const u8, open_quote: usize) usize {
+    var j = open_quote + 1;
+    while (j < raw.len and raw[j] != '"') : (j += if (raw[j] == '\\' and j + 1 < raw.len) 2 else 1) {}
+    return j;
 }
 
 /// Returns whether a validated JSON string inner literal contains an unescaped
@@ -321,10 +332,101 @@ fn hasJsonAsciiUnicodeEscape(inner: []const u8) bool {
     return false;
 }
 
+/// Atomic source-to-decoded tokenization of a string's escapes (full JSON
+/// escapes when `json`, printable ASCII `\u00XX` otherwise). All slices live in
+/// the allocator passed to `init`.
+const EscapeTokens = struct {
+    decoded: []u8,
+    raw_start: []u32,
+    raw_end: []u32,
+    dec_len: []u8,
+    count: usize,
+
+    noinline fn init(work: Allocator, text: []const u8, json: bool) Allocator.Error!EscapeTokens {
+        const decoded = try work.alloc(u8, text.len);
+        const raw_start = try work.alloc(u32, text.len);
+        const raw_end = try work.alloc(u32, text.len);
+        const dec_len = try work.alloc(u8, text.len);
+        var count: usize = 0;
+        var n: usize = 0;
+        var i: usize = 0;
+        while (i < text.len) {
+            const start = i;
+            var out_buf: [4]u8 = undefined;
+            var out_len: usize = 0;
+            if (json and text[i] == '\\' and i + 1 < text.len) {
+                const esc = text[i + 1];
+                switch (esc) {
+                    '"', '\\', '/' => {
+                        out_buf[0] = esc;
+                        out_len = 1;
+                        i += 2;
+                    },
+                    'b', 'f', 'n', 'r', 't' => {
+                        out_buf[0] = switch (esc) {
+                            'b' => 0x08,
+                            'f' => 0x0c,
+                            'n' => '\n',
+                            'r' => '\r',
+                            't' => '\t',
+                            else => unreachable,
+                        };
+                        out_len = 1;
+                        i += 2;
+                    },
+                    'u' => if (i + 6 <= text.len) if (parseHex(text[i + 2 .. i + 6])) |hi| {
+                        var cp: u21 = hi;
+                        var step: usize = 6;
+                        if (std.unicode.utf16IsHighSurrogate(hi) and i + 12 <= text.len and std.mem.startsWith(u8, text[i + 6 ..], "\\u")) {
+                            if (parseHex(text[i + 8 .. i + 12])) |lo| {
+                                if (std.unicode.utf16DecodeSurrogatePair(&.{ hi, lo }) catch null) |pair| {
+                                    cp = pair;
+                                    step = 12;
+                                }
+                            }
+                        }
+                        if (std.unicode.utf8Encode(cp, &out_buf) catch null) |len| {
+                            out_len = len;
+                            i += step;
+                        }
+                    },
+                    else => {},
+                }
+            } else if (!json and i + 6 <= text.len and std.mem.startsWith(u8, text[i..], "\\u00")) {
+                if (parseHex(text[i + 4 .. i + 6])) |val| {
+                    if (val >= 0x20 and val <= 0x7e) {
+                        out_buf[0] = @intCast(val);
+                        out_len = 1;
+                        i += 6;
+                    }
+                }
+            }
+            if (out_len == 0) {
+                out_buf[0] = text[i];
+                out_len = 1;
+                i += 1;
+            }
+            @memcpy(decoded[n..][0..out_len], out_buf[0..out_len]);
+            raw_start[count] = @intCast(start);
+            raw_end[count] = @intCast(i);
+            dec_len[count] = @intCast(out_len);
+            count += 1;
+            n += out_len;
+        }
+        return .{
+            .decoded = decoded[0..n],
+            .raw_start = raw_start,
+            .raw_end = raw_end,
+            .dec_len = dec_len,
+            .count = count,
+        };
+    }
+};
+
 /// Masks every `form` in `forms` matching `text` either literally or after
 /// decoding escapes (full JSON escapes when `json`, printable ASCII `\u00XX`
-/// otherwise), writing `*` across the matching raw span while leaving all other
-/// escape sequences untouched.
+/// otherwise), emitting one `*` per decoded byte for decoded matches (or per
+/// raw byte for raw-only matches) while leaving other escapes untouched.
 noinline fn maskHeldAcrossEscapes(work: Allocator, text: []const u8, forms: []const []const u8, json: bool) Allocator.Error![]const u8 {
     if (text.len == 0 or forms.len == 0) return text;
     if (std.mem.findScalar(u8, text, '\\') == null) {
@@ -332,78 +434,8 @@ noinline fn maskHeldAcrossEscapes(work: Allocator, text: []const u8, forms: []co
         try maskHeldForms(work, copy, forms);
         return copy;
     }
-    const decoded = try work.alloc(u8, text.len);
-    const tok_raw_start = try work.alloc(u32, text.len);
-    const tok_raw_end = try work.alloc(u32, text.len);
-    const tok_dec_len = try work.alloc(u8, text.len);
-    var tok_count: usize = 0;
-    var n: usize = 0;
-    var i: usize = 0;
-    while (i < text.len) {
-        const raw_start = i;
-        var out_buf: [4]u8 = undefined;
-        var out_len: usize = 0;
-        if (json and text[i] == '\\' and i + 1 < text.len) {
-            const esc = text[i + 1];
-            switch (esc) {
-                '"', '\\', '/' => {
-                    out_buf[0] = esc;
-                    out_len = 1;
-                    i += 2;
-                },
-                'b', 'f', 'n', 'r', 't' => {
-                    out_buf[0] = switch (esc) {
-                        'b' => 0x08,
-                        'f' => 0x0c,
-                        'n' => '\n',
-                        'r' => '\r',
-                        't' => '\t',
-                        else => unreachable,
-                    };
-                    out_len = 1;
-                    i += 2;
-                },
-                'u' => if (i + 6 <= text.len) if (parseHex(text[i + 2 .. i + 6])) |hi| {
-                    var cp: u21 = hi;
-                    var step: usize = 6;
-                    if (std.unicode.utf16IsHighSurrogate(hi) and i + 12 <= text.len and std.mem.startsWith(u8, text[i + 6 ..], "\\u")) {
-                        if (parseHex(text[i + 8 .. i + 12])) |lo| {
-                            if (std.unicode.utf16DecodeSurrogatePair(&.{ hi, lo }) catch null) |pair| {
-                                cp = pair;
-                                step = 12;
-                            }
-                        }
-                    }
-                    if (std.unicode.utf8Encode(cp, &out_buf) catch null) |len| {
-                        out_len = len;
-                        i += step;
-                    }
-                },
-                else => {},
-            }
-        } else if (!json and i + 6 <= text.len and std.mem.startsWith(u8, text[i..], "\\u00")) {
-            if (parseHex(text[i + 4 .. i + 6])) |val| {
-                if (val >= 0x20 and val <= 0x7e) {
-                    out_buf[0] = @intCast(val);
-                    out_len = 1;
-                    i += 6;
-                }
-            }
-        }
-        if (out_len == 0) {
-            out_buf[0] = text[i];
-            out_len = 1;
-            i += 1;
-        }
-        @memcpy(decoded[n..][0..out_len], out_buf[0..out_len]);
-        tok_raw_start[tok_count] = @intCast(raw_start);
-        tok_raw_end[tok_count] = @intCast(i);
-        tok_dec_len[tok_count] = @intCast(out_len);
-        tok_count += 1;
-        n += out_len;
-    }
-    const view = decoded[0..n];
-    const dec_mask = try work.alloc(bool, n);
+    const tokens = try EscapeTokens.init(work, text, json);
+    const dec_mask = try work.alloc(bool, tokens.decoded.len);
     @memset(dec_mask, false);
     const raw_mask = try work.alloc(bool, text.len);
     @memset(raw_mask, false);
@@ -416,7 +448,7 @@ noinline fn maskHeldAcrossEscapes(work: Allocator, text: []const u8, forms: []co
             any_masked = true;
         }
         pos = 0;
-        while (std.mem.findPos(u8, view, pos, form)) |at| : (pos = at + 1) {
+        while (std.mem.findPos(u8, tokens.decoded, pos, form)) |at| : (pos = at + 1) {
             @memset(dec_mask[at..][0..form.len], true);
             any_masked = true;
         }
@@ -427,10 +459,10 @@ noinline fn maskHeldAcrossEscapes(work: Allocator, text: []const u8, forms: []co
     const out = try work.alloc(u8, text.len);
     var out_n: usize = 0;
     var dec_i: usize = 0;
-    for (0..tok_count) |t| {
-        const s: usize = tok_raw_start[t];
-        const e: usize = tok_raw_end[t];
-        const c: usize = tok_dec_len[t];
+    for (0..tokens.count) |t| {
+        const s: usize = tokens.raw_start[t];
+        const e: usize = tokens.raw_end[t];
+        const c: usize = tokens.dec_len[t];
         if (anyTrue(dec_mask[dec_i..][0..c])) {
             @memset(out[out_n..][0..c], '*');
             out_n += c;
@@ -446,62 +478,114 @@ noinline fn maskHeldAcrossEscapes(work: Allocator, text: []const u8, forms: []co
     return out[0..out_n];
 }
 
-noinline fn decodeAsciiUnicode(work: Allocator, text: []const u8, mode: UnicodeMode, json: bool) Allocator.Error!?[]u8 {
-    if ((mode == .all and json) or std.mem.find(u8, text, "\\u00") == null) return null;
-    const out = try work.alloc(u8, text.len);
+noinline fn buildUnicodeView(text: []const u8, tokens: EscapeTokens, mode: UnicodeMode, out: []u8, tok_of_byte: []u32) usize {
     var n: usize = 0;
-    var i: usize = 0;
-    while (i < text.len) {
-        if (json and text[i] == '\\' and i + 1 < text.len and text[i + 1] != 'u') {
-            out[n..][0..2].* = text[i..][0..2].*;
-            n += 2;
-            i += 2;
-            continue;
-        }
-        if (i + 6 <= text.len and std.mem.startsWith(u8, text[i..], "\\u00")) {
-            if (parseHex(text[i + 4 .. i + 6])) |val| {
-                const b: u8 = @intCast(val);
-                const delim = b == '"' or b == '\'' or b == '`' or b == '\\';
-                const ok = b >= 0x20 and b <= 0x7e and switch (mode) {
-                    .no_space => b != ' ' and !delim,
-                    .non_quote => !delim,
-                    .all => true,
-                };
-                if (ok) {
-                    out[n] = b;
-                    n += 1;
-                    i += 6;
-                    continue;
-                }
-            }
-        }
-        out[n] = text[i];
-        n += 1;
-        i += 1;
+    var dec_i: usize = 0;
+    for (0..tokens.count) |t| {
+        const s: usize = tokens.raw_start[t];
+        const e: usize = tokens.raw_end[t];
+        const c: usize = tokens.dec_len[t];
+        const raw_slice = text[s..e];
+        const dec_slice = tokens.decoded[dec_i..][0..c];
+        dec_i += c;
+        const use_dec = switch (mode) {
+            .raw => false,
+            .decoded => true,
+            .no_space, .non_quote => blk: {
+                if (raw_slice.len != 6 or c != 1) break :blk false;
+                const b = dec_slice[0];
+                if (b < 0x20 or b > 0x7e) break :blk false;
+                if (b == '"' or b == '\'' or b == '`' or b == '\\') break :blk false;
+                break :blk mode == .non_quote or b != ' ';
+            },
+        };
+        const piece = if (use_dec) dec_slice else raw_slice;
+        @memcpy(out[n..][0..piece.len], piece);
+        @memset(tok_of_byte[n..][0..piece.len], @as(u32, @intCast(t)));
+        n += piece.len;
     }
-    return if (n < text.len) out[0..n] else null;
+    return n;
 }
 
-/// Masks held secrets across decoded escapes first, then masks across
-/// progressively decoded printable ASCII `\u00XX` escapes so escaped prefixes
-/// and token punctuation match before escaped quotes or spaces split a secret.
+/// Masks held secrets across decoded escapes first, then runs URL key-host and
+/// cut-short secret span detection independently across progressively decoded
+/// views of the immutable held-clean text, unioning covered token indices
+/// before emitting `text_utils.redaction_marker` once per contiguous masked run.
 noinline fn maskStagedUnicode(work: Allocator, text: []const u8, forms: []const []const u8, json: bool) Allocator.Error![]const u8 {
-    var current = try maskHeldAcrossEscapes(work, text, forms, json);
-    for ([_]?UnicodeMode{ .no_space, null, .non_quote, .all }) |maybe_mode| {
-        const candidate = if (maybe_mode) |mode|
-            (try decodeAsciiUnicode(work, current, mode, json)) orelse continue
-        else
-            current;
-        const input = if (maybe_mode != null) try maskHeldAcrossEscapes(work, candidate, forms, json) else candidate;
-        const masked = try text_utils.maskSecretsCutShort(work, try url_reader.hideUrlsWithKeyHosts(work, input));
-        if (maybe_mode == null or !std.mem.eql(u8, masked, candidate)) current = masked;
+    const held_clean = try maskHeldAcrossEscapes(work, text, forms, json);
+    if (std.mem.find(u8, held_clean, "\\u00") == null) {
+        return text_utils.maskSecretsCutShort(work, try url_reader.hideUrlsWithKeyHosts(work, held_clean));
     }
-    return current;
+    const tokens = try EscapeTokens.init(work, held_clean, json);
+    const pat_mask = try work.alloc(bool, tokens.count);
+    @memset(pat_mask, false);
+    const view_buf = try work.alloc(u8, held_clean.len);
+    const tok_of_byte = try work.alloc(u32, held_clean.len);
+    const byte_mask = try work.alloc(bool, held_clean.len);
+    var prev_len: usize = std.math.maxInt(usize);
+    for ([_]UnicodeMode{ .raw, .no_space, .non_quote, .decoded }) |mode| {
+        const view_len = buildUnicodeView(held_clean, tokens, mode, view_buf, tok_of_byte);
+        if (view_len == prev_len) continue;
+        prev_len = view_len;
+        const view = view_buf[0..view_len];
+        const mask = byte_mask[0..view_len];
+        @memset(mask, false);
+        var url_at: usize = 0;
+        while (url_reader.nextKeyHostUrlSpan(view, url_at)) |span| {
+            @memset(mask[span[0]..span[1]], true);
+            url_at = span[1];
+        }
+        try text_utils.markSecretsCutShort(work, view, mask);
+        for (mask, tok_of_byte[0..view_len]) |hit, tok| {
+            if (hit) pat_mask[tok] = true;
+        }
+    }
+    if (!anyTrue(pat_mask)) return held_clean;
+    var out: std.ArrayList(u8) = .empty;
+    var t: usize = 0;
+    while (t < tokens.count) {
+        if (pat_mask[t]) {
+            try out.appendSlice(work, text_utils.redaction_marker);
+            while (t < tokens.count and pat_mask[t]) : (t += 1) {}
+        } else {
+            const s: usize = tokens.raw_start[t];
+            while (t < tokens.count and !pat_mask[t]) : (t += 1) {}
+            const e: usize = tokens.raw_end[t - 1];
+            try out.appendSlice(work, held_clean[s..e]);
+        }
+    }
+    return out.items;
+}
+
+/// If `raw[after_key..]` is optional JSON whitespace, `:`, optional JSON
+/// whitespace, and a JSON string or number (matching `isSecretField`), returns
+/// the scalar value's byte range `[value_start, value_end)` in `raw`.
+fn findSecretMemberScalar(raw: []const u8, after_key: usize) ?struct { value_start: usize, value_end: usize } {
+    var j = after_key;
+    while (j < raw.len and isJsonSpace(raw[j])) : (j += 1) {}
+    if (j >= raw.len or raw[j] != ':') return null;
+    j += 1;
+    while (j < raw.len and isJsonSpace(raw[j])) : (j += 1) {}
+    if (j >= raw.len) return null;
+    const value_start = j;
+    if (raw[j] == '"') {
+        const close = scanJsonStringEnd(raw, j);
+        if (close >= raw.len) return null;
+        return .{ .value_start = value_start, .value_end = close + 1 };
+    }
+    if (raw[j] == '-' or std.ascii.isDigit(raw[j])) {
+        while (j < raw.len and !isJsonSpace(raw[j]) and raw[j] != ',' and raw[j] != '}' and raw[j] != ']') : (j += 1) {}
+        return .{ .value_start = value_start, .value_end = j };
+    }
+    return null;
 }
 
 /// Rewrites validated JSON text when any string holding an unescaped `\u00XX`
 /// changes under staged masking, masking held secrets across decoded escapes
-/// before general patterns run.
+/// before general patterns run. When a rewritten string is an object key whose
+/// original decoded name satisfies `isSecretKey` (and not `isCountKey`), its
+/// immediate string or number value is replaced with `"[redacted]"` before
+/// reparsing drops the original key name.
 noinline fn preMaskJsonStrings(wiped: Allocator, scratch: *std.heap.ArenaAllocator, raw: []const u8, forms: []const []const u8) Allocator.Error!?[]u8 {
     if (std.mem.find(u8, raw, "\\u00") == null) return null;
     var out: std.ArrayList(u8) = .empty;
@@ -515,19 +599,30 @@ noinline fn preMaskJsonStrings(wiped: Allocator, scratch: *std.heap.ArenaAllocat
             continue;
         }
         const start = i + 1;
-        i = start;
-        while (i < raw.len and raw[i] != '"') : (i += if (raw[i] == '\\' and i + 1 < raw.len) 2 else 1) {}
-        const inner = raw[start..i];
-        if (i < raw.len) i += 1;
+        const close = scanJsonStringEnd(raw, i);
+        const inner = raw[start..close];
+        i = if (close < raw.len) close + 1 else raw.len;
         defer _ = scratch.reset(.retain_capacity);
+        const work = scratch.allocator();
         const masked = if (hasJsonAsciiUnicodeEscape(inner))
-            try maskStagedUnicode(scratch.allocator(), inner, forms, true)
+            try maskStagedUnicode(work, inner, forms, true)
         else
             inner;
-        if (!std.mem.eql(u8, masked, inner)) changed = true;
+        const key_changed = !std.mem.eql(u8, masked, inner);
+        if (key_changed) changed = true;
         try out.append(wiped, '"');
         try out.appendSlice(wiped, masked);
         try out.append(wiped, '"');
+        if (key_changed) {
+            if (findSecretMemberScalar(raw, i)) |span| {
+                const decoded_key = (try EscapeTokens.init(work, inner, true)).decoded;
+                if (text_utils.isSecretKey(decoded_key) and !text_utils.isCountKey(decoded_key)) {
+                    try out.appendSlice(wiped, raw[i..span.value_start]);
+                    try out.appendSlice(wiped, "\"" ++ text_utils.redaction_marker ++ "\"");
+                    i = span.value_end;
+                }
+            }
+        }
     }
     return if (changed) try out.toOwnedSlice(wiped) else null;
 }
@@ -922,12 +1017,83 @@ test "redact_error_detail masks escaped quotes, escaped prefixes, plain-text esc
             .secrets = &.{},
             .hidden = &.{"sigDotCanary66"},
         },
+        .{
+            .raw = "{\"error\":{\"message\":\"Bearer\\u0020sk-1234567890abcdef.suffixCanary99\"}}",
+            .secrets = &.{},
+            .hidden = &.{ "sk-1234567890abcdef", "suffixCanary99" },
+        },
+        .{
+            .raw = "{\"error\":{\"message\":\"Bearer\\u0020vcp_1234567890123456\\u002esuffixCanary98\"}}",
+            .secrets = &.{},
+            .hidden = &.{ "vcp_1234567890123456", "suffixCanary98" },
+        },
+        .{
+            .raw = "{\"error\":{\"message\":\"password:\\u0020sk-1234567890abcdef/secretTail99\"}}",
+            .secrets = &.{},
+            .hidden = &.{ "sk-1234567890abcdef", "secretTail99" },
+        },
+        .{
+            .raw = "{\"error\":{\"message\":\"API_KEY=\\u0027alpha betaCanary99\\u0027\"}}",
+            .secrets = &.{},
+            .hidden = &.{ "alpha", "betaCanary99" },
+        },
+        .{
+            .raw = "{\"error\":{\"message\":\"psql --password \\u0027alpha betaCanary97\\u0027\"}}",
+            .secrets = &.{},
+            .hidden = &.{ "alpha", "betaCanary97" },
+        },
+        .{
+            .raw = "{\"error\":{\"message\":\"mysql -p\\u0027alpha betaCanary96\\u0027\"}}",
+            .secrets = &.{},
+            .hidden = &.{ "alpha", "betaCanary96" },
+        },
+        .{
+            .raw = "{\"error\":{\"message\":\"password: \\u0027alpha\\nbetaCanary95\\u0027\"}}",
+            .secrets = &.{},
+            .hidden = &.{ "alpha", "betaCanary95" },
+        },
+        .{
+            .raw = "{\"\\u0076ck_password12345678\":\"opaqueSecret99\"}",
+            .secrets = &.{},
+            .hidden = &.{ "password12345678", "opaqueSecret99" },
+        },
+        .{
+            .raw = "{\"\\u0042earer password_12345678\":\"opaqueSecret98\"}",
+            .secrets = &.{},
+            .hidden = &.{ "password_12345678", "opaqueSecret98" },
+        },
+        .{
+            .raw = "{\"\\u0070assword\":\"opaqueSecret97\"}",
+            .secrets = &.{"password"},
+            .hidden = &.{ "password", "opaqueSecret97" },
+        },
+        .{
+            .raw = "{\"\\u0076ck_password12345678\" : 987654}",
+            .secrets = &.{},
+            .hidden = &.{ "password12345678", "987654" },
+        },
     };
     for (cases) |case| {
         const detail = try redact_error_detail(alloc, case.raw, case.secrets);
         defer alloc.free(detail);
         for (case.hidden) |needle| try std.testing.expect(std.mem.find(u8, detail, needle) == null);
+        if (case.raw[0] == '{') {
+            var parsed = try std.json.parseFromSlice(std.json.Value, alloc, detail, .{});
+            parsed.deinit();
+        }
     }
+    const bearer_exact = try redact_error_detail(alloc, "{\"error\":{\"message\":\"Bearer\\u0020sk-1234567890abcdef.suffixCanary99\"}}", &.{});
+    defer alloc.free(bearer_exact);
+    try std.testing.expectEqualStrings("{\"error\":{\"message\":\"[redacted]\"}}", bearer_exact);
+    const pw_exact = try redact_error_detail(alloc, "{\"error\":{\"message\":\"password:\\u0020sk-1234567890abcdef/secretTail99\"}}", &.{});
+    defer alloc.free(pw_exact);
+    try std.testing.expectEqualStrings("{\"error\":{\"message\":\"password: [redacted]\"}}", pw_exact);
+    const held_key_exact = try redact_error_detail(alloc, "{\"\\u0070assword\":\"opaqueSecret97\"}", &.{"password"});
+    defer alloc.free(held_key_exact);
+    try std.testing.expectEqualStrings("{\"********\":\"[redacted]\"}", held_key_exact);
+    const count_key_exact = try redact_error_detail(alloc, "{\"\\u0076ck_1234_max_tokens\":4096}", &.{});
+    defer alloc.free(count_key_exact);
+    try std.testing.expectEqualStrings("{\"[redacted]\":4096}", count_key_exact);
     var slots: [2][]const u8 = undefined;
     const pair = secretPair(&slots, "opaque_old_01", "opaque_new_02");
     const body = try redactOwnedErrorBodyKeys(alloc, try alloc.dupe(u8, "both opaque_old_01 and opaque_new_02"), pair);
@@ -3823,6 +3989,15 @@ fn fuzzErrorTextSecretRedaction(_: void, smith: *std.testing.Smith) anyerror!voi
         "VcrFuzzCanary77123456",
         "sigDotFuzz55",
         "dotFuzz44",
+        "dotBearerFuzz33",
+        "dotVcpFuzz22",
+        "quoteAssignFuzz11",
+        "opaqueKeyFuzz66",
+        "opaqueKeyFuzz65",
+        "slashTailFuzz88",
+        "cliFuzz55",
+        "myFuzz44",
+        "mlPwFuzz77",
     };
     var buf: [error_text_secret_redaction_buffer_bytes]u8 = undefined;
     const recipe = buf[0..@intCast(smith.slice(&buf))];
@@ -3830,6 +4005,7 @@ fn fuzzErrorTextSecretRedaction(_: void, smith: *std.testing.Smith) anyerror!voi
     defer out.deinit();
     const w = &out.writer;
     const envelope: u8 = if (recipe.len > 0) recipe[0] % 4 else 0;
+    const extra_fields = recipe.len > 0 and (recipe[0] & 0x04) != 0;
     const is_json = envelope != 2;
     const fragments = [_][]const u8{
         prior_key,
@@ -3850,7 +4026,17 @@ fn fuzzErrorTextSecretRedaction(_: void, smith: *std.testing.Smith) anyerror!voi
         "Bearer " ++ opaque_slash,
         "Bearer eyJhbGciOiJSUzI1NiJ9\\u002eeyJzdWIiOiJ1c2VyIn0\\u002esigDotFuzz55",
         "Bearer tok_prefix\\u002edotFuzz44",
+        "Bearer\\u0020sk-1234567890abcdef.dotBearerFuzz33",
+        "Bearer\\u0020vcp_1234567890123456\\u002edotVcpFuzz22",
+        "API_KEY=\\u0027alpha quoteAssignFuzz11\\u0027",
     };
+    const extra_json =
+        ",\"\\u0076ck_password12345678\":\"opaqueKeyFuzz66\"" ++
+        ",\"\\u0042earer password_12345678\":\"opaqueKeyFuzz65\"" ++
+        ",\"u\":\"password:\\u0020sk-1234567890abcdef/slashTailFuzz88\"" ++
+        ",\"p\":\"psql --password \\u0027alpha cliFuzz55\\u0027\"" ++
+        ",\"m\":\"mysql -p\\u0027alpha myFuzz44\\u0027\"" ++
+        ",\"n\":\"password: \\u0027alpha\\nmlPwFuzz77\\u0027\"";
     switch (envelope) {
         0 => try w.writeAll("{\"error\":{\"message\":\""),
         1 => try w.writeAll("{\"detail\":\""),
@@ -3863,8 +4049,8 @@ fn fuzzErrorTextSecretRedaction(_: void, smith: *std.testing.Smith) anyerror!voi
         try w.writeAll(fragments[b % fragments.len]);
     }
     switch (envelope) {
-        0 => try w.writeAll("\"}}"),
-        1 => try w.writeAll("\",\"k\":\"v\"}"),
+        0 => try w.writeAll(if (extra_fields) "\"}" ++ extra_json ++ "}" else "\"}}"),
+        1 => try w.writeAll(if (extra_fields) "\"" ++ extra_json ++ "}" else "\",\"k\":\"v\"}"),
         else => {},
     }
     const redacted = try redact_error_detail(std.testing.allocator, out.written(), &secrets);

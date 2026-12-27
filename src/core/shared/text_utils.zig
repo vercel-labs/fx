@@ -3283,6 +3283,43 @@ pub fn maskSecretsCutShort(arena: std.mem.Allocator, text: []const u8) std.mem.A
     return maskSecretsCutShortWith(arena, text, null);
 }
 
+/// Sets `mask[i]` to true for every byte of `text` that `maskSecretsCutShort`
+/// replaces with `redaction_marker`, leaving existing true entries set.
+/// `mask.len` must equal `text.len`; scratch storage is allocated in `arena`.
+pub noinline fn markSecretsCutShort(arena: std.mem.Allocator, text: []const u8, mask: []bool) std.mem.Allocator.Error!void {
+    std.debug.assert(mask.len == text.len);
+    var spans: SecretSpans = .{ .text = text };
+    if (findCutMarkerPos(text, 0) == null) {
+        while (spans.next()) |span| {
+            @memset(mask[span.prefix_end..][0..span.value_len], true);
+        }
+        return;
+    }
+    var gaps: std.ArrayList(MaskedGap) = .empty;
+    var out: std.ArrayList(u8) = .empty;
+    var written: usize = 0;
+    while (spans.next()) |span| {
+        @memset(mask[span.prefix_end..][0..span.value_len], true);
+        if (written < span.prefix_end) {
+            try gaps.append(arena, .{ .masked = out.items.len, .text = written });
+            try out.appendSlice(arena, text[written..span.prefix_end]);
+        }
+        try out.appendSlice(arena, redaction_marker);
+        written = span.prefix_end + span.value_len;
+    }
+    if (written < text.len) {
+        try gaps.append(arena, .{ .masked = out.items.len, .text = written });
+        try out.appendSlice(arena, text[written..]);
+    }
+    var cut: CutShortSpans = .{ .text = out.items, .orig = text, .orig_map = .{ .gaps = .{ .items = gaps.items } } };
+    var map: OrigMap = .{ .gaps = .{ .items = gaps.items } };
+    while (cut.next()) |span| {
+        const start = map.origIndex(span.start) orelse continue;
+        const end = map.origIndex(span.end) orelse text.len;
+        if (start < end) @memset(mask[start..@min(end, text.len)], true);
+    }
+}
+
 /// `maskSecretsCutShort`, and each whole secret value it masks is put in
 /// `values`, for `maskSecretPieces` to find the pieces a wrap leaves of them.
 fn maskSecretsCutShortCollect(arena: std.mem.Allocator, text: []const u8, values: *SecretValues) std.mem.Allocator.Error![]const u8 {

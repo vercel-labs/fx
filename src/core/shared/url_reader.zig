@@ -315,6 +315,19 @@ pub fn maskSecretsKeepingShownUrls(arena: std.mem.Allocator, text: []const u8) s
     return out.items;
 }
 
+/// Byte range `[start, end)` of the next `http://` or `https://` URL in `text`
+/// at or after `from` whose host holds a key (`urlHostHoldsKey`), or null.
+pub fn nextKeyHostUrlSpan(text: []const u8, from: usize) ?[2]usize {
+    var index = from;
+    while (index < text.len) {
+        const start = nextUrlStart(text, index) orelse return null;
+        const end = urlSpanEnd(text, start);
+        index = end;
+        if (urlHostHoldsKey(text[start..end])) return .{ start, end };
+    }
+    return null;
+}
+
 /// `text` with each http or https URL that holds a host with a key
 /// (`urlHostHoldsKey`) shown as `shownHidingKeyHosts` shows it, and the rest
 /// as it is. The text rules miss a key that a `.` starts, so a mask of free
@@ -325,11 +338,10 @@ pub fn hideUrlsWithKeyHosts(arena: std.mem.Allocator, text: []const u8) std.mem.
     var out: std.ArrayList(u8) = .empty;
     var copied: usize = 0;
     var index: usize = 0;
-    while (index < text.len) {
-        const start = nextUrlStart(text, index) orelse break;
-        const end = urlSpanEnd(text, start);
+    while (nextKeyHostUrlSpan(text, index)) |span| {
+        const start = span[0];
+        const end = span[1];
         index = end;
-        if (!urlHostHoldsKey(text[start..end])) continue;
         try out.appendSlice(arena, text[copied..start]);
         try out.appendSlice(arena, try shownHidingKeyHosts(arena, text[start..end]));
         copied = end;
