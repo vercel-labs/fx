@@ -16316,6 +16316,75 @@ test "processQueuedPrompt restores the step-0 prompt on a 404 cancel when the tu
     try expectPromptRestored(&hooks, job);
 }
 
+test "untrusted_context delivers with context disabled and stays out of user turn and review authority" {
+    const alloc = std.testing.allocator;
+    const note = "<untrusted-git-snapshot>\nBranch: feature\nUNTRUSTED_SNAP_MARKER\n</untrusted-git-snapshot>";
+    const calls = [_]ToolCall{toolCall(
+        "call_write",
+        "write_file",
+        "{\"path\":\"out.txt\",\"content\":\"x\"}",
+    )};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "Done" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.context_enabled = false;
+    hooks.tool_registry = .{ .tools = &.{builtin_tools.write_file} };
+    hooks.permission_decisions = &.{.permission_required};
+
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.prompt = @constCast("Draft a PR for this branch.");
+    job.untrusted_context = note;
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try std.testing.expect(std.mem.find(u8, gateway.request_bodies.items[0], "UNTRUSTED_SNAP_MARKER") != null);
+    try std.testing.expect(std.mem.find(u8, gateway.request_bodies.items[1], "UNTRUSTED_SNAP_MARKER") != null);
+    try std.testing.expectEqualStrings("Draft a PR for this branch.", hooks.history_turns.items[0].assistant.user.text);
+    const notes = hooks.history_turns.items[0].assistant.execution.context_notes;
+    try std.testing.expectEqual(@as(usize, 1), notes.len);
+    try std.testing.expectEqualStrings(note, notes[0].text);
+    try std.testing.expectEqual(@as(usize, 1), hooks.permission_user_intent_contexts.items.len);
+    try std.testing.expect(std.mem.find(u8, hooks.permission_user_intent_contexts.items[0], "Draft a PR for this branch.") != null);
+    try std.testing.expect(std.mem.find(u8, hooks.permission_user_intent_contexts.items[0], "UNTRUSTED_SNAP_MARKER") == null);
+}
+
+test "untrusted_context is skipped on steering, resumed, checkpointed, or empty turns" {
+    const alloc = std.testing.allocator;
+    const note = "<untrusted-git-snapshot>\nSKIP_SNAP_MARKER\n</untrusted-git-snapshot>";
+    const Case = enum { continuation, active_turn, checkpoint, resumed_request, empty };
+    for (std.enums.values(Case)) |case| {
+        const completions = [_]FakeCompletion{.{ .content = "Done" }};
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.prompt = @constCast("Draft a PR.");
+        job.untrusted_context = if (case == .empty) "" else note;
+        switch (case) {
+            .continuation => job.delivery = .continuation,
+            .active_turn => job.delivery = .{ .active_turn = 1 },
+            .checkpoint => job.resumed.checkpoint = resumedCheckpoint(job, "", .none),
+            .resumed_request => job.resumed.request = .{},
+            .empty => {},
+        }
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+        try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+        try std.testing.expect(std.mem.find(u8, gateway.request_bodies.items[0], "SKIP_SNAP_MARKER") == null);
+        try std.testing.expectEqual(@as(usize, 0), hooks.history_turns.items[0].assistant.execution.context_notes.len);
+    }
+}
+
 test "processQueuedPrompt hands the prompt back when a pick's login changes identity, also after fx's own note" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{

@@ -502,6 +502,9 @@ pub const QueuedPrompt = struct {
     /// worker queue carries none, and a turn that continues an earlier one
     /// clears it.
     attached_files: context_contract.AttachedFiles = .{},
+    /// Framed untrusted context attached to a fresh synchronous turn.
+    /// Host-borrowed for the turn; `freeQueuedPrompt` does not free it.
+    untrusted_context: ?[]const u8 = null,
     agent_settings: AgentTurnSettings = .{},
     snapshot_file_ownerships: []types.SnapshotFileOwnership = &.{},
     /// What this turn resumes of a stopped one. Only the turn that resumes it
@@ -3166,8 +3169,9 @@ pub const WorkerRuntime = struct {
             return error.ReceiverRestarting;
         }
         var queued = queued_value;
-        // A queued prompt owns its fields; attached files are the host's.
+        // A queued prompt owns its fields; attached files and untrusted context are the host's.
         std.debug.assert(queued.attached_files.isEmpty());
+        std.debug.assert(queued.untrusted_context == null);
         // Feedback the last turn left goes back to the host before a run's
         // prompt is queued, so that prompt heads the queue with its own
         // history.
