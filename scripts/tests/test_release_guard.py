@@ -1431,7 +1431,7 @@ class FastReleaseGuardTests(unittest.TestCase):
             "aa_noise.interactive",
             "A14-missing-aa-interactive",
         )
-        # Per-group AA sample minimums (50 startup, 10 heavy, 20 ff, 10 ask)
+        # Per-group AA sample minimums (50 startup, 10 heavy, 30 ff, 30 ask)
         assert_rejected(
             lambda m: m["evidence"]["aa_noise"]["startup"]["startup-help"].__setitem__("samples", 1),
             "minimum 50",
@@ -1444,8 +1444,8 @@ class FastReleaseGuardTests(unittest.TestCase):
         )
         assert_rejected(
             lambda m: m["evidence"]["aa_noise"]["interactive"]["ff-bare"].__setitem__("samples", 1),
-            "minimum 20",
-            "aa-ff-below-20",
+            f"minimum {rg.FAST_FIRST_FRAME_RUNS}",
+            f"aa-ff-below-{rg.FAST_FIRST_FRAME_RUNS}",
         )
         assert_rejected(
             lambda m: m["evidence"]["aa_noise"]["interactive"]["ask-streaming-tools"].__setitem__("samples", 1),
