@@ -27386,6 +27386,163 @@ describe("acp: model-independent", () => {
     TIMEOUT * 2,
   );
 
+  for (const method of ["session/load", "session/resume"] as const) {
+    test(
+      `ACP same-session ${method} with no working subagent keeps an in-flight command fx mcp call completing cleanly`,
+      async () => {
+        const root = mcpCallRoot(`reload-${method.split("/")[1]}`, {});
+        const hold = { started: join(root.root, "call-started"), release: join(root.root, "call-release") };
+        const server = reloadMcpServer(root, "fixture", hold);
+        const command = `${JSON.stringify(FX_BIN)} mcp call ${MCP_TOOL_NAME} '{"text":"held"}' > out.json 2> err.txt; echo $? > call.code`;
+        const gateway = mcpCallGateway(root, command);
+        let acp: AcpClient | null = null;
+        let pid = 0;
+        try {
+          acp = await AcpClient.create({
+            cwd: root.workspace,
+            env: {
+              ...fakeGatewayEnv(root, gateway),
+              FX_HOME: join(root.home, ".fx"),
+              FX_DISABLE_KEYCHAIN: "1",
+              FX_SOUND: "0",
+              FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+              FX_TEST_GEMINI_BASE_URL: gateway.baseUrl,
+              FX_TRACE_LOG: root.trace,
+              FX_TRACE_SCOPES: "acp,mcp,mcp-call",
+            },
+          });
+          await acp.request("initialize", { protocolVersion: 1 }, 1);
+          const created = await acp.request("session/new", { cwd: root.workspace, mcpServers: [server] }, 2) as any;
+          expect(created.error).toBeUndefined();
+          const sessionId = created.result.sessionId as string;
+          await acp.readLine();
+          await acp.request("session/set_mode", { modeId: "full-access" }, 3);
+
+          sendPrompt(acp, 7701, "START_COMMAND");
+          const first = await readUntilResponses(acp, [7701], TIMEOUT);
+          expect(first.responses.get(7701).result.stopReason).toBe("end_turn");
+
+          await waitForPath(hold.started, TIMEOUT, 20);
+          pid = Number(fileValue(join(root.root, "fixture.pid")));
+
+          const reloaded = await acp.request(method, { sessionId, cwd: root.workspace, mcpServers: [server] }, 7702) as any;
+          expect(reloaded.error).toBeUndefined();
+
+          writeFileSync(hold.release, "");
+          const code = await waitForValue(root.code, TIMEOUT);
+          const err = fileValue(join(root.workspace, "err.txt"));
+          expect(code, `fx mcp call failed after ${method}: err=${JSON.stringify(err)} stderr=${JSON.stringify(acp.stderr)} trace=${root.trace}`).toBe("0");
+          expect(fileValue(join(root.workspace, "out.json"))).toContain("MODERN_MCP_TOOL_RESULT");
+          expect(acp.closed).toBe(false);
+          const after = await acp.request("session/set_mode", { modeId: "full-access" }, 7703) as any;
+          expect(after.error).toBeUndefined();
+          expect(acp.stderr).toBe("");
+        } finally {
+          writeFileSync(hold.release, "");
+          await acp?.close();
+          gateway.stop();
+          if (pid && processAlive(pid)) process.kill(pid, "SIGKILL");
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT * 2,
+    );
+  }
+
+  test(
+    "ACP randomized same-session reloads during surviving command fx mcp calls keep every call succeeding",
+    async () => {
+      const root = mcpCallRoot("reload-seq", {});
+      const hold = { started: join(root.root, "call-started"), release: join(root.root, "call-release") };
+      const server = reloadMcpServer(root, "fixture", hold);
+      const steps = 6;
+      const fx = JSON.stringify(FX_BIN);
+      const command = [
+        `i=0`,
+        `while [ "$i" -lt ${steps} ]; do`,
+        `  while [ ! -f "step-$i.go" ]; do [ -f stop ] && exit 0; sleep 0.02; done`,
+        `  ${fx} mcp call ${MCP_TOOL_NAME} "{\\"text\\":\\"s$i\\"}" > "out-$i.json" 2> "err-$i.txt"`,
+        `  echo $? > "code-$i"`,
+        `  i=$((i + 1))`,
+        `done`,
+      ].join("\n");
+      const gateway = mcpCallGateway(root, command);
+      let acp: AcpClient | null = null;
+      let pid = 0;
+      const startedCount = () => {
+        const raw = fileValue(hold.started);
+        return raw === "" ? 0 : raw.split("\n").length;
+      };
+      let seed = 0x2026a7c1 >>> 0;
+      const nextRand = () => {
+        seed = (seed + 0x6d2b79f5) >>> 0;
+        let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+      try {
+        acp = await AcpClient.create({
+          cwd: root.workspace,
+          env: {
+            ...fakeGatewayEnv(root, gateway),
+            FX_HOME: join(root.home, ".fx"),
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_SOUND: "0",
+            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GEMINI_BASE_URL: gateway.baseUrl,
+            FX_TRACE_LOG: root.trace,
+            FX_TRACE_SCOPES: "acp,mcp,mcp-call",
+          },
+        });
+        await acp.request("initialize", { protocolVersion: 1 }, 1);
+        const created = await acp.request("session/new", { cwd: root.workspace, mcpServers: [server] }, 2) as any;
+        expect(created.error).toBeUndefined();
+        const sessionId = created.result.sessionId as string;
+        await acp.readLine();
+        await acp.request("session/set_mode", { modeId: "full-access" }, 3);
+
+        sendPrompt(acp, 7801, "START_COMMAND");
+        expect((await readUntilResponses(acp, [7801], TIMEOUT)).responses.get(7801).result.stopReason).toBe("end_turn");
+
+        let nextId = 7810;
+        for (let i = 0; i < steps; i++) {
+          if (existsSync(hold.release)) rmSync(hold.release);
+          const before = startedCount();
+          writeFileSync(join(root.workspace, `step-${i}.go`), "");
+          await waitForCondition(`held call ${i} to reach server`, () => startedCount() > before, TIMEOUT);
+          if (pid === 0) pid = Number(fileValue(join(root.root, "fixture.pid")));
+
+          const reloadCount = nextRand() < 0.35 ? 2 : 1;
+          for (let r = 0; r < reloadCount; r++) {
+            const method = nextRand() < 0.5 ? "session/load" : "session/resume";
+            const reloaded = await acp.request(method, { sessionId, cwd: root.workspace, mcpServers: [server] }, nextId++) as any;
+            expect(reloaded.error).toBeUndefined();
+          }
+
+          writeFileSync(hold.release, "");
+          const code = await waitForValue(join(root.workspace, `code-${i}`), TIMEOUT);
+          const err = fileValue(join(root.workspace, `err-${i}.txt`));
+          expect(code, `step ${i} failed: err=${JSON.stringify(err)} stderr=${JSON.stringify(acp.stderr)} trace=${root.trace}`).toBe("0");
+          expect(fileValue(join(root.workspace, `out-${i}.json`))).toContain("MODERN_MCP_TOOL_RESULT");
+
+          // Reload resets the session mode to its default, so restore full-access for the next step.
+          const modeResp = await acp.request("session/set_mode", { modeId: "full-access" }, nextId++) as any;
+          expect(modeResp.error).toBeUndefined();
+        }
+        expect(acp.closed).toBe(false);
+        expect(acp.stderr).toBe("");
+      } finally {
+        writeFileSync(join(root.workspace, "stop"), "");
+        writeFileSync(hold.release, "");
+        await acp?.close();
+        gateway.stop();
+        if (pid && processAlive(pid)) process.kill(pid, "SIGKILL");
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 3,
+  );
+
   // After a server is dropped or changed, the view a working subagent was given
   // holds no longer: its call on that server ends cancelled, and its later MCP
   // calls are refused, on every server, with the cause: the servers changed.

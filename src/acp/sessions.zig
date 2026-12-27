@@ -153,6 +153,7 @@ pub fn handleNewLibfxSession(
         error.OutOfMemory => return error.OutOfMemory,
         else => return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Invalid hooks" }),
     };
+    server.cancelAndReapActivePrompt(state);
     server.stopSubagentsForSwitch(state);
     try server.releaseActiveSession(state);
     requested_owned = false;
@@ -1305,10 +1306,17 @@ fn reloadActiveSession(
             });
         };
     }
+    var stop_previous = false;
     {
         state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
         defer state.subagent_authority_mutex.unlock(io_mod.getIo());
         if (!in_place) {
+            if (comptime !host_target.is_wasm) if (state.cfg.allowsAcpMcp()) if (previous_host) |h| {
+                // Before anyone can lease `session_host`.
+                h.retire();
+                h.retired = true;
+                stop_previous = h.leases == 0;
+            };
             active.mcp_host = session_host;
             session_host_owned.* = false;
         }
@@ -1317,7 +1325,7 @@ fn reloadActiveSession(
         active.permission_mode = start.permission_mode;
         active.observer_hooks = observer_hooks;
     }
-    if (state.cfg.allowsAcpMcp() and !in_place) if (previous_host) |h| h.stop();
+    if (comptime !host_target.is_wasm) if (stop_previous) previous_host.?.stop();
     // A session whose host did not build when it opened gets one now, as
     // every reload gave it before.
     const owed_later = paged and state.subagent_host == null;
