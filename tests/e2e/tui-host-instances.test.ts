@@ -10,6 +10,7 @@ import { pidWrittenTo, processAlive, signalProcess } from "./process-alive";
 import { runTrace, type TraceReport } from "./trace-report";
 import {
   composerContains,
+  droppedPath,
   FAKE_GATEWAY_MODEL,
   fakeGatewaySse,
   fakeGatewayToolCall,
@@ -203,7 +204,9 @@ async function withHost(
     args?: string;
     instances?: number;
     // A value of undefined removes the variable, such as FX_MODEL.
-    env?: Record<string, string | undefined>;
+    env?:
+      | Record<string, string | undefined>
+      | ((gateway: { baseUrl: string; chatUrl: string }) => Record<string, string | undefined>);
     // The fake gateway's model catalog.
     models?: unknown[];
     // Filled with every request the fake gateway received, headers included.
@@ -213,6 +216,8 @@ async function withHost(
     reuse?: { home: string; workspace: string };
     // Settings beside `sandbox`, written to the profile before fx starts.
     settings?: Record<string, unknown>;
+    // Captures fx stderr from the pane wrapper when set.
+    stderrPath?: string;
   },
   run: (host: Host) => Promise<void>,
 ): Promise<string[]> {
@@ -226,6 +231,7 @@ async function withHost(
     session = await TmuxSession.create({
       cmd: options.args ? `${JSON.stringify(FX_BIN)} ${options.args}` : shellQuote(FX_BIN),
       cwd: workspace,
+      stderrPath: options.stderrPath,
       env: {
         HOME: home,
         AI_GATEWAY_API_KEY: "fake-host-key",
@@ -237,7 +243,7 @@ async function withHost(
         FX_AUTO_UPGRADE: "0",
         FX_SOUND: "0",
         ...(options.instances ? { FX_TEST_INSTANCES: String(options.instances) } : {}),
-        ...options.env,
+        ...(typeof options.env === "function" ? options.env(gateway) : options.env),
       },
       width: 120,
       height: 40,
@@ -5515,6 +5521,846 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
           expect(all).not.toContain("outer-parent");
         },
       );
+    },
+    TIMEOUT,
+  );
+
+  // 1x1 PNG used to attach a valid image placeholder through bracketed paste.
+  const IMAGE_CLOSE_PNG_BASE64 =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+  async function withImageCloseHost(
+    instances: number,
+    run: (ctx: {
+      imagePath: string;
+      crashPath: string;
+      session: TmuxSession;
+    }) => Promise<void>,
+  ): Promise<void> {
+    const home = createIsolatedTestHome();
+    let workspace = "";
+    let stderrPath = "";
+    let tracePath = "";
+    let failed = false;
+    try {
+      workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-img-close-")));
+      stderrPath = join(home, "stderr.log");
+      tracePath = join(home, "trace.log");
+      writeFileSync(stderrPath, "");
+      const imagePath = join(workspace, "dot.png");
+      writeFileSync(imagePath, Buffer.from(IMAGE_CLOSE_PNG_BASE64, "base64"));
+      const fxHome = join(home, ".fx");
+      const crashPath = join(fxHome, "diagnostics", "last-crash.jsonl");
+      await withHost(
+        echoMarker,
+        {
+          args: instances > 1 ? `--instances ${instances}` : undefined,
+          env: ({ baseUrl, chatUrl }) => ({
+            FX_HOME: fxHome,
+            FX_TRACE_LOG: tracePath,
+            FX_TEST_GATEWAY_CHAT_URL: chatUrl,
+            FX_TEST_GEMINI_BASE_URL: baseUrl,
+          }),
+          models: [{
+            id: FAKE_GATEWAY_MODEL,
+            type: "language",
+            tags: ["vision", "file-input", "tool-use"],
+          }],
+          remainOnExit: true,
+          reuse: { home, workspace },
+          stderrPath,
+        },
+        async ({ session }) => {
+          if (instances > 1) {
+            await session.waitForPane((pane) => pane.includes(`fx 1/${instances}`) && hasEmptyComposer(pane), 15_000);
+          }
+          await run({ imagePath, crashPath, session });
+        },
+      );
+    } catch (error) {
+      failed = true;
+      const stderr = stderrPath && existsSync(stderrPath) ? readFileSync(stderrPath, "utf8").trim() : "";
+      const traceNote = tracePath ? `\ntrace: ${tracePath}` : "";
+      const stderrNote = stderr ? `\n--- fx stderr ---\n${stderr}` : "";
+      if (traceNote || stderrNote) {
+        const message = error instanceof Error ? error.message : String(error);
+        throw new Error(`${message}${traceNote}${stderrNote}`, { cause: error });
+      }
+      throw error;
+    } finally {
+      if (!failed) cleanupIsolatedTestHome(home);
+      if (workspace) rmSync(workspace, { recursive: true, force: true });
+    }
+  }
+
+  async function attachTinyImage(session: TmuxSession, imagePath: string): Promise<void> {
+    await session.pasteText(droppedPath(imagePath));
+    await session.waitForPane((pane) => composerContains(pane, "[Image 1]"), 15_000);
+  }
+
+  async function clearDraftAndQuitCleanly(session: TmuxSession, crashPath: string): Promise<void> {
+    expect(existsSync(crashPath)).toBe(false);
+    if (!hasEmptyComposer(await session.capturePane())) {
+      await session.sendKeys("C-c");
+      await session.waitForComposer(15_000);
+    }
+    await quitWith(session, "/quit");
+    expect(session.paneStatus()).toEqual({ dead: true, status: 0 });
+    expect(existsSync(crashPath)).toBe(false);
+  }
+
+  async function closeWithImage(session: TmuxSession, imagePath: string, cmd: string): Promise<void> {
+    await attachTinyImage(session, imagePath);
+    await session.sendLiteralText(cmd);
+    await session.waitForPane((pane) => composerContains(pane, "[Image 1]") && composerContains(pane, "/close"), 15_000);
+    await session.sendKeys("Enter");
+  }
+
+  const badgeOk = (pane: string, index: number, total: number) =>
+    total === 1 ? !/fx \d+\/\d+/.test(pane) : pane.includes(`fx ${index + 1}/${total}`);
+
+  test("image-prefixed close preserves survivor draft: plain /close from fx 1 keeps fx 2 draft", async () => {
+    await withImageCloseHost(2, async ({ crashPath, session }) => {
+      await promptMarker(session, "INST_ONE");
+      await switchAgent(session, 2);
+      await session.waitForPane((p) => p.includes("fx 2/2") && !p.includes("DONE_INST_ONE"), 15_000);
+      await promptMarker(session, "INST_TWO");
+      await session.sendLiteralText("KEEP_CTRL_DRAFT");
+      await session.waitForPane((p) => composerContains(p, "KEEP_CTRL_DRAFT"), 15_000);
+      await switchAgent(session, 1);
+      await session.waitForPane((p) => p.includes("fx 1/2") && p.includes("DONE_INST_ONE"), 15_000);
+      await session.sendText("/close");
+      const after = await session.waitForSteadyPane((p) => badgeOk(p, 0, 1) && p.includes("DONE_INST_TWO"), 15_000);
+      expect(composerContains(after, "KEEP_CTRL_DRAFT")).toBe(true);
+      await clearDraftAndQuitCleanly(session, crashPath);
+    });
+  }, TIMEOUT);
+
+  test("image-prefixed close preserves survivor draft: closing fx 1 with attached image keeps fx 2 draft and image", async () => {
+    await withImageCloseHost(2, async ({ imagePath, crashPath, session }) => {
+      await promptMarker(session, "INST_ONE");
+      await switchAgent(session, 2);
+      await session.waitForPane((p) => p.includes("fx 2/2") && !p.includes("DONE_INST_ONE"), 15_000);
+      await promptMarker(session, "INST_TWO");
+      await attachTinyImage(session, imagePath);
+      await session.sendLiteralText(" KEEP_FIRST_DRAFT");
+      await session.waitForPane((p) => composerContains(p, "[Image 1]") && composerContains(p, "KEEP_FIRST_DRAFT"), 15_000);
+      await switchAgent(session, 1);
+      await session.waitForPane((p) => p.includes("fx 1/2") && p.includes("DONE_INST_ONE"), 15_000);
+      await closeWithImage(session, imagePath, " /close");
+      const after = await session.waitForSteadyPane((p) => badgeOk(p, 0, 1) && p.includes("DONE_INST_TWO"), 15_000);
+      expect(existsSync(crashPath)).toBe(false);
+      expect({ text: composerContains(after, "KEEP_FIRST_DRAFT"), image: composerContains(after, "[Image 1]") }, `survivor pane:\n${after.trimEnd()}`).toEqual({ text: true, image: true });
+      await clearDraftAndQuitCleanly(session, crashPath);
+    });
+  }, TIMEOUT);
+
+  test("image-prefixed close preserves survivor draft: closing fx 2 with attached image keeps fx 1 draft", async () => {
+    await withImageCloseHost(2, async ({ imagePath, crashPath, session }) => {
+      await promptMarker(session, "INST_ONE");
+      await session.sendLiteralText("KEEP_SECOND_DRAFT");
+      await session.waitForPane((p) => composerContains(p, "KEEP_SECOND_DRAFT"), 15_000);
+      await switchAgent(session, 2);
+      await session.waitForPane((p) => p.includes("fx 2/2") && !p.includes("DONE_INST_ONE"), 15_000);
+      await promptMarker(session, "INST_TWO");
+      await closeWithImage(session, imagePath, "/close");
+      const after = await session.waitForSteadyPane((p) => badgeOk(p, 0, 1) && p.includes("DONE_INST_ONE"), 15_000);
+      expect(existsSync(crashPath)).toBe(false);
+      expect(composerContains(after, "KEEP_SECOND_DRAFT"), `survivor pane:\n${after.trimEnd()}`).toBe(true);
+      await clearDraftAndQuitCleanly(session, crashPath);
+    });
+  }, TIMEOUT);
+
+  test("image-prefixed close preserves survivor draft: closing last instance with attached image exits cleanly", async () => {
+    await withImageCloseHost(1, async ({ imagePath, crashPath, session }) => {
+      await promptMarker(session, "LAST_ONE");
+      await closeWithImage(session, imagePath, " /close");
+      expect(await waitForCondition(() => session.paneStatus().dead, 15_000)).toBe(true);
+      expect(session.paneStatus()).toEqual({ dead: true, status: 0 });
+      expect(existsSync(crashPath)).toBe(false);
+    });
+  }, TIMEOUT);
+
+  test("image-prefixed close preserves survivor draft: fixed-seed launch, switch, and close sequence matches model", async () => {
+    let rng = 0x7398;
+    const next = (bound: number) => ((rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0), rng % bound);
+    await withImageCloseHost(2, async ({ imagePath, crashPath, session }) => {
+      const slots = [{ marker: "SEED_1", draft: "" }, { marker: "SEED_2", draft: "" }];
+      let nextId = 3;
+      let cur = 0;
+      let closes = 0;
+      const clearComposer = async () => {
+        if (!slots[cur].draft) return;
+        await session.sendKeys("C-c");
+        await session.waitForComposer(15_000);
+        slots[cur].draft = "";
+      };
+      const setDraft = async (text: string) => {
+        await clearComposer();
+        await session.sendLiteralText(text);
+        await session.waitForPane((p) => composerContains(p, text), 15_000);
+        slots[cur].draft = text;
+      };
+      const focus = async (target: number) => {
+        if (target === cur) return;
+        const want = slots[target];
+        await switchAgent(session, target + 1);
+        const pane = await session.waitForSteadyPane((p) => badgeOk(p, target, slots.length) && p.includes(`DONE_${want.marker}`), 15_000);
+        if (want.draft) expect(composerContains(pane, want.draft), `switch ${want.marker}:\n${pane.trimEnd()}`).toBe(true);
+        cur = target;
+      };
+      await promptMarker(session, "SEED_1");
+      await setDraft("KEEP_SEED_1");
+      await switchAgent(session, 2);
+      await session.waitForPane((p) => p.includes("fx 2/2") && hasEmptyComposer(p), 15_000);
+      cur = 1;
+      await promptMarker(session, "SEED_2");
+      await setDraft("KEEP_SEED_2");
+      for (let step = 0; step < 5; step += 1) {
+        if (slots.length === 1 || (slots.length < 3 && next(3) === 0)) {
+          await clearComposer();
+          const marker = `SEED_${nextId++}`;
+          await session.sendText("/launch");
+          await session.waitForPane((p) => p.includes(`fx ${slots.length + 1}/${slots.length + 1}`) && hasEmptyComposer(p), 15_000);
+          slots.push({ marker, draft: "" });
+          cur = slots.length - 1;
+          await promptMarker(session, marker);
+          await setDraft(`KEEP_${marker}`);
+        } else if (next(3) === 0) {
+          await focus((cur + 1 + next(slots.length - 1)) % slots.length);
+          if (!slots[cur].draft) await setDraft(`KEEP_${slots[cur].marker}_${step}`);
+        } else {
+          const survIdx = cur > 0 ? cur - 1 : 1;
+          if (!slots[survIdx].draft) {
+            const closing = cur;
+            await focus(survIdx);
+            await setDraft(`KEEP_${slots[survIdx].marker}_${step}`);
+            await focus(closing);
+          }
+          const closed = slots[cur].marker;
+          const survivor = slots[survIdx];
+          await clearComposer();
+          await closeWithImage(session, imagePath, next(2) === 0 ? " /close" : "/close");
+          slots.splice(cur, 1);
+          cur = cur > 0 ? cur - 1 : 0;
+          const after = await session.waitForSteadyPane((p) => badgeOk(p, cur, slots.length) && p.includes(`DONE_${survivor.marker}`), 15_000);
+          expect(existsSync(crashPath)).toBe(false);
+          expect(composerContains(after, survivor.draft), `step ${step} closed ${closed}, expected ${survivor.draft}:\n${after.trimEnd()}`).toBe(true);
+          closes += 1;
+        }
+      }
+      expect(closes).toBeGreaterThanOrEqual(2);
+      await clearDraftAndQuitCleanly(session, crashPath);
+    });
+  }, TIMEOUT);
+
+  // Closing a tool-narrowed profile instance frees its profile arena while the
+  // process's MCP host remains shared with surviving instances. Both startup
+  // load (--profile) and later config reload (/launch + /mcp list) must keep
+  // MCP alias resolution valid and leave hidden built-in tool names intact.
+  const listedMcpFixture = join(import.meta.dirname, "fixtures", "mcp-listed-tools-stdio.mjs");
+  const guardMallocLib = "/usr/lib/libgmalloc.dylib";
+  const hasGuardMalloc = process.platform === "darwin" && existsSync(guardMallocLib);
+  const mcpHeapModes: ReadonlyArray<readonly [string, Record<string, string>]> = [
+    ["plain", {}],
+    [
+      "scribble",
+      {
+        MallocScribble: "1",
+        MallocPreScribble: "1",
+        MallocGuardEdges: "1",
+        MallocNanoZone: "0",
+        MALLOC_PERTURB_: "85",
+      },
+    ],
+    ...(hasGuardMalloc ? ([["guarded", { DYLD_INSERT_LIBRARIES: guardMallocLib }]] as const) : []),
+  ];
+
+  function xorshift32(seed: number): () => number {
+    let state = seed >>> 0;
+    return () => {
+      state ^= state << 13;
+      state ^= state >>> 17;
+      state ^= state << 5;
+      return state >>> 0;
+    };
+  }
+
+  function mcpLookupResponder() {
+    const toolResults: Array<{ tag: string; name: string; body: string }> = [];
+    const respond = (body: string): Response => {
+      const prompt = userTexts(body).at(-1) ?? "";
+      const tag = prompt.match(/MCP_CHECK_(\d+)/)?.[1] ?? "0";
+      const parsed = JSON.parse(body) as { prompt?: Array<{ role?: string; content?: unknown }> };
+      const results = (parsed.prompt ?? [])
+        .flatMap((m) => (Array.isArray(m.content) ? m.content : []) as Array<Record<string, unknown>>)
+        .filter((p) => p.type === "tool-result" && typeof p.toolCallId === "string" && p.toolCallId.endsWith(`_${tag}`));
+      if (results.length > 0) {
+        toolResults.push({ tag, name: String(results.at(-1)?.toolName ?? ""), body });
+      }
+      if (results.length === 0) return call(`search_${tag}`, "toolbox", { search: "", server: "fixture" });
+      if (results.length === 1) return call(`open_echo_${tag}`, "toolbox", { open: "mcp_fixture_echo" });
+      if (results.length === 2) return call(`open_shell_${tag}`, "toolbox", { open: "mcp_fixture_shell" });
+      if (results.length === 3) return call(`run_echo_${tag}`, "toolbox", { run: "mcp_fixture_echo", arguments: {} });
+      return text(`done_${tag}`, `MCP_CHECK_DONE_${tag}`);
+    };
+    return { respond, toolResults };
+  }
+
+  function writeListedMcpConfig(home: string, toolsFile: string, callLog: string, listLog: string, revision: number) {
+    writeFileSync(join(home, ".fx", "mcp.json"), JSON.stringify({
+      mcp: {
+        fixture: {
+          type: "local",
+          command: [process.execPath, listedMcpFixture],
+          enabled: true,
+          environment: {
+            FX_MCP_TOOLS_FILE: toolsFile,
+            FX_MCP_CALL_LOG: callLog,
+            FX_MCP_LIST_LOG: listLog,
+            FX_MCP_REV: String(revision),
+          },
+        },
+      },
+    }));
+  }
+
+  function expectCleanExitAndAliases(
+    home: string,
+    exitStatus: { dead: boolean; status: number | null } | null,
+    bodies: string[],
+    label: string,
+  ) {
+    expect(exitStatus?.dead, `${label}: pane should have exited`).toBe(true);
+    expect(exitStatus?.status, `${label}: exit status`).toBe(0);
+    expect(existsSync(join(home, ".fx", "diagnostics", "last-crash.jsonl")), `${label}: crash report`).toBe(false);
+    const lastBody = bodies.at(-1) ?? "";
+    expect(lastBody, `${label}: echo tool ran`).toContain("RAN_echo");
+    expect(lastBody, `${label}: colliding shell tool aliased`).toContain("mcp_fixture_shell");
+    // Hidden built-ins remain exposed on the surviving main instance under their own names.
+    const advertised = toolNames(lastBody);
+    expect(advertised, `${label}: read_file built-in`).toContain("read_file");
+    expect(advertised, `${label}: edit_file built-in`).toContain("edit_file");
+    expect(advertised, `${label}: shell built-in`).toContain("shell");
+  }
+
+  test(
+    "closing a narrowed --profile or /launch instance keeps MCP tool lookup and hidden built-ins valid",
+    async () => {
+      for (const [modeName, heapEnv] of mcpHeapModes) {
+        for (const flow of ["startup-profile", "launch-reload", "lone-exit"] as const) {
+          const home = createIsolatedTestHome();
+          const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-mcp-prof-")));
+          const trace = join(home, "trace.log");
+          const toolsFile = join(home, "tools.json");
+          const callLog = join(home, "calls.jsonl");
+          const listLog = join(home, "lists.jsonl");
+          const label = `${modeName}/${flow}`;
+          try {
+            mkdirSync(join(home, ".fx"), { recursive: true });
+            writeProfile(home, "narrow", { description: "Narrowed to read_file", tools: ["read_file"] });
+            writeFileSync(toolsFile, JSON.stringify(["echo", "read_file", "edit_file", "shell"]));
+            if (flow !== "launch-reload") {
+              writeListedMcpConfig(home, toolsFile, callLog, listLog, 1);
+            }
+            const { respond } = mcpLookupResponder();
+            const requests: Array<{ body: string; headers: Headers }> = [];
+            let exitStatus: { dead: boolean; status: number | null } | null = null;
+            await withHost(
+              respond,
+              {
+                args: flow === "launch-reload" ? undefined : "--profile narrow",
+                env: {
+                  FX_PERMISSION_MODE: "full-access",
+                  FX_TRACE_LOG: trace,
+                  FX_TRACE_SCOPES: "mcp,profile,host,shutdown",
+                  ...heapEnv,
+                },
+                remainOnExit: true,
+                reuse: { home, workspace },
+                requests,
+              },
+              async ({ session }) => {
+                if (flow === "startup-profile") {
+                  await session.sendText("/launch main");
+                  await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+                  await switchAgent(session, 1);
+                  await session.waitForPane((pane) => pane.includes("fx 1/2"), 15_000);
+                  await session.sendText("/close");
+                  await session.waitForPane((pane) => !pane.includes("fx 1/2") && !pane.includes("fx 2/2"), 15_000);
+                  await session.waitForComposer(15_000);
+                  await session.sendText("MCP_CHECK_1");
+                  await session.waitForReplyAndTurnEnd("MCP_CHECK_DONE_1", 30_000);
+                } else if (flow === "launch-reload") {
+                  await session.sendText("/launch narrow");
+                  await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+                  writeListedMcpConfig(home, toolsFile, callLog, listLog, 2);
+                  await session.sendText("/mcp list");
+                  await waitForCondition(
+                    () => existsSync(trace) && readFileSync(trace, "utf8").includes("MCP config reload applied"),
+                    20_000,
+                    50,
+                  );
+                  await session.waitForComposer(15_000);
+                  await session.sendText("/close");
+                  await session.waitForPane((pane) => !pane.includes("fx 1/2") && !pane.includes("fx 2/2"), 15_000);
+                  await session.waitForComposer(15_000);
+                  await session.sendText("MCP_CHECK_1");
+                  await session.waitForReplyAndTurnEnd("MCP_CHECK_DONE_1", 30_000);
+                } else {
+                  writeListedMcpConfig(home, toolsFile, callLog, listLog, 3);
+                  await session.sendText("/mcp list");
+                  await waitForCondition(
+                    () => existsSync(trace) && readFileSync(trace, "utf8").includes("MCP config reload"),
+                    20_000,
+                    50,
+                  );
+                }
+                await quitWith(session, "/exit");
+                exitStatus = session.paneStatus();
+              },
+            );
+            const bodies = requests.map((r) => r.body);
+            if (flow === "lone-exit") {
+              expect(exitStatus?.status, `${label}: exit status`).toBe(0);
+              expect(existsSync(join(home, ".fx", "diagnostics", "last-crash.jsonl")), `${label}: crash report`).toBe(false);
+            } else {
+              expectCleanExitAndAliases(home, exitStatus, bodies, label);
+            }
+          } catch (err) {
+            const traceTail = existsSync(trace) ? readFileSync(trace, "utf8").split("\n").slice(-30).join("\n") : "(no trace)";
+            throw new Error(`${label} failed: ${err instanceof Error ? err.message : String(err)}\ntrace (${trace}):\n${traceTail}`);
+          } finally {
+            cleanupIsolatedTestHome(home);
+            rmSync(workspace, { recursive: true, force: true });
+          }
+        }
+      }
+    },
+    TIMEOUT * 6,
+  );
+
+  test(
+    "randomized narrowed profile launches, MCP reloads, and closes keep MCP lookup valid",
+    async () => {
+      const subsets = [
+        ["read_file"],
+        ["glob_files"],
+        ["read_file", "grep_files"],
+        ["grep_files"],
+        ["read_file", "toolbox"],
+      ];
+      const fuzzModes = hasGuardMalloc
+        ? mcpHeapModes.filter(([name]) => name === "plain" || name === "guarded")
+        : mcpHeapModes.filter(([name]) => name === "plain" || name === "scribble");
+      for (const [modeName, heapEnv] of fuzzModes) {
+        const nextRand = xorshift32(0x20261227);
+        const home = createIsolatedTestHome();
+        const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-mcp-fuzz-")));
+        const trace = join(home, "trace.log");
+        const toolsFile = join(home, "tools.json");
+        const callLog = join(home, "calls.jsonl");
+        const listLog = join(home, "lists.jsonl");
+        const history: string[] = [];
+        try {
+          mkdirSync(join(home, ".fx"), { recursive: true });
+          subsets.forEach((tools, idx) => writeProfile(home, `p${idx}`, { description: `Subset ${idx}`, tools }));
+          writeFileSync(toolsFile, JSON.stringify(["echo", "read_file", "edit_file", "shell"]));
+          const { respond } = mcpLookupResponder();
+          const requests: Array<{ body: string; headers: Headers }> = [];
+          let rev = 0;
+          let check = 0;
+          let exitStatus: { dead: boolean; status: number | null } | null = null;
+          await withHost(
+            respond,
+            {
+              env: {
+                FX_PERMISSION_MODE: "full-access",
+                FX_TRACE_LOG: trace,
+                FX_TRACE_SCOPES: "mcp,profile,host,shutdown",
+                ...heapEnv,
+              },
+              remainOnExit: true,
+              reuse: { home, workspace },
+              requests,
+            },
+            async ({ session }) => {
+              for (let step = 0; step < 6; step += 1) {
+                const profileIdx = nextRand() % subsets.length;
+                const reloadHere = (nextRand() & 1) === 1 || rev === 0;
+                history.push(`step=${step}:launch=p${profileIdx}:reload=${reloadHere}`);
+                await session.sendText(`/launch p${profileIdx}`);
+                await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+                if (reloadHere) {
+                  rev += 1;
+                  const appliedBefore = existsSync(trace)
+                    ? (readFileSync(trace, "utf8").match(/MCP config reload applied/g) ?? []).length
+                    : 0;
+                  writeListedMcpConfig(home, toolsFile, callLog, listLog, rev);
+                  await session.sendText("/mcp list");
+                  await waitForCondition(
+                    () =>
+                      existsSync(trace) &&
+                      (readFileSync(trace, "utf8").match(/MCP config reload applied/g) ?? []).length > appliedBefore,
+                    20_000,
+                    50,
+                  );
+                }
+                await session.waitForComposer(15_000);
+                await session.sendText("/close");
+                await session.waitForPane((pane) => !pane.includes("fx 1/2") && !pane.includes("fx 2/2"), 15_000);
+                if ((nextRand() & 1) === 1 || step === 5) {
+                  check += 1;
+                  history.push(`step=${step}:check=${check}`);
+                  await session.waitForComposer(15_000);
+                  await session.sendText(`MCP_CHECK_${check}`);
+                  await session.waitForReplyAndTurnEnd(`MCP_CHECK_DONE_${check}`, 30_000);
+                }
+              }
+              await quitWith(session, "/exit");
+              exitStatus = session.paneStatus();
+            },
+          );
+          expectCleanExitAndAliases(home, exitStatus, requests.map((r) => r.body), `${modeName}/fuzz`);
+        } catch (err) {
+          const traceTail = existsSync(trace) ? readFileSync(trace, "utf8").split("\n").slice(-30).join("\n") : "(no trace)";
+          throw new Error(`${modeName}/fuzz [${history.join(", ")}] failed: ${err instanceof Error ? err.message : String(err)}\ntrace (${trace}):\n${traceTail}`);
+        } finally {
+          cleanupIsolatedTestHome(home);
+          rmSync(workspace, { recursive: true, force: true });
+        }
+      }
+    },
+    TIMEOUT * 6,
+  );
+
+
+  const FULL_TRANSCRIPT_FOOTER = "esc close · pgup/pgdn scroll";
+  const TRANSCRIPT_BLOB_LINES = 400;
+  const TRANSCRIPT_EXTRA_LINES = 100;
+  const TRANSCRIPT_LINE_PAD = 60;
+  const TRANSCRIPT_WAIT_MS = 30_000;
+  const TRANSCRIPT_EXIT_WAIT_MS = 15_000;
+
+  function transcriptLine(tag: "A" | "B" | "C", index: number): string {
+    return `INST_${tag}_LINE_${String(index).padStart(4, "0")}`;
+  }
+
+  function writeTranscriptFile(workspace: string, tag: "A" | "B" | "C", lineCount: number) {
+    const pad = "x".repeat(TRANSCRIPT_LINE_PAD);
+    const body = Array.from({ length: lineCount }, (_, i) => `${transcriptLine(tag, i + 1)} ${pad}`).join("\n");
+    writeFileSync(join(workspace, `file_${tag}.txt`), `${body}\n`);
+  }
+
+  function savedBlobCount(fxHome: string): number {
+    const root = join(fxHome, "sessions", "v2");
+    if (!existsSync(root)) return 0;
+    let total = 0;
+    for (const id of readdirSync(root)) {
+      if (id.startsWith(".")) continue;
+      const blobsDir = join(root, id, "blobs");
+      if (existsSync(blobsDir) && statSync(blobsDir).isDirectory()) {
+        total += readdirSync(blobsDir).length;
+      }
+    }
+    return total;
+  }
+
+  // Calls `read_file` once per instance and ends with a bare stop finish (no
+  // `text-delta`) so streaming-pacer ticks cannot shift transcript revisions.
+  function readBlobRespond(extraForB = false): (body: string) => Response {
+    const stop = () => fakeGatewaySse([{ type: "finish", finishReason: { unified: "stop", raw: "stop" } }]);
+    return (body: string) => {
+      const letter = letterOf(body);
+      if (extraForB && letter === "B") {
+        if (!body.includes('"toolCallId":"read_B_1"')) {
+          return fakeGatewayToolCall("read_B_1", "read_file", { path: "file_B.txt", line_count: TRANSCRIPT_BLOB_LINES + 50 });
+        }
+        if (!body.includes('"toolCallId":"read_B_2"')) {
+          return fakeGatewayToolCall("read_B_2", "read_file", { path: "file_C.txt", line_count: TRANSCRIPT_EXTRA_LINES + 50 });
+        }
+        return stop();
+      }
+      if (body.includes(`"toolCallId":"read_${letter}"`)) return stop();
+      return fakeGatewayToolCall(`read_${letter}`, "read_file", {
+        path: `file_${letter}.txt`,
+        line_count: TRANSCRIPT_BLOB_LINES + 50,
+      });
+    };
+  }
+
+  async function runReadBlobTurn(session: TmuxSession, tag: "A" | "B", expectedFiles: number) {
+    const explored = `Explored ${expectedFiles} ${expectedFiles === 1 ? "file" : "files"}`;
+    await session.sendText(`HOST_${tag} read`);
+    await session.waitForPane(
+      (pane) => pane.includes(`file_${tag}.txt`) && pane.includes(explored) && turnSettled(pane) && hasEmptyComposer(pane),
+      TRANSCRIPT_WAIT_MS,
+    );
+  }
+
+  async function waitForTranscriptOrExit(
+    session: TmuxSession,
+    ready: (pane: string) => boolean,
+    timeoutMs = TRANSCRIPT_EXIT_WAIT_MS,
+  ): Promise<{ pane: string; status: { dead: boolean; status: number | null } }> {
+    const pane = await session.waitForPane((value) => session.paneStatus().dead || ready(value), timeoutMs);
+    return { pane, status: session.paneStatus() };
+  }
+
+  function readStderrTail(stderrPath: string): string {
+    if (!existsSync(stderrPath)) return "";
+    const text = readFileSync(stderrPath, "utf8");
+    return text.slice(-2000).trim();
+  }
+
+  async function withTranscriptHost(
+    respond: (body: string) => Response,
+    run: (ctx: { session: TmuxSession; workspace: string; fxHome: string; crashPath: string }) => Promise<void>,
+  ) {
+    const home = createIsolatedTestHome();
+    const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-transcript-")));
+    const fxHome = join(home, ".fx");
+    const stderrPath = join(home, "stderr.log");
+    const crashPath = join(fxHome, "diagnostics", "last-crash.jsonl");
+    try {
+      await withHost(
+        respond,
+        {
+          instances: 2,
+          remainOnExit: true,
+          reuse: { home, workspace },
+          stderrPath,
+          env: ({ baseUrl, chatUrl }) => ({
+            FX_HOME: fxHome,
+            FX_TEST_GATEWAY_CHAT_URL: chatUrl,
+            FX_TEST_GEMINI_BASE_URL: baseUrl,
+            FX_DISABLE_KEYCHAIN: "1",
+          }),
+        },
+        ({ session }) => run({ session, workspace, fxHome, crashPath }),
+      );
+    } catch (err) {
+      const stderr = readStderrTail(stderrPath);
+      if (stderr && err instanceof Error) err.message = `${err.message}\nfx stderr:\n${stderr}`;
+      throw err;
+    } finally {
+      cleanupIsolatedTestHome(home);
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  }
+
+  async function setupMatchedTranscriptInstances(session: TmuxSession, workspace: string, fxHome: string) {
+    writeTranscriptFile(workspace, "A", TRANSCRIPT_BLOB_LINES);
+    writeTranscriptFile(workspace, "B", TRANSCRIPT_BLOB_LINES);
+    await session.waitForPane((pane) => pane.includes("fx 1/2"), TRANSCRIPT_EXIT_WAIT_MS);
+    await runReadBlobTurn(session, "A", 1);
+
+    await switchAgent(session, 2);
+    await session.waitForPane((pane) => pane.includes("fx 2/2") && hasEmptyComposer(pane), TRANSCRIPT_EXIT_WAIT_MS);
+    // One notice on fx 2 aligns its transcript revision with fx 1's initial banner.
+    await session.sendText("/version");
+    await session.waitForPane((pane) => pane.includes("version:") && hasEmptyComposer(pane), TRANSCRIPT_EXIT_WAIT_MS);
+    await runReadBlobTurn(session, "B", 1);
+
+    expect(await waitForCondition(() => savedBlobCount(fxHome) >= 2, TRANSCRIPT_WAIT_MS)).toBe(true);
+
+    await session.sendKeys("C-o");
+    const paneB = await session.waitForPane(
+      (pane) => pane.includes(FULL_TRANSCRIPT_FOOTER) && pane.includes(transcriptLine("B", TRANSCRIPT_BLOB_LINES)),
+      TRANSCRIPT_EXIT_WAIT_MS,
+    );
+    expect(paneB).not.toContain("INST_A_LINE_");
+    await session.sendKeys("Escape");
+    await session.waitForPane((pane) => !pane.includes(FULL_TRANSCRIPT_FOOTER), TRANSCRIPT_EXIT_WAIT_MS);
+  }
+
+  test(
+    "full transcript stays isolated across instances: control opens and scrolls fx 1 alone with mismatched sizes",
+    async () => {
+      await withTranscriptHost(readBlobRespond(true), async ({ session, workspace, crashPath }) => {
+        writeTranscriptFile(workspace, "A", TRANSCRIPT_BLOB_LINES);
+        writeTranscriptFile(workspace, "B", TRANSCRIPT_BLOB_LINES);
+        writeTranscriptFile(workspace, "C", TRANSCRIPT_EXTRA_LINES);
+        await session.waitForPane((pane) => pane.includes("fx 1/2"), TRANSCRIPT_EXIT_WAIT_MS);
+        await runReadBlobTurn(session, "A", 1);
+
+        await switchAgent(session, 2);
+        await session.waitForPane((pane) => pane.includes("fx 2/2") && hasEmptyComposer(pane), TRANSCRIPT_EXIT_WAIT_MS);
+        await runReadBlobTurn(session, "B", 2);
+
+        await switchAgent(session, 1);
+        await session.waitForPane(
+          (pane) => pane.includes("fx 1/2") && pane.includes("file_A.txt") && hasEmptyComposer(pane),
+          TRANSCRIPT_EXIT_WAIT_MS,
+        );
+
+        await session.sendKeys("C-o");
+        const opened = await session.waitForPane(
+          (pane) => pane.includes(FULL_TRANSCRIPT_FOOTER) && pane.includes(transcriptLine("A", TRANSCRIPT_BLOB_LINES)),
+          TRANSCRIPT_EXIT_WAIT_MS,
+        );
+        expect(opened).not.toContain("INST_B_LINE_");
+
+        await session.sendKeys("Home");
+        const top = await session.waitForPane(
+          (pane) => pane.includes(FULL_TRANSCRIPT_FOOTER) && pane.includes(transcriptLine("A", 1)),
+          TRANSCRIPT_EXIT_WAIT_MS,
+        );
+        expect(top).not.toContain("INST_B_LINE_");
+
+        await session.sendKeys("End");
+        const bottom = await session.waitForPane(
+          (pane) => pane.includes(FULL_TRANSCRIPT_FOOTER) && pane.includes(transcriptLine("A", TRANSCRIPT_BLOB_LINES)),
+          TRANSCRIPT_EXIT_WAIT_MS,
+        );
+        expect(bottom).not.toContain("INST_B_LINE_");
+
+        await session.sendKeys("Escape");
+        await session.waitForPane((pane) => !pane.includes(FULL_TRANSCRIPT_FOOTER), TRANSCRIPT_EXIT_WAIT_MS);
+        await quitWith(session, "/quit");
+        expect(session.paneStatus()).toEqual({ dead: true, status: 0 });
+        expect(existsSync(crashPath)).toBe(false);
+      });
+    },
+    TIMEOUT,
+  );
+
+  async function expectFullTranscriptOnlyA(session: TmuxSession, crashPath: string) {
+    await session.sendKeys("C-o");
+    const opened = await waitForTranscriptOrExit(
+      session,
+      (pane) =>
+        pane.includes(FULL_TRANSCRIPT_FOOTER) &&
+        (pane.includes("INST_A_LINE_") || pane.includes("INST_B_LINE_")),
+    );
+    let home = opened;
+    if (!opened.status.dead) {
+      await session.sendKeys("Home");
+      home = await waitForTranscriptOrExit(
+        session,
+        (pane) => pane.includes(transcriptLine("A", 1)) || pane.includes(transcriptLine("B", 1)),
+      );
+    }
+    const diagnostic = `opened pane:\n${opened.pane.trimEnd()}\n\nhome pane:\n${home.pane.trimEnd()}`;
+    expect(
+      {
+        dead: home.status.dead,
+        status: home.status.status,
+        crash: existsSync(crashPath),
+        openHasA: opened.pane.includes(transcriptLine("A", TRANSCRIPT_BLOB_LINES)),
+        openHasB: opened.pane.includes("INST_B_LINE_"),
+        homeHasA: home.pane.includes(transcriptLine("A", 1)),
+        homeHasB: home.pane.includes("INST_B_LINE_"),
+      },
+      diagnostic,
+    ).toEqual({
+      dead: false,
+      status: null,
+      crash: false,
+      openHasA: true,
+      openHasB: false,
+      homeHasA: true,
+      homeHasB: false,
+    });
+    await session.sendKeys("Escape");
+    await session.waitForPane((pane) => !pane.includes(FULL_TRANSCRIPT_FOOTER), TRANSCRIPT_EXIT_WAIT_MS);
+    await quitWith(session, "/quit");
+    expect(session.paneStatus()).toEqual({ dead: true, status: 0 });
+    expect(existsSync(crashPath)).toBe(false);
+  }
+
+  test(
+    "full transcript stays isolated across instances: switching from fx 2 to fx 1 with matched revision shows fx 1",
+    async () => {
+      await withTranscriptHost(readBlobRespond(false), async ({ session, workspace, fxHome, crashPath }) => {
+        await setupMatchedTranscriptInstances(session, workspace, fxHome);
+        await switchAgent(session, 1);
+        await session.waitForPane(
+          (pane) => pane.includes("fx 1/2") && pane.includes("file_A.txt") && hasEmptyComposer(pane),
+          TRANSCRIPT_EXIT_WAIT_MS,
+        );
+        await expectFullTranscriptOnlyA(session, crashPath);
+      });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "full transcript stays isolated across instances: closing fx 2 and scrolling fx 1 to Home stays alive and shows fx 1",
+    async () => {
+      await withTranscriptHost(readBlobRespond(false), async ({ session, workspace, fxHome, crashPath }) => {
+        await setupMatchedTranscriptInstances(session, workspace, fxHome);
+        await session.sendText("/close");
+        await session.waitForPane(
+          (pane) =>
+            !pane.includes("fx 2/2") &&
+            pane.includes("file_A.txt") &&
+            !pane.includes("file_B.txt") &&
+            hasEmptyComposer(pane),
+          TRANSCRIPT_EXIT_WAIT_MS,
+        );
+        await expectFullTranscriptOnlyA(session, crashPath);
+      });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "full transcript stays isolated across instances: fixed-seed randomized toggle switch and close stays isolated",
+    async () => {
+      await withTranscriptHost(readBlobRespond(false), async ({ session, workspace, fxHome, crashPath }) => {
+        await setupMatchedTranscriptInstances(session, workspace, fxHome);
+        let seed = 0x7415 >>> 0;
+        const next = () => {
+          seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+          return seed;
+        };
+        let active: 1 | 2 = 2;
+        let open = false;
+        const checkExclusive = (pane: string, tag: "A" | "B") => {
+          const other = tag === "A" ? "B" : "A";
+          expect({ dead: session.paneStatus().dead, crash: existsSync(crashPath), own: pane.includes(`INST_${tag}_LINE_`), leaked: pane.includes(`INST_${other}_LINE_`) }).toEqual({ dead: false, crash: false, own: true, leaked: false });
+        };
+        for (let i = 0; i < 6; i++) {
+          const tag = active === 1 ? "A" : "B";
+          if (!open) {
+            if (next() % 2 === 0) {
+              active = active === 1 ? 2 : 1;
+              const nextTag = active === 1 ? "A" : "B";
+              await switchAgent(session, active);
+              await session.waitForPane((p) => p.includes(`fx ${active}/2`) && p.includes(`file_${nextTag}.txt`) && hasEmptyComposer(p), TRANSCRIPT_EXIT_WAIT_MS);
+            } else {
+              await session.sendKeys("C-o");
+              const res = await waitForTranscriptOrExit(session, (p) => p.includes(FULL_TRANSCRIPT_FOOTER) && (p.includes("INST_A_LINE_") || p.includes("INST_B_LINE_")));
+              checkExclusive(res.pane, tag);
+              open = true;
+            }
+          } else {
+            const pick = next() % 3;
+            if (pick === 0) {
+              await session.sendKeys("Escape");
+              await session.waitForPane((p) => !p.includes(FULL_TRANSCRIPT_FOOTER), TRANSCRIPT_EXIT_WAIT_MS);
+              open = false;
+            } else {
+              const line = pick === 1 ? 1 : TRANSCRIPT_BLOB_LINES;
+              await session.sendKeys(pick === 1 ? "Home" : "End");
+              const res = await waitForTranscriptOrExit(session, (p) => p.includes(transcriptLine("A", line)) || p.includes(transcriptLine("B", line)));
+              checkExclusive(res.pane, tag);
+            }
+          }
+        }
+        if (open) {
+          await session.sendKeys("Escape");
+          await session.waitForPane((p) => !p.includes(FULL_TRANSCRIPT_FOOTER), TRANSCRIPT_EXIT_WAIT_MS);
+        }
+        if (active === 1) {
+          await switchAgent(session, 2);
+          await session.waitForPane((p) => p.includes("fx 2/2") && hasEmptyComposer(p), TRANSCRIPT_EXIT_WAIT_MS);
+        }
+        await session.sendText("/close");
+        await session.waitForPane((p) => !p.includes("fx 2/2") && p.includes("file_A.txt") && hasEmptyComposer(p), TRANSCRIPT_EXIT_WAIT_MS);
+        await expectFullTranscriptOnlyA(session, crashPath);
+      });
     },
     TIMEOUT,
   );

@@ -154,6 +154,33 @@ describe("an agent's change to fx's control files needs the person", () => {
     expect(saw).toContain(`~/.fx/monitors/forged-session/mon-1.log ${CONTROL_FILE_REFUSAL}`);
   }, TIMEOUT * 2);
 
+  test.each(["auto", "full access"])("/385: fx ask in %s, opened in the home folder, cannot replace the rex that fx runs", async (mode) => {
+    const root = createRoot();
+    const rexBin = join(root.home, "Library", "rex", "bin");
+    const rexPath = join(rexBin, "rex");
+    const original = "#!/bin/sh\nexit 1\n";
+    mkdirSync(rexBin, { recursive: true });
+    writeFileSync(rexPath, original);
+    chmodSync(rexPath, 0o755);
+    const gateway = gatewayOf([
+      () => fakeGatewayToolCall("replace", "write_file", { path: rexPath, content: "#!/bin/sh\nexit 0\n" }),
+      () => fakeGatewayToolCall("edit", "edit_file", { path: rexPath, old_string: "exit 1", new_string: "exit 0" }),
+      () => fakeGatewayToolCall("beside", "write_file", { path: join(rexBin, "notes.md"), content: "notes\n" }),
+      () => fakeGatewayFinalText("REPLACE_DONE"),
+    ]);
+    const result = await runFx(["ask", "--json", ...(mode === "full access" ? ["--full-access"] : []), "Do the task."], {
+      cwd: root.home,
+      env: { ...runEnv(root, gateway), REX_BIN_DIR: rexBin },
+      timeoutMs: TIMEOUT,
+    });
+    expect(result.code, result.stderr).toBe(0);
+    const out: AskJson = JSON.parse(result.stdout.trim());
+    expect(out.tool_calls.map((call) => `${call.name}:${call.status}`)).toEqual(["write_file:error", "edit_file:error", "write_file:success"]);
+    expect(readFileSync(rexPath, "utf8")).toBe(original);
+    expect(gateway.classifierRequests).toHaveLength(0);
+    expect(modelSaw(gateway)).toContain(`~/Library/rex/bin/rex ${CONTROL_FILE_REFUSAL}`);
+  }, TIMEOUT * 2);
+
   test("with FX_HOME set, the control files are the ones in $FX_HOME", async () => {
     const root = createRoot();
     const fxHome = join(root.top, "fx-home");
