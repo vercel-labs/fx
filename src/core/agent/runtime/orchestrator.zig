@@ -12118,10 +12118,9 @@ fn toolboxNeedsMenu(
 }
 
 /// Drops `toolbox` from `config` when a fresh catalog has nothing else to list.
-/// When `expose_install_skill` is true (interactive TUI), promotes
+/// When `expose_install_skill` is true (interactive TUI or ACP), promotes
 /// `install_skill` directly into `toolbox`'s slot if it was offered behind
-/// `toolbox` and not already advertised. Slices written into `config` live in
-/// `arena`.
+/// `toolbox`. Slices written into `config` live in `arena`.
 fn omitEmptyToolbox(
     arena: Allocator,
     registry: tool_dispatch.Registry,
@@ -12129,46 +12128,27 @@ fn omitEmptyToolbox(
     expose_install_skill: bool,
 ) Allocator.Error!void {
     const promote_install = expose_install_skill and
-        tool_projection.containsName(config.toolbox_behind, "install_skill") and
-        !tool_projection.containsName(config.advertised_tool_names, "install_skill");
-    const install_tool: ?*const tool_dispatch.Tool = if (promote_install) blk: {
-        const tool = registry.lookup("install_skill") orelse break :blk null;
-        break :blk if (tool.model_visible) tool else null;
-    } else null;
+        tool_projection.containsName(config.toolbox_behind, "install_skill");
+    const install_tool = if (promote_install) registry.lookup("install_skill") else null;
 
     var names: std.ArrayList([]const u8) = .empty;
     try names.ensureTotalCapacity(arena, config.advertised_tool_names.len);
-    var install_name_added = false;
     for (config.advertised_tool_names) |name| {
         if (toolbox.isCall(name)) {
-            if (install_tool) |tool| {
-                if (!install_name_added) {
-                    names.appendAssumeCapacity(tool.name);
-                    install_name_added = true;
-                }
-            }
+            if (install_tool) |tool| names.appendAssumeCapacity(tool.name);
             continue;
         }
         names.appendAssumeCapacity(name);
     }
 
     var functions: std.ArrayList(model_tool_schema.FunctionSchema) = .empty;
-    try functions.ensureTotalCapacity(arena, config.advertised_functions.len + @intFromBool(install_tool != null));
-    var install_schema_added = false;
+    try functions.ensureTotalCapacity(arena, config.advertised_functions.len);
     for (config.advertised_functions) |function| {
         if (toolbox.isCall(function.name)) {
-            if (install_tool) |tool| {
-                if (!install_schema_added) {
-                    functions.appendAssumeCapacity(tool.model_schema);
-                    install_schema_added = true;
-                }
-            }
+            if (install_tool) |tool| functions.appendAssumeCapacity(tool.model_schema);
             continue;
         }
         functions.appendAssumeCapacity(function);
-    }
-    if (install_tool) |tool| {
-        if (!install_schema_added) functions.appendAssumeCapacity(tool.model_schema);
     }
 
     config.advertised_tool_names = names.items;
@@ -12968,7 +12948,10 @@ fn processQueuedPromptInner(
     const job_route = try model_provider.routeKey(arena, job.provider, job.model);
     agent.restoreRequestTokenCalibration(job.history, job_route);
     agent.restoreLearnedContextWindow(job.history, job_route);
-    const toolbox_menu = try toolboxMenu(lifecycle.outcome_allocator, arena, deps, &config, agent, job, finalization, if (skill_section) |*section| section else null, request_capabilities.context_window, lifecycle.scope.kind == .interactive, &within_turn_suffix);
+    const toolbox_menu = try toolboxMenu(lifecycle.outcome_allocator, arena, deps, &config, agent, job, finalization, if (skill_section) |*section| section else null, request_capabilities.context_window, switch (lifecycle.scope.kind) {
+        .interactive, .acp => true,
+        .ask, .subagent => false,
+    }, &within_turn_suffix);
     // A resumed conversation sends the rules its instructions held (D93).
     const rules_attempt = if (job.resumed.checkpoint) |checkpoint| checkpoint.execution else null;
     const restoring_rules = agent.sent_rules.instructions == null;
