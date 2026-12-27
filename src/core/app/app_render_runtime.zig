@@ -3165,12 +3165,22 @@ pub fn Runtime(comptime App: type) type {
             return App.loopHandleByte(ctx, byte);
         }
 
+        /// Handles a raw terminal read chunk once per read so OSC 5522 payloads
+        /// do not repeat admission, clock, and abandoned-control-string checks
+        /// on every wire byte.
+        fn loopHandleInputBytes(ctx: *anyopaque, bytes: []const u8, should_exit: *const bool) !usize {
+            const app: *App = @ptrCast(@alignCast(ctx));
+            if (bytes.len > 0) activeRenderRequests(app).noteInputRead();
+            return App.loopHandleBytes(ctx, bytes, should_exit);
+        }
+
         pub fn eventLoopCallbacks(app: *App) event_loop.EventLoopCallbacks {
             return .{
                 .ctx = @ptrCast(app),
                 .collect_facts = App.loopCollectFacts,
                 .next_collected_byte = App.loopNextCollectedByte,
                 .handle_byte = loopHandleInputByte,
+                .handle_bytes = loopHandleInputBytes,
                 .settle_delivery_epoch = App.loopSettleInputDeliveryEpoch,
                 .commit_frame = App.loopCommitFrame,
                 .poll_timeout_ms = if (comptime @hasDecl(App, "loopPollTimeoutMs")) App.loopPollTimeoutMs else null,
