@@ -11,6 +11,7 @@ const permissions = @import("../permissions/permissions.zig");
 const env_settings = @import("../config/env_settings.zig");
 const experiment_build = @import("../config/experiment_build.zig");
 const experiments = @import("../config/experiments.zig");
+const json_depth = @import("../shared/json_depth.zig");
 const model_provider = @import("../config/model_provider.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
@@ -689,13 +690,13 @@ pub fn load(
     errdefer if (profile) |*parsed| parsed.deinit();
     if (paths.user_settings) |path| {
         failed_file.* = profileDisplay();
-        profile = try config_runtime.readSettingsFileJson(alloc, path);
+        profile = try config_runtime.readSettingsFileJsonBounded(alloc, path);
     }
     var project: ?std.json.Parsed(std.json.Value) = null;
     errdefer if (project) |*parsed| parsed.deinit();
     if (scope == .all) {
         failed_file.* = project_display;
-        project = try config_runtime.readSettingsFileJson(alloc, paths.workspace_settings);
+        project = try config_runtime.readSettingsFileJsonBounded(alloc, paths.workspace_settings);
     }
     failed_file.* = null;
 
@@ -1067,7 +1068,8 @@ fn unknownSetting(key: settings_keys.UnknownKey, file: []const u8) output_contra
 pub fn loadFailureReason(err: anyerror) []const u8 {
     return switch (err) {
         error.StreamTooLong => "is larger than 64 KiB",
-        error.SyntaxError, error.UnexpectedEndOfInput, error.InvalidNumber, error.InvalidSettingsFormat => "isn't valid JSON",
+        error.SettingsTooDeep => too_deep_reason,
+        error.SyntaxError, error.UnexpectedEndOfInput, error.InvalidNumber => "isn't valid JSON",
         error.DurablePathUnsafe => "can't be read: " ++ unsafe_settings_path,
         error.AccessDenied, error.PermissionDenied => "can't be read: permission denied",
         error.NotDir => "can't be read: a folder in its path is a file",
@@ -1082,6 +1084,7 @@ pub fn saveFailureReason(err: anyerror) []const u8 {
     return switch (err) {
         error.DurablePathUnsafe => unsafe_settings_path,
         error.SettingsPrimaryTooLarge, error.FileTooBig => "it is larger than 64 KiB; remove settings you no longer use",
+        error.SettingsTooDeep => "it " ++ too_deep_reason,
         error.SettingsLockBusy => "another fx is saving settings; try again",
         error.AccessDenied, error.PermissionDenied => "permission denied",
         error.ReadOnlyFileSystem => "the disk is read-only",
@@ -1096,13 +1099,15 @@ pub fn saveFailureReason(err: anyerror) []const u8 {
     };
 }
 
+const too_deep_reason = std.fmt.comptimePrint("is nested more than {d} levels deep; flatten it by hand first", .{json_depth.max_depth});
 const unsafe_settings_path = "fx keeps settings only in a regular file in a folder it owns, not through a symlink or a hard link";
 
 test "settings failures name the cause in words" {
     try std.testing.expectEqualStrings("can't be read: permission denied", loadFailureReason(error.AccessDenied));
-    try std.testing.expectEqualStrings("isn't valid JSON", loadFailureReason(error.InvalidSettingsFormat));
+    try std.testing.expectEqualStrings(too_deep_reason, loadFailureReason(error.SettingsTooDeep));
     try std.testing.expectEqualStrings("can't be read", loadFailureReason(error.Unexpected));
     try std.testing.expectEqualStrings("another fx is saving settings; try again", saveFailureReason(error.SettingsLockBusy));
+    try std.testing.expectEqualStrings("it " ++ too_deep_reason, saveFailureReason(error.SettingsTooDeep));
     try std.testing.expect(std.mem.find(u8, saveFailureReason(error.DurablePathUnsafe), "symlink") != null);
     try std.testing.expectEqualStrings("Unexpected", saveFailureReason(error.Unexpected));
 }
@@ -1525,6 +1530,43 @@ test "load names the file it can't parse" {
     } else |err| {
         try std.testing.expectEqualStrings(profileDisplay(), failed.?);
         try std.testing.expectEqualStrings("isn't valid JSON", loadFailureReason(err));
+    }
+}
+
+test "load rejects settings nested past max_depth and names the failing file" {
+    const alloc = std.testing.allocator;
+    const io_mod = @import("../shared/io.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const deep = "{\"extra\":" ++ text_utils.repeat("[", 257) ++ text_utils.repeat("]", 257) ++ "}";
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "settings.json", .data = deep });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".fx.json", .data = deep });
+    var paths: config_runtime.Paths = .{
+        .user_settings = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "settings.json"),
+        .workspace_settings = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".fx.json"),
+        .workspace_root = try alloc.dupe(u8, "/w"),
+    };
+    defer paths.deinit(alloc);
+
+    var failed: ?[]const u8 = null;
+    if (load(alloc, paths, "/w", .all, &failed)) |loaded| {
+        var unexpected = loaded;
+        unexpected.deinit(alloc);
+        return error.TestExpectedError;
+    } else |err| {
+        try std.testing.expectEqual(error.SettingsTooDeep, err);
+        try std.testing.expectEqualStrings(profileDisplay(), failed.?);
+    }
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "settings.json", .data = "{}" });
+    failed = null;
+    if (load(alloc, paths, "/w", .all, &failed)) |loaded| {
+        var unexpected = loaded;
+        unexpected.deinit(alloc);
+        return error.TestExpectedError;
+    } else |err| {
+        try std.testing.expectEqual(error.SettingsTooDeep, err);
+        try std.testing.expectEqualStrings(project_display, failed.?);
     }
 }
 

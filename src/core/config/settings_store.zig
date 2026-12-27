@@ -666,10 +666,7 @@ pub const Store = struct {
             const arena = arena_state.allocator();
 
             var root = if (existing) |bytes| blk: {
-                if (json_depth.exceeds(bytes)) {
-                    self.copyCorruptBestEffort(alloc, bytes);
-                    return error.InvalidSettingsFormat;
-                }
+                if (json_depth.exceeds(bytes)) return error.SettingsTooDeep;
                 break :blk (std.json.parseFromSlice(std.json.Value, arena, bytes, .{}) catch {
                     self.copyCorruptBestEffort(alloc, bytes);
                     return error.InvalidSettingsFormat;
@@ -1228,7 +1225,7 @@ fn reservedNameIs(key: []const u8, chord: shortcut_rules.Chord) bool {
 fn actionValue(arena: Allocator, patch: ShortcutPatch) !std.json.Value {
     if (patch.command) |command| return .{ .string = try arena.dupe(u8, command) };
     const action_json = patch.action_json.?;
-    if (json_depth.exceeds(action_json)) return error.InvalidSettingsFormat;
+    if (json_depth.exceeds(action_json)) return error.SettingsTooDeep;
     return std.json.parseFromSliceLeaky(std.json.Value, arena, action_json, .{}) catch error.InvalidSettingsFormat;
 }
 
@@ -2428,7 +2425,7 @@ fn writeJsonValue(
     writer: *std.Io.Writer,
     value: std.json.Value,
     depth: usize,
-) (std.Io.Writer.Error || error{InvalidSettingsFormat})!void {
+) (std.Io.Writer.Error || error{SettingsTooDeep})!void {
     switch (value) {
         .null => try writer.writeAll("null"),
         .bool => |boolean| try writer.writeAll(if (boolean) "true" else "false"),
@@ -2436,7 +2433,7 @@ fn writeJsonValue(
         .float => |float| try writer.print("{d}", .{float}),
         .string => |string| try text_utils.writeJsonCompact(string, writer),
         .array => |array| {
-            if (depth >= json_depth.max_depth) return error.InvalidSettingsFormat;
+            if (depth >= json_depth.max_depth) return error.SettingsTooDeep;
             try writer.writeByte('[');
             for (array.items, 0..) |item, index| {
                 if (index > 0) try writer.writeByte(',');
@@ -2445,7 +2442,7 @@ fn writeJsonValue(
             try writer.writeByte(']');
         },
         .object => |object| {
-            if (depth >= json_depth.max_depth) return error.InvalidSettingsFormat;
+            if (depth >= json_depth.max_depth) return error.SettingsTooDeep;
             try writer.writeByte('{');
             var first = true;
             var it = object.iterator();
@@ -2477,7 +2474,7 @@ fn validateCandidate(
     bytes: []const u8,
     mutation: SettingsMutation,
 ) !void {
-    if (json_depth.exceeds(bytes)) return error.InvalidSettingsFormat;
+    if (json_depth.exceeds(bytes)) return error.SettingsTooDeep;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch {
         return error.InvalidSettingsFormat;
     };
@@ -5610,8 +5607,8 @@ test "settings store allows depth at max_depth and leaves deeper files untouched
         defer primary.deinit(alloc);
         try std.testing.expect(primary == .valid);
 
-        try std.testing.expectError(error.InvalidSettingsFormat, store.applyUserPatch(alloc, .{ .fast_mode = true }));
-        try std.testing.expectError(error.InvalidSettingsFormat, store.applyUserPatch(alloc, .{ .remove = "theme" }));
+        try std.testing.expectError(error.SettingsTooDeep, store.applyUserPatch(alloc, .{ .fast_mode = true }));
+        try std.testing.expectError(error.SettingsTooDeep, store.applyUserPatch(alloc, .{ .remove = "theme" }));
 
         const intact = try store.readPrimaryForTest(alloc);
         defer alloc.free(intact);
@@ -5620,8 +5617,30 @@ test "settings store allows depth at max_depth and leaves deeper files untouched
         if (brackets <= 300) {
             var parsed = try std.json.parseFromSlice(std.json.Value, alloc, deep, .{});
             defer parsed.deinit();
-            try std.testing.expectError(error.InvalidSettingsFormat, serializeJson(alloc, parsed.value));
+            try std.testing.expectError(error.SettingsTooDeep, serializeJson(alloc, parsed.value));
         }
+    }
+
+    {
+        var backups = try tmp.dir.openDir(io_mod.getIo(), "home/.fx/backups", .{ .iterate = true });
+        defer backups.close(io_mod.getIo());
+        var backup_it = backups.iterate();
+        while (try backup_it.next(io_mod.getIo())) |entry| {
+            try std.testing.expect(!std.mem.startsWith(u8, entry.name, "settings.json.corrupt."));
+        }
+    }
+
+    {
+        const at_limit_object = text_utils.repeat("{\"a\":", json_depth.max_depth) ++ "0" ++ text_utils.repeat("}", json_depth.max_depth);
+        var parsed_ok = try std.json.parseFromSlice(std.json.Value, alloc, at_limit_object, .{});
+        defer parsed_ok.deinit();
+        const serialized_ok = try serializeJson(alloc, parsed_ok.value);
+        defer alloc.free(serialized_ok);
+
+        const deep_object = text_utils.repeat("{\"a\":", json_depth.max_depth + 1) ++ "0" ++ text_utils.repeat("}", json_depth.max_depth + 1);
+        var parsed_deep = try std.json.parseFromSlice(std.json.Value, alloc, deep_object, .{});
+        defer parsed_deep.deinit();
+        try std.testing.expectError(error.SettingsTooDeep, serializeJson(alloc, parsed_deep.value));
     }
 
     try writeStoreFixture(tmp.dir, "home/.fx/settings.json", "{}\n");
@@ -5629,12 +5648,12 @@ test "settings store allows depth at max_depth and leaves deeper files untouched
     defer alloc.free(wrapped_limit);
     const wrapped_over = try nestedArrayJson(alloc, "", json_depth.max_depth + 1, "");
     defer alloc.free(wrapped_over);
-    try std.testing.expectError(error.InvalidSettingsFormat, store.applyUserPatch(alloc, .{ .shortcut = .{
+    try std.testing.expectError(error.SettingsTooDeep, store.applyUserPatch(alloc, .{ .shortcut = .{
         .key = "ctrl+2",
         .action_json = wrapped_limit,
         .check = acceptShortcuts,
     } }));
-    try std.testing.expectError(error.InvalidSettingsFormat, store.applyUserPatch(alloc, .{ .shortcut = .{
+    try std.testing.expectError(error.SettingsTooDeep, store.applyUserPatch(alloc, .{ .shortcut = .{
         .key = "ctrl+2",
         .action_json = wrapped_over,
         .check = acceptShortcuts,
@@ -5646,16 +5665,17 @@ test "settings store allows depth at max_depth and leaves deeper files untouched
     var backup_tmp = std.testing.tmpDir(.{});
     defer backup_tmp.cleanup();
     try backup_tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/backups");
+    const backup_name = "home/.fx/backups/settings.json.backup.1-0000000000000001-00000000000000000000000000000000";
     const deep_backup = try nestedArrayJson(alloc, "{\"extra\":", json_depth.max_depth, "}");
     defer alloc.free(deep_backup);
-    try writeStoreFixture(
-        backup_tmp.dir,
-        "home/.fx/backups/settings.json.backup.1-0000000000000001-00000000000000000000000000000000",
-        deep_backup,
-    );
+    try writeStoreFixture(backup_tmp.dir, backup_name, deep_backup);
     const backup_home = try io_mod.dirRealpathAlloc(alloc, backup_tmp.dir, "home");
     defer alloc.free(backup_home);
     var backup_store = try Store.initFromHome(alloc, backup_home, .read_only);
     defer backup_store.deinit(alloc);
     try std.testing.expectEqual(@as(?[]u8, null), try backup_store.newestValidBackupPath(alloc));
+
+    try writeStoreFixture(backup_tmp.dir, backup_name, at_limit);
+    const valid_backup = (try backup_store.newestValidBackupPath(alloc)) orelse return error.TestUnexpectedResult;
+    defer alloc.free(valid_backup);
 }
