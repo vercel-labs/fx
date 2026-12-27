@@ -3886,6 +3886,129 @@ test "an installed resume flow prepared at another width still owes every row" {
     try std.testing.expectEqual(@as(u16, 40), source.cols);
 }
 
+test "compact source cache and installed resume flow respect collapse_tool_calls" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{ .layout = testLayoutWithRows(8) };
+    runtime.layout.cols = 60;
+    defer runtime.deinit(alloc);
+    const id1 = try runtime.appendRawTranscriptEntryClassified(alloc, "● Read a.txt\n", .tool_status);
+    {
+        const read_name = try alloc.dupe(u8, "read_file");
+        errdefer alloc.free(read_name);
+        const read_args = try alloc.dupe(u8, "{\"path\":\"a.txt\"}");
+        errdefer alloc.free(read_args);
+        try runtime.notebook.tool_details.append(alloc, .{
+            .entry_id = id1,
+            .tool_name = read_name,
+            .activity_kind = .read,
+            .arguments_json = read_args,
+            .outcome = .completed,
+        });
+    }
+    const id2 = try runtime.appendRawTranscriptEntryClassified(alloc, "● Ran echo hi\n", .tool_status);
+    {
+        const shell_name = try alloc.dupe(u8, "shell");
+        errdefer alloc.free(shell_name);
+        const shell_args = try alloc.dupe(u8, "{\"action\":\"run\",\"command\":\"echo hi\"}");
+        errdefer alloc.free(shell_args);
+        try runtime.notebook.tool_details.append(alloc, .{
+            .entry_id = id2,
+            .tool_name = shell_name,
+            .activity_kind = .command,
+            .arguments_json = shell_args,
+            .outcome = .completed,
+            .command_process_presentation = .{ .exit_code = 0 },
+        });
+    }
+
+    // Seed cache in expanded mode, then flip collapse_tool_calls without bumping
+    // content_revision (as happens when toggling while another agent slot is hidden).
+    {
+        var expanded = try runtime.cachedTranscriptSource(alloc);
+        defer expanded.deinit(alloc);
+        try std.testing.expect(std.mem.find(u8, expanded.bytes, "├ ") != null);
+    }
+    runtime.collapse_tool_calls = true;
+    {
+        var collapsed = try runtime.cachedTranscriptSource(alloc);
+        defer collapsed.deinit(alloc);
+        try std.testing.expect(std.mem.find(u8, collapsed.bytes, "├ ") == null);
+    }
+
+    // An installed resume flow prepared while expanded is discarded when collapsed.
+    runtime.collapse_tool_calls = false;
+    const installed = try runtime.prepareTranscriptSource(alloc, null);
+    try std.testing.expect(std.mem.find(u8, installed.bytes, "├ ") != null);
+    runtime.collapse_tool_calls = true;
+    runtime.adoptInstalledFlowSource(alloc, installed);
+    {
+        var after_adopt = try runtime.cachedTranscriptSource(alloc);
+        defer after_adopt.deinit(alloc);
+        try std.testing.expect(std.mem.find(u8, after_adopt.bytes, "├ ") == null);
+    }
+}
+
+test "syncCollapsedRunningStage transitions only at 10s, 30s, 60s and updates cached source" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{ .layout = testLayoutWithRows(8), .collapse_tool_calls = true };
+    runtime.layout.cols = 80;
+    defer runtime.deinit(alloc);
+
+    const id: types.ToolLifecycleId = .{ .turn_id = 1, .step_id = 1, .call_id = "c1" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = id,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"action\":\"run\",\"command\":\"gh api\"}",
+    } });
+    _ = try runtime.applyToolLifecycle(alloc, .{ .progress = .{ .id = id, .text = "● Running gh api" } });
+    const rec = runtime.notebook.lifecycle_state.recordPtr(id).?;
+    rec.started_ms = 1_000;
+
+    // Seed cache before 10s.
+    try std.testing.expect(!runtime.syncCollapsedRunningStage(10_999));
+    try std.testing.expectEqual(tool_group_projection.RunningDurationStage.none, runtime.collapsed_running_stage);
+    {
+        var s = try runtime.cachedTranscriptSource(alloc);
+        defer s.deinit(alloc);
+        try std.testing.expect(std.mem.find(u8, s.bytes, "still running") == null);
+    }
+    const rev_before = runtime.notebook.full_transcript_content_revision;
+
+    // Crossing 10s updates once; intermediate ticks are no-ops.
+    try std.testing.expect(runtime.syncCollapsedRunningStage(11_000));
+    try std.testing.expectEqual(tool_group_projection.RunningDurationStage.still_running, runtime.collapsed_running_stage);
+    try std.testing.expect(runtime.notebook.full_transcript_content_revision != rev_before);
+    try std.testing.expect(!runtime.syncCollapsedRunningStage(15_000));
+    {
+        var s = try runtime.cachedTranscriptSource(alloc);
+        defer s.deinit(alloc);
+        try std.testing.expect(std.mem.find(u8, s.bytes, "still running") != null);
+    }
+
+    // 30s and 60s transitions; backwards clock does not underflow.
+    try std.testing.expect(runtime.syncCollapsedRunningStage(31_000));
+    try std.testing.expectEqual(tool_group_projection.RunningDurationStage.still_working, runtime.collapsed_running_stage);
+    try std.testing.expect(runtime.syncCollapsedRunningStage(61_000));
+    try std.testing.expectEqual(tool_group_projection.RunningDurationStage.taking_a_while, runtime.collapsed_running_stage);
+    try std.testing.expect(runtime.syncCollapsedRunningStage(500));
+    try std.testing.expectEqual(tool_group_projection.RunningDurationStage.none, runtime.collapsed_running_stage);
+
+    // Turning off collapse resets to .none; terminal resets to .none.
+    try std.testing.expect(runtime.syncCollapsedRunningStage(61_000));
+    runtime.collapse_tool_calls = false;
+    try std.testing.expect(runtime.syncCollapsedRunningStage(61_000));
+    try std.testing.expectEqual(tool_group_projection.RunningDurationStage.none, runtime.collapsed_running_stage);
+    runtime.collapse_tool_calls = true;
+    try std.testing.expect(runtime.syncCollapsedRunningStage(61_000));
+    _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = id,
+        .outcome = .{ .kind = .completed, .summary = "Ran gh api" },
+    } });
+    try std.testing.expectEqual(tool_group_projection.RunningDurationStage.none, runtime.collapsed_running_stage);
+}
+
 test "full transcript staging keeps its selected viewport visible during resize recovery" {
     const alloc = std.testing.allocator;
     var runtime = TranscriptRuntime{
@@ -6874,6 +6997,7 @@ const CachedCompactTranscriptSource = struct {
     tail: CompactSourceTailKey = .{},
     cols: u16,
     has_committed_frame: bool,
+    collapse_tool_calls: bool = false,
     omitted_entry_id: ?u32 = null,
 };
 
@@ -6903,7 +7027,7 @@ const CompactTranscriptSourceCache = struct {
         cols: u16,
         has_committed_frame: bool,
     ) ?*TranscriptPreparationSource {
-        return self.findEntry(content_revision, .{}, cols, has_committed_frame, null);
+        return self.findEntry(content_revision, .{}, cols, has_committed_frame, false, null);
     }
 
     fn findEntry(
@@ -6912,6 +7036,7 @@ const CompactTranscriptSourceCache = struct {
         tail: CompactSourceTailKey,
         cols: u16,
         has_committed_frame: bool,
+        collapse_tool_calls: bool,
         omitted_entry_id: ?u32,
     ) ?*TranscriptPreparationSource {
         for (&self.entries) |*entry| {
@@ -6920,6 +7045,7 @@ const CompactTranscriptSourceCache = struct {
                     std.meta.eql(cached.tail, tail) and
                     cached.cols == cols and
                     cached.has_committed_frame == has_committed_frame and
+                    cached.collapse_tool_calls == collapse_tool_calls and
                     cached.omitted_entry_id == omitted_entry_id)
                 {
                     return &cached.source;
@@ -6934,13 +7060,14 @@ const CompactTranscriptSourceCache = struct {
         alloc: Allocator,
         replacement: CachedCompactTranscriptSource,
     ) *TranscriptPreparationSource {
-        // Content and tail revisions only grow, so a source from another
-        // revision or tail state is never found again; each holds a full copy
-        // of the history.
+        // Content and tail revisions only grow, and a collapse-mode flip
+        // replaces the active projection, so entries from another state are
+        // evicted immediately rather than holding extra copies of history.
         for (&self.entries) |*entry| {
             if (entry.*) |*cached| if (cached.content_revision != replacement.content_revision or
                 cached.tail.shown != replacement.tail.shown or
-                cached.tail.revision != replacement.tail.revision)
+                cached.tail.revision != replacement.tail.revision or
+                cached.collapse_tool_calls != replacement.collapse_tool_calls)
             {
                 cached.source.deinit(alloc);
                 entry.* = null;
@@ -7114,6 +7241,7 @@ const transcript_slot_fields = [_][:0]const u8{
     "derived_source",
     "preparation_read_only",
     "shadow_reply_follows",
+    "collapsed_running_stage",
     "transcript_window",
     "transcript_archive_available",
     "transcript_archive_damaged",
@@ -7511,6 +7639,10 @@ pub const TranscriptRuntime = struct {
     /// When enabled, compact transcript tool groups render only their summary
     /// header while the full transcript retains every individual tool call.
     collapse_tool_calls: bool = false,
+    /// Elapsed-duration stage shown on the active collapsed tool header,
+    /// updated only when crossing `RunningDurationStage` thresholds or when
+    /// running tools start/finish.
+    collapsed_running_stage: tool_group_projection.RunningDurationStage = .none,
     /// The folder the session's tools resolve a relative path in, which a
     /// live call's relative resolved path (`ToolDetailRecord.resolved_path`)
     /// is in. The app owns it and keeps it while the transcript lives; null
@@ -8237,6 +8369,7 @@ pub const TranscriptRuntime = struct {
         self.replaceable_row = source.replaceable_row;
         self.command_output_render = source.command_output_render;
         self.collapse_tool_calls = source.collapse_tool_calls;
+        self.collapsed_running_stage = source.collapsed_running_stage;
         self.tail_last_line = source.tail_last_line;
         self.file_link_root = source.file_link_root;
         self.saved_calls_root = source.saved_calls_root;
@@ -8444,9 +8577,16 @@ pub const TranscriptRuntime = struct {
                 try self.keepCancelledSummary(alloc, provisional.id, provisional.cancelled_summary);
             },
             .authoritative_started => |started| {
+                if (self.notebook.lifecycle_state.recordPtr(started.id)) |record| {
+                    if (record.phase == .authoritative and record.started_ms == 0) {
+                        record.started_ms = io_mod.milliTimestamp();
+                    }
+                }
                 try self.nameMcpTool(alloc, started.id, started.mcp_tool);
                 try self.keepCancelledSummary(alloc, started.id, started.cancelled_summary);
+                self.refreshCollapsedRunningStage();
             },
+            .terminal, .turn_finished => self.refreshCollapsedRunningStage(),
             else => {},
         }
         debug_trace.eventf(
@@ -8578,6 +8718,25 @@ pub const TranscriptRuntime = struct {
 
     pub fn activeToolActivityCount(self: *const TranscriptRuntime) usize {
         return self.notebook.lifecycle_state.activeCount();
+    }
+
+    pub fn syncCollapsedRunningStage(self: *TranscriptRuntime, now_ms: i64) bool {
+        const next: tool_group_projection.RunningDurationStage = if (self.collapse_tool_calls)
+            if (self.notebook.lifecycle_state.earliestAuthoritativeStartMs()) |started_ms|
+                tool_group_projection.RunningDurationStage.fromElapsedMs(if (now_ms > started_ms) now_ms - started_ms else 0)
+            else
+                .none
+        else
+            .none;
+        if (next == self.collapsed_running_stage) return false;
+        self.collapsed_running_stage = next;
+        self.markTranscriptStructureDirty();
+        self.render_requests.request(.transcript);
+        return true;
+    }
+
+    pub fn refreshCollapsedRunningStage(self: *TranscriptRuntime) void {
+        _ = self.syncCollapsedRunningStage(io_mod.milliTimestamp());
     }
 
     /// Shows each running tool's final cancelled row at once, with the words
@@ -8793,6 +8952,7 @@ pub const TranscriptRuntime = struct {
             self.pending_session_scrollback_handoff = null;
         }
         self.notebook.lifecycle_state.deinit(alloc);
+        self.collapsed_running_stage = .none;
         self.notebook.worker_status.reset();
         self.clearToolDetails(alloc);
         return transcript_store.clearTranscript(self, alloc);
@@ -18041,6 +18201,7 @@ pub const TranscriptRuntime = struct {
             tail,
             self.layout.cols,
             self.has_committed_frame,
+            self.collapse_tool_calls,
             omitted_entry_id,
         )) |source| {
             source.preview.cursor_row = self.cursor_row;
@@ -18062,6 +18223,7 @@ pub const TranscriptRuntime = struct {
             .tail = tail,
             .cols = self.layout.cols,
             .has_committed_frame = self.has_committed_frame,
+            .collapse_tool_calls = self.collapse_tool_calls,
             .omitted_entry_id = omitted_entry_id,
         });
         return cached.clone(alloc);
@@ -18080,6 +18242,7 @@ pub const TranscriptRuntime = struct {
             tail,
             self.layout.cols,
             self.has_committed_frame,
+            self.collapse_tool_calls,
             null,
         )) |source| {
             source.preview.cursor_row = self.cursor_row;
@@ -18099,6 +18262,7 @@ pub const TranscriptRuntime = struct {
                 tail,
                 self.layout.cols,
                 false,
+                self.collapse_tool_calls,
                 null,
             )) |before_commit| {
                 var after_commit = try before_commit.clone(alloc);
@@ -18109,6 +18273,7 @@ pub const TranscriptRuntime = struct {
                     .tail = tail,
                     .cols = self.layout.cols,
                     .has_committed_frame = true,
+                    .collapse_tool_calls = self.collapse_tool_calls,
                 });
                 cached.preview.cursor_row = self.cursor_row;
                 cached.preview.cursor_col = self.cursor_col;
@@ -18134,6 +18299,7 @@ pub const TranscriptRuntime = struct {
             .tail = tail,
             .cols = self.layout.cols,
             .has_committed_frame = self.has_committed_frame,
+            .collapse_tool_calls = self.collapse_tool_calls,
         });
         return cached.clone(alloc);
     }
@@ -18148,7 +18314,7 @@ pub const TranscriptRuntime = struct {
         installed: TranscriptPreparationSource,
     ) void {
         self.flow_unwritten = true;
-        if (installed.cols != self.layout.cols) {
+        if (installed.cols != self.layout.cols or installed.collapse_tool_calls != self.collapse_tool_calls) {
             var source = installed;
             source.deinit(alloc);
             return;
@@ -18158,6 +18324,7 @@ pub const TranscriptRuntime = struct {
             .content_revision = self.notebook.full_transcript_content_revision,
             .cols = self.layout.cols,
             .has_committed_frame = self.has_committed_frame,
+            .collapse_tool_calls = self.collapse_tool_calls,
         });
     }
 
@@ -18182,7 +18349,8 @@ pub const TranscriptRuntime = struct {
             !self.has_committed_frame or
             self.fullTranscriptActive() or
             publishes_released_rows or
-            source.cols != self.layout.cols)
+            source.cols != self.layout.cols or
+            source.collapse_tool_calls != self.collapse_tool_calls)
         {
             source.deinit(alloc);
             return;
@@ -18204,6 +18372,7 @@ pub const TranscriptRuntime = struct {
             .content_revision = self.notebook.full_transcript_content_revision,
             .cols = self.layout.cols,
             .has_committed_frame = self.has_committed_frame,
+            .collapse_tool_calls = self.collapse_tool_calls,
         });
     }
 

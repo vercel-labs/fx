@@ -160,6 +160,15 @@ pub fn shownTurnPhase(shown: types.TurnPhase, next: types.TurnPhase) types.TurnP
     return next;
 }
 
+/// Phase shown on the blinking activity row. When `collapse_tool_calls` is on
+/// and every tool in the burst has settled (`active_tools == 0`), a held
+/// `.running` phase renders as `.thinking` so it does not contradict the
+/// completed `● Ran …` header while waiting on the next model response.
+pub fn displayTurnPhase(phase: types.TurnPhase, collapse_tool_calls: bool, active_tools: usize) types.TurnPhase {
+    if (collapse_tool_calls and phase == .running and active_tools == 0) return .thinking;
+    return phase;
+}
+
 pub fn markedTurnPhaseLabel(phase: types.TurnPhase) []const u8 {
     return switch (phase) {
         .working => "• Working",
