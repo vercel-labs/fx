@@ -14,7 +14,7 @@ import {
   type Server,
   type Socket,
 } from "node:net";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import {
   cleanupIsolatedTestHome,
   createIsolatedTestHome,
@@ -2270,5 +2270,422 @@ describe("shell action repair: outside fuzz", () => {
       }
     },
     TIMEOUT * 2,
+  );
+});
+
+describe("shell strict argument type validation", () => {
+  function asciiBytes(text: string): number[] {
+    return Array.from(Buffer.from(text, "utf8"));
+  }
+
+  // Pass input as a serialized JSON string so whole-number floats and exponents
+  // (such as 10.0 and 1e4) reach shell decoding verbatim without inline-object
+  // re-serialization in the SSE parser.
+  function rawToolCallSse(id: string, name: string, rawInputJson: string): Response {
+    const sse =
+      `data: {"type":"tool-call","toolCallId":${JSON.stringify(id)},"toolName":${JSON.stringify(name)},"input":${JSON.stringify(rawInputJson)}}\n\n` +
+      `data: ${JSON.stringify({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } })}\n\n` +
+      `data: [DONE]\n\n`;
+    return new Response(sse, { headers: { "content-type": "text/event-stream" } });
+  }
+
+  async function runInterleavedRawShellCalls(
+    fixture: Fixture,
+    calls: Array<{ id: string; rawInput: string }>,
+    options: { noSave?: boolean; timeoutMs?: number } = {},
+  ) {
+    const results = new Map<string, string>();
+    let step = 0;
+    let lastShellId: string | null = null;
+    const gateway = makeGateway(fixture, (body) => {
+      if (lastShellId !== null) {
+        const found = findToolResult(body, lastShellId);
+        if (found !== null) results.set(lastShellId, found);
+        lastShellId = null;
+      }
+      const callIndex = Math.floor(step / 2);
+      const isRead = step % 2 === 1;
+      step += 1;
+      if (callIndex >= calls.length) {
+        return fakeGatewayFinalText("STRICT_DONE");
+      }
+      if (isRead) {
+        return fakeGatewayToolCall(`read_ok_${callIndex}`, "read_file", {
+          path: "ok.txt",
+        });
+      }
+      const entry = calls[callIndex]!;
+      lastShellId = entry.id;
+      return rawToolCallSse(entry.id, "shell", entry.rawInput);
+    });
+    const argv = ["ask", "--json", "--yolo"];
+    if (options.noSave) argv.push("--no-save");
+    argv.push("Run the planned tool calls.");
+    const run = await runFx(argv, {
+      cwd: fixture.workspace,
+      env: fxEnv(fixture, gateway),
+      timeoutMs: options.timeoutMs ?? TIMEOUT,
+    });
+    expect(fixture.proxy.tried).toEqual([]);
+    return { run, results, trace: readTrace(fixture) };
+  }
+
+  test(
+    "strict argument validation: valid control succeeds",
+    async () => {
+      const fixture = await createFixture();
+      const subDir = join(fixture.workspace, "sub");
+      mkdirSync(subDir, { recursive: true });
+      const { run, results } = await runInterleavedShellCalls(fixture, [
+        {
+          id: "strict_ctrl",
+          input: {
+            action: "run",
+            command: "pwd",
+            cwd: "sub",
+            profile: "clean",
+            yield_time_ms: 10000,
+          },
+        },
+      ]);
+      expect(run.code, `trace=${fixture.tracePath} stderr=${run.stderr}`).toBe(0);
+      const raw = results.get("strict_ctrl");
+      expect(raw, `missing result trace=${fixture.tracePath}`).toBeDefined();
+      const parsed = parseResult(raw!);
+      expect(parsed.state, raw).toBe("completed");
+      expect(parsed.exit_code, raw).toBe(0);
+      expect(parsed.output_delta?.trim(), raw).toBe(realpathSync(subDir));
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "strict argument validation: rejects wrong-type run fields before permission or execution",
+    async () => {
+      const fixture = await createFixture();
+      const subDir = join(fixture.workspace, "sub");
+      const outsideDir = join(fixture.root, "outside");
+      mkdirSync(subDir, { recursive: true });
+      mkdirSync(outsideDir, { recursive: true });
+
+      const calls = [
+        {
+          id: "cwd_bytes_sub",
+          rawInput: `{"action":"run","command":"touch marker_sub.txt","cwd":${JSON.stringify(asciiBytes("sub"))}}`,
+          marker: join(subDir, "marker_sub.txt"),
+        },
+        {
+          id: "cwd_bytes_outside",
+          rawInput: `{"action":"run","command":"touch marker_out.txt","cwd":${JSON.stringify(asciiBytes("../outside"))}}`,
+          marker: join(outsideDir, "marker_out.txt"),
+        },
+        {
+          id: "profile_int_0",
+          rawInput: `{"action":"run","command":"touch marker_p0.txt","profile":0}`,
+          marker: join(fixture.workspace, "marker_p0.txt"),
+        },
+        {
+          id: "profile_int_1",
+          rawInput: `{"action":"run","command":"touch marker_p1.txt","profile":1}`,
+          marker: join(fixture.workspace, "marker_p1.txt"),
+        },
+        {
+          id: "profile_str_0",
+          rawInput: `{"action":"run","command":"touch marker_ps0.txt","profile":"0"}`,
+          marker: join(fixture.workspace, "marker_ps0.txt"),
+        },
+        {
+          id: "command_bytes",
+          rawInput: `{"action":"run","command":${JSON.stringify(asciiBytes("pwd"))}}`,
+          marker: null,
+        },
+        {
+          id: "yield_whole_float",
+          rawInput: `{"action":"run","command":"touch marker_yf.txt","yield_time_ms":10.0}`,
+          marker: join(fixture.workspace, "marker_yf.txt"),
+        },
+        {
+          id: "timeout_whole_float",
+          rawInput: `{"action":"run","command":"touch marker_tf.txt","timeout_ms":5000.0}`,
+          marker: join(fixture.workspace, "marker_tf.txt"),
+        },
+        {
+          id: "timeout_exponent",
+          rawInput: `{"action":"run","command":"touch marker_te.txt","timeout_ms":1e4}`,
+          marker: join(fixture.workspace, "marker_te.txt"),
+        },
+        {
+          id: "shell_numeric_kind",
+          rawInput: `{"action":"run","command":"touch marker_sk.txt","tty":true,"shell":{"kind":0,"path":"/opt/example/bin/sh"}}`,
+          marker: join(fixture.workspace, "marker_sk.txt"),
+        },
+        {
+          id: "shell_path_bytes",
+          rawInput: `{"action":"run","command":"touch marker_sp.txt","tty":true,"shell":{"kind":"executable","path":${JSON.stringify(asciiBytes("/opt/example/bin/sh"))}}}`,
+          marker: join(fixture.workspace, "marker_sp.txt"),
+        },
+      ];
+
+      const { run, results, trace } = await runInterleavedRawShellCalls(fixture, calls);
+      expect(run.code, `trace=${fixture.tracePath} stderr=${run.stderr}`).toBe(0);
+      for (const entry of calls) {
+        const raw = results.get(entry.id);
+        expect(raw, `missing ${entry.id} trace=${fixture.tracePath}`).toBeDefined();
+        const err = expectInvalidShellRequest(raw!, `${entry.id} trace=${fixture.tracePath}`);
+        expect(err.problems?.length ?? 0, `${entry.id}: ${raw}`).toBeGreaterThan(0);
+        expectNoExecOrPermission(trace, entry.id);
+        if (entry.marker !== null) {
+          expect(existsSync(entry.marker), `marker created for ${entry.id}`).toBe(false);
+          expect(
+            existsSync(join(fixture.workspace, basename(entry.marker))),
+            `workspace marker created for ${entry.id}`,
+          ).toBe(false);
+        }
+      }
+      const outsideLines = traceLinesForCall(trace, "cwd_bytes_outside").filter(
+        (line) => line.includes("outside_workspace=false") || line.includes("permission_requested"),
+      );
+      expect(outsideLines, `trace=${fixture.tracePath}`).toEqual([]);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "strict argument validation: rejects wrong-type interact and stop fields",
+    async () => {
+      const fixture = await createFixture();
+      const results = new Map<string, string>();
+      let sessionId: string | null = null;
+      let step = 0;
+
+      const gateway = makeGateway(fixture, (body) => {
+        if (step === 0) {
+          step = 1;
+          return fakeGatewayToolCall("start_tty", "shell", {
+            action: "run",
+            command: "stty -echo 2>/dev/null || true; printf 'READY\\n'; IFS= read -r line; printf 'LINE:%s\\n' \"$line\"",
+            tty: true,
+            yield_time_ms: 400,
+          });
+        }
+        if (step === 1) {
+          const r = findToolResult(body, "start_tty");
+          if (r !== null) {
+            results.set("start_tty", r);
+            const parsed = parseToolResultJson<{ session_id?: string }>(r);
+            sessionId = typeof parsed.session_id === "string" ? parsed.session_id : null;
+          }
+          step = 2;
+          if (!sessionId) return fakeGatewayFinalText("NO_SESSION");
+          return fakeGatewayToolCall("bad_chars", "shell", {
+            action: "interact",
+            session_id: sessionId,
+            chars: asciiBytes("typed\n"),
+            yield_time_ms: 1000,
+          });
+        }
+        if (step === 2) {
+          const r = findToolResult(body, "bad_chars");
+          if (r !== null) results.set("bad_chars", r);
+          step = 3;
+          return fakeGatewayToolCall("read_gap_1", "read_file", { path: "ok.txt" });
+        }
+        if (step === 3) {
+          step = 4;
+          return fakeGatewayToolCall("bad_interact_sid", "shell", {
+            action: "interact",
+            session_id: asciiBytes(sessionId!),
+            chars: "typed\n",
+            yield_time_ms: 1000,
+          });
+        }
+        if (step === 4) {
+          const r = findToolResult(body, "bad_interact_sid");
+          if (r !== null) results.set("bad_interact_sid", r);
+          step = 5;
+          return fakeGatewayToolCall("read_gap_2", "read_file", { path: "ok.txt" });
+        }
+        if (step === 5) {
+          step = 6;
+          return fakeGatewayToolCall("bad_stop_sid", "shell", {
+            action: "stop",
+            session_id: asciiBytes(sessionId!),
+            force: true,
+          });
+        }
+        if (step === 6) {
+          const r = findToolResult(body, "bad_stop_sid");
+          if (r !== null) results.set("bad_stop_sid", r);
+          step = 7;
+          return fakeGatewayToolCall("read_gap_3", "read_file", { path: "ok.txt" });
+        }
+        if (step === 7) {
+          step = 8;
+          return fakeGatewayToolCall("valid_interact", "shell", {
+            action: "interact",
+            session_id: sessionId!,
+            chars: "final\n",
+            yield_time_ms: 2000,
+          });
+        }
+        if (step === 8) {
+          const r = findToolResult(body, "valid_interact");
+          if (r !== null) results.set("valid_interact", r);
+          step = 9;
+          const parsed = r ? parseResult(r) : null;
+          if (sessionId && parsed?.state !== "completed") {
+            return fakeGatewayToolCall("cleanup_stop", "shell", {
+              action: "stop",
+              session_id: sessionId,
+              force: true,
+            });
+          }
+          return fakeGatewayFinalText("INTERACT_DONE");
+        }
+        step = 10;
+        return fakeGatewayFinalText("INTERACT_DONE");
+      });
+
+      const run = await runFx(
+        ["ask", "--json", "--yolo", "Run the session check."],
+        { cwd: fixture.workspace, env: fxEnv(fixture, gateway), timeoutMs: TIMEOUT },
+      );
+      expect(fixture.proxy.tried).toEqual([]);
+      const trace = readTrace(fixture);
+      expect(run.code, `trace=${fixture.tracePath} stderr=${run.stderr}`).toBe(0);
+      expect(sessionId, `missing session_id trace=${fixture.tracePath}`).toBeTruthy();
+
+      for (const id of ["bad_chars", "bad_interact_sid", "bad_stop_sid"]) {
+        const raw = results.get(id);
+        expect(raw, `missing ${id} trace=${fixture.tracePath}`).toBeDefined();
+        const err = expectInvalidShellRequest(raw!, `${id} trace=${fixture.tracePath}`);
+        expect(err.problems?.length ?? 0, `${id}: ${raw}`).toBeGreaterThan(0);
+        expectNoExecOrPermission(trace, id);
+      }
+
+      const finalRaw = results.get("valid_interact");
+      expect(finalRaw, `missing valid_interact trace=${fixture.tracePath}`).toBeDefined();
+      const finalParsed = parseResult(finalRaw!);
+      expect(finalParsed.output_delta ?? "", finalRaw!).toContain("LINE:final");
+      expect(finalParsed.output_delta ?? "", finalRaw!).not.toContain("LINE:typed");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "strict argument validation: normalizes stringified integer yield_time_ms before admission",
+    async () => {
+      const fixture = await createFixture();
+      let step = 0;
+      let rawResult: string | null = null;
+      const gateway = makeGateway(fixture, (body) => {
+        if (step === 0) {
+          step = 1;
+          return fakeGatewayToolCall("norm_yield", "shell", {
+            action: "run",
+            command: "printf OK",
+            yield_time_ms: "1000",
+          });
+        }
+        rawResult = findToolResult(body, "norm_yield");
+        step = 2;
+        return fakeGatewayFinalText("NORM_DONE");
+      });
+
+      const run = await runFx(
+        ["ask", "--json", "--yolo", "--no-save", "Run the timed call."],
+        { cwd: fixture.workspace, env: fxEnv(fixture, gateway), timeoutMs: TIMEOUT },
+      );
+      expect(fixture.proxy.tried).toEqual([]);
+      expect(run.code, `trace=${fixture.tracePath} stderr=${run.stderr}`).toBe(0);
+      expect(rawResult, `missing result trace=${fixture.tracePath}`).not.toBeNull();
+      const parsed = parseResult(rawResult!);
+      expect(parsed.state, rawResult!).toBe("completed");
+      expect(parsed.output_delta, rawResult!).toBe("OK");
+      const ask = JSON.parse(run.stdout) as {
+        tool_calls?: Array<{ arguments?: Record<string, unknown> }>;
+      };
+      expect(
+        ask.tool_calls?.[0]?.arguments?.yield_time_ms,
+        `expected integer 1000 trace=${fixture.tracePath}`,
+      ).toBe(1000);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "strict argument validation: fixed-seed randomized wrong-type calls are refused",
+    async () => {
+      const fixture = await createFixture();
+      const subDir = join(fixture.workspace, "sub");
+      mkdirSync(subDir, { recursive: true });
+
+      let state = 0x5348454c >>> 0;
+      const nextU32 = () => {
+        state ^= (state << 13) >>> 0;
+        state ^= state >>> 17;
+        state ^= (state << 5) >>> 0;
+        return state >>> 0;
+      };
+      const pick = <T,>(items: readonly T[]): T => items[nextU32() % items.length]!;
+
+      const badRunFragments = [
+        `"cwd":${JSON.stringify(asciiBytes("sub"))}`,
+        `"cwd":${JSON.stringify(asciiBytes("../outside"))}`,
+        `"profile":0`,
+        `"profile":1`,
+        `"profile":"0"`,
+        `"profile":"1"`,
+        `"yield_time_ms":10.0`,
+        `"yield_time_ms":1e3`,
+        `"yield_time_ms":4294967296`,
+        `"yield_time_ms":-1`,
+        `"timeout_ms":5000.0`,
+        `"timeout_ms":1e4`,
+        `"timeout_ms":18446744073709551616`,
+        `"timeout_ms":-1`,
+        `"tty":1`,
+        `"reload":1`,
+        `"tty":true,"shell":{"kind":0,"path":"/opt/example/bin/sh"}`,
+        `"tty":true,"shell":{"kind":"executable","path":${JSON.stringify(asciiBytes("/opt/example/bin/sh"))}}`,
+        `"tty":true,"shell":{"kind":"executable","path":"/opt/example/bin/sh","extra":1}`,
+        `"tty":true,"shell":{"kind":"executable","path":"/opt/example/bin/sh","clean_start":null}`,
+      ] as const;
+
+      const calls: Array<{ id: string; rawInput: string; marker: string }> = [];
+      for (let i = 0; i < 16; i += 1) {
+        const id = `rand_bad_${i}`;
+        const marker = join(fixture.workspace, `rand_marker_${i}.txt`);
+        const kind = nextU32() % 4;
+        let rawInput: string;
+        if (kind === 0) {
+          rawInput = `{"action":"run","command":${JSON.stringify(asciiBytes(`touch rand_marker_${i}.txt`))}}`;
+        } else if (kind === 1) {
+          const frag = pick(badRunFragments);
+          rawInput = `{"action":"run","command":"touch rand_marker_${i}.txt",${frag}}`;
+        } else if (kind === 2) {
+          rawInput = nextU32() % 2 === 0
+            ? `{"action":"interact","session_id":"shell-1","chars":${JSON.stringify(asciiBytes("x\n"))}}`
+            : `{"action":"interact","session_id":${JSON.stringify(asciiBytes("shell-1"))}}`;
+        } else {
+          rawInput = nextU32() % 2 === 0
+            ? `{"action":"stop","session_id":${JSON.stringify(asciiBytes("shell-1"))},"force":true}`
+            : `{"action":"stop","session_id":"shell-1","force":1}`;
+        }
+        calls.push({ id, rawInput, marker });
+      }
+
+      const { run, results, trace } = await runInterleavedRawShellCalls(fixture, calls);
+      expect(run.code, `trace=${fixture.tracePath} stderr=${run.stderr}`).toBe(0);
+      for (const entry of calls) {
+        const raw = results.get(entry.id);
+        expect(raw, `missing ${entry.id} (${entry.rawInput}) trace=${fixture.tracePath}`).toBeDefined();
+        expectInvalidShellRequest(raw!, `${entry.id} (${entry.rawInput}) trace=${fixture.tracePath}`);
+        expectNoExecOrPermission(trace, entry.id);
+        expect(existsSync(entry.marker), `marker created for ${entry.id}`).toBe(false);
+        expect(existsSync(join(subDir, `rand_marker_${entry.id.slice(9)}.txt`))).toBe(false);
+      }
+    },
+    TIMEOUT,
   );
 });
