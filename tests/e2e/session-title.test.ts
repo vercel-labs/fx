@@ -859,7 +859,7 @@ test.skipIf(SKIP_TMUX)("tui generates a title in the fresh session an upgrade re
     });
     await tui.waitForStableComposer(15000);
     // No prompt before the relaunch: the session stays pristine and untitled.
-    await tui.waitForText("update ready: ctrl+g to reload", 60_000);
+    await tui.waitForText("Update ready: ctrl+g to reload", 60_000);
     await tui.sendHexBytes(["07"]);
     await tui.waitForStableComposer(15000);
 

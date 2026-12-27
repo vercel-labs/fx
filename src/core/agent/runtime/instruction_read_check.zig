@@ -2,6 +2,7 @@ const std = @import("std");
 const context_contract = @import("../../workspace/context_contract.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const types = @import("../../shared/types.zig");
+const testing_allocator = @import("../../shared/testing_allocator.zig");
 const tool_admission = @import("../../tooling/tool_admission.zig");
 const deps_mod = @import("deps.zig");
 
@@ -16,7 +17,6 @@ const Allocator = std.mem.Allocator;
 /// its policy.
 pub const InstructionReadCheck = struct {
     deps: *const deps_mod.AgentRuntimeDeps,
-    arena: Allocator,
     workspace_root: []const u8,
     captured_permission_mode: types.PermissionMode,
     local_grants: *const std.ArrayList(types.PermissionGrant),
@@ -41,11 +41,14 @@ pub const InstructionReadCheck = struct {
         const host_check = self.deps.instruction_read_allowed orelse return false;
         const read_tool = self.deps.tool_registry.lookup("read_file") orelse return false;
         if (read_tool.executor_kind != .read_file) return false;
-        const call = try tool_admission.instructionReadCall(self.arena, path);
+        var arena_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const call = try tool_admission.instructionReadCall(arena, path);
         var live_authority: ?deps_mod.LiveToolAuthority = null;
         if (self.deps.live_tool_authority) |provider| {
-            const target = self.deps.permission_target_for_call(self.deps.ctx, self.arena, call, &.{}) catch return false;
-            const resolved = try provider.resolve(self.arena, call, self.workspace_root, target, read_tool.permission_target_kind);
+            const target = self.deps.permission_target_for_call(self.deps.ctx, arena, call, &.{}) catch return false;
+            const resolved = try provider.resolve(arena, call, self.workspace_root, target, read_tool.permission_target_kind);
             if (resolved.decision == .deny or resolved.decision == .unavailable) return false;
             live_authority = resolved.authority;
         }
@@ -56,7 +59,7 @@ pub const InstructionReadCheck = struct {
             if (live_authority) |authority| authority.permission_mode else null,
         );
         const grants = if (live_authority) |authority| authority.grants else self.local_grants.items;
-        return host_check(self.deps.ctx, self.arena, path, mode, grants, live_authority);
+        return host_check(self.deps.ctx, arena, path, mode, grants, live_authority);
     }
 };
 
@@ -132,12 +135,10 @@ const rules_path_for_test = "/Users/example/code/front/AGENTS.md";
 
 fn testCheck(
     deps: *const deps_mod.AgentRuntimeDeps,
-    arena: Allocator,
     local_grants: *const std.ArrayList(types.PermissionGrant),
 ) InstructionReadCheck {
     return .{
         .deps = deps,
-        .arena = arena,
         .workspace_root = "/Users/example/code/api",
         .captured_permission_mode = .auto,
         .local_grants = local_grants,
@@ -145,8 +146,6 @@ fn testCheck(
 }
 
 test "a child's outside rule file is judged under the child's own mode, grants, and authority, not the root's" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
     var fake = test_support.FakeAgentRuntimeDeps.init(std.testing.allocator);
     defer fake.deinit();
     // The root runs with full access; the child runs in ask mode.
@@ -164,7 +163,7 @@ test "a child's outside rule file is judged under the child's own mode, grants, 
     var local_grants: std.ArrayList(types.PermissionGrant) = .empty;
     defer local_grants.deinit(std.testing.allocator);
     try local_grants.appendSlice(std.testing.allocator, &root_grants);
-    var check = testCheck(&deps, arena_state.allocator(), &local_grants);
+    var check = testCheck(&deps, &local_grants);
     const policy = check.policy().?;
 
     TestHost.reset();
@@ -184,8 +183,6 @@ test "a child's outside rule file is judged under the child's own mode, grants, 
 }
 
 test "an agent whose tool set has no built-in read_file loads no outside rule file" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
     var fake = test_support.FakeAgentRuntimeDeps.init(std.testing.allocator);
     defer fake.deinit();
     const glob_only = [_]tool_dispatch.Tool{test_support.test_tools[0]};
@@ -193,7 +190,7 @@ test "an agent whose tool set has no built-in read_file loads no outside rule fi
     var deps = fake.deps();
     deps.instruction_read_allowed = TestHost.check;
     var local_grants: std.ArrayList(types.PermissionGrant) = .empty;
-    var check = testCheck(&deps, arena_state.allocator(), &local_grants);
+    var check = testCheck(&deps, &local_grants);
     const policy = check.policy().?;
 
     TestHost.reset();
@@ -210,8 +207,6 @@ test "an agent whose tool set has no built-in read_file loads no outside rule fi
 }
 
 test "a root agent's outside rule file is judged under the live root mode and the turn's grants" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
     var fake = test_support.FakeAgentRuntimeDeps.init(std.testing.allocator);
     defer fake.deinit();
     fake.root_permission_mode = .ask;
@@ -220,7 +215,7 @@ test "a root agent's outside rule file is judged under the live root mode and th
     var local_grants: std.ArrayList(types.PermissionGrant) = .empty;
     defer local_grants.deinit(std.testing.allocator);
     try local_grants.append(std.testing.allocator, .{ .tool_name = @constCast("read"), .target_path = @constCast("/a"), .shell_epoch = 0 });
-    var check = testCheck(&deps, arena_state.allocator(), &local_grants);
+    var check = testCheck(&deps, &local_grants);
     const policy = check.policy().?;
 
     TestHost.reset();
@@ -228,4 +223,77 @@ test "a root agent's outside rule file is judged under the live root mode and th
     try std.testing.expectEqual(types.PermissionMode.ask, TestHost.mode.?);
     try std.testing.expectEqual(@as(usize, 1), TestHost.grants.len);
     try std.testing.expect(!TestHost.had_live_authority);
+}
+
+const ReadAuthorityContent = struct {
+    fn resolve(_: *anyopaque, alloc: Allocator, call: types.ToolCall, _: []const u8, _: []const u8, _: tool_dispatch.PermissionTargetKind) anyerror!deps_mod.ResolvedLiveToolAuthority {
+        if (!std.mem.eql(u8, call.name, "read_file")) return error.TestUnexpectedCall;
+        _ = try alloc.alloc(u8, 64 * 1024);
+        const root_id = try alloc.dupe(u8, "read-root");
+        const tools = try alloc.alloc([]const u8, 1);
+        tools[0] = try alloc.dupe(u8, "read_file");
+        const integrations = try alloc.alloc([]const u8, 1);
+        integrations[0] = try alloc.dupe(u8, "mcp__server__tool");
+        const grants = try alloc.alloc(types.PermissionGrant, 1);
+        grants[0] = .{ .tool_name = try alloc.dupe(u8, "read"), .target_path = try alloc.dupe(u8, rules_path_for_test), .shell_epoch = 9 };
+        return .{ .authority = .{ .generation = 1, .root_id = root_id, .tools = tools, .integrations = integrations, .rules = .{}, .grants = grants, .permission_mode = .auto }, .decision = .allow };
+    }
+};
+
+const ReadAuthorityHost = struct {
+    var content_ok: bool = false;
+    fn check(_: *anyopaque, _: Allocator, path: []const u8, mode: types.PermissionMode, granted: []const types.PermissionGrant, live_opt: ?deps_mod.LiveToolAuthority) anyerror!bool {
+        const live = live_opt orelse return error.TestExpectedLiveAuthority;
+        content_ok = std.mem.eql(u8, live.root_id, "read-root") and live.tools.len == 1 and std.mem.eql(u8, live.tools[0], "read_file") and
+            live.integrations.len == 1 and std.mem.eql(u8, live.integrations[0], "mcp__server__tool") and
+            live.grants.len == 1 and std.mem.eql(u8, live.grants[0].tool_name, "read") and std.mem.eql(u8, live.grants[0].target_path, rules_path_for_test) and
+            live.grants[0].shell_epoch == 9 and granted.ptr == live.grants.ptr and live.permission_mode == .auto and mode == .auto and
+            std.mem.eql(u8, path, rules_path_for_test);
+        return true;
+    }
+};
+
+fn stopReadAllocator(saved: std.heap.SafeAllocator) usize {
+    const leaks = std.testing.allocator_instance.deinit();
+    std.testing.allocator_instance = saved;
+    return leaks;
+}
+
+test "an instruction read check returns its authority memory to the backing allocator" {
+    const alloc = std.testing.allocator;
+    var live_bytes = testing_allocator.LiveBytes{ .child = std.heap.page_allocator };
+    const saved = std.testing.allocator_instance;
+    std.testing.allocator_instance = std.heap.SafeAllocator.init(live_bytes.allocator(), .{ .bucket_size_log2 = 8, .stack_trace_frames = 0 });
+    var stopped = false;
+    defer {
+        if (!stopped) _ = stopReadAllocator(saved);
+    }
+
+    const warm = try std.testing.allocator.alloc(u8, 64 * 1024);
+    std.testing.allocator.free(warm);
+    var fake = test_support.FakeAgentRuntimeDeps.init(alloc);
+    var fake_deinited = false;
+    defer {
+        if (!fake_deinited) fake.deinit();
+    }
+    fake.permission_target = rules_path_for_test;
+    var provider: ReadAuthorityContent = .{};
+    fake.live_tool_authority = .{ .context = &provider, .resolve_fn = ReadAuthorityContent.resolve };
+    var deps = fake.deps();
+    deps.instruction_read_allowed = ReadAuthorityHost.check;
+    var local_grants: std.ArrayList(types.PermissionGrant) = .empty;
+    var check = testCheck(&deps, &local_grants);
+    const policy = check.policy().?;
+    const before = live_bytes.live;
+    ReadAuthorityHost.content_ok = false;
+    try std.testing.expect(policy.allows(policy.context, rules_path_for_test));
+    try std.testing.expect(ReadAuthorityHost.content_ok);
+    const after = live_bytes.live;
+    local_grants.deinit(alloc);
+    fake.deinit();
+    fake_deinited = true;
+    const leaks = stopReadAllocator(saved);
+    stopped = true;
+    try std.testing.expectEqual(before, after);
+    try std.testing.expectEqual(@as(usize, 0), leaks);
 }

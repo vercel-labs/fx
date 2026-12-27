@@ -4609,6 +4609,7 @@ const LiveTargetFailure = struct {
 
 fn resolveLiveToolAuthority(
     deps: *const AgentRuntimeDeps,
+    action_arena: Allocator,
     arena: Allocator,
     call: ToolCall,
     workspace_root: []const u8,
@@ -4622,7 +4623,7 @@ fn resolveLiveToolAuthority(
     const reads_names = target_override == null or opensMcpTool(call);
     const resolved_target: ?[]const u8 = if (reads_names) deps.permission_target_for_call(
         deps.ctx,
-        arena,
+        action_arena,
         call,
         advertised_dynamic_tool_names,
     ) catch |err| {
@@ -4633,11 +4634,11 @@ fn resolveLiveToolAuthority(
     const target = target_override orelse resolved_target.?;
     const target_kind = try tooling_tool_admission.permissionTargetKindForCallWithRegistry(
         deps.tool_registry,
-        arena,
+        action_arena,
         call,
     );
     return .{ .resolved = try provider.resolve(
-        arena,
+        action_arena,
         call,
         workspace_root,
         target,
@@ -4707,6 +4708,7 @@ fn recordToolActivity(deps: *const AgentRuntimeDeps, call: ToolCall, phase: runt
 
 noinline fn revalidateLiveToolAuthority(
     deps: *const AgentRuntimeDeps,
+    action_arena: Allocator,
     arena: Allocator,
     call_allocator: Allocator,
     config: *const Config,
@@ -4728,7 +4730,7 @@ noinline fn revalidateLiveToolAuthority(
     var validated_permission_generation = initial_generation;
     var exact_human_approval = permission_result.human_approval;
     while (permission_result.tool_failure == null and !permission_result.decision.isDenied() and deps.live_tool_authority != null) {
-        const refreshed = switch (resolveLiveToolAuthority(deps, arena, resolve_call, config.workspace_root, advertised_dynamic_tool_names, live_authority_target) catch |err| {
+        const refreshed = switch (resolveLiveToolAuthority(deps, action_arena, arena, resolve_call, config.workspace_root, advertised_dynamic_tool_names, live_authority_target) catch |err| {
             if (err != error.Cancelled or !(try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse))) return err;
             return null;
         }) {
@@ -14775,7 +14777,6 @@ fn processQueuedPromptLoop(
     // The permission policy decides each rule file outside the workspace that a selection would load.
     var instruction_read_check: InstructionReadCheck = .{
         .deps = deps,
-        .arena = arena,
         .workspace_root = config.workspace_root,
         .captured_permission_mode = job.permission_mode,
         .local_grants = &local_grants,
@@ -19340,6 +19341,9 @@ fn processQueuedPromptLoop(
         var steering_yielded = false;
         for (prepared_tool_calls, 0..) |prepared_tool_call, tool_call_index| {
             if (tool_call_index < parallel_skip_until) continue;
+            var tool_call_arena_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
+            defer tool_call_arena_state.deinit();
+            const tool_call_arena = tool_call_arena_state.allocator();
             // What the model called, which an interrupted turn saves; the
             // call that runs is what a toolbox run carries, when it is one.
             const identity_call = prepared_tool_call.call();
@@ -19501,14 +19505,14 @@ fn processQueuedPromptLoop(
                     }
                 }
 
-                var parallel_scope: ParallelBatchScope = .{ .arena = arena };
+                var parallel_scope: ParallelBatchScope = .{ .arena = tool_call_arena };
                 defer parallel_scope.release();
                 parallel_scope.executable_calls_live = true;
                 const executable_calls = &parallel_scope.executable_calls;
-                parallel_scope.executable_admitted = try arena.alloc(runtime_parallel_execution.AdmittedParallelCall, parallel_calls.len);
+                parallel_scope.executable_admitted = try tool_call_arena.alloc(runtime_parallel_execution.AdmittedParallelCall, parallel_calls.len);
                 var executable_admitted_count: usize = 0;
                 if (comptime live_tool_authority_built) {
-                    parallel_scope.admitted_slots = try arena.alloc(AdmittedParallelSlot, parallel_calls.len);
+                    parallel_scope.admitted_slots = try tool_call_arena.alloc(AdmittedParallelSlot, parallel_calls.len);
                 }
                 var admitted_len = parallel_calls.len;
                 var admitted_slot_count: usize = 0;
@@ -19541,7 +19545,7 @@ fn processQueuedPromptLoop(
                         var live_rejected_or_failed = false;
                         var live_cancelled = false;
                         if (deps.live_tool_authority != null) {
-                            const resolution = resolveLiveToolAuthority(deps, arena, authorityCall(parallel_call), config.workspace_root, advertised_dynamic_tool_names, target_override) catch |err| blk: {
+                            const resolution = resolveLiveToolAuthority(deps, tool_call_arena, arena, authorityCall(parallel_call), config.workspace_root, advertised_dynamic_tool_names, target_override) catch |err| blk: {
                                 if (err != error.Cancelled or !(try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse))) return err;
                                 live_cancelled = true;
                                 break :blk null;
@@ -19651,7 +19655,7 @@ fn processQueuedPromptLoop(
                         const initial_outcome = maybe_parallel_permission orelse break :checked null;
                         if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) break :checked null;
                         if (comptime live_tool_authority_built) {
-                            break :checked try revalidateLiveToolAuthority(deps, arena, arena, &config, authorityCall(parallel_call), parallel_call, target_override, &parallel_review_context, &active_api_key, &job, &call_live_authority, &initial_outcome, if (call_live_authority) |resolved| resolved.authority.generation else 0, advertised_dynamic_tool_names, advertised_dynamic_tools, step_ctx);
+                            break :checked try revalidateLiveToolAuthority(deps, tool_call_arena, arena, arena, &config, authorityCall(parallel_call), parallel_call, target_override, &parallel_review_context, &active_api_key, &job, &call_live_authority, &initial_outcome, if (call_live_authority) |resolved| resolved.authority.generation else 0, advertised_dynamic_tool_names, advertised_dynamic_tools, step_ctx);
                         }
                         break :checked initial_outcome;
                     };
@@ -19717,7 +19721,7 @@ fn processQueuedPromptLoop(
                         };
                         admitted_slot_count += 1;
                     } else {
-                        try executable_calls.append(arena, parallel_call);
+                        try executable_calls.append(tool_call_arena, parallel_call);
                         parallel_scope.executable_admitted[executable_admitted_count] = .{
                             .permission_mode = action_permission_mode,
                             .classification_complete = classification_complete,
@@ -19763,7 +19767,7 @@ fn processQueuedPromptLoop(
                                 &review_wait_line,
                                 &parallel_review_refresher,
                             );
-                            const revalidated = (try revalidateLiveToolAuthority(deps, arena, arena, &config, authorityCall(slot.call), slot.call, slot.target_override, &barrier_review_context, &active_api_key, &job, &slot.live_authority, &slot.permission_outcome, current_live.authority.generation, advertised_dynamic_tool_names, advertised_dynamic_tools, step_ctx)) orelse {
+                            const revalidated = (try revalidateLiveToolAuthority(deps, tool_call_arena, arena, arena, &config, authorityCall(slot.call), slot.call, slot.target_override, &barrier_review_context, &active_api_key, &job, &slot.live_authority, &slot.permission_outcome, current_live.authority.generation, advertised_dynamic_tool_names, advertised_dynamic_tools, step_ctx)) orelse {
                                 try parallel_cancel.finish(admitted_len, slot.call);
                                 return;
                             };
@@ -19792,7 +19796,7 @@ fn processQueuedPromptLoop(
                     for (admitted_slots) |slot| {
                         if (admitted_precomputed_results[slot.group_index] != null) continue;
                         if (parallel_group.kind == .read_only and slot.permission_mode == .ask) has_ask_read_only_state = true;
-                        try executable_calls.append(arena, slot.call);
+                        try executable_calls.append(tool_call_arena, slot.call);
                         parallel_scope.executable_admitted[executable_admitted_count] = .{
                             .live_authority = if (slot.live_authority) |resolved| resolved.authority else null,
                             .permission_mode = slot.permission_mode,
@@ -20628,6 +20632,7 @@ fn processQueuedPromptLoop(
             var live_authority: ?runtime_deps.ResolvedLiveToolAuthority = if (live_tool_authority_built and deps.live_tool_authority != null) live: {
                 const resolution: LiveToolAuthorityResolution = if (prefetched_live_authority) |v| .{ .resolved = v } else resolveLiveToolAuthority(
                     deps,
+                    tool_call_arena,
                     arena,
                     authorityCall(tool_call),
                     config.workspace_root,
@@ -20837,7 +20842,7 @@ fn processQueuedPromptLoop(
                 const permission_result = maybe_permission orelse break :checked null;
                 if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) break :checked null;
                 if (comptime live_tool_authority_built) {
-                    break :checked try revalidateLiveToolAuthority(deps, arena, call_allocator, &config, tool_call, execution_call, live_authority_target, &review_context, &active_api_key, &job, &live_authority, &permission_result, permission_authority_generation, advertised_dynamic_tool_names, advertised_dynamic_tools, step_ctx);
+                    break :checked try revalidateLiveToolAuthority(deps, tool_call_arena, arena, call_allocator, &config, tool_call, execution_call, live_authority_target, &review_context, &active_api_key, &job, &live_authority, &permission_result, permission_authority_generation, advertised_dynamic_tool_names, advertised_dynamic_tools, step_ctx);
                 }
                 break :checked permission_result;
             };
@@ -22789,6 +22794,7 @@ test "resolveLiveToolAuthority resolves toolbox_lookup calls with target_kind no
     const plain_res = try resolveLiveToolAuthority(
         &deps,
         arena,
+        arena,
         .{
             .id = "call-run",
             .name = "shell",
@@ -22802,6 +22808,7 @@ test "resolveLiveToolAuthority resolves toolbox_lookup calls with target_kind no
 
     const lookup_res = try resolveLiveToolAuthority(
         &deps,
+        arena,
         arena,
         .{
             .id = "call-lookup",
@@ -22865,7 +22872,7 @@ test "a live-authority call whose arguments give no permission target is refused
     deps.tool_registry = .{ .tools = &.{builtin_tools.web_fetch} };
     deps.live_tool_authority = .{ .context = &probe, .resolve_fn = Probe.resolve };
 
-    const padded = try resolveLiveToolAuthority(&deps, arena, .{
+    const padded = try resolveLiveToolAuthority(&deps, arena, arena, .{
         .id = "fetch-padded",
         .name = "web_fetch",
         .arguments_json = "{\"url\":\" https://example.com/x \"}",
@@ -22874,7 +22881,7 @@ test "a live-authority call whose arguments give no permission target is refused
     try std.testing.expectEqual(@as(usize, 1), probe.targets.items.len);
     try std.testing.expectEqualStrings("domain:example.com", probe.targets.items[0]);
 
-    const unsupported = try resolveLiveToolAuthority(&deps, arena, .{
+    const unsupported = try resolveLiveToolAuthority(&deps, arena, arena, .{
         .id = "fetch-ftp",
         .name = "web_fetch",
         .arguments_json = "{\"url\":\"ftp://example.com/x\"}",

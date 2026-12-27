@@ -4004,7 +4004,7 @@ fn handleGoogleLoginError(alloc: Allocator, deps: RunDeps, err: anyerror) !RunRe
     switch (err) {
         error.Interrupted => return .{ .handled_exit = 130 },
         error.GoogleAccessDenied => {
-            try writeStderr(deps, "Sign-in was canceled.\n");
+            try writeStderr(deps, "sign-in was canceled.\n");
             return .handled_failure;
         },
         error.GoogleClientNotConfigured => {
@@ -7704,8 +7704,8 @@ fn channelSavedLine(
     outcome: config_runtime.CommitOutcome,
 ) ![]u8 {
     return switch (outcome) {
-        .unchanged => alloc.print("Release channel is already {s}.\n", .{channel.label()}),
-        .committed => alloc.print("Release channel set to {s} in {s}/settings.json.\n", .{ channel.label(), profile_paths.displayRoot() }),
+        .unchanged => alloc.print("release channel is already {s}.\n", .{channel.label()}),
+        .committed => alloc.print("release channel set to {s} in {s}/settings.json.\n", .{ channel.label(), profile_paths.displayRoot() }),
     };
 }
 
@@ -8763,11 +8763,11 @@ test "upgrade channel saved line says whether the file changed" {
     const alloc = std.testing.allocator;
     const set = try channelSavedLine(alloc, .dev, .{ .committed = .{ .scope = .user } });
     defer alloc.free(set);
-    try std.testing.expectEqualStrings("Release channel set to dev in ~/.fx/settings.json.\n", set);
+    try std.testing.expectEqualStrings("release channel set to dev in ~/.fx/settings.json.\n", set);
 
     const same = try channelSavedLine(alloc, .stable, .unchanged);
     defer alloc.free(same);
-    try std.testing.expectEqualStrings("Release channel is already stable.\n", same);
+    try std.testing.expectEqualStrings("release channel is already stable.\n", same);
 }
 
 test "runIfRequested names an upgrade channel that does not exist" {
@@ -11986,7 +11986,7 @@ test "handleGoogleLoginError propagates terminal gone errors and preserves non-g
 
     try std.testing.expectEqual(RunResult{ .handled_exit = 130 }, try handleGoogleLoginError(alloc, d, error.Interrupted));
     try std.testing.expectEqual(RunResult.handled_failure, try handleGoogleLoginError(alloc, d, error.GoogleAccessDenied));
-    try std.testing.expect(std.mem.find(u8, cap.stderr.written(), "Sign-in was canceled.") != null);
+    try std.testing.expect(std.mem.find(u8, cap.stderr.written(), "sign-in was canceled.") != null);
     try std.testing.expectEqual(RunResult.handled_failure, try handleGoogleLoginError(alloc, d, error.Unexpected));
 }
 
