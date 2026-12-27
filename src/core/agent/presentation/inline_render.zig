@@ -337,16 +337,28 @@ fn tokenize(
             if (mode.isOpenEnd()) {
                 // An unpartnered run opens a code span that runs to the end
                 // of the text. In a table cell, a shorter run that ends the
-                // text may still grow into its closer, so it shows nothing
-                // yet: a cell that got narrower could bring back a layout
-                // the table had left (`expectOpenCellNeverNarrows`).
+                // text may still grow into its closer, and once it closes
+                // `codeSpanAt` strips one leading and one trailing space when
+                // the content is not all spaces. Hide both while open so a
+                // cell never gets narrower and brings back a layout the table
+                // had left (`expectOpenCellNeverNarrows`).
+                var content_start = i + run;
                 var content_end = limit;
                 if (table_cell) {
-                    while (content_end > i + run and text[content_end - 1] == '`') content_end -= 1;
+                    while (content_end > content_start and text[content_end - 1] == '`') content_end -= 1;
                     if (limit - content_end >= run) content_end = limit;
+                    const tentative = text[content_start..content_end];
+                    if (tentative.len >= 1 and tentative[0] == ' ' and
+                        std.mem.trim(u8, tentative, " ").len > 0)
+                    {
+                        content_start += 1;
+                        if (tentative.len >= 2 and tentative[tentative.len - 1] == ' ') {
+                            content_end -= 1;
+                        }
+                    }
                 }
                 try flushLiteral(alloc, text, tokens, literal_start, i);
-                try tokens.append(alloc, .{ .code = text[i + run .. content_end] });
+                try tokens.append(alloc, .{ .code = text[content_start..content_end] });
                 literal_start = limit;
                 i = limit;
                 rule_fired = true;
@@ -2744,6 +2756,26 @@ fn widestOpenCellLine(alloc: Allocator, cell: []const u8) !usize {
     var lines = std.mem.splitScalar(u8, out, payload.table_cell_line_break);
     while (lines.next()) |line| widest = @max(widest, display_width.visibleWidthIgnoringAnsi(line));
     return widest;
+}
+
+test "open table cell never narrows when a space-padded code span closes" {
+    const cases = [_][]const u8{
+        "` a `",
+        "prefix ` a `",
+        "`` a ``",
+        "`` a  ``",
+        "``  ` ``",
+        "```  ` ` ```",
+    };
+    for (cases) |full| {
+        var prev: usize = 0;
+        for (1..full.len + 1) |prefix_len| {
+            try expectOpenCellNeverNarrows(std.testing.allocator, full[0..prefix_len]);
+            const width = try widestOpenCellLine(std.testing.allocator, full[0..prefix_len]);
+            try std.testing.expect(width >= prev);
+            prev = width;
+        }
+    }
 }
 
 test "the decided part of an open line shows as the line does when it ends there" {

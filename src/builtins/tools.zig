@@ -12,6 +12,7 @@ const tool_specs = @import("../core/tooling/tool_specs.zig");
 const types = @import("../core/shared/types.zig");
 const model_context_encoding = @import("../core/shared/model_context_encoding.zig");
 const compactor = @import("../core/compactor/compactor.zig");
+const result_store = @import("../core/session/result_store.zig");
 const capability_retrieval = @import("../core/tooling/capability_retrieval.zig");
 const ask_user_question_impl = @import("../tools/agent/ask_user_question.zig");
 const question_answer = @import("../core/agent/question_answer.zig");
@@ -106,7 +107,7 @@ const shell_properties = [_]model_tool_schema.Property{
     .{ .name = "profile", .json_type = .string, .shape = &.{ .enum_values = &.{ "clean", "user" } }, .description = "For run: clean skips the user's startup files." },
     .{ .name = "shell", .json_type = .object, .shape = &.{ .object = &shell_executable_schema }, .description = "For run with tty=true: use this shell instead of the default." },
     .{ .name = "tty", .json_type = .boolean, .description = "For run: give the command a terminal, for interactive programs." },
-    .{ .name = "yield_time_ms", .json_type = .integer, .description = "For run and interact: how long to wait for output before returning. run waits up to 300000 (default 30000), interact 30000 to 300000 (default 30000; tty default 5000). For a command you expect to run longer than 30000 ms, set yield_time_ms to a little more than its expected time." },
+    .{ .name = "yield_time_ms", .json_type = .integer, .description = "For run and interact: how long to wait for output before returning. run waits up to 300000 (default 30000), interact 30000 to 300000 (default 30000; tty default 5000). A solo non-tty run with yield_time_ms > 0 waits at least 10000 ms (use 0 to return right away). For a command you expect to run longer than 30000 ms, set yield_time_ms to a little more than its expected time." },
     .{ .name = "timeout_ms", .json_type = .integer, .description = "For run: kill the command after this long. Only when asked for a deadline." },
     .{ .name = "reload", .json_type = .boolean, .description = "For run: reload the user's startup files first, such as after installing a tool." },
     .{ .name = "session_id", .json_type = .string, .description = "For interact and stop." },
@@ -781,13 +782,15 @@ const read_tool_result_properties = [_]model_tool_schema.Property{
     .{ .name = "handle", .json_type = .string, .description = "From a truncated result, or a saved ID such as T12." },
     .{ .name = "query", .json_type = .string, .description = "Text to find in the handle's output." },
     .{ .name = "start_byte", .json_type = .integer, .description = "1-based." },
-    .{ .name = "byte_count", .json_type = .integer },
+    // No maximum bound: decode clamps oversized values instead of rejecting.
+    .{ .name = "byte_count", .json_type = .integer, .description = std.fmt.comptimePrint("Bytes to read. Default {d}, max {d} (clamped for the response wrapper).", .{ result_store.read_default_bytes, result_store.read_max_bytes }) },
     .{
         .name = "search",
         .json_type = .array,
-        .bounds = &.{ .max_items = compactor.max_search_phrases },
+        // No maxItems: a provider that enforces the schema would refuse
+        // more phrases, which fx searches in part rather than refuses.
         .shape = &.{ .array_values = .{ .json_type = .string } },
-        .description = "Without a handle: up to three phrases to find in turns and tool calls saved by compaction.",
+        .description = std.fmt.comptimePrint("Without a handle: phrases to find in turns and tool calls saved by compaction. The first {d} are searched; the result names any others, to search in another call.", .{compactor.max_search_phrases}),
     },
 };
 
@@ -1002,9 +1005,9 @@ test "built-in model-facing tool contract stays byte exact" {
     const actual_hex = std.fmt.bytesToHex(hasher.finalResult(), .lower);
     try std.testing.expectEqualStrings(
         if (builtin.target.os.tag.isDarwin())
-            "1a982903e187cf7973758684508578ab46c69869bf506a597d047f111a5d4753"
+            "fbdd44882a04191d46cf3eaf1d74c30906b1fdc20f7a0b95ca0f8b326e55fa81"
         else
-            "1f9871bb57ac475508c64425306336c0879b6afee1bbb4a9960535e21ce8f8d2",
+            "5de4def37b7ac0ba57a107fcaf3c4797b057c102cf1800305a5cdee0987047bc",
         &actual_hex,
     );
 }
@@ -1186,6 +1189,13 @@ test "shell advertises only run interact and stop" {
     }
     try std.testing.expect(registry.lookup("terminal") == null);
     try std.testing.expect(registry.lookup("shell") != null);
+}
+
+test "shell yield_time_ms schema documents the 10000 ms solo non-tty run floor" {
+    const schema_json = try tool_specs.toolGatewaySchemaJson(std.testing.allocator, shell);
+    defer std.testing.allocator.free(schema_json);
+    try std.testing.expect(std.mem.find(u8, schema_json, "10000 ms") != null);
+    try std.testing.expect(std.mem.find(u8, schema_json, "solo non-tty run") != null);
 }
 
 test "shell schema fields match the runtime action contract" {
@@ -1783,8 +1793,19 @@ test "built-in read_tool_result owns product metadata schema and callbacks" {
     for ([_][]const u8{ "handle", "query", "start_byte", "byte_count", "search" }) |name| {
         try std.testing.expect(properties.get(name) != null);
     }
-    try std.testing.expectEqual(@as(i64, 3), properties.get("search").?.object.get("maxItems").?.integer);
-    try std.testing.expect(std.mem.find(u8, properties.get("search").?.object.get("description").?.string, "Without a handle") != null);
+    // More phrases than one search takes are not refused, so the schema sets
+    // no maxItems a provider could enforce; the description says what happens.
+    try std.testing.expect(properties.get("search").?.object.get("maxItems") == null);
+    try std.testing.expectEqualStrings(
+        "Without a handle: phrases to find in turns and tool calls saved by compaction. The first 6 are searched; the result names any others, to search in another call.",
+        properties.get("search").?.object.get("description").?.string,
+    );
+    const byte_count_prop = properties.get("byte_count").?.object;
+    try std.testing.expect(byte_count_prop.get("maximum") == null);
+    const byte_count_desc = byte_count_prop.get("description") orelse return error.TestExpectedByteCountDescription;
+    try std.testing.expect(std.mem.find(u8, byte_count_desc.string, "8192") != null);
+    try std.testing.expect(std.mem.find(u8, byte_count_desc.string, "65536") != null);
+    try std.testing.expect(std.mem.find(u8, byte_count_desc.string, "clamped") != null);
     try std.testing.expectEqual(tool_dispatch.ExecutorKind.read_tool_result, read_tool_result.executor_kind);
     try std.testing.expectEqual(types.ToolActivityKind.read, read_tool_result.activity_kind);
     try std.testing.expect(!read_tool_result.requires_approval);

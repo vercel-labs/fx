@@ -206,6 +206,13 @@ pub const Capabilities = struct {
     supports_web_search: bool = false,
     supports_explicit_caching: bool = false,
     supports_implicit_caching: bool = false,
+    /// True for AI Gateway models verified to accept the higher long-decode
+    /// full-window output bound when `max_output_tokens >= context_window` and
+    /// `context_window >= full_window_long_decode_min_context_tokens`. Set by
+    /// `vercel_model_policy.capabilitiesForModel`; `max_output_tokens` stays raw.
+    /// A future change rendering `requestOutputTokens` in `/model` must pass
+    /// `fallbackModelCapabilities` into `appendMenuItem` so this flag reaches it.
+    full_window_long_decode: bool = false,
     parallel_tool_calls: ?bool = null,
     context_window: ?u32 = null,
     max_output_tokens: ?u32 = null,
@@ -284,6 +291,8 @@ pub fn resolveForApp(comptime App: type, app: *App, model: []const u8) Capabilit
 // A catalog output limit that fills the whole context window cannot bound a real request, and
 // omitting the limit lets some providers stop replies at a few thousand tokens.
 const full_window_output_tokens: u32 = 65_536;
+const full_window_long_decode_output_tokens: u32 = 125_000;
+const full_window_long_decode_min_context_tokens: u32 = 1_000_000;
 const full_window_output_divisor: u32 = 8;
 
 /// The output limit for the one retry of a reply the provider cut short before
@@ -306,74 +315,43 @@ test "empty length retry limit stays inside a known context window" {
 /// The output limit for the rest of a turn after a reply was cut off, or null
 /// to keep the limit the request had. Only an unset limit goes up, when the
 /// provider's own default ran out; a catalog limit or fx's full-window bound
-/// already starts at the safe ceiling and stays.
-pub fn cutReplyOutputTokens(capabilities: Capabilities) ?u32 {
+/// already starts at the safe ceiling and stays. When the cut reply already
+/// produced more output tokens than the fallback, leave the limit unset so a
+/// retry never caps output below what the provider already returned
+/// (`tests/tla/agent_runtime/OutputLimit.tla` NeverLowerBelowObserved).
+pub fn cutReplyOutputTokens(capabilities: Capabilities, observed_output_tokens: ?u64) ?u32 {
     if (capabilities.max_output_tokens != null) return null;
-    return emptyLengthRetryOutputTokens(capabilities);
+    const limit = emptyLengthRetryOutputTokens(capabilities) orelse return null;
+    if (observed_output_tokens) |observed| {
+        if (observed > @as(u64, limit)) return null;
+    }
+    return limit;
 }
 
 test "a cut reply raises only an unset limit" {
-    const cases = [_]struct { capabilities: Capabilities, expected: ?u32 }{
+    const cases = [_]struct { capabilities: Capabilities, observed: ?u64 = null, expected: ?u32 }{
         .{ .capabilities = .{}, .expected = 65_536 },
         .{ .capabilities = .{ .context_window = 1_000_000 }, .expected = 65_536 },
         .{ .capabilities = .{ .context_window = 400_000 }, .expected = 50_000 },
+        .{ .capabilities = .{ .context_window = 7 }, .expected = null },
+        .{ .capabilities = .{ .context_window = 256_000 }, .observed = 0, .expected = 32_000 },
+        .{ .capabilities = .{ .context_window = 256_000 }, .observed = 1_000, .expected = 32_000 },
+        .{ .capabilities = .{ .context_window = 256_000 }, .observed = 32_000, .expected = 32_000 },
+        .{ .capabilities = .{ .context_window = 256_000 }, .observed = 32_001, .expected = null },
+        .{ .capabilities = .{ .catalog_listed = true, .context_window = 1_000_000 }, .observed = 65_536, .expected = 65_536 },
+        .{ .capabilities = .{ .catalog_listed = true, .context_window = 1_000_000 }, .observed = 65_537, .expected = null },
+        .{ .capabilities = .{ .catalog_listed = true, .context_window = 1_000_000 }, .observed = 90_000, .expected = null },
+        .{ .capabilities = .{}, .observed = @as(u64, std.math.maxInt(u32)) + 1, .expected = null },
+        .{ .capabilities = .{}, .observed = std.math.maxInt(u64), .expected = null },
         .{ .capabilities = .{ .context_window = 1_000_000, .max_output_tokens = 1_000_000 }, .expected = null },
         .{ .capabilities = .{ .context_window = 400_000, .max_output_tokens = 400_000 }, .expected = null },
         .{ .capabilities = .{ .context_window = 131_072, .max_output_tokens = 131_072 }, .expected = null },
-        .{ .capabilities = .{ .context_window = 1_000_000, .max_output_tokens = 64_000 }, .expected = null },
-        .{ .capabilities = .{ .max_output_tokens = 8_192 }, .expected = null },
+        .{ .capabilities = .{ .context_window = 1_000_000, .max_output_tokens = 64_000 }, .observed = 1_000, .expected = null },
+        .{ .capabilities = .{ .max_output_tokens = 8_192 }, .observed = 50_000, .expected = null },
     };
     for (cases) |case| {
-        try std.testing.expectEqual(case.expected, cutReplyOutputTokens(case.capabilities));
+        try std.testing.expectEqual(case.expected, cutReplyOutputTokens(case.capabilities, case.observed));
     }
-}
-
-/// The effort for the one resend of a reply that spent its whole output limit
-/// with nothing usable: `low` when the model offers it below the effort the
-/// request used, so the resend reasons less; null resends at the same effort.
-/// An effort the model does not list ran at its fitted level
-/// (`effectiveEffort`), or at the model's default when nothing fits.
-pub fn lengthResendEffort(capabilities: Capabilities, current: types.ReasoningEffort) ?types.ReasoningEffort {
-    const low = types.ReasoningEffort.literal("low");
-    // Only a model that lists `low` itself resends at it.
-    if (!listsEffort(capabilities.reasoning_efforts.slice(), low)) return null;
-    const low_index = reasoningEffortIndex(capabilities, low);
-    const current_index = reasoningEffortIndex(capabilities, current);
-    return if (current_index == 0 or low_index < current_index) low else null;
-}
-
-test "length resend lowers effort to low only when that reasons less" {
-    const efforts = [_]types.ReasoningEffort{
-        types.ReasoningEffort.literal("none"),
-        types.ReasoningEffort.literal("minimal"),
-        types.ReasoningEffort.literal("low"),
-        types.ReasoningEffort.literal("high"),
-    };
-    const caps = Capabilities{ .reasoning_efforts = .fromSlice(&efforts) };
-    const low = types.ReasoningEffort.literal("low");
-    const cases = [_]struct { current: types.ReasoningEffort, expected: ?types.ReasoningEffort }{
-        .{ .current = .auto, .expected = low },
-        .{ .current = types.ReasoningEffort.literal("high"), .expected = low },
-        .{ .current = types.ReasoningEffort.literal("unlisted"), .expected = low },
-        .{ .current = low, .expected = null },
-        .{ .current = types.ReasoningEffort.literal("minimal"), .expected = null },
-        .{ .current = types.ReasoningEffort.literal("none"), .expected = null },
-    };
-    for (cases) |case| {
-        const got = lengthResendEffort(caps, case.current);
-        if (case.expected) |expected| {
-            try std.testing.expect(got != null and got.?.eql(expected));
-        } else {
-            try std.testing.expectEqual(@as(?types.ReasoningEffort, null), got);
-        }
-    }
-
-    const without_low = [_]types.ReasoningEffort{
-        types.ReasoningEffort.literal("medium"),
-        types.ReasoningEffort.literal("high"),
-    };
-    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), lengthResendEffort(.{ .reasoning_efforts = .fromSlice(&without_low) }, .auto));
-    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), lengthResendEffort(.{}, .auto));
 }
 
 /// Output tokens to request and reserve for one model call, or null to leave the limit unset.
@@ -381,7 +359,11 @@ pub fn requestOutputTokens(capabilities: Capabilities) ?u32 {
     const advertised = capabilities.max_output_tokens orelse return null;
     const window = capabilities.context_window orelse return advertised;
     if (advertised < window) return advertised;
-    return @min(full_window_output_tokens, window / full_window_output_divisor);
+    const cap = if (capabilities.full_window_long_decode and window >= full_window_long_decode_min_context_tokens)
+        full_window_long_decode_output_tokens
+    else
+        full_window_output_tokens;
+    return @min(cap, window / full_window_output_divisor);
 }
 
 test "request output limit bounds full-window catalog limits" {
@@ -409,9 +391,46 @@ test "full-window output fallback allows 65536 tokens while staying inside one e
     try std.testing.expectEqual(@as(?u32, 32_768), requestOutputTokens(.{ .context_window = 262_144, .max_output_tokens = 262_144 }));
     try std.testing.expectEqual(@as(?u32, 65_536), emptyLengthRetryOutputTokens(.{}));
     try std.testing.expectEqual(@as(?u32, 65_536), emptyLengthRetryOutputTokens(.{ .context_window = 1_000_000 }));
-    try std.testing.expectEqual(@as(?u32, 65_536), cutReplyOutputTokens(.{}));
-    try std.testing.expectEqual(@as(?u32, 65_536), cutReplyOutputTokens(.{ .context_window = 1_000_000 }));
-    try std.testing.expectEqual(@as(?u32, null), cutReplyOutputTokens(.{ .context_window = 1_000_000, .max_output_tokens = 1_000_000 }));
+    try std.testing.expectEqual(@as(?u32, 65_536), cutReplyOutputTokens(.{}, null));
+    try std.testing.expectEqual(@as(?u32, 65_536), cutReplyOutputTokens(.{ .context_window = 1_000_000 }, null));
+    try std.testing.expectEqual(@as(?u32, null), cutReplyOutputTokens(.{ .context_window = 1_000_000, .max_output_tokens = 1_000_000 }, null));
+}
+
+test "request output limit raises full-window bound to 125000 only with full_window_long_decode at or above 1M" {
+    const cases = [_]struct {
+        capabilities: Capabilities,
+        expected: ?u32,
+    }{
+        // Default flag stays bounded at 65,536 even at 1M+.
+        .{ .capabilities = .{ .context_window = 1_000_000, .max_output_tokens = 1_000_000 }, .expected = 65_536 },
+        .{ .capabilities = .{ .context_window = 1_048_576, .max_output_tokens = 1_048_576 }, .expected = 65_536 },
+        // Long-decode flag applies strictly at context_window >= 1,000,000 and stays capped at 125,000.
+        .{ .capabilities = .{ .context_window = 1_000_000, .max_output_tokens = 1_000_000, .full_window_long_decode = true }, .expected = 125_000 },
+        .{ .capabilities = .{ .context_window = 1_000_000, .max_output_tokens = 2_000_000, .full_window_long_decode = true }, .expected = 125_000 },
+        .{ .capabilities = .{ .context_window = 1_048_576, .max_output_tokens = 1_048_576, .full_window_long_decode = true }, .expected = 125_000 },
+        .{ .capabilities = .{ .context_window = 2_000_000, .max_output_tokens = 2_000_000, .full_window_long_decode = true }, .expected = 125_000 },
+        .{ .capabilities = .{ .context_window = std.math.maxInt(u32), .max_output_tokens = std.math.maxInt(u32), .full_window_long_decode = true }, .expected = 125_000 },
+        // Below 1,000,000 keeps the standard 65,536 ceiling / window / 8 bound.
+        .{ .capabilities = .{ .context_window = 999_999, .max_output_tokens = 999_999, .full_window_long_decode = true }, .expected = 65_536 },
+        .{ .capabilities = .{ .context_window = 600_000, .max_output_tokens = 600_000, .full_window_long_decode = true }, .expected = 65_536 },
+        .{ .capabilities = .{ .context_window = 524_288, .max_output_tokens = 524_288, .full_window_long_decode = true }, .expected = 65_536 },
+        .{ .capabilities = .{ .context_window = 100_000, .max_output_tokens = 100_000, .full_window_long_decode = true }, .expected = 12_500 },
+        .{ .capabilities = .{ .context_window = 7, .max_output_tokens = 7, .full_window_long_decode = true }, .expected = 0 },
+        // Missing window or explicit limits below context_window pass through unchanged.
+        .{ .capabilities = .{ .context_window = null, .max_output_tokens = 1_000_000, .full_window_long_decode = true }, .expected = 1_000_000 },
+        .{ .capabilities = .{ .context_window = 1_000_000, .max_output_tokens = null, .full_window_long_decode = true }, .expected = null },
+        .{ .capabilities = .{ .context_window = 1_000_000, .max_output_tokens = 0, .full_window_long_decode = true }, .expected = 0 },
+        .{ .capabilities = .{ .context_window = 1_000_000, .max_output_tokens = 60_000, .full_window_long_decode = true }, .expected = 60_000 },
+        .{ .capabilities = .{ .context_window = 1_000_000, .max_output_tokens = 65_536, .full_window_long_decode = true }, .expected = 65_536 },
+        .{ .capabilities = .{ .context_window = 1_000_000, .max_output_tokens = 200_000, .full_window_long_decode = true }, .expected = 200_000 },
+        .{ .capabilities = .{ .context_window = 1_000_000, .max_output_tokens = 999_999, .full_window_long_decode = true }, .expected = 999_999 },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqual(case.expected, requestOutputTokens(case.capabilities));
+    }
+    // Cut-reply retries without an advertised limit remain bounded at 65,536.
+    try std.testing.expectEqual(@as(?u32, 65_536), cutReplyOutputTokens(.{ .context_window = 1_000_000, .full_window_long_decode = true }, null));
+    try std.testing.expectEqual(@as(?u32, null), cutReplyOutputTokens(.{ .context_window = 1_000_000, .max_output_tokens = 1_000_000, .full_window_long_decode = true }, null));
 }
 
 /// Whether a model's levels can refuse `effort`. The default effort names no
@@ -591,6 +610,19 @@ pub fn unlistedEffortNotice(alloc: std.mem.Allocator, reason: []const u8, used: 
 
 pub fn effectiveEffort(capabilities: Capabilities, wish: types.ReasoningEffort) types.ReasoningEffort {
     return effectiveEffortIn(capabilities.reasoning_efforts.slice(), wish);
+}
+
+/// The lowest level on `effort_ladder` in `listed`, `none` included, or null
+/// when none is ranked. Never returns `.auto` or truncates slices past
+/// `types.ReasoningEffort.max_options`.
+pub fn lowestReasoningEffortIn(listed: []const types.ReasoningEffort) ?types.ReasoningEffort {
+    const lowest = effectiveEffortIn(listed, .literal("none"));
+    return if (lowest.isDefault()) null else lowest;
+}
+
+/// The lowest ranked reasoning effort `capabilities` lists, or null.
+pub fn lowestReasoningEffort(capabilities: Capabilities) ?types.ReasoningEffort {
+    return lowestReasoningEffortIn(capabilities.reasoning_efforts.slice());
 }
 
 /// The name of the effort the model runs at for `wish`, as `effectiveEffort`
@@ -1263,4 +1295,189 @@ test "chosenEffortRejection reports models without advertised efforts" {
     const rejection = (try chosenEffortRejection(alloc, .{}, .literal("high"), "provider/plain")).?;
     defer alloc.free(rejection);
     try std.testing.expectEqualStrings("Reasoning effort is unavailable for the active model", rejection);
+}
+
+test "lowestReasoningEffortIn picks the lowest ranked effort without truncating or returning auto" {
+    const e = types.ReasoningEffort.literal;
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), lowestReasoningEffortIn(&.{}));
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), lowestReasoningEffortIn(&.{.auto}));
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), lowestReasoningEffortIn(&.{ e("fast"), e("deep") }));
+    try std.testing.expect(lowestReasoningEffortIn(&.{ e("high"), e("low"), e("minimal") }).?.eql(e("minimal")));
+    try std.testing.expect(lowestReasoningEffortIn(&.{ e("high"), e("low"), e("none") }).?.eql(e("none")));
+    try std.testing.expect(lowestReasoningEffortIn(&.{ .auto, e("custom"), e("high") }).?.eql(e("high")));
+    var wide: [types.ReasoningEffort.max_options + 1]types.ReasoningEffort = @splat(e("high"));
+    wide[types.ReasoningEffort.max_options] = e("none");
+    try std.testing.expect(lowestReasoningEffortIn(&wide).?.eql(e("none")));
+    wide[types.ReasoningEffort.max_options] = e("low");
+    try std.testing.expect(lowestReasoningEffortIn(&wide).?.eql(e("low")));
+    try std.testing.expect(lowestReasoningEffort(.{ .reasoning_efforts = .fromSlice(&.{ e("high"), e("none") }) }).?.eql(e("none")));
+    try std.testing.expect(lowestReasoningEffort(.{ .reasoning_efforts = .fromSlice(&.{ e("low"), e("high") }) }).?.eql(e("low")));
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), lowestReasoningEffort(.{}));
+}
+
+test "fuzz lowestReasoningEffort and main-chat effort resolution across random option lists" {
+    const alloc = std.testing.allocator;
+    const none = types.ReasoningEffort.literal("none");
+    const Helpers = struct {
+        const ladder = [_][]const u8{ "none", "minimal", "low", "medium", "high", "xhigh", "max" };
+
+        fn rankOf(name: []const u8) ?usize {
+            for (ladder, 0..) |entry, rank| {
+                if (std.mem.eql(u8, entry, name)) return rank;
+            }
+            return null;
+        }
+
+        fn oracleLowest(items: []const types.ReasoningEffort) ?types.ReasoningEffort {
+            var best_rank: ?usize = null;
+            var best: ?types.ReasoningEffort = null;
+            for (items) |item| {
+                if (item.isDefault()) continue;
+                const rank = rankOf(item.label()) orelse continue;
+                if (best_rank == null or rank < best_rank.?) {
+                    best_rank = rank;
+                    best = item;
+                }
+            }
+            return best;
+        }
+
+        fn containsEffort(items: []const types.ReasoningEffort, target: types.ReasoningEffort) bool {
+            for (items) |item| {
+                if (item.eql(target)) return true;
+            }
+            return false;
+        }
+
+        fn optionalEql(a: ?types.ReasoningEffort, b: ?types.ReasoningEffort) bool {
+            const left = a orelse return b == null;
+            const right = b orelse return false;
+            return left.eql(right);
+        }
+    };
+
+    const e = types.ReasoningEffort.literal;
+    const long_over_cap: [types.ReasoningEffort.max_name_bytes + 16]u8 = @splat('a');
+    const exact_cap: [types.ReasoningEffort.max_name_bytes]u8 = @splat('z');
+    try std.testing.expect(types.ReasoningEffort.parse(&long_over_cap) == null);
+    try std.testing.expect(types.ReasoningEffort.parse(&exact_cap) != null);
+    try std.testing.expect(types.ReasoningEffort.parse("") == null);
+    try std.testing.expect(types.ReasoningEffort.parse("none ") == null);
+    try std.testing.expect(types.ReasoningEffort.parse("none\x00") == null);
+    try std.testing.expect(types.ReasoningEffort.parse("auto").?.isDefault());
+    try std.testing.expect(types.ReasoningEffort.parse("DEFAULT").?.isDefault());
+    try std.testing.expect(types.ReasoningEffort.parse("Adaptive").?.isDefault());
+    try std.testing.expect(!types.ReasoningEffort.parse("NONE").?.eql(none));
+    try std.testing.expect(!types.ReasoningEffort.parse("None").?.eql(none));
+
+    const token_pool = [_][]const u8{
+        "none",      "minimal", "low",      "medium",   "high",     "xhigh",        "max",
+        "auto",      "AUTO",    "default",  "DEFAULT",  "adaptive", "NONE",         "None",
+        "off",       "fast",    "deep",     "custom-1", "tier_2.0", "",             " ",
+        "bad value", "none ",   "none\x00", "low\n",    &exact_cap, &long_over_cap,
+    };
+    const wishes = [_]types.ReasoningEffort{
+        .auto,     none,       e("minimal"), e("low"),      e("medium"),
+        e("high"), e("xhigh"), e("max"),     e("custom-1"), e("deep"),
+        e("NONE"),
+    };
+    const descending = [_]types.ReasoningEffort{
+        e("max"), e("xhigh"), e("high"), e("medium"), e("low"), e("minimal"), none,
+    };
+
+    var prng = std.Random.DefaultPrng.init(0x7317_c0de_2026);
+    const random = prng.random();
+    var listed: std.ArrayList(types.ReasoningEffort) = .empty;
+    defer listed.deinit(alloc);
+
+    for (0..1_000) |iter| {
+        listed.clearRetainingCapacity();
+        const mode: usize = if (iter < 9) iter else random.uintLessThan(usize, 14);
+        switch (mode) {
+            0 => {},
+            1 => try listed.append(alloc, none),
+            2 => try listed.appendSlice(alloc, &descending),
+            3 => try listed.appendSlice(alloc, &.{ e("minimal"), e("low") }),
+            4 => try listed.appendSlice(alloc, &.{ e("low"), e("high") }),
+            5 => try listed.appendSlice(alloc, &.{ e("high"), e("low"), none }),
+            6 => try listed.appendSlice(alloc, &.{ e("low"), e("low"), none, e("high"), none }),
+            7 => try listed.appendSlice(alloc, &.{ .auto, e("NONE"), e("fast"), e("deep") }),
+            8 => {
+                for (0..types.ReasoningEffort.max_options) |_| try listed.append(alloc, e("high"));
+                try listed.append(alloc, none);
+            },
+            else => {
+                const len = random.intRangeAtMost(usize, 0, types.ReasoningEffort.max_options * 2 + 8);
+                for (0..len) |_| {
+                    const raw = token_pool[random.uintLessThan(usize, token_pool.len)];
+                    if (types.ReasoningEffort.parse(raw)) |parsed| {
+                        try listed.append(alloc, parsed);
+                    }
+                }
+            },
+        }
+
+        const expected_in = Helpers.oracleLowest(listed.items);
+        const actual_in = lowestReasoningEffortIn(listed.items);
+        try std.testing.expect(Helpers.optionalEql(expected_in, actual_in));
+        try std.testing.expectEqual(
+            Helpers.containsEffort(listed.items, none),
+            actual_in != null and actual_in.?.eql(none),
+        );
+        if (actual_in) |got| {
+            try std.testing.expect(!got.isDefault());
+            try std.testing.expect(Helpers.containsEffort(listed.items, got));
+        }
+
+        const supports_flag = random.boolean();
+        const fallback_with_none = random.boolean();
+        const fallback: Capabilities = if (fallback_with_none)
+            .{ .supports_reasoning = true, .reasoning_efforts = .fromSlice(&.{ none, e("high") }) }
+        else
+            .{ .supports_reasoning = random.boolean() };
+        const caps = mergeCapabilities(fallback, .{
+            .supports_reasoning = supports_flag,
+            .reasoning_efforts = .fromSlice(listed.items),
+        });
+        const capped = caps.reasoning_efforts.slice();
+        try std.testing.expectEqual(@min(listed.items.len, types.ReasoningEffort.max_options), capped.len);
+
+        const expected_caps = Helpers.oracleLowest(capped);
+        const caps_before = caps;
+        const fast_mode = random.boolean();
+        var main_before: [wishes.len]ResolvedProviderOptions = undefined;
+        for (wishes, 0..) |wish, i| {
+            main_before[i] = resolveProviderOptionsForCapabilities(caps, wish, fast_mode);
+        }
+
+        const actual_caps = lowestReasoningEffort(caps);
+        try std.testing.expect(Helpers.optionalEql(expected_caps, actual_caps));
+        try std.testing.expectEqual(
+            Helpers.containsEffort(capped, none),
+            actual_caps != null and actual_caps.?.eql(none),
+        );
+        if (capped.len == 0) {
+            try std.testing.expectEqual(@as(?types.ReasoningEffort, null), actual_caps);
+        }
+        if (actual_caps) |got| {
+            try std.testing.expect(!got.isDefault());
+            try std.testing.expect(Helpers.containsEffort(capped, got));
+        }
+
+        try expectCapabilitiesEqualForTest(caps_before, caps);
+        for (wishes, 0..) |wish, i| {
+            const main_after = resolveProviderOptionsForCapabilities(caps, wish, fast_mode);
+            try std.testing.expect(Helpers.optionalEql(main_before[i].reasoning, main_after.reasoning));
+            try std.testing.expectEqual(main_before[i].fast, main_after.fast);
+            const expected_eff = effectiveEffort(caps, wish);
+            if (wish.isDefault() or expected_eff.isDefault()) {
+                try std.testing.expectEqual(@as(?types.ReasoningEffort, null), main_after.reasoning);
+            } else {
+                try std.testing.expect(main_after.reasoning != null and main_after.reasoning.?.eql(expected_eff));
+            }
+            if (Helpers.containsEffort(capped, e("high")) and wish.eql(e("high"))) {
+                try std.testing.expect(main_after.reasoning != null and main_after.reasoning.?.eql(e("high")));
+            }
+        }
+    }
 }

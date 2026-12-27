@@ -356,10 +356,33 @@ test "an archive page ranges over its own cycle's entries" {
 
 test "full transcript screen isolation: screen_epoch mismatch splits sameRequest and sameSurface" {
     const first = Request{ .screen_epoch = 1, .content_revision = 19, .cols = 80, .anchor = .tail };
-    const same = Request{ .screen_epoch = 1, .content_revision = 19, .cols = 80, .anchor = .tail };
     const other_epoch = Request{ .screen_epoch = 2, .content_revision = 19, .cols = 80, .anchor = .tail };
-    try std.testing.expect(sameRequest(first, same));
-    try std.testing.expect(sameSurface(first, same));
-    try std.testing.expect(!sameRequest(first, other_epoch));
-    try std.testing.expect(!sameSurface(first, other_epoch));
+    try std.testing.expect(sameRequest(first, first) and sameSurface(first, first));
+    try std.testing.expect(!sameRequest(first, other_epoch) and !sameSurface(first, other_epoch));
+
+    var prng = std.Random.DefaultPrng.init(0x7415_cafe);
+    const rng = prng.random();
+    const randReq = struct {
+        fn next(r: std.Random) Request {
+            const anchor: Anchor = switch (r.uintLessThan(u8, 3)) {
+                0 => .tail,
+                1 => .{ .entry_index = r.uintLessThan(usize, 8) },
+                else => .{ .archive = .{ .back = r.uintLessThan(u32, 4), .entry_index = r.uintLessThan(usize, 8) } },
+            };
+            return .{ .screen_epoch = r.uintLessThan(u64, 4), .content_revision = r.uintLessThan(u64, 4), .cols = 40 + r.uintLessThan(u16, 4), .anchor = anchor };
+        }
+    }.next;
+    for (0..4096) |_| {
+        const a = randReq(rng);
+        const b = randReq(rng);
+        try std.testing.expect(sameRequest(a, a) and sameSurface(a, a));
+        try std.testing.expectEqual(sameRequest(a, b), sameRequest(b, a));
+        try std.testing.expectEqual(sameSurface(a, b), sameSurface(b, a));
+        if (a.screen_epoch != b.screen_epoch) {
+            try std.testing.expect(!sameRequest(a, b) and !sameSurface(a, b));
+        } else {
+            try std.testing.expectEqual(a.cols == b.cols and std.meta.eql(a.anchor, b.anchor), sameSurface(a, b));
+            try std.testing.expectEqual(sameSurface(a, b) and a.content_revision == b.content_revision, sameRequest(a, b));
+        }
+    }
 }

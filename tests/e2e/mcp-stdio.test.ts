@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { pidWrittenTo, processAlive as isProcessAlive, signalProcess } from "./process-alive";
+import { parseToolResultJson } from "./tool-result-json";
 import {
   existsSync,
   linkSync,
@@ -3777,19 +3778,32 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
   // so only those names say which tool it is.
   async function childCallStatus(root: FixtureRoot, surface: "fx ask" | "TUI"): Promise<string> {
     let status = "";
+    let statusPolls = 0;
+    const maxTuiStatusPolls = 50;
     const alias = aliasOf("my_srv", "echo");
     const activeGateway = startDynamicFakeGateway(async (body) => {
       // The parent's own history holds the child's task, so its turns are
       // told apart first.
       if (body.includes('"toolCallId":"main_stop"')) return fakeGatewayFinalText("STATUS_PARENT_DONE");
-      if (body.includes('"toolCallId":"main_status"')) {
-        status ||= toolResultText(body, "main_status");
+      if (statusPolls > 0 && body.includes(`"toolCallId":"main_status_${statusPolls}"`)) {
+        status = toolResultText(body, `main_status_${statusPolls}`);
+        // In the TUI, the child's worker sends tools/call before the main loop
+        // drains its earlier search events and child_call's authoritative_started
+        // event into host.noteChildCall, so an early status poll can still show
+        // the first call (searching) or the gap after it instead of the second
+        // (stalled) call.
+        const secondCallDrained = status.includes(", in ") && status.includes(", 2 tool calls");
+        if (surface === "TUI" && !secondCallDrained && statusPolls < maxTuiStatusPolls) {
+          statusPolls += 1;
+          return fakeGatewayToolCall(`main_status_${statusPolls}`, "subagent", { request: { action: "status" } });
+        }
         return fakeGatewayToolCall("main_stop", "subagent", { request: { action: "stop", agent: "worker" } });
       }
       if (body.includes('"toolCallId":"create_child"')) {
         // Status once the child's call reached the server, which never answers it.
         await waitForCondition(() => existsSync(root.wireLogPath) && readWire(root.wireLogPath).some((entry) => entry.message.method === "tools/call"), 15_000);
-        return fakeGatewayToolCall("main_status", "subagent", { request: { action: "status" } });
+        statusPolls = 1;
+        return fakeGatewayToolCall("main_status_1", "subagent", { request: { action: "status" } });
       }
       if (body.includes('"toolCallId":"child_call"')) return fakeGatewayFinalText("STATUS_CHILD_DONE");
       if (body.includes('"toolCallId":"child_search"')) {
@@ -7390,7 +7404,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       }
       if (body.includes('"toolCallId":"create_bridge_child"')) return fakeGatewayFinalText("BRIDGE_PARENT_WAIT");
       if (body.includes('"toolCallId":"child_run"')) {
-        childSessionId = String(JSON.parse(toolResultText(body, "child_run")).session_id);
+        childSessionId = String(parseToolResultJson(toolResultText(body, "child_run")).session_id);
         return fakeGatewayFinalText("BRIDGE_CHILD_DONE");
       }
       if (body.includes("BRIDGE_CHILD_TASK")) {
@@ -7420,7 +7434,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
   }, 90_000);
 
   // What the command printed, from the shell tool's result.
-  const shellOutput = (result: string): string => JSON.parse(result).output_delta;
+  const shellOutput = (result: string): string => parseToolResultJson(result).output_delta;
 
   // A shell loop that follows each page's cursor, as a script paging through
   // a long list would.
@@ -7458,7 +7472,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     const activeGateway = startFakeGateway([
       fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 1000 }),
       async (body: string) => {
-        runResult = JSON.parse(toolResultText(body, "run_call"));
+        runResult = parseToolResultJson(toolResultText(body, "run_call"));
         writeFileSync(join(root.workspace, "go"), "");
         secondCode = await waitForFileValue(join(root.workspace, "second.code"), 15_000);
         callsInTurn = toolCalls(root).length;
@@ -7515,7 +7529,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       fakeGatewayToolCall("keep_call", "shell", { action: "run", command: keepCommand, yield_time_ms: 0 }),
       () => fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 30_000 }),
       async (body: string) => {
-        runResult = JSON.parse(toolResultText(body, "run_call"));
+        runResult = parseToolResultJson(toolResultText(body, "run_call"));
         writeFileSync(join(root.workspace, "go"), "");
         lateCode = await waitForFileValue(join(root.workspace, "late.code"), 15_000);
         writeFileSync(join(root.workspace, "done_keep"), "");
@@ -8036,7 +8050,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
         const root = bridgeRoot(`bridge-tty-set-v-${shellPath.split("/").pop()}`);
         for (const file of [".bash_profile", ".bashrc", ".zshrc"]) writeFileSync(join(root.home, file), "set -v\n");
         // Ubuntu's global zshrc runs compinit, which on the CI runner asks about its folders in a terminal and
-        // waits, as the "Install zsh" step of ci.yml says.
+        // waits, as the "Install zsh" step of .github/workflows/pr.yml says.
         writeFileSync(join(root.home, ".zshenv"), "skip_global_compinit=1\nset -v\n");
         const [seen] = await runShellCalls(root, [{
           action: "run",
@@ -8097,7 +8111,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     gateway = startFakeGateway([
       fakeGatewayToolCall("run_0", "shell", { action: "run", tty: true, yield_time_ms: 0, command: heldCallCommand("while true; do sleep 0.2; done") }),
       async (body: string) => {
-        const sessionId = JSON.parse(toolResultText(body, "run_0")).session_id;
+        const sessionId = parseToolResultJson(toolResultText(body, "run_0")).session_id;
         await review.start;
         terminalPid = await pidWrittenTo(join(root.workspace, "term.pid"), { timeoutMs: 10_000 });
         stopSentAt = Date.now();
@@ -8973,7 +8987,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
         fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 0 }),
         (body: string) => {
           runResultText = toolResultText(body, "run_call");
-          const runResult = JSON.parse(runResultText);
+          const runResult = parseToolResultJson(runResultText);
           void waitForFileText(root.traceLogPath, "a shell call follows command", 30_000).then((follows) => {
             if (!follows) return;
             writeFileSync(join(root.workspace, "go"), "");
@@ -9002,7 +9016,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       await tui.waitForComposer(10_000);
       // The run left the command waiting, and the interact that followed it
       // waited for its end, after its call.
-      expect(JSON.parse(runResultText).session_id).toBeTruthy();
+      expect(parseToolResultJson(runResultText).session_id).toBeTruthy();
       expect(goWritten).toBe(true);
       expect(interactResultText).toContain("call_exit=0");
       expect(interactResultText).not.toContain("invalid_shell_request");

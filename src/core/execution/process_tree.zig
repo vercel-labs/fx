@@ -1590,7 +1590,7 @@ fn listMacOSProcessIdsWith(
     );
     if (count <= 0) return error.ProcessTreeInspectionFailed;
     const pids = buffer[0..@min(@as(usize, @intCast(count)), buffer.len)];
-    // Reserve the list once, so the appends below never regrow it (R6.3).
+    // Reserve the list once, so the appends below never regrow it (RULES A7).
     try out.ensureUnusedCapacity(alloc, pids.len);
     for (pids) |pid| {
         if (pid > 0) out.appendAssumeCapacity(pid);
@@ -2807,6 +2807,7 @@ test "a stopped child, an exited child, and a gone pid count as stopped, and a r
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var running = try std.process.spawn(io, .{ .argv = &.{ "/bin/sleep", "30" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    errdefer running.kill(io);
     const pid = running.id.?;
     try std.testing.expect(!try processIsStopped(alloc, pid));
     try std.posix.kill(pid, .STOP);

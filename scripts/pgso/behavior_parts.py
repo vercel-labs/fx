@@ -128,7 +128,7 @@ def split_counts(repo_root: pathlib.Path, corpus: Corpus) -> dict[str, int]:
     run every test."""
     parts_by_file = _ci_parts(repo_root)
     counts: dict[str, int] = {}
-    for scenario in corpus.verification_scenarios:
+    for scenario in corpus.weekly_backstop_scenarios:
         if scenario.test_file is None or scenario.test_file not in parts_by_file:
             continue
         if not _imports_part_helper(repo_root, scenario.test_file):
@@ -162,7 +162,7 @@ def select_part(
     if len(names) != 1:
         raise PgsoError(f"a part runs exactly one scenario, got {len(names)}")
     name = names[0]
-    if name not in {item.name for item in corpus.verification_scenarios}:
+    if name not in {item.name for item in corpus.weekly_backstop_scenarios}:
         raise PgsoError(f"{name} is not a verification-only scenario")
     counts = split_counts(corpus.repo_root, corpus)
     if name not in counts:

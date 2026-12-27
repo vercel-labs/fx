@@ -32,7 +32,6 @@ import {
   shellQuote,
   startDynamicFakeGateway,
   startFakeGateway,
-  terminalFixtureShell,
   TmuxSession,
   tmuxAvailable,
 } from "./tmux-helpers";
@@ -42,7 +41,6 @@ import { PROVIDER_KEY_ERROR_SHOWN, PROVIDER_KEY_MARK, providerKeyErrorResponse, 
 import { terminalModeWithoutPendin } from "./terminal-mode";
 
 const TIMEOUT = 30_000;
-const TERMINAL_FIXTURE_SHELL = terminalFixtureShell();
 const MARKDOWN =
   "# Ask presentation\n\n" +
   "**bold** and [docs](https://example.com)\n\n" +
@@ -70,10 +68,10 @@ const PATH_COLUMN_TABLE =
   "| 3. Fix review friction | Reviewers must respect replies and dismissals. | src/review/github/ |\n";
 
 const RISK_TABLE =
-  "| Rank | Sev | Failure Mode (Source-Verified on 48785e1) | Exact Gap in vpg Today | Prior Art Parallel |\n" +
+  "| Rank | Sev | Failure Mode (Sample-Reviewed on 1a2b3c4) | Exact Gap in kvs Today | Prior Art Parallel |\n" +
   "|---:|---|---|---|---|\n" +
-  "| 1 | P0 | **GET /v1/pg Describe can execute mutations** | crates/pg-gateway/src/http/pg.rs:290 calls live query during Describe for row-returning SQL, including INSERT/UPDATE/DELETE ... RETURNING, *before* Execute or wire Sync | PG extended-protocol contract / Supabase PostgREST dry-run |\n" +
-  "| 2 | P0 | **Snapshot pin leaks across pooled sessions** | crates/vpage/src/snapshot.rs:118 keeps the pinned version in a thread-local that survives connection reuse | Neon compute pinning / PgBouncer transaction mode |\n";
+  "| 1 | P0 | **GET /v1/kv Prefetch can trigger refreshes** | crates/kv-replica/src/http/kv.rs:142 opens warm fetch during Prefetch for key-reloading ops, including APPEND/RENAME/EXPIRE ... BROADCAST, *before* Confirm or tail Mark | KV deferred-response contract / Upstream CacheNode dry-run |\n" +
+  "| 2 | P0 | **Manifest tag stays across pooled requests** | crates/store/src/revision.rs:204 holds the cached counter in a worker-local that outlasts connection reuse | Edge replica tagging / PoolProxy transaction mode |\n";
 
 const SHORT_COLUMNS_TABLE =
   "| Model | In | Out | p50 | p95 | Err | Cost | Cache | Tools |\n" +
@@ -1433,7 +1431,7 @@ describe("fx ask presentation", () => {
   }
 
   // A failed call's row says why only when the turn ended on it, as in the
-  // TUI (R1.4); `fx ask` marks its turn's end when it finishes.
+  // TUI (RULES A1); `fx ask` marks its turn's end when it finishes.
   test.skipIf(!tmuxAvailable())(
     "a shell request that fails last in the turn says why on its row",
     async () => {
@@ -2338,9 +2336,9 @@ describe("fx ask presentation", () => {
       expect(scrollback).not.toMatch(/[┌┬│┼└]/);
       expect(lines).toContain("Rank: 1");
       expect(lines).toContain("Sev: P0");
-      expect(lines).toContain("Failure Mode (Source-Verified on 48785e1)");
-      expect(lines).toContain("GET /v1/pg Describe can execute");
-      expect(lines).toContain("crates/pg-gateway/src/http/pg.rs:290");
+      expect(lines).toContain("Failure Mode (Sample-Reviewed on 1a2b3c4)");
+      expect(lines).toContain("GET /v1/kv Prefetch can trigger");
+      expect(lines).toContain("crates/kv-replica/src/http/kv.rs:142");
       expect(lines.filter((line) => /^─{20,}$/.test(line))).toHaveLength(1);
       expect(Math.max(...scrollback.split("\n").map((line) => Bun.stringWidth(line.trimEnd())))).toBeLessThanOrEqual(44);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -3958,7 +3956,7 @@ describe("fx ask presentation", () => {
       expect(output.lastIndexOf("\x1b[?7h")).toBeGreaterThan(lastAutowrapOff);
       expect(output.lastIndexOf("\x1b[?25h\x1b[?7h")).toBeGreaterThan(lastAutowrapOff);
       // After the Ctrl-C, fx starts no new area below the form, which would ask the terminal
-      // for its cursor first (R2.5).
+      // for its cursor first (RULES P2).
       const ctrlC = output.indexOf("^C");
       expect(ctrlC).toBeGreaterThanOrEqual(0);
       expect(output.slice(ctrlC)).not.toContain("\x1b[?7l");
@@ -5699,7 +5697,7 @@ describe("fx ask's late probe answers and pasted text", () => {
         await pressEnterAtLineWait(ask.pty);
       } else process.kill(fxChildPid(ask.pty.pid), signal);
       expect(await ask.pty.waitForOutput((output) => LEFT.test(output) && output.includes("__STATUS_["), TIMEOUT)).toBe(true);
-      // A signal ends fx at once (R2.5): only the shell's own read of what
+      // A signal ends fx at once (RULES P2): only the shell's own read of what
       // is left takes time.
       if (signal !== null) expect(Date.now() - started).toBeLessThan(3_000);
       expect(leftInInput(ask.pty)).toBe("");

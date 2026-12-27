@@ -1,10 +1,9 @@
 """Checks how CI runs the libfx package size check.
 
-The SDK package guards job in ci.yml reads the base commit's sizes from an
+The SDK package guards job in pr.yml reads the base commit's sizes from an
 artifact (actions: read) and the pull request's labels (pull-requests: read),
 passes the event and the pull request number to the check, and uploads its
-own sizes only on a push to main. Dev Release calls ci.yml, and a called job
-cannot ask for more than its caller gives, so its gate grants the same.
+own sizes only on a push to main.
 
 scripts/sdk-package-size-base.sh finds the base's sizes; it runs here against
 a local git remote and a fake gh.
@@ -356,7 +355,7 @@ class BaseScriptTests(unittest.TestCase):
 
 
     def test_only_a_main_run_of_this_repository_gives_the_base(self) -> None:
-        # The repository is public: a fork's pull request runs its own ci.yml
+        # The repository is public: a fork's pull request runs its own pr.yml
         # and can upload an artifact with this name and any sizes.
         self.artifact(11, {"libfx": {"packed": 1}})
         self.artifact(12, {"libfx": {"packed": 100}})

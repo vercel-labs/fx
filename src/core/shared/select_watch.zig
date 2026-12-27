@@ -69,8 +69,11 @@ pub fn Watch(comptime Condition: type) type {
 const TestCondition = struct {
     flag: *const std.atomic.Value(bool),
     deadline_ns: ?i96 = null,
+    checked: ?*std.Io.Event = null,
+    io: ?std.Io = null,
 
     pub fn cancelled(condition: TestCondition) bool {
+        if (condition.checked) |event| event.set(condition.io.?);
         return condition.flag.load(.acquire);
     }
 
@@ -238,8 +241,9 @@ test "stop makes a running watch return stopped" {
     var select: std.Io.Select(TestEvent) = .init(io, &buffer);
     // The task borrows this stack: a test that fails before the await ends it.
     errdefer select.cancelDiscard();
-    try select.concurrent(.watch, TestWatch.run, .{ &watch, io, TestCondition{ .flag = &flag } });
-    io.sleep(.fromMilliseconds(12), .awake) catch {};
+    var checked: std.Io.Event = .unset;
+    try select.concurrent(.watch, TestWatch.run, .{ &watch, io, TestCondition{ .flag = &flag, .checked = &checked, .io = io } });
+    checked.waitUncancelable(io);
     watch.stop(io);
     try std.testing.expectEqual(Outcome.stopped, try (try select.await()).watch);
     try std.testing.expect(select.cancel() == null);

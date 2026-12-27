@@ -202,8 +202,7 @@ async function withHost(
   options: {
     args?: string;
     instances?: number;
-    // A value of undefined removes the variable, such as FX_MODEL. Callers that
-    // need the fake gateway URLs pass a callback instead of widening the default env.
+    // A value of undefined removes the variable, such as FX_MODEL.
     env?:
       | Record<string, string | undefined>
       | ((gateway: { baseUrl: string; chatUrl: string }) => Record<string, string | undefined>);
@@ -212,12 +211,12 @@ async function withHost(
     // Filled with every request the fake gateway received, headers included.
     requests?: Array<{ body: string; headers: Headers }>;
     remainOnExit?: boolean;
-    // Optional path capturing fx stderr for callers inspecting crash output.
-    stderrPath?: string;
     // Reuse a profile and workspace across runs; the caller removes them.
     reuse?: { home: string; workspace: string };
     // Settings beside `sandbox`, written to the profile before fx starts.
     settings?: Record<string, unknown>;
+    // Captures fx stderr from the pane wrapper when set.
+    stderrPath?: string;
   },
   run: (host: Host) => Promise<void>,
 ): Promise<string[]> {
@@ -231,6 +230,7 @@ async function withHost(
     session = await TmuxSession.create({
       cmd: options.args ? `${JSON.stringify(FX_BIN)} ${options.args}` : shellQuote(FX_BIN),
       cwd: workspace,
+      stderrPath: options.stderrPath,
       env: {
         HOME: home,
         AI_GATEWAY_API_KEY: "fake-host-key",
@@ -242,14 +242,11 @@ async function withHost(
         FX_AUTO_UPGRADE: "0",
         FX_SOUND: "0",
         ...(options.instances ? { FX_TEST_INSTANCES: String(options.instances) } : {}),
-        ...(typeof options.env === "function"
-          ? options.env({ baseUrl: gateway.baseUrl, chatUrl: gateway.chatUrl })
-          : options.env),
+        ...(typeof options.env === "function" ? options.env(gateway) : options.env),
       },
       width: 120,
       height: 40,
       remainOnExit: options.remainOnExit ?? false,
-      stderrPath: options.stderrPath,
     });
     await session.waitForComposer(30_000);
     await run({ home, workspace, session, classifierRequests: gateway.classifierRequests });
@@ -1699,7 +1696,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
       async () => {
         // The first /close closes the launched instance and owes the notice for its queued prompt. The second closes
         // the last instance and ends fx. Right after the first, fx ends before a frame paints that notice, so the
-        // exit writes it among its last words; once a frame showed it, the exit does not write it again (R3.8).
+        // exit writes it among its last words; once a frame showed it, the exit does not write it again (RULES D9).
         await withHost(holdBOnCommand, { env: { FX_PERMISSION_MODE: "full-access", FX_TEST_STEER_YIELD_GRACE_MS: "600000" }, remainOnExit: true }, async ({ session, workspace }) => {
           await session.sendText("/launch");
           await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
@@ -1743,7 +1740,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
     async () => {
       // On the launched instance, /theme writes its notice into that instance's transcript, which the person is
       // looking at, and /close in the same burst closes the instance before a frame shows it. A session keeps no such
-      // notice, so the exit writes it, once, before the resume line (R3.8).
+      // notice, so the exit writes it, once, before the resume line (RULES D9).
       await withHost(answerByLetter, { remainOnExit: true }, async ({ session }) => {
         await session.sendText("/launch");
         await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
@@ -1776,7 +1773,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
         // The provider refuses alpha's request while main is on screen: the error goes to alpha's own transcript, and
         // a card on main's screen names it. The person never opens alpha's screen, so the exit owes that notice to no
         // one, whether Esc on the card ended alpha's wait or the card stopped alpha, and its last words must not write
-        // it (R8.4). The card holds what the person types, so it goes before `/quit`.
+        // it (RULES REL1). The card holds what the person types, so it goes before `/quit`.
         const marker = "HIDDEN_SUBAGENT_ERROR_5783";
         const respond = (body: string): Response => {
           const texts = userTexts(body);
@@ -1826,7 +1823,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
         // Two subagents: alpha's command ignores SIGTERM, so stopping its commands waits until the stop kills it;
         // beta has a prompt queued behind its own command. The test lets beta's command end once alpha got
         // SIGTERM, which is when the stop waits for alpha. A worker the stop has not reached by then starts beta's
-        // queued prompt (R3.8). Alpha's command would run for 30 s, so it still runs when the command is typed on a
+        // queued prompt (RULES D9). Alpha's command would run for 30 s, so it still runs when the command is typed on a
         // slow runner.
         const markers = mkdtempSync(join(tmpdir(), "fx-host-stop-set-"));
         const alphaStarted = join(markers, "alpha-started");
@@ -1903,7 +1900,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
         // The person steers beta on its own screen while its command runs. When the command ends, beta's next
         // request carries the steer, and the gateway reads it but never answers. The command then stops beta, so the
         // provider may or may not have the steer: the notice names it once with that doubt, and the exit does not
-        // name it again (R3.8).
+        // name it again (RULES D9).
         const markers = mkdtempSync(join(tmpdir(), "fx-host-stranded-steer-"));
         const betaStarted = join(markers, "beta-started");
         const betaRelease = join(markers, "beta-release");
@@ -1983,7 +1980,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
       async () => {
         // Main runs a command that ignores SIGTERM, so the switch waits for main's turn until it kills the command.
         // Beta has a prompt queued behind its own command, which the test ends once main got SIGTERM: beta's turn
-        // then goes on in that wait, and a subagent the switch has not held starts its queued prompt (R3.8). Main's
+        // then goes on in that wait, and a subagent the switch has not held starts its queued prompt (RULES D9). Main's
         // command would run for 30 s, so it still runs when the command is typed on a slow runner. Beta then calls
         // `wait`, which must say the held message starts its next turn and must not hand it over.
         const markers = mkdtempSync(join(tmpdir(), "fx-host-switch-wait-"));
@@ -2082,7 +2079,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
     async () => {
       // The subagent's command ignores SIGTERM, so the close waits for its thread for a while. The instance's own
       // command ends just after /close begins, and its turn would then go on to the queued prompt unless the close
-      // stopped the instance's worker first (R3.8).
+      // stopped the instance's worker first (RULES D9).
       const markers = mkdtempSync(join(tmpdir(), "fx-host-close-race-"));
       const marker = join(markers, "release");
       let instanceWaits = false;
@@ -2178,7 +2175,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
   );
 
   // The exit's last words for an unsaved session whose launched instance holds a queued prompt behind its running
-  // turn. No session log keeps that prompt, so the exit says it was not sent and cannot come back, once (R3.8).
+  // turn. No session log keeps that prompt, so the exit says it was not sent and cannot come back, once (RULES D9).
   const UNSAVED_QUEUED_EXIT_LINE = "1 queued prompt was not sent. It was not saved, so it cannot come back.";
 
   async function withUnsavedQueuedInstance(env: Record<string, string>, run: (host: Host) => Promise<void>): Promise<void> {
@@ -2245,7 +2242,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
       async () => {
         // The exit holds while it gives the terminal back. A signal cuts it there, as a third Ctrl+C sends SIGINT
         // once the terminal is back; with no signal, the closer cuts it at its deadline. The cut writes the line the
-        // exit kept when it began (R3.8).
+        // exit kept when it began (RULES D9).
         const markers = mkdtempSync(join(tmpdir(), "fx-host-exit-cut-"));
         const heldPath = join(markers, "shutdown.held");
         const releasePath = join(markers, "shutdown.release");
@@ -3327,7 +3324,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         let printed = "";
         await withHost(answerByLetter, { instances: 3, remainOnExit: true, reuse: { home, workspace } }, async ({ session }) => {
           await session.sendText("HOST_A only");
-          await session.waitForText("HOST_ANSWER_A", 30_000);
+          await session.waitForReplyAndTurnEnd("HOST_ANSWER_A", 30_000);
           await session.waitForComposer(15_000);
           await Bun.sleep(500);
           // Only fx 1 saved a session, so there is no group to record.
@@ -5602,22 +5599,19 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
   function readStderrTail(stderrPath: string): string {
     if (!existsSync(stderrPath)) return "";
     const text = readFileSync(stderrPath, "utf8");
-    return text.length > 2000 ? text.slice(-2000) : text;
+    return text.slice(-2000).trim();
   }
 
   async function withTranscriptHost(
     respond: (body: string) => Response,
     run: (ctx: { session: TmuxSession; workspace: string; fxHome: string; crashPath: string }) => Promise<void>,
   ) {
-    let home: string | null = null;
-    let workspace: string | null = null;
-    let stderrPath: string | null = null;
+    const home = createIsolatedTestHome();
+    const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-transcript-")));
+    const fxHome = join(home, ".fx");
+    const stderrPath = join(home, "stderr.log");
+    const crashPath = join(fxHome, "diagnostics", "last-crash.jsonl");
     try {
-      home = createIsolatedTestHome();
-      const fxHome = join(home, ".fx");
-      workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-transcript-")));
-      stderrPath = join(home, "stderr.log");
-      const crashPath = join(fxHome, "diagnostics", "last-crash.jsonl");
       await withHost(
         respond,
         {
@@ -5627,28 +5621,20 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
           stderrPath,
           env: ({ baseUrl, chatUrl }) => ({
             FX_HOME: fxHome,
-            FX_GATEWAY_BASE_URL: baseUrl,
-            FX_GATEWAY_CHAT_URL: chatUrl,
             FX_TEST_GATEWAY_CHAT_URL: chatUrl,
             FX_TEST_GEMINI_BASE_URL: baseUrl,
-            FX_AUTO_UPGRADE: "0",
-            FX_SOUND: "0",
             FX_DISABLE_KEYCHAIN: "1",
           }),
         },
-        async ({ session }) => {
-          await run({ session, workspace: workspace!, fxHome, crashPath });
-        },
+        ({ session }) => run({ session, workspace, fxHome, crashPath }),
       );
     } catch (err) {
-      if (stderrPath) {
-        const stderr = readStderrTail(stderrPath).trim();
-        if (stderr && err instanceof Error) err.message = `${err.message}\nfx stderr:\n${stderr}`;
-      }
+      const stderr = readStderrTail(stderrPath);
+      if (stderr && err instanceof Error) err.message = `${err.message}\nfx stderr:\n${stderr}`;
       throw err;
     } finally {
-      if (home) cleanupIsolatedTestHome(home);
-      if (workspace) rmSync(workspace, { recursive: true, force: true });
+      cleanupIsolatedTestHome(home);
+      rmSync(workspace, { recursive: true, force: true });
     }
   }
 
@@ -5728,62 +5714,61 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
     TIMEOUT,
   );
 
+  async function expectFullTranscriptOnlyA(session: TmuxSession, crashPath: string) {
+    await session.sendKeys("C-o");
+    const opened = await waitForTranscriptOrExit(
+      session,
+      (pane) =>
+        pane.includes(FULL_TRANSCRIPT_FOOTER) &&
+        (pane.includes("INST_A_LINE_") || pane.includes("INST_B_LINE_")),
+    );
+    let home = opened;
+    if (!opened.status.dead) {
+      await session.sendKeys("Home");
+      home = await waitForTranscriptOrExit(
+        session,
+        (pane) => pane.includes(transcriptLine("A", 1)) || pane.includes(transcriptLine("B", 1)),
+      );
+    }
+    const diagnostic = `opened pane:\n${opened.pane.trimEnd()}\n\nhome pane:\n${home.pane.trimEnd()}`;
+    expect(
+      {
+        dead: home.status.dead,
+        status: home.status.status,
+        crash: existsSync(crashPath),
+        openHasA: opened.pane.includes(transcriptLine("A", TRANSCRIPT_BLOB_LINES)),
+        openHasB: opened.pane.includes("INST_B_LINE_"),
+        homeHasA: home.pane.includes(transcriptLine("A", 1)),
+        homeHasB: home.pane.includes("INST_B_LINE_"),
+      },
+      diagnostic,
+    ).toEqual({
+      dead: false,
+      status: null,
+      crash: false,
+      openHasA: true,
+      openHasB: false,
+      homeHasA: true,
+      homeHasB: false,
+    });
+    await session.sendKeys("Escape");
+    await session.waitForPane((pane) => !pane.includes(FULL_TRANSCRIPT_FOOTER), TRANSCRIPT_EXIT_WAIT_MS);
+    await quitWith(session, "/quit");
+    expect(session.paneStatus()).toEqual({ dead: true, status: 0 });
+    expect(existsSync(crashPath)).toBe(false);
+  }
+
   test(
     "full transcript stays isolated across instances: switching from fx 2 to fx 1 with matched revision shows fx 1",
     async () => {
       await withTranscriptHost(readBlobRespond(false), async ({ session, workspace, fxHome, crashPath }) => {
         await setupMatchedTranscriptInstances(session, workspace, fxHome);
-
         await switchAgent(session, 1);
         await session.waitForPane(
           (pane) => pane.includes("fx 1/2") && pane.includes("file_A.txt") && hasEmptyComposer(pane),
           TRANSCRIPT_EXIT_WAIT_MS,
         );
-
-        await session.sendKeys("C-o");
-        const opened = await waitForTranscriptOrExit(
-          session,
-          (pane) =>
-            pane.includes(FULL_TRANSCRIPT_FOOTER) &&
-            (pane.includes("INST_A_LINE_") || pane.includes("INST_B_LINE_")),
-        );
-
-        let home = opened;
-        if (!opened.status.dead) {
-          await session.sendKeys("Home");
-          home = await waitForTranscriptOrExit(
-            session,
-            (pane) => pane.includes(transcriptLine("A", 1)) || pane.includes(transcriptLine("B", 1)),
-          );
-        }
-
-        const diagnostic = `opened pane:\n${opened.pane.trimEnd()}\n\nhome pane:\n${home.pane.trimEnd()}`;
-        expect(
-          {
-            dead: home.status.dead,
-            status: home.status.status,
-            crash: existsSync(crashPath),
-            openHasA: opened.pane.includes(transcriptLine("A", TRANSCRIPT_BLOB_LINES)),
-            openHasB: opened.pane.includes("INST_B_LINE_"),
-            homeHasA: home.pane.includes(transcriptLine("A", 1)),
-            homeHasB: home.pane.includes("INST_B_LINE_"),
-          },
-          diagnostic,
-        ).toEqual({
-          dead: false,
-          status: null,
-          crash: false,
-          openHasA: true,
-          openHasB: false,
-          homeHasA: true,
-          homeHasB: false,
-        });
-
-        await session.sendKeys("Escape");
-        await session.waitForPane((pane) => !pane.includes(FULL_TRANSCRIPT_FOOTER), TRANSCRIPT_EXIT_WAIT_MS);
-        await quitWith(session, "/quit");
-        expect(session.paneStatus()).toEqual({ dead: true, status: 0 });
-        expect(existsSync(crashPath)).toBe(false);
+        await expectFullTranscriptOnlyA(session, crashPath);
       });
     },
     TIMEOUT,
@@ -5794,7 +5779,6 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
     async () => {
       await withTranscriptHost(readBlobRespond(false), async ({ session, workspace, fxHome, crashPath }) => {
         await setupMatchedTranscriptInstances(session, workspace, fxHome);
-
         await session.sendText("/close");
         await session.waitForPane(
           (pane) =>
@@ -5804,51 +5788,67 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
             hasEmptyComposer(pane),
           TRANSCRIPT_EXIT_WAIT_MS,
         );
+        await expectFullTranscriptOnlyA(session, crashPath);
+      });
+    },
+    TIMEOUT,
+  );
 
-        await session.sendKeys("C-o");
-        const opened = await waitForTranscriptOrExit(
-          session,
-          (pane) =>
-            pane.includes(FULL_TRANSCRIPT_FOOTER) &&
-            (pane.includes("INST_A_LINE_") || pane.includes("INST_B_LINE_")),
-        );
-
-        let home = opened;
-        if (!opened.status.dead) {
-          await session.sendKeys("Home");
-          home = await waitForTranscriptOrExit(
-            session,
-            (pane) => pane.includes(transcriptLine("A", 1)) || pane.includes(transcriptLine("B", 1)),
-          );
+  test(
+    "full transcript stays isolated across instances: fixed-seed randomized toggle switch and close stays isolated",
+    async () => {
+      await withTranscriptHost(readBlobRespond(false), async ({ session, workspace, fxHome, crashPath }) => {
+        await setupMatchedTranscriptInstances(session, workspace, fxHome);
+        let seed = 0x7415 >>> 0;
+        const next = () => {
+          seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+          return seed;
+        };
+        let active: 1 | 2 = 2;
+        let open = false;
+        const checkExclusive = (pane: string, tag: "A" | "B") => {
+          const other = tag === "A" ? "B" : "A";
+          expect({ dead: session.paneStatus().dead, crash: existsSync(crashPath), own: pane.includes(`INST_${tag}_LINE_`), leaked: pane.includes(`INST_${other}_LINE_`) }).toEqual({ dead: false, crash: false, own: true, leaked: false });
+        };
+        for (let i = 0; i < 6; i++) {
+          const tag = active === 1 ? "A" : "B";
+          if (!open) {
+            if (next() % 2 === 0) {
+              active = active === 1 ? 2 : 1;
+              const nextTag = active === 1 ? "A" : "B";
+              await switchAgent(session, active);
+              await session.waitForPane((p) => p.includes(`fx ${active}/2`) && p.includes(`file_${nextTag}.txt`) && hasEmptyComposer(p), TRANSCRIPT_EXIT_WAIT_MS);
+            } else {
+              await session.sendKeys("C-o");
+              const res = await waitForTranscriptOrExit(session, (p) => p.includes(FULL_TRANSCRIPT_FOOTER) && (p.includes("INST_A_LINE_") || p.includes("INST_B_LINE_")));
+              checkExclusive(res.pane, tag);
+              open = true;
+            }
+          } else {
+            const pick = next() % 3;
+            if (pick === 0) {
+              await session.sendKeys("Escape");
+              await session.waitForPane((p) => !p.includes(FULL_TRANSCRIPT_FOOTER), TRANSCRIPT_EXIT_WAIT_MS);
+              open = false;
+            } else {
+              const line = pick === 1 ? 1 : TRANSCRIPT_BLOB_LINES;
+              await session.sendKeys(pick === 1 ? "Home" : "End");
+              const res = await waitForTranscriptOrExit(session, (p) => p.includes(transcriptLine("A", line)) || p.includes(transcriptLine("B", line)));
+              checkExclusive(res.pane, tag);
+            }
+          }
         }
-
-        const diagnostic = `opened pane:\n${opened.pane.trimEnd()}\n\nhome pane:\n${home.pane.trimEnd()}`;
-        expect(
-          {
-            dead: home.status.dead,
-            status: home.status.status,
-            crash: existsSync(crashPath),
-            openHasA: opened.pane.includes(transcriptLine("A", TRANSCRIPT_BLOB_LINES)),
-            openHasB: opened.pane.includes("INST_B_LINE_"),
-            homeHasA: home.pane.includes(transcriptLine("A", 1)),
-            homeHasB: home.pane.includes("INST_B_LINE_"),
-          },
-          diagnostic,
-        ).toEqual({
-          dead: false,
-          status: null,
-          crash: false,
-          openHasA: true,
-          openHasB: false,
-          homeHasA: true,
-          homeHasB: false,
-        });
-
-        await session.sendKeys("Escape");
-        await session.waitForPane((pane) => !pane.includes(FULL_TRANSCRIPT_FOOTER), TRANSCRIPT_EXIT_WAIT_MS);
-        await quitWith(session, "/quit");
-        expect(session.paneStatus()).toEqual({ dead: true, status: 0 });
-        expect(existsSync(crashPath)).toBe(false);
+        if (open) {
+          await session.sendKeys("Escape");
+          await session.waitForPane((p) => !p.includes(FULL_TRANSCRIPT_FOOTER), TRANSCRIPT_EXIT_WAIT_MS);
+        }
+        if (active === 1) {
+          await switchAgent(session, 2);
+          await session.waitForPane((p) => p.includes("fx 2/2") && hasEmptyComposer(p), TRANSCRIPT_EXIT_WAIT_MS);
+        }
+        await session.sendText("/close");
+        await session.waitForPane((p) => !p.includes("fx 2/2") && p.includes("file_A.txt") && hasEmptyComposer(p), TRANSCRIPT_EXIT_WAIT_MS);
+        await expectFullTranscriptOnlyA(session, crashPath);
       });
     },
     TIMEOUT,

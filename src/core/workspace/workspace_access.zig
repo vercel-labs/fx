@@ -38,6 +38,10 @@ pub const Error = Allocator.Error || error{
     TooManyDirectories,
 };
 
+pub const UpgradeLaunchError = Error || error{
+    RetargetedAdditionalDirectory,
+};
+
 pub const Entry = struct {
     path: []u8,
     saved: bool,
@@ -417,13 +421,13 @@ pub const WorkspaceAccess = struct {
         return replacement;
     }
 
-    pub fn applyLaunch(
-        self: *WorkspaceAccess,
+    fn stageLaunch(
+        self: *const WorkspaceAccess,
         alloc: Allocator,
         primary_directory: []const u8,
         command_line_directories: []const []const u8,
         saved_suppressed: bool,
-    ) Error!void {
+    ) Error!WorkspaceAccess {
         var replacement = WorkspaceAccess{
             .saved_suppressed = saved_suppressed,
         };
@@ -452,8 +456,64 @@ pub const WorkspaceAccess = struct {
             try appendOwnedEntryOrMerge(alloc, &replacement, canonical, false, true, true);
         }
         replacement.recomputeActive();
+        return replacement;
+    }
+
+    pub fn applyLaunch(
+        self: *WorkspaceAccess,
+        alloc: Allocator,
+        primary_directory: []const u8,
+        command_line_directories: []const []const u8,
+        saved_suppressed: bool,
+    ) Error!void {
+        const replacement = try self.stageLaunch(alloc, primary_directory, command_line_directories, saved_suppressed);
         self.deinit(alloc);
         self.* = replacement;
+    }
+
+    /// Applies launch `--add-dir` entries for an `--upgrade-relaunch` startup
+    /// only when every installed command-line entry matches the exact canonical
+    /// identity inherited on the command line. Compares the staged entries
+    /// directly rather than performing a second pre-use realpath check.
+    pub fn applyUpgradeLaunch(
+        self: *WorkspaceAccess,
+        alloc: Allocator,
+        primary_directory: []const u8,
+        command_line_directories: []const []const u8,
+        saved_suppressed: bool,
+    ) UpgradeLaunchError!void {
+        var replacement = try self.stageLaunch(alloc, primary_directory, command_line_directories, saved_suppressed);
+        errdefer replacement.deinit(alloc);
+        try verifyInheritedCommandLineEntries(&replacement, command_line_directories);
+        self.deinit(alloc);
+        self.* = replacement;
+    }
+
+    fn verifyInheritedCommandLineEntries(
+        access: *const WorkspaceAccess,
+        command_line_directories: []const []const u8,
+    ) UpgradeLaunchError!void {
+        for (command_line_directories) |inherited| {
+            var matched = false;
+            for (access.entries) |entry| {
+                if (entry.command_line and entry.available and std.mem.eql(u8, entry.path, inherited)) {
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) return error.RetargetedAdditionalDirectory;
+        }
+        for (access.entries) |entry| {
+            if (!entry.command_line) continue;
+            var matched = false;
+            for (command_line_directories) |inherited| {
+                if (std.mem.eql(u8, entry.path, inherited)) {
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) return error.RetargetedAdditionalDirectory;
+        }
     }
 
     fn removalIdentityAlloc(
@@ -1528,4 +1588,95 @@ test "canonicalExistingDirectory and statCanonicalDirectory return NotDirectory 
     defer alloc.free(ancestor_blocked);
     try std.testing.expectError(error.NotDirectory, statCanonicalDirectory(ancestor_blocked));
     try std.testing.expectError(error.NotDirectory, canonicalExistingDirectory(alloc, primary, ancestor_blocked));
+}
+
+test "applyUpgradeLaunch rejects retargeted or non-canonical inherited command-line directories without mutating access" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "primary", .default_dir);
+    try tmp.dir.createDir(io, "approved", .default_dir);
+    try tmp.dir.createDir(io, "other", .default_dir);
+    try tmp.dir.createDir(io, "victim", .default_dir);
+
+    const primary = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "primary");
+    defer alloc.free(primary);
+    const approved = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "approved");
+    defer alloc.free(approved);
+    const other = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "other");
+    defer alloc.free(other);
+
+    // Unmodified canonical inherited directories (including duplicate) succeed.
+    {
+        var access = try WorkspaceAccess.init(alloc, primary, &.{approved}, &.{}, false);
+        defer access.deinit(alloc);
+        try access.applyUpgradeLaunch(alloc, primary, &.{ approved, approved, other }, false);
+        try std.testing.expectEqual(@as(usize, 2), access.entries.len);
+        try std.testing.expect(access.entries[0].saved and access.entries[0].command_line);
+        try std.testing.expectEqualStrings(approved, access.entries[0].path);
+        try std.testing.expect(!access.entries[1].saved and access.entries[1].command_line);
+        try std.testing.expectEqualStrings(other, access.entries[1].path);
+    }
+
+    // Non-canonical spelling (relative path) is rejected without mutating access.
+    {
+        var access: WorkspaceAccess = .{};
+        defer access.deinit(alloc);
+        try std.testing.expectError(
+            error.RetargetedAdditionalDirectory,
+            access.applyUpgradeLaunch(alloc, primary, &.{"../approved"}, false),
+        );
+        try std.testing.expectEqual(@as(usize, 0), access.entries.len);
+    }
+
+    // Retargeting an inherited directory to a symlink pointing at an unapproved
+    // directory is rejected without installing the victim root.
+    try tmp.dir.deleteDir(io, "approved");
+    tmp.dir.symLink(io, "victim", "approved", .{ .is_directory = true }) catch |err| switch (err) {
+        error.AccessDenied => return error.SkipZigTest,
+        else => return err,
+    };
+    {
+        var access: WorkspaceAccess = .{};
+        defer access.deinit(alloc);
+        try std.testing.expectError(
+            error.RetargetedAdditionalDirectory,
+            access.applyUpgradeLaunch(alloc, primary, &.{approved}, false),
+        );
+        try std.testing.expectEqual(@as(usize, 0), access.entries.len);
+    }
+
+    // Even when the path was also a saved directory, a retargeted --add-dir is rejected.
+    {
+        var access = try WorkspaceAccess.init(alloc, primary, &.{}, &.{}, false);
+        defer access.deinit(alloc);
+        try appendEntry(alloc, &access, .{
+            .path = try alloc.dupe(u8, approved),
+            .saved = true,
+            .command_line = false,
+            .available = true,
+            .active = true,
+        });
+        try std.testing.expectError(
+            error.RetargetedAdditionalDirectory,
+            access.applyUpgradeLaunch(alloc, primary, &.{approved}, false),
+        );
+        try std.testing.expectEqual(@as(usize, 1), access.entries.len);
+        try std.testing.expect(!access.entries[0].command_line);
+        try std.testing.expectEqualStrings(approved, access.entries[0].path);
+    }
+
+    // Retargeting one inherited directory onto another inherited directory is also rejected.
+    try tmp.dir.deleteFile(io, "approved");
+    try tmp.dir.symLink(io, "other", "approved", .{ .is_directory = true });
+    {
+        var access: WorkspaceAccess = .{};
+        defer access.deinit(alloc);
+        try std.testing.expectError(
+            error.RetargetedAdditionalDirectory,
+            access.applyUpgradeLaunch(alloc, primary, &.{ approved, other }, false),
+        );
+        try std.testing.expectEqual(@as(usize, 0), access.entries.len);
+    }
 }

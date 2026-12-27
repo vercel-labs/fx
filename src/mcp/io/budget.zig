@@ -211,12 +211,13 @@ pub const Budget = struct {
 
 const testing = std.testing;
 
-fn takeThenMark(b: *Budget, n: usize, done: *std.atomic.Value(bool)) Io.Cancelable!void {
+fn takeThenMark(b: *Budget, n: usize, done: *Io.Event) Io.Cancelable!void {
     try b.take(testing.io, n);
-    done.store(true, .release);
+    done.set(testing.io);
 }
 
-/// Long enough for a started reader to reach its wait.
+/// Long enough for a started reader to reach its wait; no hook announces when a
+/// concurrent task enters `Budget`'s wait queue.
 fn settle() void {
     Io.sleep(testing.io, .fromMilliseconds(settle_ms), .awake) catch {};
 }
@@ -225,37 +226,31 @@ fn settle() void {
 const wait_ms = 2_000;
 /// The pause that lets a fresh task reach its first wait.
 const settle_ms = 50;
-/// The wait between polls of a task that is not done yet.
-const poll_step_ms = 10;
 
 /// Whether `done` is set within `ms`: a reader that never wakes fails a test
 /// instead of hanging it.
-fn doneWithin(done: *std.atomic.Value(bool), ms: u32) bool {
-    var waited: u32 = 0;
-    while (!done.load(.acquire)) : (waited += poll_step_ms) {
-        if (waited >= ms) return false;
-        Io.sleep(testing.io, .fromMilliseconds(poll_step_ms), .awake) catch {};
-    }
+fn doneWithin(done: *Io.Event, ms: u32) bool {
+    done.waitTimeout(testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(ms) } }) catch return false;
     return true;
 }
 
 test "a message over the budget goes once nothing is held, and one that fits waits behind it" {
     var b: Budget = .{ .max = 16 };
     try b.take(testing.io, 8);
-    var big_done: std.atomic.Value(bool) = .init(false);
+    var big_done: Io.Event = .unset;
     var big = try testing.io.concurrent(takeThenMark, .{ &b, 20, &big_done });
     defer big.cancel(testing.io) catch {};
     settle();
-    var small_done: std.atomic.Value(bool) = .init(false);
+    var small_done: Io.Event = .unset;
     var small = try testing.io.concurrent(takeThenMark, .{ &b, 4, &small_done });
     defer small.cancel(testing.io) catch {};
     settle();
     // Four more would fit, but the large one came first.
-    try testing.expect(!big_done.load(.acquire) and !small_done.load(.acquire));
+    try testing.expect(!big_done.isSet() and !small_done.isSet());
     b.give(testing.io, 8);
     try testing.expect(doneWithin(&big_done, wait_ms));
     settle();
-    try testing.expect(!small_done.load(.acquire));
+    try testing.expect(!small_done.isSet());
     b.give(testing.io, 20);
     try testing.expect(doneWithin(&small_done, wait_ms));
     try testing.expectEqual(@as(usize, 4), b.used);
@@ -288,32 +283,32 @@ test "a large message's buffer is reused for the next, and a small one is freed"
 test "a reader cancelled while it waits leaves the line, and the one behind it goes" {
     var b: Budget = .{ .max = 16 };
     try b.take(testing.io, 12);
-    var first_done: std.atomic.Value(bool) = .init(false);
+    var first_done: Io.Event = .unset;
     var first = try testing.io.concurrent(takeThenMark, .{ &b, 16, &first_done });
     // Cancelled below; on an earlier failure, here, so no reader outlives the test.
     var first_ended = false;
     defer if (!first_ended) first.cancel(testing.io) catch {};
     settle();
-    var second_done: std.atomic.Value(bool) = .init(false);
+    var second_done: Io.Event = .unset;
     var second = try testing.io.concurrent(takeThenMark, .{ &b, 4, &second_done });
     defer second.cancel(testing.io) catch {};
     settle();
-    try testing.expect(!second_done.load(.acquire));
+    try testing.expect(!second_done.isSet());
     first_ended = true;
     try testing.expectError(error.Canceled, first.cancel(testing.io));
     try testing.expect(doneWithin(&second_done, wait_ms));
-    try testing.expect(!first_done.load(.acquire));
+    try testing.expect(!first_done.isSet());
     try testing.expectEqual(@as(usize, 16), b.used);
 }
 
-fn growThenMark(b: *Budget, r: *Read, held: usize, done: *std.atomic.Value(bool)) Io.Cancelable!void {
+fn growThenMark(b: *Budget, r: *Read, held: usize, done: *Io.Event) Io.Cancelable!void {
     try b.grow(testing.io, r, held);
-    done.store(true, .release);
+    done.set(testing.io);
 }
 
-fn postThenMark(b: *Budget, r: *Read, len: usize, done: *std.atomic.Value(bool)) Io.Cancelable!void {
+fn postThenMark(b: *Budget, r: *Read, len: usize, done: *Io.Event) Io.Cancelable!void {
     try b.post(testing.io, r, len);
-    done.store(true, .release);
+    done.set(testing.io);
 }
 
 test "a read within its allowance never waits, even with the budget full" {
@@ -333,11 +328,11 @@ test "one reader at a time reads past its allowance, and the next waits until it
     try testing.expect(first.large and b.used == 4);
     var second: Read = .{};
     try b.grow(testing.io, &second, 4);
-    var second_done: std.atomic.Value(bool) = .init(false);
+    var second_done: Io.Event = .unset;
     var task = try testing.io.concurrent(growThenMark, .{ &b, &second, 6, &second_done });
     defer task.cancel(testing.io) catch {};
     settle();
-    try testing.expect(!second_done.load(.acquire));
+    try testing.expect(!second_done.isSet());
     try b.post(testing.io, &first, 8);
     try testing.expect(doneWithin(&second_done, wait_ms));
     try testing.expect(second.large);
@@ -359,18 +354,18 @@ test "a small message leaves the large read room for its next step and its allow
     }
     // A sixth would leave less than the reserve: it waits.
     try b.grow(testing.io, &small, 2);
-    var small_done: std.atomic.Value(bool) = .init(false);
+    var small_done: Io.Event = .unset;
     var task = try testing.io.concurrent(postThenMark, .{ &b, &small, 2, &small_done });
     var task_ended = false;
     defer if (!task_ended) task.cancel(testing.io) catch {};
     settle();
-    try testing.expect(!small_done.load(.acquire));
+    try testing.expect(!small_done.isSet());
     // The large read goes on and posts without waiting.
     try b.grow(testing.io, &large, 6);
     try b.post(testing.io, &large, 6);
     try testing.expectEqual(@as(usize, 16), b.used);
     settle();
-    try testing.expect(!small_done.load(.acquire));
+    try testing.expect(!small_done.isSet());
     // Once the host takes a message, the small one fits.
     b.give(testing.io, 2);
     try testing.expect(doneWithin(&small_done, wait_ms));
@@ -387,12 +382,12 @@ test "a large read cancelled while it waits for room gives back what it counted,
     try b.grow(testing.io, &first, 4);
     try b.grow(testing.io, &first, 6);
     try testing.expectEqual(@as(usize, 8), b.used);
-    var first_done: std.atomic.Value(bool) = .init(false);
+    var first_done: Io.Event = .unset;
     var task = try testing.io.concurrent(growThenMark, .{ &b, &first, 8, &first_done });
     var task_ended = false;
     defer if (!task_ended) task.cancel(testing.io) catch {};
     settle();
-    try testing.expect(!first_done.load(.acquire));
+    try testing.expect(!first_done.isSet());
     task_ended = true;
     try testing.expectError(error.Canceled, task.cancel(testing.io));
     b.drop(testing.io, &first);
@@ -414,12 +409,12 @@ test "the large read posts once there is room for its allowance too" {
     try b.grow(testing.io, &large, 4);
     try testing.expectEqual(@as(usize, 8), b.used);
     // Its message of 4 with the host's 6 is 10: more than the budget.
-    var done: std.atomic.Value(bool) = .init(false);
+    var done: Io.Event = .unset;
     var task = try testing.io.concurrent(postThenMark, .{ &b, &large, 4, &done });
     var task_ended = false;
     defer if (!task_ended) task.cancel(testing.io) catch {};
     settle();
-    try testing.expect(!done.load(.acquire));
+    try testing.expect(!done.isSet());
     b.give(testing.io, 6);
     try testing.expect(doneWithin(&done, wait_ms));
     task_ended = true;

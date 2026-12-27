@@ -17,7 +17,7 @@ Each line is a fact, not a habit. The question "is this true, or only how we do 
 | F3 | Every write can fail: out of memory leaves the session usable, and a disk fault poisons it (D40). A failed write leaves nothing on disk. | `commitTurnLocked` fails before its batch lands on out of memory; a store fault makes the manager refuse later writes. |
 | F4 | fx can die at any instant. Only synced lines survive, and the next launch resumes an open log turn unless a `turn_cancelling` line is in it (D108). | `kill -9`, power loss; `session_manager` folds `open_turn_cancelling`. |
 | F5 | A `turn_cancelling` line ends the whole open log turn as cancelled, also what a later turn wrote into it. | `system-design.md` D108: the turn "keeps taking items until its own end", and the manager ends it with `cancel`. |
-| F6 | No input thread may wait for the disk. A cancel only asks; a thread of its own writes the mark. | RULES.md R2.1; the cancel marker. |
+| F6 | No input thread may wait for the disk. A cancel only asks; a thread of its own writes the mark. | RULES.md H3; the cancel marker. |
 | F7 | "Cancelled" is a promise: no launch continues that turn. | Resume.tla `ShownCancelKept`. |
 | F8 | A screen shows one session; a notice belongs to the session of its turn. | `/new`, `/resume`. |
 
@@ -54,12 +54,12 @@ Each bug is a config of `../TurnCancel.tla` that must break the rule named besid
 | B2 | "Cancelled" showed once the worker was done, before the end was saved. | ShownCancelKept (`cancelled-when-done`) | `app_worker_runtime.zig` "a cancel whose mark is not synced says Cancelled once the loop saved its turn's end (D108)"; `Resume.tla` `shows_cancelled_when_done` |
 | B3 | `/new` after Esc said "Cancelled" on the new session's screen. | NoticeOnItsScreen (`notice-survives-switch`) | `tests/tla/drivers/tui_close/cancel_mark.test.ts` "a /new after Esc never says Cancelled on the new session's screen, and the closed session keeps the cancel" |
 | B4 | A failed or dropped save of the end counted as saved. | ShownCancelKept (`failed-end-counts`) | `app_worker_runtime.zig` "a cancel whose turn's end failed to save never says Cancelled without its synced mark (D108)" |
-| B5 | A stop before the take reached the turn only after it began, so the turn could send first. | NoSendAfterStop (`retake-after-begin`) | `worker_runtime.zig` "a stop of a turn that has not begun stops that turn from its start, however it begins, and no other turn (R2.4, D108)" |
-| B6 | A count of turns begun made a stop cancel the running turn ahead of the work's. | StopReachesItsTurn (`counted-skips`) | `tool_host.zig` "the parent's stop of a running turn the user typed, while another prompt waits behind it, stops the running turn and not the waiting one (R2.4, D108)" |
-| B7 | A failed start left the count's latch armed, and the next turn began stopped. | StopOnlyItsTurn (`counted`) | `managed_owner.zig` "a stop of a hosted work whose start failed before its prompt was queued leaves the child's next turn alone (R2.4)" |
+| B5 | A stop before the take reached the turn only after it began, so the turn could send first. | NoSendAfterStop (`retake-after-begin`) | `worker_runtime.zig` "a stop of a turn that has not begun stops that turn from its start, however it begins, and no other turn (RULES D6; D108)" |
+| B6 | A count of turns begun made a stop cancel the running turn ahead of the work's. | StopReachesItsTurn (`counted-skips`) | `tool_host.zig` "the parent's stop of a running turn the user typed, while another prompt waits behind it, stops the running turn and not the waiting one (RULES D6; D108)" |
+| B7 | A failed start left the count's latch armed, and the next turn began stopped. | StopOnlyItsTurn (`counted`) | `managed_owner.zig` "a stop of a hosted work whose start failed before its prompt was queued leaves the child's next turn alone (RULES D6)" |
 | B8 | One synced flag: a later turn's mark said "Cancelled" for an earlier turn. | ShownCancelKept (`unlabeled-mark`) | `app_worker_runtime.zig` "a later turn's synced mark never says Cancelled for an earlier cancel whose end failed to save (D108)" |
-| B9 | The slot's wait cancelled whatever turn ran. | StopOnlyItsTurn (`untargeted-poll`) | `app_agents_runtime.zig` "a stopped run's wait leaves alone the question of a turn the run does not own (R2.4)" |
-| B10 | The stop read that its turn ran, let go of the lock, then cancelled the turn that ran by then. | StopOnlyItsTurn (`split-stop`) | `worker_runtime.zig` "a stop of a running turn cancels it and keeps its cancel in the same locked step, and reaches no later turn (R2.4, D108)" |
+| B9 | The slot's wait cancelled whatever turn ran. | StopOnlyItsTurn (`untargeted-poll`) | `app_agents_runtime.zig` "a stopped run's wait leaves alone the question of a turn the run does not own (RULES D6)" |
+| B10 | The stop read that its turn ran, let go of the lock, then cancelled the turn that ran by then. | StopOnlyItsTurn (`split-stop`) | `worker_runtime.zig` "a stop of a running turn cancels it and keeps its cancel in the same locked step, and reaches no later turn (RULES D6; D108)" |
 | B11 | A later turn continued a log turn a failed commit left, and its mark named the turn before. | SyncedMarkNamesItsTurn (`stale-label`) | `session_adapter.zig` "a turn that continues the log turn a failed commit left open has its synced mark name it, not the turn before (D108)" |
 | B12 | A later turn continued a log turn that already carried a mark, so a crash dropped it, and its own mark never synced. | UncancelledResumes (`continue-marked`) | new: a later turn never continues a marked log turn, and resumes after a crash |
 | B13 | Turn 2's cancel before its first write marked turn 1's open log turn, and the screen heard turn 1. | SyncedMarkNamesItsTurn (`mark-before-own-write`) | new: a mark asked for a turn that has not written goes into its own first write, and turn 1's log turn stays unmarked |
@@ -76,7 +76,7 @@ Two more failures came from CI. The first version of B12 to B14's fix dropped th
 | New state | per log turn, its owner; a mark request is a turn id | per log turn, its owner; a hand-over step; three guards |
 | What it drops | the flag pointer (`watchCancel`), `watched_host_turn`, `open_host_turn`, `adoptOpenTurnLocked`, the worker's `cancel_intent` flag | nothing |
 | Cost | about 1,200 lines with tests, in `session_adapter.zig`, `worker_runtime.zig`, the hosts' wiring, the screen | about 300 lines, but the merged turn stays wrong by F5 |
-| RULES.md | R1.8 one owner for each state; R2.4 the named turn only | R2.4 broken by F5 |
+| RULES.md | RULES A4 one owner for each state; RULES D6 the named turn only | RULES D6 broken by F5 |
 
 ## Gap from today, and the pick
 

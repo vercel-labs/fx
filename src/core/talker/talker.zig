@@ -340,8 +340,8 @@ pub const Sink = struct {
 
 /// The Talker attempts of one conversation, each its own task. Every method
 /// returns without waiting for a provider, so a host calls them from its
-/// input path (RULES.md R2.1). `destroy` cancels every attempt and waits for
-/// each task to end (R3.9).
+/// input path (RULES.md H3). `destroy` cancels every attempt and waits for
+/// each task to end (RULES D7).
 pub const Attempts = struct {
     alloc: Allocator,
     io: std.Io,

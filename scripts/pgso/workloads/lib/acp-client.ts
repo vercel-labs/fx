@@ -1,6 +1,7 @@
 import type { Subprocess } from "bun";
 import { fxChildEnv } from "../../../../tests/evals/eval-helpers";
 import { bunSpawnFx } from "../../../../tests/e2e/fx-spawn";
+import { recordWorkloadEvent } from "./harness";
 
 type PendingRequest = {
   resolve: (result: any) => void;
@@ -100,6 +101,10 @@ export class AcpClient {
     this.proc.stdin.flush();
   }
 
+  notify(method: string, params: object): void {
+    this.send({ jsonrpc: "2.0", method, params });
+  }
+
   request(method: string, params: object, timeoutMs = 30_000): Promise<any> {
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
@@ -144,10 +149,17 @@ export class AcpClient {
       }),
     ]);
     if (timer) clearTimeout(timer);
-    if (result === null) {
-      this.proc.kill("SIGKILL");
-      return this.proc.exited;
-    }
-    return result;
+    const exitCode = result === null ? (this.proc.kill("SIGKILL"), await this.proc.exited) : result;
+    recordWorkloadEvent({
+      kind: "acp_session",
+      exit_code: exitCode,
+      stderr: this.stderrText,
+      agent_text: this.agentText(),
+      permission_requests: this.permissionRequests.length,
+      stop_reasons: this.messages
+        .filter((m) => m.method === undefined && m.result && typeof m.result.stopReason === "string")
+        .map((m) => m.result.stopReason),
+    });
+    return exitCode;
   }
 }

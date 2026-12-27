@@ -1,5 +1,4 @@
 import { afterEach, expect, test } from "./e2e-part";
-import { createHash } from "node:crypto";
 import {
   chmodSync,
   existsSync,
@@ -394,6 +393,7 @@ function writeSeededFxLogin(
   expiresAtMs = Date.now() + 60 * 60 * 1000,
   issuer = "https://vercel.com",
   teamId?: string,
+  fxAccount?: string,
 ): void {
   const fxDir = join(testHome, ".fx");
   mkdirSync(fxDir, { recursive: true, mode: 0o700 });
@@ -413,6 +413,7 @@ function writeSeededFxLogin(
     auth.team_id = teamId;
     auth.team_slug = "example-internal-team";
   }
+  if (fxAccount) auth.fx_account = fxAccount;
   writeFileSync(authPath, JSON.stringify(auth) + "\n", { mode: 0o600 });
   chmodSync(authPath, 0o600);
 }
@@ -2719,7 +2720,7 @@ tmuxTest("/provider takes Tab, Right, Left, and Space while a refused request wa
 
 // A sign-in that /login opens during the wait shows over it, so it takes
 // the keys and pastes: a pasted code goes to its masked field, never to the
-// composer, where Enter could send it (R4.8).
+// composer, where Enter could send it (RULES S3).
 tmuxTest("a sign-in opened while a refused request waits takes the pasted code, and the switch puts the prompt back", async () => {
   const grok = startFakeGrokOAuth();
   try {
@@ -5636,11 +5637,14 @@ tmuxTest(
     );
     await session.waitForComposer(TIMEOUT);
     await session.sendText("Cancel the blocked Codex response.");
-    await Bun.sleep(300);
+    await session.waitForPane(
+      () => chatgptOauth!.requests.some((request) => request.path === "/chatgpt/responses"),
+      TIMEOUT,
+    );
     const cancelStarted = Date.now();
     await session.sendKeys("C-c");
-    const cancelledPane = await session.waitForText(
-      "What can fx do differently?",
+    const cancelledPane = await session.waitForAllText(
+      ["What can fx do differently?", "▪ Cancelled"],
       TIMEOUT,
     );
     await session.waitForComposer(TIMEOUT);
@@ -5828,7 +5832,7 @@ for (const key of ["Enter", "Escape"] as const) {
 
 // Ctrl+C on that sign-in steps it back one stage and goes no further: it arms
 // no exit and stops no turn, not even the request that waits for the sign-in,
-// and the search help holds in the composer under it stays (R3.8).
+// and the search help holds in the composer under it stays (RULES D9).
 tmuxTest(
   "Ctrl+C on a sign-in that opens over help steps it back, stops no turn, and keeps help's search",
   async () => {
@@ -9426,7 +9430,7 @@ async function expectStaleSaveLeftNoTrace(testHome: string): Promise<void> {
 // The inline key field asks the save to switch to the gateway, but a choice
 // the person makes while the save still runs is the newer one: the save only
 // stores the key, and that choice keeps its provider, credential, and any
-// switch it started (R4.7).
+// switch it started (RULES H7).
 tmuxTest(
   "an inline key save that lands after a local provider pick keeps the local provider and sends nothing to the gateway",
   async () => {
@@ -9627,7 +9631,7 @@ tmuxTest(
 );
 
 // A sign-out that leaves the credential fx uses as it was is still the
-// person's choice: the save only stores its key (R4.7).
+// person's choice: the save only stores its key (RULES H7).
 for (const signedOut of ["on a local provider", "on the gateway's environment key"] as const) {
   tmuxTest(
     `an inline key save that lands after /logout ${signedOut} keeps the provider and credential in use`,
@@ -9752,7 +9756,7 @@ function lastComposerRow(pane: string): string | undefined {
 
 // Ctrl+U took the key line while the key saved, which closes the key column,
 // so a `/provider` or `/login` command typed after it is the person's and the
-// save's end keeps it (R3.8).
+// save's end keeps it (RULES D9).
 for (const typed of ["/provider vercel", "/login vercel"] as const) {
   tmuxTest(
     `${typed.split(" ")[0]} typed after Ctrl+U took the key line while the key saved stays when the save ends`,
@@ -9784,7 +9788,7 @@ for (const typed of ["/provider vercel", "/login vercel"] as const) {
 }
 
 // Ctrl+C and text typed after it reach fx in one read: the key field closes
-// with its line on Ctrl+C, so the text lands in the composer (R3.8).
+// with its line on Ctrl+C, so the text lands in the composer (RULES D9).
 tmuxTest(
   "Ctrl+C on the /provider key field and text in the same read keeps the text and saves no key",
   async () => {
@@ -10080,7 +10084,13 @@ tmuxTest(
       TIMEOUT,
     );
     await session.sendKeys("Enter");
-    const loginCompleted = await session.waitForText("Signed in to Vercel", TIMEOUT);
+    const loginCompleted = await session.waitForPane(
+      (pane) =>
+        pane.includes("Signed in to Vercel") &&
+        pane.includes("Vercel team · Search:") &&
+        !pane.includes("Preparing sign-in…"),
+      TIMEOUT,
+    );
     expect(loginCompleted).not.toContain("Connections");
     expect(loginCompleted).toContain("Vercel team · Search:");
     await session.sendKeys("Enter");
@@ -11295,7 +11305,7 @@ async function expectLogoutWaitLine(
   }
 }
 
-test("fx logout codex on a terminal says it waits for OpenAI", async () => {
+tmuxTest("fx logout codex on a terminal says it waits for OpenAI", async () => {
   home = mkdtempSync(join(tmpdir(), "fx-codex-logout-wait-line-"));
   const codex = startFakeChatGptOAuth({ revokeDelayMs: REVOKE_DELAY_MS });
   try {
@@ -11325,7 +11335,7 @@ async function paneAfterExit(args: string, env: Record<string, string | undefine
   }
 }
 
-test("fx logout codex on a terminal prints no wait line when it sends nothing", async () => {
+tmuxTest("fx logout codex on a terminal prints no wait line when it sends nothing", async () => {
   home = mkdtempSync(join(tmpdir(), "fx-codex-logout-no-wait-line-"));
   const codex = startFakeChatGptOAuth();
   try {
@@ -11346,7 +11356,7 @@ test("fx logout codex on a terminal prints no wait line when it sends nothing", 
   }
 }, 60_000);
 
-test("fx logout codex on a terminal shows the wait line before a failed revocation's warning", async () => {
+tmuxTest("fx logout codex on a terminal shows the wait line before a failed revocation's warning", async () => {
   home = mkdtempSync(join(tmpdir(), "fx-codex-logout-wait-line-failure-"));
   const codex = startFakeChatGptOAuth({ revokeStatus: 503 });
   // A port that was just listening and is now closed refuses the connection.
@@ -11368,7 +11378,7 @@ test("fx logout codex on a terminal shows the wait line before a failed revocati
   }
 }, 60_000);
 
-test("fx logout grok on a terminal says it waits for xAI", async () => {
+tmuxTest("fx logout grok on a terminal says it waits for xAI", async () => {
   home = mkdtempSync(join(tmpdir(), "fx-grok-logout-wait-line-"));
   const grok = startFakeGrokOAuth({ revokeDelayMs: REVOKE_DELAY_MS });
   try {
@@ -11390,7 +11400,7 @@ test("fx logout grok on a terminal says it waits for xAI", async () => {
   }
 }, 60_000);
 
-test("fx logout on a terminal says it waits for the fx login's issuer", async () => {
+tmuxTest("fx logout on a terminal says it waits for the fx login's issuer", async () => {
   home = mkdtempSync(join(tmpdir(), "fx-cli-logout-wait-line-"));
   oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Number.POSITIVE_INFINITY, {
     revokeDelayMs: REVOKE_DELAY_MS,
@@ -12806,6 +12816,7 @@ test("native terminal outcomes preserve recovery and incomplete warnings", async
       if (rejected) {
         expect(result.stderr).toContain("invalid_prompt: OUTCOME_REJECTED");
         expect(result.stderr).not.toContain("retrying");
+        expect(result.stderr).not.toMatch(/· in \d+/);
         if (mode === "rejected-partial") {
           const detail = await runFx(["session", "--json", "--id", output.session_id], { cwd: profile, env });
           expect(detail.code).toBe(0);
@@ -12834,7 +12845,7 @@ test("native terminal outcomes preserve recovery and incomplete warnings", async
           expect(direct!.bodies[1]).toContain("Continue exactly where it stopped, without repeating it.");
         }
         // A retry shows the recovery module's wording, never the provider's detail.
-        else expect(result.stderr).toMatch(/^\[notice\] Gateway error · retrying in 1s \(try 2\)$/m);
+        else expect(result.stderr).toMatch(/^\[notice\] Gateway error · in 1s \(try 2\)$/m);
         const detail = await runFx(["session", "--json", "--id", output.session_id], { cwd: profile, env });
         expect(detail.code).toBe(0);
         const history = JSON.parse(detail.stdout).history;
@@ -15421,11 +15432,16 @@ tmuxTest(
 
     await session.sendKeys("Escape");
     await session.waitForPane((pane) => !pane.includes("loading teams..."), 1_000);
-    // Past the teams delay, the late list must not reopen a picker.
-    await Bun.sleep(3_500);
-    expect(await session.capturePane()).not.toContain("Vercel team · Search:");
+    // Wait until the delayed team list is dropped, then confirm the pane stays
+    // steady without reopening the picker.
+    const settledPane = await session.waitForSteadyPane(
+      () =>
+        existsSync(tracePath) &&
+        readFileSync(tracePath, "utf8").includes("team list dropped reason=picker_moved"),
+      TIMEOUT,
+    );
+    expect(settledPane).not.toContain("Vercel team · Search:");
     expect(oauth.requests.filter((request) => request.path === "/v2/teams")).toHaveLength(1);
-    expect(readFileSync(tracePath, "utf8")).toContain("team list dropped reason=picker_moved");
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   },
   60_000,
@@ -16560,7 +16576,7 @@ tmuxTest(
       },
     });
     oauth = startFakeOAuth("unexpected-refresh-token");
-    writeSeededFxLogin(home, Date.now() + 3_600_000, oauth.issuerUrl, "team_123");
+    writeSeededFxLogin(home, Date.now() + 3_600_000, oauth.issuerUrl, "team_123", "acct_fixture");
 
     session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, tracePath, {
       AI_GATEWAY_API_KEY: undefined,
@@ -17599,7 +17615,7 @@ tmuxTest(
     await session.waitForPane(
       (pane) =>
         pane.includes("Gemini API key saved.") &&
-        pane.includes("Switched to Google with gemini-4-hydrogen."),
+        pane.includes("Switched to Google with gemini-helium."),
       TIMEOUT,
     );
 
@@ -17628,8 +17644,9 @@ tmuxTest(
       TIMEOUT,
     );
     expect(modelPicker).toContain("Google catalog: authenticated with Gemini API key.");
-    // Hydrogen, the default, leads, then Neon and Carbon, whatever order Google lists them in.
-    const order = ["Gemini 4 Hydrogen", "Gemini 4 Neon", "Gemini 4 Carbon", "Gemini 3.5 Flash-Lite"].map((name) => modelPicker.indexOf(name));
+    // Helium, the default, leads, then Neon, Carbon, and Hydrogen, whatever order Google lists them in.
+    const order = ["Gemini Helium", "Gemini 4 Neon", "Gemini 4 Carbon", "Gemini 4 Hydrogen", "Gemini 3.5 Flash-Lite"].map((name) => modelPicker.indexOf(name));
+    expect(order).not.toContain(-1);
     expect(order).toEqual([...order].sort((a, b) => a - b));
     await session.sendKeys("Escape");
     await session.waitForPane((pane) => !pane.includes("esc close"), TIMEOUT);
@@ -18750,7 +18767,7 @@ tmuxTest(
 );
 
 // In auto mode the instance's safety review never uses the first instance's
-// reviewer, AI Gateway's, which would get the ChatGPT token (R4.8).
+// reviewer, AI Gateway's, which would get the ChatGPT token (RULES S3).
 tmuxTest(
   "a Codex instance beside an AI Gateway first instance reviews on Codex and never sends AI Gateway its ChatGPT token",
   async () => {

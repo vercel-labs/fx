@@ -1,7 +1,7 @@
 //! Reads the client's input in a task of its own while the reader's thread
 //! waits inside a request, such as for the model catalog's load. Nothing else
 //! reads the input then, so without it EOF and a cancel would wait for the
-//! load (RULES R2.4, R2.5). The end of the input, or a cancel of the waiting
+//! load (RULES D6, RULES P2). The end of the input, or a cancel of the waiting
 //! request, sets the wait's cancel flag. Every byte it reads stays in the
 //! reader's buffer, and the reader handles each line after the wait, in
 //! order, as if it had read it itself (`tests/tla/acp_eof/CatalogWait.tla`).

@@ -1,9 +1,8 @@
 # Design: the transcript window core
 
-`src/ui/transcript/transcript_window.zig` is the core. With
-`FX_TLA_NEXT_TRANSCRIPT_WINDOW=1` the transcript runtime drives it through
-`src/ui/transcript/transcript_window_shell.zig`; "In fx" below says which of
-its effects fx runs.
+`src/ui/transcript/transcript_window.zig` is the core. The transcript runtime
+drives it through `src/ui/transcript/transcript_window_shell.zig` for every
+session; "In fx" below says which of its effects fx runs.
 
 The architect questionnaire was skipped at the user's request: the design was
 worked out with the user directly and is recorded below as decisions D1 to D11.

@@ -123,7 +123,7 @@ pub const OwedBytes = struct {
     }
 
     /// Drops everything owed, and says so in the trace, for a caller that
-    /// gives up on the rest, such as fx ask's end after a Ctrl+C (R2.5).
+    /// gives up on the rest, such as fx ask's end after a Ctrl+C (RULES P2).
     /// Returns whether it dropped any byte: the terminal may then be inside
     /// a sequence that the dropped bytes would have ended.
     pub fn dropAll(self: *OwedBytes, reason: []const u8) bool {
@@ -539,7 +539,7 @@ fn logOwedBytesDropped(shell: anytype, reason: []const u8) void {
 /// Drains any bytes owed to the terminal (or clears a transient `would_block`
 /// state) by polling for `POLLOUT` until `deadline_ms` on `awakeMilliTimestamp`.
 /// Returns `true` once the terminal can accept the next frame, or `false` if
-/// the terminal hung up, failed, or stayed full past `deadline_ms` (R2.5).
+/// the terminal hung up, failed, or stayed full past `deadline_ms` (RULES P2).
 pub fn drainOwedBytesUntil(shell: anytype, metrics: *Metrics, deadline_ms: i64) bool {
     return drainOwedBytesUntilWithClock(shell, metrics, deadline_ms, io_mod.awakeMilliTimestamp);
 }
@@ -634,6 +634,26 @@ pub fn terminalHasRoom(shell: anytype) bool {
     if (ready > 0) return true;
     shell.terminal_owed.setWouldBlock(true);
     return false;
+}
+
+/// Non-mutating readiness check for optional terminal probes (`RULES.md` H3):
+/// returns false when bytes are already owed, output is blocked, or a
+/// non-blocking stdout fd would block right now, without mutating
+/// `terminal_owed.would_block` so the frame write path itself observes and
+/// traces `WouldBlock`.
+pub fn terminalOutputReadyForProbe(shell: anytype) bool {
+    if (hasOwedBytes(shell) or owedOutputHandle(shell) != null) return false;
+    if (comptime builtin.target.os.tag == .wasi) return true;
+    var fds = [_]std.posix.pollfd{.{
+        .fd = shell.stdout_file.handle,
+        .events = std.posix.POLL.OUT,
+        .revents = 0,
+    }};
+    const ready = std.posix.poll(&fds, 0) catch return true;
+    // Match `terminalHasRoom`: on macOS `poll(2)` on `/dev/null` returns
+    // `ready == 1` with `POLLNVAL` rather than `POLL.OUT`, whereas a full
+    // non-blocking pipe or stopped PTY returns `ready == 0`.
+    return ready > 0;
 }
 
 /// The terminal to watch for room while a busy one holds back owed bytes or a

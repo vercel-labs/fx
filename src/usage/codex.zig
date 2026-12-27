@@ -166,7 +166,10 @@ pub const Breakdown = struct {
         const days = try alloc.alloc(BreakdownDay, self.days.len);
         for (days, self.days) |*to, from| {
             const models = try alloc.alloc(ModelValue, from.models.len);
-            for (models, from.models) |*m, f| m.* = .{ .model = try alloc.dupe(u8, f.model), .speed = try alloc.dupe(u8, f.speed), .value = f.value };
+            for (models, from.models) |*m, f| {
+                // check_alloc_literals: every caller passes an arena, directly or through `Usage.clone`.
+                m.* = .{ .model = try alloc.dupe(u8, f.model), .speed = try alloc.dupe(u8, f.speed), .value = f.value };
+            }
             const surfaces = try alloc.alloc(SurfaceValue, from.surfaces.len);
             for (surfaces, from.surfaces) |*s, f| s.* = .{ .surface = try alloc.dupe(u8, f.surface), .value = f.value };
             to.* = .{ .day = from.day, .models = models, .surfaces = surfaces };
@@ -293,6 +296,7 @@ pub const Usage = struct {
             to.* = from;
             to.name = try alloc.dupe(u8, from.name);
         }
+        // check_alloc_literals: every caller passes an arena.
         return .{
             .plan = try alloc.dupe(u8, self.plan),
             .limits = limits,

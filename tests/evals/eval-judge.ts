@@ -2,7 +2,7 @@
 import { expect } from "bun:test";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
-import { EVAL_MODEL, runEval } from "./eval-helpers";
+import { cleanupWorkDir, EVAL_MODEL, runEval } from "./eval-helpers";
 
 export interface Requirement {
   requirement: string;
@@ -165,13 +165,17 @@ Respond ONLY with valid JSON matching this schema:
     timeoutSec: 120,
   });
 
-  const output = result.json.output.trim();
-  const jsonMatch = output.match(/\{[\s\S]*\}/);
-  if (!jsonMatch) {
-    throw new Error(`Judge did not return valid JSON:\n${output.slice(0, 1000)}`);
-  }
+  try {
+    const output = result.json.output.trim();
+    const jsonMatch = output.match(/\{[\s\S]*\}/);
+    if (!jsonMatch) {
+      throw new Error(`Judge did not return valid JSON:\n${output.slice(0, 1000)}`);
+    }
 
-  return JSON.parse(jsonMatch[0]) as JudgeResult;
+    return JSON.parse(jsonMatch[0]) as JudgeResult;
+  } finally {
+    cleanupWorkDir(result.workDir);
+  }
 }
 
 export async function assertSpecAdherence(

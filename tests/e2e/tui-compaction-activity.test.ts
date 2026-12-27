@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
@@ -14,7 +14,7 @@ process.env.FX_E2E_DISABLE_DOTENV = "1";
 const {
   FAKE_GATEWAY_MODEL, TmuxSession, fakeGatewayFinalText, fakeGatewaySse, fakeGatewayToolCall,
   fakeShellRun, heldFakeGatewayFinalText, shellQuote, startDynamicFakeGateway,
-  hasEmptyComposer, tmuxAvailable,
+  hasEmptyComposer, nonRepeatingText, tmuxAvailable,
   turnSettled,
 } = await import("./tmux-helpers");
 const { FX_BIN, HAS_API_KEY } = await import("../evals/eval-helpers");
@@ -144,9 +144,13 @@ async function fixture(trigger: Trigger, outcome: Outcome = "success", longResum
   }));
   // Failure attempts need an older exchange outside the retained suffix, but
   // must leave the next ordinary request below the automatic pressure threshold.
+  // A manual compaction of the one seed turn, a read and a reply, needs that
+  // turn past the room the kept turns get (about half the point where
+  // compaction is due), or it stays whole and there is nothing to compact.
   const seedTurns = trigger === "manual" && outcome !== "success" ? 3 : 1;
-  const lines = seedTurns > 1 ? 400 : trigger === "ordinary" ? 2 : trigger === "auto" || longResume ? 18_000 : 1600;
-  const seedReply = (turn: number) => `${turn === 1 ? HEAD : `HISTORY_MIDDLE_${turn}`}\n${"history alpha beta gamma delta sample line\n".repeat(lines)}SEED_DONE_${turn}${turn === seedTurns ? `\n${TAIL}` : ""}`;
+  const lines = seedTurns > 1 ? 400 : trigger === "ordinary" ? 2 : trigger === "auto" || longResume ? 18_000 : trigger === "manual" ? 4_800 : 1600;
+  const seedLine = "history alpha beta gamma delta sample line\n";
+  const seedReply = (turn: number) => `${turn === 1 ? HEAD : `HISTORY_MIDDLE_${turn}`}\n${nonRepeatingText(seedLine.length * lines, turn * 1000, seedLine)}SEED_DONE_${turn}${turn === seedTurns ? `\n${TAIL}` : ""}`;
   const summaryHold = heldFakeGatewayFinalText();
   const ordinaryHold = heldFakeGatewayFinalText();
   let phase: "seed" | "attempt" | "followup" | "reopen" = "seed";
@@ -1289,7 +1293,8 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
         if (!raw.includes(`"${seedRead}"`)) return fakeGatewayToolCall(seedRead, "read_file", { path: "seed-notes.txt" });
         seeded++;
         const head = seeded === 1 ? HEAD : `HISTORY_MIDDLE_${seeded}`;
-        return fakeGatewayFinalText(`${head}\n${"history alpha beta gamma delta sample line\n".repeat(400)}SEED_DONE_${seeded}${seeded === seedTurns ? `\n${TAIL}` : ""}`);
+        const seedLine = "history alpha beta gamma delta sample line\n";
+        return fakeGatewayFinalText(`${head}\n${nonRepeatingText(seedLine.length * 400, seeded * 1000, seedLine)}SEED_DONE_${seeded}${seeded === seedTurns ? `\n${TAIL}` : ""}`);
       }
       return fakeGatewayFinalText(FOLLOWUP);
     }, { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 128000, max_tokens: 8192 }] });
@@ -1398,7 +1403,8 @@ async function readAroundNotice(middle: NoticeMiddle) {
   // The earlier turn gives compaction something to fold. It reports no
   // usage, since fx would scale its later size estimates by it.
   const seedLines = middle === "auto" ? 40 : 1600;
-  const seedReply = `${"history alpha beta gamma delta sample line\n".repeat(seedLines)}SEED_DONE`;
+  const seedLine = "history alpha beta gamma delta sample line\n";
+  const seedReply = `${nonRepeatingText(seedLine.length * seedLines, 0, seedLine)}SEED_DONE`;
   let seeding = compacts;
   let steps = 0;
   let releaseSecondRead = () => {};
@@ -1887,7 +1893,7 @@ const REOPEN_LARGE_ROWS: ReopenScenario = {
 
 // MCP tool names whose part after `mcp_<server>_` holds a color change and
 // a link, and a provider's own web search. The rows name each, and show the
-// escapes as text (RULES.md R4.6).
+// escapes as text (RULES.md S8).
 const COLORED_MCP_TOOL = "mcp_s_\x1b[31mboom";
 const LINKED_MCP_TOOL = "mcp_s_\x1b]8;;https://evil.example\x07click\x1b]8;;\x07";
 const HOSTILE_SEED: ReopenTurn = {

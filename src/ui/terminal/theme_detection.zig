@@ -25,7 +25,7 @@ const LaunchThemeProbe = struct {
     /// loop's theme monitor to collect asynchronously.
     probe_asked: bool = false,
     /// True when writing `theme_background_query_with_fence` returned an error
-    /// so the interactive DA1 ledger must start unknown (fail closed, R4.1).
+    /// so the interactive DA1 ledger must start unknown (fail closed, RULES S1).
     probe_write_uncertain: bool = false,
 };
 
@@ -41,7 +41,7 @@ pub fn explicitThemeOverride() ?bool {
 }
 
 /// Starts background detection for an interactive launch without waiting for
-/// any terminal reply (`RULES.md` R2.1). Writes OSC 11 plus its DA1 fence so
+/// any terminal reply (`RULES.md` H3). Writes OSC 11 plus its DA1 fence so
 /// `theme_monitor.Monitor` owns the reply asynchronously, and returns the
 /// immediate initial theme from `FX_THEME`, `COLORFGBG`, or the dark fallback.
 pub fn beginLaunchThemeDetection(terminal_state: *shell_runtime.TerminalState) LaunchThemeProbe {
@@ -149,7 +149,7 @@ fn tellLaunchCursor(owner: *launch_cursor.LaunchCursor, read: *const BackgroundB
         owner.noteFence();
     } else {
         // The startup DA1 fence query was written, and its reply has not yet
-        // arrived; carry it into the interactive DA1 ledger (R1.8, R4.1).
+        // arrived; carry it into the interactive DA1 ledger (RULES A4, RULES S1).
         owner.startup_da1_outstanding = true;
     }
     // A full buffer before the fence leaves the fence, and the reply if it has not come, in the terminal.
@@ -543,9 +543,9 @@ test "the startup background query ends at its deadline when nothing waits" {
     };
     var terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0] };
 
-    const started = io_mod.milliTimestamp();
+    const started = io_mod.awakeMilliTimestamp();
     try std.testing.expectEqual(@as(?TerminalBackground, null), readBackgroundReplyUntilDeadline(&terminal, 0, null));
-    try std.testing.expect(io_mod.milliTimestamp() - started < 1_000);
+    try std.testing.expect(io_mod.awakeMilliTimestamp() - started < 1_000);
 }
 
 test "the startup background query reads at most its buffer past its deadline" {
@@ -672,6 +672,9 @@ test "the launch reads keep every byte that is not a reply, in order, and end th
             "\x1b[200~" ++ text_utils.repeat("p", 600) ++ "\x1b[201~\x1b[2;1R\x1b[2;2R\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[?62;22cworld",
             "\x1b[200~" ++ text_utils.repeat("p", 6000) ++ "\x1b[201~\x1b[2;1R\x1b[2;2R\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[?62;22c",
             "\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x00\x01\x1b[200~" ++ text_utils.repeat("p", 6000) ++ "\x1b[201~\x1b[2;1R\x1b[2;2R",
+            // Pending col-1 CPR followed immediately by a UTF-8 lead byte (`0xc5`):
+            // must preserve wire order (`\x1b[3;1R` before `0xc5`).
+            "\n\x00\x00\x00\x1b[3;1R\xc5)\x82\xd6",
         }) ++ @import("fuzz_corpus").launch_terminal_input.*),
     });
 }

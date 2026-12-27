@@ -149,6 +149,12 @@ pub const Agent = struct {
     stream: types.StreamState = .{},
     /// The cancel whose transcript still says "Cancelling…", or null.
     cancel_notice: ?CancelNotice = null,
+    /// True while draining committed assistant events released from the
+    /// response-language hold at user cancel (`assistant_presentation.Event.cancelled_held_begin`).
+    releasing_cancelled_held_assistant: bool = false,
+    /// Entry id of the active cancel notice line ("Cancelling…" or "Cancelled")
+    /// so held prose released at cancel inserts ahead of it even after settle.
+    cancel_line_entry_id: u32 = 0,
     /// Earlier turns' cancels that still say "Cancelling…" once a later
     /// turn began: a later turn's first write closes such a turn's log turn,
     /// and then it says "Cancelled" (`turn_marks.closed_by_another_turn_is_final`).

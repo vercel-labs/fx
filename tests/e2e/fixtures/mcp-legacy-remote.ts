@@ -109,6 +109,41 @@ export function startLegacyStreamableHttpFixture(
     });
   }
 
+  const keepAlives = new Set<ReturnType<typeof setInterval>>();
+  function heldWaitingStream(intervalMs: number): Response {
+    let keepAlive: ReturnType<typeof setInterval> | undefined;
+    const stopKeepAlive = () => {
+      if (keepAlive === undefined) return;
+      clearInterval(keepAlive);
+      keepAlives.delete(keepAlive);
+      keepAlive = undefined;
+    };
+    return new Response(
+      new ReadableStream({
+        start(controller) {
+          const comment = new TextEncoder().encode(": waiting\n\n");
+          try {
+            controller.enqueue(comment);
+          } catch {
+            // Stream already closed concurrently.
+            return;
+          }
+          keepAlive = setInterval(() => {
+            try {
+              controller.enqueue(comment);
+            } catch {
+              // Stream closed before cancel() ran; stop the interval so it cannot leak.
+              stopKeepAlive();
+            }
+          }, intervalMs);
+          keepAlives.add(keepAlive);
+        },
+        cancel: stopKeepAlive,
+      }),
+      { headers: { "content-type": "text/event-stream" } },
+    );
+  }
+
   const server = Bun.serve({
     port: 0,
     // Bun closes a connection that is quiet for 10 s. fx would then see "the server went away" at
@@ -318,20 +353,7 @@ export function startLegacyStreamableHttpFixture(
         // initialized waits for its answer. The comments keep Bun from
         // closing it after 10 s idle.
         if (mode === "hold_initialized") {
-          let keepAlive: ReturnType<typeof setInterval> | undefined;
-          return new Response(
-            new ReadableStream({
-              start(controller) {
-                const comment = new TextEncoder().encode(": waiting\n\n");
-                controller.enqueue(comment);
-                keepAlive = setInterval(() => controller.enqueue(comment), 5_000);
-              },
-              cancel() {
-                clearInterval(keepAlive);
-              },
-            }),
-            { headers: { "content-type": "text/event-stream" } },
-          );
+          return heldWaitingStream(5_000);
         }
         return new Response(null, { status: 202 });
       }
@@ -345,20 +367,7 @@ export function startLegacyStreamableHttpFixture(
         // A stream that stays connected but never brings the answer. The
         // comments keep Bun from closing it after 10 s idle.
         if (mode === "hold_initialize") {
-          let keepAlive: ReturnType<typeof setInterval> | undefined;
-          return new Response(
-            new ReadableStream({
-              start(controller) {
-                const comment = new TextEncoder().encode(": waiting\n\n");
-                controller.enqueue(comment);
-                keepAlive = setInterval(() => controller.enqueue(comment), 3_000);
-              },
-              cancel() {
-                clearInterval(keepAlive);
-              },
-            }),
-            { headers: { "content-type": "text/event-stream" } },
-          );
+          return heldWaitingStream(3_000);
         }
         let sessionId: string | null = null;
         if (usesSession) {
@@ -833,6 +842,8 @@ export function startLegacyStreamableHttpFixture(
       urlCompletionQueue.push(notification);
     },
     stop() {
+      for (const timer of keepAlives) clearInterval(timer);
+      keepAlives.clear();
       server.stop(true);
     },
   };

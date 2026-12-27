@@ -4,9 +4,10 @@
 //!
 //! `step` is pure: it maps a state and an event to the next state and at most
 //! one effect, with no I/O, clock, or allocation. The transcript runtime owns
-//! the block text and runs the effects; with `FX_TLA_NEXT_TRANSCRIPT_WINDOW=1`
-//! it drives this core through `transcript_window_shell.zig` and runs its
-//! drops. The main screen's paint and resize and Ctrl+O keep their own paths.
+//! the block text and runs the effects; once enabled via
+//! `setTranscriptWindowSaved` or `enableTranscriptWindow`, it drives this core
+//! through `transcript_window_shell.zig` and runs its drops. The main screen's
+//! paint and resize and Ctrl+O keep their own paths.
 //!
 //! Blocks are numbered in finish order. The held blocks are
 //! `[heldFirst(), next_seq)`: the entire current session (starting at `0`, or

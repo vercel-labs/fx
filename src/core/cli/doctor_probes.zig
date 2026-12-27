@@ -32,6 +32,7 @@ const credentials = @import("../auth/credentials.zig");
 const gateway_endpoint = @import("../gateway_endpoint/gateway_endpoint.zig");
 const model_provider = @import("../config/model_provider.zig");
 const mcp_runtime = @import("../mcp_host/runtime.zig");
+const mcp_project_config = @import("../mcp/project_config.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const process_tree = @import("../execution/process_tree.zig");
 const command_lex = @import("../shell_command/command_lex.zig");
@@ -315,6 +316,7 @@ pub const ProcessProbe = struct {
 /// after doctor looked; then each tree is walked and killed. Their waiters
 /// then reap them.
 fn stopTrees(probes: []const *ProcessProbe) void {
+    // Ignore errors when a check's process group has already exited.
     for (probes) |p| if (!p.done.load(.acquire) and p.pid != 0) std.posix.kill(-p.pid, .STOP) catch {};
     const limit = io_mod.milliTimestamp() + stop_land_ms;
     while (true) {
@@ -398,6 +400,7 @@ fn killTree(pid: std.posix.pid_t) void {
 }
 
 fn killGroup(pid: std.posix.pid_t) void {
+    // Fall back to the leader pid if the group is gone; ignore if already exited.
     std.posix.kill(-pid, .KILL) catch std.posix.kill(pid, .KILL) catch {};
 }
 
@@ -505,7 +508,7 @@ pub fn endBySignal(sig: std.posix.SIG) void {
 /// with "-" as an option, and take no "--" before a name, so such a server
 /// gets no child and no command in its fix.
 fn readsAsOption(name: []const u8) bool {
-    return name.len > 0 and name[0] == '-';
+    return mcp_project_config.serverNameReadsAsOption(name);
 }
 
 /// How many MCP server checks run at once on this machine (`serverCapFor`).
@@ -823,7 +826,7 @@ fn reportCompleted(
 
 /// One line for stderr when a single probe finishes in time, such as
 /// `checked MCP server slack (1/13)\n`. Outside names are escaped for terminal
-/// safety (RULES.md R4.6). The caller owns it.
+/// safety (RULES.md S8). The caller owns it.
 pub fn completionNotice(alloc: Allocator, event: Completion, provider: model_provider.ProviderId) Allocator.Error![]u8 {
     return switch (event.kind) {
         .provider => fmt_rt.allocPrint(alloc, "checked {s} ({d}/{d})\n", .{ providerLabel(provider), event.done, event.total }),
@@ -1222,13 +1225,18 @@ test "deadline override accepts only a bounded number that is not negative" {
     try std.testing.expectEqual(@as(i64, 2), seconds(1_001));
 }
 
-/// Stands in for a provider that never answers: only the cancel flag ends
-/// its catalog request.
+/// Stands in for a provider that never answers: only cancellation ends its
+/// catalog request.
 const HungCatalog = struct {
     returned: std.atomic.Value(bool) = .init(false),
     fn fetch(raw: ?*anyopaque, _: Allocator, input: gateway_provider.CliModelCatalogInput) gateway_provider.CliModelCatalogResult {
         const self: *@This() = @ptrCast(@alignCast(raw.?));
-        while (!input.cancel_flag.?.load(.acquire)) io_mod.sleep(std.time.ns_per_ms);
+        var never_set: std.Io.Event = .unset;
+        while (!input.cancel_flag.?.load(.acquire)) {
+            never_set.wait(io_mod.getIo()) catch |err| switch (err) {
+                error.Canceled => break,
+            };
+        }
         self.returned.store(true, .release);
         return .{ .failure = .{ .access = .init(input.access), .anonymous_fallback_used = false, .failure = .{ .category = .cancellation } } };
     }
@@ -1335,8 +1343,6 @@ test "a child still running at the deadline is killed with its group and its wai
                 left = false;
                 break;
             }
-            io_mod.sleep(settle_poll_ms * std.time.ns_per_ms);
-            continue;
         };
         io_mod.sleep(settle_poll_ms * std.time.ns_per_ms);
     }
@@ -3038,17 +3044,13 @@ test "a check's waiter kills what is left in its group while the check's pid is 
 
 test "a check that has already exited does not hold up the stop of the others" {
     if (builtin.target.os.tag == .windows) return error.SkipZigTest;
-    const alloc = std.heap.c_allocator;
     const io = io_mod.getIo();
     // No waiter reaps it, so it stays a zombie that can start nothing.
     var exited: ProcessProbe = .{ .name = "exited" };
     exited.child = try std.process.spawn(io, .{ .argv = &.{ "/bin/sh", "-c", "exit 0" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore, .pgid = 0 });
     exited.pid = exited.child.id.?;
     defer _ = exited.child.wait(io) catch {};
-    for (0..1_000) |_| {
-        if (!try process_tree.processIsAlive(alloc, exited.pid)) break;
-        io_mod.sleep(std.time.ns_per_ms);
-    }
+    _ = try process_tree.waitUntilExitedUncollected(exited.pid);
     const started = io_mod.milliTimestamp();
     stopTrees(&.{&exited});
     try std.testing.expect(exited.stop_landed);
