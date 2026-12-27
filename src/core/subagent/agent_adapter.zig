@@ -1026,6 +1026,9 @@ fn refreshGatewayCredential(
         rejected_token,
     )) orelse return null;
     defer refreshed.deinit(context.turn.alloc);
+    // A command's `fx mcp call` copies the sign-in under this lock.
+    context.credential_mutex.lockUncancelable(io_mod.getIo());
+    defer context.credential_mutex.unlock(io_mod.getIo());
     if (context.config.tool_context.credential_source != refreshed.source or
         !optionalCredentialFieldEqual(
             context.config.tool_context.account_id,
@@ -1041,9 +1044,6 @@ fn refreshGatewayCredential(
 
     const worker_token = try alloc.dupe(u8, refreshed.token);
     errdefer secret.zeroAndFree(alloc, worker_token);
-    // A command's `fx mcp call` copies the sign-in under this lock.
-    context.credential_mutex.lockUncancelable(io_mod.getIo());
-    defer context.credential_mutex.unlock(io_mod.getIo());
     if (context.refreshed_credential) |*current| current.deinit(context.turn.alloc);
     context.refreshed_credential = refreshed;
     refreshed.token = &.{};
@@ -3083,4 +3083,100 @@ test "agent_adapter forwards recovery_retry_budget_ms on transient 503 and dropp
         }
         try std.testing.expectEqual(case.calls, stub.calls);
     }
+}
+
+test "subagent gateway credential refresh checks and adopts under credential_mutex" {
+    const stored_login_testing = @import("../auth/stored_login_testing.zig");
+    const LockProbeAlloc = struct {
+        child: Allocator,
+        mutex: *std.Io.Mutex,
+        locked: usize = 0,
+        unlocked: usize = 0,
+
+        const vtable: Allocator.VTable = .{
+            .alloc = allocFn,
+            .resize = Allocator.noResize,
+            .remap = Allocator.noRemap,
+            .free = freeFn,
+        };
+
+        fn allocator(self: *@This()) Allocator {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+
+        fn allocFn(raw: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.mutex.tryLock()) {
+                self.mutex.unlock(io_mod.getIo());
+                self.unlocked += 1;
+            } else {
+                self.locked += 1;
+            }
+            return self.child.rawAlloc(len, alignment, ret_addr);
+        }
+
+        fn freeFn(raw: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.child.rawFree(memory, alignment, ret_addr);
+        }
+    };
+    const alloc = std.testing.allocator;
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    try home.store("refreshed-token", "team_a", stored_login_testing.far_future_ms);
+
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const host = try tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = CancelMarkTest.resolve }, .{});
+    defer host.deinit();
+    const child = try CancelMarkTest.session_adapter.Session.openChild(alloc, &parent.store, parent.parent.id(), "refresh-child", parent.home, parent.seed(""));
+    defer child.close();
+    var turn = try execution.TurnContext.init(alloc, child, 0);
+    defer turn.deinit();
+    var admission = try domain.captureAdmission(alloc, .{
+        .parent_id = parent.parent.id(),
+        .source_id = parent.parent.id(),
+        .model = "parent-model",
+        .effort = .auto,
+        .permission_mode = .yolo,
+        .provider = .gateway,
+    });
+    defer admission.deinit(alloc);
+    var cancel = std.atomic.Value(bool).init(false);
+    var parent_cancel = std.atomic.Value(bool).init(false);
+    var cfg = CancelMarkTest.config(host, &turn, parent.home, &parent_cancel, .{ .context = null, .stream_fn = CancelMarkTest.unexpectedStream });
+    cfg.tool_context.credential_source = .fx_login;
+    cfg.tool_context.account_id = null;
+    cfg.tool_context.gateway_team = "team_a";
+    cfg.tool_context.api_key = "initial-token";
+
+    var context: Context = .{
+        .config = cfg,
+        .turn = &turn,
+        .admission = admission,
+        .cancel = &cancel,
+        .subagent_id = 1,
+    };
+    defer if (context.refreshed_credential) |*current| current.deinit(alloc);
+
+    var probe: LockProbeAlloc = .{ .child = alloc, .mutex = &context.credential_mutex };
+    const adopted = (try refreshGatewayCredential(&context, probe.allocator(), .fx_login, .reload, null, null)).?;
+    defer secret.zeroAndFree(alloc, adopted.token);
+    try std.testing.expectEqual(@as(usize, 1), probe.locked);
+    try std.testing.expectEqual(@as(usize, 0), probe.unlocked);
+    try std.testing.expect(context.credential_mutex.tryLock());
+    context.credential_mutex.unlock(io_mod.getIo());
+    try std.testing.expectEqualStrings("refreshed-token", adopted.token);
+    try std.testing.expect(adopted.gateway_team == null);
+    try std.testing.expectEqualStrings("refreshed-token", context.config.tool_context.api_key);
+    try std.testing.expectEqualStrings("team_a", context.config.tool_context.gateway_team.?);
+
+    context.config.tool_context.gateway_team = "team_other";
+    try std.testing.expectError(error.CredentialAuthorityChanged, refreshGatewayCredential(&context, alloc, .fx_login, .reload, null, null));
+    try std.testing.expect(context.credential_mutex.tryLock());
+    context.credential_mutex.unlock(io_mod.getIo());
+    try std.testing.expectEqualStrings("refreshed-token", context.config.tool_context.api_key);
+    try std.testing.expectEqualStrings("team_other", context.config.tool_context.gateway_team.?);
 }

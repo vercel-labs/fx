@@ -784,10 +784,17 @@ pub const CompactorCaller = struct {
         // send must use bytes of its own.
         if (renewal.forced != null) if (renewal.stored) |stored| credential_renewal.free(alloc, stored);
         const newest = renewal.newest() orelse return false;
+        if (newest.gateway_team) |team| {
+            const same_team = if (self.gateway_team) |current| std.mem.eql(u8, current, team) else false;
+            if (!same_team) {
+                debug_trace.eventf("compaction", "credential_renewal_rejected", trace_ctx, "reason=team_mismatch", .{});
+                credential_renewal.free(alloc, newest);
+                return false;
+            }
+        }
         self.renewed = .{ .credential = newest, .mode = if (renewal.forced != null) .force else .reload };
         self.api_key = newest.token;
-        // A team the host now sends with the login, such as one the user
-        // picked, goes with the next send too.
+        // Keep the current team when the host renewal returns none.
         if (newest.gateway_team) |team| self.gateway_team = team;
         return renewal.resend;
     }
@@ -1237,6 +1244,90 @@ test "a compaction request rejected with 401 is sent once more with the sign-in 
     }
     try testing.expectEqual(@as(usize, 3), fake.sends);
     try testing.expectEqualSlices(runtime_deps.CredentialRefreshMode, &.{.reload}, hooks.credential_refresh_modes.items);
+}
+
+test "compaction renewal rejects a different non-null gateway team and keeps the current team when null" {
+    const testing = std.testing;
+    const support = @import("tests/support.zig");
+    const Fake = struct {
+        sends: usize = 0,
+
+        fn stream(raw: ?*anyopaque, alloc: Allocator, request: agent_stream_provider.ModelRequest) !runtime_gateway_step.StreamResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try request.admission.admit();
+            const key = request.credential.secret().?;
+            self.sends += 1;
+            if (std.mem.eql(u8, key, "launch-key")) return .{ .failed = .{
+                .kind = .unauthorized,
+                .http_status = .unauthorized,
+                .detail = try alloc.dupe(u8, "{\"error\":\"expired\"}"),
+                .ownership = .owned,
+            } };
+            return .{ .completed = .{
+                .completion = .{ .content = try alloc.dupe(u8, "notes"), .finish_reason = .stop },
+                .ownership = .owned,
+            } };
+        }
+
+        fn capabilities(_: *anyopaque, _: []const u8) model_capabilities.Capabilities {
+            return .{};
+        }
+    };
+    const Case = struct {
+        initial: ?[]const u8,
+        renewed_team: ?[]const u8,
+        accepted: bool,
+        expected_team: ?[]const u8,
+    };
+    const cases = [_]Case{
+        .{ .initial = "team-a", .renewed_team = "team-b", .accepted = false, .expected_team = "team-a" },
+        .{ .initial = null, .renewed_team = "team-b", .accepted = false, .expected_team = null },
+        .{ .initial = "team-a", .renewed_team = null, .accepted = true, .expected_team = "team-a" },
+        .{ .initial = "team-a", .renewed_team = "team-a", .accepted = true, .expected_team = "team-a" },
+    };
+    var cancel = std.atomic.Value(bool).init(false);
+    const call: compactor.Call = .{ .model = "m", .reasoning = types.ReasoningEffort.literal("none"), .system = "s", .user = "u", .max_bytes = 1024, .cancel_flag = &cancel, .trace_ctx = .{} };
+    for (cases) |case| {
+        var fake: Fake = .{};
+        var hooks = support.FakeAgentRuntimeDeps.init(testing.allocator);
+        defer hooks.deinit();
+        hooks.credential_refresh_tokens = &.{"stored-key"};
+        hooks.credential_refresh_teams = &.{case.renewed_team};
+        const deps = hooks.deps();
+        var summary_model: CompactorCaller = .{
+            .stream_provider = .{ .context = &fake, .stream_fn = Fake.stream },
+            .provider = .gateway,
+            .model = "m",
+            .api_key = "launch-key",
+            .credential_source = .fx_login,
+            .gateway_team = case.initial,
+            .retry_count = 0,
+            .capabilities_context = &fake,
+            .capabilities_fn = Fake.capabilities,
+            .renewal_deps = &deps,
+        };
+        defer summary_model.deinit();
+        const caller = summary_model.caller();
+        const reply = try caller.vtable.send(caller.context, testing.allocator, call);
+        if (case.accepted) {
+            defer testing.allocator.free(reply.text);
+            try testing.expectEqual(@as(usize, 2), fake.sends);
+            try testing.expectEqualStrings("notes", reply.text);
+            try testing.expectEqualStrings("stored-key", summary_model.api_key);
+            try testing.expect(summary_model.renewed != null);
+        } else {
+            defer testing.allocator.free(reply.failed.detail);
+            try testing.expectEqual(@as(usize, 1), fake.sends);
+            try testing.expect(reply.failed.reason == .provider);
+            try testing.expectEqualStrings("launch-key", summary_model.api_key);
+            try testing.expect(summary_model.renewed == null);
+        }
+        if (case.expected_team) |expected| {
+            try testing.expectEqualStrings(expected, summary_model.gateway_team.?);
+        } else {
+            try testing.expect(summary_model.gateway_team == null);
+        }
+    }
 }
 
 test "a provider compaction request rejected with 401 is sent once more with the sign-in renewed" {

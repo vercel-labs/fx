@@ -18883,3 +18883,716 @@ test.skipIf(process.platform !== "darwin" || !tmuxAvailable())(
   },
   60_000,
 );
+
+const SUBAGENT_TEAM_ONE: FakeTeam = { id: "team_pin_one", slug: "pin-one", name: "Pin One" };
+const SUBAGENT_TEAM_TWO: FakeTeam = { id: "team_pin_two", slug: "pin-two", name: "Pin Two" };
+const SUBAGENT_TEAM_THREE: FakeTeam = { id: "team_pin_three", slug: "pin-three", name: "Pin Three" };
+const SUBAGENT_TEAM_SSO: FakeTeam = {
+  id: "team_pin_sso",
+  slug: "pin-sso",
+  name: "Pin SSO",
+  limited: true,
+  limitedBy: ["scope"],
+  saml: { enforced: true },
+};
+const SUBAGENT_PIN_ACCOUNT = "acct_pin";
+const SUBAGENT_PIN_SCOPES = "auth,gateway,provider,subagent,recovery,agent,host,ui";
+const PROVIDER_BUSY_BODY = "Provider switching is unavailable until active and queued work finishes.";
+const VERCEL_SIGN_IN_BUSY_BODY = "Vercel sign-in is unavailable until active and queued work finishes.";
+
+function mulberry32(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function makeFakePinIdToken(issuer: string, subject: string): string {
+  const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
+  const now = Math.floor(Date.now() / 1000);
+  return [
+    encode({ alg: "RS256", typ: "JWT" }),
+    encode({ iss: issuer, aud: "test-client", sub: subject, iat: now, exp: now + 3600 }),
+    Buffer.from("fake-signature").toString("base64url"),
+  ].join(".");
+}
+
+function createPrivatePinHome(prefix: string): { root: string; fxDir: string; stderr: string; trace: string } {
+  const root = mkdtempSync(join(tmpdir(), prefix));
+  chmodSync(root, 0o700);
+  const fxDir = join(root, ".fx");
+  mkdirSync(fxDir, { recursive: true, mode: 0o700 });
+  chmodSync(fxDir, 0o700);
+  const stderr = join(root, "stderr.log");
+  writeFileSync(stderr, "", { mode: 0o600 });
+  chmodSync(stderr, 0o600);
+  const trace = join(root, "trace.log");
+  return { root, fxDir, stderr, trace };
+}
+
+function writePrivateJson(filePath: string, value: unknown): void {
+  writeFileSync(filePath, JSON.stringify(value) + "\n", { mode: 0o600 });
+  chmodSync(filePath, 0o600);
+}
+
+function seedPinAccountLogin(testHome: string, issuer: string, team: FakeTeam): void {
+  signInKeyedFxLogin(testHome, {
+    issuer,
+    client_id: "test-client",
+    access_token: LOGIN_TOKEN,
+    refresh_token: "seeded-refresh-token",
+    expires_at_ms: Date.now() + 3_600_000,
+    scope: "openid offline_access use:ai-gateway",
+    token_type: "Bearer",
+    team_id: team.id,
+    team_slug: team.slug,
+    account_id: SUBAGENT_PIN_ACCOUNT,
+  });
+}
+
+function startPinningOAuth(options: {
+  teams: FakeTeam[];
+  rejectRefresh?: () => boolean;
+  approveDevice?: () => boolean;
+}) {
+  const requests: Array<{ path: string; grantType?: string }> = [];
+  let issued = 0;
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      const url = new URL(request.url);
+      const base = `http://127.0.0.1:${server.port}`;
+      if (url.pathname === "/.well-known/openid-configuration") {
+        requests.push({ path: url.pathname });
+        return Response.json({
+          issuer: base,
+          device_authorization_endpoint: `${base}/oauth/device`,
+          token_endpoint: `${base}/oauth/token`,
+          revocation_endpoint: `${base}/oauth/revoke`,
+          userinfo_endpoint: `${base}/userinfo`,
+        });
+      }
+      if (url.pathname === "/userinfo") {
+        requests.push({ path: url.pathname });
+        return Response.json({ sub: SUBAGENT_PIN_ACCOUNT });
+      }
+      if (url.pathname === "/oauth/device") {
+        requests.push({ path: url.pathname });
+        return Response.json({
+          device_code: "pin-device-code",
+          user_code: "TEST-CODE",
+          verification_uri: `${base}/verify`,
+          verification_uri_complete: `${base}/verify?code=TEST-CODE`,
+          expires_in: 60,
+          interval: 0,
+        });
+      }
+      if (url.pathname === "/oauth/token") {
+        const params = new URLSearchParams(await request.text());
+        const grantType = params.get("grant_type") ?? undefined;
+        requests.push({ path: url.pathname, grantType });
+        if (grantType === "refresh_token" && options.rejectRefresh?.()) {
+          return Response.json({ error: "invalid_grant" }, { status: 400 });
+        }
+        if (grantType === "urn:ietf:params:oauth:grant-type:device_code" && options.approveDevice && !options.approveDevice()) {
+          return Response.json({ error: "authorization_pending" }, { status: 400 });
+        }
+        issued += 1;
+        return Response.json({
+          access_token: `${ACQUIRED_LOGIN_TOKEN}-${issued}`,
+          refresh_token: `acquired-refresh-token-${issued}`,
+          expires_in: 3600,
+          scope: "openid offline_access use:ai-gateway",
+          token_type: "Bearer",
+          id_token: makeFakePinIdToken(base, SUBAGENT_PIN_ACCOUNT),
+        });
+      }
+      if (url.pathname === "/v2/teams") {
+        requests.push({ path: url.pathname });
+        return Response.json({ teams: options.teams });
+      }
+      requests.push({ path: url.pathname });
+      return Response.json({ revoked: true });
+    },
+  });
+  return {
+    issuerUrl: `http://127.0.0.1:${server.port}`,
+    requests,
+    deviceCalls: () => requests.filter((entry) => entry.path === "/oauth/device").length,
+    stop() { server.stop(true); },
+  };
+}
+
+function readPinTrace(tracePath: string): string {
+  return existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+}
+
+function summarizePinTrace(tracePath: string): string {
+  const lines = readPinTrace(tracePath)
+    .split("\n")
+    .filter((line) =>
+      line.includes("request_team_changed") ||
+      line.includes("credential_refresh") ||
+      line.includes("prompt_finish") ||
+      line.includes("status note") ||
+      line.includes("sign_in") ||
+      line.includes("team_"));
+  return `trace=${tracePath}\n${lines.slice(-12).join("\n")}`;
+}
+
+function subagentGatewayRequests(
+  fakeGateway: ReturnType<typeof startFakeGateway>,
+  mainMarker: string,
+  subMarker: string,
+) {
+  return fakeGateway.requests.filter(
+    (request) => request.body.includes(subMarker) && !request.body.includes(mainMarker),
+  );
+}
+
+function subagentTeams(
+  fakeGateway: ReturnType<typeof startFakeGateway>,
+  mainMarker: string,
+  subMarker: string,
+): Array<string | null> {
+  return subagentGatewayRequests(fakeGateway, mainMarker, subMarker).map(
+    (request) => request.headers.get("x-vercel-ai-gateway-team"),
+  );
+}
+
+function sawProviderBusyNote(pane: string, tracePath: string): boolean {
+  return (
+    collapsedText(pane).includes(PROVIDER_BUSY_BODY) ||
+    readPinTrace(tracePath).includes(`body=${PROVIDER_BUSY_BODY}`)
+  );
+}
+
+async function pickInlineTeam(
+  targetSession: TmuxSession,
+  trigger: "/login" | "/provider",
+  team: FakeTeam,
+): Promise<void> {
+  await targetSession.sendText(`${trigger} vercel oauth`);
+  await targetSession.waitForPane((pane) => pane.includes(team.slug) && !pane.includes("loading teams"), TIMEOUT);
+  await targetSession.sendLiteral(team.slug);
+  await targetSession.waitForPane(
+    (pane) => pane.includes(`${trigger} vercel oauth ${team.slug}`) && !pane.includes("loading teams"),
+    TIMEOUT,
+  );
+  await targetSession.sendKeys("Enter");
+}
+
+async function startPinFx(
+  paths: { root: string; stderr: string; trace: string },
+  fakeGateway: ReturnType<typeof startFakeGateway>,
+  issuerUrl: string,
+  extraEnv: Record<string, string | undefined> = {},
+): Promise<TmuxSession> {
+  return startFx(paths.root, paths.stderr, fakeGateway, issuerUrl, paths.trace, {
+    AI_GATEWAY_API_KEY: undefined,
+    FX_SOUND: "0",
+    FX_PERMISSION_MODE: "full-access",
+    FX_TEST_GATEWAY_MODELS_URL: undefined,
+    FX_TRACE_SCOPES: SUBAGENT_PIN_SCOPES,
+    ...extraEnv,
+  });
+}
+
+function teamSwitchModels(req: Request) {
+  const teamId = new URL(req.url).searchParams.get("teamId");
+  if (teamId === SUBAGENT_TEAM_SSO.id) {
+    return Response.json({ error: { message: "sso required" } }, { status: 401 });
+  }
+  return [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }];
+}
+
+tmuxTest(
+  "switching Vercel teams refuses while a hidden AI Gateway subagent is running",
+  async () => {
+    const paths = createPrivatePinHome("fx-subagent-team-busy-");
+    home = paths.root;
+    stderrPath = paths.stderr;
+    const pinOauth = startPinningOAuth({ teams: [SUBAGENT_TEAM_ONE, SUBAGENT_TEAM_TWO] });
+    const subHeld = Promise.withResolvers<void>();
+    const releaseSub = Promise.withResolvers<void>();
+    let mainTurn = 0;
+    let subTurn = 0;
+    const mainMarker = "MAIN_TEAM_BUSY_START";
+    const subMarker = "SUB_TEAM_BUSY_TASK";
+    gateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes(subMarker) && !body.includes(mainMarker)) {
+        subTurn += 1;
+        if (subTurn === 1) {
+          subHeld.resolve();
+          await releaseSub.promise;
+          return Response.json({ error: { message: "token expired" } }, { status: 401 });
+        }
+        return fakeGatewayFinalText("SUB_TEAM_BUSY_DONE");
+      }
+      mainTurn += 1;
+      if (mainTurn === 1) {
+        return fakeGatewayToolCall("tc_busy_1", "subagent", {
+          request: { action: "message", agent: "worker", message: subMarker },
+        });
+      }
+      if (mainTurn === 2) return fakeGatewayFinalText("MAIN_TEAM_BUSY_IDLE");
+      return fakeGatewayFinalText("MAIN_TEAM_BUSY_REPORTED");
+    }, { models: teamSwitchModels });
+    try {
+      seedPinAccountLogin(paths.root, pinOauth.issuerUrl, SUBAGENT_TEAM_ONE);
+      writePrivateJson(join(paths.fxDir, "settings.json"), {
+        provider: "gateway",
+        credential_source: "fx_login",
+        models: { gateway: FAKE_GATEWAY_MODEL },
+      });
+      session = await startPinFx(paths, gateway, pinOauth.issuerUrl);
+      await session.waitForComposer(TIMEOUT);
+
+      await session.sendText(mainMarker);
+      await subHeld.promise;
+      await session.waitForReplyAndTurnEnd("MAIN_TEAM_BUSY_IDLE", TIMEOUT);
+
+      const beforeAuth = fxLoginStoreSnapshot(paths.root);
+      await pickInlineTeam(session, "/login", SUBAGENT_TEAM_TWO);
+      const outcomePane = await session.waitForPane(
+        (pane) => sawProviderBusyNote(pane, paths.trace) || pane.includes("Changed Vercel team"),
+        TIMEOUT,
+      );
+
+      expect(sawProviderBusyNote(outcomePane, paths.trace), `${summarizePinTrace(paths.trace)}\npane=${collapsedText(outcomePane)}`).toBe(true);
+      expect(outcomePane, summarizePinTrace(paths.trace)).not.toContain("Changed Vercel team");
+      expect(savedTeamId(paths.root)).toBe(SUBAGENT_TEAM_ONE.id);
+      expect(fxLoginStoreSnapshot(paths.root)).toEqual(beforeAuth);
+
+      releaseSub.resolve();
+      await session.waitForReplyAndTurnEnd("MAIN_TEAM_BUSY_REPORTED", TIMEOUT);
+
+      const teams = subagentTeams(gateway, mainMarker, subMarker);
+      expect(teams.length, summarizePinTrace(paths.trace)).toBe(2);
+      expect(teams.every((team) => team === SUBAGENT_TEAM_ONE.id), summarizePinTrace(paths.trace)).toBe(true);
+      expect(teams.filter((team) => team === SUBAGENT_TEAM_TWO.id)).toHaveLength(0);
+      expect(readPinTrace(paths.trace)).not.toContain("event=request_team_changed");
+      expect(readFileSync(paths.stderr, "utf8")).toBe("");
+    } finally {
+      releaseSub.resolve();
+      pinOauth.stop();
+    }
+  },
+  60_000,
+);
+
+tmuxTest(
+  "starting a fresh Vercel sign-in refuses while a hidden AI Gateway subagent is running",
+  async () => {
+    const paths = createPrivatePinHome("fx-subagent-signin-busy-");
+    home = paths.root;
+    stderrPath = paths.stderr;
+    const pinOauth = startPinningOAuth({
+      teams: [SUBAGENT_TEAM_ONE, SUBAGENT_TEAM_TWO],
+      approveDevice: () => false,
+    });
+    const subHeld = Promise.withResolvers<void>();
+    const releaseSub = Promise.withResolvers<void>();
+    let mainTurn = 0;
+    const mainMarker = "MAIN_SIGNIN_BUSY_START";
+    const subMarker = "SUB_SIGNIN_BUSY_TASK";
+    gateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes(subMarker) && !body.includes(mainMarker)) {
+        subHeld.resolve();
+        await releaseSub.promise;
+        return fakeGatewayFinalText("SUB_SIGNIN_BUSY_DONE");
+      }
+      mainTurn += 1;
+      if (mainTurn === 1) {
+        return fakeGatewayToolCall("tc_signin_1", "subagent", {
+          request: { action: "message", agent: "worker", message: subMarker },
+        });
+      }
+      if (mainTurn === 2) return fakeGatewayFinalText("MAIN_SIGNIN_BUSY_IDLE");
+      return fakeGatewayFinalText("MAIN_SIGNIN_BUSY_REPORTED");
+    }, { models: teamSwitchModels });
+    try {
+      session = await startPinFx(paths, gateway, pinOauth.issuerUrl, {
+        AI_GATEWAY_API_KEY: ENV_TOKEN,
+      });
+      await session.waitForComposer(TIMEOUT);
+
+      await session.sendText(mainMarker);
+      await subHeld.promise;
+      await session.waitForReplyAndTurnEnd("MAIN_SIGNIN_BUSY_IDLE", TIMEOUT);
+
+      await session.sendText("/login vercel oauth");
+      const outcomePane = await session.waitForPane(
+        (pane) => collapsedText(pane).includes(VERCEL_SIGN_IN_BUSY_BODY) || pane.includes("TEST-CODE"),
+        TIMEOUT,
+      );
+
+      expect(collapsedText(outcomePane), `${summarizePinTrace(paths.trace)}\npane=${collapsedText(outcomePane)}`).toContain(VERCEL_SIGN_IN_BUSY_BODY);
+      expect(outcomePane).not.toContain("TEST-CODE");
+      expect(pinOauth.deviceCalls()).toBe(0);
+
+      releaseSub.resolve();
+      await session.waitForReplyAndTurnEnd("MAIN_SIGNIN_BUSY_REPORTED", TIMEOUT);
+      expect(readFileSync(paths.stderr, "utf8")).toBe("");
+    } finally {
+      releaseSub.resolve();
+      pinOauth.stop();
+    }
+  },
+  60_000,
+);
+
+tmuxTest(
+  "a hidden AI Gateway subagent parked for sign-in aborts instead of switching to a newly picked team",
+  async () => {
+    const paths = createPrivatePinHome("fx-subagent-parked-team-pin-");
+    home = paths.root;
+    stderrPath = paths.stderr;
+    let rejectRefresh = true;
+    let approveDevice = false;
+    const pinOauth = startPinningOAuth({
+      teams: [SUBAGENT_TEAM_ONE, SUBAGENT_TEAM_TWO],
+      rejectRefresh: () => rejectRefresh,
+      approveDevice: () => approveDevice,
+    });
+    const subFirst = Promise.withResolvers<void>();
+    let mainTurn = 0;
+    const mainMarker = "MAIN_PARKED_PIN_START";
+    const subMarker = "SUB_PARKED_PIN_TASK";
+    gateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes(subMarker) && !body.includes(mainMarker)) {
+        const auth = gateway!.requests.at(-1)?.headers.get("authorization");
+        if (auth === `Bearer ${LOGIN_TOKEN}`) {
+          subFirst.resolve();
+          return Response.json({ error: { message: "token expired" } }, { status: 401 });
+        }
+        return fakeGatewayFinalText("SUB_PARKED_PIN_REPLAYED");
+      }
+      mainTurn += 1;
+      if (mainTurn === 1) {
+        return fakeGatewayToolCall("tc_parked_1", "subagent", {
+          request: { action: "message", agent: "worker", message: subMarker },
+        });
+      }
+      if (mainTurn === 2) return fakeGatewayFinalText("MAIN_PARKED_PIN_IDLE");
+      return fakeGatewayFinalText("MAIN_PARKED_PIN_NOTED");
+    }, { models: teamSwitchModels });
+    try {
+      seedPinAccountLogin(paths.root, pinOauth.issuerUrl, SUBAGENT_TEAM_ONE);
+      writePrivateJson(join(paths.fxDir, "settings.json"), {
+        provider: "gateway",
+        credential_source: "fx_login",
+        models: { gateway: FAKE_GATEWAY_MODEL },
+      });
+      session = await startPinFx(paths, gateway, pinOauth.issuerUrl);
+      await session.waitForComposer(TIMEOUT);
+
+      await session.sendText(mainMarker);
+      await subFirst.promise;
+      await session.waitForPane((pane) => pane.includes("TEST-CODE"), TIMEOUT);
+
+      rejectRefresh = false;
+      approveDevice = true;
+      await session.waitForPane(
+        (pane) =>
+          pane.includes("Choose a team to finish setup") &&
+          pane.includes(SUBAGENT_TEAM_TWO.name),
+        TIMEOUT,
+      );
+      // Wait for main's own notification turn to finish so only the parked subagent remains.
+      await waitUntil(() => {
+        const trace = readPinTrace(paths.trace);
+        return trace.includes("status=need_user finish=none") && /event=prompt_finish [^\n]*turn_id=3/.test(trace);
+      }, "main idle with subagent parked on sign-in");
+
+      await session.sendLiteral(SUBAGENT_TEAM_TWO.name);
+      await session.waitForPane((pane) => new RegExp(`›\\s+${SUBAGENT_TEAM_TWO.name}`).test(pane), TIMEOUT);
+      await session.sendKeys("Enter");
+      await session.waitForText(`Changed Vercel team to ${SUBAGENT_TEAM_TWO.name}`, TIMEOUT);
+
+      await waitUntil(
+        () => /event=prompt_finish [^\n]*subagent_id=1/.test(readPinTrace(paths.trace)),
+        "parked subagent turn finish after cross-team switch",
+      );
+
+      const teams = subagentTeams(gateway, mainMarker, subMarker);
+      expect(savedTeamId(paths.root)).toBe(SUBAGENT_TEAM_TWO.id);
+      expect(teams, summarizePinTrace(paths.trace)).toEqual([SUBAGENT_TEAM_ONE.id]);
+      expect(readPinTrace(paths.trace), summarizePinTrace(paths.trace)).not.toContain("event=request_team_changed");
+      expect(session.isAlive()).toBe(true);
+      expect(readFileSync(paths.stderr, "utf8")).toBe("");
+    } finally {
+      pinOauth.stop();
+    }
+  },
+  60_000,
+);
+
+tmuxTest(
+  "seeded team-switch matrix keeps every running AI Gateway subagent on its starting team",
+  async () => {
+    const SEED = 20261227;
+    const rng = mulberry32(SEED);
+    type TrialKind =
+      | "switch_while_busy"
+      | "sso_while_busy"
+      | "switch_while_idle"
+      | "switch_while_non_gateway_busy"
+      | "switch_while_parked_sign_in";
+    const pool: TrialKind[] = [
+      "switch_while_busy",
+      "switch_while_busy",
+      "switch_while_busy",
+      "switch_while_busy",
+      "switch_while_busy",
+      "sso_while_busy",
+      "sso_while_busy",
+      "switch_while_idle",
+      "switch_while_idle",
+      "switch_while_idle",
+      "switch_while_non_gateway_busy",
+      "switch_while_non_gateway_busy",
+      "switch_while_non_gateway_busy",
+      "switch_while_parked_sign_in",
+      "switch_while_parked_sign_in",
+      "switch_while_parked_sign_in",
+    ];
+    for (let i = pool.length - 1; i > 0; i -= 1) {
+      const j = Math.floor(rng() * (i + 1));
+      [pool[i], pool[j]] = [pool[j]!, pool[i]!];
+    }
+
+    const targets = [SUBAGENT_TEAM_TWO, SUBAGENT_TEAM_THREE];
+    const triggers: Array<"/login" | "/provider"> = ["/login", "/provider"];
+    const failures: string[] = [];
+
+    for (let index = 0; index < pool.length; index += 1) {
+      const kind = pool[index]!;
+      const targetTeam = kind === "sso_while_busy" ? SUBAGENT_TEAM_SSO : targets[Math.floor(rng() * targets.length)]!;
+      const trigger = triggers[Math.floor(rng() * triggers.length)]!;
+      const inject401 = rng() < 0.5;
+      const label = `seed=${SEED} trial=${index} kind=${kind} target=${targetTeam.slug} trigger=${trigger} inject401=${inject401}`;
+      const paths = createPrivatePinHome(`fx-subagent-matrix-${index}-`);
+      let rejectRefresh = kind === "switch_while_parked_sign_in";
+      let approveDevice = false;
+      const teams = kind === "sso_while_busy"
+        ? [SUBAGENT_TEAM_ONE, SUBAGENT_TEAM_TWO, SUBAGENT_TEAM_SSO]
+        : [SUBAGENT_TEAM_ONE, SUBAGENT_TEAM_TWO, SUBAGENT_TEAM_THREE];
+      const trialOauth = startPinningOAuth({
+        teams,
+        rejectRefresh: () => rejectRefresh,
+        approveDevice: () => approveDevice,
+      });
+      const subHeld = Promise.withResolvers<void>();
+      const releaseSub = Promise.withResolvers<void>();
+      let trialSession: TmuxSession | null = null;
+      let trialCodex: ReturnType<typeof startFakeChatGptOAuth> | null = null;
+      const mainMarker = `MAIN_MTX_${index}`;
+      const subMarker = `SUB_MTX_${index}`;
+      let mainTurn = 0;
+      let subTurn = 0;
+      const trialGateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes(subMarker) && !body.includes(mainMarker)) {
+          subTurn += 1;
+          if (kind === "switch_while_parked_sign_in") {
+            const auth = trialGateway.requests.at(-1)?.headers.get("authorization");
+            if (auth === `Bearer ${LOGIN_TOKEN}`) {
+              subHeld.resolve();
+              return Response.json({ error: { message: "token expired" } }, { status: 401 });
+            }
+            return fakeGatewayFinalText(`SUB_MTX_REPLAY_${index}`);
+          }
+          if (kind === "switch_while_idle") {
+            return fakeGatewayFinalText(`SUB_MTX_DONE_${index}`);
+          }
+          if (subTurn === 1) {
+            subHeld.resolve();
+            await releaseSub.promise;
+            if (inject401) {
+              return Response.json({ error: { message: "token expired" } }, { status: 401 });
+            }
+          }
+          return fakeGatewayFinalText(`SUB_MTX_DONE_${index}`);
+        }
+        mainTurn += 1;
+        if (body.includes(`MAIN_MTX_AFTER_${index}`)) return fakeGatewayFinalText(`MAIN_MTX_AFTER_OK_${index}`);
+        if (mainTurn === 1) {
+          return fakeGatewayToolCall(`tc_mtx_${index}`, "subagent", {
+            request: { action: "message", agent: "worker", message: subMarker },
+          });
+        }
+        if (mainTurn === 2) return fakeGatewayFinalText(`MAIN_MTX_IDLE_${index}`);
+        return fakeGatewayFinalText(`MAIN_MTX_REPORT_${index}`);
+      }, { models: teamSwitchModels });
+
+      try {
+        seedPinAccountLogin(paths.root, trialOauth.issuerUrl, SUBAGENT_TEAM_ONE);
+        if (kind === "switch_while_non_gateway_busy") {
+          trialCodex = startFakeChatGptOAuth({
+            responsesHandler: async (body) => {
+              if (body.includes(subMarker) && !body.includes(mainMarker)) {
+                subHeld.resolve();
+                await releaseSub.promise;
+                return codexTextReply(`CODEX_SUB_DONE_${index}`);
+              }
+              if (!body.includes(`"tc_cmtx_${index}"`)) {
+                return codexToolCallReply(`tc_cmtx_${index}`, "subagent", {
+                  request: { action: "message", agent: "helper", message: subMarker },
+                });
+              }
+              return codexTextReply(`CODEX_MAIN_IDLE_${index}`);
+            },
+          });
+          writeSeededChatGptLogin(paths.root, trialCodex.accessToken);
+          writePrivateJson(join(paths.fxDir, "settings.json"), {
+            provider: "codex",
+            models: { codex: "gpt-5.6-sol", gateway: FAKE_GATEWAY_MODEL },
+          });
+          trialSession = await startPinFx(paths, trialGateway, trialOauth.issuerUrl, {
+            ...trialCodex.env,
+            FX_MODEL: undefined,
+          });
+          await trialSession.waitForComposer(TIMEOUT);
+          await trialSession.sendText(mainMarker);
+          await subHeld.promise;
+          await trialSession.waitForReplyAndTurnEnd(`CODEX_MAIN_IDLE_${index}`, TIMEOUT);
+
+          await pickInlineTeam(trialSession, trigger, targetTeam);
+          const pane = await trialSession.waitForPane(
+            (text) => text.includes(`Changed Vercel team to ${targetTeam.name}`) || sawProviderBusyNote(text, paths.trace),
+            TIMEOUT,
+          );
+          if (!pane.includes(`Changed Vercel team to ${targetTeam.name}`)) {
+            failures.push(`${label}: expected switch to succeed while non-gateway subagent ran`);
+          }
+          if (savedTeamId(paths.root) !== targetTeam.id) {
+            failures.push(`${label}: expected saved team ${targetTeam.id}, got ${savedTeamId(paths.root)}`);
+          }
+        } else if (kind === "switch_while_idle") {
+          writePrivateJson(join(paths.fxDir, "settings.json"), {
+            provider: "gateway",
+            credential_source: "fx_login",
+            models: { gateway: FAKE_GATEWAY_MODEL },
+          });
+          trialSession = await startPinFx(paths, trialGateway, trialOauth.issuerUrl);
+          await trialSession.waitForComposer(TIMEOUT);
+          await trialSession.sendText(mainMarker);
+          await trialSession.waitForReplyAndTurnEnd(`MAIN_MTX_REPORT_${index}`, TIMEOUT);
+
+          await pickInlineTeam(trialSession, trigger, targetTeam);
+          await trialSession.waitForText(`Changed Vercel team to ${targetTeam.name}`, TIMEOUT);
+          if (savedTeamId(paths.root) !== targetTeam.id) {
+            failures.push(`${label}: expected saved team ${targetTeam.id}, got ${savedTeamId(paths.root)}`);
+          }
+          await trialSession.sendText(`MAIN_MTX_AFTER_${index}`);
+          await trialSession.waitForReplyAndTurnEnd(`MAIN_MTX_AFTER_OK_${index}`, TIMEOUT);
+          const afterReq = trialGateway.requests.find((request) => request.body.includes(`MAIN_MTX_AFTER_${index}`));
+          if (afterReq?.headers.get("x-vercel-ai-gateway-team") !== targetTeam.id) {
+            failures.push(`${label}: expected follow-up team ${targetTeam.id}, got ${afterReq?.headers.get("x-vercel-ai-gateway-team")}`);
+          }
+        } else if (kind === "switch_while_parked_sign_in") {
+          writePrivateJson(join(paths.fxDir, "settings.json"), {
+            provider: "gateway",
+            credential_source: "fx_login",
+            models: { gateway: FAKE_GATEWAY_MODEL },
+          });
+          trialSession = await startPinFx(paths, trialGateway, trialOauth.issuerUrl);
+          await trialSession.waitForComposer(TIMEOUT);
+          await trialSession.sendText(mainMarker);
+          await subHeld.promise;
+          await trialSession.waitForPane((text) => text.includes("TEST-CODE"), TIMEOUT);
+
+          rejectRefresh = false;
+          approveDevice = true;
+          await trialSession.waitForPane(
+            (text) => text.includes("Choose a team to finish setup") && text.includes(targetTeam.name),
+            TIMEOUT,
+          );
+          await waitUntil(() => {
+            const trace = readPinTrace(paths.trace);
+            return trace.includes("status=need_user finish=none") && /event=prompt_finish [^\n]*turn_id=3/.test(trace);
+          }, `${label}: main idle with parked subagent`);
+
+          await trialSession.sendLiteral(targetTeam.name);
+          await trialSession.waitForPane((text) => new RegExp(`›\\s+${targetTeam.name}`).test(text), TIMEOUT);
+          await trialSession.sendKeys("Enter");
+          await trialSession.waitForText(`Changed Vercel team to ${targetTeam.name}`, TIMEOUT);
+          await waitUntil(
+            () => /event=prompt_finish [^\n]*subagent_id=1/.test(readPinTrace(paths.trace)),
+            `${label}: parked subagent finish`,
+          );
+          const observed = subagentTeams(trialGateway, mainMarker, subMarker);
+          if (observed.length !== 1) {
+            failures.push(`${label}: expected 1 subagent request before abort, got ${JSON.stringify(observed)}`);
+          }
+          if (readPinTrace(paths.trace).includes("event=request_team_changed")) {
+            failures.push(`${label}: trace recorded request_team_changed`);
+          }
+        } else {
+          writePrivateJson(join(paths.fxDir, "settings.json"), {
+            provider: "gateway",
+            credential_source: "fx_login",
+            models: { gateway: FAKE_GATEWAY_MODEL },
+          });
+          trialSession = await startPinFx(paths, trialGateway, trialOauth.issuerUrl);
+          await trialSession.waitForComposer(TIMEOUT);
+          await trialSession.sendText(mainMarker);
+          await subHeld.promise;
+          await trialSession.waitForReplyAndTurnEnd(`MAIN_MTX_IDLE_${index}`, TIMEOUT);
+
+          const beforeAuth = fxLoginStoreSnapshot(paths.root);
+          await pickInlineTeam(trialSession, trigger, targetTeam);
+          const pane = await trialSession.waitForPane(
+            (text) =>
+              sawProviderBusyNote(text, paths.trace) ||
+              text.includes("Changed Vercel team") ||
+              text.includes("TEST-CODE") ||
+              collapsedText(text).includes("uses SAML single sign-on"),
+            TIMEOUT,
+          );
+          if (!sawProviderBusyNote(pane, paths.trace)) {
+            failures.push(`${label}: expected busy refusal, saw changed=${pane.includes("Changed Vercel team")} sso=${pane.includes("TEST-CODE")}`);
+          }
+          if (savedTeamId(paths.root) !== SUBAGENT_TEAM_ONE.id || JSON.stringify(fxLoginStoreSnapshot(paths.root)) !== JSON.stringify(beforeAuth)) {
+            failures.push(`${label}: stored login mutated while subagent was active`);
+          }
+          if (kind === "sso_while_busy" && trialOauth.deviceCalls() !== 0) {
+            failures.push(`${label}: expected 0 device calls on busy SSO pick, got ${trialOauth.deviceCalls()}`);
+          }
+          releaseSub.resolve();
+          await waitUntil(
+            () => /event=prompt_finish [^\n]*subagent_id=1/.test(readPinTrace(paths.trace)),
+            `${label}: subagent finish after release`,
+          );
+        }
+
+        if (kind !== "switch_while_non_gateway_busy") {
+          const observed = subagentTeams(trialGateway, mainMarker, subMarker);
+          if (observed.length === 0 || new Set(observed).size !== 1 || observed[0] !== SUBAGENT_TEAM_ONE.id) {
+            failures.push(`${label}: subagent team invariant violated, observed=${JSON.stringify(observed)}`);
+          }
+        }
+        const stderrText = readFileSync(paths.stderr, "utf8");
+        if (stderrText !== "") {
+          failures.push(`${label}: non-empty stderr=${stderrText}`);
+        }
+      } catch (error) {
+        failures.push(`${label}: threw ${String(error)}`);
+      } finally {
+        releaseSub.resolve();
+        await trialSession?.kill();
+        trialGateway.stop();
+        trialOauth.stop();
+        trialCodex?.stop();
+        rmSync(paths.root, { recursive: true, force: true });
+      }
+    }
+
+    expect(failures, `matrix failures:\n${failures.join("\n")}`).toEqual([]);
+  },
+  180_000,
+);

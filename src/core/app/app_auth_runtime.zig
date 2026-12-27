@@ -1179,14 +1179,49 @@ pub fn Runtime(comptime App: type) type {
             return auth_transition.provider_work_busy(turn_busy, agent.worker.queuedPromptCount());
         }
 
-        /// Whether `agent`'s work holds the AI Gateway team, so a team choice
-        /// waits for it. A request that waits for the person's answer on AI
-        /// Gateway, a subagent's too, renews its login with the team, as the
-        /// sign-in before the choice did (`renewsOwnAnswerWait`), so only
-        /// queued prompts hold it then.
+        /// Whether `agent` or another open AI Gateway agent holds the team, so
+        /// a team choice waits for it. A request that waits for the person's
+        /// answer on AI Gateway, a subagent's too, renews its login with the
+        /// team, as the sign-in before the choice did (`renewsOwnAnswerWait`),
+        /// so only queued prompts hold it then.
         fn teamChoiceBusy(app: *App, agent: *AppAgent) bool {
+            if (otherAgentHoldsGatewayTeam(app, agent)) return true;
             if (!renewsOwnAnswerWait(app, agent, .gateway)) return providerWorkBusy(app, agent);
             return auth_transition.provider_work_busy(false, agent.worker.queuedPromptCount());
+        }
+
+        /// Whether any open agent other than `agent` has active or queued AI
+        /// Gateway work. Out-of-line because both `teamChoiceBusy` and
+        /// `signInWorkBusy` consult it.
+        noinline fn otherAgentHoldsGatewayTeam(app: *App, agent: *const AppAgent) bool {
+            if (comptime !@hasField(App, "child_agents") or !@hasField(App, "main_agent")) return false;
+            if (app_agents_runtime.Runtime(App).firstOpen(app) and
+                &app.main_agent != agent and agentHoldsGatewayTeam(app, &app.main_agent)) return true;
+            for (app.child_agents.items) |child| {
+                if (&child.agent != agent and agentHoldsGatewayTeam(app, &child.agent)) return true;
+            }
+            return false;
+        }
+
+        fn agentHoldsGatewayTeam(app: *App, candidate: *AppAgent) bool {
+            const queued = pendingPromptBlocksPreparation(app, candidate) or
+                candidate.worker.queuedPromptCount() > 0;
+            const processing = if (comptime @hasDecl(@TypeOf(candidate.worker), "isProcessing"))
+                candidate.worker.isProcessing()
+            else
+                false;
+            const run_provider: ?model_provider.ProviderId = if (comptime agents.hasAgentField(App, "child_run"))
+                if (candidate.child_run) |*run| if (run.inFlight()) run.admission.provider else null else null
+            else
+                null;
+            if (!queued and !candidate.stream.active and !processing and run_provider == null) return false;
+            if (!queued and requestWaitsForSignIn(app, candidate)) return false;
+            if (comptime !provider_runtime.supported(App)) return true;
+            if (provider_runtime.providerOf(app, candidate).eql(.gateway)) return true;
+            if (comptime @hasDecl(@TypeOf(candidate.worker), "activeTurnSelection")) {
+                if (candidate.worker.activeTurnSelection()) |sel| if (sel.provider.eql(.gateway)) return true;
+            }
+            return if (run_provider) |provider| provider.eql(.gateway) else false;
         }
 
         fn beginProviderPickerInventoryRefresh(
@@ -2604,6 +2639,7 @@ pub fn Runtime(comptime App: type) type {
         /// waits for active and queued work, as a provider switch after a sign-in does.
         fn signInWorkBusy(app: *App, agent: *AppAgent, provider: model_provider.ProviderId) bool {
             if (comptime !provider_runtime.supported(App)) return false;
+            if (provider.eql(.gateway) and otherAgentHoldsGatewayTeam(app, agent)) return true;
             return decideProviderSwitch(.{
                 .current = provider_runtime.providerOf(app, agent),
                 .target = provider,
@@ -9592,4 +9628,280 @@ test "cache warming stop: adoptProviderSwitch and finishProviderSwitch cancel wa
     auto_app.auth.logout_reconcile_error = error.OutOfMemory;
     try std.testing.expectError(error.OutOfMemory, Runtime(TestApp).applyLogoutResult(&auto_app, .{ .session_deleted = true }));
     try std.testing.expectEqual(@as(usize, 2), auto_app.main_agent.session.cancels);
+}
+
+test "team choice and gateway sign-in wait for another active or queued gateway agent" {
+    const alloc = std.testing.allocator;
+    const R = Runtime(SignInWaitersApp);
+    var app = try SignInWaitersApp.init(alloc);
+    defer app.deinit();
+    var sub_id = "sub".*;
+    var codex_id = "codex".*;
+    var sub: SignInWaitersApp.ChildAgent = .{ .id = &sub_id, .agent = .{ .role = .subagent } };
+    var codex_sub: SignInWaitersApp.ChildAgent = .{ .id = &codex_id, .agent = .{ .role = .subagent } };
+    defer sub.agent.worker.queued_prompts.deinit(alloc);
+    defer sub.agent.submission.pending = null;
+    try app.host(&sub, .gateway);
+    try app.host(&codex_sub, .codex);
+
+    // Idle agents never block and are not queried for sign-in wait state.
+    try std.testing.expect(!R.teamChoiceBusy(&app, &app.main_agent));
+    try std.testing.expect(!R.signInWorkBusy(&app, &app.main_agent, .gateway));
+    try std.testing.expectEqual(@as(usize, 0), app.readCount(&sub.agent));
+
+    // A non-gateway subagent active on its own provider does not block gateway work.
+    codex_sub.agent.stream.active = true;
+    try std.testing.expect(!R.teamChoiceBusy(&app, &app.main_agent));
+    try std.testing.expect(!R.signInWorkBusy(&app, &app.main_agent, .gateway));
+    // An active gateway turn on that worker does block.
+    codex_sub.agent.worker.active_turn_selection = .{ .provider = .gateway, .effort = .auto, .fast_mode = false, .ultrafast_mode = false };
+    try std.testing.expect(R.teamChoiceBusy(&app, &app.main_agent));
+    try std.testing.expect(R.signInWorkBusy(&app, &app.main_agent, .gateway));
+    codex_sub.agent.worker.active_turn_selection = null;
+    codex_sub.agent.stream.active = false;
+
+    // Active gateway subagent blocks team choice and gateway sign-in, not Codex sign-in.
+    sub.agent.stream.active = true;
+    try std.testing.expect(R.teamChoiceBusy(&app, &app.main_agent));
+    try std.testing.expect(R.signInWorkBusy(&app, &app.main_agent, .gateway));
+    try std.testing.expect(!R.signInWorkBusy(&app, &app.main_agent, .codex));
+    try std.testing.expect(try R.refuseCredentialChange(&app, &app.main_agent, .{ .sign_in = .gateway }));
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Vercel sign-in is unavailable until active and queued work finishes.") != null);
+
+    // Parked solely on sign-in wait does not block until queued or admitted work exists.
+    try app.waiting.append(alloc, &sub.agent);
+    try std.testing.expect(!R.teamChoiceBusy(&app, &app.main_agent));
+    try std.testing.expect(!R.signInWorkBusy(&app, &app.main_agent, .gateway));
+    sub.agent.submission.pending = .{ .draft = .{ .turn_id = 1, .prompt = &.{}, .images = &.{}, .skill_display_spans = &.{} } };
+    sub.agent.submission.pending.?.phase = .adopted;
+    sub.agent.submission.pending.?.credential_admitted = true;
+    try std.testing.expect(R.teamChoiceBusy(&app, &app.main_agent));
+    try std.testing.expect(R.signInWorkBusy(&app, &app.main_agent, .gateway));
+    sub.agent.submission.pending = null;
+    app.waiting.clearRetainingCapacity();
+    sub.agent.stream.active = false;
+
+    // Worker processing and queued prompts block.
+    sub.agent.worker.worker_processing = true;
+    try std.testing.expect(R.teamChoiceBusy(&app, &app.main_agent));
+    try std.testing.expect(R.signInWorkBusy(&app, &app.main_agent, .gateway));
+    sub.agent.worker.worker_processing = false;
+
+    try sub.agent.worker.queued_prompts.append(alloc, .{ .author = .user, .prompt = &.{}, .images = &.{}, .model = &.{}, .api_key = &.{}, .permission_mode = .auto, .history = &.{}, .grants = &.{} });
+    try std.testing.expect(R.teamChoiceBusy(&app, &app.main_agent));
+    try std.testing.expect(R.signInWorkBusy(&app, &app.main_agent, .gateway));
+    sub.agent.worker.queued_prompts.clearRetainingCapacity();
+
+    // Reverse direction: active main blocks idle subagent.
+    app.main_agent.stream.active = true;
+    try std.testing.expect(R.teamChoiceBusy(&app, &sub.agent));
+    try std.testing.expect(R.signInWorkBusy(&app, &sub.agent, .gateway));
+    try std.testing.expect(!R.signInWorkBusy(&app, &sub.agent, .codex));
+    app.main_agent.stream.active = false;
+
+    // Caller skips itself when renewing its own answer wait.
+    sub.agent.stream.active = true;
+    try app.answering.append(alloc, &sub.agent);
+    try std.testing.expect(!R.teamChoiceBusy(&app, &sub.agent));
+}
+
+const team_choice_busy_agents_buffer_bytes = 64;
+
+const TeamBusyFuzzApp = struct {
+    const OptionalSessionPrefs = @FieldType(@FieldType(agents.Agent, "session_persistence"), "session_preferences");
+    const TurnSelection = struct { provider: model_provider.ProviderId };
+    const PendingPrompt = struct {
+        credential_admitted: bool = false,
+        phase: enum { idle, queued } = .idle,
+    };
+    const ChildRun = struct {
+        in_flight: bool = false,
+        admission: struct { provider: model_provider.ProviderId = .gateway } = .{},
+
+        pub fn inFlight(self: *const @This()) bool {
+            return self.in_flight;
+        }
+    };
+    const Worker = struct {
+        queued: usize = 0,
+        processing: bool = false,
+        active_turn: ?TurnSelection = null,
+
+        pub fn queuedPromptCount(self: *const @This()) usize {
+            return self.queued;
+        }
+
+        pub fn isProcessing(self: *const @This()) bool {
+            return self.processing;
+        }
+
+        pub fn activeTurnSelection(self: *const @This()) ?TurnSelection {
+            return self.active_turn;
+        }
+
+        pub fn requestRecoveryEnd(_: *@This()) void {}
+
+        pub fn recoveryAnswerUnread(_: *const @This()) bool {
+            return false;
+        }
+    };
+    const Agent = struct {
+        role: agents.Role = .instance,
+        stream: struct { active: bool = false } = .{},
+        worker: Worker = .{},
+        submission: struct { pending: ?PendingPrompt = null } = .{},
+        child_run: ?ChildRun = null,
+        session_persistence: struct { session_preferences: OptionalSessionPrefs = null } = .{},
+        waits_sign_in: bool = false,
+        waits_answer: bool = false,
+    };
+    const Child = struct { agent: Agent = .{} };
+
+    instances: struct { first_open: bool = true } = .{},
+    selected_model: []const u8 = "m",
+    selected_provider: model_provider.ProviderId = .gateway,
+    screen_owner: ?*Agent = null,
+    main_agent: Agent = .{},
+    child_agents: struct { items: []*Child = &.{} } = .{},
+
+    pub fn agentWaitsForSignIn(_: *TeamBusyFuzzApp, agent: *Agent) bool {
+        return agent.waits_sign_in;
+    }
+
+    pub fn agentWaitsForAnswer(_: *TeamBusyFuzzApp, agent: *const Agent) bool {
+        return agent.waits_answer;
+    }
+};
+
+fn fuzzTeamChoiceBusyAgents(_: void, smith: *std.testing.Smith) anyerror!void {
+    const max_children = 6;
+    const providers = [_]model_provider.ProviderId{ .gateway, .codex, .grok, .google };
+    var buffer: [team_choice_busy_agents_buffer_bytes]u8 = undefined;
+    const input = buffer[0..@intCast(smith.slice(&buffer))];
+    var pos: usize = 0;
+    const h0: u8 = if (pos < input.len) blk: {
+        defer pos += 1;
+        break :blk input[pos];
+    } else 0;
+    const h1: u8 = if (pos < input.len) blk: {
+        defer pos += 1;
+        break :blk input[pos];
+    } else 0;
+
+    const first_open = (h0 & 1) != 0;
+    const n_children: usize = (h0 >> 1) % (max_children + 1);
+    const total = n_children + 1;
+    const caller_idx: usize = h1 % total;
+    const query_provider = providers[(h1 >> 4) & 3];
+
+    var model_buf = "m".*;
+    var app: TeamBusyFuzzApp = .{ .instances = .{ .first_open = first_open } };
+    var children: [max_children]TeamBusyFuzzApp.Child = @splat(.{});
+    var child_ptrs: [max_children]*TeamBusyFuzzApp.Child = undefined;
+    var other_holds = false;
+    var caller_provider: model_provider.ProviderId = .gateway;
+
+    for (0..total) |idx| {
+        const b0: u8 = if (pos < input.len) blk: {
+            defer pos += 1;
+            break :blk input[pos];
+        } else 0;
+        const b1: u8 = if (pos < input.len) blk: {
+            defer pos += 1;
+            break :blk input[pos];
+        } else 0;
+        const b2: u8 = if (pos < input.len) blk: {
+            defer pos += 1;
+            break :blk input[pos];
+        } else 0;
+
+        const target: *TeamBusyFuzzApp.Agent = if (idx == 0) &app.main_agent else blk: {
+            child_ptrs[idx - 1] = &children[idx - 1];
+            break :blk &children[idx - 1].agent;
+        };
+        const prov = providers[(b0 >> 1) & 3];
+        const has_prefs = (b0 & 8) != 0;
+        const active_turn: ?model_provider.ProviderId = if ((b0 & 16) != 0) providers[(b0 >> 5) & 3] else null;
+        const stream_active = (b0 & 128) != 0;
+        const queued_count: usize = b1 & 3;
+        const pending_kind = (b1 >> 2) & 3;
+        const has_child_run = (b1 & 16) != 0;
+        const run_in_flight = (b1 & 32) != 0;
+        const waits_sign_in = (b1 & 64) != 0;
+        const waits_answer = (b1 & 128) != 0;
+        const run_provider = providers[b2 & 3];
+        const processing = (b2 & 4) != 0;
+
+        if (idx == 0) {
+            app.selected_provider = prov;
+        } else if (has_prefs) {
+            target.session_persistence.session_preferences = .{
+                .provider = prov,
+                .model = &model_buf,
+                .effort = .auto,
+                .fast_mode = false,
+            };
+        }
+        target.role = if ((b0 & 1) != 0) .subagent else .instance;
+        target.stream.active = stream_active;
+        target.worker.queued = queued_count;
+        target.worker.processing = processing;
+        target.worker.active_turn = if (active_turn) |p| .{ .provider = p } else null;
+        target.submission.pending = switch (pending_kind) {
+            0 => null,
+            1 => .{ .credential_admitted = false, .phase = .idle },
+            2 => .{ .credential_admitted = true, .phase = .idle },
+            else => .{ .credential_admitted = false, .phase = .queued },
+        };
+        target.child_run = if (has_child_run) .{
+            .in_flight = run_in_flight,
+            .admission = .{ .provider = run_provider },
+        } else null;
+        target.waits_sign_in = waits_sign_in;
+        target.waits_answer = waits_answer;
+
+        const eff_provider = if (idx == 0 or !has_prefs) app.selected_provider else prov;
+        if (idx == caller_idx) {
+            caller_provider = eff_provider;
+        } else {
+            const is_open = idx != 0 or first_open;
+            const queued = pending_kind >= 2 or queued_count > 0;
+            const in_flight = has_child_run and run_in_flight;
+            const active = stream_active or processing or in_flight;
+            const uses_gateway = eff_provider.eql(.gateway) or
+                (if (active_turn) |p| p.eql(.gateway) else false) or
+                (in_flight and run_provider.eql(.gateway));
+            if (is_open and (queued or (active and !waits_sign_in)) and uses_gateway) {
+                other_holds = true;
+            }
+        }
+    }
+    app.child_agents.items = child_ptrs[0..n_children];
+
+    const caller: *TeamBusyFuzzApp.Agent = if (caller_idx == 0) &app.main_agent else &children[caller_idx - 1].agent;
+    var solo: TeamBusyFuzzApp = .{
+        .selected_provider = caller_provider,
+        .main_agent = caller.*,
+    };
+    const R = Runtime(TeamBusyFuzzApp);
+    const solo_team = R.teamChoiceBusy(&solo, &solo.main_agent);
+    const solo_sign_in = R.signInWorkBusy(&solo, &solo.main_agent, query_provider);
+
+    try std.testing.expectEqual(other_holds or solo_team, R.teamChoiceBusy(&app, caller));
+    try std.testing.expectEqual((query_provider.eql(.gateway) and other_holds) or solo_sign_in, R.signInWorkBusy(&app, caller, query_provider));
+}
+
+test "team choice and gateway sign-in stay blocked whenever another gateway agent is active or queued on fuzzed agent states" {
+    try std.testing.fuzz({}, fuzzTeamChoiceBusyAgents, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "\x03\x00\x00\x00\x00\x80\x00\x00",
+            "\x03\x00\x00\x00\x00\x8a\x00\x00",
+            "\x05\x00\x00\x00\x00\x80\x40\x00\x08\x08\x00",
+        }) ++ @import("fuzz_corpus").team_choice_busy_agents.*),
+    });
+}
+
+test "team choice busy agents saved fuzz inputs fit the fuzz buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").team_choice_busy_agents, team_choice_busy_agents_buffer_bytes);
 }

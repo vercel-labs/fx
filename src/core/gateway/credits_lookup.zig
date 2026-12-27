@@ -247,9 +247,21 @@ const Task = struct {
                 return;
             };
             if (renewed) |value| {
-                self.result.renewed = value;
-                credential = value.token;
-                tenant = value.gatewayTeam();
+                var owned = value;
+                const team_ok = if (self.tenant) |expected|
+                    (if (owned.gatewayTeam()) |actual| std.mem.eql(u8, expected, actual) else false)
+                else
+                    owned.gatewayTeam() == null;
+                if (!team_ok) {
+                    debug_trace.logf("credits", "lookup renewal rejected reason=tenant_mismatch", .{});
+                    owned.deinit(alloc);
+                    self.result.snapshot = .{ .err_message = alloc.dupe(u8, renewal_failed_message) catch null };
+                    self.finished();
+                    return;
+                }
+                self.result.renewed = owned;
+                credential = owned.token;
+                tenant = owned.gatewayTeam();
             }
         }
         self.result.snapshot = self.provider.fetch(alloc, .{
@@ -615,4 +627,59 @@ test "credits lookup deinit ends a renewal that stalls before its send as a canc
     try std.testing.expectEqual(true, renewal.saw_gate.load(.seq_cst));
     try std.testing.expectEqual(true, waited_ms < 5_000);
     try std.testing.expectEqual(@as(usize, 0), fake.calls.load(.seq_cst));
+}
+
+test "credits lookup rejects a renewed sign-in whose team differs from the request" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const stored_login_testing = @import("../auth/stored_login_testing.zig");
+    const alloc = std.testing.allocator;
+    const Case = struct {
+        tenant: ?[]const u8,
+        accepted: bool,
+    };
+    for ([_]Case{
+        .{ .tenant = "team_a", .accepted = false },
+        .{ .tenant = null, .accepted = false },
+        .{ .tenant = "team_b", .accepted = true },
+    }) |case| {
+        var home: stored_login_testing.StoredLoginHome = undefined;
+        try home.install(alloc);
+        defer home.deinit();
+        try home.store("tok-fresh-b", "team_b", stored_login_testing.far_future_ms);
+        const trace_path = try std.Io.Dir.path.join(alloc, &.{ home.home, "trace.log" });
+        defer alloc.free(trace_path);
+        debug_trace.resetForTest();
+        defer debug_trace.resetForTest();
+        try debug_trace.configureForTest(alloc, trace_path);
+
+        var fake: HeldCredits = .{};
+        if (case.accepted) fake.release();
+        var lookup: Lookup = .{};
+        defer lookup.deinit();
+        try std.testing.expectEqual(Start.started, try lookup.start(fake.provider(), .{
+            .credential = "tok-old",
+            .credential_source = .fx_login,
+            .tenant = case.tenant,
+        }, .{
+            .transport = CancelledRenewal.provider,
+            .source = .fx_login,
+            .account_id = null,
+        }, 0));
+        var result = takeWhenDone(&lookup);
+        defer result.deinit();
+        debug_trace.shutdown();
+        const trace = try traceText(alloc, trace_path);
+        defer alloc.free(trace);
+        if (case.accepted) {
+            try std.testing.expectEqual(@as(usize, 1), fake.calls.load(.seq_cst));
+            try std.testing.expect(result.snapshot.err_message == null);
+            try std.testing.expectEqualStrings("team_b", result.renewed.?.gatewayTeam().?);
+            try std.testing.expect(std.mem.find(u8, trace, "reason=tenant_mismatch") == null);
+        } else {
+            try std.testing.expectEqual(@as(usize, 0), fake.calls.load(.seq_cst));
+            try std.testing.expect(result.renewed == null);
+            try std.testing.expectEqualStrings(renewal_failed_message, result.snapshot.err_message.?);
+            try std.testing.expect(std.mem.find(u8, trace, "lookup renewal rejected reason=tenant_mismatch") != null);
+        }
+    }
 }

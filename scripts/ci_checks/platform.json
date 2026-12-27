@@ -3513,6 +3513,19 @@
       },
       "why": "Fuzz target talker_reply covering src/core/talker/reply.zig."
     },
+    "fuzz:team_choice_busy_agents": {
+      "covers": [
+        "src/core/app/app_auth_runtime.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/team_choice_busy_agents/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "team_choice_busy_agents"
+      },
+      "why": "Fuzz target team_choice_busy_agents covering src/core/app/app_auth_runtime.zig."
+    },
     "fuzz:teams_page": {
       "covers": [
         "src/core/auth/login_flow.zig"

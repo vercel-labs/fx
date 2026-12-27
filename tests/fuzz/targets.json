@@ -217,6 +217,12 @@
       "iterations": 100000
     },
     {
+      "name": "team_choice_busy_agents",
+      "module": "fx",
+      "test": "team choice and gateway sign-in stay blocked whenever another gateway agent is active or queued on fuzzed agent states",
+      "iterations": 200000
+    },
+    {
       "name": "mcp_add_reader_agree",
       "module": "fx",
       "test": "an add the reader's check accepts is loaded by the reader's own entry points, for fuzzed entries and files",

@@ -10756,6 +10756,14 @@ fn optionalBytesEqual(current: ?[]const u8, next: []const u8) bool {
     return std.mem.eql(u8, value, next);
 }
 
+fn rejectSubagentTeam(alloc: Allocator, job: QueuedPrompt, credential: RefreshedGatewayCredential, mode: CredentialRefreshMode, trace_ctx: TraceContext) bool {
+    const team = credential.gateway_team orelse return false;
+    if (optionalBytesEqual(job.gateway_team, team)) return false;
+    credential_renewal.free(alloc, credential);
+    debug_trace.eventf("gateway", "subagent_team_pin_rejected", trace_ctx, "mode={s}", .{@tagName(mode)});
+    return true;
+}
+
 fn refreshGatewayCredentialForJobPinned(
     deps: *const AgentRuntimeDeps,
     alloc: Allocator,
@@ -10768,6 +10776,7 @@ fn refreshGatewayCredentialForJobPinned(
     trace_ctx: TraceContext,
     no_active_google_account: *bool,
     pin_gateway_team: bool,
+    pin_subagent_team: bool,
 ) !bool {
     no_active_google_account.* = false;
     var old_fx_login_changed = false;
@@ -10826,6 +10835,7 @@ fn refreshGatewayCredentialForJobPinned(
             return error.IdentityChanged;
         }
     }
+    if (pin_subagent_team and rejectSubagentTeam(alloc, job.*, refreshed, mode, trace_ctx)) return error.IdentityChanged;
     try adoptJobCredential(alloc, job, job_arena, mode, refreshed, active_api_key, owned_api_key, trace_ctx);
     return true;
 }
@@ -10939,6 +10949,7 @@ fn renewRejectedCredentialForJob(
     owned_api_key: *?[]u8,
     sign_in_detail: *?[]const u8,
     trace_ctx: TraceContext,
+    pin_subagent_team: bool,
 ) !bool {
     // A host can free the active key while it loads the stored one, such as
     // when ACP publishes it to the session, so keep the rejected bytes for the
@@ -10949,11 +10960,20 @@ fn renewRejectedCredentialForJob(
     sign_in_detail.* = renewal.sign_in_detail;
     // Adopt the stored one even when it is the rejected token: the job then
     // owns the bytes it holds if the forced refresh gives nothing.
-    if (renewal.stored) |stored| adoptJobCredential(alloc, job, job_arena, .reload, stored, active_api_key, owned_api_key, trace_ctx) catch |err| {
-        if (renewal.forced) |forced| credential_renewal.free(alloc, forced);
-        return err;
-    };
-    if (renewal.forced) |forced| try adoptJobCredential(alloc, job, job_arena, .force, forced, active_api_key, owned_api_key, trace_ctx);
+    if (renewal.stored) |stored| {
+        if (pin_subagent_team and rejectSubagentTeam(alloc, job.*, stored, .reload, trace_ctx)) {
+            if (renewal.forced) |forced| credential_renewal.free(alloc, forced);
+            return false;
+        }
+        adoptJobCredential(alloc, job, job_arena, .reload, stored, active_api_key, owned_api_key, trace_ctx) catch |err| {
+            if (renewal.forced) |forced| credential_renewal.free(alloc, forced);
+            return err;
+        };
+    }
+    if (renewal.forced) |forced| {
+        if (pin_subagent_team and rejectSubagentTeam(alloc, job.*, forced, .force, trace_ctx)) return false;
+        try adoptJobCredential(alloc, job, job_arena, .force, forced, active_api_key, owned_api_key, trace_ctx);
+    }
     return renewal.resend;
 }
 
@@ -10964,6 +10984,7 @@ const ReviewCredentialRefresher = struct {
     active_api_key: *[]const u8,
     owned_api_key: *?[]u8,
     trace_ctx: TraceContext,
+    pin_subagent_team: bool = false,
 
     fn asCallback(self: *ReviewCredentialRefresher) permission_auto_classifier.CredentialRefresher {
         return .{ .context = @ptrCast(self), .renew_fn = renew };
@@ -10992,6 +11013,7 @@ const ReviewCredentialRefresher = struct {
             self.owned_api_key,
             &sign_in_detail,
             self.trace_ctx,
+            self.pin_subagent_team,
         );
         if (!resend) return null;
         return .{ .token = self.active_api_key.*, .tenant = self.job.gateway_team };
@@ -15457,6 +15479,7 @@ fn processQueuedPromptLoop(
                     step_ctx,
                     &preflight_no_active_google_account,
                     root_model_pick_retry,
+                    config.origin == .subagent,
                 ) catch |err| switch (err) {
                     error.IdentityChanged, error.FxLoginAccountUnproven => {
                         const restores_prompt = prompt_return.giveBack(job, step_cancel.answeredNothing(&stream_ctx), .failure) != .kept;
@@ -16735,6 +16758,7 @@ fn processQueuedPromptLoop(
                         &owned_refreshed_api_key,
                         &sign_in_detail,
                         step_ctx,
+                        config.origin == .subagent,
                     );
                     if (renewed) {
                         if (config.cancel_flag.load(.seq_cst)) break :send;
@@ -19521,6 +19545,7 @@ fn processQueuedPromptLoop(
                     .active_api_key = &active_api_key,
                     .owned_api_key = &owned_refreshed_api_key,
                     .trace_ctx = step_ctx,
+                    .pin_subagent_team = config.origin == .subagent,
                 };
                 for (parallel_calls, precomputed_results, 0..) |parallel_call, precomputed, group_index| {
                     if (precomputed != null) {
@@ -20740,6 +20765,7 @@ fn processQueuedPromptLoop(
                 .active_api_key = &active_api_key,
                 .owned_api_key = &owned_refreshed_api_key,
                 .trace_ctx = step_ctx,
+                .pin_subagent_team = config.origin == .subagent,
             };
             var review_context = buildReviewTurnContext(
                 &config,
@@ -23132,6 +23158,146 @@ test "ReviewCredentialRefresher guards source and account, reuses newer active k
     try std.testing.expectEqualStrings("fresh-key", active_api_key);
     try std.testing.expectEqualStrings("team-b", renewed.tenant.?);
     try std.testing.expectEqualStrings("team-b", job.gateway_team.?);
+}
+
+test "pinned subagent credential refresh rejects mismatched non-null gateway teams and preserves null" {
+    const Entry = struct {
+        token: []const u8,
+        team: ?[]const u8 = null,
+    };
+    const FakeRefresh = struct {
+        reload: ?Entry = null,
+        force: ?Entry = null,
+
+        fn refresh(
+            raw: *anyopaque,
+            alloc: Allocator,
+            _: types.CredentialSource,
+            mode: CredentialRefreshMode,
+            _: ?[]const u8,
+            _: ?[]const u8,
+        ) anyerror!?RefreshedGatewayCredential {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const entry = (switch (mode) {
+                .reload => self.reload,
+                .force => self.force,
+                else => null,
+            }) orelse return null;
+            const token = try alloc.dupe(u8, entry.token);
+            errdefer secret.zeroAndFree(alloc, token);
+            const team = if (entry.team) |value| try alloc.dupe(u8, value) else null;
+            errdefer if (team) |value| alloc.free(value);
+            const label = if (entry.team) |value| try alloc.dupe(u8, value) else null;
+            return .{ .token = token, .gateway_team = team, .gateway_team_label = label };
+        }
+    };
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "gateway,recovery");
+
+    var fake: FakeRefresh = .{};
+    var deps: AgentRuntimeDeps = undefined;
+    deps.ctx = @ptrCast(&fake);
+    deps.refresh_gateway_credential = FakeRefresh.refresh;
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    var job: QueuedPrompt = undefined;
+    job.credential_source = .fx_login;
+    job.account_id = try arena_state.allocator().dupe(u8, "acct-1");
+    job.gateway_team = try arena_state.allocator().dupe(u8, "team-a");
+    job.gateway_team_label = null;
+
+    var active_api_key: []const u8 = "stale-key";
+    var owned_api_key: ?[]u8 = null;
+    defer if (owned_api_key) |owned| secret.zeroAndFree(alloc, owned);
+    var no_google = false;
+
+    // Preflight rejects mismatched non-null team and frees the refreshed credential.
+    fake = .{ .reload = .{ .token = "other-key", .team = "team-b" } };
+    try std.testing.expectError(
+        error.IdentityChanged,
+        refreshGatewayCredentialForJobPinned(&deps, alloc, &job, arena_state.allocator(), .reload, null, &active_api_key, &owned_api_key, .{}, &no_google, false, true),
+    );
+    try std.testing.expectEqualStrings("stale-key", active_api_key);
+    try std.testing.expect(owned_api_key == null);
+    try std.testing.expectEqualStrings("team-a", job.gateway_team.?);
+
+    // Preflight accepts null gateway_team (preserves the job's existing team).
+    fake = .{ .reload = .{ .token = "fresh-null", .team = null } };
+    try std.testing.expect(try refreshGatewayCredentialForJobPinned(&deps, alloc, &job, arena_state.allocator(), .reload, null, &active_api_key, &owned_api_key, .{}, &no_google, false, true));
+    try std.testing.expectEqualStrings("fresh-null", active_api_key);
+    try std.testing.expectEqualStrings("team-a", job.gateway_team.?);
+    secret.zeroAndFree(alloc, owned_api_key.?);
+    owned_api_key = null;
+    active_api_key = "stale-key";
+
+    // Preflight rejects non-null team when job.gateway_team is null.
+    const saved_team = job.gateway_team;
+    job.gateway_team = null;
+    fake = .{ .reload = .{ .token = "other-key", .team = "team-b" } };
+    try std.testing.expectError(
+        error.IdentityChanged,
+        refreshGatewayCredentialForJobPinned(&deps, alloc, &job, arena_state.allocator(), .reload, null, &active_api_key, &owned_api_key, .{}, &no_google, false, true),
+    );
+    try std.testing.expect(job.gateway_team == null);
+    job.gateway_team = saved_team;
+
+    // 401 renewal rejects mismatched stored credential and frees both stored and forced.
+    var sign_in_detail: ?[]const u8 = null;
+    fake = .{
+        .reload = .{ .token = "stale-key", .team = "team-b" },
+        .force = .{ .token = "forced-key", .team = "team-c" },
+    };
+    try std.testing.expect(!try renewRejectedCredentialForJob(&deps, alloc, &job, arena_state.allocator(), &active_api_key, &owned_api_key, &sign_in_detail, .{}, true));
+    try std.testing.expectEqualStrings("stale-key", active_api_key);
+    try std.testing.expect(owned_api_key == null);
+    try std.testing.expectEqualStrings("team-a", job.gateway_team.?);
+
+    // 401 renewal accepts matching stored credential and rejects mismatched forced credential.
+    fake = .{
+        .reload = .{ .token = "stale-key", .team = "team-a" },
+        .force = .{ .token = "forced-key", .team = "team-b" },
+    };
+    try std.testing.expect(!try renewRejectedCredentialForJob(&deps, alloc, &job, arena_state.allocator(), &active_api_key, &owned_api_key, &sign_in_detail, .{}, true));
+    try std.testing.expectEqualStrings("stale-key", active_api_key);
+    try std.testing.expectEqualStrings("team-a", job.gateway_team.?);
+
+    // ReviewCredentialRefresher honors pin_subagent_team.
+    var review_active: []const u8 = "stale-key";
+    var review_owned: ?[]u8 = null;
+    defer if (review_owned) |owned| secret.zeroAndFree(std.heap.c_allocator, owned);
+    var refresher: ReviewCredentialRefresher = .{
+        .deps = &deps,
+        .job = &job,
+        .job_arena = arena_state.allocator(),
+        .active_api_key = &review_active,
+        .owned_api_key = &review_owned,
+        .trace_ctx = .{},
+        .pin_subagent_team = true,
+    };
+    fake = .{
+        .reload = .{ .token = "stale-key", .team = null },
+        .force = .{ .token = "forced-key", .team = "team-b" },
+    };
+    const cb = refresher.asCallback();
+    try std.testing.expect((try cb.renew_fn(cb.context, .fx_login, "acct-1", "stale-key")) == null);
+    try std.testing.expectEqualStrings("stale-key", review_active);
+    try std.testing.expectEqualStrings("team-a", job.gateway_team.?);
+
+    debug_trace.shutdown();
+    const trace = try tmp.dir.readFileAlloc(std.testing.io, "trace.log", alloc, .limited(1 << 16));
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "event=subagent_team_pin_rejected") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "event=request_team_changed") == null);
+    try std.testing.expect(std.mem.find(u8, trace, "event=root_model_pick_aborted") == null);
 }
 
 test "waitForUser checks sign_in_renewed immediately after publishing sign-in wait without sleeping" {
