@@ -2178,11 +2178,11 @@ test "embedded NUL: process_group entry points reject NUL in argv, cwd, and envi
     defer tmp.cleanup();
     var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const tmp_path = path_buffer[0..try tmp.dir.realPath(testing_io, &path_buffer)];
-    const bad_cwd = try std.fmt.allocPrint(alloc, "{s}\x00extra", .{tmp_path});
+    const bad_cwd = try alloc.print("{s}\x00extra", .{tmp_path});
     defer alloc.free(bad_cwd);
-    const bad_cmd = try std.fmt.allocPrint(alloc, "touch {s}/before.txt\x00 && echo tail", .{tmp_path});
+    const bad_cmd = try alloc.print("touch {s}/before.txt\x00 && echo tail", .{tmp_path});
     defer alloc.free(bad_cmd);
-    const cwd_cmd = try std.fmt.allocPrint(alloc, "touch {s}/cwd_out.txt", .{tmp_path});
+    const cwd_cmd = try alloc.print("touch {s}/cwd_out.txt", .{tmp_path});
     defer alloc.free(cwd_cmd);
 
     var bad_key_env = std.process.Environ.Map.init(alloc);
