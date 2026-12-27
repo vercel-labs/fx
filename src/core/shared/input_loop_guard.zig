@@ -1,7 +1,7 @@
 //! Marks the thread that runs the TUI input loop. Work on that thread that
 //! waits on something outside it, a network request, a child process, or
 //! another thread, freezes typing and drawing until that answers (RULES.md
-//! R2.1), so the doors such work goes through report it: the request door,
+//! RULES H3), so the doors such work goes through report it: the request door,
 //! the process door, every await and cancel of a `std.Io` task or group
 //! (`wrap`, on the `std.Io` that `io.zig` hands out), the joins of raw threads
 //! that the input loop reaches, the MCP host's waits for its owner thread, and

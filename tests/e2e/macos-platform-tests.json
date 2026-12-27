@@ -5,8 +5,10 @@
   "mcp-auth.test.ts",
   "mcp-shared.test.ts",
   "oauth-keychain-migration.test.ts",
+  "process-alive.test.ts",
   "runner.test.ts",
   "sandbox-provider.test.ts",
+  "session-usage-sync.test.ts",
   "sessions.test.ts",
   "tmux-helpers.test.ts",
   "tui-auth-source-selection.test.ts",
@@ -23,5 +25,6 @@
   "tui-tool-story.test.ts",
   "tui-wait-wakeups.test.ts",
   "vision-route-fake-gateway.test.ts",
+  "web-fetch-fake-network.test.ts",
   "yolo-permission-mode.test.ts"
 ]

@@ -39,7 +39,7 @@ const prepare_terminal_sequence = "\x1b[0m\x1b]8;;\x1b\\\x1b[?7l";
 /// CAN, which ends a sequence the terminal is inside of.
 const cancel_sequence: u8 = 0x18;
 /// The transient row under the answer: hidden, or the turn's word while its
-/// model works or thinks, as the TUI says it (R1.4).
+/// model works or thinks, as the TUI says it (RULES A1).
 const ActivityRow = union(enum) {
     hidden,
     working,
@@ -97,7 +97,7 @@ const giveback = struct {
     /// rows the shell wrote over (`waitOutSuspend`).
     var suspending = std.atomic.Value(bool).init(false);
     /// A Ctrl+C asked fx ask to stop: a wait for a busy terminal ends at
-    /// once, and what the terminal is still owed stays unsent (R2.5).
+    /// once, and what the terminal is still owed stays unsent (RULES P2).
     var stop_waiting = std.atomic.Value(bool).init(false);
     /// The write end of the presentation's wake pipe, which ends a wait for
     /// a busy terminal; -1 while no presentation owns stdout.
@@ -213,7 +213,7 @@ const suspend_poll_ns = std.time.ns_per_ms;
 
 /// Ends a wait of fx ask's presentation for a busy terminal at once, and
 /// every later one: a Ctrl+C must end fx ask, also while the terminal does
-/// not read (R2.5). What the terminal is still owed stays unsent. The cancel
+/// not read (RULES P2). What the terminal is still owed stays unsent. The cancel
 /// handler calls it. Async-signal-safe: atomics and one write(2).
 pub fn stopWaitingForTerminal() void {
     giveback.stop_waiting.store(true, .release);
@@ -334,7 +334,7 @@ pub fn readPromptPasteToEnd(fd: std.posix.fd_t, marks: *paste_marks.Tracker, lin
 }
 
 /// A close signal's step before the give-back: a paste that fx read part of
-/// is not waited for (R2.5), its queued rest is dropped, so the shell runs
+/// is not waited for (RULES P2), its queued rest is dropped, so the shell runs
 /// none of it. With `may_trace`, on a plain thread, the
 /// trace says how many bytes it dropped. Without it, async-signal-safe:
 /// atomic loads and one tcflush(3).
@@ -539,7 +539,7 @@ pub fn stopWaitingRequestedForTest() bool {
 
 /// Forgets an earlier Ctrl+C. The Ctrl+C handler's install calls it, before
 /// any probe or presentation, so a Ctrl+C from then on stays for the run
-/// (R2.5); tests call it so one test's stop does not reach the next.
+/// (RULES P2); tests call it so one test's stop does not reach the next.
 pub fn clearStopWaiting() void {
     giveback.stop_waiting.store(false, .release);
 }
@@ -553,7 +553,7 @@ const LivePlace = enum {
     /// which is drawn once the prompt's end finds the cursor.
     below_request_prompt,
     /// Below a prompt that ended after a Ctrl+C. Only the terminal knows
-    /// where, and fx ask asks it nothing more (R2.5), so what is pushed stays
+    /// where, and fx ask asks it nothing more (RULES P2), so what is pushed stays
     /// pending until `finish` drops it.
     unknown_after_cancel,
 };
@@ -591,7 +591,7 @@ pub const Runtime = struct {
     /// Why the startup probe showed fx's own colors in place of the
     /// configured theme, for the caller's first notice.
     theme_notice: ThemeNotice = .{},
-    /// What names a started command's row as the TUI does (R1.4); `fx ask`
+    /// What names a started command's row as the TUI does (RULES A1); `fx ask`
     /// sets it once its tools are known. Null leaves core's status line.
     command_rows: ?CommandRows = null,
     /// Where the live area's next frame goes. Only at a known place does a
@@ -775,7 +775,7 @@ pub const Runtime = struct {
     pub fn deinit(self: *Runtime) void {
         // The task uses the shell, so it ends first, on every way out: an
         // error, a hang-up and a Ctrl+C alike. Teardown waits for no
-        // terminal (R2.5). Teardown is a taker: a prompt that still owns the
+        // terminal (RULES P2). Teardown is a taker: a prompt that still owns the
         // terminal holds the lock, so this waits for it, and no task starts
         // again, since teardown stays counted.
         self.mutex.lockUncancelable(io_mod.getIo());
@@ -819,7 +819,7 @@ pub const Runtime = struct {
     /// Shows the turn's word while its model works or thinks. Text and tool
     /// rows show themselves, so the row hides for them, and stays hidden
     /// while the next step after a call has done nothing yet, as the TUI's
-    /// does (R1.4).
+    /// does (RULES A1).
     pub fn showTurnPhase(self: *Runtime, next: types.TurnPhase) !void {
         self.lock();
         defer self.unlock();
@@ -928,7 +928,7 @@ pub const Runtime = struct {
     }
 
     /// Marks where the turn ended, as the TUI's turn summary line does, so
-    /// the row of a failure the turn ended on says why (R1.4). `fx ask`
+    /// the row of a failure the turn ended on says why (RULES A1). `fx ask`
     /// shows no turn summary, so the mark paints nothing.
     fn markTurnEnd(self: *Runtime) !void {
         const bytes = try self.alloc.dupe(u8, "\n");
@@ -987,7 +987,7 @@ pub const Runtime = struct {
 
     /// The end after a Ctrl+C: no last frame and no wait, so nothing more of
     /// the reply goes out, even when the terminal has room again; the
-    /// terminal only gets its modes and colors back, best effort (R2.5).
+    /// terminal only gets its modes and colors back, best effort (RULES P2).
     fn finishAfterCancel(self: *Runtime) !void {
         debug_trace.logf("ask", "finish after a cancel: no last frame owed={d}", .{self.shell.terminal_owed.totalOwed()});
         try self.dropReplyAfterCancel();
@@ -1253,7 +1253,7 @@ pub const Runtime = struct {
 
     /// Sends what waited and returns the terminal to watch for room, or null
     /// once nothing waits for it, a taker stops the task, or a Ctrl+C came,
-    /// after which nothing more goes out (R2.5). Under the lock.
+    /// after which nothing more goes out (RULES P2). Under the lock.
     fn roomWaitStep(self: *Runtime) ?std.posix.fd_t {
         if (self.room == .stopping) return null;
         if (giveback.stop_waiting.load(.acquire)) {
@@ -1278,7 +1278,7 @@ pub const Runtime = struct {
     /// Sends what waits for a busy terminal and waits until it took every
     /// byte, for `finish` and an outside prompt, which need the whole screen
     /// first. A slow terminal makes it wait. A Ctrl+C ends the wait at once
-    /// and leaves the rest unsent (`stopWaitingForTerminal`, R2.5), and a
+    /// and leaves the rest unsent (`stopWaitingForTerminal`, RULES P2), and a
     /// hang-up ends it with `error.TerminalHungUp`. Under the lock, with no
     /// task (`takeOverTerminal`).
     fn waitForTerminal(self: *Runtime) !void {
@@ -1546,7 +1546,7 @@ pub const Runtime = struct {
         try self.writeTerminalBytes(erase);
         // The new area starts on the bottom row, below every row the erase
         // leaves, so it never asks the terminal where the cursor went: a
-        // question would make the draw wait for an answer (R2.1) and read
+        // question would make the draw wait for an answer (RULES H3) and read
         // input outside the paste guard. When the
         // answer does not fill the window, blank rows stay above the area.
         const start = shell_runtime.CursorPosition{ .row = layout.rows, .col = 1 };
@@ -2038,7 +2038,7 @@ fn holdForLateAnswers(terminal: *shell_runtime.TerminalState, asked_background: 
 /// Reads the answers the probe gave up on, for at most `late_answers.wait_ms`,
 /// and puts the terminal's own mode back, before an outside prompt or a new
 /// probe reads the terminal and at fx ask's end. A Ctrl+C skips the read
-/// (R2.5). `at` names the place in the trace.
+/// (RULES P2). `at` names the place in the trace.
 fn settleLateAnswers(at: []const u8) void {
     if (!probe_answers.answers.owes()) return;
     const before = paste_marks.fx_ask_stdin;
@@ -2065,7 +2065,7 @@ fn noteAnswerRead(before: paste_marks.Tracker) void {
 }
 
 /// Puts the terminal's own mode back with no read, for a teardown, which
-/// waits for no terminal (R2.5).
+/// waits for no terminal (RULES P2).
 fn abandonLateAnswers(at: []const u8) void {
     if (!probe_answers.answers.owes()) return;
     debug_trace.logf("ask", "late probe answers not read at={s}: the terminal's mode goes back, and an answer may still arrive", .{at});
