@@ -49,7 +49,7 @@ function countDirectory(path) {
   try { return readdirSync(path).length; } catch { return null; }
 }
 
-// How long `ps` may take to list this process's threads (RULES.md R2.3).
+// How long `ps` may take to list this process's threads (RULES.md D10).
 const PS_TIMEOUT_MS = 10_000;
 
 function threadCount() {
