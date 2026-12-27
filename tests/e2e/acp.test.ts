@@ -2911,7 +2911,10 @@ test("ACP session/load sends the toolbox menu the session sent first and notes a
 }, 90000);
 
 test("ACP empty catalog promotes install_skill, hides it when skill is denied, and still gates direct install_skill approval", async () => {
-  const readTrace = (path: string) => (existsSync(path) ? readFileSync(path, "utf8") : "");
+  const readTrace = (path: string, required = false) => {
+    if (required) expect(existsSync(path)).toBe(true);
+    return existsSync(path) ? readFileSync(path, "utf8") : "";
+  };
   const modelBody = (requests: Array<{ body: string }>, marker: string) => {
     const found = [...requests].reverse().find((req) => {
       if (!req.body.includes(marker)) return false;
@@ -2960,7 +2963,7 @@ test("ACP empty catalog promotes install_skill, hides it when skill is denied, a
         expect(body).not.toContain("<toolbox>");
         expect(body).not.toContain("through the toolbox tool");
         expect(findUnavailableCapabilityReferences(oracleRequest)).toEqual([]);
-        const trace = readTrace(tracePath);
+        const trace = readTrace(tracePath, true);
         expect(trace).toContain("[toolbox] omitted empty catalog promote_install=true");
         expect(trace).not.toContain("menu kept");
       } finally {
@@ -2997,7 +3000,7 @@ test("ACP empty catalog promotes install_skill, hides it when skill is denied, a
         expect(serializedToolNames(oracleRequest)).toEqual(AUTO_EXA_WITHOUT_QUESTIONS_SERIALIZED_TOOL_NAMES);
         expect(body).not.toContain("<toolbox>");
         expect(findUnavailableCapabilityReferences(oracleRequest)).toEqual([]);
-        expect(readTrace(tracePath)).toContain("[toolbox] omitted empty catalog promote_install=false");
+        expect(readTrace(tracePath, true)).toContain("[toolbox] omitted empty catalog promote_install=false");
       } finally {
         await client?.close();
         gateway.stop();
@@ -3038,7 +3041,7 @@ test("ACP empty catalog promotes install_skill, hides it when skill is denied, a
         await client.close();
         client = undefined;
 
-        expect(readTrace(tracePath)).toContain("[toolbox] omitted empty catalog promote_install=true");
+        expect(readTrace(tracePath, true)).toContain("[toolbox] omitted empty catalog promote_install=true");
       } finally {
         await client?.close();
         gateway.stop();
@@ -3152,7 +3155,7 @@ for (const trigger of ["skill", "mcp"] as const) {
 
 test("toolbox empty-catalog omission preserves tool and trace invariants across seeded random ACP and ask catalogs", async () => {
   const SEED = 0x5a3c_19e7;
-  const TRIALS = 12;
+  const TRIALS = 16;
   const BATCH_SIZE = 4;
   function mulberry32(seed: number): () => number {
     let state = seed >>> 0;
@@ -3173,10 +3176,10 @@ test("toolbox empty-catalog omission preserves tool and trace invariants across 
       surface,
       mode: modes[Math.floor(rng() * modes.length)]!,
       denySkill: rng() < 0.5,
-      denyToolbox: rng() < 0.35,
+      denyToolbox: rng() < 0.25,
       installAlways: rng() < 0.35,
-      initialSkills: Math.floor(rng() * 3),
-      hasMcp: surface === "acp" && rng() < 0.4,
+      initialSkills: rng() < 0.6 ? 0 : 1 + Math.floor(rng() * 2),
+      hasMcp: surface === "acp" && rng() < 0.25,
       turn2Action: surface === "acp" ? actions[Math.floor(rng() * actions.length)]! : "none" as const,
     };
   });
@@ -3198,6 +3201,7 @@ test("toolbox empty-catalog omission preserves tool and trace invariants across 
   };
   const runTrial = async (trial: (typeof trials)[number]) => {
     const root = createIsolatedRoot(`fx-toolbox-fuzz-${trial.index}-`);
+    const counts = { noTbTurns: 0, omitPromTurns: 0, omitNoPromTurns: 0, menuTurns: 0, emptyToMenuTurns: 0 };
     let client: AcpClient | undefined;
     let activeTrace = "";
     try {
@@ -3218,6 +3222,7 @@ test("toolbox empty-catalog omission preserves tool and trace invariants across 
       const expose = trial.surface === "acp";
       let skillCount = trial.initialSkills;
       let wasPinned = false;
+      let hadEmpty = false;
       let pinnedMenu = "";
       let sessionId = "";
       const turns = trial.surface === "acp" && trial.turn2Action !== "none" ? 2 : 1;
@@ -3288,6 +3293,7 @@ test("toolbox empty-catalog omission preserves tool and trace invariants across 
           expect(trace).not.toContain("omitted empty catalog");
           expect(trace).not.toContain("menu kept");
           expect(trace).not.toContain("menu restored");
+          counts.noTbTurns += 1;
         } else if (!wasPinned && !needsMenu) {
           const promoted = !directInstall && expose && behindHasInstall;
           expect(toolboxCount).toBe(0);
@@ -3296,6 +3302,9 @@ test("toolbox empty-catalog omission preserves tool and trace invariants across 
           expect(trace).toContain(`[toolbox] omitted empty catalog promote_install=${promoted}`);
           expect(trace).not.toContain("menu kept");
           expect(trace).not.toContain("menu restored");
+          if (promoted) counts.omitPromTurns += 1;
+          else counts.omitNoPromTurns += 1;
+          hadEmpty = true;
         } else {
           expect(toolboxCount).toBe(1);
           expect(installCount).toBe(Number(directInstall));
@@ -3305,13 +3314,16 @@ test("toolbox empty-catalog omission preserves tool and trace invariants across 
             expect(trace).toContain("[toolbox] menu restored bytes=");
           } else {
             expect(trace).toContain("[toolbox] menu kept bytes=");
+            if (hadEmpty) counts.emptyToMenuTurns += 1;
             pinnedMenu = menu;
             wasPinned = true;
           }
           expect(trace).not.toContain("omitted empty catalog");
+          counts.menuTurns += 1;
         }
         expect(findUnavailableCapabilityReferences(oracleRequest)).toEqual([]);
       }
+      return counts;
     } catch (err) {
       const excerpt = activeTrace && existsSync(activeTrace) ? readFileSync(activeTrace, "utf8") : "";
       throw new Error(`seed=0x${SEED.toString(16)} trial=${JSON.stringify(trial)} trace=${activeTrace}: ${err instanceof Error ? err.message : String(err)}\n${excerpt}`);
@@ -3321,14 +3333,26 @@ test("toolbox empty-catalog omission preserves tool and trace invariants across 
     }
   };
 
+  const coverage = { noTbTurns: 0, omitPromTurns: 0, omitNoPromTurns: 0, menuTurns: 0, emptyToMenuTurns: 0 };
   try {
     for (let start = 0; start < trials.length; start += BATCH_SIZE) {
-      await Promise.all(trials.slice(start, start + BATCH_SIZE).map(runTrial));
+      for (const batch of await Promise.all(trials.slice(start, start + BATCH_SIZE).map(runTrial))) {
+        coverage.noTbTurns += batch.noTbTurns;
+        coverage.omitPromTurns += batch.omitPromTurns;
+        coverage.omitNoPromTurns += batch.omitNoPromTurns;
+        coverage.menuTurns += batch.menuTurns;
+        coverage.emptyToMenuTurns += batch.emptyToMenuTurns;
+      }
     }
   } finally {
     gateway.stop();
     httpFixture.stop();
   }
+  expect(coverage.noTbTurns).toBeGreaterThan(0);
+  expect(coverage.omitPromTurns).toBeGreaterThan(0);
+  expect(coverage.omitNoPromTurns).toBeGreaterThan(0);
+  expect(coverage.menuTurns).toBeGreaterThan(0);
+  expect(coverage.emptyToMenuTurns).toBeGreaterThan(0);
 }, 60_000);
 
 test("ACP rebound folder: the first prompt sees its skills, and the launch folder's finished scan is never adopted", async () => {
