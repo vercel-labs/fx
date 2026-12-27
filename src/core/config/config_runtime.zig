@@ -1980,6 +1980,7 @@ pub const UserSettingsPatch = settings_store.UserSettingsPatch;
 pub const WorkspaceDirectoryMutation = settings_store.WorkspaceDirectoryMutation;
 pub const CommitOutcome = settings_store.CommitOutcome;
 pub const LegacyCleanup = settings_store.LegacyCleanup;
+const normalizeWorkspaceRoot = settings_store.normalizeWorkspaceRoot;
 
 pub const CommitFailure = struct {
     err: anyerror,
@@ -2032,6 +2033,35 @@ pub fn attemptUserPreferencesInHome(
         } };
     };
     return .{ .outcome = outcome };
+}
+
+/// Clears saved `credential_source` equal to `"fx_login"` from top-level and
+/// every `workspaces` entry matching `workspace_root` after normalization.
+/// Reads in `.read_only` mode first so absent, unmatched, corrupt, or oversized
+/// settings avoid creating the profile folder or `settings.lock`; returns `true`
+/// only when a write commits (RULES A4, RULES D1).
+pub noinline fn clearSavedGatewayFxLoginSourceForWorkspace(alloc: Allocator, workspace_root: ?[]const u8) !bool {
+    if (comptime host_target.is_wasm) return false;
+    const home = io_mod.homeDir() orelse return false;
+    const ws_root: ?[]const u8 = if (workspace_root) |ws| if (ws.len > 0) ws else null else null;
+    {
+        var read_store = try settings_store.Store.initFromHome(alloc, home, .read_only);
+        defer read_store.deinit(alloc);
+        var primary = try read_store.loadPrimary(alloc);
+        defer primary.deinit(alloc);
+        const bytes = switch (primary) {
+            .valid => |v| v,
+            .absent, .invalid, .oversized => return false,
+        };
+        var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch |err| return if (err == error.OutOfMemory) err else false;
+        defer parsed.deinit();
+        if (parsed.value != .object or !settings_store.clearOrMatchCredentialSource(&parsed.value.object, ws_root, .fx_login, false)) return false;
+    }
+    var store = try settings_store.Store.initFromHome(alloc, home, .writable);
+    defer store.deinit(alloc);
+    var outcome = try store.applyUserPatch(alloc, .{ .clear_credential_source_if = .fx_login, .clear_workspace_credential_source_root = ws_root });
+    defer outcome.deinit(alloc);
+    return outcome == .committed;
 }
 
 pub fn attemptProjectMcpMutation(
@@ -3413,14 +3443,6 @@ fn parsePermissionRuleFromParts(alloc: Allocator, permission: []const u8, patter
     };
 }
 
-fn normalizeWorkspaceRoot(workspace_root: []const u8) []const u8 {
-    var end = workspace_root.len;
-    while (end > 1 and workspace_root[end - 1] == '/') {
-        end -= 1;
-    }
-    return workspace_root[0..end];
-}
-
 fn writeFixtureFile(dir: std.Io.Dir, sub_path: []const u8, text: []const u8) !void {
     var file = try dir.createFile(io_mod.getIo(), sub_path, .{ .truncate = true });
     defer file.close(io_mod.getIo());
@@ -3471,6 +3493,201 @@ const TestHome = struct {
         alloc.destroy(self);
     }
 };
+
+fn writePrivateSettingsFixture(dir: std.Io.Dir, sub_home: []const u8, body: []const u8, alloc: Allocator) ![]u8 {
+    const zio = io_mod.getIo();
+    const fx_rel = try alloc.print("{s}/.fx", .{sub_home});
+    defer alloc.free(fx_rel);
+    const settings_rel = try alloc.print("{s}/.fx/settings.json", .{sub_home});
+    defer alloc.free(settings_rel);
+    try dir.createDirPath(zio, fx_rel);
+    var fx_dir = try dir.openDir(zio, fx_rel, .{ .iterate = true });
+    defer fx_dir.close(zio);
+    fx_dir.setPermissions(zio, std.Io.File.Permissions.fromMode(0o700)) catch {};
+    try writeFixtureFile(dir, settings_rel, body);
+    var file = try fx_dir.openFile(zio, "settings.json", .{ .mode = .read_write });
+    defer file.close(zio);
+    file.setPermissions(zio, std.Io.File.Permissions.fromMode(0o600)) catch {};
+    return io_mod.dirRealpathAlloc(alloc, dir, sub_home);
+}
+
+test "clearSavedGatewayFxLoginSourceForWorkspace clears matching entries and avoids unnecessary writes" {
+    const alloc = std.testing.allocator;
+    const zio = io_mod.getIo();
+    profile_paths.resetFxHomeForTest();
+    defer profile_paths.resetFxHomeForTest();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Absent home and profile stay absent (no .fx or settings.lock created).
+    {
+        try tmp.dir.createDirPath(zio, "absent");
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "absent");
+        defer alloc.free(home);
+        const env = try TestHome.install(alloc, home);
+        defer env.deinit();
+        try std.testing.expect(!(try clearSavedGatewayFxLoginSourceForWorkspace(alloc, "/a/b")));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(zio, "absent/.fx", .{}));
+    }
+
+    // Dual workspace keys ("/a/b" and "/a/b/") are both cleared for either caller spelling.
+    for ([_][2][]const u8{ .{ "dual-plain", "/a/b" }, .{ "dual-slash", "/a/b/" } }) |case| {
+        const home = try writePrivateSettingsFixture(
+            tmp.dir,
+            case[0],
+            "{\"credential_source\":\"stored_key\",\"workspaces\":{\"/a/b\":{\"credential_source\":\"fx_login\",\"theme\":\"light\"},\"/a/b/\":{\"credential_source\":\"fx_login\"},\"/other\":{\"credential_source\":\"fx_login\"}}}\n",
+            alloc,
+        );
+        defer alloc.free(home);
+        const env = try TestHome.install(alloc, home);
+        defer env.deinit();
+        try std.testing.expect(try clearSavedGatewayFxLoginSourceForWorkspace(alloc, case[1]));
+        try std.testing.expect(!(try clearSavedGatewayFxLoginSourceForWorkspace(alloc, case[1])));
+
+        const rel = try alloc.print("{s}/.fx/settings.json", .{case[0]});
+        defer alloc.free(rel);
+        var f = try tmp.dir.openFile(zio, rel, .{});
+        defer f.close(zio);
+        const bytes = try io_mod.readFileToEnd(alloc, &f, 4096);
+        defer alloc.free(bytes);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("stored_key", parsed.value.object.get("credential_source").?.string);
+        const ws_map = parsed.value.object.get("workspaces").?.object;
+        try std.testing.expect(!ws_map.get("/a/b").?.object.contains("credential_source"));
+        try std.testing.expectEqualStrings("light", ws_map.get("/a/b").?.object.get("theme").?.string);
+        try std.testing.expectEqual(@as(usize, 0), ws_map.get("/a/b/").?.object.count());
+        try std.testing.expectEqualStrings("fx_login", ws_map.get("/other").?.object.get("credential_source").?.string);
+    }
+
+    // All non-fx_login variants (persisted and runtime-only) stay untouched with no settings.lock.
+    for (std.enums.values(types.CredentialSource)) |source| {
+        if (source == .fx_login) continue;
+        const name = @tagName(source);
+        const sub = try alloc.print("keep-{s}", .{name});
+        defer alloc.free(sub);
+        const body = try alloc.print(
+            "{{\"credential_source\":\"{s}\",\"workspaces\":{{\"/a/b\":{{\"credential_source\":\"{s}\"}},\"/other\":{{\"credential_source\":\"fx_login\"}}}}}}\n",
+            .{ name, name },
+        );
+        defer alloc.free(body);
+        const home = try writePrivateSettingsFixture(tmp.dir, sub, body, alloc);
+        defer alloc.free(home);
+        const env = try TestHome.install(alloc, home);
+        defer env.deinit();
+        try std.testing.expect(!(try clearSavedGatewayFxLoginSourceForWorkspace(alloc, "/a/b")));
+        const lock_rel = try alloc.print("{s}/.fx/settings.lock", .{sub});
+        defer alloc.free(lock_rel);
+        try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(zio, lock_rel, .{}));
+
+        // Persisted non-fx_login sources also survive when clearing a workspace fx_login pin.
+        if (types.parseCredentialSource(name) != null) {
+            const sub_mix = try alloc.print("mix-{s}", .{name});
+            defer alloc.free(sub_mix);
+            const mix_body = try alloc.print(
+                "{{\"credential_source\":\"{s}\",\"workspaces\":{{\"/a/b\":{{\"credential_source\":\"fx_login\"}}}}}}\n",
+                .{name},
+            );
+            defer alloc.free(mix_body);
+            const mix_home = try writePrivateSettingsFixture(tmp.dir, sub_mix, mix_body, alloc);
+            defer alloc.free(mix_home);
+            const mix_env = try TestHome.install(alloc, mix_home);
+            defer mix_env.deinit();
+            try std.testing.expect(try clearSavedGatewayFxLoginSourceForWorkspace(alloc, "/a/b"));
+            const mix_rel = try alloc.print("{s}/.fx/settings.json", .{sub_mix});
+            defer alloc.free(mix_rel);
+            var mf = try tmp.dir.openFile(zio, mix_rel, .{});
+            defer mf.close(zio);
+            const mbytes = try io_mod.readFileToEnd(alloc, &mf, 4096);
+            defer alloc.free(mbytes);
+            var mp = try std.json.parseFromSlice(std.json.Value, alloc, mbytes, .{});
+            defer mp.deinit();
+            try std.testing.expectEqualStrings(name, mp.value.object.get("credential_source").?.string);
+            try std.testing.expect(!mp.value.object.get("workspaces").?.object.get("/a/b").?.object.contains("credential_source"));
+        }
+    }
+
+    // Empty workspace root never matches literal workspaces[""] and creates no settings.lock.
+    {
+        const home = try writePrivateSettingsFixture(
+            tmp.dir,
+            "empty-ws",
+            "{\"workspaces\":{\"\":{\"credential_source\":\"fx_login\"}}}\n",
+            alloc,
+        );
+        defer alloc.free(home);
+        const env = try TestHome.install(alloc, home);
+        defer env.deinit();
+        try std.testing.expect(!(try clearSavedGatewayFxLoginSourceForWorkspace(alloc, "")));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(zio, "empty-ws/.fx/settings.lock", .{}));
+    }
+
+    // Corrupt and oversized settings return false without creating settings.lock or .corrupt files.
+    {
+        const home = try writePrivateSettingsFixture(tmp.dir, "corrupt", "{not json\n", alloc);
+        defer alloc.free(home);
+        const env = try TestHome.install(alloc, home);
+        defer env.deinit();
+        try std.testing.expect(!(try clearSavedGatewayFxLoginSourceForWorkspace(alloc, "/a/b")));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(zio, "corrupt/.fx/settings.lock", .{}));
+        var fx_dir = try tmp.dir.openDir(zio, "corrupt/.fx", .{ .iterate = true });
+        defer fx_dir.close(zio);
+        var it = fx_dir.iterate();
+        while (try it.next(zio)) |entry| try std.testing.expect(std.mem.find(u8, entry.name, ".corrupt") == null);
+    }
+    {
+        const home = try writePrivateSettingsFixture(tmp.dir, "oversized", "{}\n", alloc);
+        defer alloc.free(home);
+        const abs = try alloc.print("{s}/.fx/settings.json", .{home});
+        defer alloc.free(abs);
+        try writeRepeatedByteAbsolute(abs, ' ', max_settings_bytes + 1);
+        const env = try TestHome.install(alloc, home);
+        defer env.deinit();
+        try std.testing.expect(!(try clearSavedGatewayFxLoginSourceForWorkspace(alloc, "/a/b")));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(zio, "oversized/.fx/settings.lock", .{}));
+    }
+
+    // Group-writable 0o664 settings fail closed without creating settings.lock.
+    {
+        const home = try writePrivateSettingsFixture(tmp.dir, "loose", "{\"credential_source\":\"fx_login\"}\n", alloc);
+        defer alloc.free(home);
+        var f = try tmp.dir.openFile(zio, "loose/.fx/settings.json", .{ .mode = .read_write });
+        f.setPermissions(zio, std.Io.File.Permissions.fromMode(0o664)) catch {
+            f.close(zio);
+            return error.SkipZigTest;
+        };
+        f.close(zio);
+        const env = try TestHome.install(alloc, home);
+        defer env.deinit();
+        try std.testing.expectError(error.PrivateStatePermissionsUnsupported, clearSavedGatewayFxLoginSourceForWorkspace(alloc, "/a/b"));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(zio, "loose/.fx/settings.lock", .{}));
+    }
+
+    // Symlinked settings.json fails closed without creating settings.lock or touching its target.
+    {
+        try tmp.dir.createDirPath(zio, "sym/.fx");
+        var fx_dir = try tmp.dir.openDir(zio, "sym/.fx", .{ .iterate = true });
+        defer fx_dir.close(zio);
+        fx_dir.setPermissions(zio, std.Io.File.Permissions.fromMode(0o700)) catch {};
+        try writeFixtureFile(tmp.dir, "outside.json", "{\"credential_source\":\"fx_login\"}\n");
+        tmp.dir.symLink(zio, "../../outside.json", "sym/.fx/settings.json", .{ .is_directory = false }) catch |err| switch (err) {
+            error.AccessDenied => return error.SkipZigTest,
+            else => return err,
+        };
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "sym");
+        defer alloc.free(home);
+        const env = try TestHome.install(alloc, home);
+        defer env.deinit();
+        try std.testing.expectError(error.DurablePathUnsafe, clearSavedGatewayFxLoginSourceForWorkspace(alloc, "/a/b"));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(zio, "sym/.fx/settings.lock", .{}));
+        var outside = try tmp.dir.openFile(zio, "outside.json", .{});
+        defer outside.close(zio);
+        const bytes = try io_mod.readFileToEnd(alloc, &outside, 128);
+        defer alloc.free(bytes);
+        try std.testing.expectEqualStrings("{\"credential_source\":\"fx_login\"}\n", bytes);
+    }
+}
 
 fn expectPermissionRule(rule: types.PermissionRule, permission: []const u8, pattern: []const u8, action: types.PermissionAction) !void {
     try std.testing.expectEqualStrings(permission, rule.permission);

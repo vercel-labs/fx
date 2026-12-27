@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "./e2e-part";
+import { afterEach, describe, expect, test } from "./e2e-part";
 import {
   chmodSync,
   existsSync,
@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   rmSync,
   statSync,
   unlinkSync,
@@ -18883,3 +18884,598 @@ test.skipIf(process.platform !== "darwin" || !tmuxAvailable())(
   },
   60_000,
 );
+
+const LOGOUT_MATRIX_SEED = 20261227;
+const LOGOUT_MATRIX_ITERATIONS = 18;
+const LOGOUT_MATRIX_TOP_SOURCES = [
+  undefined,
+  "fx_login",
+  "fx_login",
+  "stored_key",
+  "ai_gateway_api_key",
+  "vercel_oidc_token",
+  "gemini_api_key",
+  "google_subscription",
+  "chatgpt_subscription",
+  "grok_subscription",
+] as const;
+const LOGOUT_MATRIX_WORKSPACE_SOURCES = [
+  undefined,
+  "fx_login",
+  "stored_key",
+  "gemini_api_key",
+  "ai_gateway_api_key",
+] as const;
+const LOGOUT_MATRIX_SIBLING_SOURCES = [
+  undefined,
+  "fx_login",
+  "stored_key",
+  "vercel_oidc_token",
+] as const;
+const DROPPED_UNSTARTED_PROMPT_NOTICE = "Your last prompt had not started, so it was not sent.";
+
+function makeSeededPrng(seed: number): () => number {
+  let state = seed >>> 0 || 1;
+  return () => {
+    state ^= state << 13;
+    state ^= state >>> 17;
+    state ^= state << 5;
+    return state >>> 0;
+  };
+}
+
+function ensurePrivateDir(dir: string): void {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  chmodSync(dir, 0o700);
+}
+
+function writePrivateFile(filePath: string, content: string): void {
+  writeFileSync(filePath, content, { mode: 0o600 });
+  chmodSync(filePath, 0o600);
+}
+
+function writePrivateSettings(testHome: string, settings: Record<string, unknown>): string {
+  const fxDir = join(testHome, ".fx");
+  ensurePrivateDir(fxDir);
+  const settingsPath = join(fxDir, "settings.json");
+  const raw = JSON.stringify(settings) + "\n";
+  writePrivateFile(settingsPath, raw);
+  return raw;
+}
+
+function writePrivateStoredApiKey(testHome: string, token = STORED_TOKEN): void {
+  const fxDir = join(testHome, ".fx");
+  ensurePrivateDir(fxDir);
+  writePrivateFile(join(fxDir, "api-key"), `${token}\n`);
+}
+
+function createCaseDirs(root: string, label: string): {
+  caseHome: string;
+  wsReal: string;
+  otherReal: string;
+  tracePath: string;
+} {
+  const base = join(root, label);
+  const caseHome = join(base, "home");
+  const ws = join(base, "ws");
+  const other = join(base, "other");
+  mkdirSync(caseHome, { recursive: true, mode: 0o700 });
+  chmodSync(caseHome, 0o700);
+  mkdirSync(ws, { recursive: true, mode: 0o755 });
+  mkdirSync(other, { recursive: true, mode: 0o755 });
+  return {
+    caseHome,
+    wsReal: realpathSync(ws),
+    otherReal: realpathSync(other),
+    tracePath: join(base, "trace.log"),
+  };
+}
+
+function isolatedLogoutCliEnv(
+  testHome: string,
+  issuerUrl: string,
+  tracePath: string,
+): Record<string, string | undefined> {
+  return {
+    ...logoutEnv(testHome, issuerUrl, tracePath),
+    FX_HOME: undefined,
+    FX_NO_OPEN_BROWSER: "1",
+    FX_E2E_DISABLE_DOTENV: "1",
+    GEMINI_API_KEY: undefined,
+  };
+}
+
+type SavedSettingsObject = {
+  credential_source?: unknown;
+  theme?: unknown;
+  workspaces?: Record<string, Record<string, unknown>>;
+  [key: string]: unknown;
+};
+
+function expectWorkspaceEntryState(
+  workspaces: Record<string, Record<string, unknown>> | undefined,
+  key: string,
+  initialEntry: Record<string, unknown> | undefined,
+  expectCleared: boolean,
+  context: string,
+): void {
+  const actual = workspaces?.[key];
+  if (initialEntry === undefined) {
+    expect(actual, `${context}: unexpected workspace entry ${key}`).toBeUndefined();
+    return;
+  }
+  if (!expectCleared) {
+    expect(actual, `${context}: workspace entry ${key} changed`).toEqual(initialEntry);
+    return;
+  }
+  const { credential_source: _removed, ...rest } = initialEntry;
+  if (Object.keys(rest).length === 0) {
+    expect(actual?.credential_source, `${context}: ${key}.credential_source remained`).toBeUndefined();
+    expect(actual ?? {}, `${context}: ${key} retained unexpected fields`).toEqual({});
+    return;
+  }
+  expect(actual, `${context}: ${key} did not match expected fields`).toEqual(rest);
+}
+
+function seedExpiredTwoTeamLogin(testHome: string, issuerUrl: string): void {
+  signInKeyedFxLogin(testHome, {
+    issuer: issuerUrl,
+    client_id: "test-client",
+    access_token: LOGIN_TOKEN,
+    refresh_token: "seeded-refresh-token",
+    expires_at_ms: Date.now() - 60_000,
+    scope: "openid offline_access use:ai-gateway",
+    token_type: "Bearer",
+    account_id: "acct_alpha",
+    team_id: "team_alpha",
+    team_slug: "alpha-team",
+  });
+}
+
+async function signInAndSelectBetaTeam(target: TmuxSession): Promise<void> {
+  await target.sendText("/login");
+  await target.waitForPane((pane) => pane.includes("vercel") && pane.includes("codex"), TIMEOUT);
+  await target.sendKeys("Enter");
+  await target.waitForPane((pane) => pane.includes("oauth") && pane.includes("api-key"), TIMEOUT);
+  await target.sendKeys("Enter");
+  await target.waitForPane(
+    (pane) =>
+      (pane.includes("alpha-team") || pane.includes("Alpha Team")) &&
+      (pane.includes("beta-team") || pane.includes("Beta Team")),
+    TIMEOUT,
+  );
+  await target.sendKeys("Down");
+  await target.sendKeys("Enter");
+  await target.waitForText("Changed Vercel team to Beta Team (beta-team).", TIMEOUT);
+}
+
+const PARKED_PROMPT_TEAMS = [
+  { id: "team_alpha", slug: "alpha-team", name: "Alpha Team" },
+  { id: "team_beta", slug: "beta-team", name: "Beta Team" },
+];
+
+describe("logout saved credential selection and parked prompt dismissal", () => {
+  test(
+    "fx logout clears matching workspace fx_login including trailing-slash duplicate while preserving top-level source",
+    async () => {
+      home = mkdtempSync(join(tmpdir(), "fx-logout-ws-dual-"));
+      oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN);
+      const { caseHome, wsReal, otherReal, tracePath } = createCaseDirs(home, "dual");
+      const wsSlash = `${wsReal}/`;
+      writeKeyedSeededFxLogin(caseHome, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_123");
+      writePrivateStoredApiKey(caseHome);
+      writePrivateSettings(caseHome, {
+        credential_source: "stored_key",
+        theme: "dark",
+        workspaces: {
+          [wsReal]: { credential_source: "fx_login", theme: "light" },
+          [wsSlash]: { credential_source: "fx_login" },
+          [otherReal]: { credential_source: "fx_login", theme: "dark" },
+        },
+      });
+
+      const result = await runFx(["logout"], {
+        cwd: wsReal,
+        env: isolatedLogoutCliEnv(caseHome, oauth.issuerUrl, tracePath),
+        timeoutMs: TIMEOUT,
+      });
+      const ctx = `trace=${tracePath} stdout=${JSON.stringify(result.stdout)} stderr=${JSON.stringify(result.stderr)}`;
+      expect(result.code, ctx).toBe(0);
+      expect(result.stdout, ctx).toBe("Signed out of fx.\n");
+      expect(result.stderr, ctx).toBe("");
+      expect(anyFxLoginStored(caseHome), ctx).toBe(false);
+
+      const after = JSON.parse(readFileSync(join(caseHome, ".fx", "settings.json"), "utf8")) as SavedSettingsObject;
+      expect(after.credential_source, ctx).toBe("stored_key");
+      expect(after.theme, ctx).toBe("dark");
+      expectWorkspaceEntryState(after.workspaces, wsReal, { credential_source: "fx_login", theme: "light" }, true, ctx);
+      expectWorkspaceEntryState(after.workspaces, wsSlash, { credential_source: "fx_login" }, true, ctx);
+      expectWorkspaceEntryState(after.workspaces, otherReal, { credential_source: "fx_login", theme: "dark" }, false, ctx);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx logout clears dangling fx_login pins when no login session exists",
+    async () => {
+      home = mkdtempSync(join(tmpdir(), "fx-logout-dangling-"));
+      oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN);
+
+      const both = createCaseDirs(home, "both");
+      const bothSlash = `${both.wsReal}/`;
+      writePrivateSettings(both.caseHome, {
+        credential_source: "fx_login",
+        theme: "dark",
+        workspaces: {
+          [both.wsReal]: { credential_source: "fx_login" },
+          [bothSlash]: { credential_source: "fx_login", theme: "light" },
+          [both.otherReal]: { credential_source: "fx_login" },
+        },
+      });
+      const bothRes = await runFx(["logout"], {
+        cwd: both.wsReal,
+        env: isolatedLogoutCliEnv(both.caseHome, oauth.issuerUrl, both.tracePath),
+        timeoutMs: TIMEOUT,
+      });
+      const bothCtx = `both trace=${both.tracePath} stderr=${JSON.stringify(bothRes.stderr)}`;
+      expect(bothRes.code, bothCtx).toBe(0);
+      expect(bothRes.stdout, bothCtx).toBe("No fx login session found.\n");
+      expect(bothRes.stderr, bothCtx).toBe("");
+      const bothAfter = JSON.parse(readFileSync(join(both.caseHome, ".fx", "settings.json"), "utf8")) as SavedSettingsObject;
+      expect(bothAfter.credential_source, bothCtx).toBeUndefined();
+      expect(bothAfter.theme, bothCtx).toBe("dark");
+      expectWorkspaceEntryState(bothAfter.workspaces, both.wsReal, { credential_source: "fx_login" }, true, bothCtx);
+      expectWorkspaceEntryState(bothAfter.workspaces, bothSlash, { credential_source: "fx_login", theme: "light" }, true, bothCtx);
+      expectWorkspaceEntryState(bothAfter.workspaces, both.otherReal, { credential_source: "fx_login" }, false, bothCtx);
+
+      const wsOnly = createCaseDirs(home, "ws-only");
+      writePrivateSettings(wsOnly.caseHome, {
+        credential_source: "stored_key",
+        workspaces: {
+          [wsOnly.wsReal]: { credential_source: "fx_login" },
+          [wsOnly.otherReal]: { credential_source: "stored_key" },
+        },
+      });
+      const wsRes = await runFx(["logout"], {
+        cwd: wsOnly.wsReal,
+        env: isolatedLogoutCliEnv(wsOnly.caseHome, oauth.issuerUrl, wsOnly.tracePath),
+        timeoutMs: TIMEOUT,
+      });
+      const wsCtx = `ws-only trace=${wsOnly.tracePath} stderr=${JSON.stringify(wsRes.stderr)}`;
+      expect(wsRes.code, wsCtx).toBe(0);
+      expect(wsRes.stdout, wsCtx).toBe("No fx login session found.\n");
+      expect(wsRes.stderr, wsCtx).toBe("");
+      const wsAfter = JSON.parse(readFileSync(join(wsOnly.caseHome, ".fx", "settings.json"), "utf8")) as SavedSettingsObject;
+      expect(wsAfter.credential_source, wsCtx).toBe("stored_key");
+      expectWorkspaceEntryState(wsAfter.workspaces, wsOnly.wsReal, { credential_source: "fx_login" }, true, wsCtx);
+      expectWorkspaceEntryState(wsAfter.workspaces, wsOnly.otherReal, { credential_source: "stored_key" }, false, wsCtx);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx logout skips settings.lock and profile creation when nothing matches and ignores corrupt settings.json",
+    async () => {
+      home = mkdtempSync(join(tmpdir(), "fx-logout-noop-corrupt-"));
+      oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN);
+
+      const empty = createCaseDirs(home, "empty");
+      const emptyRes = await runFx(["logout"], {
+        cwd: empty.wsReal,
+        env: isolatedLogoutCliEnv(empty.caseHome, oauth.issuerUrl, empty.tracePath),
+        timeoutMs: TIMEOUT,
+      });
+      expect(emptyRes.code, `empty trace=${empty.tracePath}`).toBe(0);
+      expect(emptyRes.stdout).toBe("No fx login session found.\n");
+      expect(existsSync(join(empty.caseHome, ".fx"))).toBe(false);
+
+      const withSession = createCaseDirs(home, "with-session");
+      writeKeyedSeededFxLogin(withSession.caseHome, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_123");
+      const rawWithSession = writePrivateSettings(withSession.caseHome, {
+        credential_source: "stored_key",
+        workspaces: {
+          [withSession.wsReal]: { credential_source: "stored_key" },
+          [withSession.otherReal]: { credential_source: "fx_login" },
+        },
+      });
+      const sessRes = await runFx(["logout"], {
+        cwd: withSession.wsReal,
+        env: isolatedLogoutCliEnv(withSession.caseHome, oauth.issuerUrl, withSession.tracePath),
+        timeoutMs: TIMEOUT,
+      });
+      const sessCtx = `with-session trace=${withSession.tracePath} stderr=${JSON.stringify(sessRes.stderr)}`;
+      expect(sessRes.code, sessCtx).toBe(0);
+      expect(sessRes.stdout, sessCtx).toBe("Signed out of fx.\n");
+      expect(anyFxLoginStored(withSession.caseHome), sessCtx).toBe(false);
+      expect(readFileSync(join(withSession.caseHome, ".fx", "settings.json"), "utf8"), sessCtx).toBe(rawWithSession);
+      expect(existsSync(join(withSession.caseHome, ".fx", "settings.lock")), sessCtx).toBe(false);
+
+      const noSession = createCaseDirs(home, "no-session");
+      const rawNoSession = writePrivateSettings(noSession.caseHome, {
+        credential_source: "gemini_api_key",
+        workspaces: { [noSession.otherReal]: { credential_source: "fx_login" } },
+      });
+      const noSessRes = await runFx(["logout"], {
+        cwd: noSession.wsReal,
+        env: isolatedLogoutCliEnv(noSession.caseHome, oauth.issuerUrl, noSession.tracePath),
+        timeoutMs: TIMEOUT,
+      });
+      const noSessCtx = `no-session trace=${noSession.tracePath} stderr=${JSON.stringify(noSessRes.stderr)}`;
+      expect(noSessRes.code, noSessCtx).toBe(0);
+      expect(noSessRes.stdout, noSessCtx).toBe("No fx login session found.\n");
+      expect(readFileSync(join(noSession.caseHome, ".fx", "settings.json"), "utf8"), noSessCtx).toBe(rawNoSession);
+      expect(existsSync(join(noSession.caseHome, ".fx", "settings.lock")), noSessCtx).toBe(false);
+
+      for (const hasSession of [true, false]) {
+        const corrupt = createCaseDirs(home, hasSession ? "corrupt-session" : "corrupt-empty");
+        const fxDir = join(corrupt.caseHome, ".fx");
+        ensurePrivateDir(fxDir);
+        const corruptBody = "{not valid json\n";
+        const settingsPath = join(fxDir, "settings.json");
+        writePrivateFile(settingsPath, corruptBody);
+        if (hasSession) {
+          writeKeyedSeededFxLogin(corrupt.caseHome, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_123");
+        }
+        const corruptRes = await runFx(["logout"], {
+          cwd: corrupt.wsReal,
+          env: isolatedLogoutCliEnv(corrupt.caseHome, oauth.issuerUrl, corrupt.tracePath),
+          timeoutMs: TIMEOUT,
+        });
+        const ctx = `corrupt hasSession=${hasSession} trace=${corrupt.tracePath} stderr=${JSON.stringify(corruptRes.stderr)}`;
+        expect(corruptRes.code, ctx).toBe(0);
+        expect(corruptRes.stdout, ctx).toBe(hasSession ? "Signed out of fx.\n" : "No fx login session found.\n");
+        expect(corruptRes.stderr, ctx).toBe("");
+        expect(anyFxLoginStored(corrupt.caseHome), ctx).toBe(false);
+        expect(readFileSync(settingsPath, "utf8"), ctx).toBe(corruptBody);
+        expect(existsSync(join(fxDir, "settings.lock")), ctx).toBe(false);
+        expect(readdirSync(fxDir).some((name) => name.includes(".corrupt")), ctx).toBe(false);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx logout preserves unrelated sources across a seeded matrix of workspace and session states",
+    async () => {
+      home = mkdtempSync(join(tmpdir(), "fx-logout-seeded-matrix-"));
+      oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN);
+      const next = makeSeededPrng(LOGOUT_MATRIX_SEED);
+
+      for (let index = 0; index < LOGOUT_MATRIX_ITERATIONS; index += 1) {
+        const topSource = LOGOUT_MATRIX_TOP_SOURCES[next() % LOGOUT_MATRIX_TOP_SOURCES.length];
+        const cwdSource = LOGOUT_MATRIX_WORKSPACE_SOURCES[next() % LOGOUT_MATRIX_WORKSPACE_SOURCES.length];
+        const cwdSlashSource = LOGOUT_MATRIX_WORKSPACE_SOURCES[next() % LOGOUT_MATRIX_WORKSPACE_SOURCES.length];
+        const siblingSource = LOGOUT_MATRIX_SIBLING_SOURCES[next() % LOGOUT_MATRIX_SIBLING_SOURCES.length];
+        const hasSession = (next() & 1) === 1;
+        const useVercelArg = (next() & 1) === 1;
+        const keepExtraFields = (next() & 1) === 1;
+
+        const { caseHome, wsReal, otherReal, tracePath } = createCaseDirs(home, `iter-${index}`);
+        const wsSlash = `${wsReal}/`;
+        if (hasSession) {
+          writeKeyedSeededFxLogin(caseHome, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_123");
+        }
+
+        const initial: SavedSettingsObject = {};
+        if (topSource !== undefined) initial.credential_source = topSource;
+        if (keepExtraFields) initial.theme = "dark";
+        const workspaces: Record<string, Record<string, unknown>> = {};
+        if (cwdSource !== undefined || keepExtraFields) {
+          const entry: Record<string, unknown> = {};
+          if (cwdSource !== undefined) entry.credential_source = cwdSource;
+          if (keepExtraFields) entry.theme = "light";
+          workspaces[wsReal] = entry;
+        }
+        if (cwdSlashSource !== undefined) {
+          workspaces[wsSlash] = { credential_source: cwdSlashSource };
+        }
+        if (siblingSource !== undefined) {
+          workspaces[otherReal] = { credential_source: siblingSource, ...(keepExtraFields ? { theme: "dark" } : {}) };
+        }
+        if (Object.keys(workspaces).length > 0) initial.workspaces = workspaces;
+
+        const rawBefore = writePrivateSettings(caseHome, initial);
+        const args = useVercelArg ? ["logout", "vercel"] : ["logout"];
+        const result = await runFx(args, {
+          cwd: wsReal,
+          env: isolatedLogoutCliEnv(caseHome, oauth.issuerUrl, tracePath),
+          timeoutMs: TIMEOUT,
+        });
+        const ctx = `seed=${LOGOUT_MATRIX_SEED} iter=${index} top=${String(topSource)} cwd=${String(cwdSource)} slash=${String(cwdSlashSource)} sibling=${String(siblingSource)} hasSession=${hasSession} args=${args.join(" ")} trace=${tracePath} stderr=${JSON.stringify(result.stderr)}`;
+
+        expect(result.code, ctx).toBe(0);
+        expect(result.stdout, ctx).toBe(hasSession ? "Signed out of fx.\n" : "No fx login session found.\n");
+        expect(result.stderr, ctx).toBe("");
+        expect(anyFxLoginStored(caseHome), ctx).toBe(false);
+
+        const settingsPath = join(caseHome, ".fx", "settings.json");
+        const lockPath = join(caseHome, ".fx", "settings.lock");
+        const shouldChange = topSource === "fx_login" || cwdSource === "fx_login" || cwdSlashSource === "fx_login";
+        if (!shouldChange) {
+          expect(readFileSync(settingsPath, "utf8"), ctx).toBe(rawBefore);
+          expect(existsSync(lockPath), ctx).toBe(false);
+          continue;
+        }
+
+        const after = JSON.parse(readFileSync(settingsPath, "utf8")) as SavedSettingsObject;
+        expect(after.credential_source, ctx).toBe(topSource === "fx_login" ? undefined : topSource);
+        expect(after.theme, ctx).toBe(keepExtraFields ? "dark" : undefined);
+        const allowedTopKeys = new Set(Object.keys(initial));
+        if (topSource === "fx_login") allowedTopKeys.delete("credential_source");
+        for (const key of Object.keys(after)) {
+          expect(allowedTopKeys.has(key), `${ctx}: unexpected top-level key ${key}`).toBe(true);
+        }
+        const allowedWsKeys = new Set(Object.keys(workspaces));
+        for (const key of Object.keys(after.workspaces ?? {})) {
+          expect(allowedWsKeys.has(key), `${ctx}: unexpected workspace key ${key}`).toBe(true);
+        }
+        expectWorkspaceEntryState(after.workspaces, wsReal, workspaces[wsReal], cwdSource === "fx_login", ctx);
+        expectWorkspaceEntryState(after.workspaces, wsSlash, workspaces[wsSlash], cwdSlashSource === "fx_login", ctx);
+        expectWorkspaceEntryState(after.workspaces, otherReal, workspaces[otherReal], false, ctx);
+      }
+    },
+    60_000,
+  );
+
+  tmuxTest(
+    "direct Escape on an empty draft drops a parked prompt so the next sign-in does not send it",
+    async () => {
+      home = mkdtempSync(join(tmpdir(), "fx-tui-esc-parked-prompt-"));
+      stderrPath = join(home, "stderr.log");
+      writePrivateFile(stderrPath, "");
+      const { caseHome, wsReal, tracePath } = createCaseDirs(home, "run");
+      const parkedPrompt = "PARKED_PROMPT_FOR_DIRECT_ESCAPE";
+      const freshPrompt = "FRESH_PROMPT_AFTER_DIRECT_ESCAPE";
+
+      gateway = startDynamicFakeGateway((body) =>
+        fakeGatewayFinalText(body.includes(parkedPrompt) ? "UNEXPECTED_PARKED_REPLY" : "FRESH_AFTER_ESCAPE_REPLY"),
+      );
+      oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Number.POSITIVE_INFINITY, {
+        rejectRefreshGrant: true,
+        teams: PARKED_PROMPT_TEAMS,
+      });
+      seedExpiredTwoTeamLogin(caseHome, oauth.issuerUrl);
+
+      session = await startFx(
+        caseHome,
+        stderrPath,
+        gateway,
+        oauth.issuerUrl,
+        tracePath,
+        {
+          AI_GATEWAY_API_KEY: undefined,
+          VERCEL_OIDC_TOKEN: undefined,
+          GEMINI_API_KEY: undefined,
+          FX_HOME: undefined,
+          FX_SOUND: "0",
+          FX_E2E_DISABLE_DOTENV: "1",
+          FX_TRACE_SCOPES: "auth,input,prompt",
+        },
+        wsReal,
+      );
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText(parkedPrompt);
+      const parkedPane = await session.waitForPane(
+        (pane) => pane.includes("Your prompt is saved.") && turnSettled(pane),
+        TIMEOUT,
+      );
+      expect(lastComposerLine(parkedPane), `trace=${tracePath}`).not.toContain(parkedPrompt);
+      expect(gateway.requests, `trace=${tracePath}`).toHaveLength(0);
+
+      await session.sendKeys("Escape");
+      await session.waitForPane(
+        (pane) => collapsedText(pane).includes(DROPPED_UNSTARTED_PROMPT_NOTICE),
+        TIMEOUT,
+      );
+
+      await signInAndSelectBetaTeam(session);
+      expect(savedTeamId(caseHome), `trace=${tracePath}`).toBe("team_beta");
+      expect(gateway.requests, `trace=${tracePath}`).toHaveLength(0);
+
+      await session.sendText(freshPrompt);
+      await session.waitForReplyAndTurnEnd("FRESH_AFTER_ESCAPE_REPLY", TIMEOUT);
+      expect(gateway.requests, `trace=${tracePath}`).toHaveLength(1);
+      expect(gateway.requests[0]!.headers.get("authorization")).toBe(`Bearer ${ACQUIRED_LOGIN_TOKEN}`);
+      expect(gateway.requests[0]!.body).toContain(freshPrompt);
+      expect(gateway.requests[0]!.body).not.toContain(parkedPrompt);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    60_000,
+  );
+
+  tmuxTest(
+    "/logout while a prompt awaits sign-in drops the parked prompt and clears only the workspace fx_login pin",
+    async () => {
+      home = mkdtempSync(join(tmpdir(), "fx-tui-logout-parked-prompt-"));
+      stderrPath = join(home, "stderr.log");
+      writePrivateFile(stderrPath, "");
+      const { caseHome, wsReal, otherReal, tracePath } = createCaseDirs(home, "run");
+      const parkedPrompt = "PARKED_PROMPT_FOR_LOGOUT";
+      const freshPrompt = "FRESH_PROMPT_AFTER_LOGOUT";
+
+      gateway = startDynamicFakeGateway((body) =>
+        fakeGatewayFinalText(body.includes(parkedPrompt) ? "UNEXPECTED_PARKED_REPLY" : "FRESH_AFTER_LOGOUT_REPLY"),
+      );
+      oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Number.POSITIVE_INFINITY, {
+        rejectRefreshGrant: true,
+        teams: PARKED_PROMPT_TEAMS,
+      });
+      seedExpiredTwoTeamLogin(caseHome, oauth.issuerUrl);
+      writePrivateStoredApiKey(caseHome);
+      writePrivateSettings(caseHome, {
+        credential_source: "stored_key",
+        workspaces: {
+          [wsReal]: { credential_source: "fx_login", theme: "light" },
+          [otherReal]: { credential_source: "fx_login" },
+        },
+      });
+
+      session = await startFx(
+        caseHome,
+        stderrPath,
+        gateway,
+        oauth.issuerUrl,
+        tracePath,
+        {
+          AI_GATEWAY_API_KEY: undefined,
+          VERCEL_OIDC_TOKEN: undefined,
+          GEMINI_API_KEY: undefined,
+          FX_HOME: undefined,
+          FX_SOUND: "0",
+          FX_E2E_DISABLE_DOTENV: "1",
+          FX_TRACE_SCOPES: "auth,input,prompt",
+        },
+        wsReal,
+      );
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText(parkedPrompt);
+      const parkedPane = await session.waitForPane(
+        (pane) => pane.includes("Your prompt is saved.") && turnSettled(pane),
+        TIMEOUT,
+      );
+      expect(lastComposerLine(parkedPane), `trace=${tracePath}`).not.toContain(parkedPrompt);
+      expect(gateway.requests, `trace=${tracePath}`).toHaveLength(0);
+
+      await session.sendText("/logout");
+      await session.waitForPane(
+        (pane) => pane.includes("No fx login session found.") || pane.includes("Signed out of fx."),
+        TIMEOUT,
+      );
+      const scrollback = collapsedText(await session.captureFullScrollback());
+      expect(scrollback, `trace=${tracePath}`).toContain(DROPPED_UNSTARTED_PROMPT_NOTICE);
+
+      const afterLogout = JSON.parse(
+        readFileSync(join(caseHome, ".fx", "settings.json"), "utf8"),
+      ) as SavedSettingsObject;
+      expect(afterLogout.credential_source, `trace=${tracePath}`).toBe("stored_key");
+      expectWorkspaceEntryState(
+        afterLogout.workspaces,
+        wsReal,
+        { credential_source: "fx_login", theme: "light" },
+        true,
+        `trace=${tracePath}`,
+      );
+      expectWorkspaceEntryState(
+        afterLogout.workspaces,
+        otherReal,
+        { credential_source: "fx_login" },
+        false,
+        `trace=${tracePath}`,
+      );
+      expect(gateway.requests, `trace=${tracePath}`).toHaveLength(0);
+
+      await signInAndSelectBetaTeam(session);
+      expect(savedTeamId(caseHome), `trace=${tracePath}`).toBe("team_beta");
+      expect(gateway.requests, `trace=${tracePath}`).toHaveLength(0);
+
+      await session.sendText(freshPrompt);
+      await session.waitForReplyAndTurnEnd("FRESH_AFTER_LOGOUT_REPLY", TIMEOUT);
+      expect(gateway.requests, `trace=${tracePath}`).toHaveLength(1);
+      expect(gateway.requests[0]!.headers.get("authorization")).toBe(`Bearer ${ACQUIRED_LOGIN_TOKEN}`);
+      expect(gateway.requests[0]!.body).toContain(freshPrompt);
+      expect(gateway.requests[0]!.body).not.toContain(parkedPrompt);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    60_000,
+  );
+});

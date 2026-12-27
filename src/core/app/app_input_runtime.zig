@@ -6011,6 +6011,9 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }
             if (!draftHasState(app, agent)) {
+                if (comptime agents.hasAgentField(App, "submission")) {
+                    if (agent.submission.pending) |p| if (p.phase == .awaiting_auth) cancelPromptRetryAfterAuth(app, agent);
+                }
                 _ = disarmEscapeClear(app);
                 return;
             }
@@ -6318,6 +6321,7 @@ const FakeApprovalCancelApp = struct {
     terminal_input_runtime: test_ui_input.Runtime = .{},
     main_agent: struct {
         pending_images: std.ArrayList(types.ImageAttachment) = .empty,
+        submission: input_submit_runtime.State = .{},
         approval_prompt: approval_prompt.ApprovalPrompt = .{},
         question_prompt: question_prompt.QuestionPrompt = .{},
         worker: FakeApprovalCancelWorker = .{},
@@ -6330,6 +6334,7 @@ const FakeApprovalCancelApp = struct {
     notice_topic: std.ArrayList(u8) = .empty,
     notice_body: std.ArrayList(u8) = .empty,
     notice_tone: types.NoticeTone = .information,
+    retry_cancel_count: usize = 0,
 
     pub fn slashRegistry(_: *const FakeApprovalCancelApp) command_specs.SlashRegistry {
         return routing_test_slash_registry;
@@ -6374,6 +6379,11 @@ const FakeApprovalCancelApp = struct {
 
     pub fn stopStream(self: *FakeApprovalCancelApp, _: anytype) void {
         self.agent().stream = .{};
+    }
+
+    pub fn cancelPromptRetryAfterAuth(self: *FakeApprovalCancelApp, prompt_agent: anytype) void {
+        self.retry_cancel_count += 1;
+        prompt_agent.submission.retry_after_auth = false;
     }
 
     fn appendReplaceableTranscriptLine(self: *FakeApprovalCancelApp, content: []const u8) !u32 {
@@ -23183,6 +23193,42 @@ test "escape on a freeform draft arms then clears before cancelling the batch" {
     try pressFakeApprovalEscape(&app);
 
     try std.testing.expect(!app.agent().question_prompt.isActive());
+}
+
+test "direct escape on empty draft cancels parked awaiting_auth prompt" {
+    const alloc = std.testing.allocator;
+    var app = FakeApprovalCancelApp{ .alloc = alloc };
+    defer app.deinit();
+    app.agent().stream.active = false;
+    app.agent().submission.pending = .{
+        .draft = .{ .turn_id = 1, .prompt = &.{}, .images = &.{}, .skill_display_spans = &.{} },
+        .phase = .awaiting_auth,
+    };
+    app.agent().submission.retry_after_auth = true;
+    defer app.agent().submission.pending = null;
+
+    // Non-empty draft keeps double-Escape clearing ahead of cancelling the parked prompt.
+    try app.input_runtime.edit_state.input.appendSlice(alloc, "draft");
+    app.input_runtime.edit_state.cursor = "draft".len;
+    try Runtime(FakeApprovalCancelApp).resolveEscape(&app, (&app).agent(), false, 1);
+    try std.testing.expectEqual(@as(usize, 0), app.retry_cancel_count);
+    try std.testing.expectEqualStrings("draft", app.input_runtime.edit_state.input.items);
+
+    try Runtime(FakeApprovalCancelApp).resolveEscape(&app, (&app).agent(), false, 2);
+    try std.testing.expectEqual(@as(usize, 0), app.retry_cancel_count);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.agent().submission.retry_after_auth);
+
+    // Non-awaiting_auth pending phases remain untouched.
+    app.agent().submission.pending.?.phase = .adopted;
+    try Runtime(FakeApprovalCancelApp).resolveEscape(&app, (&app).agent(), false, 3);
+    try std.testing.expectEqual(@as(usize, 0), app.retry_cancel_count);
+
+    // With an empty draft and no picker open, direct Escape cancels awaiting_auth.
+    app.agent().submission.pending.?.phase = .awaiting_auth;
+    try Runtime(FakeApprovalCancelApp).resolveEscape(&app, (&app).agent(), false, 4);
+    try std.testing.expectEqual(@as(usize, 1), app.retry_cancel_count);
+    try std.testing.expect(!app.agent().submission.retry_after_auth);
 }
 
 test "bare escape during approval uses worker-owned cancellation" {
