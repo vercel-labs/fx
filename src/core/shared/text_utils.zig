@@ -3550,7 +3550,7 @@ fn isC1Control(codepoint: u21) bool {
 /// U+200F), embeddings and overrides (U+202A to U+202E), and isolates (U+2066
 /// to U+2069). Terminals can reorder text around them, so `escapedToken` writes
 /// them as visible escapes while keeping joiners such as U+200D intact.
-fn isBidiControl(codepoint: u21) bool {
+pub fn isBidiControl(codepoint: u21) bool {
     return codepoint == 0x061c or
         (codepoint >= 0x200e and codepoint <= 0x200f) or
         (codepoint >= 0x202a and codepoint <= 0x202e) or

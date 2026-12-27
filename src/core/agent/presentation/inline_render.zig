@@ -1789,9 +1789,9 @@ fn decodeEntity(text: []const u8, start: usize) ?DecodedEntity {
         const digits = if (hex) name[2..] else name[1..];
         if (digits.len == 0) return null;
         const value = std.fmt.parseInt(u21, digits, if (hex) 16 else 10) catch return null;
-        // Control characters would reach the terminal as real control bytes,
-        // so the reference stays literal instead of decoding.
-        if (value != 0 and (value < 0x20 or (value >= 0x7F and value <= 0x9F))) return null;
+        // Control and bidirectional control characters would reach the terminal
+        // unescaped, so the reference stays literal instead of decoding.
+        if (value != 0 and (value < 0x20 or (value >= 0x7F and value <= 0x9F) or text_utils.isBidiControl(value))) return null;
         codepoint = if (value == 0 or (value >= 0xD800 and value <= 0xDFFF)) 0xFFFD else value;
     } else {
         codepoint = for (named_entities) |entry| {
@@ -2368,6 +2368,46 @@ test "committed mode keeps unclosed marks, brackets, and backticks as text" {
         defer alloc.free(out);
         try std.testing.expectEqualStrings(input, out);
     }
+}
+
+test "numeric entities for bidirectional controls stay literal" {
+    const alloc = std.testing.allocator;
+    const bidi_entities = [_][]const u8{
+        "&#x061c;", "&#X61C;",   "&#1564;",
+        "&#x200e;", "&#8206;",   "&#x200f;",
+        "&#8207;",  "&#x202a;",  "&#8234;",
+        "&#x202b;", "&#8235;",   "&#x202c;",
+        "&#8236;",  "&#x202d;",  "&#8237;",
+        "&#x202e;", "&#X202E;",  "&#x00202e;",
+        "&#8238;",  "&#008238;", "&#x2066;",
+        "&#8294;",  "&#x2067;",  "&#8295;",
+        "&#x2068;", "&#8296;",   "&#x2069;",
+        "&#8297;",
+    };
+    for (bidi_entities) |entity| {
+        try std.testing.expect(decodeEntity(entity, 0) == null);
+    }
+    for (named_entities) |entry| {
+        try std.testing.expect(!text_utils.isBidiControl(entry.codepoint));
+    }
+
+    const literal = "&#x061c; &#1564; &#x200e; &#x200f; &#x202e; &#8238; &#x2066; &#8294; &#x2069;";
+    var safe: std.ArrayList(u8) = .empty;
+    defer safe.deinit(alloc);
+    try text_utils.appendTerminalSafeText(alloc, &safe, literal);
+    const rendered = try renderMode(alloc, safe.items, false);
+    defer alloc.free(rendered);
+    try std.testing.expectEqualStrings(literal, rendered);
+
+    const link_rendered = try renderMode(alloc, "[&#x202e;name](https://example.com)", false);
+    defer alloc.free(link_rendered);
+    const link_shown = try shownTextForTest(alloc, link_rendered);
+    defer alloc.free(link_shown);
+    try std.testing.expectEqualStrings("&#x202e;name", link_shown);
+
+    const allowed = try renderMode(alloc, "&#x41; &amp; &#0; &#x200c; &#x200d; &#8205;", false);
+    defer alloc.free(allowed);
+    try std.testing.expectEqualStrings("A & \u{fffd} \u{200c} \u{200d} \u{200d}", allowed);
 }
 
 test "open end keeps a complete link the same as committed text" {
