@@ -12427,7 +12427,7 @@ test "empty toolbox catalog omits toolbox and menu and promotes install_skill in
 
     for (cases, 0..) |case, idx| {
         var file_buf: [32]u8 = undefined;
-        const file_name = try std.fmt.bufPrint(&file_buf, "case-{d}.log", .{idx});
+        const file_name = try std.mem.print(&file_buf, "case-{d}.log", .{idx});
         const trace_path = try std.Io.Dir.path.join(alloc, &.{ trace_root, file_name });
         defer alloc.free(trace_path);
         debug_trace.resetForTest();
@@ -12625,7 +12625,7 @@ test "toolbox catalog transitions from empty to non-empty and stays pinned when 
 
             for (0..3) |turn| {
                 var file_buf: [64]u8 = undefined;
-                const file_name = try std.fmt.bufPrint(&file_buf, "{s}-{s}-{d}.log", .{ @tagName(kind), if (use_skill) "skill" else "mcp", turn });
+                const file_name = try std.mem.print(&file_buf, "{s}-{s}-{d}.log", .{ @tagName(kind), if (use_skill) "skill" else "mcp", turn });
                 const trace_path = try std.Io.Dir.path.join(alloc, &.{ trace_root, file_name });
                 defer alloc.free(trace_path);
                 debug_trace.resetForTest();
@@ -12712,7 +12712,7 @@ test "resumed toolbox restores saved menu even when empty and stays omitted with
     for ([_]hooks.ScopeKind{ .acp, .interactive }) |kind| {
         for ([_]bool{ true, false }) |has_saved| {
             var file_buf: [64]u8 = undefined;
-            const file_name = try std.fmt.bufPrint(&file_buf, "{s}-{s}.log", .{ @tagName(kind), if (has_saved) "saved" else "empty" });
+            const file_name = try std.mem.print(&file_buf, "{s}-{s}.log", .{ @tagName(kind), if (has_saved) "saved" else "empty" });
             const trace_path = try std.Io.Dir.path.join(alloc, &.{ trace_root, file_name });
             defer alloc.free(trace_path);
             debug_trace.resetForTest();
@@ -12861,7 +12861,7 @@ test "empty toolbox omission keeps diagnostics warning and handles registry with
     // Minimal registry lacking install_skill skips promotion without panicking.
     for ([_]hooks.ScopeKind{ .interactive, .acp }) |kind| {
         var file_buf: [32]u8 = undefined;
-        const file_name = try std.fmt.bufPrint(&file_buf, "min-{s}.log", .{@tagName(kind)});
+        const file_name = try std.mem.print(&file_buf, "min-{s}.log", .{@tagName(kind)});
         const trace_path = try std.Io.Dir.path.join(alloc, &.{ trace_root, file_name });
         defer alloc.free(trace_path);
         debug_trace.resetForTest();
