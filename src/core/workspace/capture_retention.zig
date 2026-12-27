@@ -1181,7 +1181,7 @@ test "capture retention evicts orphans first, then the longest unused, ties by k
     for (expected, items) |key, item| try std.testing.expectEqualStrings(key, item.key);
 }
 
-test "capture retention takes a usage temp's far time without a panic: far past is removed, far future is kept (R3.1)" {
+test "capture retention takes a usage temp's far time without a panic: far past is removed, far future is kept (RULES S6)" {
     const testing_tmpfs = @import("../shared/testing_tmpfs.zig");
     const io = std.testing.io;
     var captures = try testing_tmpfs.TmpfsDir.make(std.testing.allocator, io, "fx-usage-temp-mtime");

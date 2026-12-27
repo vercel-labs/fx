@@ -907,7 +907,7 @@ fn tailVerdict(bytes: []const u8, known: u32) Verdict {
     return sc.finish(0);
 }
 
-test "a raised line in the tail stops a reader of the first version, two first-version lines after it let it read on, and this one reads it all (R3.5)" {
+test "a raised line in the tail stops a reader of the first version, two first-version lines after it let it read on, and this one reads it all (RULES H2)" {
     var bytes: std.ArrayList(u8) = .empty;
     defer bytes.deinit(testing.allocator);
     try validLog(&bytes, 2);
@@ -1011,7 +1011,7 @@ fn appendItems(log: *Log, count: u64) !void {
     try log.append(batch.items, count, .keep_reserve);
 }
 
-test "append refuses a line past the largest seq a reader accepts, and does not crash (R3.1)" {
+test "append refuses a line past the largest seq a reader accepts, and does not crash (RULES S6)" {
     var t = TestLog.init(1);
     defer t.deinit();
     const s = t.storageFor();

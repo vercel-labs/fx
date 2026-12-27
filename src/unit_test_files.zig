@@ -64,6 +64,7 @@ test {
     _ = @import("core/agent/runtime/finalization.zig");
     _ = @import("core/agent/runtime/gateway_step.zig");
     _ = @import("core/agent/runtime/image_provider.zig");
+    _ = @import("core/agent/runtime/imitated_turn.zig");
     _ = @import("core/agent/runtime/instruction_read_check.zig");
     _ = @import("core/agent/runtime/interruption.zig");
     _ = @import("core/agent/runtime/journal.zig");
@@ -74,6 +75,7 @@ test {
     _ = @import("core/agent/runtime/output_limit.zig");
     _ = @import("core/agent/runtime/parallel_execution.zig");
     _ = @import("core/agent/runtime/prompt_context.zig");
+    _ = @import("core/agent/runtime/recovery_fuzz.zig");
     _ = @import("core/agent/runtime/request_image_budget.zig");
     _ = @import("core/agent/runtime/request_recovery.zig");
     _ = @import("core/agent/runtime/resend_strategy.zig");
@@ -436,6 +438,8 @@ test {
     _ = @import("core/monitor/output_log.zig");
     _ = @import("core/monitor/saved.zig");
     _ = @import("core/monitor/schedule.zig");
+    _ = @import("core/net_steps/net_steps.zig");
+    _ = @import("core/network_watch/network_watch.zig");
     _ = @import("core/notifications/sound.zig");
     _ = @import("core/output/activity_runtime.zig");
     _ = @import("core/output/activity_status.zig");
@@ -556,6 +560,7 @@ test {
     _ = @import("core/shared/ascii_case.zig");
     _ = @import("core/shared/base64_decode.zig");
     _ = @import("core/shared/bounded_process.zig");
+    _ = @import("core/shared/cert_chain_check.zig");
     _ = @import("core/shared/cert_der_check.zig");
     _ = @import("core/shared/chat_totals.zig");
     _ = @import("core/shared/child_wait.zig");
@@ -960,6 +965,7 @@ test {
     _ = @import("ui/transcript/derived/derived.zig");
     _ = @import("ui/transcript/derived/floors.zig");
     _ = @import("ui/transcript/derived/memo.zig");
+    _ = @import("ui/transcript/derived_reuse_tests.zig");
     _ = @import("ui/transcript/frozen_prefix.zig");
     _ = @import("ui/transcript/frozen_prefix_tests.zig");
     _ = @import("ui/transcript/full_transcript_worker.zig");

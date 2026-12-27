@@ -3523,8 +3523,8 @@ describe("effect-aware command permissions", () => {
       installClipboardFixture(root, "#!/bin/sh\nexit 1\n");
       const failPrompt = "Trigger the kept network failure.";
       const fillPrompt = "Fill the network call window.";
-      // More successful model calls than the 32-call window holds.
-      const fills = 40;
+      // More successful model calls than the 128-call window holds.
+      const fills = 135;
       let catalogFetches = 0;
       const gateway = startDynamicFakeGateway(async (body) => {
         // The fill turn's history holds the failed prompt too, so it is checked first.
@@ -3577,10 +3577,10 @@ describe("effect-aware command permissions", () => {
       // The window has moved past the failed call, and the kept failures hold it.
       const network = report.one("network");
       expect(network.complete).toBe(false);
-      expect(network.retained).toBe(32);
+      expect(network.retained).toBe(128);
       expect((network.session as { errors?: number }).errors).toBe(1);
       const windowCalls = report.all("network_call");
-      expect(windowCalls).toHaveLength(32);
+      expect(windowCalls).toHaveLength(128);
       expect(windowCalls.filter((call) => call.status === 400)).toEqual([]);
       const networkFailures = report.all("failed_network_call");
       expect(networkFailures).toHaveLength(1);
@@ -7220,7 +7220,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         await session.sendText("/trace");
         await waitForHeldGitStatus(session);
 
-        // Each key shows in the next frame while git waits (RULES.md R2.1).
+        // Each key shows in the next frame while git waits (RULES.md H3).
         const typedAt = Date.now();
         await session.sendLiteralText("typed while tracing");
         await session.waitForText("typed while tracing", 1_000);
@@ -7265,7 +7265,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         const heldGit = safeGitChildren(fx, "no-optional-locks.* status ");
 
         // Exit cancels the trace, which ends the git that waits, and awaits it,
-        // so fx does not wait for git's 3 s limit (RULES.md R2.5). A cancelled
+        // so fx does not wait for git's 3 s limit (RULES.md P2). A cancelled
         // trace writes no file.
         const quitAt = Date.now();
         await session.sendText("/quit");

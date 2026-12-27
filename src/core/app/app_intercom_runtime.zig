@@ -140,7 +140,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Withdraws a single offered session synchronously before a session
-        /// switch or instance tree close (`RULES.md` R3.9).
+        /// switch or instance tree close (`RULES.md` D7).
         pub fn withdrawSession(app: *App, session_id: []const u8) void {
             const state = &app.intercom;
             const dir = switch (state.folder) {
@@ -252,7 +252,7 @@ const max_chats = agents.max_instances;
 
 /// Leaf-locked snapshot of the currently offered session IDs so the close-hook
 /// path (`closer.setRemoveFiles`) can unlink `<id>.json` and `<id>.lock`
-/// without allocating or touching `App` state (`RULES.md` R2.5, R3.9).
+/// without allocating or touching `App` state (`RULES.md` P2, D7).
 const CloseSnapshot = struct {
     dir: ?std.Io.Dir = null,
     count: usize = 0,
