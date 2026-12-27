@@ -1110,11 +1110,19 @@ const App = struct {
         try app.instances.seed.captureProfile(alloc, launch.modifiers.profile_name);
         app.instances.launched = 1;
         app.instances.startup_count = launch.modifiers.instances orelse app_instances_runtime.testHookCount();
-        try WorkspaceAppRuntime.applyLaunch(
-            &app,
-            launch.modifiers.additional_directories,
-            launch.modifiers.saved_directories_suppressed,
-        );
+        if (launch.upgrade_relaunch != null) {
+            try WorkspaceAppRuntime.applyUpgradeLaunch(
+                &app,
+                launch.modifiers.additional_directories,
+                launch.modifiers.saved_directories_suppressed,
+            );
+        } else {
+            try WorkspaceAppRuntime.applyLaunch(
+                &app,
+                launch.modifiers.additional_directories,
+                launch.modifiers.saved_directories_suppressed,
+            );
+        }
         if (comptime !host_target.is_wasm) {
             app.provider_selection.ensureGatewayHttpPool();
             if (app.provider_selection.selection().provider == .gateway) {
@@ -14760,6 +14768,7 @@ test {
     _ = @import("builtins/gateway/typesafe_permission_reviewer.zig");
     _ = @import("builtins/hooks.zig");
     _ = @import("core/shared/child_wait.zig");
+    _ = @import("core/shared/cert_chain_check.zig");
     _ = @import("core/shared/tls_roots.zig");
     _ = @import("core/shared/debug_trace.zig");
     _ = @import("core/output/diff.zig");

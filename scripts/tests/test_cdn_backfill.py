@@ -189,10 +189,22 @@ class BackfillLoopTests(unittest.TestCase):
                 with self.subTest(path=path.name, step=name):
                     step_script(name, path)
 
-    def resolve(self, root: pathlib.Path, path: pathlib.Path, requested: str) -> tuple[subprocess.CompletedProcess[str], str]:
+    def resolve(
+        self, root: pathlib.Path, path: pathlib.Path, requested: str, listed: list[str] | None = None
+    ) -> tuple[subprocess.CompletedProcess[str], str]:
         tools = root / "tools"
         tools.mkdir()
-        (tools / "gh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        listed_file = root / "listed.txt"
+        if listed is not None:
+            listed_file.write_bytes("".join(f"{tag}\n" for tag in listed).encode("utf-8"))
+        (tools / "gh").write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, pathlib, sys\n"
+            "args = sys.argv[1:]\n"
+            "if args[:2] == ['release', 'list']:\n"
+            "    sys.stdout.buffer.write(pathlib.Path(os.environ['FAKE_GH_LISTED']).read_bytes())\n",
+            encoding="utf-8",
+        )
         (tools / "gh").chmod(0o755)
         output = root / "output"
         output.touch()
@@ -205,6 +217,7 @@ class BackfillLoopTests(unittest.TestCase):
                 "GITHUB_REPOSITORY": "vercel-labs/fx",
                 "GITHUB_OUTPUT": str(output),
                 "REQUESTED": requested,
+                "FAKE_GH_LISTED": str(listed_file),
             },
             stdin=subprocess.DEVNULL,
             capture_output=True,
@@ -227,6 +240,36 @@ class BackfillLoopTests(unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0)
                     self.assertEqual(output, "")
                     self.assertFalse((root / "ran").exists(), "the input ran as shell")
+
+    def test_all_checks_every_listed_release_tag(self) -> None:
+        refused = (
+            "v0.0.2#extra",
+            "../v1.2.3",
+            "v1.2.3\nEOF\nlist=v9.9.9",
+            "v1.2",
+            "v0.01.0",
+            "v0.0.2 ",
+            "v0.0.2\r",
+            "staging-1",
+            "$(touch ran)",
+            "",
+        )
+        for path in (WORKFLOW_PATH, RELEASE_DRAFT_PATH):
+            with self.subTest(path=path.name, case="valid"), tempfile.TemporaryDirectory() as temp:
+                result, output = self.resolve(pathlib.Path(temp), path, "all", listed=["v0.0.10", "v0.0.2", "v0.0.1"])
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(output, "list<<EOF\nv0.0.1\nv0.0.2\nv0.0.10\nEOF\n")
+            with self.subTest(path=path.name, case="empty"), tempfile.TemporaryDirectory() as temp:
+                result, output = self.resolve(pathlib.Path(temp), path, "all", listed=[])
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(output, "list<<EOF\n\nEOF\n")
+            for bad in refused:
+                with self.subTest(path=path.name, bad=bad), tempfile.TemporaryDirectory() as temp:
+                    root = pathlib.Path(temp)
+                    result, output = self.resolve(root, path, "all", listed=["v0.0.1", bad, "v0.0.3"])
+                    self.assertNotEqual(result.returncode, 0, f"{path.name} accepted {bad!r}")
+                    self.assertEqual(output, "")
+                    self.assertFalse((root / "ran").exists(), "the listed tag ran as shell")
 
     def test_ci_runs_this_test(self) -> None:
         self.assertTrue(ci_runs_module("scripts.tests.test_cdn_backfill"), "pr.yml must run this test")
