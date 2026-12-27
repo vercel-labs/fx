@@ -1603,7 +1603,8 @@ test("a long command output is kept as one read-only blob, and the model pages i
     // blob's raw frames: the matching line comes back as the model sees it.
     const afterRead = gateway.requests.findLast((request: any) => request.body.includes("replay-read-1"))!.body;
     expect(afterRead).toContain("<command_output_query handle=");
-    expect(afterRead).toContain("150001\\\\x0a");
+    expect(afterRead).toContain("150001\\n\\n[/stdout]\\n");
+    expect(afterRead).not.toContain("150001\\\\x0a");
     expectWholeLog(fixture, id);
     expectNoV1Sessions(fixture);
   } finally {
