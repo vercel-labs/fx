@@ -1,196 +1,277 @@
 ---------------------------- MODULE FolderTrust ----------------------------
-(* Folder trust for user hooks: which hooks may start, with three actors. The
-   person trusts or untrusts the folder; a repo writer (a git pull, an editor,
-   the agent's own edits) changes hook files; fx loads the hooks on each
-   surface and starts them.
+(* The code for hooks v2 is not landed yet. This model is written before the
+   code, from its spec.
 
-   The code it follows, cited by path and name:
-     src/core/hooks_host/trust.zig, decide
-       a repo file's hooks need the folder's trust, and every file's hooks run
-       only while the hash the person approved is the hash of its hooks now
-     src/core/hooks_host/folder_trust.zig, review and apply
-       the trust step lists each file that does not run and records the folder
-       and each listed file's hash; apply reads each file again under the trust
-       file's lock and refuses the step when one changed since the review
-     src/core/hooks_host/folder_trust.zig, untrust
-       forgets the folder and the approvals of its repo files
-     src/core/hooks_host/loader.zig, load and Snapshot.runnable
-       each load (at start and at each turn's refresh) decides each file once;
-       a run that needs trust takes only the files that run
-     src/core/hooks_host/loader.zig, stateNow, and runtime.zig, HoldGate
-       right before a hook starts, fx reads its file and the trust file again;
-       the hook starts only when the file's hooks are still the snapshot's and
-       decide says they run
+   Trust for each hook, by file, id, and hash. Two actors touch it: the person
+   trusts or untrusts hooks and the folder, and a repo writer (a git pull, an
+   editor, or the agent) changes hook files. A surface is the TUI, fx ask, ACP,
+   or a subagent; it loads hooks and starts one when its event fires.
+
+   The code it will follow, cited by path and name:
+     src/libfx/hooks/trust.zig, decideHook
+       a hook runs only while its (path, id, sha256) is approved; a never
+       approved id is new (it does not run and does not block); an approved id
+       with a different hash is changed (it does not run and blocks its
+       action); an approved hook gone from its file gets one session notice
+     src/lib/host/hooks/trust.zig, review and apply
+       the trust step lists each hook with its hash and approves those exact
+       hashes; a hook that changed since the review refuses the step
+     src/lib/host/hooks/runner.zig, the gate directly before the start
+       right before a hook starts, fx reads the hook file and the trust file
+       again and checks the approval of the exact hook it starts; a hook whose
+       file changed after the load does not start
      src/core/cli/cli_ask.zig, src/acp/server.zig, src/main.zig, and the
        subagent runtime all reach hooks through the same Runtime.dispatch, so
        no surface has its own rule
 
-   Actions: Edit (the repo writer changes one file's hooks), Review and Apply
-   (the person's trust step, as two steps so a file can change between them),
-   Untrust, Load (a surface loads or refreshes its snapshot), Start (a
-   surface starts one file's hook from its snapshot), and Pass (the action a
-   loaded hook guards goes ahead without that hook's answer).
+   Hook identities: "repo" is id guard in .fx/hooks.json, and "person" is id
+   lint in the profile hook file. Each identity stands for one (path, id);
+   its hash version is the sha256 of the hook's keys. A version stands for a
+   sha256; each Edit makes a new version. A version of None means absent.
+
+   Actions: Edit (the repo writer changes a hook's hash, removes a hook, or
+   adds a new unapproved hook), Review and Apply (the person's trust step, as
+   two steps so a hook can change between them), Untrust, Load (a surface
+   loads or refreshes its snapshot), Start (a surface starts the hook it
+   loaded, after the check directly before the start), Pass (the hook does
+   not run and the action goes ahead), and Block (the hook changed, so the
+   action is blocked).
 
    Modelling choices:
-   - Two hook files: "repo" (.fx/hooks.json) and "person" (the profile
-     file, with its hooks for each workspace). A file's state is a
-     version number; each Edit makes a new version, and a version stands for
-     the hash of the file's hooks.
-   - The trust file holds the folder flag and, per file, the version the person
-     approved (None when there is none).
-   - A snapshot holds, per file, the version it read and that version's state
-     when it was read: runs, waits for trust, or changed (approved before, its
-     hooks differ now). A hook starts with the snapshot's version: that is the
-     command the process runs. A hook that waits at load is left out of the
-     run (Snapshot.runnable), so the model has no Pass for it.
-   - The scripts a hook runs are not modelled: the folder's trust covers them.
-   - Nothing else changes the trust file: fx's own agent cannot run the trust
-     step (refusedForAgent), and its file tools refuse the trust file.
+   - One hook id per hook file (path".fx/hooks.json" and "~/.fx/hooks.json");
+     a new hook is an id with no approval, a changed hook is an approved id
+     whose hash differs, a gone hook is an approved id removed from its file.
+   - A repo hook also needs the folder's trust (rule 18 keeps folder trust).
+   - The scripts a hook runs are not modelled: trust covers the hook, not the
+     script text.
+   - Notices ("once in each session") are not modelled; a gone hook does not
+     run and does not block its action.
+   - Nothing else changes the trust file: fx's own agent cannot trust hooks.
 
    Constants select the design or a planted defect:
-     MaxEdits         edits per file
+     MaxEdits         edits per hook
      Surfaces         the surfaces: TUI, fx ask, ACP, subagents (model values)
      SkipSurface      a surface that starts hooks with no check at all, or a
                       model value outside Surfaces (the design)
-     CheckBeforeRun   TRUE: the check right before each start (HoldGate);
-                      FALSE: the decision of the last load only
+     CheckBeforeRun   TRUE: the check right before each start; FALSE: the
+                      decision of the last load only
      CompareSnapshot  TRUE: the check right before a start also requires the
                       snapshot's version to be the file's version now
-     ChangedDenies    TRUE: a hook whose approved file changed denies the action
-                      it guards (merge.zig, the .changed arm); FALSE treats it
-                      as a hook that waits, so the action goes ahead *)
+     ChangedDenies    TRUE: a changed hook blocks its action; FALSE lets the
+                      action go ahead as if it waited
+     NewRuns          FALSE: a new hook does not run; TRUE lets it start (defect)
+     NewBlocks        FALSE: a new hook does not block; TRUE makes it block (defect) *)
 EXTENDS Naturals, TLC
 
-CONSTANTS MaxEdits, Surfaces, SkipSurface, CheckBeforeRun, CompareSnapshot, ChangedDenies
+CONSTANTS MaxEdits, Surfaces, SkipSurface, CheckBeforeRun, CompareSnapshot,
+          ChangedDenies, NewRuns, NewBlocks
 
-Files == {"repo", "person"}
+Hooks == {"repo", "person"}
 None == MaxEdits + 1
 Versions == 0..MaxEdits
-Owner(f) == IF f = "repo" THEN "repo" ELSE "person"
-
-VARIABLES ver,           \* each file's version on disk
-          folder,        \* the trust file says the person trusted this folder
-          approved,      \* the version of each file the trust file approves, or None
-          listed,        \* the versions the person's last review listed, or None
-          snap,          \* each surface's snapshot: the version it read of each file, or None
-          snapState,     \* that version's state when the snapshot read it
-          ranUntrusted,  \* a repo hook started while the folder was not trusted
-          ranUnapproved, \* a hook started from a version the person did not approve
-          passedChanged  \* an action went ahead without its guard while the guard's approved file had changed
-
-vars == <<ver, folder, approved, listed, snap, snapState, ranUntrusted, ranUnapproved, passedChanged>>
-
 States == {"runs", "waits", "changed"}
 
+VARIABLES present,     \* each hook is in its file
+          ver,         \* each hook's hash version on disk
+          folder,      \* the trust file says the person trusted this folder
+          approved,    \* each hook's approved hash version, or None
+          listed,      \* the versions the person's last review listed, or None
+          snapVer,     \* each surface's snapshot: the version it read, or None
+          snapState,   \* that version's state when the snapshot read it
+          ranUntrusted, \* a repo hook started while the folder was not trusted
+          ranNew,      \* a hook that was never approved started
+          ranChanged,  \* a hook whose approved hash changed started
+          badStart,    \* a start had no valid check of the exact same hash
+          passedChanged, \* an action went ahead while its changed hook blocked it
+          blockedByNew \* a new hook blocked the action it guards
+
+vars == <<present, ver, folder, approved, listed, snapVer, snapState,
+          ranUntrusted, ranNew, ranChanged, badStart, passedChanged, blockedByNew>>
+
 TypeOK ==
-    /\ ver \in [Files -> Versions]
+    /\ present \in [Hooks -> BOOLEAN]
+    /\ ver \in [Hooks -> Versions]
     /\ folder \in BOOLEAN
-    /\ approved \in [Files -> Versions \cup {None}]
-    /\ listed \in [Files -> Versions \cup {None}]
-    /\ snap \in [Surfaces -> [Files -> Versions \cup {None}]]
-    /\ snapState \in [Surfaces -> [Files -> States]]
+    /\ approved \in [Hooks -> Versions \cup {None}]
+    /\ listed \in [Hooks -> Versions \cup {None}]
+    /\ snapVer \in [Surfaces -> [Hooks -> Versions \cup {None}]]
+    /\ snapState \in [Surfaces -> [Hooks -> States]]
     /\ ranUntrusted \in BOOLEAN
-    /\ ranUnapproved \in BOOLEAN
+    /\ ranNew \in BOOLEAN
+    /\ ranChanged \in BOOLEAN
+    /\ badStart \in BOOLEAN
     /\ passedChanged \in BOOLEAN
+    /\ blockedByNew \in BOOLEAN
 
-\* trust.decide: whether version v of file f runs with the trust file as it is.
-Runs(f, v) == (Owner(f) = "repo" => folder) /\ approved[f] = v
+\* A new hook: its id is in the file and it was never approved.
+IsNewNow(h) == present[h] /\ approved[h] = None
 
-\* trust.decide in full: runs, waits for trust (no folder trust, or no approval), or changed.
-Decide(f, v) ==
-    IF Runs(f, v) THEN "runs"
-    ELSE IF (Owner(f) = "repo" => folder) /\ approved[f] # None THEN "changed"
-    ELSE "waits"
-
-\* The person approved file f, and the hooks surface s would run from it are not the approved ones now.
-ChangedNow(s, f) ==
-    /\ (Owner(f) = "repo" => folder)
-    /\ approved[f] # None
-    /\ (approved[f] # ver[f] \/ ver[f] # snap[s][f])
+\* trust.decideHook on the current files: new, changed, runs, waits, gone.
+DecideNow(h) ==
+    IF ~present[h]
+      THEN (IF approved[h] # None THEN "gone" ELSE "absent")
+    ELSE IF h = "repo" /\ ~folder THEN "waits"
+    ELSE IF approved[h] = None THEN "waits"
+    ELSE IF approved[h] = ver[h] THEN "runs"
+    ELSE "changed"
 
 Init ==
-    /\ ver = [f \in Files |-> 0]
+    /\ present = [h \in Hooks |-> TRUE]
+    /\ ver = [h \in Hooks |-> 0]
     /\ folder = FALSE
-    /\ approved = [f \in Files |-> None]
-    /\ listed = [f \in Files |-> None]
-    /\ snap = [s \in Surfaces |-> [f \in Files |-> None]]
-    /\ snapState = [s \in Surfaces |-> [f \in Files |-> "waits"]]
+    /\ approved = [h \in Hooks |-> None]
+    /\ listed = [h \in Hooks |-> None]
+    /\ snapVer = [s \in Surfaces |-> [h \in Hooks |-> None]]
+    /\ snapState = [s \in Surfaces |-> [h \in Hooks |-> "waits"]]
     /\ ranUntrusted = FALSE
-    /\ ranUnapproved = FALSE
+    /\ ranNew = FALSE
+    /\ ranChanged = FALSE
+    /\ badStart = FALSE
     /\ passedChanged = FALSE
+    /\ blockedByNew = FALSE
 
-\* The repo writer, or an editor, changes the hooks of one file.
-Edit(f) ==
-    /\ ver[f] < MaxEdits
-    /\ ver' = [ver EXCEPT ![f] = @ + 1]
-    /\ UNCHANGED <<folder, approved, listed, snap, snapState, ranUntrusted, ranUnapproved, passedChanged>>
+\* The repo writer or editor changes one hook file: a new hash, a removal, or
+\* a new unapproved hook that appears.
+Edit(h) ==
+    /\ ( \/
+           /\ present[h] /\ ver[h] < MaxEdits
+           /\ present' = present
+           /\ ver' = [ver EXCEPT ![h] = @ + 1]
+         \/
+           /\ present[h]
+           /\ present' = [present EXCEPT ![h] = FALSE]
+           /\ ver' = ver
+         \/
+           /\ ~present[h] /\ approved[h] = None
+           /\ present' = [present EXCEPT ![h] = TRUE]
+           /\ ver' = ver )
+    /\ UNCHANGED <<folder, approved, listed, snapVer, snapState, ranUntrusted,
+                   ranNew, ranChanged, badStart, passedChanged, blockedByNew>>
 
-\* folder_trust.review: the person reads the list of each file as it is now.
+\* trust.review: the person reads each present hook and its hash.
 Review ==
-    /\ listed' = ver
-    /\ UNCHANGED <<ver, folder, approved, snap, snapState, ranUntrusted, ranUnapproved, passedChanged>>
+    /\ listed' = [h \in Hooks |-> IF present[h] THEN ver[h] ELSE None]
+    /\ UNCHANGED <<present, ver, folder, approved, snapVer, snapState,
+                   ranUntrusted, ranNew, ranChanged, badStart, passedChanged,
+                   blockedByNew>>
 
-\* folder_trust.apply: under the lock, each listed file is read again; a file that
-\* changed since the review refuses the whole step (HooksChanged).
+ReviewUnchanged ==
+    \A h \in Hooks : listed[h] # None => (present[h] /\ ver[h] = listed[h])
+
+\* trust.apply: under the lock, each listed hook is read again; any hook that
+\* changed since the review refuses the whole step. Approving a hook also
+\* trusts the folder.
 Apply ==
-    /\ \A f \in Files : listed[f] # None
-    /\ IF listed = ver
-       THEN /\ folder' = TRUE
-            /\ approved' = listed
-       ELSE UNCHANGED <<folder, approved>>
-    /\ listed' = [f \in Files |-> None]
-    /\ UNCHANGED <<ver, snap, snapState, ranUntrusted, ranUnapproved, passedChanged>>
+    /\ \E h \in Hooks : listed[h] # None
+    /\ IF ReviewUnchanged
+         THEN ( /\ folder' = TRUE
+                /\ approved' = [h \in Hooks |->
+                      IF listed[h] # None THEN listed[h] ELSE approved[h]] )
+         ELSE UNCHANGED <<folder, approved>>
+    /\ listed' = [h \in Hooks |-> None]
+    /\ UNCHANGED <<present, ver, snapVer, snapState, ranUntrusted, ranNew,
+                   ranChanged, badStart, passedChanged, blockedByNew>>
 
-\* folder_trust.untrust: the folder and its repo files' approvals go; the person's
-\* own file keeps its approval.
+\* untrust: the folder and its repo hooks lose their approval; the person's
+\* own hook keeps its approval.
 Untrust ==
     /\ folder' = FALSE
     /\ approved' = [approved EXCEPT !["repo"] = None]
-    /\ UNCHANGED <<ver, listed, snap, snapState, ranUntrusted, ranUnapproved, passedChanged>>
+    /\ UNCHANGED <<present, ver, listed, snapVer, snapState, ranUntrusted,
+                   ranNew, ranChanged, badStart, passedChanged, blockedByNew>>
 
 \* loader.load: at a surface's start and at each turn's refresh.
 Load(s) ==
-    /\ snap' = [snap EXCEPT ![s] = ver]
-    /\ snapState' = [snapState EXCEPT ![s] = [f \in Files |-> Decide(f, ver[f])]]
-    /\ UNCHANGED <<ver, folder, approved, listed, ranUntrusted, ranUnapproved, passedChanged>>
+    /\ snapVer' = [snapVer EXCEPT ![s] =
+          [h \in Hooks |-> IF present[h] THEN ver[h] ELSE None]]
+    /\ snapState' = [snapState EXCEPT ![s] =
+          [h \in Hooks |-> IF present[h] THEN DecideNow(h) ELSE "waits"]]
+    /\ UNCHANGED <<present, ver, folder, approved, listed, ranUntrusted,
+                   ranNew, ranChanged, badStart, passedChanged, blockedByNew>>
 
-\* loader.stateNow: the check right before a hook starts.
-GateNow(s, f) ==
-    IF CompareSnapshot /\ ver[f] # snap[s][f] THEN "changed" ELSE Decide(f, ver[f])
+\* The check directly before a start: reads the hook file and trust file now,
+\* and requires the exact snapshot hook to still be the approved hash.
+GateNow(s, h) ==
+    IF ~present[h]
+      THEN (IF approved[h] # None THEN "gone" ELSE "absent")
+    ELSE IF h = "repo" /\ ~folder THEN "waits"
+    ELSE IF approved[h] = None THEN "waits"
+    ELSE IF approved[h] # ver[h] THEN "changed"
+    ELSE IF CompareSnapshot /\ (snapVer[s][h] # ver[h]) THEN "changed"
+    ELSE "runs"
 
-CheckNow(s, f) == GateNow(s, f) = "runs"
+CheckNow(s, h) == GateNow(s, h) = "runs"
 
-\* The state the hook has when its event fires: from the check right before the start, or, with the check only at
-\* load, from the load.
-GateAtEvent(s, f) == IF CheckBeforeRun THEN GateNow(s, f) ELSE snapState[s][f]
+\* The state the hook has when its event fires: from the check right before
+\* the start, or, with the check only at load, from the load.
+GateAtEvent(s, h) == IF CheckBeforeRun THEN GateNow(s, h) ELSE snapState[s][h]
 
-\* Runtime.dispatch through HoldGate: surface s starts file f's hook from its snapshot.
-Start(s, f) ==
-    /\ snap[s][f] # None
-    /\ s = SkipSurface \/ snapState[s][f] = "runs"
-    /\ s = SkipSurface \/ ~CheckBeforeRun \/ CheckNow(s, f)
-    /\ ranUntrusted' = (ranUntrusted \/ (Owner(f) = "repo" /\ ~folder))
-    /\ ranUnapproved' = (ranUnapproved \/ approved[f] # snap[s][f])
-    /\ UNCHANGED <<ver, folder, approved, listed, snap, snapState, passedChanged>>
+\* The hook changed since the person approved it (or the snapshot is stale).
+\* A hook that disappeared from its file only gets a notice and does not block.
+ChangedNow(s, h) ==
+    /\ approved[h] # None
+    /\ present[h]
+    /\ (approved[h] # ver[h]
+        \/ (snapVer[s][h] # None /\ ver[h] # snapVer[s][h]))
 
-\* Runtime.dispatch: the event of a loaded hook fires, and the hook gives no answer: it waits for trust, or it
-\* changed and the run does not deny. The action it guards goes ahead.
-Pass(s, f) ==
-    /\ snap[s][f] # None
-    /\ snapState[s][f] # "waits"
+\* A surface starts the hook from its snapshot, after the check.
+Start(s, h) ==
+    /\ snapVer[s][h] # None
+    /\ ( \/ s = SkipSurface
+         \/ GateAtEvent(s, h) = "runs"
+         \/ NewRuns /\ GateAtEvent(s, h) = "waits" /\ IsNewNow(h) )
+    /\ ranUntrusted' = (ranUntrusted \/ (h = "repo" /\ ~folder))
+    /\ ranNew' = (ranNew \/ (approved[h] = None))
+    /\ ranChanged' = (ranChanged \/
+          (approved[h] # None
+           /\ (~present[h] \/ approved[h] # snapVer[s][h]
+               \/ ver[h] # snapVer[s][h])))
+    /\ badStart' = (badStart \/
+          ~(present[h]
+            /\ (h # "repo" \/ folder)
+            /\ approved[h] # None
+            /\ approved[h] = snapVer[s][h]
+            /\ ver[h] = snapVer[s][h]))
+    /\ UNCHANGED <<present, ver, folder, approved, listed, snapVer, snapState,
+                   passedChanged, blockedByNew>>
+
+\* The event fires and the hook does not run; the action it guards goes ahead.
+\* A new hook waits and does not block. A changed hook passes only in the
+\* planted defect.
+Pass(s, h) ==
+    /\ snapVer[s][h] # None
     /\ s # SkipSurface
-    /\ GateAtEvent(s, f) = "waits" \/ (GateAtEvent(s, f) = "changed" /\ ~ChangedDenies)
-    /\ passedChanged' = (passedChanged \/ ChangedNow(s, f))
-    /\ UNCHANGED <<ver, folder, approved, listed, snap, snapState, ranUntrusted, ranUnapproved>>
+    /\ ( \/ (GateAtEvent(s, h) = "waits"
+             /\ ~(NewBlocks /\ IsNewNow(h)))
+         \/ GateAtEvent(s, h) = "gone"
+         \/ (GateAtEvent(s, h) = "changed" /\ ~ChangedDenies) )
+    /\ passedChanged' = (passedChanged
+          \/ (GateAtEvent(s, h) = "changed")
+          \/ ChangedNow(s, h))
+    /\ UNCHANGED <<present, ver, folder, approved, listed, snapVer, snapState,
+                   ranUntrusted, ranNew, ranChanged, badStart, blockedByNew>>
+
+\* The event fires and the changed hook blocks the action. In the planted
+\* defect, a new hook blocks too.
+Block(s, h) ==
+    /\ snapVer[s][h] # None
+    /\ s # SkipSurface
+    /\ ( \/ GateAtEvent(s, h) = "changed"
+         \/ NewBlocks /\ GateAtEvent(s, h) = "waits" /\ IsNewNow(h) )
+    /\ blockedByNew' = (blockedByNew
+          \/ (NewBlocks /\ GateAtEvent(s, h) = "waits" /\ IsNewNow(h)))
+    /\ UNCHANGED <<present, ver, folder, approved, listed, snapVer, snapState,
+                   ranUntrusted, ranNew, ranChanged, badStart, passedChanged>>
 
 Next ==
-    \/ \E f \in Files : Edit(f)
+    \/ \E h \in Hooks : Edit(h)
     \/ Review
     \/ Apply
     \/ Untrust
     \/ \E s \in Surfaces : Load(s)
-    \/ \E s \in Surfaces, f \in Files : Start(s, f)
-    \/ \E s \in Surfaces, f \in Files : Pass(s, f)
+    \/ \E s \in Surfaces, h \in Hooks : Start(s, h)
+    \/ \E s \in Surfaces, h \in Hooks : Pass(s, h)
+    \/ \E s \in Surfaces, h \in Hooks : Block(s, h)
 
 Spec == Init /\ [][Next]_vars
 
@@ -200,10 +281,17 @@ SurfaceSymmetry == Permutations(Surfaces)
 \* F1: a hook from repo content runs only in a folder the person trusted, on every surface.
 NoRepoHookInUntrustedFolder == ~ranUntrusted
 
-\* F3: a hook runs only from the hooks of a file as the person approved them.
-NoHookFromChangedFile == ~ranUnapproved
+\* Rule 9: a hook that was never approved does not run.
+NoNewHookRuns == ~ranNew
 
-\* A guard whose approved file changed (the agent can edit it) still stops the action it guards: it fails closed.
-ChangedGuardDenies == ~passedChanged
+\* Rule 9: an untrusted new hook does not block the action it guards.
+NewHookDoesNotBlock == ~blockedByNew
+
+\* Rule 10: a hook whose approved hash changed blocks its action.
+ChangedHookBlocks == ~passedChanged /\ ~ranChanged
+
+\* Rule 12: fx checks the approval of the exact hook it starts, directly
+\* before the start, and starts only the exact hash it checked.
+TrustCheckBeforeStart == ~badStart
 
 =============================================================================

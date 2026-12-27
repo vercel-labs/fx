@@ -1,0 +1,883 @@
+// What a hook answers, and what the user then sees, in a real `fx ask` turn.
+// Each test proves one row of area A of the hooks behavior list, with its ID in the name.
+import { afterEach, describe, expect, test } from "bun:test";
+import { execFileSync, type ChildProcess } from "node:child_process";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { FX_BIN } from "../evals/eval-helpers";
+import { waitForCondition } from "./fixtures/shared-helpers";
+import { expectHookRan, HOOK_TIMEOUT, HookWorld, type HookRun } from "./hook-harness";
+import { spawnFx } from "./fx-spawn";
+import { liveProcessGroupPids, pidWrittenTo, processAlive, signalProcess } from "./process-alive";
+import { rootSessionIds } from "./saved-sessions";
+import {
+  fakeGatewayFinalText,
+  fakeGatewaySse,
+  fakeGatewayToolCall,
+  fakeShellRun,
+  shellQuote,
+  startFakeGateway,
+  TmuxSession,
+  tmuxAvailable,
+} from "./tmux-helpers";
+
+const REASON = "rm is not allowed here";
+const MCP_FIXTURE = join(import.meta.dirname, "fixtures", "mcp-listed-tools-stdio.mjs");
+
+let world: HookWorld;
+const worlds: HookWorld[] = [];
+afterEach(() => {
+  const all = new Set([world, ...worlds]);
+  worlds.length = 0;
+  for (const w of all) w?.cleanup();
+});
+
+function fresh(settings?: Record<string, unknown>): HookWorld {
+  world = new HookWorld(settings);
+  worlds.push(world);
+  return world;
+}
+
+const runTool = () => [fakeShellRun("call_1", `touch '${world.toolRan}'`), fakeGatewayFinalText("done")];
+const readNote = () => [fakeGatewayToolCall("call_1", "read_file", { path: "note.txt" }), fakeGatewayFinalText("done")];
+
+function writeNote(w: HookWorld): void {
+  writeFileSync(join(w.workspace, "note.txt"), "hello note\n");
+}
+
+function hookInput(run: HookRun): Record<string, any> {
+  return JSON.parse(run.stdin) as Record<string, any>;
+}
+
+function expectHookNotRun(w: HookWorld, id: string): void {
+  const times = w.runsOf(id).length;
+  expect(times, `fx started the hook "${id}" ${times} times; it must not run`).toBe(0);
+}
+
+function expectBaseFields(input: Record<string, any>, event: string, w: HookWorld): void {
+  expect(input.hook_event_name).toBe(event);
+  expect(typeof input.session_id).toBe("string");
+  expect(input.session_id.length).toBeGreaterThan(0);
+  expect(input.cwd).toBe(w.workspace);
+}
+
+// The text of tool call `callId`'s result in a model request, or null when the request holds none.
+function toolResultText(body: string, callId: string): string | null {
+  const parsed = JSON.parse(body) as { prompt?: Array<{ content?: unknown }> };
+  const part = (parsed.prompt ?? [])
+    .flatMap((message) => (Array.isArray(message.content) ? message.content : []) as Array<Record<string, unknown>>)
+    .find((item) => item.type === "tool-result" && item.toolCallId === callId);
+  if (!part) return null;
+  const output = part.output as { value?: unknown } | undefined;
+  if (!output) return JSON.stringify(part);
+  return typeof output.value === "string" ? output.value : JSON.stringify(output);
+}
+
+describe("[dev-experiment:hooks] what a hook answers", () => {
+  test("[A00] control: with no hook, the tool runs", async () => {
+    world = new HookWorld();
+    const turn = await world.ask("Make the file.", runTool());
+    expect(turn.code, turn.stderr).toBe(0);
+    expect(existsSync(world.toolRan)).toBe(true);
+    expect(turn.messages).toEqual([]);
+  }, HOOK_TIMEOUT);
+
+  test("[A01] a deny stops the tool, and the person and the model get the reason", async () => {
+    world = new HookWorld();
+    world.writeOwn({ hooks: { PreToolUse: [{ id: "no-rm", tool: "shell", command: world.answers("no-rm", { decision: "deny", reason: REASON }) }] } });
+    await world.trust();
+    const turn = await world.ask("Make the file.", runTool());
+    expectHookRan(world, "no-rm");
+    expect(existsSync(world.toolRan)).toBe(false);
+    expect(turn.messages).toEqual([`Hook no-rm blocked shell: ${REASON}`]);
+    expect(turn.bodies).toHaveLength(2);
+    expect(turn.bodies[1]).toContain(REASON);
+    expect(turn.code, turn.stderr).toBe(0);
+  }, HOOK_TIMEOUT);
+
+  test("[A02] a hook that prints nothing changes nothing", async () => {
+    world = new HookWorld();
+    world.writeOwn({ hooks: { PreToolUse: [{ id: "look", tool: "shell", command: world.script("look") }] } });
+    await world.trust();
+    const turn = await world.ask("Make the file.", runTool());
+    expectHookRan(world, "look");
+    expect(existsSync(world.toolRan)).toBe(true);
+    expect(turn.messages).toEqual([]);
+    expect(turn.code, turn.stderr).toBe(0);
+  }, HOOK_TIMEOUT);
+
+  test("[A03] a hook that prints only spaces and line breaks changes nothing", async () => {
+    world = fresh();
+    world.writeOwn({ hooks: { PreToolUse: [{ id: "blanks", tool: "shell", command: world.script("blanks", "printf '  \\n\\t \\n'") }] } });
+    await world.trust();
+    const turn = await world.ask("Make the file.", runTool());
+    expectHookRan(world, "blanks");
+    expect(existsSync(world.toolRan)).toBe(true);
+    expect(turn.messages).toEqual([]);
+    expect(turn.code, turn.stderr).toBe(0);
+  }, HOOK_TIMEOUT);
+
+  test("[A04] a hook allow runs a tool that would need a person, with no question", async () => {
+    const settings = { experimental: { hooks: true }, permission_mode: "ask", sandbox: "none" };
+    const control = fresh(settings);
+    const refused = await control.ask("Make the file.", runTool(), { flags: [] });
+    expect(refused.code).toBe(1);
+    expect(refused.json?.error).toBe("NonInteractivePermissionRequired");
+    expect(existsSync(control.toolRan)).toBe(false);
+
+    world = fresh(settings);
+    world.writeOwn({ hooks: { PreToolUse: [{ id: "ok", tool: "shell", command: world.answers("ok", { decision: "allow" }) }] } });
+    await world.trust();
+    const turn = await world.ask("Make the file.", runTool(), { flags: [] });
+    expectHookRan(world, "ok");
+    expect(turn.code, turn.stderr).toBe(0);
+    expect(existsSync(world.toolRan)).toBe(true);
+    expect(turn.messages).toEqual([]);
+  }, HOOK_TIMEOUT);
+
+  test("[A05] a hook allow does not run a tool when a deny rule matches", async () => {
+    const settings = { experimental: { hooks: true }, permission_mode: "auto", permission: { bash: "deny" }, sandbox: "none" };
+    const control = fresh(settings);
+    const plain = await control.ask("Make the file.", runTool(), { flags: [] });
+    expect(plain.code, plain.stderr).toBe(0);
+    expect(existsSync(control.toolRan)).toBe(false);
+    const ruleResult = toolResultText(plain.bodies[1]!, "call_1");
+    expect(ruleResult, "the deny rule left no tool result for the model").not.toBeNull();
+
+    world = fresh(settings);
+    world.writeOwn({ hooks: { PreToolUse: [{ id: "ok", tool: "shell", command: world.answers("ok", { decision: "allow" }) }] } });
+    await world.trust();
+    const turn = await world.ask("Make the file.", runTool(), { flags: [] });
+    expectHookRan(world, "ok");
+    expect(existsSync(world.toolRan)).toBe(false);
+    expect(turn.code, turn.stderr).toBe(0);
+    expect(toolResultText(turn.bodies[1]!, "call_1")).toBe(ruleResult);
+    expect(turn.messages.join("\n")).not.toContain("blocked shell");
+  }, HOOK_TIMEOUT);
+
+  test("[A06] a hook allow still needs a person when an ask rule matches", async () => {
+    world = fresh({ experimental: { hooks: true }, permission_mode: "auto", permission: { bash: "ask" }, sandbox: "none" });
+    world.writeOwn({ hooks: { PreToolUse: [{ id: "ok", tool: "shell", command: world.answers("ok", { decision: "allow" }) }] } });
+    await world.trust();
+    const turn = await world.ask("Make the file.", runTool(), { flags: [] });
+    expectHookRan(world, "ok");
+    expect(existsSync(world.toolRan)).toBe(false);
+    expect(turn.code).toBe(1);
+    expect(turn.json?.error).toBe("NonInteractivePermissionRequired");
+  }, HOOK_TIMEOUT);
+
+  test("[A07] an allow and a deny together stop the tool, in both orders", async () => {
+    for (const order of [["allower", "denier"], ["denier", "allower"]]) {
+      const w = fresh();
+      const entries = order.map((id) => id === "allower"
+        ? { id, tool: "shell", command: w.answers(id, { decision: "allow" }) }
+        : { id, tool: "shell", command: w.answers(id, { decision: "deny", reason: REASON }) });
+      w.writeOwn({ hooks: { PreToolUse: entries } });
+      await w.trust();
+      const turn = await w.ask("Make the file.", runTool());
+      expectHookRan(w, "allower");
+      expectHookRan(w, "denier");
+      expect(existsSync(w.toolRan)).toBe(false);
+      expect(turn.code, turn.stderr).toBe(0);
+    }
+  }, HOOK_TIMEOUT);
+
+  test("[A08] two denies stop the tool, and at least one reason shows", async () => {
+    const reasons = ["first deny reason", "second deny reason"];
+    world = fresh();
+    world.writeOwn({
+      hooks: {
+        PreToolUse: [
+          { id: "deny-one", tool: "shell", command: world.answers("deny-one", { decision: "deny", reason: reasons[0] }) },
+          { id: "deny-two", tool: "shell", command: world.answers("deny-two", { decision: "deny", reason: reasons[1] }) },
+        ],
+      },
+    });
+    await world.trust();
+    const turn = await world.ask("Make the file.", runTool());
+    expectHookRan(world, "deny-one");
+    expectHookRan(world, "deny-two");
+    expect(existsSync(world.toolRan)).toBe(false);
+    const shown = turn.messages.join("\n");
+    expect(shown).toContain("blocked shell");
+    expect(reasons.some((reason) => shown.includes(reason))).toBe(true);
+  }, HOOK_TIMEOUT);
+
+  test("[A09] a hook for shell does not run for another tool", async () => {
+    world = fresh();
+    const written = join(world.workspace, "written.txt");
+    world.writeOwn({
+      hooks: {
+        PreToolUse: [
+          { id: "shell-only", tool: "shell", command: world.script("shell-only") },
+          { id: "watcher", tool: "write_file", command: world.script("watcher") },
+        ],
+      },
+    });
+    await world.trust();
+    const turn = await world.ask("Write it.", [
+      fakeGatewayToolCall("call_1", "write_file", { path: written, content: "written" }),
+      fakeGatewayFinalText("done"),
+    ]);
+    expectHookNotRun(world, "shell-only");
+    expectHookRan(world, "watcher");
+    expect(existsSync(written)).toBe(true);
+    expect(turn.code, turn.stderr).toBe(0);
+  }, HOOK_TIMEOUT);
+
+  test("[A10] a tool list runs for both named tools and not a third", async () => {
+    world = fresh();
+    writeNote(world);
+    world.writeOwn({ hooks: { PreToolUse: [{ id: "two-tools", tool: ["shell", "read_file"], command: world.script("two-tools") }] } });
+    await world.trust();
+    const turn = await world.ask("Run three tools.", [
+      fakeShellRun("call_1", `touch '${world.toolRan}'`),
+      fakeGatewayToolCall("call_2", "read_file", { path: "note.txt" }),
+      fakeGatewayToolCall("call_3", "glob_files", { pattern: "*.txt" }),
+      fakeGatewayFinalText("done"),
+    ]);
+    const runs = expectHookRan(world, "two-tools", 2);
+    expect(runs.map((run) => hookInput(run).tool_name).sort()).toEqual(["read_file", "shell"]);
+    expect(existsSync(world.toolRan)).toBe(true);
+    expect(turn.code, turn.stderr).toBe(0);
+  }, HOOK_TIMEOUT);
+
+  test("[A11] a tool pattern for an MCP server runs for that server's tools only", async () => {
+    world = fresh({ experimental: { hooks: true }, permission: { "mcp_*": "allow" } });
+    const demoFile = join(world.top, "demo-tools.json");
+    const otherFile = join(world.top, "other-tools.json");
+    const demoCalls = join(world.top, "demo-calls.jsonl");
+    const otherCalls = join(world.top, "other-calls.jsonl");
+    writeFileSync(demoFile, JSON.stringify(["ping"]));
+    writeFileSync(otherFile, JSON.stringify(["pong"]));
+    writeFileSync(join(world.home, ".fx", "mcp.json"), JSON.stringify({
+      mcp: {
+        demo: { type: "local", command: [process.execPath, MCP_FIXTURE], enabled: true, environment: { FX_MCP_TOOLS_FILE: demoFile, FX_MCP_CALL_LOG: demoCalls } },
+        other: { type: "local", command: [process.execPath, MCP_FIXTURE], enabled: true, environment: { FX_MCP_TOOLS_FILE: otherFile, FX_MCP_CALL_LOG: otherCalls } },
+      },
+    }));
+    const written = join(world.workspace, "written.txt");
+    world.writeOwn({ hooks: { PreToolUse: [{ id: "mcp-demo", tool: "mcp_demo_*", command: world.script("mcp-demo") }] } });
+    await world.trust();
+    const turn = await world.ask("Run the tools.", [
+      fakeGatewayToolCall("call_1", "toolbox", { run: "mcp_demo_ping", arguments: { text: "a" } }),
+      fakeGatewayToolCall("call_2", "toolbox", { run: "mcp_other_pong", arguments: { text: "b" } }),
+      fakeGatewayToolCall("call_3", "write_file", { path: written, content: "written" }),
+      fakeGatewayFinalText("done"),
+    ]);
+    const runs = expectHookRan(world, "mcp-demo");
+    expect(String(hookInput(runs[0]!).tool_name)).toStartWith("mcp_demo_");
+    expect(readFileSync(demoCalls, "utf8")).toContain('"tool":"ping"');
+    expect(readFileSync(otherCalls, "utf8")).toContain('"tool":"pong"');
+    expect(existsSync(written)).toBe(true);
+    expect(turn.code, turn.stderr).toBe(0);
+  }, HOOK_TIMEOUT);
+
+  test("[A12] a hook with no tool key runs for every tool", async () => {
+    world = fresh();
+    writeNote(world);
+    world.writeOwn({ hooks: { PreToolUse: [{ id: "every-tool", command: world.script("every-tool") }] } });
+    await world.trust();
+    const turn = await world.ask("Use two tools.", [
+      fakeShellRun("call_1", `touch '${world.toolRan}'`),
+      fakeGatewayToolCall("call_2", "read_file", { path: "note.txt" }),
+      fakeGatewayFinalText("done"),
+    ]);
+    const runs = expectHookRan(world, "every-tool", 2);
+    expect(runs.map((run) => hookInput(run).tool_name).sort()).toEqual(["read_file", "shell"]);
+    expect(existsSync(world.toolRan)).toBe(true);
+    expect(turn.code, turn.stderr).toBe(0);
+  }, HOOK_TIMEOUT);
+
+  test("[A13] a PreToolUse hook gets exactly the documented top-level fields", async () => {
+    world = fresh();
+    world.writeOwn({ hooks: { PreToolUse: [{ id: "check-input", tool: "shell", command: world.script("check-input") }] } });
+    await world.trust();
+    const turn = await world.ask("Make the file.", runTool());
+    const runs = expectHookRan(world, "check-input");
+    const input = hookInput(runs[0]!);
+    expect(Object.keys(input).sort()).toEqual(["cwd", "hook_event_name", "session_id", "tool_input", "tool_name", "tool_use_id"]);
+    expect(input.hook_event_name).toBe("PreToolUse");
+    expect(typeof input.session_id).toBe("string");
+    expect(input.session_id.length).toBeGreaterThan(0);
+    expect(input.cwd).toBe(world.workspace);
+    expect(input.tool_use_id).toBe("call_1");
+    expect(input.tool_name).toBe("shell");
+    expect(input.tool_input.command).toBe(`touch '${world.toolRan}'`);
+    expect(existsSync(world.toolRan)).toBe(true);
+    expect(turn.code, turn.stderr).toBe(0);
+  }, HOOK_TIMEOUT);
+
+  test("[A14] two hooks on one event get the same bytes on stdin", async () => {
+    world = fresh();
+    world.writeOwn({
+      hooks: {
+        PreToolUse: [
+          { id: "same-a", tool: "shell", command: world.script("same-a") },
+          { id: "same-b", tool: "shell", command: world.script("same-b") },
+        ],
+      },
+    });
+    await world.trust();
+    const turn = await world.ask("Make the file.", runTool());
+    const a = expectHookRan(world, "same-a");
+    const b = expectHookRan(world, "same-b");
+    expect(a[0]!.stdin.length).toBeGreaterThan(0);
+    expect(a[0]!.stdin).toBe(b[0]!.stdin);
+    expect(existsSync(world.toolRan)).toBe(true);
+    expect(turn.code, turn.stderr).toBe(0);
+  }, HOOK_TIMEOUT);
+
+  test("[A15] three one-second hooks run at the same time, and the wait is under two seconds", async () => {
+    world = fresh();
+    const ids = ["slow-1", "slow-2", "slow-3"];
+    world.writeOwn({ hooks: { PreToolUse: ids.map((id) => ({ id, tool: "shell", command: world.script(id, "sleep 1") })) } });
+    await world.trust();
+    const turn = await world.ask("Make the file.", runTool());
+    const runs = ids.flatMap((id) => expectHookRan(world, id));
+    for (const run of runs) {
+      expect(run.end, `hook ${run.id} did not finish`).not.toBeNull();
+      expect(run.end! - run.start).toBeGreaterThanOrEqual(900);
+    }
+    const wait = Math.max(...runs.map((run) => run.end!)) - Math.min(...runs.map((run) => run.start));
+    expect(wait).toBeLessThan(2000);
+    expect(existsSync(world.toolRan)).toBe(true);
+    expect(turn.code, turn.stderr).toBe(0);
+  }, HOOK_TIMEOUT);
+
+  test("[A16] ten hooks run with no more than eight at the same moment, and all ten run", async () => {
+    world = fresh();
+    const ids = Array.from({ length: 10 }, (_, index) => `ten-${index}`);
+    world.writeOwn({ hooks: { PreToolUse: ids.map((id) => ({ id, tool: "shell", command: world.script(id, "sleep 1") })) } });
+    await world.trust();
+    const turn = await world.ask("Make the file.", runTool());
+    const runs = ids.flatMap((id) => expectHookRan(world, id));
+    for (const run of runs) expect(run.end, `hook ${run.id} did not finish`).not.toBeNull();
+    let maxAtOnce = 0;
+    for (const run of runs) {
+      const active = runs.filter((other) => other.start <= run.start && (other.end === null || other.end > run.start));
+      maxAtOnce = Math.max(maxAtOnce, active.length);
+    }
+    expect(maxAtOnce).toBeLessThanOrEqual(8);
+    expect(maxAtOnce).toBeGreaterThan(1);
+    expect(existsSync(world.toolRan)).toBe(true);
+    expect(turn.code, turn.stderr).toBe(0);
+  }, HOOK_TIMEOUT);
+
+  test("[A17] a PostToolUse hook adds context, and the tool result does not change", async () => {
+    const context = "POST-NOTE-CTX-17";
+    const control = fresh();
+    writeNote(control);
+    const plain = await control.ask("Read the note.", readNote());
+    expect(plain.code, plain.stderr).toBe(0);
+    expect(plain.bodies).toHaveLength(2);
+    const expectedResult = toolResultText(plain.bodies[1]!, "call_1");
+    expect(expectedResult, "the control request has no tool result").not.toBeNull();
+    expect(plain.bodies[1]).not.toContain(context);
+
+    const hooked = fresh();
+    writeNote(hooked);
+    hooked.writeOwn({ hooks: { PostToolUse: [{ id: "post-note", tool: "read_file", command: hooked.answers("post-note", { additional_context: context }) }] } });
+    await hooked.trust();
+    const turn = await hooked.ask("Read the note.", readNote());
+    expectHookRan(hooked, "post-note");
+    expect(turn.code, turn.stderr).toBe(0);
+    expect(turn.bodies).toHaveLength(2);
+    expect(turn.bodies[1]).toContain(context);
+    expect(toolResultText(turn.bodies[1]!, "call_1")).toBe(expectedResult);
+  }, HOOK_TIMEOUT);
+
+  test("[A18] a PostToolUse hook runs for a failed tool and gets tool_result", async () => {
+    world = fresh();
+    world.writeOwn({ hooks: { PostToolUse: [{ id: "after-fail", tool: "shell", command: world.script("after-fail") }] } });
+    await world.trust();
+    const turn = await world.ask("Fail.", [fakeShellRun("call_1", "echo FAIL_MARK >&2; exit 3"), fakeGatewayFinalText("done")]);
+    const runs = expectHookRan(world, "after-fail");
+    const input = hookInput(runs[0]!);
+    expect(input.hook_event_name).toBe("PostToolUse");
+    expect(input.tool_name).toBe("shell");
+    expect(input.tool_result, "PostToolUse did not get tool_result").toBeDefined();
+    expect(JSON.stringify(input.tool_result)).toContain("FAIL_MARK");
+    expect(turn.bodies[1]).toContain("FAIL_MARK");
+    expect(turn.code, turn.stderr).toBe(0);
+  }, HOOK_TIMEOUT);
+
+  test("[A19] a hook that denies the tool stops the PostToolUse hook", async () => {
+    world = fresh();
+    world.writeOwn({
+      hooks: {
+        PreToolUse: [{ id: "no-rm", tool: "shell", command: world.answers("no-rm", { decision: "deny", reason: REASON }) }],
+        PostToolUse: [{ id: "after", tool: "shell", command: world.script("after") }],
+      },
+    });
+    await world.trust();
+    const turn = await world.ask("Make the file.", runTool());
+    expectHookRan(world, "no-rm");
+    expectHookNotRun(world, "after");
+    expect(existsSync(world.toolRan)).toBe(false);
+    expect(turn.messages).toEqual([`Hook no-rm blocked shell: ${REASON}`]);
+  }, HOOK_TIMEOUT);
+
+  test("[A20] a UserPromptSubmit deny sends no model request and shows the reason", async () => {
+    const reason = "no prompts about that";
+    world = fresh();
+    world.writeOwn({ hooks: { UserPromptSubmit: [{ id: "prompt-guard", command: world.answers("prompt-guard", { decision: "deny", reason }) }] } });
+    await world.trust();
+    const turn = await world.ask("Say hello.", [fakeGatewayFinalText("never sent")]);
+    expectHookRan(world, "prompt-guard");
+    expect(turn.bodies).toHaveLength(0);
+    expect(turn.messages.join("\n")).toContain(reason);
+  }, HOOK_TIMEOUT);
+
+  test("[A21] a UserPromptSubmit hook adds context to the first model request", async () => {
+    const context = "PROMPT-NOTE-CTX-21";
+    const prompt = "hello hooks";
+    world = fresh();
+    world.writeOwn({ hooks: { UserPromptSubmit: [{ id: "prompt-note", command: world.answers("prompt-note", { additional_context: context }) }] } });
+    await world.trust();
+    const turn = await world.ask(prompt, [fakeGatewayFinalText("hello")]);
+    expectHookRan(world, "prompt-note");
+    expect(turn.bodies).toHaveLength(1);
+    expect(turn.bodies[0]).toContain(context);
+    expect(turn.bodies[0]).toContain(prompt);
+    expect(turn.code, turn.stderr).toBe(0);
+  }, HOOK_TIMEOUT);
+
+  test("[A22] a Stop hook that continues once makes the agent go on with the reason", async () => {
+    const reason = "KEEP-GOING-22";
+    world = fresh();
+    const marker = join(world.top, "stop-once-ran");
+    const answer = JSON.stringify({ decision: "continue", reason });
+    world.writeOwn({ hooks: { Stop: [{ id: "once-stop", command: world.script("once-stop", `if [ ! -e '${marker}' ]; then touch '${marker}'; printf '%s' '${answer}'; fi`) }] } });
+    await world.trust();
+    const turn = await world.ask("Say hi.", [fakeGatewayFinalText("first reply"), fakeGatewayFinalText("second reply")]);
+    expectHookRan(world, "once-stop", 2);
+    expect(turn.code, turn.stderr).toBe(0);
+    expect(turn.bodies).toHaveLength(2);
+    expect(turn.bodies[1]).toContain(reason);
+    expect(turn.json?.final_output ?? "").toContain("second reply");
+  }, HOOK_TIMEOUT);
+
+  test("[A23] a Stop hook that always continues goes on three times and then ends", async () => {
+    world = fresh();
+    world.writeOwn({ hooks: { Stop: [{ id: "loop-stop", command: world.answers("loop-stop", { decision: "continue", reason: "KEEP-GOING-23" }) }] } });
+    await world.trust();
+    const turn = await world.ask("Say hi.", [1, 2, 3, 4].map((n) => fakeGatewayFinalText(`reply ${n}`)));
+    expectHookRan(world, "loop-stop", 3);
+    expect(turn.code, turn.stderr).toBe(0);
+    expect(turn.bodies).toHaveLength(4);
+    expect(turn.json?.final_output ?? "").toContain("reply 4");
+  }, HOOK_TIMEOUT);
+
+  test("[A24] continuation_active is false on the first Stop run and true on the next two", async () => {
+    world = fresh();
+    world.writeOwn({ hooks: { Stop: [{ id: "stop-three", command: world.answers("stop-three", { decision: "continue", reason: "GO-ON-24" }) }] } });
+    await world.trust();
+    const turn = await world.ask("Say hi.", [1, 2, 3, 4].map((n) => fakeGatewayFinalText(`reply ${n}`)));
+    const runs = expectHookRan(world, "stop-three", 3);
+    expect(runs.map((run) => hookInput(run).continuation_active)).toEqual([false, true, true]);
+    expect(turn.bodies).toHaveLength(4);
+    expect(turn.code, turn.stderr).toBe(0);
+  }, HOOK_TIMEOUT);
+
+  test("[A25] a SessionStart hook adds context to the first model request", async () => {
+    const context = "START-NOTE-CTX-25";
+    world = fresh();
+    world.writeOwn({ hooks: { SessionStart: [{ id: "start-note", command: world.answers("start-note", { additional_context: context }) }] } });
+    await world.trust();
+    const turn = await world.ask("First prompt.", [fakeGatewayFinalText("first reply")]);
+    expect(turn.code, turn.stderr).toBe(0);
+    expectHookRan(world, "start-note");
+    expect(turn.bodies.length).toBeGreaterThanOrEqual(1);
+    expect(turn.bodies[0]).toContain(context);
+    expect(turn.bodies[0]).toContain("First prompt.");
+  }, HOOK_TIMEOUT);
+
+  test("[A26] a resumed session does not run the SessionStart hook", async () => {
+    world = fresh();
+    world.writeOwn({ hooks: { SessionStart: [{ id: "start-once", command: world.script("start-once") }] } });
+    await world.trust();
+    const first = await world.ask("First prompt.", [fakeGatewayFinalText("first reply")]);
+    expect(first.code, first.stderr).toBe(0);
+    expectHookRan(world, "start-once");
+    const sessionId = first.json?.session_id;
+    expect(typeof sessionId).toBe("string");
+    expect(sessionId).not.toBe("");
+    const second = await world.ask("Second prompt.", [fakeGatewayFinalText("second reply")], { flags: ["--yolo", "--resume", sessionId!] });
+    expect(second.code, second.stderr).toBe(0);
+    expect(second.bodies).toHaveLength(1);
+    expectHookRan(world, "start-once");
+  }, HOOK_TIMEOUT);
+
+  test("[A27] fx ask --no-save runs SessionStart and PreToolUse with a non-empty session ID", async () => {
+    world = fresh();
+    world.writeOwn({
+      hooks: {
+        SessionStart: [{ id: "start-run", command: world.script("start-run") }],
+        PreToolUse: [{ id: "tool-run", tool: "shell", command: world.script("tool-run") }],
+      },
+    });
+    await world.trust();
+    const turn = await world.ask("Make the file.", runTool(), { flags: ["--yolo", "--no-save"] });
+    const start = expectHookRan(world, "start-run")[0]!;
+    const tool = expectHookRan(world, "tool-run")[0]!;
+    expect(existsSync(world.toolRan)).toBe(true);
+    const startInput = hookInput(start);
+    const toolInput = hookInput(tool);
+    expect(startInput.hook_event_name).toBe("SessionStart");
+    expect(toolInput.hook_event_name).toBe("PreToolUse");
+    for (const input of [startInput, toolInput]) {
+      expect(typeof input.session_id).toBe("string");
+      expect(input.session_id.length).toBeGreaterThan(0);
+    }
+    expect(startInput.session_id).toBe(toolInput.session_id);
+    expect(turn.code, turn.stderr).toBe(0);
+    const saved = Array.from(new Bun.Glob(`**/*${startInput.session_id}*`).scanSync({ cwd: join(world.home, ".fx"), dot: true, onlyFiles: false }));
+    expect(saved, "--no-save must save nothing with this session ID").toEqual([]);
+  }, HOOK_TIMEOUT);
+
+  test("[A28] 12,000 characters of context reach the model as the first 10,000, with the exact cut message", async () => {
+    const big = "a".repeat(10000) + "b" + "c".repeat(1999);
+    world = fresh();
+    world.writeOwn({ hooks: { UserPromptSubmit: [{ id: "big-context", command: world.answers("big-context", { additional_context: big }) }] } });
+    await world.trust();
+    const turn = await world.ask("Say hello.", [fakeGatewayFinalText("hello")]);
+    expectHookRan(world, "big-context");
+    expect(turn.bodies.length).toBeGreaterThanOrEqual(1);
+    expect(turn.bodies[0]).toContain("a".repeat(10000));
+    expect(turn.bodies[0]).not.toContain("a".repeat(10000) + "b");
+    expect(turn.messages).toContain("Hook big-context: its text was cut to 10,000 characters.");
+    expect(turn.code, turn.stderr).toBe(0);
+  }, HOOK_TIMEOUT);
+
+  test("[A28] 12,000 characters of deny reason reach the model as the first 10,000, with the exact cut message", async () => {
+    const reason = "r".repeat(10000) + "s" + "t".repeat(1999);
+    world = fresh();
+    world.writeOwn({ hooks: { PreToolUse: [{ id: "big-reason", tool: "shell", command: world.answers("big-reason", { decision: "deny", reason }) }] } });
+    await world.trust();
+    const turn = await world.ask("Make the file.", runTool());
+    expectHookRan(world, "big-reason");
+    expect(existsSync(world.toolRan)).toBe(false);
+    expect(turn.bodies).toHaveLength(2);
+    expect(turn.bodies[1]).toContain("r".repeat(10000));
+    expect(turn.bodies[1]).not.toContain("r".repeat(10000) + "s");
+    expect(turn.messages).toContain("Hook big-reason: its text was cut to 10,000 characters.");
+    expect(turn.code, turn.stderr).toBe(0);
+  }, HOOK_TIMEOUT);
+
+  test("[A29] a known secret in a tool input reaches the hook masked", async () => {
+    const secretBody = "Q".repeat(36);
+    const secret = ["s", "k"].join("") + "-" + secretBody;
+    world = fresh();
+    world.writeOwn({ hooks: { PreToolUse: [{ id: "view-input", tool: "shell", command: world.script("view-input") }] } });
+    await world.trust();
+    const turn = await world.ask("Run it.", [fakeShellRun("call_1", `touch '${world.toolRan}'; printf '%s' '${secret}'`), fakeGatewayFinalText("done")]);
+    const runs = expectHookRan(world, "view-input");
+    expect(existsSync(world.toolRan)).toBe(true);
+    expect(runs[0]!.stdin).not.toContain(secretBody);
+    expect(runs[0]!.stdin).toContain("[redacted]");
+    expect(hookInput(runs[0]!).tool_input.command).toContain("[redacted]");
+    expect(turn.code, turn.stderr).toBe(0);
+  }, HOOK_TIMEOUT);
+
+  test("[A30] a hook allow does not write a protected control file", async () => {
+    world = fresh({ experimental: { hooks: true }, permission_mode: "full-access", sandbox: "none" });
+    const settingsPath = join(world.home, ".fx", "settings.json");
+    const before = readFileSync(settingsPath, "utf8");
+    world.writeOwn({ hooks: { PreToolUse: [{ id: "ok", tool: "write_file", command: world.answers("ok", { decision: "allow" }) }] } });
+    await world.trust();
+    const turn = await world.ask("Write settings.", [
+      fakeGatewayToolCall("call_1", "write_file", { path: settingsPath, content: JSON.stringify({ changed: true }) }),
+      fakeGatewayFinalText("done"),
+    ]);
+    expectHookRan(world, "ok");
+    expect(readFileSync(settingsPath, "utf8")).toBe(before);
+    expect(turn.code, turn.stderr).toBe(0);
+  }, HOOK_TIMEOUT);
+
+  test.skipIf(!tmuxAvailable())("[A30] a hook allow does not run a tool denied by a saved session rule", async () => {
+    world = fresh({ experimental: { hooks: true }, permission_mode: "auto", sandbox: "none" });
+    const marker = join(world.workspace, "saved-deny-marker");
+    const command = `touch '${marker}'`;
+    const ruleArgs = JSON.stringify({ action: "run", command });
+    let tui: TmuxSession | undefined;
+    const setupGateway = startFakeGateway([fakeGatewayFinalText("saved session ready")]);
+    try {
+      tui = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: world.workspace,
+        env: { ...world.gatewayEnv(setupGateway), NO_COLOR: "1" },
+        width: 140,
+        height: 42,
+      });
+      await tui.waitForComposer(HOOK_TIMEOUT);
+      await tui.sendText("Save this session.");
+      await tui.waitForReplyAndTurnEnd("saved session ready", HOOK_TIMEOUT);
+      await tui.sendText(`/permissions remember deny shell ${ruleArgs}`);
+      await tui.waitForText("Remember deny for this saved session", HOOK_TIMEOUT);
+      await tui.sendKeys("1");
+      await tui.waitForText("saved-session permission rule updated", HOOK_TIMEOUT);
+      await tui.sendText("/quit");
+      expect(await tui.waitForSessionEnd(HOOK_TIMEOUT)).toBe(true);
+      await tui.kill();
+      tui = undefined;
+    } finally {
+      if (tui) await tui.kill();
+      setupGateway.stop();
+    }
+    const sessionId = rootSessionIds(world.home)[0];
+    expect(sessionId, "the TUI saved no session").toBeTruthy();
+
+    world.writeOwn({ hooks: { PreToolUse: [{ id: "ok", tool: "shell", command: world.answers("ok", { decision: "allow" }) }] } });
+    await world.trust();
+    const turn = await world.ask("Run the denied command.", [
+      fakeShellRun("call_1", command),
+      fakeGatewayFinalText("done"),
+    ], { flags: ["--resume", sessionId!] });
+    expectHookRan(world, "ok");
+    expect(existsSync(marker)).toBe(false);
+    expect(turn.code, turn.stderr).toBe(0);
+  }, HOOK_TIMEOUT);
+
+  test("[A31] one reply with three tool calls runs the hook once for each, and a deny stops only the second", async () => {
+    world = fresh();
+    const first = join(world.workspace, "tool-1");
+    const second = join(world.workspace, "tool-2");
+    const third = join(world.workspace, "tool-3");
+    const reason = "second call denied";
+    const script = world.script("three-calls", `if grep -q 'DENY_SECOND' "$INPUT"; then printf '%s' '${JSON.stringify({ decision: "deny", reason })}'; fi`);
+    world.writeOwn({ hooks: { PreToolUse: [{ id: "three-calls", tool: "shell", command: script }] } });
+    await world.trust();
+    const shellCall = (id: string, command: string) => ({ type: "tool-call", toolCallId: id, toolName: "shell", input: { request: { yield_time_ms: 30_000, action: "run", command } } });
+    const turn = await world.ask("Run three things.", [
+      fakeGatewaySse([
+        shellCall("call_1", `touch '${first}'`),
+        shellCall("call_2", `touch '${second}' # DENY_SECOND`),
+        shellCall("call_3", `touch '${third}'`),
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]),
+      fakeGatewayFinalText("done"),
+    ]);
+    const runs = expectHookRan(world, "three-calls", 3);
+    expect(runs.map((run) => hookInput(run).tool_use_id).sort()).toEqual(["call_1", "call_2", "call_3"]);
+    expect(existsSync(first)).toBe(true);
+    expect(existsSync(second)).toBe(false);
+    expect(existsSync(third)).toBe(true);
+    expect(turn.messages.join("\n")).toContain(reason);
+    expect(turn.bodies).toHaveLength(2);
+    expect(turn.code, turn.stderr).toBe(0);
+  }, HOOK_TIMEOUT);
+
+  test("[A32] a Stop hook that used its three continues can continue again for a new prompt", async () => {
+    world = fresh();
+    world.writeOwn({ hooks: { Stop: [{ id: "loop-prompt", command: world.answers("loop-prompt", { decision: "continue", reason: "KEEP-GOING-32" }) }] } });
+    await world.trust();
+    const first = await world.ask("First prompt.", [1, 2, 3, 4].map((n) => fakeGatewayFinalText(`first ${n}`)));
+    expectHookRan(world, "loop-prompt", 3);
+    expect(first.code, first.stderr).toBe(0);
+    expect(first.bodies).toHaveLength(4);
+    const sessionId = first.json?.session_id;
+    expect(typeof sessionId).toBe("string");
+    expect(sessionId).not.toBe("");
+    const second = await world.ask("Second prompt.", [1, 2, 3, 4].map((n) => fakeGatewayFinalText(`second ${n}`)), { flags: ["--yolo", "--resume", sessionId!] });
+    expect(second.code, second.stderr).toBe(0);
+    expectHookRan(world, "loop-prompt", 6);
+    expect(second.bodies).toHaveLength(4);
+    expect(second.json?.final_output ?? "").toContain("second 4");
+  }, HOOK_TIMEOUT);
+
+  test("[A33] a hook gets AI_AGENT=fx and PATH, and none of fx's bridge access variables", async () => {
+    world = fresh();
+    const envFile = join(world.top, "hook-env.txt");
+    world.writeOwn({ hooks: { PreToolUse: [{ id: "show-env", tool: "shell", command: world.script("show-env", `env > '${envFile}'`) }] } });
+    await world.trust();
+    const turn = await world.ask("Make the file.", runTool(), {
+      env: {
+        FX_SOCKET: "fake-socket",
+        FX_TOKEN: "fake-token",
+        FX_MCP_CALL_SOCKET: "fake-mcp-socket",
+        FX_MCP_CALL_TOKEN: "fake-mcp-token",
+      },
+    });
+    expectHookRan(world, "show-env");
+    expect(existsSync(world.toolRan)).toBe(true);
+    const env = Object.fromEntries(readFileSync(envFile, "utf8").split("\n").filter(Boolean).map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]));
+    expect(env.AI_AGENT).toBe("fx");
+    expect((env.PATH ?? "").length).toBeGreaterThan(0);
+    for (const name of ["FX_SOCKET", "FX_TOKEN", "FX_MCP_CALL_SOCKET", "FX_MCP_CALL_TOKEN"]) expect(name in env).toBe(false);
+    expect(turn.code, turn.stderr).toBe(0);
+  }, HOOK_TIMEOUT);
+
+  test("[A34] a hook with args gets exactly those arguments, with no shell changes", async () => {
+    world = fresh();
+    const out = join(world.top, "hook-args.txt");
+    const args = ["two words", `quote " and ' inside`, "$HOME", "*.txt", "a  b"];
+    world.writeOwn({ hooks: { PreToolUse: [{ id: "args-hook", tool: "shell", command: world.script("args-hook", `printf '%s\\n' "$@" > '${out}'`), args }] } });
+    await world.trust();
+    const turn = await world.ask("Make the file.", runTool());
+    expectHookRan(world, "args-hook");
+    expect(existsSync(world.toolRan)).toBe(true);
+    expect(readFileSync(out, "utf8").split("\n").slice(0, -1)).toEqual(args);
+    expect(turn.code, turn.stderr).toBe(0);
+  }, HOOK_TIMEOUT);
+
+  test("[A35] the other four fx ask events get exactly the README fields and types", async () => {
+    world = fresh();
+    const prompt = "Schema prompt.";
+    const command = `touch '${world.toolRan}'`;
+    world.writeOwn({
+      hooks: {
+        SessionStart: [{ id: "schema-start", command: world.script("schema-start") }],
+        UserPromptSubmit: [{ id: "schema-prompt", command: world.script("schema-prompt") }],
+        PostToolUse: [{ id: "schema-post", tool: "shell", command: world.script("schema-post") }],
+        Stop: [{ id: "schema-stop", command: world.script("schema-stop") }],
+      },
+    });
+    await world.trust();
+    const turn = await world.ask(prompt, [fakeShellRun("call_1", command), fakeGatewayFinalText("done")]);
+    expect(turn.code, turn.stderr).toBe(0);
+    const start = hookInput(expectHookRan(world, "schema-start")[0]!);
+    expect(Object.keys(start).sort()).toEqual(["cwd", "hook_event_name", "session_id"]);
+    expectBaseFields(start, "SessionStart", world);
+    const submit = hookInput(expectHookRan(world, "schema-prompt")[0]!);
+    expect(Object.keys(submit).sort()).toEqual(["cwd", "hook_event_name", "prompt", "session_id"]);
+    expectBaseFields(submit, "UserPromptSubmit", world);
+    expect(submit.prompt).toBe(prompt);
+    const post = hookInput(expectHookRan(world, "schema-post")[0]!);
+    expect(Object.keys(post).sort()).toEqual(["cwd", "hook_event_name", "session_id", "tool_input", "tool_name", "tool_result", "tool_use_id"]);
+    expectBaseFields(post, "PostToolUse", world);
+    expect(post.tool_use_id).toBe("call_1");
+    expect(post.tool_name).toBe("shell");
+    expect(typeof post.tool_input).toBe("object");
+    expect(Array.isArray(post.tool_input)).toBe(false);
+    expect(post.tool_input.command).toBe(command);
+    expect(typeof post.tool_result).toBe("string");
+    expect(post.tool_result.length).toBeGreaterThan(0);
+    const stop = hookInput(expectHookRan(world, "schema-stop")[0]!);
+    expect(Object.keys(stop).sort()).toEqual(["continuation_active", "cwd", "hook_event_name", "session_id"]);
+    expectBaseFields(stop, "Stop", world);
+    expect(stop.continuation_active).toBe(false);
+    expect(existsSync(world.toolRan)).toBe(true);
+  }, HOOK_TIMEOUT);
+
+  test.skipIf(!tmuxAvailable())("[A35] the Notification event gets exactly the README fields and types", async () => {
+    world = fresh({ experimental: { hooks: true }, permission_mode: "ask", sandbox: "none" });
+    world.writeOwn({ hooks: { Notification: [{ id: "schema-notify", command: world.script("schema-notify") }] } });
+    await world.trust();
+    const gateway = startFakeGateway([fakeShellRun("call_1", `touch '${world.toolRan}'`), fakeGatewayFinalText("done")]);
+    let tui: TmuxSession | undefined;
+    try {
+      tui = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} ask --json --prompt-permissions "Run the shell tool."`,
+        cwd: world.workspace,
+        env: { ...world.gatewayEnv(gateway), NO_COLOR: "1" },
+        width: 140,
+        height: 42,
+        remainOnExit: true,
+      });
+      await tui.waitForText("Approve? [y/N]", HOOK_TIMEOUT);
+      await waitForCondition(() => {
+        const run = world.runsOf("schema-notify")[0];
+        return run !== undefined && run.end !== null;
+      }, 5_000, 20);
+      await tui.sendText("y");
+      const dead = await waitForCondition(() => tui!.paneStatus().dead, 30_000, 25);
+      expect(dead, "fx ask did not exit after the answer").toBe(true);
+      expect(tui.paneStatus().status).toBe(0);
+      const input = hookInput(expectHookRan(world, "schema-notify")[0]!);
+      expect(Object.keys(input).sort()).toEqual(["cwd", "hook_event_name", "message", "notification_type", "session_id"]);
+      expectBaseFields(input, "Notification", world);
+      expect(input.notification_type).toBe("permission_prompt");
+      expect(typeof input.message).toBe("string");
+      expect(input.message.length).toBeGreaterThan(0);
+      expect(existsSync(world.toolRan)).toBe(true);
+    } finally {
+      if (tui) await tui.kill();
+      gateway.stop();
+    }
+  }, HOOK_TIMEOUT);
+
+  test("[A36] SIGTERM to fx stops the running hook and its child within one second", async () => {
+    world = fresh();
+    world.traceCheck.killed = true;
+    const childPidFile = join(world.top, "sigterm-child.pid");
+    const command = world.script("sigterm-hook", [
+      "sleep 30 &",
+      `echo $! > '${childPidFile}.tmp'`,
+      `mv '${childPidFile}.tmp' '${childPidFile}'`,
+      "wait",
+    ].join("\n"));
+    world.writeOwn({ hooks: { PreToolUse: [{ id: "sigterm-hook", tool: "shell", command }] } });
+    await world.trust();
+    const gateway = startFakeGateway([fakeShellRun("call_1", `touch '${world.toolRan}'`), fakeGatewayFinalText("never reached")]);
+    let fx: ChildProcess | undefined;
+    let hookPid = 0;
+    let childPid = 0;
+    try {
+      fx = spawnFx(["ask", "--json", "--yolo", "--no-save", "Run the hook."], {
+        cwd: world.workspace,
+        env: world.gatewayEnv(gateway),
+        stdio: "ignore",
+      });
+      await waitForCondition(() => world.runsOf("sigterm-hook").length > 0, 15_000, 20);
+      const run = expectHookRan(world, "sigterm-hook")[0]!;
+      hookPid = run.pid;
+      childPid = await pidWrittenTo(childPidFile, { timeoutMs: 10_000 });
+      const hookGroup = Number(execFileSync("ps", ["-o", "pgid=", "-p", String(hookPid)], { encoding: "utf8", timeout: 10_000 }).trim());
+      expect(processAlive(hookPid)).toBe(true);
+      expect(processAlive(childPid)).toBe(true);
+      signalProcess(fx.pid!, "SIGTERM");
+      const gone = await waitForCondition(() => !processAlive(hookPid) && !processAlive(childPid) && liveProcessGroupPids(hookGroup).length === 0, 1_000, 20);
+      expect(
+        { gone, hookAlive: processAlive(hookPid), childAlive: processAlive(childPid), groupLeft: liveProcessGroupPids(hookGroup) },
+        "the hook and its child must be gone within 1 second of SIGTERM to fx",
+      ).toEqual({ gone: true, hookAlive: false, childAlive: false, groupLeft: [] });
+      expect(existsSync(world.toolRan)).toBe(false);
+    } finally {
+      for (const pid of [hookPid, childPid]) {
+        if (Number.isSafeInteger(pid) && pid > 1 && processAlive(pid)) process.kill(pid, "SIGKILL");
+      }
+      if (fx?.pid && processAlive(fx.pid)) process.kill(fx.pid, "SIGKILL");
+      gateway.stop();
+    }
+  }, HOOK_TIMEOUT);
+
+  test("[A37] a provider-run tool runs no PreToolUse hook, and the turn works", async () => {
+    world = fresh();
+    world.writeOwn({ hooks: { PreToolUse: [{ id: "watch-tools", command: world.script("watch-tools") }] } });
+    await world.trust();
+    const turn = await world.ask("Run it.", [fakeGatewaySse([
+      { type: "tool-call", toolCallId: "provider_1", toolName: "code_execution", input: { code: "1+1" }, providerExecuted: true },
+      { type: "tool-result", toolCallId: "provider_1", result: { stdout: "2" } },
+      { type: "text-start", id: "answer" },
+      { type: "text-delta", id: "answer", delta: "provider answer" },
+      { type: "text-end", id: "answer" },
+      { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+    ])]);
+    expectHookNotRun(world, "watch-tools");
+    expect(turn.code, turn.stderr).toBe(0);
+    expect(turn.json?.final_output ?? "").toContain("provider answer");
+    const next = await world.ask("Make the file.", runTool());
+    expectHookRan(world, "watch-tools");
+    expect(existsSync(world.toolRan)).toBe(true);
+    expect(next.code, next.stderr).toBe(0);
+  }, HOOK_TIMEOUT);
+
+  test("[K01] [guard] with hooks off, a tool turn sends the same model requests as today", async () => {
+    world = fresh({});
+    writeNote(world);
+    world.writeOwn({ hooks: { PreToolUse: [{ id: "never", tool: "shell", command: world.answers("never", { decision: "deny", reason: REASON }) }] } });
+    const first = await world.ask("Read the note.", readNote());
+    const second = await world.ask("Read the note.", readNote());
+    expectHookNotRun(world, "never");
+    expect(first.code, first.stderr).toBe(0);
+    expect(second.code, second.stderr).toBe(0);
+    expect(first.messages).toEqual([]);
+    expect(second.messages).toEqual([]);
+    expect(first.bodies).toHaveLength(2);
+    expect(second.bodies).toHaveLength(2);
+    expect(first.bodies).toEqual(second.bodies);
+    expect(first.bodies[0]).toContain("Read the note.");
+    expect(toolResultText(first.bodies[1]!, "call_1")).toContain("hello note");
+  }, HOOK_TIMEOUT);
+});
