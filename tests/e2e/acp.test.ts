@@ -27396,7 +27396,7 @@ describe("acp: model-independent", () => {
         const command = `${JSON.stringify(FX_BIN)} mcp call ${MCP_TOOL_NAME} '{"text":"held"}' > out.json 2> err.txt; echo $? > call.code`;
         const gateway = mcpCallGateway(root, command);
         let acp: AcpClient | null = null;
-        let pid = 0;
+        const pids = new Set<number>();
         try {
           acp = await AcpClient.create({
             cwd: root.workspace,
@@ -27423,10 +27423,13 @@ describe("acp: model-independent", () => {
           expect(first.responses.get(7701).result.stopReason).toBe("end_turn");
 
           await waitForPath(hold.started, TIMEOUT, 20);
-          pid = Number(fileValue(join(root.root, "fixture.pid")));
+          const initialPid = Number(fileValue(join(root.root, "fixture.pid")));
+          if (initialPid > 0) pids.add(initialPid);
 
           const reloaded = await acp.request(method, { sessionId, cwd: root.workspace, mcpServers: [server] }, 7702) as any;
           expect(reloaded.error).toBeUndefined();
+          const reloadedPid = Number(fileValue(join(root.root, "fixture.pid")));
+          if (reloadedPid > 0) pids.add(reloadedPid);
 
           writeFileSync(hold.release, "");
           const code = await waitForValue(root.code, TIMEOUT);
@@ -27441,7 +27444,11 @@ describe("acp: model-independent", () => {
           writeFileSync(hold.release, "");
           await acp?.close();
           gateway.stop();
-          if (pid && processAlive(pid)) process.kill(pid, "SIGKILL");
+          const lastPid = Number(fileValue(join(root.root, "fixture.pid")));
+          if (lastPid > 0) pids.add(lastPid);
+          for (const pid of pids) {
+            if (processAlive(pid)) process.kill(pid, "SIGKILL");
+          }
           rmSync(root.root, { recursive: true, force: true });
         }
       },

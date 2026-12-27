@@ -11403,11 +11403,13 @@ test "libfx/new cancels and reaps an active prompt before replacing the active s
     };
     defer worker.wakeAndAbort();
     const thread = try std.Thread.spawn(.{}, LibfxPromptWorker.run, .{&worker});
-    errdefer if (state.active_prompt == null) {
+    var attached = false;
+    errdefer if (!attached) {
         worker.wakeAndAbort();
         thread.join();
     };
     try attachWaitingPrompt(&state, alloc, &worker, 10, thread);
+    attached = true;
 
     var second_msg = jsonrpc.Message{
         .id = .{ .integer = 2 },
@@ -11505,8 +11507,9 @@ test "libfx/new randomized prompt and session sequence always reaps active promp
                     worker_live = false;
                 }
                 try std.testing.expectEqualStrings(next_sid, state.active_session.?.session_id);
+                const duped_sid = try alloc.dupe(u8, next_sid);
                 alloc.free(current_sid);
-                current_sid = try alloc.dupe(u8, next_sid);
+                current_sid = duped_sid;
             },
             else => {
                 // Cancel and reap the running prompt before any session change.

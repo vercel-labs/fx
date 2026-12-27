@@ -262,10 +262,13 @@ function openCore(home, workspace, origin, chatUrl) {
     } catch {
       // Ignore if already closed.
     }
-    addon.closeCore(core);
-    addon.destroyCore(core);
-    readySocket.destroy();
-    await readyClosed;
+    try {
+      addon.closeCore(core);
+      addon.destroyCore(core);
+    } finally {
+      readySocket.destroy();
+      await readyClosed;
+    }
   };
 
   return { core, send, request, answers, responseOrder, updates, waitFor, close };
