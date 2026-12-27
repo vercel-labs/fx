@@ -3663,7 +3663,7 @@ fn runGithubWorkflow(
     };
     defer opts.deinit(alloc);
 
-    const prompt = switch (workflow) {
+    const built = switch (workflow) {
         .pull_request => github_workflows.buildPrompt(alloc, workflow, workflowLanguagePlaceholder(), opts.context) catch |err| switch (err) {
             error.NotGitRepository => {
                 try writeStderr(deps, "fx pr: requires running inside a git repository\n");
@@ -3673,15 +3673,15 @@ fn runGithubWorkflow(
         },
         .issue => try github_workflows.buildPrompt(alloc, workflow, workflowLanguagePlaceholder(), opts.context),
     };
-    defer alloc.free(prompt);
+    defer built.deinit(alloc);
 
     const workflow_cfg = workflowConfigWithLaunchModifiers(cfg, launch_modifiers);
     if (!opts.create) {
-        const exit_code = try cli_ask.runPrompt(alloc, prompt, opts.agent, workflow_cfg, cfg.context_registry, cfg.tool_set);
+        const exit_code = try cli_ask.runPrompt(alloc, built.prompt, built.untrusted_context, opts.agent, workflow_cfg, cfg.context_registry, cfg.tool_set);
         return if (exit_code == 0) .handled_success else .handled_failure;
     }
 
-    const run_result = try cli_ask.runPromptCapture(alloc, prompt, opts.agent, workflow_cfg, cfg.context_registry, cfg.tool_set);
+    const run_result = try cli_ask.runPromptCapture(alloc, built.prompt, built.untrusted_context, opts.agent, workflow_cfg, cfg.context_registry, cfg.tool_set);
     defer run_result.deinit(alloc);
     if (run_result.exit_code != 0) return .handled_failure;
 

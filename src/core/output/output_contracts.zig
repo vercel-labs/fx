@@ -4960,7 +4960,7 @@ fn writeSessionHistoryTurnText(writer: *std.Io.Writer, alloc: Allocator, turn: t
 }
 
 fn writeSessionExecutionText(writer: *std.Io.Writer, alloc: Allocator, execution: types.ExecutionMemory) !void {
-    if (execution.isEmpty()) return;
+    if (execution.tool_steps.len == 0 and execution.files.len == 0) return;
 
     try writer.writeAll("[execution]\n");
     for (execution.tool_steps) |step| {
@@ -6517,6 +6517,19 @@ test "core session detail JSON includes assistant execution memory" {
         \\artifact saved
         \\
     , text);
+}
+
+test "writeSessionExecutionText omits header when only context notes are present" {
+    const alloc = std.testing.allocator;
+    var notes = [_]types.PersistedContextNote{.{
+        .text = @constCast("<untrusted-git-snapshot>\nBranch: main\n</untrusted-git-snapshot>"),
+        .after_tool_step_count = 0,
+    }};
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+
+    try writeSessionExecutionText(&out.writer, alloc, .{ .context_notes = &notes });
+    try std.testing.expectEqualStrings("", out.written());
 }
 
 test "core session recovery snapshot text and json stay stable" {
