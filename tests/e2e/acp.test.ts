@@ -31,6 +31,7 @@ import { pathToFileURL } from "node:url";
 import { FX_BIN, fxChildEnv, HAS_API_KEY, makeSkillFixtureRoot, pinnedClientVersions, REPO_ROOT, runFx, runTeardownSync } from "../evals/eval-helpers";
 import { waitForPath } from "./fixtures/shared-helpers";
 import {
+  AUTO_EXA_ACP_WITHOUT_QUESTIONS_SERIALIZED_TOOL_NAMES,
   AUTO_EXA_WITHOUT_QUESTIONS_SERIALIZED_TOOL_NAMES,
   customProviderGuidanceState,
   findUnavailableCapabilityReferences,
@@ -2908,6 +2909,427 @@ test("ACP session/load sends the toolbox menu the session sent first and notes a
     rmSync(root.root, { recursive: true, force: true });
   }
 }, 90000);
+
+test("ACP empty catalog promotes install_skill, hides it when skill is denied, and still gates direct install_skill approval", async () => {
+  const readTrace = (path: string) => (existsSync(path) ? readFileSync(path, "utf8") : "");
+  const modelBody = (requests: Array<{ body: string }>, marker: string) => {
+    const found = [...requests].reverse().find((req) => {
+      if (!req.body.includes(marker)) return false;
+      const parsed = JSON.parse(req.body);
+      return (parsed.tools ?? []).length > 0;
+    });
+    if (!found) throw new Error(`Missing model request for ${marker}`);
+    return found.body;
+  };
+  let activeTrace = "";
+  const withTraceContext = async (fn: () => Promise<void>) => {
+    try {
+      await fn();
+    } catch (err) {
+      const excerpt = activeTrace ? readTrace(activeTrace) : "";
+      throw new Error(`${err instanceof Error ? err.message : String(err)} [trace=${activeTrace}]\n${excerpt}`);
+    }
+  };
+
+  await withTraceContext(async () => {
+    // Default empty workspace in auto mode promotes install_skill directly.
+    {
+      const root = createIsolatedRoot("fx-acp-empty-promote-");
+      const tracePath = join(root.root, "empty.log");
+      activeTrace = tracePath;
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ session_titles: false }));
+      const gateway = startFakeGateway([finalText("ACP_EMPTY_OK")]);
+      let client: AcpClient | undefined;
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0", FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "toolbox" },
+        });
+        await startAutoSession(client);
+        const result = await runPrompt(client, "Hello EMPTY_DEFAULT.", TIMEOUT);
+        expect(result.promptResult.result.stopReason).toBe("end_turn");
+        expect(client.stderr).toBe("");
+        client.endStdin();
+        expect(await client.waitForExit()).toBe(0);
+        await client.close();
+        client = undefined;
+
+        const body = modelBody(gateway.requests, "EMPTY_DEFAULT");
+        const oracleRequest = parseGatewayRequest(body);
+        expect(serializedToolNames(oracleRequest)).toEqual(AUTO_EXA_ACP_WITHOUT_QUESTIONS_SERIALIZED_TOOL_NAMES);
+        expect(body).not.toContain("<toolbox>");
+        expect(body).not.toContain("through the toolbox tool");
+        expect(findUnavailableCapabilityReferences(oracleRequest)).toEqual([]);
+        const trace = readTrace(tracePath);
+        expect(trace).toContain("[toolbox] omitted empty catalog promote_install=true");
+        expect(trace).not.toContain("menu kept");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+
+    // Denying skill suppresses install_skill promotion in auto mode.
+    {
+      const root = createIsolatedRoot("fx-acp-empty-deny-skill-");
+      const tracePath = join(root.root, "deny-skill.log");
+      activeTrace = tracePath;
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ session_titles: false, permission: { skill: "deny" } }));
+      const gateway = startFakeGateway([finalText("ACP_DENY_OK")]);
+      let client: AcpClient | undefined;
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0", FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "toolbox" },
+        });
+        await startAutoSession(client);
+        const result = await runPrompt(client, "Hello EMPTY_DENY.", TIMEOUT);
+        expect(result.promptResult.result.stopReason).toBe("end_turn");
+        expect(client.stderr).toBe("");
+        client.endStdin();
+        expect(await client.waitForExit()).toBe(0);
+        await client.close();
+        client = undefined;
+
+        const body = modelBody(gateway.requests, "EMPTY_DENY");
+        const oracleRequest = parseGatewayRequest(body);
+        expect(serializedToolNames(oracleRequest)).toEqual(AUTO_EXA_WITHOUT_QUESTIONS_SERIALIZED_TOOL_NAMES);
+        expect(body).not.toContain("<toolbox>");
+        expect(findUnavailableCapabilityReferences(oracleRequest)).toEqual([]);
+        expect(readTrace(tracePath)).toContain("[toolbox] omitted empty catalog promote_install=false");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+
+    // A direct install_skill call in ask mode still requests approval.
+    {
+      const root = createIsolatedRoot("fx-acp-empty-install-ask-");
+      const tracePath = join(root.root, "install-ask.log");
+      activeTrace = tracePath;
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ session_titles: false }));
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("install_1", "install_skill", { source: "/Users/example/no-such-skill", skill: "demo" }),
+        finalText("ACP_INSTALL_REJECTED"),
+      ]);
+      let client: AcpClient | undefined;
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0", FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "toolbox" },
+        });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        const created = await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2) as any;
+        expect(created.error).toBeUndefined();
+        await client.request("session/set_mode", { modeId: "ask" }, 3);
+        client.setPermissionOption("reject_once");
+        const result = await runPrompt(client, "Install the demo skill.", TIMEOUT);
+        expect(result.promptResult.result.stopReason).toBe("end_turn");
+        const permissions = result.messages.filter((message: any) => message.method === "session/request_permission");
+        expect(permissions).toHaveLength(1);
+        expect(permissions[0]!.params.toolCall.toolCallId).toBe("install_1");
+        expect(existsSync(join(root.home, ".fx", "skills"))).toBe(false);
+        expect(client.stderr).toBe("");
+        client.endStdin();
+        expect(await client.waitForExit()).toBe(0);
+        await client.close();
+        client = undefined;
+
+        expect(readTrace(tracePath)).toContain("[toolbox] omitted empty catalog promote_install=true");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+  });
+}, 90_000);
+
+for (const trigger of ["skill", "mcp"] as const) {
+  test(`ACP empty session restores toolbox once a ${trigger} appears and keeps it pinned across session/load after removal`, async () => {
+    const root = createIsolatedRoot(`fx-acp-empty-lifecycle-${trigger}-`);
+    const changeNote = "The toolbox now holds something other than the toolbox menu above lists.";
+    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ session_titles: false }));
+    const httpFixture = trigger === "mcp" ? startModernMcpHttpFixture("json") : undefined;
+    const mcpServer = httpFixture ? { type: "http", name: "fixture", url: httpFixture.url, headers: [] } : undefined;
+    const gateway = startDynamicFakeGateway(() => finalText("ACP_LIFECYCLE_OK"));
+    const toolboxMenuItems = (id: string) =>
+      logLines(root.home, id).filter((line: any) => line.kind === "item" && line.type === "toolbox_menu").length;
+    const readTrace = (path: string) => (existsSync(path) ? readFileSync(path, "utf8") : "");
+    let client: AcpClient | undefined;
+    let activeTrace = "";
+    try {
+      let sessionId = "";
+      let pinnedMenu = "";
+      for (let turn = 0; turn < 4; turn++) {
+        if (trigger === "skill" && turn === 2) {
+          const dir = join(root.home, ".fx", "skills", "menu-added");
+          mkdirSync(dir, { recursive: true });
+          writeFileSync(join(dir, "SKILL.md"), "---\nname: menu-added\ndescription: The menu-added steps.\n---\n\n# menu-added\n");
+        }
+        if (trigger === "skill" && turn === 3) {
+          rmSync(join(root.home, ".fx", "skills", "menu-added"), { recursive: true, force: true });
+        }
+        const mcpServers = trigger === "mcp" && turn === 2 ? [mcpServer!] : [];
+        const tracePath = join(root.root, `turn-${turn}.log`);
+        activeTrace = tracePath;
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0", FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "toolbox" },
+        });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        if (turn === 0) {
+          const created = await client.request("session/new", { cwd: root.workspace, mcpServers }, 2) as any;
+          if (created.error) throw new Error(JSON.stringify(created));
+          sessionId = created.result.sessionId;
+        } else {
+          const loaded = await client.request("session/load", { sessionId, cwd: root.workspace, mcpServers }, 2) as any;
+          if (loaded.error) throw new Error(JSON.stringify(loaded));
+        }
+        await client.request("session/set_mode", { modeId: "auto" }, 3);
+        const marker = `LIFECYCLE_${trigger}_T${turn}`;
+        const answered = await runPrompt(client, `Prompt ${marker}.`, TIMEOUT);
+        expect(answered.promptResult.result.stopReason).toBe("end_turn");
+        expect(client.stderr).toBe("");
+        client.endStdin();
+        expect(await client.waitForExit()).toBe(0);
+        await client.close();
+        client = undefined;
+
+        const body = [...gateway.requests].reverse().find((req) =>
+          req.body.includes(marker) && (JSON.parse(req.body).tools ?? []).length > 0
+        )?.body;
+        if (!body) throw new Error(`Missing request body for ${marker}`);
+        const names = serializedToolNames(parseGatewayRequest(body));
+        const trace = readTrace(tracePath);
+        if (turn <= 1) {
+          expect(names.filter((name) => name === "toolbox")).toHaveLength(0);
+          expect(names.filter((name) => name === "install_skill")).toHaveLength(1);
+          expect(names.indexOf("install_skill")).toBe(7);
+          expect(body).not.toContain("<toolbox>");
+          expect(toolboxMenuItems(sessionId)).toBe(0);
+          expect(trace).toContain("[toolbox] omitted empty catalog promote_install=true");
+          expect(trace).not.toContain("menu kept");
+          expect(trace).not.toContain("menu restored");
+        } else if (turn === 2) {
+          expect(names.filter((name) => name === "toolbox")).toHaveLength(1);
+          expect(names.indexOf("toolbox")).toBe(7);
+          expect(names.filter((name) => name === "install_skill")).toHaveLength(0);
+          const menu = acpTaggedBlock(body, "toolbox");
+          expect(menu).toContain(trigger === "skill" ? "- menu-added" : "- fixture");
+          expect(menu).toContain("- install_skill");
+          expect(toolboxMenuItems(sessionId)).toBe(1);
+          expect(trace).toContain("[toolbox] menu kept bytes=");
+          expect(trace).not.toContain("omitted empty catalog");
+          expect(trace).not.toContain("menu restored");
+          pinnedMenu = menu;
+        } else {
+          expect(names.filter((name) => name === "toolbox")).toHaveLength(1);
+          expect(names.filter((name) => name === "install_skill")).toHaveLength(0);
+          expect(acpTaggedBlock(body, "toolbox")).toBe(pinnedMenu);
+          expect(body).toContain(changeNote);
+          expect(toolboxMenuItems(sessionId)).toBe(1);
+          expect(trace).toContain("[toolbox] menu restored bytes=");
+          expect(trace).toContain("[toolbox] change noted entries=");
+          expect(trace).not.toContain("omitted empty catalog");
+          expect(trace).not.toContain("menu kept");
+        }
+      }
+    } catch (err) {
+      const excerpt = activeTrace ? readTrace(activeTrace) : "";
+      throw new Error(`${err instanceof Error ? err.message : String(err)} [trace=${activeTrace}]\n${excerpt}`);
+    } finally {
+      await client?.close();
+      gateway.stop();
+      httpFixture?.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 90_000);
+}
+
+test("toolbox empty-catalog omission preserves tool and trace invariants across seeded random ACP and ask catalogs", async () => {
+  const SEED = 0x5a3c_19e7;
+  const TRIALS = 12;
+  const BATCH_SIZE = 4;
+  function mulberry32(seed: number): () => number {
+    let state = seed >>> 0;
+    return () => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  const rng = mulberry32(SEED);
+  const modes = ["auto", "ask", "full-access"] as const;
+  const actions = ["none", "same", "add_skill", "remove_all_skills"] as const;
+  const trials = Array.from({ length: TRIALS }, (_, index) => {
+    const surface = rng() < 0.7 ? "acp" as const : "ask" as const;
+    return {
+      index,
+      surface,
+      mode: modes[Math.floor(rng() * modes.length)]!,
+      denySkill: rng() < 0.5,
+      denyToolbox: rng() < 0.35,
+      installAlways: rng() < 0.35,
+      initialSkills: Math.floor(rng() * 3),
+      hasMcp: surface === "acp" && rng() < 0.4,
+      turn2Action: surface === "acp" ? actions[Math.floor(rng() * actions.length)]! : "none" as const,
+    };
+  });
+
+  const gateway = startDynamicFakeGateway(() => finalText("FUZZ_OK"));
+  const httpFixture = startModernMcpHttpFixture("json");
+  const mcpServer = { type: "http", name: "fixture", url: httpFixture.url, headers: [] };
+  const writeSkill = (home: string, name: string) => {
+    const dir = join(home, ".fx", "skills", name);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: Skill ${name}.\n---\n\n# ${name}\n`);
+  };
+  const findBody = (marker: string) => {
+    const hit = [...gateway.requests].reverse().find((req) =>
+      req.body.includes(marker) && (JSON.parse(req.body).tools ?? []).length > 0
+    );
+    if (!hit) throw new Error(`Missing request body for ${marker}`);
+    return hit.body;
+  };
+  const runTrial = async (trial: (typeof trials)[number]) => {
+    const root = createIsolatedRoot(`fx-toolbox-fuzz-${trial.index}-`);
+    let client: AcpClient | undefined;
+    let activeTrace = "";
+    try {
+      const settings: Record<string, unknown> = { session_titles: false };
+      const permission: Record<string, string> = {};
+      if (trial.denySkill) permission.skill = "deny";
+      if (trial.denyToolbox) permission.toolbox = "deny";
+      if (Object.keys(permission).length > 0) settings.permission = permission;
+      if (trial.installAlways) settings.tool_placement = { install_skill: "always" };
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify(settings));
+      for (let i = 0; i < trial.initialSkills; i++) writeSkill(root.home, `sk-${trial.index}-${i}`);
+
+      const rulesApply = trial.mode !== "full-access";
+      const toolboxAdvertised = !(rulesApply && trial.denyToolbox);
+      const skillAllowed = !(rulesApply && trial.denySkill);
+      const directInstall = skillAllowed && trial.installAlways;
+      const behindHasInstall = skillAllowed && !trial.installAlways;
+      const expose = trial.surface === "acp";
+      let skillCount = trial.initialSkills;
+      let wasPinned = false;
+      let pinnedMenu = "";
+      let sessionId = "";
+      const turns = trial.surface === "acp" && trial.turn2Action !== "none" ? 2 : 1;
+
+      for (let turn = 0; turn < turns; turn++) {
+        if (turn === 1 && trial.turn2Action === "add_skill") {
+          writeSkill(root.home, `sk-${trial.index}-added`);
+          skillCount += 1;
+        }
+        if (turn === 1 && trial.turn2Action === "remove_all_skills") {
+          rmSync(join(root.home, ".fx", "skills"), { recursive: true, force: true });
+          skillCount = 0;
+        }
+        const tracePath = join(root.root, `t${turn}.log`);
+        activeTrace = tracePath;
+        const marker = `TBX_FUZZ_${trial.index}_T${turn}`;
+        if (trial.surface === "acp") {
+          client = await AcpClient.create({
+            cwd: root.workspace,
+            env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0", FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "toolbox" },
+          });
+          await client.request("initialize", { protocolVersion: 1 }, 1);
+          const mcpServers = trial.hasMcp ? [mcpServer] : [];
+          if (turn === 0) {
+            const created = await client.request("session/new", { cwd: root.workspace, mcpServers }, 2) as any;
+            if (created.error) throw new Error(JSON.stringify(created));
+            sessionId = created.result.sessionId;
+          } else {
+            const loaded = await client.request("session/load", { sessionId, cwd: root.workspace, mcpServers }, 2) as any;
+            if (loaded.error) throw new Error(JSON.stringify(loaded));
+          }
+          await client.request("session/set_mode", { modeId: trial.mode }, 3);
+          const answered = await runPrompt(client, `Reply for ${marker}.`, TIMEOUT);
+          expect(answered.promptResult.result.stopReason).toBe("end_turn");
+          expect(client.stderr).toBe("");
+          client.endStdin();
+          expect(await client.waitForExit()).toBe(0);
+          await client.close();
+          client = undefined;
+        } else {
+          const result = await runFx(["ask", "--json", "--no-save", `Reply for ${marker}.`], {
+            cwd: root.workspace,
+            env: {
+              ...fakeGatewayEnv(root, gateway),
+              FX_SOUND: "0",
+              FX_DISABLE_KEYCHAIN: "1",
+              FX_PERMISSION_MODE: trial.mode,
+              FX_TRACE_LOG: tracePath,
+              FX_TRACE_SCOPES: "toolbox",
+            },
+            timeoutMs: TIMEOUT,
+          });
+          expect(result.code).toBe(0);
+        }
+
+        const body = findBody(marker);
+        const oracleRequest = parseGatewayRequest(body);
+        const names = serializedToolNames(oracleRequest);
+        const toolboxCount = names.filter((name) => name === "toolbox").length;
+        const installCount = names.filter((name) => name === "install_skill").length;
+        const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+        const needsMenu = skillCount > 0 || (trial.surface === "acp" && trial.hasMcp);
+
+        if (!toolboxAdvertised) {
+          expect(toolboxCount).toBe(0);
+          expect(installCount).toBe(Number(directInstall));
+          expect(body).not.toContain("<toolbox>");
+          expect(trace).not.toContain("omitted empty catalog");
+          expect(trace).not.toContain("menu kept");
+          expect(trace).not.toContain("menu restored");
+        } else if (!wasPinned && !needsMenu) {
+          const promoted = !directInstall && expose && behindHasInstall;
+          expect(toolboxCount).toBe(0);
+          expect(installCount).toBe(Number(directInstall || promoted));
+          expect(body).not.toContain("<toolbox>");
+          expect(trace).toContain(`[toolbox] omitted empty catalog promote_install=${promoted}`);
+          expect(trace).not.toContain("menu kept");
+          expect(trace).not.toContain("menu restored");
+        } else {
+          expect(toolboxCount).toBe(1);
+          expect(installCount).toBe(Number(directInstall));
+          const menu = acpTaggedBlock(body, "toolbox");
+          if (wasPinned) {
+            expect(menu).toBe(pinnedMenu);
+            expect(trace).toContain("[toolbox] menu restored bytes=");
+          } else {
+            expect(trace).toContain("[toolbox] menu kept bytes=");
+            pinnedMenu = menu;
+            wasPinned = true;
+          }
+          expect(trace).not.toContain("omitted empty catalog");
+        }
+        expect(findUnavailableCapabilityReferences(oracleRequest)).toEqual([]);
+      }
+    } catch (err) {
+      const excerpt = activeTrace && existsSync(activeTrace) ? readFileSync(activeTrace, "utf8") : "";
+      throw new Error(`seed=0x${SEED.toString(16)} trial=${JSON.stringify(trial)} trace=${activeTrace}: ${err instanceof Error ? err.message : String(err)}\n${excerpt}`);
+    } finally {
+      await client?.close();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  };
+
+  try {
+    for (let start = 0; start < trials.length; start += BATCH_SIZE) {
+      await Promise.all(trials.slice(start, start + BATCH_SIZE).map(runTrial));
+    }
+  } finally {
+    gateway.stop();
+    httpFixture.stop();
+  }
+}, 60_000);
 
 test("ACP rebound folder: the first prompt sees its skills, and the launch folder's finished scan is never adopted", async () => {
   const root = createIsolatedRoot("fx-acp-skill-rebind-");
@@ -6962,17 +7384,17 @@ describe("acp: model-independent", () => {
           .map((message) => acpContentText(message.content))
           .join("\n");
         expect(prompt).toContain(submitted);
-        expect(request.tools).toHaveLength(11);
+        expect(request.tools).toHaveLength(12);
         const toolNames = serializedToolNames(oracleRequest);
         expect(toolNames).toEqual(
-          AUTO_EXA_WITHOUT_QUESTIONS_SERIALIZED_TOOL_NAMES,
+          AUTO_EXA_ACP_WITHOUT_QUESTIONS_SERIALIZED_TOOL_NAMES,
         );
         expect(toolNames.filter((name) => name === "shell")).toHaveLength(1);
         expect(toolNames.filter((name) => name === "exa_search"))
           .toHaveLength(1);
         expect(findUnavailableCapabilityReferences(oracleRequest)).toEqual([]);
         expect(customProviderGuidanceState(oracleRequest)).toEqual({
-          providerToolIndices: [8],
+          providerToolIndices: [9],
           guidanceMessageIndices: [1],
         });
         expect(gateway.requests[0]!.body).not.toContain(
@@ -28665,7 +29087,7 @@ describe("acp: model-independent", () => {
         await waitForCondition("the code-mode Gateway request", () => gateway.requests.length === 1);
         const codeRequest = parseGatewayRequest(gateway.requests[0]!.body);
         expect(serializedToolNames(codeRequest)).toEqual(
-          AUTO_EXA_WITHOUT_QUESTIONS_SERIALIZED_TOOL_NAMES,
+          AUTO_EXA_ACP_WITHOUT_QUESTIONS_SERIALIZED_TOOL_NAMES,
         );
         expect(findUnavailableCapabilityReferences(codeRequest)).toEqual([]);
         expect(customProviderGuidanceState(codeRequest).guidanceMessageIndices).toEqual([1]);

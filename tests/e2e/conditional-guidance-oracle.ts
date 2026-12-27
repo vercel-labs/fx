@@ -18,12 +18,12 @@ export const CANONICAL_BUILTIN_NAMES = [
   "toolbox",
 ] as const;
 
-// The built-in tools fx sends by default on an empty catalog in `fx ask` and
-// ACP, in order. When a fresh catalog has nothing beyond `install_skill`, fx
-// omits `toolbox` (interactive TUI promotes `install_skill` directly; `fx ask`,
-// ACP, and subagents omit both). The names `capability_search`,
-// `mcp_select_tool`, and `skill` stay in the canonical list above so fx text
-// naming those removed tools is still caught.
+// The built-in tools fx sends by default on an empty catalog in `fx ask`, in
+// order. When a fresh catalog has nothing beyond `install_skill`, fx omits
+// `toolbox` (interactive TUI and ACP promote `install_skill` directly; `fx ask`
+// and subagents omit both). The names `capability_search`, `mcp_select_tool`,
+// and `skill` stay in the canonical list above so fx text naming those removed
+// tools is still caught.
 export const DEFAULT_SERIALIZED_BUILTIN_NAMES = [
   "read_file",
   "glob_files",
@@ -69,6 +69,13 @@ export const AUTO_EXA_SERIALIZED_TOOL_NAMES = DEFAULT_SERIALIZED_BUILTIN_NAMES.m
 export const AUTO_EXA_WITHOUT_QUESTIONS_SERIALIZED_TOOL_NAMES =
   AUTO_EXA_SERIALIZED_TOOL_NAMES.filter((name) =>
     name !== "ask_user_question"
+  );
+
+// On an empty catalog, ACP omits `toolbox` and promotes `install_skill`
+// directly into `toolbox`'s slot right after `subagent` (index 7).
+export const AUTO_EXA_ACP_WITHOUT_QUESTIONS_SERIALIZED_TOOL_NAMES =
+  AUTO_EXA_WITHOUT_QUESTIONS_SERIALIZED_TOOL_NAMES.flatMap((name) =>
+    name === "subagent" ? [name, "install_skill"] : [name]
   );
 
 // Durable-only tools are capability-gated on a writable session. Process-local
