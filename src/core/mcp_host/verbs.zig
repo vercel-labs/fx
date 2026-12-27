@@ -341,18 +341,18 @@ const JsonOut = struct {
 };
 
 const overview = [_][2][]const u8{
-    .{ "list", "configured servers; starts none" },
-    .{ "show NAME", "connect to NAME: status, version, tools" },
-    .{ "add NAME URL", "add an HTTP server" },
-    .{ "add NAME -- CMD [ARGS...]", "add a stdio server" },
-    .{ "add slack", "add Slack's server" },
-    .{ "remove NAME", "remove a server and its login" },
-    .{ "login NAME", "sign in to an HTTP server" },
-    .{ "logout NAME", "sign out and delete the login" },
-    .{ "approve NAME | --all", "approve project servers from .mcp.json" },
-    .{ "reject NAME", "reject a project server" },
-    .{ "call TOOL [JSON | -]", "run an MCP tool from a command fx runs" },
-    .{ "call list | search | help", "find MCP tools and their arguments" },
+    .{ "list", "Configured servers; starts none" },
+    .{ "show NAME", "Connect to NAME: status, version, tools" },
+    .{ "add NAME URL", "Add an HTTP server" },
+    .{ "add NAME -- CMD [ARGS...]", "Add a stdio server" },
+    .{ "add slack", "Add Slack's server" },
+    .{ "remove NAME", "Remove a server and its login" },
+    .{ "login NAME", "Sign in to an HTTP server" },
+    .{ "logout NAME", "Sign out and delete the login" },
+    .{ "approve NAME | --all", "Approve project servers from .mcp.json" },
+    .{ "reject NAME", "Reject a project server" },
+    .{ "call TOOL [JSON | -]", "Run an MCP tool from a command fx runs" },
+    .{ "call list | search | help", "Find MCP tools and their arguments" },
 };
 
 /// The usage of one verb, or of every verb.
@@ -375,13 +375,13 @@ pub fn writeUsage(w: *Writer, surface: Surface, verb: ?Verb) Writer.Error!void {
             \\usage: {s} add [--global | --project] [--no-login] [--header K=V]... NAME URL
             \\       {s} add [--global | --project] [--env K=V]... NAME -- COMMAND [ARGS...]
             \\       {s} add [--global | --project] [--no-login] slack
-            \\  --global    write mcp.json in the fx profile (~/.fx, or $FX_HOME), the default
-            \\  --project   write ./.mcp.json
-            \\  --no-login  don't sign in to an HTTP server that needs a login
+            \\  --global    Write mcp.json in the fx profile (~/.fx, or $FX_HOME), the default
+            \\  --project   Write ./.mcp.json
+            \\  --no-login  Don't sign in to an HTTP server that needs a login
             \\
         , .{ p, p, p }),
         .remove => try fmt_rt.print(w, "usage: {s} remove [--global | --project] NAME\n", .{p}),
-        .login => try fmt_rt.print(w, "usage: {s} login [--no-browser] NAME\n  --no-browser  print the address instead of opening it\n", .{p}),
+        .login => try fmt_rt.print(w, "usage: {s} login [--no-browser] NAME\n  --no-browser  Print the address instead of opening it\n", .{p}),
         .logout => try fmt_rt.print(w, "usage: {s} logout NAME\n", .{p}),
         .approve => try fmt_rt.print(w, "usage: {s} approve NAME | --all\n", .{p}),
         .reject => try fmt_rt.print(w, "usage: {s} reject NAME\n", .{p}),
@@ -2093,7 +2093,7 @@ test "fx mcp add help names the profile folder that FX_HOME can move" {
     var out: Writer.Allocating = .init(alloc);
     defer out.deinit();
     try writeUsage(&out.writer, .cli, .add);
-    try std.testing.expect(std.mem.find(u8, out.written(), "  --global    write mcp.json in the fx profile (~/.fx, or $FX_HOME), the default\n") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "  --global    Write mcp.json in the fx profile (~/.fx, or $FX_HOME), the default\n") != null);
 }
 
 test "every verb that uses ~/.fx needs an absolute home" {
@@ -2417,7 +2417,7 @@ test "golden byte-exact mcp_host verbs usage, JSON, and status formatting" {
     }
     var h: u64 = 0xcbf29ce484222325;
     for (u_out.written()) |b| h = (h ^ b) *% 0x100000001b3;
-    try testing.expectEqual(@as(u64, 15268701721315517181), h);
+    try testing.expectEqual(@as(u64, 11108683426486067517), h);
 
     var bad_utf8: Writer.Allocating = .init(a);
     try writeJsonUsage(&bad_utf8.writer, "usage", "fx mcp", "bad\xff");

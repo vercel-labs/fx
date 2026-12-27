@@ -206,9 +206,8 @@ const DefaultApproval = union(enum) {
     approval_required: command_effect.ApprovalReason,
 };
 
-/// Out of memory is returned: a plan read as a planning failure loses the
-/// plan's reason, such as `unsafe_git`, and an automatic routine command could
-/// then be approved without it.
+/// Out of memory is returned: treating it as a planning failure drops the
+/// plan's refusal reason, such as `unsafe_git`.
 fn defaultForRunCommand(
     alloc: std.mem.Allocator,
     command_ctx: CommandContext,

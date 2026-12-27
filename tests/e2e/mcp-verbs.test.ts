@@ -718,8 +718,8 @@ describe("fx mcp", () => {
         await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 10_000);
         await tui.sendKeys("Enter");
         // Opening /mcp starts the server; its row reads ready once the status after the refusal is in.
-        const pane = await tui.waitForPane((text) => text.includes(`its tools couldn't load: ${one.words}`) && text.includes(`ready · ${one.state}`), 20_000);
-        expect(pane).not.toContain("its tools couldn't load: the server is unavailable");
+        const pane = await tui.waitForPane((text) => text.includes(`Its tools couldn't load: ${one.words}`) && text.includes(`ready · ${one.state}`), 20_000);
+        expect(pane).not.toContain("Its tools couldn't load: the server is unavailable");
       } finally {
         upstream.stop();
       }
@@ -979,7 +979,7 @@ describe("fx mcp", () => {
     const root = createRoot();
     const overview = await mcp(root);
     expect(overview.code).toBe(0);
-    expect(overview.stdout).toStartWith("usage: fx mcp COMMAND\n\n  list [--json]               configured servers; starts none\n");
+    expect(overview.stdout).toStartWith("usage: fx mcp COMMAND\n\n  list [--json]               Configured servers; starts none\n");
     const verbHelp = await mcp(root, "remove", "-h");
     expect(verbHelp.code).toBe(0);
     expect(verbHelp.stdout).toBe("usage: fx mcp remove [--global | --project] NAME\n");
@@ -1724,7 +1724,7 @@ describe("/mcp in the shell", () => {
     await tui.waitForText("  Remove        /mcp remove --global fixture", 5_000);
     // Typing filters its tools, by name or description; the list's filter waits.
     await tui.sendLiteral("zz");
-    await tui.waitForText("no matching tools.", 5_000);
+    await tui.waitForText("No matching tools.", 5_000);
     await tui.sendKeys("BSpace BSpace");
     await tui.sendLiteral("THROUGH");
     await tui.waitForText(/^ {2}Tools\s*$/m, 5_000);
@@ -1758,7 +1758,7 @@ describe("/mcp in the shell", () => {
     // proj needs attention, so the list opens on it, first.
     await tui.sendKeys("Enter");
     await tui.waitForText("  Approve       /mcp approve proj", 5_000);
-    await tui.waitForText("its tools show here once you approve it.", 5_000);
+    await tui.waitForText("Its tools show here once you approve it.", 5_000);
     await tui.sendKeys("Enter");
     await tui.waitForText("Approve proj for this project? It runs:", 5_000);
     await tui.waitForText("node proj.js --port 4100", 5_000);
@@ -1906,9 +1906,9 @@ describe("/mcp in the shell", () => {
     });
     await tui.waitForComposer(15_000);
     await tui.sendText("/mcp");
-    await tui.waitForText(/ {2}no MCP servers\. *\n {2}add one with \/mcp add NAME URL *\n {2}or \/mcp add NAME -- COMMAND\./, 10_000);
+    await tui.waitForText(/ {2}No MCP servers\. *\n {2}Add one with \/mcp add NAME URL *\n {2}or \/mcp add NAME -- COMMAND\./, 10_000);
     await tui.resizeWindow(100, 30);
-    await tui.waitForText("  add one with /mcp add NAME URL or /mcp add NAME -- COMMAND.", 10_000);
+    await tui.waitForText("  Add one with /mcp add NAME URL or /mcp add NAME -- COMMAND.", 10_000);
   }, 60_000);
 
   test.skipIf(!tmuxAvailable())("/mcp: a tool filter keeps Enter in search while the tools load, once they come, and when none match", async () => {
@@ -1939,7 +1939,7 @@ describe("/mcp in the shell", () => {
     await tui.sendKeys("Enter");
     // Remove is the server's only choice, and its tools are held.
     await tui.waitForText("  Remove        /mcp remove --global slow", 10_000);
-    await tui.waitForText("loading tools…", 5_000);
+    await tui.waitForText("Loading tools…", 5_000);
     const question = "Remove slow from ~/.fx/mcp.json?";
     // Enter, then a key whose echo shows the menu took Enter first.
     const enterThenErase = async (left: string) => {
@@ -1961,7 +1961,7 @@ describe("/mcp in the shell", () => {
     await enterThenErase("expor");
     // A filter that keeps no tool: nothing is selected.
     await tui.sendLiteral("zzz");
-    await tui.waitForText("no matching tools.", 5_000);
+    await tui.waitForText("No matching tools.", 5_000);
     await tui.waitForText("↑↓ navigate     esc back", 5_000);
     await enterThenErase("exporzz");
     // Up is the person choosing Remove, and then Enter asks.
@@ -2303,8 +2303,8 @@ describe("/mcp in the shell", () => {
 
       // Its screen blinks it on the status and on the tools it waits for.
       await tui.sendKeys("Enter");
-      await tui.waitForText("loading tools…", 10_000);
-      await blinks("loading tools…");
+      await tui.waitForText("Loading tools…", 10_000);
+      await blinks("Loading tools…");
       await tui.waitForText(/status +• ready/, 5_000);
 
       answerToolsList();
@@ -2453,7 +2453,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       const startedBy = Date.now() + 10_000;
       while (!existsSync(retryStarted) && Date.now() < startedBy) await Bun.sleep(20);
       expect(existsSync(retryStarted)).toBe(true);
-      await tui.waitForText("loading tools…", 10_000);
+      await tui.waitForText("Loading tools…", 10_000);
       await markerBlinks(tui, "ready · tool list refused");
 
       // Back on the list, the row blinks too while the list is out.

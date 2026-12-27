@@ -1904,7 +1904,11 @@ pub fn Runtime(comptime App: type) type {
                 return waited or subagent_waited;
             }
             const animated = advanceTurnAnimation(app, agent, presenter, compaction, now_ms);
-            return waited or animated;
+            const stage_changed = if (comptime @hasDecl(@TypeOf(app.shell), "syncCollapsedRunningStage"))
+                !offScreen(app, agent) and app.shell.syncCollapsedRunningStage(now_ms)
+            else
+                false;
+            return waited or animated or stage_changed;
         }
 
         /// Asks for the frames of the turn's own row, such as Thinking's
@@ -1955,7 +1959,7 @@ pub fn Runtime(comptime App: type) type {
             return turn_clock.turnStartMs(pending.clock, turn_id, now_ms);
         }
 
-        /// Keeps frames coming while the idle agent on screen shows "waiting
+        /// Keeps frames coming while the idle agent on screen shows "Waiting
         /// on ..." for subagents or active monitors, so its bullet blinks and
         /// its elapsed clock ticks like a turn's.
         fn advanceSubagentWaitBlink(app: *App, agent: *AppAgent, now_ms: i64) bool {

@@ -2529,9 +2529,9 @@ test("turnSettled is false for every live turn row and true once settled or on p
     "● Ran ./command-output-controls.sh ✓\n\n  CONTROL_OUTPUT_DONE\n\n  Ran 1 command · 0s (↑6 ↓5)\n\n┃",
     "  Ran 1 command · 0s (↑6 ↓5)\n\n┃",
     "  ANSWER\n\n  (↑6 ↓5)\n\n┃",
-    "• waiting on 2 subagents (5s) · ctrl+x to view\n\n┃",
-    "• waiting on 3 subagents (12s) · ↓ to view\n\n┃",
-    "  waiting on 1 subagent (2s) · ↓ to view\n\n┃",
+    "• Waiting on 2 subagents (5s) · ctrl+x to view\n\n┃",
+    "• Waiting on 3 subagents (12s) · ↓ to view\n\n┃",
+    "  Waiting on 1 subagent (2s) · ↓ to view\n\n┃",
     "● Running sleep 5\n\n  STARTED\n\n┃",
     "⚠ Provider unavailable · stopped after 3 attempts\n\n┃",
     "  Thinking about Running a test.\n\n┃",
@@ -4243,8 +4243,9 @@ test("the tmux call scan catches the cases the tmux-door rule catches", () => {
 
 // The files that run tmux themselves: the helpers and their own tests, which
 // check the commands the helpers build, and the CI runner, which names only
-// the sockets under each file's own TMUX_TMPDIR.
-const TMUX_DOORS = new Set(["tests/e2e/tmux-helpers.ts", "tests/e2e/tmux-helpers.test.ts", "tests/e2e/ci-run-files.sh"]);
+// the sockets under each file's own TMUX_TMPDIR. The simulator's tmux runs
+// only inside its virtual machine, which holds no session of the host.
+const TMUX_DOORS = new Set(["tests/e2e/tmux-helpers.ts", "tests/e2e/tmux-helpers.test.ts", "tests/e2e/ci-run-files.sh", "tests/sim/fx.ts"]);
 
 test("the helpers refuse a server that is not the caller's own, however a call names it", () => {
   for (const server of ["", "default", "../tmux-1000/default", "/tmp/tmux-1000/default"]) {

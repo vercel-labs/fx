@@ -3913,7 +3913,7 @@ describe("MCP login", () => {
     await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 10_000);
     // Opening it shows the login as the next step.
     await tui.sendKeys("Enter");
-    await tui.waitForText("its tools show here once you log in.", 15_000);
+    await tui.waitForText("Its tools show here once you log in.", 15_000);
     await tui.waitForText("  Log in        /mcp login fixture", 5_000);
 
     // /trace reports the MCP servers, and the one that waits for a login.
@@ -3972,7 +3972,7 @@ describe("MCP login", () => {
     await tui.waitForText("Waiting for the browser. Didn't open? Open the sign-in page.", 10_000);
     const pane = await tui.capturePane();
     expect(pane).not.toContain("/authorize?");
-    expect(pane).not.toContain("its tools show here once you log in.");
+    expect(pane).not.toContain("Its tools show here once you log in.");
     expect(auth.tokenExchanges).toBe(0);
   }, 60_000);
 

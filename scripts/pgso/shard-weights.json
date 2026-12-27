@@ -66,6 +66,7 @@
     "verify-sessions": 445,
     "verify-shell-action-repair": 25,
     "verify-slack-install": 11,
+    "verify-subagent-authority-memory": 5,
     "verify-subagent-failure-diagnostics": 15,
     "verify-subagent-retry-budget": 45,
     "verify-theme-cli": 4,

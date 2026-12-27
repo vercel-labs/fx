@@ -6561,7 +6561,7 @@ test "production all-pruned command keeps process and hint at final anchor" {
         break;
     }
     const final = final_anchor_bytes orelse return error.MissingFinalCommandAnchor;
-    try std.testing.expect(std.mem.find(u8, final, "│ exit code 7") != null);
+    try std.testing.expect(std.mem.find(u8, final, "│ Exit code 7") != null);
     try std.testing.expect(std.mem.find(u8, final, "│ … 2 lines more") != null);
 
     var source = try runtime.prepareTranscriptSource(alloc, null);
@@ -6569,7 +6569,7 @@ test "production all-pruned command keeps process and hint at final anchor" {
     const notice_pos = std.mem.find(u8, source.bytes, "pruned-separator") orelse
         return error.MissingInterveningRow;
     try std.testing.expect(notice_pos < source.bytes.len);
-    try std.testing.expect(std.mem.find(u8, source.bytes, "│ exit code 7") == null);
+    try std.testing.expect(std.mem.find(u8, source.bytes, "│ Exit code 7") == null);
     try std.testing.expect(std.mem.find(u8, source.bytes, "│ … 2 lines more") == null);
     try std.testing.expect(std.mem.find(u8, source.bytes, "pruned-0") == null);
     try std.testing.expect(std.mem.find(u8, source.bytes, "pruned-1") == null);

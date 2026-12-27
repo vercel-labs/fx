@@ -362,9 +362,9 @@ pub fn Runtime(comptime App: type) type {
         /// The notice for a clipboard read that failed. A failed read is not an empty clipboard.
         fn clipboardReadFailureBody(err: anyerror) []const u8 {
             return switch (err) {
-                error.ReadTimedOut => "couldn't read the clipboard: it took too long",
-                error.ReadTooLarge => "clipboard text is larger than fx can paste",
-                else => "couldn't read the clipboard text",
+                error.ReadTimedOut => "Couldn't read the clipboard: it took too long",
+                error.ReadTooLarge => "Clipboard text is larger than fx can paste",
+                else => "Couldn't read the clipboard text",
             };
         }
 
@@ -378,8 +378,8 @@ pub fn Runtime(comptime App: type) type {
 
             fn notice(self: ClipboardTextMiss) types.SemanticNotice {
                 return switch (self) {
-                    .no_image_or_text => .{ .topic = "images", .tone = .neutral, .body = "no image or text found on clipboard" },
-                    .search_takes_text => .{ .topic = "input", .tone = .neutral, .body = "the search takes only text, and the clipboard holds no text" },
+                    .no_image_or_text => .{ .topic = "images", .tone = .neutral, .body = "No image or text found on clipboard" },
+                    .search_takes_text => .{ .topic = "input", .tone = .neutral, .body = "The search takes only text, and the clipboard holds no text" },
                 };
             }
         };
@@ -410,7 +410,7 @@ pub fn Runtime(comptime App: type) type {
                         return;
                     },
                     .busy => {
-                        try status_note.showOn(app, .{ .topic = "images", .tone = .neutral, .body = "already reading clipboard" });
+                        try status_note.showOn(app, .{ .topic = "images", .tone = .neutral, .body = "Already reading clipboard" });
                         return;
                     },
                     .unsupported => {},
@@ -2030,7 +2030,7 @@ pub fn Runtime(comptime App: type) type {
             try status_note.showOn(app, .{
                 .topic = "clipboard",
                 .tone = if (err == error.JobBusy) .neutral else .@"error",
-                .body = if (err == error.JobBusy) "already copying to clipboard" else composer_clipboard.failedNote(kind),
+                .body = if (err == error.JobBusy) "Already copying to clipboard" else composer_clipboard.failedNote(kind),
             });
         }
 
@@ -2299,7 +2299,7 @@ pub fn Runtime(comptime App: type) type {
             if (finished.requester != asked or !paste_rt.composerBorrowedAsQuery(app)) {
                 debug_trace.logf("input", "event=clipboard_text_dropped reason=search_closed outcome={s}", .{@tagName(finished.outcome)});
                 if (finished.outcome == .text) {
-                    try status_note.showOn(app, .{ .topic = "input", .tone = .neutral, .body = "the search closed before the clipboard text came, so it was not pasted" });
+                    try status_note.showOn(app, .{ .topic = "input", .tone = .neutral, .body = "The search closed before the clipboard text came, so it was not pasted" });
                 }
                 return;
             }
@@ -5116,7 +5116,7 @@ pub fn Runtime(comptime App: type) type {
                 try status_note.showOn(app, .{
                     .topic = "help",
                     .tone = .warning,
-                    .body = "nothing ran: help keeps your draft; run a command from help with an empty composer",
+                    .body = "Nothing ran: help keeps your draft; run a command from help with an empty composer",
                 });
                 app.shell.render_requests.request(.footer);
                 return true;
@@ -10709,7 +10709,7 @@ test "app_input_runtime ctrl+v in a menu search with no clipboard text says the 
         try std.testing.expect(app.model_cache.menu.active);
         try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
         try std.testing.expectEqual(notices_before + 1, app.notice_write_count);
-        try std.testing.expectEqualStrings("the search takes only text, and the clipboard holds no text", app.notice_body.items);
+        try std.testing.expectEqualStrings("The search takes only text, and the clipboard holds no text", app.notice_body.items);
         try std.testing.expectEqual(@as(usize, 0), app.agent().pending_images.items.len);
     }
 }
@@ -14961,7 +14961,7 @@ test "a Cmd+X while a Cmd+C copy runs waits for it, then copies and cuts, and a 
     try std.testing.expectEqualStrings("alpha beta", app.input_runtime.edit_state.input.items);
     try pressComposerShortcut(&app, .copy_selection);
     try std.testing.expectEqual(notices_before + 1, app.notice_write_count);
-    try std.testing.expectEqualStrings("already copying to clipboard", app.notice_body.items);
+    try std.testing.expectEqualStrings("Already copying to clipboard", app.notice_body.items);
 
     hold.set(io);
     // The copy lands, and the cut that waited for it starts.
@@ -17356,7 +17356,7 @@ test "a clipboard read that finishes while the model catalog borrows the compose
     try std.testing.expect(!app.model_cache.menu.active);
     try Runtime(RoutingFakeApp).collectClipboardImageFacts(&app);
     try std.testing.expectEqual(notices_before + 1, app.notice_write_count);
-    try std.testing.expectEqualStrings("no image found on clipboard", app.notice_body.items);
+    try std.testing.expectEqualStrings("No image found on clipboard", app.notice_body.items);
     try std.testing.expect(app.clipboard_read.phase == .idle);
     try std.testing.expectEqualStrings("draft", app.input_runtime.edit_state.input.items);
 }
@@ -17892,9 +17892,9 @@ test "a clipboard read that writes nothing and ends while a key field is open sa
         notice: []const u8,
     };
     const cases = [_]Case{
-        .{ .load = noClipboardImage, .notice = "no image found on clipboard" },
-        .{ .load = timedOutClipboardRead, .notice = "clipboard read timed out" },
-        .{ .load = failedClipboardRead, .notice = "failed to paste clipboard image: AccessDenied" },
+        .{ .load = noClipboardImage, .notice = "No image found on clipboard" },
+        .{ .load = timedOutClipboardRead, .notice = "Clipboard read timed out" },
+        .{ .load = failedClipboardRead, .notice = "Failed to paste clipboard image: AccessDenied" },
     };
     for (std.enums.values(TestKeyEntry)) |entry| {
         for (cases) |case| {
@@ -18108,11 +18108,11 @@ test "app_input_runtime /paste with no clipboard image shows the notice and read
     app.clipboard_text = "never pasted";
 
     try image_commands.Commands(RoutingFakeApp).attachClipboard(&app);
-    try std.testing.expectEqualStrings("reading clipboard", app.notice_body.items);
+    try std.testing.expectEqualStrings("Reading clipboard", app.notice_body.items);
     try waitClipboardReadDone(&app.clipboard_read);
     try Runtime(RoutingFakeApp).collectClipboardImageFacts(&app);
 
-    try std.testing.expectEqualStrings("no image found on clipboard", app.notice_body.items);
+    try std.testing.expectEqualStrings("No image found on clipboard", app.notice_body.items);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 1), app.clipboard_image_reads);
     try std.testing.expectEqual(@as(usize, 0), app.clipboard_text_reads);
@@ -18284,7 +18284,7 @@ test "app_input_runtime ctrl+v attaches no image while ctrl+p inline stages borr
     // so without claiming it holds no image (RULES D9).
     try std.testing.expectEqual(@as(usize, 0), app.agent().pending_images.items.len);
     try std.testing.expectEqual(notices_before + 1, app.notice_write_count);
-    try std.testing.expectEqualStrings("the search takes only text, and the clipboard holds no text", app.notice_body.items);
+    try std.testing.expectEqualStrings("The search takes only text, and the clipboard holds no text", app.notice_body.items);
     try std.testing.expectEqualStrings("/model " ++ routing_staged_model ++ " ", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(picker_state.ModelPickerStage.effort, modelPickerStageForTest(&app));
     try std.testing.expect(app.input_runtime.model_picker_draft != null);
@@ -19197,7 +19197,7 @@ fn openFullTranscriptForTest(app: *RoutingFakeApp, sink: std.Io.File) !void {
 }
 
 /// The status note for each key that a hidden key field drops.
-const hidden_key_field_typing_notice = "typing not added while a sign-in field is open";
+const hidden_key_field_typing_notice = "Typing not added while a sign-in field is open";
 
 /// What a key or a paste that the full transcript keeps from `entry` does
 /// to the composer, which held `line`: it adds `text`, unless the entry's
@@ -19678,7 +19678,7 @@ test "app_input_runtime a device sign-in drops any paste with the same notice, w
         try feedRoutingBytes(&app, text);
         try feedRoutingBytes(&app, "\x1b[201~");
 
-        try std.testing.expectEqualStrings("this prompt doesn't take pasted text", app.notice_body.items);
+        try std.testing.expectEqualStrings("This prompt doesn't take pasted text", app.notice_body.items);
         try std.testing.expect(app.auth.signInEntryActive());
         try std.testing.expect(!app.input_runtime.paste.active());
     }
@@ -19717,7 +19717,7 @@ test "app_input_runtime a stalled paste over a device sign-in gets the notice th
     try passStalledPaste(&app);
 
     try std.testing.expect(!app.input_runtime.paste.active());
-    try std.testing.expectEqualStrings("this prompt doesn't take pasted text", app.notice_body.items);
+    try std.testing.expectEqualStrings("This prompt doesn't take pasted text", app.notice_body.items);
     try std.testing.expect(app.auth.signInEntryActive());
 }
 
@@ -20739,13 +20739,13 @@ test "app_input_runtime empty composer paste checks the clipboard for an image" 
     try feedRoutingBytes(&app, "\x1b[200~\x1b[201~");
     try std.testing.expectEqual(paste_framing.Owner.none, app.input_runtime.paste.owner);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
-    try std.testing.expectEqualStrings("reading clipboard", app.notice_body.items);
+    try std.testing.expectEqualStrings("Reading clipboard", app.notice_body.items);
     try std.testing.expectEqual(notices_before + 1, app.notice_write_count);
     try waitClipboardReadDone(&app.clipboard_read);
     try Runtime(RoutingFakeApp).collectClipboardImageFacts(&app);
     try std.testing.expectEqual(@as(usize, 1), app.clipboard_image_reads);
     try std.testing.expectEqual(notices_before + 2, app.notice_write_count);
-    try std.testing.expectEqualStrings("no image found on clipboard", app.notice_body.items);
+    try std.testing.expectEqualStrings("No image found on clipboard", app.notice_body.items);
     debug_trace.shutdown();
 
     const trace = try readTraceFileForTest(alloc, trace_path);
@@ -21296,9 +21296,9 @@ test "app_input_runtime ctrl+v reports a failed clipboard read, not an empty cli
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
     const cases = [_]struct { err: host.ClipboardError, body: []const u8 }{
-        .{ .err = error.ReadTimedOut, .body = "couldn't read the clipboard: it took too long" },
-        .{ .err = error.ReadTooLarge, .body = "clipboard text is larger than fx can paste" },
-        .{ .err = error.ReadFailed, .body = "couldn't read the clipboard text" },
+        .{ .err = error.ReadTimedOut, .body = "Couldn't read the clipboard: it took too long" },
+        .{ .err = error.ReadTooLarge, .body = "Clipboard text is larger than fx can paste" },
+        .{ .err = error.ReadFailed, .body = "Couldn't read the clipboard text" },
     };
     for (cases) |case| {
         app.clipboard_text_error = case.err;
@@ -23657,7 +23657,7 @@ test "a bracketed paste over a compact command menu changes no draft and closes 
         try std.testing.expect(routingCompactMenuOpen(&app, menu));
         try std.testing.expectEqual(paste_framing.Owner.none, app.input_runtime.paste.owner);
         try std.testing.expectEqual(notices_before + 1, app.notice_write_count);
-        try std.testing.expectEqualStrings("paste not added while a menu is open; paste again", app.notice_body.items);
+        try std.testing.expectEqualStrings("Paste not added while a menu is open; paste again", app.notice_body.items);
 
         // Ctrl+V is a key the menu drops, so it reads no clipboard either.
         app.clipboard_text = "CLIPBOARD_BEHIND_MENU";
