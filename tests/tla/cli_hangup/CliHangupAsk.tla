@@ -154,7 +154,7 @@ OpenRefusalIsReported ==
   (pc /= "request" /\ ~refusedGone) => errLine
 
 (* Once fx knows its terminal hung up, by either flag, no main turn starts, *)
-(* so no request goes out for the dead terminal (RULES.md R2.4, R3.9).      *)
+(* so no request goes out for the dead terminal (RULES.md D6, RULES D7).      *)
 NoTurnAfterGone == ~turnAfterGone
 
 (* A question that finds the terminal gone stops presentation before        *)

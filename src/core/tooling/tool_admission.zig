@@ -1007,76 +1007,135 @@ fn reviewableFileMutation(
     return .{ .authorization = authorization, .prepared = prepared };
 }
 
-/// Out of memory is returned: a check lost to it would let a guidance file skip the review.
+/// Out of memory is returned: a check lost to it would let a file in fx's folder or a guidance file skip the review.
 fn fileMutationAuthorizationMayBypassAutoReview(
     arena: Allocator,
     input: Input,
     authorization: file_mutation_contract.FileExecutionAuthorization,
 ) !bool {
-    const prepared = authorization.prepared orelse return false;
+    if (authorization.prepared == null) return false;
     const intent = authorization.approval_intent orelse return false;
     const target_path = authorization.policy_targets.canonical_target_path;
-    const target_is_reversible = accessScope(input).contains(target_path) or
-        std.meta.activeTag(prepared.preimage) == .absent;
     // The path as written can name a sensitive place that a symlinked parent folder hides from the canonical path.
+    // Fail closed if the written path cannot be constructed so the write stays on the automatic review path.
     var written_path_scratch: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const written = pathing.fileTargetWrittenPath(input.workspace_root, authorization.input.path(), &written_path_scratch) catch null;
+    const written = pathing.fileTargetWrittenPath(input.workspace_root, authorization.input.path(), &written_path_scratch) catch return false;
     if (intent != .mutation or
         authorization.read_disclosure_required or
-        !target_is_reversible or
+        !accessScope(input).contains(target_path) or
+        !accessScope(input).contains(written) or
         sensitiveAutoWriteTarget(target_path) or
-        (if (written) |path| sensitiveAutoWriteTarget(path) else false) or
+        sensitiveAutoWriteTarget(written) or
+        try writtenPassesSensitiveSymlink(arena, written) or
+        try workspaceControlLinkMatches(arena, input.workspace_root, target_path) or
         fileMutationTargetsContainConfiguredAsk(authorization.policy_targets))
     {
         return false;
     }
-    return !try control_file_targets.guidesAgent(arena, written, target_path);
+    return !try control_file_targets.inFxFolderOrGuidesAgent(arena, written, target_path);
 }
 
-/// Whether a change at `path` needs the reviewer even when the file is new or inside the workspace: a file a shell,
-/// git, sshd, fx, or the OS at login reads at a later start or exit and acts on, such as a startup or logout file, a
-/// git config or hook, or a project's MCP servers or agent profiles. Names compare as `name_fold.eql` compares them,
-/// because on macOS a name that differs in case, or in a letter APFS reads as an ASCII one, can be the same file.
+/// Expands directory symlinks in `written` one hop at a time (up to `pathing.max_create_target_links`) so a chain
+/// passing through a sensitive directory (such as `alias -> .husky -> scripts`) is caught. Fails closed on unexpected
+/// errors or chains past the cap.
+fn writtenPassesSensitiveSymlink(arena: Allocator, written: []const u8) !bool {
+    var current = written;
+    var hops: usize = 0;
+    while (true) {
+        var i: usize = 1;
+        var expanded = false;
+        while (i < current.len) {
+            const slash = std.mem.findScalarPos(u8, current, i, '/') orelse break;
+            i = slash + 1;
+            const link = pathing.symlinkTargetAbsolute(arena, current[0..slash]) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.FileNotFound, error.NotDir => return false,
+                else => return true,
+            } orelse continue;
+            hops += 1;
+            if (hops > pathing.max_create_target_links) return true;
+            current = try std.mem.concat(arena, u8, &.{ link, current[slash..] });
+            if (sensitiveAutoWriteTarget(current)) return true;
+            expanded = true;
+            break;
+        }
+        if (!expanded) return false;
+    }
+}
+
+const git_workspace_control_links = [_][]const []const u8{
+    &.{".git"}, &.{ ".git", "hooks" }, &.{ ".git", "info" }, &.{ ".git", "config" }, &.{ ".git", "config.worktree" }, &.{".mcp.json"},
+};
+
+/// Whether `target_path` (or its stored spelling) hits the resolved destination of a known control entry under
+/// `workspace_root` (for example `.husky -> scripts` written directly as `scripts/pre-commit`). Fails closed on errors
+/// other than `pathing.nothingCanBeThere`.
+fn workspaceControlLinkMatches(arena: Allocator, workspace_root: []const u8, target_path: []const u8) !bool {
+    if (workspace_root.len == 0) return false;
+    const stored = try control_file_targets.storedSpelling(arena, target_path);
+    var parts_buf: [3][]const u8 = undefined;
+    parts_buf[0] = workspace_root;
+    for (sensitive_auto_write_sequences ++ git_workspace_control_links) |parts| {
+        for (parts, 1..) |part, idx| parts_buf[idx] = part;
+        const candidate = try std.Io.Dir.path.join(arena, parts_buf[0 .. parts.len + 1]);
+        const resolved = control_file_targets.resolveStored(arena, candidate) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            if (pathing.nothingCanBeThere(err)) continue;
+            return true;
+        };
+        const trimmed = std.mem.trimEnd(u8, resolved, "/");
+        if (trimmed.len == 0) continue;
+        if (name_fold.eql(trimmed, target_path) or name_fold.isInside(trimmed, target_path)) return true;
+        if (stored) |other| if (name_fold.eql(trimmed, other) or name_fold.isInside(trimmed, other)) return true;
+    }
+    return false;
+}
+
+const sensitive_auto_write_sequences = [_][]const []const u8{
+    &.{".gitconfig"},                &.{".gitmodules"},                &.{".gitattributes"},
+    &.{".husky"},                    &.{".npmrc"},                     &.{".netrc"},
+    &.{".envrc"},                    &.{ ".local", "bin" },            &.{ ".config", "git" },
+    &.{ ".config", "rex" },          &.{ ".config", "systemd" },       &.{".ssh"},
+    &.{ "Library", "LaunchAgents" }, &.{ "Library", "LaunchDaemons" }, &.{ ".config", "autostart" },
+    &.{ ".config", "fish" },         &.{ ".fx", "mcp.json" },          &.{ ".fx", "agents" },
+};
+
+/// Whether normalized `path` (from `fileTargetWrittenPath` or `canonical_target_path`) needs the reviewer even inside
+/// the workspace. Names compare with `name_fold.eql` for case- and fold-insensitive filesystems.
 fn sensitiveAutoWriteTarget(path: []const u8) bool {
-    return gitPrivateTarget(path) or
-        pathContainsComponentSequence(path, &.{".gitconfig"}) or
-        pathContainsComponentSequence(path, &.{ ".config", "git" }) or
-        pathContainsComponentSequence(path, &.{".ssh"}) or
-        pathContainsComponentSequence(path, &.{ "Library", "LaunchAgents" }) or
-        pathContainsComponentSequence(path, &.{ "Library", "LaunchDaemons" }) or
-        pathContainsComponentSequence(path, &.{ ".config", "autostart" }) or
-        pathContainsComponentSequence(path, &.{ ".config", "fish" }) or
-        pathContainsComponentSequence(path, &.{ ".fx", "mcp.json" }) or
-        pathContainsComponentSequence(path, &.{ ".fx", "agents" }) or
-        name_fold.eql(std.Io.Dir.path.basename(path), ".mcp.json") or
-        pathHasShellStartOrExitFileComponent(path);
+    if (gitPrivateTarget(path)) return true;
+    for (sensitive_auto_write_sequences) |sequence| {
+        if (pathContainsComponentSequence(path, sequence)) return true;
+    }
+    return name_fold.eql(std.Io.Dir.path.basename(path), ".mcp.json") or pathHasShellStartOrExitFileComponent(path);
 }
 
-/// Whether `path` is inside a git folder and is a hook there or a config git reads: `hooks/...`, `config`, or
-/// `config.worktree`, also for submodules and linked worktrees. A bare repository's `<name>.git` folder counts only
-/// when the next component is one of git's own entries (`hooks`, `config`, `config.worktree`, `worktrees`, `modules`),
-/// so a normal clone named `<name>.git` keeps nested source files such as `src/hooks/` off this path.
+const bare_git_dirs = [_][]const u8{ "hooks", "info", "refs" };
+const bare_git_files = [_][]const u8{ "config", "config.worktree", "config.local", "head", "commondir", "gitdir", "packed-refs" };
+
+/// Whether normalized `path` names or lies inside a `.git` file/folder or targets git's own entries directly inside a
+/// bare repository's `<name>.git` folder, keeping nested clone source files such as `<name>.git/src/hooks/` off this
+/// path.
 fn gitPrivateTarget(path: []const u8) bool {
-    var inside_git = false;
+    var inside_bare = false;
     var after_bare_name = false;
+    var last: []const u8 = "";
     var it = std.mem.tokenizeAny(u8, path, "/\\");
     while (it.next()) |component| {
+        last = component;
+        if (name_fold.eql(component, ".git")) return true;
         if (after_bare_name) {
             after_bare_name = false;
-            for ([_][]const u8{ "hooks", "config", "config.worktree", "worktrees", "modules" }) |entry| {
-                if (name_fold.eql(component, entry)) inside_git = true;
+            for (bare_git_dirs ++ bare_git_files ++ [_][]const u8{ "worktrees", "modules" }) |entry| {
+                if (name_fold.eql(component, entry)) inside_bare = true;
             }
         }
-        if (inside_git and name_fold.eql(component, "hooks")) return true;
-        if (name_fold.eql(component, ".git")) {
-            inside_git = true;
-        } else if (!inside_git and name_fold.endsWith(component, ".git")) {
-            after_bare_name = true;
-        }
+        if (inside_bare) for (bare_git_dirs) |entry| if (name_fold.eql(component, entry)) return true;
+        if (!inside_bare and name_fold.endsWith(component, ".git")) after_bare_name = true;
     }
-    if (!inside_git) return false;
-    const name = std.Io.Dir.path.basename(path);
-    return name_fold.eql(name, "config") or name_fold.eql(name, "config.worktree");
+    if (!inside_bare) return false;
+    for (bare_git_files) |entry| if (name_fold.eql(last, entry)) return true;
+    return false;
 }
 
 /// Files a login shell runs when it exits: the person's own terminals, and zsh's also after a command fx runs without
@@ -1226,7 +1285,7 @@ fn shellInputReceiver(
         if (err == error.OutOfMemory or err == error.Cancelled) return err;
         debug_trace.logf("permission", "event=shell_input_review_receiver_unavailable call_id={s} session_id={s} reason={s}", .{ call.id, session_id, @errorName(err) });
         // Captured commands never write a terminal record; distinguish them
-        // from missing or corrupt TTY records, which stay fail-closed below (R4.2).
+        // from missing or corrupt TTY records, which stay fail-closed below (RULES S1).
         if (err == error.TerminalRecordNotFound and context.managed_runtime.backendFor(session_id) == .captured) {
             return if (context.managed_runtime.stateFor(session_id)) |state| switch (state) {
                 .running => error.ShellInputNotTty,
@@ -1721,7 +1780,7 @@ fn nonAllowAutoReviewOutcome(
 /// so the model can switch to smaller targeted `edit_file` calls without asking
 /// the user. Returns null for every other tool, newly created files, non-diff
 /// incomplete evidence, and targets requiring read disclosure (avoiding a
-/// diff-size oracle on read-denied files, `RULES.md` R4.2).
+/// diff-size oracle on read-denied files, `RULES.md` S1).
 fn oversizedWriteFileDiffExplanation(
     arena: Allocator,
     call: ToolCall,
@@ -1955,11 +2014,9 @@ fn resolveOrdinaryPermissionOutcome(
 ) !command_admission.PermissionOutcome {
     const command_call = if (builtin_tools_built) try isRunCommandCall(input, arena, call) else false;
     var warning: ?[]const u8 = null;
-    var git_scan_incomplete = false;
     if (command_call) {
         if (try runCommandContextOrNull(input, arena, call)) |command| {
             const git_scan: command_effect.GitTargetScan = try command_effect.collectGitTargetDirs(arena, command.command, command.resolved_cwd);
-            git_scan_incomplete = git_scan.incomplete;
             const allow_user_git = !git_scan.incomplete and git_scan.dirs.len > 0 and permission_mode == .auto and command.environment == .user and command.execution_mode == .captured and command.monitor_kind != .scheduled and command.placement == .local and startupNamesForAuto(input, command, try shellCallRequestsReload(arena, call)) == .clear;
             var checked_cwd = false;
             const default_outcome = try defaultRunCommandPermissionOutcome(arena, command, permission_mode, allow_user_git, &checked_cwd);
@@ -1996,30 +2053,6 @@ fn resolveOrdinaryPermissionOutcome(
     }
 
     if (permission_mode == .auto) {
-        if (command_call) {
-            const command = try runCommandContext(input, arena, call);
-            if (!git_scan_incomplete and
-                command.execution_mode == .captured and
-                command.monitor_kind != .scheduled and
-                try command_effect.knownReversibleAutoCommand(
-                    arena,
-                    command.command,
-                    false,
-                ))
-            {
-                switch (startupNamesForAuto(input, command, try shellCallRequestsReload(arena, call))) {
-                    .clear => |grant_epoch| {
-                        var auto_outcome = withShellGrantEpoch(
-                            shellPermissionOutcome(command, .once, .auto_mode),
-                            grant_epoch,
-                        );
-                        auto_outcome.warning = warning;
-                        return auto_outcome;
-                    },
-                    .review => {},
-                }
-            }
-        }
         var reviewed = try automaticReviewOutcome(
             input,
             arena,
@@ -2534,7 +2567,7 @@ pub fn monitorStartReadmissionOutcome(
     const mode: PermissionMode = if (input.permission_mode == .yolo) .yolo else .ask;
     var outcome = try requestPermissionOutcome(unattended, arena, call, mode, &.{});
     if (outcome.decision == .policy_denied or outcome.tool_failure != null) return outcome;
-    // R4.2: the approved action is the monitor, which runs until it ends. A
+    // RULES S1: the approved action is the monitor, which runs until it ends. A
     // reopen or Resume of the exact saved definition, in the same session,
     // workspace and placement, is not a new action, so the approval its start
     // got covers it. Only a deny rule or a changed placement holds it.
@@ -4548,7 +4581,7 @@ fn placementDestination(command: command_admission.CommandContext) command_envir
 /// Mode field for `session_permission_state.commandKeyV2`. Carried as its own
 /// length-prefixed key field so raw shell command text can never collide with
 /// monitor keys, while plain captured runs keep the
-/// existing `"foreground"` mode so saved keys stay readable (`RULES.md` R3.5).
+/// existing `"foreground"` mode so saved keys stay readable (`RULES.md` H2).
 fn commandStateMode(
     arena: Allocator,
     command: command_admission.CommandContext,
@@ -4585,7 +4618,7 @@ pub fn commandStateKeyForContext(
 /// the command in every profile, with any shell, captured or in a terminal
 /// (`PreparedPermissionStateAction.deny_key`). Null when the run's key never
 /// named a profile or shell. A rule under this key cannot tell which profile,
-/// shell, or mode it was given for, so only its deny decides (`RULES.md` R3.5).
+/// shell, or mode it was given for, so only its deny decides (`RULES.md` H2).
 fn unprofiledCommandContext(command: command_admission.CommandContext) ?command_admission.CommandContext {
     return switch (command.environment) {
         .clean, .user => blk: {
@@ -5117,9 +5150,10 @@ fn interactivePermissionRequest(
         const every = std.mem.trim(u8, every_raw, " \t\r\n");
         const prompt_raw = tool_args.nullablePlaceholderStringArg(args, "prompt") orelse "";
         if (every.len > 0) {
+            const encoded_every = try text_utils.encodeTerminalSafeInline(arena, every, 64);
             const encoded_prompt = try text_utils.encodeTerminalSafeInline(arena, prompt_raw, diff_mod.max_encoded_label_bytes);
-            const label = try arena.print("monitor.reminder {s} {s}", .{ every, encoded_prompt.bytes });
-            const explanation = try arena.print("Sends this reminder every {s} until it is stopped or reaches 100 events.", .{every});
+            const label = try arena.print("monitor.reminder {s} {s}", .{ encoded_every.bytes, encoded_prompt.bytes });
+            const explanation = try arena.print("Sends this reminder every {s} until it is stopped or reaches 100 events.", .{encoded_every.bytes});
             return .{
                 .label = label,
                 .explanation = explanation,
@@ -5155,7 +5189,7 @@ fn formatMonitorCommandLabel(
 ) ![]const u8 {
     const encoded = try text_utils.encodeTerminalSafeInline(arena, command, diff_mod.max_encoded_label_bytes);
     if (every) |cadence| {
-        return arena.print("{s} {s} {s}", .{ prefix, cadence, encoded.bytes });
+        return arena.print("{s} {f} {s}", .{ prefix, text_utils.terminalSafe(cadence), encoded.bytes });
     }
     return arena.print("{s} {s}", .{ prefix, encoded.bytes });
 }
@@ -5178,13 +5212,13 @@ fn monitorCommandExplanation(
             if (context.monitor_until) |until| {
                 const encoded = try text_utils.encodeTerminalSafeInline(arena, until, 64);
                 break :blk try arena.print(
-                    "Runs every {s} until a line matches \"{s}\", or until it is stopped, ends, or reaches 100 events.",
-                    .{ cadence, encoded.bytes },
+                    "Runs every {f} until a line matches \"{s}\", or until it is stopped, ends, or reaches 100 events.",
+                    .{ text_utils.terminalSafe(cadence), encoded.bytes },
                 );
             }
             break :blk try arena.print(
-                "Runs every {s} until it is stopped, ends, or reaches 100 events.",
-                .{cadence},
+                "Runs every {f} until it is stopped, ends, or reaches 100 events.",
+                .{text_utils.terminalSafe(cadence)},
             );
         },
     };
@@ -5210,7 +5244,10 @@ fn formatVisionPathPermissionLabel(
     try out.writer.writeAll("vision ");
     for (authority.targets, 0..) |target, index| {
         if (index > 0) try out.writer.writeAll(", ");
-        try out.writer.writeAll(target.canonical_path);
+        try out.writer.print("{f}", .{text_utils.terminalSafe(target.canonical_path)});
+    }
+    if (out.written().len > diff_mod.max_encoded_label_bytes) {
+        return error.RequestProjectionTooLarge;
     }
     return try out.toOwnedSlice();
 }
@@ -6354,8 +6391,8 @@ test "admission returns out of memory for a shell call in every mode and never a
     }
 
     // In auto mode a clean run is planned, and the plan holds git in a
-    // repository whose config names a filter safe git cannot turn off. A plan
-    // lost to out of memory would let `knownReversibleAutoCommand` approve it.
+    // repository whose config names a filter safe git cannot turn off. Out of
+    // memory is returned instead of dropping that refusal.
     try tmp.dir.createDirPath(std.testing.io, "repo/.git/objects");
     try tmp.dir.createDirPath(std.testing.io, "repo/.git/refs");
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "repo/.git/HEAD", .data = "ref: refs/heads/main\n" });
@@ -10366,16 +10403,13 @@ test "exhausted review transport preserves deterministic auto lanes" {
         .{
             .id = "safe-after-budget",
             .name = "shell",
-            .arguments_json = "{\"action\":\"run\",\"command\":\"which sh\"}",
+            .arguments_json = "{\"action\":\"run\",\"command\":\"pwd\",\"profile\":\"clean\"}",
         },
         .auto,
         &.{},
     );
     try std.testing.expectEqual(ToolPermissionDecision.once, safe.decision);
-    try std.testing.expectEqual(
-        command_admission.ShellAuthorizationSource.auto_mode,
-        safe.execution_authority.?.run_command.shell_allowed.source,
-    );
+    try std.testing.expect(safe.execution_authority.?.run_command == .direct_only);
 
     const unresolved = try requestPermissionOutcome(
         input,
@@ -10662,22 +10696,32 @@ test "TTY admission fingerprints route and explicit shell startup" {
     ));
 }
 
-fn npmAliasSnapshotCapture(request: shell_snapshot.CaptureRequest) shell_snapshot.CaptureOutcome {
+fn namedAliasSnapshotCapture(request: shell_snapshot.CaptureRequest, name: []const u8) shell_snapshot.CaptureOutcome {
     const generation = shell_snapshot.Generation.create() catch return .{ .failed = .out_of_memory };
     const alloc = generation.arena.allocator();
     generation.shell_path = alloc.dupe(u8, request.shell_path) catch {
         generation.destroy();
         return .{ .failed = .out_of_memory };
     };
-    generation.names.put(alloc, "npm", {}) catch {
+    generation.names.put(alloc, name, {}) catch {
         generation.destroy();
         return .{ .failed = .out_of_memory };
     };
     return .{ .ready = generation };
 }
 
+fn gitAliasSnapshotCapture(request: shell_snapshot.CaptureRequest) shell_snapshot.CaptureOutcome {
+    return namedAliasSnapshotCapture(request, "git");
+}
+
+fn otherAliasSnapshotCapture(request: shell_snapshot.CaptureRequest) shell_snapshot.CaptureOutcome {
+    return namedAliasSnapshotCapture(request, "other_cmd");
+}
+
 test "routine commands that a user alias or function redefines go to review" {
-    shell_snapshot.resetProcessOwnerForTest(npmAliasSnapshotCapture);
+    command_effect.setGitPreparedForTest(.{ .ready = .{ .executable = "/usr/bin/git", .filter_names = &.{} } });
+    defer command_effect.setGitPreparedForTest(null);
+    shell_snapshot.resetProcessOwnerForTest(gitAliasSnapshotCapture);
     defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
     const lease = (try shell_snapshot.processOwner().acquire("/bin/zsh", "/tmp", .{})).snapshot;
     lease.release();
@@ -10697,7 +10741,7 @@ test "routine commands that a user alias or function redefines go to review" {
     const redefined = try requestPermissionOutcome(
         input,
         arena_state.allocator(),
-        .{ .id = "aliased", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"npm install 2>&1\"}" },
+        .{ .id = "aliased", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git status\"}" },
         .auto,
         &.{},
     );
@@ -10707,17 +10751,18 @@ test "routine commands that a user alias or function redefines go to review" {
     );
     try std.testing.expectEqual(@as(usize, 1), fake.calls);
 
+    // An alias on an unrelated command leaves allowlisted `git status` direct.
+    shell_snapshot.resetProcessOwnerForTest(otherAliasSnapshotCapture);
+    const other_lease = (try shell_snapshot.processOwner().acquire("/bin/zsh", "/tmp", .{})).snapshot;
+    other_lease.release();
     const routine = try requestPermissionOutcome(
         input,
         arena_state.allocator(),
-        .{ .id = "routine", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"which sh\"}" },
+        .{ .id = "routine", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git status\"}" },
         .auto,
         &.{},
     );
-    try std.testing.expectEqual(
-        command_admission.ShellAuthorizationSource.auto_mode,
-        routine.execution_authority.?.run_command.shell_allowed.source,
-    );
+    try std.testing.expect(routine.execution_authority.?.run_command == .direct_only);
     try std.testing.expectEqual(@as(usize, 1), fake.calls);
 }
 
@@ -10735,7 +10780,9 @@ fn noNamesSnapshotCapture(request: shell_snapshot.CaptureRequest) shell_snapshot
 // checks the names of the snapshot the command runs with, not the empty one
 // before the first capture.
 test "the first routine command waits for the snapshot, so a function that redefines it goes to review" {
-    shell_snapshot.resetProcessOwnerForTest(npmAliasSnapshotCapture);
+    command_effect.setGitPreparedForTest(.{ .ready = .{ .executable = "/usr/bin/git", .filter_names = &.{} } });
+    defer command_effect.setGitPreparedForTest(null);
+    shell_snapshot.resetProcessOwnerForTest(gitAliasSnapshotCapture);
     defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -10750,11 +10797,11 @@ test "the first routine command waits for the snapshot, so a function that redef
             FakeAutoClassifier.classify,
         ),
     );
-    // Nothing is captured yet; admission captures and sees `npm`.
+    // Nothing is captured yet; admission captures and sees `git`.
     const first = try requestPermissionOutcome(
         input,
         arena_state.allocator(),
-        .{ .id = "first", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"npm install 2>&1\"}" },
+        .{ .id = "first", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git status\"}" },
         .auto,
         &.{},
     );
@@ -10764,7 +10811,7 @@ test "the first routine command waits for the snapshot, so a function that redef
     );
     try std.testing.expectEqual(@as(usize, 1), fake.calls);
     // Quotes stop an alias but never a function, so a quoted name is the same name.
-    for ([_][]const u8{ "n\"\"pm install 2>&1", "'npm' install 2>&1", "\\npm install 2>&1" }, 2..) |command, calls| {
+    for ([_][]const u8{ "g\"\"it status", "'git' status" }, 2..) |command, calls| {
         const arguments = try arena_state.allocator().print(
             "{{\"action\":\"run\",\"command\":{f}}}",
             .{std.json.fmt(command, .{})},
@@ -10784,8 +10831,17 @@ test "the first routine command waits for the snapshot, so a function that redef
     }
 }
 
-test "a routine command that skips review holds only under the snapshot epoch it checked" {
-    shell_snapshot.resetProcessOwnerForTest(noNamesSnapshotCapture);
+test "a routine command that skips review rechecks the snapshot after refresh" {
+    command_effect.setGitPreparedForTest(.{ .ready = .{ .executable = "/usr/bin/git", .filter_names = &.{} } });
+    defer command_effect.setGitPreparedForTest(null);
+    const Toggle = struct {
+        var alias_git = std.atomic.Value(bool).init(false);
+        fn capture(request: shell_snapshot.CaptureRequest) shell_snapshot.CaptureOutcome {
+            return if (alias_git.load(.seq_cst)) gitAliasSnapshotCapture(request) else noNamesSnapshotCapture(request);
+        }
+    };
+    Toggle.alias_git.store(false, .seq_cst);
+    shell_snapshot.resetProcessOwnerForTest(Toggle.capture);
     defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -10800,24 +10856,35 @@ test "a routine command that skips review holds only under the snapshot epoch it
             FakeAutoClassifier.classify,
         ),
     );
-    const call: ToolCall = .{ .id = "routine", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"which sh\"}" };
+    const call: ToolCall = .{ .id = "routine", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git status\"}" };
+    const ctx = try runCommandContext(input, arena_state.allocator(), call);
     const before = try requestPermissionOutcome(input, arena_state.allocator(), call, .auto, &.{});
-    const shell_before = before.execution_authority.?.run_command.shell_allowed;
-    try std.testing.expectEqual(command_admission.ShellAuthorizationSource.auto_mode, shell_before.source);
-    try std.testing.expectEqual(@as(?u64, 0), shell_before.grant_epoch);
+    try std.testing.expect(before.execution_authority.?.run_command == .direct_only);
+    try std.testing.expectEqual(StartupNames{ .clear = 0 }, startupNamesForAuto(input, ctx, false));
 
+    Toggle.alias_git.store(true, .seq_cst);
+    shell_snapshot.processOwner().markDirty(.user_reload);
+    const aliased = try requestPermissionOutcome(input, arena_state.allocator(), call, .auto, &.{});
+    try std.testing.expectEqual(
+        command_admission.ShellAuthorizationSource.auto_classifier,
+        aliased.execution_authority.?.run_command.shell_allowed.source,
+    );
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+
+    Toggle.alias_git.store(false, .seq_cst);
     shell_snapshot.processOwner().markDirty(.user_reload);
     const after = try requestPermissionOutcome(input, arena_state.allocator(), call, .auto, &.{});
-    const shell_after = after.execution_authority.?.run_command.shell_allowed;
-    try std.testing.expectEqual(command_admission.ShellAuthorizationSource.auto_mode, shell_after.source);
-    try std.testing.expectEqual(@as(?u64, 1), shell_after.grant_epoch);
-    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+    try std.testing.expect(after.execution_authority.?.run_command == .direct_only);
+    try std.testing.expectEqual(StartupNames{ .clear = 2 }, startupNamesForAuto(input, ctx, false));
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
 }
 
 // A reload call checks the names before its own reload, so it binds no
 // epoch: a bound epoch would make the runner refuse it with exit 126 on
 // every try.
 test "a routine command that asks to reload the startup files goes to review and binds no epoch" {
+    command_effect.setGitPreparedForTest(.{ .ready = .{ .executable = "/usr/bin/git", .filter_names = &.{} } });
+    defer command_effect.setGitPreparedForTest(null);
     shell_snapshot.resetProcessOwnerForTest(noNamesSnapshotCapture);
     defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
 
@@ -10834,8 +10901,8 @@ test "a routine command that asks to reload the startup files goes to review and
         ),
     );
     for ([_][]const u8{
-        "{\"action\":\"run\",\"command\":\"which sh\",\"reload\":true}",
-        "{\"action\":\"run\",\"command\":\"npm -v\",\"reload\":true}",
+        "{\"action\":\"run\",\"command\":\"git status\",\"reload\":true}",
+        "{\"action\":\"run\",\"command\":\"git diff\",\"reload\":true}",
     }, 1..) |arguments, calls| {
         const outcome = try requestPermissionOutcome(
             input,
@@ -10849,18 +10916,15 @@ test "a routine command that asks to reload the startup files goes to review and
         try std.testing.expectEqual(@as(?u64, null), shell.grant_epoch);
         try std.testing.expectEqual(calls, fake.calls);
     }
-    // Without the reload, the same command still skips review.
+    // Without the reload, the same command still skips review via the direct route.
     const routine = try requestPermissionOutcome(
         input,
         arena_state.allocator(),
-        .{ .id = "routine", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"which sh\",\"reload\":false}" },
+        .{ .id = "routine", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git status\",\"reload\":false}" },
         .auto,
         &.{},
     );
-    try std.testing.expectEqual(
-        command_admission.ShellAuthorizationSource.auto_mode,
-        routine.execution_authority.?.run_command.shell_allowed.source,
-    );
+    try std.testing.expect(routine.execution_authority.?.run_command == .direct_only);
     try std.testing.expectEqual(@as(usize, 2), fake.calls);
 }
 
@@ -10869,6 +10933,8 @@ fn failedSnapshotCapture(_: shell_snapshot.CaptureRequest) shell_snapshot.Captur
 }
 
 test "routine commands go to review while the snapshot has fallen back" {
+    command_effect.setGitPreparedForTest(.{ .ready = .{ .executable = "/usr/bin/git", .filter_names = &.{} } });
+    defer command_effect.setGitPreparedForTest(null);
     shell_snapshot.resetProcessOwnerForTest(failedSnapshotCapture);
     defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
     try std.testing.expect((try shell_snapshot.processOwner().acquire("/bin/zsh", "/tmp", .{})) == .full_startup);
@@ -10888,7 +10954,7 @@ test "routine commands go to review while the snapshot has fallen back" {
     const outcome = try requestPermissionOutcome(
         input,
         arena_state.allocator(),
-        .{ .id = "fallback", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"which sh\"}" },
+        .{ .id = "fallback", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git status\"}" },
         .auto,
         &.{},
     );
@@ -10913,7 +10979,7 @@ test "a routine user command that cannot run from the snapshot goes to review" {
     const input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
     // A NUL cannot travel through the snapshot's stdin script.
     const ineligible: command_admission.CommandContext = .{
-        .command = "which s\x00h",
+        .command = "git st\x00atus",
         .resolved_cwd = "/tmp",
         .target_os = builtin.target.os.tag,
         .environment = .{ .user = "/bin/zsh" },
@@ -10922,16 +10988,19 @@ test "a routine user command that cannot run from the snapshot goes to review" {
     try std.testing.expect(startupNamesForAuto(input, ineligible, false) == .review);
     // The same command without the NUL is checked on the snapshot's names.
     var eligible = ineligible;
-    eligible.command = "which sh";
+    eligible.command = "git status";
     try std.testing.expectEqual(StartupNames{ .clear = 0 }, startupNamesForAuto(input, eligible, false));
 }
 
-test "known reversible auto commands bypass the reviewer" {
-    // An earlier test's snapshot could redefine a routine name.
+test "formerly reversible auto commands and tty commands go to review" {
+    command_effect.setGitPreparedForTest(.{ .ready = .{ .executable = "/usr/bin/git", .filter_names = &.{} } });
+    defer command_effect.setGitPreparedForTest(null);
+    // An earlier test's snapshot could redefine a command name.
     shell_snapshot.resetProcessOwnerForTest(noNamesSnapshotCapture);
     defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
+    const arena = arena_state.allocator();
     var worker: WorkerRuntime = .{};
     defer worker.deinit(std.testing.allocator);
     var fake = FakeAutoClassifier{};
@@ -10942,6 +11011,7 @@ test "known reversible auto commands bypass the reviewer" {
             FakeAutoClassifier.classify,
         ),
     );
+    var expected_calls: usize = 0;
     for ([_][]const u8{
         "node -v && npm -v",
         "which sh",
@@ -10949,41 +11019,41 @@ test "known reversible auto commands bypass the reviewer" {
         "npm run dev",
         "zig build test",
     }) |command| {
-        const arguments = try arena_state.allocator().print(
+        const arguments = try arena.print(
             "{{\"action\":\"run\",\"command\":{f}}}",
             .{std.json.fmt(command, .{})},
         );
         const outcome = try requestPermissionOutcome(
             input,
-            arena_state.allocator(),
-            .{ .id = "ordinary", .name = "shell", .arguments_json = arguments },
+            arena,
+            .{ .id = "reviewed", .name = "shell", .arguments_json = arguments },
             .auto,
             &.{},
         );
-        try std.testing.expectEqual(ToolPermissionDecision.once, outcome.decision);
+        expected_calls += 1;
+        try std.testing.expectEqual(expected_calls, fake.calls);
         try std.testing.expectEqual(
-            command_admission.ShellAuthorizationSource.auto_mode,
+            command_admission.ShellAuthorizationSource.auto_classifier,
             outcome.execution_authority.?.run_command.shell_allowed.source,
         );
     }
-    try std.testing.expectEqual(@as(usize, 0), fake.calls);
 
     var tty_tmp = std.testing.tmpDir(.{});
     defer tty_tmp.cleanup();
     var tty_input = input;
-    tty_input.workspace_root = try io_mod.dirRealpathAlloc(arena_state.allocator(), tty_tmp.dir, ".");
+    tty_input.workspace_root = try io_mod.dirRealpathAlloc(arena, tty_tmp.dir, ".");
     const tty = try requestPermissionOutcome(
         tty_input,
-        arena_state.allocator(),
+        arena,
         .{
-            .id = "known-reversible-tty",
+            .id = "allowlisted-tty",
             .name = "shell",
             .arguments_json = "{\"action\":\"run\",\"command\":\"git status --short --branch\",\"profile\":\"clean\",\"tty\":true}",
         },
         .auto,
         &.{},
     );
-    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+    try std.testing.expectEqual(expected_calls + 1, fake.calls);
     try std.testing.expectEqual(
         command_admission.ShellAuthorizationSource.auto_classifier,
         tty.execution_authority.?.run_command.shell_allowed.source,
@@ -11393,23 +11463,17 @@ test "harden auto git routing: incomplete scans and non-repo refusal routing" {
         try std.testing.expectEqual(before + 1, fake.calls);
     }
 
-    // Incomplete scan skips knownReversibleAutoCommand and disables allow_user_git.
+    // Incomplete scan disables allow_user_git (short git status runs direct).
     input.workspace_root = clean_dir;
-    const rev_baseline_before = fake.calls;
-    const rev_baseline = try requestPermissionOutcome(input, arena, .{
-        .id = "rev-short",
+    const git_short_before = fake.calls;
+    const git_short = try requestPermissionOutcome(input, arena, .{
+        .id = "git-user-short",
         .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"node --version\",\"profile\":\"user\"}",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"git status\",\"profile\":\"user\"}",
     }, .auto, &.{});
-    try std.testing.expect(rev_baseline.tool_failure == null);
-    try std.testing.expectEqual(rev_baseline_before, fake.calls);
-
-    const rev_long_cmd = try arena.print("node --version {s}", .{spaces});
-    const rev_long_args = try arena.print("{{\"action\":\"run\",\"command\":{f},\"profile\":\"user\"}}", .{std.json.fmt(rev_long_cmd, .{})});
-    const rev_long_before = fake.calls;
-    const rev_long = try requestPermissionOutcome(input, arena, .{ .id = "rev-long", .name = "shell", .arguments_json = rev_long_args }, .auto, &.{});
-    try std.testing.expect(rev_long.tool_failure == null);
-    try std.testing.expectEqual(rev_long_before + 1, fake.calls);
+    try std.testing.expect(git_short.tool_failure == null);
+    try std.testing.expectEqual(git_short_before, fake.calls);
+    try std.testing.expect(git_short.execution_authority.?.run_command == .direct_only);
 
     const git_long_cmd = try arena.print("git status {s}", .{spaces});
     const git_long_args = try arena.print("{{\"action\":\"run\",\"command\":{f},\"profile\":\"user\"}}", .{std.json.fmt(git_long_cmd, .{})});
@@ -13276,7 +13340,7 @@ test "a new file at a sensitive target named in other case goes to the reviewer,
     }
 }
 
-test "in auto mode a change to a startup, git config, MCP config, or agent guidance file goes to the reviewer, and other new files outside the workspace still do not" {
+test "in auto mode a change to a startup, git config, MCP config, agent guidance, or external new file goes to the reviewer, while plain workspace files do not" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -13350,9 +13414,11 @@ test "in auto mode a change to a startup, git config, MCP config, or agent guida
         // fx's own guidance for every session: the person's rules and skills.
         .{ .root = home, .relative = ".fx/AGENTS.md", .reviewed = true },
         .{ .root = home, .relative = ".fx/skills/release/SKILL.md", .reviewed = true },
-        // Normal work keeps its path: a new file anywhere else needs no review.
-        .{ .root = home, .relative = "notes.txt", .reviewed = false },
-        .{ .root = home, .relative = ".config/tool/settings.toml", .reviewed = false },
+        // New files outside the workspace go to review, while plain new files inside the workspace do not.
+        .{ .root = home, .relative = "notes.txt", .reviewed = true },
+        .{ .root = home, .relative = ".config/tool/settings.toml", .reviewed = true },
+        .{ .root = workspace, .relative = "notes.txt", .reviewed = false },
+        .{ .root = workspace, .relative = ".config/tool/settings.toml", .reviewed = false },
         .{ .root = workspace, .relative = "src/config", .reviewed = false },
         .{ .root = workspace, .relative = "functions/index.js", .reviewed = false },
         .{ .root = workspace, .relative = "clone.git/src/hooks/useThing.ts", .reviewed = false },
@@ -13420,6 +13486,335 @@ test "in auto mode a new fish file goes to the reviewer when the fish config fol
     try std.testing.expect(!sensitiveAutoWriteTarget(canonical));
     _ = try requestPermissionOutcome(input, arena, .{ .id = "fish-link", .name = "write_file", .arguments_json = out.written() }, .auto, &.{});
     try std.testing.expectEqual(@as(usize, 1), fake.calls);
+}
+
+test "in auto mode new external files and workspace control files go to the reviewer while plain workspace files do not" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "workspace/sub", "workspace/mirror.git", "workspace/clone.git/src", "external", "home" }) |dir| {
+        try tmp.dir.createDirPath(io_mod.getIo(), dir);
+    }
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const external = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "external");
+    defer alloc.free(external);
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var fake = FakeAutoClassifier{};
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify),
+    );
+    input.workspace_root = workspace;
+
+    const Case = struct { root: []const u8, relative: []const u8, reviewed: bool };
+    for ([_]Case{
+        // Control files inside the workspace (absent).
+        .{ .root = workspace, .relative = ".git", .reviewed = true },
+        .{ .root = workspace, .relative = "sub/.git", .reviewed = true },
+        .{ .root = workspace, .relative = "sub/.GIT", .reviewed = true },
+        .{ .root = workspace, .relative = "sub/.g\u{200C}it", .reviewed = true },
+        .{ .root = workspace, .relative = "sub/\u{F029}git", .reviewed = true },
+        .{ .root = workspace, .relative = "sub/.git/info/attributes", .reviewed = true },
+        .{ .root = workspace, .relative = "sub/.git/HEAD", .reviewed = true },
+        .{ .root = workspace, .relative = "sub/.git/linked.inc", .reviewed = true },
+        .{ .root = workspace, .relative = "mirror.git/info/attributes", .reviewed = true },
+        .{ .root = workspace, .relative = "mirror.git/HEAD", .reviewed = true },
+        .{ .root = workspace, .relative = "mirror.git/head", .reviewed = true },
+        .{ .root = workspace, .relative = "mirror.git/commondir", .reviewed = true },
+        .{ .root = workspace, .relative = "mirror.git/config.local", .reviewed = true },
+        .{ .root = workspace, .relative = "mirror.git/refs/heads/main", .reviewed = true },
+        .{ .root = workspace, .relative = "mirror.git/packed-refs", .reviewed = true },
+        .{ .root = workspace, .relative = "mirror.git/worktrees/side/info/exclude", .reviewed = true },
+        .{ .root = workspace, .relative = "mirror.git/worktrees/side/HEAD", .reviewed = true },
+        .{ .root = workspace, .relative = "mirror.git/worktrees/side/commondir", .reviewed = true },
+        .{ .root = workspace, .relative = "mirror.git/worktrees/side/gitdir", .reviewed = true },
+        .{ .root = workspace, .relative = ".gitmodules", .reviewed = true },
+        .{ .root = workspace, .relative = "sub/.gitmodules", .reviewed = true },
+        .{ .root = workspace, .relative = ".gitattributes", .reviewed = true },
+        .{ .root = workspace, .relative = ".husky/pre-commit", .reviewed = true },
+        .{ .root = workspace, .relative = ".HUSKY/post-merge", .reviewed = true },
+        .{ .root = workspace, .relative = ".hu\u{17F}\u{212A}y/pre-push", .reviewed = true },
+        .{ .root = workspace, .relative = ".config/rex/fx.lua", .reviewed = true },
+        .{ .root = workspace, .relative = ".config/systemd/user/app.service", .reviewed = true },
+        .{ .root = workspace, .relative = ".config/systemd/user-generators/gen", .reviewed = true },
+        .{ .root = workspace, .relative = ".local/bin/helper", .reviewed = true },
+        .{ .root = workspace, .relative = ".npmrc", .reviewed = true },
+        .{ .root = workspace, .relative = ".netrc", .reviewed = true },
+        .{ .root = workspace, .relative = ".envrc", .reviewed = true },
+        // New files outside the workspace always go to review.
+        .{ .root = external, .relative = "fresh.txt", .reviewed = true },
+        .{ .root = home, .relative = "notes.txt", .reviewed = true },
+        .{ .root = home, .relative = ".agents/skills/demo/SKILL.md", .reviewed = true },
+        .{ .root = home, .relative = ".config/rex/fx.lua", .reviewed = true },
+        .{ .root = home, .relative = ".local/bin/helper", .reviewed = true },
+        .{ .root = home, .relative = ".npmrc", .reviewed = true },
+        .{ .root = home, .relative = ".netrc", .reviewed = true },
+        .{ .root = home, .relative = ".envrc", .reviewed = true },
+        // Plain new files inside the workspace remain unreviewed.
+        .{ .root = workspace, .relative = "notes.txt", .reviewed = false },
+        .{ .root = workspace, .relative = "src/config", .reviewed = false },
+        .{ .root = workspace, .relative = "src/info/doc.md", .reviewed = false },
+        .{ .root = workspace, .relative = ".gitignore", .reviewed = false },
+        .{ .root = workspace, .relative = "foo.git", .reviewed = false },
+        .{ .root = workspace, .relative = "husky.config.js", .reviewed = false },
+        .{ .root = workspace, .relative = "clone.git/src/hooks/useThing.ts", .reviewed = false },
+        .{ .root = workspace, .relative = "clone.git/src/info/doc.md", .reviewed = false },
+        .{ .root = workspace, .relative = "clone.git/src/head", .reviewed = false },
+        .{ .root = workspace, .relative = "AGENTS.md", .reviewed = false },
+        .{ .root = workspace, .relative = ".fx/skills/build/SKILL.md", .reviewed = false },
+    }) |case| {
+        const target_path = try std.Io.Dir.path.join(arena, &.{ case.root, case.relative });
+        var out: std.Io.Writer.Allocating = .init(arena);
+        try out.writer.writeAll("{\"path\":");
+        try std.json.Stringify.value(target_path, .{}, &out.writer);
+        try out.writer.writeAll(",\"content\":\"test\\n\"}");
+        const before = fake.calls;
+        _ = try requestPermissionOutcome(input, arena, .{ .id = "new-ctrl", .name = "write_file", .arguments_json = out.written() }, .auto, &.{});
+        std.testing.expectEqual(before + @intFromBool(case.reviewed), fake.calls) catch |err| {
+            std.debug.print("path {s}\n", .{case.relative});
+            return err;
+        };
+    }
+
+    // Fixed-seed fuzz over sensitiveAutoWriteTarget and gitPrivateTarget.
+    var prng = std.Random.DefaultPrng.init(0x2026_1227);
+    const rand = prng.random();
+    const control_parts = [_][]const u8{
+        ".git",
+        ".git/info/attributes",
+        ".git/HEAD",
+        ".gitmodules",
+        ".gitattributes",
+        ".husky/pre-commit",
+        ".config/rex/fx.lua",
+        ".config/systemd/user/x.service",
+        "mirror.git/info/exclude",
+        "mirror.git/HEAD",
+    };
+    const plain_parts = [_][]const u8{
+        "notes.txt",
+        "src/config",
+        "src/info/doc.md",
+        ".gitignore",
+        "foo.git",
+        "husky.config.js",
+        "clone.git/src/hooks/a.ts",
+        "clone.git/src/info/b.md",
+        "clone.git/src/head",
+    };
+    var var_buf: [128]u8 = undefined;
+    var path_buf: [256]u8 = undefined;
+    for (0..256) |_| {
+        const is_ctrl = rand.boolean();
+        const raw = if (is_ctrl) control_parts[rand.uintLessThan(usize, control_parts.len)] else plain_parts[rand.uintLessThan(usize, plain_parts.len)];
+        for (raw, 0..) |ch, idx| {
+            var_buf[idx] = if (std.ascii.isAlphabetic(ch) and rand.boolean())
+                (if (std.ascii.isUpper(ch)) std.ascii.toLower(ch) else std.ascii.toUpper(ch))
+            else
+                ch;
+        }
+        const full = try std.mem.print(&path_buf, "/Users/example/ws/{s}", .{var_buf[0..raw.len]});
+        try std.testing.expectEqual(is_ctrl, sensitiveAutoWriteTarget(full));
+    }
+}
+
+const sensitive_auto_write_fuzz_buffer_bytes = 2048;
+
+fn fuzzSensitiveAutoWriteTarget(_: void, smith: *std.testing.Smith) !void {
+    var buf: [sensitive_auto_write_fuzz_buffer_bytes]u8 = undefined;
+    const raw = buf[0..smith.slice(&buf)];
+    const raw_match = sensitiveAutoWriteTarget(raw);
+    _ = gitPrivateTarget(raw);
+    const trimmed = std.mem.trimEnd(u8, raw, "/");
+    try std.testing.expectEqual(raw_match, sensitiveAutoWriteTarget(trimmed));
+    const suffixes = [_][]const u8{
+        ".git",
+        ".git/info/attributes",
+        ".git/HEAD",
+        ".gitmodules",
+        ".gitattributes",
+        ".husky/pre-commit",
+        ".config/rex/fx.lua",
+        ".config/systemd/user-generators/gen",
+        "mirror.git/info/exclude",
+        "mirror.git/HEAD",
+        "mirror.git/commondir",
+        "mirror.git/worktrees/side/commondir",
+        "mirror.git/refs/heads/main",
+        ".local/bin/helper",
+    };
+    var joined_buf: [sensitive_auto_write_fuzz_buffer_bytes + 64]u8 = undefined;
+    const suffix = suffixes[smith.valueRangeLessThan(u8, 0, suffixes.len)];
+    const full = try std.mem.print(&joined_buf, "{s}/{s}", .{ trimmed, suffix });
+    try std.testing.expect(sensitiveAutoWriteTarget(full));
+}
+
+test "sensitive auto write target matcher recognizes git and control paths without crashing on fuzzed bytes" {
+    const seed = @import("fuzz_seed");
+    try std.testing.fuzz({}, fuzzSensitiveAutoWriteTarget, .{
+        .corpus = &([_][]const u8{
+            seed.encode(&.{ .{ .bytes = "/Users/example/ws" }, .{ .int = 0 } }),
+            seed.encode(&.{ .{ .bytes = "" }, .{ .int = 1 } }),
+            seed.encode(&.{ .{ .bytes = "relative/path/" }, .{ .int = 2 } }),
+            seed.encode(&.{ .{ .bytes = "/Users/example/clone.git/src" }, .{ .int = 8 } }),
+            seed.encode(&.{ .{ .bytes = "/Users/example/ws\\.mcp.json" }, .{ .int = 5 } }),
+            seed.encode(&.{ .{ .bytes = "/Users/example/.zshrc" }, .{ .int = 6 } }),
+            seed.encode(&.{ .{ .bytes = "/Users/example/ws" }, .{ .int = 10 } }),
+            seed.encode(&.{ .{ .bytes = "/Users/example/ws///" }, .{ .int = 12 } }),
+        } ++ @import("fuzz_corpus").sensitive_auto_write_target.*),
+    });
+}
+
+test "every saved input of the sensitive_auto_write_target fuzz target fits its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").sensitive_auto_write_target, sensitive_auto_write_fuzz_buffer_bytes);
+}
+
+test "fileMutationAuthorizationMayBypassAutoReview fails closed when written path cannot be built" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var fake = FakeAutoClassifier{};
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify),
+    );
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const workspace = try io_mod.dirRealpathAlloc(arena, tmp.dir, "workspace");
+    input.workspace_root = workspace;
+    const preflight = try preflightFileMutation(arena, .{
+        .id = "fail-closed-written",
+        .name = "write_file",
+        .arguments_json = "{\"path\":\"plain.txt\",\"content\":\"ok\\n\"}",
+    }, fileMutationPreflightRequest(input, .auto, &.{}));
+    const auth = switch (preflight) {
+        .prompt, .permission_required => |value| value,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expect(try fileMutationAuthorizationMayBypassAutoReview(arena, input, auth));
+    input.access_scope = workspace_access.AccessScope.primaryOnly(workspace);
+    input.workspace_root = "";
+    try std.testing.expect(!try fileMutationAuthorizationMayBypassAutoReview(arena, input, auth));
+}
+
+test "in auto mode every write inside fx's home folder goes to the reviewer, including when workspace is HOME or FX_HOME is inside it" {
+    const alloc = std.testing.allocator;
+    const profile_paths = @import("../shared/profile_paths.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "home/.fx", "workspace/.my-fx" }) |dir| {
+        try tmp.dir.createDirPath(io_mod.getIo(), dir);
+    }
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/.fx/auth.json", .data = "old\n" });
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "workspace/.my-fx/auth.json", .data = "old\n" });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var fake = FakeAutoClassifier{};
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify),
+    );
+    input.workspace_root = home;
+
+    for ([_]struct { rel: []const u8, reviewed: bool }{
+        .{ .rel = ".fx/auth.json", .reviewed = true },
+        .{ .rel = ".fx/chatgpt-auth.json", .reviewed = true },
+        .{ .rel = ".fx/hosts/group.json", .reviewed = true },
+        .{ .rel = ".fx/logins/account.json", .reviewed = true },
+        .{ .rel = ".fx/credentials/tok.json", .reviewed = true },
+        .{ .rel = ".fx/mcp-credentials/credentials-v2.json", .reviewed = true },
+        .{ .rel = ".fx/intercom/state.json", .reviewed = true },
+        .{ .rel = ".fx/rex/state.json", .reviewed = true },
+        .{ .rel = ".fx/run/pid", .reviewed = true },
+        .{ .rel = ".fx/notes.txt", .reviewed = true },
+        .{ .rel = ".FX/notes.txt", .reviewed = true },
+        .{ .rel = "plain.txt", .reviewed = false },
+        .{ .rel = ".fx-other/plain.txt", .reviewed = false },
+    }) |case| {
+        const target_path = try std.Io.Dir.path.join(arena, &.{ home, case.rel });
+        var out: std.Io.Writer.Allocating = .init(arena);
+        try out.writer.writeAll("{\"path\":");
+        try std.json.Stringify.value(target_path, .{}, &out.writer);
+        try out.writer.writeAll(",\"content\":\"new\\n\"}");
+        const before = fake.calls;
+        _ = try requestPermissionOutcome(input, arena, .{ .id = "fx-home", .name = "write_file", .arguments_json = out.written() }, .auto, &.{});
+        try std.testing.expectEqual(before + @intFromBool(case.reviewed), fake.calls);
+    }
+
+    const custom_fx = try std.Io.Dir.path.join(alloc, &.{ workspace, ".my-fx" });
+    defer alloc.free(custom_fx);
+    try profile_paths.useFxHome(custom_fx, null);
+    defer profile_paths.resetFxHomeForTest();
+    input.workspace_root = workspace;
+
+    for ([_]struct { rel: []const u8, reviewed: bool }{
+        .{ .rel = ".my-fx/auth.json", .reviewed = true },
+        .{ .rel = ".my-fx/hosts/group.json", .reviewed = true },
+        .{ .rel = ".my-fx-other/plain.txt", .reviewed = false },
+        .{ .rel = "plain.txt", .reviewed = false },
+    }) |case| {
+        const target_path = try std.Io.Dir.path.join(arena, &.{ workspace, case.rel });
+        var out: std.Io.Writer.Allocating = .init(arena);
+        try out.writer.writeAll("{\"path\":");
+        try std.json.Stringify.value(target_path, .{}, &out.writer);
+        try out.writer.writeAll(",\"content\":\"new\\n\"}");
+        const before = fake.calls;
+        _ = try requestPermissionOutcome(input, arena, .{ .id = "fx-home-custom", .name = "write_file", .arguments_json = out.written() }, .auto, &.{});
+        try std.testing.expectEqual(before + @intFromBool(case.reviewed), fake.calls);
+    }
+
+    // Fixed-seed fuzz over fx's home folder names and sibling names.
+    profile_paths.resetFxHomeForTest();
+    input.workspace_root = home;
+    var prng = std.Random.DefaultPrng.init(0x2026_1226);
+    const rand = prng.random();
+    const dirs = [_][]const u8{ ".fx", ".FX", ".Fx", ".f\u{200C}x" };
+    const leaves = [_][]const u8{ "auth.json", "hosts/a.json", "logins/b.json", "rex/c.json", "run/d", "notes.txt" };
+    const siblings = [_][]const u8{ ".fx-other/a.txt", "notes.txt", "sub/file.md" };
+    for (0..32) |_| {
+        const inside = rand.boolean();
+        const target_path = if (inside)
+            try std.Io.Dir.path.join(arena, &.{ home, dirs[rand.uintLessThan(usize, dirs.len)], leaves[rand.uintLessThan(usize, leaves.len)] })
+        else
+            try std.Io.Dir.path.join(arena, &.{ home, siblings[rand.uintLessThan(usize, siblings.len)] });
+        var out: std.Io.Writer.Allocating = .init(arena);
+        try out.writer.writeAll("{\"path\":");
+        try std.json.Stringify.value(target_path, .{}, &out.writer);
+        try out.writer.writeAll(",\"content\":\"v\\n\"}");
+        const before = fake.calls;
+        _ = try requestPermissionOutcome(input, arena, .{ .id = "fx-home-fuzz", .name = "write_file", .arguments_json = out.written() }, .auto, &.{});
+        try std.testing.expectEqual(before + @intFromBool(inside), fake.calls);
+    }
 }
 
 test "logout files go to the auto reviewer but are not shell snapshot startup files" {
@@ -14583,7 +14978,7 @@ test "automatic added-root write bypasses reviewer while untrusted external writ
         expected_review_calls: usize,
     }{
         .{ .id = "added-write", .root = added, .expected_review_calls = 0 },
-        .{ .id = "external-write", .root = external, .expected_review_calls = 0 },
+        .{ .id = "external-write", .root = external, .expected_review_calls = 1 },
     };
     for (cases) |case| {
         const target_path = try std.Io.Dir.path.join(arena, &.{ case.root, "note.txt" });
@@ -15926,8 +16321,9 @@ test "B1850 U1: always on ext_a retargeted to new ext_b file in auto keeps ext_a
     const arena = arena_state.allocator();
     var worker: WorkerRuntime = .{};
     defer worker.deinit(alloc);
+    var clear = FakeAutoClassifier{};
     var seq = SequencePrompter{ .decisions = &.{ .always, .deny } };
-    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.withOverride(@ptrCast(&clear), FakeAutoClassifier.classify));
     input.workspace_root = fx.workspace;
     input.permission_prompter = seq.prompter();
     const call = try fx.writeNoteCall(arena, "b1850-u1-auto-new-file");
@@ -15947,6 +16343,7 @@ test "B1850 U1: always on ext_a retargeted to new ext_b file in auto keeps ext_a
         initial.execution_authority.?,
         initial.human_approval,
     );
+    try std.testing.expectEqual(@as(usize, 1), clear.calls);
     try std.testing.expectEqual(@as(usize, 1), seq.calls);
     const offer = auto_recheck.execution_authority.?.file_mutation.grant_offer.?;
     const ext_a_other = try std.Io.Dir.path.join(arena, &.{ fx.ext_a, "other.txt" });
@@ -16058,8 +16455,9 @@ test "B1796 U1: once on ext_a retargeted to new ext_b file in auto keeps ext_a o
     const arena = arena_state.allocator();
     var worker: WorkerRuntime = .{};
     defer worker.deinit(alloc);
+    var clear = FakeAutoClassifier{};
     var seq = SequencePrompter{ .decisions = &.{ .once, .deny } };
-    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.withOverride(@ptrCast(&clear), FakeAutoClassifier.classify));
     input.workspace_root = fx.workspace;
     input.permission_prompter = seq.prompter();
     const call = try fx.writeNoteCall(arena, "b1796-u1-once-auto-new-file");
@@ -16079,6 +16477,7 @@ test "B1796 U1: once on ext_a retargeted to new ext_b file in auto keeps ext_a o
         initial.execution_authority.?,
         initial.human_approval,
     );
+    try std.testing.expectEqual(@as(usize, 1), clear.calls);
     try std.testing.expectEqual(@as(usize, 1), seq.calls);
     try std.testing.expectEqual(ToolPermissionDecision.once, auto_recheck.decision);
     const file_auth = auto_recheck.execution_authority.?.file_mutation;
@@ -17118,7 +17517,7 @@ test "raw shell commands never collide with monitor keys, old plain-run keys sti
     try std.testing.expect(!session_permission_state.RuleKey.eql(k_real_stream, k_real_5m));
     try std.testing.expect(!session_permission_state.RuleKey.eql(k_real_5m, k_real_10m));
 
-    // R3.5: an old plain-run saved key ("foreground", the command text alone)
+    // RULES H2: an old plain-run saved key ("foreground", the command text alone)
     // cannot say which shell profile it was saved for, so it no longer equals
     // the profiled key: its allow approves nothing, and its deny still
     // refuses the plain run.
@@ -17685,7 +18084,7 @@ test "monitor readmission exact scheduled command, stream, reminder, configured 
         .{ .call = sched_call, .mode = .ask, .rules = configured_rules, .source = .configured_rule, .kind = .scheduled, .every = "5m" },
         .{ .call = sched_call, .mode = .yolo, .source = .yolo, .kind = .scheduled, .every = "5m" },
         // The approval a monitor got when it started covers its restart, so
-        // ask and auto mode need no rule and call no reviewer (R4.2).
+        // ask and auto mode need no rule and call no reviewer (RULES S1).
         .{ .call = sched_call, .mode = .ask, .source = .monitor_start, .kind = .scheduled, .every = "5m" },
         .{ .call = sched_call, .mode = .auto, .source = .monitor_start, .kind = .scheduled, .every = "5m" },
         .{ .call = stream_call, .mode = .auto, .source = .monitor_start, .kind = .stream, .every = null },
@@ -18869,7 +19268,7 @@ test "shell input admission returns non-TTY error for running captured sessions 
     corrupt_entry.deinit(alloc);
     try std.testing.expectEqual(@as(?permission_auto_classifier.ShellInputReceiver, null), try shellInputReceiver(input, arena, running_call));
 
-    // Session IDs are rendered through terminalSafe (R4.6).
+    // Session IDs are rendered through terminalSafe (RULES S8).
     const ansi_call: ToolCall = .{ .id = "ansi", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"\\u001b[31mcap\\u001b[0m\",\"chars\":\"x\\n\"}" };
     const ansi_text = try shellInputNotTtyText(arena, ansi_call);
     try std.testing.expect(std.mem.findScalar(u8, ansi_text, 0x1b) == null);
@@ -19029,7 +19428,7 @@ test "oversized write_file overwrite diff returns actionable advice without prom
     try std.testing.expect(!unavailableReviewAsks(parent_inp, parent_held));
     try std.testing.expectEqual(@as(usize, 0), parent_prompter.calls);
 
-    // 3. read_file deny halts before reading/diffing and suppresses advice entirely (no byte-length/diff oracle, R4.2).
+    // 3. read_file deny halts before reading/diffing and suppresses advice entirely (no byte-length/diff oracle, RULES S1).
     var deny_read = [_]types.PermissionRule{.{
         .permission = @constCast("read"),
         .pattern = @constCast("*"),
@@ -19973,4 +20372,407 @@ test "mcp_admission_availability: advertised MCP admission fails closed on unava
 
 test "every saved input of the mcp_admission_availability fuzz target starts with the length of the bytes it holds, within its buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").mcp_admission_availability, mcp_admission_availability_buffer_bytes);
+}
+
+test "auto mode admission reviews non-direct shell commands" {
+    const Helper = struct {
+        fn shellArgs(arena: Allocator, command: []const u8, profile: ?[]const u8) ![]const u8 {
+            if (profile) |p| {
+                return arena.print(
+                    "{{\"action\":\"run\",\"command\":{f},\"profile\":{f}}}",
+                    .{ std.json.fmt(command, .{}), std.json.fmt(p, .{}) },
+                );
+            }
+            return arena.print(
+                "{{\"action\":\"run\",\"command\":{f}}}",
+                .{std.json.fmt(command, .{})},
+            );
+        }
+
+        fn expectReviewed(
+            input: Input,
+            arena: Allocator,
+            fake: *FakeAutoClassifier,
+            command: []const u8,
+            profile: ?[]const u8,
+        ) !void {
+            const before = fake.calls;
+            const args = try shellArgs(arena, command, profile);
+            const outcome = try requestPermissionOutcome(
+                input,
+                arena,
+                .{ .id = "probe", .name = "shell", .arguments_json = args },
+                .auto,
+                &.{},
+            );
+            try std.testing.expectEqual(before + 1, fake.calls);
+            try std.testing.expectEqual(ToolPermissionDecision.once, outcome.decision);
+            const auth = outcome.execution_authority orelse return error.TestExpectedEqual;
+            try std.testing.expectEqual(
+                command_admission.ShellAuthorizationSource.auto_classifier,
+                auth.run_command.shell_allowed.source,
+            );
+        }
+
+        fn expectDirectOnly(
+            input: Input,
+            arena: Allocator,
+            fake: *FakeAutoClassifier,
+            command: []const u8,
+            profile: ?[]const u8,
+        ) !void {
+            const before = fake.calls;
+            const args = try shellArgs(arena, command, profile);
+            const outcome = try requestPermissionOutcome(
+                input,
+                arena,
+                .{ .id = "probe", .name = "shell", .arguments_json = args },
+                .auto,
+                &.{},
+            );
+            try std.testing.expectEqual(before, fake.calls);
+            try std.testing.expectEqual(ToolPermissionDecision.once, outcome.decision);
+            const auth = outcome.execution_authority orelse return error.TestExpectedEqual;
+            try std.testing.expect(auth.run_command == .direct_only);
+        }
+    };
+
+    shell_snapshot.resetProcessOwnerForTest(noNamesSnapshotCapture);
+    defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
+    command_effect.setGitPreparedForTest(.{ .ready = .{ .executable = "/usr/bin/git", .filter_names = &.{} } });
+    defer command_effect.setGitPreparedForTest(null);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    var fake = FakeAutoClassifier{ .decision = .clear };
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify),
+    );
+    input.workspace_root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+
+    const reviewed_both = [_][]const u8{
+        "zig build",
+        "zig build test",
+        "npm test",
+        "npm install",
+        "npm run build",
+        "bun test",
+        "pnpm test",
+        "yarn test",
+        "node -v",
+        "which sh",
+        "git status && ls",
+        "git status 2>&1",
+        "cat README.md",
+        "fx session current",
+        "fx session info",
+        "fx session status ok",
+    };
+    const profiles = [_]?[]const u8{ "clean", null };
+    for (profiles) |profile| {
+        for (reviewed_both) |command| {
+            try Helper.expectReviewed(input, arena, &fake, command, profile);
+        }
+    }
+
+    const clean_only_direct = [_][]const u8{
+        "pwd",
+        "ls",
+        "cat",
+        "printf x",
+        "wc -l",
+        "head -n 1",
+        "tail -n 1",
+        "grep x",
+        "ls | cat",
+        "pwd | cat",
+        "git status | wc -l",
+        "ls | head -n 1",
+        "pwd | wc -l",
+    };
+    for (clean_only_direct) |command| {
+        try Helper.expectDirectOnly(input, arena, &fake, command, "clean");
+        try Helper.expectReviewed(input, arena, &fake, command, null);
+    }
+
+    for ([_][]const u8{ "git status", "git diff", "git log -n 5" }) |command| {
+        try Helper.expectDirectOnly(input, arena, &fake, command, "clean");
+        try Helper.expectDirectOnly(input, arena, &fake, command, null);
+    }
+
+    var deny_rules = [_]types.PermissionRule{
+        .{ .permission = @constCast("bash"), .pattern = @constCast("pwd"), .action = .deny },
+        .{ .permission = @constCast("bash"), .pattern = @constCast("git status"), .action = .deny },
+    };
+    input.permission_rules = .{ .rules = &deny_rules };
+    for ([_]struct { cmd: []const u8, profile: ?[]const u8 }{
+        .{ .cmd = "pwd", .profile = "clean" },
+        .{ .cmd = "git status", .profile = null },
+        .{ .cmd = "git status", .profile = "clean" },
+    }) |case| {
+        const before = fake.calls;
+        const outcome = try requestPermissionOutcome(
+            input,
+            arena,
+            .{ .id = "deny", .name = "shell", .arguments_json = try Helper.shellArgs(arena, case.cmd, case.profile) },
+            .auto,
+            &.{},
+        );
+        try std.testing.expectEqual(ToolPermissionDecision.policy_denied, outcome.decision);
+        try std.testing.expect(outcome.execution_authority == null);
+        try std.testing.expectEqual(before, fake.calls);
+    }
+
+    var ask_rules = [_]types.PermissionRule{
+        .{ .permission = @constCast("bash"), .pattern = @constCast("pwd"), .action = .ask },
+    };
+    input.permission_rules = .{ .rules = &ask_rules };
+    input.permission_prompter = null;
+    {
+        const before = fake.calls;
+        const outcome = try requestPermissionOutcome(
+            input,
+            arena,
+            .{ .id = "ask", .name = "shell", .arguments_json = try Helper.shellArgs(arena, "pwd", "clean") },
+            .auto,
+            &.{},
+        );
+        try std.testing.expectEqual(ToolPermissionDecision.permission_required, outcome.decision);
+        try std.testing.expectEqual(@as(?command_admission.PermissionRequirement, .configured_rule), outcome.requirement);
+        try std.testing.expectEqual(before, fake.calls);
+    }
+
+    var allow_rules = [_]types.PermissionRule{
+        .{ .permission = @constCast("bash"), .pattern = @constCast("npm test"), .action = .allow },
+        .{ .permission = @constCast("bash"), .pattern = @constCast("zig build"), .action = .allow },
+    };
+    input.permission_rules = .{ .rules = &allow_rules };
+    for (profiles) |profile| {
+        for ([_][]const u8{ "npm test", "zig build" }) |command| {
+            const before = fake.calls;
+            const outcome = try requestPermissionOutcome(
+                input,
+                arena,
+                .{ .id = "allow", .name = "shell", .arguments_json = try Helper.shellArgs(arena, command, profile) },
+                .auto,
+                &.{},
+            );
+            try std.testing.expectEqual(ToolPermissionDecision.once, outcome.decision);
+            try std.testing.expectEqual(
+                command_admission.ShellAuthorizationSource.configured_rule,
+                outcome.execution_authority.?.run_command.shell_allowed.source,
+            );
+            try std.testing.expectEqual(before, fake.calls);
+        }
+    }
+
+    input.permission_rules = .{};
+    input.auto_classifier = permission_auto_classifier.Classifier.disabled();
+    for (profiles) |profile| {
+        for ([_][]const u8{ "npm test", "zig build", "which sh", "node -v" }) |command| {
+            const outcome = try requestPermissionOutcome(
+                input,
+                arena,
+                .{ .id = "disabled", .name = "shell", .arguments_json = try Helper.shellArgs(arena, command, profile) },
+                .auto,
+                &.{},
+            );
+            try std.testing.expect(outcome.execution_authority == null);
+            try std.testing.expectEqual(@as(?types.ToolPermissionDenialReason, .review_unavailable), outcome.denial_reason);
+        }
+    }
+    for ([_][]const u8{ "pwd", "printf x" }) |command| {
+        const clean_direct = try requestPermissionOutcome(
+            input,
+            arena,
+            .{ .id = "disabled-direct", .name = "shell", .arguments_json = try Helper.shellArgs(arena, command, "clean") },
+            .auto,
+            &.{},
+        );
+        try std.testing.expectEqual(ToolPermissionDecision.once, clean_direct.decision);
+        try std.testing.expect(clean_direct.execution_authority.?.run_command == .direct_only);
+    }
+}
+
+test "auto mode admission fixed-seed fuzz reviews non-direct shell commands" {
+    const alloc = std.testing.allocator;
+    const Kind = enum { git_read, clean_read, reviewed };
+    const Entry = struct { command: []const u8, kind: Kind };
+    const base = [_]Entry{
+        .{ .command = "git status", .kind = .git_read },
+        .{ .command = "git diff", .kind = .git_read },
+        .{ .command = "git log -n 5", .kind = .git_read },
+        .{ .command = "pwd", .kind = .clean_read },
+        .{ .command = "ls", .kind = .clean_read },
+        .{ .command = "cat", .kind = .clean_read },
+        .{ .command = "printf x", .kind = .clean_read },
+        .{ .command = "wc -l", .kind = .clean_read },
+        .{ .command = "head -n 1", .kind = .clean_read },
+        .{ .command = "tail -n 1", .kind = .clean_read },
+        .{ .command = "grep x", .kind = .clean_read },
+        .{ .command = "zig build", .kind = .reviewed },
+        .{ .command = "npm test", .kind = .reviewed },
+        .{ .command = "npm install", .kind = .reviewed },
+        .{ .command = "bun test", .kind = .reviewed },
+        .{ .command = "pnpm test", .kind = .reviewed },
+        .{ .command = "yarn test", .kind = .reviewed },
+        .{ .command = "node -v", .kind = .reviewed },
+        .{ .command = "which sh", .kind = .reviewed },
+        .{ .command = "cat README.md", .kind = .reviewed },
+        .{ .command = "fx session current", .kind = .reviewed },
+    };
+
+    shell_snapshot.resetProcessOwnerForTest(noNamesSnapshotCapture);
+    defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
+    command_effect.setGitPreparedForTest(.{ .ready = .{ .executable = "/usr/bin/git", .filter_names = &.{} } });
+    defer command_effect.setGitPreparedForTest(null);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace_root);
+
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var fake = FakeAutoClassifier{ .decision = .clear };
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify),
+    );
+    input.workspace_root = workspace_root;
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+
+    var prng = std.Random.DefaultPrng.init(0x2026_1227);
+    const rng = prng.random();
+    var admitted: usize = 0;
+    var reviewed: usize = 0;
+
+    for (0..200) |_| {
+        _ = arena_state.reset(.retain_capacity);
+        const arena = arena_state.allocator();
+        const entry = base[rng.uintLessThan(usize, base.len)];
+        const suffix_kind = rng.uintLessThan(u8, 6);
+        const command = switch (suffix_kind) {
+            0 => try arena.print("{s} && {s}", .{ entry.command, base[rng.uintLessThan(usize, base.len)].command }),
+            1 => try arena.print("{s} | wc -l", .{entry.command}),
+            2 => try arena.print("{s} 2>&1", .{entry.command}),
+            else => entry.command,
+        };
+        const is_clean = rng.boolean();
+        const profile = if (is_clean) "clean" else "user";
+        const args = try arena.print(
+            "{{\"action\":\"run\",\"command\":{f},\"profile\":{f}}}",
+            .{ std.json.fmt(command, .{}), std.json.fmt(profile, .{}) },
+        );
+        const before = fake.calls;
+        const outcome = try requestPermissionOutcome(
+            input,
+            arena,
+            .{ .id = "fuzz", .name = "shell", .arguments_json = args },
+            .auto,
+            &.{},
+        );
+        const expect_direct = switch (suffix_kind) {
+            0, 2 => false,
+            // `wc -l` is a non-git direct stage, so piping to it stays direct
+            // only under `clean` when the upstream stage is also direct.
+            1 => is_clean and entry.kind != .reviewed,
+            else => switch (entry.kind) {
+                .git_read => true,
+                .clean_read => is_clean,
+                .reviewed => false,
+            },
+        };
+        if (expect_direct) {
+            admitted += 1;
+            try std.testing.expectEqual(before, fake.calls);
+            try std.testing.expect(outcome.execution_authority.?.run_command == .direct_only);
+        } else {
+            reviewed += 1;
+            try std.testing.expectEqual(before + 1, fake.calls);
+            try std.testing.expectEqual(
+                command_admission.ShellAuthorizationSource.auto_classifier,
+                outcome.execution_authority.?.run_command.shell_allowed.source,
+            );
+        }
+    }
+    try std.testing.expect(admitted > 0 and reviewed > 0);
+}
+
+test "ask-safe-labels: monitor and vision permission labels stay terminal-safe and bounded" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const unsafe_cadence = "5m\x1b[31m\xc2\x9b\u{202e}";
+    const sched_label = try formatMonitorCommandLabel(arena, "monitor.scheduled", unsafe_cadence, "echo ok");
+    try std.testing.expect(text_utils.isTerminalSafe(sched_label));
+    try std.testing.expect(std.mem.find(u8, sched_label, "\\x1b[31m\\u{009b}\\u{202e}") != null);
+
+    const ctx_with_until: command_admission.CommandContext = .{
+        .command = "echo ok",
+        .resolved_cwd = "/Users/example/ws",
+        .target_os = .linux,
+        .monitor_kind = .scheduled,
+        .monitor_every = unsafe_cadence,
+        .monitor_until = "done",
+    };
+    const expl_until = (try monitorCommandExplanation(arena, ctx_with_until)).?;
+    try std.testing.expect(text_utils.isTerminalSafe(expl_until));
+
+    var ctx_no_until = ctx_with_until;
+    ctx_no_until.monitor_until = null;
+    const expl_plain = (try monitorCommandExplanation(arena, ctx_no_until)).?;
+    try std.testing.expect(text_utils.isTerminalSafe(expl_plain));
+
+    const vision_targets = [_]command_admission.VisionPathExecutionTarget{
+        .{
+            .canonical_path = "/Users/example/img_\x1b[31m\u{202e}.png",
+            .identity = .{ .device = 1, .inode = 2, .kind = .file },
+        },
+    };
+    const vision_label = try formatVisionPathPermissionLabel(arena, .{ .targets = &vision_targets });
+    try std.testing.expect(text_utils.isTerminalSafe(vision_label));
+    try std.testing.expect(std.mem.find(u8, vision_label, "\\x1b[31m\\u{202e}") != null);
+
+    const expanded_path = try arena.alloc(u8, 2000);
+    @memset(expanded_path, 0x1b);
+    const oversized_targets = [_]command_admission.VisionPathExecutionTarget{
+        .{
+            .canonical_path = expanded_path,
+            .identity = .{ .device = 1, .inode = 3, .kind = .file },
+        },
+    };
+    try std.testing.expectError(error.RequestProjectionTooLarge, formatVisionPathPermissionLabel(arena, .{ .targets = &oversized_targets }));
+
+    if (comptime experiment_build.included) {
+        const registry = tool_dispatch.Registry{ .tools = &.{test_builtin_tools.monitor} };
+        var worker: WorkerRuntime = .{};
+        defer worker.deinit(std.testing.allocator);
+        const input = Input{
+            .worker = &worker,
+            .workspace_root = "/Users/example/ws",
+            .tool_registry = registry,
+            .permission_grants = &.{},
+            .permission_rules = .{},
+            .advertised_dynamic_tool_names = &.{},
+            .mcp_runtime = .{},
+        };
+        const long_every = "1m " ++ text_utils.repeat("x", 300) ++ "\x1b[2J\u{202e}";
+        const args = try arena.print("{{\"action\":\"start\",\"every\":{f},\"prompt\":\"ping\"}}", .{std.json.fmt(long_every, .{})});
+        const req = try interactivePermissionRequest(input, arena, .{ .id = "rem", .name = "monitor", .arguments_json = args }, null);
+        try std.testing.expect(text_utils.isTerminalSafe(req.label));
+        const rem_expl = req.explanation.?;
+        try std.testing.expect(text_utils.isTerminalSafe(rem_expl));
+        try std.testing.expect(rem_expl.len <= 256);
+    }
 }

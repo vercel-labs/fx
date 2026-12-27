@@ -1104,11 +1104,19 @@ const App = struct {
         try app.instances.seed.captureProfile(alloc, launch.modifiers.profile_name);
         app.instances.launched = 1;
         app.instances.startup_count = launch.modifiers.instances orelse app_instances_runtime.testHookCount();
-        try WorkspaceAppRuntime.applyLaunch(
-            &app,
-            launch.modifiers.additional_directories,
-            launch.modifiers.saved_directories_suppressed,
-        );
+        if (launch.upgrade_relaunch != null) {
+            try WorkspaceAppRuntime.applyUpgradeLaunch(
+                &app,
+                launch.modifiers.additional_directories,
+                launch.modifiers.saved_directories_suppressed,
+            );
+        } else {
+            try WorkspaceAppRuntime.applyLaunch(
+                &app,
+                launch.modifiers.additional_directories,
+                launch.modifiers.saved_directories_suppressed,
+            );
+        }
         if (comptime !host_target.is_wasm) {
             app.provider_selection.ensureGatewayHttpPool();
             if (app.provider_selection.selection().provider == .gateway) {
@@ -1558,7 +1566,7 @@ const App = struct {
         // Before taking owed notices and handing the terminal back, write any
         // transcript rows still owed to the primary screen/scrollback (for
         // example Ctrl+D directly from Ctrl+O after text streamed while it was
-        // open, UI-7.1, R1.8). Running before `owed_notices.take()` lets any
+        // open, UI-7.1, RULES A4). Running before `owed_notices.take()` lets any
         // committed frame mark its notices painted so shutdown never prints
         // them a second time.
         if (self.holdsTerminal() and upgrade == null) {
@@ -1590,7 +1598,7 @@ const App = struct {
         // instance that saved nothing to one that saved a turn.
         AgentsAppRuntime.liftResumeIntent(self);
         // Counted now, so every end of the exit, a cut too, says which
-        // prompts it drops (R3.8). None starts from here on: only the event
+        // prompts it drops (RULES D9). None starts from here on: only the event
         // loop, which the exit ended, sends a waiting prompt, and each
         // worker's queue closes as it is counted.
         var dropped_prompts = AgentsAppRuntime.closeQueuesForExit(self);
@@ -1718,7 +1726,7 @@ const App = struct {
         if (comptime experiment_build.included and !host_target.is_wasm) {
             // The check above holds the hook runtime, so the runtime ends after it. Its deinit ends the SessionEnd
             // hooks of the sessions still open, within the exit's deadline, and stops the hook processes still
-            // running, such as a SessionEnd hook from /new (R3.9).
+            // running, such as a SessionEnd hook from /new (RULES D7).
             if (self.user_hooks) |*rt| rt.deinit();
             self.user_hooks = null;
         }
@@ -1838,7 +1846,7 @@ const App = struct {
         self.token_pass_check.deinit();
         _ = InputSubmitRuntime.discardSubmissions(self, main_agent, "shutdown");
         // Before the children close, as process exit does: a child its slot thread keeps is closed but never
-        // freed, and its prompts and their image snapshots go here (R3.9).
+        // freed, and its prompts and their image snapshots go here (RULES D7).
         _ = AgentsAppRuntime.discardChildSubmissions(self);
         InputSubmitRuntime.discardLaunchPrompt(self, "shutdown");
         shutdown_trace.beginCloseStage("children_close", "children_release");
@@ -1955,7 +1963,7 @@ const App = struct {
     /// `/trace` job stops before its write, and the shutdown awaits it. An
     /// MCP reload stops too and changes no host. A stalled paste's late
     /// drop that still goes on is traced first, since an end while a turn
-    /// runs never reaches `shutdownForProcessExit` (R3.8).
+    /// runs never reaches `shutdownForProcessExit` (RULES D9).
     pub fn closeOnHangup(self: *App) void {
         InputAppRuntime.endLatePasteForExit(self);
         self.trace_job.cancel();
@@ -2049,7 +2057,7 @@ const App = struct {
                 // fx's normal paste decoder and cancelling the suspend keeps
                 // raw-mode terminal ownership across all delayed paste chunks
                 // until `\x1b[201~`, so multiline pasted text can never execute
-                // unbracketed in the parent shell (`RULES.md` R4.1).
+                // unbracketed in the parent shell (`RULES.md` S1).
                 debug_trace.logf(
                     "native_clear",
                     "event=suspend_cancelled_for_paste bytes={d}",
@@ -2260,7 +2268,7 @@ const App = struct {
 
     /// Consumes any in-flight cursor-probe reply while raw mode is still active
     /// so an unanswered `CSI 6 n` response never leaks onto the shell prompt
-    /// after `SIGTSTP` or process exit (`RULES.md` R1.6, R2.1, R3.8). Reads one
+    /// after `SIGTSTP` or process exit (`RULES.md` D7, RULES H3, RULES D9). Reads one
     /// byte at a time so draining stops on the reply's final byte without eating
     /// trailing shell type-ahead. If a bracketed-paste opener (`\x1b[200~`) or
     /// its prefix arrives, returns `.saw_paste` with those bytes so suspend can
@@ -2447,7 +2455,7 @@ const App = struct {
     /// erases only transient UI above the footer (preserving completed
     /// conversation and shell lines above fx), restores terminal modes and
     /// termios, prints the resume handoff once, and signals `closerMain` to
-    /// re-raise the winning signal (`RULES.md` R1.8, R3.3, R3.8, UI-7.1).
+    /// re-raise the winning signal (`RULES.md` A4, RULES D5, RULES D9, UI-7.1).
     pub fn presentCloseSignalExit(self: *App) void {
         if (comptime host_target.is_wasm) return;
         defer closer.finishLoopSignalPresentation();
@@ -2772,7 +2780,7 @@ const App = struct {
 
     /// Queues the message a subagent's parent sent to start its run. The
     /// parent wrote it, so the turn trusts only the user's words the run
-    /// carries from the parent, never this text (R4.4).
+    /// carries from the parent, never this text (RULES S2).
     pub fn enqueueParentMessage(self: *App, agent: *agents.Agent, message: []const u8) !bool {
         return self.enqueueAuthoredPrompt(agent, message, &.{}, .parent);
     }
@@ -3037,7 +3045,7 @@ const App = struct {
         try AgentAppRuntime.refreshProjectContext(self, agent);
         // The turn keeps who opened it. One a subagent's report opened stays
         // the subagent's, so its text never stands as the user's request in
-        // auto mode's review (R4.4).
+        // auto mode's review (RULES S2).
         var queued = try self.snapshotPrompt(agent, checkpoint.user.text, checkpoint.user.author, &.{}, checkpoint, null, 0, false);
         errdefer releaseUnadmittedPrompt(agent, queued);
         queued.resumed.request = resumed;
@@ -3412,8 +3420,8 @@ const App = struct {
         return agent.session.hasContextToCompact();
     }
 
-    pub fn loadMcpHost(self: *App, agent: *agents.Agent, load: mcp_host.LoadFn) !void {
-        try self.mcp.loadHost(load, self.alloc, io_mod.homeDir(), self.workspace_root, self.toolRegistry(agent), .{ .form = true, .url = true });
+    pub fn loadMcpHost(self: *App, _: *agents.Agent, load: mcp_host.LoadFn) !void {
+        try self.mcp.loadHost(load, self.alloc, io_mod.homeDir(), self.workspace_root, self.baseToolSet().registry, .{ .form = true, .url = true });
     }
 
     /// Before a `/mcp` command runs: what changed outside this session is
@@ -3488,14 +3496,14 @@ const App = struct {
     /// asked for, or the one more that a change during the last reload asked
     /// for. A reload a prompt started changes the host only while no turn of
     /// any agent runs, so each turn keeps the servers it started with.
-    pub fn applyMcpHostReload(self: *App, agent: *agents.Agent) void {
+    pub fn applyMcpHostReload(self: *App, _: *agents.Agent) void {
         self.mcp.gateReload(self.noTurnGoing());
         if (self.mcp.takeReload()) {
             // Every view built from the host is out of date, so each rebuilds in this pass.
             self.refreshMcpHostViews();
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         }
-        _ = self.mcp.refreshHost(self.alloc, io_mod.homeDir(), self.workspace_root, self.toolRegistry(agent), .requested);
+        _ = self.mcp.refreshHost(self.alloc, io_mod.homeDir(), self.workspace_root, self.baseToolSet().registry, .requested);
         self.mcp.signInAfterAdd();
     }
 
@@ -3520,8 +3528,8 @@ const App = struct {
         return self.mcp.holdReloadPastTurn();
     }
 
-    pub fn refreshMcpHostFromFiles(self: *App, agent: *agents.Agent) bool {
-        return self.mcp.refreshHost(self.alloc, io_mod.homeDir(), self.workspace_root, self.toolRegistry(agent), .files);
+    pub fn refreshMcpHostFromFiles(self: *App, _: *agents.Agent) bool {
+        return self.mcp.refreshHost(self.alloc, io_mod.homeDir(), self.workspace_root, self.baseToolSet().registry, .files);
     }
 
     /// Before `agent`'s prompt: starts a reload of the MCP config when it
@@ -3532,9 +3540,9 @@ const App = struct {
     /// the limit it goes with the servers fx has, and the reload changes
     /// them after its turn (`collectPendingMcpReload`). True when a reload
     /// started.
-    pub fn refreshMcpHostForPrompt(self: *App, agent: *agents.Agent) bool {
+    pub fn refreshMcpHostForPrompt(self: *App, _: *agents.Agent) bool {
         if (AgentsAppRuntime.anyWorkGoing(self)) return false;
-        return self.mcp.refreshHost(self.alloc, io_mod.homeDir(), self.workspace_root, self.toolRegistry(agent), .prompt);
+        return self.mcp.refreshHost(self.alloc, io_mod.homeDir(), self.workspace_root, self.baseToolSet().registry, .prompt);
     }
 
     pub fn mcpServerNames(self: *App, alloc: Allocator) ![]const []const u8 {
@@ -4799,7 +4807,7 @@ const App = struct {
         // Never probe before the first frame commits, during provisional launch,
         // while resumed/paced history catch-up is pending (a CPR reply on stdin
         // would cause catch-up frames to yield on `input_yield`), or while terminal
-        // output is blocked or owes bytes (`RULES.md` R1.8, R2.1).
+        // output is blocked or owes bytes (`RULES.md` A4, RULES H3).
         if (!self.shell.has_committed_frame or
             self.shell.provisional_launch != null or
             self.shell.historyCatchupPending() or
@@ -4807,7 +4815,7 @@ const App = struct {
         {
             return false;
         }
-        // Never issue cursor probes while a decision or auth surface owns input (R1.8, R4.1).
+        // Never issue cursor probes while a decision or auth surface owns input (RULES A4, RULES S1).
         if (InputAppRuntime.decisionOrAuthSurfaceVisible(self)) return false;
         if (self.input_runtime.paste.active() or
             // A stalled paste's late rest is dropped, so it types nothing.
@@ -4956,7 +4964,7 @@ const App = struct {
     }
 
     /// Starts a non-blocking external-clear cursor check ahead of the key's
-    /// frame without holding the keystroke or any following input (`RULES.md` R2.1).
+    /// frame without holding the keystroke or any following input (`RULES.md` H3).
     /// Covers both printable and non-printable keys (such as Enter, Backspace,
     /// and Ctrl+O navigation), DEC focus-in (`\x1b[I`), and active `Ctrl+O`
     /// alternate screens under Variant 3's FIFO-0 policy.
@@ -5151,7 +5159,7 @@ const App = struct {
         if (RenderAppRuntime.themeWritesHeld(self)) return;
         // Defer terminal queries that elicit control-string replies (OSC 11)
         // while a decision or auth surface is visible; `theme_dirty` coalesces
-        // updates and sends once when the surface closes (R1.8, R4.1).
+        // updates and sends once when the surface closes (RULES A4, RULES S1).
         if (InputAppRuntime.decisionOrAuthSurfaceVisible(self)) return;
         if (self.terminal_input_runtime.terminal_theme_monitor.takeHeldSchemeRequest()) {
             // What a switch held during a paste or the probe, sent before the
@@ -5218,7 +5226,7 @@ const App = struct {
         // Drain any bytes the launch probe held before the DA1 fence now so
         // they stay in wire order ahead of bytes that follow the fence in the
         // same terminal read (such as a bracketed paste). Preserve per-byte
-        // reply-hold provenance (`RULES.md` R4.1): on decision/auth surfaces
+        // reply-hold provenance (`RULES.md` S1): on decision/auth surfaces
         // (and for any multi-byte or C1 fragment on any surface), held bytes
         // stay untrusted; a lone user `0x1b` on a non-decision surface (e.g.
         // `Alt+B` in the composer) keeps normal chord handling.
@@ -5299,7 +5307,7 @@ const App = struct {
             try SessionAppRuntime.pollPendingInputRestore(self, self.screenAgent());
             SessionAppRuntime.collectDraft(self);
         }
-        // Before the submit facts: a held prompt starts with the settings the gate decided in this same tick (R2.1).
+        // Before the submit facts: a held prompt starts with the settings the gate decided in this same tick (RULES H3).
         try app_commands.Handlers(App).collectHookGateFacts(self);
         InputSubmitRuntime.collectPendingSubmissionFacts(self, self.screenAgent());
         // After the agent on screen, so a hidden prompt reads the credential that agent's check chose.
@@ -5935,7 +5943,7 @@ const App = struct {
     fn handleCursorDeferredInputByte(self: *App, byte: u8) !void {
         // Every byte deferred by `terminal_cursor_probe` was previously held
         // as a partial CPR candidate; mark replay provenance so raw bytes can
-        // never authorize a decision or auth surface (`RULES.md` R4.1).
+        // never authorize a decision or auth surface (`RULES.md` S1).
         const decoder = &self.terminal_input_runtime.terminal_action_decoder;
         const prev = decoder.receiving_private_cursor_probe_deferred;
         decoder.receiving_private_cursor_probe_deferred = self.terminal_input_runtime.terminal_cursor_probe.protocol == .private;
@@ -6178,7 +6186,7 @@ const App = struct {
         self.noteOwnBackground();
         // If an abandoned control string persisted from composer focus, adopt
         // it into fail-closed orphan discard before handling this byte on a
-        // decision or auth surface (`RULES.md` R4.1).
+        // decision or auth surface (`RULES.md` S1).
         InputAppRuntime.adoptAbandonedControlString(self, now_ms);
         const decision_focused = InputAppRuntime.decisionSurfaceFocusedForThemeMonitor(self);
         switch (monitor.feedWithSurface(byte, now_ms, decision_focused)) {
@@ -6238,6 +6246,56 @@ const App = struct {
         InputAppRuntime.adoptAbandonedControlString(self, now_ms);
     }
 
+    fn finishOwnedClipboardRun(self: *App, now_ms: i64, resync_released: usize) void {
+        if (resync_released > 0) {
+            InputAppRuntime.noteReplyHoldPrefixReleased(
+                self,
+                @intCast(@min(resync_released, std.math.maxInt(u8))),
+            );
+        }
+        InputAppRuntime.adoptAbandonedControlString(self, now_ms);
+    }
+
+    /// Processes a direct terminal read chunk. Contiguous runs owned by the
+    /// OSC 5522 clipboard reader run admission, clock read, resync-guard, and
+    /// abandoned-control-string checks once per run instead of once per byte.
+    pub fn loopHandleBytes(ctx: *anyopaque, bytes: []const u8, should_exit: *const bool) !usize {
+        const self: *App = @ptrCast(@alignCast(ctx));
+        var index: usize = 0;
+        while (index < bytes.len) {
+            if (comptime !host_target.is_wasm) {
+                const clipboard_reader = &self.terminal_input_runtime.terminal_clipboard_reader;
+                if (clipboard_reader.ownsInput() and
+                    self.terminal_input_runtime.deferred_terminal_input_source == null)
+                {
+                    if (!try WorkerAppRuntime.authorizeInteractiveAdmission(self, self.screenAgent())) {
+                        index += 1;
+                        continue;
+                    }
+                    // Scope the timestamp to one contiguous owned run so a
+                    // fresher read inside a non-clipboard handler cannot make
+                    // a later packet's deadline move backwards.
+                    const now_ms = io_mod.milliTimestamp();
+                    var resync_released: usize = 0;
+                    while (index < bytes.len and clipboard_reader.ownsInput()) {
+                        const was_resync = clipboard_reader.owner == .resync or
+                            clipboard_reader.owner == .sequence_resync;
+                        if (!clipboard_reader.feedOwnedByte(self.alloc, bytes[index], now_ms)) break;
+                        index += 1;
+                        if (was_resync) resync_released += 1;
+                    }
+                    self.finishOwnedClipboardRun(now_ms, resync_released);
+                    if (should_exit.*) return index;
+                    continue;
+                }
+            }
+            try loopHandleByte(ctx, bytes[index]);
+            index += 1;
+            if (should_exit.*) return index;
+        }
+        return index;
+    }
+
     pub fn loopHandleByte(ctx: *anyopaque, byte: u8) !void {
         const self: *App = @ptrCast(@alignCast(ctx));
         if (!try WorkerAppRuntime.authorizeInteractiveAdmission(self, self.screenAgent())) return;
@@ -6290,16 +6348,12 @@ const App = struct {
         const clipboard_reader = &self.terminal_input_runtime.terminal_clipboard_reader;
         if (comptime !host_target.is_wasm) {
             const was_resync = clipboard_reader.owner == .resync or clipboard_reader.owner == .sequence_resync;
-            if (clipboard_reader.ownsInput() and clipboard_reader.feedOwnedByte(
-                self.alloc,
-                byte,
-                io_mod.milliTimestamp(),
-            )) {
-                if (was_resync) {
-                    InputAppRuntime.noteReplyHoldPrefixReleased(self, 1);
+            if (clipboard_reader.ownsInput()) {
+                const now_ms = io_mod.milliTimestamp();
+                if (clipboard_reader.feedOwnedByte(self.alloc, byte, now_ms)) {
+                    self.finishOwnedClipboardRun(now_ms, if (was_resync) 1 else 0);
+                    return;
                 }
-                InputAppRuntime.adoptAbandonedControlString(self, io_mod.milliTimestamp());
-                return;
             }
         }
 
@@ -8500,7 +8554,7 @@ fn emptyEntryConfig(auth_mode: credentials.AuthMode) app_entry_runtime.Config {
 
 fn runAcpServer(_: ?*anyopaque, alloc: Allocator, cfg: acp_runner.Config) anyerror!void {
     // Only the `fx acp` command installs the signal handlers. The libfx addon starts the server through
-    // `acp_server.runWithTransport` (napi_core_main.zig) and never reaches this function (R1.4, R3.9).
+    // `acp_server.runWithTransport` (napi_core_main.zig) and never reaches this function (RULES A1, RULES D7).
     // SIGTERM, SIGHUP, and SIGINT close fx: the closer saves every request in flight marked clean, then
     // stops the hook groups and ends fx by the signal (`tests/tla/recovery/HeadlessClose.tla`).
     // Every close asks the MCP servers to end before it kills them.
@@ -9227,7 +9281,7 @@ test "native clear probes enforce FIFO 0 without waiting or queueing behind an i
     app.terminal_input_runtime.native_clear_probe.noteFrameCommitted(io_mod.milliTimestamp());
     app.shell.footer_viewport.cursor = .{ .row = 14, .col = 4 };
 
-    // Variant 3 FIFO 0 (`RULES.md` R1.8, R2.1): key 2 dispatches immediately without waiting,
+    // Variant 3 FIFO 0 (`RULES.md` A4, RULES H3): key 2 dispatches immediately without waiting,
     // and never queues a 2nd probe behind probe 1 while probe 1 is still in flight.
     try app.handleAfterLaunchCursorByte('b');
     try std.testing.expectEqualStrings("ab", app.input_runtime.edit_state.input.items);
@@ -10122,7 +10176,7 @@ test "split CPR inside digits that times out never approves a visible approval p
     // Single-owner abandoned-tail handling keeps `ESC[1` inside `cursor_probe`
     // (never leaving a dangling partial CSI in `terminal_action_decoder`) and
     // consumes the late `;1R` + `\x1b[1;2R` pair so neither the composer nor
-    // the focused approval prompt receives a leaked digit (`RULES.md` R1.8, R4.1).
+    // the focused approval prompt receives a leaked digit (`RULES.md` A4, RULES S1).
     try std.testing.expect(!app.terminal_input_runtime.hasPendingTerminalAction());
     for (";1R\x1b[1;2R") |byte| try app.handleAfterLaunchCursorByte(byte);
     try std.testing.expect(!app.terminal_input_runtime.hasPendingTerminalAction());
@@ -10426,7 +10480,7 @@ test "timed-out native-clear CPR non-paste prefix invalidated by Ctrl+C or non-r
                     // Fresh Ctrl+C must cancel/deny the approval immediately
                     // (matching main) AND latch the sticky guard so even a
                     // subsequent Enter before the prompt closes can never
-                    // submit `decision=once` (`RULES.md` R4.1).
+                    // submit `decision=once` (`RULES.md` S1).
                     try app.handleAfterLaunchCursorByte(0x03);
                     try App.loopSettleInputDeliveryEpoch(&app);
                     try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
@@ -10599,7 +10653,7 @@ test "single-read CPR on open approval never latches guard while read-gap CPR th
     }
 
     // 2. Read-gap CPR that absorbs a user digit and still looks canonical (`ESC[1` + user '9' + `;1R` == row 19):
-    //    must still latch the sticky guard and block Enter (`RULES.md` R4.1).
+    //    must still latch the sticky guard and block Enter (`RULES.md` S1).
     {
         var trace_log = try ExitDropTrace.start(alloc, "input,permission");
         defer trace_log.deinit(alloc);
@@ -10724,7 +10778,7 @@ test "timed-out CPR introducer followed by row 21 or 201 tail through LateMarker
             // 2. Another 30+ ms passes: with `paste_marker_no_idle_timeout`,
             //    `ESC[` is a valid bracketed-paste start prefix so it stays pending
             //    on a focused decision surface instead of quiet-expiring into raw
-            //    keys (R4.1). Consequently, late `21;1R` / `201;1R` complete the
+            //    keys (RULES S1). Consequently, late `21;1R` / `201;1R` complete the
             //    CSI cleanly as `.ignore` with zero approvals or answers.
             try InputAppRuntime.routeQuietTerminalAction(
                 &app,
@@ -11564,7 +11618,7 @@ test "protocol-bound decision CPR fence blocks dribbled split bytes and split do
                 },
                 .question => {
                     // `split:bytes` dribbled through `orphan_csi`, so per
-                    // `RULES.md` R4.1 (pinned by "orphan CSI and orphan control
+                    // `RULES.md` S1 (pinned by "orphan CSI and orphan control
                     // string discards latch dropped-input guard") the sticky
                     // `decision_dropped_input_guard` survives DA1 completion
                     // until explicit trusted arrow navigation clears it.
@@ -12166,7 +12220,7 @@ test "active paste reply: settled session preserves literal CPR pair OSC11 DA1 a
 
     // Settled session: zero queries outstanding. Pasting a terminal-log fixture
     // containing literal CPR pair, OSC 11 (ST and BEL), DA1, and DEC-2031 must
-    // preserve every non-ESC character verbatim (`RULES.md` R3.8).
+    // preserve every non-ESC character verbatim (`RULES.md` D9).
     for ("\x1b[200~BEGIN \x1b[6;1R\x1b[6;2R \x1b]11;rgb:0000/0000/0000\x1b\\ \x1b]11;rgb:ffff/ffff/ffff\x07 \x1b[?62;22c \x1b[?997;1n END\x1b[201~") |byte| {
         try App.loopHandleByte(&app, byte);
     }
@@ -12315,7 +12369,7 @@ test "launch cursor fence draining held CPR bytes on an open approval or questio
                 .lone_esc_before_da1_then_quiet, .esc_before_da1_then_cpr_tail => {
                     // Fail-safe cancel: lone ESC closes the decision surface without
                     // approving, and any following `[21;1R` tail is absorbed without
-                    // leaking into the composer (`RULES.md` R4.1, R3.8).
+                    // leaking into the composer (`RULES.md` S1, RULES D9).
                     switch (surface) {
                         .command_approval, .file_approval => try std.testing.expect(!app.main_agent.approval_prompt.isActive()),
                         .question => try std.testing.expect(!app.main_agent.question_prompt.isActive()),
@@ -13475,7 +13529,7 @@ test "untrusted Esc followed by digits Enter or held CPR tail never approves and
                         );
                     }
                     if (shape == .post_cancel_tail_21) {
-                        // Bare digits not preceded by `[` pass through as real typing (`RULES.md` R3.8).
+                        // Bare digits not preceded by `[` pass through as real typing (`RULES.md` D9).
                         try std.testing.expectEqualStrings("21;1R", app.input_runtime.edit_state.input.items);
                     } else {
                         // Exact `[row;colR` tail arriving within 400 ms is absorbed whole.
@@ -14539,6 +14593,7 @@ test {
     _ = @import("builtins/gateway/typesafe_permission_reviewer.zig");
     _ = @import("builtins/hooks.zig");
     _ = @import("core/shared/child_wait.zig");
+    _ = @import("core/shared/cert_chain_check.zig");
     _ = @import("core/shared/tls_roots.zig");
     _ = @import("core/shared/debug_trace.zig");
     _ = @import("core/output/diff.zig");
@@ -15296,7 +15351,7 @@ test "a run whose message reaches its child's worker tells its slot that the tur
     try std.testing.expectEqual(app_agents_runtime.Post.State.taken, start.state);
     try std.testing.expect(start.taken);
     // The slot learns the turn of the prompt the child's worker was given,
-    // so a stop of the work stops that turn and no other (R2.4).
+    // so a stop of the work stops that turn and no other (RULES D6).
     try std.testing.expect(start.named_turn != null);
     try std.testing.expectEqual(start.queued_turn, start.named_turn);
     try std.testing.expect(!start.fetch_started);
@@ -15648,7 +15703,7 @@ test "closing the agent that asked makes its clipboard read finish without it" {
 /// go, so work an admission queues for the agent starts no thread of its own
 /// and stays queued. `deinit` joins the thread when no close did, so a test
 /// that fails before its close never leaves the thread running on the
-/// test's stack (R3.9).
+/// test's stack (RULES D7).
 const BusyTestWorker = struct {
     done: std.Io.Event = .unset,
     /// The agent whose worker thread this is, until a close joins it and frees the agent.
@@ -15720,7 +15775,7 @@ test "the hidden pass visits each hidden agent's waiting prompt and leaves the o
     try giveTestAdmittedPrompt(alloc, &second.agent, 2);
 
     // The app holds no credential, so the hidden prompt's check no longer holds: the pass clears it, and the
-    // prompt waits for its screen (R4.8).
+    // prompt waits for its screen (RULES S3).
     try App.AgentsAppRuntime.visitHiddenWaitingPrompts(&app, {}, App.collectHiddenPendingSubmissionInContext);
 
     try std.testing.expect(!second.agent.submission.pending.?.credential_admitted);
@@ -15765,7 +15820,7 @@ test "a switch away and back with no hidden tick between clears a waiting prompt
     try giveTestAdmittedPrompt(alloc, &app.main_agent, 1);
 
     // The app holds no credential, so the check holds off screen for no provider; the switch clears it at once,
-    // and the prompt checks its credential again on screen (R4.8).
+    // and the prompt checks its credential again on screen (RULES S3).
     try App.AgentsAppRuntime.show(&app, second);
     try App.AgentsAppRuntime.show(&app, null);
 
@@ -15791,6 +15846,57 @@ test "a screen switch advances the provider choice generation" {
     try App.AgentsAppRuntime.show(&app, second);
     try std.testing.expect(app.provider_selection.choice_generation != before);
     try App.AgentsAppRuntime.show(&app, null);
+}
+
+test "full transcript screen isolation: showWith closes alternate screen and retires busy load without guard reports" {
+    const alloc = std.testing.allocator;
+    const guard = @import("core/shared/input_loop_guard.zig");
+    const WindowTask = std.meta.Child(std.meta.Child(@FieldType(@FieldType(@TypeOf((@as(App, undefined)).shell), "full_transcript_window_load"), "task")));
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{
+        .alloc = alloc,
+        .shell = .{
+            .stdout_file = sink,
+            .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 },
+        },
+    };
+    defer app.deinit();
+    const second = try addTestInstanceAgent(&app, "second");
+    second.view_built = true;
+    second.session_attached = true;
+
+    app.shell.full_transcript.depth = .full;
+    app.terminal.alternate_screen_owner = .full_transcript;
+    defer app.terminal.alternate_screen_owner = .none;
+    app.shell.full_transcript_installed_page = .{
+        .source = .{ .request = .{ .content_revision = 0, .cols = 80, .anchor = .tail }, .range = .{ .start = 0, .end = 0 } },
+        .projection = .{ .styles = .{} },
+    };
+    const task = try std.heap.c_allocator.create(WindowTask);
+    task.* = .{
+        .request = .{
+            .page_request = app.shell.full_transcript_installed_page.?.source.request,
+            .target_offset = 0,
+            .start_row = 0,
+            .row_count = 4,
+        },
+        .projection = &app.shell.full_transcript_installed_page.?.projection,
+        .capability = null,
+    };
+    app.shell.full_transcript_window_load.task = task;
+
+    const reports_before = guard.reportCountForTest();
+    guard.enter();
+    defer guard.leave();
+
+    try App.AgentsAppRuntime.show(&app, second);
+    try std.testing.expectEqual(@TypeOf(app.terminal.alternate_screen_owner).none, app.terminal.alternate_screen_owner);
+    try std.testing.expectEqual(@TypeOf(app.shell.full_transcript.depth).inline_mode, app.shell.full_transcript.depth);
+    try std.testing.expect(app.shell.full_transcript_installed_page != null);
+    try std.testing.expect(app.shell.full_transcript_installed_page_retired);
+    try std.testing.expect(task.cancel_requested.load(.acquire));
+    try std.testing.expectEqual(reports_before, guard.reportCountForTest());
 }
 
 test "a fork's submission advances the provider choice generation before the fork opens" {
@@ -16473,7 +16579,7 @@ const SwitchTestApp = struct {
 const SwitchCancel = enum { input_limit, resize_timeout, worker_timeout, ctrl_c_then_worker_timeout };
 
 /// Starts a deferred switch (`startDeferredSwitch`), cancels it by `how`, and checks that main and both
-/// subagents go on (`expectSubagentsGoOn`) (R3.8).
+/// subagents go on (`expectSubagentsGoOn`) (RULES D9).
 fn cancelDeferredSwitch(how: SwitchCancel) !void {
     var switch_app: SwitchTestApp = undefined;
     try switch_app.init(std.testing.allocator);
@@ -18494,7 +18600,7 @@ test "streaming prose commit never blanks previously drawn tail rows between fra
     try runStreamingProseFlashCheck(true);
     // With eager pending-line flushing (`PendingLineLookahead`, covered by
     // `tiny terminal scrollback: pending top-level line flushes as soon as open
-    // line rules out setext and definition`, RULES.md R7.1), plain prose commits
+    // line rules out setext and definition`, RULES.md V2), plain prose commits
     // the finished line on the first non-setext byte of the next line before the
     // next line draws as a second tail row, so no drawn row vanishes on either path.
     // Atomic `text_and_tail` pairing remains directly covered by
@@ -20831,6 +20937,169 @@ test "terminal clipboard paste event closes the agents menu and pastes into comp
     try App.TerminalClipboardAppRuntime.collectFacts(&app);
 
     try std.testing.expectEqualStrings("draft!", app.input_runtime.edit_state.input.items);
+}
+
+test "loopHandleBytes wires into EventLoopCallbacks and adopts abandoned control strings and resync guards" {
+    if (comptime host_target.is_wasm) return;
+    const alloc = std.testing.allocator;
+    var app = App{ .alloc = alloc };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer app.terminal_input_runtime.deinit(alloc);
+    defer app.auth.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+
+    const callbacks = App.RenderAppRuntime.eventLoopCallbacks(&app);
+    try std.testing.expect(callbacks.handle_bytes != null);
+
+    const reader = &app.terminal_input_runtime.terminal_clipboard_reader;
+    const now = io_mod.milliTimestamp();
+    try reader.begin(now, 64 * 1024);
+    reader.beginPacket(alloc, now);
+
+    // A full 4 KiB OSC 5522 DATA chunk followed by mid-chunk ESC X abort.
+    var chunk: [4096]u8 = undefined;
+    const header = "type=read:status=DATA:mime=aW1hZ2UvcG5n;";
+    @memcpy(chunk[0..header.len], header);
+    @memset(chunk[header.len..], 'A');
+    var should_exit = false;
+    try std.testing.expectEqual(chunk.len, try App.loopHandleBytes(&app, &chunk, &should_exit));
+    try std.testing.expect(!should_exit);
+    try std.testing.expect(reader.ownsInput());
+
+    // Open an auth surface so adoption consumes abandoned_osc.
+    app.auth.openPicker(alloc);
+    app.auth.openApiKeyPickerFromRoot(alloc);
+    const abort_chunk = "BBB\x1bX";
+    try std.testing.expectEqual(abort_chunk.len, try App.loopHandleBytes(&app, abort_chunk, &should_exit));
+    try std.testing.expect(!reader.ownsInput());
+    try std.testing.expect(!reader.abandoned_osc);
+
+    // Pending monitor dropped_decision_fence_csi must still be adopted during an owned clipboard run.
+    app.terminal_input_runtime.decision_dropped_input_guard = false;
+    app.terminal_input_runtime.terminal_theme_monitor.dropped_decision_fence_csi = true;
+    reader.beginPacket(alloc, now);
+    try std.testing.expectEqual(@as(usize, 4), try App.loopHandleBytes(&app, "AAAA", &should_exit));
+    try std.testing.expect(!app.terminal_input_runtime.terminal_theme_monitor.dropped_decision_fence_csi);
+    reader.owner = .none;
+
+    // Resync run > 255 bytes latches guard and ends cleanly on BEL.
+    reader.owner = .resync;
+    reader.resync_dropped_bytes = 0;
+    var resync_buf: [300]u8 = undefined;
+    @memset(resync_buf[0..299], 'A');
+    resync_buf[299] = 0x07;
+    try std.testing.expectEqual(resync_buf.len, try App.loopHandleBytes(&app, &resync_buf, &should_exit));
+    try std.testing.expect(!reader.ownsInput());
+}
+
+test "loopHandleBytes matches byte-by-byte loopHandleByte across seeded random OSC 5522 chunk splits" {
+    if (comptime host_target.is_wasm) return;
+    const alloc = std.testing.allocator;
+    const Case = struct {
+        start_packet: bool = false,
+        start_resync: bool = false,
+        start_seq_resync: bool = false,
+        data: []const u8,
+    };
+    const corpus = [_]Case{
+        .{ .data = "\x1b[?5522;2$y\x1b]5522;type=read:status=OK\x1b\\\x1b]5522;type=read:status=DATA:mime=aW1hZ2UvcG5n;iVBORw0KGgo=\x1b\\\x1b]5522;type=read:status=DONE\x1b\\after" },
+        .{ .data = "\x1b[?5522;2$y\x1b]5522;type=read:status=OK\x07\x1b]5522;type=read:status=DATA:mime=aW1hZ2UvcG5n;AAAA\x1bXabc" },
+        .{ .start_packet = true, .data = "type=read:status=OK\x1b\\\x1b]5522;type=read:status=DATA:mime=aW1hZ2UvcG5n;iVBORw0KGgo=\x1b\\\x1b]5522;type=read:status=DONE\x1b\\z" },
+        .{ .start_packet = true, .data = "type=read:status=DATA;BBBB\x1bXtrailing" },
+        .{ .start_packet = true, .data = "type=read:status=OK\x07hi" },
+        .{ .start_resync = true, .data = "ABCabc123\x07tail" },
+        .{ .start_resync = true, .data = "XYZ\ntail" },
+        .{ .start_seq_resync = true, .data = "0;1;2mhi" },
+        .{ .data = "pre\x1b]5522;type=read:status=EPERM\x1b\\post" },
+    };
+    var prng: std.Random.DefaultPrng = .init(0x5522_c409);
+    const random = prng.random();
+    var saw_owned_entry: usize = 0;
+    var saw_image_outcome: usize = 0;
+    for (0..200) |iter| {
+        const tc = corpus[iter % corpus.len];
+        const now = io_mod.milliTimestamp();
+        var app_byte = App{ .alloc = alloc };
+        defer app_byte.shell.deinit(alloc);
+        defer app_byte.pacer.deinit(alloc);
+        defer app_byte.input_runtime.deinit(alloc);
+        defer app_byte.terminal_input_runtime.deinit(alloc);
+        defer App.AgentsAppRuntime.deinitChildren(&app_byte);
+
+        var app_chunk = App{ .alloc = alloc };
+        defer app_chunk.shell.deinit(alloc);
+        defer app_chunk.pacer.deinit(alloc);
+        defer app_chunk.input_runtime.deinit(alloc);
+        defer app_chunk.terminal_input_runtime.deinit(alloc);
+        defer App.AgentsAppRuntime.deinitChildren(&app_chunk);
+
+        var sink_b_buf: [512]u8 = undefined;
+        var sink_b: std.Io.Writer = .fixed(&sink_b_buf);
+        app_byte.terminal.test_write_sink = &sink_b;
+        var sink_c_buf: [512]u8 = undefined;
+        var sink_c: std.Io.Writer = .fixed(&sink_c_buf);
+        app_chunk.terminal.test_write_sink = &sink_c;
+
+        for ([_]*App{ &app_byte, &app_chunk }) |a| {
+            a.terminal_input_runtime.terminal_theme_monitor.start();
+            try a.terminal_input_runtime.terminal_clipboard_reader.begin(now, 64 * 1024);
+            if (tc.start_packet) a.terminal_input_runtime.terminal_clipboard_reader.beginPacket(alloc, now);
+            if (tc.start_resync) a.terminal_input_runtime.terminal_clipboard_reader.owner = .resync;
+            if (tc.start_seq_resync) a.terminal_input_runtime.terminal_clipboard_reader.owner = .sequence_resync;
+        }
+
+        for (tc.data) |byte| try App.loopHandleByte(&app_byte, byte);
+
+        var pos: usize = 0;
+        var should_exit = false;
+        while (pos < tc.data.len) {
+            if (app_chunk.terminal_input_runtime.terminal_clipboard_reader.ownsInput()) saw_owned_entry += 1;
+            const step = 1 + random.uintLessThan(usize, @min(@as(usize, 64), tc.data.len - pos));
+            const consumed = try App.loopHandleBytes(&app_chunk, tc.data[pos..][0..step], &should_exit);
+            try std.testing.expectEqual(step, consumed);
+            pos += consumed;
+        }
+        try std.testing.expectEqual(
+            app_byte.terminal_input_runtime.terminal_clipboard_reader.owner,
+            app_chunk.terminal_input_runtime.terminal_clipboard_reader.owner,
+        );
+        try std.testing.expectEqual(
+            app_byte.terminal_input_runtime.terminal_clipboard_reader.abandoned_osc,
+            app_chunk.terminal_input_runtime.terminal_clipboard_reader.abandoned_osc,
+        );
+        try std.testing.expectEqual(
+            app_byte.terminal_input_runtime.decision_dropped_input_guard,
+            app_chunk.terminal_input_runtime.decision_dropped_input_guard,
+        );
+        const ob = app_byte.terminal_input_runtime.terminal_clipboard_reader.takeOutcome();
+        defer if (ob) |o| {
+            var owned = o;
+            owned.deinit(alloc);
+        };
+        const oc = app_chunk.terminal_input_runtime.terminal_clipboard_reader.takeOutcome();
+        defer if (oc) |o| {
+            var owned = o;
+            owned.deinit(alloc);
+        };
+        try std.testing.expectEqual(ob != null, oc != null);
+        if (ob) |vb| {
+            const vc = oc.?;
+            try std.testing.expectEqual(std.meta.activeTag(vb), std.meta.activeTag(vc));
+            if (vb == .image) {
+                try std.testing.expectEqualStrings(vb.image.items, vc.image.items);
+                saw_image_outcome += 1;
+            }
+        }
+        try std.testing.expectEqualStrings(
+            app_byte.input_runtime.edit_state.input.items,
+            app_chunk.input_runtime.edit_state.input.items,
+        );
+        try std.testing.expectEqualStrings(sink_b.buffered(), sink_c.buffered());
+    }
+    try std.testing.expect(saw_owned_entry > 50);
+    try std.testing.expect(saw_image_outcome > 20);
 }
 
 /// Hands `app` one clipboard packet from the terminal: `body` and its end,
@@ -24596,7 +24865,7 @@ test "a /trace snapshot reads no file: the job reads the saved reports and setti
 
     var taken = try trace_report.snapshot(alloc, app);
     defer taken.deinit(alloc);
-    // Each file changes after the snapshot. A snapshot that read one would show it as it was before (R2.1).
+    // Each file changes after the snapshot. A snapshot that read one would show it as it was before (RULES H3).
     try writeTestProfileFile(shutdown_path, "{\"total_ms\":22,\"recorded_at_ms\":1700000000000,\"stages\":[]}");
     var crash_buf: [8192]u8 = undefined;
     try writeTestProfileFile(crash_path, crash_panic.formatRecord(&crash_buf, "9.9.9", "abc1234", io_mod.milliTimestamp(), "panic", "boom"));
@@ -29018,7 +29287,7 @@ test "an auth picker that opens on its own leaves every menu it closes clean, an
             try std.testing.expectEqualStrings(if (lends_draft) "keep my draft" else "", app.input_runtime.edit_state.input.items);
 
             // The next key goes to the picker or the composer, and nothing
-            // drops it to bring back a draft (R3.8).
+            // drops it to bring back a draft (RULES D9).
             try sendTerminalBytes(&app, "x");
             debug_trace.shutdown();
             var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
@@ -31814,7 +32083,7 @@ fn expectGiveBackKeepsSkillHighlight(menu: DraftAsideMenu, exit: DraftAsideExit)
     var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.deinit();
     // A catalog fetched just now for this access, so opening a model picker
-    // starts no live fetch: a unit test has no network (R7.3).
+    // starts no live fetch: a unit test has no network (RULES V6).
     app.model_cache.state = .ready;
     app.model_cache.requested_access = model_catalog.AccessMetadata.init(app.auth.modelCatalogAccess());
     app.model_cache.last_attempt_ms = model_catalog.clockMs();
@@ -31847,7 +32116,7 @@ test "every menu that sets a $ draft aside gives it back with the $ list the typ
             var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
             defer app.deinit();
             // A catalog fetched just now for this access, so Ctrl+P and model
-            // pickers start no live fetch whose open job outlives `App` (R7.3).
+            // pickers start no live fetch whose open job outlives `App` (RULES V6).
             app.model_cache.state = .ready;
             app.model_cache.requested_access = model_catalog.AccessMetadata.init(app.auth.modelCatalogAccess());
             app.model_cache.last_attempt_ms = model_catalog.clockMs();
@@ -31911,7 +32180,7 @@ test "a forked prompt that ends in a $ word opens its $ list in the composer" {
     defer app.deinit();
     app.workspace_root = try alloc.dupe(u8, home);
     // A catalog fetched just now for this access, so the fork's warmup
-    // starts no fetch: a unit test has no network (R7.3). A fetch's open
+    // starts no fetch: a unit test has no network (RULES V6). A fetch's open
     // job would outlive the App and leak when its lookup ends late.
     app.model_cache.state = .ready;
     app.model_cache.requested_access = model_catalog.AccessMetadata.init(app.auth.modelCatalogAccess());
@@ -34100,7 +34369,7 @@ test "monitor readmission native App restarts in every mode without a rule and h
     app.user_hooks = try hooks_host.Runtime.init(alloc, .{ .enabled = false, .home = home, .workspace_root = home });
 
     // 2. With no rule, ask and auto mode restart the saved monitor: the
-    // approval its start got covers it (R4.2). No prompt, no review.
+    // approval its start got covers it (RULES S1). No prompt, no review.
     const key_input: tool_admission.Input = .{
         .workspace_root = app.workspace_root,
         .tool_registry = app.toolRegistry(&app.main_agent),
@@ -34211,4 +34480,455 @@ test "monitor readmission native App restarts in every mode without a rule and h
     });
     const disabled_hooks_out = try app_agent_runtime.Runtime(App).monitorStartReadmissionOutcome(&app, &app.main_agent, arena, sched_5m, null);
     try std.testing.expectEqual(types.ToolPermissionDecision.once, disabled_hooks_out.decision);
+}
+
+const McpBuiltinSliceRange = struct {
+    start: usize = 0,
+    end: usize = 0,
+
+    fn from(registry: tool_dispatch.Registry) McpBuiltinSliceRange {
+        if (registry.tools.len == 0) return .{};
+        const start = @intFromPtr(registry.tools.ptr);
+        return .{ .start = start, .end = start + registry.tools.len * @sizeOf(tool_dispatch.Tool) };
+    }
+
+    fn overlaps(self: McpBuiltinSliceRange, ptr: usize, len: usize) bool {
+        if (self.start == self.end or len == 0) return false;
+        const end = ptr + len * @sizeOf(tool_dispatch.Tool);
+        return ptr < self.end and end > self.start;
+    }
+};
+
+fn expectValidFullMcpBuiltins(builtins: tool_dispatch.Registry, forbidden: []const McpBuiltinSliceRange) !void {
+    const ptr = @intFromPtr(builtins.tools.ptr);
+    for (forbidden) |range| {
+        try std.testing.expect(!range.overlaps(ptr, builtins.tools.len));
+    }
+    try std.testing.expectEqual(builtin_tools.advertisement_set.registry.tools.len, builtins.tools.len);
+    for (builtin_tools.advertisement_set.registry.tools) |tool| {
+        try std.testing.expect(builtins.lookup(tool.name) != null);
+    }
+}
+
+fn writeTestProfileJson(dir: std.Io.Dir, name: []const u8, body: []const u8) !void {
+    var path_buf: [192]u8 = undefined;
+    const folder = try std.mem.print(&path_buf, ".fx/agents/{s}", .{name});
+    try dir.createDirPath(io_mod.getIo(), folder);
+    const file = try std.mem.print(&path_buf, ".fx/agents/{s}/profile.json", .{name});
+    try dir.writeFile(io_mod.getIo(), .{ .sub_path = file, .data = body });
+}
+
+fn writeTestMcpConfigStamp(dir: std.Io.Dir, seq: usize) !void {
+    var body_buf: [128]u8 = undefined;
+    const body = try std.mem.print(&body_buf, "{{\"mcp\":{{\"s{d}\":{{\"url\":\"http://127.0.0.1:1/m{d}\"}}}}}}", .{ seq, seq });
+    try dir.createDirPath(io_mod.getIo(), ".fx");
+    try dir.writeFile(io_mod.getIo(), .{ .sub_path = ".fx/mcp.json", .data = body });
+}
+
+const HeldMcpBuiltinLoader = struct {
+    const Fixture = @import("core/mcp_host/fake_server.zig").Fixture;
+    const mcp_contract = @import("core/mcp/mcp_contract.zig");
+
+    var hold: std.atomic.Value(u32) = .init(0);
+    var started: std.atomic.Value(u32) = .init(0);
+    var release: std.atomic.Value(u32) = .init(0);
+    var cancel_return: std.atomic.Value(u32) = .init(0);
+    var attach_server: std.atomic.Value(u32) = .init(0);
+    var freed_start: std.atomic.Value(usize) = .init(0);
+    var freed_end: std.atomic.Value(usize) = .init(0);
+    var saw_dangling: std.atomic.Value(u32) = .init(0);
+    var saw_hidden_builtin: std.atomic.Value(u32) = .init(0);
+    var active_fixture: ?*Fixture = null;
+
+    fn reset(fixture: *Fixture, should_hold: bool, with_server: bool, should_cancel: bool) void {
+        active_fixture = fixture;
+        hold.store(@intFromBool(should_hold), .release);
+        started.store(0, .release);
+        release.store(0, .release);
+        cancel_return.store(@intFromBool(should_cancel), .release);
+        attach_server.store(@intFromBool(with_server), .release);
+        freed_start.store(0, .release);
+        freed_end.store(0, .release);
+        saw_dangling.store(0, .release);
+        saw_hidden_builtin.store(0, .release);
+    }
+
+    fn markFreed(range: McpBuiltinSliceRange) void {
+        freed_start.store(range.start, .release);
+        freed_end.store(range.end, .release);
+    }
+
+    fn waitStarted() !void {
+        while (started.load(.acquire) == 0) {
+            try io_mod.getIo().futexWait(u32, &started.raw, 0);
+        }
+    }
+
+    fn letGo() void {
+        release.store(1, .release);
+        io_mod.getIo().futexWake(u32, &release.raw, std.math.maxInt(u32));
+    }
+
+    fn load(
+        alloc: Allocator,
+        _: []const u8,
+        builtins: tool_dispatch.Registry,
+        extras: mcp_host.Extras,
+    ) anyerror!?*mcp_host.Host {
+        started.store(1, .release);
+        io_mod.getIo().futexWake(u32, &started.raw, std.math.maxInt(u32));
+        if (hold.load(.acquire) != 0) {
+            while (release.load(.acquire) == 0) {
+                io_mod.getIo().futexWait(u32, &release.raw, 0) catch |err| switch (err) {
+                    error.Canceled => break,
+                };
+            }
+        }
+        const range: McpBuiltinSliceRange = .{
+            .start = freed_start.load(.acquire),
+            .end = freed_end.load(.acquire),
+        };
+        if (range.overlaps(@intFromPtr(builtins.tools.ptr), builtins.tools.len)) {
+            saw_dangling.store(1, .release);
+            return if (cancel_return.load(.acquire) != 0) error.Canceled else null;
+        }
+        if (builtins.lookup("shell") != null and builtins.lookup("read_file") != null) {
+            saw_hidden_builtin.store(1, .release);
+        }
+        if (cancel_return.load(.acquire) != 0) return error.Canceled;
+        if (extras.before_change) |hook| try hook.wait(hook.context);
+        const f = active_fixture.?;
+        if (attach_server.load(.acquire) != 0) {
+            const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+            return try mcp_host.Host.create(alloc, std.testing.io, &configs, &f.inherited, f.options(), builtins);
+        }
+        return try mcp_host.Host.create(alloc, std.testing.io, &.{}, &f.inherited, f.options(), builtins);
+    }
+};
+
+test "MCP host catalog keeps a valid full builtin registry after closing a narrowed profile instance" {
+    const alloc = std.testing.allocator;
+    const Fixture = @import("core/mcp_host/fake_server.zig").Fixture;
+    const lexical_relevance = @import("core/shared/lexical_relevance.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const test_home = try TestHome.install(alloc, home);
+    defer test_home.deinit();
+    try writeTestProfileJson(tmp.dir, "narrow", "{\"description\":\"Read only\",\"tools\":[\"read_file\"]}");
+
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    app.workspace_root = home;
+    defer {
+        app.mcp.deinit();
+        App.AgentsAppRuntime.shutdownChildren(&app);
+        app.main_agent.profile.deinit();
+        deinitClosingApp(&app);
+    }
+
+    try App.ProfileAppRuntime.applyLaunchProfile(&app, "narrow", "", builtin_tools.advertisement_set);
+    const narrowed = app.main_agent.profile_tools orelse return error.TestUnexpectedResult;
+    try std.testing.expect(narrowed.registry.tools.len > 0);
+    try std.testing.expect(narrowed.registry.tools.len < builtin_tools.advertisement_set.registry.tools.len);
+    const freed_range = McpBuiltinSliceRange.from(narrowed.registry);
+
+    HeldMcpBuiltinLoader.reset(&f, false, true, false);
+    try app.loadMcpHost(&app.main_agent, HeldMcpBuiltinLoader.load);
+    _ = try addTestInstanceAgent(&app, "second");
+
+    // Closing the first instance frees main_agent.profile.arena on the testing allocator.
+    try App.AgentsAppRuntime.closeFirstInstance(&app);
+
+    const lease = app.mcp.leaseHost() orelse return error.TestUnexpectedResult;
+    defer lease.deinit();
+    try expectValidFullMcpBuiltins(lease.host.catalog.builtins, &.{freed_range});
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{ "echo", "read_file", "edit_file", "shell" }) |tool_name| {
+        const expected = try arena.print("mcp_fake_{s}", .{tool_name});
+        const alias = (try lease.host.catalog.names.peek(arena, lease.host.catalog.builtins, "fake", tool_name)) orelse
+            return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings(expected, alias);
+    }
+    const query = try lexical_relevance.prepare("echo");
+    const found = try lease.host.catalog.searchTools(arena, .{ .query = &query, .kind = .mcp }, .{}, .{}, .unrestricted, null);
+    try std.testing.expectEqual(@as(usize, 1), found.selected_tools.len);
+    try std.testing.expectEqualStrings("mcp_fake_echo", found.selected_tools[0].name);
+}
+
+test "in-flight MCP host reloads keep a valid builtin registry when the profiled instance closes" {
+    const alloc = std.testing.allocator;
+    const Fixture = @import("core/mcp_host/fake_server.zig").Fixture;
+    const Mode = enum { requested, files, prompt, cancelled_files };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const test_home = try TestHome.install(alloc, home);
+    defer test_home.deinit();
+    try writeTestProfileJson(tmp.dir, "narrow", "{\"description\":\"Read only\",\"tools\":[\"read_file\"]}");
+
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    var seq: usize = 0;
+    for (std.meta.tags(Mode)) |mode| {
+        errdefer std.debug.print("mode={t}\n", .{mode});
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = closingAppForTest(alloc, sink);
+        app.workspace_root = home;
+        defer {
+            HeldMcpBuiltinLoader.letGo();
+            app.mcp.gateReload(true);
+            app.mcp.deinit();
+            App.AgentsAppRuntime.shutdownChildren(&app);
+            app.main_agent.profile.deinit();
+            deinitClosingApp(&app);
+        }
+
+        HeldMcpBuiltinLoader.reset(&f, false, false, false);
+        try app.loadMcpHost(&app.main_agent, HeldMcpBuiltinLoader.load);
+
+        const child = try addTestInstanceAgent(&app, "profiled");
+        try app.applyInstanceProfile(&child.agent, "narrow");
+        const narrowed = child.agent.profile_tools orelse return error.TestUnexpectedResult;
+        const freed_range = McpBuiltinSliceRange.from(narrowed.registry);
+
+        HeldMcpBuiltinLoader.reset(&f, true, false, mode == .cancelled_files);
+        switch (mode) {
+            .requested => {
+                app.mcp.host_reload_requested.store(true, .release);
+                app.applyMcpHostReload(&child.agent);
+                try std.testing.expect(app.mcp.reloading());
+            },
+            .files, .cancelled_files => {
+                seq += 1;
+                try writeTestMcpConfigStamp(tmp.dir, seq);
+                try std.testing.expect(app.refreshMcpHostFromFiles(&child.agent));
+            },
+            .prompt => {
+                seq += 1;
+                try writeTestMcpConfigStamp(tmp.dir, seq);
+                try std.testing.expect(app.refreshMcpHostForPrompt(&child.agent));
+            },
+        }
+
+        try HeldMcpBuiltinLoader.waitStarted();
+        if (mode == .cancelled_files) app.mcp.cancelReload();
+        HeldMcpBuiltinLoader.markFreed(freed_range);
+        try App.AgentsAppRuntime.closeInstance(&app, child);
+        HeldMcpBuiltinLoader.letGo();
+        app.mcp.gateReload(true);
+
+        if (mode == .cancelled_files) {
+            app.mcp.deinit();
+            try std.testing.expectEqual(@as(u32, 0), HeldMcpBuiltinLoader.saw_dangling.load(.acquire));
+            try std.testing.expectEqual(@as(u32, 1), HeldMcpBuiltinLoader.saw_hidden_builtin.load(.acquire));
+            continue;
+        }
+
+        app.mcp.host_reload.awaitForTest();
+        try std.testing.expect(app.mcp.takeReload());
+        try std.testing.expectEqual(@as(u32, 0), HeldMcpBuiltinLoader.saw_dangling.load(.acquire));
+
+        const lease = app.mcp.leaseHost() orelse return error.TestUnexpectedResult;
+        defer lease.deinit();
+        try expectValidFullMcpBuiltins(lease.host.catalog.builtins, &.{freed_range});
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const alias = (try lease.host.catalog.names.peek(arena, lease.host.catalog.builtins, "fake", "shell")) orelse
+            return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings("mcp_fake_shell", alias);
+    }
+}
+
+test "randomized profile narrowing, MCP host reloads, and instance closes never leave dangling builtins" {
+    const alloc = std.testing.allocator;
+    const Fixture = @import("core/mcp_host/fake_server.zig").Fixture;
+    const all_tools = builtin_tools.advertisement_set.registry.tools;
+    try std.testing.expect(all_tools.len >= 2);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const test_home = try TestHome.install(alloc, home);
+    defer test_home.deinit();
+
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    app.workspace_root = home;
+    defer {
+        HeldMcpBuiltinLoader.letGo();
+        app.mcp.gateReload(true);
+        app.mcp.deinit();
+        App.AgentsAppRuntime.shutdownChildren(&app);
+        app.main_agent.profile.deinit();
+        deinitClosingApp(&app);
+    }
+
+    HeldMcpBuiltinLoader.reset(&f, false, false, false);
+    try app.loadMcpHost(&app.main_agent, HeldMcpBuiltinLoader.load);
+
+    const Slot = struct {
+        child: *app_agents_runtime.ChildAgent,
+        range: McpBuiltinSliceRange,
+        hidden_name: []const u8,
+    };
+    var slots: [4]?Slot = .{ null, null, null, null };
+    var prng = std.Random.DefaultPrng.init(0x2026_1227_4d43_5007);
+    const rand = prng.random();
+    var next_id: usize = 0;
+    var seq: usize = 0;
+    var last_hidden: []const u8 = "shell";
+
+    var step: usize = 0;
+    while (step < 80) : (step += 1) {
+        errdefer std.debug.print("fuzz step={d}\n", .{step});
+        var live_indices: [4]usize = undefined;
+        var live_count: usize = 0;
+        var free_slot: ?usize = null;
+        for (slots, 0..) |slot, i| {
+            if (slot != null) {
+                live_indices[live_count] = i;
+                live_count += 1;
+            } else if (free_slot == null) {
+                free_slot = i;
+            }
+        }
+
+        const action: u8 = if (live_count == 0) 0 else rand.uintLessThan(u8, 6);
+        var freed_range: McpBuiltinSliceRange = .{};
+        switch (action) {
+            0 => if (free_slot) |idx| {
+                var id_buf: [32]u8 = undefined;
+                next_id += 1;
+                const id = try std.mem.print(&id_buf, "inst-{d}", .{next_id});
+                const child = try addTestInstanceAgent(&app, id);
+                child.agent.profile.arena = std.heap.ArenaAllocator.init(alloc);
+                const pa = child.agent.profile.arena.?.allocator();
+                // Pick a strict subset of builtins (1..len-1) or empty occasionally.
+                const keep_count = if (rand.uintLessThan(u8, 8) == 0)
+                    0
+                else
+                    1 + rand.uintLessThan(usize, all_tools.len - 1);
+                var names: std.ArrayList([]const u8) = .empty;
+                var hidden: []const u8 = all_tools[0].name;
+                var mask: u64 = 0;
+                var picked: usize = 0;
+                while (picked < keep_count) {
+                    const pick = rand.uintLessThan(usize, all_tools.len);
+                    const bit = @as(u64, 1) << @intCast(pick & 63);
+                    if (pick < 64 and (mask & bit) != 0) continue;
+                    if (pick < 64) mask |= bit;
+                    try names.append(pa, all_tools[pick].name);
+                    picked += 1;
+                }
+                for (all_tools, 0..) |tool, i| {
+                    if (i >= 64 or (mask & (@as(u64, 1) << @intCast(i))) == 0) {
+                        hidden = tool.name;
+                        break;
+                    }
+                }
+                child.agent.profile.profile.tools = names.items;
+                try App.ProfileAppRuntime.narrowProfileTools(&app, &child.agent, builtin_tools.advertisement_set);
+                const range = if (child.agent.profile_tools) |set| McpBuiltinSliceRange.from(set.registry) else McpBuiltinSliceRange{};
+                slots[idx] = .{ .child = child, .range = range, .hidden_name = hidden };
+                last_hidden = hidden;
+            },
+            1 => {
+                const slot = slots[live_indices[rand.uintLessThan(usize, live_count)]].?;
+                HeldMcpBuiltinLoader.reset(&f, false, false, false);
+                try app.loadMcpHost(&slot.child.agent, HeldMcpBuiltinLoader.load);
+            },
+            2, 3, 4 => {
+                const slot_idx = live_indices[rand.uintLessThan(usize, live_count)];
+                const slot = slots[slot_idx].?;
+                const close_mid_flight = rand.boolean();
+                HeldMcpBuiltinLoader.reset(&f, close_mid_flight, false, false);
+                var started_reload = false;
+                if (action == 2) {
+                    app.mcp.host_reload_requested.store(true, .release);
+                    app.applyMcpHostReload(&slot.child.agent);
+                    started_reload = app.mcp.reloading();
+                } else if (action == 3) {
+                    seq += 1;
+                    try writeTestMcpConfigStamp(tmp.dir, seq);
+                    started_reload = app.refreshMcpHostFromFiles(&slot.child.agent);
+                } else {
+                    seq += 1;
+                    try writeTestMcpConfigStamp(tmp.dir, seq);
+                    started_reload = app.refreshMcpHostForPrompt(&slot.child.agent);
+                }
+                try std.testing.expect(started_reload);
+                if (close_mid_flight) {
+                    try HeldMcpBuiltinLoader.waitStarted();
+                    freed_range = slot.range;
+                    last_hidden = slot.hidden_name;
+                    HeldMcpBuiltinLoader.markFreed(freed_range);
+                    try App.AgentsAppRuntime.closeInstance(&app, slot.child);
+                    slots[slot_idx] = null;
+                    HeldMcpBuiltinLoader.letGo();
+                }
+                app.mcp.gateReload(true);
+                app.mcp.host_reload.awaitForTest();
+                try std.testing.expect(app.mcp.takeReload());
+                try std.testing.expectEqual(@as(u32, 0), HeldMcpBuiltinLoader.saw_dangling.load(.acquire));
+            },
+            else => {
+                const slot_idx = live_indices[rand.uintLessThan(usize, live_count)];
+                const slot = slots[slot_idx].?;
+                freed_range = slot.range;
+                last_hidden = slot.hidden_name;
+                try App.AgentsAppRuntime.closeInstance(&app, slot.child);
+                slots[slot_idx] = null;
+            },
+        }
+
+        var live_ranges: [5]McpBuiltinSliceRange = .{ freed_range, .{}, .{}, .{}, .{} };
+        var range_count: usize = 1;
+        for (slots) |maybe_slot| {
+            if (maybe_slot) |slot| {
+                live_ranges[range_count] = slot.range;
+                range_count += 1;
+            }
+        }
+        const lease = app.mcp.leaseHost() orelse return error.TestUnexpectedResult;
+        defer lease.deinit();
+        try expectValidFullMcpBuiltins(lease.host.catalog.builtins, live_ranges[0..range_count]);
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        try std.testing.expect((try lease.host.catalog.names.peek(arena, lease.host.catalog.builtins, "fake", "echo")) != null);
+        try std.testing.expect((try lease.host.catalog.names.peek(arena, lease.host.catalog.builtins, "fake", last_hidden)) != null);
+    }
+
+    for (&slots) |*maybe_slot| {
+        if (maybe_slot.*) |slot| {
+            try App.AgentsAppRuntime.closeInstance(&app, slot.child);
+            maybe_slot.* = null;
+        }
+    }
+    const final_lease = app.mcp.leaseHost() orelse return error.TestUnexpectedResult;
+    defer final_lease.deinit();
+    try expectValidFullMcpBuiltins(final_lease.host.catalog.builtins, &.{});
 }

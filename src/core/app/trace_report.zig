@@ -1029,7 +1029,7 @@ pub const Part = enum {
 };
 
 /// A trace as the terminal's thread writes it, from what fx holds in memory,
-/// with reads that never wait and no file read (`RULES.md` R2.1). It leaves a
+/// with reads that never wait and no file read (`RULES.md` H3). It leaves a
 /// hole for each `Part`, which `finish` fills off that thread; a crash report
 /// fills them without a child process. `fill` also writes the `end` record,
 /// since a part can write any number of records.
@@ -1417,7 +1417,7 @@ fn writeSummary(r: *Records, app: anytype, permission_mode: []const u8) !void {
 }
 
 /// The worker's state for the report, read only while the worker lock is
-/// free, so a trace never waits on a worker (`RULES.md` R2.1, R2.3). Null
+/// free, so a trace never waits on a worker (`RULES.md` H3, RULES D10). Null
 /// means the state is unavailable.
 fn workerStateForReport(worker: *worker_runtime.WorkerRuntime, alloc: std.mem.Allocator) ?worker_runtime.StateSnapshot {
     return worker.trySnapshotState(alloc) catch null;
@@ -1828,7 +1828,7 @@ fn writeCompactionProblems(p: *Records, chat: u64) !void {
 
 /// The MCP servers' statuses for the report, or null with no MCP host, and
 /// whether fx had read the saved logins. It does not wait for that read,
-/// which can wait on the Keychain (`RULES.md` R2.1, R2.3). Until it ends,
+/// which can wait on the Keychain (`RULES.md` H3, RULES D10). Until it ends,
 /// every server reads as signed out, so the report says the logins were not
 /// read and states no server's login.
 fn mcpStatusesForReport(app: anytype, alloc: std.mem.Allocator) @TypeOf(app.mcpHostStatusesForReport(alloc)) {
@@ -2376,7 +2376,7 @@ const RegistryResult = enum { read, skipped, busy };
 /// it, and its newest turns, so the `subagent_id` of a tool or network call
 /// names one subagent. No read waits: a busy subagent worker reads as
 /// unavailable, and so do the registries while another thread holds a host's
-/// locks (`RULES.md` R2.1, R2.3).
+/// locks (`RULES.md` H3, RULES D10).
 fn writeSubagents(r: *Records, app: anytype, how: RegistryRead, chat: u64) !void {
     const App = @TypeOf(app.*);
     var input: SubagentsInput = .{};
@@ -3377,7 +3377,7 @@ fn firstUsefulPreviewLine(text: []const u8) []const u8 {
 /// A copy of `agent`'s session approvals for the report, since a subagent's
 /// worker can add one while the report is built. It copies them only while
 /// the authority lock is free, so a trace never waits on it (`RULES.md`
-/// R2.1, R2.3). Null means they are unavailable.
+/// H3, RULES D10). Null means they are unavailable.
 fn grantsForReport(app: anytype, agent: anytype, arena: std.mem.Allocator) !?[]types.PermissionGrant {
     return app_permission_runtime.Runtime(@TypeOf(app.*)).tryCopyGrants(app, agent, arena);
 }
@@ -4583,7 +4583,7 @@ fn removeStalePartialTraces(dir_path: []const u8, now_ms: i64) error{Canceled}!v
 
 /// Whether a `.partial` trace last changed at `mtime_ns`, the file system's own time, is stale at `now_ms`. The time
 /// comes from outside fx and can be anything its type holds, so the check compares in that type, with no cast or
-/// subtraction that can fail (R3.1). A time before 1970, which no trace fx writes has, or one after the cutoff, also
+/// subtraction that can fail (RULES S6). A time before 1970, which no trace fx writes has, or one after the cutoff, also
 /// one in the future, keeps the file.
 fn partialTraceIsStale(mtime_ns: i96, now_ms: i64) bool {
     const cutoff_ns = @as(i96, now_ms -| stale_partial_trace_age_ms) * std.time.ns_per_ms;
@@ -10507,7 +10507,7 @@ test "a trace with an empty or relative HOME and no FX_HOME names the temp folde
 }
 
 /// Waits for the test's cancel, then writes the trace with the cancel still pending, into a temp folder whose name
-/// is too long to open: that write fails before any wait, so the cancel meets the fallback folder's creation (R7.3).
+/// is too long to open: that write fails before any wait, so the cancel meets the fallback folder's creation (RULES V6).
 fn writeTraceFallingBackTask(io: std.Io, alloc: std.mem.Allocator, folder: []const u8, home: []const u8) anyerror!WrittenTrace {
     var never_set: std.Io.Event = .unset;
     never_set.wait(io) catch |err| switch (err) {
@@ -11506,7 +11506,7 @@ test "a partial trace is stale only between 1970 and the cutoff, for any time th
 }
 
 /// Waits for the test's cancel, then writes the trace with the cancel still pending, as a job's write that
-/// shutdown cancelled before it began (R7.3).
+/// shutdown cancelled before it began (RULES V6).
 fn writeTraceInTask(io: std.Io, alloc: std.mem.Allocator, dir: []const u8, contents: []const u8) anyerror!WrittenTrace {
     var never_set: std.Io.Event = .unset;
     never_set.wait(io) catch |err| switch (err) {

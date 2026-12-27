@@ -301,7 +301,7 @@ pub const Shared = struct {
     /// Needs the server's tools. With no connection it never waits: the
     /// connect runs as a task, the slot shows connecting, and the need goes
     /// when the task ends (`take`), so the runtime keeps serving every other
-    /// request meanwhile (`RULES.md` R2.1).
+    /// request meanwhile (`RULES.md` H3).
     pub fn needTools(s: *Shared, name: []const u8) Error!void {
         const slot = s.slotOf(name) orelse return error.SharingUnavailable;
         if (slot.refused) return error.SharingUnavailable;
@@ -993,7 +993,7 @@ fn wakeEvent(context: *anyopaque) void {
 
 /// Waits for `client.isClosed()` using its `Wake` event. Resets `woken` before
 /// `isClosed()` so a wake from `markClosed` (which sets `closed` under mutex
-/// before calling `wake`) cannot be lost (RULES.md R7.3).
+/// before calling `wake`) cannot be lost (RULES.md V6).
 fn waitClosed(client: *owner_client.Client, woken: *std.Io.Event, limit_ms: i64) !void {
     const deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + limit_ms;
     while (true) {

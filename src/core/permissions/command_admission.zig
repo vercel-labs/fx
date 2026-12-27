@@ -117,14 +117,13 @@ pub const ShellAuthorizationSource = enum {
     session_grant,
     interactive_once,
     interactive_always,
-    auto_mode,
     auto_classifier,
     yolo,
     js_host,
     /// A user's PreToolUse hook approved the call.
     hook,
     /// A saved monitor restarts on reopen or Resume. The approval its start
-    /// got covers the monitor until it ends (R4.2).
+    /// got covers the monitor until it ends (RULES S1).
     monitor_start,
 };
 

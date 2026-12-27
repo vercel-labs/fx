@@ -122,7 +122,7 @@ pub const max_error_code_bytes: usize = 128;
 /// field when `allow_nested_code` is true and `error` is a JSON object. Returns
 /// null for non-JSON, malformed or non-object JSON, missing or non-string
 /// fields, empty values, or values longer than `max_error_code_bytes`. Every
-/// intermediate parse allocation is wiped before returning (`RULES.md` R4.8).
+/// intermediate parse allocation is wiped before returning (RULES S3).
 /// The caller owns a non-null result and frees it with `secret.zeroAndFree`.
 pub noinline fn parseOAuthErrorCode(
     alloc: Allocator,

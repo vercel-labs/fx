@@ -1634,7 +1634,7 @@ const fuzz_child_data_bytes = session_adapter.max_child_data_bytes;
 /// Every decoder of a child line's saved data in this file, on fuzzed input:
 /// first on raw bytes (`fuzzChildBytes`), then on facts fx writes
 /// (`fuzzChildFacts`). A new decoder of saved child bytes belongs in both
-/// (R3.2).
+/// (RULES H8).
 fn fuzzChildData(_: void, smith: *std.testing.Smith) anyerror!void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -1882,7 +1882,7 @@ fn expectSameName(expected: ?[]const u8, found: ?[]const u8) !void {
 }
 
 /// Fails unless `found` is the failure `expected`, or both are none. A
-/// failure is any text, so a mismatch prints it escaped (R4.6).
+/// failure is any text, so a mismatch prints it escaped (RULES S8).
 fn expectSameFailure(expected: ?[]const u8, found: ?types.ModelFailureDiagnostic) !void {
     try std.testing.expectEqual(expected == null, found == null);
     if (expected) |text| try @import("fuzz_seed").expectEqualEscaped(text, found.?.view());
@@ -2532,7 +2532,7 @@ test "a work without the admission fields writes its spawn line as before" {
 /// child from before it was saved or one whose profile did not fit. A block
 /// from the retired `mod` source returns `error.InvalidState` so the child is
 /// left out instead of dropping its saved restrictions and reloading a
-/// same-named profile from another source (R4.2, R4.3). Any other block fx
+/// same-named profile from another source (RULES S1, RULES S7). Any other block fx
 /// would not have written, or one with no profile named beside it, is not
 /// believed: the child has none, reads its profile by name again, and a trace
 /// line says so. `scratch` holds only the parse.

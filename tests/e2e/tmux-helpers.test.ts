@@ -81,7 +81,7 @@ const tmuxTest = test.skipIf(!tmuxAvailable());
 
 /// Kills each of `sessions`, then the test's own tmux server `socketName`,
 /// and then throws the first kill's error, if one threw: a failing kill skips
-/// no later session's kill and leaves no server behind (R3.9). A server that
+/// no later session's kill and leaves no server behind (RULES D7). A server that
 /// is gone already fails kill-server, which leaves nothing to stop. A caller puts the rest of its cleanup in a finally around
 /// this call, so it runs too.
 async function stopSessionsAndServer(socketName: string, ...sessions: (TmuxSession | null | undefined)[]): Promise<void> {
@@ -266,7 +266,7 @@ tmuxTest("killLiveTmuxSessions skips kill-session for ended sessions on an empty
 
 // SIGTERM and SIGINT do not fire Node/Bun's "exit" event, so kept-alive shared
 // servers must re-arm exit-empty on those signals and preserve the default
-// signal termination when no other listener handles the signal (R3.9).
+// signal termination when no other listener handles the signal (RULES D7).
 tmuxTest("a process terminated by SIGTERM or SIGINT stops its idle kept-alive tmux server", async () => {
   const helperUrl = pathToFileURL(join(import.meta.dir, "tmux-helpers.ts")).href;
   const runChild = async (socketName: string, extraAfterCreate: string, signal: "SIGTERM" | "SIGINT") => {
@@ -402,7 +402,7 @@ tmuxTest("shared tmux server keeps REPO_ROOT as its cwd after a session's temp w
 
 // A process.once SIGTERM handler registered before the first shared
 // TmuxSession.create must keep the process alive when it handles the signal
-// without exiting, run once, and still stop the idle kept-alive server (R3.9).
+// without exiting, run once, and still stop the idle kept-alive server (RULES D7).
 tmuxTest("a process.once SIGTERM handler registered before TmuxSession.create stays alive and stops the idle server", async () => {
   const helperUrl = pathToFileURL(join(import.meta.dir, "tmux-helpers.ts")).href;
   const socketName = `fx-sig-once-before-${process.pid}-${Date.now().toString(36)}`;
@@ -4096,7 +4096,7 @@ test("heldReplyProblems fails a call whose set it cannot read and an import unde
 
 // Every test server that holds its replies through `untilStopped` must end them
 // with `endPending` once it stops, or a reply a failed test held stays parked
-// (RULES.md R3.9). Most such servers live inside one test, where no runtime
+// (RULES.md D7). Most such servers live inside one test, where no runtime
 // test reaches them, so this checks their wiring in the source with
 // heldReplyProblems. A call through a name that does not say untilStopped,
 // such as a local alias, is not checked.
@@ -4324,7 +4324,7 @@ test("no file under tests/ or benchmarks/ runs tmux except through tmux-helpers.
   // loaded runner can pass Bun's 5 s default.
 }, 30_000);
 
-// The cleanup rule of this file (R3.9): once a test makes a folder with
+// The cleanup rule of this file (RULES D7): once a test makes a folder with
 // mkdtempSync, it writes no file, starts no process, session, or gateway before the try whose finally removes
 // the folder, outside a catch there; and it kills each session it makes in a
 // finally after that line, outside a catch there, with kill() or

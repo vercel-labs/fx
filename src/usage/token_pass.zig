@@ -2,7 +2,7 @@
 //! (`GET /coding-agent/v1/credits`) reports it: the monthly credit left of
 //! this month's grant, and, on the $5 plan, the 5-hour window. The one reader
 //! of `token_pass` for `/usage`, `/credits`, `fx credits` and the Token Pass
-//! check (RULES.md R1.8). Pure; the caller owns all I/O.
+//! check (RULES.md A4). Pure; the caller owns all I/O.
 //!
 //! Every value reaches the terminal, so only a plain decimal amount and an
 //! ISO 8601 time are kept; anything else reads as unknown.

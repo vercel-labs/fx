@@ -3,7 +3,7 @@
 //! `sessionUpdate: "config_option_update"` and the complete `configOptions`.
 //!
 //! `session/new`, `session/load` and `session/resume` answer at once with
-//! what fx holds, and never wait for the catalog (RULES R2.1). Only the
+//! what fx holds, and never wait for the catalog (RULES H3). Only the
 //! reader's thread takes a landed catalog into the server's resolver, as for
 //! every reply that lists models, and only while no prompt runs and no
 //! subagent works: a prompt's turn reads the server's resolver itself. The

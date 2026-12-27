@@ -1,11 +1,11 @@
 # Review changes to the README, the contributor guide, and the libfx npm
 # README. Feature docs belong in --help and fx.sh/docs; see Documentation
-# in AGENTS.md.
+# in docs/reference.md.
 /README.md @fazxes
 /CONTRIBUTING.md @fazxes
 /sdk/README.md @fazxes
 
-# Changes to the repository rules need the maintainer's approval (RULES.md R0.1).
+# Changes to the repository rules need the maintainer's approval (RULES.md M1).
 /RULES.md @fazxes
 
 # Review changes to gateway transport and request recovery policy.

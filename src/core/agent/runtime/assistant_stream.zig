@@ -1642,7 +1642,7 @@ test "completed presentation preserves fenced code while ordinary text stays nor
 test "a cut reply that streamed no text shows the escapes it holds as text, as streamed text does" {
     // A reply cut at its output limit that streamed nothing goes to the screen
     // here and not through `MarkdownProcessor`, so an escape the model wrote,
-    // an OSC 8 link, or a C1 control would reach the terminal (RULES.md R4.6).
+    // an OSC 8 link, or a C1 control would reach the terminal (RULES.md S8).
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();

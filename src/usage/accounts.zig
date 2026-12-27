@@ -152,7 +152,7 @@ pub const Accounts = struct {
     }
 
     /// Cancels every fetch at once, so they all end together rather than one
-    /// after another (RULES.md R2.4, R2.5).
+    /// after another (RULES.md D6, RULES P2).
     fn cancelFetches(self: *Accounts) void {
         for (&self.dashboards.values) |*dashboard| dashboard.cancelFetch();
     }

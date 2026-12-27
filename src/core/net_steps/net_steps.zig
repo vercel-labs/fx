@@ -13,7 +13,7 @@
 //! job times each open. The newest `capacity` steps are kept, process-wide
 //! and lock-protected. `diagnostics.resetSession` clears them. Host targets
 //! that hold a recognizable API key are replaced with `[redacted]` before
-//! storage (`text_utils.hostHoldsKey`, R4.8). Imports only `std`, `builtin`,
+//! storage (`text_utils.hostHoldsKey`, RULES S3). Imports only `std`, `builtin`,
 //! and `core/shared/text_utils.zig`.
 const std = @import("std");
 const builtin = @import("builtin");

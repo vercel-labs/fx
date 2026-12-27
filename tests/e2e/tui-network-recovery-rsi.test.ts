@@ -237,7 +237,7 @@ describe.skipIf(SKIP)("tui: network recovery", () => {
 
         expect(await waitForCondition(() => attempt2Started, 10_000)).toBe(true);
         const inFlightPane = await session.waitForPane(
-          (pane) => /(?:Connecting|Sending|Waiting for reply) \(\d+s\) · try 2/.test(pane),
+          (pane) => /Waiting for reply \(\d+s\) · try 2/.test(pane),
           10_000,
         );
         expect(inFlightPane).toMatch(/Waiting for reply \(\d+s\) · try 2/);

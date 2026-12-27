@@ -137,7 +137,7 @@ pub fn retry(alloc: Allocator, home: []const u8, transport: oauth_transport.Prov
 /// Ends `outcome`'s hold on the dropped MCP sign-outs it reported, told or
 /// not (`pending_revocation.endDroppedIn`). With none held, it reads
 /// nothing, not even which store is in use: on macOS that look starts
-/// `/usr/bin/security`, which would delay a hang-up's exit (R2.5).
+/// `/usr/bin/security`, which would delay a hang-up's exit (RULES P2).
 pub fn endDropped(alloc: Allocator, home: []const u8, outcome: RetryOutcome, end: pending_revocation.DroppedEnd) void {
     if (outcome.dropped_lease == null) return;
     const store = credentials.Store.detect(alloc, home);
@@ -163,7 +163,7 @@ fn revoke(alloc: Allocator, transport: oauth_transport.Provider, tokens: Tokens)
     };
     // The body holds the token, and a `client_secret_post` client's secret,
     // and the writer gives back each block it grows out of, so every block
-    // is wiped (R4.8).
+    // is wiped (RULES S3).
     var wiping: secret.Wiping = .init(alloc);
     var body: std.Io.Writer.Allocating = .init(wiping.allocator());
     defer body.deinit();

@@ -180,7 +180,7 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
         // After a close signal, the closer saves the turn open and ends fx by that signal. A cancel now would end
         // the turn the close leaves open for the next launch (`tests/tla/recovery/HeadlessClose.tla` CloseResumes).
         if (closer.closeTaken()) return;
-        // Stops the hook groups too, so a hook that runs after the cancel (SessionEnd) ends with the turn (R3.9). A
+        // Stops the hook groups too, so a hook that runs after the cancel (SessionEnd) ends with the turn (RULES D7). A
         // cancel stops only what the turns own: fx's own children, a terminal or a server, are left to fx's exit,
         // which ends each by its own stop (`tests/tla/recovery/HeadlessClose.tla` CancelScope).
         hooks_host.killLiveGroups();
@@ -190,7 +190,7 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
         // stores and one write(2) (D108).
         turn_marks.request(ask_turn.load(.seq_cst));
         // A wait of the presentation for a terminal that does not read ends
-        // too, so the cancel ends fx ask at once (R2.5).
+        // too, so the cancel ends fx ask at once (RULES P2).
         ask_presentation.stopWaitingForTerminal();
     }
 
@@ -198,7 +198,7 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
     /// set, as at the normal end, then fx ends by the signal. Async-signal-safe,
     /// as both steps are (`tests/tla/theme/TerminalColors.tla` GivesBack).
     fn closeFinish(sig: std.posix.SIG) callconv(.c) void {
-        // A close waits for no paste's end (R2.5); its queued rest is dropped.
+        // A close waits for no paste's end (RULES P2); its queued rest is dropped.
         // On the closer thread this is plain code, and the drop is traced.
         ask_presentation.dropOpenPasteAtClose(closer.onCloserThread());
         ask_presentation.giveBackTerminal();
@@ -808,6 +808,7 @@ const RunOptions = struct {
     /// Set to the index in `images` of the image that capture refused as
     /// too large, so the caller can name it.
     refused_image: ?*?usize = null,
+    untrusted_context: ?[]const u8 = null,
     deps: RunDeps,
 };
 
@@ -1198,7 +1199,7 @@ const AskContext = struct {
     /// Ends the work that runs beside the run and reads its state, the
     /// credential the run routes with included, and waits for it: the
     /// commands' `fx mcp call` requests and the subagents. The run's exit
-    /// calls it before it frees any of that state (R3.9).
+    /// calls it before it frees any of that state (RULES D7).
     fn endWorkBesideRun(self: *AskContext) void {
         // Terminals end with this process. Ending them first also releases
         // any subagent still waiting on one.
@@ -1545,7 +1546,7 @@ const AskContext = struct {
     /// life: a check and a call built for each request from the run's state
     /// then. A check that needs a person asks on the terminal when this run
     /// may, as the run's own prompts do, and is refused as a direct call's is
-    /// when it may not (R5.2).
+    /// when it may not (RULES H2).
     fn mcpCallAgent(self: *AskContext) mcp_call_capability.AgentCapability {
         return .{ .context = @ptrCast(self), .id = self.mcpCallAgentId(), .open_fn = openMcpCall };
     }
@@ -1691,7 +1692,7 @@ const AskContext = struct {
     }
 
     /// Writes a line that names files of a v1 session folder, which is
-    /// outside text, as terminal-safe text (R4.6). A failed write drops it:
+    /// outside text, as terminal-safe text (RULES S8). A failed write drops it:
     /// stderr is the only place it could go.
     fn writeSafeLine(self: *AskContext, text: []const u8) void {
         const safe = text_utils.dupeTerminalSafeText(self.alloc, text) catch |err| {
@@ -1958,7 +1959,7 @@ fn runWithDeps(alloc: Allocator, args: []const [:0]const u8, cfg: Config, deps: 
 /// Makes the session `id` last worked in this process's folder, before the
 /// run reads its settings, instructions, and tools from the folder, and says
 /// so on stderr. A folder that is gone leaves the run here with a warning
-/// (`resume_folder.zig`). No terminal can answer a question here (R5.2), so
+/// (`resume_folder.zig`). No terminal can answer a question here (RULES H2), so
 /// the run takes the default the terminal app offers: the session's folder.
 /// Returns the folder the run started in when the run moved away from it,
 /// so paths the person typed keep naming what they named there; the caller
@@ -2286,8 +2287,8 @@ fn reportAskImageRefusal(
     }
 }
 
-pub fn runPrompt(alloc: Allocator, prompt: []const u8, agent: agent_run_flags.Overrides, cfg: Config, context_registry: context_contract.Registry, tool_set: tool_set_contract.ToolSet) !u8 {
-    const result = try runPromptWithRunFlags(alloc, prompt, agent, cfg, context_registry, tool_set, .raw);
+pub fn runPrompt(alloc: Allocator, prompt: []const u8, untrusted_context: ?[]const u8, agent: agent_run_flags.Overrides, cfg: Config, context_registry: context_contract.Registry, tool_set: tool_set_contract.ToolSet) !u8 {
+    const result = try runPromptWithRunFlags(alloc, prompt, untrusted_context, agent, cfg, context_registry, tool_set, .raw);
     defer result.deinit(alloc);
     if (result.output_reader_gone) return error.OutputReaderGone;
     if (result.mcp_terminal_hung_up or result.output_terminal_hung_up) return error.TerminalHungUp;
@@ -2295,8 +2296,8 @@ pub fn runPrompt(alloc: Allocator, prompt: []const u8, agent: agent_run_flags.Ov
     return result.exit_code;
 }
 
-pub fn runPromptCapture(alloc: Allocator, prompt: []const u8, agent: agent_run_flags.Overrides, cfg: Config, context_registry: context_contract.Registry, tool_set: tool_set_contract.ToolSet) !PromptRunResult {
-    return runPromptWithRunFlags(alloc, prompt, agent, cfg, context_registry, tool_set, .json);
+pub fn runPromptCapture(alloc: Allocator, prompt: []const u8, untrusted_context: ?[]const u8, agent: agent_run_flags.Overrides, cfg: Config, context_registry: context_contract.Registry, tool_set: tool_set_contract.ToolSet) !PromptRunResult {
+    return runPromptWithRunFlags(alloc, prompt, untrusted_context, agent, cfg, context_registry, tool_set, .json);
 }
 
 /// Runs `prompt` with the run flags a caller parsed, such as `fx pr` or
@@ -2304,6 +2305,7 @@ pub fn runPromptCapture(alloc: Allocator, prompt: []const u8, agent: agent_run_f
 fn runPromptWithRunFlags(
     alloc: Allocator,
     prompt: []const u8,
+    untrusted_context: ?[]const u8,
     agent: agent_run_flags.Overrides,
     cfg: Config,
     context_registry: context_contract.Registry,
@@ -2320,6 +2322,7 @@ fn runPromptWithRunFlags(
         .ultrafast_override = agent.ultrafast,
         .provider_order_override = agent.provider_order,
         .provider_strict_override = agent.provider_strict,
+        .untrusted_context = untrusted_context,
         .deps = .{
             .context_registry = context_registry,
             .tool_set = tool_set,
@@ -2841,7 +2844,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
                 cfg.provider_set.select(.gateway).credits orelse gateway_provider.unavailable_credits_provider,
                 .{ .credential = ctx.api_key, .credential_source = source, .tenant = ctx.gateway_team },
             );
-            // Overlap `/models` with `/credits` on cold startup (RULES.md R2.2).
+            // Overlap `/models` with `/credits` on cold startup (RULES.md P1).
             startCatalogLoad(&ctx);
             const nothing_chose_model = startup.model_source == .compiled_default and
                 options.model_override == null and
@@ -2943,11 +2946,17 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     if (startup.context_enabled) {
         try ctx.checkCancellation();
         var instructions: runtime_user_hooks.InstructionFilterState = .{ .lifecycle = ctx.lifecycleContext() };
+        const read_rules: permissions.InstructionReadRules = .{
+            .mode = ctx.permission_mode,
+            .rules = ctx.permission_rules,
+            .workspace_root = startup.workspace_root,
+        };
         ctx.context_snapshot = try ctx.deps.context_registry.gatherDefaultSnapshot(alloc, .{
             .workspace_root = startup.workspace_root,
             .access_scope = ctx.workspace_access.scope(ctx.workspace_root),
             .context_limits = ctx.context_limits,
             .instruction_filter = instructions.filter(),
+            .read_policy = read_rules.policy(),
         });
         try ctx.checkCancellation();
         for (ctx.context_snapshot.notices) |notice| try pushContextNotice(@ptrCast(&ctx), notice);
@@ -2997,6 +3006,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         // process_queued_prompt is synchronous here; AskContext keeps the
         // immutable snapshot allocations alive for the whole call.
         .context_snapshot = ctx.context_snapshot,
+        .untrusted_context = options.untrusted_context,
         .stale_shell_handles = ctx.session.takeStaleShellHandles(),
         // The loop reads the turn's settings from the job, as it does for
         // the terminal's and ACP's turns.
@@ -3077,7 +3087,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
                 const refused = tree.refuseUnansweredApprovals();
                 if (refused == 0) {
                     // Nothing could be refused, so the next check would see the
-                    // same state at once: wait one poll first (RULES.md R3.8).
+                    // same state at once: wait one poll first (RULES.md D9).
                     debug_trace.eventf("mailbox", "approvals_refusal_empty", .{}, "reason=nothing_refused", .{});
                     if (ctx.cancelFlag().load(.seq_cst)) break;
                     _ = ctx.worker.waitForPostOrNudgeTimeout(subagent_tool_host.Runtime.cancel_poll);
@@ -3106,6 +3116,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         follow.author = next.author;
         follow.delivery = .continuation;
         follow.images = &.{};
+        follow.untrusted_context = null;
         follow.authorized_image_catalog = image_catalog;
         follow.history = history;
         follow.unversioned_history_count = ctx.session.unversionedHistoryEnd();
@@ -5673,9 +5684,63 @@ fn recordNotice(ctx: *AskContext, topic: []const u8, tone: []const u8, text: []c
     ctx.notice_log.record(ctx.alloc, topic, tone, text);
 }
 
+/// Writes `raw` to `write_fn` via `text_utils.terminalSafe` using a stack
+/// buffer so callers without an allocator stay allocation-free (RULES S8,
+/// RULES A8), preserving the exact error returned by `write_fn`.
+fn writeTerminalSafe(ctx: ?*anyopaque, write_fn: WriteFn, raw: []const u8) !void {
+    if (text_utils.isTerminalSafe(raw)) return write_fn(ctx, raw);
+    const Sink = struct {
+        ctx: ?*anyopaque,
+        write_fn: WriteFn,
+        err: ?anyerror = null,
+        interface: std.Io.Writer,
+
+        fn emit(self: *@This(), bytes: []const u8) std.Io.Writer.Error!void {
+            if (bytes.len == 0) return;
+            self.write_fn(self.ctx, bytes) catch |err| {
+                self.err = err;
+                return error.WriteFailed;
+            };
+        }
+
+        fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+            const self: *@This() = @alignCast(@fieldParentPtr("interface", w));
+            const buffered = w.buffered();
+            w.end = 0;
+            try self.emit(buffered);
+            var n: usize = 0;
+            for (data[0 .. data.len - 1]) |d| {
+                try self.emit(d);
+                n += d.len;
+            }
+            const last = data[data.len - 1];
+            for (0..splat) |_| try self.emit(last);
+            return n + last.len * splat;
+        }
+    };
+    var buf: [256]u8 = undefined;
+    var sink: Sink = .{
+        .ctx = ctx,
+        .write_fn = write_fn,
+        .interface = .{ .vtable = &.{ .drain = Sink.drain }, .buffer = &buf },
+    };
+    text_utils.terminalSafe(raw).format(&sink.interface) catch return sink.err orelse error.WriteFailed;
+    sink.interface.flush() catch return sink.err orelse error.WriteFailed;
+}
+
 fn writeNoticeLine(ctx: *AskContext, text: []const u8) !void {
     try ctx.writeStderr("[notice] ");
-    try ctx.writeStderr(text);
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var index: usize = 0;
+    while (lines.next()) |line| : (index += 1) {
+        if (index > 0) {
+            try ctx.writeStderr("\n");
+            // Indent continuation lines so an embedded newline cannot start a
+            // column-0 prompt line, while keeping refusal-detail `└ ` lines verbatim.
+            if (line.len > 0 and !std.mem.startsWith(u8, line, "└ ")) try ctx.writeStderr("  ");
+        }
+        try writeTerminalSafe(ctx, writeAskStderr, line);
+    }
     try ctx.writeStderr("\n");
 }
 
@@ -5916,7 +5981,7 @@ const command_status_min_interval_ms: i64 = 1000;
 /// terminal view shows it on the call's row, as the TUI does; plain text
 /// output shows it on stderr, at most once a second for each command;
 /// `--stream-events` emits a `command_status` event; `--json` and `--quiet`
-/// show nothing. A status that is not shown is traced (R3.8).
+/// show nothing. A status that is not shown is traced (RULES D9).
 fn onCommandStatus(raw_ctx: *anyopaque, lifecycle_id: types.ToolLifecycleId, text: []const u8) void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     const shown = switch (ctx.output_mode) {
@@ -6063,7 +6128,7 @@ fn askTerminalMcpQuestionAnswers(
     var keep = false;
     var drop_reason: []const u8 = "error";
     defer if (!keep) {
-        // Answers the user typed are dropped, so the trace names how many and why, never what (RULES.md R3.8).
+        // Answers the user typed are dropped, so the trace names how many and why, never what (RULES.md D9).
         if (answered > 0) debug_trace.logf("cli_ask", "dropped mcp question answers count={d} reason={s}", .{ answered, drop_reason });
         for (answers[0..answered]) |answer| alloc.free(answer);
         alloc.free(answers);
@@ -6161,7 +6226,7 @@ fn readAskMcpAnswers(
         if (!choice and rest_dropped > 0) {
             // A free-text answer is one line: the rest of the paste would
             // answer the next question or decision, so it is dropped, and
-            // the person is told (R3.8). Never its bytes in the trace.
+            // the person is told (RULES D9). Never its bytes in the trace.
             debug_trace.logf("cli_ask", "free-text answer took the first line of a paste: rest_bytes={d} dropped", .{rest_dropped});
             try ctx.writeStderr("Only the first line of the paste was used.\n");
         }
@@ -6177,7 +6242,7 @@ fn readAskMcpAnswers(
     return true;
 }
 
-/// Writes an MCP server's question text as the terminal shows it (R4.6),
+/// Writes an MCP server's question text as the terminal shows it (RULES S8),
 /// whatever the server's own checks left in it: `.one_line` shows a line
 /// break as its escape too.
 fn writeServerText(ctx: *AskContext, alloc: Allocator, raw: []const u8, shape: enum { lines, one_line }) !void {
@@ -7010,7 +7075,7 @@ fn promptRealPermissionApproval(
     if (!stdin_tty) return .unavailable;
     // A command's request ends at its own cancel or the run's. The turn's
     // own prompt, with no cancel of its own, ends at fx ask's Ctrl+C, at once
-    // (R2.5): a blocking read would start again after the signal. It is also
+    // (RULES P2): a blocking read would start again after the signal. It is also
     // the way out of a paste whose end marker never comes.
     const stop: ?PromptCancel = cancel orelse if (ctrlCFlag()) |flag| PromptCancel{ .run = flag } else null;
     if (stop) |ends| if (ends.isSet()) return error.Cancelled;
@@ -7019,7 +7084,7 @@ fn promptRealPermissionApproval(
     // before it.
     const before = dropWaitingDecisionInput("before the approval prompt");
     try write_stderr(stderr_ctx, "fx wants to run:\n  ");
-    try write_stderr(stderr_ctx, label);
+    try writeTerminalSafe(stderr_ctx, write_stderr, label);
     try write_stderr(stderr_ctx, "\n\nApprove? [y/N] ");
     if (before.tainted) {
         debug_trace.logf("cli_ask", "approval counts as no: input from a paste was still arriving", .{});
@@ -8496,7 +8561,7 @@ test "fx ask never hands a safety review a sign-in the reviewer's provider does 
     };
 
     // A ChatGPT token never goes to AI Gateway's reviewer, and the review
-    // is unavailable, which never approves (R4.2, R4.8).
+    // is unavailable, which never approves (RULES S1, RULES S3).
     ctx.provider = .gateway;
     ctx.api_key = "tok_test_chatgpt";
     ctx.credential_source = .chatgpt_subscription;
@@ -10981,8 +11046,8 @@ test "fx ask auto mode uses automatic allow for external prepared file mutation"
     var review_turn = TestReviewTurn.init("Write hello to desktop-test.txt.", call);
     const accepted = try requestToolPermissionOutcomeWithRequest(&ctx, arena, call, review_turn.context(), .auto, &.{}, null, null, &.{}, null);
 
-    try std.testing.expectEqual(@as(usize, 0), fake.calls);
-    try std.testing.expectEqualStrings("", fake.root_text);
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+    try std.testing.expectEqualStrings("Write hello to desktop-test.txt.", fake.root_text);
     try std.testing.expectEqual(ToolPermissionDecision.once, accepted.decision);
     const authorization = switch (accepted.execution_authority orelse return error.TestExpectedEqual) {
         .file_mutation => |authorization| authorization,
@@ -16891,4 +16956,309 @@ test "streaming repetition breaker: empty assistant_restarted clears json previe
     try std.testing.expectEqualStrings("", ctx.assistant_output.items);
     try std.testing.expect(!ctx.has_model_output);
     try std.testing.expectEqualStrings("open", stderr_capture.bytes.items);
+}
+
+test "ask-safe-labels: writeNoticeLine escapes control and bidi bytes" {
+    const Checker = struct {
+        fn isBidi(cp: u21) bool {
+            return cp == 0x061c or
+                (cp >= 0x200e and cp <= 0x200f) or
+                (cp >= 0x202a and cp <= 0x202e) or
+                (cp >= 0x2066 and cp <= 0x2069);
+        }
+
+        fn expectNoticeSafe(case_name: []const u8, body: []const u8) !void {
+            if (!std.unicode.utf8ValidateSlice(body)) {
+                std.debug.print("case={s}: invalid UTF-8 in notice\n", .{case_name});
+                return error.UnsafeTerminalNotice;
+            }
+            var it = std.unicode.Utf8View.initUnchecked(body).iterator();
+            while (it.nextCodepoint()) |cp| {
+                const allowed_ws = cp == '\n' or cp == '\t';
+                if ((!allowed_ws and cp < 0x20) or cp == 0x7f or (cp >= 0x80 and cp <= 0x9f) or isBidi(cp)) {
+                    std.debug.print("case={s}: unsafe codepoint U+{x:0>4}\n", .{ case_name, cp });
+                    return error.UnsafeTerminalNotice;
+                }
+            }
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { name: []const u8, text: []const u8 }{
+        .{ .name = "esc", .text = "hello \x1b[31mred\x1b[0m" },
+        .{ .name = "bel", .text = "hello \x07bell" },
+        .{ .name = "cr", .text = "hello \roverwrite" },
+        .{ .name = "c1", .text = "hello \xc2\x9b2Jclear" },
+        .{ .name = "del", .text = "hello \x7fdel" },
+        .{ .name = "nul", .text = "hello \x00nul" },
+        .{ .name = "bidi", .text = "hello \u{202e}rtl" },
+        .{ .name = "invalid_utf8", .text = "hello \xffend" },
+        .{ .name = "multiline", .text = "hello\nsecond line" },
+    };
+
+    var failures: usize = 0;
+    for (cases) |case| {
+        var stdout_capture = TestCapture{};
+        defer stdout_capture.deinit(alloc);
+        var stderr_capture = TestCapture{};
+        defer stderr_capture.deinit(alloc);
+        var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/Users/example/workspace");
+        defer ctx.deinit();
+        try writeNoticeLine(&ctx, case.text);
+        const out = stderr_capture.bytes.items;
+        try std.testing.expect(std.mem.startsWith(u8, out, "[notice] "));
+        try std.testing.expect(std.mem.endsWith(u8, out, "\n"));
+        const body = out["[notice] ".len .. out.len - 1];
+        try std.testing.expect(std.mem.find(u8, body, "hello") != null);
+        Checker.expectNoticeSafe(case.name, body) catch {
+            failures += 1;
+        };
+    }
+    try std.testing.expectEqual(@as(usize, 0), failures);
+}
+
+test "ask-safe-labels: promptRealPermissionApproval escapes control and bidi bytes" {
+    const test_pty = @import("../shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+
+    const Responder = struct {
+        master: std.posix.fd_t,
+        fn notify(raw: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            _ = std.c.write(self.master, "n\n", 2);
+        }
+    };
+    const Checker = struct {
+        fn isBidi(cp: u21) bool {
+            return cp == 0x061c or
+                (cp >= 0x200e and cp <= 0x200f) or
+                (cp >= 0x202a and cp <= 0x202e) or
+                (cp >= 0x2066 and cp <= 0x2069);
+        }
+
+        fn expectSingleLineSafe(case_name: []const u8, text: []const u8) !void {
+            if (!std.unicode.utf8ValidateSlice(text)) {
+                std.debug.print("case={s}: invalid UTF-8 in prompt label\n", .{case_name});
+                return error.UnsafeTerminalPrompt;
+            }
+            var it = std.unicode.Utf8View.initUnchecked(text).iterator();
+            while (it.nextCodepoint()) |cp| {
+                if (cp < 0x20 or cp == 0x7f or (cp >= 0x80 and cp <= 0x9f) or isBidi(cp)) {
+                    std.debug.print("case={s}: unsafe codepoint U+{x:0>4}\n", .{ case_name, cp });
+                    return error.UnsafeTerminalPrompt;
+                }
+            }
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    const pty = try test_pty.TestPty.open();
+    defer pty.close();
+    const saved_stdin = std.c.dup(std.posix.STDIN_FILENO);
+    if (saved_stdin < 0) return error.StdinUnavailable;
+    defer {
+        _ = std.c.dup2(saved_stdin, std.posix.STDIN_FILENO);
+        _ = std.c.close(saved_stdin);
+    }
+    if (std.c.dup2(pty.slave, std.posix.STDIN_FILENO) < 0) return error.StdinUnavailable;
+
+    var responder = Responder{ .master = pty.master };
+    const prefix = "fx wants to run:\n  ";
+    const suffix = "\n\nApprove? [y/N] ";
+    const cases = [_]struct { name: []const u8, label: []const u8 }{
+        .{ .name = "esc", .label = "tool \x1b[31mred\x1b[0m" },
+        .{ .name = "bel", .label = "tool \x07bell" },
+        .{ .name = "cr", .label = "tool \roverwrite" },
+        .{ .name = "lf", .label = "tool \nApprove? [y/N]" },
+        .{ .name = "c1", .label = "tool \xc2\x9b2J" },
+        .{ .name = "del", .label = "tool \x7f" },
+        .{ .name = "nul", .label = "tool \x00nul" },
+        .{ .name = "bidi", .label = "tool \u{202e}rtl" },
+        .{ .name = "invalid_utf8", .label = "tool \xffend" },
+    };
+
+    var failures: usize = 0;
+    for (cases) |case| {
+        var stderr_capture = TestCapture{};
+        defer stderr_capture.deinit(alloc);
+        const result = try promptRealPermissionApproval(
+            null,
+            @ptrCast(&stderr_capture),
+            TestCapture.write,
+            case.label,
+            @ptrCast(&responder),
+            Responder.notify,
+            null,
+        );
+        try std.testing.expectEqual(PermissionApprovalPromptResult.deny, result);
+        const out = stderr_capture.bytes.items;
+        try std.testing.expect(std.mem.startsWith(u8, out, prefix));
+        try std.testing.expect(std.mem.endsWith(u8, out, suffix));
+        const rendered = out[prefix.len .. out.len - suffix.len];
+        Checker.expectSingleLineSafe(case.name, rendered) catch {
+            failures += 1;
+        };
+    }
+    try std.testing.expectEqual(@as(usize, 0), failures);
+}
+
+test "ask-safe-labels: promptRealPermissionApproval and writeNoticeLine seeded fuzz" {
+    const test_pty = @import("../shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+
+    const Responder = struct {
+        master: std.posix.fd_t,
+        fn notify(raw: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            _ = std.c.write(self.master, "n\n", 2);
+        }
+    };
+    const Checker = struct {
+        fn isBidi(cp: u21) bool {
+            return cp == 0x061c or
+                (cp >= 0x200e and cp <= 0x200f) or
+                (cp >= 0x202a and cp <= 0x202e) or
+                (cp >= 0x2066 and cp <= 0x2069);
+        }
+
+        fn isSafe(text: []const u8, allow_nl_tab: bool) bool {
+            if (!std.unicode.utf8ValidateSlice(text)) return false;
+            var it = std.unicode.Utf8View.initUnchecked(text).iterator();
+            while (it.nextCodepoint()) |cp| {
+                const ws_ok = allow_nl_tab and (cp == '\n' or cp == '\t');
+                if ((!ws_ok and cp < 0x20) or cp == 0x7f or (cp >= 0x80 and cp <= 0x9f) or isBidi(cp)) return false;
+            }
+            return true;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    const pty = try test_pty.TestPty.open();
+    defer pty.close();
+    const saved_stdin = std.c.dup(std.posix.STDIN_FILENO);
+    if (saved_stdin < 0) return error.StdinUnavailable;
+    defer {
+        _ = std.c.dup2(saved_stdin, std.posix.STDIN_FILENO);
+        _ = std.c.close(saved_stdin);
+    }
+    if (std.c.dup2(pty.slave, std.posix.STDIN_FILENO) < 0) return error.StdinUnavailable;
+
+    var responder = Responder{ .master = pty.master };
+    const prefix = "fx wants to run:\n  ";
+    const suffix = "\n\nApprove? [y/N] ";
+    const fragments = [_][]const u8{
+        "item",
+        " ",
+        "\x00",
+        "\x07",
+        "\r",
+        "\n",
+        "\t",
+        "\x1b[31m",
+        "\x1b]2;x\x07",
+        "\x7f",
+        "\xc2\x9b2J",
+        "\u{061c}",
+        "\u{202e}",
+        "\u{2066}",
+        "\xff",
+    };
+    var prng = std.Random.DefaultPrng.init(0x2026_1227);
+    const rand = prng.random();
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(alloc);
+
+    var prompt_failures: usize = 0;
+    var notice_failures: usize = 0;
+    for (0..64) |_| {
+        buf.clearRetainingCapacity();
+        const count = rand.uintAtMost(usize, 6);
+        for (0..count) |_| try buf.appendSlice(alloc, fragments[rand.uintLessThan(usize, fragments.len)]);
+
+        var stdout_capture = TestCapture{};
+        defer stdout_capture.deinit(alloc);
+        var stderr_capture = TestCapture{};
+        defer stderr_capture.deinit(alloc);
+        var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/Users/example/workspace");
+        defer ctx.deinit();
+        try writeNoticeLine(&ctx, buf.items);
+        const notice_out = stderr_capture.bytes.items;
+        const notice_body = notice_out["[notice] ".len .. notice_out.len - 1];
+        if (!Checker.isSafe(notice_body, true)) notice_failures += 1;
+
+        var prompt_capture = TestCapture{};
+        defer prompt_capture.deinit(alloc);
+        const result = try promptRealPermissionApproval(
+            null,
+            @ptrCast(&prompt_capture),
+            TestCapture.write,
+            buf.items,
+            @ptrCast(&responder),
+            Responder.notify,
+            null,
+        );
+        try std.testing.expectEqual(PermissionApprovalPromptResult.deny, result);
+        const prompt_out = prompt_capture.bytes.items;
+        const rendered = prompt_out[prefix.len .. prompt_out.len - suffix.len];
+        if (!Checker.isSafe(rendered, false)) prompt_failures += 1;
+    }
+    if (prompt_failures > 0 or notice_failures > 0) {
+        std.debug.print("seeded fuzz failures: prompt={d}/64 notice={d}/64\n", .{ prompt_failures, notice_failures });
+        return error.UnsafeTerminalOutput;
+    }
+}
+
+test "ask-safe-labels: writeNoticeLine indents continuation lines while preserving refusal prefix" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { input: []const u8, expected: []const u8 }{
+        .{
+            .input = "The provider refused the request to remote-model.\n└ invalid_api_key: refused",
+            .expected = "[notice] The provider refused the request to remote-model.\n└ invalid_api_key: refused\n",
+        },
+        .{
+            .input = "first line\nsecond line\n\n└ detail\x1b[31m\nthird\u{202e}line",
+            .expected = "[notice] first line\n  second line\n\n└ detail\\x1b[31m\n  third\\u{202e}line\n",
+        },
+        .{
+            .input = "warn ⚠ · ok",
+            .expected = "[notice] warn ⚠ · ok\n",
+        },
+    };
+    for (cases) |case| {
+        var stdout_capture = TestCapture{};
+        defer stdout_capture.deinit(alloc);
+        var stderr_capture = TestCapture{};
+        defer stderr_capture.deinit(alloc);
+        var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/Users/example/workspace");
+        defer ctx.deinit();
+        try writeNoticeLine(&ctx, case.input);
+        try std.testing.expectEqualStrings(case.expected, stderr_capture.bytes.items);
+    }
+}
+
+test "ask-safe-labels: writeTerminalSafe streams past buffer and preserves writer errors" {
+    const alloc = std.testing.allocator;
+    const Failer = struct {
+        calls_before_fail: usize,
+        calls: usize = 0,
+        fn write(raw_ctx: ?*anyopaque, _: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
+            if (self.calls >= self.calls_before_fail) return error.TerminalHungUp;
+            self.calls += 1;
+        }
+    };
+    var fast_fail: Failer = .{ .calls_before_fail = 0 };
+    try std.testing.expectError(error.TerminalHungUp, writeTerminalSafe(@ptrCast(&fast_fail), Failer.write, "plain"));
+
+    var flush_fail: Failer = .{ .calls_before_fail = 0 };
+    try std.testing.expectError(error.TerminalHungUp, writeTerminalSafe(@ptrCast(&flush_fail), Failer.write, "bad\x1b[31m"));
+
+    const long_raw = text_utils.repeat("a\x1b", 200);
+    var drain_fail: Failer = .{ .calls_before_fail = 1 };
+    try std.testing.expectError(error.TerminalHungUp, writeTerminalSafe(@ptrCast(&drain_fail), Failer.write, long_raw));
+
+    var capture = TestCapture{};
+    defer capture.deinit(alloc);
+    try writeTerminalSafe(@ptrCast(&capture), TestCapture.write, long_raw);
+    try std.testing.expectEqualStrings(text_utils.repeat("a\\x1b", 200), capture.bytes.items);
 }

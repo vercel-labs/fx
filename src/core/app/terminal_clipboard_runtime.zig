@@ -379,7 +379,7 @@ pub fn Runtime(comptime App: type) type {
         /// the inline `/provider` key field while its key saves, reads
         /// nothing: the clipboard may hold that key, and a reply that came
         /// after the entry let the composer go would land there
-        /// (`RULES.md` R4.8). It is refused before any read, as Ctrl+V is
+        /// (`RULES.md` S3). It is refused before any read, as Ctrl+V is
         /// (`app_input_runtime` `refuseCtrlVOverKeyEntry`).
         fn refusePasteEventOverKeyEntry(app: *App) !void {
             const late: provider_picker_runtime.LateComposerWrite = .entry_holds_composer;

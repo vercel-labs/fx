@@ -97,7 +97,7 @@
   { "file": "tui-status-session.test.ts", "weight": 74 },
   { "file": "tui-terminal-replies-composer.test.ts", "weight": 20 },
   { "file": "tui-terminal-tool.test.ts", "weight": 60 },
-  { "file": "tui-tool-story.test.ts", "weight": 190 },
+  { "file": "tui-tool-story.test.ts", "weight": 275 },
   { "file": "tui-transcript-window.test.ts", "weight": 79 },
   { "file": "tui-wait-wakeups.test.ts", "weight": 10 },
   { "file": "ultrafast-fake-gateway.test.ts", "weight": 36 },

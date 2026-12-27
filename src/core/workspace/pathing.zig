@@ -1556,6 +1556,16 @@ pub fn pathInside(root: []const u8, candidate: []const u8) bool {
     return candidate.len > root.len and candidate[root.len] == std.Io.Dir.path.sep;
 }
 
+/// True when `path` belongs to the project opened at `workspace_root`. A
+/// workspace that is or holds the home folder is no project: the person's own
+/// programs live there. Pass real paths, and a null `home` when it is unknown.
+pub fn insideProject(workspace_root: []const u8, home: ?[]const u8, path: []const u8) bool {
+    if (home) |home_path| {
+        if (pathInside(workspace_root, home_path)) return false;
+    }
+    return pathInside(workspace_root, path);
+}
+
 /// The model-visible form of `path`: relative to `workspace_root` when it lies
 /// inside it, so worktrees of one repository render the same prompt text, and
 /// unchanged otherwise. Borrows `path`; returns "." for the root itself.
@@ -1577,6 +1587,20 @@ test "workspaceRelative shortens only paths inside the workspace" {
     try std.testing.expectEqualStrings("/etc/x", workspaceRelative("/", "/etc/x"));
     try std.testing.expectEqualStrings("/w/repo/a", workspaceRelative("", "/w/repo/a"));
     try std.testing.expectEqualStrings("/w/repo/a", workspaceRelative("w/repo", "/w/repo/a"));
+}
+
+test "insideProject exempts only a workspace that is or holds the home folder" {
+    const home = "/Users/example";
+    const program = "/Users/example/Library/rex/bin/rex";
+    try std.testing.expect(!insideProject(home, home, program));
+    try std.testing.expect(!insideProject("/Users", home, program));
+    try std.testing.expect(!insideProject("/", home, program));
+
+    try std.testing.expect(insideProject("/Users/example/Library", home, program));
+    try std.testing.expect(insideProject("/Users/example/repo", home, "/Users/example/repo/bin/rex"));
+    try std.testing.expect(insideProject("/Users/example", "/Users/example2", program));
+    try std.testing.expect(insideProject(home, null, program));
+    try std.testing.expect(!insideProject("/Users/example/repo", home, program));
 }
 
 test "pathInside preserves exact child empty-root and prefix semantics" {

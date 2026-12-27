@@ -275,7 +275,7 @@ tmuxTest("typing inside a healthy ctrl+o full transcript never causes a false na
 
     // While the full transcript owns the alternate screen, Variant 3 probes
     // against `target=alt_full_transcript` (the alt screen's own cursor row,
-    // `RULES.md` R1.8; pinned by "external clear while ctrl+o is open recovers
+    // `RULES.md` A4; pinned by "external clear while ctrl+o is open recovers
     // the alternate screen and resets on close") so a healthy Ctrl+O screen
     // never false-mismatches and typed keys still reach the composer.
     await session.sendKeys("C-o");

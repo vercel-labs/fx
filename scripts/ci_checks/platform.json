@@ -183,8 +183,10 @@
         "tests/e2e/sessions.test.ts",
         "tests/e2e/tmux-helpers.test.ts",
         "tests/e2e/tui-auth-source-selection.test.ts",
+        "tests/e2e/tui-cache-warming-stop.test.ts",
         "tests/e2e/tui-command-permissions.test.ts",
         "tests/e2e/tui-full-transcript-brutal.test.ts",
+        "tests/e2e/tui-host-instances.test.ts",
         "tests/e2e/tui-interrupt-recovery.test.ts",
         "tests/e2e/tui-performance.test.ts",
         "tests/e2e/tui-resume-brutal.test.ts",
@@ -195,6 +197,7 @@
         "tests/e2e/tui-tool-story.test.ts",
         "tests/e2e/tui-wait-wakeups.test.ts",
         "tests/e2e/vision-route-fake-gateway.test.ts",
+        "tests/e2e/web-fetch-fake-network.test.ts",
         "tests/e2e/yolo-permission-mode.test.ts",
         "tests/tla/drivers/mcp_host/store-lock-budget.test.ts",
         "tests/tla/mcp_host/StoreLockBudget.cfg",
@@ -393,6 +396,7 @@
         "src/core/session_manager/storage.zig",
         "src/core/session_usage/session_usage.zig",
         "src/core/shared/base64_decode.zig",
+        "src/core/shared/cert_chain_check.zig",
         "src/core/shared/cert_der_check.zig",
         "src/core/shared/debug_trace.zig",
         "src/core/shared/display_width.zig",
@@ -686,6 +690,19 @@
       },
       "why": "Fuzz target capture_retention_parse covering src/core/workspace/capture_retention.zig."
     },
+    "fuzz:cert_chain_check": {
+      "covers": [
+        "src/core/shared/cert_chain_check.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/cert_chain_check/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "cert_chain_check"
+      },
+      "why": "Fuzz target cert_chain_check covering src/core/shared/cert_chain_check.zig."
+    },
     "fuzz:cert_der_check": {
       "covers": [
         "src/core/shared/cert_der_check.zig"
@@ -946,6 +963,19 @@
         "zig-test": "control_dir_command"
       },
       "why": "Fuzz target control_dir_command covering src/core/app/app_control_runtime.zig."
+    },
+    "fuzz:control_file_fx_folder": {
+      "covers": [
+        "src/core/permissions/control_file_targets.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/control_file_fx_folder/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "control_file_fx_folder"
+      },
+      "why": "Fuzz target control_file_fx_folder covering src/core/permissions/control_file_targets.zig."
     },
     "fuzz:control_file_settings": {
       "covers": [
@@ -2898,6 +2928,19 @@
       },
       "why": "Fuzz target secret_pieces covering src/core/shared/text_utils.zig."
     },
+    "fuzz:sensitive_auto_write_target": {
+      "covers": [
+        "src/core/tooling/tool_admission.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/sensitive_auto_write_target/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "sensitive_auto_write_target"
+      },
+      "why": "Fuzz target sensitive_auto_write_target covering src/core/tooling/tool_admission.zig."
+    },
     "fuzz:session_address": {
       "covers": [
         "src/core/session/session_adapter.zig"
@@ -3261,6 +3304,19 @@
         "zig-test": "stable_tool_result_stamps"
       },
       "why": "Fuzz target stable_tool_result_stamps covering src/core/agent/runtime/execution_memory.zig."
+    },
+    "fuzz:std_cert_der_bounds": {
+      "covers": [
+        "src/core/shared/cert_der_check.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/std_cert_der_bounds/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "std_cert_der_bounds"
+      },
+      "why": "Fuzz target std_cert_der_bounds covering src/core/shared/cert_der_check.zig."
     },
     "fuzz:still_image_first_frame": {
       "covers": [

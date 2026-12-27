@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import hashlib
 import io
@@ -177,9 +178,9 @@ def make_binary(
     return bytes(raw)
 
 
-_REAL_TRAINING_SCENARIOS = tuple(
-    s.name for s in rg.pgso_corpus.load_corpus(rg.DEFAULT_CORPUS, repo_root=REPO_ROOT).scenarios
-)
+_REAL_CORPUS = rg.pgso_corpus.load_corpus(rg.DEFAULT_CORPUS, repo_root=REPO_ROOT)
+_REAL_TRAINING_SCENARIOS = tuple(s.name for s in _REAL_CORPUS.scenarios)
+_REAL_CANDIDATE_SCENARIOS = tuple(s.name for s in _REAL_CORPUS.candidate_scenarios)
 
 
 def make_measurement_dict(name: str, *, phase: str, passed: bool = True) -> dict[str, object]:
@@ -231,7 +232,8 @@ def make_manifest(
         }
         for name in rg.FAST_INTERACTIVE_WORKLOADS
     }
-    scenario_results = [{"name": s, "status": "passed"} for s in _REAL_TRAINING_SCENARIOS]
+    training_results = [{"name": s, "status": "passed"} for s in _REAL_TRAINING_SCENARIOS]
+    candidate_results = [{"name": s, "status": "passed"} for s in _REAL_CANDIDATE_SCENARIOS]
     evidence: dict[str, object] = {
         "identity": {
             "source_sha": commit,
@@ -260,8 +262,8 @@ def make_manifest(
         "profile": {"sha256": "c" * 64, "size_bytes": 128, "merged_raw_profiles": 1},
         "corpus": {
             "manifest_sha256": corpus_sha,
-            "training": {"passed": len(scenario_results), "failed": 0, "skipped": 0, "results": list(scenario_results)},
-            "candidate": {"passed": len(scenario_results), "failed": 0, "skipped": 0, "results": list(scenario_results)},
+            "training": {"passed": len(training_results), "failed": 0, "skipped": 0, "results": list(training_results)},
+            "candidate": {"passed": len(candidate_results), "failed": 0, "skipped": 0, "results": list(candidate_results)},
         },
         "startup": startup,
         "heavy_workloads": heavy,
@@ -424,6 +426,7 @@ class ReleaseGuardTests(unittest.TestCase):
                     commit_sha=COMMIT,
                     version=f"v{VERSION}",
                     corpus_path=self.corpus,
+                    binary_ratchet_path=None,
                 )
                 self.assertEqual(res["status"], "passed")
 
@@ -1089,6 +1092,10 @@ class FastReleaseGuardTests(unittest.TestCase):
         m["fast_release"] = True
         ev = m["evidence"]
         assert isinstance(ev, dict)
+        corpus_ev = ev["corpus"]
+        assert isinstance(corpus_ev, dict)
+        fast_results = [{"name": s, "status": "passed"} for s in _REAL_TRAINING_SCENARIOS]
+        corpus_ev["candidate"] = {"passed": len(fast_results), "failed": 0, "skipped": 0, "results": list(fast_results)}
         profile = ev["profile"]
         assert isinstance(profile, dict)
         profile["supplements"] = self._make_supplements()
@@ -1215,64 +1222,136 @@ class FastReleaseGuardTests(unittest.TestCase):
                 mode="fast",
             )
 
-    def test_archive_tar_gz_ratchet_enforces_previous_release_ceiling(self) -> None:
-        ratchet_data = json.loads(rg.DEFAULT_ARCHIVE_RATCHET.read_text(encoding="utf-8"))
-        self.assertEqual("v0.0.21", ratchet_data["baseline_release"])
-        # Decision 112 pins only fx-macos-aarch64.tar.gz to v0.0.21 while keeping
-        # the JSON format extensible to other archives later.
-        self.assertEqual({"fx-macos-aarch64.tar.gz": 5_541_599}, ratchet_data["archives"])
+    def test_binary_size_ratchet_enforces_no_growth_limit(self) -> None:
+        ratchet_data = json.loads(rg.DEFAULT_BINARY_RATCHET.read_text(encoding="utf-8"))
+        self.assertEqual("no-growth from 0.0.22", ratchet_data["baseline_release"])
+        # Decision 119 pins only aarch64-macos binary size (<= max_bytes) while
+        # keeping the JSON format extensible to other targets later.
+        self.assertEqual(["aarch64-macos"], sorted(ratchet_data["binaries"].keys()))
+        max_bytes = ratchet_data["binaries"]["aarch64-macos"]
+        self.assertIsInstance(max_bytes, int)
+        self.assertGreater(max_bytes, 0)
 
-        # Real archive under the ratchet passes; +1 byte over fails with clear message.
-        custom_ratchet = self.root / "ratchet.json"
-        small_archive = self.root / "fx-macos-aarch64.tar.gz"
-        small_archive.write_bytes(b"x" * 1000)
-        custom_ratchet.write_text(
-            json.dumps({"baseline_release": "v0.0.21", "archives": {"fx-macos-aarch64.tar.gz": 1000}}),
-            encoding="utf-8",
-        )
-        ok = rg.check_archive_ratchet(small_archive, "fx-macos-aarch64.tar.gz", ratchet_path=custom_ratchet)
-        self.assertEqual(1000, ok["size_bytes"])
-        self.assertEqual(1000, ok["max_bytes"])
+        # Real file at exact max_bytes passes (<= semantics); +1 B fails.
+        at_limit = self.root / "fx-at-limit"
+        at_limit.write_bytes(b"\x00" * max_bytes)
+        ok = rg.check_binary_ratchet(at_limit, "aarch64-macos")
+        self.assertEqual("passed", ok["status"])
+        self.assertEqual(max_bytes, ok["size_bytes"])
+        self.assertEqual(max_bytes, ok["max_bytes"])
+        self.assertEqual(max_bytes, ok["max_allowed_bytes"])
+        self.assertEqual(0, ok["headroom_bytes"])
 
-        # Plain macOS x86_64 archive (8,846,605 B on main) is not blocked by the
-        # macOS arm64 ratchet.
-        intel_archive = self.root / "fx-macos-x86_64.tar.gz"
-        intel_archive.write_bytes(b"y" * 2000)
-        ok_intel = rg.check_archive_ratchet(intel_archive, "fx-macos-x86_64.tar.gz", ratchet_path=rg.DEFAULT_ARCHIVE_RATCHET)
+        over_by_one = self.root / "fx-over-by-one"
+        over_by_one.write_bytes(b"\x00" * (max_bytes + 1))
+        with self.assertRaisesRegex(
+            rg.ReleaseGuardError,
+            rf"aarch64-macos.*{max_bytes + 1:,} B.*exceeds no-growth from 0\.0\.22 ratchet {max_bytes:,} B \(\+1 B\)",
+        ):
+            rg.check_binary_ratchet(over_by_one, "aarch64-macos")
+
+        # Pre-sign check reserves 16 KiB signing margin so signed binary stays <= max_bytes.
+        pre_max = max_bytes - rg.MACOS_PRE_SIGN_RATCHET_MARGIN_BYTES
+        pre_ok = self.root / "fx-presign-ok"
+        pre_ok.write_bytes(b"\x00" * pre_max)
+        res_pre = rg.check_binary_ratchet(pre_ok, "aarch64-macos", pre_sign=True)
+        self.assertEqual(pre_max, res_pre["max_allowed_bytes"])
+        self.assertEqual(rg.MACOS_PRE_SIGN_RATCHET_MARGIN_BYTES, res_pre["signing_margin_bytes"])
+        self.assertEqual(0, res_pre["headroom_bytes"])
+
+        pre_over = self.root / "fx-presign-over"
+        pre_over.write_bytes(b"\x00" * (pre_max + 1))
+        with self.assertRaisesRegex(rg.ReleaseGuardError, r"pre-sign binary size.*signing margin.*\+1 B"):
+            rg.check_binary_ratchet(pre_over, "aarch64-macos", pre_sign=True)
+
+        # Unconstrained targets (x86_64-macos, Linux) are not blocked by the macOS arm64 ratchet.
+        intel_bin = self.root / "fx-intel"
+        intel_bin.write_bytes(b"\x00" * 10_000_000)
+        ok_intel = rg.check_binary_ratchet(intel_bin, "x86_64-macos")
+        self.assertEqual("unconstrained", ok_intel["status"])
         self.assertIsNone(ok_intel["max_bytes"])
 
-        custom_ratchet.write_text(
-            json.dumps({"baseline_release": "v0.0.21", "archives": {"fx-macos-aarch64.tar.gz": 999}}),
-            encoding="utf-8",
-        )
-        with self.assertRaisesRegex(rg.ReleaseGuardError, r"fx-macos-aarch64\.tar\.gz.*1,000 B.*v0\.0\.21.*999 B"):
-            rg.check_archive_ratchet(small_archive, "fx-macos-aarch64.tar.gz", ratchet_path=custom_ratchet)
-
-        # check_release enforces the ratchet across release archives.
-        rel_ratchet_root = self.root / "rel-ratchet"
-        rel_ratchet_root.mkdir()
-        archives, manifests, proofs, intel_sha = stage_good_release(rel_ratchet_root, corpus_path=self.corpus)
-        macos_tar = archives / "fx-macos-aarch64.tar.gz"
-        tight_ratchet = self.root / "tight-ratchet.json"
-        tight_ratchet.write_text(
+        # Extensible format: adding another target in ratchet JSON enforces it with no code change.
+        ext_ratchet = self.root / "ext-ratchet.json"
+        ext_ratchet.write_text(
             json.dumps({
-                "baseline_release": "v0.0.21",
-                "archives": {
-                    "fx-macos-aarch64.tar.gz": macos_tar.stat().st_size - 1,
-                },
+                "baseline_release": "no-growth from 0.0.22",
+                "binaries": {"aarch64-macos": max_bytes, "aarch64-linux": 2048},
             }),
             encoding="utf-8",
         )
-        with self.assertRaisesRegex(rg.ReleaseGuardError, r"fx-macos-aarch64\.tar\.gz.*v0\.0\.21"):
+        linux_ok = self.root / "fx-linux-ok"
+        linux_ok.write_bytes(b"\x00" * 2048)
+        self.assertEqual("passed", rg.check_binary_ratchet(linux_ok, "aarch64-linux", ratchet_path=ext_ratchet)["status"])
+        linux_over = self.root / "fx-linux-over"
+        linux_over.write_bytes(b"\x00" * 2049)
+        with self.assertRaisesRegex(rg.ReleaseGuardError, r"aarch64-linux.*2,049 B.*exceeds no-growth from 0\.0\.22 ratchet 2,048 B"):
+            rg.check_binary_ratchet(linux_over, "aarch64-linux", ratchet_path=ext_ratchet)
+
+        # check_release enforces the ratchet on the exact shipped signed fx binary
+        # inside fx-macos-aarch64.tar.gz (and does NOT cap the .tar.gz size).
+        rel_ok_root = self.root / "rel-ratchet-ok"
+        rel_ok_root.mkdir()
+        archives_ok, manifests_ok, proofs_ok, intel_sha_ok = stage_good_release(
+            rel_ok_root,
+            corpus_path=self.corpus,
+            arm64_pre_size=4096,
+            arm64_sign_delta=144,  # signed fx = 4240 B
+        )
+        exact_ratchet = self.root / "exact-ratchet.json"
+        exact_ratchet.write_text(
+            json.dumps({"baseline_release": "no-growth from 0.0.22", "binaries": {"aarch64-macos": 4240}}),
+            encoding="utf-8",
+        )
+        res_ok = rg.check_release(
+            archives_dir=archives_ok,
+            manifests_dir=manifests_ok,
+            proofs_dir=proofs_ok,
+            intel_sha256=intel_sha_ok,
+            commit_sha=COMMIT,
+            version=f"v{VERSION}",
+            corpus_path=self.corpus,
+            binary_ratchet_path=exact_ratchet,
+        )
+        self.assertEqual("passed", res_ok["status"])
+
+        # +1 B (signed fx == 4240 B with max_bytes == 4239 B) fails check_release.
+        tight_ratchet = self.root / "tight-ratchet.json"
+        tight_ratchet.write_text(
+            json.dumps({"baseline_release": "no-growth from 0.0.22", "binaries": {"aarch64-macos": 4239}}),
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(rg.ReleaseGuardError, r"aarch64-macos.*4,240 B.*exceeds no-growth from 0\.0\.22 ratchet 4,239 B"):
             rg.check_release(
-                archives_dir=archives,
-                manifests_dir=manifests,
-                proofs_dir=proofs,
-                intel_sha256=intel_sha,
+                archives_dir=archives_ok,
+                manifests_dir=manifests_ok,
+                proofs_dir=proofs_ok,
+                intel_sha256=intel_sha_ok,
                 commit_sha=COMMIT,
                 version=f"v{VERSION}",
                 corpus_path=self.corpus,
-                archive_ratchet_path=tight_ratchet,
+                binary_ratchet_path=tight_ratchet,
+            )
+
+        # Truncated .tar.gz must fail cleanly via ReleaseGuardError (no uncaught EOFError/zlib.error).
+        trunc_root = self.root / "rel-truncated"
+        trunc_root.mkdir()
+        archives_t, manifests_t, proofs_t, intel_sha_t = stage_good_release(trunc_root, corpus_path=self.corpus)
+        mac_tar = archives_t / "fx-macos-aarch64.tar.gz"
+        raw_tar = mac_tar.read_bytes()
+        truncated = raw_tar[: max(24, len(raw_tar) // 2)]
+        mac_tar.write_bytes(truncated)
+        digest = hashlib.sha256(truncated).hexdigest()
+        (archives_t / "fx-macos-aarch64.tar.gz.sha256").write_text(f"{digest}  fx-macos-aarch64.tar.gz\n", encoding="utf-8")
+        with self.assertRaisesRegex(rg.ReleaseGuardError, r"fx-macos-aarch64\.tar\.gz: could not read archive"):
+            rg.check_release(
+                archives_dir=archives_t,
+                manifests_dir=manifests_t,
+                proofs_dir=proofs_t,
+                intel_sha256=intel_sha_t,
+                commit_sha=COMMIT,
+                version=f"v{VERSION}",
+                corpus_path=self.corpus,
             )
 
     def test_verify_manifest_rejects_vacuous_samples_missing_aa_noise_and_partial_results(self) -> None:
@@ -1358,7 +1437,7 @@ class FastReleaseGuardTests(unittest.TestCase):
             "aa_noise.interactive",
             "A14-missing-aa-interactive",
         )
-        # Per-group AA sample minimums (50 startup, 10 heavy, 20 ff, 10 ask)
+        # Per-group AA sample minimums (50 startup, 10 heavy, 30 ff, 30 ask)
         assert_rejected(
             lambda m: m["evidence"]["aa_noise"]["startup"]["startup-help"].__setitem__("samples", 1),
             "minimum 50",
@@ -1371,8 +1450,8 @@ class FastReleaseGuardTests(unittest.TestCase):
         )
         assert_rejected(
             lambda m: m["evidence"]["aa_noise"]["interactive"]["ff-bare"].__setitem__("samples", 1),
-            "minimum 20",
-            "aa-ff-below-20",
+            f"minimum {rg.FAST_FIRST_FRAME_RUNS}",
+            f"aa-ff-below-{rg.FAST_FIRST_FRAME_RUNS}",
         )
         assert_rejected(
             lambda m: m["evidence"]["aa_noise"]["interactive"]["ask-streaming-tools"].__setitem__("samples", 1),
@@ -1551,25 +1630,25 @@ class FastReleaseGuardTests(unittest.TestCase):
                     env={},
                 )
 
-    def test_check_archive_cli_handles_constrained_and_unconstrained_archives(self) -> None:
+    def test_check_binary_ratchet_cli_handles_constrained_and_unconstrained_targets(self) -> None:
         import contextlib as _contextlib
 
-        arm_tar = self.root / "fx-macos-aarch64.tar.gz"
-        intel_tar = self.root / "fx-macos-x86_64.tar.gz"
-        arm_tar.write_bytes(b"a" * 1024)
-        intel_tar.write_bytes(b"b" * 2048)
+        arm_bin = self.root / "fx-arm64"
+        intel_bin = self.root / "fx-x64"
+        arm_bin.write_bytes(b"a" * 1024)
+        intel_bin.write_bytes(b"b" * 2048)
 
         buf_arm = io.StringIO()
         with _contextlib.redirect_stdout(buf_arm):
-            rc = rg.main(["check-archive", "--archive", str(arm_tar)])
+            rc = rg.main(["check-binary-ratchet", "--binary", str(arm_bin), "--target", "aarch64-macos"])
         self.assertEqual(0, rc)
-        self.assertIn("within v0.0.21 ratchet", buf_arm.getvalue())
+        self.assertIn("within no-growth from 0.0.22 ratchet", buf_arm.getvalue())
 
         buf_intel = io.StringIO()
         with _contextlib.redirect_stdout(buf_intel):
-            rc = rg.main(["check-archive", "--archive", str(intel_tar)])
+            rc = rg.main(["check-binary-ratchet", "--binary", str(intel_bin), "--target", "x86_64-macos"])
         self.assertEqual(0, rc)
-        self.assertIn("unconstrained by v0.0.21 ratchet", buf_intel.getvalue())
+        self.assertIn("unconstrained by no-growth from 0.0.22 ratchet", buf_intel.getvalue())
 
     def test_ask_rounds_is_30_and_p95_does_not_equal_max(self) -> None:
         self.assertEqual(30, rg.FAST_ASK_ROUNDS)
@@ -1853,12 +1932,19 @@ class FastReleaseGuardTests(unittest.TestCase):
 
     def test_check_release_supports_fast_mode_with_macos_signing_proofs(self) -> None:
         archives, manifests, proofs, intel_sha = stage_good_release(self.root, corpus_path=self.corpus)
+        fast_results = [{"name": s, "status": "passed"} for s in _REAL_TRAINING_SCENARIOS]
         for target in rg.PGSO_TARGETS:
             mpath = manifests / target / "manifest.json"
             full = json.loads(mpath.read_text(encoding="utf-8"))
             full["command"] = "fast-train"
             full["eligible"] = False
             full["fast_release"] = True
+            full["evidence"]["corpus"]["candidate"] = {
+                "passed": len(fast_results),
+                "failed": 0,
+                "skipped": 0,
+                "results": list(fast_results),
+            }
             full["evidence"]["profile"]["supplements"] = self._make_supplements()
             full["evidence"]["interactive_workloads"] = self._make_interactive_results(passed=True)
             full["evidence"]["differential"] = self._make_differential_evidence()
@@ -1887,6 +1973,167 @@ class FastReleaseGuardTests(unittest.TestCase):
                 corpus_path=self.corpus,
                 mode="full",
             )
+
+    def test_scenario_list_enforcement_distinguishes_full_and_fast_modes(self) -> None:
+        self.assertGreater(len(_REAL_CANDIDATE_SCENARIOS), len(_REAL_TRAINING_SCENARIOS))
+        binary = make_binary("aarch64-linux", 4096)
+        bpath = self.root / "fx-scenarios"
+        bpath.write_bytes(binary)
+        mpath = self.root / "manifest-scenarios.json"
+
+        def make_results(names: Sequence[str], *, diff: bool = False) -> dict[str, object]:
+            if diff:
+                return {
+                    "status": "passed",
+                    "passed": len(names),
+                    "failed": 0,
+                    "mismatches": 0,
+                    "results": [{"name": name, "status": "passed", "mismatches": []} for name in names],
+                }
+            return {
+                "passed": len(names),
+                "failed": 0,
+                "skipped": 0,
+                "results": [{"name": name, "status": "passed"} for name in names],
+            }
+
+        def run_check(manifest: dict[str, object], mode: str) -> dict[str, object]:
+            mpath.write_text(json.dumps(manifest), encoding="utf-8")
+            return rg.check_candidate(
+                manifest_path=mpath,
+                binary_path=bpath,
+                target="aarch64-linux",
+                commit_sha=COMMIT,
+                version=VERSION,
+                corpus_path=self.corpus,
+                mode=mode,
+            )
+
+        # Full mode passes with training=18, candidate=33, differential=33.
+        full_ok = make_manifest(
+            target="aarch64-linux",
+            binary=binary,
+            corpus_sha=self.corpus_sha,
+            eligible=True,
+            extra_evidence={"differential": make_results(_REAL_CANDIDATE_SCENARIOS, diff=True)},
+        )
+        self.assertEqual("passed", run_check(full_ok, "full")["status"])
+
+        # Fast mode passes with training=18, candidate=18, differential=18.
+        fast_ok = self._make_fast_manifest(target="aarch64-linux", binary=binary)
+        self.assertEqual("passed", run_check(fast_ok, "fast")["status"])
+
+        full_bad_cases: list[tuple[str, str, Sequence[str], str]] = [
+            ("full_candidate_missing_one", "candidate", _REAL_CANDIDATE_SCENARIOS[:-1], r"corpus\.candidate.*missing="),
+            ("full_candidate_extra_one", "candidate", (*_REAL_CANDIDATE_SCENARIOS, "extra-scenario"), r"corpus\.candidate.*extra="),
+            ("full_candidate_duplicate_same_len", "candidate", (*_REAL_CANDIDATE_SCENARIOS[:-1], _REAL_CANDIDATE_SCENARIOS[0]), r"corpus\.candidate.*duplicates="),
+            ("full_candidate_duplicate_extra_len", "candidate", (*_REAL_CANDIDATE_SCENARIOS, _REAL_CANDIDATE_SCENARIOS[0]), r"corpus\.candidate.*duplicates="),
+            ("full_candidate_fast_list_rejected", "candidate", _REAL_TRAINING_SCENARIOS, r"corpus\.candidate.*missing="),
+            ("full_diff_missing_one", "differential", _REAL_CANDIDATE_SCENARIOS[:-1], r"evidence\.differential.*missing="),
+            ("full_diff_extra_one", "differential", (*_REAL_CANDIDATE_SCENARIOS, "extra-scenario"), r"evidence\.differential.*extra="),
+            ("full_diff_duplicate", "differential", (*_REAL_CANDIDATE_SCENARIOS[:-1], _REAL_CANDIDATE_SCENARIOS[0]), r"evidence\.differential.*duplicates="),
+            ("full_diff_fast_list_rejected", "differential", _REAL_TRAINING_SCENARIOS, r"evidence\.differential.*missing="),
+        ]
+        for name, field, names, pattern in full_bad_cases:
+            with self.subTest(case=name):
+                bad = copy.deepcopy(full_ok)
+                if field == "candidate":
+                    bad["evidence"]["corpus"]["candidate"] = make_results(names)  # type: ignore[index]
+                else:
+                    bad["evidence"]["differential"] = make_results(names, diff=True)  # type: ignore[index]
+                with self.assertRaisesRegex(rg.ReleaseGuardError, pattern):
+                    run_check(bad, "full")
+
+        fast_bad_cases: list[tuple[str, str, Sequence[str], str]] = [
+            ("fast_candidate_missing_one", "candidate", _REAL_TRAINING_SCENARIOS[:-1], r"corpus\.candidate.*missing="),
+            ("fast_candidate_extra_one", "candidate", (*_REAL_TRAINING_SCENARIOS, "extra-scenario"), r"corpus\.candidate.*extra="),
+            ("fast_candidate_duplicate", "candidate", (*_REAL_TRAINING_SCENARIOS[:-1], _REAL_TRAINING_SCENARIOS[0]), r"corpus\.candidate.*duplicates="),
+            ("fast_candidate_full_list_rejected", "candidate", _REAL_CANDIDATE_SCENARIOS, r"corpus\.candidate.*extra="),
+            ("fast_diff_missing_one", "differential", _REAL_TRAINING_SCENARIOS[:-1], r"evidence\.differential.*missing="),
+            ("fast_diff_extra_one", "differential", (*_REAL_TRAINING_SCENARIOS, "extra-scenario"), r"evidence\.differential.*extra="),
+            ("fast_diff_duplicate", "differential", (*_REAL_TRAINING_SCENARIOS[:-1], _REAL_TRAINING_SCENARIOS[0]), r"evidence\.differential.*duplicates="),
+            ("fast_diff_full_list_rejected", "differential", _REAL_CANDIDATE_SCENARIOS, r"evidence\.differential.*extra="),
+        ]
+        for name, field, names, pattern in fast_bad_cases:
+            with self.subTest(case=name):
+                bad = copy.deepcopy(fast_ok)
+                if field == "candidate":
+                    bad["evidence"]["corpus"]["candidate"] = make_results(names)  # type: ignore[index]
+                else:
+                    bad["evidence"]["differential"] = make_results(names, diff=True)  # type: ignore[index]
+                with self.assertRaisesRegex(rg.ReleaseGuardError, pattern):
+                    run_check(bad, "fast")
+
+        # Also verify check_release fails closed on fast-list, missing, extra, and duplicate in full mode.
+        rel_bad_cases: list[tuple[str, Sequence[str], str]] = [
+            ("fast_list", _REAL_TRAINING_SCENARIOS, r"aarch64-macos: corpus\.candidate.*missing="),
+            ("missing_one", _REAL_CANDIDATE_SCENARIOS[:-1], r"aarch64-macos: corpus\.candidate.*missing="),
+            ("extra_one", (*_REAL_CANDIDATE_SCENARIOS, "extra-scenario"), r"aarch64-macos: corpus\.candidate.*extra="),
+            ("duplicate", (*_REAL_CANDIDATE_SCENARIOS[:-1], _REAL_CANDIDATE_SCENARIOS[0]), r"aarch64-macos: corpus\.candidate.*duplicates="),
+        ]
+        for case_name, names, pattern in rel_bad_cases:
+            with self.subTest(check_release_case=case_name):
+                rel_root = self.root / f"rel-full-{case_name}"
+                rel_root.mkdir()
+                archives, manifests, proofs, intel_sha = stage_good_release(rel_root, corpus_path=self.corpus)
+                mac_mpath = manifests / "aarch64-macos" / "manifest.json"
+                mac_m = json.loads(mac_mpath.read_text(encoding="utf-8"))
+                mac_m["evidence"]["corpus"]["candidate"] = make_results(names)
+                mac_mpath.write_text(json.dumps(mac_m), encoding="utf-8")
+                with self.assertRaisesRegex(rg.ReleaseGuardError, pattern):
+                    rg.check_release(
+                        archives_dir=archives,
+                        manifests_dir=manifests,
+                        proofs_dir=proofs,
+                        intel_sha256=intel_sha,
+                        commit_sha=COMMIT,
+                        version=f"v{VERSION}",
+                        corpus_path=self.corpus,
+                        mode="full",
+                    )
+
+        # Strict differential item validation: reject bad `mismatches` types/values, missing key, and non-empty `error`.
+        _MISSING = object()
+        bad_mm_cases: list[tuple[str, object]] = [
+            ("str_3", "3"),
+            ("float_1_5", 1.5),
+            ("dict", {"a": 1}),
+            ("bool_false", False),
+            ("bool_true", True),
+            ("none", None),
+            ("missing_key", _MISSING),
+            ("nonempty_list", ["diff"]),
+            ("nonzero_int", 2),
+        ]
+        for mode_name, base_manifest in (("full", full_ok), ("fast", fast_ok)):
+            # Both int 0 and [] are accepted as valid zero-mismatch values.
+            for ok_mm in (0, []):
+                ok_copy = copy.deepcopy(base_manifest)
+                ok_copy["evidence"]["differential"]["results"][0]["mismatches"] = ok_mm  # type: ignore[index]
+                ok_copy["evidence"]["differential"]["results"][0]["error"] = None  # type: ignore[index]
+                self.assertEqual("passed", run_check(ok_copy, mode_name)["status"])
+            for case_name, bad_val in bad_mm_cases:
+                with self.subTest(mode=mode_name, mismatches=case_name):
+                    bad = copy.deepcopy(base_manifest)
+                    item = bad["evidence"]["differential"]["results"][0]  # type: ignore[index]
+                    if bad_val is _MISSING:
+                        item.pop("mismatches", None)
+                    else:
+                        item["mismatches"] = bad_val
+                    with self.assertRaisesRegex(rg.ReleaseGuardError, r"evidence\.differential has non-passing scenarios"):
+                        run_check(bad, mode_name)
+            with self.subTest(mode=mode_name, case="passed_with_nonempty_error"):
+                bad = copy.deepcopy(base_manifest)
+                bad["evidence"]["differential"]["results"][0]["error"] = "boom"  # type: ignore[index]
+                with self.assertRaisesRegex(rg.ReleaseGuardError, r"evidence\.differential has non-passing scenarios"):
+                    run_check(bad, mode_name)
+
+        # Corpus-load fail-closed path when neither corpus_path nor DEFAULT_CORPUS can load scenario names.
+        with mock.patch.object(rg, "_expected_corpus_scenario_names", return_value=None):
+            with self.assertRaisesRegex(rg.ReleaseGuardError, r"could not load expected PGSO corpus scenario names"):
+                run_check(full_ok, "full")
+            with self.assertRaisesRegex(rg.ReleaseGuardError, r"could not load expected PGSO corpus scenario names"):
+                run_check(fast_ok, "fast")
 
     def test_fast_verify_stages_evidence_strips_secret_and_fails_on_bad_rerun(self) -> None:
         import os as _os

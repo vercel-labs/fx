@@ -22,6 +22,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import zlib
 from collections.abc import Callable, Mapping, Sequence
 
 from scripts import check_stable, child_process, zig_text
@@ -33,7 +34,7 @@ from scripts.pgso.runner import entry_text, json_result, show
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 DEFAULT_CORPUS = distributed.DEFAULT_CORPUS
 DEFAULT_VERSION_FILE = REPO_ROOT / "src" / "version.zig"
-DEFAULT_ARCHIVE_RATCHET = REPO_ROOT / "scripts" / "release-archive-ratchet.json"
+DEFAULT_BINARY_RATCHET = REPO_ROOT / "scripts" / "release-binary-ratchet.json"
 
 PGSO_TARGETS = ("aarch64-linux", "x86_64-linux", "aarch64-macos")
 ALL_RELEASE_TARGETS = (*PGSO_TARGETS, "x86_64-macos")
@@ -77,6 +78,10 @@ EXPECTED_ARCHIVE_MEMBERS = frozenset({"fx", "LICENSE", "THIRD_PARTY_NOTICES.md"}
 # chains while remaining well below the ~6-7 MiB gap to plain ReleaseSafe.
 MACOS_SIGN_MAX_SHRINK_BYTES = 64 * 1024
 MACOS_SIGN_MAX_GROWTH_BYTES = 512 * 1024
+# Developer ID signing adds +0 to +16 KiB (measured +144 B on v0.0.21, up to one
+# 16 KiB Apple Silicon page); pre-sign ratchet checks reserve this margin so the
+# signed binary still stays at or below the ratchet limit.
+MACOS_PRE_SIGN_RATCHET_MARGIN_BYTES = 16 * 1024
 
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _HEX40 = re.compile(r"^[0-9a-f]{40}$")
@@ -443,21 +448,50 @@ def _check_manifest_size(reported: object, actual_size: int, target: str, label:
     return errors
 
 
-def _expected_training_scenario_names(corpus_path: pathlib.Path | None) -> tuple[str, ...] | None:
+def _expected_corpus_scenario_names(
+    corpus_path: pathlib.Path | None,
+) -> tuple[tuple[str, ...], tuple[str, ...]] | None:
     path = corpus_path if corpus_path is not None else DEFAULT_CORPUS
     if not path.is_file():
         return None
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        loaded = pgso_corpus.load_corpus(path, repo_root=REPO_ROOT)
+    except (OSError, ValueError, model.PgsoError):
         return None
-    if not isinstance(raw, dict):
+    training = tuple(scenario.name for scenario in loaded.scenarios)
+    candidate = tuple(scenario.name for scenario in loaded.candidate_scenarios)
+    if not training or not candidate:
         return None
-    scenarios = raw.get("scenarios")
-    if not isinstance(scenarios, list) or not scenarios:
-        return None
-    names = [item.get("name") for item in scenarios if isinstance(item, dict) and isinstance(item.get("name"), str)]
-    return tuple(names) if len(names) == len(scenarios) else None
+    return training, candidate
+
+
+def _check_scenario_names(
+    actual_names: Sequence[str],
+    results_len: int,
+    expected_names: Sequence[str],
+    section_label: str,
+    label: str,
+) -> list[str]:
+    expected_set = set(expected_names)
+    seen: set[str] = set()
+    duplicates: list[str] = []
+    for name in actual_names:
+        if name in seen and name not in duplicates:
+            duplicates.append(name)
+        seen.add(name)
+    missing = sorted(expected_set - seen)
+    extra = sorted(seen - expected_set)
+    if len(actual_names) != results_len or len(actual_names) != len(expected_names) or duplicates or missing or extra:
+        details: list[str] = []
+        if missing:
+            details.append(f"missing={missing[:5]}")
+        if extra:
+            details.append(f"extra={extra[:5]}")
+        if duplicates:
+            details.append(f"duplicates={duplicates[:5]}")
+        suffix = f" ({'; '.join(details)})" if details else ""
+        return [f"{label}: {section_label} scenarios ({len(actual_names)}) != expected {len(expected_names)}{suffix}"]
+    return []
 
 
 def _is_finite_number(value: object) -> bool:
@@ -496,10 +530,7 @@ def _check_scenario_section(
             errors.append(f"{label}: corpus.{phase} has non-passing scenarios: {', '.join(str(x) for x in bad[:5])}")
         if expected_names is not None:
             actual_names = [item.get("name") for item in results if isinstance(item, dict) and isinstance(item.get("name"), str)]
-            if len(results) != len(expected_names) or set(actual_names) != set(expected_names):
-                errors.append(
-                    f"{label}: corpus.{phase} scenarios ({len(actual_names)}) != expected {len(expected_names)}"
-                )
+            errors.extend(_check_scenario_names(actual_names, len(results), expected_names, f"corpus.{phase}", label))
     return errors
 
 
@@ -649,6 +680,65 @@ def _check_aa_noise_section(
     return errors
 
 
+def _is_passing_differential_item(item: object) -> bool:
+    if not isinstance(item, dict) or item.get("status") != "passed":
+        return False
+    if "mismatches" not in item:
+        return False
+    mismatches = item["mismatches"]
+    valid_mismatches = _is_exact_int(mismatches, 0) or (isinstance(mismatches, list) and len(mismatches) == 0)
+    if not valid_mismatches:
+        return False
+    err = item.get("error")
+    if err is not None and err != "":
+        return False
+    return True
+
+
+def _check_differential_results(
+    diff_sec: Mapping[str, object],
+    *,
+    expected_names: Sequence[str] | None,
+    require_top_mismatches: bool,
+    label: str,
+) -> list[str]:
+    errors: list[str] = []
+    passed = diff_sec.get("passed")
+    if type(passed) is not int or passed <= 0:
+        errors.append(f"{label}: evidence.differential.passed must be a positive int, got {passed!r}")
+    if require_top_mismatches and not _is_exact_int(diff_sec.get("mismatches"), 0):
+        errors.append(
+            f"{label}: evidence.differential.mismatches is {diff_sec.get('mismatches')!r}, expected 0"
+        )
+    diff_results = diff_sec.get("results")
+    if not isinstance(diff_results, list) or type(passed) is not int or len(diff_results) != passed:
+        errors.append(
+            f"{label}: evidence.differential.results count does not match passed ({passed!r})"
+        )
+    else:
+        bad_diff = [
+            item.get("name") if isinstance(item, dict) else repr(item)
+            for item in diff_results
+            if not _is_passing_differential_item(item)
+        ]
+        if bad_diff:
+            errors.append(
+                f"{label}: evidence.differential has non-passing scenarios: {', '.join(str(x) for x in bad_diff[:5])}"
+            )
+        if expected_names is not None:
+            diff_names = [
+                item.get("name")
+                for item in diff_results
+                if isinstance(item, dict) and isinstance(item.get("name"), str)
+            ]
+            errors.extend(
+                _check_scenario_names(
+                    diff_names, len(diff_results), expected_names, "evidence.differential", label
+                )
+            )
+    return errors
+
+
 def _check_optional_guard_sections(evidence: Mapping[str, object], label: str) -> list[str]:
     errors: list[str] = []
     for key in ("differential", "unit_tests"):
@@ -670,58 +760,95 @@ def _check_optional_guard_sections(evidence: Mapping[str, object], label: str) -
     return errors
 
 
-def load_archive_ratchet(ratchet_path: pathlib.Path = DEFAULT_ARCHIVE_RATCHET) -> tuple[str, dict[str, int]]:
-    doc = _load_json(ratchet_path, "release archive ratchet")
+def load_binary_ratchet(ratchet_path: pathlib.Path = DEFAULT_BINARY_RATCHET) -> tuple[str, dict[str, int]]:
+    doc = _load_json(ratchet_path, "release binary ratchet")
     baseline = doc.get("baseline_release")
     if not isinstance(baseline, str) or not baseline.strip():
-        raise ReleaseGuardError(f"release archive ratchet missing baseline_release: {ratchet_path}")
-    raw_archives = doc.get("archives")
-    if not isinstance(raw_archives, dict) or not raw_archives:
-        raise ReleaseGuardError(f"release archive ratchet missing archives mapping: {ratchet_path}")
-    archives: dict[str, int] = {}
-    for name, limit in raw_archives.items():
-        if not isinstance(name, str) or not name or type(limit) is not int or limit <= 0:
+        raise ReleaseGuardError(f"release binary ratchet missing baseline_release: {ratchet_path}")
+    raw_binaries = doc.get("binaries")
+    if not isinstance(raw_binaries, dict) or not raw_binaries:
+        raise ReleaseGuardError(f"release binary ratchet missing binaries mapping: {ratchet_path}")
+    binaries: dict[str, int] = {}
+    for target, limit in raw_binaries.items():
+        if target not in ALL_RELEASE_TARGETS or type(limit) is not int or limit <= 0:
             raise ReleaseGuardError(
-                f"release archive ratchet has invalid entry {name!r}: {limit!r}"
+                f"release binary ratchet has invalid entry {target!r}: {limit!r}"
             )
-        archives[name] = limit
-    return baseline.strip(), archives
+        binaries[target] = limit
+    return baseline.strip(), binaries
 
 
-def check_archive_ratchet(
-    archive_path: pathlib.Path,
-    archive_name: str | None = None,
+def check_binary_ratchet_size(
+    actual_bytes: int,
+    target: str,
     *,
-    ratchet_path: pathlib.Path = DEFAULT_ARCHIVE_RATCHET,
+    ratchet_path: pathlib.Path = DEFAULT_BINARY_RATCHET,
+    pre_sign: bool = False,
 ) -> dict[str, object]:
-    name = archive_name or archive_path.name
-    if not model.checked_is_file(archive_path):
-        raise ReleaseGuardError(f"{name}: archive does not exist: {archive_path}")
-    baseline, limits = load_archive_ratchet(ratchet_path)
-    actual_bytes = archive_path.stat().st_size
-    if name not in limits:
+    if target not in ALL_RELEASE_TARGETS:
+        raise ReleaseGuardError(f"unsupported release target {target!r}")
+    if type(actual_bytes) is not int or actual_bytes < 0:
+        raise ReleaseGuardError(f"{target}: invalid binary size {actual_bytes!r}")
+    baseline, limits = load_binary_ratchet(ratchet_path)
+    margin = MACOS_PRE_SIGN_RATCHET_MARGIN_BYTES if (pre_sign and target in _MACHO_CPUTYPES) else 0
+    if target not in limits:
         return {
             "status": "unconstrained",
-            "archive": name,
+            "target": target,
             "baseline_release": baseline,
             "size_bytes": actual_bytes,
             "max_bytes": None,
+            "max_allowed_bytes": None,
             "headroom_bytes": None,
+            "pre_sign": pre_sign,
+            "signing_margin_bytes": margin,
         }
-    max_bytes = limits[name]
-    if actual_bytes > max_bytes:
+    max_bytes = limits[target]
+    max_allowed_bytes = max_bytes - margin
+    if max_allowed_bytes < 0:
         raise ReleaseGuardError(
-            f"{name}: archive size {actual_bytes:,} B exceeds previous release {baseline} "
-            f"ratchet {max_bytes:,} B (+{actual_bytes - max_bytes:,} B)"
+            f"{target}: binary ratchet limit {max_bytes:,} B is too small for signing margin {margin:,} B"
+        )
+    if actual_bytes > max_allowed_bytes:
+        over = actual_bytes - max_allowed_bytes
+        if margin:
+            raise ReleaseGuardError(
+                f"{target}: pre-sign binary size {actual_bytes:,} B + {margin:,} B signing margin "
+                f"exceeds {baseline} ratchet {max_bytes:,} B "
+                f"(max pre-sign {max_allowed_bytes:,} B, +{over:,} B)"
+            )
+        raise ReleaseGuardError(
+            f"{target}: binary size {actual_bytes:,} B exceeds {baseline} "
+            f"ratchet {max_bytes:,} B (+{over:,} B)"
         )
     return {
         "status": "passed",
-        "archive": name,
+        "target": target,
         "baseline_release": baseline,
         "size_bytes": actual_bytes,
         "max_bytes": max_bytes,
-        "headroom_bytes": max_bytes - actual_bytes,
+        "max_allowed_bytes": max_allowed_bytes,
+        "headroom_bytes": max_allowed_bytes - actual_bytes,
+        "pre_sign": pre_sign,
+        "signing_margin_bytes": margin,
     }
+
+
+def check_binary_ratchet(
+    binary_path: pathlib.Path,
+    target: str,
+    *,
+    ratchet_path: pathlib.Path = DEFAULT_BINARY_RATCHET,
+    pre_sign: bool = False,
+) -> dict[str, object]:
+    if not model.checked_is_file(binary_path):
+        raise ReleaseGuardError(f"{target}: binary does not exist: {binary_path}")
+    return check_binary_ratchet_size(
+        binary_path.stat().st_size,
+        target,
+        ratchet_path=ratchet_path,
+        pre_sign=pre_sign,
+    )
 
 
 _SUPPLEMENT_SHA_FIELDS = (
@@ -926,9 +1053,16 @@ def verify_manifest(
     )
     errors.extend(ia_errors)
 
-    expected_scenarios = _expected_training_scenario_names(corpus_path)
-    if expected_scenarios is None and corpus_path is not DEFAULT_CORPUS:
-        expected_scenarios = _expected_training_scenario_names(DEFAULT_CORPUS)
+    expected_pair = _expected_corpus_scenario_names(corpus_path)
+    if expected_pair is None and corpus_path is not DEFAULT_CORPUS:
+        expected_pair = _expected_corpus_scenario_names(DEFAULT_CORPUS)
+    if expected_pair is None:
+        errors.append(f"{label}: could not load expected PGSO corpus scenario names")
+        expected_training: tuple[str, ...] | None = None
+        expected_candidate: tuple[str, ...] | None = None
+    else:
+        expected_training, expected_full_candidate = expected_pair
+        expected_candidate = expected_full_candidate if mode == "full" else expected_training
 
     corpus_ev = evidence.get("corpus")
     if not isinstance(corpus_ev, dict):
@@ -938,8 +1072,8 @@ def verify_manifest(
             errors.append(
                 f"{label}: corpus.manifest_sha256 {corpus_ev.get('manifest_sha256')!r} != expected {corpus_sha256!r}"
             )
-        errors.extend(_check_scenario_section(corpus_ev.get("training"), "training", label, expected_names=expected_scenarios))
-        errors.extend(_check_scenario_section(corpus_ev.get("candidate"), "candidate", label, expected_names=expected_scenarios))
+        errors.extend(_check_scenario_section(corpus_ev.get("training"), "training", label, expected_names=expected_training))
+        errors.extend(_check_scenario_section(corpus_ev.get("candidate"), "candidate", label, expected_names=expected_candidate))
 
     startup_names = tuple(f"startup-{name}" for name, _ in qualify.STARTUP_COMMANDS)
     heavy_names = tuple(w.name for plan in qualify.BENCHMARK_PLANS for w in plan.workloads)
@@ -964,6 +1098,16 @@ def verify_manifest(
                     startup_names=(),
                     heavy_names=(),
                     interactive_names=FAST_INTERACTIVE_WORKLOADS,
+                    label=label,
+                )
+            )
+        diff_sec = evidence.get("differential")
+        if isinstance(diff_sec, dict) and "results" in diff_sec:
+            errors.extend(
+                _check_differential_results(
+                    diff_sec,
+                    expected_names=expected_candidate,
+                    require_top_mismatches=False,
                     label=label,
                 )
             )
@@ -995,43 +1139,14 @@ def verify_manifest(
         if not isinstance(diff_sec, dict):
             errors.append(f"{label}: evidence.differential is missing")
         else:
-            passed = diff_sec.get("passed")
-            if type(passed) is not int or passed <= 0:
-                errors.append(f"{label}: evidence.differential.passed must be a positive int, got {passed!r}")
-            if not _is_exact_int(diff_sec.get("mismatches"), 0):
-                errors.append(
-                    f"{label}: evidence.differential.mismatches is {diff_sec.get('mismatches')!r}, expected 0"
+            errors.extend(
+                _check_differential_results(
+                    diff_sec,
+                    expected_names=expected_candidate,
+                    require_top_mismatches=True,
+                    label=label,
                 )
-            diff_results = diff_sec.get("results")
-            if not isinstance(diff_results, list) or type(passed) is not int or len(diff_results) != passed:
-                errors.append(
-                    f"{label}: evidence.differential.results count does not match passed ({passed!r})"
-                )
-            else:
-                bad_diff = [
-                    item.get("name") if isinstance(item, dict) else repr(item)
-                    for item in diff_results
-                    if (
-                        not isinstance(item, dict)
-                        or item.get("status") != "passed"
-                        or (isinstance(item.get("mismatches"), list) and len(item["mismatches"]) != 0)
-                        or (isinstance(item.get("mismatches"), int) and item["mismatches"] != 0)
-                    )
-                ]
-                if bad_diff:
-                    errors.append(
-                        f"{label}: evidence.differential has non-passing scenarios: {', '.join(str(x) for x in bad_diff[:5])}"
-                    )
-                if expected_scenarios is not None:
-                    diff_names = [
-                        item.get("name")
-                        for item in diff_results
-                        if isinstance(item, dict) and isinstance(item.get("name"), str)
-                    ]
-                    if len(diff_results) != len(expected_scenarios) or set(diff_names) != set(expected_scenarios):
-                        errors.append(
-                            f"{label}: evidence.differential scenarios ({len(diff_names)}) != expected {len(expected_scenarios)}"
-                        )
+            )
 
     errors.extend(_check_optional_guard_sections(evidence, label))
     return cand_sha, cand_size, errors
@@ -1779,7 +1894,7 @@ def _extract_archive_fx(archive_path: pathlib.Path) -> tuple[bytes | None, list[
                         errors.append(f"{archive_path.name}: could not extract fx binary")
                     else:
                         fx_bytes = stream.read()
-    except (OSError, tarfile.TarError) as error:
+    except (EOFError, OSError, tarfile.TarError, zlib.error) as error:
         return None, [f"{archive_path.name}: could not read archive: {error}"]
 
     if set(seen) != EXPECTED_ARCHIVE_MEMBERS or len(seen) != len(EXPECTED_ARCHIVE_MEMBERS):
@@ -1856,7 +1971,7 @@ def check_release(
     proofs_dir: pathlib.Path | None = None,
     intel_sha256: str | None = None,
     mode: str = "full",
-    archive_ratchet_path: pathlib.Path | None = DEFAULT_ARCHIVE_RATCHET,
+    binary_ratchet_path: pathlib.Path | None = DEFAULT_BINARY_RATCHET,
 ) -> dict[str, object]:
     if mode not in RELEASE_MODES:
         raise ReleaseGuardError(f"unsupported release mode {mode!r}")
@@ -1897,11 +2012,6 @@ def check_release(
             continue
         archive_sha, sha_errors = _verify_sha256_file(archive_path, archives_dir / f"{archive_name}.sha256")
         errors.extend(sha_errors)
-        if archive_ratchet_path is not None:
-            try:
-                check_archive_ratchet(archive_path, archive_name, ratchet_path=archive_ratchet_path)
-            except ReleaseGuardError as error:
-                errors.append(str(error))
 
         fx_bytes, tar_errors = _extract_archive_fx(archive_path)
         errors.extend(tar_errors)
@@ -1910,6 +2020,11 @@ def check_release(
 
         actual_fx_sha = _sha256_bytes(fx_bytes)
         actual_fx_size = len(fx_bytes)
+        if binary_ratchet_path is not None:
+            try:
+                check_binary_ratchet_size(actual_fx_size, target, ratchet_path=binary_ratchet_path)
+            except ReleaseGuardError as error:
+                errors.append(str(error))
         errors.extend(check_binary_format(fx_bytes, target, f"{archive_name} ({target})"))
         if target in _MACHO_CPUTYPES:
             errors.extend(check_macos_developer_id_signature(fx_bytes, target, f"{archive_name} ({target})"))
@@ -2046,11 +2161,12 @@ def _parser() -> argparse.ArgumentParser:
     fast.add_argument("--hyperfine", default="hyperfine")
     fast.add_argument("--json", action="store_true")
 
-    archive = sub.add_parser("check-archive", help="verify a .tar.gz archive does not exceed the previous release ratchet")
-    archive.add_argument("--archive", required=True, type=pathlib.Path)
-    archive.add_argument("--name", default=None)
-    archive.add_argument("--ratchet", type=pathlib.Path, default=DEFAULT_ARCHIVE_RATCHET)
-    archive.add_argument("--json", action="store_true")
+    ratchet = sub.add_parser("check-binary-ratchet", help="verify a binary does not exceed the release size ratchet")
+    ratchet.add_argument("--binary", required=True, type=pathlib.Path)
+    ratchet.add_argument("--target", required=True, choices=ALL_RELEASE_TARGETS)
+    ratchet.add_argument("--ratchet", type=pathlib.Path, default=DEFAULT_BINARY_RATCHET)
+    ratchet.add_argument("--pre-sign", action="store_true")
+    ratchet.add_argument("--json", action="store_true")
 
     binary = sub.add_parser("check-binary", help="verify binary format, markers, and PGSO ceiling without executing it")
     binary.add_argument("--binary", required=True, type=pathlib.Path)
@@ -2121,25 +2237,26 @@ def main(argv: Sequence[str] | None = None) -> int:
                     f"release_guard: {result['target']} fast-release candidate verified "
                     f"({result['size_bytes']:,} B, sha256={str(result['sha256'])[:12]})\n",
                 )
-        elif arguments.command == "check-archive":
-            result = check_archive_ratchet(
-                arguments.archive,
-                arguments.name,
+        elif arguments.command == "check-binary-ratchet":
+            result = check_binary_ratchet(
+                arguments.binary,
+                arguments.target,
                 ratchet_path=arguments.ratchet,
+                pre_sign=arguments.pre_sign,
             )
             if arguments.json:
                 show(sys.stdout, json_result(result, indent=2, sort_keys=True))
             elif result["max_bytes"] is None:
                 show(
                     sys.stdout,
-                    f"release_guard: {result['archive']} unconstrained by {result['baseline_release']} ratchet "
+                    f"release_guard: {result['target']} binary unconstrained by {result['baseline_release']} ratchet "
                     f"({result['size_bytes']:,} B)\n",
                 )
             else:
                 show(
                     sys.stdout,
-                    f"release_guard: {result['archive']} within {result['baseline_release']} ratchet "
-                    f"({result['size_bytes']:,} B <= {result['max_bytes']:,} B, "
+                    f"release_guard: {result['target']} binary within {result['baseline_release']} ratchet "
+                    f"({result['size_bytes']:,} B <= {result['max_allowed_bytes']:,} B, "
                     f"headroom {result['headroom_bytes']:,} B)\n",
                 )
         elif arguments.command == "check-binary":
