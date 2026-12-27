@@ -667,6 +667,12 @@
       "iterations": 5000000
     },
     {
+      "name": "skill_install_source",
+      "module": "fx",
+      "test": "skill install source parses or is refused on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
       "name": "command_output_content",
       "module": "fx",
       "test": "fuzz command output content",
@@ -1895,6 +1901,12 @@
       "module": "fx",
       "test": "authority check sequences keep decisions, memory, and lifetimes on fuzzed operations",
       "iterations": 300
+    },
+    {
+      "name": "permission_label_safe",
+      "module": "fx",
+      "test": "permission_label_safe: formatPermissionLabelWithRiskNote returns terminal-safe idempotent labels on fuzzed bytes",
+      "iterations": 200000
     }
   ]
 }
