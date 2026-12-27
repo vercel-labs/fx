@@ -32,6 +32,7 @@ const scripts = [
   "test-native-core-cancel.mjs",
   "test-native-core-cancel-mark.mjs",
   "test-native-core-journal-reload.mjs",
+  "test-native-core-session-replace.mjs",
   "test-native-host-tool-late-settle.mjs",
   "test-default-import.mjs",
   "test-list-models.mjs",
