@@ -6173,7 +6173,7 @@ const max_braced_hex_digits = 8;
 
 /// The character that `digits` stand for, or null when one is not a hex
 /// digit or the number is no character.
-fn parseHexChar(digits: []const u8) ?u21 {
+pub fn parseHexChar(digits: []const u8) ?u21 {
     if (digits.len == 0) return null;
     for (digits) |digit| if (!std.ascii.isHex(digit)) return null;
     return std.fmt.parseInt(u21, digits, 16) catch null;

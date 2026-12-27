@@ -293,7 +293,7 @@ fn maskSecretText(alloc: Allocator, scratch: *std.heap.ArenaAllocator, text: []c
     return alloc.dupe(u8, try maskStagedUnicode(work, text, forms, false));
 }
 
-const UnicodeMode = enum { word, no_space, non_quote, all };
+const UnicodeMode = enum { no_space, non_quote, all };
 
 fn anyTrue(slice: []const bool) bool {
     for (slice) |v| if (v) return true;
@@ -301,17 +301,7 @@ fn anyTrue(slice: []const bool) bool {
 }
 
 fn parseHex(slice: []const u8) ?u16 {
-    var value: u16 = 0;
-    for (slice) |c| {
-        const digit: u16 = switch (c) {
-            '0'...'9' => c - '0',
-            'a'...'f' => c - 'a' + 10,
-            'A'...'F' => c - 'A' + 10,
-            else => return null,
-        };
-        value = (value << 4) | digit;
-    }
-    return value;
+    return std.math.cast(u16, text_utils.parseHexChar(slice) orelse return null);
 }
 
 /// Returns whether a validated JSON string inner literal contains an unescaped
@@ -473,7 +463,6 @@ noinline fn decodeAsciiUnicode(work: Allocator, text: []const u8, mode: UnicodeM
                 const b: u8 = @intCast(val);
                 const delim = b == '"' or b == '\'' or b == '`' or b == '\\';
                 const ok = b >= 0x20 and b <= 0x7e and switch (mode) {
-                    .word => std.ascii.isAlphanumeric(b) or b == '_' or b == '-',
                     .no_space => b != ' ' and !delim,
                     .non_quote => !delim,
                     .all => true,
@@ -495,10 +484,10 @@ noinline fn decodeAsciiUnicode(work: Allocator, text: []const u8, mode: UnicodeM
 
 /// Masks held secrets across decoded escapes first, then masks across
 /// progressively decoded printable ASCII `\u00XX` escapes so escaped prefixes
-/// match before escaped quotes or spaces split a secret.
+/// and token punctuation match before escaped quotes or spaces split a secret.
 noinline fn maskStagedUnicode(work: Allocator, text: []const u8, forms: []const []const u8, json: bool) Allocator.Error![]const u8 {
     var current = try maskHeldAcrossEscapes(work, text, forms, json);
-    for ([_]?UnicodeMode{ .word, null, .no_space, .non_quote, .all }) |maybe_mode| {
+    for ([_]?UnicodeMode{ .no_space, null, .non_quote, .all }) |maybe_mode| {
         const candidate = if (maybe_mode) |mode|
             (try decodeAsciiUnicode(work, current, mode, json)) orelse continue
         else
@@ -912,6 +901,26 @@ test "redact_error_detail masks escaped quotes, escaped prefixes, plain-text esc
             .raw = "refused vcp_12345678901234567890\\u002ftailCanary33 \\u0041",
             .secrets = &.{"vcp_12345678901234567890/tailCanary33"},
             .hidden = &.{ "12345678901234567890", "tailCanary33" },
+        },
+        .{
+            .raw = "{\"error\":{\"message\":\"Bearer eyJhbGciOiJSUzI1NiJ9\\u002eeyJzdWIiOiJ1c2VyIn0\\u002esigDotCanary99\"}}",
+            .secrets = &.{},
+            .hidden = &.{ "sigDotCanary99", "eyJzdWIiOiJ1c2VyIn0" },
+        },
+        .{
+            .raw = "{\"error\":{\"message\":\"Bearer tok_prefix\\u002etokDotCanary88\"}}",
+            .secrets = &.{},
+            .hidden = &.{ "tok_prefix", "tokDotCanary88" },
+        },
+        .{
+            .raw = "{\"error\":{\"message\":\"\\u0042earer eyJhbGciOiJSUzI1NiJ9\\u002eeyJzdWIiOiJ1c2VyIn0\\u002esigDotCanary77\"}}",
+            .secrets = &.{},
+            .hidden = &.{"sigDotCanary77"},
+        },
+        .{
+            .raw = "Bearer eyJhbGciOiJSUzI1NiJ9\\u002eeyJzdWIiOiJ1c2VyIn0\\u002esigDotCanary66",
+            .secrets = &.{},
+            .hidden = &.{"sigDotCanary66"},
         },
     };
     for (cases) |case| {
@@ -3812,6 +3821,8 @@ fn fuzzErrorTextSecretRedaction(_: void, smith: *std.testing.Smith) anyerror!voi
         "pwFuzzLeft99",
         "pwFuzzRight88",
         "VcrFuzzCanary77123456",
+        "sigDotFuzz55",
+        "dotFuzz44",
     };
     var buf: [error_text_secret_redaction_buffer_bytes]u8 = undefined;
     const recipe = buf[0..@intCast(smith.slice(&buf))];
@@ -3837,6 +3848,8 @@ fn fuzzErrorTextSecretRedaction(_: void, smith: *std.testing.Smith) anyerror!voi
         if (is_json) "vcp_12345678901234567890\\/slashFuzzTail42" else slash_key,
         "vcp_12345678901234567890\\u002fslashFuzzTail42",
         "Bearer " ++ opaque_slash,
+        "Bearer eyJhbGciOiJSUzI1NiJ9\\u002eeyJzdWIiOiJ1c2VyIn0\\u002esigDotFuzz55",
+        "Bearer tok_prefix\\u002edotFuzz44",
     };
     switch (envelope) {
         0 => try w.writeAll("{\"error\":{\"message\":\""),
