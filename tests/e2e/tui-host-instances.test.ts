@@ -1754,12 +1754,12 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
         session.sendKeysImmediate(["/theme ZZCLOSED", "Enter", "/close", "Enter"]);
         await session.waitForPane((pane) => !pane.includes("fx 2/2"), 15_000);
         await session.waitForComposer(15_000);
-        expect(await session.captureFullScrollback()).not.toContain("no theme named ZZCLOSED");
+        expect(await session.captureFullScrollback()).not.toContain("No theme named ZZCLOSED");
         await session.sendText("/quit");
         expect(await waitForCondition(() => session.paneStatus().dead, 15_000)).toBe(true);
         expect(session.paneStatus().status).toBe(0);
         const printed = (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
-        expect(printed.split("no theme named ZZCLOSED").length - 1).toBe(1);
+        expect(printed.split("No theme named ZZCLOSED").length - 1).toBe(1);
       });
     },
     TIMEOUT,
@@ -4939,8 +4939,8 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         expect(list).not.toContain("Step limit");
         expect(list).toContain("Agents 3");
         expect(list).toMatch(instanceRow(1));
-        expect(list).toMatch(/^ {2}fx 2 {2,}new session {2,}idle {2,}\S+\s*$/m);
-        expect(list).toMatch(/^ {2}fx 3 {2,}new session {2,}idle {2,}\S+\s*$/m);
+        expect(list).toMatch(/^ {2}fx 2 {2,}New session {2,}idle {2,}\S+\s*$/m);
+        expect(list).toMatch(/^ {2}fx 3 {2,}New session {2,}idle {2,}\S+\s*$/m);
         expect(list).toContain(LIST_HINT);
         // The list opens on the agent on screen.
         expect(agentRows(await session.capturePaneEscapes())).toEqual([

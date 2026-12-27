@@ -2881,7 +2881,7 @@ fn namedThemeLoads(app: anytype, name: []const u8) !bool {
         try themes.writeOutcome(&body.writer, try themes.shownValue(app.alloc, ui_render.themeModeLight()));
         try body.writer.writeAll(" · fix the file, or pick another with /theme");
     } else {
-        try body.writer.print("no theme named {f}; choose ", .{text_utils.terminalSafe(name)});
+        try body.writer.print("No theme named {f}; choose ", .{text_utils.terminalSafe(name)});
         try themes.writeChoices(&body.writer, list);
     }
     try app.writeDomainNotice(.{ .topic = "", .tone = .@"error", .body = body.written() }, true);
@@ -4946,7 +4946,7 @@ test "/theme quotes the typed name, FX_THEME, and the saved theme as text" {
     try handleThemeCommand(&app, "");
 
     try std.testing.expect(text_utils.isTerminalSafeText(app.notices.items));
-    try std.testing.expect(std.mem.find(u8, app.notices.items, "no theme named \\x1b[31mtyped") != null);
+    try std.testing.expect(std.mem.find(u8, app.notices.items, "No theme named \\x1b[31mtyped") != null);
     try std.testing.expect(std.mem.find(u8, app.notices.items, "FX_THEME=\\x1b[31mINJECTED_ENV") != null);
     try std.testing.expect(std.mem.find(u8, app.notices.items, "\\x1b[2Jsaved does not load, so fx uses its own colors · choose") != null);
 }

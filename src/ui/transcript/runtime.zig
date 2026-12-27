@@ -4612,7 +4612,7 @@ test "nonzero command remains Ran in the current compact projection" {
     var source = try runtime.prepareTranscriptSource(alloc, null);
     defer source.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, source.bytes, "Ran " ++ shared_theme.fx_dark.statusline_style ++ shared_theme.fx_dark.syntax.function_style ++ "false\x1b[39m") != null);
-    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, source.bytes, "│ exit code 7"));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, source.bytes, "│ Exit code 7"));
     try std.testing.expect(std.mem.find(u8, source.bytes, "Failed") == null);
 }
 
@@ -4755,7 +4755,7 @@ test "nonzero streamed command reuses its active output block" {
     try std.testing.expect(std.mem.find(u8, projection.bytes.items, "│ … 2 lines more (ctrl+o to view)") != null);
     try std.testing.expectEqual(
         @as(usize, 1),
-        std.mem.count(u8, projection.bytes.items, "│ exit code 7"),
+        std.mem.count(u8, projection.bytes.items, "│ Exit code 7"),
     );
 
     var source = try runtime.prepareTranscriptSource(alloc, null);
@@ -5640,7 +5640,7 @@ test "historical nonzero command keeps replay ownership outside compact sideband
     defer source.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, source.bytes, "│ "));
     try std.testing.expect(std.mem.find(u8, source.bytes, "Ran " ++ shared_theme.fx_dark.statusline_style ++ shared_theme.fx_dark.syntax.function_style ++ "false\x1b[39m") != null);
-    try std.testing.expect(std.mem.find(u8, source.bytes, "│ exit code 7") == null);
+    try std.testing.expect(std.mem.find(u8, source.bytes, "│ Exit code 7") == null);
     try std.testing.expect(std.mem.find(u8, source.bytes, "│ … 2 lines more") == null);
     try std.testing.expect(std.mem.find(u8, source.bytes, "│ five") == null);
     try std.testing.expect(std.mem.find(u8, source.bytes, "Failed") == null);
@@ -24321,7 +24321,7 @@ test "a Ctrl+O page with a command detail takes the block whose pruned range's a
     // The counts above read the page's copy, not what the screen shows.
     const page = try testRenderPage(alloc, &source);
     defer alloc.free(page);
-    try std.testing.expect(std.mem.find(u8, page, "full output available when command finishes") != null);
+    try std.testing.expect(std.mem.find(u8, page, "Full output available when command finishes") != null);
 }
 
 test "a finished command with a stored copy trims the block whose live entry its detail names" {
@@ -24418,7 +24418,7 @@ test "a command's exit code that comes after its block ended reaches its entries
     try testEndCommand(&runtime, alloc, failed, 7);
 
     try testRunCommandOutput(&runtime, alloc, .{ .turn_id = 1, .call_id = "next" }, "three\n");
-    try std.testing.expect(testEntriesShow(&runtime, "exit code 7"));
+    try std.testing.expect(testEntriesShow(&runtime, "Exit code 7"));
 }
 
 test "a failed command with no output gets its exit code into its entry at the next command's end" {
@@ -24433,7 +24433,7 @@ test "a failed command with no output gets its exit code into its entry at the n
     try testEndCommand(&runtime, alloc, failed, 7);
 
     try testRunCommandOutput(&runtime, alloc, .{ .turn_id = 1, .call_id = "next" }, "three\n");
-    try std.testing.expect(testEntriesShow(&runtime, "exit code 7"));
+    try std.testing.expect(testEntriesShow(&runtime, "Exit code 7"));
 }
 
 test "a dropped status entry takes its exit code out of the output entries it leaves" {
@@ -24447,10 +24447,10 @@ test "a dropped status entry takes its exit code out of the output entries it le
     try testRunCommandOutput(&runtime, alloc, .{ .turn_id = 1, .call_id = "second" }, "two\n");
     _ = try runtime.applyToolLifecycle(alloc, .{ .turn_finished = .{ .turn_id = 1, .outcome = .completed } });
     try runtime.finishLifecycleBatch(alloc);
-    try std.testing.expect(testEntriesShow(&runtime, "exit code 7"));
+    try std.testing.expect(testEntriesShow(&runtime, "Exit code 7"));
 
     try std.testing.expect(try transcript_store.dropEntriesAtomic(&runtime, alloc, &.{status_entry_id}));
-    try std.testing.expect(!testEntriesShow(&runtime, "exit code 7"));
+    try std.testing.expect(!testEntriesShow(&runtime, "Exit code 7"));
     try testRunCommandOutput(&runtime, alloc, .{ .turn_id = 2, .call_id = "next" }, "three\n");
 }
 
