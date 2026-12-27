@@ -3,7 +3,6 @@ const support = @import("support.zig");
 const builtin_tools = @import("../../../../builtins/tools.zig");
 const types = @import("../../../shared/types.zig");
 const io_mod = @import("../../../shared/io.zig");
-const permissions = @import("../../../permissions/permissions.zig");
 const file_mutation_contract = @import("../../../tooling/file_mutation_contract.zig");
 const permission_auto_classifier = @import("../../../permissions/auto_classifier.zig");
 const permission_prompter = @import("../../../permissions/permission_prompter.zig");
