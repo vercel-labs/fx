@@ -96,7 +96,6 @@ export const allowlist: AllowRule[] = [
   rule("src/coverage_test_runner.zig", "(?:main|log)", /debug_print/, "noninteractive_output", "nightly fuzz coverage test runner output (test-only binary, not linked into fx)"),
   rule("src/core/indexer/scan.zig", "expectEntries", /debug_print/, "tests", "test diagnostics"),
   rule("src/core/mcp_host/owner_client.zig", "(?:expectStormWaitEnded|expectEndedBy)", /debug_print/, "tests", "test diagnostics"),
-  rule("src/core/indexer/wildmatch.zig", "expectCases", /debug_print/, "tests", "test diagnostics"),
   rule("src/core/cli/decision_exit_fuzz.zig", "(?:printCase|checkInput)", /debug_print/, "tests", "test diagnostics"),
   rule("src/ui/render_engine/transcript_blocks.zig", "(?:expectToolStatusRowCells|expectRowsDrawAsMeasured|expectOnlyTableEscapes|noticeLastCells|expectPlainContinuationIndent)", /debug_print/, "tests", "test diagnostics"),
   rule("src/ui/render_engine/transcript_blocks.zig", "fuzzSgrEndsStyles", /debug_print/, "tests", "test diagnostics: names the fuzzed bytes and the SGR built from them, called only from a fuzz test"),

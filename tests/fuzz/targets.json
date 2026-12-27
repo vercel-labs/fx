@@ -1907,6 +1907,18 @@
       "module": "fx",
       "test": "permission_label_safe: formatPermissionLabelWithRiskNote returns terminal-safe idempotent labels on fuzzed bytes",
       "iterations": 200000
+    },
+    {
+      "name": "wildmatch_match",
+      "module": "fx",
+      "test": "wildmatch_match returns without crashing or hanging on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
+      "name": "ignore_parse",
+      "module": "fx",
+      "test": "ignore_parse parses and matches without crashing or hanging on fuzzed bytes",
+      "iterations": 200000
     }
   ]
 }
