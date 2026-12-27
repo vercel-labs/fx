@@ -854,6 +854,8 @@ fn argument_problem(input: Input) ?[]const u8 {
         .run => {
             const command = input.command orelse return "command is required for run.";
             if (command.len == 0 or command.len > terminal_contracts.max_command_bytes) return "command must contain 1-65536 bytes.";
+            inline for (.{ .{ command, "command" }, .{ input.cwd orelse "", "cwd" }, .{ if (input.shell) |s| s.path else "", "shell.path" } }) |f|
+                if (std.mem.findScalar(u8, f[0], 0) != null) return f[1] ++ " must not contain a NUL byte.";
             if (input.timeout_ms == 0) return "timeout_ms must be at least 1; choose the intended deadline.";
             if (input.profile != null and input.shell != null) return "Choose either profile or shell.";
             if (!input.tty and input.shell != null) return "shell applies only with tty=true; remove shell for an ordinary command, or set tty=true for an interactive terminal.";
@@ -9388,7 +9390,13 @@ fn fuzzShellDecode(_: void, smith: *std.testing.Smith) !void {
             defer decoded.deinit(alloc);
             var arena_state = std.heap.ArenaAllocator.init(alloc);
             defer arena_state.deinit();
-            try expectDecodedMatchesStrictJson(arena_state.allocator(), raw, decoded.as(OwnedInput).value);
+            const input = decoded.as(OwnedInput).value;
+            try expectDecodedMatchesStrictJson(arena_state.allocator(), raw, input);
+            if (input.action == .run) {
+                if (input.command) |cmd| try std.testing.expect(std.mem.findScalar(u8, cmd, 0) == null);
+                if (input.cwd) |cwd| try std.testing.expect(std.mem.findScalar(u8, cwd, 0) == null);
+                if (input.shell) |sh| try std.testing.expect(std.mem.findScalar(u8, sh.path, 0) == null);
+            }
         },
         .failure => |failure| {
             defer alloc.free(failure);
@@ -9408,8 +9416,12 @@ test "shell_decode: shell argument decode enforces strict JSON types on fuzzed b
             "{\"action\":\"run\",\"command\":\"true\",\"cwd\":[115,117,98]}",
             "{\"action\":\"run\",\"command\":[112,119,100]}",
             "{\"action\":\"interact\",\"session_id\":\"shell-1\",\"chars\":[104,105,10]}",
+            "{\"action\":\"interact\",\"session_id\":\"shell-1\",\"chars\":\"a\\u0000b\"}",
             "{\"action\":\"interact\",\"session_id\":[115,104,101,108,108,45,49]}",
             "{\"action\":\"stop\",\"session_id\":[115,49],\"force\":true}",
+            "{\"action\":\"run\",\"command\":\"echo a\\u0000b\"}",
+            "{\"action\":\"run\",\"command\":\"true\",\"cwd\":\"sub\\u0000extra\"}",
+            "{\"action\":\"run\",\"command\":\"true\",\"tty\":true,\"shell\":{\"kind\":\"executable\",\"path\":\"/bin/sh\\u0000extra\"}}",
             "{\"action\":\"run\",\"command\":\"true\",\"tty\":true,\"shell\":{\"kind\":\"executable\",\"path\":[47,111,112,116]}}",
             "{\"action\":\"run\",\"command\":\"true\",\"tty\":true,\"shell\":{\"kind\":0,\"path\":\"/opt/example/bin/sh\"}}",
             "{\"action\":\"run\",\"command\":\"true\",\"tty\":true,\"shell\":\"{\\\"kind\\\":\\\"executable\\\",\\\"path\\\":\\\"/opt/example/bin/sh\\\"}\"}",
@@ -9428,4 +9440,209 @@ test "every saved input of the shell_decode fuzz target starts with the length o
         @import("fuzz_corpus").shell_decode,
         shell_decode_buffer_bytes,
     );
+}
+
+fn expectInvalidNulDecode(
+    alloc: Allocator,
+    ctx: tool_dispatch.DispatchContext,
+    payload: []const u8,
+    expected_problem: ?[]const u8,
+) !void {
+    errdefer std.debug.print("expected decode refusal for payload len={d}\n", .{payload.len});
+    const decoded = try decode(ctx, payload);
+    const failure = switch (decoded) {
+        .failure => |text| text,
+        .input => |input| {
+            input.deinit(alloc);
+            return error.TestExpectedError;
+        },
+    };
+    defer alloc.free(failure);
+    try std.testing.expect(std.mem.findScalar(u8, failure, 0) == null);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, failure, .{});
+    defer parsed.deinit();
+    const detail = parsed.value.object.get("error").?.object;
+    try std.testing.expectEqualStrings("invalid_shell_request", detail.get("code").?.string);
+    try std.testing.expect(!detail.get("executed").?.bool);
+    try std.testing.expect(detail.get("retry_with") == null);
+    const problems = detail.get("problems").?.array.items;
+    try std.testing.expect(problems.len > 0);
+    var saw_expected = expected_problem == null;
+    for (problems) |item| {
+        try std.testing.expect(item == .string);
+        try std.testing.expect(std.mem.findScalar(u8, item.string, 0) == null);
+        if (expected_problem) |want| {
+            if (std.mem.eql(u8, item.string, want)) saw_expected = true;
+        }
+    }
+    try std.testing.expect(saw_expected);
+}
+
+test "embedded NUL: decode and validate reject NUL in run fields and allow interact chars" {
+    const alloc = std.testing.allocator;
+    const ctx = tool_dispatch.DispatchContext{ .allocator = alloc, .scratch_allocator = alloc, .workspace_root = "/tmp" };
+
+    const Case = struct {
+        payload: []const u8,
+        problem: ?[]const u8,
+    };
+    const reject_cases = [_]Case{
+        .{ .payload = "{\"action\":\"run\",\"command\":\"\\u0000echo a\"}", .problem = "command must not contain a NUL byte." },
+        .{ .payload = "{\"action\":\"run\",\"command\":\"echo a\\u0000echo b\"}", .problem = "command must not contain a NUL byte." },
+        .{ .payload = "{\"action\":\"run\",\"command\":\"echo a\\u0000\"}", .problem = "command must not contain a NUL byte." },
+        .{ .payload = "{\"action\":\"run\",\"command\":\"\\u0000\"}", .problem = "command must not contain a NUL byte." },
+        .{ .payload = "{\"action\":\"run\",\"command\":\"true\",\"cwd\":\"\\u0000sub\"}", .problem = "cwd must not contain a NUL byte." },
+        .{ .payload = "{\"action\":\"run\",\"command\":\"true\",\"cwd\":\"sub\\u0000extra\"}", .problem = "cwd must not contain a NUL byte." },
+        .{ .payload = "{\"action\":\"run\",\"command\":\"true\",\"cwd\":\"sub\\u0000\"}", .problem = "cwd must not contain a NUL byte." },
+        .{ .payload = "{\"action\":\"run\",\"command\":\"true\",\"cwd\":\"\\u0000\"}", .problem = "cwd must not contain a NUL byte." },
+        .{ .payload = "{\"action\":\"run\",\"command\":\"true\",\"tty\":true,\"shell\":{\"kind\":\"executable\",\"path\":\"\\u0000/bin/sh\"}}", .problem = "shell.path must not contain a NUL byte." },
+        .{ .payload = "{\"action\":\"run\",\"command\":\"true\",\"tty\":true,\"shell\":{\"kind\":\"executable\",\"path\":\"/bin/sh\\u0000extra\"}}", .problem = "shell.path must not contain a NUL byte." },
+        .{ .payload = "{\"action\":\"run\",\"command\":\"true\",\"tty\":true,\"shell\":{\"kind\":\"executable\",\"path\":\"/bin/sh\\u0000\"}}", .problem = "shell.path must not contain a NUL byte." },
+        .{ .payload = "{\"action\":\"run\",\"command\":\"true\",\"tty\":true,\"shell\":{\"kind\":\"executable\",\"path\":\"\\u0000\"}}", .problem = "shell.path must not contain a NUL byte." },
+        // Stringified JSON shell is normalized in decodeInputFor and rejected as non-object in requestCorrectionFor.
+        .{ .payload = "{\"action\":\"run\",\"command\":\"true\",\"tty\":true,\"shell\":\"{\\\"kind\\\":\\\"executable\\\",\\\"path\\\":\\\"/bin/sh\\\\u0000extra\\\"}\"}", .problem = null },
+    };
+    for (reject_cases) |case| {
+        try expectInvalidNulDecode(alloc, ctx, case.payload, case.problem);
+    }
+
+    // Validate rejects NUL-bearing Input directly as well.
+    var val_arena = std.heap.ArenaAllocator.init(alloc);
+    defer val_arena.deinit();
+    const val_cases = [_]struct { input: Input, problem: []const u8 }{
+        .{ .input = .{ .action = .run, .command = "echo a\x00b" }, .problem = "command must not contain a NUL byte." },
+        .{ .input = .{ .action = .run, .command = "true", .cwd = "sub\x00extra" }, .problem = "cwd must not contain a NUL byte." },
+        .{ .input = .{ .action = .run, .command = "true", .tty = true, .shell = .{ .kind = .executable, .path = "/bin/sh\x00extra" } }, .problem = "shell.path must not contain a NUL byte." },
+    };
+    for (val_cases) |case| {
+        const refusal = try validateRun(ctx, val_arena.allocator(), case.input) orelse return error.TestExpectedError;
+        defer alloc.free(refusal);
+        try std.testing.expectEqualStrings(case.problem, refusal);
+    }
+
+    // Command larger than 16 KiB with embedded NUL is still rejected.
+    var big_cmd = try alloc.alloc(u8, 17 * 1024);
+    defer alloc.free(big_cmd);
+    @memset(big_cmd, 'a');
+    big_cmd[8192] = 0;
+    const big_payload = try std.json.Stringify.valueAlloc(alloc, .{
+        .action = "run",
+        .command = big_cmd,
+    }, .{});
+    defer alloc.free(big_payload);
+    try expectInvalidNulDecode(alloc, ctx, big_payload, null);
+
+    // interact.chars permits embedded NUL bytes and preserves them verbatim.
+    for ([_]struct { payload: []const u8, expected: []const u8 }{
+        .{ .payload = "{\"action\":\"interact\",\"session_id\":\"shell-1\",\"chars\":\"a\\u0000b\"}", .expected = "a\x00b" },
+        .{ .payload = "{\"action\":\"interact\",\"session_id\":\"shell-1\",\"chars\":\"\\u0000\"}", .expected = "\x00" },
+    }) |case| {
+        const decoded = try decodeOrFail(ctx, case.payload);
+        defer decoded.deinit(alloc);
+        try std.testing.expectEqualStrings(case.expected, decoded.as(OwnedInput).value.chars.?);
+        const refusal = try validate(ctx, decoded);
+        if (refusal) |text| {
+            alloc.free(text);
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    // Valid run fields without NUL remain accepted.
+    for ([_][]const u8{
+        "{\"action\":\"run\",\"command\":\"printf OK\"}",
+        "{\"action\":\"run\",\"command\":\"printf OK\",\"cwd\":\"/tmp\"}",
+        "{\"action\":\"run\",\"command\":\"printf OK\",\"tty\":true,\"shell\":{\"kind\":\"executable\",\"path\":\"/opt/example/bin/sh\"}}",
+        "{\"action\":\"run\",\"command\":\"printf OK\",\"tty\":true,\"shell\":\"{\\\"kind\\\":\\\"executable\\\",\\\"path\\\":\\\"/opt/example/bin/sh\\\"}\"}",
+    }) |valid_payload| {
+        const decoded = try decodeOrFail(ctx, valid_payload);
+        decoded.deinit(alloc);
+    }
+}
+
+fn fillRandomField(
+    rng: std.Random,
+    buf: []u8,
+    prefix: []const u8,
+    inject_nul: bool,
+) []const u8 {
+    const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789_/- ";
+    @memcpy(buf[0..prefix.len], prefix);
+    const extra = 1 + rng.uintLessThan(usize, 20);
+    const total = prefix.len + extra;
+    for (prefix.len..total) |i| {
+        buf[i] = alphabet[rng.uintLessThan(usize, alphabet.len)];
+    }
+    if (inject_nul) {
+        const count = 1 + rng.uintLessThan(usize, 3);
+        for (0..count) |_| {
+            buf[rng.uintLessThan(usize, total)] = 0;
+        }
+    }
+    return buf[0..total];
+}
+
+test "embedded NUL: fixed-seed randomized shell decode invariant" {
+    const alloc = std.testing.allocator;
+    const ctx = tool_dispatch.DispatchContext{ .allocator = alloc, .scratch_allocator = alloc };
+    var prng = std.Random.DefaultPrng.init(0x4e55_4c01);
+    const rng = prng.random();
+
+    var cmd_buf: [64]u8 = undefined;
+    var cwd_buf: [64]u8 = undefined;
+    var shell_buf: [64]u8 = undefined;
+    var chars_buf: [64]u8 = undefined;
+
+    for (0..1024) |iter| {
+        errdefer std.debug.print("randomized shell decode iteration {d} failed\n", .{iter});
+        const has_cwd = rng.boolean();
+        const has_shell = rng.boolean();
+        const nul_cmd = rng.boolean();
+        const nul_cwd = has_cwd and rng.boolean();
+        const nul_shell = has_shell and rng.boolean();
+        const any_nul = nul_cmd or nul_cwd or nul_shell;
+
+        const cmd = fillRandomField(rng, &cmd_buf, "cmd_", nul_cmd);
+        const cwd: ?[]const u8 = if (has_cwd) fillRandomField(rng, &cwd_buf, "dir_", nul_cwd) else null;
+        const shell_path: ?[]const u8 = if (has_shell) fillRandomField(rng, &shell_buf, "/bin/", nul_shell) else null;
+        const shell_val: ?ShellInput = if (shell_path) |path| .{ .kind = .executable, .path = path } else null;
+
+        const payload = try std.json.Stringify.valueAlloc(alloc, .{
+            .action = "run",
+            .command = cmd,
+            .cwd = cwd,
+            .tty = has_shell or rng.boolean(),
+            .shell = shell_val,
+        }, .{ .emit_null_optional_fields = false });
+        defer alloc.free(payload);
+
+        if (any_nul) {
+            try expectInvalidNulDecode(alloc, ctx, payload, null);
+        } else {
+            const decoded = try decodeOrFail(ctx, payload);
+            defer decoded.deinit(alloc);
+            const val = decoded.as(OwnedInput).value;
+            try std.testing.expectEqualStrings(cmd, val.command.?);
+            if (cwd) |want_cwd| {
+                try std.testing.expectEqualStrings(want_cwd, val.cwd.?);
+            } else {
+                try std.testing.expect(val.cwd == null);
+            }
+            if (shell_path) |want_path| {
+                try std.testing.expectEqualStrings(want_path, val.shell.?.path);
+            } else {
+                try std.testing.expect(val.shell == null);
+            }
+        }
+
+        const chars = fillRandomField(rng, &chars_buf, "k_", rng.boolean());
+        const interact_payload = try std.json.Stringify.valueAlloc(alloc, .{
+            .action = "interact",
+            .session_id = "shell-1",
+            .chars = chars,
+        }, .{});
+        defer alloc.free(interact_payload);
+        const interact_decoded = try decodeOrFail(ctx, interact_payload);
+        defer interact_decoded.deinit(alloc);
+        try std.testing.expectEqualStrings(chars, interact_decoded.as(OwnedInput).value.chars.?);
+    }
 }
