@@ -2345,7 +2345,7 @@ pub const Grid = struct {
     /// the oldest one that holds this state. An fx from before revision four
     /// cannot restore a revision four checkpoint, and without an exact raw
     /// journal it loses the screen, so only a checkpoint taken inside an
-    /// escape with intermediate bytes uses it (R3.5).
+    /// escape with intermediate bytes uses it (RULES H2).
     pub fn checkpointRevision(self: Grid) u16 {
         if (self.state == .escape_intermediate) return checkpoint_escape_intermediate_revision;
         return checkpoint_last_column_revision;
@@ -3543,7 +3543,7 @@ fn decodePool(
     try pool.ensureTotalCapacity(alloc, count);
     var total: usize = 0;
     for (0..count) |_| {
-        const value = try decoder.ownedBytes(alloc, max_string_bytes);
+        const value = try decoder.ownedBytes(alloc, contracts.max_cell_text_bytes);
         errdefer if (value.len > 0) alloc.free(value);
         if (value.len == 0 or value.len > maximum_bytes -| total) {
             return error.InvalidEngineCheckpoint;
@@ -3649,7 +3649,7 @@ fn validateHyperlinkPool(pool: []const HyperlinkResource, maximum_bytes: usize) 
 fn validatePool(pool: []const []u8, maximum_bytes: usize) !void {
     var total: usize = 0;
     for (pool) |value| {
-        if (value.len == 0 or value.len > max_string_bytes or
+        if (value.len == 0 or value.len > contracts.max_cell_text_bytes or
             value.len > maximum_bytes -| total)
         {
             return error.InvalidEngineCheckpoint;
@@ -4037,7 +4037,7 @@ const RawStyleSequence = struct {
 /// where the terminal ends it, at its BEL or ST, past an ESC that no `\`
 /// follows (`display_width.ansiSequenceEnd`). One that the terminal reads as
 /// no link, with no second `;`, is no hyperlink here either, so it passes as
-/// any other sequence does (`link_rows.linkAddress`, R1.8). Once an OSC 8
+/// any other sequence does (`link_rows.linkAddress`, RULES A4). Once an OSC 8
 /// runs to the end of `bytes` with no BEL or ST, `osc_unended` is set: every
 /// later one runs to the end too, so it is not read again.
 fn rawStyleSequence(bytes: []const u8, start: usize, osc_unended: *bool) ?RawStyleSequence {
@@ -6825,6 +6825,288 @@ test "bounded deterministic corrupt checkpoint fuzz" {
         ) catch continue;
         restored.deinit();
     }
+}
+
+fn fillTestCombiningSuffix(buf: []u8) void {
+    var i: usize = 0;
+    while (i < buf.len) : (i += 2) {
+        if (i + 1 < buf.len) {
+            buf[i] = 0xcc;
+            buf[i + 1] = 0x81;
+        } else {
+            buf[i] = ' ';
+        }
+    }
+}
+
+/// Encodes a `Grid` checkpoint directly through `encodeGridState` without
+/// running `validateCheckpointState`, so tests can exercise oversized entries
+/// and older schema revisions. Caller owns the returned slice.
+fn encodeRawTestCheckpoint(alloc: Allocator, grid: Grid, revision: u16) ![]u8 {
+    var encoder = CheckpointEncoder.init(alloc);
+    errdefer encoder.deinit();
+    try encoder.bytes(checkpoint_magic);
+    try encoder.int(u16, revision);
+    try encodeGridState(&encoder, grid);
+    const full = try encoder.finish();
+    if (revision >= checkpoint_last_column_revision) return full;
+    defer alloc.free(full);
+    try testing.expectEqual(@as(u8, 0), full[full.len - 1]);
+    var body: std.ArrayList(u8) = .empty;
+    errdefer body.deinit(alloc);
+    if (revision == checkpoint_legacy_revision and grid.hyperlink_pool.items.len == 1) {
+        const uri = grid.hyperlink_pool.items[0].uri;
+        const uri_start = std.mem.find(u8, full, uri) orelse return error.MissingTestUri;
+        const uri_end = uri_start + uri.len;
+        try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, full[uri_end .. uri_end + 4]);
+        try body.appendSlice(alloc, full[0..uri_end]);
+        try body.appendSlice(alloc, full[uri_end + 4 .. full.len - 1]);
+    } else {
+        try testing.expect(revision != checkpoint_legacy_revision or grid.hyperlink_pool.items.len == 0);
+        try body.appendSlice(alloc, full[0 .. full.len - 1]);
+    }
+    return body.toOwnedSlice(alloc);
+}
+
+fn buildCheckpointWithSuffixLengths(
+    alloc: Allocator,
+    revision: u16,
+    codepoint: u21,
+    lengths: []const usize,
+    referenced_id: u32,
+    hyperlink_uri: ?[]const u8,
+    pending_utf8: []const u8,
+    pending_utf8_expected: u8,
+) ![]u8 {
+    var grid = try Grid.init(alloc, 4, 2);
+    defer grid.deinit();
+    const width: u8 = if (codepoint > 0xffff) 2 else 1;
+    var link_id: u32 = 0;
+    if (hyperlink_uri) |uri| {
+        const resource = try HyperlinkResource.init(alloc, uri, "");
+        errdefer resource.deinit(alloc);
+        try grid.hyperlink_pool.append(alloc, resource);
+        grid.hyperlink_pool_bytes += uri.len;
+        link_id = 1;
+    }
+    for (lengths) |len| {
+        const entry = try alloc.alloc(u8, len);
+        errdefer alloc.free(entry);
+        fillTestCombiningSuffix(entry);
+        try grid.combining_suffix_pool.append(alloc, entry);
+        grid.combining_pool_bytes += len;
+    }
+    grid.cells[0] = .{
+        .codepoint = codepoint,
+        .width = width,
+        .combining_suffix_id = referenced_id,
+        .style = .{ .hyperlink_id = link_id },
+    };
+    if (width == 2) {
+        grid.cells[1] = .{ .codepoint = 0, .width = 0, .style = .{ .hyperlink_id = link_id } };
+    }
+    grid.last_printable_idx = 0;
+    @memcpy(grid.utf8_buffer[0..pending_utf8.len], pending_utf8);
+    grid.utf8_len = @intCast(pending_utf8.len);
+    grid.utf8_expected = pending_utf8_expected;
+    return encodeRawTestCheckpoint(alloc, grid, revision);
+}
+
+test "checkpoint rejects combining suffix pool entries above max_cell_text_bytes" {
+    const alloc = testing.allocator;
+    const oversized = [_]usize{ contracts.max_cell_text_bytes + 1, 200, max_string_bytes };
+    const revisions = [_]u16{ 1, 2, 3, 4 };
+    for (revisions) |rev| {
+        for (oversized) |len| {
+            // Referenced entry on a 4-byte codepoint and unreferenced second entry
+            // after a valid first entry (verifies no leaks on partial pool decode).
+            const ref_payload = try buildCheckpointWithSuffixLengths(alloc, rev, 0x1f600, &.{len}, 1, null, "", 0);
+            defer alloc.free(ref_payload);
+            try testing.expectError(error.InvalidEngineCheckpoint, Grid.restoreCheckpoint(alloc, ref_payload));
+
+            const unref_payload = try buildCheckpointWithSuffixLengths(alloc, rev, 'a', &.{ 2, len }, 0, null, "", 0);
+            defer alloc.free(unref_payload);
+            try testing.expectError(error.InvalidEngineCheckpoint, Grid.restoreCheckpoint(alloc, unref_payload));
+        }
+    }
+    // Saving a grid whose in-memory pool holds an oversized entry is also refused.
+    var dirty = try Grid.init(alloc, 4, 2);
+    defer dirty.deinit();
+    {
+        const bad = try alloc.alloc(u8, contracts.max_cell_text_bytes + 1);
+        errdefer alloc.free(bad);
+        fillTestCombiningSuffix(bad);
+        try dirty.combining_suffix_pool.append(alloc, bad);
+        dirty.combining_pool_bytes += bad.len;
+    }
+    try testing.expectError(error.InvalidEngineCheckpoint, dirty.checkpointPayload(alloc));
+}
+
+test "checkpoint accepts combining suffix pool entries up to max_cell_text_bytes and preserves long hyperlinks" {
+    const alloc = testing.allocator;
+    const long_uri = "https://example.com/" ++ text_utils.repeat("u", 1024);
+    const tail = text_utils.repeat("\xcc\x81", 8);
+    const revisions = [_]u16{ 1, 2, 3, 4 };
+    for (revisions) |rev| {
+        for ([_]usize{ 1, contracts.max_cell_text_bytes }) |len| {
+            const cp: u21 = if (len == contracts.max_cell_text_bytes) 0x1f600 else 'a';
+            const payload = try buildCheckpointWithSuffixLengths(alloc, rev, cp, &.{len}, 1, long_uri, "", 0);
+            defer alloc.free(payload);
+            var restored = try Grid.restoreCheckpoint(alloc, payload);
+            defer restored.deinit();
+            try testing.expectEqual(len, restored.combiningSuffix(restored.cells[0].combining_suffix_id).?.len);
+            try testing.expectEqualStrings(long_uri, restored.hyperlinkUrl(restored.cells[0].style.hyperlink_id).?);
+
+            if (len == contracts.max_cell_text_bytes) {
+                // Exercises the full 4 + 64 + 16 byte buffer in joinLastPrintable.
+                try testing.expectError(error.CombiningPoolCapacityExceeded, restored.feed(tail));
+                var dropping = try Grid.restoreCheckpoint(alloc, payload);
+                defer dropping.deinit();
+                dropping.over_limit = .drop;
+                try dropping.feed(tail);
+            }
+        }
+    }
+}
+
+test "normal writing never stores a combining suffix above max_cell_text_bytes" {
+    const alloc = testing.allocator;
+    const exact_marks = "a" ++ text_utils.repeat("\u{0301}", contracts.max_cell_text_bytes / 2);
+    const over_marks = "\u{1f600}" ++ text_utils.repeat("\u{0301}", 40);
+    inline for ([_]@FieldType(Grid, "over_limit"){ .fail, .drop }) |policy| {
+        for ([_][]const u8{ exact_marks, over_marks }) |input| {
+            var grid = try Grid.init(alloc, 4, 2);
+            defer grid.deinit();
+            grid.over_limit = policy;
+            if (policy == .fail and input.len == over_marks.len) {
+                try testing.expectError(error.CombiningPoolCapacityExceeded, grid.feed(input));
+            } else {
+                try grid.feed(input);
+            }
+            for (grid.combining_suffix_pool.items) |entry| {
+                try testing.expect(entry.len > 0 and entry.len <= contracts.max_cell_text_bytes);
+            }
+            const saved = try grid.checkpointPayload(alloc);
+            defer alloc.free(saved);
+            var restored = try Grid.restoreCheckpoint(alloc, saved);
+            defer restored.deinit();
+            if (input.len == exact_marks.len) {
+                try testing.expectEqual(contracts.max_cell_text_bytes, restored.combiningSuffix(restored.cells[0].combining_suffix_id).?.len);
+            }
+        }
+    }
+}
+
+test "bounded deterministic corrupt checkpoint fuzz exercises combining suffix pools and replay" {
+    const alloc = testing.allocator;
+    var prng: std.Random.DefaultPrng = .init(0x54435031);
+    const random = prng.random();
+    const lengths = [_]usize{ 0, 1, 2, 32, 63, 64, 65, 66, 82, 200, 4096 };
+    for (0..512) |_| {
+        const rev: u16 = random.intRangeAtMost(u16, checkpoint_legacy_revision, checkpoint_schema_revision);
+        const count = random.intRangeAtMost(usize, 0, 3);
+        var chosen: [3]usize = undefined;
+        var has_zero = false;
+        var has_over = false;
+        for (0..count) |i| {
+            const len = lengths[random.uintLessThan(usize, lengths.len)];
+            chosen[i] = len;
+            if (len == 0) has_zero = true;
+            if (len > contracts.max_cell_text_bytes) has_over = true;
+        }
+        const ref_id: u32 = if (count == 0 or random.boolean()) 0 else random.intRangeAtMost(u32, 1, @intCast(count));
+        const cp: u21 = if (random.boolean()) 'a' else 0x1f600;
+        const split = random.boolean();
+        const raw = try buildCheckpointWithSuffixLengths(
+            alloc,
+            rev,
+            cp,
+            chosen[0..count],
+            ref_id,
+            null,
+            if (split) "\xcc" else "",
+            if (split) 2 else 0,
+        );
+        defer alloc.free(raw);
+        if (has_zero or has_over) {
+            try testing.expectError(error.InvalidEngineCheckpoint, Grid.restoreCheckpoint(alloc, raw));
+        } else {
+            var clean = try Grid.restoreCheckpoint(alloc, raw);
+            defer clean.deinit();
+            for (clean.combining_suffix_pool.items) |entry| {
+                try testing.expect(entry.len > 0 and entry.len <= contracts.max_cell_text_bytes);
+            }
+            var tail_buf: [24]u8 = undefined;
+            const tail_len = random.intRangeAtMost(usize, 1, tail_buf.len);
+            random.bytes(tail_buf[0..tail_len]);
+            var res = clean.feedMode(tail_buf[0..tail_len], .journal_replay) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => continue,
+            };
+            res.deinit(alloc);
+        }
+
+        const candidate = try alloc.dupe(u8, raw);
+        defer alloc.free(candidate);
+        const flips = random.intRangeAtMost(usize, 1, 4);
+        for (0..flips) |_| {
+            candidate[random.uintLessThan(usize, candidate.len)] ^= random.int(u8) | 1;
+        }
+        var mutated = Grid.restoreCheckpoint(alloc, candidate) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => continue,
+        };
+        defer mutated.deinit();
+        for (mutated.combining_suffix_pool.items) |entry| {
+            try testing.expect(entry.len > 0 and entry.len <= contracts.max_cell_text_bytes);
+        }
+        var tail_buf: [24]u8 = undefined;
+        const tail_len = random.intRangeAtMost(usize, 1, tail_buf.len);
+        random.bytes(tail_buf[0..tail_len]);
+        var res = mutated.feedMode(tail_buf[0..tail_len], .journal_replay) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => continue,
+        };
+        res.deinit(alloc);
+    }
+}
+
+const terminal_checkpoint_restore_buffer_bytes: usize = 8192;
+
+fn fuzzTerminalCheckpointRestore(_: void, smith: *std.testing.Smith) !void {
+    var buf: [terminal_checkpoint_restore_buffer_bytes]u8 = undefined;
+    const raw = buf[0..smith.slice(&buf)];
+    if (raw.len == 0) return;
+    const split: usize = @min(raw.len, @as(usize, raw[0]));
+    const payload = raw[1 .. raw.len - @min(split, raw.len - 1)];
+    const tail = raw[1 + payload.len ..];
+    var restored = Grid.restoreCheckpoint(testing.allocator, payload) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return,
+    };
+    defer restored.deinit();
+    for (restored.combining_suffix_pool.items) |entry| {
+        try testing.expect(entry.len > 0 and entry.len <= contracts.max_cell_text_bytes);
+    }
+    var res = restored.feedMode(if (tail.len == 0) "\xcc\x81" else tail, .journal_replay) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return,
+    };
+    res.deinit(testing.allocator);
+}
+
+test "terminal checkpoint restore and replay stay bounded on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzTerminalCheckpointRestore, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "\x00FXTE\x03\x00",
+            "\x02FXTE\x04\x00\xcc\x81",
+        }) ++ @import("fuzz_corpus").terminal_checkpoint_restore.*),
+    });
+}
+
+test "every saved input of the terminal_checkpoint_restore fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").terminal_checkpoint_restore, terminal_checkpoint_restore_buffer_bytes);
 }
 
 test "OSC 11 sets the background the grid records, OSC 111 clears it, and RIS keeps it" {

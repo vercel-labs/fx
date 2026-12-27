@@ -4240,7 +4240,7 @@ test "capture store: a fresh capture index lock is reported, and one older than 
     try testing.expectEqualStrings(third.commit.?, (try repos.storeRef(repo, try repos.sessionRef(repo, "l"))).?);
 }
 
-test "capture store: a capture index lock with a far time is no panic: far future is fresh, far past is removed (R3.1)" {
+test "capture store: a capture index lock with a far time is no panic: far future is fresh, far past is removed (RULES S6)" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var home = try testing_tmpfs.TmpfsDir.make(testing.allocator, testing.io, "fx-capture-lock-mtime");
@@ -4266,7 +4266,7 @@ test "capture store: a capture index lock with a far time is no panic: far futur
     try testing.expect(!try TestRepos.existsAbsolute(lock));
 }
 
-test "a temporary pack with a far time is no panic: far past is removed, far future is kept (R3.1)" {
+test "a temporary pack with a far time is no panic: far past is removed, far future is kept (RULES S6)" {
     var home = try testing_tmpfs.TmpfsDir.make(testing.allocator, testing.io, "fx-capture-pack-mtime");
     defer home.deinit(testing.allocator, testing.io);
     try home.dir.writeFile(testing.io, .{ .sub_path = "tmp_pack_past", .data = "x" });

@@ -126,7 +126,7 @@ pub const SessionMenuProjection = struct {
     selection_failure: ?session_catalog.ResumeFailure = null,
     /// The rows are a listing's first part; the rest still loads.
     rest_loading: bool = false,
-    /// Enter was ignored while sessions were still loading (R3.8).
+    /// Enter was ignored while sessions were still loading (RULES D9).
     enter_while_loading: bool = false,
     /// The session the picker opens, whose row shows it opening.
     opening_id: ?[]const u8 = null,
@@ -151,7 +151,7 @@ pub const SessionMenuProjection = struct {
 
     /// Whether the hint row explains why Enter was ignored while the session
     /// list was still loading: derived from loading state so it clears as soon
-    /// as the list is ready, fails, or closes (R3.8).
+    /// as the list is ready, fails, or closes (RULES D9).
     pub fn showsLoadingEnterHint(self: SessionMenuProjection) bool {
         return self.enter_while_loading and
             (self.load_state == .loading or (self.load_state == .ready and self.rest_loading and self.filteredItemCount() == 0));
@@ -615,7 +615,7 @@ pub const RenderContext = struct {
     status_note_warns: bool = false,
     /// When true, `status_note` may replace an approval's keys row on narrow
     /// widths (used while orphan control-string discard is ignoring plain keys
-    /// so the recovery hint is never hidden, R3.8).
+    /// so the recovery hint is never hidden, RULES D9).
     status_note_replaces_hint: bool = false,
     /// A setting change that waits for its hooks, such as "Checking hooks for the permission mode… Esc twice stops it".
     gate_status: []const u8 = "",

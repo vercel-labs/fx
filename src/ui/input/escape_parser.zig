@@ -385,6 +385,17 @@ pub fn isBareEscapeStage(stage: u8) bool {
     return baseEscapeStage(stage) == 1;
 }
 
+/// Bytes that introduce a multi-byte escape sequence after a bare Escape
+/// (`CSI`, `SS3`, `OSC`, `DCS`, `APC`, `PM`, `SOS`). Any other byte after
+/// `0x1b` is a legacy Alt/Meta chord or a second Escape, never a split
+/// terminal reply, arrow key, or bracketed-paste start marker.
+pub fn isEscapeSequenceIntroducerByte(byte: u8) bool {
+    return switch (byte) {
+        '[', 'O', ']', 'P', '_', '^', 'X' => true,
+        else => false,
+    };
+}
+
 /// True when two raw Escape bytes arrived back-to-back (`\x1b\x1b`), which may
 /// either prefix an Option+arrow sequence (`\x1b\x1b[D`) or represent a rapid
 /// double-Esc press if nothing follows before timeout.

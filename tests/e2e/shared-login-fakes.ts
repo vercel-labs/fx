@@ -139,6 +139,7 @@ export function writeSharedLogin(
       token_type: "Bearer",
       team_id: "team_1",
       team_slug: "example-team",
+      fx_account: SHARED_SUBSCRIPTION_ACCOUNT,
     }
     : {
       version: 1,

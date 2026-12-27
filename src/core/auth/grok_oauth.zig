@@ -701,7 +701,7 @@ fn requestRefreshToken(
     });
     defer response.deinit(alloc);
     // A redirect's body is not the token endpoint's answer, so its
-    // `invalid_grant` must not end the saved login (RULES.md R4.8).
+    // `invalid_grant` must not end the saved login (RULES.md S3).
     if (response.redirected()) {
         debug_trace.logf("auth", "Grok refresh request redirected status={d}", .{response.status});
         return error.GrokOAuthRequestFailed;
@@ -819,7 +819,7 @@ fn fetchAccountId(
     });
     defer response.deinit(alloc);
     if (response.disposition != .accepted) return error.GrokUserInfoRequestFailed;
-    // The reply can quote the access token, so every block the parse gives back is wiped (R4.8).
+    // The reply can quote the access token, so every block the parse gives back is wiped (RULES S3).
     var wiping: secret.Wiping = .init(alloc);
     var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), response.body, .{}) catch
         return error.InvalidGrokUserInfoResponse;

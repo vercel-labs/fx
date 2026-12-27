@@ -32,7 +32,7 @@ const test_wait_seconds = 5;
 /// the socket it published in a `TransferInterrupt`. A socket receive timeout
 /// used to do this, but a blocking read that times out comes back as `EAGAIN`,
 /// which std reports as a programmer bug: a Debug build panics on it
-/// (RULES.md R3.1).
+/// (RULES.md S6).
 const IdleWatch = struct {
     slot: ?*TransferInterrupt = null,
     /// When the transfer last read something, or started, on the monotonic
@@ -149,7 +149,7 @@ pub fn isCheckModeRaw(raw_args: []const [*:0]const u8) bool {
 
 /// Runs one bounded release check in a short-lived child process so DNS
 /// (`getaddrinfo`), TLS roots, and HTTP client pages stay out of the long-lived
-/// idle parent process (`RULES.md` R3.9, R6.3).
+/// idle parent process (`RULES.md` D7, RULES A7).
 pub fn runCheckMode(raw_args: []const [*:0]const u8) u8 {
     if (comptime !subprocess_supported) return 1;
     if (!isCheckModeRaw(raw_args)) return 1;
@@ -167,7 +167,7 @@ pub fn runCheckMode(raw_args: []const [*:0]const u8) u8 {
 pub fn fetchTarget(alloc: Allocator, channel: Channel, base_url: []const u8, control: TransferControl) !Target {
     // Run the HTTP client, TLS CA bundle, and raw response reads in a
     // request-scoped page-backed arena so temporary pages return to the OS via
-    // munmap instead of staying retained in c_allocator magazines (`RULES.md` R6.3).
+    // munmap instead of staying retained in c_allocator magazines (`RULES.md` A7).
     // check_alloc_literals: page_allocator arena is freed via defer before return.
     var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer scratch.deinit();
@@ -177,7 +177,7 @@ pub fn fetchTarget(alloc: Allocator, channel: Channel, base_url: []const u8, con
 
 /// Runs the release check in a short-lived owned subprocess of the current
 /// binary through `process_group.spawn` so macOS/Linux resolver libraries,
-/// TLS CA bundles, and HTTP buffers are reclaimed by the OS on exit (`RULES.md` R3.9).
+/// TLS CA bundles, and HTTP buffers are reclaimed by the OS on exit (`RULES.md` D7).
 pub fn fetchTargetInSubprocess(alloc: Allocator, channel: Channel, control: TransferControl) !Target {
     if (comptime !subprocess_supported) return fetchTarget(alloc, channel, resolveCdnBase(), control);
     const exe_path = self_exe.pathForReexec(alloc) catch return error.FetchFailed;
@@ -619,7 +619,7 @@ const GetError = error{ Failed, Cancelled, SslCertFileUnusable };
 
 /// How a request that never opened ends an upgrade transfer. A cancel the
 /// person made stays a cancel, so it stops the transfer at once instead of
-/// reading as a failed fetch (RULES.md R2.4).
+/// reading as a failed fetch (RULES.md D6).
 fn openFailure(err: anyerror) GetError {
     return if (err == error.Canceled) error.Cancelled else error.Failed;
 }
