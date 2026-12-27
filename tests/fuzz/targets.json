@@ -1877,6 +1877,18 @@
       "module": "fx",
       "test": "upgrade_relaunch_args: UpgradeArgs.build preserves launch flags and round-trips through parseInteractiveLaunch on fuzzed bytes",
       "iterations": 200000
+    },
+    {
+      "name": "wildmatch_match",
+      "module": "fx",
+      "test": "wildmatch_match returns without crashing or hanging on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
+      "name": "ignore_parse",
+      "module": "fx",
+      "test": "ignore_parse parses and matches without crashing or hanging on fuzzed bytes",
+      "iterations": 200000
     }
   ]
 }

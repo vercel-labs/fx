@@ -88,6 +88,8 @@ test {
     _ = @import("core/images/image_fit/image_fit.zig");
     _ = @import("core/images/image_route.zig");
     _ = @import("core/indexer/git_config.zig");
+    _ = @import("core/indexer/ignore.zig");
+    _ = @import("core/indexer/wildmatch.zig");
     _ = @import("core/mcp/elicitation.zig");
     _ = @import("core/mcp/features/tools.zig");
     _ = @import("core/tool_repair/tool_repair.zig");
