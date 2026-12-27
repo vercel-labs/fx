@@ -3708,14 +3708,24 @@ describe("outbound proxy", () => {
           sock.end("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"fx\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
           return;
         }
-        sock.write("HTTP/1.1 200 Connection established\r\n\r\n" + (opts.extra ?? ""));
+        const reply = "HTTP/1.1 200 Connection established\r\n\r\n" + (opts.extra ?? "");
         if (opts.target === undefined) {
+          sock.write(reply);
           const record = (d: Buffer) => { seen.tunnelBytes.push(d); sock.destroy(); };
           if (rest.length > 0) record(rest); else sock.once("data", record);
           return;
         }
+        // Buffer bytes arriving before upstream connects and emit 200 only once
+        // connected, avoiding pause/resume races in Bun.
+        const pending: Buffer[] = rest.length > 0 ? [rest] : [];
+        const onPending = (d: Buffer) => { pending.push(d); };
+        sock.on("data", onPending);
         const up = netConnect(opts.target, "127.0.0.1", () => {
-          if (rest.length > 0) up.write(rest);
+          sock.off("data", onPending);
+          if (sock.destroyed) { up.destroy(); return; }
+          sock.write(reply);
+          for (const d of pending) up.write(d);
+          pending.length = 0;
           sock.pipe(up);
           up.pipe(sock);
         });
