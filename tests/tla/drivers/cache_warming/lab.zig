@@ -16,6 +16,7 @@ const Op = struct {
     cap: i64 = 0,
     now: i64 = 0,
     started: i64 = 0,
+    epoch: u64 = 0,
     outcome: []const u8 = "",
     /// For `resend`: only ask, and leave the planner as it is.
     probe: bool = false,
@@ -29,6 +30,7 @@ const PlanOut = struct {
 
 const StateOut = struct {
     armed: bool,
+    epoch: u64,
     pings: u32,
     in_flight: bool,
     stopped: []const u8,
@@ -62,6 +64,7 @@ fn planOut(plan: cache_warming.Plan) PlanOut {
 fn stateOut(state: *const cache_warming.State) StateOut {
     return .{
         .armed = state.armed,
+        .epoch = state.epoch,
         .pings = state.pings,
         .in_flight = state.in_flight != null,
         .stopped = if (state.stopped) |reason| @tagName(reason) else "none",
@@ -80,9 +83,11 @@ fn run(lab: *Lab, op: Op, result: *Result) void {
         lab.* = .{ .timing = .{ .ttl_ms = op.ttl, .cap_ms = op.cap } };
         return;
     } else if (is(op.op, "armed"))
-        .{ .armed = .{ .now_ms = op.now, .started_ms = op.started } }
+        .{ .armed = .{ .now_ms = op.now, .started_ms = op.started, .epoch = op.epoch } }
     else if (is(op.op, "disarmed"))
         .{ .disarmed = .{ .now_ms = op.now } }
+    else if (is(op.op, "invalidated"))
+        .{ .invalidated = .{ .now_ms = op.now } }
     else if (is(op.op, "woke"))
         .{ .woke = .{ .now_ms = op.now } }
     else if (is(op.op, "resend")) {

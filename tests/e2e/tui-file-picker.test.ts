@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { processAlive } from "./process-alive";
+import { liveProcessGroupPids, processAlive } from "./process-alive";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -2804,22 +2804,20 @@ async function fxProcessGroup(pane: number): Promise<number> {
 }
 
 /// Kills everything in the pane's process group with SIGKILL, fx included,
-/// as a crash would, and waits until none of it is left.
+/// as a crash would, and waits until no live process remains in the group.
+/// Unreaped `<defunct>` (`Z`) zombies (left behind when tmux < 3.6 with
+/// libutempter loses a killed pane's SIGCHLD, tmux/tmux#4559) are already dead
+/// and cannot touch the snapshot.
 async function crashPane(pane: number): Promise<void> {
   process.kill(-pane, "SIGKILL");
   const started = Date.now();
+  let live: number[] = [];
   while (Date.now() - started < TIMEOUT) {
-    try {
-      execFileSync("pgrep", ["-g", String(pane)], { stdio: "pipe", timeout: 10_000 });
-    } catch (error) {
-      // pgrep exits 1 once the group is empty; a pgrep that did not answer
-      // throws, so the crash is never taken as done.
-      rethrowUnlessNothingFound(error, `pgrep -g ${pane}`);
-      return;
-    }
+    live = liveProcessGroupPids(pane);
+    if (live.length === 0) return;
     await Bun.sleep(5);
   }
-  throw new Error(`processes of pane ${pane} outlived SIGKILL`);
+  throw new Error(`processes of pane ${pane} outlived SIGKILL (live pids: ${live.join(", ")})`);
 }
 
 /// Waits until the file index's loader has started once more than `before`

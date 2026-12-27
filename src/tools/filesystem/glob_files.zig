@@ -1167,6 +1167,29 @@ test "glob_files explicit ignored directory root follows active behavior" {
     try std.testing.expectEqualStrings("[glob] 1 matches for **/*.zig\n - node_modules/pkg/file.zig\n", result.body);
 }
 
+test "glob_files outside a repository skips target by default unless passed explicitly" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    alloc.free(try writeTempFile(alloc, &tmp, "src/lib.rs", "pub fn ok() {}\n"));
+    alloc.free(try writeTempFile(alloc, &tmp, "target/debug/gen.rs", "pub fn gen() {}\n"));
+
+    var whole = try dispatchGlobFiles(alloc, workspace, "**/*.rs", null);
+    defer whole.deinit(alloc);
+    try std.testing.expectEqual(.success, whole.status);
+    try std.testing.expectEqualStrings(
+        "[glob] 1 matches for **/*.rs\n - src/lib.rs\n... skipped 1 entry named target outside a git repository; pass path to search one\n",
+        whole.body,
+    );
+
+    var explicit = try dispatchGlobFiles(alloc, workspace, "**/*.rs", "target");
+    defer explicit.deinit(alloc);
+    try std.testing.expectEqual(.success, explicit.status);
+    try std.testing.expectEqualStrings("[glob] 1 matches for **/*.rs\n - target/debug/gen.rs\n", explicit.body);
+}
+
 test "glob_files outside a repository names the entries it skipped by name" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -1271,7 +1294,7 @@ test "glob_files closes lexical existence oracle and attributes static base fail
     const root = try alloc.print("/tmp/fx-glob-oracle-{d}", .{io_mod.nanoTimestamp()});
     defer alloc.free(root);
     defer std.Io.Dir.cwd().deleteTree(io_mod.getIo(), root) catch {
-        // Best-effort temp cleanup after the test finishes (R3.1).
+        // Best-effort temp cleanup after the test finishes (RULES S6).
     };
 
     const workspace_dir = try std.Io.Dir.path.join(alloc, &.{ root, "workspace" });
@@ -1369,7 +1392,7 @@ test "glob_files does not double-trim static base whitespace after lexical norma
     const root = try alloc.print("/tmp/fx-glob-trim-{d}", .{io_mod.nanoTimestamp()});
     defer alloc.free(root);
     defer std.Io.Dir.cwd().deleteTree(io_mod.getIo(), root) catch {
-        // Best-effort temp cleanup after the test finishes (R3.1).
+        // Best-effort temp cleanup after the test finishes (RULES S6).
     };
 
     const ws_dir = try std.Io.Dir.path.join(alloc, &.{ root, "ws" });
@@ -1426,7 +1449,7 @@ test "glob_files accepts absolute static base inside symlinked requested root" {
     const root = try alloc.print("/tmp/fx-glob-symlink-root-{d}", .{io_mod.nanoTimestamp()});
     defer alloc.free(root);
     defer std.Io.Dir.cwd().deleteTree(io_mod.getIo(), root) catch {
-        // Best-effort temp cleanup after the test finishes (R3.1).
+        // Best-effort temp cleanup after the test finishes (RULES S6).
     };
 
     try std.Io.Dir.cwd().createDirPath(io_mod.getIo(), root);
@@ -1519,7 +1542,7 @@ test "glob_files reports normalized workspace-relative path for blocked static b
     const root = try alloc.print("/tmp/fx-glob-blocked-base-{d}", .{io_mod.nanoTimestamp()});
     defer alloc.free(root);
     defer std.Io.Dir.cwd().deleteTree(io_mod.getIo(), root) catch {
-        // Best-effort temp cleanup after the test finishes (R3.1).
+        // Best-effort temp cleanup after the test finishes (RULES S6).
     };
 
     try std.Io.Dir.cwd().createDirPath(io_mod.getIo(), root);
@@ -1544,11 +1567,11 @@ test "glob_files reports normalized workspace-relative path for blocked static b
 
     std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), blocked, std.Io.File.Permissions.fromMode(0), .{}) catch return error.SkipZigTest;
     defer std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), blocked, std.Io.File.Permissions.fromMode(0o700), .{}) catch {
-        // Best-effort permission restore so deleteTree can clean up (R3.1).
+        // Best-effort permission restore so deleteTree can clean up (RULES S6).
     };
     std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), sub_blocked, std.Io.File.Permissions.fromMode(0), .{}) catch return error.SkipZigTest;
     defer std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), sub_blocked, std.Io.File.Permissions.fromMode(0o700), .{}) catch {
-        // Best-effort permission restore so deleteTree can clean up (R3.1).
+        // Best-effort permission restore so deleteTree can clean up (RULES S6).
     };
 
     if (std.Io.Dir.openDirAbsolute(io_mod.getIo(), blocked, .{ .iterate = true })) |dir| {
@@ -1561,7 +1584,7 @@ test "glob_files reports normalized workspace-relative path for blocked static b
 
     std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), outside_blocked, std.Io.File.Permissions.fromMode(0), .{}) catch return error.SkipZigTest;
     defer std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), outside_blocked, std.Io.File.Permissions.fromMode(0o700), .{}) catch {
-        // Best-effort permission restore so deleteTree can clean up (R3.1).
+        // Best-effort permission restore so deleteTree can clean up (RULES S6).
     };
 
     const link_blocked_pattern = try alloc.print("{s}/blocked/*.zig", .{link_ws});

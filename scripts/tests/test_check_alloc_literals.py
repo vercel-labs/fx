@@ -279,7 +279,7 @@ class TreeTests(unittest.TestCase):
         self.baseline({"src/a.zig": 10})
         problems, notes = literals.check(self.root)
         self.assertIn("more struct literals", problems[0])
-        self.assertIn("R3.9", problems[0])
+        self.assertIn("RULES.md D7", problems[0])
         self.assertIn("check_alloc_literals:", problems[0])
         self.assertEqual(problems[1:], ["src/core/c.zig: 1 literals, 0 allowed, on lines 2"])
         self.assertEqual(notes, [])
