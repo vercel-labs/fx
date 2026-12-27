@@ -25,7 +25,7 @@
 (* count, so taking its number out takes out exactly its drops.           *)
 (*                                                                         *)
 (* NeverLost: every drop that nobody told is still counted in the record, *)
-(* so the next retry tells it (R3.8). A drop told twice is allowed.       *)
+(* so the next retry tells it (RULES D9). A drop told twice is allowed.       *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 

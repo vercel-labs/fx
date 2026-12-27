@@ -13,7 +13,7 @@ const trace_compiled_in = build_options.trace_log;
 /// should keep in-memory diagnostic rings. Headless `libfx_kernel` artifacts
 /// (`fx-core.wasm`, `libfx-napi`) never import `core/app/`, so gating collection
 /// out here drops ~640 KiB of write-only `.bss` ring buffers from `fx-core.wasm`
-/// (`RULES.md` R1.8, R6.2).
+/// (`RULES.md` A4, RULES P3).
 pub const local_diagnostics_enabled = !build_options.libfx_kernel;
 
 const State = struct {
@@ -44,6 +44,10 @@ pub const TraceContext = struct {
     /// line counts tries (`RequestRecovery.tryNumber`); 0 for a request that
     /// is not a turn's own.
     try_number: u16 = 0,
+    /// Recovery backoff step for this send (`recovery.State.backoff_step`); 0 when unset.
+    backoff_step: u8 = 0,
+    /// Recovery offline probe step for this send (`recovery.State.offline_step`); 0 when unset.
+    offline_step: u8 = 0,
 };
 
 var state_mutex: std.Io.Mutex = .init;

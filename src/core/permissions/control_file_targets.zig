@@ -1,5 +1,5 @@
 //! fx's own control files as file-tool targets: the files that hold the person's trust and limits, which only the
-//! person changes (`RULES.md` R4.3). A file tool that targets one always asks the person, in every permission mode,
+//! person changes (`RULES.md` S7). A file tool that targets one always asks the person, in every permission mode,
 //! and never runs where no person can answer. This file only names the targets and words the refusal; the admission
 //! in `tool_admission.zig` applies the rule. It reads no file and keeps no state.
 
@@ -44,6 +44,16 @@ const authority_keys = [_][]const u8{
     "update_channel",
 };
 
+/// Whether a dotted `settings.json` key, such as `update_channel` or `experimental.hooks`, falls under a key in
+/// `authority_keys`.
+pub fn isAuthorityKey(key: []const u8) bool {
+    const head = key[0 .. std.mem.findScalar(u8, key, '.') orelse key.len];
+    for (authority_keys) |name| {
+        if (std.mem.eql(u8, name, head)) return true;
+    }
+    return false;
+}
+
 /// The files in fx's folder (`~/.fx`, or `$FX_HOME`) that every change to needs the person.
 const person_only_files = [_][]const []const u8{
     &.{"mcp.json"},
@@ -77,7 +87,7 @@ const person_only_folder = "monitors";
 /// one file-tool call at a time.
 ///
 /// When fx cannot resolve a control location, such as one inside a folder it may not search, a link there can lead
-/// anywhere, so the target is `unchecked` and every change needs the person until fx can check it (`RULES.md` R4.2).
+/// anywhere, so the target is `unchecked` and every change needs the person until fx can check it (`RULES.md` S1).
 pub fn classify(alloc: std.mem.Allocator, workspace_root: []const u8, written: ?[]const u8, target: []const u8) !Control {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -154,7 +164,7 @@ const guidance_folders = [_][]const u8{"skills"};
 /// `skills`. These are not control files: the agent may change them, and no person is asked for that alone.
 /// In auto mode a change to one goes to the automatic review even when the file is new or in the workspace, so text
 /// that would steer later sessions is checked first (`tool_admission.zig`). The three forms `classify` reads count
-/// here too. A location fx cannot resolve counts, so the review checks it (`RULES.md` R4.2).
+/// here too. A location fx cannot resolve counts, so the review checks it (`RULES.md` S1).
 /// `absolute` resolved as `pathing.resolveAbsoluteCreateTargetPath` resolves a target, with the part that exists
 /// written as the file system stores it (`io.onDiskPathAlloc`), so two spellings of one of fx's folders, such as
 /// through a firmlink or in another Unicode form, resolve to the same text. Every control place resolves this way, and
@@ -181,14 +191,30 @@ pub fn storedSpelling(arena: std.mem.Allocator, target: []const u8) std.mem.Allo
 }
 
 pub fn guidesAgent(alloc: std.mem.Allocator, written: ?[]const u8, target: []const u8) !bool {
+    return checkAutoReviewTarget(alloc, written, target, false);
+}
+
+/// Whether `target` or `written` is fx's own folder (`~/.fx`, or `$FX_HOME`), lies inside it, reaches it through an
+/// intermediate directory symlink/alias, or targets a top-level symlinked child of fx's folder.
+pub fn inFxFolderOrGuidesAgent(alloc: std.mem.Allocator, written: ?[]const u8, target: []const u8) !bool {
+    return checkAutoReviewTarget(alloc, written, target, true);
+}
+
+fn checkAutoReviewTarget(alloc: std.mem.Allocator, written: ?[]const u8, target: []const u8, include_fx_folder: bool) !bool {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const folder = (try fxFolder(arena)) orelse return false;
-    if (written) |path| if (isGuidancePlace(folder.raw, path)) return true;
-    // fx's guidance places resolve to the stored spelling (`resolveStored`), so the target counts in its stored
-    // spelling too, against every place, a symlinked guidance file's destination included.
+    // fx's places resolve to the stored spelling (`resolveStored`), so the target counts in its stored spelling too,
+    // against fx's folder and every guidance place, a symlinked destination included.
     const stored = try storedSpelling(arena, target);
+    if (include_fx_folder) {
+        if (written) |path| if (try writtenReachesFolder(arena, folder, path)) return true;
+        if (isPathInFolder(folder.resolved, target)) return true;
+        if (stored) |path| if (isPathInFolder(folder.resolved, path)) return true;
+        return symlinkedChildMatches(arena, folder.resolved, target, stored);
+    }
+    if (written) |path| if (isGuidancePlace(folder.raw, path)) return true;
     if (isGuidancePlace(folder.resolved, target)) return true;
     if (stored) |path| if (isGuidancePlace(folder.resolved, path)) return true;
     for (guidance_files) |name| switch (try resolveUnder(arena, folder.resolved, &.{name})) {
@@ -204,6 +230,62 @@ pub fn guidesAgent(alloc: std.mem.Allocator, written: ?[]const u8, target: []con
         .unchecked => return true,
     };
     return false;
+}
+
+/// Whether `written` matches `folder` directly (raw or resolved) or passes through `folder.resolved` via an
+/// intermediate directory prefix (such as a symlink alias, firmlink, or `..` before an inner symlink redirects outside).
+/// Fails closed on errors other than `pathing.nothingCanBeThere`.
+fn writtenReachesFolder(arena: std.mem.Allocator, folder: FxFolder, written: []const u8) !bool {
+    if (written.len == 0) return false;
+    if (isPathInFolder(folder.raw, written) or isPathInFolder(folder.resolved, written)) return true;
+    var i: usize = 1;
+    while (std.mem.findScalarPos(u8, written, i, '/')) |slash| : (i = slash + 1) {
+        const prefix = written[0..slash];
+        const resolved = resolveStored(arena, prefix) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            if (pathing.nothingCanBeThere(err)) return false;
+            return true;
+        };
+        if (isPathInFolder(folder.resolved, resolved)) return true;
+    }
+    return false;
+}
+
+/// Whether `target` (or `stored`) hits the resolved destination of any top-level symlink inside `root`.
+/// Fails closed if `root` cannot be listed or a symlink cannot be resolved.
+fn symlinkedChildMatches(arena: std.mem.Allocator, root: []const u8, target: []const u8, stored: ?[]const u8) !bool {
+    if (!std.Io.Dir.path.isAbsolute(root)) return true;
+    const io = io_mod.getIo();
+    var dir = std.Io.Dir.openDirAbsolute(io, root, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return false,
+        else => return true,
+    };
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (true) {
+        const entry = (it.next(io) catch return true) orelse break;
+        const kind = if (entry.kind == .unknown)
+            (io_mod.statFile(dir, entry.name, .{ .follow_symlinks = false }) catch return true).kind
+        else
+            entry.kind;
+        if (kind != .sym_link) continue;
+        switch (try resolveUnder(arena, root, &.{entry.name})) {
+            // `resolve` trims "/" to "", so an empty resolved path represents the filesystem root.
+            .resolved => |path| if (path.len == 0 or isPathInFolder(path, target) or
+                (if (stored) |other| isPathInFolder(path, other) else false)) return true,
+            .nothing => {},
+            .unchecked => return true,
+        }
+    }
+    return false;
+}
+
+/// Whether `path` equals `root` or lies inside it, ignoring trailing slashes and folding names as `name_fold` does.
+fn isPathInFolder(root: []const u8, path: []const u8) bool {
+    const trimmed_root = std.mem.trimEnd(u8, root, "/");
+    if (trimmed_root.len == 0) return false;
+    const trimmed_path = std.mem.trimEnd(u8, path, "/");
+    return name_fold.eql(trimmed_root, trimmed_path) or name_fold.isInside(trimmed_root, trimmed_path);
 }
 
 /// Whether `path` is a guidance file by its place under fx's folder `root`.
@@ -615,6 +697,22 @@ test "a settings change needs the person only when it changes an authority key" 
     ,
         \\{"experimental":{"hooks":true}}
     ));
+}
+
+test "isAuthorityKey matches every key in authority_keys, dotted children, and settingsChangeNeedsPerson" {
+    const alloc = std.testing.allocator;
+    for (authority_keys) |key| {
+        try std.testing.expect(isAuthorityKey(key));
+        const child = try alloc.print("{s}.nested.leaf", .{key});
+        defer alloc.free(child);
+        try std.testing.expect(isAuthorityKey(child));
+        const after = try alloc.print("{{\"{s}\":true}}", .{key});
+        defer alloc.free(after);
+        try std.testing.expect(try settingsChangeNeedsPerson(alloc, "{}", after));
+    }
+    for ([_][]const u8{ "", ".", ".auto_upgrade", "theme", "fast_mode", "provider_strict", "Auto_Upgrade", "experimental_other", "hooks_extra", "permission_other" }) |key| {
+        try std.testing.expect(!isAuthorityKey(key));
+    }
 }
 
 test "a settings change to where fx copies the repository, which credential it sends, or which build it installs needs the person" {
@@ -1378,4 +1476,150 @@ test "a control link at the head of a chain longer than fx follows makes the fil
         try fx.tmp.dir.symLink(io, next, name, .{});
     }
     try std.testing.expectEqual(Control.unchecked, try fx.classifyAt(alloc, "workspace/settings-end.json"));
+}
+
+const fx_home_folder_fuzz_buffer_bytes = 2048;
+
+fn fuzzFxHomeFolderMatch(_: void, smith: *std.testing.Smith) !void {
+    var root_buf: [fx_home_folder_fuzz_buffer_bytes]u8 = undefined;
+    var path_buf: [fx_home_folder_fuzz_buffer_bytes]u8 = undefined;
+    const root = root_buf[0..smith.slice(&root_buf)];
+    const path = path_buf[0..smith.slice(&path_buf)];
+    const matched = isPathInFolder(root, path);
+    const trimmed_root = std.mem.trimEnd(u8, root, "/");
+    if (trimmed_root.len == 0) {
+        try std.testing.expect(!matched);
+        return;
+    }
+    const trimmed_path = std.mem.trimEnd(u8, path, "/");
+    try std.testing.expectEqual(matched, isPathInFolder(root, trimmed_path));
+    try std.testing.expect(isPathInFolder(root, trimmed_root));
+    var joined_buf: [fx_home_folder_fuzz_buffer_bytes + 16]u8 = undefined;
+    const child = try std.mem.print(&joined_buf, "{s}/item.json", .{trimmed_root});
+    try std.testing.expect(isPathInFolder(root, child));
+    const sibling = try std.mem.print(&joined_buf, "{s}-other/x", .{trimmed_root});
+    try std.testing.expect(!isPathInFolder(root, sibling));
+    if (matched and trimmed_path.len > 0) {
+        const nested = try std.mem.print(&joined_buf, "{s}/child", .{trimmed_path});
+        try std.testing.expect(isPathInFolder(root, nested));
+    }
+}
+
+test "fx home folder path check matches the folder and its children without matching siblings, on fuzzed bytes" {
+    const seed = @import("fuzz_seed");
+    try std.testing.fuzz({}, fuzzFxHomeFolderMatch, .{
+        .corpus = &([_][]const u8{
+            seed.encode(&.{ .{ .bytes = "/Users/example/.fx" }, .{ .bytes = "/Users/example/.fx/auth.json" } }),
+            seed.encode(&.{ .{ .bytes = "/Users/example/.fx/" }, .{ .bytes = "/Users/example/.fx" } }),
+            seed.encode(&.{ .{ .bytes = "/Users/example/.fx" }, .{ .bytes = "/Users/example/.FX/hosts/g.json" } }),
+            seed.encode(&.{ .{ .bytes = "/Users/example/.fx" }, .{ .bytes = "/Users/example/.f\u{200C}x/notes.txt" } }),
+            seed.encode(&.{ .{ .bytes = "/Users/example/.fx" }, .{ .bytes = "/Users/example/.fx-other/a" } }),
+            seed.encode(&.{ .{ .bytes = "/" }, .{ .bytes = "/anything" } }),
+            seed.encode(&.{ .{ .bytes = "" }, .{ .bytes = "" } }),
+        } ++ @import("fuzz_corpus").control_file_fx_folder.*),
+    });
+}
+
+test "every saved input of the control_file_fx_folder fuzz target fits its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").control_file_fx_folder, fx_home_folder_fuzz_buffer_bytes);
+}
+
+test "inFxFolderOrGuidesAgent matches every path under fx's folder across symlinks and FX_HOME, and rejects siblings" {
+    const alloc = std.testing.allocator;
+    var fx: SymlinkFixture = undefined;
+    try fx.init(alloc);
+    defer fx.deinit(alloc);
+    const io = io_mod.getIo();
+    try fx.tmp.dir.createDirPath(io, "home/dotfiles/linked");
+    try fx.link(alloc, "home/dotfiles/linked", "home/.fx/linked", true);
+
+    const Case = struct { path: []const u8, written: ?[]const u8 = null, expected: bool };
+    for ([_]Case{
+        .{ .path = "home/.fx", .expected = true },
+        .{ .path = "home/.fx/auth.json", .expected = true },
+        .{ .path = "home/.fx/hosts/group.json", .expected = true },
+        .{ .path = "home/.fx/mcp-credentials/credentials-v2.json", .expected = true },
+        .{ .path = "home/.fx/notes.txt", .expected = true },
+        .{ .path = "home/.FX/logins/a.json", .expected = true },
+        .{ .path = "home/.f\u{200C}x/rex/r.json", .expected = true },
+        .{ .path = "home/\u{F029}fx/run/pid", .expected = true },
+        .{ .path = "home/dotfiles/linked/x.json", .written = "home/.fx/linked/x.json", .expected = true },
+        .{ .path = "home/.fx-other/auth.json", .expected = false },
+        .{ .path = "home/notes.txt", .expected = false },
+        .{ .path = "workspace/.fx/notes.txt", .expected = false },
+        .{ .path = "workspace/.fx/skills/build/SKILL.md", .expected = false },
+    }) |case| {
+        const target = try std.Io.Dir.path.join(alloc, &.{ fx.top, case.path });
+        defer alloc.free(target);
+        const written = if (case.written) |rel| try std.Io.Dir.path.join(alloc, &.{ fx.top, rel }) else null;
+        defer if (written) |w| alloc.free(w);
+        try std.testing.expectEqual(case.expected, try inFxFolderOrGuidesAgent(alloc, written, target));
+    }
+
+    // Symlink alias into ~/.fx -> symlinked subdir, empty written path, and direct write to symlinked subdir destination.
+    try fx.link(alloc, "home/.fx", "home/alias-fx", true);
+    try fx.tmp.dir.createDirPath(io, "home/dotfiles/hosts");
+    try fx.link(alloc, "home/dotfiles/hosts", "home/.fx/hosts", true);
+    const alias_written = try std.Io.Dir.path.join(alloc, &.{ fx.top, "home/alias-fx/linked/x.json" });
+    defer alloc.free(alias_written);
+    const linked_target = try std.Io.Dir.path.join(alloc, &.{ fx.top, "home/dotfiles/linked/x.json" });
+    defer alloc.free(linked_target);
+    try std.testing.expect(try inFxFolderOrGuidesAgent(alloc, alias_written, linked_target));
+    const host_target = try std.Io.Dir.path.join(alloc, &.{ fx.top, "home/dotfiles/hosts/group.json" });
+    defer alloc.free(host_target);
+    try std.testing.expect(try inFxFolderOrGuidesAgent(alloc, null, host_target));
+    const plain_ws = try std.Io.Dir.path.join(alloc, &.{ fx.top, "workspace/plain.txt" });
+    defer alloc.free(plain_ws);
+    try std.testing.expect(!try inFxFolderOrGuidesAgent(alloc, "", plain_ws));
+
+    // Symlinked HOME combined with written path via real HOME into symlinked subdir.
+    try fx.link(alloc, "home", "home-link", true);
+    const home_link = try std.Io.Dir.path.join(alloc, &.{ fx.top, "home-link" });
+    defer alloc.free(home_link);
+    try fx.env.put("HOME", home_link);
+    const real_written = try std.Io.Dir.path.join(alloc, &.{ fx.top, "home/.fx/linked/x.json" });
+    defer alloc.free(real_written);
+    try std.testing.expect(try inFxFolderOrGuidesAgent(alloc, real_written, linked_target));
+
+    // Custom FX_HOME inside the workspace is matched, while its sibling is not.
+    const custom_fx = try std.Io.Dir.path.join(alloc, &.{ fx.top, "workspace/.my-fx" });
+    defer alloc.free(custom_fx);
+    try profile_paths.useFxHome(custom_fx, null);
+    defer profile_paths.resetFxHomeForTest();
+    const inside = try std.Io.Dir.path.join(alloc, &.{ custom_fx, "intercom/state.json" });
+    defer alloc.free(inside);
+    const sibling = try std.Io.Dir.path.join(alloc, &.{ fx.top, "workspace/.my-fx-other/state.json" });
+    defer alloc.free(sibling);
+    try std.testing.expect(try inFxFolderOrGuidesAgent(alloc, inside, inside));
+    try std.testing.expect(!try inFxFolderOrGuidesAgent(alloc, sibling, sibling));
+
+    // A top-level symlink pointing to "/" fails closed (matching guidesAgent), and an FX_HOME resolving to "/"
+    // (trimmed to "" by fxFolder) fails closed without calling openDirAbsolute on an empty path.
+    profile_paths.resetFxHomeForTest();
+    try fx.tmp.dir.symLink(io, "/", "home/.fx/skills", .{ .is_directory = true });
+    try std.testing.expect(try inFxFolderOrGuidesAgent(alloc, plain_ws, plain_ws));
+    try profile_paths.useFxHome("/.", null);
+    try std.testing.expect(try inFxFolderOrGuidesAgent(alloc, plain_ws, plain_ws));
+}
+
+test "fixed-seed fuzz: isPathInFolder matches case-folded children and rejects siblings" {
+    var prng = std.Random.DefaultPrng.init(0x2026_1226);
+    const rand = prng.random();
+    const roots = [_][]const u8{ "/Users/example/.fx", "/tmp/ws/.my-fx", "/var/data/fx-home/" };
+    const names = [_][]const u8{ "auth.json", "hosts/g.json", "logins/a", "rex/r.json", "notes.txt", "a/b/c" };
+    var root_var: [128]u8 = undefined;
+    var path_buf: [256]u8 = undefined;
+    for (0..256) |_| {
+        const root = roots[rand.uintLessThan(usize, roots.len)];
+        const trimmed = std.mem.trimEnd(u8, root, "/");
+        for (trimmed, 0..) |ch, idx| {
+            root_var[idx] = if (std.ascii.isAlphabetic(ch) and rand.boolean()) std.ascii.toUpper(ch) else ch;
+        }
+        const folded = root_var[0..trimmed.len];
+        const name = names[rand.uintLessThan(usize, names.len)];
+        const child = try std.mem.print(&path_buf, "{s}/{s}", .{ folded, name });
+        try std.testing.expect(isPathInFolder(root, child));
+        const sibling = try std.mem.print(&path_buf, "{s}_copy/{s}", .{ folded, name });
+        try std.testing.expect(!isPathInFolder(root, sibling));
+    }
 }

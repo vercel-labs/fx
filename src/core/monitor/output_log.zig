@@ -6,7 +6,7 @@
 //! that size. Each session folder keeps at most `max_session_logs` distinct
 //! `mon-N` log sets (pruning the oldest ended ones) and is removed when its
 //! saved record is cleared with no live monitors running or when the session
-//! closes with no active monitors or pending restart note (R3.7).
+//! closes with no active monitors or pending restart note (RULES D8).
 
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
@@ -23,7 +23,7 @@ const folder_name = "monitors";
 /// The size at which a monitor's file rolls over to `.log.1`.
 pub const max_file_bytes: u64 = 4 * 1024 * 1024;
 
-/// The most distinct `mon-N` log sets kept in one session folder at once (R3.7).
+/// The most distinct `mon-N` log sets kept in one session folder at once (RULES D8).
 pub const max_session_logs = monitor.max_monitors;
 
 /// Whether `name` is a plain session or monitor id, so it can never name
