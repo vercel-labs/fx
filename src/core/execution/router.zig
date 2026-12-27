@@ -218,7 +218,6 @@ test "router keeps direct grammar on the safer route for every shell source" {
         .js_host,
         .interactive_once,
         .interactive_always,
-        .auto_mode,
         .auto_classifier,
         .yolo,
         .hook,
@@ -316,12 +315,21 @@ test "router executes direct plan without consulting approved shell capacity" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const ctx = context("printf x | wc -c", false);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(std.testing.io, "x", .{});
+    file.close(std.testing.io);
+    const cwd = try @import("../shared/io.zig").dirRealpathAlloc(arena, tmp.dir, ".");
+    const ctx: command_admission.CommandContext = .{
+        .command = "ls | cat",
+        .resolved_cwd = cwd,
+        .target_os = builtin.target.os.tag,
+    };
     const routed = try executePlannedCommand(.{
         .max_command_output_bytes = 1,
     }, arena, ctx, directAuthority(ctx));
     try std.testing.expectEqual(RouteKind.direct_read_only, routed.route);
-    try std.testing.expect(std.mem.find(u8, routed.result.output, "<stdout>\n1\n</stdout>") != null);
+    try std.testing.expect(std.mem.find(u8, routed.result.output, "<stdout>\nx\n</stdout>") != null);
     try std.testing.expectEqual(
         @as(?[]const u8, null),
         routed.result.command_result.?.output_file,

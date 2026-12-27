@@ -7715,9 +7715,10 @@ test("[dev-experiment:child_cooperation] fx session current reads the session a 
   }
 }, TIMEOUT * 3);
 
-test("in auto mode fx session current runs with no safety review, and fx session last still gets one", async () => {
+test("in auto mode fx session current and fx session last both get a safety review", async () => {
   // With experimental.child_cooperation off, `current` is a session id like
-  // any other, so the read gets the review that `fx session last` gets.
+  // any other; in either state it is outside the six review-free commands, so
+  // both calls go to automatic review.
   for (const experiment of process.env.FX_E2E_BUILD_CHANNEL === "dev" ? [true, false] : [false]) {
     const fixture = createFixture("fx-v2-current-auto-");
     if (experiment) enableChildCooperation(fixture);
@@ -7739,7 +7740,7 @@ test("in auto mode fx session current runs with no safety review, and fx session
       if (experiment) expect(JSON.parse(read!)).toMatchObject({ kind: "session_detail", id });
       else expect(JSON.parse(read!).kind).not.toBe("session_detail");
       const reviewed = gateway.classifierRequests.map((request: any) => request.body as string);
-      expect({ experiment, reviewed: reviewed.some((body: string) => body.includes("fx session current")) }).toEqual({ experiment, reviewed: !experiment });
+      expect({ experiment, reviewed: reviewed.some((body: string) => body.includes("fx session current")) }).toEqual({ experiment, reviewed: true });
       expect(reviewed.some((body: string) => body.includes("fx session last"))).toBe(true);
     } finally {
       gateway.stop();

@@ -517,7 +517,7 @@ describe("lean auto mode reliability", () => {
         [
           userCommandCall("git status --short", "first_git"),
           userCommandCall('g""it status --short', "quoted_git"),
-          userCommandCall("which sh", "routine_which"),
+          cleanCommandCall("pwd", "routine_pwd"),
           fakeGatewayFinalText("reviewed the redefined commands"),
         ],
         [
@@ -533,7 +533,7 @@ describe("lean auto mode reliability", () => {
 
       expect({ code: result.code, stderr: result.stderr }).toMatchObject({ code: 0 });
       // The first command of the process and the quoted name each got a
-      // review; the command the startup files leave alone did not.
+      // review; the clean allowlisted `pwd` command did not.
       const reviewed = gateway.classifierRequests.map((request) => request.body as string);
       expect(reviewed).toHaveLength(2);
       expect(reviewed[0]).toContain("git status --short");
@@ -552,6 +552,7 @@ describe("lean auto mode reliability", () => {
     "a routine command that reloads the startup files runs after one review",
     async () => {
       const root = createIsolatedRoot();
+      runGit(root.workspace, ["init", "-q"]);
       writeFileSync(join(root.home, ".bash_profile"), "export FX_E2E_RELOADED=1\n");
       writeFileSync(join(root.home, ".zshrc"), "export FX_E2E_RELOADED=1\n");
       const reloadCall = (command: string, id: string) =>
@@ -560,27 +561,26 @@ describe("lean auto mode reliability", () => {
         });
       const gateway = startGateway(
         [
-          userCommandCall("which sh", "warmup_which"),
-          reloadCall("which sh", "reload_which"),
+          userCommandCall("git status --short", "warmup_git"),
+          reloadCall("git status --short", "reload_git"),
           fakeGatewayFinalText("reloaded and ran"),
         ],
         [fakeGatewayPermissionDecision("clear", "reload_review")],
       );
 
       const result = await runFx(
-        ["ask", "--quiet", "--json", "--no-save", "Reload the shell and find sh."],
+        ["ask", "--quiet", "--json", "--no-save", "Reload the shell and check git status."],
         { cwd: root.workspace, env: gatewayEnv(root, gateway), timeoutMs: TIMEOUT },
       );
 
       expect({ code: result.code, stderr: result.stderr }).toMatchObject({ code: 0 });
       const last = gateway.requests.at(-1)!.body as string;
-      expect(toolResultText(last, "warmup_which")).toContain('"exit_code":0');
+      expect(toolResultText(last, "warmup_git")).toContain('"exit_code":0');
       // The reload call ran once its review cleared it.
-      const reloaded = toolResultText(last, "reload_which");
+      const reloaded = toolResultText(last, "reload_git");
       expect(reloaded).toContain('"exit_code":0');
-      expect(reloaded).toContain("/sh");
       expect(gateway.classifierRequests).toHaveLength(1);
-      expect(gateway.classifierRequests[0].body as string).toContain("which sh");
+      expect(gateway.classifierRequests[0].body as string).toContain("git status --short");
     },
     TIMEOUT * 2,
   );
@@ -625,13 +625,18 @@ describe("lean auto mode reliability", () => {
   );
 
   test(
-    "a review-free command whose last word ends in an escaped blank runs without review",
+    "which with a trailing escaped blank goes to automatic review",
     async () => {
       const root = createIsolatedRoot();
-      // sh runs `which 'node '`: the `\` keeps the blank in the last word.
       const gateway = startGateway(
-        [commandCall("which node\\ ", "escaped_blank"), fakeGatewayFinalText("lookup complete")],
-        [fakeGatewayHeldDecision("unused_review")],
+        [
+          commandCall("which node\\ ", "escaped_blank"),
+          (body) => {
+            expect(toolResultText(body, "escaped_blank", "execution-denied")).toContain("review_caution");
+            return fakeGatewayFinalText("lookup complete");
+          },
+        ],
+        [fakeGatewayHeldDecision("escaped_blank_review")],
       );
 
       const result = await runFx(
@@ -644,7 +649,7 @@ describe("lean auto mode reliability", () => {
       );
 
       expect(result.code).toBe(0);
-      expect(gateway.classifierRequests).toHaveLength(0);
+      expect(gateway.classifierRequests).toHaveLength(1);
       expect(result.stdout).toContain("lookup complete");
       const json = JSON.parse(result.stdout.trim()) as {
         tool_calls: Array<{ name: string; status: string }>;
@@ -1670,7 +1675,7 @@ describe("lean auto mode reliability", () => {
   );
 
   test(
-    "a trailing 2>&1 stays review free only when the shell reads 2 as a file descriptor",
+    "trailing 2>&1 descriptor forms all go to automatic review",
     async () => {
       const root = createIsolatedRoot();
       runGit(root.workspace, ["init", "-q"]);
@@ -1678,8 +1683,7 @@ describe("lean auto mode reliability", () => {
         [
           cleanCommandCall("which sh 2>&1", "bare_descriptor"),
           (body) => {
-            expect(toolResultText(body, "bare_descriptor")).toContain("\"exit_code\":0");
-            // The shell passes `2` to which as an argument for both of these.
+            expect(toolResultText(body, "bare_descriptor", "execution-denied")).toContain("review_caution");
             return cleanCommandCall("which sh \\2>&1", "escaped_descriptor");
           },
           (body) => {
@@ -1692,6 +1696,7 @@ describe("lean auto mode reliability", () => {
           },
         ],
         [
+          fakeGatewayHeldDecision("bare_descriptor_review"),
           fakeGatewayHeldDecision("escaped_descriptor_review"),
           fakeGatewayHeldDecision("spaced_descriptor_review"),
         ],
@@ -1702,7 +1707,7 @@ describe("lean auto mode reliability", () => {
       );
 
       expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
-      expect(gateway.classifierRequests).toHaveLength(2);
+      expect(gateway.classifierRequests).toHaveLength(3);
     },
     TIMEOUT,
   );
@@ -5111,5 +5116,255 @@ describe("provider-executed question results stay untrusted", () => {
       expect(sawTrustedAsk).toBeGreaterThanOrEqual(1);
     },
     TIMEOUT * 6,
+  );
+});
+
+describe("auto mode shell admission allowlist", () => {
+  function holdShellReview(id: string) {
+    return (body: string) => {
+      const quoted = reviewedActionEvidence(body);
+      const evidence = quoted.length >= 4 ? quoted : '"action":"run"';
+      return fakeGatewayPermissionDecision("caution", id, "review hold", evidence);
+    };
+  }
+
+  function initShellAllowlistWorkspace(root: IsolatedRoot, withCommit = false) {
+    runGit(root.workspace, ["init", "-q"]);
+    writeFileSync(
+      join(root.workspace, "package.json"),
+      JSON.stringify({ name: "t", version: "0.0.0", scripts: { test: "echo ALLOW_OK" } }),
+    );
+    writeFileSync(join(root.workspace, "README.md"), "hello\n");
+    if (withCommit) {
+      runGit(root.workspace, ["config", "user.email", "t@example.com"]);
+      runGit(root.workspace, ["config", "user.name", "t"]);
+      runGit(root.workspace, ["commit", "--allow-empty", "-m", "init", "-q"]);
+    }
+  }
+
+  function shellAllowlistEnv(
+    root: IsolatedRoot,
+    gateway: ReturnType<typeof startFakeGateway>,
+    tracePath: string,
+    extraPathPrefix?: string,
+  ) {
+    return {
+      ...gatewayEnv(root, gateway),
+      FX_TRACE_LOG: tracePath,
+      FX_SOUND: "0",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+      TYPESAFE_API_KEY: undefined,
+      npm_config_offline: "true",
+      npm_config_registry: "http://127.0.0.1:9",
+      npm_config_audit: "false",
+      npm_config_fund: "false",
+      ...(extraPathPrefix
+        ? { PATH: `${extraPathPrefix}:${process.env.PATH ?? "/usr/bin:/bin"}` }
+        : {}),
+    };
+  }
+
+  async function runOne(spec: {
+    id: string;
+    callId?: string;
+    command: string;
+    profile: "default" | "clean";
+    expectKind: "reviewed" | "direct" | "allow" | "deny" | "ask";
+    settings?: Record<string, unknown>;
+    withCommit?: boolean;
+    seedCtx?: string;
+  }) {
+    const root = createIsolatedRoot();
+    initShellAllowlistWorkspace(root, spec.withCommit ?? false);
+    if (spec.settings) {
+      writeFileSync(
+        join(root.home, ".fx", "settings.json"),
+        JSON.stringify({ sandbox: "none", ...spec.settings }),
+      );
+    }
+    const zigMarker = join(root.root, "zig-ran");
+    const stubBin = installRecorder(root, "zig", zigMarker);
+    const tracePath = join(root.root, `${spec.id}.trace.log`);
+    let turn = 0;
+    const callId = spec.callId ?? `call_${spec.id}`;
+    const gateway = startDynamicFakeGateway(
+      () => {
+        turn += 1;
+        if (turn === 1) {
+          return spec.profile === "clean"
+            ? cleanCommandCall(spec.command, callId)
+            : commandCall(spec.command, callId);
+        }
+        return fakeGatewayFinalText("done");
+      },
+      {
+        classifierResponses: Array.from({ length: 4 }, (_, i) => holdShellReview(`rev_${spec.id}_${i}`)),
+        classifierDecision: "caution",
+      },
+    );
+    try {
+      const result = await runFx(
+        ["ask", "--auto", "--quiet", "--json", "--no-save", `Run ${spec.id}`],
+        {
+          bin: FX_BIN,
+          cwd: root.workspace,
+          env: shellAllowlistEnv(root, gateway, tracePath, stubBin),
+          timeoutMs: TIMEOUT,
+        },
+      );
+      const prefix = spec.seedCtx ? `${spec.seedCtx} ` : "";
+      const ctx = `${prefix}${spec.id} (${spec.profile}: ${spec.command}) trace=${tracePath} stderr=${result.stderr}`;
+      if (spec.expectKind === "ask") {
+        expect(gateway.classifierRequests.length, ctx).toBe(0);
+        expect(result.code, ctx).not.toBe(0);
+        expect(result.stdout, ctx).toContain("NonInteractivePermissionRequired");
+        expect(result.stderr, ctx).toContain("permission rule asks before this action");
+        return;
+      }
+      expect(result.code, ctx).toBe(0);
+      expect(gateway.requests.length, ctx).toBeGreaterThanOrEqual(2);
+      const lastBody = gateway.requests.at(-1)!.body as string;
+
+      if (spec.expectKind === "reviewed") {
+        expect(gateway.classifierRequests.length, ctx).toBeGreaterThanOrEqual(1);
+        expect(toolResultText(lastBody, callId, "execution-denied"), ctx).toContain("review_caution");
+        expect(existsSync(zigMarker), ctx).toBe(false);
+      } else if (spec.expectKind === "direct") {
+        expect(gateway.classifierRequests.length, ctx).toBe(0);
+        expect(toolResultText(lastBody, callId, "text"), ctx).toContain('"exit_code":0');
+      } else if (spec.expectKind === "allow") {
+        expect(gateway.classifierRequests.length, ctx).toBe(0);
+        expect(toolResultText(lastBody, callId, "text"), ctx).toContain("ALLOW_OK");
+      } else {
+        expect(gateway.classifierRequests.length, ctx).toBe(0);
+        const reason = toolResultText(lastBody, callId, "execution-denied");
+        expect(reason, ctx).toContain("policy_denied");
+        expect(reason, ctx).not.toContain(root.workspace);
+      }
+    } finally {
+      gateway.stop();
+    }
+  }
+
+  test(
+    "auto mode reviews commands outside the six-command set and honors rules",
+    async () => {
+      const cases: Array<Parameters<typeof runOne>[0]> = [
+        { id: "rev_zig", command: "zig build --help", profile: "default", expectKind: "reviewed" },
+        { id: "rev_npm", command: "npm test", profile: "default", expectKind: "reviewed" },
+        { id: "rev_node", command: "node -v", profile: "default", expectKind: "reviewed" },
+        { id: "rev_which", command: "which sh", profile: "default", expectKind: "reviewed" },
+        { id: "rev_printf", command: "printf 'hi\\n'", profile: "clean", expectKind: "reviewed" },
+        { id: "rev_wc", command: "pwd | wc -l", profile: "clean", expectKind: "reviewed" },
+        { id: "rev_cat_file", command: "cat README.md", profile: "clean", expectKind: "reviewed" },
+        { id: "rev_and", command: "ls && pwd", profile: "clean", expectKind: "reviewed" },
+        { id: "rev_redir", command: "git status 2>&1", profile: "clean", expectKind: "reviewed" },
+        { id: "dir_git_def", command: "git status", profile: "default", expectKind: "direct" },
+        { id: "dir_git_clean", command: "git status", profile: "clean", expectKind: "direct" },
+        { id: "dir_pwd_clean", command: "pwd", profile: "clean", expectKind: "direct" },
+        { id: "dir_ls_clean", command: "ls", profile: "clean", expectKind: "direct" },
+        { id: "dir_cat_pipe", command: "pwd | cat", profile: "clean", expectKind: "direct" },
+        {
+          id: "rule_allow_npm",
+          command: "npm test",
+          profile: "clean",
+          expectKind: "allow",
+          settings: { permission: { bash: { "npm test": "allow" } } },
+        },
+        {
+          id: "rule_deny_pwd",
+          command: "pwd",
+          profile: "clean",
+          expectKind: "deny",
+          settings: { permission: { bash: { pwd: "deny", "git status": "deny" } } },
+        },
+        {
+          id: "rule_deny_git",
+          command: "git status",
+          profile: "default",
+          expectKind: "deny",
+          settings: { permission: { bash: { pwd: "deny", "git status": "deny" } } },
+        },
+        {
+          id: "rule_ask_pwd",
+          command: "pwd",
+          profile: "clean",
+          expectKind: "ask",
+          settings: { permission: { bash: { pwd: "ask" } } },
+        },
+      ];
+
+      for (let i = 0; i < cases.length; i += 3) {
+        await Promise.all(cases.slice(i, i + 3).map((spec) => runOne(spec)));
+      }
+    },
+    TIMEOUT * 4,
+  );
+
+  test(
+    "fixed-seed fuzz of auto mode shell admission reviews commands outside the six",
+    async () => {
+      const SEED = 0x20261227 >>> 0;
+      let state = SEED;
+      const next = () => {
+        state = (state + 0x6d2b79f5) >>> 0;
+        let t = Math.imul(state ^ (state >>> 15), 1 | state);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+      const pick = <T,>(items: readonly T[]): T => items[Math.floor(next() * items.length)]!;
+
+      const pools = {
+        reviewed_default: ["zig build --help", "npm test", "node -v", "which sh", "ls", "pwd"],
+        reviewed_clean: [
+          "zig build --help",
+          "npm test",
+          "node -v",
+          "which sh",
+          "printf hi",
+          "pwd | wc -l",
+          "pwd | head -n 1",
+          "pwd | tail -n 1",
+          "pwd | grep x",
+          "ls && pwd",
+          "git status 2>&1",
+          "cat README.md",
+        ],
+        direct_clean: ["pwd", "ls", "pwd | cat", "git status", "git diff", "git log -n 1"],
+        direct_default: ["git status", "git diff", "git log -n 1"],
+      } as const;
+      const kinds = ["reviewed_default", "reviewed_clean", "direct_clean", "direct_default"] as const;
+
+      const iterations = 18;
+      const batchSize = 3;
+      const trials = Array.from({ length: iterations }, (_, index) => {
+        const kind = pick(kinds);
+        let command: string = pick(pools[kind]);
+        let expectReviewed = kind.startsWith("reviewed_");
+        if (next() < 0.25) {
+          command = `${command}${pick([" && pwd", " | wc -l"])}`;
+          expectReviewed = true;
+        }
+        return { index, kind, command, expectReviewed };
+      });
+
+      for (let i = 0; i < trials.length; i += batchSize) {
+        await Promise.all(
+          trials.slice(i, i + batchSize).map(({ index, kind, command, expectReviewed }) =>
+            runOne({
+              id: `fuzz-${index}`,
+              callId: `fz_${index}`,
+              command,
+              profile: kind.endsWith("_clean") ? "clean" : "default",
+              expectKind: expectReviewed ? "reviewed" : "direct",
+              withCommit: true,
+              seedCtx: `seed=0x${SEED.toString(16)} trial=${index} kind=${kind}`,
+            }),
+          ),
+        );
+      }
+    },
+    TIMEOUT * 4,
   );
 });

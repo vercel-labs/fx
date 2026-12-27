@@ -1142,10 +1142,16 @@ test "git direct profile uses the safe-git environment" {
 }
 
 test "direct executor runs a supported pipeline and reports final output" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io_mod.getIo(), "x", .{});
+    file.close(io_mod.getIo());
+    const cwd = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
+    defer std.testing.allocator.free(cwd);
     var admission = try command_effect.plan(
         std.testing.allocator,
-        "printf x | wc -c",
-        "/tmp",
+        "ls | cat",
+        cwd,
         false,
         @import("builtin").target.os.tag,
     );
@@ -1160,12 +1166,11 @@ test "direct executor runs a supported pipeline and reports final output" {
     };
     defer std.testing.allocator.free(result.output);
 
-    try std.testing.expect(std.mem.find(u8, result.output, "<stdout>\n1\n</stdout>") != null);
+    try std.testing.expect(std.mem.find(u8, result.output, "<stdout>\nx\n</stdout>") != null);
     const foreground = result.command_result.?;
-    try std.testing.expectEqualStrings("printf x | wc -c", foreground.command);
+    try std.testing.expectEqualStrings("ls | cat", foreground.command);
     try std.testing.expectEqual(@as(?i64, 0), foreground.exit_code);
-    const expected_stdout_bytes: usize = if (builtin.target.os.tag == .linux) 2 else 9;
-    try std.testing.expectEqual(expected_stdout_bytes, foreground.stdout_bytes);
+    try std.testing.expectEqual(@as(usize, 2), foreground.stdout_bytes);
     try std.testing.expectEqual(@as(?[]const u8, null), foreground.output_file);
     try std.testing.expectEqual(@as(?[]const u8, null), foreground.stdout_file);
     try std.testing.expectEqual(@as(?[]const u8, null), foreground.stderr_file);

@@ -1,9 +1,6 @@
 const std = @import("std");
-const builtin_commands = @import("../../builtins/commands.zig");
 const command_lex = @import("command_lex.zig");
 const env_settings = @import("../config/env_settings.zig");
-const experiment_build = @import("../config/experiment_build.zig");
-const experiments = @import("../config/experiments.zig");
 const packed_words = @import("../shared/packed_words.zig");
 const safe_git = @import("safe_git.zig");
 
@@ -12,7 +9,6 @@ const max_ls_operands = 64;
 const max_git_pathspecs = 64;
 const max_git_target_dirs = 16;
 const max_git_scan_depth = 4;
-const max_line_count = 10_000;
 const max_git_log_count = 1_000;
 pub const max_direct_pipeline_stages = 8;
 pub const git_config_null_byte_warning = safe_git.repo_config_null_byte_warning;
@@ -485,472 +481,6 @@ fn unescapeBacktick(arena: std.mem.Allocator, body: []const u8, dq: bool) std.me
     return out.items;
 }
 
-/// Returns true only for a small parsed set of ordinary development commands
-/// whose effects are expected and recoverable in auto mode. Unknown syntax,
-/// dynamic shell expansion, publication, deletion, and wrappers remain on the
-/// normal review path.
-pub fn knownReversibleAutoCommand(
-    alloc: std.mem.Allocator,
-    command: []const u8,
-    background: bool,
-) std.mem.Allocator.Error!bool {
-    if (background) return false;
-    const trimmed = std.mem.trim(u8, command, " \t");
-    if (trimmed.len == 0 or trimmed.len > max_command_bytes or
-        std.mem.findScalar(u8, trimmed, '\n') != null or
-        std.mem.findScalar(u8, trimmed, '\r') != null)
-    {
-        return false;
-    }
-
-    // tokenize_argv skips the blanks at the ends itself, and keeps an escaped
-    // one, as in `node\ `, in its word.
-    var argv = command_lex.tokenize_argv(alloc, command) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return false,
-    };
-    defer argv.deinit(alloc);
-    if (argv.tokens.len == 0) return false;
-
-    var stage_start: usize = 0;
-    var index: usize = 0;
-    while (index <= argv.tokens.len) : (index += 1) {
-        const at_end = index == argv.tokens.len;
-        if (!at_end and !isStageSeparator(argv.tokens[index])) {
-            if (isUnsupportedAutoControlOperator(argv.tokens[index])) return false;
-            continue;
-        }
-        if (!reversibleAutoStage(argv.tokens[stage_start..index])) return false;
-        stage_start = index + 1;
-    }
-    return true;
-}
-
-/// The `&&` between two stages. Only a bare `&&` separates commands: the
-/// shell passes a quoted or escaped one, such as `'&&'` or `\&\&`, to the
-/// command as an argument, so it is one here too.
-fn isStageSeparator(token: command_lex.ArgvToken) bool {
-    return std.mem.eql(u8, token.raw, "&&");
-}
-
-fn isUnsupportedAutoOperator(token: command_lex.ArgvToken) bool {
-    return isUnsupportedAutoControlOperator(token) or
-        (!token.quoted and command_lex.redirection_kind(token.value) != null);
-}
-
-fn isUnsupportedAutoControlOperator(token: command_lex.ArgvToken) bool {
-    if (token.quoted) return false;
-    if (std.mem.eql(u8, token.value, "&&")) return false;
-    return command_lex.isControlOperator(token.value);
-}
-
-/// `tokens` without a trailing unquoted `2>&1`, the one redirection a
-/// review-free stage may end with. The shell reads `2` as a file descriptor
-/// only when it is written bare and touches `>&`: `\2>&1` and `2 >&1` pass
-/// `2` to the command and redirect standard output instead.
-fn withoutStderrToStdout(tokens: []const command_lex.ArgvToken) []const command_lex.ArgvToken {
-    if (tokens.len < 3) return tokens;
-    const descriptor = tokens[tokens.len - 3];
-    const operator = tokens[tokens.len - 2];
-    const target = tokens[tokens.len - 1];
-    if (std.mem.eql(u8, descriptor.raw, "2") and
-        descriptor.end == operator.start and
-        !operator.quoted and
-        !target.quoted and
-        std.mem.eql(u8, operator.value, ">&") and
-        std.mem.eql(u8, target.value, "1"))
-    {
-        return tokens[0 .. tokens.len - 3];
-    }
-    return tokens;
-}
-
-fn reversibleAutoStage(raw_tokens: []const command_lex.ArgvToken) bool {
-    const tokens = withoutStderrToStdout(raw_tokens);
-    if (tokens.len == 0) return false;
-    for (tokens) |token| {
-        if (isUnsupportedAutoOperator(token) or
-            tokenHasDynamicShellSyntax(token.raw))
-        {
-            return false;
-        }
-    }
-
-    const executable = tokens[0].value;
-    const words = tokens[1..];
-    if (std.mem.eql(u8, executable, "node")) {
-        return words.len == 1 and isVersionFlag(words[0].value);
-    }
-    if (std.mem.eql(u8, executable, "which")) {
-        return words.len > 0 and allOperands(words);
-    }
-    if (std.mem.eql(u8, executable, "npm")) return reversibleNpm(words);
-    if (std.mem.eql(u8, executable, "bun")) return reversiblePackageRunner(words);
-    if (std.mem.eql(u8, executable, "pnpm")) return reversiblePackageRunner(words);
-    if (std.mem.eql(u8, executable, "yarn")) return reversiblePackageRunner(words);
-    if (std.mem.eql(u8, executable, "zig")) {
-        return words.len > 0 and std.mem.eql(u8, words[0].value, "build");
-    }
-    if (experiment_build.included and std.mem.eql(u8, executable, "fx")) return readsCurrentSession(words) or asksSessionInfo(words) or setsSessionStatus(words);
-    return false;
-}
-
-/// `fx session current`, with `--json` and `--tail` counts from 1 to
-/// `session_tail_max_turns` in any order: it reads the session the command
-/// runs in and changes nothing. While the `child_cooperation` experiment is
-/// off, `fx session` reads `current` as a session id, so the command gets the
-/// review that any other `fx session` read gets.
-fn readsCurrentSession(words: []const command_lex.ArgvToken) bool {
-    if (!experiments.on(.child_cooperation)) return false;
-    if (words.len < 2 or
-        !std.mem.eql(u8, words[0].value, "session") or
-        !std.mem.eql(u8, words[1].value, "current"))
-    {
-        return false;
-    }
-    var index: usize = 2;
-    while (index < words.len) : (index += 1) {
-        const word = words[index].value;
-        if (std.mem.eql(u8, word, "--json")) continue;
-        if (std.mem.startsWith(u8, word, "--tail=")) {
-            if (!isTailCount(word["--tail=".len..])) return false;
-            continue;
-        }
-        if (std.mem.eql(u8, word, "--tail") and index + 1 < words.len and
-            isTailCount(words[index + 1].value))
-        {
-            index += 1;
-            continue;
-        }
-        return false;
-    }
-    return true;
-}
-
-/// `fx session info`, with `--json` or without: it asks the live session what
-/// the command runs in and changes nothing. While the `child_cooperation`
-/// experiment is off, `fx session` reads `info` as a session id, so the
-/// command gets the review that any other `fx session` read gets.
-fn asksSessionInfo(words: []const command_lex.ArgvToken) bool {
-    if (!experiments.on(.child_cooperation)) return false;
-    if (words.len < 2 or words.len > 3 or
-        !std.mem.eql(u8, words[0].value, "session") or
-        !std.mem.eql(u8, words[1].value, "info"))
-    {
-        return false;
-    }
-    return words.len == 2 or std.mem.eql(u8, words[2].value, "--json");
-}
-
-/// `fx session status TEXT` with one TEXT that does not start with `-`: it
-/// sets the command's status line in the live session, which only shows it,
-/// and changes nothing else. A TEXT with an expansion, a glob, or a `(`
-/// failed above (`tokenHasDynamicShellSyntax`), so every shell passes the
-/// TEXT fx read. While the `child_cooperation` experiment is off, `fx
-/// session` reads `status` as a session id, so the command gets the review
-/// that any other `fx session` read gets.
-fn setsSessionStatus(words: []const command_lex.ArgvToken) bool {
-    if (!experiments.on(.child_cooperation)) return false;
-    if (words.len != 3 or
-        !std.mem.eql(u8, words[0].value, "session") or
-        !std.mem.eql(u8, words[1].value, "status"))
-    {
-        return false;
-    }
-    return !std.mem.startsWith(u8, words[2].value, "-");
-}
-
-/// A turn count that `fx session --tail` takes: a whole number from 1 to
-/// `session_tail_max_turns`.
-fn isTailCount(value: []const u8) bool {
-    if (!boundedDecimal(value, builtin_commands.session_tail_max_turns)) return false;
-    // Only digits are left, so a count of 0 is all zeros.
-    return std.mem.trimStart(u8, value, "0").len > 0;
-}
-
-// `^` and `#` are globs in zsh with `extendedglob`, which fx replays from the
-// user's startup files: `^x` matches every file not named `x`, and `x#`
-// matches any run of `x`, so a workspace file could supply the word. A word
-// that starts with an unquoted `#` also starts a comment in every shell.
-fn tokenHasDynamicShellSyntax(raw: []const u8) bool {
-    for (raw) |byte| switch (byte) {
-        '$', '`', '*', '?', '[', '~', '^', '#', '\n', '\r', ';', '(', ')', '{', '}' => return true,
-        else => {},
-    };
-    return false;
-}
-
-fn isVersionFlag(value: []const u8) bool {
-    return std.mem.eql(u8, value, "-v") or
-        std.mem.eql(u8, value, "--version");
-}
-
-fn allOperands(tokens: []const command_lex.ArgvToken) bool {
-    for (tokens) |token| {
-        if (token.value.len == 0 or token.value[0] == '-') return false;
-    }
-    return true;
-}
-
-fn reversibleNpm(words: []const command_lex.ArgvToken) bool {
-    if (words.len == 1 and isVersionFlag(words[0].value)) return true;
-    if (words.len == 0) return false;
-    const subcommand = words[0].value;
-    if (std.mem.eql(u8, subcommand, "install") or
-        std.mem.eql(u8, subcommand, "i") or
-        std.mem.eql(u8, subcommand, "ci") or
-        std.mem.eql(u8, subcommand, "test"))
-    {
-        return !hasGlobalPackageFlag(words[1..]);
-    }
-    return std.mem.eql(u8, subcommand, "run") and words.len >= 2;
-}
-
-fn reversiblePackageRunner(words: []const command_lex.ArgvToken) bool {
-    if (words.len == 1 and isVersionFlag(words[0].value)) return true;
-    if (words.len == 0) return false;
-    const subcommand = words[0].value;
-    if (std.mem.eql(u8, subcommand, "install") or
-        std.mem.eql(u8, subcommand, "test"))
-    {
-        return !hasGlobalPackageFlag(words[1..]);
-    }
-    return std.mem.eql(u8, subcommand, "run") and words.len >= 2;
-}
-
-fn hasGlobalPackageFlag(words: []const command_lex.ArgvToken) bool {
-    for (words) |word| {
-        if (std.mem.eql(u8, word.value, "-g") or
-            std.mem.eql(u8, word.value, "--global") or
-            std.mem.eql(u8, word.value, "--location") or
-            std.mem.eql(u8, word.value, "--location=global") or
-            std.mem.eql(u8, word.value, "--prefix") or
-            std.mem.startsWith(u8, word.value, "--prefix=")) return true;
-    }
-    return false;
-}
-
-const PrintfFormatLanguage = enum {
-    portable_literal_newline_percent_string,
-};
-
-const PrintfPolicy = struct {
-    executable: []const u8,
-    format_language: PrintfFormatLanguage = .portable_literal_newline_percent_string,
-};
-
-test "an escaped blank at the end of a review-free command stays in its last word" {
-    // sh runs `which 'node '`, and fx reads the same words: a trim of the
-    // command's ends would leave a `\` that escapes nothing.
-    for ([_][]const u8{ "which node\\ ", "which node\\\t", "  which node\\  " }) |command| {
-        try std.testing.expect(try knownReversibleAutoCommand(std.testing.allocator, command, false));
-    }
-    // A `\` at the very end still escapes nothing.
-    try std.testing.expect(!try knownReversibleAutoCommand(std.testing.allocator, "which node\\", false));
-}
-
-test "known reversible auto commands exclude destructive and hidden effects" {
-    for ([_][]const u8{
-        "node -v",
-        "node -v && npm -v",
-        "which node npm && node -v",
-        "npm install 2>&1",
-        "npm run dev",
-        "zig build test",
-        "bun test",
-    }) |command| {
-        try std.testing.expect(try knownReversibleAutoCommand(
-            std.testing.allocator,
-            command,
-            false,
-        ));
-    }
-    for ([_][]const u8{
-        "rm -rf .",
-        "git rm -r netlify",
-        "git push origin HEAD",
-        "cat ~/.ssh/id_rsa",
-        "sh -c 'npm install'",
-        "npm exec -- rm -rf .",
-        "npm install --prefix=/tmp/global",
-        "npm install --location global",
-        "git fetch --prune origin",
-        // A quoted or escaped `&&` is an argument, so `--prune` here reaches
-        // `git fetch`.
-        "git fetch '&&' git status --prune",
-        "git fetch \\&\\& git status --prune",
-        // Every shell drops `#note` as a comment.
-        "git status #note",
-        "git fetch -p",
-        // `--upload-pack` names a command for git to run, and git accepts
-        // any unambiguous prefix of it.
-        "git fetch --upload-pack=x .",
-        "git fetch --upload-pack x origin",
-        "git fetch --upl=x .",
-        "git fetch origin --upload-pack=x",
-        "git fetch '--upload-pack=x' .",
-        // A filter turns a full clone into a partial clone.
-        "git fetch --filter=blob:none origin",
-        // git runs a `git-remote-<helper>` program, which it may find on
-        // `PATH`, for these repositories, also after `--`.
-        "git fetch probe::x",
-        "git fetch ext::sh",
-        "git fetch 'probe.v2+x::y' main",
-        "git fetch -- probe::x",
-        "git fetch origin -- probe::x",
-        "git fetch --multiple origin probe::x",
-        "git fetch probe://host/repository",
-        "git fetch PROBE://host/repository",
-        "git fetch ftp://host/repository",
-        // zsh's `extendedglob` expands these to workspace file names.
-        "git fetch ^nomatch .",
-        "git fetch --prun#e",
-        "npm install react@^18",
-        // Quoting does not help: the check reads the word as written.
-        "npm install 'react@^18'",
-        "npm test x##",
-        // The shell reads `2` as a file descriptor only when it is bare and
-        // touches `>&`. Each of these passes `2` to git as an argument and
-        // redirects standard output.
-        "git status \\2>&1",
-        "git status\t\\2>&1",
-        "git status 2 >&1",
-        "git status '2'>&1",
-    }) |command| {
-        try std.testing.expect(!try knownReversibleAutoCommand(
-            std.testing.allocator,
-            command,
-            false,
-        ));
-    }
-    try std.testing.expect(!try knownReversibleAutoCommand(
-        std.testing.allocator,
-        "npm run dev",
-        true,
-    ));
-}
-
-test "fx session current runs in auto mode without review, and no other fx command does" {
-    for ([_][]const u8{
-        "fx session current",
-        "fx session current --json",
-        "fx session current --tail 1",
-        "fx session current --tail 3",
-        "fx session current --tail=3 --json",
-        "fx session current --json --tail 1000",
-        // fx reads 01 as 1.
-        "fx session current --tail 01",
-        "fx session current --tail 3 --tail 5",
-        "fx session current 2>&1",
-        "which sh && fx session current",
-    }) |command| {
-        try std.testing.expect(try knownReversibleAutoCommand(std.testing.allocator, command, false));
-    }
-    for ([_][]const u8{
-        "fx",
-        "fx session",
-        "fx session last",
-        "fx session --id current",
-        "fx session fork current",
-        "fx session current extra",
-        "fx session current --tail",
-        "fx session current --tail x",
-        "fx session current --tail=",
-        "fx session current --tail 1001",
-        // fx refuses a tail of 0, so the form it would run is not this one.
-        "fx session current --tail 0",
-        "fx session current --tail=0",
-        "fx session current --tail 000 --json",
-        // fx checks every --tail it is given, so one it refuses is enough.
-        "fx session current --tail 3 --tail 0",
-        "fx session current --tail 3 --tail 1001",
-        "fx session current --tail +1",
-        "fx session current --tail -1",
-        "fx session current --tail=-1",
-        "fx session current --id x",
-        // An environment or a profile of another session is not the one the
-        // command runs in.
-        "FX_SESSION_ID=x fx session current",
-        "fx --fx-home /tmp/x session current",
-        "fx ask hi",
-        "\"$FX_BIN\" session current",
-        "./fx session current",
-        "fx session current > out.json",
-        "fx session current; rm -rf x",
-    }) |command| {
-        try std.testing.expect(!try knownReversibleAutoCommand(std.testing.allocator, command, false));
-    }
-    // A command run in the background is never review-free.
-    try std.testing.expect(!try knownReversibleAutoCommand(std.testing.allocator, "fx session current", true));
-}
-
-test "fx session info runs in auto mode without review only in its two forms, and gets a review while the child_cooperation experiment is off" {
-    for ([_][]const u8{ "fx session info", "fx session info --json", "which sh && fx session info --json" }) |command| {
-        try std.testing.expect(try knownReversibleAutoCommand(std.testing.allocator, command, false));
-    }
-    for ([_][]const u8{
-        "fx session info --json --json",
-        "fx session info extra",
-        "fx session info --tail 3",
-        "FX_MCP_CALL_TOKEN=x fx session info",
-        "FX_TOKEN=x fx session info",
-        "FX_SOCKET=/tmp/s fx session info",
-        "fx session info > out.json",
-        "fx session info; rm -rf x",
-    }) |command| {
-        try std.testing.expect(!try knownReversibleAutoCommand(std.testing.allocator, command, false));
-    }
-    // A command run in the background is never review-free.
-    try std.testing.expect(!try knownReversibleAutoCommand(std.testing.allocator, "fx session info", true));
-
-    experiments.forceForTest(.child_cooperation, false);
-    defer experiments.forceForTest(.child_cooperation, true);
-    try std.testing.expect(!try knownReversibleAutoCommand(std.testing.allocator, "fx session info", false));
-}
-
-test "fx session status runs in auto mode without review only with one literal TEXT, and gets a review while the child_cooperation experiment is off" {
-    for ([_][]const u8{
-        "fx session status linking",
-        "fx session status 'linking 3/7'",
-        "fx session status \"112 passed, 3 failed\"",
-        "fx session status ''",
-        "which sh && fx session status built",
-    }) |command| {
-        try std.testing.expect(try knownReversibleAutoCommand(std.testing.allocator, command, false));
-    }
-    for ([_][]const u8{
-        "fx session status",
-        "fx session status a b",
-        "fx session status --json",
-        "fx session status -- -x",
-        "fx session status \"$(cat secret)\"",
-        "fx session status \"$HOME\"",
-        "fx session status `id`",
-        "fx session status *",
-        "fx session status '(3/7)'",
-        "FX_MCP_CALL_TOKEN=x fx session status hi",
-        "FX_TOKEN=x fx session status hi",
-        "fx session status hi > out.txt",
-        "fx session status hi; rm -rf x",
-    }) |command| {
-        try std.testing.expect(!try knownReversibleAutoCommand(std.testing.allocator, command, false));
-    }
-    // A command run in the background is never review-free.
-    try std.testing.expect(!try knownReversibleAutoCommand(std.testing.allocator, "fx session status hi", true));
-
-    experiments.forceForTest(.child_cooperation, false);
-    defer experiments.forceForTest(.child_cooperation, true);
-    try std.testing.expect(!try knownReversibleAutoCommand(std.testing.allocator, "fx session status hi", false));
-}
-
-test "fx session current gets a review while the child_cooperation experiment is off" {
-    experiments.forceForTest(.child_cooperation, false);
-    defer experiments.forceForTest(.child_cooperation, true);
-    for ([_][]const u8{ "fx session current", "fx session current --json --tail 3" }) |command| {
-        try std.testing.expect(!try knownReversibleAutoCommand(std.testing.allocator, command, false));
-    }
-}
-
 const LsSymlinkSemantics = enum {
     platform_default,
 };
@@ -1231,87 +761,11 @@ fn planFamily(
     if (isFilesystemMutation(command)) return .{ .approval_required = .filesystem_write };
     if (isNetworkCommand(command)) return .{ .approval_required = .network_access };
     if (isProcessOrSystemCommand(command)) return .{ .approval_required = .process_or_system };
-    if (std.mem.eql(u8, command, "printf")) return planPrintf(alloc, words, target_os);
     if (std.mem.eql(u8, command, "pwd")) return planPwd(alloc, words);
     if (std.mem.eql(u8, command, "ls")) return planLs(alloc, words, target_os);
-    if (std.mem.eql(u8, command, "wc")) return planWc(alloc, words);
     if (std.mem.eql(u8, command, "cat")) return planCat(alloc, words);
-    if (std.mem.eql(u8, command, "head")) return planHeadOrTail(alloc, words, "/usr/bin/head");
-    if (std.mem.eql(u8, command, "tail")) return planHeadOrTail(alloc, words, "/usr/bin/tail");
-    if (std.mem.eql(u8, command, "grep")) return planGrep(alloc, words);
     if (std.mem.eql(u8, command, "git")) return planGit(alloc, words, git);
     return .{ .approval_required = .unknown_command };
-}
-
-fn planPrintf(
-    alloc: std.mem.Allocator,
-    words: []const []const u8,
-    target_os: std.Target.Os.Tag,
-) std.mem.Allocator.Error!StageAdmission {
-    const policy = printfPolicy(target_os);
-    if (words.len < 2) return .{ .approval_required = .unsupported_argument };
-    const format = words[1];
-    const conversions = printfStringConversionCount(format) orelse {
-        return .{ .approval_required = .unsupported_argument };
-    };
-    if (words.len - 2 != conversions) return .{ .approval_required = .unsupported_argument };
-    for (words[2..]) |data| {
-        if (printfDataReadsAsOption(data)) return .{ .approval_required = .unsupported_argument };
-    }
-
-    var argv: std.ArrayList([]const u8) = .empty;
-    try argv.append(alloc, policy.executable);
-    try argv.appendSlice(alloc, words[1..]);
-    return .{ .direct = .{
-        .executable = policy.executable,
-        .argv = try argv.toOwnedSlice(alloc),
-    } };
-}
-
-fn printfPolicy(target_os: std.Target.Os.Tag) PrintfPolicy {
-    return switch (target_os) {
-        .macos, .linux => .{ .executable = "/usr/bin/printf" },
-        else => unreachable,
-    };
-}
-
-/// uutils printf, which is `/usr/bin/printf` on Ubuntu 26.04, reads a data
-/// argument of `--help`, `--version`, `--help=x`, or `--` as its own option,
-/// while the shell's printf prints it. GNU and BSD printf read no option
-/// after the format, and no printf reads a single-dash data argument as one.
-/// Every value read so far is a long option or the end of options, so any
-/// data that starts with `--` runs in the shell instead. Pinned by "planner
-/// refuses printf data that the binary reads as an option".
-fn printfDataReadsAsOption(data: []const u8) bool {
-    return std.mem.startsWith(u8, data, "--");
-}
-
-fn printfStringConversionCount(format: []const u8) ?usize {
-    if (format.len == 0 or format[0] == '-') return null;
-
-    var count: usize = 0;
-    var index: usize = 0;
-    while (index < format.len) {
-        const ch = format[index];
-        if (ch < 0x20 or ch > 0x7e) return null;
-        if (ch == '\\') {
-            if (index + 1 >= format.len or format[index + 1] != 'n') return null;
-            index += 2;
-            continue;
-        }
-        if (ch == '%') {
-            if (index + 1 >= format.len) return null;
-            switch (format[index + 1]) {
-                '%' => {},
-                's' => count += 1,
-                else => return null,
-            }
-            index += 2;
-            continue;
-        }
-        index += 1;
-    }
-    return count;
 }
 
 fn planPwd(
@@ -1391,34 +845,6 @@ fn lsPolicy(target_os: std.Target.Os.Tag) LsPolicy {
     };
 }
 
-fn planWc(
-    alloc: std.mem.Allocator,
-    words: []const []const u8,
-) std.mem.Allocator.Error!StageAdmission {
-    var argv: std.ArrayList([]const u8) = .empty;
-    try argv.append(alloc, "/usr/bin/wc");
-    for (words[1..]) |word| {
-        if (word.len < 2 or word[0] != '-') {
-            return .{ .approval_required = .unsupported_argument };
-        }
-        for (word[1..]) |flag| {
-            const canonical = switch (flag) {
-                'L' => "-L",
-                'c' => "-c",
-                'l' => "-l",
-                'm' => "-m",
-                'w' => "-w",
-                else => return .{ .approval_required = .unsupported_argument },
-            };
-            try argv.append(alloc, canonical);
-        }
-    }
-    return .{ .direct = .{
-        .executable = "/usr/bin/wc",
-        .argv = try argv.toOwnedSlice(alloc),
-    } };
-}
-
 fn planCat(
     alloc: std.mem.Allocator,
     words: []const []const u8,
@@ -1428,70 +854,6 @@ fn planCat(
     return .{ .direct = .{
         .executable = "/bin/cat",
         .argv = argv,
-    } };
-}
-
-fn planHeadOrTail(
-    alloc: std.mem.Allocator,
-    words: []const []const u8,
-    executable: []const u8,
-) std.mem.Allocator.Error!StageAdmission {
-    var index: usize = 1;
-    var count: []const u8 = "10";
-    if (index < words.len and std.mem.eql(u8, words[index], "-n")) {
-        if (index + 1 >= words.len or !boundedDecimal(words[index + 1], max_line_count)) {
-            return .{ .approval_required = .unsupported_argument };
-        }
-        count = words[index + 1];
-        index += 2;
-    }
-
-    if (index != words.len) return .{ .approval_required = .unsupported_argument };
-
-    var argv: std.ArrayList([]const u8) = .empty;
-    try argv.appendSlice(alloc, &.{ executable, "-n", count });
-    return .{ .direct = .{
-        .executable = executable,
-        .argv = try argv.toOwnedSlice(alloc),
-    } };
-}
-
-fn planGrep(
-    alloc: std.mem.Allocator,
-    words: []const []const u8,
-) std.mem.Allocator.Error!StageAdmission {
-    var argv: std.ArrayList([]const u8) = .empty;
-    try argv.append(alloc, "/usr/bin/grep");
-
-    var index: usize = 1;
-    while (index < words.len) : (index += 1) {
-        const word = words[index];
-        if (std.mem.eql(u8, word, "--")) {
-            index += 1;
-            break;
-        }
-        if (word.len <= 1 or word[0] != '-') break;
-        for (word[1..]) |flag| {
-            const canonical = switch (flag) {
-                'E' => "-E",
-                'F' => "-F",
-                'i' => "-i",
-                'n' => "-n",
-                'v' => "-v",
-                else => return .{ .approval_required = .unsupported_argument },
-            };
-            try argv.append(alloc, canonical);
-        }
-    }
-    if (index >= words.len) return .{ .approval_required = .unsupported_argument };
-    if (words.len - index != 1) {
-        return .{ .approval_required = .unsupported_argument };
-    }
-    try argv.append(alloc, "--");
-    try argv.append(alloc, words[index]);
-    return .{ .direct = .{
-        .executable = "/usr/bin/grep",
-        .argv = try argv.toOwnedSlice(alloc),
     } };
 }
 
@@ -1864,107 +1226,40 @@ fn appendShellSingleQuoted(
     try list.append(alloc, '\'');
 }
 
-fn buildPrintfCommand(
-    alloc: std.mem.Allocator,
-    format: []const u8,
-    data: []const []const u8,
-) ![]u8 {
-    var command: std.ArrayList(u8) = .empty;
-    errdefer command.deinit(alloc);
-    try command.appendSlice(alloc, "printf ");
-    try appendShellSingleQuoted(&command, alloc, format);
-    for (data) |value| {
-        try command.append(alloc, ' ');
-        try appendShellSingleQuoted(&command, alloc, value);
-    }
-    return command.toOwnedSlice(alloc);
-}
-
 test "shell quoting writes a single quote as close, escaped quote, reopen" {
     const cases = [_]struct { value: []const u8, expected: []const u8 }{
-        .{ .value = "it's", .expected = "printf '%s' 'it'\\''s'" },
-        .{ .value = "", .expected = "printf '%s' ''" },
-        .{ .value = "'''", .expected = "printf '%s' ''\\'''\\'''\\'''" },
-        .{ .value = "'x", .expected = "printf '%s' ''\\''x'" },
-        .{ .value = "x'", .expected = "printf '%s' 'x'\\'''" },
+        .{ .value = "it's", .expected = "'it'\\''s'" },
+        .{ .value = "", .expected = "''" },
+        .{ .value = "'''", .expected = "''\\'''\\'''\\'''" },
+        .{ .value = "'x", .expected = "''\\''x'" },
+        .{ .value = "x'", .expected = "'x'\\'''" },
     };
     for (cases) |case| {
-        const command = try buildPrintfCommand(std.testing.allocator, "%s", &.{case.value});
-        defer std.testing.allocator.free(command);
-        try std.testing.expectEqualStrings(case.expected, command);
-    }
-}
-
-fn expectNativePrintfEquivalent(command: []const u8, target_os: std.Target.Os.Tag) !void {
-    var admission = try expectDirect(command, target_os);
-    defer admission.deinit(std.testing.allocator);
-    const argv = admission.direct_read_only.stages[0].argv;
-
-    const shell_argv = [_][]const u8{ "/bin/sh", "-lc", command };
-    const shell_result = try std.process.run(std.testing.allocator, std.testing.io, .{
-        .argv = &shell_argv,
-    });
-    defer std.testing.allocator.free(shell_result.stdout);
-    defer std.testing.allocator.free(shell_result.stderr);
-
-    const direct_result = try std.process.run(std.testing.allocator, std.testing.io, .{
-        .argv = argv,
-    });
-    defer std.testing.allocator.free(direct_result.stdout);
-    defer std.testing.allocator.free(direct_result.stderr);
-
-    if (!std.meta.eql(shell_result.term, direct_result.term) or
-        !std.mem.eql(u8, shell_result.stdout, direct_result.stdout) or
-        !std.mem.eql(u8, shell_result.stderr, direct_result.stderr))
-    {
-        std.debug.print(
-            "native printf mismatch target={s} command={s} shell_term={any} direct_term={any} shell_stdout={any} direct_stdout={any} shell_stderr={any} direct_stderr={any}\n",
-            .{
-                @tagName(target_os),
-                command,
-                shell_result.term,
-                direct_result.term,
-                shell_result.stdout,
-                direct_result.stdout,
-                shell_result.stderr,
-                direct_result.stderr,
-            },
-        );
-        return error.TestExpectedEqual;
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(std.testing.allocator);
+        try appendShellSingleQuoted(&out, std.testing.allocator, case.value);
+        try std.testing.expectEqualStrings(case.expected, out.items);
     }
 }
 
 test "planner admits the reviewed direct command matrix" {
     const cases = [_][]const u8{
-        "printf 'hello\\n'",
-        "printf x",
-        "printf '%%'",
-        "printf '%s' '-h'",
-        "printf '%s' '-V'",
-        "printf '%s%s' one two",
-        "printf '$(touch x)'",
         "pwd",
         "pwd -P",
         "ls",
         "ls src",
         "ls -la src",
         "ls -- -option-looking-path",
-        "wc",
-        "wc -Lclmw",
         "cat",
-        "head",
-        "head -n 20",
-        "tail -n 20",
-        "grep -n TODO",
-        "grep -Fi -- '-needle'",
         "git status",
         "git status --short --branch",
         "git diff --stat",
         "git diff --name-only -- src",
         "git log --oneline -n 5",
         "git log --max-count=20 -- src",
-        "printf x | wc -c",
-        "git status --short | wc -l",
+        "ls | cat",
+        "pwd | cat",
+        "git status --short | cat",
     };
 
     for (cases) |command| {
@@ -1973,7 +1268,7 @@ test "planner admits the reviewed direct command matrix" {
     }
 
     try expectApproval(
-        "wc -c < input.txt",
+        "cat < input.txt",
         false,
         .linux,
         .unsupported_input_redirect,
@@ -1998,8 +1293,8 @@ test "planner returns stable reasons for approval-bearing forms" {
         .{ .command = "printf `touch created.txt`", .reason = .dynamic_shell },
         .{ .command = "cat <(touch created.txt)", .reason = .dynamic_shell },
         .{ .command = "git status && touch created.txt", .reason = .unsupported_shell },
-        .{ .command = "printf x | tee created.txt", .reason = .unknown_command },
-        .{ .command = "printf x | wc -c < input.txt", .reason = .unsupported_input_redirect, .target_os = .linux },
+        .{ .command = "ls | tee created.txt", .reason = .unknown_command },
+        .{ .command = "ls | cat < input.txt", .reason = .unsupported_input_redirect, .target_os = .linux },
         .{ .command = "sh -c 'printf x'", .reason = .process_or_system },
         .{ .command = "PATH=/tmp ls", .reason = .dynamic_shell },
         .{ .command = "pwd -L", .reason = .unsupported_argument },
@@ -2008,10 +1303,9 @@ test "planner returns stable reasons for approval-bearing forms" {
         .{ .command = "ls -L linked-dir", .reason = .unsupported_argument },
         .{ .command = "ls --color=always", .reason = .unsupported_argument },
         .{ .command = "ls -e", .reason = .unsupported_argument },
-        .{ .command = "wc -c input.txt", .reason = .unsupported_argument },
-        .{ .command = "wc -c /dev/null", .reason = .unsupported_argument },
-        .{ .command = "wc -c fifo", .reason = .unsupported_argument },
-        .{ .command = "wc --files0-from=paths", .reason = .unsupported_argument },
+        .{ .command = "wc", .reason = .unknown_command },
+        .{ .command = "wc -c input.txt", .reason = .unknown_command },
+        .{ .command = "wc -l", .reason = .unknown_command },
         .{ .command = "git -C other status", .reason = .command_owned_input },
         .{ .command = "git push origin HEAD", .reason = .command_owned_input },
         .{ .command = "git status --ignored", .reason = .unsupported_argument },
@@ -2024,47 +1318,26 @@ test "planner returns stable reasons for approval-bearing forms" {
         .{ .command = "cat -n README.md", .reason = .unsupported_argument },
         .{ .command = "cat README.md", .reason = .unsupported_argument },
         .{ .command = "cat /tmp/.ssh/id_ed25519", .reason = .unsupported_argument },
-        .{ .command = "head README.md", .reason = .unsupported_argument },
-        .{ .command = "head -n 20 README.md", .reason = .unsupported_argument },
-        .{ .command = "head -n -1 README.md", .reason = .unsupported_argument },
-        .{ .command = "head -n 10001 README.md", .reason = .unsupported_argument },
-        .{ .command = "tail app.log", .reason = .unsupported_argument },
-        .{ .command = "tail -f app.log", .reason = .unsupported_argument },
-        .{ .command = "grep TODO src", .reason = .unsupported_argument },
-        .{ .command = "grep token /tmp/.env", .reason = .unsupported_argument },
-        .{ .command = "grep -r TODO src", .reason = .unsupported_argument },
-        .{ .command = "grep -e TODO src", .reason = .unsupported_argument },
-        .{ .command = "grep -n", .reason = .unsupported_argument },
+        .{ .command = "head", .reason = .unknown_command },
+        .{ .command = "head -n 20", .reason = .unknown_command },
+        .{ .command = "tail", .reason = .unknown_command },
+        .{ .command = "tail -f app.log", .reason = .unknown_command },
+        .{ .command = "grep TODO", .reason = .unknown_command },
+        .{ .command = "grep TODO src", .reason = .unknown_command },
+        .{ .command = "printf x", .reason = .unknown_command },
         .{ .command = "unknown-reader file", .reason = .unknown_command },
-        .{ .command = "wc -c < input.txt", .reason = .unsupported_input_redirect },
-        .{ .command = "wc -c < input.txt", .reason = .unsupported_input_redirect, .target_os = .linux },
+        .{ .command = "cat < input.txt", .reason = .unsupported_input_redirect },
+        .{ .command = "cat < input.txt", .reason = .unsupported_input_redirect, .target_os = .linux },
         .{ .command = "printf \"$HOME\"", .reason = .dynamic_shell },
         .{ .command = "printf \"$x\"", .reason = .dynamic_shell },
         .{ .command = "printf \"a\\q\"", .reason = .unsupported_shell },
         .{ .command = "printf $'x'", .reason = .dynamic_shell },
         .{ .command = "printf x # comment", .reason = .unsupported_shell },
-        .{ .command = "printf", .reason = .unsupported_argument },
-        .{ .command = "printf ''", .reason = .unsupported_argument },
-        .{ .command = "printf '' x", .reason = .unsupported_argument },
-        .{ .command = "printf --help", .reason = .unsupported_argument },
-        .{ .command = "printf --", .reason = .unsupported_argument },
-        .{ .command = "printf -- x", .reason = .unsupported_argument },
-        .{ .command = "printf '%s' '--help'", .reason = .unsupported_argument },
-        .{ .command = "printf '%s' '--version'", .reason = .unsupported_argument },
-        .{ .command = "printf '%s' '--'", .reason = .unsupported_argument },
-        .{ .command = "printf %q x", .reason = .unsupported_argument },
-        .{ .command = "printf %b '\\x41'", .reason = .unsupported_argument },
-        .{ .command = "printf %d 1.5", .reason = .unsupported_argument },
-        .{ .command = "printf '%100s' x", .reason = .unsupported_argument },
-        .{ .command = "printf 'hello\\n' extra", .reason = .unsupported_argument },
-        .{ .command = "printf %% extra", .reason = .unsupported_argument },
-        .{ .command = "printf '%s'", .reason = .unsupported_argument },
-        .{ .command = "printf '%s%s' one", .reason = .unsupported_argument },
+        .{ .command = "printf", .reason = .unknown_command },
         .{ .command = "printf x\\ y", .reason = .unsupported_shell },
         .{ .command = "printf x \\\n y", .reason = .unsupported_shell },
-        .{ .command = "wc -c < first.txt < second.txt", .reason = .unsupported_input_redirect, .target_os = .linux },
+        .{ .command = "cat < first.txt < second.txt", .reason = .unsupported_input_redirect, .target_os = .linux },
         .{ .command = "pwd < input.txt", .reason = .unsupported_input_redirect, .target_os = .linux },
-        .{ .command = "printf x < input.txt", .reason = .unsupported_input_redirect, .target_os = .linux },
         .{ .command = "ls < input.txt", .reason = .unsupported_input_redirect, .target_os = .linux },
         .{ .command = "printf x\r|wc -c", .reason = .unsupported_shell },
         .{ .command = "ls alpha\rbeta", .reason = .unsupported_shell },
@@ -2085,18 +1358,18 @@ test "planner preserves quoted shell metacharacters as literal argv" {
         command: []const u8,
         expected: []const u8,
     }{
-        .{ .command = "printf '%s' '<'", .expected = "<" },
-        .{ .command = "printf '%s' '>'", .expected = ">" },
-        .{ .command = "printf '%s' '|'", .expected = "|" },
-        .{ .command = "printf '%s' ';'", .expected = ";" },
-        .{ .command = "printf '%s' '&'", .expected = "&" },
+        .{ .command = "ls -- '<'", .expected = "<" },
+        .{ .command = "ls -- '>'", .expected = ">" },
+        .{ .command = "ls -- '|'", .expected = "|" },
+        .{ .command = "ls -- ';'", .expected = ";" },
+        .{ .command = "ls -- '&'", .expected = "&" },
     };
     for (cases) |case| {
         var admission = try expectDirect(case.command, .linux);
         defer admission.deinit(std.testing.allocator);
         try std.testing.expectEqualStrings(
             case.expected,
-            admission.direct_read_only.stages[0].argv[2],
+            admission.direct_read_only.stages[0].argv[3],
         );
     }
 
@@ -2104,7 +1377,7 @@ test "planner preserves quoted shell metacharacters as literal argv" {
         "wc -c '<' /etc/passwd",
         false,
         .linux,
-        .unsupported_argument,
+        .unknown_command,
     );
 }
 
@@ -2114,16 +1387,16 @@ test "planner enforces background and platform boundaries" {
 }
 
 test "planner bounds direct pipelines at eight stages" {
-    const accepted = "printf x | wc -c | wc -c | wc -c | wc -c | wc -c | wc -c | wc -c";
+    const accepted = "pwd | cat | cat | cat | cat | cat | cat | cat";
     var direct = try expectDirect(accepted, .linux);
     direct.deinit(std.testing.allocator);
 
-    const rejected = accepted ++ " | wc -c";
+    const rejected = accepted ++ " | cat";
     try expectApproval(rejected, false, .linux, .process_or_system);
 }
 
 test "planner canonicalizes target policies and per-stage environments" {
-    var admission = try expectDirect("ls -la src | wc -c", .linux);
+    var admission = try expectDirect("ls -la src | cat", .linux);
     defer admission.deinit(std.testing.allocator);
     const direct = admission.direct_read_only;
 
@@ -2136,8 +1409,8 @@ test "planner canonicalizes target policies and per-stage environments" {
     try std.testing.expectEqualStrings("src", direct.stages[0].argv[5]);
     try std.testing.expectEqual(EnvironmentProfile.basic_read_only, direct.stages[0].environment_profile);
 
-    try std.testing.expectEqualStrings("/usr/bin/wc", direct.stages[1].executable);
-    try std.testing.expectEqualStrings("-c", direct.stages[1].argv[1]);
+    try std.testing.expectEqualStrings("/bin/cat", direct.stages[1].executable);
+    try std.testing.expectEqual(@as(usize, 1), direct.stages[1].argv.len);
     try std.testing.expectEqual(EnvironmentProfile.basic_read_only, direct.stages[1].environment_profile);
 }
 
@@ -2195,7 +1468,7 @@ test "planner blanks repository filters and falls back to review when safe git r
     }
 
     const refused: GitSource = .{ .fixed = .{ .refused = .repository_mismatch } };
-    for ([_][]const u8{ "git status", "git diff --stat", "git log --oneline -n 5", "git status --short | wc -l" }) |command| {
+    for ([_][]const u8{ "git status", "git diff --stat", "git log --oneline -n 5", "git status --short | cat" }) |command| {
         try expectApprovalWithGit(command, false, .linux, .unsafe_git, refused);
     }
     // Subcommands that are never auto-run keep their own reason.
@@ -2205,7 +1478,7 @@ test "planner blanks repository filters and falls back to review when safe git r
 
 test "git config null byte helper keeps unavailable refusal unsafe_git and detects git targets" {
     const unavail: GitSource = .{ .fixed = .{ .refused = .repo_config_unavailable } };
-    for ([_][]const u8{ "git status", "git diff --stat", "git log --oneline -n 5", "git status --short | wc -l" }) |command| {
+    for ([_][]const u8{ "git status", "git diff --stat", "git log --oneline -n 5", "git status --short | cat" }) |command| {
         try expectApprovalWithGit(command, false, .linux, .unsafe_git, unavail);
     }
 
@@ -2226,43 +1499,28 @@ test "git config null byte helper keeps unavailable refusal unsafe_git and detec
 }
 
 test "planner limits bounded readers to pipeline input" {
-    const cases = [_]struct {
-        command: []const u8,
-        expected: []const []const u8,
-    }{
-        .{ .command = "cat", .expected = &.{"/bin/cat"} },
-        .{ .command = "head -n 25", .expected = &.{ "/usr/bin/head", "-n", "25" } },
-        .{ .command = "tail", .expected = &.{ "/usr/bin/tail", "-n", "10" } },
-        .{ .command = "grep -Fin needle", .expected = &.{ "/usr/bin/grep", "-F", "-i", "-n", "--", "needle" } },
-    };
-    for (cases) |case| {
-        var admission = try expectDirect(case.command, .macos);
-        defer admission.deinit(std.testing.allocator);
-        const stage = admission.direct_read_only.stages[0];
-        try std.testing.expectEqual(EnvironmentProfile.basic_read_only, stage.environment_profile);
-        try expectArgv(case.expected, stage.argv);
+    var admission = try expectDirect("cat", .macos);
+    defer admission.deinit(std.testing.allocator);
+    const stage = admission.direct_read_only.stages[0];
+    try std.testing.expectEqual(EnvironmentProfile.basic_read_only, stage.environment_profile);
+    try expectArgv(&.{"/bin/cat"}, stage.argv);
+
+    for ([_][]const u8{ "head -n 25", "tail", "grep -Fin needle" }) |command| {
+        try expectApproval(command, false, .macos, .unknown_command);
     }
 }
 
 test "planner target policies use reviewed absolute executables and argv" {
     for ([_]std.Target.Os.Tag{ .macos, .linux }) |target_os| {
-        const printf_policy = printfPolicy(target_os);
-        try std.testing.expectEqualStrings("/usr/bin/printf", printf_policy.executable);
-        try std.testing.expectEqual(
-            PrintfFormatLanguage.portable_literal_newline_percent_string,
-            printf_policy.format_language,
-        );
-
         const ls_policy = lsPolicy(target_os);
         try std.testing.expectEqualStrings("/bin/ls", ls_policy.executable);
         try std.testing.expectEqualSlices([]const u8, &.{"-q"}, ls_policy.forced_argv);
         try std.testing.expectEqual(LsSymlinkSemantics.platform_default, ls_policy.symlink_semantics);
 
         const commands = [_][]const u8{
-            "printf x",
             "pwd",
             "ls -1aAdFlnp",
-            "wc -Lclmw",
+            "cat",
         };
         for (commands) |command| {
             var admission = try expectDirect(command, target_os);
@@ -2280,275 +1538,6 @@ test "planner target policies use reviewed absolute executables and argv" {
                     try std.testing.expect(!std.mem.eql(u8, arg, "-P") or std.mem.eql(u8, stage.executable, "/bin/pwd"));
                 }
             }
-        }
-    }
-}
-
-test "planner accepts every reviewed wc flag and rejects every operand" {
-    const accepted = [_][]const u8{
-        "wc",
-        "wc -L",
-        "wc -c",
-        "wc -l",
-        "wc -m",
-        "wc -w",
-        "wc -Lclmw",
-        "wc -L -c -l -m -w",
-    };
-    for (accepted) |command| {
-        var admission = try expectDirect(command, .linux);
-        admission.deinit(std.testing.allocator);
-    }
-
-    const operands = [_][]const u8{
-        "wc file",
-        "wc -c file",
-        "wc /dev/null",
-        "wc fifo",
-        "wc --",
-        "wc --bytes",
-    };
-    for (operands) |command| {
-        try expectApproval(command, false, .linux, .unsupported_argument);
-    }
-}
-
-test "planner implements the total portable printf grammar" {
-    const accepted = [_][]const u8{
-        "printf x",
-        "printf 'hello world'",
-        "printf 'hello\\n'",
-        "printf '%%%%'",
-        "printf '%s' ''",
-        "printf '%s' '-leading'",
-        "printf '%s' '100%'",
-        "printf '%s' '\\x41'",
-        "printf '%s' 'caf\u{00e9}'",
-        "printf '%s%s' one two",
-        "printf 'a\\n%%:%s' value",
-        "printf 'a'\"b\"",
-    };
-    for (accepted) |command| {
-        var admission = try expectDirect(command, .macos);
-        admission.deinit(std.testing.allocator);
-    }
-
-    const rejected = [_][]const u8{
-        "printf ''",
-        "printf '-x'",
-        "printf '%s'",
-        "printf x extra",
-        "printf '%s' one two",
-        "printf '%s%s' one",
-        "printf '%b' x",
-        "printf '%q' x",
-        "printf '%d' 1",
-        "printf '%-s' x",
-        "printf '%1s' x",
-        "printf '%.1s' x",
-        "printf '%1$s' x",
-        "printf '\\t'",
-        "printf '\\c'",
-        "printf '\\101'",
-        "printf '\\x41'",
-        "printf '%'",
-        "printf '\\'",
-    };
-    for (rejected) |command| {
-        try expectApproval(command, false, .macos, .unsupported_argument);
-    }
-}
-
-test "planner generated printf grammar accepts only exact productions and data counts" {
-    const alloc = std.testing.allocator;
-    const data_classes = [_][]const u8{
-        "",
-        "-leading",
-        "-h",
-        "-V",
-        "-",
-        "100%",
-        "\\x41",
-        "printable ASCII",
-        "caf\u{00e9}",
-    };
-    const zero_data_formats = [_][]const u8{
-        "x",
-        "hello world",
-        "hello\\n",
-        "%%",
-        "literal\\npercent:%%",
-    };
-    for (zero_data_formats) |format| {
-        const command = try buildPrintfCommand(alloc, format, &.{});
-        defer alloc.free(command);
-        var admission = try expectDirect(command, .macos);
-        admission.deinit(alloc);
-
-        const surplus = try buildPrintfCommand(alloc, format, &.{data_classes[0]});
-        defer alloc.free(surplus);
-        try expectApproval(surplus, false, .macos, .unsupported_argument);
-    }
-
-    const one_data_formats = [_][]const u8{
-        "%s",
-        "prefix:%s",
-        "%s:suffix",
-        "a\\n%%:%s",
-    };
-    for (one_data_formats) |format| {
-        for (data_classes) |data| {
-            const command = try buildPrintfCommand(alloc, format, &.{data});
-            defer alloc.free(command);
-            var admission = try expectDirect(command, .linux);
-            admission.deinit(alloc);
-        }
-
-        const missing = try buildPrintfCommand(alloc, format, &.{});
-        defer alloc.free(missing);
-        try expectApproval(missing, false, .linux, .unsupported_argument);
-        const surplus = try buildPrintfCommand(
-            alloc,
-            format,
-            &.{ data_classes[0], data_classes[1] },
-        );
-        defer alloc.free(surplus);
-        try expectApproval(surplus, false, .linux, .unsupported_argument);
-    }
-
-    for (data_classes) |first| {
-        for (data_classes) |second| {
-            const command = try buildPrintfCommand(alloc, "%s:%s", &.{ first, second });
-            defer alloc.free(command);
-            var admission = try expectDirect(command, .macos);
-            admission.deinit(alloc);
-        }
-    }
-
-    for ([_][]const u8{
-        "",
-        "-leading",
-        "%b",
-        "%q",
-        "%d",
-        "%-s",
-        "%1s",
-        "%.1s",
-        "%1$s",
-        "\\t",
-        "\\c",
-        "\\101",
-        "\\x41",
-        "%",
-        "\\",
-    }) |format| {
-        const command = try buildPrintfCommand(alloc, format, &.{"x"});
-        defer alloc.free(command);
-        try expectApproval(command, false, .macos, .unsupported_argument);
-    }
-}
-
-test "planner preserves accepted printf argv exactly" {
-    var admission = try expectDirect("printf '%s%s' '-x' 'caf\u{00e9}'", .macos);
-    defer admission.deinit(std.testing.allocator);
-    const argv = admission.direct_read_only.stages[0].argv;
-    try std.testing.expectEqual(@as(usize, 4), argv.len);
-    try std.testing.expectEqualStrings("/usr/bin/printf", argv[0]);
-    try std.testing.expectEqualStrings("%s%s", argv[1]);
-    try std.testing.expectEqualStrings("-x", argv[2]);
-    try std.testing.expectEqualStrings("caf\u{00e9}", argv[3]);
-}
-
-test "planner refuses printf data that the binary reads as an option" {
-    const alloc = std.testing.allocator;
-    // uutils printf 0.10.0 reads the first five as options after the format.
-    // The rest share the `--` prefix of every long option.
-    const option_like = [_][]const u8{
-        "--help",
-        "--version",
-        "--help=x",
-        "--version=1",
-        "--",
-        "--he",
-        "--x",
-        "---",
-    };
-    for ([_]std.Target.Os.Tag{ .macos, .linux }) |target_os| {
-        for (option_like) |data| {
-            for ([_][]const u8{ "%s", "prefix:%s" }) |format| {
-                const command = try buildPrintfCommand(alloc, format, &.{data});
-                defer alloc.free(command);
-                try expectApproval(command, false, target_os, .unsupported_argument);
-            }
-            const first = try buildPrintfCommand(alloc, "%s:%s", &.{ data, "x" });
-            defer alloc.free(first);
-            try expectApproval(first, false, target_os, .unsupported_argument);
-            const later = try buildPrintfCommand(alloc, "%s:%s", &.{ "x", data });
-            defer alloc.free(later);
-            try expectApproval(later, false, target_os, .unsupported_argument);
-        }
-    }
-}
-
-test "planner native printf forms match shell-visible execution" {
-    const builtin = @import("builtin");
-    if (builtin.target.os.tag != .macos and builtin.target.os.tag != .linux) return error.SkipZigTest;
-
-    const commands = [_][]const u8{
-        "printf x",
-        "printf 'hello\\n'",
-        "printf '%%'",
-        "printf '%s' '-h'",
-        "printf '%s' '-V'",
-        "printf '%s' '-'",
-        "printf '%s%s' '-x' '-h'",
-        "printf '%s%s' one two",
-        "printf '%s' 'caf\u{00e9}'",
-    };
-    for (commands) |command| {
-        try expectNativePrintfEquivalent(command, builtin.target.os.tag);
-    }
-}
-
-test "planner generated native printf matrix matches shell bytes status and stderr" {
-    const builtin = @import("builtin");
-    if (builtin.target.os.tag != .macos and builtin.target.os.tag != .linux) return error.SkipZigTest;
-
-    const alloc = std.testing.allocator;
-    const data_classes = [_][]const u8{
-        "",
-        "-leading",
-        "-h",
-        "-V",
-        "-",
-        "100%",
-        "\\x41",
-        "printable ASCII",
-        "caf\u{00e9}",
-    };
-    for ([_][]const u8{
-        "x",
-        "hello world",
-        "hello\\n",
-        "%%",
-        "literal\\npercent:%%",
-    }) |format| {
-        const command = try buildPrintfCommand(alloc, format, &.{});
-        defer alloc.free(command);
-        try expectNativePrintfEquivalent(command, builtin.target.os.tag);
-    }
-    for ([_][]const u8{ "%s", "prefix:%s", "%s:suffix", "a\\n%%:%s" }) |format| {
-        for (data_classes) |data| {
-            const command = try buildPrintfCommand(alloc, format, &.{data});
-            defer alloc.free(command);
-            try expectNativePrintfEquivalent(command, builtin.target.os.tag);
-        }
-    }
-    for (data_classes) |first| {
-        for (data_classes) |second| {
-            const command = try buildPrintfCommand(alloc, "%s:%s", &.{ first, second });
-            defer alloc.free(command);
-            try expectNativePrintfEquivalent(command, builtin.target.os.tag);
         }
     }
 }
@@ -2722,16 +1711,10 @@ const ParityShell = struct {
     /// and `nomatch` options before every command (`zsh_command_prelude` in
     /// `src/core/terminal/shell_resolver.zig`), so zsh here does too.
     prelude: []const u8 = "",
-    /// Whether this shell stands in for options a user's startup files can
-    /// turn on. fx runs direct read-only commands without a shell, so only
-    /// the commands it hands to a shell are compared with this one.
-    user_options: bool = false,
 };
 
 /// `/bin/sh` is dash on Debian and Ubuntu and bash in POSIX mode on macOS,
-/// so dash is listed on its own as well. fx replays a user's zsh glob
-/// options, and `extendedglob` makes `^` and `#` glob operators, so zsh also
-/// runs with it on.
+/// so dash is listed on its own as well.
 const parity_shells = [_]ParityShell{
     .{ .name = "sh", .paths = &.{"/bin/sh"}, .flags = &.{"-c"}, .guards_special_builtins = false },
     .{ .name = "dash", .paths = &.{ "/bin/dash", "/usr/bin/dash" }, .flags = &.{"-c"}, .guards_special_builtins = false },
@@ -2748,32 +1731,14 @@ const parity_shells = [_]ParityShell{
         .guards_special_builtins = true,
         .prelude = "\\builtin unsetopt equals nomatch\n",
     },
-    .{
-        .name = "zsh with extendedglob",
-        .paths = &.{ "/bin/zsh", "/usr/bin/zsh" },
-        .flags = &.{ "-f", "-c" },
-        .guards_special_builtins = true,
-        .prelude = "\\builtin unsetopt equals nomatch\n\\builtin setopt extendedglob\n",
-        .user_options = true,
-    },
 };
 
 const parity_recorder = "#!/bin/sh\nprintf '%s\\0' \"$#\" \"$@\" >> \"$FX_PARITY_LOG\"\n";
 
-const ParityOrder = enum {
-    /// `&&` stages run one after another.
-    sequence,
-    /// Pipeline stages run at the same time, so their records can interleave.
-    any_order,
-};
-
 const ParityExpectation = struct {
-    /// Each stage's words, program first.
+    /// Each stage's words, program first. Pipeline stages run at the same time,
+    /// so their records can interleave.
     stages: []const []const []const u8,
-    order: ParityOrder,
-    /// Whether fx hands the command to a shell, rather than running it
-    /// itself.
-    runs_in_shell: bool,
 };
 
 const ParityRun = struct {
@@ -2787,22 +1752,10 @@ const ParityRun = struct {
 
 const ParityMode = enum { must_run_without_review, if_run_without_review };
 
-/// What fx parsed for each review-free path that accepts `command`. Empty
-/// when both send it to review. Allocates from `arena`.
+/// What fx parsed when the direct planner accepts `command`. Empty when it
+/// sends `command` to review. Allocates from `arena`.
 fn parityExpectations(arena: std.mem.Allocator, command: []const u8) ![]const ParityExpectation {
     var expectations: std.ArrayList(ParityExpectation) = .empty;
-    if (try knownReversibleAutoCommand(arena, command, false)) {
-        // Splits the way `knownReversibleAutoCommand` does.
-        const argv = try command_lex.tokenize_argv(arena, command);
-        var stages: std.ArrayList([]const []const u8) = .empty;
-        var start: usize = 0;
-        for (0..argv.tokens.len + 1) |index| {
-            if (index < argv.tokens.len and !isStageSeparator(argv.tokens[index])) continue;
-            try stages.append(arena, try parityWords(arena, withoutStderrToStdout(argv.tokens[start..index])));
-            start = index + 1;
-        }
-        try expectations.append(arena, .{ .stages = stages.items, .order = .sequence, .runs_in_shell = true });
-    }
     const admission = try planWithGit(arena, command, "/workspace", false, @import("builtin").target.os.tag, test_git, null);
     if (admission == .direct_read_only) {
         // Splits the way `planWithGit` does: one stage per pipeline segment.
@@ -2812,7 +1765,7 @@ fn parityExpectations(arena: std.mem.Allocator, command: []const u8) ![]const Pa
             const argv = try command_lex.tokenize_argv(arena, segment.text);
             try stages.append(arena, try parityWords(arena, argv.tokens));
         }
-        try expectations.append(arena, .{ .stages = stages.items, .order = .any_order, .runs_in_shell = false });
+        try expectations.append(arena, .{ .stages = stages.items });
     }
     return expectations.items;
 }
@@ -2842,7 +1795,6 @@ fn checkShellParity(command: []const u8, mode: ParityMode) !void {
         const path = try parityShellPath(shell) orelse continue;
         const run = try runParityShell(arena, path, shell, command);
         for (expectations) |expectation| {
-            if (shell.user_options and !expectation.runs_in_shell) continue;
             try expectParity(arena, expectation, run, shell.name, command);
         }
     }
@@ -2985,12 +1937,8 @@ fn expectParity(
     shell_name: []const u8,
     command: []const u8,
 ) !void {
-    var expected = expectation.stages;
-    var actual = run.records;
-    if (expectation.order == .any_order) {
-        expected = try sortedParityRecords(arena, expected);
-        actual = try sortedParityRecords(arena, actual);
-    }
+    const expected = try sortedParityRecords(arena, expectation.stages);
+    const actual = try sortedParityRecords(arena, run.records);
     const exited_cleanly = switch (run.term) {
         .exited => |code| code == 0,
         else => false,
@@ -3069,14 +2017,6 @@ fn sameParityRecords(expected: []const []const []const u8, actual: []const []con
 /// Every form of command that fx runs without review. Each must still be
 /// review-free and must run in every shell exactly as fx parsed it.
 const parity_review_free_commands = [_][]const u8{
-    "node -v",
-    "node --version",
-    "npm -v",
-    "which node",
-    "which node npm bun",
-    // An escaped blank at the end is part of the last word.
-    "which node\\ ",
-    "which node\\\t",
     "git status",
     "git status -s",
     "git status -sb",
@@ -3085,33 +2025,9 @@ const parity_review_free_commands = [_][]const u8{
     "git status --porcelain",
     "git status --short src",
     "git status --short -- src",
-    "npm install",
-    "npm i",
-    "npm ci",
-    "npm test",
-    "npm install --save-dev typescript",
-    "npm run build",
-    "npm run lint -- --fix",
-    "bun -v",
-    "bun install",
-    "bun test",
-    "bun run dev",
-    "pnpm install",
-    "pnpm test",
-    "pnpm run build",
-    "yarn install",
-    "yarn test",
-    "yarn run lint",
-    "zig build",
-    "zig build test",
-    "zig build -Doptimize=ReleaseSafe",
-    "node -v && npm -v",
-    "npm test 2>&1",
-    "npm run 'build:prod'",
-    "npm run \"build:prod\"",
-    "npm run 'with space'",
     "git   status",
-    "npm\ttest",
+    "git diff",
+    "git log -n 5",
     "pwd",
     "pwd -P",
     "ls",
@@ -3119,32 +2035,29 @@ const parity_review_free_commands = [_][]const u8{
     "ls -1 src",
     "ls -- -dashed",
     "ls 'with space'",
-    "wc -l",
     "cat",
-    "head",
-    "head -n 5",
-    "tail -n 20",
-    "git diff",
-    "git log -n 5",
-    "printf 'hello\\n'",
-    "ls | wc -l",
-    "printf x | cat",
-    "git log -n 5 | head -n 3",
-    "fx session current",
-    "fx session current --json",
-    "fx session current --tail 3",
-    "fx session current --tail=3 --json",
-    "fx session info",
-    "fx session info --json",
-    "fx session status linking",
-    "fx session status 'linking 3/7'",
-    "fx session status \"112 passed, 3 failed\"",
-    "fx session status ''",
+    "ls | cat",
+    "pwd | cat",
+    "git status --short | cat",
+    "git log -n 5 | cat",
 };
 
 /// Near misses that fx may or may not run without review. When it does,
 /// they must still run as fx parsed them.
 const parity_probe_commands = [_][]const u8{
+    "node -v",
+    "npm test",
+    "zig build",
+    "which sh",
+    "printf x",
+    "wc -l",
+    "head",
+    "tail",
+    "grep foo",
+    "fx session current",
+    "ls | wc -l",
+    "ls && pwd",
+    "git status 2>&1",
     "git remote -v",
     "git worktree list",
     "git worktree list --porcelain",
@@ -3320,23 +2233,6 @@ test "harden auto git routing: planGitStatus admits -sb and pathspecs and reject
         "git status :!f.txt",
     }) |command| {
         try expectApproval(command, false, .linux, .unsupported_argument);
-    }
-}
-
-test "harden auto git routing: knownReversibleAutoCommand excludes all git forms" {
-    for ([_][]const u8{
-        "git status",
-        "git status -sb",
-        "git status -v",
-        "git remote -v",
-        "git worktree list",
-        "git worktree list --porcelain",
-        "git fetch",
-        "git fetch origin main",
-        "git status 2>&1",
-        "git status && npm test",
-    }) |command| {
-        try std.testing.expect(!try knownReversibleAutoCommand(std.testing.allocator, command, false));
     }
 }
 
@@ -3651,4 +2547,232 @@ test "collectGitTargetDirs stays bounded and fails closed on fuzzed commands" {
 
 test "every saved input of the collect_git_target_dirs fuzz target starts with the length of the bytes it holds, within its buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").collect_git_target_dirs, collect_git_target_dirs_buffer_bytes);
+}
+
+test "auto shell planner rejects commands outside the six-command set" {
+    const rejected = [_][]const u8{
+        "node -v",
+        "which sh",
+        "npm test",
+        "npm install",
+        "npm i",
+        "npm ci",
+        "npm run build",
+        "bun test",
+        "pnpm test",
+        "yarn test",
+        "zig build",
+        "zig build test",
+        "fx session current",
+        "fx session info",
+        "fx session status ok",
+        "printf x",
+        "wc -l",
+        "head",
+        "head -n 5",
+        "tail",
+        "tail -n 5",
+        "grep x",
+        "git status && ls",
+        "git status 2>&1",
+        "git status | wc -l",
+        "ls | head -n 5",
+        "cat README.md",
+    };
+    const direct = [_][]const u8{
+        "pwd",
+        "pwd -P",
+        "ls",
+        "ls -la",
+        "cat",
+        "git status",
+        "git diff",
+        "git log -n 5",
+        "ls | cat",
+        "pwd | cat",
+        "git status --short | cat",
+    };
+
+    for ([_]std.Target.Os.Tag{ .macos, .linux }) |target_os| {
+        for (rejected) |command| {
+            var admission = try planWithGit(
+                std.testing.allocator,
+                command,
+                "/workspace",
+                false,
+                target_os,
+                test_git,
+                null,
+            );
+            defer admission.deinit(std.testing.allocator);
+            switch (admission) {
+                .approval_required => {},
+                .direct_read_only => return error.TestExpectedApproval,
+            }
+        }
+        for (direct) |command| {
+            var admission = try expectDirect(command, target_os);
+            admission.deinit(std.testing.allocator);
+        }
+    }
+}
+
+test "auto shell planner fixed-seed fuzz admits only the six-command set" {
+    const alloc = std.testing.allocator;
+    const allowed_cmds = [_][]const u8{
+        "pwd",
+        "ls",
+        "cat",
+        "git status",
+        "git diff",
+        "git log",
+    };
+    const removed_cmds = [_][]const u8{
+        "node",
+        "which",
+        "npm",
+        "bun",
+        "pnpm",
+        "yarn",
+        "zig",
+        "fx",
+        "printf",
+        "wc",
+        "head",
+        "tail",
+        "grep",
+        "echo",
+        "true",
+    };
+    const args_pool = [_][]const u8{
+        "-v",
+        "test",
+        "build",
+        "install",
+        "run",
+        "status",
+        "diff",
+        "log",
+        "session current",
+        "x",
+        "-l",
+        "-n 1",
+        "README.md",
+        "--",
+        "2>&1",
+        "-la",
+        "-P",
+    };
+    const joiners = [_][]const u8{ " | ", " && ", " ; ", " || " };
+
+    var prng = std.Random.DefaultPrng.init(0x2026_1227);
+    const rng = prng.random();
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(alloc);
+    var admitted: usize = 0;
+
+    for (0..1500) |_| {
+        buf.clearRetainingCapacity();
+        const stages = rng.intRangeAtMost(usize, 1, 3);
+        var used_removed = false;
+        var used_disallowed_joiner = false;
+
+        for (0..stages) |stage_idx| {
+            if (stage_idx > 0) {
+                const joiner = joiners[rng.uintLessThan(usize, joiners.len)];
+                if (!std.mem.eql(u8, joiner, " | ")) used_disallowed_joiner = true;
+                try buf.appendSlice(alloc, joiner);
+            }
+            const pick_removed = rng.boolean();
+            const entry = if (pick_removed) blk: {
+                used_removed = true;
+                break :blk removed_cmds[rng.uintLessThan(usize, removed_cmds.len)];
+            } else allowed_cmds[rng.uintLessThan(usize, allowed_cmds.len)];
+
+            const space_idx = std.mem.findScalar(u8, entry, ' ');
+            const head = if (space_idx) |i| entry[0..i] else entry;
+            const quote_kind = rng.uintLessThan(u8, 6);
+            if (quote_kind == 0) {
+                try buf.append(alloc, '\'');
+                try buf.appendSlice(alloc, head);
+                try buf.append(alloc, '\'');
+            } else if (quote_kind == 1) {
+                try buf.append(alloc, '"');
+                try buf.appendSlice(alloc, head);
+                try buf.append(alloc, '"');
+            } else {
+                try buf.appendSlice(alloc, head);
+            }
+            if (space_idx) |i| {
+                try buf.appendSlice(alloc, entry[i..]);
+            }
+
+            const arg_count = rng.intRangeAtMost(usize, 0, 2);
+            for (0..arg_count) |_| {
+                try buf.append(alloc, ' ');
+                const arg = args_pool[rng.uintLessThan(usize, args_pool.len)];
+                const aq = rng.uintLessThan(u8, 8);
+                if (aq == 0) {
+                    try buf.append(alloc, '\'');
+                    try buf.appendSlice(alloc, arg);
+                    try buf.append(alloc, '\'');
+                } else if (aq == 1) {
+                    try buf.append(alloc, '"');
+                    try buf.appendSlice(alloc, arg);
+                    try buf.append(alloc, '"');
+                } else {
+                    try buf.appendSlice(alloc, arg);
+                }
+            }
+        }
+
+        const cmd = buf.items;
+
+        for ([_]std.Target.Os.Tag{ .macos, .linux }) |target_os| {
+            var admission = try planWithGit(alloc, cmd, "/workspace", false, target_os, test_git, null);
+            defer admission.deinit(alloc);
+            if (admission != .direct_read_only) continue;
+
+            admitted += 1;
+            try std.testing.expect(!used_removed);
+            try std.testing.expect(!used_disallowed_joiner);
+            const direct_plan = admission.direct_read_only;
+            try std.testing.expect(direct_plan.stages.len > 0);
+            for (direct_plan.stages) |stage| {
+                if (std.mem.eql(u8, stage.executable, "/bin/pwd") or
+                    std.mem.eql(u8, stage.executable, "/bin/ls"))
+                {
+                    try std.testing.expectEqual(EnvironmentProfile.basic_read_only, stage.environment_profile);
+                } else if (std.mem.eql(u8, stage.executable, "/bin/cat")) {
+                    try std.testing.expectEqual(EnvironmentProfile.basic_read_only, stage.environment_profile);
+                    try std.testing.expectEqual(@as(usize, 1), stage.argv.len);
+                } else if (std.mem.eql(u8, stage.executable, "/usr/bin/git")) {
+                    try std.testing.expectEqual(EnvironmentProfile.git_read_only, stage.environment_profile);
+                    var idx: usize = 1;
+                    while (idx < stage.argv.len) {
+                        const tok = stage.argv[idx];
+                        if (std.mem.eql(u8, tok, "-c")) {
+                            idx += 2;
+                            continue;
+                        }
+                        if (std.mem.startsWith(u8, tok, "-")) {
+                            idx += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    try std.testing.expect(idx < stage.argv.len);
+                    const sub = stage.argv[idx];
+                    try std.testing.expect(
+                        std.mem.eql(u8, sub, "status") or
+                            std.mem.eql(u8, sub, "diff") or
+                            std.mem.eql(u8, sub, "log"),
+                    );
+                } else {
+                    return error.TestExpectedApproval;
+                }
+            }
+        }
+    }
+    try std.testing.expect(admitted > 0);
 }
