@@ -9,7 +9,18 @@ import { FX_BIN } from "../evals/eval-helpers";
 import { ignoresFileModes } from "./file-modes";
 import { pidWrittenTo, processAlive, signalProcess } from "./process-alive";
 import { Profile } from "./shell-sessions";
-import { fakeGatewayFinalText, fakeGatewayToolCall, heldFakeGatewayFinalText, startUpgradeServer, tmuxAvailable } from "./tmux-helpers";
+import { fakeGatewayFinalText, fakeGatewayToolCall, heldFakeGatewayFinalText, startUpgradeServer, tmuxAvailable, type TmuxSession } from "./tmux-helpers";
+
+async function closeMonitorMenu(session: TmuxSession, timeoutMs = 15_000): Promise<void> {
+  if ((await session.capturePane()).includes("esc back")) {
+    await session.sendKeys("Escape");
+    await session.waitForPane((pane) => !pane.includes("esc back"), timeoutMs);
+  }
+  if ((await session.capturePane()).includes("esc close")) {
+    await session.sendKeys("Escape");
+    await session.waitForPane((pane) => !pane.includes("esc close"), timeoutMs);
+  }
+}
 
 const TIMEOUT = 120_000;
 // A poller that records its pid and prints one line a second.
@@ -748,8 +759,7 @@ for (const mode of ["auto", "full-access"] as const) for (const [variant, approv
     await second.session.sendKeys("Enter");
     await second.session.waitForText("ask the agent to start it again", 15_000);
     expect(monitorTrace(profile, "event=resume id=")).toHaveLength(0);
-    await second.session.sendKeys("Escape");
-    await second.session.sendKeys("Escape");
+    await closeMonitorMenu(second.session);
 
     expect(profile.gateway.requests.length).toBe(requests);
     expect(profile.gateway.classifierRequests.length).toBe(reviews);
@@ -1472,7 +1482,7 @@ upgradeScenario("monitor auto-update relaunches on a clean quiet schedule and pr
   await shell.session.waitForStableComposer(30_000);
   await shell.session.sendText("/monitor");
   await shell.session.waitForText("test-build", 15_000);
-  await shell.session.sendKeys("Escape");
+  await closeMonitorMenu(shell.session);
   await shell.quit();
 });
 
@@ -1860,7 +1870,7 @@ scenario("a monitor's id in the trace holds no label, command, or prompt text, a
   await shell.session.waitForReplyAndTurnEnd("BOTH_STOPPED", 30_000);
   await shell.session.sendText("/monitor list");
   await shell.session.waitForText("No monitors are running.", 30_000);
-  await shell.session.sendKeys("Escape");
+  await closeMonitorMenu(shell.session);
   await shell.quit();
 
   const trace = readFileSync(profile.wiring, "utf8");
@@ -1957,7 +1967,7 @@ scenario("/monitor opens an inline menu with list, 40-column fit, detail, stop a
   expect(emptyPane).toContain("Monitors");
   expect(emptyPane).toContain("No monitors are running.");
   expect(emptyPane).not.toContain("monitor: No monitors are running.");
-  await shell.session.sendKeys("Escape");
+  await closeMonitorMenu(shell.session);
   await shell.quit();
 });
 
@@ -2006,8 +2016,7 @@ scenario("/monitor menu refreshes event counts live in both list and detail view
   expect(detailAfter).toContain("Stop monitor");
   expect(detailAfter).toContain("2/100");
 
-  await shell.session.sendKeys("Escape");
-  await shell.session.sendKeys("Escape");
+  await closeMonitorMenu(shell.session);
   await shell.quit();
 });
 
@@ -2817,8 +2826,7 @@ scenario("monitor recovery: a schedule reopened while paused stops on its first 
   await first.session.sendKeys("Down");
   await first.session.sendKeys("Enter");
   await first.session.waitForText("Resume monitor", 10_000);
-  await first.session.sendKeys("Escape");
-  await first.session.sendKeys("Escape");
+  await closeMonitorMenu(first.session);
   await first.quit();
   expect(JSON.parse(readFileSync(file, "utf8")).monitors[0]).toMatchObject({ paused: true, until: "^DONE$" });
 
@@ -3075,8 +3083,7 @@ for (const mode of ["ask", "auto"] as const) {
     expect(profile.gateway.requests.length).toBe(requests);
     expect(profile.gateway.classifierRequests.length).toBe(reviews);
     expect(monitorTrace(profile, secretToken)).toHaveLength(0);
-    await shell.session.sendKeys("Escape");
-    await shell.session.sendKeys("Escape");
+    await closeMonitorMenu(shell.session);
     await shell.quit();
     expect(processAlive(resumedPid)).toBe(false);
   });
@@ -3381,8 +3388,7 @@ scenario("monitor details show live states, timing, countdowns, latest output, r
   expect(mon3Detail).toContain("0/100 (100 left)");
   expect(mon3Detail).not.toContain("mon-3.log");
 
-  await shell.session.sendKeys("Escape");
-  await shell.session.sendKeys("Escape");
+  await closeMonitorMenu(shell.session);
   await shell.quit();
 });
 
@@ -3591,7 +3597,7 @@ scenario("monitor log: retained log path, terminal-safe preview, and file bytes 
 
   await shell.session.sendKeys("Escape");
   await shell.session.waitForText("Monitors 1", 10_000);
-  await shell.session.sendKeys("Escape");
+  await closeMonitorMenu(shell.session);
   await shell.quit();
 });
 
@@ -3637,7 +3643,7 @@ scenario("monitor recovery restores longest future reminder across two restarts 
   expect(menu1).toContain("quarterly");
   expect(menu1).toContain("every 30d");
   expect(menu1).toContain("0/100");
-  await second.session.sendKeys("Escape");
+  await closeMonitorMenu(second.session);
   expect(profile.gateway.requests.length).toBe(reqsBeforeRestart1);
   expect(monitorTrace(profile, "event=restore_paused")).toHaveLength(0);
   expect(second.stderrText()).toBe("");
@@ -3714,7 +3720,7 @@ scenario("monitor recovery preserves event count across crash and delivers one o
   await waitFor(() => monitorTrace(profile, "event=restored id=mon-1").length >= 2, "event-count restore", 30_000);
   await third.session.sendText("/monitor");
   await third.session.waitForText("7/100", 30_000);
-  await third.session.sendKeys("Escape");
+  await closeMonitorMenu(third.session);
   expect(profile.gateway.requests.length).toBe(reqsBeforeCountReopen);
   await third.quit();
   const afterCount = JSON.parse(readFileSync(file, "utf8"));
@@ -3731,7 +3737,7 @@ scenario("monitor recovery preserves event count across crash and delivers one o
   expect(profile.gateway.requests.length).toBe(reqsBeforeOverdue + 1);
   await fourth.session.sendText("/monitor");
   await fourth.session.waitForText("8/100", 30_000);
-  await fourth.session.sendKeys("Escape");
+  await closeMonitorMenu(fourth.session);
   await fourth.quit();
   const afterOverdue = JSON.parse(readFileSync(file, "utf8"));
   expect(afterOverdue.monitors[0].events_emitted).toBe(8);
@@ -3991,7 +3997,7 @@ scenario("monitor recovery restores full-access scheduled echo green every 5m wi
   expect(menuPane).toContain("green");
   expect(menuPane).toContain("every 5m");
   expect(menuPane).toContain("0/100");
-  await second.session.sendKeys("Escape");
+  await closeMonitorMenu(second.session);
   expect(profile.gateway.requests.length).toBe(reqsBeforeReopen);
   expect(monitorTrace(profile, "event=restore_paused")).toHaveLength(0);
   await second.quit();
@@ -4194,8 +4200,7 @@ scenario("monitor recovery handles overdue single check, ask-mode restart, a per
   await s3.session.sendKeys("Down");
   await s3.session.sendKeys("Enter");
   await s3.session.waitForText("Monitor mon-1 paused.", 15_000);
-  await s3.session.sendKeys("Escape");
-  await s3.session.sendKeys("Escape");
+  await closeMonitorMenu(s3.session);
   await s3.quit();
   const pausedOnDisk = JSON.parse(readFileSync(file, "utf8"));
   expect(pausedOnDisk.monitors).toHaveLength(1);
@@ -4496,6 +4501,6 @@ scenario("short monitor: 80x12 detail pins action with feedback, detail consumes
   expect(promptLine.trim()).toBe("┃");
   expect(monitorTrace(profile, "event=start id=mon-2")).toHaveLength(0);
 
-  await shell.session.sendKeys("Escape");
+  await closeMonitorMenu(shell.session);
   await shell.quit();
 });
