@@ -7675,7 +7675,7 @@ describe("gateway stream lifecycle", () => {
       expect(inlineRes.resumedOutput).toBe(inlineRes.liveOutput);
       expect(inlineRes.logText).not.toContain('"type":"tool_result_view_cap"');
 
-      // Shell's own 64 KiB snapshot is not cut by the store and writes zero tool_result_view_cap items.
+      // Shell's own 16 KiB truncated preview is not cut by the store and writes zero tool_result_view_cap items.
       writeFileSync(join(root.workspace, ".fx.json"), "{}");
       const shTrace = join(root.root, "trace-shell.log");
       let shPhase = 0;
@@ -7781,6 +7781,364 @@ describe("gateway stream lifecycle", () => {
       rmSync(root.root, { recursive: true, force: true });
     }
   });
+
+  test("shell keeps 48 KiB output inline whole without a replay handle across live and resumed turns", async () => {
+    const root = createFixtureRoot("shell-inline-48k-resume");
+    const tracePath = join(root.root, "trace-shell-48k.log");
+    const payload = `HEAD_48K\n${"a".repeat(48 * 1024)}\nTAIL_48K\n`;
+    writeFileSync(join(root.workspace, "out-48k.txt"), payload);
+    writeFileSync(join(root.workspace, ".fx.json"), "{}");
+
+    let step = 0;
+    let liveRaw = "";
+    let resumedRaw = "";
+    const gateway = startGateway((body) => {
+      if (body.includes(TITLE_GENERATION_MARKER)) return fakeGatewayFinalText("Shell 48k test");
+      switch (step++) {
+        case 0:
+          return fakeGatewayToolCall("call_sh_48k", "shell", {
+            action: "run",
+            command: "cat out-48k.txt",
+            profile: "clean",
+          });
+        case 1:
+          liveRaw = toolResultOutput(body, "call_sh_48k");
+          return fakeGatewayFinalText("SH48_LIVE_OK");
+        case 2:
+          resumedRaw = toolResultOutput(body, "call_sh_48k");
+          return fakeGatewayFinalText("SH48_RESUME_OK");
+        default:
+          return new Response("unexpected request", { status: 500 });
+      }
+    });
+    try {
+      const env = {
+        ...fixtureEnv(root, gateway, tracePath),
+        FX_TRACE_SCOPES: "tool,shell,session,agent,core,gateway,stream",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+      };
+      const first = await runFx(["ask", "--json", "--yolo", "Run 48 KiB command."], {
+        cwd: root.workspace,
+        env,
+        timeoutMs: 30_000,
+      });
+      expect(first.code, `trace=${tracePath}\n${first.stderr}`).toBe(0);
+      const sid = parseAskJson(first.stdout).session_id;
+      const second = await runFx(["ask", "--json", "--yolo", "--resume", sid, "Confirm 48 KiB output."], {
+        cwd: root.workspace,
+        env,
+        timeoutMs: 30_000,
+      });
+      expect(second.code, `trace=${tracePath}\n${second.stderr}`).toBe(0);
+
+      const liveBytes = Buffer.byteLength(liveRaw, "utf8");
+      expect(liveBytes, `trace=${tracePath}`).toBeGreaterThan(48 * 1024);
+      expect(liveBytes, `trace=${tracePath}`).toBeLessThanOrEqual(64 * 1024);
+      const parsed = JSON.parse(liveRaw) as ShellResult;
+      expect(parsed.exit_code).toBe(0);
+      expect(parsed.output_truncated).toBeUndefined();
+      expect(parsed.full_output_handle).toBeUndefined();
+      expect(parsed.output_delta).toBe(payload);
+      expect(resumedRaw).toBe(liveRaw);
+
+      const logText = readFileSync(join(sessionDir(root.home, sid), "log.jsonl"), "utf8");
+      expect(logText, `trace=${tracePath}`).not.toContain('"type":"tool_result_view_cap"');
+      const traceText = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+      expect(traceText, `trace=${tracePath}`).not.toContain("model-facing tool result truncated label=shell");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 40_000);
+
+  test("shell replay handles page over-64 KiB plain output and 32 KiB escaped output via read_tool_result", async () => {
+    const root = createFixtureRoot("shell-replay-90k-32k");
+    const tracePath = join(root.root, "trace-shell-replay.log");
+    const plainLines = [
+      "P90_HEAD",
+      ...Array.from({ length: 450 }, (_, i) => `p-${String(i).padStart(3, "0")}-${"x".repeat(92)}`),
+      "P90_MID_42",
+      ...Array.from({ length: 450 }, (_, i) => `q-${String(i).padStart(3, "0")}-${"y".repeat(92)}`),
+      "P90_TAIL",
+    ];
+    writeFileSync(join(root.workspace, "plain-90k.txt"), `${plainLines.join("\n")}\n`);
+    writeFileSync(
+      join(root.workspace, "esc-32k.bin"),
+      Buffer.concat([
+        Buffer.from("E32_HEAD\n\x1b[31mRED\x1b[0m\t"),
+        Buffer.from([0x00, 0xff]),
+        Buffer.from(`\n${"e".repeat(32 * 1024)}\nE32_MID_77\nE32_TAIL\n`),
+      ]),
+    );
+    writeFileSync(join(root.workspace, ".fx.json"), "{}");
+
+    let step = 0;
+    let plainRaw = "";
+    let plainHandle = "";
+    let plainPage = "";
+    let plainQuery = "";
+    let escRaw = "";
+    let escHandle = "";
+    let escQuery = "";
+    const gateway = startGateway((body) => {
+      if (body.includes(TITLE_GENERATION_MARKER)) return fakeGatewayFinalText("Shell replay test");
+      switch (step++) {
+        case 0:
+          return fakeGatewayToolCall("sh_plain_90k", "shell", { action: "run", command: "cat plain-90k.txt", profile: "clean" });
+        case 1:
+          plainRaw = toolResultOutput(body, "sh_plain_90k");
+          plainHandle = shellResult(body, "sh_plain_90k").full_output_handle ?? "";
+          return fakeGatewayToolCall("rtr_plain_page", "read_tool_result", { handle: plainHandle, start_byte: 1, byte_count: 4096 });
+        case 2:
+          plainPage = toolResultOutput(body, "rtr_plain_page");
+          return fakeGatewayToolCall("rtr_plain_q", "read_tool_result", { handle: plainHandle, query: "P90_MID_42" });
+        case 3:
+          plainQuery = toolResultOutput(body, "rtr_plain_q");
+          return fakeGatewayToolCall("sh_esc_32k", "shell", { action: "run", command: "cat esc-32k.bin", profile: "clean" });
+        case 4:
+          escRaw = toolResultOutput(body, "sh_esc_32k");
+          escHandle = shellResult(body, "sh_esc_32k").full_output_handle ?? "";
+          return fakeGatewayToolCall("rtr_esc_q", "read_tool_result", { handle: escHandle, query: "E32_MID_77" });
+        case 5:
+          escQuery = toolResultOutput(body, "rtr_esc_q");
+          return fakeGatewayFinalText("REPLAY_OK");
+        default:
+          return new Response("unexpected request", { status: 500 });
+      }
+    });
+    try {
+      const env = {
+        ...fixtureEnv(root, gateway, tracePath),
+        FX_TRACE_SCOPES: "tool,shell,session,agent,core,gateway,stream",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+      };
+      const res = await runFx(["ask", "--json", "--yolo", "Read plain and escaped shell outputs."], {
+        cwd: root.workspace,
+        env,
+        timeoutMs: 30_000,
+      });
+      expect(res.code, `trace=${tracePath}\n${res.stderr}`).toBe(0);
+      const sid = parseAskJson(res.stdout).session_id;
+
+      const handleRe = /^fx-command-replay-[a-f0-9]+-[a-f0-9]{64}\.bin$/;
+      const rawControlRe = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
+
+      const plainBytes = Buffer.byteLength(plainRaw, "utf8");
+      expect(plainBytes).toBeGreaterThan(12 * 1024);
+      expect(plainBytes).toBeLessThanOrEqual(16 * 1024);
+      expect((JSON.parse(plainRaw) as ShellResult).output_truncated).toBe(true);
+      expect(plainHandle).toMatch(handleRe);
+      expect(Buffer.byteLength(plainPage, "utf8")).toBeLessThanOrEqual(64 * 1024);
+      expect(plainPage).toContain("P90_HEAD");
+      expect(rawControlRe.test(plainPage)).toBe(false);
+      expect(Buffer.byteLength(plainQuery, "utf8")).toBeLessThanOrEqual(64 * 1024);
+      expect(plainQuery).toContain("P90_MID_42");
+      expect(rawControlRe.test(plainQuery)).toBe(false);
+
+      const escBytes = Buffer.byteLength(escRaw, "utf8");
+      expect(escBytes).toBeLessThanOrEqual(64 * 1024);
+      const escParsed = JSON.parse(escRaw) as ShellResult;
+      expect(escParsed.output_truncated).toBeUndefined();
+      expect(escParsed.output_terminal_safe).toBe(true);
+      expect(escHandle).toMatch(handleRe);
+      expect(Buffer.byteLength(escQuery, "utf8")).toBeLessThanOrEqual(64 * 1024);
+      expect(escQuery).toContain("E32_MID_77");
+      expect(rawControlRe.test(escQuery)).toBe(false);
+      expect(escQuery).not.toContain("\ufffd");
+
+      const logText = readFileSync(join(sessionDir(root.home, sid), "log.jsonl"), "utf8");
+      expect(logText).not.toContain('"type":"tool_result_view_cap"');
+      const traceText = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+      expect(traceText).not.toContain("model-facing tool result truncated label=shell");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 40_000);
+
+  test("outside fuzz (fixed seed): shell inline cap handles random, split, and escaped outputs around 16 KiB and 64 KiB", async () => {
+    const root = createFixtureRoot("shell-cap-outside-fuzz");
+    const SEED = 0x5e11c409;
+    let state = SEED;
+    const nextRand = (): number => {
+      state = (state + 0x6d2b79f5) | 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const randInt = (lo: number, hi: number): number => lo + Math.floor(nextRand() * (hi - lo + 1));
+    const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
+    const isModelSafe = (buf: Buffer): boolean => {
+      if (buf.includes(0x00)) return false;
+      try {
+        utf8Decoder.decode(buf);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const makePayload = (len: number, byteClass: number): Buffer => {
+      const out = Buffer.allocUnsafe(len);
+      if (byteClass === 0) {
+        const ch = 0x61 + randInt(0, 25);
+        out.fill(ch);
+      } else if (byteClass === 1) {
+        const alphabet = 'a"b\\c\nd\re\tf';
+        for (let i = 0; i < len; i++) out[i] = alphabet.charCodeAt(randInt(0, alphabet.length - 1));
+      } else if (byteClass === 2) {
+        const chunks = [Buffer.from("é"), Buffer.from("☃"), Buffer.from("a")];
+        let pos = 0;
+        while (pos < len) {
+          const c = chunks[randInt(0, chunks.length - 1)]!;
+          if (pos + c.length <= len) {
+            c.copy(out, pos);
+            pos += c.length;
+          } else {
+            out[pos++] = 0x75;
+          }
+        }
+      } else {
+        const pool = [0x00, 0xff, 0x1b, 0x78, 0x0a];
+        for (let i = 0; i < len; i++) out[i] = pool[randInt(0, pool.length - 1)];
+      }
+      return out;
+    };
+
+    const caps = [8 * 1024, 16 * 1024, 64 * 1024, 128 * 1024] as const;
+    const sizeBands: Array<[number, number]> = [
+      [16 * 1024 - 512, 16 * 1024 + 512],
+      [32 * 1024 - 256, 32 * 1024 + 256],
+      [64 * 1024 - 512, 64 * 1024 + 512],
+      [80 * 1024, 90 * 1024],
+    ];
+    try {
+      const failures: string[] = [];
+      let trialIdx = 0;
+      for (const cfgCap of caps) {
+        const trials: Array<{ id: string; cmd: string; expectsEscaped: boolean; splitUtf8Streams: boolean; label: string }> = [];
+        for (let b = 0; b < 4; b++) {
+          const [lo, hi] = sizeBands[b]!;
+          const len = randInt(lo, hi);
+          const byteClass = (trialIdx + randInt(0, 3)) % 4;
+          const payload = makePayload(len, byteClass);
+          const splitAt = randInt(1, Math.max(1, len - 1));
+          const splitMode = trialIdx % 3;
+          let cmd: string;
+          if (splitMode === 0) {
+            const f = `fz-${trialIdx}.bin`;
+            writeFileSync(join(root.workspace, f), payload);
+            cmd = `cat ${f}`;
+          } else if (splitMode === 1) {
+            const fa = `fz-${trialIdx}-a.bin`;
+            const fb = `fz-${trialIdx}-b.bin`;
+            writeFileSync(join(root.workspace, fa), payload.subarray(0, splitAt));
+            writeFileSync(join(root.workspace, fb), payload.subarray(splitAt));
+            cmd = `cat ${fa} && cat ${fb}`;
+          } else {
+            const fa = `fz-${trialIdx}-o.bin`;
+            const fb = `fz-${trialIdx}-e.bin`;
+            writeFileSync(join(root.workspace, fa), payload.subarray(0, splitAt));
+            writeFileSync(join(root.workspace, fb), payload.subarray(splitAt));
+            cmd = `cat ${fa} && cat ${fb} >&2`;
+          }
+          trials.push({
+            id: `fz_${trialIdx}`,
+            cmd,
+            expectsEscaped: !isModelSafe(payload),
+            splitUtf8Streams: splitMode === 2 && byteClass === 2,
+            label: `t=${trialIdx} cap=${cfgCap} len=${len} cls=${byteClass} split=${splitMode}@${splitAt}`,
+          });
+          trialIdx++;
+        }
+
+        writeFileSync(join(root.workspace, ".fx.json"), JSON.stringify({ max_tool_result_bytes: cfgCap }));
+        const inlineCap = Math.min(cfgCap, 64 * 1024);
+        const previewCap = Math.min(cfgCap, 16 * 1024);
+
+        for (const noSave of [false, true]) {
+          const tracePath = join(root.root, `trace-fuzz-${cfgCap}-${noSave ? "nosave" : "saved"}.log`);
+          let step = 0;
+          const observed = new Map<string, string>();
+          const gateway = startGateway((body) => {
+            if (body.includes(TITLE_GENERATION_MARKER)) return fakeGatewayFinalText("Fuzz cap test");
+            if (step > 0) {
+              const prev = trials[step - 1]!;
+              observed.set(prev.id, toolResultOutput(body, prev.id));
+            }
+            const next = trials[step++];
+            if (!next) return fakeGatewayFinalText("FUZZ_BATCH_OK");
+            return fakeGatewayToolCall(next.id, "shell", { action: "run", command: next.cmd, profile: "clean" });
+          });
+          try {
+            const args = ["ask", "--json", "--yolo", ...(noSave ? ["--no-save"] : []), `Run fuzz batch ${cfgCap}.`];
+            const res = await runFx(args, {
+              cwd: root.workspace,
+              env: {
+                ...fixtureEnv(root, gateway, tracePath),
+                FX_TRACE_SCOPES: "tool,shell,session,agent,core,gateway,stream",
+                FX_DISABLE_KEYCHAIN: "1",
+                FX_AUTO_UPGRADE: "0",
+                FX_SOUND: "0",
+              },
+              timeoutMs: 30_000,
+            });
+            if (res.code !== 0) {
+              failures.push(`cap=${cfgCap} noSave=${noSave}: exit=${res.code} trace=${tracePath} stderr=${res.stderr.slice(0, 300)}`);
+              continue;
+            }
+            for (const trial of trials) {
+              const raw = observed.get(trial.id);
+              if (!raw) {
+                failures.push(`${trial.label} noSave=${noSave}: missing result`);
+                continue;
+              }
+              const bytes = Buffer.byteLength(raw, "utf8");
+              let parsed: ShellResult;
+              try {
+                parsed = JSON.parse(raw) as ShellResult;
+              } catch {
+                failures.push(`${trial.label} noSave=${noSave}: invalid JSON bytes=${bytes}`);
+                continue;
+              }
+              const truncated = parsed.output_truncated === true;
+              const hasHandle = parsed.full_output_handle !== undefined;
+              const expectHandle = truncated || trial.expectsEscaped || (trial.splitUtf8Streams && parsed.output_terminal_safe === true);
+              if (hasHandle !== expectHandle) {
+                failures.push(`${trial.label} noSave=${noSave}: hasHandle=${hasHandle} expected=${expectHandle} truncated=${truncated} escaped=${trial.expectsEscaped}`);
+              }
+              const bound = truncated ? (hasHandle ? previewCap : inlineCap) : inlineCap;
+              if (bytes > bound) {
+                failures.push(`${trial.label} noSave=${noSave}: bytes=${bytes} > bound=${bound} truncated=${truncated}`);
+              }
+              if (typeof parsed.output_delta !== "string") {
+                failures.push(`${trial.label} noSave=${noSave}: output_delta not string`);
+              }
+            }
+            const traceText = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+            if (traceText.includes("model-facing tool result truncated label=shell")) {
+              failures.push(`cap=${cfgCap} noSave=${noSave}: unexpected shell truncation trace=${tracePath}`);
+            }
+            if (!noSave) {
+              const sid = parseAskJson(res.stdout).session_id;
+              const logText = readFileSync(join(sessionDir(root.home, sid), "log.jsonl"), "utf8");
+              if (logText.includes('"type":"tool_result_view_cap"')) {
+                failures.push(`cap=${cfgCap}: unexpected tool_result_view_cap in log.jsonl`);
+              }
+            }
+          } finally {
+            gateway.stop();
+          }
+        }
+      }
+      expect(failures).toEqual([]);
+    } finally {
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 90_000);
 
   test.skipIf(!tmuxAvailable())("rejected shell calls remain visible without streamed activity", async () => {
     const root = createFixtureRoot("shell-rejection-status");

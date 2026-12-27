@@ -427,6 +427,70 @@ test "effectiveInlineCapForTool gives shell 64 KiB while keeping MCP at 16 KiB" 
     try std.testing.expectEqual(@as(usize, 128 * 1024), effectiveInlineCapForTool("read_file", 128 * 1024));
 }
 
+test "effectiveInlineCapForTool keeps tool ordering and monotonicity across seeded caps" {
+    var prng: std.Random.DefaultPrng = .init(0x7709_0001);
+    const rand = prng.random();
+    const boundaries = [_]usize{
+        0,
+        1,
+        min_configured_tool_result_bytes - 1,
+        min_configured_tool_result_bytes,
+        16 * 1024 - 1,
+        16 * 1024,
+        16 * 1024 + 1,
+        64 * 1024 - 1,
+        64 * 1024,
+        64 * 1024 + 1,
+        128 * 1024,
+        256 * 1024,
+        1024 * 1024 * 1024,
+        std.math.maxInt(usize),
+    };
+    const mcp_tools = [_][]const u8{ "mcp_a", "mcp__srv__op", "mcp_fixture_dump" };
+    const sized_tools = [_][]const u8{ "read_file", "grep_files", "read_tool_result", "shell_extra" };
+
+    var prev_shell: usize = 0;
+    var prev_mcp: usize = 0;
+    for (boundaries) |cap| {
+        const sh = effectiveInlineCapForTool("shell", cap);
+        const mcp = effectiveInlineCapForTool("mcp_fixture_dump", cap);
+        try std.testing.expectEqual(@min(cap, default_max_tool_result_bytes), sh);
+        try std.testing.expectEqual(@min(cap, unsized_tool_view_max_bytes), mcp);
+        try std.testing.expect(sh <= default_max_tool_result_bytes);
+        try std.testing.expect(mcp <= sh and sh <= cap);
+        try std.testing.expect(sh >= prev_shell and mcp >= prev_mcp);
+        prev_shell = sh;
+        prev_mcp = mcp;
+    }
+
+    for (0..2048) |_| {
+        const cap_a = rand.intRangeAtMost(usize, 0, 256 * 1024);
+        const cap_b = rand.intRangeAtMost(usize, 0, 256 * 1024);
+        const lo = @min(cap_a, cap_b);
+        const hi = @max(cap_a, cap_b);
+
+        const sh_lo = effectiveInlineCapForTool("shell", lo);
+        const sh_hi = effectiveInlineCapForTool("shell", hi);
+        try std.testing.expectEqual(@min(lo, default_max_tool_result_bytes), sh_lo);
+        try std.testing.expectEqual(@min(hi, default_max_tool_result_bytes), sh_hi);
+        try std.testing.expect(sh_lo <= sh_hi);
+        try std.testing.expect(sh_hi <= default_max_tool_result_bytes);
+
+        for (mcp_tools) |tool| {
+            const m_lo = effectiveInlineCapForTool(tool, lo);
+            const m_hi = effectiveInlineCapForTool(tool, hi);
+            try std.testing.expectEqual(@min(lo, unsized_tool_view_max_bytes), m_lo);
+            try std.testing.expect(m_lo <= m_hi);
+            try std.testing.expect(m_lo <= sh_lo);
+        }
+        for (sized_tools) |tool| {
+            try std.testing.expectEqual(lo, effectiveInlineCapForTool(tool, lo));
+            try std.testing.expectEqual(hi, effectiveInlineCapForTool(tool, hi));
+            try std.testing.expect(sh_hi <= effectiveInlineCapForTool(tool, hi));
+        }
+    }
+}
+
 test "model projection stability rejects non-utf8 identities" {
     var scratch_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer scratch_state.deinit();

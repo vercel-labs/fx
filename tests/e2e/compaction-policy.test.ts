@@ -1949,3 +1949,334 @@ test("outside fuzz (fixed seed): compaction tolerates earlier checkpoint entries
   });
   await runCompactionWithMalformedEarlierEntries(cases);
 }, 180_000);
+
+function estimateTextTokens(text: string): number {
+  const bytes = Buffer.from(text, "utf8");
+  let settled = 0;
+  let span = 0;
+  for (let i = 0; i < bytes.length; i++) {
+    const b = bytes[i]!;
+    if (b === 0x20 || (b >= 0x09 && b <= 0x0d)) {
+      if (span > 0) {
+        settled += Math.floor(span / 4) + (span % 4 !== 0 ? 1 : 0);
+        span = 0;
+      }
+    } else {
+      span++;
+    }
+  }
+  if (span > 0) settled += Math.floor(span / 4) + (span % 4 !== 0 ? 1 : 0);
+  return settled;
+}
+
+function flattenPromptText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) return content.map(flattenPromptText).join("");
+  if (content && typeof content === "object") {
+    const obj = content as Record<string, unknown>;
+    return `${flattenPromptText(obj.text)}${flattenPromptText(obj.value)}${flattenPromptText(obj.content)}`;
+  }
+  return "";
+}
+
+function findShellToolResult(request: { prompt?: PromptMessage[] }, callId: string): string | null {
+  for (const message of request.prompt ?? []) {
+    if (!Array.isArray(message.content)) continue;
+    for (const part of message.content as Array<Record<string, unknown>>) {
+      if (part.type === "tool-result" && part.toolCallId === callId) return flattenPromptText(part.output);
+    }
+  }
+  return null;
+}
+
+function makeShellPayload60k(index: number): string {
+  const tag = String(index).padStart(2, "0");
+  const fill = String.fromCharCode(0x61 + (index % 26));
+  const rows = [`CMD_${tag}_HEAD`];
+  for (let r = 0; r < 250; r++) rows.push(`c${tag}-r${String(r).padStart(3, "0")}:${fill.repeat(230)}`);
+  rows.push(`CMD_${tag}_TAIL`);
+  return `${rows.join("\n")}\n`;
+}
+
+function buildShellCompactionEnv(
+  root: string,
+  home: string,
+  model: string,
+  baseUrl: string,
+  chatUrl: string,
+  tracePath: string,
+): Record<string, string> {
+  return {
+    PATH: process.env.PATH ?? "/usr/bin:/bin",
+    HOME: home,
+    FX_HOME: join(home, ".fx"),
+    TMPDIR: root,
+    AI_GATEWAY_API_KEY: "synthetic-shell-compaction",
+    FX_DISABLE_KEYCHAIN: "1",
+    FX_E2E_DISABLE_DOTENV: "1",
+    FX_AUTO_UPGRADE: "0",
+    FX_SOUND: "0",
+    FX_MODEL: model,
+    FX_AUTO_COMPACT_PERCENT: "80",
+    FX_GATEWAY_BASE_URL: baseUrl,
+    FX_GATEWAY_CHAT_URL: chatUrl,
+    FX_TEST_GATEWAY_CHAT_URL: chatUrl,
+    FX_TEST_GATEWAY_MODELS_URL: `${baseUrl}/coding-agent/v1/models`,
+    FX_TRACE_LOG: tracePath,
+    FX_TRACE_SCOPES: "tool,shell,session,context_compaction",
+  };
+}
+
+test("shell 50x60 KB inline outputs trigger automatic compaction and keep every request within context_window", async () => {
+  const root = mkdtempSync(join(tmpdir(), "fx-shell-50x60k-"));
+  const home = join(root, "home");
+  const cwd = join(root, "workspace");
+  const tracePath = join(root, "trace.log");
+  mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+  mkdirSync(cwd, { mode: 0o700 });
+
+  const commandCount = 50;
+  for (let i = 0; i < commandCount; i++) {
+    writeFileSync(join(cwd, `cmd-${String(i).padStart(2, "0")}.txt`), makeShellPayload60k(i), { mode: 0o600 });
+  }
+  const model = "fixture/shell-50x60k";
+  const contextWindow = 128_000;
+  writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({ model, auto_upgrade: false }), { mode: 0o600 });
+
+  let issued = 0;
+  let summaryCalls = 0;
+  let maxRequestBytes = 0;
+  let maxRequestTokens = 0;
+  const overWindow: Array<{ kind: string; bytes: number; tokens: number }> = [];
+  const resultFailures: string[] = [];
+  const requestStats: Array<{ kind: string; bytes: number; tokens: number }> = [];
+  let inlineObserved = 0;
+  let lastChecked = -1;
+
+  const gateway = startDynamicFakeGateway((raw: string) => {
+    const request = JSON.parse(raw) as { tools?: unknown[]; toolChoice?: { type?: string }; prompt?: PromptMessage[] };
+    const userText = lastUserText(request);
+    const isSummary =
+      (request.tools?.length === 0 && request.toolChoice?.type === "none") ||
+      userText.includes("Write the compaction notes") ||
+      userText.includes("Your notes");
+    const kind = isSummary ? "summary" : "agent";
+    const bytes = Buffer.byteLength(raw, "utf8");
+    const tokens = estimateTextTokens(raw);
+    requestStats.push({ kind, bytes, tokens });
+    if (bytes > maxRequestBytes) maxRequestBytes = bytes;
+    if (tokens > maxRequestTokens) maxRequestTokens = tokens;
+    if (tokens > contextWindow) overWindow.push({ kind, bytes, tokens });
+
+    if (isSummary) {
+      summaryCalls += 1;
+      const headings = turnHeadings(userText);
+      return finalTextWithoutUsage(
+        headings.length > 0
+          ? turnNotes(headings, "compacted earlier shell outputs.")
+          : "Turn in progress\nIn between: compacted earlier shell outputs.",
+      );
+    }
+
+    if (issued > 0 && lastChecked < issued - 1) {
+      const prevIdx = issued - 1;
+      lastChecked = prevIdx;
+      const tag = String(prevIdx).padStart(2, "0");
+      const out = findShellToolResult(request, `sh_${tag}`);
+      if (out === null) {
+        resultFailures.push(`missing tool result for sh_${tag} on step ${issued}`);
+      } else {
+        inlineObserved += 1;
+        const outBytes = Buffer.byteLength(out, "utf8");
+        const parsed = JSON.parse(out) as { output_truncated?: boolean; full_output_handle?: string; output_delta?: string };
+        if (outBytes > 64 * 1024) resultFailures.push(`sh_${tag}: bytes=${outBytes} > 64 KiB`);
+        if (parsed.output_truncated !== undefined) resultFailures.push(`sh_${tag}: unexpectedly truncated`);
+        if (parsed.full_output_handle !== undefined) resultFailures.push(`sh_${tag}: unexpected full_output_handle`);
+        if (!parsed.output_delta?.includes(`CMD_${tag}_HEAD`) || !parsed.output_delta?.includes(`CMD_${tag}_TAIL`)) {
+          resultFailures.push(`sh_${tag}: missing head/tail marker`);
+        }
+      }
+    }
+
+    if (issued >= commandCount) return finalTextWithoutUsage("ALL_50_SHELL_DONE");
+    const nextTag = String(issued).padStart(2, "0");
+    issued += 1;
+    return fakeGatewayToolCall(`sh_${nextTag}`, "shell", {
+      action: "run",
+      command: `cat cmd-${nextTag}.txt`,
+      profile: "clean",
+    });
+  }, { models: [{ id: model, type: "language", tags: ["tool-use"], context_window: contextWindow, max_tokens: 8_192 }] });
+
+  let passed = false;
+  try {
+    const stdout = join(root, "ask.stdout");
+    const stderr = join(root, "ask.stderr");
+    const env = buildShellCompactionEnv(root, home, model, gateway.baseUrl, gateway.chatUrl, tracePath);
+    const child = bunSpawnFx(["ask", "--json", "--full-access", "Run all 50 shell commands."], {
+      cwd,
+      env,
+      stdin: "ignore",
+      stdout: Bun.file(stdout),
+      stderr: Bun.file(stderr),
+    });
+    const timer = setTimeout(() => child.kill("SIGKILL"), 90_000);
+    let code: number;
+    try { code = await child.exited; } finally { clearTimeout(timer); }
+    const errText = readFileSync(stderr, "utf8");
+    expect(code, `exit=${code} trace=${tracePath}\n${errText}`).toBe(0);
+
+    const answer = JSON.parse(readFileSync(stdout, "utf8").trim().split("\n").at(-1)!) as {
+      session_id: string;
+      output?: string;
+      final_output?: string;
+    };
+    expect(answer.output ?? answer.final_output).toBe("ALL_50_SHELL_DONE");
+    expect(issued).toBe(commandCount);
+    expect(inlineObserved).toBe(commandCount);
+    expect(resultFailures).toEqual([]);
+    expect(overWindow, `maxBytes=${maxRequestBytes} maxTokens=${maxRequestTokens} trace=${tracePath}`).toEqual([]);
+    expect(maxRequestBytes).toBeLessThan(600_000);
+
+    const compacted = endedLogLines(home, answer.session_id).filter((line: any) => line.kind === "compacted");
+    expect(compacted.length, `summaryCalls=${summaryCalls} trace=${tracePath}`).toBeGreaterThanOrEqual(1);
+
+    const logText = readFileSync(join(sessionDir(home, answer.session_id), "log.jsonl"), "utf8");
+    expect(logText).not.toContain('"type":"tool_result_view_cap"');
+
+    const traceText = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+    expect(traceText, `trace=${tracePath}`).toContain("decision=compact");
+    expect(traceText, `trace=${tracePath}`).toContain("committed");
+    expect(traceText).not.toContain("overflow_without_compaction");
+    expect(traceText).not.toContain("overflow_recovery_incomplete");
+    expect(traceText).not.toContain("transaction_failed");
+    expect(traceText).not.toContain("model-facing tool result truncated label=shell");
+    passed = true;
+  } finally {
+    gateway.stop();
+    if (passed) rmSync(root, { recursive: true, force: true });
+    else {
+      writeFileSync(join(root, "stats.json"), JSON.stringify({ issued, summaryCalls, maxRequestBytes, maxRequestTokens, overWindow, resultFailures, requestStats }, null, 2));
+      console.error(`shell 50x60k evidence retained: ${root}`);
+    }
+  }
+}, 120_000);
+
+test("small context windows keep shell requests within context_window and honor max_tool_result_bytes", async () => {
+  const scenarios: Array<{
+    label: string;
+    contextWindow: number;
+    maxTokens: number;
+    commandCount: number;
+    maxToolResultBytes?: number;
+  }> = [
+    { label: "ctx-32k", contextWindow: 32_768, maxTokens: 2_048, commandCount: 4 },
+    { label: "ctx-16k", contextWindow: 16_384, maxTokens: 1_024, commandCount: 1 },
+    { label: "ctx-16k-cap8k", contextWindow: 16_384, maxTokens: 1_024, commandCount: 1, maxToolResultBytes: 8_192 },
+  ];
+
+  for (const sc of scenarios) {
+    const root = mkdtempSync(join(tmpdir(), `fx-shell-${sc.label}-`));
+    const home = join(root, "home");
+    const cwd = join(root, "workspace");
+    const tracePath = join(root, "trace.log");
+    mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+    mkdirSync(cwd, { mode: 0o700 });
+    for (let i = 0; i < sc.commandCount; i++) {
+      writeFileSync(join(cwd, `cmd-${String(i).padStart(2, "0")}.txt`), makeShellPayload60k(i), { mode: 0o600 });
+    }
+    if (sc.maxToolResultBytes !== undefined) {
+      writeFileSync(join(cwd, ".fx.json"), JSON.stringify({ max_tool_result_bytes: sc.maxToolResultBytes }));
+    }
+    const model = `fixture/shell-${sc.label}`;
+    writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({ model, auto_upgrade: false }), { mode: 0o600 });
+
+    let issued = 0;
+    let summaryCalls = 0;
+    let firstResultBytes = 0;
+    let firstResultHandle = false;
+    let firstResultTruncated = false;
+    const stats: Array<{ kind: string; bytes: number; tokens: number }> = [];
+    const overWindow: Array<{ kind: string; bytes: number; tokens: number }> = [];
+    const gateway = startDynamicFakeGateway((raw: string) => {
+      const request = JSON.parse(raw) as { tools?: unknown[]; toolChoice?: { type?: string }; prompt?: PromptMessage[] };
+      const userText = lastUserText(request);
+      const isSummary =
+        (request.tools?.length === 0 && request.toolChoice?.type === "none") ||
+        userText.includes("Write the compaction notes") ||
+        userText.includes("Your notes");
+      const kind = isSummary ? "summary" : "agent";
+      const bytes = Buffer.byteLength(raw, "utf8");
+      const tokens = estimateTextTokens(raw);
+      stats.push({ kind, bytes, tokens });
+      if (tokens > sc.contextWindow) overWindow.push({ kind, bytes, tokens });
+
+      if (isSummary) {
+        summaryCalls += 1;
+        const headings = turnHeadings(userText);
+        return finalTextWithoutUsage(
+          headings.length > 0
+            ? turnNotes(headings, "compacted earlier shell output.")
+            : "Turn in progress\nIn between: compacted earlier shell output.",
+        );
+      }
+
+      if (issued === 1 && firstResultBytes === 0) {
+        const out = findShellToolResult(request, "sh_00");
+        if (out !== null) {
+          firstResultBytes = Buffer.byteLength(out, "utf8");
+          const parsed = JSON.parse(out) as { output_truncated?: boolean; full_output_handle?: string };
+          firstResultTruncated = parsed.output_truncated === true;
+          firstResultHandle = parsed.full_output_handle !== undefined;
+        }
+      }
+      if (issued >= sc.commandCount) return finalTextWithoutUsage(`SMALL_${sc.label}_DONE`);
+      const nextTag = String(issued).padStart(2, "0");
+      issued += 1;
+      return fakeGatewayToolCall(`sh_${nextTag}`, "shell", {
+        action: "run",
+        command: `cat cmd-${nextTag}.txt`,
+        profile: "clean",
+      });
+    }, { models: [{ id: model, type: "language", tags: ["tool-use"], context_window: sc.contextWindow, max_tokens: sc.maxTokens }] });
+
+    let passed = false;
+    try {
+      const stdout = join(root, "ask.stdout");
+      const stderr = join(root, "ask.stderr");
+      const env = buildShellCompactionEnv(root, home, model, gateway.baseUrl, gateway.chatUrl, tracePath);
+      const child = bunSpawnFx(["ask", "--json", "--full-access", `Run ${sc.label}.`], {
+        cwd,
+        env,
+        stdin: "ignore",
+        stdout: Bun.file(stdout),
+        stderr: Bun.file(stderr),
+      });
+      const timer = setTimeout(() => child.kill("SIGKILL"), 60_000);
+      let code: number;
+      try { code = await child.exited; } finally { clearTimeout(timer); }
+      const outText = existsSync(stdout) ? readFileSync(stdout, "utf8").trim() : "";
+      const errText = existsSync(stderr, "utf8") ? readFileSync(stderr, "utf8") : "";
+      expect(overWindow, `${sc.label}: stats=${JSON.stringify(stats)} trace=${tracePath}`).toEqual([]);
+      expect(errText, `${sc.label}: trace=${tracePath}`).not.toContain("panic:");
+      expect(existsSync(join(home, ".fx", "diagnostics", "last-crash.jsonl"))).toBe(false);
+      expect(code, `${sc.label}: exit=${code} out=${outText.slice(0, 500)} err=${errText.slice(0, 500)} stats=${JSON.stringify(stats)} trace=${tracePath}`).toBe(0);
+      const answer = JSON.parse(outText.split("\n").at(-1)!) as { output?: string; final_output?: string };
+      expect(answer.output ?? answer.final_output).toBe(`SMALL_${sc.label}_DONE`);
+      if (sc.maxToolResultBytes !== undefined) {
+        expect(firstResultBytes, `${sc.label}: expected capped result`).toBeGreaterThan(0);
+        expect(firstResultBytes).toBeLessThanOrEqual(sc.maxToolResultBytes);
+        expect(firstResultTruncated).toBe(true);
+        expect(firstResultHandle).toBe(true);
+      }
+      passed = true;
+    } finally {
+      gateway.stop();
+      if (passed) rmSync(root, { recursive: true, force: true });
+      else {
+        writeFileSync(join(root, "stats.json"), JSON.stringify({ sc, issued, summaryCalls, firstResultBytes, firstResultTruncated, firstResultHandle, stats, overWindow }, null, 2));
+        console.error(`small-context evidence retained (${sc.label}): ${root}`);
+      }
+    }
+  }
+}, 120_000);
