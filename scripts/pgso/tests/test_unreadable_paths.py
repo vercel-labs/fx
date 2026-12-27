@@ -444,6 +444,12 @@ class UnreadablePathTests(unittest.TestCase):
             for argument in argv:
                 if argument.startswith(str(pipeline_paths.root)) and not pathlib.Path(argument).exists():
                     pathlib.Path(argument).write_bytes(b"BC\xc0\xde")
+            if "run-passes" in argv:
+                passes = [argv[i + 1] for i in range(len(argv) - 1) if argv[i] == "--pass"]
+                return mock.Mock(
+                    stdout=json.dumps({"pass": "run-passes", "passes": {p: {"pass": p} for p in passes}}),
+                    stderr="",
+                )
             return mock.Mock(stdout='{"pass": "ok"}', stderr="")
 
         toolchain = mock.Mock(ir_size="ir_size.py", libllvm="libLLVM")
