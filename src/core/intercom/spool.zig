@@ -3503,39 +3503,53 @@ fn fuzzSpoolState(ctx: SpoolStateContext, smith: *std.testing.Smith) anyerror!vo
                 }
                 if (!tm.exists) {
                     try testing.expect(pollInboxStamp(io, scope_dir, target) == null);
-                } else if (tm.held_lock != null or time_mode < 2) {
+                } else if (tm.held_lock != null) {
                     const after = pollInboxStamp(io, scope_dir, target) orelse return error.TestUnexpectedResult;
                     try testing.expect(tm.last_stamp.?.eql(after));
-                } else if (time_mode == 2) {
-                    tm.stray_tmp = false;
-                    const after = pollInboxStamp(io, scope_dir, target) orelse return error.TestUnexpectedResult;
-                    try testing.expect(tm.last_stamp.?.eql(after));
-                    const dirs = try openInboxDirs(io, scope_dir, target);
-                    defer dirs.close(io);
-                    try expectDirCount(io, dirs.tmp, 0);
                 } else {
-                    // Already-acked pending entries are unlinked before old acks age out;
-                    // unacked expired messages receive a fresh `.expired` ack with `body_hash`.
-                    tm.stray_tmp = false;
-                    const prev_acks = tm.acks;
-                    tm.acks = @splat(@splat(null));
+                    var unlinked_acked = false;
                     for (0..spool_state_senders.len) |s| {
                         for (0..spool_state_msg_ids.len) |m| {
-                            if (tm.pending[s][m] != null) {
-                                if (prev_acks[s][m] == null) {
-                                    tm.acks[s][m] = .{
-                                        .status = .expired,
-                                        .reason = "ttl_expired",
-                                        .seq = null,
-                                        .at_ms = sweep_ms,
-                                        .body_hash = computeBodyHash("ping"),
-                                    };
-                                }
+                            if (tm.pending[s][m] != null and tm.acks[s][m] != null) {
                                 tm.pending[s][m] = null;
+                                unlinked_acked = true;
                             }
                         }
                     }
-                    tm.last_stamp = pollInboxStamp(io, scope_dir, target) orelse return error.TestUnexpectedResult;
+                    if (time_mode < 2) {
+                        const after = pollInboxStamp(io, scope_dir, target) orelse return error.TestUnexpectedResult;
+                        if (unlinked_acked) tm.last_stamp = after else try testing.expect(tm.last_stamp.?.eql(after));
+                    } else if (time_mode == 2) {
+                        tm.stray_tmp = false;
+                        const after = pollInboxStamp(io, scope_dir, target) orelse return error.TestUnexpectedResult;
+                        if (unlinked_acked) tm.last_stamp = after else try testing.expect(tm.last_stamp.?.eql(after));
+                        const dirs = try openInboxDirs(io, scope_dir, target);
+                        defer dirs.close(io);
+                        try expectDirCount(io, dirs.tmp, 0);
+                    } else {
+                        // Already-acked pending entries are unlinked before old acks age out;
+                        // unacked expired messages receive a fresh `.expired` ack with `body_hash`.
+                        tm.stray_tmp = false;
+                        const prev_acks = tm.acks;
+                        tm.acks = @splat(@splat(null));
+                        for (0..spool_state_senders.len) |s| {
+                            for (0..spool_state_msg_ids.len) |m| {
+                                if (tm.pending[s][m] != null) {
+                                    if (prev_acks[s][m] == null) {
+                                        tm.acks[s][m] = .{
+                                            .status = .expired,
+                                            .reason = "ttl_expired",
+                                            .seq = null,
+                                            .at_ms = sweep_ms,
+                                            .body_hash = computeBodyHash("ping"),
+                                        };
+                                    }
+                                    tm.pending[s][m] = null;
+                                }
+                            }
+                        }
+                        tm.last_stamp = pollInboxStamp(io, scope_dir, target) orelse return error.TestUnexpectedResult;
+                    }
                 }
             },
         }
