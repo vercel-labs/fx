@@ -13,13 +13,16 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
+import { waitForCondition } from "./fixtures/shared-helpers";
 import { parseToolResultJson } from "./tool-result-json";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
   fakeGatewayHeldDecision,
+  fakeGatewayPermissionDecision,
   fakeGatewayToolCall,
   fakeShellRun,
+  shellQuote,
   startDynamicFakeGateway,
   startFakeGateway,
   TmuxSession,
@@ -995,6 +998,573 @@ describe("generic permission typed errors", () => {
             }
           }
         } finally {
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  });
+
+  describe("interactive ask permission prompt details", () => {
+    const MCP_MODERN_FIXTURE = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs");
+    const MCP_TOOL_NAME = "mcp_fixture_echo";
+
+    function createTmpIsolatedRoot(prefix: string) {
+      // Keep roots under /tmp so MCP Unix sockets stay under the macOS 103-byte limit.
+      const root = realpathSync(mkdtempSync(join("/tmp", prefix)));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      return { root, home, workspace, traceLog: join(root, "trace.log") };
+    }
+
+    function promptDetailsEnv(
+      home: string,
+      gateway: ReturnType<typeof startFakeGateway>,
+      traceLog: string,
+      scopes = "permission,cli_ask,tool,mcp",
+    ) {
+      return {
+        ...permissionEnv(home, gateway),
+        FX_SOUND: "0",
+        FX_TRACE_LOG: traceLog,
+        FX_TRACE_SCOPES: scopes,
+      };
+    }
+
+    function readRawLatin1(path: string): string {
+      return existsSync(path) ? readFileSync(path, "latin1") : "";
+    }
+
+    function countPrompts(raw: string): number {
+      return raw.split("Approve? [y/N]").length - 1;
+    }
+
+    function extractPromptBody(raw: string, index: number): string {
+      let searchFrom = 0;
+      let start = -1;
+      for (let i = 0; i <= index; i += 1) {
+        start = raw.indexOf("fx wants to run:", searchFrom);
+        if (start < 0) return "";
+        searchFrom = start + "fx wants to run:".length;
+      }
+      const end = raw.indexOf("Approve? [y/N]", start);
+      if (end < 0) return "";
+      return raw.slice(start, end);
+    }
+
+    function findRawControlBytes(rawLatin1: string): string[] {
+      const hits: string[] = [];
+      for (let i = 0; i < rawLatin1.length; i += 1) {
+        const code = rawLatin1.charCodeAt(i);
+        if (code === 0x0a) continue;
+        // PTY translates LF into CRLF; flag any bare CR not paired with LF.
+        if (code === 0x0d) {
+          if (i + 1 < rawLatin1.length && rawLatin1.charCodeAt(i + 1) === 0x0a) continue;
+          hits.push(`0x0d@${i}`);
+          continue;
+        }
+        if (code < 0x20 || code === 0x7f || (code >= 0x80 && code <= 0x9f)) {
+          hits.push(`0x${code.toString(16).padStart(2, "0")}@${i}`);
+          continue;
+        }
+        // UTF-8 C1 control characters U+0080..U+009F (0xC2 0x80..0x9F).
+        if (code === 0xc2 && i + 1 < rawLatin1.length) {
+          const next = rawLatin1.charCodeAt(i + 1);
+          if (next >= 0x80 && next <= 0x9f) {
+            hits.push(`0xc2${next.toString(16).padStart(2, "0")}@${i}`);
+            i += 1;
+          }
+        }
+      }
+      return hits;
+    }
+
+    function normalizeLineEndings(raw: string): string {
+      return raw.replace(/\r\n/g, "\n");
+    }
+
+    async function startCapturedAsk(opts: {
+      root: { root: string; home: string; workspace: string; traceLog: string };
+      args: string[];
+      gateway: ReturnType<typeof startFakeGateway>;
+      stdoutPath?: string;
+      envExtra?: Record<string, string | undefined>;
+    }) {
+      const rawPath = join(opts.root.root, "pane-output.raw");
+      const readyPath = join(opts.root.root, "capture-ready");
+      const fxCmd = [FX_BIN, ...opts.args].map(shellQuote).join(" ");
+      const redirect = opts.stdoutPath ? ` > ${shellQuote(opts.stdoutPath)}` : "";
+      const script = `while [ ! -e ${shellQuote(readyPath)} ]; do sleep 0.02; done; exec ${fxCmd}${redirect}`;
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: `/bin/sh -c ${shellQuote(script)}`,
+        cwd: opts.root.workspace,
+        env: {
+          ...promptDetailsEnv(opts.root.home, opts.gateway, opts.root.traceLog),
+          ...opts.envExtra,
+        },
+        width: 200,
+        height: 40,
+        remainOnExit: true,
+      });
+      session.startPaneOutputCapture(rawPath);
+      writeFileSync(readyPath, "");
+      return { session, rawPath };
+    }
+
+    function writeMcpFixtureConfig(root: { root: string; home: string }, wireLogPath: string) {
+      writeFileSync(
+        join(root.home, ".fx", "mcp.json"),
+        JSON.stringify({
+          mcp: {
+            fixture: {
+              type: "local",
+              command: [process.execPath, MCP_MODERN_FIXTURE],
+              enabled: true,
+              environment: {
+                FX_MCP_WIRE_LOG: wireLogPath,
+                FX_MCP_PID_PATH: join(root.root, "mcp.pid"),
+                FX_MCP_MODE: "normal",
+              },
+            },
+          },
+        }),
+      );
+    }
+
+    function readMcpToolCalls(wireLogPath: string): unknown[] {
+      if (!existsSync(wireLogPath)) return [];
+      return readFileSync(wireLogPath, "utf8")
+        .split("\n")
+        .filter((line) => line.trim().length > 0)
+        .map((line) => JSON.parse(line) as { message?: { method?: string } })
+        .filter((entry) => entry.message?.method === "tools/call");
+    }
+
+    test.skipIf(!tmuxAvailable())(
+      "shows full long shell command tail and environment header before approval prompt",
+      async () => {
+        const failures: string[] = [];
+        for (const mode of ["json", "terminal"] as const) {
+          const root = createTmpIsolatedRoot(`fx-ask-long-cmd-${mode}-`);
+          const marker = join(root.workspace, `denied-${mode}.txt`);
+          const stdoutPath = join(root.root, "ask.stdout");
+          const tailToken = `TAIL_SHELL_TOKEN_${mode.toUpperCase()}_9482`;
+          const padding = "segment-".repeat(20);
+          const longCommand = `touch ${JSON.stringify(marker)} && echo ${padding}${tailToken}`;
+          writeFileSync(
+            join(root.home, ".fx", "settings.json"),
+            JSON.stringify({ permission_mode: "ask", sandbox: "none" }),
+          );
+          const gateway = startFakeGateway([
+            fakeShellRun(`long_cmd_${mode}`, longCommand, {
+              profile: "clean",
+              timeout_ms: 600_000,
+            }),
+            fakeGatewayFinalText("long command denied"),
+          ]);
+          let session: TmuxSession | null = null;
+          try {
+            const args =
+              mode === "json"
+                ? ["ask", "--json", "--prompt-permissions", "--no-save", "Run the long command."]
+                : ["ask", "--no-save", "Run the long command."];
+            const started = await startCapturedAsk({
+              root,
+              args,
+              gateway,
+              stdoutPath: mode === "json" ? stdoutPath : undefined,
+            });
+            session = started.session;
+            const rawPath = started.rawPath;
+
+            await session.waitForText("Approve? [y/N]", TIMEOUT);
+            expect(
+              await waitForCondition(() => countPrompts(readRawLatin1(rawPath)) >= 1, 5_000),
+              `mode=${mode} trace=${root.traceLog}`,
+            ).toBe(true);
+            const rawBody = extractPromptBody(readRawLatin1(rawPath), 0);
+            const body = normalizeLineEndings(rawBody);
+            await session.sendText("n");
+            await waitForPaneExit(session, 0);
+
+            expect(existsSync(marker), `mode=${mode} trace=${root.traceLog}`).toBe(false);
+            if (!body.includes(tailToken)) {
+              failures.push(`mode=${mode}: missing tail ${tailToken} in ${JSON.stringify(body)}`);
+            }
+            if (!body.includes("\n  | # runs in a clean shell")) {
+              failures.push(`mode=${mode}: missing translated env header with | prefix in ${JSON.stringify(body)}`);
+            }
+            if (body.includes("profile=clean")) {
+              failures.push(`mode=${mode}: raw profile header leaked in ${JSON.stringify(body)}`);
+            }
+            if (!body.includes("\n  | touch ")) {
+              failures.push(`mode=${mode}: missing | prefix on command line in ${JSON.stringify(body)}`);
+            }
+          } finally {
+            if (session) await session.kill();
+            gateway.stop();
+            rmSync(root.root, { recursive: true, force: true });
+          }
+        }
+        expect(failures).toEqual([]);
+      },
+      TIMEOUT,
+    );
+
+    test.skipIf(!tmuxAvailable())(
+      "shows file path and change preview for write_file and edit_file before approval prompt",
+      async () => {
+        const root = createTmpIsolatedRoot("fx-ask-file-preview-");
+        const outsideDir = join(root.root, "outside-tree");
+        mkdirSync(outsideDir, { recursive: true });
+        mkdirSync(join(root.workspace, "notes"), { recursive: true });
+        const writeTarget = "notes/draft-preview.txt";
+        const editTarget = "notes/existing-target.txt";
+        const outsideTarget = join(outsideDir, "external-note.txt");
+        const originalEdit = "header\nEDIT_OLD_TOKEN_208\nfooter\n";
+        writeFileSync(join(root.workspace, editTarget), originalEdit);
+        writeFileSync(
+          join(root.home, ".fx", "settings.json"),
+          JSON.stringify({ permission_mode: "ask", sandbox: "none" }),
+        );
+        const stdoutPath = join(root.root, "ask.stdout");
+        const gateway = startFakeGateway([
+          fakeGatewayToolCall("call_write_ws", "write_file", {
+            path: writeTarget,
+            content: "first line\nWRITE_PREVIEW_TOKEN_417\n",
+          }),
+          fakeGatewayToolCall("call_edit_ws", "edit_file", {
+            path: editTarget,
+            old_string: "EDIT_OLD_TOKEN_208",
+            new_string: "EDIT_NEW_TOKEN_619",
+          }),
+          fakeGatewayToolCall("call_write_out", "write_file", {
+            path: outsideTarget,
+            content: "OUTSIDE_PREVIEW_TOKEN_529\n",
+          }),
+          fakeGatewayFinalText("file mutations denied"),
+        ]);
+        let session: TmuxSession | null = null;
+        try {
+          const started = await startCapturedAsk({
+            root,
+            args: ["ask", "--json", "--prompt-permissions", "--no-save", "Update the three files."],
+            gateway,
+            stdoutPath,
+          });
+          session = started.session;
+          const rawPath = started.rawPath;
+          const prompts: string[] = [];
+
+          for (let i = 0; i < 3; i += 1) {
+            expect(
+              await waitForCondition(() => countPrompts(readRawLatin1(rawPath)) >= i + 1, TIMEOUT),
+              `prompt ${i} missing (trace=${root.traceLog})\nraw:\n${readRawLatin1(rawPath)}`,
+            ).toBe(true);
+            prompts.push(normalizeLineEndings(extractPromptBody(readRawLatin1(rawPath), i)));
+            await session.sendText("n");
+          }
+          await waitForPaneExit(session, 0);
+
+          expect(existsSync(join(root.workspace, writeTarget))).toBe(false);
+          expect(readFileSync(join(root.workspace, editTarget), "utf8")).toBe(originalEdit);
+          expect(existsSync(outsideTarget)).toBe(false);
+
+          const [writePrompt, editPrompt, outsidePrompt] = prompts as [string, string, string];
+          const failures: string[] = [];
+          if (!writePrompt.includes("draft-preview.txt")) {
+            failures.push(`write_file missing path in ${JSON.stringify(writePrompt)}`);
+          }
+          if (!writePrompt.includes("WRITE_PREVIEW_TOKEN_417")) {
+            failures.push(`write_file missing preview in ${JSON.stringify(writePrompt)}`);
+          }
+          if (!editPrompt.includes("existing-target.txt")) {
+            failures.push(`edit_file missing path in ${JSON.stringify(editPrompt)}`);
+          }
+          if (!editPrompt.includes("EDIT_OLD_TOKEN_208")) {
+            failures.push(`edit_file missing old line in ${JSON.stringify(editPrompt)}`);
+          }
+          if (!editPrompt.includes("EDIT_NEW_TOKEN_619")) {
+            failures.push(`edit_file missing new line in ${JSON.stringify(editPrompt)}`);
+          }
+          if (!outsidePrompt.includes("external-note.txt")) {
+            failures.push(`outside write missing path in ${JSON.stringify(outsidePrompt)}`);
+          }
+          if (!outsidePrompt.includes("OUTSIDE_PREVIEW_TOKEN_529")) {
+            failures.push(`outside write missing preview in ${JSON.stringify(outsidePrompt)}`);
+          }
+          if (!(outsidePrompt.includes(outsideDir) || /outside|external/i.test(outsidePrompt))) {
+            failures.push(`outside write missing scope in ${JSON.stringify(outsidePrompt)}`);
+          }
+          expect(failures, `trace=${root.traceLog}`).toEqual([]);
+        } finally {
+          if (session) await session.kill();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+
+    test.skipIf(!tmuxAvailable())(
+      "shows MCP tool arguments before approval prompt for toolbox calls",
+      async () => {
+        const root = createTmpIsolatedRoot("fx-ask-mcp-arg-");
+        const wireLogPath = join(root.root, "mcp-wire.jsonl");
+        const stdoutPath = join(root.root, "ask.stdout");
+        const argToken = "MCP_TOOL_ARG_TOKEN_731";
+        writeMcpFixtureConfig(root, wireLogPath);
+        writeFileSync(
+          join(root.home, ".fx", "settings.json"),
+          JSON.stringify({
+            permission_mode: "ask",
+            sandbox: "none",
+            permission: { [MCP_TOOL_NAME]: "ask" },
+          }),
+        );
+        const gateway = startFakeGateway(
+          [
+            fakeGatewayToolCall("open_mcp", "toolbox", { open: MCP_TOOL_NAME }),
+            fakeGatewayToolCall("run_mcp", "toolbox", {
+              run: MCP_TOOL_NAME,
+              arguments: { text: argToken },
+            }),
+            fakeGatewayFinalText("mcp denied"),
+          ],
+          { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] },
+        );
+        let session: TmuxSession | null = null;
+        try {
+          const started = await startCapturedAsk({
+            root,
+            args: ["ask", "--json", "--prompt-permissions", "--no-save", "Call the MCP tool."],
+            gateway,
+            stdoutPath,
+          });
+          session = started.session;
+          const rawPath = started.rawPath;
+
+          await session.waitForText("Approve? [y/N]", TIMEOUT);
+          expect(
+            await waitForCondition(() => countPrompts(readRawLatin1(rawPath)) >= 1, 5_000),
+            `mcp toolbox prompt missing (trace=${root.traceLog})`,
+          ).toBe(true);
+          const body = normalizeLineEndings(extractPromptBody(readRawLatin1(rawPath), 0));
+          await session.sendText("n");
+          await waitForPaneExit(session, 0);
+
+          expect(readMcpToolCalls(wireLogPath)).toHaveLength(0);
+          expect(body, `mcp toolbox args hidden (trace=${root.traceLog})\n${body}`).toMatch(
+            new RegExp(`^  args: .*${argToken}`, "m"),
+          );
+        } finally {
+          if (session) await session.kill();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+
+    test.skipIf(!tmuxAvailable())(
+      "shows MCP tool arguments before approval prompt for bridge fx mcp call",
+      async () => {
+        const root = createTmpIsolatedRoot("fx-ask-mcp-bridge-");
+        const wireLogPath = join(root.root, "mcp-wire.jsonl");
+        const stdoutPath = join(root.root, "ask.stdout");
+        const argToken = "BRIDGE_MCP_ARG_TOKEN_842";
+        writeMcpFixtureConfig(root, wireLogPath);
+        writeFileSync(
+          join(root.home, ".fx", "settings.json"),
+          JSON.stringify({
+            permission_mode: "auto",
+            sandbox: "none",
+            permission: {
+              shell: { "*": "allow" },
+              bash: { "*": "allow" },
+              [MCP_TOOL_NAME]: "ask",
+            },
+          }),
+        );
+        let releaseTurn: () => void = () => {};
+        const answered = new Promise<void>((resolve) => {
+          releaseTurn = resolve;
+        });
+        const valve = setTimeout(releaseTurn, 20_000);
+        const gateway = startFakeGateway(
+          [
+            fakeGatewayToolCall("run_bridge", "shell", {
+              action: "run",
+              tty: true,
+              yield_time_ms: 0,
+              command: `${shellQuote(FX_BIN)} mcp call ${MCP_TOOL_NAME} ${shellQuote(JSON.stringify({ text: argToken }))} > bridge.out 2> bridge.err`,
+            }),
+            async () => {
+              await answered;
+              return fakeGatewayFinalText("bridge denied");
+            },
+          ],
+          {
+            models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }],
+            classifierResponses: Array.from({ length: 4 }, () => fakeGatewayPermissionDecision("clear")),
+          },
+        );
+        let session: TmuxSession | null = null;
+        try {
+          const started = await startCapturedAsk({
+            root,
+            args: ["ask", "--json", "--auto", "--prompt-permissions", "Run the bridge call."],
+            gateway,
+            stdoutPath,
+          });
+          session = started.session;
+          const rawPath = started.rawPath;
+
+          await session.waitForText("Approve? [y/N]", TIMEOUT);
+          expect(
+            await waitForCondition(() => countPrompts(readRawLatin1(rawPath)) >= 1, 5_000),
+            `mcp bridge prompt missing (trace=${root.traceLog})`,
+          ).toBe(true);
+          const body = normalizeLineEndings(extractPromptBody(readRawLatin1(rawPath), 0));
+          await session.sendText("n");
+          releaseTurn();
+          await waitForPaneExit(session, 0);
+
+          expect(readMcpToolCalls(wireLogPath)).toHaveLength(0);
+          expect(body, `mcp bridge args hidden (trace=${root.traceLog})\n${body}`).toMatch(
+            new RegExp(`^  args: .*${argToken}`, "m"),
+          );
+        } finally {
+          clearTimeout(valve);
+          releaseTurn();
+          if (session) await session.kill();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+
+    test.skipIf(!tmuxAvailable())(
+      "seeded outside fuzz: interactive permission prompts show full tails and encode control bytes",
+      async () => {
+        const SEED = 0x5f3759df;
+        let state = SEED >>> 0;
+        const xorshift32 = (): number => {
+          state ^= (state << 13) >>> 0;
+          state ^= state >>> 17;
+          state ^= (state << 5) >>> 0;
+          return state >>> 0;
+        };
+        const controls = ["\x1b[31m", "\x07", "\x08", "\x1b]0;T\x07", "\r", "\x0b", "\x0c", "\x7f", "\u009b"];
+        const root = createTmpIsolatedRoot("fx-ask-prompt-fuzz-");
+        const stdoutPath = join(root.root, "ask.stdout");
+        writeFileSync(
+          join(root.home, ".fx", "settings.json"),
+          JSON.stringify({ permission_mode: "ask", sandbox: "none" }),
+        );
+
+        type Trial = {
+          index: number;
+          kind: "shell" | "write_file";
+          expectedTokens: string[];
+          forbiddenPath: string;
+          response: Response;
+        };
+        const trials: Trial[] = [];
+        const TRIAL_COUNT = 10;
+        for (let i = 0; i < TRIAL_COUNT; i += 1) {
+          const suffix = xorshift32().toString(16).padStart(8, "0").toUpperCase();
+          const ctrlA = controls[xorshift32() % controls.length]!;
+          const ctrlB = controls[xorshift32() % controls.length]!;
+          if (i % 2 === 0) {
+            const markerName = `m-${i}.txt`;
+            const marker = join(root.workspace, markerName);
+            const padLen = 135 + (xorshift32() % 45);
+            const pad = "p".repeat(padLen);
+            const token = `FZS_${i}_${suffix}`;
+            // Place one control sequence inside the first 40 bytes and one in the tail.
+            const command = `touch ${markerName} && printf '%s' '${ctrlA}${pad}${token}${ctrlB}'`;
+            trials.push({
+              index: i,
+              kind: "shell",
+              expectedTokens: [token],
+              forbiddenPath: marker,
+              response: fakeShellRun(`fuzz_shell_${i}`, command, {
+                profile: xorshift32() % 2 === 0 ? "clean" : "user",
+                timeout_ms: 600_000,
+              }),
+            });
+          } else {
+            const fileName = `fzw-${i}-${suffix}.txt`;
+            const relPath = `fuzz/${fileName}`;
+            const token = `FZW_${i}_${suffix}`;
+            trials.push({
+              index: i,
+              kind: "write_file",
+              expectedTokens: [fileName, token],
+              forbiddenPath: join(root.workspace, relPath),
+              response: fakeGatewayToolCall(`fuzz_write_${i}`, "write_file", {
+                path: relPath,
+                content: `prefix ${ctrlA}${token}${ctrlB} end\n`,
+              }),
+            });
+          }
+        }
+
+        const gateway = startFakeGateway([
+          ...trials.map((trial) => trial.response),
+          fakeGatewayFinalText("fuzz prompts complete"),
+        ]);
+        let session: TmuxSession | null = null;
+        try {
+          const started = await startCapturedAsk({
+            root,
+            args: ["ask", "--json", "--prompt-permissions", "--no-save", "Run the seeded prompt trials."],
+            gateway,
+            stdoutPath,
+          });
+          session = started.session;
+          const rawPath = started.rawPath;
+          const failures: string[] = [];
+
+          for (const trial of trials) {
+            const arrived = await waitForCondition(
+              () => countPrompts(readRawLatin1(rawPath)) >= trial.index + 1,
+              TIMEOUT,
+            );
+            if (!arrived) {
+              failures.push(`trial=${trial.index} (${trial.kind}): timed out waiting for prompt`);
+              break;
+            }
+            const rawBody = extractPromptBody(readRawLatin1(rawPath), trial.index);
+            const body = normalizeLineEndings(rawBody);
+            for (const token of trial.expectedTokens) {
+              if (!body.includes(token)) {
+                failures.push(
+                  `trial=${trial.index} (${trial.kind}): missing token ${token} in ${JSON.stringify(body)}`,
+                );
+              }
+            }
+            const leaked = findRawControlBytes(rawBody);
+            if (leaked.length > 0) {
+              failures.push(`trial=${trial.index} (${trial.kind}): raw control bytes ${leaked.join(", ")}`);
+            }
+            await session.sendText("n");
+          }
+
+          await waitForPaneExit(session, 0);
+          for (const trial of trials) {
+            expect(existsSync(trial.forbiddenPath), `trial=${trial.index} should stay denied`).toBe(false);
+          }
+          expect(existsSync(join(root.home, ".fx", "diagnostics", "last-crash.jsonl"))).toBe(false);
+          expect(failures, `seed=0x${SEED.toString(16)} trace=${root.traceLog}`).toEqual([]);
+        } finally {
+          if (session) await session.kill();
+          gateway.stop();
           rmSync(root.root, { recursive: true, force: true });
         }
       },

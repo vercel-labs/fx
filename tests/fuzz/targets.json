@@ -1877,6 +1877,12 @@
       "module": "fx",
       "test": "upgrade_relaunch_args: UpgradeArgs.build preserves launch flags and round-trips through parseInteractiveLaunch on fuzzed bytes",
       "iterations": 200000
+    },
+    {
+      "name": "cli_ask_permission_prompt",
+      "module": "fx",
+      "test": "cli_ask_permission_prompt: prompt formatting stays terminal-safe and bounded on fuzzed bytes",
+      "iterations": 100000
     }
   ]
 }
