@@ -1532,12 +1532,19 @@ pub fn Runtime(comptime App: type) type {
         /// `escape_inside_reply`, `broken_reply`, or `escape_inside_packet`)
         /// while a decision or auth surface is visible (RULES A4, RULES S1).
         pub fn adoptAbandonedControlString(app: *App, now: i64) void {
+            const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+            const reader = &app.terminal_input_runtime.terminal_clipboard_reader;
+            const has_pending = monitor.dropped_decision_fence_csi or
+                (monitor.abandoned_control_string != null and !monitor.hasPendingInput()) or
+                reader.abandoned_osc or
+                monitor.abandoned_private_csi or
+                monitor.abandoned_private_csi_from_cursor_probe or
+                app.terminal_input_runtime.terminal_action_decoder.orphan_csi.hasEndedWithoutFinal();
+            if (!has_pending) return;
             // Preserve unterminated control-string and private-CSI provenance
             // across composer-to-decision transitions (`RULES.md` S1): never
             // consume the handoff while no decision/auth surface is visible.
             if (!decisionOrAuthSurfaceVisible(app)) return;
-            const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
-            const reader = &app.terminal_input_runtime.terminal_clipboard_reader;
             if (monitor.takeDroppedDecisionFenceCsi()) {
                 noteReplyHoldPrefixReleased(app, 1);
             }
@@ -2424,8 +2431,9 @@ pub fn Runtime(comptime App: type) type {
             const byte = raw.byte;
             const max_input_len = input_limits.composer_bytes;
             // Fire the max-level cue only when the slash menu becomes visible.
+            const origin = agents.screenTokenOf(app);
             const slash_menu_was_visible = slashMenuVisibleForCue(app, agent);
-            defer announceSlashMenuOpened(app, agent, slash_menu_was_visible);
+            defer if (agents.screenAgentIfSame(app, origin)) |current| announceSlashMenuOpened(app, current, slash_menu_was_visible);
             if (try routeActivePasteByte(app, byte)) return;
 
             // The Enter beside the keystroke that answered a card must not
@@ -6695,6 +6703,19 @@ const ComposerCopyFake = struct {
     }
 };
 
+const RoutingFakeAgent = struct {
+    screen_id: u64 = 0,
+    pending_images: std.ArrayList(types.ImageAttachment) = .empty,
+    effort: types.ReasoningEffort = .auto,
+    total_input_tokens: u64 = 0,
+    approval_prompt: approval_prompt.ApprovalPrompt = .{},
+    question_prompt: question_prompt.QuestionPrompt = .{},
+    wait_card_prompt: wait_card.WaitCardPrompt = .{},
+    session_persistence: app_session_runtime.Persistence = .{},
+    worker: RoutingWorker = .{},
+    stream: types.StreamState = .{},
+};
+
 const RoutingFakeApp = struct {
     pub const input_byte_limit: usize = 4096;
 
@@ -6721,17 +6742,14 @@ const RoutingFakeApp = struct {
             draft: ?composer_stash.State = null,
         } = .{},
     } = .{},
-    main_agent: struct {
-        pending_images: std.ArrayList(types.ImageAttachment) = .empty,
-        effort: types.ReasoningEffort = .auto,
-        total_input_tokens: u64 = 0,
-        approval_prompt: approval_prompt.ApprovalPrompt = .{},
-        question_prompt: question_prompt.QuestionPrompt = .{},
-        wait_card_prompt: wait_card.WaitCardPrompt = .{},
-        session_persistence: app_session_runtime.Persistence = .{},
-        worker: RoutingWorker = .{},
-        stream: types.StreamState = .{},
-    } = .{},
+    main_agent: RoutingFakeAgent = .{},
+    active_agent: ?*RoutingFakeAgent = null,
+    next_screen_id: u64 = 1,
+    slash_registry: command_specs.SlashRegistry = routing_test_slash_registry,
+    sound_max_enabled: bool = false,
+    sound_count: usize = 0,
+    on_command: ?*const fn (*RoutingFakeApp, []const u8) anyerror!void = null,
+    on_command_ctx: ?*anyopaque = null,
     next_image_id_counter: usize = 1,
     selected_model: std.ArrayList(u8) = .empty,
     workspace_root: []const u8 = "",
@@ -6826,8 +6844,8 @@ const RoutingFakeApp = struct {
     /// The clipboard the composer's Cmd+C and Cmd+X copy to (`clipboard`).
     composer_copy: ComposerCopyFake = .{},
 
-    pub fn slashRegistry(_: *const RoutingFakeApp) command_specs.SlashRegistry {
-        return routing_test_slash_registry;
+    pub fn slashRegistry(self: *const RoutingFakeApp) command_specs.SlashRegistry {
+        return self.slash_registry;
     }
 
     pub fn closeAgentsMenu(self: *RoutingFakeApp) void {
@@ -6905,15 +6923,15 @@ const RoutingFakeApp = struct {
         self.composer_clipboard.deinit();
         self.clipboard_read.deinit(self.alloc);
         self.auth.deinit(self.alloc);
-        self.agent().approval_prompt.deinit(self.alloc);
-        self.agent().question_prompt.deinit(self.alloc);
+        self.main_agent.approval_prompt.deinit(self.alloc);
+        self.main_agent.question_prompt.deinit(self.alloc);
         self.input_runtime.deinit(self.alloc);
         self.terminal_input_runtime.deinit(self.alloc);
         self.subagents.deinit(self.alloc);
         self.shell.deinit(self.alloc);
-        self.agent().pending_images.deinit(self.alloc);
+        self.main_agent.pending_images.deinit(self.alloc);
         self.selected_model.deinit(self.alloc);
-        self.agent().session_persistence.deinit(self.alloc);
+        self.main_agent.session_persistence.deinit(self.alloc);
         // A picker listing still running went to the handed-off tasks with
         // the store it lists through; both end with the test.
         session_persistence.awaitHandedOffTasks(null);
@@ -7244,6 +7262,7 @@ const RoutingFakeApp = struct {
         self.last_command = try self.alloc.dupe(u8, command);
         self.input_len_at_command = self.input_runtime.edit_state.input.items.len;
         self.pasted_block_count_at_command = self.input_runtime.entities.pasted_blocks.items.len;
+        if (self.on_command) |cb| try cb(self, command);
     }
 
     pub fn persistRuntimePreferences(
@@ -7270,15 +7289,23 @@ const RoutingFakeApp = struct {
         self.last_preference_permission_mode = mode;
     }
 
-    pub fn clearPendingImages(self: *RoutingFakeApp, _: anytype) void {
+    pub fn soundMaxEnabled(self: *const RoutingFakeApp) bool {
+        return self.sound_max_enabled;
+    }
+
+    pub fn playSlashMenuSound(self: *RoutingFakeApp) void {
+        self.sound_count += 1;
+    }
+
+    pub fn clearPendingImages(self: *RoutingFakeApp, target: *RoutingFakeAgent) void {
         self.input_runtime.entities.image_tokens.clearRetainingCapacity();
-        image_attachments.discardImageSnapshots(self.alloc, self.agent().pending_images.items);
-        for (self.agent().pending_images.items) |image| types.freeImageAttachment(self.alloc, image);
-        self.agent().pending_images.clearRetainingCapacity();
+        image_attachments.discardImageSnapshots(self.alloc, target.pending_images.items);
+        for (target.pending_images.items) |image| types.freeImageAttachment(self.alloc, image);
+        target.pending_images.clearRetainingCapacity();
     }
 
     pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
-        return &self.main_agent;
+        return self.active_agent orelse &self.main_agent;
     }
 };
 
@@ -33192,5 +33219,158 @@ test "expected single-read DECXCPR on approval allows first key while unsolicite
         try feedThroughThemeMonitorAt(&app, "1R\x1b[?3;2R\r", 70);
         try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
         try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+    }
+}
+
+fn freeRoutingImages(alloc: std.mem.Allocator, list: *std.ArrayList(types.ImageAttachment)) void {
+    for (list.items) |image| types.freeImageAttachment(alloc, image);
+    list.clearRetainingCapacity();
+}
+
+const CueCloseHook = struct {
+    const Kind = enum { zeroed, aba, heap_free, close_main };
+    const specs = [_]command_specs.SlashSpec{
+        .{ .kind = .close_instance, .command = "/close", .help_entry = "/close", .completion_description = "close instance", .presentation_category = .general },
+        .{ .kind = .model, .command = "/model", .help_entry = "/model", .completion_description = "choose a model", .presentation_category = .model },
+        .{ .kind = .help, .command = "/help", .help_entry = "/help", .completion_description = "show help", .presentation_category = .general },
+    };
+    const registry = command_specs.SlashRegistry.fromSpecs(specs[0..]);
+
+    kind: Kind,
+    survivor: ?*RoutingFakeAgent = null,
+    survivor_draft: []const u8 = "/model",
+    child_owned: ?*RoutingFakeAgent = null,
+    command_count: usize = 0,
+
+    fn onCommand(self: *RoutingFakeApp, _: []const u8) !void {
+        const hook: *CueCloseHook = @ptrCast(@alignCast(self.on_command_ctx.?));
+        hook.command_count += 1;
+        switch (hook.kind) {
+            .zeroed, .aba => {
+                const child = self.active_agent.?;
+                freeRoutingImages(self.alloc, &child.pending_images);
+                child.pending_images.deinit(self.alloc);
+                @memset(std.mem.asBytes(child), 0);
+                if (hook.kind == .aba) {
+                    child.* = .{ .screen_id = self.next_screen_id };
+                    self.next_screen_id += 1;
+                } else {
+                    self.active_agent = null;
+                }
+            },
+            .heap_free => {
+                const child = self.active_agent.?;
+                freeRoutingImages(self.alloc, &child.pending_images);
+                child.pending_images.deinit(self.alloc);
+                self.alloc.destroy(child);
+                self.active_agent = null;
+                hook.child_owned = null;
+            },
+            .close_main => {
+                freeRoutingImages(self.alloc, &self.main_agent.pending_images);
+                self.active_agent = hook.survivor.?;
+            },
+        }
+        self.input_runtime.inputResetState().clearCurrent(self.alloc);
+        try self.input_runtime.edit_state.input.appendSlice(self.alloc, hook.survivor_draft);
+        self.input_runtime.edit_state.cursor = hook.survivor_draft.len;
+    }
+
+    fn run(alloc: std.mem.Allocator, kind: Kind, with_image: bool, origin_streaming: bool, survivor_streaming: bool, draft: []const u8) !void {
+        var app = try RoutingFakeApp.init(alloc);
+        const slot = try alloc.create(RoutingFakeAgent);
+        slot.* = .{ .screen_id = app.next_screen_id };
+        app.next_screen_id += 1;
+        var hook: CueCloseHook = .{ .kind = kind, .survivor = slot, .survivor_draft = draft, .child_owned = slot };
+        defer {
+            app.active_agent = null;
+            freeRoutingImages(alloc, &app.main_agent.pending_images);
+            if (hook.child_owned) |child| {
+                freeRoutingImages(alloc, &child.pending_images);
+                child.pending_images.deinit(alloc);
+                alloc.destroy(child);
+            }
+            app.deinit();
+        }
+        app.slash_registry = registry;
+        app.sound_max_enabled = true;
+        app.on_command = onCommand;
+        app.on_command_ctx = &hook;
+        const old_addr = @intFromPtr(slot);
+        if (kind == .close_main) {
+            app.main_agent.stream.active = origin_streaming;
+            slot.stream.active = survivor_streaming;
+        } else {
+            app.main_agent.stream.active = survivor_streaming;
+            slot.stream.active = origin_streaming;
+            app.active_agent = slot;
+        }
+        if (with_image) {
+            const path = try alloc.dupe(u8, "/tmp/c.png");
+            errdefer alloc.free(path);
+            const media = try alloc.dupe(u8, "image/png");
+            errdefer alloc.free(media);
+            try app.agent().pending_images.append(alloc, .{ .id = 1, .path = path, .media_type = media });
+            try app.input_runtime.edit_state.input.appendSlice(alloc, "[Image #1] /close");
+            try app.input_runtime.entities.image_tokens.append(alloc, .{ .id = 1, .span = .{ .raw_start = 0, .raw_end = "[Image #1]".len } });
+        } else {
+            try app.input_runtime.edit_state.input.appendSlice(alloc, "/close");
+            app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .slash);
+        }
+        app.input_runtime.edit_state.cursor = app.input_runtime.edit_state.input.items.len;
+        _ = try Runtime(RoutingFakeApp).handleTerminalInputIngressWithLimits(&app, .{ .event = .{ .raw = .{ .byte = '\r' } } }, .{}, 100);
+        try std.testing.expectEqual(@as(usize, 1), hook.command_count);
+        if (kind == .aba) {
+            try std.testing.expectEqual(old_addr, @intFromPtr(app.agent()));
+            try std.testing.expectEqual(@as(u64, 2), app.agent().screen_id);
+        }
+        try std.testing.expectEqual(@as(usize, 0), app.sound_count);
+    }
+};
+
+test "stale screen agent slash menu cue skips freed read and sound after child close" {
+    const alloc = std.testing.allocator;
+    const Case = struct { kind: CueCloseHook.Kind, with_image: bool, survivor_streaming: bool, draft: []const u8 };
+    for ([_]Case{
+        .{ .kind = .zeroed, .with_image = false, .survivor_streaming = true, .draft = "/model" },
+        .{ .kind = .zeroed, .with_image = false, .survivor_streaming = false, .draft = "/help" },
+        .{ .kind = .aba, .with_image = false, .survivor_streaming = false, .draft = "/model" },
+        .{ .kind = .zeroed, .with_image = true, .survivor_streaming = true, .draft = "/model" },
+        .{ .kind = .aba, .with_image = true, .survivor_streaming = false, .draft = "/help" },
+        .{ .kind = .close_main, .with_image = true, .survivor_streaming = true, .draft = "/model" },
+    }) |c| try CueCloseHook.run(alloc, c.kind, c.with_image, true, c.survivor_streaming, c.draft);
+
+    // Control: typing '/' on the same screen opens the slash menu and fires the cue.
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.slash_registry = CueCloseHook.registry;
+    app.sound_max_enabled = true;
+    _ = try Runtime(RoutingFakeApp).handleTerminalInputIngressWithLimits(&app, .{ .event = .{ .raw = .{ .byte = '/' } } }, .{}, 100);
+    try std.testing.expectEqual(@as(usize, 1), app.sound_count);
+}
+
+test "stale screen agent slash menu cue skips heap-freed child on close" {
+    try CueCloseHook.run(std.testing.allocator, .heap_free, true, true, true, "/model");
+    try CueCloseHook.run(std.testing.allocator, .heap_free, false, true, false, "/help");
+}
+
+test "stale screen agent slash menu cue matches model across fixed-seed fuzz" {
+    const alloc = std.testing.allocator;
+    const kinds = [_]CueCloseHook.Kind{ .zeroed, .aba, .close_main };
+    const drafts = [_][]const u8{ "/model", "/help", "" };
+    var prng = std.Random.DefaultPrng.init(0x7398_c0e1);
+    const rng = prng.random();
+    for (0..64) |_| {
+        if (rng.uintLessThan(u8, 4) == 0) {
+            var app = try RoutingFakeApp.init(alloc);
+            defer app.deinit();
+            app.slash_registry = CueCloseHook.registry;
+            app.sound_max_enabled = true;
+            const byte: u8 = if (rng.boolean()) '/' else 'a';
+            _ = try Runtime(RoutingFakeApp).handleTerminalInputIngressWithLimits(&app, .{ .event = .{ .raw = .{ .byte = byte } } }, .{}, 100);
+            try std.testing.expectEqual(@as(usize, if (byte == '/') 1 else 0), app.sound_count);
+        } else {
+            try CueCloseHook.run(alloc, kinds[rng.uintLessThan(usize, kinds.len)], rng.boolean(), rng.boolean(), rng.boolean(), drafts[rng.uintLessThan(usize, drafts.len)]);
+        }
     }
 }
