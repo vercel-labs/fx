@@ -3,6 +3,8 @@ import type { Fx } from "../fx";
 import type { Story } from "../run";
 
 const second = (a: { at: number }, b: { at: number }) => Math.round((b.at - a.at) / 1000);
+// A Mac runs fx at full speed, so it can take a chat of real size: 28 MB.
+const side = process.platform === "darwin" ? 840 : 320;
 const near = (n: number, want: number) => n >= want - 2 && n <= want + 5;
 /// The newest request that started before `ping`.
 const latest = (fx: Fx, ping: { at: number }) => fx.all("model.request").filter((r) => r.at < ping.at).at(-1)!.data.n;
@@ -67,7 +69,7 @@ export default [{
   name: "WARM-4: a message while a ping is on its way",
   // The C library fills freed memory with garbage at once, with no cache of
   // freed blocks in between, so a late use of it fails.
-  setup: { pingSeconds: 30, env: { GLIBC_TUNABLES: "glibc.malloc.perturb=165:glibc.malloc.tcache_count=0" } },
+  setup: { pingSeconds: 30, env: { GLIBC_TUNABLES: "glibc.malloc.perturb=165:glibc.malloc.tcache_count=0", MallocScribble: "1" } },
   async run(fx, check) {
     // Four times, because a memory fault here does not always show at once.
     const rounds = 4;
@@ -95,9 +97,11 @@ export default [{
   setup: { memoryMb: 1024 },
   times: 3,
   async run(fx, check) {
-    await fx.box.run("bun /box/images.ts 10 320");
+    await fx.box.run(`bun /box/images.ts 10 ${side}`);
     fx.model.says("SEEN");
-    for (let i = 1; i <= 10; i++) fx.model.runs(`echo step ${i}`);
+    // Each request is 20 KB larger than the one before. macOS then keeps each
+    // copy that fx makes and frees.
+    for (let i = 1; i <= 10; i++) fx.model.runs(`head -c 20000 /dev/zero | tr '\\0' ${i % 10} | fold -w 200`);
     fx.model.says("ALL DONE");
     await fx.open();
     for (let i = 0; i < 10; i++) { await fx.type(`/image /data/ws/p${i}.png`); await fx.shows(`attached image: p${i}.png`, 30); }
@@ -106,6 +110,7 @@ export default [{
     const before = await fx.cost();
     await fx.type("run the steps");
     const done = await fx.shows("ALL DONE", 300);
+    await fx.until("trace.armed", 12, 10);
     const after = await fx.cost();
     await fx.look();
     const size = fx.all("model.request").at(-1)!.data.bytes / 1e6;
@@ -113,7 +118,7 @@ export default [{
     check.way("fx kept the request warm after each step", fx.count("trace.armed") === 12);
     check.cost("peak memory in MB", after.peakMb, 8);
     check.cost("work for each step in ms", (after.workMs - before.workMs) / 11, 1);
-    check.cost("new memory pages for each step", (after.pages - before.pages) / 11, 8);
+    if (after.pages && before.pages) check.cost("new memory pages for each step", (after.pages - before.pages) / 11, 8);
   },
 }, {
   name: "WARM-6: a chat and its subagent each stay warm",

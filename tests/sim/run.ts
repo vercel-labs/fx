@@ -30,7 +30,7 @@ async function one(fx: string, story: Story, id: string): Promise<Run> {
   const began = Date.now(), lines: string[] = [], kinds = new Set<string>(), costs: Record<string, number> = {};
   let ok = true, error = false, box: Fx | undefined;
   const check = (kind: "result" | "way") => (what: string, good: boolean) => { kinds.add(kind); ok &&= good; lines.push(`  ${kind.padEnd(6)}  ${good ? "ok    " : "BROKEN"}  ${what}`); };
-  const limit = Bun.sleep(240_000).then(() => { throw new Error("no end after 240 real seconds"); });
+  const limit = Bun.sleep(240_000).then(() => { throw new Error(`no end after 240 real seconds, at: ${box?.box.doing.slice(0, 150)}`); });
   try {
     box = await Fx.start({ ...story.setup, fx }, id);
     await Promise.race([story.run(box, { result: check("result"), way: check("way"), cost: (what, value, limit) => { costs[what] = value; limits[what] = limit; lines.push(`  cost            ${what}: ${Math.round(value)}`); } }), limit]);
@@ -55,7 +55,12 @@ let next = 0;
 await Promise.all(Array.from({ length: Math.min(jobs, todo.length) }, async () => {
   while (next < todo.length) {
     const n = next++, { fx, story } = todo[n]!;
-    const run = await one(fx, story, `${process.pid}-${n}`);
+    let run = await one(fx, story, `${process.pid}-${n}`);
+    if (run.error) { // it says nothing about fx, so it gets one more try
+      const why = run.lines.at(-1);
+      run = await one(fx, story, `${process.pid}-${n}-again`);
+      run.lines.push(`  the first try${why}`);
+    }
     runs.push(run);
     if (!quiet || run.error || (!run.ok && times > 1)) console.log(`${fx}  ${story.name}  ${word(run)}  (${run.seconds.toFixed(0)} s)\n${run.lines.join("\n")}\n`);
   }
@@ -83,8 +88,8 @@ for (const run of runs) {
 const failed = runs.filter((r) => r.error);
 const report = [
   problems.length ? `New problems:\n\n${problems.join("\n")}` : failed.length === runs.length ? "No result." : `No ${against ? `new problem, compared with ${against}` : "problem"}${failed.length ? ", in the runs that worked" : ""}.`,
-  ...(failed.length ? [`These runs did not work:\n\n${failed.map((r) => `${r.fx}: ${r.story.name}\n${r.lines.at(-1)!.split("\n")[0]}`).join("\n")}`] : []),
+  ...(failed.length ? [`These runs did not work:\n\n${failed.map((r) => `${r.fx}: ${r.story.name}\n${r.lines.filter((l) => l.startsWith("  stopped")).at(-1)!.split("\n")[0]}`).join("\n")}`] : []),
 ].join("\n\n");
 if (todo.length > 1) console.log(`\n${report}`);
-if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `### fx-sim\n\n\`\`\`\n${report}\n\`\`\`\n`);
+if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `### Simulator on ${process.platform === "darwin" ? "macOS" : "Linux"}\n\n\`\`\`\n${report}\n\`\`\`\n`);
 process.exit(problems.length ? 1 : failed.length ? 2 : 0);

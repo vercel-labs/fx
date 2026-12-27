@@ -3,10 +3,16 @@
 // /box/run/seen, one JSON object on each line.
 import { appendFileSync, readFileSync } from "node:fs";
 
+// On a Mac the clock of the box is a file (mac/clock.ts).
+const clock = process.env.SIM_CLOCK ? new (await import(process.env.SIM_CLOCK_CODE!)).Clock(process.env.SIM_CLOCK) : { now: Date.now, pause: (seconds: number) => Bun.sleep(seconds * 1000), hurry: (seconds: number) => Bun.sleep(seconds * 1000), normal() {} };
+
 type Answer = { say?: string; tool?: string; input?: object; seconds?: number; chat?: string };
 const { answers, pingSeconds }: { answers: Answer[]; pingSeconds: number } = JSON.parse(readFileSync("/box/run/answers.json", "utf8"));
 const usage = { inputTokens: { total: 9000, noCache: 0, cacheRead: 4242, cacheWrite: 0 }, outputTokens: { total: 1 } };
-const seen = (name: string, data: object = {}) => appendFileSync("/box/run/seen", JSON.stringify({ at: Date.now(), room: "model", name, ...data }) + "\n");
+const seen = (name: string, data: object = {}) => {
+  appendFileSync("/box/run/seen", JSON.stringify({ at: clock.now(), room: "model", name, ...data }) + "\n");
+  clock.normal(); // the story may wait for this
+};
 const sse = (...events: object[]) => new Response(events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join("") + "data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
 const end = (raw: string) => ({ type: "finish", finishReason: { unified: raw, raw }, usage });
 const call = (toolCallId: string, toolName: string, input: object) => sse({ type: "tool-call", toolCallId, toolName, input }, end("tool-calls"));
@@ -53,14 +59,14 @@ Bun.serve({
       const of = requests.findLastIndex((r) => r.rest === rest) + 1; // 0 when no request had these bytes
       const lost = of ? Object.keys(headers).filter((k) => headers[k] !== requests[of - 1]!.headers[k]) : [];
       seen("ping", { of, chat, lost: lost.join(" "), team: headers["x-vercel-ai-gateway-team"], bytes: body.length });
-      if (pingSeconds) await Bun.sleep(pingSeconds * 1000);
+      if (pingSeconds) await clock.pause(pingSeconds);
       return sse(end("stop"));
     }
     requests.push({ rest, headers });
     const at = answers.findIndex((a) => (a.chat ?? "main") === chat);
     const answer: Answer = at < 0 ? { say: "NO MORE ANSWERS" } : answers.splice(at, 1)[0]!;
     seen("request", { n: requests.length, chat, team: headers["x-vercel-ai-gateway-team"], limit, bytes: body.length, model: headers["ai-language-model-id"] });
-    if (answer.seconds) await Bun.sleep(answer.seconds * 1000);
+    if (answer.seconds) await clock.hurry(answer.seconds); // the story waits for it
     return answer.tool ? call(`call_${++calls}`, answer.tool, answer.input!) : sse({ type: "text-delta", id: "a", delta: answer.say }, end("stop"));
   },
 });

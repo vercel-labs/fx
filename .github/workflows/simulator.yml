@@ -1,6 +1,6 @@
-# Runs the fx of a pull request, with no change, in a small virtual machine
-# (tests/sim/README.md), and compares it with the fx of main. It only reports:
-# no required check needs it, and a new problem is a warning on this job.
+# Runs the fx of a pull request, with no change, in a box that the stories
+# control (tests/sim/README.md), and compares it with the fx of main. It only
+# reports: no required check needs it, and a new problem is a warning.
 name: Simulator
 
 on:
@@ -22,6 +22,10 @@ permissions:
   contents: read
   actions: read
 
+env:
+  GH_TOKEN: ${{ github.token }}
+  HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+
 jobs:
   simulator:
     name: Simulator (report only)
@@ -30,47 +34,59 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # pr.yml builds both: this pull request's fx, which this job waits for,
-      # and main's, which its last push run kept.
       - name: Get fx from this pull request and from main
+        id: fx
         timeout-minutes: 30
-        env:
-          GH_TOKEN: ${{ github.token }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          # A fork's branch can be named main too, so main's fx must come from
-          # this repository.
-          newest() {
-            gh api --paginate "repos/$GITHUB_REPOSITORY/actions/artifacts?name=fx-linux-x86_64&per_page=100" \
-              --jq ".artifacts[] | select(.expired | not) | select(.workflow_run | $1) | .id" | head -n 1
-          }
-          fetch() {
-            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$2/zip" >"$RUNNER_TEMP/$1.zip"
-            mkdir -p tests/sim/builds
-            unzip -p "$RUNNER_TEMP/$1.zip" fx | gzip -1 >"tests/sim/builds/$1.gz"
-          }
-          main=$(newest '.head_branch == "main" and .head_repository_id == .repository_id')
-          test -n "$main" || { echo "::warning title=Simulator::main has no saved fx to compare with"; exit 1; }
-          fetch main "$main"
-          until pr=$(newest ".head_sha == \"$HEAD_SHA\""); test -n "$pr"; do sleep 20; done
-          fetch pr "$pr"
+        run: tests/sim/get-builds.sh fx-linux-x86_64 "Build fx (ReleaseSafe)" tests/sim/builds
+
+      - name: Setup Bun
+        if: steps.fx.outputs.ready == 'true'
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Build the box
+        if: steps.fx.outputs.ready == 'true'
+        working-directory: tests/sim
+        run: bash image/build.sh
+
+      - name: Run the stories
+        if: steps.fx.outputs.ready == 'true'
+        run: tests/sim/report.sh 4
+
+  # Waits on Linux, so that no Mac is busy with waiting.
+  macos-build:
+    name: Simulator on macOS (wait for its build)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      ready: ${{ steps.fx.outputs.ready }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Wait for fx
+        id: fx
+        run: tests/sim/get-builds.sh fx-macos-arm64 "macOS arm64 build" tests/sim/builds/mac
+
+  macos:
+    name: Simulator on macOS (report only)
+    needs: macos-build
+    if: needs.macos-build.outputs.ready == 'true'
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get fx from this pull request and from main
+        run: tests/sim/get-builds.sh fx-macos-arm64 "macOS arm64 build" tests/sim/builds/mac
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
           bun-version: "1.3.14"
 
-      - name: Build the box
-        working-directory: tests/sim
-        run: bash image/build.sh
+      - name: Install tmux
+        run: command -v tmux >/dev/null 2>&1 || brew install --quiet tmux
 
       - name: Run the stories
-        working-directory: tests/sim
-        run: |
-          code=0
-          bun run.ts --fx main,pr --against main --jobs 4 --quiet || code=$?
-          case "$code" in
-            0) ;;
-            1) echo "::warning title=Simulator::This pull request has a new problem. See the summary." ;;
-            *) echo "::warning title=Simulator::Some runs did not work. See the summary." ;;
-          esac
+        run: tests/sim/report.sh 2
