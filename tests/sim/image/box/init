@@ -1,0 +1,9 @@
+#!/bin/bash
+# The first program in the box. The host types commands on the console.
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME=/root TERM=xterm-256color
+mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev 2>/dev/null
+mkdir -p /dev/pts; mount -t devpts devpts /dev/pts; mount -t tmpfs tmp /tmp; mount -t tmpfs tmp /root
+ip link set lo up
+stty -echo -icanon cols 200 2>/dev/null
+echo BOX-READY
+while read -r line; do eval "$line"; echo "BOX-DONE $?"; done
