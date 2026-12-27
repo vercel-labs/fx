@@ -7520,14 +7520,16 @@ describe("gateway stream lifecycle", () => {
       expect(unsaved210.output).toContain("TAIL_210K");
       expect(saved210.queried).toContain("MID_210K");
 
-      // 100 KB shell stays capped at 16 KiB head+tail in both saved and --no-save.
+      // 100 KB shell stays capped at 64 KiB head+tail in both saved and --no-save.
       writeFileSync(join(root.workspace, ".fx.json"), "{}");
       const shCmd =
         "python3 -c 'print(\"SH_HEAD\"); [print(\"s\"*95) for _ in range(520)]; print(\"SH_MID\"); [print(\"s\"*95) for _ in range(520)]; print(\"SH_TAIL\")'";
       const shSaved = await runTool("shell", { action: "run", command: shCmd }, [], "SH_MID");
       const shUnsaved = await runTool("shell", { action: "run", command: shCmd }, ["--no-save"]);
-      expect(Buffer.byteLength(shSaved.output)).toBeLessThanOrEqual(16 * 1024);
-      expect(Buffer.byteLength(shUnsaved.output)).toBeLessThanOrEqual(16 * 1024);
+      expect(Buffer.byteLength(shSaved.output)).toBeGreaterThan(60 * 1024);
+      expect(Buffer.byteLength(shSaved.output)).toBeLessThanOrEqual(64 * 1024);
+      expect(Buffer.byteLength(shUnsaved.output)).toBeGreaterThan(60 * 1024);
+      expect(Buffer.byteLength(shUnsaved.output)).toBeLessThanOrEqual(64 * 1024);
       expect(shSaved.output).toContain("SH_HEAD");
       expect(shSaved.output).toContain("SH_TAIL");
       expect(shUnsaved.output).toContain("SH_HEAD");
@@ -7673,7 +7675,7 @@ describe("gateway stream lifecycle", () => {
       expect(inlineRes.resumedOutput).toBe(inlineRes.liveOutput);
       expect(inlineRes.logText).not.toContain('"type":"tool_result_view_cap"');
 
-      // Shell's own 16 KiB snapshot is not cut by the store and writes zero tool_result_view_cap items.
+      // Shell's own 64 KiB snapshot is not cut by the store and writes zero tool_result_view_cap items.
       writeFileSync(join(root.workspace, ".fx.json"), "{}");
       const shTrace = join(root.root, "trace-shell.log");
       let shPhase = 0;
@@ -23499,9 +23501,10 @@ test("read_tool_result query caps a 60000-byte matching line to a match-centered
       }
       case 3:
         rsQueryLive = toolResultOutput(body, "rs_query");
+        // The invalid UTF-8 byte makes the result an escaped view, which comes with a replay handle.
         return fakeGatewayToolCall("sh_long", "shell", {
           action: "run",
-          command: "cat long-60k.txt",
+          command: "cat long-60k.txt && printf '\\377\\n'",
           profile: "clean",
         });
       case 4: {
@@ -23599,9 +23602,10 @@ test("read_tool_result coalesces adjacent stdout lines into a single block on co
     if (body.includes(TITLE_GENERATION_MARKER)) return fakeGatewayFinalText("Replay framing test");
     switch (step++) {
       case 0:
+        // The invalid UTF-8 byte makes the result an escaped view, which comes with a replay handle.
         return fakeGatewayToolCall("sh_short", "shell", {
           action: "run",
-          command: "cat short100.txt",
+          command: "cat short100.txt && printf '\\377\\n'",
           profile: "clean",
         });
       case 1: {
@@ -23764,6 +23768,8 @@ test("read_tool_result keeps mixed stdout and stderr separated into distinct str
       "sys.stderr.write('MIX_ERR_1\\nMIX_ERR_2\\n'); sys.stderr.flush()",
       "sys.stdout.write('MIX_OUT_3\\nMIX_OUT_4\\n'); sys.stdout.flush()",
       "sys.stdout.write(('P' * 99 + '\\n') * 200); sys.stdout.flush()",
+      // The invalid UTF-8 byte makes the result an escaped view, which comes with a replay handle.
+      "sys.stdout.buffer.write(b'\\xff\\n'); sys.stdout.buffer.flush()",
     ].join("\n"),
   );
 

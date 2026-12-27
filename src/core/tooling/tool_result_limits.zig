@@ -12,25 +12,28 @@ pub const default_max_tool_result_bytes: usize = 64 * 1024;
 pub const default_max_query_line_bytes: usize = 2000;
 pub const line_clip_ellipsis = "...";
 const unsized_tool_view_max_bytes: usize = 16 * 1024;
+const shell_tool_view_max_bytes: usize = 64 * 1024;
 pub const min_configured_tool_result_bytes: usize = 1024;
 
-/// Whether a tool's output size is chosen by the model (file reads, fetches) or
-/// produced by an external stream the model did not size in advance (shell, MCP).
+/// Whether a tool's output size is chosen by the model (file reads, fetches),
+/// comes from `shell`, or is produced by another external stream the model did
+/// not size in advance (MCP).
 const ToolOutputSizing = enum {
     model_sized,
+    shell,
     unsized_external,
 };
 
 fn toolOutputSizing(tool_name: []const u8) ToolOutputSizing {
-    if (std.mem.eql(u8, tool_name, "shell") or types.isMcpToolName(tool_name)) {
-        return .unsized_external;
-    }
+    if (std.mem.eql(u8, tool_name, "shell")) return .shell;
+    if (types.isMcpToolName(tool_name)) return .unsized_external;
     return .model_sized;
 }
 
 pub fn effectiveInlineCap(max_tool_result_bytes: usize, sizing: ToolOutputSizing) usize {
     return switch (sizing) {
         .model_sized => max_tool_result_bytes,
+        .shell => @min(max_tool_result_bytes, shell_tool_view_max_bytes),
         .unsized_external => @min(max_tool_result_bytes, unsized_tool_view_max_bytes),
     };
 }
@@ -413,6 +416,15 @@ test "a result that fits leaves only its copy in the caller's arena" {
     try std.testing.expect(!prepared.truncated);
     // A cut marker built in a nested arena would stay in the turn's arena too.
     try std.testing.expectEqual(raw.len, turn.requested_bytes);
+}
+
+test "effectiveInlineCapForTool gives shell 64 KiB while keeping MCP at 16 KiB" {
+    try std.testing.expectEqual(@as(usize, 8 * 1024), effectiveInlineCapForTool("shell", 8 * 1024));
+    try std.testing.expectEqual(@as(usize, 64 * 1024), effectiveInlineCapForTool("shell", 64 * 1024));
+    try std.testing.expectEqual(@as(usize, 64 * 1024), effectiveInlineCapForTool("shell", 128 * 1024));
+    try std.testing.expectEqual(@as(usize, 16 * 1024), effectiveInlineCapForTool("mcp_fixture_dump", 64 * 1024));
+    try std.testing.expectEqual(@as(usize, 16 * 1024), effectiveInlineCapForTool("mcp_fixture_dump", 128 * 1024));
+    try std.testing.expectEqual(@as(usize, 128 * 1024), effectiveInlineCapForTool("read_file", 128 * 1024));
 }
 
 test "model projection stability rejects non-utf8 identities" {

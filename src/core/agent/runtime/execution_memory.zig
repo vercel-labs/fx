@@ -3927,19 +3927,36 @@ test "saved and unsaved views match across per-tool caps" {
     try std.testing.expect(std.mem.find(u8, unsaved_210.model_output, "HEAD_210K") != null);
     try std.testing.expect(std.mem.find(u8, unsaved_210.model_output, "TAIL_210K") != null);
 
-    // 100 KiB shell: capped at 16 KiB head+tail in both saved and --no-save.
-    const body_100k = "HEAD_100K\n" ++ text_utils.repeat("c", 100 * 1024) ++ "\nTAIL_100K";
+    // 48 KiB and exact 64 KiB shell: inline whole without double-truncation in both saved and --no-save.
     const sh_call: ToolCall = .{ .id = "call_sh", .name = "shell", .arguments_json = "{}" };
+    const body_48k = "HEAD_48K\n" ++ text_utils.repeat("c", 48 * 1024) ++ "\nTAIL_48K";
+    const s_sh_48 = try prepareToolModelOutput(arena, saved_cfg, 64 * 1024, sh_call, body_48k);
+    const u_sh_48 = try prepareToolModelOutput(arena, unsaved_cfg, 64 * 1024, sh_call, body_48k);
+    try std.testing.expect(!s_sh_48.memory.truncated and !u_sh_48.memory.truncated);
+    try std.testing.expectEqualStrings(body_48k, s_sh_48.model_output);
+    try std.testing.expectEqualStrings(body_48k, u_sh_48.model_output);
+    try std.testing.expect(s_sh_48.memory.output_handle != null);
+
+    const body_64k = text_utils.repeat("d", 64 * 1024);
+    const s_sh_64 = try prepareToolModelOutput(arena, saved_cfg, 64 * 1024, sh_call, body_64k);
+    try std.testing.expect(!s_sh_64.memory.truncated);
+    try std.testing.expectEqualStrings(body_64k, s_sh_64.model_output);
+
+    // 100 KiB shell: capped at 64 KiB head+tail in both saved and --no-save (even at 128 KiB outer cap).
+    const body_100k = "HEAD_100K\n" ++ text_utils.repeat("c", 100 * 1024) ++ "\nTAIL_100K";
     const s_sh = try prepareToolModelOutput(arena, saved_cfg, 64 * 1024, sh_call, body_100k);
     const u_sh = try prepareToolModelOutput(arena, unsaved_cfg, 64 * 1024, sh_call, body_100k);
     try std.testing.expect(s_sh.memory.truncated and u_sh.memory.truncated);
-    try std.testing.expect(s_sh.model_output.len <= 16 * 1024 and s_sh.model_output.len > 12 * 1024);
-    try std.testing.expect(u_sh.model_output.len <= 16 * 1024 and u_sh.model_output.len > 12 * 1024);
+    try std.testing.expect(s_sh.model_output.len <= 64 * 1024 and s_sh.model_output.len > 60 * 1024);
+    try std.testing.expect(u_sh.model_output.len <= 64 * 1024 and u_sh.model_output.len > 60 * 1024);
     try std.testing.expect(std.mem.find(u8, s_sh.model_output, "HEAD_100K") != null);
     try std.testing.expect(std.mem.find(u8, s_sh.model_output, "TAIL_100K") != null);
     try std.testing.expect(std.mem.find(u8, u_sh.model_output, "HEAD_100K") != null);
     try std.testing.expect(std.mem.find(u8, u_sh.model_output, "TAIL_100K") != null);
     try std.testing.expect(s_sh.memory.output_handle != null);
+    const s_sh_128 = try prepareToolModelOutput(arena, saved_cfg, 128 * 1024, sh_call, body_100k);
+    try std.testing.expect(s_sh_128.memory.truncated);
+    try std.testing.expect(s_sh_128.model_output.len <= 64 * 1024 and s_sh_128.model_output.len > 60 * 1024);
 
     // 100 KiB saved mcp_*: capped at 16 KiB head+tail with a handle.
     const mcp_call: ToolCall = .{ .id = "call_mcp", .name = "mcp_fixture_dump", .arguments_json = "{}" };
