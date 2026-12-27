@@ -2682,6 +2682,39 @@ test(
   TIMEOUT,
 );
 
+test(
+  "OSC 5522 chunked multi-packet image paste stays fast, handles ESC abort, and ignores protocol bytes",
+  async () => {
+    await startFxOnPty();
+    // 1. Mid-packet ESC abort followed by trailing key leaves no protocol bytes in the composer.
+    await requestClipboardImage();
+    writeToFx("\x1b[?5522;2$y");
+    writeToFx("\x1b]5522;type=read:status=OK\x1b\\\x1b]5522;type=read:status=DATA:mime=aW1hZ2UvcG5n;AAAA\x1bX\x1b]5522;type=read:status=DONE\x1b\\");
+    await waitForOutput(() => visibleText(ptyOutput).includes("unreadable clipboard image"), "the malformed notice");
+    expect(visibleText(ptyOutput)).not.toContain("status=DATA");
+
+    // 2. Valid multi-packet PNG split across odd packet boundaries inside one chunk attaches cleanly.
+    const before = ptyOutput.length;
+    await requestClipboardImage();
+    const mid = Math.floor(ONE_PIXEL_PNG_BASE64.length / 8) * 4;
+    const stream =
+      "\x1b]5522;type=read:status=OK\x1b\\" +
+      `\x1b]5522;type=read:status=DATA:mime=aW1hZ2UvcG5n;${ONE_PIXEL_PNG_BASE64.slice(0, mid)}\x1b\\` +
+      `\x1b]5522;type=read:status=DATA:mime=aW1hZ2UvcG5n;${ONE_PIXEL_PNG_BASE64.slice(mid)}\x1b\\` +
+      "\x1b]5522;type=read:status=DONE\x1b\\";
+    writeToFx(stream);
+    await waitForOutput(() => visibleText(ptyOutput.slice(before)).includes("[Image 1]"), "the multi-packet image badge");
+
+    writeToFx(" ok\r");
+    await waitForGatewayRequest();
+    expect(finalUserText()).toBe("[Image #1] ok");
+    expect(userParts().filter((part) => part.type === "file")).toHaveLength(1);
+    expect(visibleText(ptyOutput.slice(before))).not.toContain("status=");
+    expect(ptyFx!.exitCode).toBeNull();
+  },
+  TIMEOUT,
+);
+
 // Two overlaps:
 // a paste event's listing, or the terminal's image reply, in the same read
 // as the start of a bracketed paste (`input_paste_runtime.pasteArriving`).

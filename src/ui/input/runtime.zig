@@ -1281,6 +1281,10 @@ pub const Runtime = struct {
         return null;
     }
 
+    pub fn hasDeferredTerminalInputDispatch(self: *const Runtime) bool {
+        return self.deferred_terminal_input_source != null;
+    }
+
     pub fn consumeDeferredTerminalInputDispatch(self: *Runtime) ?DeferredTerminalInputSource {
         const source = self.deferred_terminal_input_source;
         self.deferred_terminal_input_source = null;
