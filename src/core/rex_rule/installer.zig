@@ -96,6 +96,7 @@ const Job = struct {
     arena: std.heap.ArenaAllocator,
     env: gate.EnvPass,
     workspace_root: []const u8,
+    home: ?[]const u8,
     state_dir: []const u8,
     sessions_dir: []const u8,
     exe_path: ?[]const u8,
@@ -114,6 +115,7 @@ const Job = struct {
             .arena = std.heap.ArenaAllocator.init(alloc),
             .env = undefined,
             .workspace_root = undefined,
+            .home = null,
             .state_dir = undefined,
             .sessions_dir = undefined,
             .exe_path = null,
@@ -128,6 +130,7 @@ const Job = struct {
             return null;
         };
         job.workspace_root = try a.dupe(u8, args.workspace_root);
+        job.home = if (args.env.home) |home| try a.dupe(u8, home) else null;
         job.state_dir = try a.dupe(u8, args.state_dir);
         job.sessions_dir = try a.dupe(u8, args.sessions_dir);
         job.exe_path = if (args.exe_path) |exe| try a.dupe(u8, exe) else null;
@@ -147,7 +150,7 @@ const Job = struct {
     }
 
     fn attempt(job: *Job) apply.Outcome {
-        const rex_path = gate.rexPath(job.arena.allocator(), job.env.rex_bin_dir, job.workspace_root) orelse return .none;
+        const rex_path = gate.rexPath(job.arena.allocator(), job.env.rex_bin_dir, job.workspace_root, job.home) orelse return .none;
         var cli: rex_cli.Cli = .{
             .rex_path = rex_path,
             .block = job.env.block,

@@ -5961,6 +5961,7 @@ pub fn Runtime(comptime App: type) type {
                     .rex_bin_dir = io_mod.getenv("REX_BIN_DIR"),
                     .rex_block = io_mod.getenv("REX_BLOCK"),
                     .rex_server = io_mod.getenv("REX_SERVER"),
+                    .home = io_mod.getenv("HOME"),
                 },
                 .workspace_root = app.workspace_root,
                 .setting_on = app.rex_session_rename_enabled,
