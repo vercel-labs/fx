@@ -115,7 +115,7 @@ export const allowlist: AllowRule[] = [
   rule("src/main.zig", "expectSignInPickerClosesFooterPanel", /debug_print/, "tests", "test diagnostics: names the panel and opener that failed, called only from test blocks"),
   rule("src/core/auth/google_oauth.zig", "waitSignInTransition", /debug_print/, "tests", "test diagnostics: a test helper names its timeout, called only from test blocks"),
   rule("src/core/runner/vercel/stream.zig", "(?:checkConnect|expectOpenJobsDone|setupStep|expectEndedAtTotal)", /debug_print/, "tests", "test diagnostics: a V11 line prints only when a check or setup step fails"),
-  rule("src/tools/shell/shell.zig", "(?:traceLineWith|decodeOrFail|expectSuccessText|startSteeredTty|expectState|caseFailsAfterStart)", /debug_print/, "tests", "test diagnostics: test helpers and test fixture methods, called only from test blocks"),
+  rule("src/tools/shell/shell.zig", "(?:traceLineWith|decodeOrFail|expectSuccessText|startSteeredTty|expectState|caseFailsAfterStart|expectInvalidNulDecode)", /debug_print/, "tests", "test diagnostics: test helpers and test fixture methods, called only from test blocks"),
   rule("src/tools/web/url_policy.zig", "(?:expectReaderMatchesFetch|expectReaderLaws)", /debug_print/, "tests", "test diagnostics: names the URL that the reader and normalize disagree on, or that breaks a display law, called only from test blocks"),
   rule("src/core/subagent/managed_owner.zig", "waitRanOut", /debug_print/, "tests", "test diagnostics: a test wait names the state that no signal reported"),
   rule("src/core/subagent/tool_host.zig", "(?:waitForRuns|startBlocked|finish|waitInSettleGap|expectEndedWithoutReport|heldRunFailed|reportReleaseBroken|holdForTest|waitRanOut|waitUntilQuiet|countHookWait|expectAnswerHas|print|runAccountCell)", /debug_print/, "tests", "test diagnostics"),
@@ -141,6 +141,7 @@ export const allowlist: AllowRule[] = [
   rule("src/core/agent/runtime/tests/authority_lifetime.zig", "checkLive", /debug_print/, "tests", "test diagnostics: names the call whose authority fields are wrong, called only from test blocks"),
   rule("src/core/agent/runtime/tests/decision_matrix.zig", "(?:runLabeled|runConfig)", /debug_print/, "tests", "test diagnostics: names the setup and the permission decision that differ, called only from test blocks"),
   rule("src/core/agent/runtime/tests/tool_flow.zig", "(?:expectSentinelsHeldInStep|expectNoSentinelFromEarlierStep|expectBackingFreedBeforeNextStep|request)", /debug_print/, "tests", "test diagnostics: names the step that still holds, or already freed, authority copies, called only from test blocks"),
+  rule("src/core/shared/darwin_process_spawn.zig", "expect_spawn_bad_path_name", /debug_print/, "tests", "test diagnostics: names the NUL spawn case that spawned or returned an unexpected error, called only from test blocks"),
 ];
 
 /**
