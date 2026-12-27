@@ -230,7 +230,6 @@ pub const Agent = struct {
                 return;
             }
         }
-
     }
 
     /// Frees every saved turn so a compaction can put its checkpoint in their
