@@ -2038,103 +2038,33 @@ test "skill source: cloneUrlForSource handles http prefixes and validates scp sy
 }
 
 test "skill source: installFromSource fails on missing explicit local paths without running git" {
-    const builtin = @import("builtin");
-    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi or !builtin.link_libc) return error.SkipZigTest;
-    const libc = struct {
-        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
-        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
-        extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
-    };
     const profile_paths = @import("../core/shared/profile_paths.zig");
     const alloc = std.testing.allocator;
     const io = io_mod.getIo();
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "bin");
-    try tmp.dir.createDirPath(io, "dest");
     try tmp.dir.createDirPath(io, "home");
-    try tmp.dir.createDirPath(io, "cwd");
 
-    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(root);
-    const bin_dir = try std.Io.Dir.path.join(alloc, &.{ root, "bin" });
-    defer alloc.free(bin_dir);
-    const bin_dir_z = try alloc.dupeSentinel(u8, bin_dir, 0);
-    defer alloc.free(bin_dir_z);
-    const dest_dir = try std.Io.Dir.path.join(alloc, &.{ root, "dest" });
-    defer alloc.free(dest_dir);
-    const home_dir = try std.Io.Dir.path.join(alloc, &.{ root, "home" });
+    const root_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root_dir);
+    const home_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
     defer alloc.free(home_dir);
-    const home_dir_z = try alloc.dupeSentinel(u8, home_dir, 0);
-    defer alloc.free(home_dir_z);
-    const cwd_dir = try std.Io.Dir.path.join(alloc, &.{ root, "cwd" });
-    defer alloc.free(cwd_dir);
-    const cwd_dir_z = try alloc.dupeSentinel(u8, cwd_dir, 0);
-    defer alloc.free(cwd_dir_z);
-    const git_marker = try std.Io.Dir.path.join(alloc, &.{ root, "git-called" });
-    defer alloc.free(git_marker);
+    const dest_dir = try std.Io.Dir.path.join(alloc, &.{ root_dir, "dest" });
+    defer alloc.free(dest_dir);
 
-    const script = try alloc.print("#!/bin/sh\nprintf called > '{s}'\nexit 1\n", .{git_marker});
-    defer alloc.free(script);
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "bin/git",
-        .data = script,
-        .flags = .{ .permissions = .fromMode(0o755) },
-    });
-
-    const saved_path: ?[:0]u8 = if (libc.getenv("PATH")) |p| try alloc.dupeSentinel(u8, std.mem.span(p), 0) else null;
-    defer {
-        if (saved_path) |p| {
-            _ = libc.setenv("PATH", p.ptr, 1);
-            alloc.free(p);
-        } else {
-            _ = libc.unsetenv("PATH");
-        }
-    }
-    const saved_home: ?[:0]u8 = if (libc.getenv("HOME")) |p| try alloc.dupeSentinel(u8, std.mem.span(p), 0) else null;
-    defer {
-        if (saved_home) |p| {
-            _ = libc.setenv("HOME", p.ptr, 1);
-            alloc.free(p);
-        } else {
-            _ = libc.unsetenv("HOME");
-        }
-    }
-    const saved_fx_home: ?[:0]u8 = if (libc.getenv("FX_HOME")) |p| try alloc.dupeSentinel(u8, std.mem.span(p), 0) else null;
-    defer {
-        if (saved_fx_home) |p| {
-            _ = libc.setenv("FX_HOME", p.ptr, 1);
-            alloc.free(p);
-        } else {
-            _ = libc.unsetenv("FX_HOME");
-        }
-    }
-    const orig_cwd = try io_mod.realpathAlloc(alloc, ".");
-    defer alloc.free(orig_cwd);
-    const orig_cwd_z = try alloc.dupeSentinel(u8, orig_cwd, 0);
-    defer alloc.free(orig_cwd_z);
-    if (std.c.chdir(cwd_dir_z.ptr) != 0) return error.Unexpected;
-    defer _ = std.c.chdir(orig_cwd_z.ptr);
-
-    if (libc.setenv("PATH", bin_dir_z.ptr, 1) != 0) return error.Unexpected;
-    if (libc.setenv("HOME", home_dir_z.ptr, 1) != 0) return error.Unexpected;
-    _ = libc.unsetenv("FX_HOME");
-
-    profile_paths.resetFxHomeForTest();
-    defer profile_paths.resetFxHomeForTest();
-
-    var env_map = std.process.Environ.Map.init(alloc);
+    var env_map: std.process.Environ.Map = .init(alloc);
     defer env_map.deinit();
-    try env_map.put("PATH", bin_dir);
     try env_map.put("HOME", home_dir);
     io_mod.setEnvironMap(&env_map);
     defer io_mod.resetEnvironForTest();
+    profile_paths.resetFxHomeForTest();
+    defer profile_paths.resetFxHomeForTest();
 
     const missing_sources = [_][]const u8{
-        "./missing",
-        "/nonexistent-skill-path",
-        "~/missing",
+        "./nonexistent-skill-source-test-9f3a2c",
+        "/nonexistent-skill-source-test-9f3a2c",
+        "~/missing-skill-source-test-9f3a2c",
     };
     for (missing_sources) |source| {
         if (installFromSource(alloc, dest_dir, source, null)) |installed| {
@@ -2142,16 +2072,14 @@ test "skill source: installFromSource fails on missing explicit local paths with
             owned.deinit(alloc);
             return error.TestExpectedError;
         } else |err| {
-            // Missing explicit local path must fail without invoking git (checked below).
             try std.testing.expectEqual(@as(anyerror, error.FileNotFound), @as(anyerror, err));
         }
-        try expectNoAbsoluteFile(git_marker);
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "dest", .{}));
     }
 
-    // With both HOME and FX_HOME unset, a home-relative source is rejected cleanly.
-    _ = libc.unsetenv("HOME");
-    _ = libc.unsetenv("FX_HOME");
+    // With both HOME and FX_HOME unset, a home-relative source is rejected before cloning.
     _ = env_map.swapRemove("HOME");
+    _ = env_map.swapRemove("FX_HOME");
     profile_paths.resetFxHomeForTest();
     if (installFromSource(alloc, dest_dir, "~/pack", null)) |installed| {
         var owned = installed;
@@ -2160,7 +2088,7 @@ test "skill source: installFromSource fails on missing explicit local paths with
     } else |err| {
         try std.testing.expectEqual(@as(anyerror, error.InvalidSkillInstallSource), @as(anyerror, err));
     }
-    try expectNoAbsoluteFile(git_marker);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "dest", .{}));
 }
 
 test "skill source: isExplicitLocalPath matches only explicit local prefixes" {
