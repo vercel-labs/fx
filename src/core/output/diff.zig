@@ -4642,7 +4642,7 @@ test "OwnedReview.initMaskedDisplay masks multiline secrets in fallback reviews 
     try after.appendSlice(alloc, "{\r\n  \"password\":\r\n    \"FallbackPassCtx901\",\r\n  \"token\":\n    \"FallbackTokenAdd903\",\n");
     for (0..1010) |i| {
         var line_buf: [64]u8 = undefined;
-        const line = try std.fmt.bufPrint(&line_buf, "  \"k{d}\": \"v{d}\",\n", .{ i, i });
+        const line = try std.mem.print(&line_buf, "  \"k{d}\": \"v{d}\",\n", .{ i, i });
         try before.appendSlice(alloc, line);
         try after.appendSlice(alloc, line);
     }
