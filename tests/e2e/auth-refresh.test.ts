@@ -4133,3 +4133,436 @@ describe("OAuth sign-in URL safety", () => {
     }
   }, 60_000);
 });
+
+describe("fx teams pagination", () => {
+  const TEAMS_PAGE_LIMIT = 100;
+  const MAX_TEAM_PAGES = 10;
+  const MAX_TOTAL_TEAMS = TEAMS_PAGE_LIMIT * MAX_TEAM_PAGES;
+  const TEAMS_ACCESS_TOKEN = "teams-pagination-access-token";
+  const TEAMS_REFRESH_TOKEN = "teams-pagination-refresh-token";
+  const TEAMS_ACCOUNT_ID = "acct_teams_pagination";
+
+  type TeamsRequest = {
+    method: string;
+    search: string;
+    limit: string | null;
+    until: string | null;
+    authorization: string | null;
+  };
+
+  type TeamsServerMode =
+    | {
+        kind: "paged";
+        total: number;
+        serverCap: number;
+        baseCursor: number;
+        cursorStep: number;
+        omitFinalPagination?: boolean;
+      }
+    | {
+        kind: "pages";
+        pages: ReadonlyArray<{ start: number; count: number; next: number | null }>;
+      };
+
+  function makeTeams(start: number, count: number) {
+    return Array.from({ length: count }, (_, offset) => {
+      const index = start + offset;
+      return {
+        id: `team_${index}`,
+        slug: `team-${index}`,
+        name: `Team ${index}`,
+      };
+    });
+  }
+
+  // Test-local issuer so startFakeOAuth's pathname-only request log stays unchanged.
+  function startTeamsServer() {
+    let mode: TeamsServerMode = {
+      kind: "paged",
+      total: 1,
+      serverCap: TEAMS_PAGE_LIMIT,
+      baseCursor: 50_000,
+      cursorStep: 100,
+    };
+    let pageIndex = 0;
+    const cursorOffsets = new Map<string, number>();
+    const requests: TeamsRequest[] = [];
+    const unexpectedPaths: string[] = [];
+
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        const url = new URL(request.url);
+        if (request.method !== "GET" || url.pathname !== "/v2/teams") {
+          unexpectedPaths.push(`${request.method} ${url.pathname}${url.search}`);
+          return new Response("not found", { status: 404 });
+        }
+        const limitParam = url.searchParams.get("limit");
+        const untilParam = url.searchParams.get("until");
+        requests.push({
+          method: request.method,
+          search: url.search,
+          limit: limitParam,
+          until: untilParam,
+          authorization: request.headers.get("authorization"),
+        });
+
+        if (mode.kind === "pages") {
+          const page = mode.pages[pageIndex] ?? { start: 1, count: 0, next: null };
+          pageIndex += 1;
+          return Response.json({
+            teams: makeTeams(page.start, page.count),
+            pagination: { count: page.count, next: page.next, prev: null },
+          });
+        }
+
+        const parsedLimit = limitParam === null ? 20 : Number(limitParam);
+        const requestedLimit = Number.isInteger(parsedLimit) && parsedLimit > 0 ? parsedLimit : 20;
+        const pageSize = Math.min(requestedLimit, mode.serverCap);
+        let offset = 0;
+        if (untilParam !== null) {
+          const mapped = cursorOffsets.get(untilParam);
+          if (mapped === undefined) {
+            return new Response("unknown cursor", { status: 400 });
+          }
+          offset = mapped;
+        }
+        const count = Math.max(0, Math.min(pageSize, mode.total - offset));
+        const teams = makeTeams(offset + 1, count);
+        const hasMore = offset + count < mode.total;
+        const nextCursor = hasMore ? mode.baseCursor - pageIndex * mode.cursorStep : null;
+        if (nextCursor !== null) {
+          cursorOffsets.set(String(nextCursor), offset + count);
+        }
+        pageIndex += 1;
+        if (!hasMore && mode.omitFinalPagination) {
+          return Response.json({ teams });
+        }
+        return Response.json({
+          teams,
+          pagination: {
+            count,
+            next: nextCursor,
+            prev: untilParam === null ? null : Number(untilParam),
+          },
+        });
+      },
+    });
+    afterTest.push(() => server.stop(true));
+
+    return {
+      issuerUrl: `http://127.0.0.1:${server.port}`,
+      requests,
+      unexpectedPaths,
+      reset(nextMode: TeamsServerMode) {
+        mode = nextMode;
+        pageIndex = 0;
+        cursorOffsets.clear();
+        requests.length = 0;
+        unexpectedPaths.length = 0;
+      },
+      stop() {
+        server.stop(true);
+      },
+    };
+  }
+
+  function seedTeamsLogin(home: string, issuerUrl: string): void {
+    chmodSync(home, 0o700);
+    signInKeyedFxLogin(home, {
+      issuer: issuerUrl,
+      client_id: "test-client",
+      access_token: TEAMS_ACCESS_TOKEN,
+      refresh_token: TEAMS_REFRESH_TOKEN,
+      expires_at_ms: Date.now() + 3_600_000,
+      scope: "openid offline_access use:ai-gateway",
+      token_type: "Bearer",
+      team_id: "team_1",
+      team_slug: "team-1",
+      account_id: TEAMS_ACCOUNT_ID,
+    });
+  }
+
+  function teamsEnv(
+    home: string,
+    issuerUrl: string,
+    gateway: ReturnType<typeof startFakeGateway>,
+    tracePath: string,
+  ) {
+    return {
+      HOME: home,
+      AI_GATEWAY_API_KEY: undefined,
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_SOUND: "0",
+      FX_AUTO_UPGRADE: "0",
+      FX_NO_OPEN_BROWSER: "1",
+      FX_TEST_SKIP_ONBOARDING: "1",
+      FX_TEST_OAUTH_ISSUER_URL: issuerUrl,
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_MODEL: FAKE_GATEWAY_MODEL,
+      FX_TRACE_LOG: tracePath,
+      FX_TRACE_SCOPES: "auth",
+    };
+  }
+
+  async function runTeamsCase(
+    label: string,
+    server: ReturnType<typeof startTeamsServer>,
+    gateway: ReturnType<typeof startFakeGateway>,
+    mode: TeamsServerMode,
+    stdin: string | undefined,
+  ) {
+    const home = createIsolatedTestHome();
+    afterTest.push(() => cleanupIsolatedTestHome(home));
+    const tracePath = join(home, "teams-trace.log");
+    server.reset(mode);
+    seedTeamsLogin(home, server.issuerUrl);
+    try {
+      const result = await runFx(["teams"], {
+        env: teamsEnv(home, server.issuerUrl, gateway, tracePath),
+        stdin,
+        timeoutMs: 15_000,
+      });
+      const requests = server.requests.slice();
+      const unexpectedPaths = server.unexpectedPaths.slice();
+      const traceTail = existsSync(tracePath)
+        ? readFileSync(tracePath, "utf8").trim().split("\n").slice(-6).join(" | ")
+        : "";
+      const listedRows = (result.stdout.match(/^  \d+\. Team \d+ \(team-\d+\)/gm) ?? []).length;
+      const diag =
+        `${label} code=${result.code} signal=${result.signal} timedOut=${result.timedOut} ` +
+        `requests=${JSON.stringify(requests.map((req) => req.search))} ` +
+        `unexpected=${JSON.stringify(unexpectedPaths)} listedRows=${listedRows} ` +
+        `tracePath=${tracePath} traceTail=${JSON.stringify(traceTail)} ` +
+        `stderr=${JSON.stringify(result.stderr)}`;
+      return { result, requests, unexpectedPaths, listedRows, diag };
+    } finally {
+      cleanupIsolatedTestHome(home);
+    }
+  }
+
+  function expectCleanExit(run: Awaited<ReturnType<typeof runTeamsCase>>): void {
+    expect(run.result.timedOut, run.diag).toBe(false);
+    expect(run.result.signal, run.diag).toBeNull();
+    expect(run.result.code, run.diag).toBe(0);
+    expect(run.result.stderr, run.diag).toBe("");
+    expect(run.unexpectedPaths, run.diag).toEqual([]);
+    for (const req of run.requests) {
+      expect(req.method, run.diag).toBe("GET");
+      expect(req.authorization, run.diag).toBe(`Bearer ${TEAMS_ACCESS_TOKEN}`);
+    }
+  }
+
+  test("reads 25 teams in one request with limit=100 and skips prompting for a single team", async () => {
+    const server = startTeamsServer();
+    const gateway = startFakeGateway([]);
+    try {
+      const twentyFive = await runTeamsCase(
+        "total=25",
+        server,
+        gateway,
+        { kind: "paged", total: 25, serverCap: TEAMS_PAGE_LIMIT, baseCursor: 50_000, cursorStep: 100 },
+        "1\n",
+      );
+      expectCleanExit(twentyFive);
+      expect(twentyFive.requests, twentyFive.diag).toHaveLength(1);
+      expect(twentyFive.requests[0]?.search, twentyFive.diag).toBe(`?limit=${TEAMS_PAGE_LIMIT}`);
+      expect(twentyFive.requests[0]?.until, twentyFive.diag).toBeNull();
+      expect(twentyFive.result.stdout, twentyFive.diag).toContain("  25. Team 25 (team-25)");
+      expect(twentyFive.result.stdout, twentyFive.diag).toContain("Selected Vercel team: Team 1 (team-1).\n");
+
+      // A single team selects directly without printing the picker or reading stdin.
+      const single = await runTeamsCase(
+        "total=1",
+        server,
+        gateway,
+        { kind: "paged", total: 1, serverCap: TEAMS_PAGE_LIMIT, baseCursor: 50_000, cursorStep: 100 },
+        undefined,
+      );
+      expectCleanExit(single);
+      expect(single.requests, single.diag).toHaveLength(1);
+      expect(single.requests[0]?.search, single.diag).toBe(`?limit=${TEAMS_PAGE_LIMIT}`);
+      expect(single.requests[0]?.until, single.diag).toBeNull();
+      expect(single.result.stdout, single.diag).toBe("Selected Vercel team: Team 1 (team-1).\n");
+    } finally {
+      gateway.stop();
+      server.stop();
+    }
+  }, TIMEOUT);
+
+  test("paginates 250 teams with limit=100 and until cursors and caps 1050 teams at 10 pages", async () => {
+    const server = startTeamsServer();
+    const gateway = startFakeGateway([]);
+    try {
+      const twoFifty = await runTeamsCase(
+        "total=250",
+        server,
+        gateway,
+        { kind: "paged", total: 250, serverCap: TEAMS_PAGE_LIMIT, baseCursor: 50_000, cursorStep: 100 },
+        "1\n",
+      );
+      expectCleanExit(twoFifty);
+      expect(twoFifty.requests.map((req) => req.search), twoFifty.diag).toEqual([
+        "?limit=100",
+        "?limit=100&until=50000",
+        "?limit=100&until=49900",
+      ]);
+      expect(twoFifty.result.stdout, twoFifty.diag).toContain("  250. Team 250 (team-250)");
+      expect(twoFifty.result.stdout, twoFifty.diag).not.toContain("  251. Team 251 (team-251)");
+      expect(twoFifty.listedRows, twoFifty.diag).toBe(250);
+
+      const overTenPages = await runTeamsCase(
+        "total=1050",
+        server,
+        gateway,
+        { kind: "paged", total: 1050, serverCap: TEAMS_PAGE_LIMIT, baseCursor: 50_000, cursorStep: 100 },
+        "1\n",
+      );
+      expectCleanExit(overTenPages);
+      const expectedSearches = Array.from({ length: MAX_TEAM_PAGES }, (_, page) =>
+        page === 0 ? "?limit=100" : `?limit=100&until=${50_000 - (page - 1) * 100}`,
+      );
+      expect(overTenPages.requests.map((req) => req.search), overTenPages.diag).toEqual(expectedSearches);
+      expect(overTenPages.result.stdout, overTenPages.diag).toContain(
+        `  ${MAX_TOTAL_TEAMS}. Team ${MAX_TOTAL_TEAMS} (team-${MAX_TOTAL_TEAMS})`,
+      );
+      expect(overTenPages.result.stdout, overTenPages.diag).not.toContain(
+        `  ${MAX_TOTAL_TEAMS + 1}. Team ${MAX_TOTAL_TEAMS + 1} (team-${MAX_TOTAL_TEAMS + 1})`,
+      );
+      expect(overTenPages.listedRows, overTenPages.diag).toBe(MAX_TOTAL_TEAMS);
+    } finally {
+      gateway.stop();
+      server.stop();
+    }
+  }, TIMEOUT);
+
+  test("stops at 1000 teams when a server ignores limit and returns oversized pages", async () => {
+    const server = startTeamsServer();
+    const gateway = startFakeGateway([]);
+    try {
+      const singleOversized = await runTeamsCase(
+        "oversized-single-page",
+        server,
+        gateway,
+        {
+          kind: "pages",
+          pages: [
+            { start: 1, count: 1200, next: 9_000 },
+            { start: 1201, count: 50, next: null },
+          ],
+        },
+        "1\n",
+      );
+      expectCleanExit(singleOversized);
+      expect(singleOversized.requests, singleOversized.diag).toHaveLength(1);
+      expect(singleOversized.listedRows, singleOversized.diag).toBe(MAX_TOTAL_TEAMS);
+      expect(singleOversized.result.stdout, singleOversized.diag).toContain(
+        `  ${MAX_TOTAL_TEAMS}. Team ${MAX_TOTAL_TEAMS} (team-${MAX_TOTAL_TEAMS})`,
+      );
+      expect(singleOversized.result.stdout, singleOversized.diag).not.toContain(
+        `  ${MAX_TOTAL_TEAMS + 1}. Team ${MAX_TOTAL_TEAMS + 1} (team-${MAX_TOTAL_TEAMS + 1})`,
+      );
+      expect(singleOversized.requests[0]?.search, singleOversized.diag).toBe("?limit=100");
+
+      const twoOversized = await runTeamsCase(
+        "oversized-two-pages",
+        server,
+        gateway,
+        {
+          kind: "pages",
+          pages: [
+            { start: 1, count: 600, next: 9_000 },
+            { start: 601, count: 600, next: 8_000 },
+            { start: 1201, count: 50, next: null },
+          ],
+        },
+        "1\n",
+      );
+      expectCleanExit(twoOversized);
+      expect(twoOversized.requests, twoOversized.diag).toHaveLength(2);
+      expect(twoOversized.listedRows, twoOversized.diag).toBe(MAX_TOTAL_TEAMS);
+      expect(twoOversized.result.stdout, twoOversized.diag).toContain(
+        `  ${MAX_TOTAL_TEAMS}. Team ${MAX_TOTAL_TEAMS} (team-${MAX_TOTAL_TEAMS})`,
+      );
+      expect(twoOversized.result.stdout, twoOversized.diag).not.toContain(
+        `  ${MAX_TOTAL_TEAMS + 1}. Team ${MAX_TOTAL_TEAMS + 1} (team-${MAX_TOTAL_TEAMS + 1})`,
+      );
+      expect(twoOversized.requests.map((req) => req.search), twoOversized.diag).toEqual([
+        "?limit=100",
+        "?limit=100&until=9000",
+      ]);
+    } finally {
+      gateway.stop();
+      server.stop();
+    }
+  }, TIMEOUT);
+
+  test("preserves limit=100 and strictly decreasing cursors across seeded team counts (seed 20261227)", async () => {
+    const SEED = 20261227;
+    const ITERATIONS = 16;
+    const rng = mulberry32(SEED);
+    const serverCaps = [50, 60, TEAMS_PAGE_LIMIT] as const;
+    const server = startTeamsServer();
+    const gateway = startFakeGateway([]);
+    const seenPageCounts = new Set<number>();
+
+    try {
+      for (let i = 0; i < ITERATIONS; i += 1) {
+        const total = 1 + Math.floor(rng() * 150);
+        const serverCap = pick(rng, serverCaps);
+        const baseCursor = 1_000_000 + Math.floor(rng() * 900_000);
+        const cursorStep = 1 + Math.floor(rng() * 50_000);
+        const omitFinalPagination = rng() < 0.5;
+        const expectedPages = Math.ceil(total / Math.min(TEAMS_PAGE_LIMIT, serverCap));
+        seenPageCounts.add(expectedPages);
+
+        const run = await runTeamsCase(
+          `seed=${SEED} iter=${i} total=${total} cap=${serverCap} expectedPages=${expectedPages}`,
+          server,
+          gateway,
+          { kind: "paged", total, serverCap, baseCursor, cursorStep, omitFinalPagination },
+          total >= 2 ? "1\n" : undefined,
+        );
+        expectCleanExit(run);
+        expect(run.requests, run.diag).toHaveLength(expectedPages);
+
+        let previousCursor: number | null = null;
+        for (let page = 0; page < run.requests.length; page += 1) {
+          const req = run.requests[page]!;
+          expect(req.limit, run.diag).toBe(String(TEAMS_PAGE_LIMIT));
+          if (page === 0) {
+            expect(req.until, run.diag).toBeNull();
+            expect(req.search, run.diag).toBe(`?limit=${TEAMS_PAGE_LIMIT}`);
+          } else {
+            expect(req.until, run.diag).not.toBeNull();
+            const cursor = Number(req.until);
+            expect(Number.isInteger(cursor) && cursor > 0, run.diag).toBe(true);
+            const expectedCursor = baseCursor - (page - 1) * cursorStep;
+            expect(cursor, run.diag).toBe(expectedCursor);
+            expect(req.search, run.diag).toBe(`?limit=${TEAMS_PAGE_LIMIT}&until=${expectedCursor}`);
+            if (previousCursor !== null) {
+              expect(cursor, run.diag).toBeLessThan(previousCursor);
+            }
+            previousCursor = cursor;
+          }
+        }
+
+        if (total === 1) {
+          expect(run.result.stdout, run.diag).toBe("Selected Vercel team: Team 1 (team-1).\n");
+        } else {
+          expect(run.listedRows, run.diag).toBe(total);
+          expect(run.result.stdout, run.diag).toContain(`  ${total}. Team ${total} (team-${total})`);
+          expect(run.result.stdout, run.diag).toContain("Selected Vercel team: Team 1 (team-1).\n");
+        }
+      }
+
+      expect([...seenPageCounts].sort((a, b) => a - b)).toEqual([1, 2, 3]);
+    } finally {
+      gateway.stop();
+      server.stop();
+    }
+  }, 60_000);
+});

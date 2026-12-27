@@ -1201,6 +1201,12 @@
       "iterations": 300000
     },
     {
+      "name": "teams_page_url",
+      "module": "fx",
+      "test": "a teams page URL starts with the base and limit=100 and appends until only when given",
+      "iterations": 200000
+    },
+    {
       "name": "login_picker_keys",
       "module": "fx",
       "test": "TeamPickerKeyDecoder keeps bracketed paste isolated and CSI state bounded on fuzzed bytes",

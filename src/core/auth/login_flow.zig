@@ -38,17 +38,23 @@ else
     struct {};
 
 const Allocator = std.mem.Allocator;
-const teams_endpoint = "https://api.vercel.com/v2/teams";
-/// A team list page returns full team objects, so it can far exceed the
-/// OAuth transport's default response limit.
-const teams_response_max_bytes: usize = 4 * 1024 * 1024;
+const teams_base_url = "https://api.vercel.com";
+const teams_page_limit: usize = 100;
+/// A team list page of `teams_page_limit` full team objects can exceed the
+/// OAuth transport's default response limit (~52 KiB per team, ~5.2 MiB for
+/// 100 teams). Retrying with this cap keeps up to 16 MiB live while the
+/// transport copies the reply body out of its read buffer (RULES D8).
+const teams_response_max_bytes: usize = 8 * 1024 * 1024;
 /// The cap of a page's first request. The transport reserves and zeroes the
 /// whole cap for each request, and fx reads up to `max_team_pages` pages, so
-/// a page asks for 1 MiB, about 52 KiB for each of its 20 teams, and asks
-/// again with `teams_response_max_bytes` only when its reply is larger.
+/// a page asks for 1 MiB first and asks again with `teams_response_max_bytes`
+/// only when its reply is larger.
 const teams_page_first_max_bytes: usize = 1024 * 1024;
-/// Pages of `/v2/teams` fx reads, at the default 20 teams a page.
+/// Pages of `/v2/teams` fx reads, at up to `teams_page_limit` teams a page.
 const max_team_pages: usize = 10;
+/// Total teams retained across all `/v2/teams` pages (RULES D8), so a server
+/// ignoring `limit` cannot keep unbounded entries or trigger extra requests.
+const max_total_teams: usize = max_team_pages * teams_page_limit;
 const poll_wait_slice_ms: u64 = 100;
 const poll_request_timeout_ms: i64 = 15_000;
 const max_poll_interval_ms = std.math.maxInt(u64) / std.time.ns_per_ms;
@@ -2973,29 +2979,34 @@ fn fetchTeamsForSignIn(
     };
 }
 
+/// Formats one `/v2/teams` request URL for `base_url` and an optional `until`
+/// cursor. The caller owns the returned slice and frees it with `alloc` (RULES A8).
+fn formatTeamsPageUrl(alloc: Allocator, base_url: []const u8, until: ?i64) Allocator.Error![]u8 {
+    return if (until) |cursor|
+        alloc.print("{s}/v2/teams?limit={d}&until={d}", .{ base_url, teams_page_limit, cursor })
+    else
+        alloc.print("{s}/v2/teams?limit={d}", .{ base_url, teams_page_limit });
+}
+
 /// Lists the account's teams through `transport`, which bounds each request
-/// with a deadline and the caller's cancel flag. `/v2/teams` returns a page
-/// at a time; fx follows `pagination.next` up to `max_team_pages` pages, so
-/// a saved team on a later page is still listed.
+/// with a deadline and the caller's cancel flag. `/v2/teams` returns up to
+/// `teams_page_limit` teams a page; fx follows `pagination.next` up to
+/// `max_team_pages` pages and `max_total_teams` teams (RULES D8), so a saved
+/// team on a later page is still listed.
 fn fetchTeams(
     alloc: Allocator,
     transport: oauth_transport.Provider,
     access_token: []const u8,
     issuer_url: []const u8,
 ) !std.ArrayList(Team) {
-    const e2e_endpoint = if (oauth_session.isLoopbackE2EIssuer(issuer_url))
-        try alloc.print("{s}/v2/teams", .{issuer_url})
-    else
-        null;
-    defer if (e2e_endpoint) |endpoint| alloc.free(endpoint);
-    const endpoint = e2e_endpoint orelse teams_endpoint;
+    const base_url = if (oauth_session.isLoopbackE2EIssuer(issuer_url)) issuer_url else teams_base_url;
 
     var teams: std.ArrayList(Team) = .empty;
     errdefer freeTeams(alloc, &teams);
     var until: ?i64 = null;
     var pages: usize = 0;
     for (0..max_team_pages) |page| {
-        const url = if (until) |cursor| try alloc.print("{s}?until={d}", .{ endpoint, cursor }) else try alloc.dupe(u8, endpoint);
+        const url = try formatTeamsPageUrl(alloc, base_url, until);
         defer alloc.free(url);
         const body = try fetchTeamsPage(alloc, transport, access_token, url);
         // The page can quote the access token (RULES S3).
@@ -3008,6 +3019,7 @@ fn fetchTeams(
         if (page + 1 == max_team_pages) {
             debug_trace.logf("auth", "team list cut at {d} pages teams={d}", .{ max_team_pages, teams.items.len });
         }
+        if (teams.items.len >= max_total_teams) break;
     }
     var limited: usize = 0;
     for (teams.items) |team| {
@@ -3052,8 +3064,9 @@ fn fetchTeamsPage(
     return response.takeBody();
 }
 
-/// Adds the teams of one `/v2/teams` page to `teams` and returns the
-/// page's `pagination.next` cursor, or null on the last page.
+/// Adds the teams of one `/v2/teams` page to `teams`, stopping at
+/// `max_total_teams` total teams (RULES D8), and returns the page's
+/// `pagination.next` cursor, or null on the last page.
 fn parseTeamsPage(alloc: Allocator, bytes: []const u8, teams: *std.ArrayList(Team)) !?i64 {
     // The page can quote the access token, and a JSON escape decodes it
     // only in the parse, so the parse lives on a scratch arena that is wiped
@@ -3069,6 +3082,8 @@ fn parseTeamsPage(alloc: Allocator, bytes: []const u8, teams: *std.ArrayList(Tea
     if (teams_value != .array) return error.InvalidTeamsResponse;
 
     for (teams_value.array.items) |entry| {
+        // Skipped entries live only in `scratch`, wiped and freed on return.
+        if (teams.items.len >= max_total_teams) break;
         if (entry != .object) continue;
         const id = entry.object.get("id") orelse continue;
         const slug = entry.object.get("slug") orelse continue;
@@ -4064,6 +4079,95 @@ test "every saved input of the teams_page fuzz target starts with the length of 
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").teams_page, teams_page_buffer_bytes);
 }
 
+test "formatTeamsPageUrl formats limit=100 and optional until cursors" {
+    const alloc = std.testing.allocator;
+    const first = try formatTeamsPageUrl(alloc, teams_base_url, null);
+    defer alloc.free(first);
+    try std.testing.expectEqualStrings("https://api.vercel.com/v2/teams?limit=100", first);
+
+    const paged = try formatTeamsPageUrl(alloc, teams_base_url, 1612);
+    defer alloc.free(paged);
+    try std.testing.expectEqualStrings("https://api.vercel.com/v2/teams?limit=100&until=1612", paged);
+
+    const zero = try formatTeamsPageUrl(alloc, "http://127.0.0.1:4321", 0);
+    defer alloc.free(zero);
+    try std.testing.expectEqualStrings("http://127.0.0.1:4321/v2/teams?limit=100&until=0", zero);
+
+    const min_cursor = try formatTeamsPageUrl(alloc, "http://127.0.0.1:4321", std.math.minInt(i64));
+    defer alloc.free(min_cursor);
+    try std.testing.expectEqualStrings("http://127.0.0.1:4321/v2/teams?limit=100&until=-9223372036854775808", min_cursor);
+
+    const max_cursor = try formatTeamsPageUrl(alloc, "http://127.0.0.1:4321", std.math.maxInt(i64));
+    defer alloc.free(max_cursor);
+    try std.testing.expectEqualStrings("http://127.0.0.1:4321/v2/teams?limit=100&until=9223372036854775807", max_cursor);
+}
+
+/// The most bytes of an input that `fuzzFormatTeamsPageUrl` reads. A saved
+/// input past it reads as empty (RULES H8).
+const teams_page_url_buffer_bytes = 256;
+
+fn fuzzFormatTeamsPageUrl(_: void, smith: *std.testing.Smith) anyerror!void {
+    const alloc = std.testing.allocator;
+    var buffer: [teams_page_url_buffer_bytes]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    const input = buffer[0..len];
+
+    const has_until = input.len >= 9 and (input[0] & 1) == 1;
+    const until: ?i64 = if (has_until) std.mem.readInt(i64, input[1..9], .little) else null;
+    const base_url: []const u8 = if (input.len >= 9) input[9..] else if (input.len >= 1) input[1..] else "";
+
+    const url = try formatTeamsPageUrl(alloc, base_url, until);
+    defer alloc.free(url);
+
+    const suffix = "/v2/teams?limit=100";
+    try std.testing.expect(url.len >= base_url.len + suffix.len);
+    try std.testing.expect(std.mem.eql(u8, url[0..base_url.len], base_url));
+    const after_base = url[base_url.len..];
+    try std.testing.expect(std.mem.startsWith(u8, after_base, suffix));
+    const tail = after_base[suffix.len..];
+
+    var base_has_ctrl_or_space = false;
+    for (base_url) |byte| {
+        if (byte <= 0x20 or byte == 0x7f) {
+            base_has_ctrl_or_space = true;
+            break;
+        }
+    }
+    if (!base_has_ctrl_or_space) {
+        for (url) |byte| {
+            try std.testing.expect(byte > 0x20 and byte != 0x7f);
+        }
+    }
+
+    if (until) |cursor| {
+        const until_prefix = "&until=";
+        try std.testing.expect(std.mem.startsWith(u8, tail, until_prefix));
+        const digits = tail[until_prefix.len..];
+        var expected_buf: [32]u8 = undefined;
+        const expected_digits = try std.mem.print(&expected_buf, "{d}", .{cursor});
+        try std.testing.expect(std.mem.eql(u8, expected_digits, digits));
+        try std.testing.expectEqual(cursor, try std.fmt.parseInt(i64, digits, 10));
+    } else {
+        try std.testing.expectEqual(@as(usize, 0), tail.len);
+    }
+}
+
+test "a teams page URL starts with the base and limit=100 and appends until only when given" {
+    try std.testing.fuzz({}, fuzzFormatTeamsPageUrl, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "\x00\x00\x00\x00\x00\x00\x00\x00\x00https://api.vercel.com",
+            "\x01\x4c\x06\x00\x00\x00\x00\x00\x00https://api.vercel.com",
+            "\x01\x00\x00\x00\x00\x00\x00\x00\x80http://127.0.0.1:4321",
+            "\x01\xff\xff\xff\xff\xff\xff\xff\x7fhttp://127.0.0.1:4321",
+            "",
+        }) ++ @import("fuzz_corpus").teams_page_url.*),
+    });
+}
+
+test "every saved input of the teams_page_url fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").teams_page_url, teams_page_url_buffer_bytes);
+}
+
 const login_picker_keys_buffer_bytes = 512;
 
 fn fuzzTeamPickerKeyDecoder(_: void, smith: *std.testing.Smith) anyerror!void {
@@ -4901,6 +5005,128 @@ test "a team page over the first cap is asked for again with the full cap, and o
     defer huge.caps.deinit(alloc);
     try std.testing.expectError(error.OAuthResponseTooLarge, fetchTeams(alloc, huge.provider(), "token", "https://vercel.test"));
     try std.testing.expectEqual(@as(usize, 2), huge.caps.items.len);
+}
+
+fn makeTeamsPageJson(alloc: Allocator, start: usize, count: usize, next: ?i64) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try out.writer.writeAll("{\"teams\":[");
+    for (0..count) |offset| {
+        const index = start + offset;
+        if (offset > 0) try out.writer.writeAll(",");
+        try out.writer.print("{{\"id\":\"team_{d}\",\"slug\":\"team-{d}\",\"name\":\"Team {d}\"}}", .{ index, index, index });
+    }
+    if (next) |cursor| {
+        try out.writer.print("],\"pagination\":{{\"next\":{d}}}}}", .{cursor});
+    } else {
+        try out.writer.writeAll("],\"pagination\":{\"next\":null}}");
+    }
+    return out.toOwnedSlice();
+}
+
+const PagedTeamsSpec = struct {
+    start: usize,
+    count: usize,
+    next: ?i64,
+};
+
+const PagedTeamsTransport = struct {
+    pages: []const PagedTeamsSpec,
+    urls: std.ArrayList([]u8) = .empty,
+
+    fn deinit(self: *PagedTeamsTransport, alloc: Allocator) void {
+        for (self.urls.items) |url| alloc.free(url);
+        self.urls.deinit(alloc);
+    }
+
+    fn provider(self: *PagedTeamsTransport) oauth_transport.Provider {
+        return .{ .context = self, .execute_fn = execute };
+    }
+
+    fn execute(raw: ?*anyopaque, alloc: Allocator, request: oauth_transport.Request) anyerror!oauth_transport.Response {
+        const self: *PagedTeamsTransport = @ptrCast(@alignCast(raw.?));
+        const index = self.urls.items.len;
+        const copied_url = try std.testing.allocator.dupe(u8, request.url);
+        errdefer std.testing.allocator.free(copied_url);
+        try self.urls.append(std.testing.allocator, copied_url);
+        if (index >= self.pages.len) return error.TestUnexpectedResult;
+        const spec = self.pages[index];
+        return .{
+            .disposition = .accepted,
+            .body = try makeTeamsPageJson(alloc, spec.start, spec.count, spec.next),
+        };
+    }
+};
+
+test "parseTeamsPage stops appending at max_total_teams without leaking skipped entries" {
+    const alloc = std.testing.allocator;
+    try std.testing.expectEqual(@as(usize, 100), teams_page_limit);
+    try std.testing.expectEqual(@as(usize, 1_000), max_total_teams);
+
+    const oversized = try makeTeamsPageJson(alloc, 0, max_total_teams + 25, 9_000);
+    defer alloc.free(oversized);
+    var teams: std.ArrayList(Team) = .empty;
+    defer freeTeams(alloc, &teams);
+
+    try std.testing.expectEqual(@as(?i64, 9_000), try parseTeamsPage(alloc, oversized, &teams));
+    try std.testing.expectEqual(max_total_teams, teams.items.len);
+    try std.testing.expectEqualStrings("team_0", teams.items[0].id);
+    try std.testing.expectEqualStrings("team_999", teams.items[max_total_teams - 1].id);
+
+    const extra = try makeTeamsPageJson(alloc, 2_000, 10, 8_000);
+    defer alloc.free(extra);
+    try std.testing.expectEqual(@as(?i64, 8_000), try parseTeamsPage(alloc, extra, &teams));
+    try std.testing.expectEqual(max_total_teams, teams.items.len);
+}
+
+test "fetchTeams sends limit=100 and stops at max_total_teams without requesting another page" {
+    const alloc = std.testing.allocator;
+
+    var single: PagedTeamsTransport = .{
+        .pages = &.{
+            .{ .start = 1, .count = max_total_teams + 200, .next = 9_000 },
+            .{ .start = 1_201, .count = 10, .next = null },
+        },
+    };
+    defer single.deinit(alloc);
+    var single_teams = try fetchTeams(alloc, single.provider(), "token", "https://vercel.test");
+    defer freeTeams(alloc, &single_teams);
+    try std.testing.expectEqual(max_total_teams, single_teams.items.len);
+    try std.testing.expectEqual(@as(usize, 1), single.urls.items.len);
+    try std.testing.expectEqualStrings("https://api.vercel.com/v2/teams?limit=100", single.urls.items[0]);
+
+    var two: PagedTeamsTransport = .{
+        .pages = &.{
+            .{ .start = 1, .count = 600, .next = 9_000 },
+            .{ .start = 601, .count = 600, .next = 8_000 },
+            .{ .start = 1_201, .count = 50, .next = null },
+        },
+    };
+    defer two.deinit(alloc);
+    var two_teams = try fetchTeams(alloc, two.provider(), "token", "http://127.0.0.1:4321");
+    defer freeTeams(alloc, &two_teams);
+    try std.testing.expectEqual(max_total_teams, two_teams.items.len);
+    try std.testing.expectEqual(@as(usize, 2), two.urls.items.len);
+    try std.testing.expectEqualStrings("http://127.0.0.1:4321/v2/teams?limit=100", two.urls.items[0]);
+    try std.testing.expectEqualStrings("http://127.0.0.1:4321/v2/teams?limit=100&until=9000", two.urls.items[1]);
+}
+
+test "a team page over 4 MiB retries from 1 MiB to 8 MiB and fails past 8 MiB" {
+    const alloc = std.testing.allocator;
+    try std.testing.expectEqual(@as(usize, 1024 * 1024), teams_page_first_max_bytes);
+    try std.testing.expectEqual(@as(usize, 8 * 1024 * 1024), teams_response_max_bytes);
+
+    var over_old_cap: LargeTeamPageTransport = .{ .page_bytes = 4 * 1024 * 1024 + 1 };
+    defer over_old_cap.caps.deinit(alloc);
+    var teams = try fetchTeams(alloc, over_old_cap.provider(), "token", "https://vercel.test");
+    defer freeTeams(alloc, &teams);
+    try std.testing.expectEqual(@as(usize, 1), teams.items.len);
+    try std.testing.expectEqualSlices(usize, &.{ 1024 * 1024, 8 * 1024 * 1024 }, over_old_cap.caps.items);
+
+    var over_new_cap: LargeTeamPageTransport = .{ .page_bytes = 8 * 1024 * 1024 + 1 };
+    defer over_new_cap.caps.deinit(alloc);
+    try std.testing.expectError(error.OAuthResponseTooLarge, fetchTeams(alloc, over_new_cap.provider(), "token", "https://vercel.test"));
+    try std.testing.expectEqualSlices(usize, &.{ 1024 * 1024, 8 * 1024 * 1024 }, over_new_cap.caps.items);
 }
 
 const quoted_team_token = "vca_TEAM_PAGE_TOKEN_MARK";
