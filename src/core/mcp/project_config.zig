@@ -134,8 +134,15 @@ pub const EntryProblem = enum {
     variable,
     /// A name with a control character, or another a terminal can't show as is.
     name,
+    name_empty,
+    name_leading_dash,
     other,
 };
+
+/// Whether an MCP server name starts with `-`, so `fx mcp` would parse it as a flag.
+pub fn serverNameReadsAsOption(name: []const u8) bool {
+    return name.len > 0 and name[0] == '-';
+}
 
 /// Notes `name` as skipped because fx can't read it.
 fn noteInvalidEntry(alloc: Allocator, notes: *std.ArrayList(WorkspaceDiagnostic), profile: bool, name: []const u8, err: anyerror, value: std.json.Value) Allocator.Error!void {
@@ -170,6 +177,8 @@ fn urlProblem(value: std.json.Value) ?EntryProblem {
 
 fn entryProblem(err: anyerror) EntryProblem {
     return switch (err) {
+        error.McpConfigEmptyName => .name_empty,
+        error.McpConfigLeadingDashName => .name_leading_dash,
         error.McpConfigServerMustBeObject => .not_object,
         error.McpConfigUrlWithoutType => .url_without_type,
         error.McpConfigInvalidCommand => .command,
@@ -298,6 +307,8 @@ pub fn entryProblemWords(problem: EntryProblem) []const u8 {
         .command => "it needs a \"command\", with any \"args\" as strings",
         .variable => "a ${...} in it isn't valid",
         .name => "its name has a character fx won't print",
+        .name_empty => "its name is empty",
+        .name_leading_dash => "its name starts with \"-\"",
         .authorization => "fx won't send its Authorization header; put the token in \"bearer_token_env\", or sign in with login",
         .url_insecure => "fx uses plain http only for localhost, 127.0.0.1 and [::1]; use https",
         .url_credentials => "its \"url\" has a user name or password in it; remove it",
@@ -1510,6 +1521,8 @@ fn parseServerEntry(
     value: std.json.Value,
     policy: ParsePolicy,
 ) !McpServerConfig {
+    if (name.len == 0) return failServerConfig(error.McpConfigEmptyName);
+    if (serverNameReadsAsOption(name)) return failServerConfig(error.McpConfigLeadingDashName);
     if (value != .object) return failServerConfig(error.McpConfigServerMustBeObject);
     if (!mcp_contract.sourceAllowsScope(policy.source, policy.scope) or
         !mcp_contract.sourceAllowsWorkspaceAdmission(policy.source, policy.workspace_admission))
@@ -2666,4 +2679,77 @@ test "revoke_all takes back approve_all and keeps each server's own choice" {
     var unchanged = try applyAction(alloc, .{}, .revoke_all);
     defer unchanged.choices.deinit(alloc);
     try std.testing.expect(!unchanged.authority_reduced);
+}
+
+test "empty and leading-dash MCP server names are skipped with warnings while valid servers load" {
+    const alloc = std.testing.allocator;
+    const workspace_json =
+        \\{"mcpServers":{
+        \\  "":{"command":"true"},
+        \\  "-":{"command":"true"},
+        \\  "--all":{"command":"true"},
+        \\  "-h":{"type":"http","url":"https://x.example/mcp"},
+        \\  "caf\u00e9 two":{"command":"true"},
+        \\  "my-server":{"command":"true"}
+        \\}}
+    ;
+    var ws = try parseWorkspaceJson(alloc, workspace_json, .workspace, .{});
+    defer ws.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), ws.configs.items.len);
+    try std.testing.expectEqualStrings("caf\u{e9} two", ws.configs.items[0].name);
+    try std.testing.expectEqualStrings("my-server", ws.configs.items[1].name);
+    try std.testing.expectEqual(@as(usize, 4), ws.diagnostics.items.len);
+    const expected_ws = [_][]const u8{
+        ".mcp.json server '' was skipped: its name is empty.",
+        ".mcp.json server '-' was skipped: its name starts with \"-\".",
+        ".mcp.json server '--all' was skipped: its name starts with \"-\".",
+        ".mcp.json server '-h' was skipped: its name starts with \"-\".",
+    };
+    for (ws.diagnostics.items, expected_ws) |diag, want| {
+        const rendered = try renderWorkspaceDiagnostic(alloc, diag);
+        defer alloc.free(rendered);
+        try std.testing.expectEqualStrings(want, rendered);
+    }
+
+    const profile_json =
+        \\{"mcp":{
+        \\  "":{"command":["true"]},
+        \\  "-":{"command":["true"]},
+        \\  "--all":{"command":["true"]},
+        \\  "-h":{"type":"http","url":"https://x.example/mcp"},
+        \\  "my-server":{"command":["true"]}
+        \\}}
+    ;
+    var notes: std.ArrayList(WorkspaceDiagnostic) = .empty;
+    defer {
+        for (notes.items) |*note| note.deinit(alloc);
+        notes.deinit(alloc);
+    }
+    var configs = try parseProfileServers(alloc, profile_json, &notes);
+    defer deinitConfigs(alloc, &configs);
+    try std.testing.expectEqual(@as(usize, 1), configs.items.len);
+    try std.testing.expectEqualStrings("my-server", configs.items[0].name);
+    try std.testing.expectEqual(@as(usize, 4), notes.items.len);
+    const expected_profile = [_][]const u8{
+        "~/.fx/mcp.json server '' was skipped: its name is empty.",
+        "~/.fx/mcp.json server '-' was skipped: its name starts with \"-\".",
+        "~/.fx/mcp.json server '--all' was skipped: its name starts with \"-\".",
+        "~/.fx/mcp.json server '-h' was skipped: its name starts with \"-\".",
+    };
+    for (notes.items, expected_profile) |note, want| {
+        const rendered = try renderWorkspaceDiagnostic(alloc, note);
+        defer alloc.free(rendered);
+        try std.testing.expectEqualStrings(want, rendered);
+    }
+
+    try std.testing.expect(!serverNameReadsAsOption(""));
+    try std.testing.expect(!serverNameReadsAsOption("my-server"));
+    try std.testing.expect(serverNameReadsAsOption("-"));
+    try std.testing.expect(serverNameReadsAsOption("--all"));
+    try std.testing.expectError(error.McpConfigEmptyName, parseProfileJson(alloc, "{\"mcp\":{\"\":7}}"));
+    try std.testing.expectError(error.McpConfigLeadingDashName, parseProfileJson(alloc, "{\"mcp\":{\"--all\":7}}"));
+    try std.testing.expectEqual(EntryProblem.name_empty, (try entryProblemIn(alloc, true, profile_json, "")).?);
+    try std.testing.expectEqual(EntryProblem.name_leading_dash, (try entryProblemIn(alloc, true, profile_json, "-")).?);
+    try std.testing.expectEqual(EntryProblem.name_leading_dash, (try entryProblemIn(alloc, false, workspace_json, "--all")).?);
+    try std.testing.expect(try entryProblemIn(alloc, true, profile_json, "my-server") == null);
 }

@@ -38,7 +38,7 @@ const wasm = await readFile(wasmPath);
 const encoder = new TextEncoder();
 const refusedStatus = "The provider rejected this request";
 // fx asks where two cells land to detect an external terminal clear without
-// holding user input (`RULES.md` R2.1).
+// holding user input (`RULES.md` H3).
 const clearProbe = "\x1b[1G\x1b[6n\x1b[2G\x1b[6n";
 function matchingClearProbeReply(output) {
   const beforeProbe = output.slice(0, output.lastIndexOf(clearProbe));
@@ -479,7 +479,7 @@ async function escScenario() {
   await expectExit(terminal, "after Esc");
 }
 
-// The clear probe never holds input (`RULES.md` R2.1, R3.8):
+// The clear probe never holds input (`RULES.md` H3, RULES D9):
 // (a) Once the first prompt's clear probe receives its matching reply, `/exit`
 //     right after the refused status sends its pre-frame clear probe and exits
 //     at once without waiting for that probe's reply or timeout, and writes no

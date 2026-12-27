@@ -1517,6 +1517,7 @@ pub const ConversationTurnBuilder = struct {
             .provider_result = value.provider_result,
             .final_identity = value.final_identity,
             .provenance = value.provenance,
+            .provenance_known = value.provenance_known,
         });
         errdefer types.freeToolCall(self.alloc, call);
         try self.calls.append(self.alloc, call);

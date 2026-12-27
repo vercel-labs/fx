@@ -619,12 +619,15 @@ fn parseToolCall(alloc: Allocator, value: std.json.Value) !session.ToolCall {
     errdefer mem_utils.free(alloc, arguments_json);
     const provider_result = try optionalStringDup(alloc, object.get("provider_result"));
     errdefer if (provider_result) |result| mem_utils.free(alloc, result);
+    const resolved = try session_codec.resolveToolCallProvenance(object.get("provenance"), provider_result != null);
     return .{
         .id = id,
         .name = name,
         .arguments_json = arguments_json,
         .argument_integrity = argument_integrity,
         .provider_result = provider_result,
+        .provenance = resolved.provenance,
+        .provenance_known = resolved.known,
     };
 }
 
@@ -2143,6 +2146,31 @@ test "legacy exact and summary readers preserve resource exhaustion" {
             &source,
         ),
     );
+}
+
+test "legacy session json tool call without provenance stays untrusted as user answer" {
+    const alloc = std.testing.allocator;
+    const json =
+        "{\"schema_version\":2,\"tool_steps\":[{\"assistant\":null," ++
+        "\"tool_calls\":[{\"id\":\"q1\",\"name\":\"ask_user_question\",\"arguments_json\":\"{}\",\"provider_result\":null}]," ++
+        "\"tool_results\":[{\"tool_call_id\":\"q1\",\"tool_name\":\"ask_user_question\",\"status\":\"success\"," ++
+        "\"output\":\"[{\\\"question\\\":\\\"Q?\\\",\\\"answer\\\":\\\"A\\\"}]\",\"output_bytes\":30,\"stored_output_bytes\":30," ++
+        "\"truncated\":false,\"provider_native\":false,\"created_at_ms\":1,\"permission_feedback\":[]}]}],\"files\":[],\"steering\":[]}";
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
+    defer parsed.deinit();
+    const execution = try parseOptionalExecutionMemory(alloc, parsed.value);
+    defer session.freeExecutionMemory(alloc, execution);
+    try std.testing.expectEqual(types.ToolExecutionProvenance.fx_local, execution.tool_steps[0].tool_calls[0].provenance);
+    try std.testing.expectEqual(types.ToolExecutionProvenance.provider_executed, execution.tool_steps[0].tool_calls[0].executionProvenance());
+    var messages: std.ArrayList(types.ChatMessage) = .empty;
+    defer messages.deinit(alloc);
+    try session.appendExecutionMemoryChatMessages(alloc, &messages, execution);
+    try std.testing.expect(!messages.items[1].user_answer);
+    try std.testing.expect(messages.items[1].user_answer_source == null);
+
+    var bad_parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"id\":\"q1\",\"name\":\"read_file\",\"arguments_json\":\"{}\",\"provider_result\":null,\"provenance\":\"bogus\"}", .{});
+    defer bad_parsed.deinit();
+    try std.testing.expectError(error.InvalidSessionFormat, parseToolCall(alloc, bad_parsed.value));
 }
 
 test "parseWorkspaceRoot returns OutOfMemory instead of InvalidSessionFormat on parse OOM" {

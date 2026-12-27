@@ -44,7 +44,7 @@ pub fn review(
     adapter: Adapter,
 ) !permission_auto_classifier.ParseOutcome {
     // The send below labels the credential with `adapter.source`, so a
-    // sign-in for another provider is refused here, before any request (R4.8).
+    // sign-in for another provider is refused here, before any request (RULES S3).
     if (permission_auto_classifier.refusedSignIn(adapter.provider, input.credential_source)) |refused| return refused;
     if (reviewInputFailure(input, adapter.require_account)) |reason| {
         return .{ .invalid = reason };
@@ -287,7 +287,7 @@ fn sendReview(
     const runtime: *Runtime = @ptrCast(@alignCast(raw));
     if (cancel_flag.load(.seq_cst)) return .cancelled;
     if (!std.Io.Clock.Timestamp.compare(
-        std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake),
+        std.Io.Clock.Timestamp.now(io_mod.getIo(), deadline.clock),
         .lt,
         deadline,
     )) return .{ .failed = .{ .kind = .timed_out, .error_name = "deadline_passed" } };

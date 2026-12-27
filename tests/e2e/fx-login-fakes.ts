@@ -17,11 +17,12 @@ export function writeFxLogin(
   home: string,
   issuerUrl: string,
   accessToken: string,
-  options: { refreshToken?: string; expiresAtMs?: number } = {},
+  options: { refreshToken?: string; expiresAtMs?: number; fxAccount?: string | null } = {},
 ): void {
   const fxDir = join(home, ".fx");
   mkdirSync(fxDir, { recursive: true, mode: 0o700 });
   chmodSync(fxDir, 0o700);
+  const fxAccount = options.fxAccount === undefined ? "acct_fixture" : options.fxAccount;
   writeLoginFile(home, {
     version: 1,
     issuer: issuerUrl,
@@ -33,6 +34,7 @@ export function writeFxLogin(
     token_type: "Bearer",
     team_id: FX_LOGIN_TEAM_ID,
     team_slug: "example-team",
+    ...(fxAccount !== null ? { fx_account: fxAccount } : {}),
   });
 }
 
