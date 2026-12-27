@@ -6246,34 +6246,36 @@ const App = struct {
         InputAppRuntime.adoptAbandonedControlString(self, now_ms);
     }
 
-    var clipboard_chunk_clock_calls_for_test: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {};
-    var clipboard_chunk_adopt_calls_for_test: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {};
-    var clipboard_chunk_admission_calls_for_test: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {};
-
-    fn readChunkNowMs(cached_now_ms: *?i64) i64 {
-        if (cached_now_ms.*) |now_ms| return now_ms;
-        if (builtin.is_test) clipboard_chunk_clock_calls_for_test += 1;
-        const now_ms = io_mod.milliTimestamp();
-        cached_now_ms.* = now_ms;
-        return now_ms;
+    fn finishOwnedClipboardRun(self: *App, now_ms: i64, resync_released: usize) void {
+        if (resync_released > 0) {
+            InputAppRuntime.noteReplyHoldPrefixReleased(
+                self,
+                @intCast(@min(resync_released, std.math.maxInt(u8))),
+            );
+        }
+        InputAppRuntime.adoptAbandonedControlString(self, now_ms);
     }
 
+    /// Processes a direct terminal read chunk. Contiguous runs owned by the
+    /// OSC 5522 clipboard reader run admission, clock read, resync-guard, and
+    /// abandoned-control-string checks once per run instead of once per byte.
     pub fn loopHandleBytes(ctx: *anyopaque, bytes: []const u8, should_exit: *const bool) !usize {
         const self: *App = @ptrCast(@alignCast(ctx));
-        var cached_now_ms: ?i64 = null;
         var index: usize = 0;
         while (index < bytes.len) {
             if (comptime !host_target.is_wasm) {
                 const clipboard_reader = &self.terminal_input_runtime.terminal_clipboard_reader;
                 if (clipboard_reader.ownsInput() and
-                    !self.terminal_input_runtime.hasDeferredTerminalInputDispatch())
+                    self.terminal_input_runtime.deferred_terminal_input_source == null)
                 {
-                    if (builtin.is_test) clipboard_chunk_admission_calls_for_test += 1;
                     if (!try WorkerAppRuntime.authorizeInteractiveAdmission(self, self.screenAgent())) {
                         index += 1;
                         continue;
                     }
-                    const now_ms = readChunkNowMs(&cached_now_ms);
+                    // Scope the timestamp to one contiguous owned run so a
+                    // fresher read inside a non-clipboard handler cannot make
+                    // a later packet's deadline move backwards.
+                    const now_ms = io_mod.milliTimestamp();
                     var resync_released: usize = 0;
                     while (index < bytes.len and clipboard_reader.ownsInput()) {
                         const was_resync = clipboard_reader.owner == .resync or
@@ -6282,21 +6284,12 @@ const App = struct {
                         index += 1;
                         if (was_resync) resync_released += 1;
                     }
-                    if (resync_released > 0) {
-                        InputAppRuntime.noteReplyHoldPrefixReleased(
-                            self,
-                            @intCast(@min(resync_released, std.math.maxInt(u8))),
-                        );
-                    }
-                    if (clipboard_reader.abandoned_osc) {
-                        if (builtin.is_test) clipboard_chunk_adopt_calls_for_test += 1;
-                        InputAppRuntime.adoptAbandonedControlString(self, now_ms);
-                    }
+                    self.finishOwnedClipboardRun(now_ms, resync_released);
                     if (should_exit.*) return index;
                     continue;
                 }
             }
-            try self.loopHandleByteWithClock(bytes[index], &cached_now_ms);
+            try loopHandleByte(ctx, bytes[index]);
             index += 1;
             if (should_exit.*) return index;
         }
@@ -6305,12 +6298,6 @@ const App = struct {
 
     pub fn loopHandleByte(ctx: *anyopaque, byte: u8) !void {
         const self: *App = @ptrCast(@alignCast(ctx));
-        var cached_now_ms: ?i64 = null;
-        return self.loopHandleByteWithClock(byte, &cached_now_ms);
-    }
-
-    fn loopHandleByteWithClock(self: *App, byte: u8, cached_now_ms: *?i64) !void {
-        if (builtin.is_test) clipboard_chunk_admission_calls_for_test += 1;
         if (!try WorkerAppRuntime.authorizeInteractiveAdmission(self, self.screenAgent())) return;
         const theme_deferred_from_hold = self.terminal_input_runtime.terminal_theme_monitor.deferredInputFromReplyHold();
         const deferred_source = self.terminal_input_runtime.consumeDeferredTerminalInputDispatch();
@@ -6362,15 +6349,9 @@ const App = struct {
         if (comptime !host_target.is_wasm) {
             const was_resync = clipboard_reader.owner == .resync or clipboard_reader.owner == .sequence_resync;
             if (clipboard_reader.ownsInput()) {
-                const now_ms = readChunkNowMs(cached_now_ms);
+                const now_ms = io_mod.milliTimestamp();
                 if (clipboard_reader.feedOwnedByte(self.alloc, byte, now_ms)) {
-                    if (was_resync) {
-                        InputAppRuntime.noteReplyHoldPrefixReleased(self, 1);
-                    }
-                    if (clipboard_reader.abandoned_osc) {
-                        if (builtin.is_test) clipboard_chunk_adopt_calls_for_test += 1;
-                        InputAppRuntime.adoptAbandonedControlString(self, now_ms);
-                    }
+                    self.finishOwnedClipboardRun(now_ms, if (was_resync) 1 else 0);
                     return;
                 }
             }
@@ -20907,7 +20888,7 @@ test "terminal clipboard paste event closes the agents menu and pastes into comp
     try std.testing.expectEqualStrings("draft!", app.input_runtime.edit_state.input.items);
 }
 
-test "loopHandleBytes processes an OSC 5522 packet chunk with one clock read, one admission check, and no abandoned scan" {
+test "loopHandleBytes wires into EventLoopCallbacks and adopts abandoned control strings and resync guards" {
     if (comptime host_target.is_wasm) return;
     const alloc = std.testing.allocator;
     var app = App{ .alloc = alloc };
@@ -20915,55 +20896,80 @@ test "loopHandleBytes processes an OSC 5522 packet chunk with one clock read, on
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
     defer app.terminal_input_runtime.deinit(alloc);
+    defer app.auth.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
 
     const callbacks = App.RenderAppRuntime.eventLoopCallbacks(&app);
     try std.testing.expect(callbacks.handle_bytes != null);
 
     const reader = &app.terminal_input_runtime.terminal_clipboard_reader;
-    reader.beginPacket(alloc, 100);
+    const now = io_mod.milliTimestamp();
+    try reader.begin(now, 64 * 1024);
+    reader.beginPacket(alloc, now);
 
+    // A full 4 KiB OSC 5522 DATA chunk followed by mid-chunk ESC X abort.
     var chunk: [4096]u8 = undefined;
     const header = "type=read:status=DATA:mime=aW1hZ2UvcG5n;";
     @memcpy(chunk[0..header.len], header);
     @memset(chunk[header.len..], 'A');
-
-    App.clipboard_chunk_clock_calls_for_test = 0;
-    App.clipboard_chunk_adopt_calls_for_test = 0;
-    App.clipboard_chunk_admission_calls_for_test = 0;
     var should_exit = false;
-    const consumed = try App.loopHandleBytes(&app, &chunk, &should_exit);
-    try std.testing.expectEqual(chunk.len, consumed);
+    try std.testing.expectEqual(chunk.len, try App.loopHandleBytes(&app, &chunk, &should_exit));
     try std.testing.expect(!should_exit);
-    try std.testing.expectEqual(@as(usize, 1), App.clipboard_chunk_clock_calls_for_test);
-    try std.testing.expectEqual(@as(usize, 0), App.clipboard_chunk_adopt_calls_for_test);
-    try std.testing.expectEqual(@as(usize, 1), App.clipboard_chunk_admission_calls_for_test);
+    try std.testing.expect(reader.ownsInput());
 
-    // An unexpected ESC inside a packet sets abandoned_osc and calls
-    // adoptAbandonedControlString once before the trailing byte routes.
-    const abort_chunk = "BBB\x1bXtail";
-    App.clipboard_chunk_clock_calls_for_test = 0;
-    App.clipboard_chunk_adopt_calls_for_test = 0;
-    _ = try App.loopHandleBytes(&app, abort_chunk, &should_exit);
-    try std.testing.expectEqual(@as(usize, 1), App.clipboard_chunk_clock_calls_for_test);
-    try std.testing.expectEqual(@as(usize, 1), App.clipboard_chunk_adopt_calls_for_test);
-    try std.testing.expect(reader.abandoned_osc);
+    // Open an auth surface so adoption consumes abandoned_osc.
+    app.auth.openPicker(alloc);
+    app.auth.openApiKeyPickerFromRoot(alloc);
+    const abort_chunk = "BBB\x1bX";
+    try std.testing.expectEqual(abort_chunk.len, try App.loopHandleBytes(&app, abort_chunk, &should_exit));
+    try std.testing.expect(!reader.ownsInput());
+    try std.testing.expect(!reader.abandoned_osc);
+
+    // Pending monitor dropped_decision_fence_csi must still be adopted during an owned clipboard run.
+    app.terminal_input_runtime.decision_dropped_input_guard = false;
+    app.terminal_input_runtime.terminal_theme_monitor.dropped_decision_fence_csi = true;
+    reader.beginPacket(alloc, now);
+    try std.testing.expectEqual(@as(usize, 4), try App.loopHandleBytes(&app, "AAAA", &should_exit));
+    try std.testing.expect(!app.terminal_input_runtime.terminal_theme_monitor.dropped_decision_fence_csi);
+    reader.owner = .none;
+
+    // Resync run > 255 bytes latches guard and ends cleanly on BEL.
+    reader.owner = .resync;
+    reader.resync_dropped_bytes = 0;
+    var resync_buf: [300]u8 = undefined;
+    @memset(resync_buf[0..299], 'A');
+    resync_buf[299] = 0x07;
+    try std.testing.expectEqual(resync_buf.len, try App.loopHandleBytes(&app, &resync_buf, &should_exit));
+    try std.testing.expect(!reader.ownsInput());
 }
 
 test "loopHandleBytes matches byte-by-byte loopHandleByte across seeded random OSC 5522 chunk splits" {
     if (comptime host_target.is_wasm) return;
     const alloc = std.testing.allocator;
-    const corpus = [_][]const u8{
-        "\x1b]5522;type=read:status=OK\x1b\\\x1b]5522;type=read:status=DATA:mime=dGV4dC9wbGFpbg==;aGVsbG8=\x1b\\\x1b]5522;type=read:status=DONE\x1b\\after",
-        "\x1b]5522;type=read:status=OK\x07\x1b]5522;type=read:status=DATA:mime=aW1hZ2UvcG5n;AAAA\x1bXabc",
-        "\x1b]5522;type=read:status=OK\x1b\\\x1b]5522;type=read:status=DATA;BBBB\x1b\x1b\\z",
-        "pre\x1b]5522;type=read:status=EPERM\x1b\\post",
-        "plain typing with \x1b and more text",
+    const Case = struct {
+        start_packet: bool = false,
+        start_resync: bool = false,
+        start_seq_resync: bool = false,
+        data: []const u8,
+    };
+    const corpus = [_]Case{
+        .{ .data = "\x1b[?5522;2$y\x1b]5522;type=read:status=OK\x1b\\\x1b]5522;type=read:status=DATA:mime=aW1hZ2UvcG5n;iVBORw0KGgo=\x1b\\\x1b]5522;type=read:status=DONE\x1b\\after" },
+        .{ .data = "\x1b[?5522;2$y\x1b]5522;type=read:status=OK\x07\x1b]5522;type=read:status=DATA:mime=aW1hZ2UvcG5n;AAAA\x1bXabc" },
+        .{ .start_packet = true, .data = "type=read:status=OK\x1b\\\x1b]5522;type=read:status=DATA:mime=aW1hZ2UvcG5n;iVBORw0KGgo=\x1b\\\x1b]5522;type=read:status=DONE\x1b\\z" },
+        .{ .start_packet = true, .data = "type=read:status=DATA;BBBB\x1bXtrailing" },
+        .{ .start_packet = true, .data = "type=read:status=OK\x07hi" },
+        .{ .start_resync = true, .data = "ABCabc123\x07tail" },
+        .{ .start_resync = true, .data = "XYZ\ntail" },
+        .{ .start_seq_resync = true, .data = "0;1;2mhi" },
+        .{ .data = "pre\x1b]5522;type=read:status=EPERM\x1b\\post" },
     };
     var prng: std.Random.DefaultPrng = .init(0x5522_c409);
     const random = prng.random();
+    var saw_owned_entry: usize = 0;
+    var saw_image_outcome: usize = 0;
     for (0..200) |iter| {
-        const stream = corpus[iter % corpus.len];
+        const tc = corpus[iter % corpus.len];
+        const now = io_mod.milliTimestamp();
         var app_byte = App{ .alloc = alloc };
         defer app_byte.shell.deinit(alloc);
         defer app_byte.pacer.deinit(alloc);
@@ -20985,13 +20991,22 @@ test "loopHandleBytes matches byte-by-byte loopHandleByte across seeded random O
         var sink_c: std.Io.Writer = .fixed(&sink_c_buf);
         app_chunk.terminal.test_write_sink = &sink_c;
 
-        for (stream) |byte| try App.loopHandleByte(&app_byte, byte);
+        for ([_]*App{ &app_byte, &app_chunk }) |a| {
+            a.terminal_input_runtime.terminal_theme_monitor.start();
+            try a.terminal_input_runtime.terminal_clipboard_reader.begin(now, 64 * 1024);
+            if (tc.start_packet) a.terminal_input_runtime.terminal_clipboard_reader.beginPacket(alloc, now);
+            if (tc.start_resync) a.terminal_input_runtime.terminal_clipboard_reader.owner = .resync;
+            if (tc.start_seq_resync) a.terminal_input_runtime.terminal_clipboard_reader.owner = .sequence_resync;
+        }
+
+        for (tc.data) |byte| try App.loopHandleByte(&app_byte, byte);
 
         var pos: usize = 0;
         var should_exit = false;
-        while (pos < stream.len) {
-            const step = 1 + random.uintLessThan(usize, @min(@as(usize, 64), stream.len - pos));
-            const consumed = try App.loopHandleBytes(&app_chunk, stream[pos..][0..step], &should_exit);
+        while (pos < tc.data.len) {
+            if (app_chunk.terminal_input_runtime.terminal_clipboard_reader.ownsInput()) saw_owned_entry += 1;
+            const step = 1 + random.uintLessThan(usize, @min(@as(usize, 64), tc.data.len - pos));
+            const consumed = try App.loopHandleBytes(&app_chunk, tc.data[pos..][0..step], &should_exit);
             try std.testing.expectEqual(step, consumed);
             pos += consumed;
         }
@@ -21003,12 +21018,37 @@ test "loopHandleBytes matches byte-by-byte loopHandleByte across seeded random O
             app_byte.terminal_input_runtime.terminal_clipboard_reader.abandoned_osc,
             app_chunk.terminal_input_runtime.terminal_clipboard_reader.abandoned_osc,
         );
+        try std.testing.expectEqual(
+            app_byte.terminal_input_runtime.decision_dropped_input_guard,
+            app_chunk.terminal_input_runtime.decision_dropped_input_guard,
+        );
+        const ob = app_byte.terminal_input_runtime.terminal_clipboard_reader.takeOutcome();
+        defer if (ob) |o| {
+            var owned = o;
+            owned.deinit(alloc);
+        };
+        const oc = app_chunk.terminal_input_runtime.terminal_clipboard_reader.takeOutcome();
+        defer if (oc) |o| {
+            var owned = o;
+            owned.deinit(alloc);
+        };
+        try std.testing.expectEqual(ob != null, oc != null);
+        if (ob) |vb| {
+            const vc = oc.?;
+            try std.testing.expectEqual(std.meta.activeTag(vb), std.meta.activeTag(vc));
+            if (vb == .image) {
+                try std.testing.expectEqualStrings(vb.image.items, vc.image.items);
+                saw_image_outcome += 1;
+            }
+        }
         try std.testing.expectEqualStrings(
             app_byte.input_runtime.edit_state.input.items,
             app_chunk.input_runtime.edit_state.input.items,
         );
         try std.testing.expectEqualStrings(sink_b.buffered(), sink_c.buffered());
     }
+    try std.testing.expect(saw_owned_entry > 50);
+    try std.testing.expect(saw_image_outcome > 20);
 }
 
 /// Hands `app` one clipboard packet from the terminal: `body` and its end,

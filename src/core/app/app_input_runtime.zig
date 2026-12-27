@@ -1532,12 +1532,19 @@ pub fn Runtime(comptime App: type) type {
         /// `escape_inside_reply`, `broken_reply`, or `escape_inside_packet`)
         /// while a decision or auth surface is visible (RULES A4, RULES S1).
         pub fn adoptAbandonedControlString(app: *App, now: i64) void {
+            const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+            const reader = &app.terminal_input_runtime.terminal_clipboard_reader;
+            const has_pending = monitor.dropped_decision_fence_csi or
+                (monitor.abandoned_control_string != null and !monitor.hasPendingInput()) or
+                reader.abandoned_osc or
+                monitor.abandoned_private_csi or
+                monitor.abandoned_private_csi_from_cursor_probe or
+                app.terminal_input_runtime.terminal_action_decoder.orphan_csi.hasEndedWithoutFinal();
+            if (!has_pending) return;
             // Preserve unterminated control-string and private-CSI provenance
             // across composer-to-decision transitions (`RULES.md` S1): never
             // consume the handoff while no decision/auth surface is visible.
             if (!decisionOrAuthSurfaceVisible(app)) return;
-            const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
-            const reader = &app.terminal_input_runtime.terminal_clipboard_reader;
             if (monitor.takeDroppedDecisionFenceCsi()) {
                 noteReplyHoldPrefixReleased(app, 1);
             }

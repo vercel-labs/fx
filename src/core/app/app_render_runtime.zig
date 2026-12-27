@@ -3180,7 +3180,7 @@ pub fn Runtime(comptime App: type) type {
                 .collect_facts = App.loopCollectFacts,
                 .next_collected_byte = App.loopNextCollectedByte,
                 .handle_byte = loopHandleInputByte,
-                .handle_bytes = if (comptime @hasDecl(App, "loopHandleBytes")) loopHandleInputBytes else null,
+                .handle_bytes = loopHandleInputBytes,
                 .settle_delivery_epoch = App.loopSettleInputDeliveryEpoch,
                 .commit_frame = App.loopCommitFrame,
                 .poll_timeout_ms = if (comptime @hasDecl(App, "loopPollTimeoutMs")) App.loopPollTimeoutMs else null,

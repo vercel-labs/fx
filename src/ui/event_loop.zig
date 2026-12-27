@@ -122,6 +122,7 @@ fn handleReadSlice(
 ) !bool {
     if (callbacks.handle_bytes) |handle_bytes| {
         const consumed = try handle_bytes(callbacks.ctx, slice, should_exit);
+        std.debug.assert(consumed <= slice.len and (consumed == slice.len or should_exit.*));
         if (trace_keys) loop_trace.noteKeys(consumed);
         if (should_exit.*) {
             traceReadDropAfterExit(slice.len -| consumed);
