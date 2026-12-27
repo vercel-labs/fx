@@ -1018,7 +1018,7 @@ fn appendIgnoredThemeKeysCheck(checks: *std.ArrayList(Check), alloc: Allocator, 
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const path = try arena.print("{s}/{s}.json", .{ themes_dir, name });
+    const path = try fmt_rt.allocPrint(arena, "{s}/{s}.json", .{ themes_dir, name });
     const checked = try themes.checkPath(arena, path);
     const ignored = checked.report.warningCount();
     if (ignored == 0) return;
@@ -1060,7 +1060,7 @@ fn envSecretsDetail(alloc: Allocator, report: env_secrets.Report) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     const w = &out.writer;
-    try w.print("the agent's commands lose {d} variable{s} whose names look secret", .{ report.removed.len, if (report.removed.len == 1) "" else "s" });
+    try fmt_rt.print(w, "the agent's commands lose {d} variable{s} whose names look secret", .{ report.removed.len, if (report.removed.len == 1) "" else "s" });
     try writeNames(w, "removed", report.removed);
     try writeNames(w, "kept by env_allow", report.kept_by_you);
     return out.toOwnedSlice();
@@ -1068,7 +1068,7 @@ fn envSecretsDetail(alloc: Allocator, report: env_secrets.Report) ![]u8 {
 
 fn writeNames(w: *std.Io.Writer, label: []const u8, names: []const []const u8) !void {
     if (names.len == 0) return;
-    try w.print("; {s}: ", .{label});
+    try fmt_rt.print(w, "; {s}: ", .{label});
     for (names, 0..) |name, index| {
         if (index > 0) try w.writeAll(", ");
         try w.writeAll(name);
@@ -1128,7 +1128,7 @@ fn fastTalkerDetail(
     for (settings.problems.items) |problem| {
         try w.print("; {f} is {s}", .{ text_utils.terminalSafe(problem.path), problem.what.phrase() });
     }
-    if (settings.more_problems > 0) try w.print("; {d} more problems", .{settings.more_problems});
+    if (settings.more_problems > 0) try fmt_rt.print(w, "; {d} more problems", .{settings.more_problems});
     return out.toOwnedSlice();
 }
 

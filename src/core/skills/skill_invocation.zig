@@ -846,7 +846,7 @@ fn loadByIdentityWithOptions(
         const output = try tool_result_limits.prepareSanitizedOutput(alloc, full.written());
         if (output.len > primary_budget) {
             defer alloc.free(output);
-            const message = try alloc.print("Complete skill content exceeds max_tool_result_bytes ({d} bytes). No complete instructions were loaded.", .{primary_budget});
+            const message = try fmt_rt.allocPrint(alloc, "Complete skill content exceeds max_tool_result_bytes ({d} bytes). No complete instructions were loaded.", .{primary_budget});
             defer alloc.free(message);
             return attachOwnedDiscoveryNotice(alloc, .{ .failure = .{ .model_output = try boundedSkillError(alloc, message, primary_budget) } }, &discovery_notice, max_tool_result_bytes);
         }
@@ -894,10 +894,11 @@ fn loadByIdentityWithOptions(
     model_context_encoding.writeScalar(&out.writer, skill.name) catch return error.OutOfMemory;
     out.writer.writeAll("\" resource=\"") catch return error.OutOfMemory;
     model_context_encoding.writeScalar(&out.writer, resource_path) catch return error.OutOfMemory;
-    out.writer.print("\" offset=\"{d}\" next_offset=\"{d}\">\n", .{ offset, next_offset }) catch return error.OutOfMemory;
+    fmt_rt.print(&out.writer, "\" offset=\"{d}\" next_offset=\"{d}\">\n", .{ offset, next_offset }) catch return error.OutOfMemory;
     out.writer.writeAll(remaining[0..chunk_len]) catch return error.OutOfMemory;
     if (chunk_truncated) {
-        out.writer.print(
+        fmt_rt.print(
+            &out.writer,
             "\n<context_limit name=\"skill_chunk_bytes\" action=\"truncated\" observed_bytes=\"{d}\" effective_bytes=\"{d}\" source=\"{s}\" next_offset=\"{d}\" override=\"--context-limit skill_chunk_bytes=BYTES|off\" />",
             .{ remaining.len, chunk_limit.effectiveBytes(), chunk_limit.source.label(), next_offset },
         ) catch return error.OutOfMemory;
@@ -1040,7 +1041,8 @@ fn formatSkillChunkBlocked(
     model_context_encoding.writeScalar(&out.writer, skill_name) catch return error.OutOfMemory;
     out.writer.writeAll("\" resource=\"") catch return error.OutOfMemory;
     model_context_encoding.writeScalar(&out.writer, resource) catch return error.OutOfMemory;
-    out.writer.print(
+    fmt_rt.print(
+        &out.writer,
         "\" observed_bytes=\"{d}\" effective_bytes=\"{d}\" source=\"{s}\" offset=\"{d}\" override=\"--context-limit skill_chunk_bytes=BYTES|off\" />",
         .{ observed_bytes, limit.effectiveBytes(), limit.source.label(), offset },
     ) catch return error.OutOfMemory;
@@ -1202,7 +1204,8 @@ fn formatAmbiguousSkill(alloc: Allocator, skills: []const skill_runtime.Skill, n
 
     if (shown_count == 0) {
         out.clearRetainingCapacity();
-        out.writer.print(
+        fmt_rt.print(
+            &out.writer,
             "Requested skill name is ambiguous; all {d} advertised locations were omitted by the {d}-byte tool-result limit. Refresh available skills and retry with an advertised name and location.",
             .{ match_count, max_bytes },
         ) catch return error.OutOfMemory;
@@ -1219,7 +1222,8 @@ fn ambiguousSkillSuffixLen(omitted_count: usize, max_bytes: usize) usize {
 
 fn writeAmbiguousSkillSuffix(writer: *std.Io.Writer, omitted_count: usize, max_bytes: usize) error{OutOfMemory}!void {
     if (omitted_count == 0) return writer.writeByte('.') catch error.OutOfMemory;
-    writer.print(
+    fmt_rt.print(
+        writer,
         ambiguous_skill_suffix_fmt,
         .{ omitted_count, if (omitted_count == 1) "" else "s", max_bytes },
     ) catch return error.OutOfMemory;
@@ -1408,7 +1412,7 @@ fn writeSkillFileBlockedMarker(
     limit: context_limits.Resolved,
 ) error{OutOfMemory}!void {
     writer.writeAll("<context_limit name=\"skill_file_bytes\" action=\"blocked_remainder\" observed_bytes=\"") catch return error.OutOfMemory;
-    writer.print("{d}\" effective_bytes=\"{d}\" source=\"{s}\" resource=\"", .{
+    fmt_rt.print(writer, "{d}\" effective_bytes=\"{d}\" source=\"{s}\" resource=\"", .{
         observed_bytes,
         limit.effectiveBytes(),
         limit.source.label(),
@@ -1441,7 +1445,7 @@ fn formatSkillChunkNotice(
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     writeSkillFileNotice(&out.writer, "Skill file \"", skill_name, resource, observed_bytes, limit, .skill_chunk_bytes, "\" was cut") catch return error.OutOfMemory;
-    out.writer.print("; the model can read the rest from byte {d}", .{next_offset}) catch return error.OutOfMemory;
+    fmt_rt.print(&out.writer, "; the model can read the rest from byte {d}", .{next_offset}) catch return error.OutOfMemory;
     return out.toOwnedSlice() catch return error.OutOfMemory;
 }
 

@@ -2,6 +2,7 @@
 //! interactive terminal, in text and JSON from one snapshot.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin_commands = @import("../../builtins/commands.zig");
 const cli_config = @import("cli_config.zig");
 const cli_flags = @import("cli_flags.zig");
@@ -117,7 +118,7 @@ fn checkSnapshot(arena: Allocator, raw_target: []const u8) !output_contracts.The
     const value = themes.parseValue(raw_target);
     if (value != null and value.? != .named) {
         snapshot.outcome = "reserved";
-        snapshot.summary = try arena.print("{s} is one of fx's own theme values, with no file to check", .{target});
+        snapshot.summary = try fmt_rt.allocPrint(arena, "{s} is one of fx's own theme values, with no file to check", .{target});
         return snapshot;
     }
     if (isPath(raw_target)) {
@@ -128,17 +129,17 @@ fn checkSnapshot(arena: Allocator, raw_target: []const u8) !output_contracts.The
         .files => |files| file_checks = files,
         .shipped => {
             snapshot.outcome = "shipped";
-            snapshot.summary = try arena.print("{s} is a theme fx ships, with no file to check", .{target});
+            snapshot.summary = try fmt_rt.allocPrint(arena, "{s} is a theme fx ships, with no file to check", .{target});
             return snapshot;
         },
         .missing => {
             snapshot.outcome = "missing";
             if (io_mod.homeDir() == null) {
-                snapshot.summary = try arena.print("{s}, so fx can't look for {s} in its themes folder", .{ io_mod.no_home_dir_reason, target });
+                snapshot.summary = try fmt_rt.allocPrint(arena, "{s}, so fx can't look for {s} in its themes folder", .{ io_mod.no_home_dir_reason, target });
                 return withValueError(arena, snapshot, "missing");
             }
             var text: std.Io.Writer.Allocating = .init(arena);
-            try text.writer.print("no theme is named {s} · themes: ", .{target});
+            try fmt_rt.print(&text.writer, "no theme is named {s} · themes: ", .{target});
             var catalog = try themes.scanProfile(arena);
             defer catalog.deinit();
             try themes.writeChoices(&text.writer, &catalog);
@@ -183,7 +184,7 @@ fn fileProblems(arena: Allocator, checked: *const themes.FileCheck) ![]const out
         try problems.append(arena, .{
             .file = file,
             .level = "error",
-            .why = try arena.print("the file {s}", .{problem.text()}),
+            .why = try fmt_rt.allocPrint(arena, "the file {s}", .{problem.text()}),
             .issue = @tagName(problem),
         });
     }
@@ -197,7 +198,7 @@ fn findingProblem(arena: Allocator, finding: themes.Finding, file: []const u8) !
         .file = file,
         .key = if (whole_file) null else try safeValue(arena, finding.path),
         .level = if (finding.issue.isError()) "error" else "warning",
-        .why = if (whole_file) try arena.print("the file {s}", .{finding.issue.text()}) else finding.issue.text(),
+        .why = if (whole_file) try fmt_rt.allocPrint(arena, "the file {s}", .{finding.issue.text()}) else finding.issue.text(),
         .issue = @tagName(finding.issue),
         .value = if (finding.value) |value| try safeValue(arena, value) else null,
         .suggestion = nearestKey(finding),
@@ -223,9 +224,9 @@ fn nearestKey(finding: themes.Finding) ?[]const u8 {
 }
 
 fn summaryText(arena: Allocator, target: []const u8, loads: bool, errors: usize, warnings: usize) ![]const u8 {
-    if (!loads) return arena.print("{s} does not load: {d} {s}, {d} {s}", .{ target, errors, plural(errors, "error"), warnings, plural(warnings, "warning") });
-    if (warnings == 0) return arena.print("{s} loads", .{target});
-    return arena.print("{s} loads, with {d} {s} for keys fx ignores", .{ target, warnings, plural(warnings, "warning") });
+    if (!loads) return fmt_rt.allocPrint(arena, "{s} does not load: {d} {s}, {d} {s}", .{ target, errors, plural(errors, "error"), warnings, plural(warnings, "warning") });
+    if (warnings == 0) return fmt_rt.allocPrint(arena, "{s} loads", .{target});
+    return fmt_rt.allocPrint(arena, "{s} loads, with {d} {s} for keys fx ignores", .{ target, warnings, plural(warnings, "warning") });
 }
 
 fn plural(count: usize, comptime word: []const u8) []const u8 {
@@ -316,7 +317,7 @@ fn showSnapshot(
             // A theme with its own background shows in its own mode in a
             // terminal of either.
             snapshot.mode = themes.modeText(theme.light);
-            if (theme.background) |rgb| snapshot.background = try arena.print("#{x:0>2}{x:0>2}{x:0>2}", .{ rgb.r, rgb.g, rgb.b });
+            if (theme.background) |rgb| snapshot.background = try fmt_rt.allocPrint(arena, "#{x:0>2}{x:0>2}{x:0>2}", .{ rgb.r, rgb.g, rgb.b });
             // The loader says where the theme is, so a theme past the
             // list's cap of files in one folder is named right too.
             snapshot.source = @tagName(found.source);
@@ -376,11 +377,11 @@ fn safeValue(arena: Allocator, text: []const u8) ![]const u8 {
     const whole = try arena.print("{f}", .{text_utils.terminalSafe(text)});
     if (whole.len <= max_value_bytes) return whole;
     const buf = try arena.alloc(u8, max_value_bytes);
-    return arena.print("{s}\u{2026}", .{text_utils.writeTerminalSafePrefix(buf, text)});
+    return fmt_rt.allocPrint(arena, "{s}\u{2026}", .{text_utils.writeTerminalSafePrefix(buf, text)});
 }
 
 fn filePath(arena: Allocator, stem: []const u8) ![]const u8 {
-    return arena.print("{s}/themes/{s}.json", .{ profile_paths.displayRoot(), stem });
+    return fmt_rt.allocPrint(arena, "{s}/themes/{s}.json", .{ profile_paths.displayRoot(), stem });
 }
 
 fn problemText(arena: Allocator, entry: *const themes.Entry) !?[]const u8 {

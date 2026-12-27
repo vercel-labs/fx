@@ -20,30 +20,68 @@ const trace_scope = "context_compaction";
 /// Records an informational compaction decision in the always-on ring and
 /// forwards the same event to the opt-in debug-trace log unchanged.
 pub fn info(ctx: debug_trace.TraceContext, comptime kind: Kind, comptime fmt: []const u8, args: anytype) void {
-    record(kind, ctx, false, fmt, args);
-    debug_trace.eventf(trace_scope, @tagName(kind), ctx, fmt, args);
+    emit(true, ctx, kind, false, true, fmt, args);
 }
 
 /// Same as `info` but marks the event as a failure so the trace report can
 /// surface it under Problems.
 pub fn failure(ctx: debug_trace.TraceContext, comptime kind: Kind, comptime fmt: []const u8, args: anytype) void {
-    record(kind, ctx, true, fmt, args);
-    debug_trace.eventf(trace_scope, @tagName(kind), ctx, fmt, args);
+    emit(true, ctx, kind, true, true, fmt, args);
 }
 
 /// Records a high-cadence compaction evaluation only when it changed the
 /// outcome; routine no-op evaluations still reach the debug-trace log but do
 /// not evict rarer events from the bounded ring.
 pub fn infoIf(recorded: bool, ctx: debug_trace.TraceContext, comptime kind: Kind, comptime fmt: []const u8, args: anytype) void {
-    if (recorded) record(kind, ctx, false, fmt, args);
-    debug_trace.eventf(trace_scope, @tagName(kind), ctx, fmt, args);
+    emit(recorded, ctx, kind, false, true, fmt, args);
 }
 
 /// Records a free-form compaction note (no turn context available at the
 /// call site) and forwards it to the debug-trace log unchanged.
 pub fn log(failed: bool, comptime fmt: []const u8, args: anytype) void {
-    record(.log, .{}, failed, fmt, args);
-    debug_trace.logf(trace_scope, fmt, args);
+    emit(true, .{}, .log, failed, false, fmt, args);
+}
+
+const EmitFlags = packed struct(u8) {
+    record_ring: bool,
+    failed: bool,
+    is_event: bool,
+    _pad: u5 = 0,
+};
+
+inline fn emit(
+    record_ring: bool,
+    ctx: debug_trace.TraceContext,
+    comptime kind: Kind,
+    failed: bool,
+    comptime is_event: bool,
+    comptime fmt: []const u8,
+    args: anytype,
+) void {
+    if (comptime !enabled) {
+        if (comptime is_event) {
+            debug_trace.eventf(trace_scope, @tagName(kind), ctx, fmt, args);
+        } else {
+            debug_trace.logf(trace_scope, fmt, args);
+        }
+        return;
+    }
+    const event_name: ?[]const u8 = if (comptime is_event) @tagName(kind) else null;
+    if (comptime debug_trace.compilePackedTemplate(trace_scope, event_name, fmt, @TypeOf(args))) |t| {
+        const words = debug_trace.packWords(t, args);
+        recordPacked(kind, &ctx, .{
+            .record_ring = record_ring,
+            .failed = failed,
+            .is_event = is_event,
+        }, t.tmpl, &words);
+        return;
+    }
+    if (record_ring) record(kind, ctx, failed, fmt, args);
+    if (comptime is_event) {
+        debug_trace.eventf(trace_scope, @tagName(kind), ctx, fmt, args);
+    } else {
+        debug_trace.logf(trace_scope, fmt, args);
+    }
 }
 
 pub const ring_capacity = 64;
@@ -89,8 +127,10 @@ pub const Event = struct {
     detail_len: u16 = 0,
     truncated: bool = false,
     /// One byte longer than the kept detail, so a cut can see whether the
-    /// next byte continues a UTF-8 sequence.
-    detail_buf: [max_detail_bytes + 1]u8 = @splat(0),
+    /// next byte continues a UTF-8 sequence. Only `detail_buf[0..detail_len]`
+    /// is initialized and read; zero-initialized ring globals stay in `.bss`
+    /// via `std.mem.zeroes`.
+    detail_buf: [max_detail_bytes + 1]u8 = undefined,
 
     pub fn name(self: *const Event) []const u8 {
         return @tagName(self.kind);
@@ -118,13 +158,18 @@ fn Ring(comptime capacity: usize) type {
             return slot;
         }
 
-        /// Stores `event` as the newest with the sequence number it carries.
-        fn keep(self: *Self, event: *const Event) *Event {
+        fn push(self: *Self) *Event {
             self.total +|= 1;
             const slot = &self.events[self.head];
-            slot.* = event.*;
             self.head = (self.head + 1) % capacity;
             self.stored = @min(self.stored + 1, capacity);
+            return slot;
+        }
+
+        /// Stores `event` as the newest with the sequence number it carries.
+        fn keep(self: *Self, event: *const Event) *Event {
+            const slot = self.push();
+            slot.* = event.*;
             return slot;
         }
 
@@ -156,42 +201,76 @@ fn addFailure(counted: *ChatFailures, _: void) void {
 /// The failed events of each open chat, so a chat's trace counts only its own.
 var chat_failures: chat_totals.ChatTotals(ChatFailures) = .{};
 
-// Keep format specialization at the caller while sharing ring mutation without
-// adding another Event-sized stack copy.
+// Keep format specialization at the caller while sharing timestamp capture,
+// Event population, and ring mutation without zeroing `detail_buf` or building
+// a full Event on the caller's stack.
 inline fn record(kind: Kind, ctx: debug_trace.TraceContext, failed: bool, comptime fmt: []const u8, args: anytype) void {
     if (comptime !enabled) return;
-    var recorded: Event = .{
-        .timestamp_ms = io_mod.milliTimestamp(),
-        .turn_id = ctx.turn_id,
-        .step_id = ctx.step_id,
-        .subagent_id = ctx.subagent_id,
-        .chat = ctx.chat,
-        .failed = failed,
-        .kind = kind,
+    const has_braces = comptime blk: {
+        for (fmt) |byte| {
+            if (byte == '{' or byte == '}') break :blk true;
+        }
+        break :blk false;
     };
-    var writer: std.Io.Writer = .fixed(&recorded.detail_buf);
+    if (comptime !has_braces) {
+        comptime std.debug.assert(@typeInfo(@TypeOf(args)).@"struct".field_names.len == 0);
+        appendRecorded(kind, &ctx, failed, fmt, false);
+        return;
+    }
+    var detail_buf: [max_detail_bytes + 1]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&detail_buf);
+    var truncated = false;
     writer.print(fmt, args) catch {
-        recorded.truncated = true;
+        truncated = true;
     };
-    recorded.detail_len = @intCast(writer.buffered().len);
-    append_recorded_event(&recorded);
+    appendRecorded(kind, &ctx, failed, writer.buffered(), truncated);
 }
 
-noinline fn append_recorded_event(event: *Event) void {
+noinline fn recordPacked(
+    kind: Kind,
+    ctx: *const debug_trace.TraceContext,
+    flags: EmitFlags,
+    tmpl: [*:0]const u8,
+    words: [*]const u64,
+) void {
+    if (flags.record_ring) {
+        var detail_buf: [max_detail_bytes + 1]u8 = undefined;
+        const rendered = debug_trace.renderPackedInto(&detail_buf, tmpl, flags.is_event, words);
+        appendRecorded(kind, ctx, flags.failed, rendered.text, rendered.truncated);
+    }
+    if (flags.is_event) {
+        debug_trace.emitPackedEvent(ctx, tmpl, words);
+    } else {
+        debug_trace.emitPackedLog(tmpl, words);
+    }
+}
+
+noinline fn appendRecorded(kind: Kind, ctx: *const debug_trace.TraceContext, failed: bool, detail: []const u8, was_truncated: bool) void {
+    const timestamp_ms = io_mod.milliTimestamp();
     // The detail may hold the look-ahead byte; cut it back on a UTF-8
     // boundary before it is stored.
-    const kept = text_utils.utf8PrefixByBytes(event.detail(), max_detail_bytes);
-    if (kept.len < event.detail_len) event.truncated = true;
-    event.detail_len = @intCast(kept.len);
+    const kept = text_utils.utf8PrefixByBytes(detail, max_detail_bytes);
+    const truncated = was_truncated or kept.len < detail.len;
     const io = io_mod.getIo();
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
-    const newest = ring.append(event);
+    const slot = ring.push();
+    slot.sequence = ring.total;
+    slot.timestamp_ms = timestamp_ms;
+    slot.turn_id = ctx.turn_id;
+    slot.step_id = ctx.step_id;
+    slot.subagent_id = ctx.subagent_id;
+    slot.chat = ctx.chat;
+    slot.failed = failed;
+    slot.kind = kind;
+    slot.detail_len = @intCast(kept.len);
+    slot.truncated = truncated;
+    @memcpy(slot.detail_buf[0..kept.len], kept);
     // Under the same lock, and with the window's sequence number, so a kept
     // failure and its line in the window carry the same number.
-    if (!event.failed) return;
-    _ = failures.keep(newest);
-    chat_failures.add(event.chat, addFailure, {});
+    if (!failed) return;
+    _ = failures.keep(slot);
+    chat_failures.add(ctx.chat, addFailure, {});
 }
 
 pub fn snapshot(out: []Event) usize {
