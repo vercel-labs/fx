@@ -11,6 +11,8 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 // libfx's kernel loads no skills; its hosts send skills as instructions and host tools.
 const skills_built = !build_options.libfx_kernel;
+// libfx's kernel leaves `cache_warmer` null, and single-threaded builds (wasm) run no warmer task.
+const cache_warming_built = !build_options.libfx_kernel and !builtin.single_threaded;
 // libfx artifacts start no subagent host, so `deps.live_tool_authority` is never populated.
 const live_tool_authority_built = !build_options.libfx;
 const agent_steps = @import("../../config/agent_steps.zig");
@@ -7628,7 +7630,7 @@ noinline fn discardRunningCalls(
 /// the usage of its pings is saved with the session's.
 fn disarmCacheWarming(deps: *const AgentRuntimeDeps) void {
     // libfx's kernel leaves `cache_warmer` null (`acpCacheWarmer` in `src/acp/prompt.zig`).
-    if (comptime build_options.libfx_kernel) return;
+    if (comptime !cache_warming_built) return;
     const warmer = deps.cache_warmer orelse return;
     warmer.disarm("request");
     const usage = warmer.takeUsage() orelse return;
@@ -7648,7 +7650,7 @@ fn disarmCacheWarming(deps: *const AgentRuntimeDeps) void {
 const CacheWarmingRequest = struct {
     candidate: cache_warming.Candidate,
     provider: agent_stream_provider.Provider,
-    body: ?cache_warmer.OwnedBody,
+    body: if (cache_warming_built) ?cache_warmer.OwnedBody else void,
     session_id: ?[]const u8,
     agent_trace: agent_stream_provider.AgentTrace,
     trace_chat: u64,
@@ -7662,10 +7664,10 @@ const CacheWarmingRequest = struct {
 /// A main request completed: keep its cache entry warm until the next one.
 /// Takes ownership of `request.body` and frees it on every path.
 fn armCacheWarming(deps: *const AgentRuntimeDeps, request: CacheWarmingRequest) void {
+    // libfx's kernel leaves `cache_warmer` null (`acpCacheWarmer` in `src/acp/prompt.zig`).
+    if (comptime !cache_warming_built) return;
     var body = request.body;
     defer if (body) |*owned| owned.deinit();
-    // libfx's kernel leaves `cache_warmer` null (`acpCacheWarmer` in `src/acp/prompt.zig`).
-    if (comptime build_options.libfx_kernel) return;
     const warmer = deps.cache_warmer orelse return;
     if (cache_warming.skipReason(request.candidate)) |reason| {
         if (reason != .not_claude) debug_trace.logf("cache_warming", "event=skipped reason={s} model={s}", .{ @tagName(reason), request.candidate.model });
@@ -9972,10 +9974,11 @@ noinline fn buildFittedRequest(
     tool_text_limit: usize,
     trace_ctx: TraceContext,
 ) !?[]u8 {
-    const built = (try provider.buildRequest(body_alloc, request.*)) orelse return null;
+    const alloc_body = if (comptime cache_warming_built) body_alloc else arena;
+    const built = (try provider.buildRequest(alloc_body, request.*)) orelse return null;
     var evicted_for_bytes = prebuild_for_bytes;
-    const fitted = try fitRequestImages(arena, body_alloc, provider, request, built, limits, &evicted_for_bytes, tool_text_limit, trace_ctx);
-    return try holdImagesToBlocks(arena, body_alloc, provider, request, fitted, sizes, limits, evicted_for_bytes, tool_text_limit, trace_ctx);
+    const fitted = try fitRequestImages(arena, alloc_body, provider, request, built, limits, &evicted_for_bytes, tool_text_limit, trace_ctx);
+    return try holdImagesToBlocks(arena, alloc_body, provider, request, fitted, sizes, limits, evicted_for_bytes, tool_text_limit, trace_ctx);
 }
 
 /// Leaves the oldest images out of `request` until its serialized body fits
@@ -9994,7 +9997,7 @@ fn fitRequestImages(
     trace_ctx: TraceContext,
 ) ![]u8 {
     var body = first_body;
-    errdefer body_alloc.free(body);
+    errdefer if (comptime cache_warming_built) mem_utils.free(body_alloc, body);
     while (true) {
         const projection = try request_image_budget.withholdOldestImages(arena, request.messages, body.len, limits, tool_text_limit);
         if (projection.withheld == 0) return body;
@@ -10011,7 +10014,7 @@ fn fitRequestImages(
             rebuilt.len,
             limits.max_request_bytes,
         });
-        body_alloc.free(body);
+        if (comptime cache_warming_built) mem_utils.free(body_alloc, body);
         request.* = smaller;
         body = rebuilt;
     }
@@ -10036,7 +10039,7 @@ fn holdImagesToBlocks(
     tool_text_limit: usize,
     trace_ctx: TraceContext,
 ) ![]u8 {
-    errdefer body_alloc.free(body);
+    errdefer if (comptime cache_warming_built) mem_utils.free(body_alloc, body);
     const kept = (try request_image_budget.imageSizes(arena, request.messages)).len;
     const cut = sizes.len -| kept;
     const rounded_cut = request_image_budget.blockCut(sizes, cut, limits);
@@ -10054,7 +10057,7 @@ fn holdImagesToBlocks(
             rebuilt.len,
             limits.max_request_bytes,
         });
-        body_alloc.free(rebuilt);
+        if (comptime cache_warming_built) mem_utils.free(body_alloc, rebuilt);
         return body;
     }
     debug_trace.eventf("images", "request_images_withheld_to_block", trace_ctx, "reason={s} count={d} withheld={d} cut={d} block_cut={d} request_bytes_before={d} request_bytes_after={d}", .{
@@ -10066,7 +10069,7 @@ fn holdImagesToBlocks(
         body.len,
         rebuilt.len,
     });
-    body_alloc.free(body);
+    if (comptime cache_warming_built) mem_utils.free(body_alloc, body);
     request.* = rounded;
     return rebuilt;
 }
@@ -15716,9 +15719,9 @@ fn processQueuedPromptLoop(
                 .budget = .{ .cancel_flag = config.cancel_flag },
             };
             var prepared_request_body: ?[]const u8 = null;
-            var owned_request_body: ?cache_warmer.OwnedBody = null;
-            defer if (owned_request_body) |*owned| owned.deinit();
-            const warmable = if (comptime build_options.libfx_kernel)
+            var owned_request_body: if (cache_warming_built) ?cache_warmer.OwnedBody else void = if (comptime cache_warming_built) null else {};
+            defer if (comptime cache_warming_built) if (owned_request_body) |*owned| owned.deinit();
+            const warmable = if (comptime !cache_warming_built)
                 false
             else
                 deps.cache_warmer != null and cache_warming.skipReason(.{
@@ -15737,8 +15740,11 @@ fn processQueuedPromptLoop(
                 ),
                 .max_images = provider_limits.max_images,
             };
-            if (comptime !build_options.libfx_kernel) if (deps.cache_warmer) |warmer| warmer.disarm("request");
-            const body_alloc = if (comptime build_options.libfx_kernel) attempt_arena else if (warmable) cache_warmer.bodyAllocator() else attempt_arena;
+            if (comptime cache_warming_built) if (deps.cache_warmer) |warmer| warmer.disarm("request");
+            const body_alloc = if (comptime cache_warming_built)
+                (if (warmable) cache_warmer.bodyAllocator() else attempt_arena)
+            else
+                attempt_arena;
             // A build that sees the cancel ends the step at the attempt's
             // start, as a cancel seen before the build does.
             if (buildFittedRequest(
@@ -15755,9 +15761,13 @@ fn processQueuedPromptLoop(
                 if (err == error.Cancelled and config.cancel_flag.load(.seq_cst)) continue;
                 return err;
             }) |request_body| {
-                if (warmable) {
-                    owned_request_body = cache_warmer.OwnedBody.take(body_alloc, request_body);
-                    prepared_request_body = owned_request_body.?.bytes();
+                if (comptime cache_warming_built) {
+                    if (warmable) {
+                        owned_request_body = cache_warmer.OwnedBody.take(body_alloc, request_body);
+                        prepared_request_body = owned_request_body.?.bytes();
+                    } else {
+                        prepared_request_body = request_body;
+                    }
                 } else {
                     prepared_request_body = request_body;
                 }
@@ -16770,8 +16780,11 @@ fn processQueuedPromptLoop(
                 if (completion.token_pass_used_up) reply_notices.token_pass_used_up = true;
                 agent.observeUsage(completion.usage);
                 recordReply(deps, &job, &completion.receipt());
-                const warming_body = owned_request_body;
-                owned_request_body = null;
+                const warming_body = if (comptime cache_warming_built) blk: {
+                    const moved = owned_request_body;
+                    owned_request_body = null;
+                    break :blk moved;
+                } else {};
                 prepared_request_body = null;
                 armCacheWarming(deps, .{
                     .candidate = .{
