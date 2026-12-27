@@ -57,7 +57,10 @@ fn homeFromSkillsDir(skills_dir: []const u8) ?[]const u8 {
 
 pub const InstallResult = skill_commands.InstallResult;
 
+const InstallSourceKind = enum { local, remote };
+
 const InstallRequest = struct {
+    kind: InstallSourceKind,
     source: []u8,
     filter: ?[]u8,
 
@@ -69,6 +72,7 @@ const InstallRequest = struct {
 };
 
 const ParsedSource = struct {
+    kind: InstallSourceKind = .remote,
     source: []const u8,
     filter: ?[]const u8 = null,
 };
@@ -212,7 +216,8 @@ fn installFromSourceStoppable(alloc: Allocator, skills_dir: []const u8, source: 
     defer request.deinit(alloc);
     try checkStop(stop);
 
-    if (try resolveInstallDirectory(alloc, request.source)) |source_dir| {
+    if (request.kind == .local) {
+        const source_dir = try resolveInstallDirectory(alloc, request.source);
         defer alloc.free(source_dir);
         const copy = try beginCopy(stop);
         defer copy.end();
@@ -256,7 +261,7 @@ fn normalizeInstallRequest(alloc: Allocator, raw_source: []const u8, explicit_fi
     if (trimmed.len == 0) return error.InvalidSkillInstallSource;
 
     const command_source = parseNpxInstallSource(trimmed) orelse ParsedSource{ .source = trimmed };
-    const inline_source = parseInlineInstallSource(command_source.source);
+    const inline_source = try parseInlineInstallSource(command_source.source);
     const merged_filter = try mergeInstallFilters(command_source.filter, inline_source.filter, explicit_filter);
 
     const source = try alloc.dupe(u8, inline_source.source);
@@ -264,6 +269,7 @@ fn normalizeInstallRequest(alloc: Allocator, raw_source: []const u8, explicit_fi
     const filter = if (merged_filter) |value| try alloc.dupe(u8, value) else null;
 
     return .{
+        .kind = inline_source.kind,
         .source = source,
         .filter = filter,
     };
@@ -464,16 +470,32 @@ fn propagateInstallMetadataReadError(err: InstallMetadataReadError) InstallMetad
     };
 }
 
-fn resolveInstallDirectory(alloc: Allocator, source: []const u8) !?[]u8 {
-    const resolved = if (std.Io.Dir.path.isAbsolute(source))
+fn isExplicitLocalPath(input: []const u8) bool {
+    return std.Io.Dir.path.isAbsolute(input) or
+        std.mem.eql(u8, input, ".") or
+        std.mem.eql(u8, input, "..") or
+        std.mem.startsWith(u8, input, "./") or
+        std.mem.startsWith(u8, input, "../") or
+        std.mem.eql(u8, input, "~") or
+        std.mem.startsWith(u8, input, "~/");
+}
+
+/// Resolves an explicit local skill directory to an existing absolute path.
+/// The caller frees the returned slice with `alloc`.
+fn resolveInstallDirectory(alloc: Allocator, source: []const u8) ![]u8 {
+    const resolved = if (std.mem.eql(u8, source, "~")) blk: {
+        const home = io_mod.homeDir() orelse return error.InvalidSkillInstallSource;
+        break :blk try alloc.dupe(u8, home);
+    } else if (std.mem.startsWith(u8, source, "~/")) blk: {
+        const home = io_mod.homeDir() orelse return error.InvalidSkillInstallSource;
+        break :blk try std.Io.Dir.path.join(alloc, &.{ home, source[2..] });
+    } else if (std.Io.Dir.path.isAbsolute(source))
         try alloc.dupe(u8, source)
     else
-        io_mod.realpathAlloc(alloc, source) catch return null;
+        try io_mod.realpathAlloc(alloc, source);
+    errdefer alloc.free(resolved);
 
-    var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), resolved, .{}) catch {
-        alloc.free(resolved);
-        return null;
-    };
+    var dir = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), resolved, .{});
     dir.close(io_mod.getIo());
     return resolved;
 }
@@ -512,23 +534,37 @@ fn looksLikeSkillsInstallCommand(input: []const u8) bool {
     return (std.mem.startsWith(u8, input, "npx ") or std.mem.startsWith(u8, input, "bunx ")) and std.mem.find(u8, input, "skills add") != null;
 }
 
-fn parseInlineInstallSource(input: []const u8) ParsedSource {
-    if (parseSkillsDotShSource(input)) |parsed| return parsed;
+fn parseInlineInstallSource(input: []const u8) error{InvalidSkillInstallSource}!ParsedSource {
+    if (isExplicitLocalPath(input)) return .{ .kind = .local, .source = input };
+    if (try parseSkillsDotShSource(input)) |parsed| return parsed;
     if (parseRepoSkillSource(input)) |parsed| return parsed;
-    return .{ .source = input };
+    return .{ .kind = .remote, .source = input };
 }
 
-fn parseSkillsDotShSource(input: []const u8) ?ParsedSource {
-    const marker = std.mem.find(u8, input, "skills.sh/") orelse return null;
-    const rest = input[marker + "skills.sh/".len ..];
+fn isInvalidSkillsDotShSegment(seg: []const u8) bool {
+    return seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..");
+}
 
-    var parts = std.mem.tokenizeScalar(u8, rest, '/');
-    const owner = parts.next() orelse return null;
-    const repo = parts.next() orelse return null;
+fn parseSkillsDotShSource(input: []const u8) error{InvalidSkillInstallSource}!?ParsedSource {
+    const rest = for ([_][]const u8{ "https://skills.sh/", "http://skills.sh/", "skills.sh/" }) |prefix| {
+        if (std.mem.startsWith(u8, input, prefix)) break input[prefix.len..];
+    } else return null;
+
+    const trimmed = if (std.mem.endsWith(u8, rest, "/")) rest[0 .. rest.len - 1] else rest;
+    var parts = std.mem.splitScalar(u8, trimmed, '/');
+    const owner = parts.next() orelse return error.InvalidSkillInstallSource;
+    const repo = parts.next() orelse return error.InvalidSkillInstallSource;
     const skill = parts.next();
+    if (parts.next() != null) return error.InvalidSkillInstallSource;
+
+    if (isInvalidSkillsDotShSegment(owner) or isInvalidSkillsDotShSegment(repo) or owner[0] == '~' or owner[0] == '-') {
+        return error.InvalidSkillInstallSource;
+    }
+    if (skill) |s| if (isInvalidSkillsDotShSegment(s)) return error.InvalidSkillInstallSource;
 
     return .{
-        .source = input[marker + "skills.sh/".len ..][0 .. owner.len + 1 + repo.len],
+        .kind = .remote,
+        .source = trimmed[0 .. owner.len + 1 + repo.len],
         .filter = skill,
     };
 }
@@ -537,6 +573,7 @@ fn parseRepoSkillSource(input: []const u8) ?ParsedSource {
     if (!isLikelyRepoSkillSource(input)) return null;
     const at = std.mem.findScalarLast(u8, input, '@') orelse return null;
     return .{
+        .kind = .remote,
         .source = input[0..at],
         .filter = input[at + 1 ..],
     };
@@ -544,8 +581,7 @@ fn parseRepoSkillSource(input: []const u8) ?ParsedSource {
 
 fn isLikelyRepoSkillSource(input: []const u8) bool {
     if (std.mem.startsWith(u8, input, "http://") or std.mem.startsWith(u8, input, "https://") or std.mem.startsWith(u8, input, "git@")) return false;
-    if (std.Io.Dir.path.isAbsolute(input)) return false;
-    if (std.mem.startsWith(u8, input, "./") or std.mem.startsWith(u8, input, "../") or std.mem.startsWith(u8, input, "~/")) return false;
+    if (isExplicitLocalPath(input)) return false;
 
     const at = std.mem.findScalarLast(u8, input, '@') orelse return false;
     const slash = std.mem.findScalarLast(u8, input[0..at], '/') orelse return false;
@@ -568,7 +604,15 @@ fn mergeInstallFilters(a: ?[]const u8, b: ?[]const u8, c: ?[]const u8) !?[]const
 }
 
 fn cloneUrlForSource(alloc: Allocator, url: []const u8) ![]u8 {
-    if (std.mem.startsWith(u8, url, "http") or std.mem.startsWith(u8, url, "git@")) {
+    if (std.mem.startsWith(u8, url, "https://") or std.mem.startsWith(u8, url, "http://")) {
+        return alloc.dupe(u8, url);
+    }
+    if (std.mem.startsWith(u8, url, "git@")) {
+        const rest = url[4..];
+        const colon = std.mem.findScalar(u8, rest, ':') orelse return error.InvalidSkillInstallSource;
+        if (colon == 0 or std.mem.findScalar(u8, rest[0..colon], '/') != null or colon + 1 >= rest.len) {
+            return error.InvalidSkillInstallSource;
+        }
         return alloc.dupe(u8, url);
     }
     return alloc.print("https://github.com/{s}.git", .{url});
@@ -1892,6 +1936,464 @@ test "looksLikeInstallCommand trims and rejects non npx bunx commands" {
     try std.testing.expect(looksLikeInstallCommand("bunx skills add vercel-labs/agent-skills"));
     try std.testing.expect(!looksLikeInstallCommand("pnpm dlx skills add vercel-labs/agent-skills"));
     try std.testing.expect(!looksLikeInstallCommand("npx skills list"));
+}
+
+test "skill source: normalizeInstallRequest preserves explicit local paths" {
+    const alloc = std.testing.allocator;
+    const cases = [_][]const u8{
+        "./skills.sh/a/b",
+        "/tmp/skills.sh/a/b",
+        "./owner/repo@s",
+    };
+    for (cases) |raw| {
+        var req = try normalizeInstallRequest(alloc, raw, null);
+        defer req.deinit(alloc);
+        try std.testing.expectEqualStrings(raw, req.source);
+        try std.testing.expectEqual(@as(?[]const u8, null), req.filter);
+    }
+}
+
+test "skill source: normalizeInstallRequest anchors skills.sh host and rejects invalid paths" {
+    const alloc = std.testing.allocator;
+    const unchanged = [_][]const u8{
+        "https://evil.com/skills.sh/a/b",
+        "evil-skills.sh/a/b",
+        "foo/skills.sh/a/b",
+    };
+    for (unchanged) |raw| {
+        var req = try normalizeInstallRequest(alloc, raw, null);
+        defer req.deinit(alloc);
+        try std.testing.expectEqualStrings(raw, req.source);
+        try std.testing.expectEqual(@as(?[]const u8, null), req.filter);
+    }
+
+    {
+        var req = try normalizeInstallRequest(alloc, "https://skills.sh/a/b/", null);
+        defer req.deinit(alloc);
+        try std.testing.expectEqualStrings("a/b", req.source);
+        try std.testing.expectEqual(@as(?[]const u8, null), req.filter);
+    }
+    {
+        var req = try normalizeInstallRequest(alloc, "http://skills.sh/a/b/c", null);
+        defer req.deinit(alloc);
+        try std.testing.expectEqualStrings("a/b", req.source);
+        try std.testing.expectEqualStrings("c", req.filter.?);
+    }
+
+    const rejected = [_][]const u8{
+        "https://skills.sh//etc/passwd",
+        "skills.sh/a//b",
+        "skills.sh/../a",
+        "skills.sh/./a",
+        "skills.sh/a/..",
+        "skills.sh/~/repo",
+        "skills.sh/a/b/c/d",
+    };
+    for (rejected) |raw| {
+        if (normalizeInstallRequest(alloc, raw, null)) |req| {
+            var owned = req;
+            owned.deinit(alloc);
+            return error.TestExpectedError;
+        } else |err| {
+            try std.testing.expectEqual(@as(anyerror, error.InvalidSkillInstallSource), @as(anyerror, err));
+        }
+    }
+}
+
+test "skill source: cloneUrlForSource handles http prefixes and validates scp syntax" {
+    const alloc = std.testing.allocator;
+    const valid = [_]struct { input: []const u8, expected: []const u8 }{
+        .{ .input = "httpfoo/bar", .expected = "https://github.com/httpfoo/bar.git" },
+        .{ .input = "http://127.0.0.1:8080/pack.git", .expected = "http://127.0.0.1:8080/pack.git" },
+        .{ .input = "https://example.com/a/b", .expected = "https://example.com/a/b" },
+        .{ .input = "git@github.com:o/r", .expected = "git@github.com:o/r" },
+    };
+    for (valid) |case| {
+        const url = try cloneUrlForSource(alloc, case.input);
+        defer alloc.free(url);
+        try std.testing.expectEqualStrings(case.expected, url);
+    }
+
+    const rejected = [_][]const u8{
+        "git@foo",
+        "git@:r",
+        "git@h:",
+        "git@a/b:c",
+    };
+    for (rejected) |input| {
+        if (cloneUrlForSource(alloc, input)) |url| {
+            alloc.free(url);
+            return error.TestExpectedError;
+        } else |err| {
+            try std.testing.expectEqual(@as(anyerror, error.InvalidSkillInstallSource), @as(anyerror, err));
+        }
+    }
+}
+
+test "skill source: installFromSource fails on missing explicit local paths without running git" {
+    const builtin = @import("builtin");
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi or !builtin.link_libc) return error.SkipZigTest;
+    const libc = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+        extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
+    };
+    const profile_paths = @import("../core/shared/profile_paths.zig");
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "bin");
+    try tmp.dir.createDirPath(io, "dest");
+    try tmp.dir.createDirPath(io, "home");
+    try tmp.dir.createDirPath(io, "cwd");
+
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const bin_dir = try std.Io.Dir.path.join(alloc, &.{ root, "bin" });
+    defer alloc.free(bin_dir);
+    const bin_dir_z = try alloc.dupeSentinel(u8, bin_dir, 0);
+    defer alloc.free(bin_dir_z);
+    const dest_dir = try std.Io.Dir.path.join(alloc, &.{ root, "dest" });
+    defer alloc.free(dest_dir);
+    const home_dir = try std.Io.Dir.path.join(alloc, &.{ root, "home" });
+    defer alloc.free(home_dir);
+    const home_dir_z = try alloc.dupeSentinel(u8, home_dir, 0);
+    defer alloc.free(home_dir_z);
+    const cwd_dir = try std.Io.Dir.path.join(alloc, &.{ root, "cwd" });
+    defer alloc.free(cwd_dir);
+    const cwd_dir_z = try alloc.dupeSentinel(u8, cwd_dir, 0);
+    defer alloc.free(cwd_dir_z);
+    const git_marker = try std.Io.Dir.path.join(alloc, &.{ root, "git-called" });
+    defer alloc.free(git_marker);
+
+    const script = try alloc.print("#!/bin/sh\nprintf called > '{s}'\nexit 1\n", .{git_marker});
+    defer alloc.free(script);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "bin/git",
+        .data = script,
+        .flags = .{ .permissions = .fromMode(0o755) },
+    });
+
+    const saved_path: ?[:0]u8 = if (libc.getenv("PATH")) |p| try alloc.dupeSentinel(u8, std.mem.span(p), 0) else null;
+    defer {
+        if (saved_path) |p| {
+            _ = libc.setenv("PATH", p.ptr, 1);
+            alloc.free(p);
+        } else {
+            _ = libc.unsetenv("PATH");
+        }
+    }
+    const saved_home: ?[:0]u8 = if (libc.getenv("HOME")) |p| try alloc.dupeSentinel(u8, std.mem.span(p), 0) else null;
+    defer {
+        if (saved_home) |p| {
+            _ = libc.setenv("HOME", p.ptr, 1);
+            alloc.free(p);
+        } else {
+            _ = libc.unsetenv("HOME");
+        }
+    }
+    const saved_fx_home: ?[:0]u8 = if (libc.getenv("FX_HOME")) |p| try alloc.dupeSentinel(u8, std.mem.span(p), 0) else null;
+    defer {
+        if (saved_fx_home) |p| {
+            _ = libc.setenv("FX_HOME", p.ptr, 1);
+            alloc.free(p);
+        } else {
+            _ = libc.unsetenv("FX_HOME");
+        }
+    }
+    const orig_cwd = try io_mod.realpathAlloc(alloc, ".");
+    defer alloc.free(orig_cwd);
+    const orig_cwd_z = try alloc.dupeSentinel(u8, orig_cwd, 0);
+    defer alloc.free(orig_cwd_z);
+    if (std.c.chdir(cwd_dir_z.ptr) != 0) return error.Unexpected;
+    defer _ = std.c.chdir(orig_cwd_z.ptr);
+
+    if (libc.setenv("PATH", bin_dir_z.ptr, 1) != 0) return error.Unexpected;
+    if (libc.setenv("HOME", home_dir_z.ptr, 1) != 0) return error.Unexpected;
+    _ = libc.unsetenv("FX_HOME");
+
+    profile_paths.resetFxHomeForTest();
+    defer profile_paths.resetFxHomeForTest();
+
+    var env_map = std.process.Environ.Map.init(alloc);
+    defer env_map.deinit();
+    try env_map.put("PATH", bin_dir);
+    try env_map.put("HOME", home_dir);
+    io_mod.setEnvironMap(&env_map);
+    defer io_mod.resetEnvironForTest();
+
+    const missing_sources = [_][]const u8{
+        "./missing",
+        "/nonexistent-skill-path",
+        "~/missing",
+    };
+    for (missing_sources) |source| {
+        if (installFromSource(alloc, dest_dir, source, null)) |installed| {
+            var owned = installed;
+            owned.deinit(alloc);
+            return error.TestExpectedError;
+        } else |_| {}
+        try expectNoAbsoluteFile(git_marker);
+    }
+
+    // With both HOME and FX_HOME unset, a home-relative source is rejected cleanly.
+    _ = libc.unsetenv("HOME");
+    _ = libc.unsetenv("FX_HOME");
+    _ = env_map.swapRemove("HOME");
+    profile_paths.resetFxHomeForTest();
+    if (installFromSource(alloc, dest_dir, "~/pack", null)) |installed| {
+        var owned = installed;
+        owned.deinit(alloc);
+        return error.TestExpectedError;
+    } else |err| {
+        try std.testing.expectEqual(@as(anyerror, error.InvalidSkillInstallSource), @as(anyerror, err));
+    }
+    try expectNoAbsoluteFile(git_marker);
+}
+
+test "skill source: isExplicitLocalPath matches only explicit local prefixes" {
+    const local_cases = [_][]const u8{
+        ".",
+        "..",
+        "./",
+        "./pack",
+        "../",
+        "../pack",
+        "/",
+        "/opt/skills/pack",
+        "~",
+        "~/",
+        "~/pack",
+    };
+    for (local_cases) |input| {
+        try std.testing.expect(isExplicitLocalPath(input));
+    }
+
+    const non_local_cases = [_][]const u8{
+        "",
+        "pack",
+        "owner/repo",
+        "owner/repo@review",
+        ".hidden",
+        "..pack",
+        "~other/pack",
+        ".\\pack",
+        "..\\pack",
+        "https://example.com/owner/repo",
+        "http://127.0.0.1:8080/pack.git",
+        "skills.sh/owner/repo",
+        "git@github.com:owner/repo.git",
+        "file:///opt/skills/pack",
+    };
+    for (non_local_cases) |input| {
+        try std.testing.expect(!isExplicitLocalPath(input));
+    }
+}
+
+test "skill source: resolveInstallDirectory expands home and requires HOME or FX_HOME" {
+    const profile_paths = @import("../core/shared/profile_paths.zig");
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTempFile(&tmp, "home/pack/SKILL.md", "---\nname: home-pack\ndescription: home skill\n---\n\nbody\n");
+    try tmp.dir.createDirPath(io, "dest");
+
+    const home_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_dir);
+    const pack_dir = try std.Io.Dir.path.join(alloc, &.{ home_dir, "pack" });
+    defer alloc.free(pack_dir);
+    const dest_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "dest");
+    defer alloc.free(dest_dir);
+
+    var env_map = std.process.Environ.Map.init(alloc);
+    defer env_map.deinit();
+    try env_map.put("HOME", home_dir);
+    io_mod.setEnvironMap(&env_map);
+    defer io_mod.resetEnvironForTest();
+    profile_paths.resetFxHomeForTest();
+    defer profile_paths.resetFxHomeForTest();
+
+    const resolved_home = try resolveInstallDirectory(alloc, "~");
+    defer alloc.free(resolved_home);
+    try std.testing.expectEqualStrings(home_dir, resolved_home);
+
+    const resolved_pack = try resolveInstallDirectory(alloc, "~/pack");
+    defer alloc.free(resolved_pack);
+    try std.testing.expectEqualStrings(pack_dir, resolved_pack);
+
+    var installed = try installFromSource(alloc, dest_dir, "~/pack", null);
+    defer installed.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), installed.installed.items.len);
+    try std.testing.expectEqualStrings("home-pack", installed.installed.items[0]);
+
+    _ = env_map.swapRemove("HOME");
+    _ = env_map.swapRemove("FX_HOME");
+    profile_paths.resetFxHomeForTest();
+    try std.testing.expectError(error.InvalidSkillInstallSource, resolveInstallDirectory(alloc, "~"));
+    try std.testing.expectError(error.InvalidSkillInstallSource, resolveInstallDirectory(alloc, "~/pack"));
+}
+
+test "skill source: classification and clone urls keep their laws on seeded random inputs" {
+    const alloc = std.testing.allocator;
+    var prng: std.Random.DefaultPrng = .init(0x6b2d49a1c3e50719);
+    const random = prng.random();
+    const tokens = [_][]const u8{
+        "npx skills add ",
+        "bunx skills add ",
+        "--skill ",
+        "--skill=",
+        "-g ",
+        "-y ",
+        "./",
+        "../",
+        ".",
+        "..",
+        "/",
+        "//",
+        "~",
+        "~/",
+        "~user/",
+        "https://",
+        "http://",
+        "http",
+        "https://skills.sh/",
+        "http://skills.sh/",
+        "skills.sh/",
+        "other-skills.sh/",
+        "git@",
+        "github.com",
+        "example.com",
+        "owner",
+        "repo",
+        "review",
+        "@",
+        ":",
+        "-",
+        " ",
+        "\t",
+        "\n",
+    };
+
+    var buf: [skill_install_source_buffer_bytes]u8 = undefined;
+    for (0..10_000) |i| {
+        const len: usize = if (i % 4 == 0) blk: {
+            const n = random.uintAtMost(usize, 96);
+            random.bytes(buf[0..n]);
+            break :blk n;
+        } else blk: {
+            var pos: usize = 0;
+            const count = random.uintAtMost(usize, 8);
+            for (0..count) |_| {
+                const tok = tokens[random.uintLessThan(usize, tokens.len)];
+                if (pos + tok.len > buf.len) break;
+                @memcpy(buf[pos..][0..tok.len], tok);
+                pos += tok.len;
+            }
+            break :blk pos;
+        };
+
+        var req = normalizeInstallRequest(alloc, buf[0..len], null) catch continue;
+        defer req.deinit(alloc);
+
+        switch (req.kind) {
+            .local => try std.testing.expect(isExplicitLocalPath(req.source)),
+            .remote => {
+                try std.testing.expect(!isExplicitLocalPath(req.source));
+                const clone_url = cloneUrlForSource(alloc, req.source) catch continue;
+                defer alloc.free(clone_url);
+                if (std.mem.startsWith(u8, clone_url, "http://") or std.mem.startsWith(u8, clone_url, "https://")) {
+                    continue;
+                }
+                try std.testing.expect(std.mem.startsWith(u8, clone_url, "git@"));
+                const rest = clone_url[4..];
+                const colon = std.mem.findScalar(u8, rest, ':') orelse return error.TestUnexpectedResult;
+                try std.testing.expect(colon > 0);
+                try std.testing.expect(std.mem.findScalar(u8, rest[0..colon], '/') == null);
+                try std.testing.expect(colon + 1 < rest.len);
+            },
+        }
+    }
+}
+
+/// The most bytes of an input that `fuzzSkillInstallSource` reads. A saved input past it
+/// reads as empty.
+const skill_install_source_buffer_bytes = 512;
+
+fn fuzzSkillInstallSource(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [skill_install_source_buffer_bytes]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    const input = buffer[0..len];
+
+    var req = normalizeInstallRequest(std.testing.allocator, input, null) catch |err| switch (err) {
+        error.InvalidSkillInstallSource, error.ConflictingSkillInstallFilter => return,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    defer req.deinit(std.testing.allocator);
+
+    if (req.kind == .remote) {
+        const clone_url = cloneUrlForSource(std.testing.allocator, req.source) catch |err| switch (err) {
+            error.InvalidSkillInstallSource => return,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        std.testing.allocator.free(clone_url);
+    }
+}
+
+test "skill install source parses or is refused on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzSkillInstallSource, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            " \t\r\n",
+            ".",
+            "..",
+            "./pack",
+            "../pack",
+            "/opt/skills/pack",
+            "~",
+            "~/",
+            "~/pack",
+            "~other/pack",
+            "./skills.sh/a/b",
+            "/tmp/skills.sh/a/b",
+            "./owner/repo@review",
+            "owner/repo",
+            "owner/repo@review",
+            "https://example.com/owner/repo.git",
+            "http://127.0.0.1:8080/pack.git",
+            "httpfoo",
+            "httpfoo/bar",
+            "https://skills.sh/owner/repo",
+            "https://skills.sh/owner/repo/",
+            "https://skills.sh/owner/repo/review",
+            "http://skills.sh/owner/repo/review",
+            "skills.sh/owner/repo",
+            "https://skills.sh//opt/pack",
+            "skills.sh/a//b",
+            "skills.sh/../a",
+            "skills.sh/./a",
+            "skills.sh/a/..",
+            "skills.sh/~/repo",
+            "skills.sh/-o/repo",
+            "skills.sh/a/b/c/d",
+            "https://other.example/skills.sh/a/b",
+            "git@github.com:owner/repo.git",
+            "git@foo",
+            "git@:repo",
+            "git@host:",
+            "git@a/b:c",
+            "npx skills add owner/repo --skill review -g -y",
+            "bunx skills add ./skills.sh/a/b --skill=review",
+            "npx skills add https://skills.sh/owner/repo/review",
+        }) ++ @import("fuzz_corpus").skill_install_source.*),
+    });
+}
+
+test "every saved input of the skill_install_source fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").skill_install_source, skill_install_source_buffer_bytes);
 }
 
 test "installFromDirectory refuses a FIFO SKILL.md at once instead of waiting for a writer" {
