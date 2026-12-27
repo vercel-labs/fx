@@ -27468,7 +27468,7 @@ describe("acp: model-independent", () => {
       ].join("\n");
       const gateway = mcpCallGateway(root, command);
       let acp: AcpClient | null = null;
-      let pid = 0;
+      const pids = new Set<number>();
       const startedCount = () => {
         const raw = fileValue(hold.started);
         return raw === "" ? 0 : raw.split("\n").length;
@@ -27510,7 +27510,8 @@ describe("acp: model-independent", () => {
           const before = startedCount();
           writeFileSync(join(root.workspace, `step-${i}.go`), "");
           await waitForCondition(`held call ${i} to reach server`, () => startedCount() > before, TIMEOUT);
-          if (pid === 0) pid = Number(fileValue(join(root.root, "fixture.pid")));
+          const fixturePid = Number(fileValue(join(root.root, "fixture.pid")));
+          if (fixturePid > 0) pids.add(fixturePid);
 
           const reloadCount = nextRand() < 0.35 ? 2 : 1;
           for (let r = 0; r < reloadCount; r++) {
@@ -27536,7 +27537,11 @@ describe("acp: model-independent", () => {
         writeFileSync(hold.release, "");
         await acp?.close();
         gateway.stop();
-        if (pid && processAlive(pid)) process.kill(pid, "SIGKILL");
+        const lastPid = Number(fileValue(join(root.root, "fixture.pid")));
+        if (lastPid > 0) pids.add(lastPid);
+        for (const pid of pids) {
+          if (processAlive(pid)) process.kill(pid, "SIGKILL");
+        }
         rmSync(root.root, { recursive: true, force: true });
       }
     },

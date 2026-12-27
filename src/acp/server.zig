@@ -568,7 +568,7 @@ pub const ServerState = struct {
 
     /// The active session's MCP catalog, kept alive until `releaseCatalog`,
     /// even if a reload replaces the host meanwhile; null when there is none.
-    pub fn acquireCatalog(self: *ServerState) ?*mcp_host.Catalog {
+    pub noinline fn acquireCatalog(self: *ServerState) ?*mcp_host.Catalog {
         if (comptime host_target.is_wasm) return null;
         if (!self.cfg.allowsAcpMcp()) return null;
         self.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
@@ -579,7 +579,7 @@ pub const ServerState = struct {
         return &h.catalog;
     }
 
-    pub fn releaseCatalog(self: *ServerState, catalog: *mcp_host.Catalog) void {
+    pub noinline fn releaseCatalog(self: *ServerState, catalog: *mcp_host.Catalog) void {
         if (comptime host_target.is_wasm) return;
         const h: *mcp_host.Host = @fieldParentPtr("catalog", catalog);
         self.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
@@ -11480,10 +11480,10 @@ test "libfx/new randomized prompt and session sequence always reaps active promp
             },
             1, 2 => {
                 // Replace the session through dispatch or handleNewLibfxSession.
-                const next_sid = try std.fmt.allocPrint(alloc, "seq-{d}", .{gen});
+                const next_sid = try alloc.print("seq-{d}", .{gen});
                 defer alloc.free(next_sid);
                 gen += 1;
-                const params = try std.fmt.allocPrint(alloc, "{{\"sessionId\":\"{s}\"}}", .{next_sid});
+                const params = try alloc.print("{{\"sessionId\":\"{s}\"}}", .{next_sid});
                 defer alloc.free(params);
                 var msg = jsonrpc.Message{
                     .id = .{ .integer = next_id },
@@ -11571,11 +11571,13 @@ test "cancelAndReapActivePrompt aborts host fetch only when a prompt is active" 
     };
     defer worker.wakeAndAbort();
     const thread = try std.Thread.spawn(.{}, LibfxPromptWorker.run, .{&worker});
-    errdefer if (state.active_prompt == null) {
+    var attached = false;
+    errdefer if (!attached) {
         worker.wakeAndAbort();
         thread.join();
     };
     try attachWaitingPrompt(&state, alloc, &worker, 2, thread);
+    attached = true;
 
     cancelAndReapActivePrompt(&state);
     try std.testing.expectEqual(@as(usize, 1), probe.aborts);

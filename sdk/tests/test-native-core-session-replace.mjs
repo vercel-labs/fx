@@ -57,11 +57,6 @@ function createFakeGateway() {
   const server = createServer((req, res) => {
     req.resume();
     req.once("end", () => {
-      if (req.method === "GET" && req.url.endsWith("/models")) {
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ object: "list", data: [{ id: MODEL, type: "language" }] }));
-        return;
-      }
       if (req.method === "POST" && req.url === "/chat") {
         const plan = nextChat();
         openResponses.add(res);
