@@ -3075,30 +3075,32 @@ pub fn Runtime(comptime App: type) type {
 }
 
 fn formatWebSearchProgress(alloc: std.mem.Allocator, progress: types.WebSearchProgress) ![]u8 {
-    var query_buf: [160]u8 = undefined;
+    const query = switch (progress) {
+        .query_started => |value| value,
+        .results_received => |entry| entry.query,
+    };
+    const shown = try text_utils.encodeTerminalSafeLabel(alloc, query, 160, 120);
+    defer alloc.free(shown);
+    const style = shared_theme.current().tool_stdout_style;
     return switch (progress) {
-        .query_started => |query| alloc.print(
-            "● Searching\x1b[0m {s}{s}\x1b[0m",
-            .{ shared_theme.current().tool_stdout_style, text_utils.clippedLabel(&query_buf, query, 120) },
-        ),
+        .query_started => alloc.print("● Searching\x1b[0m {s}{s}\x1b[0m", .{ style, shown }),
         .results_received => |entry| alloc.print(
             "● Found {d} result{s}\x1b[0m {s}{s}\x1b[0m",
-            .{ entry.result_count, if (entry.result_count == 1) "" else "s", shared_theme.current().tool_stdout_style, text_utils.clippedLabel(&query_buf, entry.query, 120) },
+            .{ entry.result_count, if (entry.result_count == 1) "" else "s", style, shown },
         ),
     };
 }
 
 fn formatWebFetchProgress(alloc: std.mem.Allocator, progress: types.WebFetchProgress) ![]u8 {
-    var url_buf: [types.WebFetchCompletion.max_url_len]u8 = undefined;
+    const url = switch (progress) {
+        .fetching, .converting => |value| value,
+    };
+    const shown = try text_utils.encodeTerminalSafeLabel(alloc, url, types.WebFetchCompletion.max_url_len, 120);
+    defer alloc.free(shown);
+    const style = shared_theme.current().tool_stdout_style;
     return switch (progress) {
-        .fetching => |url| alloc.print(
-            "● Fetching\x1b[0m {s}{s}\x1b[0m",
-            .{ shared_theme.current().tool_stdout_style, text_utils.clippedLabel(&url_buf, url, 120) },
-        ),
-        .converting => |url| alloc.print(
-            "● Converting\x1b[0m {s}{s}\x1b[0m",
-            .{ shared_theme.current().tool_stdout_style, text_utils.clippedLabel(&url_buf, url, 120) },
-        ),
+        .fetching => alloc.print("● Fetching\x1b[0m {s}{s}\x1b[0m", .{ style, shown }),
+        .converting => alloc.print("● Converting\x1b[0m {s}{s}\x1b[0m", .{ style, shown }),
     };
 }
 
@@ -3192,6 +3194,209 @@ test "core.app_worker_runtime web progress labels keep the non-bold status style
         "● Converting\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "https://example.com\x1b[0m",
         cases[3],
     );
+}
+
+const WebProgressSafetyHelper = struct {
+    const max_payload_bytes: usize = 1024;
+    const suffix = "\x1b[0m";
+
+    fn isDisallowedCodepoint(cp: u21) bool {
+        return cp < 0x20 or
+            cp == 0x7f or
+            (cp >= 0x80 and cp <= 0x9f) or
+            cp == 0x061c or
+            (cp >= 0x200b and cp <= 0x200f) or
+            (cp >= 0x2028 and cp <= 0x202e) or
+            (cp >= 0x2060 and cp <= 0x206f) or
+            cp == 0xfeff or
+            (cp >= 0xe0000 and cp <= 0xe007f) or
+            (cp >= 0xe0100 and cp <= 0xe01ef);
+    }
+
+    fn expectSafePayload(alloc: std.mem.Allocator, rendered: []const u8, heading: []const u8) ![]const u8 {
+        const prefix = try alloc.print("● {s}\x1b[0m {s}", .{ heading, shared_theme.current().tool_stdout_style });
+        defer alloc.free(prefix);
+        try std.testing.expect(std.mem.startsWith(u8, rendered, prefix));
+        try std.testing.expect(std.mem.endsWith(u8, rendered[prefix.len..], suffix));
+        const payload = rendered[prefix.len .. rendered.len - suffix.len];
+        try std.testing.expect(payload.len <= max_payload_bytes);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(payload));
+        var iter = std.unicode.Utf8View.initUnchecked(payload).iterator();
+        while (iter.nextCodepoint()) |cp| {
+            try std.testing.expect(!isDisallowedCodepoint(cp));
+        }
+        return payload;
+    }
+};
+
+test "core.app_worker_runtime web progress terminal safety encodes search query controls, C1, and BiDi" {
+    const alloc = std.testing.allocator;
+    const long_csi = "\x1b[" ++ text_utils.repeat("1;", 20) ++ "1mprobe";
+    const cases = [_][]const u8{
+        "alpha\x1b[31mred\x1b[0m",
+        long_csi,
+        "topic\x1b]0;window-title\x07tail",
+        "topic\x1b]2;window-title\x1b\\tail",
+        "line1\r\nline2\x07\x00\x7f",
+        "c1\xc2\x9b31mred\xc2\x9d0;title",
+        "safe\u{202e}txt\u{202c}\u{2066}iso\u{2069}\u{061c}",
+        "tag\u{e0041}\u{feff}\u{200b}\u{2028}\u{2029}",
+        "bad\xff\xc3(end",
+    };
+
+    for (cases, 0..) |query, idx| {
+        const searching = try formatWebSearchProgress(alloc, .{ .query_started = query });
+        defer alloc.free(searching);
+        const search_payload = try WebProgressSafetyHelper.expectSafePayload(alloc, searching, "Searching");
+        if (idx == 0) {
+            try std.testing.expect(std.mem.find(u8, search_payload, "alpha") != null);
+            try std.testing.expect(std.mem.find(u8, search_payload, "red") != null);
+            try std.testing.expect(std.mem.find(u8, search_payload, "\\x1b") != null);
+        }
+
+        const counts = [_]struct { n: usize, heading: []const u8 }{
+            .{ .n = 0, .heading = "Found 0 results" },
+            .{ .n = 1, .heading = "Found 1 result" },
+            .{ .n = 3, .heading = "Found 3 results" },
+        };
+        for (counts) |count| {
+            const found = try formatWebSearchProgress(alloc, .{ .results_received = .{
+                .query = query,
+                .result_count = count.n,
+            } });
+            defer alloc.free(found);
+            _ = try WebProgressSafetyHelper.expectSafePayload(alloc, found, count.heading);
+        }
+    }
+}
+
+test "core.app_worker_runtime web progress terminal safety bounds zero-width and combining runs" {
+    const alloc = std.testing.allocator;
+    const zwsp_run = "a" ++ text_utils.repeat("\u{200b}", 4096) ++ "b";
+    const combining_run = "e" ++ text_utils.repeat("\u{0301}", 4096) ++ "z";
+    const combining_url = "https://example.com/" ++ text_utils.repeat("\u{0301}", 4096);
+
+    for ([_][]const u8{ zwsp_run, combining_run }) |query| {
+        const searching = try formatWebSearchProgress(alloc, .{ .query_started = query });
+        defer alloc.free(searching);
+        _ = try WebProgressSafetyHelper.expectSafePayload(alloc, searching, "Searching");
+
+        const found = try formatWebSearchProgress(alloc, .{ .results_received = .{
+            .query = query,
+            .result_count = 2,
+        } });
+        defer alloc.free(found);
+        _ = try WebProgressSafetyHelper.expectSafePayload(alloc, found, "Found 2 results");
+    }
+
+    for ([_][]const u8{ zwsp_run, combining_url }) |url| {
+        const fetching = try formatWebFetchProgress(alloc, .{ .fetching = url });
+        defer alloc.free(fetching);
+        _ = try WebProgressSafetyHelper.expectSafePayload(alloc, fetching, "Fetching");
+
+        const converting = try formatWebFetchProgress(alloc, .{ .converting = url });
+        defer alloc.free(converting);
+        _ = try WebProgressSafetyHelper.expectSafePayload(alloc, converting, "Converting");
+    }
+}
+
+test "core.app_worker_runtime web progress terminal safety encodes fetch URL controls, C1, and BiDi" {
+    const alloc = std.testing.allocator;
+    const cases = [_][]const u8{
+        "https://example.com/\x1b[31mred\x1b[0m",
+        "https://example.com/\x1b]0;title\x07path",
+        "https://example.com/a\xc2\x9b31mb",
+        "https://example.com/doc\u{202e}txt",
+        "https://example.com/a\r\nb\x07\x7f",
+        "https://example.com/bad\xff\xc2",
+    };
+
+    for (cases, 0..) |url, idx| {
+        const fetching = try formatWebFetchProgress(alloc, .{ .fetching = url });
+        defer alloc.free(fetching);
+        const fetch_payload = try WebProgressSafetyHelper.expectSafePayload(alloc, fetching, "Fetching");
+        if (idx == 0) {
+            try std.testing.expect(std.mem.find(u8, fetch_payload, "\\x1b") != null);
+        }
+
+        const converting = try formatWebFetchProgress(alloc, .{ .converting = url });
+        defer alloc.free(converting);
+        _ = try WebProgressSafetyHelper.expectSafePayload(alloc, converting, "Converting");
+    }
+}
+
+test "core.app_worker_runtime web progress terminal safety seeded fuzz holds invariants" {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x5a7e_9c31_d402_8f1b);
+    const rng = prng.random();
+    const fragments = [_][]const u8{
+        "query",
+        " ",
+        "\x1b[31m",
+        "\x1b[",
+        "1;",
+        "\x1b]0;t\x07",
+        "\x1b\\",
+        "\r",
+        "\n",
+        "\t",
+        "\x00",
+        "\x07",
+        "\x7f",
+        "\xc2\x9b",
+        "\xc2\x9d",
+        "\xc2\x85",
+        "\u{202e}",
+        "\u{2066}",
+        "\u{061c}",
+        "\u{200b}",
+        "\u{0301}",
+        "\u{feff}",
+        "\u{e0041}",
+        "\u{754c}",
+        "\u{1f600}",
+        "\xff",
+        "\xc3",
+    };
+
+    var input: std.ArrayList(u8) = .empty;
+    defer input.deinit(alloc);
+
+    for (0..500) |iter| {
+        input.clearRetainingCapacity();
+        const target_len = rng.intRangeAtMost(usize, 0, if (iter % 10 == 0) 2048 else 256);
+        while (input.items.len < target_len) {
+            if (rng.uintLessThan(u8, 4) == 0) {
+                try input.append(alloc, rng.int(u8));
+            } else {
+                const frag = fragments[rng.uintLessThan(usize, fragments.len)];
+                const remaining = target_len - input.items.len;
+                try input.appendSlice(alloc, frag[0..@min(frag.len, remaining)]);
+            }
+        }
+        const raw = input.items;
+
+        const searching = try formatWebSearchProgress(alloc, .{ .query_started = raw });
+        defer alloc.free(searching);
+        _ = try WebProgressSafetyHelper.expectSafePayload(alloc, searching, "Searching");
+
+        const found = try formatWebSearchProgress(alloc, .{ .results_received = .{
+            .query = raw,
+            .result_count = iter,
+        } });
+        defer alloc.free(found);
+        const heading = try alloc.print("Found {d} result{s}", .{ iter, if (iter == 1) "" else "s" });
+        defer alloc.free(heading);
+        _ = try WebProgressSafetyHelper.expectSafePayload(alloc, found, heading);
+
+        const fetching = try formatWebFetchProgress(alloc, .{ .fetching = raw });
+        defer alloc.free(fetching);
+        _ = try WebProgressSafetyHelper.expectSafePayload(alloc, fetching, "Fetching");
+
+        const converting = try formatWebFetchProgress(alloc, .{ .converting = raw });
+        defer alloc.free(converting);
+        _ = try WebProgressSafetyHelper.expectSafePayload(alloc, converting, "Converting");
+    }
 }
 
 const FakeSnapshot = struct {

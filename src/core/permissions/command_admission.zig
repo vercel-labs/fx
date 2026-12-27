@@ -117,7 +117,6 @@ pub const ShellAuthorizationSource = enum {
     session_grant,
     interactive_once,
     interactive_always,
-    auto_mode,
     auto_classifier,
     yolo,
     js_host,
