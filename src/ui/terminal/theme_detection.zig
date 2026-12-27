@@ -25,7 +25,7 @@ const LaunchThemeProbe = struct {
     /// loop's theme monitor to collect asynchronously.
     probe_asked: bool = false,
     /// True when writing `theme_background_query_with_fence` returned an error
-    /// so the interactive DA1 ledger must start unknown (fail closed, R4.1).
+    /// so the interactive DA1 ledger must start unknown (fail closed, RULES S1).
     probe_write_uncertain: bool = false,
 };
 
@@ -41,7 +41,7 @@ pub fn explicitThemeOverride() ?bool {
 }
 
 /// Starts background detection for an interactive launch without waiting for
-/// any terminal reply (`RULES.md` R2.1). Writes OSC 11 plus its DA1 fence so
+/// any terminal reply (`RULES.md` H3). Writes OSC 11 plus its DA1 fence so
 /// `theme_monitor.Monitor` owns the reply asynchronously, and returns the
 /// immediate initial theme from `FX_THEME`, `COLORFGBG`, or the dark fallback.
 pub fn beginLaunchThemeDetection(terminal_state: *shell_runtime.TerminalState) LaunchThemeProbe {
@@ -149,7 +149,7 @@ fn tellLaunchCursor(owner: *launch_cursor.LaunchCursor, read: *const BackgroundB
         owner.noteFence();
     } else {
         // The startup DA1 fence query was written, and its reply has not yet
-        // arrived; carry it into the interactive DA1 ledger (R1.8, R4.1).
+        // arrived; carry it into the interactive DA1 ledger (RULES A4, RULES S1).
         owner.startup_da1_outstanding = true;
     }
     // A full buffer before the fence leaves the fence, and the reply if it has not come, in the terminal.

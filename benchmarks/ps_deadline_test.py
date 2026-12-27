@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The process tools that the benchmark and test scripts run, `ps`, `lsof`
-and `pgrep`, have a deadline (RULES.md R2.3), so one that hangs cannot hang a
+and `pgrep`, have a deadline (RULES.md D10), so one that hangs cannot hang a
 benchmark or a test. A
 sync call that hangs also stops Bun's own test timeout.
 

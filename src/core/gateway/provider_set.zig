@@ -88,12 +88,17 @@ pub const Set = struct {
         };
     }
 
-    /// Sends the gateway's chat stream through `pool`, a process-long pool of
-    /// keep-alive connections, which the stream reads back from its context
-    /// (`src/builtins/gateway.zig` streamAgentCompletion). The pool must
+    /// Sends the gateway's chat stream and permission reviewer through `pools`,
+    /// a process-long pair of keep-alive pools (`foreground` for agent streams,
+    /// `side_call` for titles and safety reviews). Leaves any existing non-null
+    /// reviewer context untouched so test fixtures keep their own context
+    /// without `core/` importing `builtins/` (RULES.md A3). `pools` must
     /// outlive every request made with this set.
-    pub fn useGatewayHttpPool(self: *Set, pool: *http_pool.HttpPool) void {
-        if (self.gateway.agent_stream) |*stream| stream.context = pool;
+    pub fn useGatewayHttpPools(self: *Set, pools: *http_pool.PoolPair) void {
+        if (self.gateway.agent_stream) |*stream| stream.context = pools;
+        if (self.gateway.permission_reviewer) |*reviewer| {
+            if (reviewer.context == null) reviewer.context = &pools.side_call;
+        }
     }
 };
 
@@ -220,21 +225,48 @@ test "provider set selects each provider's complete route" {
     try std.testing.expect(only.select(.google).agent_stream_or_unavailable().stream_fn == stream_provider.unavailable_provider.stream_fn);
 }
 
-test "the gateway HTTP pool goes only to the gateway chat stream" {
-    var pool: http_pool.HttpPool = undefined;
-    pool.init(std.testing.allocator);
-    defer _ = pool.deinit();
+test "the gateway HTTP pools wire only gateway chat stream and default reviewer context" {
+    const Fake = struct {
+        fn review(
+            _: ?*anyopaque,
+            _: Allocator,
+            _: auto_classifier.ProviderInput,
+            _: auto_classifier.ReviewRequest,
+        ) anyerror!auto_classifier.ParseOutcome {
+            return .{ .invalid = .provider_failed };
+        }
+    };
+    var pools: http_pool.PoolPair = undefined;
+    pools.init(std.testing.allocator);
+    defer _ = pools.deinit();
     var codex_tag: u8 = 0;
-    var providers = gateway_only(.{ .agent_stream = stream_provider.unavailable_provider });
-    providers.codex = .{ .agent_stream = .{ .context = &codex_tag, .stream_fn = stream_provider.unavailable_provider.stream_fn } };
+    var providers = gateway_only(.{
+        .agent_stream = stream_provider.unavailable_provider,
+        .permission_reviewer = .{ .review_fn = Fake.review },
+    });
+    providers.codex = .{
+        .agent_stream = .{ .context = &codex_tag, .stream_fn = stream_provider.unavailable_provider.stream_fn },
+        .permission_reviewer = .{ .review_fn = Fake.review },
+    };
 
-    providers.useGatewayHttpPool(&pool);
-    try std.testing.expect(providers.select(.gateway).agent_stream.?.context.? == @as(*anyopaque, @ptrCast(&pool)));
+    providers.useGatewayHttpPools(&pools);
+    try std.testing.expect(providers.select(.gateway).agent_stream.?.context.? == @as(*anyopaque, @ptrCast(&pools)));
+    try std.testing.expect(providers.select(.gateway).permission_reviewer.?.context.? == @as(*anyopaque, @ptrCast(&pools.side_call)));
     try std.testing.expect(providers.select(.codex).agent_stream.?.context.? == @as(*anyopaque, @ptrCast(&codex_tag)));
+    try std.testing.expect(providers.select(.codex).permission_reviewer.?.context == null);
+
+    var fake_reviewer_tag: u8 = 0;
+    var with_fake_reviewer = gateway_only(.{
+        .agent_stream = stream_provider.unavailable_provider,
+        .permission_reviewer = .{ .context = &fake_reviewer_tag, .review_fn = Fake.review },
+    });
+    with_fake_reviewer.useGatewayHttpPools(&pools);
+    try std.testing.expect(with_fake_reviewer.select(.gateway).permission_reviewer.?.context.? == @as(*anyopaque, @ptrCast(&fake_reviewer_tag)));
 
     var streamless = gateway_only(.{});
-    streamless.useGatewayHttpPool(&pool);
+    streamless.useGatewayHttpPools(&pools);
     try std.testing.expect(streamless.gateway.agent_stream == null);
+    try std.testing.expect(streamless.gateway.permission_reviewer == null);
 }
 
 test "a custom connection's stream carries its id for the trace" {

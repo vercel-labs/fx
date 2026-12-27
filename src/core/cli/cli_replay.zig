@@ -1436,7 +1436,7 @@ fn seedTapeFrame(comptime kind: u8, comptime payload: []const u8) []const u8 {
         payload;
 }
 
-/// A tape is bytes from outside (R3.2). What parses writes back the same.
+/// A tape is bytes from outside (RULES H8). What parses writes back the same.
 /// A replay of it, on the grid and through the frame step `runWithOutput`
 /// uses (`replayGrid`, `applyFrame`), takes exactly each size that fits,
 /// stops at the first size or the first bytes that the grid does not take,

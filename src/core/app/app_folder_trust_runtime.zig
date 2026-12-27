@@ -4,8 +4,8 @@
 //!
 //! The hook part reads and parses the hook files and the trust file, and `/trust yes` may wait up to 3 s for the trust
 //! file's lock, so each runs as one job off the UI thread, an `std.Io` task, as the `/hook` verbs do
-//! (app_hook_job_runtime.zig, R2.1). The footer shows a working line at once, and the tick takes the finished job and
-//! shows what it found. The App owns the state: the pending list and the one job, which `deinit` awaits on exit (R3.9).
+//! (app_hook_job_runtime.zig, RULES H3). The footer shows a working line at once, and the tick takes the finished job and
+//! shows what it found. The App owns the state: the pending list and the one job, which `deinit` awaits on exit (RULES D7).
 
 const std = @import("std");
 const experiment_build = @import("../config/experiment_build.zig");

@@ -67,7 +67,7 @@ FUZZ_FX_BINARY = "fuzz-coverage-fx"
 FUZZ_SESSION_MANAGER_BINARY = "fuzz-coverage-session-manager"
 DEFAULT_ZIG_TEST_SECONDS = 2
 # Harness files compiled into coverage builds that are not product code.
-IGNORED_SOURCE_FILES = frozenset({"src/coverage_runtime.zig", "src/coverage_test_runner.zig"})
+IGNORED_SOURCE_FILES = frozenset({"src/ci_test_runner.zig", "src/coverage_runtime.zig", "src/coverage_test_runner.zig"})
 
 
 class MapError(Exception):
