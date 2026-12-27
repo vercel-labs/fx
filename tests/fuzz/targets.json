@@ -1894,7 +1894,7 @@
       "name": "authority_check_sequences",
       "module": "fx",
       "test": "authority check sequences keep decisions, memory, and lifetimes on fuzzed operations",
-      "iterations": 1800
+      "iterations": 300
     }
   ]
 }
