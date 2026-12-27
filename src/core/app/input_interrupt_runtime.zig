@@ -55,7 +55,7 @@ pub fn InterruptRuntime(comptime App: type) type {
                     if (app.auth.providerPreparationPending()) return true;
                 }
             }
-            // A setting change that waits for its hooks is active work too (R2.4).
+            // A setting change that waits for its hooks is active work too (RULES D6).
             // A finished check waits only for the tick, so Esc and Ctrl-C keep their normal meaning then.
             if (comptime @hasField(App, "hook_gate")) {
                 if (app.hook_gate.cancelable()) return true;

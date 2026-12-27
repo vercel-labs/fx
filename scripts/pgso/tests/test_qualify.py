@@ -1941,6 +1941,60 @@ class PgsoQualificationTests(unittest.TestCase):
             )
         self.assertEqual(1, calls)
 
+    def test_interactive_first_frame_runs_uses_whole_balanced_cycles_with_unchanged_limit(self) -> None:
+        from scripts.pgso.qualify import (
+            INTERACTIVE_ASK_ROUNDS,
+            INTERACTIVE_FIRST_FRAME_RUNS,
+            MAXIMUM_REGRESSION,
+        )
+
+        self.assertEqual(30, INTERACTIVE_FIRST_FRAME_RUNS)
+        self.assertEqual(0, INTERACTIVE_FIRST_FRAME_RUNS % 3)
+        self.assertEqual(30, INTERACTIVE_ASK_ROUNDS)
+        self.assertEqual(0, INTERACTIVE_ASK_ROUNDS % 3)
+        self.assertEqual(0.10, MAXIMUM_REGRESSION)
+
+    def test_measure_ask_case_runs_arms_in_predecessor_balanced_order(self) -> None:
+        import collections
+        from scripts.pgso.qualify import _measure_ask_case
+
+        ctrl = self.root / "ctrl"
+        aa = self.root / "aa"
+        cand = self.root / "cand"
+        for p in (ctrl, aa, cand):
+            p.write_bytes(b"bin")
+        seen: list[str] = []
+        by_path = {str(ctrl): "control", str(aa): "aa", str(cand): "candidate"}
+
+        def fake_time(argv, **_kwargs):
+            seen.append(by_path[argv[-1]])
+            return 0.05
+
+        with mock.patch("scripts.pgso.qualify._time_interactive_command", side_effect=fake_time):
+            res, aa_rec = _measure_ask_case(
+                repo_root=self.root,
+                name="ask-streaming-tools",
+                script="./streaming-tools.ts",
+                control_binary=ctrl,
+                aa_control_binary=aa,
+                candidate_binary=cand,
+                work_dir=self.root / "work",
+                bun="bun",
+                rounds=6,
+                warmup=1,
+                retry_speed_failures=False,
+            )
+
+        self.assertTrue(res.passed)
+        self.assertEqual(6, aa_rec["samples"])
+        self.assertEqual(3 + 18, len(seen), seen)
+        warmup_seq, measured_seq = seen[:3], seen[3:]
+        self.assertEqual({"control": 1, "aa": 1, "candidate": 1}, dict(collections.Counter(warmup_seq)))
+        self.assertEqual({"control": 6, "aa": 6, "candidate": 6}, dict(collections.Counter(measured_seq)))
+        pairs = collections.Counter(zip((warmup_seq[-1], *measured_seq[:-1]), measured_seq))
+        expected = {(p, c): 2 for p in ("control", "aa", "candidate") for c in ("control", "aa", "candidate")}
+        self.assertEqual(expected, dict(pairs))
+
 
 if __name__ == "__main__":
     unittest.main()

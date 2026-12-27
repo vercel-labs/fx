@@ -711,16 +711,24 @@ jobs:
             scripts/sign-and-notarize-macos.sh "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx"
           fi
 
-      - name: Verify notarized arm64 binaries
+      - name: Verify notarized arm64 candidate
+        run: |
+          binary="$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx"
+          codesign --verify --strict --check-notarization -R=notarized "$binary"
+          "$binary" --version
+          "$binary" help
+          python3 -c 'import pathlib, sys; n = pathlib.Path(sys.argv[1]).stat().st_size; print(f"{sys.argv[1]}: {n:,} bytes ({n / 1048576:.6f} MiB)")' "$binary" >> "$GITHUB_STEP_SUMMARY"
+          shasum -a 256 "$binary" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify notarized arm64 signing control
         if: github.event_name == 'workflow_dispatch' && inputs.validate_only
         run: |
-          for binary in "$RUNNER_TEMP/fx-signing-control/fx" "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx"; do
-            codesign --verify --strict --check-notarization -R=notarized "$binary"
-            "$binary" --version
-            "$binary" help
-            python3 -c 'import pathlib, sys; n = pathlib.Path(sys.argv[1]).stat().st_size; print(f"{sys.argv[1]}: {n:,} bytes ({n / 1048576:.6f} MiB)")' "$binary" >> "$GITHUB_STEP_SUMMARY"
-            shasum -a 256 "$binary" >> "$GITHUB_STEP_SUMMARY"
-          done
+          binary="$RUNNER_TEMP/fx-signing-control/fx"
+          codesign --verify --strict --check-notarization -R=notarized "$binary"
+          "$binary" --version
+          "$binary" help
+          python3 -c 'import pathlib, sys; n = pathlib.Path(sys.argv[1]).stat().st_size; print(f"{sys.argv[1]}: {n:,} bytes ({n / 1048576:.6f} MiB)")' "$binary" >> "$GITHUB_STEP_SUMMARY"
+          shasum -a 256 "$binary" >> "$GITHUB_STEP_SUMMARY"
           tar -czf "$RUNNER_TEMP/fx-signing-control.tar.gz" -C "$RUNNER_TEMP/fx-signing-control" fx
 
       - name: Upload arm64 signing control
@@ -906,6 +914,7 @@ jobs:
         with:
           pattern: fx-*
           merge-multiple: true
+          path: ${{ runner.temp }}/archives
 
       - name: Download signing proofs
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -942,7 +951,7 @@ jobs:
           PGSO_MODE: ${{ needs.check-version.outputs.pgso_mode }}
         run: |
           python3 -m scripts.release_guard check-release \
-            --archives-dir . \
+            --archives-dir "$RUNNER_TEMP/archives" \
             --manifests-dir "$RUNNER_TEMP/manifests" \
             --proofs-dir "$RUNNER_TEMP/proofs" \
             --intel-sha256 "$INTEL_SHA256" \
@@ -974,6 +983,7 @@ jobs:
         with:
           tag_name: ${{ needs.check-version.outputs.version }}
           body_path: ${{ runner.temp }}/release-notes.md
+          working_directory: ${{ runner.temp }}/archives
           files: |
             fx-*.tar.gz
             fx-*.tar.gz.sha256
@@ -984,6 +994,7 @@ jobs:
           VERSION: ${{ needs.check-version.outputs.version }}
         run: |
           set -euo pipefail
+          cd "$RUNNER_TEMP/archives"
           [[ "$VERSION" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
           CDN_BASE="cli"
 

@@ -144,6 +144,11 @@ function scriptedHarness({ steps = 3 } = {}) {
         for (let step = turnOf(turnId).length; step < steps; step += 1) {
           if (!first && (asked.yield || (yieldAt !== undefined && Date.now() >= yieldAt))) {
             await append({ turnId, yield: true }, [{ yield: true }]);
+            const yieldHold = holds.get(`${input}-yield`);
+            if (yieldHold) {
+              yieldHold.started();
+              await yieldHold.released;
+            }
             return { stopReason: "yielded" };
           }
           first = false;
@@ -551,20 +556,28 @@ if (durabilityKind !== "local") {
     let release;
     const holding = new Promise((resolve) => { started = resolve; });
     holds.set("kappa-teardown-1", { started: () => started(), released: new Promise((resolve) => { release = resolve; }) });
+    let yieldReady;
+    let releaseYield;
+    const yielding = new Promise((resolve) => { yieldReady = resolve; });
+    holds.set("kappa-teardown-yield", { started: () => yieldReady(), released: new Promise((resolve) => { releaseYield = resolve; }) });
     const before = ran.length;
     await first.newSessionId();
     await second.newSessionId();
     const turn = session.prompt("kappa-teardown", { messageId: "turn-kt" });
     await holding;
+    const handedOff = first.handOff();
+    release();
+    await yielding;
     closeDelay.ms = 120;
     try {
-      const handedOff = first.handOff({ within: 30 });
-      release();
-      await handedOff;
+      const bounded = first.handOff({ within: 30 });
+      releaseYield();
+      await Promise.all([handedOff, bounded]);
     } finally {
       closeDelay.ms = 0;
     }
     holds.delete("kappa-teardown-1");
+    holds.delete("kappa-teardown-yield");
     const { text, result } = await textOf(turn);
     assert.equal(result.stopReason, "end_turn");
     assert.equal(text, "kappa-teardown-0 kappa-teardown-1 kappa-teardown-2");
@@ -588,22 +601,30 @@ if (durabilityKind !== "local") {
     let release;
     const holding = new Promise((resolve) => { started = resolve; });
     holds.set("kappa-settle-1", { started: () => started(), released: new Promise((resolve) => { release = resolve; }) });
+    let yieldReady;
+    let releaseYield;
+    const yielding = new Promise((resolve) => { yieldReady = resolve; });
+    holds.set("kappa-settle-yield", { started: () => yieldReady(), released: new Promise((resolve) => { releaseYield = resolve; }) });
     const before = ran.length;
     await first.newSessionId();
     await second.newSessionId();
     const turn = session.prompt("kappa-settle", { messageId: "turn-ks" });
     await holding;
+    const handedOff = first.handOff();
+    release();
+    await yielding;
     const slow = slowChunkWrites((text) => (text.includes('"type":"turn_yield"') ? 80 : 0));
     settledDelay.ms = 80;
     try {
-      const handedOff = first.handOff({ within: 30 });
-      release();
-      await handedOff;
+      const bounded = first.handOff({ within: 30 });
+      releaseYield();
+      await Promise.all([handedOff, bounded]);
     } finally {
       settledDelay.ms = 0;
       slow.restore();
     }
     holds.delete("kappa-settle-1");
+    holds.delete("kappa-settle-yield");
     const { text, result } = await textOf(turn);
     assert.equal(result.stopReason, "end_turn");
     assert.equal(text, "kappa-settle-0 kappa-settle-1 kappa-settle-2");
@@ -720,18 +741,26 @@ if (durabilityKind === "local") {
     let release;
     const holding = new Promise((resolve) => { started = resolve; });
     holds.set("nu-teardown-1", { started: () => started(), released: new Promise((resolve) => { release = resolve; }) });
+    let yieldReady;
+    let releaseYield;
+    const yielding = new Promise((resolve) => { yieldReady = resolve; });
+    holds.set("nu-teardown-yield", { started: () => yieldReady(), released: new Promise((resolve) => { releaseYield = resolve; }) });
     const before = ran.length;
     const turn = session.prompt("nu-teardown", { messageId: "turn-nt" });
     await holding;
+    const handedOff = first.handOff();
+    release();
+    await yielding;
     closeDelay.ms = 120;
     try {
-      const handedOff = first.handOff({ within: 30 });
-      release();
-      await handedOff;
+      const bounded = first.handOff({ within: 30 });
+      releaseYield();
+      await Promise.all([handedOff, bounded]);
     } finally {
       closeDelay.ms = 0;
     }
     holds.delete("nu-teardown-1");
+    holds.delete("nu-teardown-yield");
     void second.session(session.id).resume().result.catch(() => {});
     const { text, result } = await textOf(turn);
     assert.equal(result.stopReason, "end_turn");
@@ -756,20 +785,28 @@ if (durabilityKind === "local") {
     let release;
     const holding = new Promise((resolve) => { started = resolve; });
     holds.set("nu-settle-1", { started: () => started(), released: new Promise((resolve) => { release = resolve; }) });
+    let yieldReady;
+    let releaseYield;
+    const yielding = new Promise((resolve) => { yieldReady = resolve; });
+    holds.set("nu-settle-yield", { started: () => yieldReady(), released: new Promise((resolve) => { releaseYield = resolve; }) });
     const before = ran.length;
     const turn = session.prompt("nu-settle", { messageId: "turn-ns" });
     await holding;
+    const handedOff = first.handOff();
+    release();
+    await yielding;
     const slow = slowChunkWrites((text) => (text.includes('"type":"turn_yield"') ? 80 : 0));
     settledDelay.ms = 80;
     try {
-      const handedOff = first.handOff({ within: 30 });
-      release();
-      await handedOff;
+      const bounded = first.handOff({ within: 30 });
+      releaseYield();
+      await Promise.all([handedOff, bounded]);
     } finally {
       settledDelay.ms = 0;
       slow.restore();
     }
     holds.delete("nu-settle-1");
+    holds.delete("nu-settle-yield");
     void second.session(session.id).resume().result.catch(() => {});
     const { text, result } = await textOf(turn);
     assert.equal(result.stopReason, "end_turn");

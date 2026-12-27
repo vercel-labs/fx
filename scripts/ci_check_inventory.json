@@ -581,6 +581,20 @@
     },
     {
       "job": "static",
+      "step": "Check that no file uses old rule names",
+      "job_if": "github.event_name != 'pull_request' || github.event.pull_request.state == 'open'",
+      "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
+      "required_by": [
+        "CI"
+      ],
+      "run": "python3 -m scripts.rule_ids check"
+    },
+    {
+      "job": "static",
       "step": "Check that every required check runs in the merge queue",
       "job_if": "github.event_name != 'pull_request' || github.event.pull_request.state == 'open'",
       "if": "",

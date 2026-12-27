@@ -39,7 +39,7 @@ const captured_wait_poll_ms: i64 = 10;
 var test_captured_wait_poll_ms: ?i64 = null;
 /// How many captured waits ran a whole poll out in tests, so a test can tell
 /// a wait that the worker woke from one that only its poll ended, without
-/// reading a clock (`RULES.md` R7.3).
+/// reading a clock (`RULES.md` V6).
 var test_wait_poll_timeouts = std.atomic.Value(usize).init(0);
 /// Tests set a long termination grace, so on a loaded runner it runs out only
 /// when a stop grants it where it should kill at once, and the stop's `core`
@@ -586,11 +586,10 @@ const Entry = struct {
         else
             null;
         const command_ctx = try entryCommandContext(owned, input, command, cwd, environment);
-        const authority = rebindAuthority(input.authority, command_ctx);
         var route = try execution_router.prepareAuthorizedRoute(
             owned,
             command_ctx,
-            authority,
+            input.authority,
         );
         errdefer route.deinit(owned);
         if (builtin.is_test) {
@@ -2642,20 +2641,6 @@ fn dupeLaunch(alloc: Allocator, source: *const sandbox_launch.Launch) !*const sa
     return copy;
 }
 
-fn rebindAuthority(
-    authority: command_admission.CommandExecutionAuthority,
-    command_ctx: command_admission.CommandContext,
-) command_admission.CommandExecutionAuthority {
-    return switch (authority) {
-        .direct_only => .{ .direct_only = .init(command_ctx) },
-        .shell_allowed => |shell| .{ .shell_allowed = .{
-            .fingerprint = .init(command_ctx),
-            .source = shell.source,
-            .grant_epoch = shell.grant_epoch,
-        } },
-    };
-}
-
 fn statusFromResult(
     execution_id: []const u8,
     result: command_contract.RunCommandResult,
@@ -3244,7 +3229,7 @@ test "steering yield returns a captured command running and keeps it running" {
     try std.testing.expect(io_mod.awakeMilliTimestamp() - started_ms >= steerYieldGraceMs());
     // Each poll the wait ran out lasted a whole poll, so a wait that yields
     // once the grace has passed runs out no more polls than the grace holds,
-    // on a runner of any speed (`RULES.md` R7.3).
+    // on a runner of any speed (`RULES.md` V6).
     const start_poll_timeouts = test_wait_poll_timeouts.load(.monotonic) - timeouts_before;
     try std.testing.expect(start_poll_timeouts <= @divTrunc(steerYieldGraceMs(), capturedWaitPollMs()) + 1);
     try runtime.commitDelivery(started.snapshot.execution_id, started.reservation_id);
@@ -4986,7 +4971,7 @@ test "a managed rebuild keeps a placed command's placement, profile, and launch"
     // The rebuilt context matches the admitted fingerprint, so the route keeps the
     // placement and runs the provider invocation.
     try std.testing.expect(admittedFingerprint(authority).matches(rebuilt));
-    const route = try execution_router.prepareAuthorizedRoute(owned, rebuilt, rebindAuthority(authority, rebuilt));
+    const route = try execution_router.prepareAuthorizedRoute(owned, rebuilt, authority);
     try std.testing.expect(route == .approved_shell);
     const run_command = route.approved_shell.run_command orelse return error.TestExpectedInvocation;
     try std.testing.expect(std.mem.find(u8, run_command, "--profile media --gpu -- 'convert a b'") != null);
@@ -5021,8 +5006,190 @@ test "a managed rebuild without a launch refuses a placed command instead of run
     try std.testing.expect(rebuilt.sandbox == null);
     try std.testing.expectError(
         error.SandboxUnavailable,
-        execution_router.prepareAuthorizedRoute(owned, rebuilt, rebindAuthority(authority, rebuilt)),
+        execution_router.prepareAuthorizedRoute(owned, rebuilt, authority),
     );
+}
+
+fn expectStartCapturedError(
+    runtime: *Runtime,
+    alloc: Allocator,
+    input: StartCapturedInput,
+    expected: anyerror,
+) !void {
+    if (runtime.startCaptured(alloc, input)) |started_value| {
+        var started = started_value;
+        started.deinit(alloc);
+        return error.TestExpectedError;
+    } else |err| {
+        try std.testing.expectEqual(expected, err);
+    }
+}
+
+fn makeAuthority(
+    admitted: command_admission.CommandContext,
+    direct: bool,
+) command_admission.CommandExecutionAuthority {
+    return if (direct)
+        .{ .direct_only = .init(admitted) }
+    else
+        .{ .shell_allowed = .{ .fingerprint = .init(admitted), .source = .yolo } };
+}
+
+test "startCaptured accepts matching direct and shell authority fingerprints" {
+    if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const alloc = testing_allocator.no_resize;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const cwd = try io_mod.dirRealpathAlloc(arena_state.allocator(), tmp.dir, ".");
+
+    var runtime = Runtime.init(alloc);
+    defer runtime.deinit();
+
+    for ([_]struct { id: []const u8, direct: bool }{
+        .{ .id = "match-direct", .direct = true },
+        .{ .id = "match-shell", .direct = false },
+    }) |case| {
+        const admitted: command_admission.CommandContext = .{
+            .command = "pwd",
+            .resolved_cwd = cwd,
+            .target_os = builtin.target.os.tag,
+            .environment = .legacy,
+        };
+        var started = try runtime.startCaptured(alloc, .{
+            .execution_id = case.id,
+            .command = "pwd",
+            .cwd = cwd,
+            .environment = .legacy,
+            .authority = makeAuthority(admitted, case.direct),
+            .max_output_bytes = 4096,
+            .timeout_ms = state_wait_ms,
+            .command_artifact_dir = null,
+            .yield_time_ms = state_wait_ms,
+        });
+        defer started.deinit(alloc);
+        try runtime.commitDelivery(started.snapshot.execution_id, started.reservation_id);
+        if (started.snapshot.state == .running) {
+            var done = try runtime.wait(alloc, started.snapshot.execution_id, state_wait_ms, null);
+            defer done.deinit(alloc);
+            try runtime.commitDelivery(done.snapshot.execution_id, done.reservation_id);
+        }
+    }
+}
+
+test "startCaptured rejects mismatched authority fingerprint" {
+    if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const alloc = testing_allocator.no_resize;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "a");
+    try tmp.dir.createDirPath(io, "b");
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cwd_a = try io_mod.dirRealpathAlloc(arena, tmp.dir, "a");
+    const cwd_b = try io_mod.dirRealpathAlloc(arena, tmp.dir, "b");
+    const other_os: std.Target.Os.Tag = if (builtin.target.os.tag == .windows) .linux else .windows;
+
+    const base: command_admission.CommandContext = .{
+        .command = "pwd",
+        .resolved_cwd = cwd_a,
+        .target_os = builtin.target.os.tag,
+        .environment = .legacy,
+    };
+    const Mutation = enum { command, cwd, environment, execution_mode, target_os };
+    const mutations = [_]Mutation{ .command, .cwd, .environment, .execution_mode, .target_os };
+    var runtime = Runtime.init(alloc);
+    defer runtime.deinit();
+
+    var index: usize = 0;
+    for ([_]bool{ true, false }) |direct| {
+        const expected = if (direct) error.CommandAdmissionChanged else error.CommandAuthorityContextMismatch;
+        for (mutations) |mutation| {
+            var mutated = base;
+            switch (mutation) {
+                .command => mutated.command = "true",
+                .cwd => mutated.resolved_cwd = cwd_b,
+                .environment => mutated.environment = .{ .clean = "/bin/sh" },
+                .execution_mode => mutated.execution_mode = .tty,
+                .target_os => mutated.target_os = other_os,
+            }
+            const id = try arena.print("mismatch-{d}", .{index});
+            index += 1;
+            try expectStartCapturedError(&runtime, alloc, .{
+                .execution_id = id,
+                .command = "pwd",
+                .cwd = cwd_a,
+                .environment = .legacy,
+                .authority = makeAuthority(mutated, direct),
+                .max_output_bytes = 4096,
+                .timeout_ms = state_wait_ms,
+                .command_artifact_dir = null,
+                .yield_time_ms = 0,
+            }, expected);
+        }
+    }
+}
+
+test "startCaptured rejects seeded random single-field authority mutations" {
+    if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const alloc = testing_allocator.no_resize;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "a");
+    try tmp.dir.createDirPath(io, "b");
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cwd_a = try io_mod.dirRealpathAlloc(arena, tmp.dir, "a");
+    const cwd_b = try io_mod.dirRealpathAlloc(arena, tmp.dir, "b");
+    const alt_os_list = [_]std.Target.Os.Tag{ .windows, .freebsd, .linux, .macos };
+
+    var prng = std.Random.DefaultPrng.init(0x6d616e61676564);
+    const rand = prng.random();
+    var runtime = Runtime.init(alloc);
+    defer runtime.deinit();
+
+    for (0..80) |trial| {
+        const direct = (trial % 2) == 0;
+        const expected = if (direct) error.CommandAdmissionChanged else error.CommandAuthorityContextMismatch;
+        var admitted: command_admission.CommandContext = .{
+            .command = "pwd",
+            .resolved_cwd = cwd_a,
+            .target_os = builtin.target.os.tag,
+            .environment = .legacy,
+        };
+        switch (rand.uintLessThan(u8, 5)) {
+            0 => admitted.command = if (rand.boolean()) "true" else "echo ok",
+            1 => admitted.resolved_cwd = cwd_b,
+            2 => admitted.environment = switch (rand.uintLessThan(u8, 3)) {
+                0 => .{ .clean = "/bin/sh" },
+                1 => .{ .user = "/bin/sh" },
+                else => .workspace_clean,
+            },
+            3 => admitted.execution_mode = .tty,
+            else => {
+                var picked = alt_os_list[rand.uintLessThan(usize, alt_os_list.len)];
+                if (picked == builtin.target.os.tag) picked = if (builtin.target.os.tag == .windows) .linux else .windows;
+                admitted.target_os = picked;
+            },
+        }
+        const id = try arena.print("rand-mismatch-{d}", .{trial});
+        try expectStartCapturedError(&runtime, alloc, .{
+            .execution_id = id,
+            .command = "pwd",
+            .cwd = cwd_a,
+            .environment = .legacy,
+            .authority = makeAuthority(admitted, direct),
+            .max_output_bytes = 4096,
+            .timeout_ms = state_wait_ms,
+            .command_artifact_dir = null,
+            .yield_time_ms = 0,
+        }, expected);
+    }
 }
 
 test "Entry.onProcessStarted resets activity_tracker so a rerun samples the new root" {

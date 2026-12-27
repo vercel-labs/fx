@@ -6,8 +6,9 @@ fast emulator answers (background color, cursor position, color scheme,
 device attributes), and timestamps the output. After a fixed window it sends
 Ctrl+D and records exit latency plus the process's CPU time and peak RSS.
 
-Binaries are interleaved round-robin, after unrecorded warmup launches, so
-every candidate sees the same machine load. Results depend on the profile and
+Binaries are interleaved in a first-order predecessor-balanced schedule after
+unrecorded warmup launches, so every candidate sees the same machine load and
+predecessor carry-over. Results depend on the profile and
 working directory in use: by default fx runs with the caller's environment and
 HOME, which is what users feel. Pass --isolated-home for a reproducible empty
 profile. Auto-upgrade is disabled, and a binary that changes on disk during
@@ -266,6 +267,10 @@ def main():
     background_reply = not args.no_background_reply
 
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    from scripts.benchmark_schedule import balanced_schedule
+
     binaries = [os.path.abspath(b) for b in (args.binary or [os.path.join(repo_root, "zig-out", "bin", "fx")])]
     if len(set(binaries)) != len(binaries):
         sys.exit("error: pass each binary once")
@@ -292,18 +297,23 @@ def main():
             env[key] = value
 
         hashes = {binary: file_sha256(binary) for binary in binaries}
-        for _ in range(args.warmup):
-            for binary in binaries:
-                run_once(binary, args.cwd, env, args.window, args.marker, args.rows, args.cols, background_reply)
+        schedule = balanced_schedule(len(binaries), args.runs, warmup_per_arm=args.warmup)
+        for arm_index in schedule.warmup:
+            run_once(binaries[arm_index], args.cwd, env, args.window, args.marker, args.rows, args.cols,
+                     background_reply)
 
         samples = {binary: [] for binary in binaries}
-        for round_index in range(args.runs):
-            for binary in binaries:
-                sample = run_once(binary, args.cwd, env, args.window, args.marker, args.rows, args.cols,
-                                  background_reply)
-                sample["round"] = round_index
-                samples[binary].append(sample)
-            print(f"\rround {round_index + 1}/{args.runs}", end="", file=sys.stderr, flush=True)
+        total_steps = len(schedule.measured)
+        for step_index, arm_index in enumerate(schedule.measured):
+            binary = binaries[arm_index]
+            sample = run_once(binary, args.cwd, env, args.window, args.marker, args.rows, args.cols,
+                              background_reply)
+            sample["round"] = len(samples[binary])
+            sample["step"] = step_index
+            samples[binary].append(sample)
+            if (step_index + 1) % len(binaries) == 0 or step_index + 1 == total_steps:
+                completed = (step_index + 1) // len(binaries)
+                print(f"\rround {completed}/{args.runs}", end="", file=sys.stderr, flush=True)
         print(file=sys.stderr)
         changed = [binary for binary in binaries if file_sha256(binary) != hashes[binary]]
         if changed:

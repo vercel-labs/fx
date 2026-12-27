@@ -250,7 +250,7 @@ test.skipIf(!tmuxAvailable())(
       expect(fixture.gateway.requestCount()).toBe(0);
       expect(stripAnsi(typed)).not.toContain("world");
       expect(stripAnsi(typed)).not.toContain("hello");
-      // The person is told its rest was dropped (R3.8).
+      // The person is told its rest was dropped (RULES D9).
       expect(stripAnsi(typed)).toContain("Input that arrived right after the paste was ignored.");
 
       await active.sendKeys("C-u");
@@ -666,7 +666,7 @@ test.skipIf(!tmuxAvailable())(
     await withWaitCardOverOpeningRow(refused, "Open payer's screen", async ({ active, fixture, finalizeRelease }) => {
       await waitForTrace(fixture.tracePath, "agent_switched");
       // Leaving main closes its picker and drops the open, as Ctrl+X does,
-      // and the search typed in it never becomes main's draft (R3.8).
+      // and the search typed in it never becomes main's draft (RULES D9).
       await waitForTrace(fixture.tracePath, "event=picker_open_cancelled reason=picker_closed stage=finalize");
       await waitForTrace(fixture.tracePath, `menu closed and its query cleared reason=agent_switched menu=sessions query_bytes=${NEWER.length}`);
 
@@ -1696,7 +1696,7 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
-  "closing the first instance while its launch prompt waits says on the instance that takes over that it was not sent (R3.8)",
+  "closing the first instance while its launch prompt waits says on the instance that takes over that it was not sent (RULES D9)",
   async () => {
     const fixture = await setupTwoFolders();
     const tracePath = join(fixture.root, "trace.log");
@@ -1782,7 +1782,7 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
-  "a launch prompt that meets text typed before fx started is not sent, and a notice says so (R3.8)",
+  "a launch prompt that meets text typed before fx started is not sent, and a notice says so (RULES D9)",
   async () => {
     const fixture = await setupTwoFolders();
     let active: TmuxSession | null = null;
@@ -1893,7 +1893,7 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
-  "a plain launch prompt that waits behind an early picker is printed, not sent, when the restart opens another folder's session (D112, R3.8)",
+  "a plain launch prompt that waits behind an early picker is printed, not sent, when the restart opens another folder's session (D112, RULES D9)",
   async () => {
     const fixture = await setupTwoFolders();
     let active: TmuxSession | null = null;
@@ -2179,7 +2179,7 @@ function shLimitBlockBytes(): number {
 }
 
 test.skipIf(!tmuxAvailable())(
-  "a folder restart that a failed save stops says so, and how to resume the session from its folder, and harms no saved session (R3.8, D112)",
+  "a folder restart that a failed save stops says so, and how to resume the session from its folder, and harms no saved session (RULES D9; D112)",
   async () => {
     // The file-size limit, in bytes on every shell: many times what fx writes
     // before the reply, where each line repeats the workspace path, so a long

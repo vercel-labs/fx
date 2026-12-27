@@ -1590,7 +1590,7 @@ fn listMacOSProcessIdsWith(
     );
     if (count <= 0) return error.ProcessTreeInspectionFailed;
     const pids = buffer[0..@min(@as(usize, @intCast(count)), buffer.len)];
-    // Reserve the list once, so the appends below never regrow it (R6.3).
+    // Reserve the list once, so the appends below never regrow it (RULES A7).
     try out.ensureUnusedCapacity(alloc, pids.len);
     for (pids) |pid| {
         if (pid > 0) out.appendAssumeCapacity(pid);

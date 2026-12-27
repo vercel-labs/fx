@@ -6512,7 +6512,7 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
     // before typing: `OSC 7501 state=idle` is emitted during pass 1
     // `collect_facts` before `commitFrame` sets `has_committed_frame`,
     // so typing right on `state=idle` can race ahead of the first frame
-    // and legitimately skip `native_clear_probe` (`RULES.md` R7.3).
+    // and legitimately skip `native_clear_probe` (`RULES.md` V6).
     expect(
       await pty.waitForOutput((out) => out.includes("\x1b[6n") && out.includes("\x1b[c"), TIMEOUT),
     ).toBe(true);

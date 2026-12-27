@@ -21,7 +21,7 @@ import pathlib
 import platform
 import re
 import shlex
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from typing import ClassVar
 
 from scripts.pgso.model import (
@@ -157,26 +157,55 @@ def os_versions(paths: PipelinePaths) -> dict[str, str]:
 # The control's link.
 
 
-def _final_link(text: str) -> list[str]:
+def _control_link_output_names(paths: PipelinePaths) -> frozenset[str]:
+    """Output basenames that Zig's final `ld.lld` link may write for `paths`."""
+    if paths.selector == "unit_tests":
+        # `install-test` installs `b.addTest(...)` (linked as `test`) as `bin/fx-test`.
+        return frozenset({paths.binary_name, "test"})
+    return frozenset({paths.binary_name})
+
+
+def _link_output_name(argv: Sequence[str]) -> str | None:
+    outputs: list[str] = []
+    index = 1
+    while index < len(argv):
+        if argv[index] == "-o":
+            if index + 1 >= len(argv):
+                return None
+            outputs.append(argv[index + 1])
+            index += 2
+            continue
+        index += 1
+    if len(outputs) != 1:
+        return None
+    return pathlib.PurePosixPath(outputs[0]).name
+
+
+def _final_link(text: str, *, output_names: Collection[str] | None = None) -> list[str]:
     # A verbose build log can be several MiB. Split only lines that mention
     # the linker. Zig prefixes the first command with "error: " even on success.
-    links = []
+    links: list[list[str]] = []
     for match in re.finditer(r"ld\.lld [^\n]*", text):
         start = text.rfind("\n", 0, match.start()) + 1
         for line in text[start:match.end()].splitlines():
             command = line.strip().removeprefix("error: ")
             if command.startswith("ld.lld ") and " -r " not in command:
-                links.append(command)
+                argv = shlex.split(command)
+                if output_names is None or _link_output_name(argv) in output_names:
+                    links.append(argv)
     if len(links) != 1:
         raise PgsoError(f"control build must print one final ld.lld link, found {len(links)}")
-    return shlex.split(links[0])
+    return links[0]
 
 
 def record_control_build(toolchain: Toolchain, result: CommandResult, paths: PipelinePaths) -> None:
     """Keep Zig's link of the control, and the hashes of the inputs it reuses."""
     if result.stdout_truncated or result.stderr_truncated:
         raise PgsoError("control build output was truncated before its link command")
-    argv = _final_link(result.stdout + "\n" + result.stderr)
+    argv = _final_link(
+        result.stdout + "\n" + result.stderr,
+        output_names=_control_link_output_names(paths),
+    )
     objects = [item for item in argv if item.endswith("_zcu.o")]
     if len(objects) != 1:
         raise PgsoError(f"control link must name one Zig object, found {objects}")

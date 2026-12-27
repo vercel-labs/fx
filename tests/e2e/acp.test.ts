@@ -1734,7 +1734,7 @@ describe("configured provider ACP --provider with no model flag", () => {
 // A session's pair comes from its own sources: the flags, the environment,
 // its saved pair, and the settings of its workspace. A refusal names only
 // what failed, and a refused request changes nothing, least of all a
-// running prompt (R2.4, R3.8).
+// running prompt (RULES D6, RULES D9).
 describe("configured provider ACP session pairs from their own sources", () => {
   const chats = (fixture: ReturnType<typeof createConfiguredProviderFixture>, since: number) =>
     fixture.requests.slice(since).filter((request) => request.path === "/v1/chat/completions").map((request) => `${request.body?.model} ${request.authorization}`);
@@ -25259,7 +25259,7 @@ describe("acp: model-independent", () => {
 
         expect(run.promptResult.result.stopReason).toBe("end_turn");
         // The client is asked about the child's waiting call, which main's own
-        // check put in front of it (RULES.md R4.1, R4.3).
+        // check put in front of it (RULES.md S1, RULES S7).
         const permissions = run.messages.filter(
           (message: any) => message.method === "session/request_permission",
         );
@@ -27386,6 +27386,175 @@ describe("acp: model-independent", () => {
     TIMEOUT * 2,
   );
 
+  for (const method of ["session/load", "session/resume"] as const) {
+    test(
+      `ACP same-session ${method} with no working subagent keeps an in-flight command fx mcp call completing cleanly`,
+      async () => {
+        const root = mcpCallRoot(`reload-${method.split("/")[1]}`, {});
+        const hold = { started: join(root.root, "call-started"), release: join(root.root, "call-release") };
+        const server = reloadMcpServer(root, "fixture", hold);
+        const command = `${JSON.stringify(FX_BIN)} mcp call ${MCP_TOOL_NAME} '{"text":"held"}' > out.json 2> err.txt; echo $? > call.code`;
+        const gateway = mcpCallGateway(root, command);
+        let acp: AcpClient | null = null;
+        const pids = new Set<number>();
+        try {
+          acp = await AcpClient.create({
+            cwd: root.workspace,
+            env: {
+              ...fakeGatewayEnv(root, gateway),
+              FX_HOME: join(root.home, ".fx"),
+              FX_DISABLE_KEYCHAIN: "1",
+              FX_SOUND: "0",
+              FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+              FX_TEST_GEMINI_BASE_URL: gateway.baseUrl,
+              FX_TRACE_LOG: root.trace,
+              FX_TRACE_SCOPES: "acp,mcp,mcp-call",
+            },
+          });
+          await acp.request("initialize", { protocolVersion: 1 }, 1);
+          const created = await acp.request("session/new", { cwd: root.workspace, mcpServers: [server] }, 2) as any;
+          expect(created.error).toBeUndefined();
+          const sessionId = created.result.sessionId as string;
+          await acp.readLine();
+          await acp.request("session/set_mode", { modeId: "full-access" }, 3);
+
+          sendPrompt(acp, 7701, "START_COMMAND");
+          const first = await readUntilResponses(acp, [7701], TIMEOUT);
+          expect(first.responses.get(7701).result.stopReason).toBe("end_turn");
+
+          await waitForPath(hold.started, TIMEOUT, 20);
+          const initialPid = Number(fileValue(join(root.root, "fixture.pid")));
+          if (initialPid > 0) pids.add(initialPid);
+
+          const reloaded = await acp.request(method, { sessionId, cwd: root.workspace, mcpServers: [server] }, 7702) as any;
+          expect(reloaded.error).toBeUndefined();
+          const reloadedPid = Number(fileValue(join(root.root, "fixture.pid")));
+          if (reloadedPid > 0) pids.add(reloadedPid);
+
+          writeFileSync(hold.release, "");
+          const code = await waitForValue(root.code, TIMEOUT);
+          const err = fileValue(join(root.workspace, "err.txt"));
+          expect(code, `fx mcp call failed after ${method}: err=${JSON.stringify(err)} stderr=${JSON.stringify(acp.stderr)} trace=${root.trace}`).toBe("0");
+          expect(fileValue(join(root.workspace, "out.json"))).toContain("MODERN_MCP_TOOL_RESULT");
+          expect(acp.closed).toBe(false);
+          const after = await acp.request("session/set_mode", { modeId: "full-access" }, 7703) as any;
+          expect(after.error).toBeUndefined();
+          expect(acp.stderr).toBe("");
+        } finally {
+          writeFileSync(hold.release, "");
+          await acp?.close();
+          gateway.stop();
+          const lastPid = Number(fileValue(join(root.root, "fixture.pid")));
+          if (lastPid > 0) pids.add(lastPid);
+          for (const pid of pids) {
+            if (processAlive(pid)) process.kill(pid, "SIGKILL");
+          }
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT * 2,
+    );
+  }
+
+  test(
+    "ACP randomized same-session reloads during surviving command fx mcp calls keep every call succeeding",
+    async () => {
+      const root = mcpCallRoot("reload-seq", {});
+      const hold = { started: join(root.root, "call-started"), release: join(root.root, "call-release") };
+      const server = reloadMcpServer(root, "fixture", hold);
+      const steps = 6;
+      const fx = JSON.stringify(FX_BIN);
+      const command = [
+        `i=0`,
+        `while [ "$i" -lt ${steps} ]; do`,
+        `  while [ ! -f "step-$i.go" ]; do [ -f stop ] && exit 0; sleep 0.02; done`,
+        `  ${fx} mcp call ${MCP_TOOL_NAME} "{\\"text\\":\\"s$i\\"}" > "out-$i.json" 2> "err-$i.txt"`,
+        `  echo $? > "code-$i"`,
+        `  i=$((i + 1))`,
+        `done`,
+      ].join("\n");
+      const gateway = mcpCallGateway(root, command);
+      let acp: AcpClient | null = null;
+      const pids = new Set<number>();
+      const startedCount = () => {
+        const raw = fileValue(hold.started);
+        return raw === "" ? 0 : raw.split("\n").length;
+      };
+      let seed = 0x2026a7c1 >>> 0;
+      const nextRand = () => {
+        seed = (seed + 0x6d2b79f5) >>> 0;
+        let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+      try {
+        acp = await AcpClient.create({
+          cwd: root.workspace,
+          env: {
+            ...fakeGatewayEnv(root, gateway),
+            FX_HOME: join(root.home, ".fx"),
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_SOUND: "0",
+            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GEMINI_BASE_URL: gateway.baseUrl,
+            FX_TRACE_LOG: root.trace,
+            FX_TRACE_SCOPES: "acp,mcp,mcp-call",
+          },
+        });
+        await acp.request("initialize", { protocolVersion: 1 }, 1);
+        const created = await acp.request("session/new", { cwd: root.workspace, mcpServers: [server] }, 2) as any;
+        expect(created.error).toBeUndefined();
+        const sessionId = created.result.sessionId as string;
+        await acp.readLine();
+        await acp.request("session/set_mode", { modeId: "full-access" }, 3);
+
+        sendPrompt(acp, 7801, "START_COMMAND");
+        expect((await readUntilResponses(acp, [7801], TIMEOUT)).responses.get(7801).result.stopReason).toBe("end_turn");
+
+        let nextId = 7810;
+        for (let i = 0; i < steps; i++) {
+          if (existsSync(hold.release)) rmSync(hold.release);
+          const before = startedCount();
+          writeFileSync(join(root.workspace, `step-${i}.go`), "");
+          await waitForCondition(`held call ${i} to reach server`, () => startedCount() > before, TIMEOUT);
+          const fixturePid = Number(fileValue(join(root.root, "fixture.pid")));
+          if (fixturePid > 0) pids.add(fixturePid);
+
+          const reloadCount = nextRand() < 0.35 ? 2 : 1;
+          for (let r = 0; r < reloadCount; r++) {
+            const method = nextRand() < 0.5 ? "session/load" : "session/resume";
+            const reloaded = await acp.request(method, { sessionId, cwd: root.workspace, mcpServers: [server] }, nextId++) as any;
+            expect(reloaded.error).toBeUndefined();
+          }
+
+          writeFileSync(hold.release, "");
+          const code = await waitForValue(join(root.workspace, `code-${i}`), TIMEOUT);
+          const err = fileValue(join(root.workspace, `err-${i}.txt`));
+          expect(code, `step ${i} failed: err=${JSON.stringify(err)} stderr=${JSON.stringify(acp.stderr)} trace=${root.trace}`).toBe("0");
+          expect(fileValue(join(root.workspace, `out-${i}.json`))).toContain("MODERN_MCP_TOOL_RESULT");
+
+          // Reload resets the session mode to its default, so restore full-access for the next step.
+          const modeResp = await acp.request("session/set_mode", { modeId: "full-access" }, nextId++) as any;
+          expect(modeResp.error).toBeUndefined();
+        }
+        expect(acp.closed).toBe(false);
+        expect(acp.stderr).toBe("");
+      } finally {
+        writeFileSync(join(root.workspace, "stop"), "");
+        writeFileSync(hold.release, "");
+        await acp?.close();
+        gateway.stop();
+        const lastPid = Number(fileValue(join(root.root, "fixture.pid")));
+        if (lastPid > 0) pids.add(lastPid);
+        for (const pid of pids) {
+          if (processAlive(pid)) process.kill(pid, "SIGKILL");
+        }
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 3,
+  );
+
   // After a server is dropped or changed, the view a working subagent was given
   // holds no longer: its call on that server ends cancelled, and its later MCP
   // calls are refused, on every server, with the cause: the servers changed.
@@ -28885,6 +29054,122 @@ describe("acp: model-independent", () => {
           }
         }
         expect(JSON.parse(readFileSync(settingsPath, "utf8")).permission_mode).toBe("auto");
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx acp rejects pre-command permission flags paired with ultrafast",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-pre-cmd-perm-");
+      const tracePath = join(root.root, "trace.log");
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ permission_mode: "auto", auto_upgrade: false }));
+      const gateway = startDynamicFakeGateway(async () => finalText("ok"), {
+        models: [{
+          id: FAKE_GATEWAY_MODEL,
+          type: "language",
+          tags: ["tool-use"],
+          owned_by: "openai",
+          pricing: { service_tiers: { ultrafast: { input: "0.1", output: "0.2" } } },
+        }],
+      } as any);
+      try {
+        const env = { ...fakeGatewayEnv(root, gateway), FX_TRACE_LOG: tracePath };
+        const cases: string[][] = [
+          ["--ask", "--ultrafast", "acp"],
+          ["--ultrafast", "--ask", "acp"],
+          ["--ask", "--no-ultrafast", "acp"],
+          ["--no-ultrafast", "--ask", "acp"],
+          ["--permission-mode", "ask", "--ultrafast", "acp"],
+          ["--permission-mode=ask", "--ultrafast", "acp"],
+          ["--auto", "--ultrafast", "acp"],
+          ["--full-access", "--ultrafast", "acp"],
+          ["--yolo", "--ultrafast", "acp"],
+          ["--ask", "--ultrafast", "acp", "--full-access"],
+        ];
+        for (const args of cases) {
+          const res = await runFx(args, { cwd: root.workspace, env, stdin: "", timeoutMs: TIMEOUT });
+          expect([args.join(" "), res.code, res.stdout, res.stderr]).toEqual([
+            args.join(" "),
+            2,
+            "",
+            "fx: put agent-run flags after the command, as in fx acp --permission-mode <mode>\n",
+          ]);
+        }
+
+        // Control: ultrafast before acp with --ask after acp still works and applies ask mode.
+        const acpClient = await AcpClient.create({ cwd: root.workspace, env, args: ["--ultrafast", "acp", "--ask"] });
+        try {
+          await acpClient.request("initialize", { protocolVersion: 1 }, 1);
+          const created = await acpClient.request("session/new", { mcpServers: [] }, 2) as any;
+          expect(created.result.modes.currentModeId).toBe("ask");
+        } finally {
+          await acpClient.close();
+        }
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx acp rejects random pre-command permission and ultrafast flag combinations (fixed seed)",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-pre-cmd-fuzz-");
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ permission_mode: "auto", auto_upgrade: false }));
+      const gateway = startFakeGateway([]);
+      // Deterministic Mulberry32 PRNG (fixed seed 0x4a7c91d3).
+      let state = 0x4a7c91d3;
+      const next = () => {
+        state = (state + 0x6d2b79f5) | 0;
+        let t = Math.imul(state ^ (state >>> 15), 1 | state);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 0x100000000;
+      };
+      const pick = <T>(items: readonly T[]): T => items[Math.floor(next() * items.length)]!;
+      const permFlags: readonly string[][] = [
+        ["--ask"],
+        ["--auto"],
+        ["--full-access"],
+        ["--yolo"],
+        ["--permission-mode", "ask"],
+        ["--permission-mode=ask"],
+        ["--permission-mode=auto"],
+      ];
+      const ultraFlags: readonly string[][] = [["--ultrafast"], ["--no-ultrafast"]];
+      const extras: readonly string[][] = [
+        ["--no-additional-dirs"],
+        ["--context-limit", "skill_file_bytes=256"],
+        ["--model", "openai/gpt-5"],
+        ["--effort", "low"],
+        ["--fast"],
+        ["--no-fast"],
+        ["--provider-strict"],
+      ];
+      try {
+        const env = fakeGatewayEnv(root, gateway);
+        for (let i = 0; i < 24; i++) {
+          const groups: string[][] = [pick(permFlags), pick(ultraFlags)];
+          const extraCount = Math.floor(next() * 3);
+          for (let j = 0; j < extraCount; j++) groups.push(pick(extras));
+          for (let j = groups.length - 1; j > 0; j--) {
+            const k = Math.floor(next() * (j + 1));
+            [groups[j], groups[k]] = [groups[k]!, groups[j]!];
+          }
+          const args = [...groups.flat(), "acp", ...(next() < 0.4 ? ["--full-access"] : [])];
+          const res = await runFx(args, { cwd: root.workspace, env, stdin: "", timeoutMs: TIMEOUT });
+          expect([i, args.join(" "), res.code, res.stdout]).toEqual([i, args.join(" "), 2, ""]);
+          expect(
+            res.stderr.startsWith("fx: put agent-run flags after the command") ||
+              res.stderr.startsWith("fx: agent-run flags such as "),
+          ).toBe(true);
+        }
       } finally {
         gateway.stop();
         rmSync(root.root, { recursive: true, force: true });

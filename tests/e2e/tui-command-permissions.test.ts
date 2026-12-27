@@ -7220,7 +7220,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         await session.sendText("/trace");
         await waitForHeldGitStatus(session);
 
-        // Each key shows in the next frame while git waits (RULES.md R2.1).
+        // Each key shows in the next frame while git waits (RULES.md H3).
         const typedAt = Date.now();
         await session.sendLiteralText("typed while tracing");
         await session.waitForText("typed while tracing", 1_000);
@@ -7265,7 +7265,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         const heldGit = safeGitChildren(fx, "no-optional-locks.* status ");
 
         // Exit cancels the trace, which ends the git that waits, and awaits it,
-        // so fx does not wait for git's 3 s limit (RULES.md R2.5). A cancelled
+        // so fx does not wait for git's 3 s limit (RULES.md P2). A cancelled
         // trace writes no file.
         const quitAt = Date.now();
         await session.sendText("/quit");

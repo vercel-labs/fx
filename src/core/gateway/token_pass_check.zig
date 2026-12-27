@@ -405,7 +405,7 @@ pub fn answerLabel(answer: ?token_pass.Answer) []const u8 {
 
 /// Owned `std.Io` background worker for TUI Token Pass file operations (saves
 /// and sign-out forgets) so the input/render thread never waits on
-/// `token-pass.lock` (R2.1, R3.9) and every write/forget runs in one strict
+/// `token-pass.lock` (RULES H3, RULES D7) and every write/forget runs in one strict
 /// order.
 const BackgroundSaver = struct {
     const OpKind = union(enum) {
@@ -781,7 +781,7 @@ const BackgroundSaver = struct {
         }
     }
 
-    /// Closes the queue, awaits any in-flight work, and frees the worker (R3.9).
+    /// Closes the queue, awaits any in-flight work, and frees the worker (RULES D7).
     fn deinit(self: *BackgroundSaver) void {
         self.closed = true;
         if (self.worker) |worker| {

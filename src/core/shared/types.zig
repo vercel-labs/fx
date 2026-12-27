@@ -331,7 +331,7 @@ pub const ToolLifecycleId = struct {
     /// Model step within the turn (0 when unset or replayed from a saved
     /// session). Keeps a same-turn repeated tool call separate from an earlier
     /// step's completed row while preserving the canonical `call_id`.
-    /// In-memory only; saved sessions never write it (R3.5).
+    /// In-memory only; saved sessions never write it (RULES H2).
     step_id: u64 = 0,
     call_id: []const u8,
 
@@ -395,7 +395,7 @@ pub const McpPermission = struct {
 /// Where an admitted shell command runs: on this machine (`local`), in the
 /// kept remote sandbox (`remote`), or in a fresh isolated sandbox (`isolated`).
 /// Live lifecycle events and in-memory transcript records carry it; saved
-/// sessions never write it (R3.5).
+/// sessions never write it (RULES H2).
 pub const CommandPlacement = enum {
     local,
     remote,
@@ -414,7 +414,7 @@ pub const CommandPlacement = enum {
 
 /// Position of a tool call within one model step so provisional rows for later
 /// known calls keep exact model order when an earlier unknown call creates its
-/// transcript entry only at authoritative start. In-memory only (R3.5).
+/// transcript entry only at authoritative start. In-memory only (RULES H2).
 pub const ToolStepOrder = struct {
     step_id: u64,
     ordinal: u32,
@@ -490,7 +490,7 @@ pub const ToolLifecycleEvent = union(enum) {
         /// As `provisional.mcp_tool`.
         mcp_tool: ?McpToolName = null,
         /// Where an admitted shell command runs, when admission placed it.
-        /// Live memory only; saved sessions never write it (R3.5).
+        /// Live memory only; saved sessions never write it (RULES H2).
         command_placement: ?CommandPlacement = null,
         /// As `provisional.step_order`.
         step_order: ?ToolStepOrder = null,
@@ -1583,6 +1583,9 @@ pub const ToolCall = struct {
     provider_result: ?[]const u8 = null,
     final_identity: FinalToolIdentity = .valid,
     provenance: ToolExecutionProvenance = .fx_local,
+    /// False when decoded from a legacy record that omitted `provenance`.
+    /// Copies keep it; durable encodings omit `provenance` when false.
+    provenance_known: bool = true,
     /// What this action works on, resolved from earlier results, such as the
     /// command whose saved output a `read_tool_result` call reads. Borrowed
     /// only for this action. Copies and durable/provider encodings omit it.
@@ -1602,10 +1605,10 @@ pub const ToolCall = struct {
     /// Borrowed display hint only, never a tool identity or an authority.
     mcp_server_hint: []const u8 = "",
     /// Where an admitted shell command runs, when admission placed it.
-    /// Action-scoped only; copies and durable/provider encodings omit it (R3.5).
+    /// Action-scoped only; copies and durable/provider encodings omit it (RULES H2).
     command_placement: ?CommandPlacement = null,
     /// Model call position within its step, for live transcript ordering.
-    /// Action-scoped only; copies and durable/provider encodings omit it (R3.5).
+    /// Action-scoped only; copies and durable/provider encodings omit it (RULES H2).
     step_order: ?ToolStepOrder = null,
     /// The server and tool's own name of the MCP tool this call runs or a
     /// toolbox open opens, when a host knows them, so its lines name it in
@@ -1625,10 +1628,17 @@ pub const ToolCall = struct {
     }
 
     /// Effective execution provenance for trust decisions. Older session
-    /// formats omit `provenance` and keep only `provider_result`, so a call
-    /// carrying a `provider_result` also counts as provider-executed.
+    /// formats omit `provenance`; a call without recorded provenance or
+    /// carrying a `provider_result` never counts as locally executed.
     pub fn executionProvenance(self: ToolCall) ToolExecutionProvenance {
-        return if (self.provenance != .fx_local or self.provider_result != null) .provider_executed else .fx_local;
+        return if (!self.provenance_known or self.provenance != .fx_local or self.provider_result != null) .provider_executed else .fx_local;
+    }
+
+    /// Provenance written to durable storage, or null when a legacy record
+    /// omitted it and carried no `provider_result`.
+    pub fn persistedProvenance(self: ToolCall) ?ToolExecutionProvenance {
+        if (self.provenance != .fx_local or self.provider_result != null) return .provider_executed;
+        return if (self.provenance_known) .fx_local else null;
     }
 };
 
@@ -2109,7 +2119,7 @@ pub const ToolResultMemory = struct {
     tool_images: []const ToolImage = &.{},
     tool_image_handle: ?[]const u8 = null,
     /// The call's images for a host whose terminal draws them, else empty.
-    /// Live memory only; saved sessions never write it (R3.5).
+    /// Live memory only; saved sessions never write it (RULES H2).
     tool_image_views: []const ToolImageView = &.{},
     output_handle: ?[]const u8 = null,
     preview: ?[]const u8 = null,
@@ -2138,7 +2148,7 @@ pub const ToolResultMemory = struct {
     /// What the saved call a `read_tool_result` call reopened did (D105).
     opened_record: ?OpenedRecord = null,
     /// Where an admitted shell command ran, when admission placed it.
-    /// Live memory only; saved sessions never write it (R3.5).
+    /// Live memory only; saved sessions never write it (RULES H2).
     command_placement: ?CommandPlacement = null,
     /// Plain human-facing output when it differs from the scalar-encoded model text.
     display_output: ?[]const u8 = null,
@@ -4657,6 +4667,8 @@ pub const PermissionRule = struct {
     permission: []u8,
     pattern: []u8,
     action: PermissionAction,
+    /// True for trailing `deny`/`ask` rules carried from an earlier layer (uses tail padding).
+    inherited: bool = false,
 };
 
 pub const PermissionRuleSet = struct {
@@ -4667,10 +4679,15 @@ pub const PermissionRuleSet = struct {
         self.* = .{};
     }
 
+    pub fn inheritedStart(self: PermissionRuleSet) usize {
+        for (self.rules, 0..) |rule, i| if (rule.inherited) return i;
+        return self.rules.len;
+    }
+
     pub fn eql(self: PermissionRuleSet, other: PermissionRuleSet) bool {
         if (self.rules.len != other.rules.len) return false;
         for (self.rules, other.rules) |a, b| {
-            if (a.action != b.action) return false;
+            if (a.action != b.action or a.inherited != b.inherited) return false;
             if (!std.mem.eql(u8, a.permission, b.permission)) return false;
             if (!std.mem.eql(u8, a.pattern, b.pattern)) return false;
         }
@@ -5545,6 +5562,7 @@ pub fn dupeToolCall(alloc: std.mem.Allocator, call: ToolCall) !ToolCall {
         .provider_result = provider_result,
         .final_identity = call.final_identity,
         .provenance = call.provenance,
+        .provenance_known = call.provenance_known,
     };
 }
 
@@ -5993,6 +6011,7 @@ fn dupePermissionRuleSlice(alloc: std.mem.Allocator, rules: []const PermissionRu
             .permission = permission,
             .pattern = pattern,
             .action = rule.action,
+            .inherited = rule.inherited,
         };
         copied += 1;
     }

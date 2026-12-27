@@ -680,7 +680,7 @@ const gateway_transfer_buffer_bytes: usize = 256 * 1024;
 const provider_failure_detail_max_bytes = types.provider_failure_detail_max_bytes;
 // Covers a 4 MiB string at worst-case JSON escaping plus SSE framing.
 const max_sse_event_line_bytes: usize = 32 * 1024 * 1024;
-/// Aggregate wire byte cap for one AI Gateway SSE stream (`RULES.md` R3.7).
+/// Aggregate wire byte cap for one AI Gateway SSE stream (`RULES.md` D8).
 const max_sse_aggregate_bytes: usize = 64 * 1024 * 1024;
 const e2e_gateway_chat_url_env = "FX_TEST_GATEWAY_CHAT_URL";
 const e2e_gateway_models_url_env = "FX_TEST_GATEWAY_MODELS_URL";
@@ -718,7 +718,7 @@ fn openWaitBeganForTest() bool {
     return true;
 }
 
-/// The most of a failed answer's body a Gateway stream keeps (R3.7). A longer
+/// The most of a failed answer's body a Gateway stream keeps (RULES D8). A longer
 /// body is dropped, and `err_body` holds `oversized_gateway_error_body`.
 const max_gateway_error_body_bytes: usize = 1024 * 1024;
 const oversized_gateway_error_body = "AI Gateway error response exceeded the local limit";
@@ -1298,7 +1298,7 @@ test "gateway JSON reader returns the gzip decoder's error for a body marked gzi
     ));
 }
 
-// --- Wiped catalog bodies (R4.8, `tests/tla/secret/SecretWipe.tla` NoSecretReleased) ---
+// --- Wiped catalog bodies (RULES S3, `tests/tla/secret/SecretWipe.tla` NoSecretReleased) ---
 // A `ReleaseScan` tells a wipe from a free only in ReleaseFast and ReleaseSmall, where a free
 // does not overwrite the block.
 
@@ -3096,12 +3096,18 @@ fn streamGatewayCompletionCore(
 /// Mid-stream stall patience on the agent streaming path. The gateway sends no
 /// heartbeat while a model thinks, so silence is ambiguous for every model,
 /// not just known long-thinking classes: any model can go quiet for minutes on
-/// a hard prompt. Treat all models with the same ten-minute window instead of
+/// a hard prompt. Treat all models with the same one-hour window instead of
 /// classifying by name.
-const agent_stream_stall_timeout_ms: i64 = 600_000;
+const agent_stream_stall_timeout_ms: i64 = 3_600_000;
 
-test "agent stream stall window gives every model ten minutes of silence" {
-    try std.testing.expectEqual(@as(i64, 600_000), agent_stream_stall_timeout_ms);
+test "agent stream stall window gives every model one hour of silence" {
+    try std.testing.expectEqual(@as(i64, 3_600_000), agent_stream_stall_timeout_ms);
+    try std.testing.expectEqual(@as(i64, 3_600_000), ConnectionWatch.bodyStallTimeoutMs(null));
+    const deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{
+        .clock = .awake,
+        .raw = .fromMilliseconds(1_000),
+    });
+    try std.testing.expectEqual(std.math.maxInt(i64), ConnectionWatch.bodyStallTimeoutMs(deadline));
 }
 
 fn streamGatewayCompletionCoreWithOptions(
@@ -3513,7 +3519,7 @@ fn streamGatewayCompletionCoreWithOptions(
             // joining `cancel_watcher` so the peer stops streaming right away.
             if (req.connection) |conn| {
                 conn.closing = true;
-                // Best-effort peer close; `opened.deinit()` still closes the fd (R3.1).
+                // Best-effort peer close; `opened.deinit()` still closes the fd (RULES S6).
                 conn.stream_writer.stream.shutdown(io_mod.getIo(), .both) catch {};
             }
             if (err == error.GatewayStreamRepetition) {
@@ -4887,8 +4893,8 @@ test "a request whose local address leaves the machine fails at once as a lost c
 
 /// TCP keepalive for every watched connection. The gateway sends nothing while
 /// a model thinks, so silence alone cannot tell a thinking model from a
-/// connection whose server end is gone, and the stall window waits ten
-/// minutes. A live peer's kernel answers keepalive probes, so they leave a
+/// connection whose server end is gone, and the stall window waits one
+/// hour. A live peer's kernel answers keepalive probes, so they leave a
 /// thinking model alone and turn a dead connection into a failed read: a reset
 /// at the first probe after the network returns, or `ConnectionTimedOut` once
 /// every probe goes unanswered. Both are retried like any dropped stream.
@@ -5054,7 +5060,7 @@ test "a refused probe option is reported instead of failing the request" {
 }
 
 /// Starts the watch of one connected request as an Io task. Its owner sets
-/// `done` when the request ends and then awaits the task (R3.9), which reuses
+/// `done` when the request ends and then awaits the task (RULES D7), which reuses
 /// a worker of the process Io instead of starting a thread each request.
 /// The watch runs while its owner reads, so unlike the other turn tasks it
 /// cannot run inline in a single-threaded build, where `concurrent` fails at
@@ -5122,6 +5128,36 @@ test "stream stall watchdog fires with production clocks" {
         .raw = t0.raw.addDuration(.fromMilliseconds(100)),
     };
     try std.testing.expect(watch.stream_stall_expired(past_expiry));
+    try std.testing.expect(watch.win_stall_timeout());
+    try std.testing.expectEqual(error.StreamStalled, watch.finish().?);
+}
+
+test "production agent stall window keeps a silent stream open past ten minutes and stalls at one hour" {
+    const zio = io_mod.getIo();
+    var watch = ConnectedRequestWatch.init(.{
+        .patient = true,
+        .stall_timeout_ms = ConnectionWatch.bodyStallTimeoutMs(null),
+    });
+    try std.testing.expect(watch.arm_response_head() == null);
+    const t_before = std.Io.Clock.Timestamp.now(zio, .awake);
+    try std.testing.expect(watch.commit_response_head() == null);
+    const t_after = std.Io.Clock.Timestamp.now(zio, .awake);
+
+    const at_ten_minutes = std.Io.Clock.Timestamp{
+        .clock = .awake,
+        .raw = t_after.raw.addDuration(.fromMilliseconds(600_000)),
+    };
+    const just_before_one_hour = std.Io.Clock.Timestamp{
+        .clock = .awake,
+        .raw = t_before.raw.addDuration(.fromMilliseconds(3_599_999)),
+    };
+    const at_one_hour = std.Io.Clock.Timestamp{
+        .clock = .awake,
+        .raw = t_after.raw.addDuration(.fromMilliseconds(3_600_000)),
+    };
+    try std.testing.expect(!watch.stream_stall_expired(at_ten_minutes));
+    try std.testing.expect(!watch.stream_stall_expired(just_before_one_hour));
+    try std.testing.expect(watch.stream_stall_expired(at_one_hour));
     try std.testing.expect(watch.win_stall_timeout());
     try std.testing.expectEqual(error.StreamStalled, watch.finish().?);
 }
@@ -6104,7 +6140,7 @@ const FailureDetail = struct {
     /// Owned, at most `provider_failure_detail_max_bytes`.
     text: ?[]u8 = null,
     /// The key the request sent. The detail masks it before the trim and the
-    /// cut, so a cut that splits it shows none of its bytes (RULES.md R4.8).
+    /// cut, so a cut that splits it shows none of its bytes (RULES.md S3).
     key: ?[]const u8 = null,
 };
 

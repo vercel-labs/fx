@@ -3178,7 +3178,7 @@ pub const DurableSession = struct {
                     } else if (wrote_in_place) {
                         if (self.journal) |*journal| {
                             // Best-effort trim of uncommitted bytes only when
-                            // the record rename did not become indeterminate (R3.1).
+                            // the record rename did not become indeterminate (RULES S6).
                             journal.truncate(previous_file_bytes) catch {};
                         }
                     }

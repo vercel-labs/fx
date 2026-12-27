@@ -826,7 +826,7 @@ fn reportCompleted(
 
 /// One line for stderr when a single probe finishes in time, such as
 /// `checked MCP server slack (1/13)\n`. Outside names are escaped for terminal
-/// safety (RULES.md R4.6). The caller owns it.
+/// safety (RULES.md S8). The caller owns it.
 pub fn completionNotice(alloc: Allocator, event: Completion, provider: model_provider.ProviderId) Allocator.Error![]u8 {
     return switch (event.kind) {
         .provider => fmt_rt.allocPrint(alloc, "checked {s} ({d}/{d})\n", .{ providerLabel(provider), event.done, event.total }),

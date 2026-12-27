@@ -153,7 +153,7 @@ pub const Engine = struct {
     gpa: std.mem.Allocator,
     /// `gpa` for each slot's copy of its server's config, wiping each block
     /// before it goes back: its headers, client secret, and saved login can
-    /// be credentials (`RULES.md` R4.8).
+    /// be credentials (`RULES.md` S3).
     wiping: Wiping,
     host: Host,
     options: Options,

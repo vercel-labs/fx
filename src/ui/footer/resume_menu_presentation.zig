@@ -47,7 +47,7 @@ pub const folder_question_hint_variants = [_][]const u8{
 };
 
 /// Shown on the hint row when Enter was pressed while sessions were still
-/// loading, widest first, until the list finishes loading or closes (R3.8).
+/// loading, widest first, until the list finishes loading or closes (RULES D9).
 pub const loading_enter_hint_variants = [_][]const u8{
     "loading sessions… press enter when the list appears     esc close",
     "loading sessions… enter when the list appears  esc close",

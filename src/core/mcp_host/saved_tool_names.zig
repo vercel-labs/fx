@@ -188,7 +188,7 @@ fn matchesExistingPrivateFile(alloc: Allocator, dir: []const u8, name: []const u
 /// when the existing private folder and file already hold the exact encoded
 /// bytes (so a read-only `0500` folder succeeds with zero writes or `fsync`s).
 /// Otherwise it renames a synced file into place, so a crash leaves the old
-/// names or the new ones, never part of them (`RULES.md` R3.4).
+/// names or the new ones, never part of them (`RULES.md` H1).
 pub fn write(alloc: Allocator, dir: []const u8, key: Key, names: []const []const u8) !void {
     const bytes = try encodeAlloc(alloc, names);
     defer alloc.free(bytes);
@@ -215,7 +215,7 @@ test "encodeAlloc sorts deterministically while decode still accepts unsorted v1
     try testing.expectEqualStrings("{\"version\":1,\"names\":[\"alpha\",\"mid\",\"zeta\"]}", first);
     try testing.expectEqualStrings(first, second);
 
-    // Unsorted v1 files written by earlier releases remain readable (R3.5).
+    // Unsorted v1 files written by earlier releases remain readable (RULES H2).
     const legacy = try decode(alloc, "{\"version\":1,\"names\":[\"b\",\"a\"]}");
     defer freeNames(alloc, legacy);
     try testing.expectEqual(@as(usize, 2), legacy.len);

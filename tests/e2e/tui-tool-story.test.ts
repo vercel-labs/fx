@@ -879,7 +879,7 @@ test.skipIf(!tmuxAvailable())(
 
 // A provider's search whose query holds the C1 control U+009B, which a
 // terminal can read as the start of a control sequence, as a model can send
-// it. Core's status keeps it, so the row must show it as text (RULES.md R4.6).
+// it. Core's status keeps it, so the row must show it as text (RULES.md S8).
 const CONTROL_QUERY = "a\u009b31mred";
 const CONTROL_QUERY_SHOWN = "a\\u{009b}31mred";
 /// The end of the shown query, which the row writes as plain text.
@@ -6793,4 +6793,121 @@ test.skipIf(!tmuxAvailable())(
     }
   },
   TIMEOUT * 6,
+);
+
+type ScreenCall = { name: string; args: Record<string, unknown> };
+/** `resize` changes the window's rows before the step, one after another. */
+type ScreenStep = { calls: ScreenCall[]; resize?: number[] };
+
+const readLines = (path: string, start: number): ScreenCall => ({ name: "read_file", args: { path, start_line: start, line_count: 2 } });
+
+/** The blank rows between the transcript's last row and the status line. */
+function blankRowsAboveStatus(grid: string[]): number {
+  const status = grid.findLastIndex((row) => /^[\s•]*(Running|Working|Thinking|Generating)\b.*\(/.test(row));
+  expect(status, grid.join("\n")).toBeGreaterThan(0);
+  let blank = 0;
+  while (status - blank > 0 && grid[status - blank - 1]!.trim() === "") blank += 1;
+  return blank;
+}
+
+/**
+ * Fills the screen with one tool group, plays `steps` into it, and returns the
+ * blank rows above the status line after each step. The turn never ends, so
+ * the group stays open.
+ */
+async function blankRowsAfterSteps(steps: ScreenStep[], first: ScreenCall[]): Promise<number[]> {
+  const root = createStoryRoot();
+  roots.push(root);
+  const lines = Array.from({ length: 20 }, (_, i) => `line ${String(i).padStart(2, "0")}\n`).join("");
+  for (let i = 0; i < 48; i += 1) writeFileSync(join(root.workspace, `f${i}.md`), `old\n${lines}`);
+  const fill = Array.from({ length: 40 }, (_, i): ScreenCall => ({ name: "edit_file", args: { path: `f${i}.md`, old_string: "old", new_string: "new" } }));
+  const requests = Array.from({ length: steps.length + 2 }, () => Promise.withResolvers<void>());
+  const streams = requests.map(() => createHeldSseStream());
+  let request = 0;
+  const gateway = startDynamicFakeGateway(() => {
+    const at = request++;
+    requests[at]!.resolve();
+    return streams[at]!.response;
+  });
+  gateways.push(gateway);
+  const session = await TmuxSession.create({ cwd: root.workspace, env: storyEnv(root, gateway), width: 143, height: 40 });
+  sessions.push(session);
+  const steady = () => session.waitForSteadyPane((pane) => /^[\s•]*(Running|Working|Thinking|Generating)\b.*\(/m.test(pane), TIMEOUT);
+  const finish = (at: number) => {
+    streams[at]!.sendRaw(sseData(TOOL_CALLS_FINISH) + sseData("[DONE]"));
+    streams[at]!.close();
+  };
+  const blanks: number[] = [];
+  try {
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("Do the work.");
+    await requests[0]!.promise;
+    for (const [i, call] of [...first, ...fill].entries()) streams[0]!.sendRaw(gatewayStreamedCall({ id: `fill_${i}`, ...call }));
+    finish(0);
+    for (const [index, step] of steps.entries()) {
+      const at = index + 1;
+      await requests[at]!.promise;
+      await steady();
+      for (const rows of step.resize ?? []) {
+        await session.resizeWindow(143, rows);
+        await steady();
+      }
+      for (const [i, call] of step.calls.entries()) {
+        streams[at]!.sendRaw(gatewayStreamedCall({ id: `step_${at}_${i}`, ...call }));
+        // Paces the stream so fx paints between two calls.
+        await Bun.sleep(150);
+      }
+      finish(at);
+      // The next request says that every call of this step ran.
+      await requests[at + 1]!.promise;
+      blanks.push(blankRowsAboveStatus(paneLines(await steady())));
+    }
+  } finally {
+    for (const stream of streams) stream.close();
+    await session.kill();
+  }
+  return blanks;
+}
+
+const FOUR_READS = Array.from({ length: 4 }, (_, i) => readLines("f40.md", i * 2 + 1));
+const FULL_SCREENS: { name: string; first: ScreenCall[]; step: ScreenStep }[] = [
+  { name: "four reads that join an earlier read, after a resize", first: [readLines("f40.md", 1)], step: { calls: FOUR_READS, resize: [38, 40] } },
+  { name: "eight reads that join an earlier read, after a resize", first: [readLines("f41.md", 1)], step: { calls: [...FOUR_READS, ...FOUR_READS], resize: [38, 40] } },
+  { name: "four reads with no earlier read, after a resize", first: [], step: { calls: FOUR_READS, resize: [38, 40] } },
+  { name: "four reads that join an earlier read, with no resize", first: [readLines("f40.md", 1)], step: { calls: FOUR_READS } },
+];
+for (const screen of FULL_SCREENS) {
+  test.skipIf(!tmuxAvailable())(
+    `a full screen keeps one blank row above the status line: ${screen.name}`,
+    async () => {
+      expect(await blankRowsAfterSteps([screen.step], screen.first)).toEqual([1]);
+    },
+    TIMEOUT,
+  );
+}
+
+test.skipIf(!tmuxAvailable())(
+  "a full screen never shows more than one blank row above the status line, for seeded calls and resizes",
+  async () => {
+    for (const seed of fuzzSeeds()) {
+      const rng = fuzzRng(seed);
+      const pick = (count: number) => rng.int(count);
+      const randomCall = (id: string): ScreenCall => {
+        const path = `f${40 + pick(8)}.md`;
+        switch (pick(4)) {
+          case 0: return readLines(path, 1 + pick(10));
+          case 1: return { name: "edit_file", args: { path, old_string: `line ${String(pick(20)).padStart(2, "0")}`, new_string: `changed ${id}` } };
+          case 2: return { name: "grep_files", args: { pattern: ["old", "line", "missing"][pick(3)]! } };
+          default: return { name: "shell", args: { action: "run", command: `echo ${["one", "two"][pick(2)]}` } };
+        }
+      };
+      const steps = Array.from({ length: 8 }, (_, at): ScreenStep => ({
+        calls: Array.from({ length: 1 + pick(4) }, (_, i) => randomCall(`${at}_${i}`)),
+        resize: at === 0 || pick(2) === 0 ? [30 + pick(8), 40] : [],
+      }));
+      const blanks = await blankRowsAfterSteps(steps, [readLines("f40.md", 1), randomCall("a"), randomCall("b")]);
+      expect(Math.max(...blanks), `seed ${seed}: blank rows after each step: ${blanks.join(", ")}`).toBeLessThanOrEqual(1);
+    }
+  },
+  TIMEOUT * 4,
 );
