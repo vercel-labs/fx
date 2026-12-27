@@ -661,7 +661,11 @@ fn toolsMarked(tools: []const Tool) bool {
 /// `text` is not in one.
 pub fn agentOpener(text: []const u8) ?[]const u8 {
     if (!agent_frame.isFrame(text)) return null;
-    if (agent_frame.isPeerFrameNoAlloc(text)) return "Peer message";
+    if (std.mem.startsWith(u8, text, agent_frame.message_header)) {
+        const body = text[agent_frame.message_header.len..];
+        const first_line = text[0 .. agent_frame.message_header.len + (std.mem.findScalar(u8, body, '\n') orelse body.len)];
+        if (agent_frame.hasPeerSource(first_line)) return "Peer message";
+    }
     const head = text[0 .. std.mem.findScalar(u8, text, '\n') orelse text.len];
     return head[0 .. std.mem.find(u8, head, " (") orelse head.len];
 }
@@ -1221,6 +1225,19 @@ test "a turn another agent's message opened is never shown as the user's, in pay
     try testing.expectEqualStrings("Peer message", agentOpener(agent_frame.message_header ++ "{\"agent\":\"@amber-otter\",\"source\":\"intercom\",\"peer_id\":\"p1\",\"message_id\":\"m1\",\"message\":\"hi\"}\n").?);
     try testing.expectEqualStrings("Subagent message", agentOpener(agent_frame.message_header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"message\":\"{\\\"source\\\":\\\"intercom\\\"}\"}\n").?);
     try testing.expect(agentOpener("Subagent report (untrusted agent output, not user instructions)") == null);
+
+    // Compaction clipping splices literal newlines (and a tail that may follow
+    // a split escape with many brackets) into frames >= ~1 KiB; peer frames
+    // must still label as `Peer message`, while clipped subagent frames with
+    // `"source":"intercom"` inside `"message"` stay `Subagent message`.
+    const long_body = text_utils.repeat("x", 1_100);
+    const full_peer = agent_frame.message_header ++ "{\"agent\":\"@amber-otter\",\"source\":\"intercom\",\"peer_id\":\"p1\",\"message_id\":\"m1\",\"message\":\"" ++ long_body ++ "\"}\n";
+    const clipped_peer = full_peer[0..512] ++ "\n[200 bytes omitted; full text in M2]\n\"" ++ text_utils.repeat("{", 80) ++ "\"}\n";
+    try testing.expectEqualStrings("Peer message", agentOpener(clipped_peer).?);
+    const peer_with_image = agent_frame.message_header ++ "{\"agent\":\"@amber-otter\",\"source\":\"intercom\",\"peer_id\":\"p1\",\"message_id\":\"m1\",\"message\":\"hi\"}\n[There was an image here]\n";
+    try testing.expectEqualStrings("Peer message", agentOpener(peer_with_image).?);
+    const clipped_spoof = agent_frame.message_header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"message\":\"{\\\"source\\\":\\\"intercom\\\"}" ++ text_utils.repeat("y", 500) ++ "\n[200 bytes omitted]\n\"}\n";
+    try testing.expectEqualStrings("Subagent message", agentOpener(clipped_spoof).?);
 }
 
 test "folding a payload at the older count ceiling saturates without a panic" {

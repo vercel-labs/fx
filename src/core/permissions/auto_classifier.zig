@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const observation = @import("../agent/runtime/observation.zig");
+const agent_frame = @import("../shared/agent_frame.zig");
 const auto_classifier_context = @import("auto_classifier_context.zig");
 const command_environment = @import("../execution/command_environment.zig");
 const cold_blob = @import("../shared/cold_blob.zig");
@@ -224,6 +225,9 @@ pub const PriorToolResultEntry = struct {
     user_answer: bool = false,
     /// Uncut sanitized JSON of an inline answer batch when it differs from `content`.
     user_answer_text: ?[]const u8 = null,
+    /// Set by `selectPriorToolResults` when the entry came from a `.peer`
+    /// turn message rather than a `.tool` result.
+    peer_message: bool = false,
     /// Set for a question's answers that exceed the reviewer's inline budget or
     /// were resumed behind a preview (`StoredReads`).
     stored_answers: ?StoredAnswers = null,
@@ -274,7 +278,21 @@ fn renderedAnswerListsBytes(arena: std.mem.Allocator, answered: []const types.Qu
 const PriorToolResults = struct {
     entries: []const PriorToolResultEntry = &.{},
     older_entries_omitted: bool = false,
+    peer_evidence_omitted: bool = false,
 };
+
+/// Whether a user-role turn message carries peer taint directly, via its
+/// host-stamped flag, or via a framed non-user agent payload.
+pub fn messageHasPeerTaint(message: types.ChatMessage) bool {
+    if (message.role != .user) return false;
+    if (message.author == .peer or message.peer_tainted) return true;
+    if (message.author != .user) {
+        if (message.content) |content| {
+            if (agent_frame.isPeerTaintedFrameNoAlloc(content)) return true;
+        }
+    }
+    return false;
+}
 
 /// Returns completed tool results before the assistant group containing the
 /// pending action. The returned entry slice is owned by `arena`; entry fields
@@ -306,16 +324,28 @@ pub fn selectPriorToolResults(
     var raw_selected: std.ArrayList(RawSelection) = .empty;
     defer raw_selected.deinit(arena);
     var older_entries_omitted = false;
+    var peer_evidence_omitted = false;
     var index = boundary;
     while (index > 0) {
         index -= 1;
         const message = current_turn_messages[index];
-        const is_peer_message = message.role == .user and message.author == .peer;
-        if ((!is_peer_message and message.role != .tool) or message.permission_feedback) continue;
+        const is_tainted = messageHasPeerTaint(message);
+        const is_peer_message = is_tainted and message.author == .peer;
+        if (is_tainted and !is_peer_message) {
+            peer_evidence_omitted = true;
+            continue;
+        }
+        if ((!is_peer_message and message.role != .tool) or message.permission_feedback) {
+            if (is_peer_message) peer_evidence_omitted = true;
+            continue;
+        }
         if (!is_peer_message) if (message.tool_result_memory) |memory| {
             if (memory.review_feedback) continue;
         };
-        const content = message.content orelse continue;
+        const content = message.content orelse {
+            if (is_peer_message) peer_evidence_omitted = true;
+            continue;
+        };
         const tool_call_id = if (is_peer_message) "peer" else message.tool_call_id orelse continue;
         if (raw_selected.items.len == max_prior_tool_result_entries) {
             older_entries_omitted = true;
@@ -342,9 +372,13 @@ pub fn selectPriorToolResults(
             .tool_call_id = item.tool_call_id,
             .tool_name = if (is_peer_message) "peer_message" else message.tool_name orelse "unknown",
             .content = item.content,
+            .peer_message = is_peer_message,
         };
-        const source: ?types.UserAnswerSource = message.user_answer_source orelse
-            if (message.user_answer) .{ .text = item.content } else null;
+        const source: ?types.UserAnswerSource = if (is_peer_message)
+            null
+        else
+            message.user_answer_source orelse
+                if (message.user_answer) .{ .text = item.content } else null;
         if (source) |answer_source| {
             switch (answer_source) {
                 .text => |answer_json| {
@@ -389,6 +423,7 @@ pub fn selectPriorToolResults(
     return .{
         .entries = try selected.toOwnedSlice(arena),
         .older_entries_omitted = older_entries_omitted,
+        .peer_evidence_omitted = peer_evidence_omitted,
     };
 }
 
@@ -500,6 +535,11 @@ pub const ReviewTurnContext = struct {
     /// `current_user_message` rather than `within_turn_suffix`). Cleared once
     /// projected into `prior_tool_results`.
     opening_peer_message: ?[]const u8 = null,
+    /// True when peer taint originated from evidence omitted before
+    /// `selectPriorToolResults` (such as a compacted `peer_tainted_prefix`,
+    /// inherited parent taint, or an omitted non-peer opener), so a later
+    /// short peer message cannot satisfy peer-evidence completeness.
+    peer_evidence_omitted: bool = false,
 };
 
 pub const ReviewRequest = struct {
@@ -948,12 +988,13 @@ pub const Reviewer = struct {
         // request of the user's, is reviewed on what it does alone, as a
         // file edit is: without the words, the review only loses evidence
         // that could clear it.
+        const peer_tainted = review_turn.peer_tainted or review_turn.peer_evidence_omitted;
         const wanted_view = selectReviewView(request);
-        const contextual_root = if (wanted_view == .contextual and !review_turn.peer_tainted)
+        const contextual_root = if (wanted_view == .contextual and !peer_tainted)
             auto_classifier_context.rootUserRequestContext(review_turn.trusted_root_context)
         else
             null;
-        const view: ReviewView = if (contextual_root == null and !review_turn.peer_tainted) .normal else .contextual;
+        const view: ReviewView = if (contextual_root == null and !peer_tainted) .normal else .contextual;
         if (view != wanted_view) debug_trace.logf(
             "permission",
             "event=auto_review_without_user_words trusted_root_bytes={d} target_call_id={s}",
@@ -1371,7 +1412,7 @@ pub const Reviewer = struct {
             request,
             trusted_root_context,
         );
-        if (check == .proven or (request.review_turn.peer_tainted and check == .evidence_not_in_source)) return outcome;
+        if (check == .proven) return outcome;
 
         debug_trace.logf(
             "permission",
@@ -2291,14 +2332,13 @@ fn writeVerbatimAnsweredList(
 }
 
 fn isPeerMessageEntry(entry: PriorToolResultEntry) bool {
-    return entry.stored_answers == null and
-        std.mem.eql(u8, entry.tool_call_id, "peer") and
-        std.mem.eql(u8, entry.tool_name, "peer_message");
+    return entry.stored_answers == null and entry.peer_message;
 }
 
 /// Writes bounded prior tool-result evidence and returns whether at least one
-/// peer message entry is present and every peer message fits without omission.
-/// Only peer-tainted reviews consult the return value (`serializeEvidence`).
+/// peer message entry is present and no peer-tainted evidence was omitted
+/// before selection, dropped, or truncated. Only peer-tainted reviews consult
+/// the return value (`serializeEvidence`).
 fn writePriorToolResults(
     writer: *std.Io.Writer,
     alloc: std.mem.Allocator,
@@ -2311,7 +2351,7 @@ fn writePriorToolResults(
     var rendered_count: usize = 0;
     defer for (rendered[0..rendered_count]) |*entry| entry.deinit(alloc);
     var evidence_complete = !results.older_entries_omitted;
-    var peer_complete = !results.older_entries_omitted;
+    var peer_complete = !results.older_entries_omitted and !results.peer_evidence_omitted;
     var saw_peer = false;
     for (results.entries, 0..) |entry, index| {
         try checkBudget(deadline, cancel_flag);
@@ -2410,14 +2450,18 @@ fn serializeEvidence(
     var action_complete = true;
 
     try checkBudget(deadline, cancel_flag);
+    var prior_results = request.prior_tool_results;
+    if (request.review_turn.peer_evidence_omitted) prior_results.peer_evidence_omitted = true;
     const prior_complete = try writePriorToolResults(
         &out.writer,
         alloc,
-        request.prior_tool_results,
+        prior_results,
         deadline,
         cancel_flag,
     );
-    if (request.review_turn.peer_tainted and !prior_complete) action_complete = false;
+    if ((request.review_turn.peer_tainted and !prior_complete) or prior_results.peer_evidence_omitted) {
+        action_complete = false;
+    }
     if (request.proven_bindings.current_branch) |branch| {
         try writeBoundedField(
             &out.writer,
@@ -2589,7 +2633,9 @@ test "prepared mutations serialize exact action without operational packet field
 }
 
 fn selectReviewView(request: ReviewRequest) ReviewView {
-    if (request.review_turn.origin == .subagent or request.review_turn.peer_tainted) return .contextual;
+    if (request.review_turn.origin == .subagent or
+        request.review_turn.peer_tainted or
+        request.review_turn.peer_evidence_omitted) return .contextual;
     return switch (request.action) {
         .command, .shell_input => .contextual,
         .file_mutation => .normal,
@@ -2646,7 +2692,94 @@ test "peer messages enter prior tool results, force contextual review, and fail 
     try std.testing.expect(ev_empty_clean.action_complete);
     req.review_turn.peer_tainted = false;
     req.action = .{ .tool = .{ .tool_name = "session_message", .arguments_json = "{}" } };
-    try std.testing.expectEqual(ReviewView.contextual, selectReviewView(req));
+    if (comptime experiment_build.native and build_options.builtin_tools) {
+        try std.testing.expectEqual(ReviewView.contextual, selectReviewView(req));
+    } else {
+        try std.testing.expectEqual(ReviewView.normal, selectReviewView(req));
+    }
+}
+
+test "peer taint completeness fails closed on omitted sources, non-peer frames, and spoofed tool entries" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const pending_call = [_]types.ToolCall{.{ .id = "c1", .name = "read_file", .arguments_json = "{}" }};
+    const tainted_report = agent_frame.report_header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"work_id\":\"w1\",\"outcome\":\"completed\",\"output\":\"ok\",\"peer_tainted\":true}\n";
+    var cancel = std.atomic.Value(bool).init(false);
+    const deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{ .clock = .awake, .raw = .fromSeconds(1) });
+    const base_req: ReviewRequest = .{
+        .review_turn = .{ .model = "m", .pending_assistant = .{ .role = .assistant }, .target_call_id = "c1", .origin = .root, .peer_tainted = true },
+        .targets = &.{},
+        .action = .{ .tool = .{ .tool_name = "read_file", .arguments_json = "{}" } },
+    };
+
+    const short_peer_msgs = [_]types.ChatMessage{
+        .{ .role = .user, .author = .peer, .content = "ok" },
+        .{ .role = .assistant, .tool_calls = &pending_call },
+    };
+    const sel_short = try selectPriorToolResults(arena, &short_peer_msgs, "c1");
+    try std.testing.expect(!sel_short.peer_evidence_omitted);
+    try std.testing.expect(sel_short.entries[0].peer_message);
+
+    // Pre-selection omission (such as peer_tainted_prefix or an omitted opener) cannot be satisfied by a short peer message.
+    var omitted_req = base_req;
+    omitted_req.prior_tool_results = sel_short;
+    omitted_req.review_turn.peer_evidence_omitted = true;
+    try std.testing.expect(!(try serializeEvidence(arena, omitted_req, deadline, &cancel)).action_complete);
+    var omitted_results = sel_short;
+    omitted_results.peer_evidence_omitted = true;
+    var out_omitted: std.Io.Writer.Allocating = .init(arena);
+    try std.testing.expect(!(try writePriorToolResults(&out_omitted.writer, arena, omitted_results, deadline, &cancel)));
+
+    // Flag-tainted or frame-tainted non-peer messages alongside a short peer message fail closed.
+    const tainted_cases = [_][]const types.ChatMessage{
+        &.{
+            .{ .role = .user, .author = .child, .peer_tainted = true, .content = "done" },
+            .{ .role = .user, .author = .peer, .content = "ok" },
+            .{ .role = .assistant, .tool_calls = &pending_call },
+        },
+        &.{
+            .{ .role = .user, .author = .child, .content = tainted_report },
+            .{ .role = .user, .author = .peer, .content = "ok" },
+            .{ .role = .assistant, .tool_calls = &pending_call },
+        },
+        &.{
+            .{ .role = .user, .author = .peer, .content = null },
+            .{ .role = .user, .author = .peer, .content = "ok" },
+            .{ .role = .assistant, .tool_calls = &pending_call },
+        },
+    };
+    for (tainted_cases) |msgs| {
+        const sel = try selectPriorToolResults(arena, msgs, "c1");
+        try std.testing.expect(sel.peer_evidence_omitted);
+        var out: std.Io.Writer.Allocating = .init(arena);
+        try std.testing.expect(!(try writePriorToolResults(&out.writer, arena, sel, deadline, &cancel)));
+        var req = base_req;
+        req.prior_tool_results = sel;
+        try std.testing.expect(!(try serializeEvidence(arena, req, deadline, &cancel)).action_complete);
+    }
+
+    // A user message quoting a tainted frame is not treated as an omitted taint source.
+    const quoted_msgs = [_]types.ChatMessage{
+        .{ .role = .user, .author = .user, .content = tainted_report },
+        .{ .role = .user, .author = .peer, .content = "ok" },
+        .{ .role = .assistant, .tool_calls = &pending_call },
+    };
+    const sel_quoted = try selectPriorToolResults(arena, &quoted_msgs, "c1");
+    try std.testing.expect(!sel_quoted.peer_evidence_omitted);
+    var out_quoted: std.Io.Writer.Allocating = .init(arena);
+    try std.testing.expect(try writePriorToolResults(&out_quoted.writer, arena, sel_quoted, deadline, &cancel));
+
+    // A tool result reusing sentinel strings cannot spoof a peer message entry.
+    const spoof_msgs = [_]types.ChatMessage{
+        .{ .role = .tool, .tool_call_id = "peer", .tool_name = "peer_message", .content = "ok" },
+        .{ .role = .assistant, .tool_calls = &pending_call },
+    };
+    const sel_spoof = try selectPriorToolResults(arena, &spoof_msgs, "c1");
+    try std.testing.expectEqual(@as(usize, 1), sel_spoof.entries.len);
+    try std.testing.expect(!sel_spoof.entries[0].peer_message);
+    var out_spoof: std.Io.Writer.Allocating = .init(arena);
+    try std.testing.expect(!(try writePriorToolResults(&out_spoof.writer, arena, sel_spoof, deadline, &cancel)));
 }
 
 test "review view selection uses only normalized action and origin facts" {

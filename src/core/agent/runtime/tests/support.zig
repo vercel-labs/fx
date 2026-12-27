@@ -1643,6 +1643,8 @@ pub const FakeAgentRuntimeDeps = struct {
                     .author = message.author,
                     .peer_tainted = message.peer_tainted,
                     .input_id = message.input_id,
+                    .peer_msg_id = message.peer_msg_id,
+                    .peer_msg_id_len = message.peer_msg_id_len,
                     .peer_mentions = if (comptime @FieldType(worker_runtime.SteeringMessage, "peer_mentions") != void)
                         try agent_mentions.dupeRefs(arena, message.peer_mentions)
                     else {},

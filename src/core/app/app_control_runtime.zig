@@ -833,15 +833,15 @@ fn questionPromptHash(prompt: *const question_prompt.QuestionPrompt, source: wor
     return hasher.final();
 }
 
+const approval_wait_domain = "fx-control-approval-v1\x00";
+const peer_message_wait_domain = "fx-control-peer-message-v1\x00";
+
 /// Names one open approval: the worker that owns it, `owner`, and everything
 /// its wait.json shows. A new wait id is issued whenever it changes, so an
 /// answer to one prompt never fits another, even one from another worker
 /// with the same request id. Keyed by the control key, as `seenDigest` is,
 /// so the agent, which picks the label and the arguments, cannot make a
 /// second request that hashes the same.
-const approval_wait_domain = "fx-control-approval-v1\x00";
-const peer_message_wait_domain = "fx-control-peer-message-v1\x00";
-
 fn approvalWaitHashWithDomain(
     key: *const Key,
     owner: usize,
@@ -850,7 +850,10 @@ fn approvalWaitHashWithDomain(
 ) u64 {
     var out: [mac_bytes]u8 = undefined;
     var hmac = HmacSha256.init(key);
-    hmac.update(if (is_peer_message) peer_message_wait_domain else approval_wait_domain);
+    hmac.update(if (comptime approval_prompt.peer_message_enabled)
+        (if (is_peer_message) peer_message_wait_domain else approval_wait_domain)
+    else
+        approval_wait_domain);
     hmac.update(std.mem.asBytes(&owner));
     hmac.update(std.mem.asBytes(&request.id));
     hashField(&hmac, request.label);
@@ -871,7 +874,8 @@ fn approvalWaitHash(key: *const Key, owner: usize, request: permission_request.P
     return approvalWaitHashWithDomain(key, owner, request, approval_prompt.isPeerMessageRequestId(request.id));
 }
 
-fn isPeerMessagePrompt(prompt: anytype) bool {
+inline fn isPeerMessagePrompt(prompt: anytype) bool {
+    if (comptime !approval_prompt.peer_message_enabled) return false;
     if (comptime @hasDecl(@TypeOf(prompt), "isPeerMessage")) return prompt.isPeerMessage();
     return false;
 }
@@ -1611,8 +1615,10 @@ pub fn Runtime(comptime App: type) type {
                     }
                     const req = agent.approval_prompt.request orelse return .{ .status = .rejected, .reason = "no_active_approval" };
                     const view = req.view();
-                    if (isPeerMessagePrompt(agent.approval_prompt) or approval_prompt.isPeerMessageRequestId(view.id)) {
-                        return .{ .status = .rejected, .reason = "peer_message_not_controllable" };
+                    if (comptime approval_prompt.peer_message_enabled) {
+                        if (isPeerMessagePrompt(agent.approval_prompt) or approval_prompt.isPeerMessageRequestId(view.id)) {
+                            return .{ .status = .rejected, .reason = "peer_message_not_controllable" };
+                        }
                     }
                     const answer: ApprovalAnswer = .{ .wait_id = a.wait_id, .request_id = a.request_id, .allows = a.decision != .deny };
                     const shown: ShownApproval = .{ .wait_id = app.control.active_wait_id, .hash = app.control.active_wait_hash };
@@ -1672,7 +1678,7 @@ pub fn Runtime(comptime App: type) type {
                 .quit => |q| {
                     const resting_or_waiting = !agent.worker.isProcessing() or
                         agent.question_prompt.isActive() or
-                        agent.approval_prompt.isActive();
+                        (agent.approval_prompt.isActive() and !isPeerMessagePrompt(agent.approval_prompt));
                     if (q.mode == .when_rest_or_waiting and !resting_or_waiting) {
                         return .{ .status = .busy, .reason = "turn_running" };
                     }
@@ -2041,6 +2047,7 @@ test "a late allow for one worker's request never allows another worker's reques
 }
 
 test "peer message approvals are domain-separated in approvalWaitHash and rejected by control checks" {
+    if (comptime !approval_prompt.peer_message_enabled) return error.SkipZigTest;
     const key: Key = @splat(9);
     const owner: usize = 0x3000;
     const req: permission_request.PermissionRequest = .{ .id = 5, .label = "peer_message @a -> @b" };

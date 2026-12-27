@@ -30,12 +30,16 @@ const system = posix.system;
 const linux = std.os.linux;
 
 const doorbell_dir_name = "d";
+/// Subdirectory under `<scope_dir>` holding primary doorbell sockets.
+pub const dir_name = doorbell_dir_name;
 const fallback_socket_name = "d";
 const fallback_prefix = "fx-ic-";
 const live_lock_name = "live";
+const live_stage_name = ".live.tmp";
 const default_tmp_dir = "/tmp";
 const rand_hex_len = 16;
-const primary_suffix_len = 1 + doorbell_dir_name.len + 1 + rand_hex_len; // 19
+/// Length of `/d/<rand16hex>` appended to a scope path for a primary doorbell.
+pub const primary_suffix_len = 1 + doorbell_dir_name.len + 1 + rand_hex_len; // 19
 const fallback_dir_name_len = fallback_prefix.len + rand_hex_len; // 22
 const fallback_suffix_len = 1 + fallback_dir_name_len + 1 + fallback_socket_name.len; // 25
 const max_tmpdir_bytes = contact.max_doorbell_bytes - fallback_suffix_len; // 78
@@ -43,6 +47,7 @@ const path_buffer_bytes = contact.max_doorbell_bytes + 1; // 104
 const max_bind_attempts = 8;
 const max_sweep_entries = 1024;
 const max_drain_datagrams = 4096;
+const orphan_fallback_ttl_ns: i128 = 60 * std.time.ns_per_s;
 
 comptime {
     std.debug.assert(max_tmpdir_bytes == 78);
@@ -71,6 +76,8 @@ pub const Doorbell = struct {
     path_len: u8 = 0,
     fallback_lock: ?Io.File = null,
     fallback_base_len: u8 = 0,
+    sock_dev: u64 = 0,
+    sock_ino: u64 = 0,
 
     /// Binds a new unconnected `AF_UNIX` `SOCK_DGRAM` socket under
     /// `<scope_path>/d/<rand16hex>` when it fits in `contact.max_doorbell_bytes`,
@@ -128,6 +135,22 @@ pub const Doorbell = struct {
         return received;
     }
 
+    /// Closes the socket descriptor while leaving any fallback directory and
+    /// `live` lock intact so another local user cannot reclaim the fallback
+    /// directory name while contact offers still advertise it. Call `close`
+    /// after all offers are withdrawn.
+    pub fn closeSocket(self: *Doorbell) void {
+        if (comptime !sys.supported) return;
+        if (self.sock_fd >= 0) {
+            sys.closeFd(self.sock_fd);
+            self.sock_fd = invalid_fd;
+        }
+    }
+
+    fn matchesSocketInode(self: *const Doorbell, info: sys.FileInfo) bool {
+        return self.sock_ino == 0 or (info.dev == self.sock_dev and info.ino == self.sock_ino);
+    }
+
     /// Closes the socket descriptor, unlinks the socket path, and (for fallback
     /// doorbells) unlinks and closes the `live` lock and removes the fallback dir.
     pub fn close(self: *Doorbell, io: Io) void {
@@ -135,28 +158,32 @@ pub const Doorbell = struct {
             self.* = .{};
             return;
         }
-        if (self.sock_fd >= 0) {
-            closeFd(self.sock_fd);
-            self.sock_fd = invalid_fd;
-        }
+        self.closeSocket();
         const bound_path = self.path_buf[0..self.path_len];
         if (self.fallback_lock) |lock| {
             defer lock.close(io);
             const base_len: usize = self.fallback_base_len;
             if (bound_path.len >= base_len + 1 + fallback_dir_name_len) {
                 const base = bound_path[0..base_len];
-                const dir_name = bound_path[base_len + 1 ..][0..fallback_dir_name_len];
-                if (Io.Dir.openDirAbsolute(io, base, .{})) |base_dir| {
+                const fb_name = bound_path[base_len + 1 ..][0..fallback_dir_name_len];
+                if (Io.Dir.openDirAbsolute(io, base, .{ .iterate = true })) |base_dir| {
                     defer base_dir.close(io);
-                    if (sys.openPrivateDirAt(base_dir, dir_name)) |fb_dir| {
-                        sys.unlinkAt(fb_dir, fallback_socket_name);
-                        // Unlink `live` and remove the dir while still holding the lock.
-                        if (sys.stillAt(fb_dir, lock, live_lock_name)) {
+                    if (sys.openPrivateDirAt(base_dir, fb_name)) |fb_dir| {
+                        // Verify lock ownership before unlinking `d`, `live`, or the directory.
+                        const owns = sys.stillAt(fb_dir, lock, live_lock_name);
+                        if (owns) {
+                            if (sys.statAtNoFollow(fb_dir.handle, fallback_socket_name)) |sock_info| {
+                                if (sys.isSocketOwned(sock_info) and self.matchesSocketInode(sock_info)) {
+                                    sys.unlinkAt(fb_dir, fallback_socket_name);
+                                }
+                            } else |_| {
+                                // Best-effort cleanup: socket may already be gone.
+                            }
                             sys.unlinkAt(fb_dir, live_lock_name);
                         }
-                        const same = sys.dirStillAt(base_dir, fb_dir, dir_name);
+                        const same = owns and sys.dirStillAt(base_dir, fb_dir, fb_name);
                         fb_dir.close(io);
-                        if (same) _ = sys.removeDirAt(base_dir, dir_name);
+                        if (same) _ = sys.removeDirAt(base_dir, fb_name);
                     } else |_| {
                         // Best-effort cleanup: directory may already be gone or replaced.
                     }
@@ -168,44 +195,122 @@ pub const Doorbell = struct {
             self.fallback_base_len = 0;
         } else if (bound_path.len > 0) {
             if (std.mem.findScalarLast(u8, bound_path, '/')) |slash| {
-                const parent_path = if (slash == 0) "/" else bound_path[0..slash];
+                const parent_path = bound_path[0..slash];
                 const name = bound_path[slash + 1 ..];
-                if (Io.Dir.openDirAbsolute(io, parent_path, .{})) |parent_dir| {
-                    defer parent_dir.close(io);
-                    if (sys.statFd(parent_dir.handle)) |info| {
-                        if (sys.isDirPrivate(info)) sys.unlinkAt(parent_dir, name);
+                if (std.mem.findScalarLast(u8, parent_path, '/')) |gp_slash| {
+                    const gp_path = if (gp_slash == 0) "/" else parent_path[0..gp_slash];
+                    const parent_name = parent_path[gp_slash + 1 ..];
+                    if (sys.openExistingDirPath(gp_path)) |gp_dir| {
+                        defer sys.closeFd(gp_dir.handle);
+                        if (sys.openPrivateDirAt(gp_dir, parent_name)) |parent_dir| {
+                            defer sys.closeFd(parent_dir.handle);
+                            if (sys.statAtNoFollow(parent_dir.handle, name)) |sock_info| {
+                                if (sys.isSocketOwned(sock_info) and self.matchesSocketInode(sock_info)) {
+                                    sys.unlinkAt(parent_dir, name);
+                                }
+                            } else |_| {
+                                // Best-effort cleanup: socket may already be gone.
+                            }
+                        } else |_| {
+                            // Best-effort cleanup: `d/` may already be gone or replaced.
+                        }
                     } else |_| {
-                        // Best-effort cleanup: skip unlink if ownership cannot be verified.
+                        // Best-effort cleanup: scope directory may already be gone.
                     }
-                } else |_| {
-                    // Best-effort cleanup: scope directory may already be gone.
                 }
             }
         }
+        self.sock_dev = 0;
+        self.sock_ino = 0;
         self.path_len = 0;
     }
 };
 
-/// Sends a single non-blocking wake byte to `target_path`, validating the path
-/// first and ignoring transient or peer errors (e.g. `EAGAIN`, `ENOENT`,
-/// `ECONNREFUSED`, `ENOTSOCK`). Never sends `SIGPIPE`.
+/// Sends a wake byte to `target_path` only when it sits inside `scope_path/d/`
+/// or the validated `tmpdir`/`/tmp` fallback base in addition to `ring`'s
+/// ownership, `O_NOFOLLOW`, and socket checks.
+pub fn ringInScope(scope_path: []const u8, tmpdir: ?[]const u8, target_path: []const u8) void {
+    if (comptime !sys.supported) return;
+    if (!contact.validDoorbellPath(target_path)) return;
+    if (!pathWithinAllowedBases(scope_path, tmpdir, target_path)) return;
+    ring(target_path);
+}
+
+fn pathWithinAllowedBases(scope_path: []const u8, tmpdir: ?[]const u8, target_path: []const u8) bool {
+    const last_slash = std.mem.findScalarLast(u8, target_path, '/') orelse return false;
+    const parent_path = target_path[0..last_slash];
+    const gp_slash = std.mem.findScalarLast(u8, parent_path, '/') orelse return false;
+    const gp_path = parent_path[0..gp_slash];
+    const parent_name = parent_path[gp_slash + 1 ..];
+    if (isFallbackDirName(parent_name)) {
+        const preferred = selectFallbackBase(tmpdir);
+        return std.mem.eql(u8, gp_path, preferred) or std.mem.eql(u8, gp_path, default_tmp_dir);
+    }
+    if (std.mem.eql(u8, parent_name, doorbell_dir_name)) {
+        const scope_base = primaryScopePath(scope_path) orelse return false;
+        return std.mem.eql(u8, gp_path, scope_base);
+    }
+    return false;
+}
+
+/// Sends a single non-blocking wake byte to `target_path`, verifying that it
+/// matches one of the two Intercom doorbell layouts, that its parent directory
+/// is private (`O_NOFOLLOW`, owned by `euid`, `0o077 == 0`), that its base is
+/// private (or a sticky root/self-owned fallback base with a private `live`
+/// lock), and that the leaf is a private `S_IFSOCK` owned by `euid` (pinned via
+/// `O_PATH` + `/proc/self/fd/<fd>` on Linux). Ignores transient or peer errors
+/// and never sends `SIGPIPE`.
 pub fn ring(target_path: []const u8) void {
     if (comptime !sys.supported) return;
     if (!contact.validDoorbellPath(target_path)) return;
-    const sock_fd = openDgramSocket() catch return;
-    defer closeFd(sock_fd);
+    const last_slash = std.mem.findScalarLast(u8, target_path, '/') orelse return;
+    const parent_path = target_path[0..last_slash];
+    const leaf_name = target_path[last_slash + 1 ..];
+    const gp_slash = std.mem.findScalarLast(u8, parent_path, '/') orelse return;
+    const gp_path = parent_path[0..gp_slash];
+    const parent_name = parent_path[gp_slash + 1 ..];
+    const is_fallback = isFallbackDirName(parent_name);
+
+    const gp_dir = sys.openExistingDirPath(gp_path) catch return;
+    defer sys.closeFd(gp_dir.handle);
+    const gp_info = sys.statFd(gp_dir.handle) catch return;
+    if (is_fallback) {
+        if (!sys.isSafeFallbackBase(gp_info)) return;
+    } else {
+        if (!sys.isDirPrivate(gp_info)) return;
+    }
+
+    const parent_dir = sys.openPrivateDirAt(gp_dir, parent_name) catch return;
+    defer sys.closeFd(parent_dir.handle);
+    if (is_fallback) {
+        const live_info = sys.statAtNoFollow(parent_dir.handle, live_lock_name) catch return;
+        if (!sys.isRegularOwnedSingleLink(live_info) or (live_info.mode & 0o077) != 0) return;
+    }
+
     const payload = [_]u8{1};
     if (comptime builtin.target.os.tag == .linux) {
+        const path_fd = sys.openPathNoFollowAt(parent_dir.handle, leaf_name) catch return;
+        defer sys.closeFd(path_fd);
+        const leaf_info = sys.statFd(path_fd) catch return;
+        if (!sys.isSocketPrivate(leaf_info)) return;
+        var fd_path_buf: [64]u8 = @splat(0);
+        const fd_path = std.mem.print(&fd_path_buf, "/proc/self/fd/{d}", .{path_fd}) catch return;
+        const sock_fd = openDgramSocket() catch return;
+        defer sys.closeFd(sock_fd);
         var addr: linux.sockaddr.un = std.mem.zeroes(linux.sockaddr.un);
         addr.family = linux.AF.UNIX;
-        @memcpy(addr.path[0..target_path.len], target_path);
-        const addr_len: linux.socklen_t = @intCast(@offsetOf(linux.sockaddr.un, "path") + target_path.len + 1);
+        @memcpy(addr.path[0..fd_path.len], fd_path);
+        const addr_len: linux.socklen_t = @intCast(@offsetOf(linux.sockaddr.un, "path") + fd_path.len + 1);
         const flags: u32 = linux.MSG.NOSIGNAL | linux.MSG.DONTWAIT;
         while (true) {
             const rc = linux.sendto(sock_fd, &payload, payload.len, flags, @ptrCast(&addr), addr_len);
             if (linux.errno(rc) != .INTR) return;
         }
     } else if (comptime builtin.target.os.tag == .macos) {
+        const leaf_info = sys.statAtNoFollow(parent_dir.handle, leaf_name) catch return;
+        if (!sys.isSocketPrivate(leaf_info)) return;
+        const sock_fd = openDgramSocket() catch return;
+        defer sys.closeFd(sock_fd);
         var addr: posix.sockaddr.un = std.mem.zeroes(posix.sockaddr.un);
         addr.family = posix.AF.UNIX;
         const addr_len: posix.socklen_t = @intCast(@offsetOf(posix.sockaddr.un, "path") + target_path.len + 1);
@@ -223,7 +328,7 @@ fn primaryScopePath(scope_path: []const u8) ?[]const u8 {
     if (std.mem.findScalar(u8, scope_path, 0) != null) return null;
     const trimmed = std.mem.trimEnd(u8, scope_path, "/");
     if (trimmed.len == 0 or trimmed.len + primary_suffix_len > contact.max_doorbell_bytes) return null;
-    if (!contact.validDoorbellPath(trimmed)) return null;
+    if (!contact.validAbsDirPrefix(trimmed)) return null;
     return trimmed;
 }
 
@@ -232,8 +337,26 @@ fn selectFallbackBase(tmpdir: ?[]const u8) []const u8 {
     if (std.mem.findScalar(u8, raw, 0) != null) return default_tmp_dir;
     const trimmed = std.mem.trimEnd(u8, raw, "/");
     if (trimmed.len == 0 or trimmed.len > max_tmpdir_bytes) return default_tmp_dir;
-    if (!contact.validDoorbellPath(trimmed)) return default_tmp_dir;
+    if (!contact.validAbsDirPrefix(trimmed)) return default_tmp_dir;
     return trimmed;
+}
+
+fn openVerifiedFallbackBase(io: Io, base: []const u8) BindError!Io.Dir {
+    const dir = try Io.Dir.openDirAbsolute(io, base, .{ .iterate = true });
+    errdefer dir.close(io);
+    const info = try sys.statFd(dir.handle);
+    if (!sys.isSafeFallbackBase(info)) return error.AccessDenied;
+    return dir;
+}
+
+fn openSafeFallbackBase(io: Io, tmpdir: ?[]const u8) BindError!struct { base: []const u8, dir: Io.Dir } {
+    const preferred = selectFallbackBase(tmpdir);
+    if (openVerifiedFallbackBase(io, preferred)) |dir| {
+        return .{ .base = preferred, .dir = dir };
+    } else |err| {
+        if (std.mem.eql(u8, preferred, default_tmp_dir)) return err;
+    }
+    return .{ .base = default_tmp_dir, .dir = try openVerifiedFallbackBase(io, default_tmp_dir) };
 }
 
 fn bindPrimary(io: Io, scope_dir: Io.Dir, base: []const u8) BindError!Doorbell {
@@ -249,22 +372,26 @@ fn bindPrimary(io: Io, scope_dir: Io.Dir, base: []const u8) BindError!Doorbell {
             return err;
         };
         errdefer {
-            closeFd(sock_fd);
+            sys.closeFd(sock_fd);
             sys.unlinkAt(d_dir, &rand16);
         }
         try sys.chmodAt(d_dir, &rand16, 0o600);
+        const sock_info = try sys.statAtNoFollow(d_dir.handle, &rand16);
         return .{
             .sock_fd = sock_fd,
             .path_buf = path_buf,
             .path_len = @intCast(sock_path.len),
+            .sock_dev = sock_info.dev,
+            .sock_ino = sock_info.ino,
         };
     }
     return error.AddressInUse;
 }
 
 fn bindFallback(io: Io, tmpdir: ?[]const u8) BindError!Doorbell {
-    const base = selectFallbackBase(tmpdir);
-    var base_dir = try Io.Dir.openDirAbsolute(io, base, .{ .iterate = true });
+    const selected = try openSafeFallbackBase(io, tmpdir);
+    const base = selected.base;
+    const base_dir = selected.dir;
     defer base_dir.close(io);
     sweepStaleFallbackDirs(io, base_dir);
     for (0..max_bind_attempts) |_| {
@@ -273,42 +400,55 @@ fn bindFallback(io: Io, tmpdir: ?[]const u8) BindError!Doorbell {
         var dir_buf: [fallback_dir_name_len]u8 = undefined;
         @memcpy(dir_buf[0..fallback_prefix.len], fallback_prefix);
         @memcpy(dir_buf[fallback_prefix.len..], &rand16);
-        const dir_name: []const u8 = &dir_buf;
+        const fb_name: []const u8 = &dir_buf;
 
-        var fb_dir = sys.createExclusivePrivateDirAt(base_dir, dir_name) catch |err| {
+        const fb_dir = sys.createExclusivePrivateDirAt(base_dir, fb_name) catch |err| {
             if (err == error.PathAlreadyExists) continue;
             return err;
         };
         var keep_dir = false;
         defer {
-            const remove_dir = !keep_dir and sys.dirStillAt(base_dir, fb_dir, dir_name);
+            const remove_dir = !keep_dir and sys.dirStillAt(base_dir, fb_dir, fb_name);
             fb_dir.close(io);
-            if (remove_dir) _ = sys.removeDirAt(base_dir, dir_name);
+            if (remove_dir) _ = sys.removeDirAt(base_dir, fb_name);
         }
 
-        const live = try sys.createExclusiveAt(fb_dir, live_lock_name, true, 0o600);
+        // Stage and lock `.live.tmp` before publishing `live` so a concurrent
+        // sweeper never observes an unlocked `live` file.
+        const live = sys.createExclusiveAt(fb_dir, live_stage_name, true, 0o600) catch |err| {
+            if (err == error.PathAlreadyExists) continue;
+            return err;
+        };
+        var live_name: []const u8 = live_stage_name;
         var keep_live = false;
         defer if (!keep_live) {
-            if (sys.stillAt(fb_dir, live, live_lock_name)) sys.unlinkAt(fb_dir, live_lock_name);
+            if (sys.stillAt(fb_dir, live, live_name)) sys.unlinkAt(fb_dir, live_name);
             live.close(io);
         };
         switch (try sys.tryLock(live, true)) {
             .acquired => {},
-            .busy => return error.Busy,
+            .busy => continue,
             .unsupported => return error.FileLocksUnsupported,
         }
+        sys.renameNoReplaceAt(fb_dir, live_stage_name, fb_dir, live_lock_name) catch |err| switch (err) {
+            error.PathAlreadyExists, error.FileNotFound => continue,
+            else => return error.Unexpected,
+        };
+        live_name = live_lock_name;
+        if (!sys.stillAt(fb_dir, live, live_lock_name) or !sys.dirStillAt(base_dir, fb_dir, fb_name)) continue;
 
         var path_buf: [path_buffer_bytes]u8 = @splat(0);
-        const sock_path = std.mem.print(&path_buf, "{s}/{s}/{s}", .{ base, dir_name, fallback_socket_name }) catch return error.NameTooLong;
+        const sock_path = std.mem.print(&path_buf, "{s}/{s}/{s}", .{ base, fb_name, fallback_socket_name }) catch return error.NameTooLong;
         const sock_fd = openAndBindDgram(sock_path) catch |err| {
-            if (err == error.AddressInUse) continue;
+            if (err == error.AddressInUse or err == error.FileNotFound) continue;
             return err;
         };
         errdefer {
-            closeFd(sock_fd);
+            sys.closeFd(sock_fd);
             sys.unlinkAt(fb_dir, fallback_socket_name);
         }
         try sys.chmodAt(fb_dir, fallback_socket_name, 0o600);
+        const sock_info = try sys.statAtNoFollow(fb_dir.handle, fallback_socket_name);
 
         keep_live = true;
         keep_dir = true;
@@ -318,6 +458,8 @@ fn bindFallback(io: Io, tmpdir: ?[]const u8) BindError!Doorbell {
             .path_len = @intCast(sock_path.len),
             .fallback_lock = live,
             .fallback_base_len = @intCast(base.len),
+            .sock_dev = sock_info.dev,
+            .sock_ino = sock_info.ino,
         };
     }
     return error.AddressInUse;
@@ -330,6 +472,7 @@ fn isFallbackDirName(name: []const u8) bool {
 }
 
 fn sweepStaleFallbackDirs(io: Io, base_dir: Io.Dir) void {
+    const now_ns: i128 = Io.Clock.real.now(io).toNanoseconds();
     var it = base_dir.iterate();
     var scanned: usize = 0;
     while (it.next(io) catch null) |entry| {
@@ -338,16 +481,50 @@ fn sweepStaleFallbackDirs(io: Io, base_dir: Io.Dir) void {
         if (!isFallbackDirName(entry.name)) continue;
         const info = sys.statAtNoFollow(base_dir.handle, entry.name) catch continue;
         if (!sys.isDirPrivate(info)) continue;
-        var sub = sys.openPrivateDirAt(base_dir, entry.name) catch continue;
+        const sub = sys.openPrivateDirAt(base_dir, entry.name) catch continue;
+        var has_socket = false;
+        if (sys.statAtNoFollow(sub.handle, fallback_socket_name)) |sock_info| {
+            if (!sys.isSocketOwned(sock_info)) {
+                sub.close(io);
+                continue;
+            }
+            has_socket = true;
+        } else |err| {
+            if (err != error.FileNotFound) {
+                sub.close(io);
+                continue;
+            }
+        }
         const live = sys.openRegularAt(sub, live_lock_name, true) catch {
             sub.close(io);
             continue;
         };
+        if (!has_socket) {
+            const live_info = sys.statFd(live.handle) catch {
+                live.close(io);
+                sub.close(io);
+                continue;
+            };
+            if (now_ns -| @max(live_info.mtime_ns, live_info.ctime_ns) < orphan_fallback_ttl_ns) {
+                live.close(io);
+                sub.close(io);
+                continue;
+            }
+        }
         const acquired = (sys.tryLock(live, true) catch .busy) == .acquired;
         if (acquired) {
-            sys.unlinkAt(sub, fallback_socket_name);
-            if (sys.stillAt(sub, live, live_lock_name)) sys.unlinkAt(sub, live_lock_name);
-            const same = sys.dirStillAt(base_dir, sub, entry.name);
+            const owns = sys.stillAt(sub, live, live_lock_name);
+            if (owns) {
+                if (has_socket) {
+                    if (sys.statAtNoFollow(sub.handle, fallback_socket_name)) |sock_info| {
+                        if (sys.isSocketOwned(sock_info)) sys.unlinkAt(sub, fallback_socket_name);
+                    } else |_| {
+                        // Best-effort cleanup: socket may already be gone.
+                    }
+                }
+                sys.unlinkAt(sub, live_lock_name);
+            }
+            const same = owns and sys.dirStillAt(base_dir, sub, entry.name);
             sub.close(io);
             if (same) _ = sys.removeDirAt(base_dir, entry.name);
             live.close(io);
@@ -361,7 +538,7 @@ fn sweepStaleFallbackDirs(io: Io, base_dir: Io.Dir) void {
 fn openAndBindDgram(sock_path: []const u8) BindError!posix.fd_t {
     if (sock_path.len == 0 or sock_path.len > contact.max_doorbell_bytes) return error.NameTooLong;
     const sock_fd = try openDgramSocket();
-    errdefer closeFd(sock_fd);
+    errdefer sys.closeFd(sock_fd);
     if (comptime builtin.target.os.tag == .linux) {
         var addr: linux.sockaddr.un = std.mem.zeroes(linux.sockaddr.un);
         addr.family = linux.AF.UNIX;
@@ -425,7 +602,7 @@ fn openDgramSocket() error{ AccessDenied, SystemResources, Unsupported, Unexpect
                 else => return error.Unexpected,
             }
         };
-        errdefer closeFd(sock_fd);
+        errdefer sys.closeFd(sock_fd);
         _ = try darwinFcntl(sock_fd, posix.F.SETFD, @as(usize, posix.FD_CLOEXEC));
         const flags = try darwinFcntl(sock_fd, posix.F.GETFL, 0);
         const nonblock_bit: usize = @as(usize, 1) << @bitOffsetOf(posix.O, "NONBLOCK");
@@ -452,14 +629,6 @@ fn darwinFcntl(sock_fd: posix.fd_t, cmd: c_int, arg: usize) error{Unexpected}!us
             .INTR => continue,
             else => return error.Unexpected,
         }
-    }
-}
-
-fn closeFd(sock_fd: posix.fd_t) void {
-    if (comptime builtin.target.os.tag == .linux) {
-        _ = linux.close(sock_fd);
-    } else if (comptime builtin.target.os.tag == .macos) {
-        _ = system.close(sock_fd);
     }
 }
 
@@ -607,15 +776,26 @@ test "Doorbell fallback holds live lock, sweeps stale unlocked dirs, keeps live 
     defer removeShortTempDir(io, custom_tmp.name[0..custom_tmp.name_len]);
     defer custom_tmp.dir.close(io);
 
-    // Seed a stale unlocked fx-ic-* dir and a live locked fx-ic-* dir.
+    // Seed a stale unlocked fx-ic-* dir with a real socket, a non-socket fx-ic-* dir, and a live locked dir.
     const stale_name = "fx-ic-0000000000000001";
     {
-        var stale_dir = try sys.createExclusivePrivateDirAt(custom_tmp.dir, stale_name);
+        const stale_dir = try sys.createExclusivePrivateDirAt(custom_tmp.dir, stale_name);
         defer stale_dir.close(io);
         const stale_live = try sys.createExclusiveAt(stale_dir, live_lock_name, true, 0o600);
         stale_live.close(io);
-        const stale_sock = try sys.createExclusiveAt(stale_dir, fallback_socket_name, true, 0o600);
-        stale_sock.close(io);
+        var stale_sock_buf: [path_buffer_bytes]u8 = @splat(0);
+        const stale_sock_path = try std.mem.print(&stale_sock_buf, "{s}/{s}/{s}", .{ custom_tmp.path, stale_name, fallback_socket_name });
+        const stale_fd = try openAndBindDgram(stale_sock_path);
+        sys.closeFd(stale_fd);
+    }
+    const nonsock_name = "fx-ic-0000000000000003";
+    {
+        const nonsock_dir = try sys.createExclusivePrivateDirAt(custom_tmp.dir, nonsock_name);
+        defer nonsock_dir.close(io);
+        const nonsock_live = try sys.createExclusiveAt(nonsock_dir, live_lock_name, true, 0o600);
+        nonsock_live.close(io);
+        const nonsock_file = try sys.createExclusiveAt(nonsock_dir, fallback_socket_name, true, 0o600);
+        nonsock_file.close(io);
     }
     const live_name = "fx-ic-0000000000000002";
     var live_dir = try sys.createExclusivePrivateDirAt(custom_tmp.dir, live_name);
@@ -638,8 +818,9 @@ test "Doorbell fallback holds live lock, sweeps stale unlocked dirs, keeps live 
     try testing.expect(std.mem.endsWith(u8, db.path(), "/d"));
     try testing.expect(db.path().len == custom_tmp.path.len + fallback_suffix_len);
 
-    // Stale dir was swept; live and unrelated dirs remain.
+    // Stale dir with socket was swept; non-socket, live, and unrelated dirs remain.
     try testing.expectError(error.FileNotFound, sys.statAtNoFollow(custom_tmp.dir.handle, stale_name));
+    _ = try sys.statAtNoFollow(custom_tmp.dir.handle, nonsock_name);
     _ = try sys.statAtNoFollow(custom_tmp.dir.handle, live_name);
     _ = try sys.statAtNoFollow(custom_tmp.dir.handle, "unrelated-dir");
 
@@ -654,14 +835,65 @@ test "Doorbell fallback holds live lock, sweeps stale unlocked dirs, keeps live 
 
     ring(db.path());
     try testing.expect(db.drain());
+    ringInScope(&long_scope, custom_tmp.path, db.path());
+    try testing.expect(db.drain());
+    // Out-of-scope tmpdir is refused by ringInScope.
+    ringInScope(&long_scope, "/tmp/other-base", db.path());
+    try testing.expect(!db.drain());
+
+    // detach closes only the socket fd while keeping the fallback dir intact until close.
+    db.closeSocket();
+    try testing.expectEqual(invalid_fd, db.fd());
+    _ = try sys.statAtNoFollow(custom_tmp.dir.handle, &own_dir_name);
 
     db.close(io);
     closed = true;
     try testing.expectError(error.FileNotFound, sys.statAtNoFollow(custom_tmp.dir.handle, &own_dir_name));
 
-    // Invalid TMPDIR falls back to `/tmp` (29 bytes total).
+    // Invalid or non-sticky world-writable TMPDIR falls back to `/tmp` (29 bytes total).
+    try custom_tmp.dir.createDir(io, "wide", .fromMode(0o700));
+    const wide_dir = try custom_tmp.dir.openDir(io, "wide", .{ .iterate = true });
+    try wide_dir.setPermissions(io, .fromMode(0o777));
+    wide_dir.close(io);
+    var wide_path_buf: [80]u8 = @splat(0);
+    const wide_path = try std.mem.print(&wide_path_buf, "{s}/wide", .{custom_tmp.path});
+    var wide_db = try Doorbell.bind(io, custom_tmp.dir, &long_scope, wide_path);
+    defer wide_db.close(io);
+    try testing.expect(std.mem.startsWith(u8, wide_db.path(), "/tmp/fx-ic-"));
+
     var default_db = try Doorbell.bind(io, custom_tmp.dir, &long_scope, "/");
     defer default_db.close(io);
     try testing.expect(std.mem.startsWith(u8, default_db.path(), "/tmp/fx-ic-"));
     try testing.expectEqual(@as(usize, 29), default_db.path().len);
+}
+
+test "ring ignores symlinked sockets and non-private doorbell directories" {
+    if (comptime !sys.supported) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    var path_buf: [64]u8 = undefined;
+    var short = try makeShortTempDir(io, "fxdbs", &path_buf);
+    defer removeShortTempDir(io, short.name[0..short.name_len]);
+    defer short.dir.close(io);
+
+    var db = try Doorbell.bind(io, short.dir, short.path, null);
+    defer db.close(io);
+
+    // Symlink in `d/` pointing at a live socket must not receive a datagram.
+    const d_dir = try sys.openPrivateDirAt(short.dir, doorbell_dir_name);
+    defer d_dir.close(io);
+    const sym_leaf = "fedcba9876543210";
+    try d_dir.symLink(io, db.path(), sym_leaf, .{});
+    var sym_buf: [path_buffer_bytes]u8 = @splat(0);
+    const sym_path = try std.mem.print(&sym_buf, "{s}/d/{s}", .{ short.path, sym_leaf });
+    ring(sym_path);
+    try testing.expect(!db.drain());
+
+    // Non-private `d/` (0o755) must not receive a datagram.
+    try d_dir.setPermissions(io, .fromMode(0o755));
+    defer d_dir.setPermissions(io, .fromMode(0o700)) catch {
+        // Restore permissions so close and cleanup succeed.
+    };
+    ring(db.path());
+    try testing.expect(!db.drain());
 }

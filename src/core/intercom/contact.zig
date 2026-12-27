@@ -25,7 +25,6 @@ const max_folder_bytes = 4096;
 const max_mode_bytes = 32;
 /// The longest host name a record holds, as POSIX's HOST_NAME_MAX.
 pub const max_host_bytes = 255;
-const max_launch_id_bytes = 64;
 /// Maximum POSIX `AF_UNIX` `sun_path` length excluding trailing NUL.
 pub const max_doorbell_bytes = 103;
 
@@ -55,8 +54,6 @@ pub const Contact = struct {
     host: []const u8,
     /// Why a session is currently blocked waiting on the user, if any.
     blocked: ?Blocked = null,
-    /// Optional per-launch opaque identifier.
-    launch_id: ?[]const u8 = null,
     /// Optional local Unix datagram doorbell socket path.
     doorbell: ?[]const u8 = null,
 };
@@ -81,7 +78,6 @@ pub fn validFolder(folder: []const u8) bool {
 
 /// Whether `contact` is one a record can hold, as `decode` checks it.
 pub fn valid(contact: Contact) bool {
-    const launch_ok = if (contact.launch_id) |lid| validSafeToken(lid, max_launch_id_bytes) else true;
     const doorbell_ok = if (contact.doorbell) |db| validDoorbellPath(db) else true;
     return validId(contact.id) and
         printable(contact.title, max_title_bytes, true) and
@@ -89,7 +85,7 @@ pub fn valid(contact: Contact) bool {
         validMode(contact.mode) and
         printable(contact.host, max_host_bytes, false) and
         contact.activity_ms >= 0 and contact.started_ms >= 0 and contact.pid > 0 and
-        launch_ok and doorbell_ok;
+        doorbell_ok;
 }
 
 /// `raw` sanitized for a contact's host field, falling back to `"unknown"` when
@@ -172,7 +168,6 @@ pub fn encode(contact: Contact, writer: *std.Io.Writer) (std.Io.Writer.Error || 
         .started_ms = contact.started_ms,
         .host = contact.host,
         .blocked = if (contact.blocked) |b| @tagName(b) else null,
-        .launch_id = contact.launch_id,
         .doorbell = contact.doorbell,
     }, .{ .emit_null_optional_fields = false }, writer);
 }
@@ -202,7 +197,6 @@ pub fn decode(arena: std.mem.Allocator, bytes: []const u8) DecodeError!Contact {
     // Lenient optional decoding via streaming `LenientString` (skips non-string
     // values without building `std.json.Value` DOM trees in `arena`).
     const blocked: ?Blocked = if (wire.blocked.value) |s| std.meta.stringToEnum(Blocked, s) else null;
-    const launch_id: ?[]const u8 = if (wire.launch_id.value) |s| if (validSafeToken(s, max_launch_id_bytes)) s else null else null;
     const doorbell: ?[]const u8 = if (wire.doorbell.value) |s| if (validDoorbellPath(s)) s else null else null;
     const contact: Contact = .{
         .id = wire.id.value,
@@ -215,7 +209,6 @@ pub fn decode(arena: std.mem.Allocator, bytes: []const u8) DecodeError!Contact {
         .started_ms = wire.started_ms.value,
         .host = wire.host.value,
         .blocked = blocked,
-        .launch_id = launch_id,
         .doorbell = doorbell,
     };
     if (!valid(contact)) return error.Invalid;
@@ -234,7 +227,6 @@ const WireEncode = struct {
     started_ms: i64,
     host: []const u8,
     blocked: ?[]const u8 = null,
-    launch_id: ?[]const u8 = null,
     doorbell: ?[]const u8 = null,
 };
 
@@ -336,11 +328,12 @@ const WireDecode = struct {
     started_ms: StrictInt(i64),
     host: StrictString,
     blocked: LenientString(32) = .{},
-    launch_id: LenientString(max_launch_id_bytes) = .{},
     doorbell: LenientString(max_doorbell_bytes) = .{},
 };
 
-pub fn validDoorbellPath(path: []const u8) bool {
+/// Whether `path` is a non-root, printable, NUL-free absolute POSIX path of at
+/// most `max_doorbell_bytes` with no trailing `/`, `//`, `.`, or `..` segments.
+pub fn validAbsDirPrefix(path: []const u8) bool {
     if (!printable(path, max_doorbell_bytes, false)) return false;
     if (!std.Io.Dir.path.isAbsolutePosix(path)) return false;
     if (path.len <= 1 or path[path.len - 1] == '/') return false;
@@ -351,20 +344,43 @@ pub fn validDoorbellPath(path: []const u8) bool {
     return true;
 }
 
+/// Whether `path` matches one of Intercom's two doorbell socket layouts:
+/// `<prefix>/d/<16 lowercase hex>` or `<prefix>/fx-ic-<16 lowercase hex>/d`,
+/// where `<prefix>` is a valid non-root absolute POSIX directory path.
+pub fn validDoorbellPath(path: []const u8) bool {
+    if (!validAbsDirPrefix(path)) return false;
+    const last_slash = std.mem.findScalarLast(u8, path, '/') orelse return false;
+    const parent = path[0..last_slash];
+    const leaf = path[last_slash + 1 ..];
+    if (isLowerHex16(leaf) and std.mem.endsWith(u8, parent, "/d")) {
+        return parent.len >= 4;
+    }
+    if (std.mem.eql(u8, leaf, "d")) {
+        const fb_slash = std.mem.findScalarLast(u8, parent, '/') orelse return false;
+        const fb_dir = parent[fb_slash + 1 ..];
+        const prefix = "fx-ic-";
+        return fb_slash >= 2 and
+            fb_dir.len == prefix.len + 16 and
+            std.mem.startsWith(u8, fb_dir, prefix) and
+            isLowerHex16(fb_dir[prefix.len..]);
+    }
+    return false;
+}
+
+fn isLowerHex16(slice: []const u8) bool {
+    if (slice.len != 16) return false;
+    for (slice) |c| {
+        if (!((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'))) return false;
+    }
+    return true;
+}
+
 fn parseError(err: anyerror) DecodeError {
     return if (err == error.OutOfMemory) error.OutOfMemory else error.Invalid;
 }
 
 fn isControl(cp: u21) bool {
     return cp < 0x20 or (cp >= 0x7f and cp < 0xa0);
-}
-
-fn validSafeToken(text: []const u8, max: usize) bool {
-    if (text.len == 0 or text.len > max or text[0] == '.') return false;
-    for (text) |c| {
-        if (!std.ascii.isAlphanumeric(c) and c != '.' and c != '_' and c != '-') return false;
-    }
-    return true;
 }
 
 /// Whether `text` is valid UTF-8 of at most `max` bytes with no control
@@ -416,8 +432,7 @@ test "a record reads back as the contact it was written from" {
     unicode_working.state = .working;
     unicode_working.title = "ünïcode 名前 \u{1F600}";
     unicode_working.blocked = .hold;
-    unicode_working.launch_id = "launch-1";
-    unicode_working.doorbell = "/tmp/fx-doorbell.sock";
+    unicode_working.doorbell = "/tmp/fx-ic-0123456789abcdef/d";
     for ([_]Contact{ sample(), untitled, unicode_working }) |contact| {
         const bytes = try encoded(a, contact);
         const mutable = try a.dupe(u8, bytes);
@@ -429,7 +444,6 @@ test "a record reads back as the contact it was written from" {
     // Optional null fields are omitted from JSON output.
     const plain = try encoded(a, sample());
     try std.testing.expect(std.mem.find(u8, plain, "\"blocked\"") == null);
-    try std.testing.expect(std.mem.find(u8, plain, "\"launch_id\"") == null);
     try std.testing.expect(std.mem.find(u8, plain, "\"doorbell\"") == null);
 }
 
@@ -588,13 +602,23 @@ test "recordTitle makes any title one a record holds" {
     defer arena.deinit();
     const unknown_blocked = try decode(arena.allocator(), "{\"version\":1,\"id\":\"a\",\"title\":\"\",\"folder\":\"/\",\"mode\":\"ask\",\"state\":\"idle\",\"activity_ms\":0,\"pid\":1,\"started_ms\":0,\"host\":\"h\",\"blocked\":\"future_reason\",\"launch_id\":[[1,2]],\"doorbell\":\"/tmp/../x\"}");
     try std.testing.expect(unknown_blocked.blocked == null);
-    try std.testing.expect(unknown_blocked.launch_id == null);
     try std.testing.expect(unknown_blocked.doorbell == null);
     try std.testing.expect(!validDoorbellPath("/"));
     try std.testing.expect(!validDoorbellPath("/tmp/"));
     try std.testing.expect(!validDoorbellPath("/tmp//a"));
     try std.testing.expect(!validDoorbellPath("/tmp/../a"));
-    try std.testing.expect(validDoorbellPath("/tmp/fx.sock"));
+    try std.testing.expect(!validDoorbellPath("/tmp/fx.sock"));
+    try std.testing.expect(!validDoorbellPath("/dev/log"));
+    try std.testing.expect(!validDoorbellPath("/d/0123456789abcdef"));
+    try std.testing.expect(!validDoorbellPath("/fx-ic-0123456789abcdef/d"));
+    try std.testing.expect(!validDoorbellPath("/tmp/d/0123456789ABCDEF"));
+    try std.testing.expect(!validDoorbellPath("/tmp/fx-ic-0123456789ABCDEF/d"));
+    try std.testing.expect(!validDoorbellPath("/tmp/d/0123456789abcde"));
+    try std.testing.expect(!validDoorbellPath("/tmp/../tmp/d/0123456789abcdef"));
+    try std.testing.expect(validDoorbellPath("/tmp/fx-ic-0123456789abcdef/d"));
+    try std.testing.expect(validDoorbellPath("/Users/example/s/d/0123456789abcdef"));
+    try std.testing.expect(validAbsDirPrefix("/tmp"));
+    try std.testing.expect(!validAbsDirPrefix("/"));
 }
 
 test "encode refuses a contact decode would refuse" {
@@ -628,14 +652,13 @@ test "worst-case valid contact fits in max_record_bytes and exact boundary recor
         .started_ms = std.math.maxInt(i64),
         .host = fuzzRepeatedSeed("", '"', max_host_bytes, ""),
         .blocked = .permission,
-        .launch_id = fuzzRepeatedSeed("", 'a', max_launch_id_bytes, ""),
-        .doorbell = fuzzRepeatedSeed("/", '"', max_doorbell_bytes - 1, ""),
+        .doorbell = fuzzRepeatedSeed("/", '"', max_doorbell_bytes - 20, "/d/0123456789abcdef"),
     };
     try std.testing.expect(valid(max_contact));
     var fixed_buf: [max_record_bytes]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&fixed_buf);
     try encode(max_contact, &writer);
-    try std.testing.expectEqual(@as(usize, 11_396), writer.buffered().len);
+    try std.testing.expectEqual(@as(usize, 11_298), writer.buffered().len);
     try std.testing.expectEqualDeep(max_contact, try decode(a, writer.buffered()));
 
     const exact = fuzzRepeatedSeed(fuzz_valid_prefix, ' ', max_record_bytes - fuzz_valid_prefix.len - 1, "}");
@@ -697,9 +720,9 @@ fn fuzzDecode(_: void, smith: *std.testing.Smith) anyerror!void {
     probe.title = title;
     try std.testing.expect(valid(probe));
 
-    try std.testing.expectEqual(validId(bytes), validSafeToken(bytes, max_id_bytes));
     if (validDoorbellPath(bytes)) {
-        try std.testing.expect(bytes.len >= 2 and bytes.len <= max_doorbell_bytes);
+        try std.testing.expect(validAbsDirPrefix(bytes));
+        try std.testing.expect(bytes.len >= 21 and bytes.len <= max_doorbell_bytes);
         try std.testing.expect(bytes[0] == '/' and bytes[bytes.len - 1] != '/');
         try std.testing.expect(std.mem.find(u8, bytes, "//") == null);
         try std.testing.expect(std.mem.find(u8, bytes, "/./") == null);
@@ -707,9 +730,6 @@ fn fuzzDecode(_: void, smith: *std.testing.Smith) anyerror!void {
         try std.testing.expect(!std.mem.endsWith(u8, bytes, "/."));
         try std.testing.expect(!std.mem.endsWith(u8, bytes, "/.."));
         try std.testing.expect(printable(bytes, max_doorbell_bytes, false));
-    }
-    if (validSafeToken(bytes, max_launch_id_bytes)) {
-        try std.testing.expect(bytes.len >= 1 and bytes.len <= max_launch_id_bytes and bytes[0] != '.');
     }
     if (validMode(bytes)) {
         try std.testing.expect(bytes.len >= 1 and bytes.len <= max_mode_bytes);
@@ -734,7 +754,6 @@ fn fuzzDecode(_: void, smith: *std.testing.Smith) anyerror!void {
         contact.folder,
         contact.mode,
         contact.host,
-        contact.launch_id orelse "",
         contact.doorbell orelse "",
     }) |field| try std.testing.expect(!aliasesSlice(field, bytes));
     var out_buf: [max_record_bytes]u8 = undefined;
@@ -742,7 +761,7 @@ fn fuzzDecode(_: void, smith: *std.testing.Smith) anyerror!void {
     try encode(contact, &out_writer);
     const again = out_writer.buffered();
     if (contact.blocked == null) try std.testing.expect(std.mem.find(u8, again, ",\"blocked\":") == null);
-    if (contact.launch_id == null) try std.testing.expect(std.mem.find(u8, again, ",\"launch_id\":") == null);
+    try std.testing.expect(std.mem.find(u8, again, ",\"launch_id\":") == null);
     if (contact.doorbell == null) try std.testing.expect(std.mem.find(u8, again, ",\"doorbell\":") == null);
     try std.testing.expect(std.mem.find(u8, again, ",\"handle\":") == null);
     @memset(bytes, '!');
@@ -780,8 +799,8 @@ test "an Intercom contact record decodes or is refused on fuzzed bytes, and what
             p ++ ",\"blocked\":\"\\uD800\"}",
             fuzzRepeatedSeed(p ++ ",\"blocked\":", '[', 256, fuzzRepeatedSeed("", ']', 256, "}")),
             fuzzRepeatedSeed(p ++ ",\"blocked\":\"", 'a', 33, "\"}"),
-            fuzzRepeatedSeed(p ++ ",\"launch_id\":\"", 'a', max_launch_id_bytes, "\"}"),
-            fuzzRepeatedSeed(p ++ ",\"launch_id\":\"", 'a', max_launch_id_bytes + 1, "\"}"),
+            fuzzRepeatedSeed(p ++ ",\"launch_id\":\"", 'a', 64, "\"}"),
+            fuzzRepeatedSeed(p ++ ",\"launch_id\":\"", 'a', 65, "\"}"),
             fuzzRepeatedSeed(p ++ ",\"doorbell\":\"/", 'a', max_doorbell_bytes - 1, "\"}"),
             fuzzRepeatedSeed(p ++ ",\"doorbell\":\"/", 'a', max_doorbell_bytes, "\"}"),
             // Path traversal, empty segments, NUL, DEL, and C1 controls in doorbell/launch_id/title.

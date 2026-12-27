@@ -3747,11 +3747,12 @@ const App = struct {
         if (comptime !experiment_build.native or !app_intercom_runtime.supported or !host_profile.durable_sessions or host_target.is_wasm) return false;
         if (!experiments.on(.walkie_talkie)) return false;
         if (!self.intercom.isEnabled()) return false;
+        const first_open = @atomicLoad(bool, &self.instances.first_open, .acquire);
         if (!app_intercom_runtime.agentRunsSessionMessage(
             true,
             agent.role,
             agent == &self.main_agent,
-            AgentsAppRuntime.firstOpen(self),
+            first_open,
         )) return false;
         return agent.session.agent.peer_seen.load(.acquire);
     }
@@ -3882,7 +3883,7 @@ const App = struct {
         return null;
     }
 
-    pub fn isIntercomPeerMuted(self: *const App, agent: *const agents.Agent) bool {
+    pub fn isIntercomPeerMuted(self: *App, agent: *const agents.Agent) bool {
         if (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) {
             const id = agentIntercomSessionId(agent) orelse return false;
             return IntercomAppRuntime.isPeerMuted(self, id);
@@ -3961,6 +3962,10 @@ const App = struct {
     }
 
     pub fn postAgentMessageWithTaint(self: *App, agent: *agents.Agent, text: []const u8, author: types.MessageAuthor, mail: agent_frame.MailKind, peer_tainted: bool) !void {
+        return self.postPeerMailWithId(agent, text, author, mail, peer_tainted, "");
+    }
+
+    pub fn postPeerMailWithId(self: *App, agent: *agents.Agent, text: []const u8, author: types.MessageAuthor, mail: agent_frame.MailKind, peer_tainted: bool, msg_id: []const u8) !void {
         std.debug.assert(author != .user);
         // Until the worker takes it, a message still holds its place.
         var place_held = mail == .message;
@@ -3977,6 +3982,10 @@ const App = struct {
         defer if (owned) worker_runtime.freeQueuedPrompt(std.heap.c_allocator, prompt);
         prompt.mail = mail;
         prompt.peer_tainted = peer_tainted or prompt.peer_tainted;
+        if (author == .peer and msg_id.len > 0 and msg_id.len <= worker_runtime.peer_msg_id_bytes) {
+            @memcpy(prompt.peer_msg_id[0..msg_id.len], msg_id);
+            prompt.peer_msg_id_len = @intCast(msg_id.len);
+        }
         try self.startWorkerForWork(agent);
         if (mail == .message) {
             place_held = false;

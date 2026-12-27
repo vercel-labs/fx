@@ -1398,6 +1398,9 @@ pub fn CompletionRuntime(comptime App: type) type {
             } else {
                 picker.agent_rows.clearRetainingCapacity();
             }
+            if (comptime agents.hasAgentField(App, "role")) {
+                filterMentionRowsForRole(&picker.agent_rows, agent.role);
+            }
 
             const viewer_id = viewerSessionId(app, agent);
             const viewer_host = app_intercom_runtime.Runtime(App).currentHost(app);
@@ -1426,7 +1429,9 @@ pub fn CompletionRuntime(comptime App: type) type {
             }
 
             const rows = picker.agent_rows.items;
-            picker.agent_order.resize(app.alloc, rows.len) catch return .{};
+            picker.agent_order.resize(app.alloc, rows.len) catch return .{
+                .stale_agent = picker.draft.mention_highlight == .agent,
+            };
             var path_storage: [file_completion_state.capacity][]const u8 = undefined;
             const file_items = filePickerView(app).items;
             const shown_files = file_items[0..@min(file_items.len, path_storage.len)];
@@ -1450,11 +1455,11 @@ pub fn CompletionRuntime(comptime App: type) type {
         pub fn mentionFooterRows(app: *App, agent: *AppAgent) picker_presentation.MentionRows {
             if (comptime !mentionPickerSupported()) return .{};
             const view = mentionPickerView(app, agent);
-            if (view.order.count() == 0) return .{};
+            if (view.order.count() == 0) return .{ .stale_agent = view.stale_agent };
             const picker = &app.input_runtime.picker;
             const shown = &picker.agent_rows_shown;
             shown.clearRetainingCapacity();
-            shown.ensureTotalCapacity(app.alloc, view.order.count()) catch return .{};
+            shown.ensureTotalCapacity(app.alloc, view.order.count()) catch return .{ .stale_agent = view.stale_agent };
             for (0..view.order.count()) |place| shown.appendAssumeCapacity(view.rows[view.order.at(place)]);
             const before = view.order.before.len;
             const window_start = if (view.file_count == 0) blk: {
@@ -1472,6 +1477,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                 .agents_after = shown.items[before..],
                 .agent_selected = view.highlighted,
                 .window_start = window_start,
+                .stale_agent = view.stale_agent,
             };
         }
 
@@ -4147,6 +4153,20 @@ test "closeComposerMenusForPicker closes app.mcp host menu without mcpHostMenuKe
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
 }
 
+/// Top-level instances never have a parent or sibling subagent route, so drop
+/// `.sibling` and `.parent` rows on `.instance` screens (defensive companion to
+/// `app_agents_runtime.mentionRows`).
+fn filterMentionRowsForRole(rows: *std.ArrayList(mention_picker.AgentRow), role: agents.Role) void {
+    if (role != .instance) return;
+    var kept: usize = 0;
+    for (rows.items) |row| {
+        if (row.kind == .sibling or row.kind == .parent) continue;
+        rows.items[kept] = row;
+        kept += 1;
+    }
+    rows.shrinkRetainingCapacity(kept);
+}
+
 var mention_test_wake_event: std.Io.Event = .unset;
 
 fn onMentionTestWake() void {
@@ -4338,4 +4358,68 @@ test "mention picker Tab and Enter complete plain handle.<id4>, persist window_s
     try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.peerMentionsSlice().len);
     try std.testing.expectEqual(agent_mentions.Relation.peer, app.input_runtime.entities.peerMentionsSlice()[0].relation);
     try std.testing.expect(agent_mentions.validId(app.input_runtime.entities.peerMentionsSlice()[0].id));
+}
+
+test "mentionFooterRows preserves stale_agent when empty and filterMentionRowsForRole drops sibling and parent on instances" {
+    const alloc = std.testing.allocator;
+    var rows: std.ArrayList(mention_picker.AgentRow) = .empty;
+    defer rows.deinit(alloc);
+    try rows.appendSlice(alloc, &.{
+        .{ .id = "c1", .mention = "worker", .kind = .child, .state = "idle" },
+        .{ .id = "s1", .mention = "other", .kind = .sibling, .state = "idle" },
+        .{ .id = "p0", .mention = "parent", .kind = .parent, .state = "working" },
+        .{ .id = "peer-1", .mention = "round-yak", .kind = .peer, .state = "idle" },
+    });
+    filterMentionRowsForRole(&rows, .subagent);
+    try std.testing.expectEqual(@as(usize, 4), rows.items.len);
+    filterMentionRowsForRole(&rows, .instance);
+    try std.testing.expectEqual(@as(usize, 2), rows.items.len);
+    try std.testing.expectEqual(mention_picker.Kind.child, rows.items[0].kind);
+    try std.testing.expectEqual(mention_picker.Kind.peer, rows.items[1].kind);
+
+    if (comptime !experiment_build.native or !app_intercom_runtime.supported or host_target.is_wasm) return;
+    const FakeV2 = struct {
+        pub fn id(_: *const @This()) []const u8 {
+            return "self-sess";
+        }
+    };
+    const StaleApp = struct {
+        alloc: std.mem.Allocator,
+        intercom: app_intercom_runtime.State = .{},
+        input_runtime: core_input_runtime.Runtime = .{},
+        main_agent: struct {
+            role: agents.Role = .instance,
+            pending_images: std.ArrayList(types.ImageAttachment) = .empty,
+            stream: types.StreamState = .{},
+            permission_mode: ?types.PermissionMode = .ask,
+            session_persistence: struct {
+                session_picker: struct { active: bool = false } = .{},
+                v2: ?*FakeV2 = null,
+                js_host_session: ?struct { state: struct { id: []const u8 } } = null,
+            } = .{},
+        } = .{},
+        shell: struct { render_requests: render_request.RenderRequestState = .{} } = .{},
+
+        pub fn harvestDirectoryCompletion(_: *@This(), _: bool) void {}
+        pub fn slashRegistry(_: *const @This()) command_specs.SlashRegistry {
+            return .{};
+        }
+        fn deinit(self: *@This()) void {
+            self.input_runtime.deinit(self.alloc);
+            self.main_agent.pending_images.deinit(self.alloc);
+        }
+    };
+    const prev_flag = experiments.on(.walkie_talkie);
+    defer experiments.forceForTest(.walkie_talkie, prev_flag);
+    experiments.forceForTest(.walkie_talkie, true);
+    var app: StaleApp = .{ .alloc = alloc };
+    defer app.deinit();
+    app.intercom.enabled = true;
+    try app.input_runtime.textReplacementState().replace(alloc, "@");
+    const gone = mention_picker.AgentKey.of(.{ .id = "gone-peer", .mention = "calm-fox", .kind = .peer, .state = "idle" }).?;
+    app.input_runtime.picker.draft.mention_highlight = .{ .agent = gone };
+    const footer = CompletionRuntime(StaleApp).mentionFooterRows(&app, &app.main_agent);
+    try std.testing.expectEqual(@as(usize, 0), footer.agentCount());
+    try std.testing.expectEqual(@as(?usize, null), footer.agent_selected);
+    try std.testing.expect(footer.stale_agent);
 }

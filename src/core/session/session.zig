@@ -1921,6 +1921,7 @@ pub const SessionRuntime = struct {
         prepared: HistoryTurn,
     ) void {
         var turn = prepared;
+        self.agent.notePeerSeenForTurn(turn);
         core_types.dropSavedExecution(alloc, &turn);
         if (isCurrentCompactionCheckpoint(turn)) {
             self.disarmCacheWarming("history_compacted");
@@ -1943,6 +1944,7 @@ pub const SessionRuntime = struct {
         self.agent.dropHistory(alloc);
         self.agent.history.deinit(alloc);
         self.agent.history = std.ArrayList(HistoryTurn).fromOwnedSlice(history);
+        self.agent.notePeerSeenInHistory(self.agent.history.items);
         self.agent.fresh = false;
         self.unversioned_history_len = if (uncertain) history.len else 0;
     }
@@ -1953,6 +1955,7 @@ pub const SessionRuntime = struct {
         errdefer if (owns_turn) freeHistoryTurn(alloc, turn);
 
         try self.agent.history.append(alloc, turn);
+        self.agent.notePeerSeenForTurn(turn);
         owns_turn = false;
     }
 
@@ -3115,7 +3118,7 @@ fn restoredSteeringChatMessage(text: []const u8) core_types.ChatMessage {
     if (recovery_prompt.fromSaved(text)) |prompt| {
         return .{ .role = .user, .content = prompt, .recovery_prompt = true };
     }
-    const author: core_types.MessageAuthor = if (agent_frame.isPeerFrameNoAlloc(text))
+    const author: core_types.MessageAuthor = if (agent_frame.hasPeerSource(text))
         .peer
     else if (agent_frame.isFrame(text))
         .child
@@ -3154,6 +3157,21 @@ test "restoredSteeringChatMessage restores peer, child, parent, and user authors
     try std.testing.expect(!child.peer_tainted);
     try std.testing.expect(!parent.peer_tainted);
     try std.testing.expect(!user.peer_tainted);
+
+    // Incomplete or truncated peer frames stay attributed to `.peer`, while a
+    // child frame embedding `"source":"intercom"` inside `"message"` stays `.child`.
+    const missing_id = restoredSteeringChatMessage(agent_frame.message_header ++ "{\"agent\":\"@amber-otter\",\"source\":\"intercom\",\"peer_id\":\"p1\",\"message\":\"hi\"}\n");
+    try std.testing.expectEqual(core_types.MessageAuthor.peer, missing_id.author);
+    try std.testing.expect(missing_id.peer_tainted);
+    try std.testing.expect(missing_id.context_origin == .ordinary);
+
+    const truncated = restoredSteeringChatMessage(agent_frame.message_header ++ "{\"agent\":\"@amber-otter\",\"source\":\"intercom\",");
+    try std.testing.expectEqual(core_types.MessageAuthor.peer, truncated.author);
+    try std.testing.expect(truncated.peer_tainted);
+    try std.testing.expect(truncated.context_origin == .ordinary);
+
+    const spoofed_child = restoredSteeringChatMessage(agent_frame.message_header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"message\":\"{\\\"source\\\":\\\"intercom\\\"}\"}\n");
+    try std.testing.expectEqual(core_types.MessageAuthor.child, spoofed_child.author);
 }
 
 test "restoredSteeringChatMessage and appendExecutionMemoryChatMessages preserve peer taint on saved frames" {

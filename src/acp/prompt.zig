@@ -3553,7 +3553,13 @@ fn maybeStartAcpTitleTask(
     // while it waits on an always-loaded server's tools/list that never answers").
     if (session.cancel_flag.load(.seq_cst)) return;
     if (session.title_task != null) return;
-    if (session.session_rt.agent.history.items.len != 0) return;
+    const history = session.session_rt.agent.history.items;
+    if (session_display_metadata.hasNonPeerTurn(history)) return;
+    if (history.len != 0) {
+        const saved = session.sink.info(state.alloc) catch return;
+        defer if (saved) |info| if (info.title) |title| state.alloc.free(title);
+        if (saved) |info| if (info.title) |title| if (title.len > 0) return;
+    }
     const task = createAcpTitleTask(state, session, sign_in, prompt_text, observer) orelse return;
     task.spawn() catch |err| {
         debug_trace.logf("session", "event=title_generation result=unavailable reason=spawn err={s}", .{@errorName(err)});
@@ -6042,15 +6048,18 @@ const AcpUnansweredApprovalCheck = struct {
     root_user_intent_context: []const u8,
     advertised_dynamic_tool_names: []const []const u8,
 
-    fn check(raw: *anyopaque, arena: Allocator, agent: []const u8, call: ToolCall) anyerror!subagent_tool_host.ApprovalVerdict {
+    fn check(raw: *anyopaque, arena: Allocator, agent: []const u8, call: ToolCall, child_peer_tainted: bool) anyerror!subagent_tool_host.ApprovalVerdict {
         const self: *AcpUnansweredApprovalCheck = @ptrCast(@alignCast(raw));
         var copy = std.heap.ArenaAllocator.init(self.ctx.alloc);
         defer copy.deinit();
         var tool_ctx = try self.ctx.toolContext(copy.allocator());
-        tool_ctx.session_grants = tool_ctx.permission_grants;
+        const peer_tainted = tool_ctx.peer_tainted or child_peer_tainted;
+        tool_ctx.peer_tainted = peer_tainted;
+        tool_ctx.session_grants = if (peer_tainted) &.{} else tool_ctx.permission_grants;
+        if (peer_tainted) tool_ctx.permission_grants = &.{};
         tool_ctx.advertised_dynamic_tool_names = self.advertised_dynamic_tool_names;
-        tool_ctx.root_user_intent_context = self.root_user_intent_context;
-        return tool_runtime.checkSubagentApprovalCall(tool_ctx, arena, agent, call);
+        tool_ctx.root_user_intent_context = if (peer_tainted) "" else self.root_user_intent_context;
+        return tool_runtime.checkSubagentApprovalCall(tool_ctx, arena, agent, call, peer_tainted);
     }
 };
 
@@ -12481,14 +12490,14 @@ test "ACP unanswered approval, approve path, direct call, and nested toolbox kee
                         .root_user_intent_context = "run the action",
                         .advertised_dynamic_tool_names = dynamic_names,
                     };
-                    const verdict = try AcpUnansweredApprovalCheck.check(&check_ctx, arena, "worker", case.call);
+                    const verdict = try AcpUnansweredApprovalCheck.check(&check_ctx, arena, "worker", case.call, false);
                     try std.testing.expect(verdict == .allow);
                 },
                 .approve => {
                     var tool_ctx = try ctx.toolContext(arena);
                     tool_ctx.advertised_dynamic_tool_names = dynamic_names;
                     tool_ctx.root_user_intent_context = "run the action";
-                    const verdict = try tool_runtime.checkSubagentApprovalCall(tool_ctx, arena, "worker", case.call);
+                    const verdict = try tool_runtime.checkSubagentApprovalCall(tool_ctx, arena, "worker", case.call, false);
                     try std.testing.expect(verdict == .allow);
                 },
                 .direct, .toolbox_nested => {
@@ -12572,6 +12581,62 @@ test "ACP unanswered approval, approve path, direct call, and nested toolbox kee
         try Runner.expectEqualGrants(direct_grants, unanswered_grants);
         try Runner.expectEqualGrants(direct_grants, toolbox_grants);
     }
+}
+
+test "AcpUnansweredApprovalCheck ignores parent session grants for a peer-tainted child" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+
+    const Responder = struct {
+        state: *server.ServerState,
+        prompts_seen: usize = 0,
+
+        fn write(raw: ?*anyopaque, frame: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            var msg = try jsonrpc.parseMessage(self.state.alloc, frame);
+            defer jsonrpc.freeMessage(self.state.alloc, &msg);
+            if (!std.mem.eql(u8, msg.method, "session/request_permission")) return;
+            self.prompts_seen += 1;
+            const id = msg.id orelse return error.MissingRequestId;
+            server.handleClientResponse(self.state, self.state.alloc, &.{
+                .id = id,
+                .result_raw = "{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"allow_always\"}}",
+            });
+        }
+    };
+
+    var state = try initTestAcpState(alloc, workspace, .ask);
+    defer state.deinit();
+    state.initialized = true;
+    var responder: Responder = .{ .state = &state };
+    state.writer = jsonrpc.Writer.initCallback(&responder, Responder.write);
+    state.active_session.?.permission_rules = try testPermissionRuleSet(alloc, "web_fetch", "domain:example.com", .ask);
+    defer {
+        state.active_session.?.permission_rules.deinit(alloc);
+        state.active_session.?.permission_rules = .{};
+    }
+
+    var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+    defer ctx.deinitPublishedToolCalls();
+    try retainAcpGrant(&ctx, "web_fetch", "domain:example.com", 0);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    var check_ctx = AcpUnansweredApprovalCheck{
+        .ctx = &ctx,
+        .root_user_intent_context = "fetch docs",
+        .advertised_dynamic_tool_names = &.{},
+    };
+    const call: ToolCall = .{ .id = "c_fetch", .name = "web_fetch", .arguments_json = "{\"url\":\"https://example.com/docs\"}" };
+
+    try std.testing.expect((try AcpUnansweredApprovalCheck.check(&check_ctx, arena_state.allocator(), "worker", call, false)) == .allow);
+    try std.testing.expectEqual(@as(usize, 0), responder.prompts_seen);
+
+    try std.testing.expect((try AcpUnansweredApprovalCheck.check(&check_ctx, arena_state.allocator(), "worker", call, true)) == .allow);
+    try std.testing.expectEqual(@as(usize, 1), responder.prompts_seen);
 }
 
 test "2019_T1: toolContext copies session grants without aliasing and published_tool_calls syncs parallel updates" {

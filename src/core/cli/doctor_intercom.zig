@@ -254,3 +254,62 @@ test "doctor sessions omits intercom when walkie_talkie is off and reports ok/fa
         try std.testing.expect(std.mem.find(u8, check.fix.?, Area.command(.sessions)) != null);
     }
 }
+
+test "doctor sessions skips intercom repair and preserves stale contacts when halted" {
+    if (comptime !experiment_build.native or !intercom.supported) return error.SkipZigTest;
+    var scope_buf: [intercom.max_scope_bytes]u8 = undefined;
+    const local_scope = intercom.scopeId(&scope_buf) orelse return error.SkipZigTest;
+    var host_buf: [intercom.max_host_bytes]u8 = undefined;
+    const local_host = intercom.hostName(&host_buf);
+
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    const previous = experiments.on(.walkie_talkie);
+    defer experiments.forceForTest(.walkie_talkie, previous);
+    experiments.forceForTest(.walkie_talkie, true);
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, ".fx", .fromMode(0o700));
+    const fx_dir = try tmp.dir.openDir(io, ".fx", .{ .iterate = true });
+    defer fx_dir.close(io);
+    const scope_dirs = try intercom.openScopeFolder(io, fx_dir, local_scope);
+    defer scope_dirs.close(io);
+
+    var stale = try intercom.Offer.take(io, scope_dirs.scope, "stale-halt");
+    try stale.write(io, scope_dirs.scope, .{ .id = "stale-halt", .title = "Stale", .folder = "/Users/example/api", .mode = "auto", .state = .idle, .activity_ms = 1, .pid = 10, .started_ms = 1, .host = local_host });
+    var stem_buf: [intercom.stem_buffer_bytes]u8 = undefined;
+    const stem = stale.stem(&stem_buf);
+    var json_buf: [intercom.stem_buffer_bytes + 5]u8 = undefined;
+    var lock_buf: [intercom.stem_buffer_bytes + 5]u8 = undefined;
+    const json_name = try std.mem.print(&json_buf, "{s}.json", .{stem});
+    const lock_name = try std.mem.print(&lock_buf, "{s}.lock", .{stem});
+    stale.lock.close(io);
+
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var environ = std.process.Environ.Map.init(alloc);
+    defer environ.deinit();
+    try environ.put("HOME", home);
+    io_mod.setEnvironMap(&environ);
+    defer io_mod.resetEnvironForTest();
+    profile_paths.resetFxHomeForTest();
+    defer profile_paths.resetFxHomeForTest();
+
+    const Halt = struct {
+        fn requested(_: *anyopaque) bool {
+            return true;
+        }
+    };
+    var token: u8 = 0;
+    var checks: std.ArrayList(Check) = .empty;
+    defer releaseChecks(alloc, &checks);
+    try doctor_runtime.appendStateChecks(&checks, alloc, .{
+        .orphans = .remove,
+        .halt = .{ .context = &token, .requested = Halt.requested },
+        .intercom_check = append,
+    });
+    for (checks.items) |entry| try std.testing.expect(entry.name != .intercom);
+    _ = try scope_dirs.scope.statFile(io, json_name, .{});
+    _ = try scope_dirs.scope.statFile(io, lock_name, .{});
+}
