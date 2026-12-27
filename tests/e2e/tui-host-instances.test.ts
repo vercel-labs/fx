@@ -5519,4 +5519,284 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
     TIMEOUT,
   );
 
+  // Closing a tool-narrowed profile instance frees its profile arena while the
+  // process's MCP host remains shared with surviving instances. Both startup
+  // load (--profile) and later config reload (/launch + /mcp list) must keep
+  // MCP alias resolution valid and leave hidden built-in tool names intact.
+  const listedMcpFixture = join(import.meta.dirname, "fixtures", "mcp-listed-tools-stdio.mjs");
+  const guardMallocLib = "/usr/lib/libgmalloc.dylib";
+  const hasGuardMalloc = process.platform === "darwin" && existsSync(guardMallocLib);
+  const mcpHeapModes: ReadonlyArray<readonly [string, Record<string, string>]> = [
+    ["plain", {}],
+    [
+      "scribble",
+      {
+        MallocScribble: "1",
+        MallocPreScribble: "1",
+        MallocGuardEdges: "1",
+        MallocNanoZone: "0",
+        MALLOC_PERTURB_: "85",
+      },
+    ],
+    ...(hasGuardMalloc ? ([["guarded", { DYLD_INSERT_LIBRARIES: guardMallocLib }]] as const) : []),
+  ];
+
+  function xorshift32(seed: number): () => number {
+    let state = seed >>> 0;
+    return () => {
+      state ^= state << 13;
+      state ^= state >>> 17;
+      state ^= state << 5;
+      return state >>> 0;
+    };
+  }
+
+  function mcpLookupResponder() {
+    const toolResults: Array<{ tag: string; name: string; body: string }> = [];
+    const respond = (body: string): Response => {
+      const prompt = userTexts(body).at(-1) ?? "";
+      const tag = prompt.match(/MCP_CHECK_(\d+)/)?.[1] ?? "0";
+      const parsed = JSON.parse(body) as { prompt?: Array<{ role?: string; content?: unknown }> };
+      const results = (parsed.prompt ?? [])
+        .flatMap((m) => (Array.isArray(m.content) ? m.content : []) as Array<Record<string, unknown>>)
+        .filter((p) => p.type === "tool-result" && typeof p.toolCallId === "string" && p.toolCallId.endsWith(`_${tag}`));
+      if (results.length > 0) {
+        toolResults.push({ tag, name: String(results.at(-1)?.toolName ?? ""), body });
+      }
+      if (results.length === 0) return call(`search_${tag}`, "toolbox", { search: "", server: "fixture" });
+      if (results.length === 1) return call(`open_echo_${tag}`, "toolbox", { open: "mcp_fixture_echo" });
+      if (results.length === 2) return call(`open_shell_${tag}`, "toolbox", { open: "mcp_fixture_shell" });
+      if (results.length === 3) return call(`run_echo_${tag}`, "toolbox", { run: "mcp_fixture_echo", arguments: {} });
+      return text(`done_${tag}`, `MCP_CHECK_DONE_${tag}`);
+    };
+    return { respond, toolResults };
+  }
+
+  function writeListedMcpConfig(home: string, toolsFile: string, callLog: string, listLog: string, revision: number) {
+    writeFileSync(join(home, ".fx", "mcp.json"), JSON.stringify({
+      mcp: {
+        fixture: {
+          type: "local",
+          command: [process.execPath, listedMcpFixture],
+          enabled: true,
+          environment: {
+            FX_MCP_TOOLS_FILE: toolsFile,
+            FX_MCP_CALL_LOG: callLog,
+            FX_MCP_LIST_LOG: listLog,
+            FX_MCP_REV: String(revision),
+          },
+        },
+      },
+    }));
+  }
+
+  function expectCleanExitAndAliases(
+    home: string,
+    exitStatus: { dead: boolean; status: number | null } | null,
+    bodies: string[],
+    label: string,
+  ) {
+    expect(exitStatus?.dead, `${label}: pane should have exited`).toBe(true);
+    expect(exitStatus?.status, `${label}: exit status`).toBe(0);
+    expect(existsSync(join(home, ".fx", "diagnostics", "last-crash.jsonl")), `${label}: crash report`).toBe(false);
+    const lastBody = bodies.at(-1) ?? "";
+    expect(lastBody, `${label}: echo tool ran`).toContain("RAN_echo");
+    expect(lastBody, `${label}: colliding shell tool aliased`).toContain("mcp_fixture_shell");
+    // Hidden built-ins remain exposed on the surviving main instance under their own names.
+    const advertised = toolNames(lastBody);
+    expect(advertised, `${label}: read_file built-in`).toContain("read_file");
+    expect(advertised, `${label}: edit_file built-in`).toContain("edit_file");
+    expect(advertised, `${label}: shell built-in`).toContain("shell");
+  }
+
+  test(
+    "closing a narrowed --profile or /launch instance keeps MCP tool lookup and hidden built-ins valid",
+    async () => {
+      for (const [modeName, heapEnv] of mcpHeapModes) {
+        for (const flow of ["startup-profile", "launch-reload", "lone-exit"] as const) {
+          const home = createIsolatedTestHome();
+          const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-mcp-prof-")));
+          const trace = join(home, "trace.log");
+          const toolsFile = join(home, "tools.json");
+          const callLog = join(home, "calls.jsonl");
+          const listLog = join(home, "lists.jsonl");
+          const label = `${modeName}/${flow}`;
+          try {
+            mkdirSync(join(home, ".fx"), { recursive: true });
+            writeProfile(home, "narrow", { description: "Narrowed to read_file", tools: ["read_file"] });
+            writeFileSync(toolsFile, JSON.stringify(["echo", "read_file", "edit_file", "shell"]));
+            if (flow !== "launch-reload") {
+              writeListedMcpConfig(home, toolsFile, callLog, listLog, 1);
+            }
+            const { respond } = mcpLookupResponder();
+            const requests: Array<{ body: string; headers: Headers }> = [];
+            let exitStatus: { dead: boolean; status: number | null } | null = null;
+            await withHost(
+              respond,
+              {
+                args: flow === "launch-reload" ? undefined : "--profile narrow",
+                env: {
+                  FX_PERMISSION_MODE: "full-access",
+                  FX_TRACE_LOG: trace,
+                  FX_TRACE_SCOPES: "mcp,profile,host,shutdown",
+                  ...heapEnv,
+                },
+                remainOnExit: true,
+                reuse: { home, workspace },
+                requests,
+              },
+              async ({ session }) => {
+                if (flow === "startup-profile") {
+                  await session.sendText("/launch main");
+                  await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+                  await switchAgent(session, 1);
+                  await session.waitForPane((pane) => pane.includes("fx 1/2"), 15_000);
+                  await session.sendText("/close");
+                  await session.waitForPane((pane) => !pane.includes("fx 1/2") && !pane.includes("fx 2/2"), 15_000);
+                  await session.waitForComposer(15_000);
+                  await session.sendText("MCP_CHECK_1");
+                  await session.waitForReplyAndTurnEnd("MCP_CHECK_DONE_1", 30_000);
+                } else if (flow === "launch-reload") {
+                  await session.sendText("/launch narrow");
+                  await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+                  writeListedMcpConfig(home, toolsFile, callLog, listLog, 2);
+                  await session.sendText("/mcp list");
+                  await waitForCondition(
+                    () => existsSync(trace) && readFileSync(trace, "utf8").includes("MCP config reload applied"),
+                    20_000,
+                    50,
+                  );
+                  await session.waitForComposer(15_000);
+                  await session.sendText("/close");
+                  await session.waitForPane((pane) => !pane.includes("fx 1/2") && !pane.includes("fx 2/2"), 15_000);
+                  await session.waitForComposer(15_000);
+                  await session.sendText("MCP_CHECK_1");
+                  await session.waitForReplyAndTurnEnd("MCP_CHECK_DONE_1", 30_000);
+                } else {
+                  writeListedMcpConfig(home, toolsFile, callLog, listLog, 3);
+                  await session.sendText("/mcp list");
+                  await waitForCondition(
+                    () => existsSync(trace) && readFileSync(trace, "utf8").includes("MCP config reload"),
+                    20_000,
+                    50,
+                  );
+                }
+                await quitWith(session, "/exit");
+                exitStatus = session.paneStatus();
+              },
+            );
+            const bodies = requests.map((r) => r.body);
+            if (flow === "lone-exit") {
+              expect(exitStatus?.status, `${label}: exit status`).toBe(0);
+              expect(existsSync(join(home, ".fx", "diagnostics", "last-crash.jsonl")), `${label}: crash report`).toBe(false);
+            } else {
+              expectCleanExitAndAliases(home, exitStatus, bodies, label);
+            }
+          } catch (err) {
+            const traceTail = existsSync(trace) ? readFileSync(trace, "utf8").split("\n").slice(-30).join("\n") : "(no trace)";
+            throw new Error(`${label} failed: ${err instanceof Error ? err.message : String(err)}\ntrace (${trace}):\n${traceTail}`);
+          } finally {
+            cleanupIsolatedTestHome(home);
+            rmSync(workspace, { recursive: true, force: true });
+          }
+        }
+      }
+    },
+    TIMEOUT * 6,
+  );
+
+  test(
+    "randomized narrowed profile launches, MCP reloads, and closes keep MCP lookup valid",
+    async () => {
+      const subsets = [
+        ["read_file"],
+        ["glob_files"],
+        ["read_file", "grep_files"],
+        ["grep_files"],
+        ["read_file", "toolbox"],
+      ];
+      const fuzzModes = hasGuardMalloc
+        ? mcpHeapModes.filter(([name]) => name === "plain" || name === "guarded")
+        : mcpHeapModes.filter(([name]) => name === "plain" || name === "scribble");
+      for (const [modeName, heapEnv] of fuzzModes) {
+        const nextRand = xorshift32(0x20261227);
+        const home = createIsolatedTestHome();
+        const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-mcp-fuzz-")));
+        const trace = join(home, "trace.log");
+        const toolsFile = join(home, "tools.json");
+        const callLog = join(home, "calls.jsonl");
+        const listLog = join(home, "lists.jsonl");
+        const history: string[] = [];
+        try {
+          mkdirSync(join(home, ".fx"), { recursive: true });
+          subsets.forEach((tools, idx) => writeProfile(home, `p${idx}`, { description: `Subset ${idx}`, tools }));
+          writeFileSync(toolsFile, JSON.stringify(["echo", "read_file", "edit_file", "shell"]));
+          const { respond } = mcpLookupResponder();
+          const requests: Array<{ body: string; headers: Headers }> = [];
+          let rev = 0;
+          let check = 0;
+          let exitStatus: { dead: boolean; status: number | null } | null = null;
+          await withHost(
+            respond,
+            {
+              env: {
+                FX_PERMISSION_MODE: "full-access",
+                FX_TRACE_LOG: trace,
+                FX_TRACE_SCOPES: "mcp,profile,host,shutdown",
+                ...heapEnv,
+              },
+              remainOnExit: true,
+              reuse: { home, workspace },
+              requests,
+            },
+            async ({ session }) => {
+              for (let step = 0; step < 6; step += 1) {
+                const profileIdx = nextRand() % subsets.length;
+                const reloadHere = (nextRand() & 1) === 1 || rev === 0;
+                history.push(`step=${step}:launch=p${profileIdx}:reload=${reloadHere}`);
+                await session.sendText(`/launch p${profileIdx}`);
+                await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+                if (reloadHere) {
+                  rev += 1;
+                  const appliedBefore = existsSync(trace)
+                    ? (readFileSync(trace, "utf8").match(/MCP config reload applied/g) ?? []).length
+                    : 0;
+                  writeListedMcpConfig(home, toolsFile, callLog, listLog, rev);
+                  await session.sendText("/mcp list");
+                  await waitForCondition(
+                    () =>
+                      existsSync(trace) &&
+                      (readFileSync(trace, "utf8").match(/MCP config reload applied/g) ?? []).length > appliedBefore,
+                    20_000,
+                    50,
+                  );
+                }
+                await session.waitForComposer(15_000);
+                await session.sendText("/close");
+                await session.waitForPane((pane) => !pane.includes("fx 1/2") && !pane.includes("fx 2/2"), 15_000);
+                if ((nextRand() & 1) === 1 || step === 5) {
+                  check += 1;
+                  history.push(`step=${step}:check=${check}`);
+                  await session.waitForComposer(15_000);
+                  await session.sendText(`MCP_CHECK_${check}`);
+                  await session.waitForReplyAndTurnEnd(`MCP_CHECK_DONE_${check}`, 30_000);
+                }
+              }
+              await quitWith(session, "/exit");
+              exitStatus = session.paneStatus();
+            },
+          );
+          expectCleanExitAndAliases(home, exitStatus, requests.map((r) => r.body), `${modeName}/fuzz`);
+        } catch (err) {
+          const traceTail = existsSync(trace) ? readFileSync(trace, "utf8").split("\n").slice(-30).join("\n") : "(no trace)";
+          throw new Error(`${modeName}/fuzz [${history.join(", ")}] failed: ${err instanceof Error ? err.message : String(err)}\ntrace (${trace}):\n${traceTail}`);
+        } finally {
+          cleanupIsolatedTestHome(home);
+          rmSync(workspace, { recursive: true, force: true });
+        }
+      }
+    },
+    TIMEOUT * 6,
+  );
+
 });
