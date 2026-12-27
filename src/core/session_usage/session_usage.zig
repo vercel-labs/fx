@@ -430,7 +430,7 @@ pub const Saved = union(enum) {
     absent,
     ledger: Ledger,
     /// A record this fx cannot read, such as a newer fx's, kept byte for
-    /// byte so a later write saves it back unchanged (R3.5).
+    /// byte so a later write saves it back unchanged (RULES H2).
     foreign: []const u8,
 };
 

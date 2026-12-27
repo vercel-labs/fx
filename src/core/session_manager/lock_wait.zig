@@ -2,7 +2,7 @@
 //! passed on the monotonic clock, however long each sleep between tries
 //! really lasted (D38). A loaded machine or a background process can stretch
 //! every short sleep many times over, so counting sleeps would stretch the
-//! wait as much. Pure (`RULES.md` R1.5): the caller reads the clock, tries
+//! wait as much. Pure (`RULES.md` A2): the caller reads the clock, tries
 //! the lock, and sleeps.
 
 const std = @import("std");

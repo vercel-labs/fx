@@ -1,10 +1,10 @@
 //! One call that can wait on a child process, such as a browser opener or a
 //! clipboard tool, run as an `std.Io` task so the input loop never waits for
-//! it (`RULES.md` R2.1). The loop starts the call with `begin` and returns at
+//! it (`RULES.md` H3). The loop starts the call with `begin` and returns at
 //! once, sees it end with `poll`, and takes it with `take`, whose wait on the
 //! task returns at once because the task has set its done flag. One call runs
 //! at a time. Its owner cancels and awaits a running task on shutdown, so no
-//! task outlives fx (R3.9). A build with no threads runs the call inside
+//! task outlives fx (RULES D7). A build with no threads runs the call inside
 //! `begin`; such a host starts no child.
 
 const std = @import("std");

@@ -1,6 +1,7 @@
 const std = @import("std");
 const fmt_rt = @import("../../shared/fmt_rt.zig");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
 const skill_contract = @import("../../skills/skill_contract.zig");
 const types = @import("../../shared/types.zig");
@@ -14,11 +15,16 @@ const agent_stream_provider = @import("../stream_provider.zig");
 const AgentTurnSettings = @import("../worker_runtime.zig").AgentTurnSettings;
 
 const Allocator = std.mem.Allocator;
-const json_decode = @import("../../shared/json_decode.zig");
+const builtin_tools_built = build_options.builtin_tools and !build_options.libfx;
+const subagent_tool = if (builtin_tools_built) @import("../../../tools/agent/subagent.zig") else struct {
+    pub const Target = union(enum) { none, named: []const u8, many: []const []const u8, unknown };
+};
 const ChatMessage = types.ChatMessage;
 const PermissionGrant = types.PermissionGrant;
 const ToolCall = types.ToolCall;
 const AgentRuntimeDeps = runtime_deps.AgentRuntimeDeps;
+const LiveToolAuthority = runtime_tool_contracts.LiveToolAuthority;
+const ToolExecutionRequest = runtime_tool_contracts.ToolExecutionRequest;
 const ToolExecutionResult = runtime_tool_contracts.ToolExecutionResult;
 
 pub fn isReadOnlyCall(registry: tool_dispatch.Registry, call: ToolCall) bool {
@@ -44,37 +50,21 @@ pub fn parallelReadOnlyPrefixLen(registry: tool_dispatch.Registry, calls: []cons
 }
 
 fn isSubagentCall(registry: tool_dispatch.Registry, call: ToolCall) bool {
+    if (comptime !builtin_tools_built) return false;
     if (call.provider_result != null) return false;
     const tool = registry.lookup(call.name) orelse return false;
     return tool.executor_kind == .subagent and tool.activity_kind == .subagent;
 }
 
-/// The subagent a subagent call goes to: `none` for a call that names none,
-/// such as a wait, and `unknown` when its arguments can't be read.
-const SubagentTarget = union(enum) { none, named: []const u8, many: []const []const u8, unknown };
+/// The subagent a subagent call goes to: `none` for a nameless `status`, and
+/// `unknown` when its arguments can't be read or for `wait` (which shares a
+/// single waiter slot and must run alone).
+const SubagentTarget = subagent_tool.Target;
 
 fn subagentTarget(arena: Allocator, call: ToolCall) SubagentTarget {
+    if (comptime !builtin_tools_built) return .unknown;
     if (call.argument_integrity != .valid) return .unknown;
-    const Arguments = struct {
-        request: ?struct {
-            agent: ?[]const u8 = null,
-            agents: ?[]const []const u8 = null,
-        } = null,
-    };
-    const parsed = json_decode.parseFromSliceLeaky(Arguments, arena, call.arguments_json, .{ .ignore_unknown_fields = true }) catch return .unknown;
-    const request = parsed.request orelse return .unknown;
-    if (request.agent != null and request.agents != null) return .unknown;
-    if (request.agents) |agents| {
-        if (agents.len == 0) return .unknown;
-        for (agents) |name| {
-            if (name.len == 0) return .unknown;
-        }
-        return .{ .many = agents };
-    }
-    // An empty name is no name. A status or a wait reads an empty `agent` as
-    // none, and any other call with one is refused before it acts.
-    const agent = request.agent orelse return .none;
-    return if (agent.len == 0) .none else .{ .named = agent };
+    return subagent_tool.parseTargets(arena, call.arguments_json) catch return .unknown;
 }
 
 fn appendUniqueNames(
@@ -98,6 +88,7 @@ fn appendUniqueNames(
 /// (`tests/tla/subagent/StopMessage.tla` StopRunsFirst). `alloc` holds the
 /// names only while the group is formed.
 fn parallelSubagentPrefixLen(alloc: Allocator, registry: tool_dispatch.Registry, calls: []const ToolCall) usize {
+    if (comptime !builtin_tools_built) return 0;
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();
     const arena = scratch.allocator();
@@ -177,6 +168,15 @@ pub const ParallelRunResult = struct {
     }
 };
 
+/// Per-call admission snapshot forwarded to `executeToolCall`. Slices are
+/// borrowed from the owning turn arena until the parallel batch joins.
+pub const AdmittedParallelCall = struct {
+    live_authority: ?LiveToolAuthority = null,
+    permission_mode: ?types.PermissionMode = null,
+    session_grants: []const PermissionGrant = &.{},
+    classification_complete: bool = false,
+};
+
 pub const ParallelHookExecContext = struct {
     skill_locations: ?*const skill_contract.Locations = null,
     hooks: *const AgentRuntimeDeps,
@@ -188,13 +188,11 @@ pub const ParallelHookExecContext = struct {
     root_user_evidence_complete: bool = false,
     authorized_image_catalog: []const types.ImageAttachment = &.{},
     current_turn_messages: []const ChatMessage,
-    session_grants: []const PermissionGrant,
-    permission_mode: types.PermissionMode,
+    admitted_calls: []const AdmittedParallelCall,
     advertised_dynamic_tool_names: []const []const u8,
     agent_settings: AgentTurnSettings,
     toolbox_behind: []const []const u8 = &.{},
     toolbox_mcp_servers: []const []const u8 = &.{},
-    classification_complete: []const bool = &.{},
     presentation_group_id: ?types.ToolPresentationGroupId = null,
 };
 
@@ -217,6 +215,8 @@ const ParallelRunOptions = struct {
     /// call: such a host learns of a cancel that came during a call only there.
     cooperative_pulse: ?agent_stream_provider.CooperativePulse = null,
     attempt_observer: ?ParallelAttemptObserver = null,
+    /// Run admitted calls one at a time on the calling thread instead of spawning workers.
+    sequential: bool = false,
 };
 
 const ParallelCompletionState = struct {
@@ -257,7 +257,9 @@ pub fn runSequentialCalls(
             // Freed only after the result below copies it.
             var failure_output: ?[]const u8 = null;
             defer if (failure_output) |output| alloc.free(output);
-            const execution = options.execute(options.exec_ctx, alloc, call, index) catch |err| blk: {
+            var execution = options.execute(options.exec_ctx, alloc, call, index) catch |err| blk: {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                if (err == error.TerminalHungUp) return error.TerminalHungUp;
                 // A call the turn's cancel ended is cancelled, as in
                 // `runParallelCalls`; a host's tool can end before its pulse
                 // has read that cancel.
@@ -273,8 +275,13 @@ pub fn runSequentialCalls(
                     .model_output = output,
                 };
             };
+            defer releaseMoveOwned(&execution, alloc);
+            if (execution.cancelled and try turnCancelled(options)) {
+                first_cancelled_index = index;
+                break :completed .cancelled;
+            }
             break :completed .{
-                .completed = try duplicateParallelToolResult(alloc, call, execution),
+                .completed = try duplicateParallelToolResult(alloc, alloc, call, &execution),
             };
         };
         attempts[index] = attempt;
@@ -288,7 +295,7 @@ pub fn runParallelCalls(
     alloc: Allocator,
     calls: []const ToolCall,
     options: ParallelRunOptions,
-) Allocator.Error!ParallelRunResult {
+) (Allocator.Error || error{TerminalHungUp})!ParallelRunResult {
     var completion_state = ParallelCompletionState{};
     const slots = try alloc.alloc(ParallelWorkerSlot, calls.len);
     defer alloc.free(slots);
@@ -298,6 +305,7 @@ pub fn runParallelCalls(
     defer {
         for (slots) |*slot| {
             if (slot.thread) |thread| thread.join();
+            if (slot.result) |*result| releaseMoveOwned(result, slot.arena_state.allocator());
             slot.arena_state.deinit();
         }
     }
@@ -313,27 +321,32 @@ pub fn runParallelCalls(
         alloc.free(attempts);
     }
 
-    var started: usize = 0;
-    for (calls, 0..) |call, index| {
-        slots[index].thread = std.Thread.spawn(.{}, parallelWorkerMain, .{ &completion_state, &slots[index], options, call, index }) catch |err| {
-            for (slots[0..started]) |*slot| {
-                if (slot.thread) |thread| thread.join();
-                slot.thread = null;
-            }
-            return switch (err) {
-                error.OutOfMemory => error.OutOfMemory,
-                else => error.OutOfMemory,
+    if (!options.sequential) {
+        var started: usize = 0;
+        for (calls, 0..) |call, index| {
+            slots[index].thread = std.Thread.spawn(.{}, parallelWorkerMain, .{ &completion_state, &slots[index], options, call, index }) catch {
+                for (slots[0..started]) |*slot| {
+                    if (slot.thread) |thread| thread.join();
+                    slot.thread = null;
+                }
+                return error.OutOfMemory;
             };
-        };
-        started += 1;
+            started += 1;
+        }
     }
 
-    var completed_count: usize = 0;
     var first_cancelled_index: ?usize = null;
-    while (completed_count < started) : (completed_count += 1) {
-        const index = waitForCompletedSlot(&completion_state, slots);
+    for (0..calls.len) |step| {
+        const index = if (options.sequential) step else waitForCompletedSlot(&completion_state, slots);
         const slot = &slots[index];
-        if (slot.thread) |thread| {
+        if (options.sequential) {
+            if (first_cancelled_index == null) {
+                parallelWorkerMain(&completion_state, slot, options, calls[index], index);
+            } else {
+                slot.err = error.Cancelled;
+                slot.owner_cancelled_at_error = true;
+            }
+        } else if (slot.thread) |thread| {
             thread.join();
             slot.thread = null;
         }
@@ -369,12 +382,14 @@ fn parallelWorkerMain(
         return;
     }
     const worker_alloc = slot.arena_state.allocator();
-    slot.result = options.execute(options.exec_ctx, worker_alloc, call, index) catch |err| {
+    const result = options.execute(options.exec_ctx, worker_alloc, call, index) catch |err| {
         slot.err = err;
         slot.owner_cancelled_at_error =
             err == error.Cancelled and cancelRequested(options.cancel_flag);
         return;
     };
+    slot.owner_cancelled_at_error = result.cancelled and cancelRequested(options.cancel_flag);
+    slot.result = result;
 }
 
 fn markParallelWorkerCompleted(state: *ParallelCompletionState, slot: *ParallelWorkerSlot) void {
@@ -402,28 +417,35 @@ fn waitForCompletedSlot(state: *ParallelCompletionState, slots: []ParallelWorker
 fn materializeParallelAttempt(
     alloc: Allocator,
     call: ToolCall,
-    slot: *const ParallelWorkerSlot,
+    slot: *ParallelWorkerSlot,
     options: ParallelRunOptions,
-) !ParallelToolAttempt {
+) (Allocator.Error || error{TerminalHungUp})!ParallelToolAttempt {
     if (slot.err) |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        if (err == error.TerminalHungUp) return error.TerminalHungUp;
         if (err == error.Cancelled and slot.owner_cancelled_at_error) return .cancelled;
+        const output = options.format_error(options.format_ctx, alloc, call.name, err) catch |format_err| try fmt_rt.allocPrint(
+            alloc,
+            "Tool execution failed: {s}; additionally failed to format error: {s}",
+            .{ @errorName(err), @errorName(format_err) },
+        );
+        errdefer alloc.free(output);
+        const call_id = try alloc.dupe(u8, call.id);
+        errdefer alloc.free(call_id);
+        const tool_name = try alloc.dupe(u8, call.name);
+        return .{ .completed = .{
+            .call_id = call_id,
+            .tool_name = tool_name,
+            .execution = .{ .status = .failure, .model_output = output },
+        } };
     }
-
-    var formatted_failure: ?[]const u8 = null;
-    defer if (formatted_failure) |output| alloc.free(output);
-    const execution: ToolExecutionResult = if (slot.err) |err| .{
-        .status = .failure,
-        .model_output = blk: {
-            const output = options.format_error(options.format_ctx, alloc, call.name, err) catch |format_err| try fmt_rt.allocPrint(
-                alloc,
-                "Tool execution failed: {s}; additionally failed to format error: {s}",
-                .{ @errorName(err), @errorName(format_err) },
-            );
-            formatted_failure = output;
-            break :blk output;
-        },
-    } else slot.result.?;
-    return .{ .completed = try duplicateParallelToolResult(alloc, call, execution) };
+    const source_alloc = slot.arena_state.allocator();
+    const execution = &slot.result.?;
+    if (execution.cancelled and slot.owner_cancelled_at_error) {
+        releaseMoveOwned(execution, source_alloc);
+        return .cancelled;
+    }
+    return .{ .completed = try duplicateParallelToolResult(alloc, source_alloc, call, execution) };
 }
 
 fn observeParallelAttempt(
@@ -447,8 +469,60 @@ fn turnCancelled(options: ParallelRunOptions) anyerror!bool {
     return agent_stream_provider.cancelledAfterPulse(flag, options.cooperative_pulse);
 }
 
+fn assertExhaustiveFieldGroups(comptime T: type, comptime groups: []const []const []const u8) void {
+    const field_names = @typeInfo(T).@"struct".field_names;
+    @setEvalBranchQuota(field_names.len * field_names.len * 4 + 1000);
+    var total: usize = 0;
+    for (groups) |group| {
+        for (group) |name| {
+            if (!@hasField(T, name)) @compileError("Unknown field in parallel_execution: " ++ @typeName(T) ++ "." ++ name);
+            total += 1;
+        }
+    }
+    for (field_names) |name| {
+        var found: usize = 0;
+        for (groups) |group| for (group) |entry| if (std.mem.eql(u8, entry, name)) {
+            found += 1;
+        };
+        if (found != 1) @compileError("Unclassified or duplicate field in parallel_execution: " ++ @typeName(T) ++ "." ++ name);
+    }
+    if (total != field_names.len) @compileError("Field count mismatch in parallel_execution: " ++ @typeName(T));
+}
+
+comptime {
+    // ToolExecutionRequest (31 fields): shared, per_call, worker_alloc, omitted_by_contract (parallel excludes MCP/shell/file mutations).
+    assertExhaustiveFieldGroups(ToolExecutionRequest, &.{
+        &.{ "skill_locations", "credential", "root_user_intent_context", "root_user_evidence_complete", "authorized_image_catalog", "current_turn_messages", "advertised_dynamic_tool_names", "agent_settings", "toolbox_behind", "toolbox_mcp_servers", "presentation_group_id", "trace_turn_id", "trace_step_id" },
+        &.{ "call", "permission_mode", "session_grants", "live_authority", "classification_complete", "lifecycle_id" },
+        &.{ "call_allocator", "result_allocator" },
+        &.{ "observer", "handoff_allocator", "authority", "root_user_messages", "expected_mcp_runtime_generation", "expected_mcp_binding", "command_timeout_started_ms", "command_replay_capture", "command_replay_unavailable", "has_trailing_ready_call" },
+    });
+    // ToolExecutionResult (26 fields): copy_value, dupe_owned, reject, reject_and_release.
+    assertExhaustiveFieldGroups(ToolExecutionResult, &.{
+        &.{ "model_content_kind", "status", "cancelled", "failure_kind", "web_search_completion", "web_fetch_completion", "inner_usage" },
+        &.{ "model_output", "display_output", "status_detail", "system_notice", "interactive_notice", "context_notices", "command_result_json", "subagent_completion", "tool_result_memory" },
+        &.{ "diff_entry", "finish_turn", "selected_dynamic_tools", "retired_dynamic_tool_names", "tool_result_memory_prepared", "committed_file_handoff", "deferred_tool_completion", "yielded_for_steering" },
+        &.{ "command_replay_capture", "result_commit" },
+    });
+}
+
+noinline fn releaseMoveOwned(result: *ToolExecutionResult, source_alloc: Allocator) void {
+    if (comptime !build_options.libfx) {
+        if (result.command_replay_capture) |capture| {
+            capture.discard(source_alloc);
+            result.command_replay_capture = null;
+        }
+    }
+    if (result.result_commit) |commit| {
+        commit.cancel();
+        result.result_commit = null;
+    }
+}
+
 pub fn parallelHookExecute(ctx: *anyopaque, alloc: Allocator, call: ToolCall, index: usize) !ToolExecutionResult {
     const exec_ctx: *ParallelHookExecContext = @ptrCast(@alignCast(ctx));
+    std.debug.assert(index < exec_ctx.admitted_calls.len);
+    const admitted = exec_ctx.admitted_calls[index];
     return exec_ctx.hooks.executeToolCall(.{
         .skill_locations = exec_ctx.skill_locations,
         .call_allocator = alloc,
@@ -456,18 +530,18 @@ pub fn parallelHookExecute(ctx: *anyopaque, alloc: Allocator, call: ToolCall, in
         .call = call,
         .authority = .ordinary,
         .credential = exec_ctx.credential,
-        .permission_mode = exec_ctx.permission_mode,
+        .permission_mode = admitted.permission_mode,
         .root_user_intent_context = exec_ctx.root_user_intent_context,
         .root_user_evidence_complete = exec_ctx.root_user_evidence_complete,
         .authorized_image_catalog = exec_ctx.authorized_image_catalog,
         .current_turn_messages = exec_ctx.current_turn_messages,
-        .session_grants = exec_ctx.session_grants,
+        .session_grants = admitted.session_grants,
+        .live_authority = admitted.live_authority,
         .advertised_dynamic_tool_names = exec_ctx.advertised_dynamic_tool_names,
         .agent_settings = exec_ctx.agent_settings,
         .toolbox_behind = exec_ctx.toolbox_behind,
         .toolbox_mcp_servers = exec_ctx.toolbox_mcp_servers,
-        .classification_complete = index < exec_ctx.classification_complete.len and
-            exec_ctx.classification_complete[index],
+        .classification_complete = admitted.classification_complete,
         .lifecycle_id = .{ .turn_id = exec_ctx.turn_id, .step_id = exec_ctx.step_id, .call_id = call.id },
         .presentation_group_id = exec_ctx.presentation_group_id,
         .trace_turn_id = exec_ctx.turn_id,
@@ -480,20 +554,32 @@ pub fn parallelHookFormatError(ctx: *anyopaque, alloc: Allocator, tool_name: []c
     return exec_ctx.hooks.format_tool_execution_error(exec_ctx.hooks.ctx, alloc, tool_name, err);
 }
 
-fn duplicateParallelToolResult(alloc: Allocator, call: ToolCall, execution: ToolExecutionResult) Allocator.Error!ParallelToolResult {
-    const call_id = try alloc.dupe(u8, call.id);
-    errdefer alloc.free(call_id);
-    const tool_name = try alloc.dupe(u8, call.name);
-    errdefer alloc.free(tool_name);
-
-    if (execution.diff_entry != null or
+noinline fn duplicateParallelToolResult(
+    alloc: Allocator,
+    source_alloc: Allocator,
+    call: ToolCall,
+    execution: *ToolExecutionResult,
+) Allocator.Error!ParallelToolResult {
+    const has_unsupported = execution.diff_entry != null or
         execution.finish_turn or
         execution.selected_dynamic_tools.len != 0 or
         execution.retired_dynamic_tool_names.len != 0 or
         execution.tool_result_memory_prepared or
         execution.committed_file_handoff != null or
-        execution.deferred_tool_completion != null)
-    {
+        execution.deferred_tool_completion != null or
+        execution.command_replay_capture != null or
+        execution.result_commit != null or
+        execution.yielded_for_steering;
+    if (has_unsupported) {
+        releaseMoveOwned(execution, source_alloc);
+    }
+
+    const call_id = try alloc.dupe(u8, call.id);
+    errdefer alloc.free(call_id);
+    const tool_name = try alloc.dupe(u8, call.name);
+    errdefer alloc.free(tool_name);
+
+    if (has_unsupported) {
         return .{
             .call_id = call_id,
             .tool_name = tool_name,
@@ -506,12 +592,17 @@ fn duplicateParallelToolResult(alloc: Allocator, call: ToolCall, execution: Tool
     var duplicated_execution: ToolExecutionResult = .{
         .model_content_kind = execution.model_content_kind,
         .status = execution.status,
+        .cancelled = execution.cancelled,
+        .failure_kind = execution.failure_kind,
         .model_output = try alloc.dupe(u8, execution.model_output),
         .web_search_completion = execution.web_search_completion,
         .web_fetch_completion = execution.web_fetch_completion,
         .inner_usage = execution.inner_usage,
     };
-    errdefer freeOwnedToolExecutionResult(alloc, duplicated_execution);
+    errdefer freeOwnedToolExecutionResult(alloc, &duplicated_execution);
+    if (execution.display_output) |display| {
+        duplicated_execution.display_output = try alloc.dupe(u8, display);
+    }
     if (execution.status_detail) |detail| {
         duplicated_execution.status_detail = try alloc.dupe(u8, detail);
     }
@@ -583,11 +674,12 @@ fn freeParallelToolAttempt(alloc: Allocator, attempt: ParallelToolAttempt) void 
 fn freeParallelToolResult(alloc: Allocator, result: ParallelToolResult) void {
     alloc.free(result.call_id);
     alloc.free(result.tool_name);
-    freeOwnedToolExecutionResult(alloc, result.execution);
+    freeOwnedToolExecutionResult(alloc, &result.execution);
 }
 
-fn freeOwnedToolExecutionResult(alloc: Allocator, result: ToolExecutionResult) void {
+noinline fn freeOwnedToolExecutionResult(alloc: Allocator, result: *const ToolExecutionResult) void {
     alloc.free(result.model_output);
+    if (result.display_output) |value| alloc.free(value);
     if (result.status_detail) |value| alloc.free(value);
     if (result.system_notice) |value| alloc.free(value);
     if (result.interactive_notice) |notice| types.freeSemanticNotice(alloc, notice);
@@ -642,7 +734,7 @@ fn runParallelCallsForTest(
     alloc: Allocator,
     calls: []const ToolCall,
     fixture: *ParallelTestFixture,
-) Allocator.Error!ParallelRunResult {
+) (Allocator.Error || error{TerminalHungUp})!ParallelRunResult {
     return runParallelCalls(alloc, calls, .{
         .exec_ctx = fixture,
         .execute = parallelTestExecute,
@@ -818,8 +910,8 @@ test "parallel classifier keeps one leading registered subagent group" {
     };
     const registry = tool_dispatch.Registry{ .tools = &tools };
     const calls = [_]ToolCall{
-        toolCall("child_1", "subagent", "{\"request\":{\"action\":\"run\",\"task\":\"first\"}}"),
-        toolCall("child_2", "subagent", "{\"request\":{\"action\":\"run\",\"task\":\"second\"}}"),
+        toolCall("child_1", "subagent", "{\"request\":{\"action\":\"message\",\"agent\":\"first\",\"message\":\"hi\"}}"),
+        toolCall("child_2", "subagent", "{\"request\":{\"action\":\"message\",\"agent\":\"second\",\"message\":\"hi\"}}"),
         toolCall("read_1", "read_file", "{\"path\":\"README.md\"}"),
     };
 
@@ -838,22 +930,33 @@ test "a status or wait with an empty agent names no subagent, as one without the
     const status_empty = "{\"request\":{\"action\":\"status\",\"agent\":\"\"}}";
     const wait_empty = "{\"request\":{\"action\":\"wait\",\"agent\":\"\"}}";
     try std.testing.expect(subagentTarget(arena, toolCall("c", "subagent", status_empty)) == .none);
-    try std.testing.expect(subagentTarget(arena, toolCall("c", "subagent", wait_empty)) == .none);
+    try std.testing.expect(subagentTarget(arena, toolCall("c", "subagent", wait_empty)) == .unknown);
     try std.testing.expect(subagentTarget(arena, toolCall("c", "subagent", "{\"request\":{\"action\":\"status\"}}")) == .none);
     // A name is still a name.
     switch (subagentTarget(arena, toolCall("c", "subagent", "{\"request\":{\"action\":\"status\",\"agent\":\"tester\"}}"))) {
         .named => |name| try std.testing.expectEqualStrings("tester", name),
         else => return error.TestExpectedNamed,
     }
-    // Two of them in one step run together, as two without the key do.
-    const calls = [_]ToolCall{
+    // Two nameless statuses run together; wait runs alone so it cannot race the single waiter slot.
+    const status_calls = [_]ToolCall{
+        toolCall("c1", "subagent", status_empty),
+        toolCall("c2", "subagent", status_empty),
+    };
+    const status_group = leadingParallelGroup(std.testing.allocator, registry, &status_calls);
+    try std.testing.expectEqual(GroupKind.subagent, status_group.kind);
+    try std.testing.expectEqual(@as(usize, 2), status_group.len);
+    const wait_calls = [_]ToolCall{
         toolCall("c1", "subagent", status_empty),
         toolCall("c2", "subagent", wait_empty),
         toolCall("c3", "subagent", status_empty),
     };
-    const group = leadingParallelGroup(std.testing.allocator, registry, &calls);
-    try std.testing.expectEqual(GroupKind.subagent, group.kind);
-    try std.testing.expectEqual(@as(usize, 3), group.len);
+    const wait_group = leadingParallelGroup(std.testing.allocator, registry, &wait_calls);
+    try std.testing.expectEqual(GroupKind.subagent, wait_group.kind);
+    try std.testing.expectEqual(@as(usize, 1), wait_group.len);
+    try std.testing.expectEqual(@as(usize, 1), leadingParallelGroup(std.testing.allocator, registry, &.{
+        toolCall("w1", "subagent", wait_empty),
+        toolCall("w2", "subagent", wait_empty),
+    }).len);
 }
 
 test "parallel classifier admits approval-bearing web fetch read groups" {
@@ -1266,9 +1369,12 @@ fn checkParallelResultDuplicationAllocationFailures(alloc: Allocator) !void {
         "read_file",
         "{\"path\":\"notes.txt\"}",
     );
-    const execution: ToolExecutionResult = .{
+    var execution: ToolExecutionResult = .{
         .model_content_kind = .complete_skill,
         .model_output = "contents",
+        .display_output = "plain contents",
+        .failure_kind = .preflight,
+        .cancelled = true,
         .status_detail = "detail",
         .system_notice = "notice",
         .interactive_notice = .{
@@ -1297,11 +1403,15 @@ fn checkParallelResultDuplicationAllocationFailures(alloc: Allocator) !void {
     };
     const duplicated = try duplicateParallelToolResult(
         alloc,
+        alloc,
         call,
-        execution,
+        &execution,
     );
     defer freeParallelToolResult(alloc, duplicated);
     try std.testing.expectEqual(execution.model_content_kind, duplicated.execution.model_content_kind);
+    try std.testing.expectEqualStrings("plain contents", duplicated.execution.display_output.?);
+    try std.testing.expectEqual(runtime_tool_contracts.ToolFailureKind.preflight, duplicated.execution.failure_kind);
+    try std.testing.expect(duplicated.execution.cancelled);
     const memory = duplicated.execution.tool_result_memory.?;
     try std.testing.expectEqualStrings("image-result-handle", memory.tool_image_handle.?);
     try std.testing.expectEqual(@as(usize, 1), memory.tool_images.len);
@@ -1340,11 +1450,14 @@ test "fuzzed subagent calls never run two calls to one subagent at once" {
             "\x00\x04\x00",
             "\x02\x02\x00\x04\x08\x0c\x00",
             "\x03\x00\x07\x04\x0b\x0f",
-            // Two waits that name an empty agent run together, as two that name none.
+            // Two waits serialize (each returns `.unknown`) so they never race the single waiter slot.
             "\x06\x06",
             // Batch close with duplicate names: input 0x1b selects batch close,
             // and 0x0a selects ["a2", "a2"] to hit the duplicate skip.
             "\x1b\x0a",
+            // Flattened (bit 5) message/stop and batch close inputs.
+            "\x20\x24\x20",
+            "\x3b\x0a",
         }) ++ @import("fuzz_corpus").subagent_parallel_groups.*),
     });
 }
@@ -1359,7 +1472,8 @@ const subagent_parallel_groups_buffer_bytes = 64;
 
 /// Each byte is one call of a step. Its low two bits pick a message (0) or a
 /// stop (1) to agent `a0`..`a3` named by the next two bits, a wait (2) that
-/// names no agent, or an empty one when the third bit is set, or (3) one of:
+/// serializes alone (`.unknown`), with or without an empty agent when the third
+/// bit is set, or (3) one of:
 /// arguments that aren't JSON, a message to `a1` spelled with
 /// a JSON escape, a message to the parent, or a read_file call. The leading
 /// subagent group must stop before a call to an agent already in it, and a
@@ -1381,10 +1495,12 @@ fn fuzzSubagentGroups(_: void, smith: *std.testing.Smith) anyerror!void {
     for (input, 0..) |byte, index| {
         const agent = try arena.print("a{d}", .{(byte >> 2) & 3});
         const id = try arena.print("call_{d}", .{index});
-        const call: ToolCall, const target: Target = switch (byte & 3) {
+        const flat = (byte & 32) != 0;
+        const bad_json = (byte & 3) == 3 and ((byte >> 2) & 3) == 0;
+        var call: ToolCall, const target: Target = switch (byte & 3) {
             0 => .{ toolCall(id, "subagent", try arena.print("{{\"request\":{{\"action\":\"message\",\"agent\":\"{s}\",\"message\":\"m\"}}}}", .{agent})), .{ .named = agent } },
             1 => .{ toolCall(id, "subagent", try arena.print("{{\"request\":{{\"action\":\"stop\",\"agent\":\"{s}\"}}}}", .{agent})), .{ .named = agent } },
-            2 => .{ toolCall(id, "subagent", if (byte & 4 == 0) "{\"request\":{\"action\":\"wait\"}}" else "{\"request\":{\"action\":\"wait\",\"agent\":\"\"}}"), .none },
+            2 => .{ toolCall(id, "subagent", if (byte & 4 == 0) "{\"request\":{\"action\":\"wait\"}}" else "{\"request\":{\"action\":\"wait\",\"agent\":\"\"}}"), .unknown },
             else => switch ((byte >> 2) & 3) {
                 0 => .{ toolCall(id, "subagent", "{\"request\":"), .unknown },
                 1 => .{ toolCall(id, "subagent", "{\"request\":{\"action\":\"message\",\"agent\":\"a\\u0031\",\"message\":\"m\"}}"), .{ .named = "a1" } },
@@ -1406,6 +1522,9 @@ fn fuzzSubagentGroups(_: void, smith: *std.testing.Smith) anyerror!void {
                 else => .{ toolCall(id, "read_file", "{\"path\":\"README.md\"}"), .other },
             },
         };
+        if (flat and target != .other) {
+            call.arguments_json = if (bad_json) "{" else call.arguments_json["{\"request\":".len .. call.arguments_json.len - 1];
+        }
         try calls.append(arena, call);
         try targets.append(arena, target);
     }
@@ -1470,4 +1589,251 @@ test "a batch close prevents parallel execution with any call naming one of its 
     const g3 = leadingParallelGroup(std.testing.allocator, registry, &disjoint);
     try std.testing.expectEqual(GroupKind.subagent, g3.kind);
     try std.testing.expectEqual(@as(usize, 2), g3.len);
+}
+
+test "parallel batch contract: subagentTarget handles flattened and legacy targets" {
+    const builtin_tools = @import("../../../builtins/tools.zig");
+    const tools = [_]tool_dispatch.Tool{ builtin_tools.subagent, builtin_tools.read_file };
+    const registry = tool_dispatch.Registry{ .tools = &tools };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const flat_a = toolCall("c1", "subagent", "{\"action\":\"status\",\"agent\":\"alpha\"}");
+    const flat_b = toolCall("c2", "subagent", "{\"action\":\"message\",\"agent\":\"beta\",\"message\":\"hi\"}");
+    const flat_status = toolCall("c3", "subagent", "{\"action\":\"status\"}");
+    const flat_wait = toolCall("c4", "subagent", "{\"action\":\"wait\",\"agent\":\"alpha\"}");
+    const flat_close_ab = toolCall("c5", "subagent", "{\"action\":\"close\",\"agents\":[\"alpha\",\"beta\"]}");
+    const wrap_gamma = toolCall("c6", "subagent", "{\"request\":{\"action\":\"status\",\"agent\":\"gamma\"}}");
+
+    try std.testing.expect(subagentTarget(arena, flat_status) == .none);
+    try std.testing.expect(subagentTarget(arena, flat_wait) == .unknown);
+    try std.testing.expectEqualStrings("alpha", subagentTarget(arena, flat_a).named);
+    try std.testing.expectEqualStrings("gamma", subagentTarget(arena, wrap_gamma).named);
+    try std.testing.expectEqual(@as(usize, 2), subagentTarget(arena, flat_close_ab).many.len);
+
+    for ([_][]const u8{
+        "{\"action\":\"run\",\"agent\":\"alpha\"}",
+        "{\"request\":{\"action\":\"status\"},\"extra\":1}",
+        "{\"action\":\"close\",\"agents\":[]}",
+        "{\"action\":\"close\",\"agents\":[\"alpha\",\"\"]}",
+        "{\"action\":\"message\",\"agent\":\"\",\"message\":\"hi\"}",
+        "{\"action\":\"close\",\"agent\":\"a\",\"agents\":[\"b\"]}",
+        "{}",
+    }) |bad| {
+        try std.testing.expect(subagentTarget(arena, toolCall("bad", "subagent", bad)) == .unknown);
+    }
+
+    try std.testing.expectEqual(@as(usize, 1), leadingParallelGroup(std.testing.allocator, registry, &.{ flat_a, flat_a }).len);
+    try std.testing.expectEqual(@as(usize, 2), leadingParallelGroup(std.testing.allocator, registry, &.{ flat_a, flat_b }).len);
+    try std.testing.expectEqual(@as(usize, 1), leadingParallelGroup(std.testing.allocator, registry, &.{ flat_status, flat_wait, wrap_gamma }).len);
+    try std.testing.expectEqual(@as(usize, 1), leadingParallelGroup(std.testing.allocator, registry, &.{ flat_wait, flat_wait }).len);
+    try std.testing.expectEqual(@as(usize, 1), leadingParallelGroup(std.testing.allocator, registry, &.{ flat_wait, flat_a }).len);
+    try std.testing.expectEqual(@as(usize, 1), leadingParallelGroup(std.testing.allocator, registry, &.{ flat_a, flat_wait }).len);
+    try std.testing.expectEqual(@as(usize, 2), leadingParallelGroup(std.testing.allocator, registry, &.{ flat_a, flat_b, flat_wait }).len);
+    try std.testing.expectEqual(@as(usize, 2), leadingParallelGroup(std.testing.allocator, registry, &.{ flat_status, wrap_gamma }).len);
+    try std.testing.expectEqual(@as(usize, 1), leadingParallelGroup(std.testing.allocator, registry, &.{ flat_close_ab, flat_b }).len);
+    try std.testing.expectEqual(@as(usize, 2), leadingParallelGroup(std.testing.allocator, registry, &.{ flat_close_ab, wrap_gamma }).len);
+}
+
+test "parallel batch contract: parallelHookExecute forwards per-call authority mode and grants" {
+    const Capture = struct {
+        modes: [2]?types.PermissionMode = .{ null, null },
+        gens: [2]?u64 = .{ null, null },
+        grant_counts: [2]usize = .{ 0, 0 },
+        complete: [2]bool = .{ false, false },
+        idx: usize = 0,
+        fn exec(raw: *anyopaque, req: ToolExecutionRequest) !ToolExecutionResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.modes[self.idx] = req.permission_mode;
+            self.gens[self.idx] = if (req.live_authority) |a| a.generation else null;
+            self.grant_counts[self.idx] = req.session_grants.len;
+            self.complete[self.idx] = req.classification_complete;
+            self.idx += 1;
+            return .{ .model_output = "ok" };
+        }
+    };
+    var capture: Capture = .{};
+    var deps: AgentRuntimeDeps = undefined;
+    deps.ctx = &capture;
+    deps.start_workspace_capture = null;
+    deps.reach_workspace = null;
+    deps.observer = null;
+    deps.execute_tool_call = Capture.exec;
+    var grant = [_]PermissionGrant{.{ .shell_epoch = 0, .tool_name = @constCast("read_file"), .target_path = @constCast("/tmp/a") }};
+    const admitted = [_]AdmittedParallelCall{
+        .{ .permission_mode = .auto, .session_grants = &grant, .classification_complete = true, .live_authority = .{ .generation = 11, .root_id = "r", .tools = &.{}, .integrations = &.{}, .rules = .{ .rules = &.{} }, .grants = &grant, .permission_mode = .auto } },
+        .{ .permission_mode = .yolo, .session_grants = &.{}, .classification_complete = false, .live_authority = .{ .generation = 22, .root_id = "r", .tools = &.{}, .integrations = &.{}, .rules = .{ .rules = &.{} }, .grants = &.{}, .permission_mode = .yolo } },
+    };
+    var ctx: ParallelHookExecContext = .{
+        .hooks = &deps,
+        .turn_id = 1,
+        .root_user_intent_context = "",
+        .current_turn_messages = &.{},
+        .admitted_calls = &admitted,
+        .advertised_dynamic_tool_names = &.{},
+        .agent_settings = .{},
+    };
+    _ = try parallelHookExecute(&ctx, std.testing.allocator, toolCall("c1", "read_file", "{}"), 0);
+    _ = try parallelHookExecute(&ctx, std.testing.allocator, toolCall("c2", "read_file", "{}"), 1);
+    try std.testing.expectEqualSlices(?types.PermissionMode, &.{ .auto, .yolo }, &capture.modes);
+    try std.testing.expectEqualSlices(?u64, &.{ 11, 22 }, &capture.gens);
+    try std.testing.expectEqualSlices(usize, &.{ 1, 0 }, &capture.grant_counts);
+    try std.testing.expectEqualSlices(bool, &.{ true, false }, &capture.complete);
+}
+
+test "parallel batch contract: duplicateParallelToolResult preserves display_output failure_kind and cancelled" {
+    const alloc = std.testing.allocator;
+    const call = toolCall("c1", "read_file", "{\"path\":\"a\"}");
+    var execution: ToolExecutionResult = .{
+        .status = .failure,
+        .model_output = "encoded",
+        .display_output = "plain text",
+        .failure_kind = .preflight,
+        .cancelled = true,
+    };
+    const duplicated = try duplicateParallelToolResult(alloc, alloc, call, &execution);
+    defer freeParallelToolResult(alloc, duplicated);
+    const display = duplicated.execution.display_output orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("plain text", display);
+    try std.testing.expectEqual(runtime_tool_contracts.ToolFailureKind.preflight, duplicated.execution.failure_kind);
+    try std.testing.expect(duplicated.execution.cancelled);
+}
+
+test "parallel batch contract: duplicateParallelToolResult rejects and releases move-owned payloads" {
+    const replay_store = @import("../../session/command_replay_store.zig");
+    const Commit = struct {
+        cancels: usize = 0,
+        fn commit(_: *anyopaque, _: u64) !void {}
+        fn cancel(raw: *anyopaque, _: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.cancels += 1;
+        }
+    };
+    const alloc = std.testing.allocator;
+    const call = toolCall("c1", "read_file", "{}");
+
+    // command_replay_capture + result_commit released even on OOM during rejection copy.
+    const Sweep = struct {
+        fn run(dest_alloc: Allocator) !void {
+            const src_alloc = std.testing.allocator;
+            const capture = try replay_store.Capture.create(src_alloc, 64, null);
+            defer src_alloc.destroy(capture);
+            capture.appendAccepted(src_alloc, .stdout, "buffered-bytes");
+            var commit: Commit = .{};
+            var exec: ToolExecutionResult = .{
+                .model_output = "ok",
+                .command_replay_capture = capture,
+                .result_commit = .{ .context = &commit, .identity = 7, .commit_fn = Commit.commit, .cancel_fn = Commit.cancel },
+            };
+            const res = duplicateParallelToolResult(dest_alloc, src_alloc, toolCall("c1", "read_file", "{}"), &exec) catch |err| {
+                try std.testing.expectEqual(@as(usize, 1), commit.cancels);
+                try std.testing.expect(capture.state == .consumed);
+                try std.testing.expect(exec.command_replay_capture == null);
+                try std.testing.expect(exec.result_commit == null);
+                return err;
+            };
+            defer freeParallelToolResult(dest_alloc, res);
+            try std.testing.expectEqual(@as(usize, 1), commit.cancels);
+            try std.testing.expect(capture.state == .consumed);
+            try std.testing.expectEqual(runtime_tool_contracts.ToolExecutionStatus.failure, res.execution.status);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{});
+
+    // yielded_for_steering is rejected as an unsupported side-effect payload.
+    var yielded: ToolExecutionResult = .{ .model_output = "running", .yielded_for_steering = true };
+    const rejected = try duplicateParallelToolResult(alloc, alloc, call, &yielded);
+    defer freeParallelToolResult(alloc, rejected);
+    try std.testing.expectEqual(runtime_tool_contracts.ToolExecutionStatus.failure, rejected.execution.status);
+}
+
+test "parallel batch contract: parallelWorkerMain propagates fatal errors and owner-cancelled execution" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{toolCall("c1", "read_file", "{\"path\":\"a\"}")};
+    for ([_]anyerror{ error.OutOfMemory, error.TerminalHungUp }) |fatal| {
+        const plans = [_]ParallelTestPlan{.{ .err = fatal }};
+        var fixture = ParallelTestFixture{ .plans = &plans };
+        if (runParallelCallsForTest(alloc, &calls, &fixture)) |run_val| {
+            var run = run_val;
+            run.deinit(alloc);
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try std.testing.expectEqual(fatal, err);
+        }
+    }
+
+    const CancelCtx = struct {
+        flag: std.atomic.Value(bool) = .init(false),
+        set_owner: bool,
+        fn exec(raw: *anyopaque, a: Allocator, _: ToolCall, _: usize) !ToolExecutionResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.set_owner) self.flag.store(true, .seq_cst);
+            return .{ .status = .failure, .cancelled = true, .model_output = try a.dupe(u8, "stopped") };
+        }
+    };
+    var owned: CancelCtx = .{ .set_owner = true };
+    var run_owned = try runParallelCalls(alloc, &calls, .{
+        .exec_ctx = &owned,
+        .execute = CancelCtx.exec,
+        .format_ctx = &owned,
+        .format_error = parallelTestFormatError,
+        .cancel_flag = &owned.flag,
+    });
+    defer run_owned.deinit(alloc);
+    try std.testing.expect(run_owned.attempts[0] == .cancelled);
+    try std.testing.expectEqual(@as(?usize, 0), run_owned.first_cancelled_index);
+
+    var unowned: CancelCtx = .{ .set_owner = false };
+    var run_unowned = try runParallelCalls(alloc, &calls, .{
+        .exec_ctx = &unowned,
+        .execute = CancelCtx.exec,
+        .format_ctx = &unowned,
+        .format_error = parallelTestFormatError,
+        .cancel_flag = &unowned.flag,
+    });
+    defer run_unowned.deinit(alloc);
+    try std.testing.expect(run_unowned.attempts[0] == .completed);
+    try std.testing.expect(run_unowned.attempts[0].completed.execution.cancelled);
+    try std.testing.expect(run_unowned.first_cancelled_index == null);
+}
+
+test "parallel batch contract: runParallelCalls sequential runs in order and cancels trailing calls" {
+    const alloc = std.testing.allocator;
+    const SeqCtx = struct {
+        flag: std.atomic.Value(bool) = .init(false),
+        order: [3]?usize = .{ null, null, null },
+        count: usize = 0,
+        fn exec(raw: *anyopaque, a: Allocator, _: ToolCall, index: usize) !ToolExecutionResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.order[self.count] = index;
+            self.count += 1;
+            if (index == 1) {
+                self.flag.store(true, .seq_cst);
+                return error.Cancelled;
+            }
+            return .{ .model_output = try a.dupe(u8, "ok") };
+        }
+    };
+    const calls = [_]ToolCall{
+        toolCall("c0", "read_file", "{}"),
+        toolCall("c1", "read_file", "{}"),
+        toolCall("c2", "read_file", "{}"),
+    };
+    var ctx: SeqCtx = .{};
+    var run = try runParallelCalls(alloc, &calls, .{
+        .exec_ctx = &ctx,
+        .execute = SeqCtx.exec,
+        .format_ctx = &ctx,
+        .format_error = parallelTestFormatError,
+        .cancel_flag = &ctx.flag,
+        .sequential = true,
+    });
+    defer run.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), ctx.count);
+    try std.testing.expectEqualSlices(?usize, &.{ 0, 1, null }, &ctx.order);
+    try std.testing.expect(run.attempts[0] == .completed);
+    try std.testing.expect(run.attempts[1] == .cancelled);
+    try std.testing.expect(run.attempts[2] == .cancelled);
+    try std.testing.expectEqual(@as(?usize, 1), run.first_cancelled_index);
 }

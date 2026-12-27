@@ -94,7 +94,7 @@ const max_instruction_decisions: usize = 512;
 /// traced, so a burst of observe-only events cannot start a thread for each one.
 const max_detached_runs: usize = 8;
 
-/// How long the SessionEnd hooks of one exit may run together, in milliseconds (R2.5). A SessionEnd hook
+/// How long the SessionEnd hooks of one exit may run together, in milliseconds (RULES P2). A SessionEnd hook
 /// that needs longer is stopped at this budget. The sessions of one exit share it, so exit waits at most
 /// this long for them.
 const session_end_exit_budget_ms: i64 = 1500;
@@ -148,7 +148,7 @@ pub const Runtime = struct {
 
     /// The awake-clock time an exit's SessionEnd hooks must finish by, or null for a session that does not end
     /// at exit. The first exit sets the deadline, and every later exit of this runtime uses it, so the runtime
-    /// shares one budget (R2.5). TUI and ACP reach it through `endSession`, and `deinit` through `endOpenSessions`.
+    /// shares one budget (RULES P2). TUI and ACP reach it through `endSession`, and `deinit` through `endOpenSessions`.
     fn exitDeadline(self: *Runtime, reason: []const u8) ?i64 {
         if (!std.mem.eql(u8, reason, "exit")) return null;
         const proposed = awakeMs() + session_end_exit_budget_ms;
@@ -159,13 +159,13 @@ pub const Runtime = struct {
 
     /// Sets the awake-clock time by which the SessionEnd hooks of the process's exit must finish: the time the
     /// exit hands over to its save (`closer.exitHandoverMs`), so the hooks share the exit's one budget instead of a
-    /// budget of their own (R2.5). An exit deadline set first stands.
+    /// budget of their own (RULES P2). An exit deadline set first stands.
     pub fn setExitDeadline(self: *Runtime, deadline_ms: i64) void {
         _ = self.exit_deadline_ms.cmpxchgStrong(0, deadline_ms, .acq_rel, .acquire);
     }
 
     pub fn deinit(self: *Runtime) void {
-        // Exit stays fast (R2.5): background runs stop at once, and the SessionEnd hooks run under a budget.
+        // Exit stays fast (RULES P2): background runs stop at once, and the SessionEnd hooks run under a budget.
         // `exiting` is set under `mutex`, the lock `dispatchDetached` holds while it starts a run, so no run starts after this.
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
@@ -174,7 +174,7 @@ pub const Runtime = struct {
         // A background run still reads this runtime, so wait for it before anything is freed.
         self.waitDetached();
         self.endOpenSessions();
-        // Stops the hook groups this runtime started and still has live (R3.9). Each runtime stops only its own
+        // Stops the hook groups this runtime started and still has live (RULES D7). Each runtime stops only its own
         // groups, so a temporary runtime, such as the one `/hook test` makes, leaves the app's hooks running.
         live_groups.killOwned(self.native.owner);
         self.freePendingNotes();
@@ -785,7 +785,7 @@ pub const Runtime = struct {
             .match_value = reason,
             .fields = &fields,
         };
-        // A switch is not an exit, so its hooks run on a background thread and the caller returns at once (R2.1).
+        // A switch is not an exit, so its hooks run on a background thread and the caller returns at once (RULES H3).
         // `dispatchDetached` copies the event before it returns, so `project` and the arena may go away after it.
         if (deadline == null) {
             self.dispatchDetached(event, entry.info.trust_required);
@@ -960,7 +960,7 @@ fn eventBytes(ev: hooks.Event) usize {
     return total;
 }
 
-/// Caps the hook processes of one exit's SessionEnd runs at a shared deadline (R2.5). A process that would
+/// Caps the hook processes of one exit's SessionEnd runs at a shared deadline (RULES P2). A process that would
 /// start after the deadline does not start, and one that runs past it is stopped there. The engine reaches
 /// processes only through `Host.run_process`, so this host wraps the native one and changes no engine code.
 const ExitBudget = struct {

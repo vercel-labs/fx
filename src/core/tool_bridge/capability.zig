@@ -84,6 +84,10 @@ pub const CallOutcome = struct {
 pub const Lookup = union(enum) {
     /// Every tool of the named server.
     list: []const u8,
+    /// Every tool of the named server from the already-loaded catalog snapshot.
+    /// Internal only (for continuation pagination after an initial search in
+    /// the same operation); not exposed on `tool_bridge/wire.zig`.
+    list_cached: []const u8,
     /// The tools that best match a query.
     search: []const u8,
     /// One tool's arguments and description.

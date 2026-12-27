@@ -2,7 +2,7 @@
 //! (`tests/tla/mcp_host/SharedServers.tla` HealsWithoutCall). The first try
 //! goes at once; a try that fails waits 1, 2, 4, 8 and 8 s before the next,
 //! and after five failed tries the session stops trying until the next need
-//! or call (`RULES.md` R3.3, R2.3). Pure: the caller passes the time.
+//! or call (`RULES.md` D5, RULES D10). Pure: the caller passes the time.
 const std = @import("std");
 
 /// The waits after each failed try, in milliseconds.

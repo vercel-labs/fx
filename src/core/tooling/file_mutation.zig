@@ -2,7 +2,9 @@ const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const diff_mod = @import("../output/diff.zig");
+const display_width = @import("../shared/display_width.zig");
 const edit_range = @import("edit_range.zig");
 const file_mutation_contract = @import("file_mutation_contract.zig");
 const io_mod = @import("../shared/io.zig");
@@ -1778,8 +1780,11 @@ const min_shared_bytes = 8;
 const min_shared_divisor = 2;
 const max_listed_lines = 5;
 const max_shown_occurrences = 3;
-/// Lines shown before each occurrence of a not-unique old_string.
+/// Lines shown before and after each occurrence of a not-unique old_string.
 const context_lines_before = 2;
+const context_lines_after = 2;
+/// Maximum distinct differing replacement/control codepoints noted on a near-match (`RULES.md` D8).
+const max_noted_codepoints = 4;
 /// Bounds the line comparison on large files; a longer old_string still
 /// places its window by its first lines.
 const max_compared_lines = 256;
@@ -1825,9 +1830,124 @@ fn notFoundMessage(alloc: Allocator, content: []const u8, old_string: []const u8
     } else {
         try out.print(alloc, edit_failed_label ++ not_found_words ++ " in file; the closest match is lines {d}-{d}.\nThey currently read:\n", .{ span.first + 1, span.last + 1 });
     }
-    try out.appendSlice(alloc, content[span.start..span.end]);
+    const snippet = content[span.start..span.end];
+    try out.appendSlice(alloc, snippet);
     try out.appendSlice(alloc, "\nIf the change is already applied, do not retry this edit.");
+    try appendHiddenCodepointNote(alloc, &out, snippet, old_string);
     return out.toOwnedSlice(alloc);
+}
+
+const Utf8TokenKind = union(enum) {
+    codepoint: u21,
+    invalid_byte: u8,
+};
+
+const Utf8Token = struct {
+    len: u8,
+    kind: Utf8TokenKind,
+};
+
+const NotedCodepoints = struct {
+    items: [max_noted_codepoints]Utf8TokenKind = undefined,
+    count: usize = 0,
+    more: bool = false,
+
+    fn add(self: *NotedCodepoints, kind: Utf8TokenKind) void {
+        for (self.items[0..self.count]) |existing| {
+            if (std.meta.eql(existing, kind)) return;
+        }
+        if (self.count == self.items.len) {
+            self.more = true;
+            return;
+        }
+        self.items[self.count] = kind;
+        self.count += 1;
+    }
+};
+
+fn nextUtf8Token(text: []const u8, index: usize) Utf8Token {
+    const first = text[index];
+    const seq_len = std.unicode.utf8ByteSequenceLength(first) catch return .{ .len = 1, .kind = .{ .invalid_byte = first } };
+    if (index + seq_len > text.len) return .{ .len = 1, .kind = .{ .invalid_byte = first } };
+    const cp = display_width.decodeUtf8Sequence(text[index .. index + seq_len]) catch return .{ .len = 1, .kind = .{ .invalid_byte = first } };
+    return .{ .len = @intCast(seq_len), .kind = .{ .codepoint = cp } };
+}
+
+fn isFlaggedCodepoint(cp: u21) bool {
+    return cp == 0xFFFD or (cp < 0x20 and cp != '\n') or cp == 0x7F or (cp >= 0x80 and cp <= 0x9F);
+}
+
+fn recordFlaggedTokens(noted: *NotedCodepoints, text: []const u8) void {
+    var i: usize = 0;
+    while (i < text.len and !noted.more) {
+        const token = nextUtf8Token(text, i);
+        i += token.len;
+        switch (token.kind) {
+            .codepoint => |cp| if (isFlaggedCodepoint(cp)) noted.add(token.kind),
+            .invalid_byte => noted.add(token.kind),
+        }
+    }
+}
+
+fn collectLineHiddenDiffs(noted: *NotedCodepoints, file_line: []const u8, old_line: []const u8) void {
+    var fi: usize = 0;
+    var oi: usize = 0;
+    while (fi < file_line.len and oi < old_line.len) {
+        const ft = nextUtf8Token(file_line, fi);
+        const ot = nextUtf8Token(old_line, oi);
+        if (!std.meta.eql(ft, ot)) break;
+        fi += ft.len;
+        oi += ot.len;
+    }
+    var file_end = file_line.len;
+    var old_end = old_line.len;
+    while (file_end > fi and old_end > oi and file_line[file_end - 1] == old_line[old_end - 1]) {
+        file_end -= 1;
+        old_end -= 1;
+    }
+    // Keep the trimmed suffix aligned on a UTF-8 lead byte; both suffixes are byte-identical.
+    while (file_end < file_line.len and (file_line[file_end] & 0xc0) == 0x80) {
+        file_end += 1;
+        old_end += 1;
+    }
+    recordFlaggedTokens(noted, file_line[fi..file_end]);
+    recordFlaggedTokens(noted, old_line[oi..old_end]);
+}
+
+/// Appends a bounded note listing distinct differing replacement/control
+/// codepoints (or invalid UTF-8 bytes) between `snippet` and `old_string`,
+/// without mutating the quoted snippet. Trailing `\r` before `\n` is ignored
+/// so ordinary CRLF/LF line-ending differences stay quiet.
+fn appendHiddenCodepointNote(
+    alloc: Allocator,
+    out: *std.ArrayList(u8),
+    snippet: []const u8,
+    old_string: []const u8,
+) error{OutOfMemory}!void {
+    var noted: NotedCodepoints = .{};
+    var file_iter = std.mem.splitScalar(u8, snippet, '\n');
+    var old_iter = std.mem.splitScalar(u8, std.mem.trimEnd(u8, old_string, "\n"), '\n');
+    var lines_checked: usize = 0;
+    while (lines_checked < max_hint_lines and !noted.more) : (lines_checked += 1) {
+        const raw_file = file_iter.next();
+        const raw_old = old_iter.next();
+        if (raw_file == null and raw_old == null) break;
+        const file_raw = raw_file orelse "";
+        const old_raw = raw_old orelse "";
+        const file_line = file_raw[0..withoutCarriageReturn(file_raw, 0, file_raw.len)];
+        const old_line = old_raw[0..withoutCarriageReturn(old_raw, 0, old_raw.len)];
+        collectLineHiddenDiffs(&noted, file_line, old_line);
+    }
+    if (noted.count == 0) return;
+    try out.appendSlice(alloc, "\nNote: differing replacement or control codepoints: ");
+    for (noted.items[0..noted.count], 0..) |item, i| {
+        if (i > 0) try out.appendSlice(alloc, ", ");
+        switch (item) {
+            .codepoint => |cp| try out.print(alloc, "U+{X:0>4}", .{cp}),
+            .invalid_byte => |byte| try out.print(alloc, "0x{X:0>2}", .{byte}),
+        }
+    }
+    if (noted.more) try out.appendSlice(alloc, ", ...");
 }
 
 /// Names the lines of the first occurrences and shows each with the lines
@@ -1877,8 +1997,8 @@ fn occurrenceLines(content: []const u8, old_string: []const u8) OccurrenceLines 
 }
 
 /// Shows up to `max_shown_occurrences` occurrences, each from
-/// `context_lines_before` lines above it to the end of its last line, within
-/// `max_snippet_bytes` in total.
+/// `context_lines_before` lines above it through `context_lines_after` lines
+/// below its last line, within `max_snippet_bytes` in total.
 fn appendOccurrenceSnippets(alloc: Allocator, out: *std.ArrayList(u8), content: []const u8, old_string: []const u8) error{OutOfMemory}!void {
     var shown: usize = 0;
     var shown_bytes: usize = 0;
@@ -1888,15 +2008,16 @@ fn appendOccurrenceSnippets(alloc: Allocator, out: *std.ArrayList(u8), content: 
         const relative = std.mem.find(u8, content[search..], old_string) orelse return;
         const position = search + relative;
         search = position + old_string.len;
-        // An occurrence inside the last snippet is already shown, and a
-        // snippet starts after the one before it.
-        if (shown > 0 and position < previous_end) continue;
-        var begin = contextStart(content, position);
-        if (shown > 0) begin = @min(@max(begin, previous_end + 1), position);
-        const line_end = if (old_string[old_string.len - 1] == '\n')
+        const match_line_end = if (old_string[old_string.len - 1] == '\n')
             search - 1
         else
             std.mem.findScalarPos(u8, content, search, '\n') orelse content.len;
+        // An occurrence whose line already ended inside the last snippet is
+        // already shown, and a snippet starts on the line after the previous one.
+        if (shown > 0 and match_line_end <= previous_end) continue;
+        var begin = contextStart(content, position);
+        if (shown > 0) begin = @max(begin, previous_end + 1);
+        const line_end = contextEnd(content, match_line_end);
         const end = withoutCarriageReturn(content, begin, line_end);
         if (shown_bytes + (end - begin) > max_snippet_bytes) return;
         const first_line = 1 + std.mem.count(u8, content[0..begin], "\n");
@@ -1924,6 +2045,20 @@ fn contextStart(content: []const u8, position: usize) usize {
         lines_back += 1;
     }
     return begin;
+}
+
+/// The end of the line `context_lines_after` lines below the line ending at
+/// `line_end` (the index of its `\n` or `content.len`), stopping before a
+/// trailing newline at EOF so no empty line is added.
+fn contextEnd(content: []const u8, line_end: usize) usize {
+    var end = line_end;
+    var lines_after: usize = 0;
+    while (lines_after < context_lines_after and end < content.len) : (lines_after += 1) {
+        const next_start = end + 1;
+        if (next_start >= content.len) break;
+        end = std.mem.findScalarPos(u8, content, next_start, '\n') orelse content.len;
+    }
+    return end;
 }
 
 /// A CRLF line ends in `\r\n`, so a quoted range that leaves out its last
@@ -2001,7 +2136,7 @@ fn votedWindowStart(
     var best: ?usize = null;
     for (0..starts.len) |file_index| {
         const file_line = trimmedLine(lineAt(content, starts, file_index));
-        if (file_line.len < min_anchor_bytes) continue;
+        if (file_line.len < min_anchor_bytes or (build_options.builtin_tools and !build_options.libfx and !hasWordCodepoint(file_line))) continue;
         for (old_lines, 0..) |old_line, old_index| {
             if (!std.mem.eql(u8, file_line, old_line)) continue;
             const slot = file_index + old_count - 1 - old_index;
@@ -2016,6 +2151,7 @@ fn votedWindowStart(
 /// When no line agrees, the longest old line places the window if one file
 /// line shares enough of its start or end.
 fn loneLineWindowStart(content: []const u8, starts: []const usize, old_lines: []const []const u8) ?usize {
+    if (comptime build_options.builtin_tools and !build_options.libfx) return loneLineContiguousWindowStart(content, starts, old_lines);
     var anchor_index: usize = 0;
     for (old_lines, 0..) |line, i| {
         if (line.len > old_lines[anchor_index].len) anchor_index = i;
@@ -2043,6 +2179,81 @@ fn sharedEdgeBytes(file_line: []const u8, anchor: []const u8) usize {
     var suffix: usize = 0;
     while (suffix < limit and file_line[file_line.len - 1 - suffix] == anchor[anchor.len - 1 - suffix]) suffix += 1;
     return @max(prefix, suffix);
+}
+
+fn hasWordCodepoint(text: []const u8) bool {
+    var i: usize = 0;
+    while (i < text.len) : (i += nextUtf8Token(text, i).len) {
+        const cp = if (nextUtf8Token(text, i).kind == .codepoint) nextUtf8Token(text, i).kind.codepoint else continue;
+        if (if (cp < 0x80) std.ascii.isAlphanumeric(@intCast(cp)) else cp >= 0xC0 and (cp < 0x2000 or cp > 0x206F) and (cp < 0x2500 or cp > 0x259F) and (cp < 0x3000 or cp > 0x303F) and cp != 0xFFFD) return true;
+    }
+    return false;
+}
+
+fn loneLineContiguousWindowStart(content: []const u8, starts: []const usize, old_lines: []const []const u8) ?usize {
+    var order: [max_compared_lines]u8, var count: usize, var budget: usize = .{ undefined, 0, 32 * mib };
+    outer: for (old_lines[0..@min(old_lines.len, max_compared_lines)], 0..) |line, i| {
+        if (line.len < min_shared_bytes or line.len > max_hint_bytes or !hasWordCodepoint(line)) continue;
+        for (order[0..count]) |prev| if (std.mem.eql(u8, old_lines[prev], line)) continue :outer;
+        var pos = count;
+        while (pos > 0 and old_lines[order[pos - 1]].len < line.len) : (pos -= 1) order[pos] = order[pos - 1];
+        order[pos], count = .{ @intCast(i), count + 1 };
+    }
+    for (order[0..count]) |idx| {
+        const anchor, var best_len: usize, var best_line: usize = .{ old_lines[idx], 0, 0 };
+        const required = @max(min_shared_bytes, @divCeil(anchor.len, min_shared_divisor));
+        for (0..starts.len) |fi| {
+            const raw, const needed = .{ lineAt(content, starts, fi), @max(required, best_len + 1) };
+            if (raw.len < needed) continue;
+            const fl = trimmedLine(raw);
+            budget -|= raw.len - fl.len;
+            const shared = if (fl.len >= needed) sharedContiguousBytes(fl, anchor, needed, &budget) else 0;
+            best_len, best_line = if (shared > best_len) .{ shared, fi } else .{ best_len, best_line };
+            if (budget == 0 or best_len == anchor.len) break;
+        }
+        if (best_len >= required) return best_line -| idx;
+        if (budget == 0) break;
+    }
+    return null;
+}
+
+noinline fn sharedContiguousBytes(file_line: []const u8, anchor: []const u8, needed: usize, budget: *usize) usize {
+    if (needed < min_shared_bytes or needed > anchor.len or needed > file_line.len or budget.* == 0) return 0;
+    const plen, var best: usize, var poff: usize = .{ needed / 2, 0, 0 };
+    while (poff + plen <= anchor.len and budget.* > 0 and best < anchor.len) : (poff += plen) {
+        const probe = anchor[poff .. poff + plen];
+        const uniform, var as, var ae, var pos: usize = .{ std.mem.allEqual(u8, probe, probe[0]), poff, poff + plen, 0 };
+        while (uniform and as > 0 and anchor[as - 1] == probe[0]) as -= 1;
+        while (uniform and ae < anchor.len and anchor[ae] == probe[0]) ae += 1;
+        while (pos + plen <= file_line.len and budget.* > 0 and best < anchor.len) {
+            const lim = @min(file_line.len, pos +| budget.*);
+            const hit = pos + ((if (lim - pos >= plen) std.mem.find(u8, file_line[pos..lim], probe) else null) orelse {
+                budget.* -|= lim - pos;
+                break;
+            });
+            var re = hit + plen;
+            while (uniform and re < lim and file_line[re] == probe[0]) re += 1;
+            budget.* -|= re - pos;
+            const h0 = if (uniform and hit + (poff - as) + plen <= re) hit + (poff - as) else hit;
+            best = @max(best, expandSharedMatch(file_line, anchor, h0, poff, plen, @max(needed, best + 1), budget));
+            if (uniform and re >= hit + (ae - poff) and re - (ae - poff) != h0) best = @max(best, expandSharedMatch(file_line, anchor, re - (ae - poff), poff, plen, @max(needed, best + 1), budget));
+            pos = if (uniform) re else hit + 1;
+        }
+    }
+    return best;
+}
+
+fn expandSharedMatch(fl: []const u8, an: []const u8, hit: usize, poff: usize, plen: usize, min_len: usize, budget: *usize) usize {
+    var l: usize, var r: usize = .{ 0, 0 };
+    while (l < hit and l < poff and fl[hit - 1 - l] == an[poff - 1 - l]) l += 1;
+    while (hit + plen + r < fl.len and poff + plen + r < an.len and fl[hit + plen + r] == an[poff + plen + r]) r += 1;
+    budget.* -|= l + r;
+    var s, var e = .{ hit - l, hit + plen + r };
+    while (s < e and (fl[s] & 0xc0) == 0x80) s += 1;
+    var lead = e -| 1;
+    while (lead > s and e - lead < 4 and (fl[lead] & 0xc0) == 0x80) lead -= 1;
+    if (e > s and lead + (std.unicode.utf8ByteSequenceLength(fl[lead]) catch 1) > e) e = lead;
+    return if (e - s >= min_len and hasWordCodepoint(fl[s..e])) e - s else 0;
 }
 
 /// The `old_count` lines from `first`, cut at the file's end and at
@@ -2666,6 +2877,65 @@ test "zero-occurrence edit failure explains recovery and leaves the file untouch
     try std.testing.expectEqualStrings("export interface RacePlan {\n  laps: number;\n}\n", unchanged);
 }
 
+test "a failed edit notes differing replacement and control codepoints after the advice" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const replacement_file = "header line\nconst label_text = \"alpha_\xef\xbf\xbd_beta\";\nfooter line\n";
+    const replacement_msg = try notFoundMessage(arena, replacement_file, "const label_text = \"alpha_?_beta\";");
+    try std.testing.expect(std.mem.find(u8, replacement_msg, "const label_text = \"alpha_\xef\xbf\xbd_beta\";\nIf the change is already applied, do not retry this edit.") != null);
+    try std.testing.expect(std.mem.find(u8, replacement_msg, "U+FFFD") != null);
+
+    const control_file = "header line\nconst label_text = \"alpha_\x0b_beta\";\nfooter line\n";
+    const control_msg = try notFoundMessage(arena, control_file, "const label_text = \"alpha_ _beta\";");
+    try std.testing.expect(std.mem.find(u8, control_msg, "U+000B") != null);
+
+    const many_file = "const sample_prefix = \"\x01\x02\x03\x04\x05\x7f\xc2\x85\";\n";
+    const many_msg = try notFoundMessage(arena, many_file, "const sample_prefix = \"_______\";");
+    try std.testing.expect(std.mem.find(u8, many_msg, "U+0001") != null);
+    try std.testing.expect(std.mem.find(u8, many_msg, "U+0004") != null);
+    try std.testing.expect(std.mem.find(u8, many_msg, "U+0005") == null);
+
+    const plain_file = "header line\nconst label_text = \"alpha_one_beta\";\nfooter line\n";
+    const plain_msg = try notFoundMessage(arena, plain_file, "const label_text = \"alpha_two_beta\";");
+    try std.testing.expect(std.mem.find(u8, plain_msg, "U+") == null);
+
+    // Same replacement character on both sides is not a differing codepoint.
+    const shared_file = "header line\nconst label_text = \"\xef\xbf\xbd_alpha_one\";\nfooter line\n";
+    const shared_msg = try notFoundMessage(arena, shared_file, "const label_text = \"\xef\xbf\xbd_alpha_two\";");
+    try std.testing.expect(std.mem.find(u8, shared_msg, "U+FFFD") == null);
+
+    // DEL, C1, old_string-side control, and invalid raw UTF-8 byte.
+    const extra_file = "const sample_prefix = \"\x7f\xc2\x85_\xff\";\n";
+    const extra_msg = try notFoundMessage(arena, extra_file, "const sample_prefix = \"__\x07_\";");
+    try std.testing.expect(std.mem.find(u8, extra_msg, "U+007F") != null);
+    try std.testing.expect(std.mem.find(u8, extra_msg, "U+0085") != null);
+    try std.testing.expect(std.mem.find(u8, extra_msg, "0xFF") != null);
+    try std.testing.expect(std.mem.find(u8, extra_msg, "U+0007") != null);
+
+    // Plain detail never leaks file bytes or codepoint notes.
+    try std.testing.expectEqualStrings(not_found_message, try matchFailureMessage(arena, .plain, replacement_file, "const label_text = \"alpha_?_beta\";", 0));
+}
+
+test "a not-unique edit includes two lines after each occurrence" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const content =
+        "b3\nb2\nb1\ntarget_line\na1\na2\na3\n" ++
+        "mid\n" ++
+        "d3\nd2\nd1\ntarget_line\nc1\nc2\nc3\n";
+    const msg = try notUniqueMessage(arena, content, "target_line", 2);
+    try std.testing.expectEqualStrings(
+        "edit_file failed: old_string is not unique (found 2 occurrences, on lines 4, 12), provide more context\n" ++
+            "Lines 2-6 read:\nb2\nb1\ntarget_line\na1\na2\n" ++
+            "Lines 10-14 read:\nd2\nd1\ntarget_line\nc1\nc2",
+        msg,
+    );
+}
+
 test "a failed edit shows the lines it most likely meant" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -2731,23 +3001,23 @@ test "a not-unique edit names the lines of its occurrences" {
     const arena = arena_state.allocator();
     try std.testing.expectEqualStrings(
         "edit_file failed: old_string is not unique (found 3 occurrences, on lines 1, 3), provide more context\n" ++
-            "Line 1 reads:\na = 1; a = 1\nLines 2-3 read:\nb = 2\na = 1",
+            "Lines 1-3 read:\na = 1; a = 1\nb = 2\na = 1",
         try notUniqueMessage(arena, "a = 1; a = 1\nb = 2\na = 1\n", "a = 1", 3),
     );
     try std.testing.expectEqualStrings(
         "edit_file failed: old_string is not unique (found 7 occurrences, on lines 1, 2, 3, 4, 5, ...), provide more context\n" ++
-            "Line 1 reads:\nx\nLine 2 reads:\nx\nLine 3 reads:\nx",
+            "Lines 1-3 read:\nx\nx\nx\nLines 4-6 read:\nx\nx\nx\nLine 7 reads:\nx",
         try notUniqueMessage(arena, "x\nx\nx\nx\nx\nx\nx\n", "x", 7),
     );
-    // A bare newline shows the line each occurrence ends.
+    // A bare newline shows the line each occurrence ends plus trailing context without duplicating lines.
     try std.testing.expectEqualStrings(
-        "edit_file failed: old_string is not unique (found 2 occurrences, on lines 1, 2), provide more context\nLine 1 reads:\na\nLine 2 reads:\nb",
+        "edit_file failed: old_string is not unique (found 2 occurrences, on lines 1, 2), provide more context\nLines 1-2 read:\na\nb",
         try notUniqueMessage(arena, "a\nb\n", "\n", 2),
     );
-    // Each occurrence shows the two lines before it, which name its function.
+    // Each occurrence shows the two lines before and after it, which name its function and surroundings.
     try std.testing.expectEqualStrings(
         "edit_file failed: old_string is not unique (found 2 occurrences, on lines 6, 11), provide more context\n" ++
-            "Lines 4-6 read:\ndef invoice_total(items):\n    total = sum(items)\n    return round(total, 2)\n" ++
+            "Lines 4-8 read:\ndef invoice_total(items):\n    total = sum(items)\n    return round(total, 2)\n\n\n" ++
             "Lines 9-11 read:\ndef refund_total(items):\n    total = sum(items)\n    return round(total, 2)",
         try notUniqueMessage(arena, "\"\"\"Totals.\"\"\"\n\n\ndef invoice_total(items):\n    total = sum(items)\n    return round(total, 2)\n\n\ndef refund_total(items):\n    total = sum(items)\n    return round(total, 2)\n", "    return round(total, 2)", 2),
     );
@@ -2768,7 +3038,7 @@ test "hints for a CRLF file keep its line endings except after the last quoted l
     );
     try std.testing.expectEqualStrings(
         "edit_file failed: old_string is not unique (found 2 occurrences, on lines 1, 3), provide more context\n" ++
-            "Line 1 reads:\na = 1\nLines 2-3 read:\nb = 2\r\na = 1",
+            "Lines 1-3 read:\na = 1\r\nb = 2\r\na = 1",
         try notUniqueMessage(arena, "a = 1\r\nb = 2\r\na = 1\r\n", "a = 1", 2),
     );
 }
@@ -2829,6 +3099,163 @@ fn fuzzEditFailureHints(_: void, smith: *std.testing.Smith) anyerror!void {
     const quote_start = (std.mem.find(u8, message, ":\n") orelse return) + ":\n".len;
     const quote_end = std.mem.findLast(u8, message, "\nIf the change is already applied") orelse return error.TestUnexpectedResult;
     try std.testing.expect(std.mem.find(u8, content, message[quote_start..quote_end]) != null);
+}
+
+test "edit failure hint matching keeps bounds and word invariants for any content and old_string" {
+    const fuzz_seed = @import("fuzz_seed");
+    const seeds = [_][]const u8{
+        fuzz_seed.encode(&.{ .{ .bytes = "0000,0000,0000,0000,12300004\n" }, .{ .bytes = "Q12300004567WXYZ" } }),
+        fuzz_seed.encode(&.{ .{ .bytes = "----------------\n=----------------=\n\xe2\x80\x94\xe2\x80\x94\xe2\x80\x94\xe2\x80\x94\n" }, .{ .bytes = "----------------!" } }),
+        fuzz_seed.encode(&.{ .{ .bytes = "const alpha = 1;\nconst betaValue = computeBeta(2);\n" }, .{ .bytes = "ZZZZ_UNRELATED_LONG_LINE_999999999\nlet betaValue = computeBeta(9)," } }),
+        fuzz_seed.encode(&.{ .{ .bytes = "abcdefg\xc3\xa9\n\xe2\x80\x94abcdefgh\n\xff\x80\xe2\x80\n" }, .{ .bytes = "abcdefg\xc3\xa8" } }),
+    };
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzEditFailureHintMatching, &seeds);
+    try std.testing.fuzz({}, fuzzEditFailureHintMatching, .{ .corpus = &(seeds ++ @import("fuzz_corpus").edit_failure_hint_matching.*) });
+}
+
+test "every saved input of the edit_failure_hint_matching fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").edit_failure_hint_matching, edit_failure_hint_matching_buffer_bytes);
+}
+
+const edit_failure_hint_matching_buffer_bytes = 4096;
+
+fn fuzzEditFailureHintMatching(_: void, smith: *std.testing.Smith) anyerror!void {
+    var content_buf: [edit_failure_hint_matching_buffer_bytes]u8 = undefined;
+    const content = content_buf[0..smith.slice(&content_buf)];
+    var old_buf: [512]u8 = undefined;
+    const old_string = old_buf[0..smith.slice(&old_buf)];
+    if (old_string.len == 0 or std.mem.find(u8, content, old_string) != null) return;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expectEqualStrings(not_found_message, try matchFailureMessage(arena, .plain, content, old_string, 0));
+    const message = try notFoundMessage(arena, content, old_string);
+    try std.testing.expect(message.len <= max_hint_bytes + 512);
+    if (std.mem.eql(u8, message, not_found_message)) return;
+    try std.testing.expect(hasWordCodepoint(old_string));
+    try std.testing.expect(hasWordCodepoint(content));
+    const span = (try closestLines(arena, content, old_string)) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(span.first <= span.last);
+    try std.testing.expect(span.last - span.first + 1 <= max_hint_lines);
+    try std.testing.expect(span.end - span.start <= max_hint_bytes);
+    try std.testing.expect(span.start == 0 or content[span.start - 1] == '\n');
+    const quote_start = (std.mem.find(u8, message, ":\n") orelse return error.TestUnexpectedResult) + ":\n".len;
+    const quote_end = std.mem.findLast(u8, message, "\nIf the change is already applied") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualSlices(u8, content[span.start..span.end], message[quote_start..quote_end]);
+}
+
+fn refSharedContiguousBytes(file_line: []const u8, anchor: []const u8, needed: usize) usize {
+    var best: usize = 0;
+    for (0..file_line.len) |i| {
+        for (0..anchor.len) |j| {
+            if (i > 0 and j > 0 and file_line[i - 1] == anchor[j - 1]) continue;
+            var k: usize = 0;
+            while (i + k < file_line.len and j + k < anchor.len and file_line[i + k] == anchor[j + k]) k += 1;
+            if (k <= best or k < needed) continue;
+            var s = i;
+            var e = i + k;
+            while (s < e and (file_line[s] & 0xc0) == 0x80) s += 1;
+            var lead = e -| 1;
+            while (lead > s and e - lead < 4 and (file_line[lead] & 0xc0) == 0x80) lead -= 1;
+            if (e > s and lead + (std.unicode.utf8ByteSequenceLength(file_line[lead]) catch 1) > e) e = lead;
+            if (e - s >= needed and e - s > best and hasWordCodepoint(file_line[s..e])) best = e - s;
+        }
+    }
+    return best;
+}
+
+test "edit_failure_hint word check, contiguous matching, UTF-8 boundaries, and multi-line fallback" {
+    try std.testing.expect(!hasWordCodepoint(""));
+    try std.testing.expect(!hasWordCodepoint("_-! ~{}[]();:,./\\\x00\x7f"));
+    try std.testing.expect(!hasWordCodepoint("\xc2\x80\xc2\xbf"));
+    try std.testing.expect(!hasWordCodepoint("\xe2\x80\x80\xe2\x80\x94\xe2\x81\xaf")); // U+2000..U+206F
+    try std.testing.expect(!hasWordCodepoint("\xe2\x94\x80\xe2\x96\x9f")); // U+2500..U+259F
+    try std.testing.expect(!hasWordCodepoint("\xe3\x80\x80\xe3\x80\xbf")); // U+3000..U+303F
+    try std.testing.expect(!hasWordCodepoint("\xef\xbf\xbd")); // U+FFFD
+    try std.testing.expect(!hasWordCodepoint("\xff\x80\xe2\x80\xc0\x80")); // invalid UTF-8
+    try std.testing.expect(hasWordCodepoint("a"));
+    try std.testing.expect(hasWordCodepoint("Z"));
+    try std.testing.expect(hasWordCodepoint("7"));
+    try std.testing.expect(hasWordCodepoint("\xff\xc3\x80")); // U+00C0 after invalid byte
+    try std.testing.expect(hasWordCodepoint("\xe1\xbf\xbf")); // U+1FFF
+    try std.testing.expect(hasWordCodepoint("\xe2\x81\xb0")); // U+2070
+    try std.testing.expect(hasWordCodepoint("\xe2\x93\xbf")); // U+24FF
+    try std.testing.expect(hasWordCodepoint("\xe2\x96\xa0")); // U+25A0
+    try std.testing.expect(hasWordCodepoint("\xe2\xbf\xbf")); // U+2FFF
+    try std.testing.expect(hasWordCodepoint("\xe3\x81\x80")); // U+3040
+    try std.testing.expect(hasWordCodepoint("\xef\xbf\xbc")); // U+FFFC
+    try std.testing.expect(hasWordCodepoint("\xef\xbf\xbe")); // U+FFFE
+
+    var budget: usize = 32 * mib;
+    // Fifth hit of uniform probe "0000" yields the exact 8-byte interior match.
+    try std.testing.expectEqual(@as(usize, 8), sharedContiguousBytes("0000,0000,0000,0000,12300004", "Q12300004567WXYZ", 8, &budget));
+    // Uniform-byte 2-endpoint jump aligns left, right, and pure interior runs.
+    try std.testing.expectEqual(@as(usize, 11), sharedContiguousBytes("x" ++ text_utils.repeat("a", 10) ++ "z", "x" ++ text_utils.repeat("a", 12) ++ "y", 8, &budget));
+    try std.testing.expectEqual(@as(usize, 11), sharedContiguousBytes("z" ++ text_utils.repeat("a", 10) ++ "y", "x" ++ text_utils.repeat("a", 12) ++ "y", 8, &budget));
+    try std.testing.expectEqual(@as(usize, 21), sharedContiguousBytes("z" ++ text_utils.repeat("a", 21) ++ "z", text_utils.repeat("a", 42), 21, &budget));
+    try std.testing.expectEqual(@as(usize, 2048), sharedContiguousBytes("Z" ++ text_utils.repeat("A", 2048) ++ text_utils.repeat("B", 2046) ++ "W", "X" ++ text_utils.repeat("A", 2048) ++ text_utils.repeat("C", 2046) ++ "Y", 2048, &budget));
+    // UTF-8 inward trim drops split trailing and leading multi-byte sequences before checking floors.
+    try std.testing.expectEqual(@as(usize, 0), sharedContiguousBytes("abcdefg\xc3\xa9", "abcdefg\xc3\xa8", 8, &budget));
+    try std.testing.expectEqual(@as(usize, 8), sharedContiguousBytes("abcdefgh\xc3\xa9", "abcdefgh\xc3\xa8", 8, &budget));
+    try std.testing.expectEqual(@as(usize, 0), sharedContiguousBytes("\xe2\x80\x94abcdefg", "\xe3\x80\x94abcdefg", 8, &budget));
+    try std.testing.expectEqual(@as(usize, 8), sharedContiguousBytes("\xe2\x80\x94abcdefgh", "\xe3\x80\x94abcdefgh", 8, &budget));
+    try std.testing.expectEqual(@as(usize, 0), sharedContiguousBytes("abcdefg\xf0\x9f\x98\x80", "abcdefg\xf0\x9f\x98\x81", 8, &budget));
+    try std.testing.expectEqual(@as(usize, 8), sharedContiguousBytes("x" ++ text_utils.repeat("\xc3\x80", 4) ++ "y", "z" ++ text_utils.repeat("\xc3\x80", 4) ++ "w", 8, &budget));
+    // Punctuation-only matched run is rejected even when both lines contain a word codepoint.
+    try std.testing.expectEqual(@as(usize, 0), sharedContiguousBytes("--------a", "--------b", 8, &budget));
+    // Small budget stops cleanly without underflow.
+    var tiny: usize = 3;
+    try std.testing.expectEqual(@as(usize, 0), sharedContiguousBytes("abcdefghijklmnop", "abcdefghijklmnop", 8, &tiny));
+    try std.testing.expectEqual(@as(usize, 0), tiny);
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Punctuation-only banners stay hintless across both voting and lone-line paths.
+    try std.testing.expectEqualStrings(not_found_message, try notFoundMessage(arena, "----------------\n----------------\n", "----------------\n----------------!"));
+    try std.testing.expectEqualStrings(not_found_message, try notFoundMessage(arena, "\xe2\x80\x94\xe2\x80\x94\xe2\x80\x94\xe2\x80\x94\n", "\xe2\x80\x94\xe2\x80\x94\xe2\x80\x94\xe2\x80\x94!"));
+    // 4097-byte anchor is skipped while 4096-byte interior anchor matches.
+    const line4096 = "Z" ++ text_utils.repeat("A", 2048) ++ text_utils.repeat("B", 2046) ++ "W\n";
+    try std.testing.expect(std.mem.startsWith(u8, try notFoundMessage(arena, line4096, "X" ++ text_utils.repeat("A", 2048) ++ text_utils.repeat("C", 2046) ++ "Y"), "edit_file failed: old_string not found in file; the closest match is line 1."));
+    try std.testing.expectEqualStrings(not_found_message, try notFoundMessage(arena, line4096, "X" ++ text_utils.repeat("A", 2048) ++ text_utils.repeat("C", 2047) ++ "Y"));
+    // Multi-line fallback: equal-length ties and duplicates keep the earliest line.
+    const tie_file = "header\nalphaUniqueOne\nbetaUniqueTwo!\nfooter\n";
+    const tie_span = (try closestLines(arena, tie_file, "alphaUniqueTwo\nbetaUniqueOne!")).?;
+    try std.testing.expectEqual(@as(usize, 1), tie_span.first);
+    const dedup_span = (try closestLines(arena, "h1\nh2\nconst targetGamma = 1;\n", "UNRELATED_MISS_LINE\nUNRELATED_MISS_LINE\nlet targetGamma = 9,")).?;
+    try std.testing.expectEqual(@as(usize, 0), dedup_span.first);
+    try std.testing.expectEqual(@as(usize, 2), dedup_span.last);
+}
+
+test "edit_failure_hint deterministic seeded oracle matches reference matcher" {
+    var prng: std.Random.DefaultPrng = .init(0x5eedb812);
+    const rand = prng.random();
+    const alphabets = [_][]const u8{
+        "ab01-",
+        "0a\xc3\xa8\xa9\xe2\x80\x94\xff",
+        "abcdefgh01234567_-!",
+    };
+    var fl_buf: [96]u8 = undefined;
+    var an_buf: [64]u8 = undefined;
+    for (0..2000) |case_idx| {
+        const alpha = alphabets[case_idx % alphabets.len];
+        const an_len = rand.intRangeAtMost(usize, 8, an_buf.len);
+        const fl_len = rand.intRangeAtMost(usize, 0, fl_buf.len);
+        for (an_buf[0..an_len]) |*b| b.* = alpha[rand.uintLessThan(usize, alpha.len)];
+        for (fl_buf[0..fl_len]) |*b| b.* = alpha[rand.uintLessThan(usize, alpha.len)];
+        if (fl_len >= 8 and rand.boolean()) {
+            const copy_len = rand.intRangeAtMost(usize, 4, @min(an_len, fl_len));
+            const src = rand.uintLessThan(usize, an_len - copy_len + 1);
+            const dst = rand.uintLessThan(usize, fl_len - copy_len + 1);
+            @memcpy(fl_buf[dst..][0..copy_len], an_buf[src..][0..copy_len]);
+        }
+        const required = @max(min_shared_bytes, @divCeil(an_len, min_shared_divisor));
+        const needed = rand.intRangeAtMost(usize, required, an_len);
+        var budget: usize = 32 * mib;
+        const got = sharedContiguousBytes(fl_buf[0..fl_len], an_buf[0..an_len], needed, &budget);
+        const expected = refSharedContiguousBytes(fl_buf[0..fl_len], an_buf[0..an_len], needed);
+        try std.testing.expectEqual(expected, got);
+    }
 }
 
 test "an edit copied from tool output that escaped a carried tag edits the file's tag (D93)" {
