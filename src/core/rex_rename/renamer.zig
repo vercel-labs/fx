@@ -44,6 +44,7 @@ const Pending = struct {
     rex_bin_dir: []const u8,
     block: []const u8,
     workspace_root: []const u8,
+    home: ?[]const u8,
 
     fn label(self: *const Pending) []const u8 {
         return self.label_buf[0..self.label_len];
@@ -206,7 +207,7 @@ pub const Renamer = struct {
     }
 
     fn apply(self: *Renamer, pending: *const Pending) Outcome {
-        const rex_path = gate.rexPath(self.alloc, pending.rex_bin_dir, pending.workspace_root) orelse return .rex_unavailable;
+        const rex_path = gate.rexPath(self.alloc, pending.rex_bin_dir, pending.workspace_root, pending.home) orelse return .rex_unavailable;
         defer self.alloc.free(rex_path);
         const cli: rex_cli.Cli = .{ .rex_path = rex_path, .cancel = &self.cancel };
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
@@ -268,12 +269,15 @@ fn createPending(alloc: std.mem.Allocator, label: []const u8, target: gate.Targe
     const block = try alloc.dupe(u8, target.block);
     errdefer alloc.free(block);
     const root = try alloc.dupe(u8, workspace_root);
+    errdefer alloc.free(root);
+    const home = if (target.home) |path| try alloc.dupe(u8, path) else null;
     pending.* = .{
         .label_buf = undefined,
         .label_len = label.len,
         .rex_bin_dir = rex_bin_dir,
         .block = block,
         .workspace_root = root,
+        .home = home,
     };
     @memcpy(pending.label_buf[0..label.len], label);
     return pending;
@@ -283,6 +287,7 @@ fn destroyPending(alloc: std.mem.Allocator, pending: *Pending) void {
     alloc.free(pending.rex_bin_dir);
     alloc.free(pending.block);
     alloc.free(pending.workspace_root);
+    if (pending.home) |home| alloc.free(home);
     alloc.destroy(pending);
 }
 
@@ -363,7 +368,7 @@ const Lab = struct {
 
     fn ask(lab: *Lab, title: []const u8, setting_on: bool) void {
         lab.renamer.request(testing.allocator, .{
-            .env = .{ .rex_bin_dir = lab.rex_bin_dir, .rex_block = "block:fx-test", .rex_server = "unix:///tmp/fx-test-rex.sock" },
+            .env = .{ .rex_bin_dir = lab.rex_bin_dir, .rex_block = "block:fx-test", .rex_server = "unix:///tmp/fx-test-rex.sock", .home = null },
             .workspace_root = lab.workspace_root,
             .setting_on = setting_on,
             .title = title,
@@ -499,7 +504,7 @@ test "outside a Rex terminal fx runs no rex" {
     defer lab.destroy();
 
     lab.renamer.request(testing.allocator, .{
-        .env = .{ .rex_bin_dir = lab.rex_bin_dir, .rex_block = null, .rex_server = null },
+        .env = .{ .rex_bin_dir = lab.rex_bin_dir, .rex_block = null, .rex_server = null, .home = null },
         .workspace_root = lab.workspace_root,
         .setting_on = true,
         .title = "Fix login redirect",
