@@ -200,9 +200,12 @@ fn formatPermissionCommandIdentity(
     );
 }
 
-/// Removes the opaque placement and environment prefixes only for configured permission-rule
-/// matching and human-facing policy display. Session grants retain it.
-pub fn commandFromPermissionIdentity(identity: []const u8) []const u8 {
+const ParsedPermissionIdentity = struct {
+    shell_path: ?[]const u8,
+    command: []const u8,
+};
+
+fn parsePermissionIdentity(identity: []const u8) ParsedPermissionIdentity {
     const placed_identity = withoutPlacement(identity);
     const environment_identity = if (std.mem.startsWith(
         u8,
@@ -213,17 +216,29 @@ pub fn commandFromPermissionIdentity(identity: []const u8) []const u8 {
     else
         placed_identity;
     if (!std.mem.startsWith(u8, environment_identity, permission_identity_prefix)) {
-        return environment_identity;
+        return .{ .shell_path = null, .command = environment_identity };
     }
     var rest = environment_identity[permission_identity_prefix.len..];
-    const profile_end = std.mem.findScalar(u8, rest, ':') orelse return identity;
+    const profile_end = std.mem.findScalar(u8, rest, ':') orelse return .{ .shell_path = null, .command = identity };
     rest = rest[profile_end + 1 ..];
-    const length_end = std.mem.findScalar(u8, rest, ':') orelse return identity;
-    const shell_len = std.fmt.parseInt(usize, rest[0..length_end], 10) catch return identity;
+    const length_end = std.mem.findScalar(u8, rest, ':') orelse return .{ .shell_path = null, .command = identity };
+    const shell_len = std.fmt.parseInt(usize, rest[0..length_end], 10) catch return .{ .shell_path = null, .command = identity };
     rest = rest[length_end + 1 ..];
-    if (shell_len > rest.len or rest.len - shell_len < 2) return identity;
-    if (!std.mem.eql(u8, rest[shell_len .. shell_len + 2], "::")) return identity;
-    return rest[shell_len + 2 ..];
+    if (shell_len > rest.len or rest.len - shell_len < 2) return .{ .shell_path = null, .command = identity };
+    if (!std.mem.eql(u8, rest[shell_len .. shell_len + 2], "::")) return .{ .shell_path = null, .command = identity };
+    return .{ .shell_path = rest[0..shell_len], .command = rest[shell_len + 2 ..] };
+}
+
+/// Removes the opaque placement and environment prefixes only for configured permission-rule
+/// matching and human-facing policy display. Session grants retain it.
+pub fn commandFromPermissionIdentity(identity: []const u8) []const u8 {
+    return parsePermissionIdentity(identity).command;
+}
+
+/// Returns the explicit shell path recorded in `identity`, or null when the
+/// identity carries no terminal environment prefix.
+pub fn shellPathFromPermissionIdentity(identity: []const u8) ?[]const u8 {
+    return parsePermissionIdentity(identity).shell_path;
 }
 
 /// The environment lines `formatApprovalCommand` writes. Their bytes are the
@@ -452,4 +467,24 @@ test "an approval's command text keeps its bytes, which grants and hashes read, 
     try std.testing.expectEqualStrings("# shell.run is a comment\ntouch x", plain.written());
     try std.testing.expect(!hasApprovalEnvironmentLine("# shell.run is a comment\ntouch x"));
     try std.testing.expect(!hasApprovalEnvironmentLine("# shell.run profile=user shell=/bin/bash"));
+}
+
+test "shellPathFromPermissionIdentity extracts explicit shell paths across prefixes" {
+    const alloc = std.testing.allocator;
+    try std.testing.expect(shellPathFromPermissionIdentity("echo ok") == null);
+    try std.testing.expect(shellPathFromPermissionIdentity("@fx-placement:remote:prj_1:echo ok") == null);
+    try std.testing.expect(shellPathFromPermissionIdentity("@fx-terminal-env:bad") == null);
+    try std.testing.expect(shellPathFromPermissionIdentity("@fx-terminal-env:clean:999:/bin/bash::echo") == null);
+
+    const env_id = try permissionCommandIdentity(alloc, .{ .clean = "/opt/bin::zsh" }, "echo ok");
+    defer alloc.free(env_id);
+    try std.testing.expectEqualStrings("/opt/bin::zsh", shellPathFromPermissionIdentity(env_id).?);
+
+    const tty_id = try ttyPermissionCommandIdentity(alloc, .{ .user = "/tmp/custom/bash" }, "echo ok");
+    defer alloc.free(tty_id);
+    try std.testing.expectEqualStrings("/tmp/custom/bash", shellPathFromPermissionIdentity(tty_id).?);
+
+    const placed_id = try placementPermissionCommandIdentity(alloc, .isolated, "default", .{ .project = "prj_1" }, tty_id);
+    defer alloc.free(placed_id);
+    try std.testing.expectEqualStrings("/tmp/custom/bash", shellPathFromPermissionIdentity(placed_id).?);
 }

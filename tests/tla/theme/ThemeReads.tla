@@ -424,7 +424,7 @@ Spec == Init /\ [][Next]_vars
 
 Quiet == ~hold /\ toTerm = <<>> /\ toFx = <<>> /\ q = "idle" /\ ~dirty /\ pending = "none" /\ ~rearm_due
 
-\* fx writes no theme byte while a hold holds its input (RULES.md R3.8).
+\* fx writes no theme byte while a hold holds its input (RULES.md D9).
 WritesHeld == ~wrote_in_hold
 
 \* What a switch held is sent once the hold ends: with nothing left to do,

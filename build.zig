@@ -1,5 +1,6 @@
 const std = @import("std");
 const test_env = @import("build_test_env.zig");
+const std_tls = @import("build_std_tls.zig");
 
 const UpdateChannel = enum { stable, dev };
 
@@ -192,10 +193,22 @@ pub fn build(b: *std.Build) void {
     const run_exe_tests = runTests(b, exe_tests);
     run_exe_tests.step.dependOn(b.getInstallStep());
     // Tests launch the installed fx binary, and the session boundary test
-    // walks the source tree.
+    // walks the source tree. Local builds keep build-root paths; cross-compiled
+    // CI bundles pass -Dportable-test-paths=true so paths resolve from repo root
+    // on the target runner.
+    const portable_test_paths = b.option(
+        bool,
+        "portable-test-paths",
+        "Use repo-relative product_exe and source_root paths for cross-compiled test bundles",
+    ) orelse false;
     const test_paths = b.addOptions();
-    test_paths.addOptionPathUntracked("product_exe", b.graph.path(.install_bin, "fx"));
-    test_paths.addOptionPathUntracked("source_root", b.path("src"));
+    if (portable_test_paths) {
+        test_paths.addOption([]const u8, "product_exe", "zig-out/bin/fx");
+        test_paths.addOption([]const u8, "source_root", "src");
+    } else {
+        test_paths.addOptionPathUntracked("product_exe", b.graph.path(.install_bin, "fx"));
+        test_paths.addOptionPathUntracked("source_root", b.path("src"));
+    }
     const test_paths_module = test_paths.createModule();
     exe.root_module.addImport("test_paths", test_paths_module);
     addStagedLabs(b, exe.root_module, target, optimize);
@@ -529,7 +542,7 @@ pub fn build(b: *std.Build) void {
 
     const pgso_ir_step = b.step(
         "pgso-ir",
-        "Emit selected ReleaseSafe LLVM bitcode for PGO/PGSO qualification",
+        "Check the selected ReleaseSafe artifact and print its compile command for PGO/PGSO bitcode emission",
     );
     if (pgso_artifact) |artifact| {
         const selected: *std.Build.Step.Compile = switch (artifact) {
@@ -539,26 +552,26 @@ pub fn build(b: *std.Build) void {
             .approval_review => approval_review_bench,
             .unit_tests => pgso_tests,
         };
-        const output_name = switch (artifact) {
-            .fx => "pgso/fx.bc",
-            .file_index => "pgso/file-index.bc",
-            .ui_activity => "pgso/ui-activity.bc",
-            .approval_review => "pgso/approval-review.bc",
-            .unit_tests => "pgso/unit-tests.bc",
+        // Zig 0.17.1 writes `-femit-llvm-bc` after LLVM's passes, so PGSO
+        // reruns the printed compile with `--verbose-llvm-bc`. Build a no-emit
+        // twin here so `zig build pgso-ir --verbose` prints the compile
+        // command and updates its cache manifest without running LLVM -O2.
+        const no_emit = switch (artifact) {
+            .unit_tests => b.addTest(.{
+                .name = selected.name,
+                .root_module = selected.root_module,
+                .filters = test_filters,
+            }),
+            else => b.addExecutable(.{
+                .name = selected.name,
+                .root_module = selected.root_module,
+            }),
         };
-        // Zig 0.17.1 writes this bitcode after LLVM's passes. PGSO needs the
-        // module before them, so scripts/pgso/pipeline.py runs this compile
-        // again with --verbose-llvm-bc (`emit_bitcode`).
-        const install_ir = b.addInstallFile(
-            selected.getEmittedLlvmBc(),
-            output_name,
-        );
-        pgso_ir_step.dependOn(&install_ir.step);
-        // The tests launch the fx installed under this build's prefix. Run `fx`
-        // before the unit test IR compile so their LLVM passes do not overlap on
-        // a 16 GiB runner.
+        no_emit.pie = selected.pie;
+        pgso_ir_step.dependOn(&no_emit.step);
+        // The tests launch the fx installed under this build's prefix.
         if (artifact == .unit_tests) {
-            selected.step.dependOn(b.getInstallStep());
+            no_emit.step.dependOn(b.getInstallStep());
             pgso_ir_step.dependOn(b.getInstallStep());
         }
     } else {
@@ -569,6 +582,8 @@ pub fn build(b: *std.Build) void {
     }
 
     addTestCompileStep(b, exe, test_step);
+    addInstallTestBundleStep(b, exe, test_step, test_fx_step, test_filters);
+    std_tls.attach(b);
     refuseTestRunsWithTmux(b);
 }
 
@@ -613,6 +628,106 @@ fn addTestCompileStep(b: *std.Build, exe: *std.Build.Step.Compile, test_step: *s
             std.debug.panic("test-compile: no compile-only form for the test step's '{s}'", .{dependency.name});
         }
     }
+}
+
+/// `install-test-bundle` builds and installs `fx`, one unfiltered `fx-test`
+/// executable wired to `src/ci_test_runner.zig` for runtime-filtered sharding,
+/// and every `test-other` test binary under `zig-out/test-bundle/` alongside
+/// `manifest.json`. Deriving the `other` binaries from `test_step` ensures any
+/// test binary added to `zig build test` lands in the cross-compiled bundle.
+fn addInstallTestBundleStep(
+    b: *std.Build,
+    exe: *std.Build.Step.Compile,
+    test_step: *std.Build.Step,
+    test_fx_step: *std.Build.Step,
+    test_filters: []const []const u8,
+) void {
+    const step = b.step(
+        "install-test-bundle",
+        "Install fx, runtime-filtered fx-test, and every test-other binary under zig-out/test-bundle/",
+    );
+    step.dependOn(b.getInstallStep());
+
+    const ci_runner: std.Build.Step.Compile.TestRunner = .{
+        .path = b.path("src/ci_test_runner.zig"),
+        .mode = .simple,
+    };
+    const bundle_fx_tests = b.addTest(.{
+        .name = "fx-test",
+        .root_module = exe.root_module,
+        .filters = test_filters,
+        .test_runner = ci_runner,
+    });
+    const install_fx_tests = b.addInstallArtifact(bundle_fx_tests, .{
+        .dest_dir = .{ .override = .{ .custom = "test-bundle" } },
+        .dest_sub_path = "fx-test",
+    });
+    // Separate step that installs only `fx-test` (for non-zero Linux cross-compile
+    // shards that do not need to rebuild `fx` or `test-other`).
+    const fx_only_step = b.step(
+        "install-test-bundle-fx",
+        "Install only fx-test under zig-out/test-bundle/ without rebuilding fx or test-other",
+    );
+    fx_only_step.dependOn(&install_fx_tests.step);
+
+    // Serialize `fx-test` after `fx` and `test-other` inside `install-test-bundle`
+    // so their LLVM peaks do not stack on 16 GiB CI runners.
+    const full_fx_tests = b.addTest(.{
+        .name = "fx-test",
+        .root_module = exe.root_module,
+        .filters = test_filters,
+        .test_runner = ci_runner,
+    });
+    const install_full_fx_tests = b.addInstallArtifact(full_fx_tests, .{
+        .dest_dir = .{ .override = .{ .custom = "test-bundle" } },
+        .dest_sub_path = "fx-test",
+    });
+    full_fx_tests.step.dependOn(b.getInstallStep());
+    step.dependOn(&install_full_fx_tests.step);
+
+    var manifest_json: std.ArrayList(u8) = .empty;
+    manifest_json.appendSlice(b.allocator, "{\"other\":[") catch @panic("OOM");
+    var other_index: usize = 0;
+
+    for (test_step.dependencies.items) |dependency| {
+        if (std.mem.findScalar(*std.Build.Step, test_fx_step.dependencies.items, dependency) != null) {
+            if (dependency.cast(std.Build.Step.Compile)) |compile| {
+                step.dependOn(&compile.step);
+            }
+            continue;
+        }
+        if (dependency.cast(std.Build.Step.Run)) |run| {
+            const tests = run.producer orelse std.debug.panic("install-test-bundle: '{s}' is not a built binary", .{dependency.name});
+            const bin_name = b.fmt("other-{d:0>2}", .{other_index});
+            const twin = b.addTest(.{
+                .name = bin_name,
+                .root_module = tests.root_module,
+                .filters = tests.filters,
+                .test_runner = ci_runner,
+            });
+            const install_twin = b.addInstallArtifact(twin, .{
+                .dest_dir = .{ .override = .{ .custom = "test-bundle/other" } },
+                .dest_sub_path = bin_name,
+            });
+            full_fx_tests.step.dependOn(&install_twin.step);
+            step.dependOn(&install_twin.step);
+            if (other_index > 0) manifest_json.append(b.allocator, ',') catch @panic("OOM");
+            manifest_json.append(b.allocator, '"') catch @panic("OOM");
+            manifest_json.appendSlice(b.allocator, bin_name) catch @panic("OOM");
+            manifest_json.append(b.allocator, '"') catch @panic("OOM");
+            other_index += 1;
+        } else if (dependency.cast(std.Build.Step.Compile)) |compile| {
+            step.dependOn(&compile.step);
+        } else {
+            std.debug.panic("install-test-bundle: no bundle form for '{s}'", .{dependency.name});
+        }
+    }
+
+    manifest_json.appendSlice(b.allocator, "]}\n") catch @panic("OOM");
+    const wf = b.addWriteFiles();
+    const manifest_file = wf.add("manifest.json", manifest_json.items);
+    const install_manifest = b.addInstallFile(manifest_file, "test-bundle/manifest.json");
+    step.dependOn(&install_manifest.step);
 }
 
 fn addWasmArtifact(

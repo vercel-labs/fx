@@ -7,7 +7,7 @@ const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
-const max_content_bytes: usize = 4 * 1024 * 1024;
+const max_content_bytes = file_mutation_contract.max_preparation_bytes;
 
 /// Typed input for the core edit_file tool.
 pub const Input = file_mutation_contract.EditInput;
@@ -73,22 +73,16 @@ pub fn validate(
 ) tool_dispatch.DispatchError!?[]u8 {
     const input = tool_input.as(Input);
     if (input.path.len > std.Io.Dir.max_path_bytes) {
-        return try ctx.allocator.dupe(
-            u8,
-            "file mutation preparation failed: path exceeds the preparation limit",
-        );
+        return try ctx.allocator.dupe(u8, file_mutation_contract.path_limit_failure);
     }
     if (input.old_string.len > max_content_bytes) {
-        return try ctx.allocator.dupe(u8, "edit_file failed: old_string exceeds the 4 MiB preparation limit");
+        return try ctx.allocator.dupe(u8, file_mutation_contract.edit_old_string_limit_failure);
     }
     if (input.edit_range) |range| {
         if (edit_range.parse(range) == null) return try ctx.allocator.dupe(u8, edit_range.malformed_message);
     }
     if (input.new_string.len > max_content_bytes) {
-        return try ctx.allocator.dupe(
-            u8,
-            "edit_file failed: new_string exceeds the 4 MiB preparation limit",
-        );
+        return try ctx.allocator.dupe(u8, file_mutation_contract.edit_new_string_limit_failure);
     }
     return null;
 }

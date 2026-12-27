@@ -41,7 +41,8 @@ pub const Entry = struct {
     value: ?[]const u8,
 };
 
-pub const ParseError = error{ OutOfMemory, InvalidConfig };
+pub const ParseError = error{ OutOfMemory, InvalidConfig, NullByte };
+pub const null_byte_reason = "null_byte";
 
 const Reader = struct {
     text: []const u8,
@@ -75,6 +76,7 @@ fn isKeyChar(c: u8) bool {
 /// Parses config `text`. Memory belongs to `arena`. Malformed input is
 /// `error.InvalidConfig`, as git refuses the whole file.
 pub fn parse(arena: Allocator, text: []const u8) ParseError![]Entry {
+    if (std.mem.findScalar(u8, text, 0) != null) return error.NullByte;
     var reader: Reader = .{ .text = text };
     if (std.mem.startsWith(u8, text, "\xef\xbb\xbf")) reader.pos = 3;
     var entries: std.ArrayList(Entry) = .empty;
@@ -371,6 +373,7 @@ const Loader = struct {
         const parsed = parse(self.arena, content) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidConfig => return self.markUnavailable(path, "invalid_config"),
+            error.NullByte => return self.markUnavailable(path, null_byte_reason),
         };
         for (parsed) |entry| {
             try self.entries.append(self.arena, .{ .entry = entry, .scope = scope });
@@ -903,4 +906,82 @@ test "config sources that are not bounded regular files are unavailable" {
     try std.testing.expectEqual(@as(usize, 2), loaded.unavailable.len);
     try std.testing.expectEqualStrings("invalid_config", loaded.unavailable[0].reason);
     try std.testing.expect(loaded.entries.len == 0);
+}
+
+test "git config null byte rejected in headers keys values and comments" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const rejected = [_][]const u8{
+        "[filter \"x.clean\x00\"]\n\ta = /bin/true\n",
+        "[filter \"x.clean\\\x00\"]\n\ta = /bin/true\n",
+        "[filter \"z\x00\"]\n\tclean = /bin/true\n",
+        "[core]\n\tkey = val\x00ue\n",
+        "[core]\n\t# comment \x00 here\n\tbare = false\n",
+        "[core]\n\t; semicolon \x00 comment\n",
+        "[core]\n\tbare = true ; trailing \x00\n",
+        "\x00[core]\n\tbare = true\n",
+        "[core]\n\ta\x00b = true\n",
+    };
+    for (rejected) |text| {
+        try std.testing.expectError(error.NullByte, parse(arena, text));
+    }
+
+    // Literal two-character backslash-zero stays valid.
+    const valid = try parse(arena, "[filter \"x\\0\"]\n\tclean = /bin/true\n");
+    try std.testing.expectEqual(@as(usize, 1), valid.len);
+    try std.testing.expectEqualStrings("x0", valid[0].subsection.?);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo = try testRepo(arena, &tmp, "repo", "main");
+    try writeTestFile(tmp.dir, "repo/.git/config", "[filter \"x.clean\x00\"]\n\ta = /bin/true\n");
+    const loaded = try loadRepositoryEveryInclude(arena, &repo.context);
+    try std.testing.expectEqual(@as(usize, 1), loaded.unavailable.len);
+    try std.testing.expectEqualStrings(null_byte_reason, loaded.unavailable[0].reason);
+}
+
+const git_config_parse_buffer_bytes: usize = 4096;
+
+fn fuzzGitConfigParse(_: void, smith: *std.testing.Smith) anyerror!void {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var buffer: [git_config_parse_buffer_bytes]u8 = undefined;
+    const bytes = buffer[0..smith.slice(&buffer)];
+    const has_nul = std.mem.findScalar(u8, bytes, 0) != null;
+    const parsed = parse(arena_state.allocator(), bytes) catch |err| switch (err) {
+        error.NullByte => {
+            try std.testing.expect(has_nul);
+            return;
+        },
+        error.InvalidConfig => {
+            try std.testing.expect(!has_nul);
+            return;
+        },
+        error.OutOfMemory => return err,
+    };
+    try std.testing.expect(!has_nul);
+    for (parsed) |entry| {
+        try std.testing.expect(entry.section.len > 0 and entry.name.len > 0);
+    }
+}
+
+test "git config parser rejects null bytes and never panics on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzGitConfigParse, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "[core]\n\tbare = false\n",
+            "[filter \"x\\0\"]\n\tclean = /bin/true\n",
+            "[filter \"x.clean\x00\"]\n\ta = /bin/true\n",
+            "[filter \"x.clean\\\x00\"]\n\ta = /bin/true\n",
+            "[core]\n\t# comment \x00\n",
+            "[core]\n\tkey = val\x00ue\n",
+            "\xef\xbb\xbf[core]\n\tkey = \"a\\\"b\\\\c\"\n",
+        }) ++ @import("fuzz_corpus").git_config_parse.*),
+    });
+}
+
+test "every saved input of the git_config_parse fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").git_config_parse, git_config_parse_buffer_bytes);
 }

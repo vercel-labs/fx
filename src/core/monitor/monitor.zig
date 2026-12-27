@@ -48,7 +48,7 @@ pub const max_events: u32 = event_mod.max_events;
 /// Remaining events at which a monitor emits its one-time low-events warning.
 pub const low_events_warning_remaining: u32 = 10;
 
-/// Maximum bytes of bounded, terminal-safe latest output kept in memory per monitor (R3.7, R4.6).
+/// Maximum bytes of bounded, terminal-safe latest output kept in memory per monitor (RULES D8, RULES S8).
 const max_latest_output_bytes = saved.max_preview_bytes;
 
 /// Maximum trailing bytes inspected when building `Item.latest_output` so a
@@ -58,7 +58,7 @@ const latest_output_scan_bytes: usize = max_latest_output_bytes * 4;
 /// Maximum trailing lines kept in `Item.latest_output`.
 const max_latest_output_lines: usize = 6;
 
-/// Maximum unposted monitor warning notices buffered per registry (R3.7).
+/// Maximum unposted monitor warning notices buffered per registry (RULES D8).
 const max_pending_notices: usize = 32;
 /// Bounded synchronous save attempts before confirming a stop or pre-launch transition.
 pub const stop_save_max_attempts: u8 = 3;
@@ -164,7 +164,7 @@ pub const Status = enum { running, stopping, paused };
 pub const QueueResumeResult = enum { queued, already_queued, not_found, not_paused, stopping };
 
 /// Typed deferred control request queued on the owning monitor registry during
-/// input and executed on that owner's main-loop tick (R2.1).
+/// input and executed on that owner's main-loop tick (RULES H3).
 const DeferredAction = union(enum) {
     admission: AdmissionRequest,
     check_now: []const u8,
@@ -607,7 +607,7 @@ pub const Item = struct {
     last_timed_out: bool = false,
     /// Raw suffix of this stream execution only. Only the safe preview is saved.
     preview_tail: std.ArrayList(u8) = .empty,
-    /// Bounded, terminal-safe preview of the latest command output retained in memory (R3.7, R4.6).
+    /// Bounded, terminal-safe preview of the latest command output retained in memory (RULES D8, RULES S8).
     latest_output: ?[]u8 = null,
     /// Whether `mon-N.log` has been written for this monitor in the active session.
     has_log_file: bool = false,
@@ -853,14 +853,14 @@ pub const Registry = struct {
     /// Bounded queue of visible monitor warning notices waiting for the loop to emit.
     pending_notices: std.ArrayList(Notice) = .empty,
     /// Set when the opened session's monitor record uses a newer or malformed
-    /// schema we must not rewrite or delete (RULES.md R3.5).
+    /// schema we must not rewrite or delete (RULES.md H2).
     read_only_record: bool = false,
     /// Set with `read_only_record` when the record is an older one fx keeps
     /// but never starts: the first monitor fx starts replaces it, so that
     /// monitor survives the next reopen.
     legacy_record: bool = false,
     /// Set once `releaseSession` runs right before `closeV2Session` drops the
-    /// session's exclusive writer lock, preventing late writes after unlock (R3.6).
+    /// session's exclusive writer lock, preventing late writes after unlock (RULES D2).
     session_released: bool = false,
     /// Latched after the first save failure in a streak so the user sees one
     /// warning notice rather than one every second until saves recover.
@@ -1406,7 +1406,7 @@ pub const Registry = struct {
 
         const stop_id = if (item.exec_id.len > 0) try dupeText(alloc, item.exec_id) else null;
 
-        // Trace discarded buffered output counts without content (R3.8).
+        // Trace discarded buffered output counts without content (RULES D9).
         if (item.pending.items.len > 0 or item.partial_line.items.len > 0) {
             debug_trace.logf(
                 "monitor",
@@ -2517,7 +2517,7 @@ pub const Registry = struct {
     }
 
     /// Marks `session_id` released right before `v2.close()` drops the session's
-    /// exclusive writer lock so no worker or late callback writes after release (R3.6).
+    /// exclusive writer lock so no worker or late callback writes after release (RULES D2).
     pub fn releaseSession(self: *Registry, session_id: []const u8) void {
         const io = io_mod.getIo();
         self.save_mutex.lockUncancelable(io);
@@ -2532,7 +2532,7 @@ pub const Registry = struct {
 
     /// Synchronously persists the current registry snapshot under `save_mutex`
     /// with up to `max_attempts` bounded tries. Guards against mismatched known
-    /// session IDs, post-release writes (R3.6), and read-only records (R3.5).
+    /// session IDs, post-release writes (RULES D2), and read-only records (RULES H2).
     pub fn persistNow(
         self: *Registry,
         alloc: Allocator,
@@ -3141,7 +3141,7 @@ fn safeEncodedTailStart(encoded: []const u8, max_bytes: usize) usize {
 
 /// Retains a bounded, terminal-safe preview of the newest trailing lines/bytes
 /// of `output` in memory (at most `max_latest_output_lines` lines and
-/// `max_latest_output_bytes` bytes; R3.7, R4.6). Only inspects the trailing
+/// `max_latest_output_bytes` bytes; RULES D8, RULES S8). Only inspects the trailing
 /// `latest_output_scan_bytes` window so multi-MiB output never triggers a full
 /// scan. Preserves the newest bytes/lines on UTF-8 boundaries when an earlier
 /// line is oversized. Returns null when blank.
@@ -4573,7 +4573,7 @@ test "monitor controls: pause binds stopping state to active exec, blocks overla
     const sched_id = try registry.addScheduledCommand(alloc, "shell-2", "sched", "echo ok", "5m", 300_000, 500_000, null, testRunConfig());
     defer alloc.free(sched_id);
 
-    // Buffer pending and partial-line bytes before pausing to exercise R3.8 discard path.
+    // Buffer pending and partial-line bytes before pausing to exercise RULES D9 discard path.
     const buf_res = try registry.ingest(alloc, stream_id, "line1\npartial", .running, 1000, false, true);
     defer buf_res.deinit(alloc);
     try std.testing.expectEqual(IngestResult.buffered, buf_res);

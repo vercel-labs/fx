@@ -95,7 +95,7 @@ pub const Renamer = struct {
     }
 
     /// Notes that a title arrived before the first frame, so the app asks
-    /// again once the frame is on screen. Startup starts no `rex` (R2.2).
+    /// again once the frame is on screen. Startup starts no `rex` (RULES P1).
     pub fn deferUntilFirstFrame(self: *Renamer) void {
         self.deferred = true;
     }

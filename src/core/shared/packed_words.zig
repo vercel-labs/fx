@@ -132,7 +132,7 @@ pub fn containsIgnoreCase(packed_bytes: []const u8, target: []const u8) bool {
     return false;
 }
 
-pub fn startsWithAny(packed_bytes: []const u8, target: []const u8) bool {
+fn startsWithAny(packed_bytes: []const u8, target: []const u8) bool {
     var iter: Iter = .{ .bytes = packed_bytes };
     while (iter.next()) |prefix| {
         if (std.mem.startsWith(u8, target, prefix)) return true;

@@ -1367,7 +1367,12 @@ fn checkNestedCall(ctx: Context, arena: Allocator, call: ToolCall, mcp: ?tool_mc
         arena,
         call.name,
         reason,
-        if (outcome.auto_review_result) |result| result.rationale else null,
+        if (outcome.auto_review_result) |result|
+            result.rationale
+        else if (reason == .review_evidence_incomplete)
+            outcome.review_explanation
+        else
+            null,
         outcome.auto_review_failure,
     ) };
 }
@@ -1786,11 +1791,12 @@ fn lookupBridge(
                 error.InvalidToolSchema => return .{ .status = .failed, .bytes = try arena.print("The schema of {f} could not be read.", .{text_utils.terminalSafe(tool)}) },
             };
         },
-        .list, .search => |text| {
+        .list, .list_cached, .search => |text| {
             const runtime = ctx.mcp_ctx orelse return .{ .status = .failed, .bytes = "MCP is not available in this session." };
             const search = ctx.mcp_search_tools orelse return .{ .status = .failed, .bytes = "MCP is not available in this session." };
+            const is_list = question == .list or question == .list_cached;
             const query = try arena.create(lexical_relevance.PreparedQuery);
-            query.* = lexical_relevance.prepare(if (question == .list) "" else text) catch |err| {
+            query.* = lexical_relevance.prepare(if (is_list) "" else text) catch |err| {
                 return .{ .status = .failed, .bytes = try arena.print("fx can't search for that: {s}.", .{@errorName(err)}) };
             };
             var limits = ctx.context_limits;
@@ -1801,10 +1807,12 @@ fn lookupBridge(
                 const request: capability_retrieval.Request = .{
                     .query = query,
                     .kind = .mcp,
-                    .server = if (question == .list) text else null,
+                    .server = if (is_list) text else null,
                     .limit = capability_retrieval.max_limit,
                     .cursor = cursor,
+                    .load_schemas = false,
                     .login_sentence = true,
+                    .refresh = (question != .list_cached) and (cursor == null),
                 };
                 request.validate() catch |err| {
                     return .{ .status = .failed, .bytes = try arena.print("fx can't search for that: {s}.", .{@errorName(err)}) };
@@ -1815,7 +1823,7 @@ fn lookupBridge(
                     error.InvalidSearchPage => return .{ .status = .failed, .bytes = "The MCP search returned a page fx could not read." },
                 };
                 if (page.problem) |problem| if (out.written().len == 0) return .{ .status = .failed, .bytes = problem };
-                if (question == .search) break;
+                if (!is_list) break;
                 const next = page.next_cursor orelse break;
                 // A page that holds no tool would only repeat itself.
                 if (page.tools == 0) break;
@@ -3694,7 +3702,7 @@ const SubagentApprovalCheck = struct {
         // `requestPermissionOutcome` allows a name it has no contract for as
         // its not-registered default, and the child's own admission runs the
         // action, so allowing it would grant what main never saw (RULES.md
-        // R4.3). An MCP tool main does not advertise is such a name, since
+        // S7). An MCP tool main does not advertise is such a name, since
         // the child's profile may select servers main never did.
         if (ctx.tool_registry.lookup(call.name) == null and
             !containsName(ctx.advertised_dynamic_tool_names, call.name))
@@ -4498,7 +4506,7 @@ test "a safety review never gets a sign-in its provider does not take" {
     // A ChatGPT token never goes to AI Gateway's reviewer.
     ctx.provider = .gateway;
     try std.testing.expect(ctx.admissionInput().auto_classifier.provider.?.review_fn != unexpectedTestReview);
-    // That review is unavailable, so it never approves (R4.2).
+    // That review is unavailable, so it never approves (RULES S1).
     const refused = try ctx.admissionInput().auto_classifier.review(std.testing.allocator, undefined);
     try std.testing.expectEqual(permission_auto_classifier.ParseOutcome{ .invalid = .provider_context_missing }, refused);
 
@@ -6055,7 +6063,15 @@ test "local file mutations bypass review while external mutations use exact revi
         const prepared = authority.prepared orelse return error.TestExpectedEqual;
         try std.testing.expectEqual(@as(usize, 2), prepared.review.additions);
         try std.testing.expectEqual(@as(usize, 0), prepared.review.deletions);
-        try std.testing.expectEqual(@as(usize, 0), reviewer.calls);
+        if (index == 0) {
+            try std.testing.expectEqual(@as(usize, 0), reviewer.calls);
+        } else {
+            try std.testing.expectEqual(@as(usize, 1), reviewer.calls);
+            try std.testing.expectEqual(
+                std.meta.Tag(permission_auto_classifier.Action).file_mutation,
+                reviewer.action_tag.?,
+            );
+        }
         try std.testing.expect(rt.worker.pending_permission_request_shared == null);
         try std.testing.expect(!absolutePathExists(target));
     }
@@ -7368,6 +7384,7 @@ test "no-save terminal exec publishes one readable ephemeral replay" {
             .gateway_chat_url = "",
             .agent_step_limit = 1,
             .cancel_flag = &cancel,
+            .recovery_retry_budget_ms = null,
             .ephemeral_command_replay = &store,
         },
         tool_result_limits.default_max_tool_result_bytes,
@@ -7549,6 +7566,7 @@ test "run_command timeout returns model-visible failure" {
         .gateway_chat_url = "",
         .agent_step_limit = 1,
         .cancel_flag = &cancel,
+        .recovery_retry_budget_ms = null,
         .session_child_capability = &capability,
     };
     var prepared = try runtime_execution_memory.prepareCapturedToolModelOutput(
@@ -8422,8 +8440,8 @@ const McpFixture = struct {
         expected_runtime_generation: ?u64 = null,
     };
 
-    fn hasTrue(_: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) bool {
-        return true;
+    fn hasTrue(_: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) tool_mcp_runtime.LookupError!tool_mcp_runtime.ToolAvailability {
+        return .available;
     }
 
     fn validateArguments(raw_ctx: *anyopaque, arena: Allocator, _: []const u8, arguments_json: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) anyerror!tool_mcp_runtime.ValidationResult {
@@ -8620,6 +8638,68 @@ const PagingSearch = struct {
         return .{ .model_output = try arena.print("{{\"tools\":[{{\"name\":\"mcp_fs_read\",\"server\":\"fs\",\"description\":\"Read\",\"input_schema\":{{\"type\":\"object\"}},\"tags\":[\"fs\",\"read\"]}}],\"count\":1,\"next_cursor\":\"c{d}\"}}", .{self.pages}) };
     }
 };
+
+test "a bridge lookup never loads schemas and refreshes only on fresh first pages" {
+    const Recorder = struct {
+        const Entry = struct { refresh: bool, load_schemas: bool, server: ?[]const u8 };
+        entries: [4]Entry = undefined,
+        len: usize = 0,
+        total_pages: usize = 1,
+
+        fn search(raw_ctx: *anyopaque, arena: Allocator, request: capability_retrieval.Request, _: types.PermissionRuleSet, _: context_limits.Values, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) anyerror!tool_mcp_runtime.SearchResult {
+            const self: *@This() = @ptrCast(@alignCast(raw_ctx));
+            std.debug.assert(self.len < self.entries.len);
+            self.entries[self.len] = .{ .refresh = request.refresh, .load_schemas = request.load_schemas, .server = request.server };
+            self.len += 1;
+            const has_next = self.len < self.total_pages;
+            const body = if (has_next)
+                try arena.print("{{\"tools\":[{{\"name\":\"mcp_fs_t{d}\",\"server\":\"fs\",\"description\":\"Tool\"}}],\"count\":1,\"next_cursor\":\"c{d}\"}}", .{ self.len, self.len })
+            else
+                try arena.print("{{\"tools\":[{{\"name\":\"mcp_fs_t{d}\",\"server\":\"fs\",\"description\":\"Tool\"}}],\"count\":1}}", .{self.len});
+            return .{ .model_output = body };
+        }
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cancel: std.atomic.Value(bool) = .init(false);
+
+    // `.list` refreshes page 0 only; continuation pages reuse the snapshot.
+    var rec: Recorder = .{ .total_pages = 3 };
+    var rt = TestRuntime{ .mcp_ctx = @ptrCast(&rec), .mcp_search_tools = Recorder.search };
+    defer rt.deinit(std.testing.allocator);
+    var bridge = McpCallBridgeState{ .runtime = rt.context() };
+    const listed = try lookupBridge(@ptrCast(&bridge), arena, .{ .list = "fs" }, &cancel);
+    try std.testing.expectEqual(mcp_call_capability.CallStatus.ok, listed.status);
+    try std.testing.expectEqual(@as(usize, 3), rec.len);
+    try std.testing.expect(rec.entries[0].refresh);
+    try std.testing.expect(!rec.entries[1].refresh);
+    try std.testing.expect(!rec.entries[2].refresh);
+    for (rec.entries[0..3]) |e| {
+        try std.testing.expect(!e.load_schemas);
+        try std.testing.expectEqualStrings("fs", e.server.?);
+    }
+
+    // `.list_cached` keeps `refresh = false` on every page including page 0.
+    rec = .{ .total_pages = 2 };
+    const cached = try lookupBridge(@ptrCast(&bridge), arena, .{ .list_cached = "fs" }, &cancel);
+    try std.testing.expectEqual(mcp_call_capability.CallStatus.ok, cached.status);
+    try std.testing.expectEqual(@as(usize, 2), rec.len);
+    for (rec.entries[0..2]) |e| {
+        try std.testing.expect(!e.refresh);
+        try std.testing.expect(!e.load_schemas);
+        try std.testing.expectEqualStrings("fs", e.server.?);
+    }
+
+    // `.search` refreshes and disables `load_schemas`.
+    rec = .{ .total_pages = 1 };
+    const searched = try lookupBridge(@ptrCast(&bridge), arena, .{ .search = "read" }, &cancel);
+    try std.testing.expectEqual(mcp_call_capability.CallStatus.ok, searched.status);
+    try std.testing.expectEqual(@as(usize, 1), rec.len);
+    try std.testing.expect(rec.entries[0].refresh);
+    try std.testing.expect(!rec.entries[0].load_schemas);
+    try std.testing.expect(rec.entries[0].server == null);
+}
 
 test "a bridge lookup cancelled before it starts reads nothing, and one cancelled between pages reads no more" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -10575,6 +10655,35 @@ test "the approve check refuses a name main cannot resolve" {
         .{ .id = "call-1", .name = "not_a_main_tool", .arguments_json = "{}" },
     );
     try expectContains(refused.deny, "your parent's permissions cannot check this action");
+}
+
+test "subagent approve check and bridge authorization deny when advertised MCP tool is unavailable" {
+    const Unavailable = struct {
+        fn has(_: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) tool_mcp_runtime.LookupError!tool_mcp_runtime.ToolAvailability {
+            return .unavailable;
+        }
+    };
+    var marker: u8 = 0;
+    const advertised = [_][]const u8{"mcp_fixture_echo"};
+    var rt = TestRuntime{
+        .interactive = false,
+        .permission_mode = .auto,
+        .mcp_ctx = &marker,
+        .mcp_has_tool = Unavailable.has,
+        .mcp_tool_schema = echoMcpSchema,
+        .advertised_dynamic_tool_names = &advertised,
+    };
+    defer rt.deinit(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var check = SubagentApprovalCheck{ .runtime = rt.context() };
+    const subagent_verdict = try SubagentApprovalCheck.check(&check, arena.allocator(), .{ .id = "c1", .name = "mcp_fixture_echo", .arguments_json = "{}" });
+    try std.testing.expect(subagent_verdict == .deny);
+
+    var bridge: McpCallBridgeState = .{ .runtime = rt.context() };
+    const bridge_verdict = try authorizeBridgeCall(&bridge, arena.allocator(), "c2", "mcp_fixture_echo", "{}");
+    try std.testing.expect(bridge_verdict == .deny);
 }
 
 test "the approve check decides a subagent's toolbox open by the tool it replaced" {
