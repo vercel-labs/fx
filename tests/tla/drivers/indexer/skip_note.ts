@@ -71,7 +71,7 @@ type Verdict = "ACCEPTED" | "REJECTED" | "TOOL_ERROR";
 const MODEL = "openai/gpt-5";
 // The names fx skips outside a repository (src/main.zig ignored_list_entries),
 // without .git, which every scan drops whatever the mode.
-const SKIP = [".zig-cache", "zig-out", "node_modules", ".next", "dist", "build", "coverage"];
+const SKIP = [".zig-cache", "zig-out", "node_modules", ".next", "dist", "build", "coverage", "target"];
 const NOTE = /^\.\.\. skipped (\d+) entr(?:y|ies) named (.+) outside a git repository; pass path to search one$/;
 const tlaDir = join(TLA_ROOT, "indexer");
 

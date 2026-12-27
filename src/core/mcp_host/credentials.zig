@@ -475,7 +475,7 @@ pub const Snapshot = struct {
 
 /// The records of dropped logins in the store's directory: none when there is
 /// no file, `error.DroppedLoginsUnreadable` for one this fx can't read, which
-/// is then never written over (R3.5).
+/// is then never written over (RULES H2).
 fn readDropped(alloc: Allocator, dir: *io_mod.VerifiedDir) !dropped_logins.Doc {
     var file = io_mod.openExistingReadOnlyRegularFile(dir.dir, dropped_logins.file_name, .no_follow) catch |err| switch (err) {
         error.FileNotFound => return .{},
@@ -615,7 +615,7 @@ const Doc = struct {
         // The workspace is a folder's path, which need not be UTF-8 and then
         // is saved as an array of numbers, so it reads from either. Orphaned
         // `mod_name` entries written by earlier dev builds are dropped rather
-        // than loaded as profile credentials (RULES.md R4.8).
+        // than loaded as profile credentials (RULES.md S3).
         const Saved = struct {
             version: u32,
             servers: []const struct { name: json_decode.Text, url: json_decode.Text, workspace: ?[]const u8 = null, mod_name: ?json_decode.Text = null, credential: json_decode.Text },
@@ -1440,7 +1440,7 @@ test "a saved MCP sign-ins file open to others or with another hard link is refu
     try testing.expectEqualStrings(saved, again);
 }
 
-// --- Wiped store reads, writes and parses (R4.8, `tests/tla/secret/SecretWipe.tla` NoSecretReleased) ---
+// --- Wiped store reads, writes and parses (RULES S3, `tests/tla/secret/SecretWipe.tla` NoSecretReleased) ---
 // A `ReleaseScan` tells a wipe from a free only in ReleaseFast and ReleaseSmall, where a free
 // does not overwrite the block.
 

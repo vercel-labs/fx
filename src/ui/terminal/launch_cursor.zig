@@ -15,7 +15,7 @@
 //! the time, so this module reads no clock and does no I/O.
 //!
 //! The held bytes keep where each delivery ended, so the input loop's paste
-//! guard reads them as it reads the terminal (`RULES.md` R3.8). Only a read
+//! guard reads them as it reads the terminal (`RULES.md` D9). Only a read
 //! ends a delivery, never a byte fx parsed: a delivery ends where the
 //! terminal had no byte ready (`endDelivery`), and at the last held byte, so
 //! a key typed after the launch is never part of a held paste's delivery. An
@@ -99,7 +99,7 @@ pub const LaunchCursor = struct {
     taken_ends_delivery: bool = false,
     /// True when startup's theme probe wrote `theme_background_query_with_fence`
     /// and returned before consuming its DA1 reply, so the interactive DA1
-    /// ledger starts with 1 outstanding DA1 (R1.8, R4.1).
+    /// ledger starts with 1 outstanding DA1 (RULES A4, RULES S1).
     startup_da1_outstanding: bool = false,
     /// True when startup's theme probe failed/partially wrote its DA1 query so
     /// the interactive DA1 ledger must start in the unknown (fail-closed) state.
@@ -120,12 +120,12 @@ pub const LaunchCursor = struct {
     miss_traced: bool = false,
     /// Deadline for an unanswered launch CPR query (even after an out-of-order
     /// DA1 fence cleared `waiting()`) so active paste strips at most that 1 late
-    /// launch CPR within the launch deadline (`RULES.md` R1.8, R3.8).
+    /// launch CPR within the launch deadline (`RULES.md` A4, RULES D9).
     late_cpr_deadline_ms: i64 = 0,
 
     /// Clears the previous query outcome so the same `LaunchCursor` can ask
     /// again (such as after a job-control resume), keeping any unread held
-    /// bytes and their delivery boundaries in order (R3.8).
+    /// bytes and their delivery boundaries in order (RULES D9).
     pub fn prepareRequery(self: *LaunchCursor) void {
         const remaining = self.held_len - self.held_taken;
         var next_delivery_ends: std.bit_set.Static(held_capacity) = .empty;
@@ -169,7 +169,7 @@ pub const LaunchCursor = struct {
     }
 
     /// Whether the single launch CPR query is still unanswered and within its
-    /// launch response deadline (`RULES.md` R1.8, R3.8).
+    /// launch response deadline (`RULES.md` A4, RULES D9).
     pub fn hasOutstandingLateCpr(self: *const LaunchCursor, now_ms: i64) bool {
         return self.asked and
             self.position == null and
@@ -312,7 +312,7 @@ pub const LaunchCursor = struct {
     }
 
     /// Feeds one event-loop byte after the first frame (or during Pass 1) while
-    /// listening asynchronously for a late launch cursor answer (`RULES.md` R2.1).
+    /// listening asynchronously for a late launch cursor answer (`RULES.md` H3).
     pub fn feedEventLoop(self: *LaunchCursor, byte: u8, now_ms: i64) cursor_probe.FeedResult {
         if (!self.waiting()) {
             var forwarded = cursor_probe.ForwardBytes{};

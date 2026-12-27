@@ -116,6 +116,7 @@ pub const OwnerMessage = union(enum) {
     elicitation_complete: struct { key: share_key.Key, slot: u8 },
     elicit_withdrawn: struct { key: share_key.Key, slot: u8 },
     stopped_idle: struct { key: share_key.Key },
+    tools_stale: struct { key: share_key.Key },
     /// The owner refused one request. `key` names the server it was about when
     /// it named one, and `call` the call's id when it was a call: the session
     /// falls back for that server, or ends that call as one that never went
@@ -315,6 +316,7 @@ fn writeOwnerFields(writer: *std.Io.Writer, comptime tag: std.meta.Tag(OwnerMess
             try uint(writer, "slot", m.slot);
         },
         .stopped_idle => try bytes(writer, "key", &m.key),
+        .tools_stale => try bytes(writer, "key", &m.key),
         .peeked => {
             try uint(writer, "id", m.id);
             try bytes(writer, "key", &m.key);
@@ -462,6 +464,7 @@ fn ownerMessage(object: std.json.ObjectMap, tag: std.meta.Tag(OwnerMessage)) Dec
             .slot = try u8Field(object, "slot"),
         } },
         .stopped_idle => .{ .stopped_idle = .{ .key = try keyField(object, "key") } },
+        .tools_stale => .{ .tools_stale = .{ .key = try keyField(object, "key") } },
         .peeked => .{ .peeked = .{
             .id = try u32Field(object, "id"),
             .key = try keyField(object, "key"),
@@ -822,6 +825,7 @@ test "every owner message round-trips" {
     try testing.expect(question.question.required);
 
     try testing.expectEqual(key, (try expectOwner(a, .{ .stopped_idle = .{ .key = key } })).stopped_idle.key);
+    try testing.expectEqual(key, (try expectOwner(a, .{ .tools_stale = .{ .key = key } })).tools_stale.key);
     const complete = try expectOwner(a, .{ .elicitation_complete = .{ .key = key, .slot = 3 } });
     try testing.expectEqual(@as(u8, 3), complete.elicitation_complete.slot);
     try testing.expectEqual(@as(u8, 4), (try expectOwner(a, .{ .elicit_withdrawn = .{ .key = key, .slot = 4 } })).elicit_withdrawn.slot);
@@ -1032,6 +1036,7 @@ test "an owner wire frame decodes or is refused on fuzzed bytes, and what decode
             "{\"v\":2,\"t\":\"call\",\"key\":\"00112233445566778899aabbccddeeff\",\"id\":7,\"tool\":\"echo\",\"arguments\":\"{\\\"x\\\":1}\"}",
             "{\"v\":2,\"t\":\"welcome\",\"owner\":5}",
             "{\"v\":2,\"t\":\"tools\",\"key\":\"00112233445566778899aabbccddeeff\",\"ok\":true,\"fresh\":false,\"needs_auth\":false,\"tools\":\"[{\\\"name\\\":\\\"echo\\\"}]\"}",
+            "{\"v\":2,\"t\":\"tools_stale\",\"key\":\"00112233445566778899aabbccddeeff\"}",
             "{\"v\":2,\"t\":\"called\",\"id\":4,\"outcome\":\"result\",\"maybe_ran\":false,\"timed_out\":false,\"oversized\":false}",
             "{\"v\":2,\"t\":\"question\",\"key\":\"00112233445566778899aabbccddeeff\",\"slot\":256,\"n\":1,\"params\":\"{}\"}",
             "{\"v\":2,\"t\":\"status\",\"key\":\"00112233445566778899aabbccddeeff\",\"phase\":\"ready\",\"exit_code\":256}",

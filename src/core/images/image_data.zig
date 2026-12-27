@@ -174,14 +174,35 @@ pub const max_image_dimension: u32 = 2000;
 pub const max_single_image_dimension: u32 = 8000;
 const strict_image_count: usize = 20;
 
+/// Dimension limit enforced once a request carries more than
+/// `max_full_res_images` images.
+const DimensionCliff = struct {
+    max_full_res_images: usize,
+    max_dimension_px: u32,
+};
+
+/// Per-provider image count and dimension limits for one request.
+/// Byte caps stay in `request_image_budget` (30 MiB default).
+pub const ImageLimits = struct {
+    max_images: usize = 100,
+    max_dimension_px: u32 = max_single_image_dimension,
+    cliff: ?DimensionCliff = .{
+        .max_full_res_images = strict_image_count,
+        .max_dimension_px = max_image_dimension,
+    },
+
+    pub const conservative: ImageLimits = .{};
+
+    pub fn cliffDimension(self: ImageLimits, image_count: usize) ?u32 {
+        const cliff = self.cliff orelse return null;
+        return if (image_count > cliff.max_full_res_images) cliff.max_dimension_px else null;
+    }
+};
+
 pub fn writeHostImageRecoveryNotice(writer: *std.Io.Writer, source_ref: []const u8, max_dimension: u32) std.Io.Writer.Error!void {
     try writer.writeAll("Host source reference: ");
     try text_utils.writeJsonCompact(source_ref, writer);
     try writer.print(". Use an available host-provided tool that accepts this reference to make a new copy at most {d} pixels per side and 5 MiB encoded, then return the copy as image data. If no suitable host tool or source is available, ask the user for a smaller image.]\n", .{max_dimension});
-}
-
-pub fn requestMaxDimension(image_count: usize) u32 {
-    return if (image_count > strict_image_count) max_image_dimension else max_single_image_dimension;
 }
 
 pub fn countRequestImages(messages: []const types.ChatMessage) usize {
@@ -492,14 +513,22 @@ test "image dimensions read every supported header" {
 }
 
 test "request image limit follows the count and byte boundaries" {
-    try std.testing.expectEqual(@as(u32, 8000), requestMaxDimension(1));
-    try std.testing.expectEqual(@as(u32, 8000), requestMaxDimension(20));
-    try std.testing.expectEqual(@as(u32, 2000), requestMaxDimension(21));
+    const conservative = ImageLimits.conservative;
+    try std.testing.expectEqual(@as(usize, 100), conservative.max_images);
+    try std.testing.expectEqual(@as(u32, 8000), conservative.max_dimension_px);
+    try std.testing.expectEqual(@as(?u32, null), conservative.cliffDimension(1));
+    try std.testing.expectEqual(@as(?u32, null), conservative.cliffDimension(20));
+    try std.testing.expectEqual(@as(?u32, 2000), conservative.cliffDimension(21));
+    const deepseek = ImageLimits{ .max_images = 600, .max_dimension_px = 8192, .cliff = .{ .max_full_res_images = 14, .max_dimension_px = 4096 } };
+    try std.testing.expectEqual(@as(?u32, null), deepseek.cliffDimension(14));
+    try std.testing.expectEqual(@as(?u32, 4096), deepseek.cliffDimension(15));
+    const no_cliff = ImageLimits{ .max_images = 1500, .cliff = null };
+    try std.testing.expectEqual(@as(?u32, null), no_cliff.cliffDimension(1500));
     const wide = Dimensions{ .width = 3420, .height = 2224 };
-    try std.testing.expect(!wide.exceeds(requestMaxDimension(20)));
-    try std.testing.expect(wide.exceeds(requestMaxDimension(21)));
-    try std.testing.expect(!(Dimensions{ .width = 8000, .height = 1 }).exceeds(requestMaxDimension(1)));
-    try std.testing.expect((Dimensions{ .width = 8001, .height = 1 }).exceeds(requestMaxDimension(1)));
+    try std.testing.expect(!wide.exceeds(conservative.max_dimension_px));
+    try std.testing.expect(wide.exceeds(conservative.cliffDimension(21).?));
+    try std.testing.expect(!(Dimensions{ .width = 8000, .height = 1 }).exceeds(conservative.max_dimension_px));
+    try std.testing.expect((Dimensions{ .width = 8001, .height = 1 }).exceeds(conservative.max_dimension_px));
     const max_raw = max_encoded_image_bytes / 4 * 3;
     try std.testing.expect(fitsEncodedImageLimit(max_raw));
     try std.testing.expect(!fitsEncodedImageLimit(max_raw + 1));

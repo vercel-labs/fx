@@ -9,16 +9,16 @@ const io_mod = @import("../../shared/io.zig");
 const secret = @import("../../auth/secret.zig");
 const testing_fifo = @import("../../shared/testing_fifo.zig");
 
-/// The largest auth.json read (R3.7). The Vercel CLI writes a few hundred bytes.
+/// The largest auth.json read (RULES D8). The Vercel CLI writes a few hundred bytes.
 pub const max_auth_file_bytes: usize = 64 * 1024;
-/// The largest token accepted from any source (R3.7).
+/// The largest token accepted from any source (RULES D8).
 pub const max_token_bytes: usize = 4 * 1024;
 /// A token that expires within this many seconds counts as expired (R3).
 pub const expiry_margin_s: i64 = 60;
 
-/// The largest config.json read (R3.7). The disk reader applies one byte limit to every login file, so this matches `max_auth_file_bytes`.
+/// The largest config.json read (RULES D8). The disk reader applies one byte limit to every login file, so this matches `max_auth_file_bytes`.
 const max_cli_config_bytes: usize = max_auth_file_bytes;
-/// The longest team id accepted from config.json (R3.7).
+/// The longest team id accepted from config.json (RULES D8).
 const max_team_id_bytes: usize = 256;
 
 const vercel_dir = "com.vercel.cli";
@@ -26,7 +26,7 @@ const auth_file = "auth.json";
 const config_file = "config.json";
 
 /// The Vercel token. Its text is reached only through `bytes`. Formatting it
-/// prints a fixed label, so a stray print cannot show the value (R4.8).
+/// prints a fixed label, so a stray print cannot show the value (RULES S3).
 pub const Token = struct {
     value: []const u8,
 
@@ -35,7 +35,7 @@ pub const Token = struct {
     }
 
     /// Wipes and frees a token that `load` copied onto `arena`. The arena gives its
-    /// blocks back as they are, so its owner wipes the token first (R4.8).
+    /// blocks back as they are, so its owner wipes the token first (RULES S3).
     pub fn wipe(self: Token, arena: std.mem.Allocator) void {
         secret.zeroAndFree(arena, @constCast(self.value));
     }
@@ -101,7 +101,7 @@ fn readDisk(context: ?*anyopaque, arena: std.mem.Allocator, path: []const u8) st
     _ = context;
     if (!std.Io.Dir.path.isAbsolute(path)) return .unreadable;
     const io = io_mod.getIo();
-    // A FIFO or other non-regular file is refused without a wait, and reads as unreadable (R3.1).
+    // A FIFO or other non-regular file is refused without a wait, and reads as unreadable (RULES S6).
     var file = io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), path, .follow) catch |err| switch (err) {
         error.FileNotFound => return .absent,
         else => return .unreadable,
@@ -125,7 +125,7 @@ fn parseAuthJson(arena: std.mem.Allocator, bytes: []const u8, now_unix_s: i64) s
     if (bytes.len > max_auth_file_bytes) return .missing;
     // The parse decodes the token, even one the file only escapes, and `arena`
     // gives its blocks back unwiped, so the parse runs on a scratch arena that is
-    // wiped before its blocks go back (R4.8).
+    // wiped before its blocks go back (RULES S3).
     var wiping: secret.Wiping = .init(arena);
     var scratch: std.heap.ArenaAllocator = .init(wiping.allocator());
     defer scratch.deinit();
@@ -214,7 +214,7 @@ const ChosenAuth = struct {
 };
 
 /// The folder is on `arena`. The file's bytes hold the token, so they are read
-/// onto `wiped`, an arena that is wiped before it gives its blocks back (R4.8).
+/// onto `wiped`, an arena that is wiped before it gives its blocks back (RULES S3).
 fn chooseAuthFile(arena: std.mem.Allocator, wiped: std.mem.Allocator, env: Env, os: std.Target.Os.Tag, files: Files) std.mem.Allocator.Error!ChosenAuth {
     for (try authFolders(arena, env, os)) |folder| {
         const path = try std.Io.Dir.path.join(arena, &.{ folder, auth_file });
@@ -323,7 +323,7 @@ fn parseCliConfig(arena: std.mem.Allocator, bytes: []const u8) std.mem.Allocator
 }
 
 /// One trace line for a config.json that exists but is not used. It names the
-/// reason, never the file's value or path (R4.8).
+/// reason, never the file's value or path (RULES S3).
 fn traceTeamRejection(trace: Trace, reason: TeamRejection) void {
     var buffer: [128]u8 = undefined;
     const text = fmt_rt.bufPrint(&buffer, "vercel cli team: config.json rejected, reason {s}", .{@tagName(reason)}) catch return;
@@ -619,7 +619,7 @@ test "load reads the token and its expiry from an auth.json on disk, plain and e
 }
 
 // This runs in ReleaseFast too, where a free does not overwrite a block, so a copy of the
-// token that the arena gives back unwiped stays in the scanned block (R4.8).
+// token that the arena gives back unwiped stays in the scanned block (RULES S3).
 test "load of an auth.json that fails its check, and loadCliTeamId, leave no copy of its token in the arena" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

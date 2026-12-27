@@ -5,7 +5,7 @@
 //! only (0600, in a 0700 folder), is replaced by an atomic rename, and a read
 //! refuses one that is not a private regular file. It never reaches a trace,
 //! a log line, a report, or an export: only its kind, size, and reason are
-//! traced (`RULES.md` R3.8). A draft older than `max_age_ms` is dropped.
+//! traced (`RULES.md` D9). A draft older than `max_age_ms` is dropped.
 //!
 //! This file does the I/O for one folder; the app decides when to call it.
 
@@ -19,11 +19,11 @@ const Allocator = std.mem.Allocator;
 pub const file_name = "draft.json";
 const format_version: u32 = 1;
 pub const max_age_ms: i64 = 30 * std.time.ms_per_day;
-/// The most unsent inputs one draft names (R3.7). Each prompt fx gives back
+/// The most unsent inputs one draft names (RULES D8). Each prompt fx gives back
 /// to the box adds one, which leaves once the session log withdraws it.
 pub const max_inputs = 16;
-/// The most pasted-block ranges one draft names (R3.7). Keeps metadata small
-/// so every written draft fits within older releases' file-size cap (R3.5).
+/// The most pasted-block ranges one draft names (RULES D8). Keeps metadata small
+/// so every written draft fits within older releases' file-size cap (RULES H2).
 pub const max_pastes = 128;
 
 const Wire = struct {
@@ -34,7 +34,7 @@ const Wire = struct {
     /// every release wrote.
     inputs: ?[]const u64 = null,
     /// `Draft.pastes`, left out when empty so older releases read the draft
-    /// unchanged (R3.5).
+    /// unchanged (RULES H2).
     pastes: ?[]const entity_spans.ByteRange = null,
 };
 
@@ -69,7 +69,7 @@ pub const Kept = struct {
 
 /// The maximum encoded draft file size older releases accept (`load` reads no
 /// more than this). `store` drops `pastes` if adding them would exceed it, so
-/// older builds never refuse a draft for size (R3.5).
+/// older builds never refuse a draft for size (RULES H2).
 fn encodedLimit(max_bytes: usize) usize {
     // The JSON escapes of the text fit in six bytes for each of its bytes.
     return max_bytes *| 6 +| 128;
@@ -166,7 +166,7 @@ pub fn decode(alloc: Allocator, bytes: []const u8, max_bytes: usize, now_ms: i64
     if (!std.unicode.utf8ValidateSlice(wire.text)) return error.BadDraft;
     // The box takes no control characters but line breaks and tabs, so a
     // draft with one, C1 controls such as the 8-bit CSI included, is not
-    // fx's, and none reaches the screen (`RULES.md` R4.6).
+    // fx's, and none reaches the screen (`RULES.md` S8).
     var codepoints = std.unicode.Utf8View.initUnchecked(wire.text).iterator();
     while (codepoints.nextCodepoint()) |codepoint| switch (codepoint) {
         '\n', '\t' => {},
