@@ -26,6 +26,8 @@
 #                                  keeps another model's bound turns raw          NoDroppedReasoning
 #   mutation-resend-drops-more     a compaction request sent again without its
 #                                  updates also drops an earlier message           NoDroppedReasoning
+#   mutation-drop-keeps-kept       a block the provider refused is swapped for
+#                                  its text with the items after it raw           NoDroppedReasoning
 #
 # provider-compaction-effort.cfg is the design with effort changes between
 # turns (D106): each turn saves the update it decided, and a turn whose first
@@ -158,6 +160,7 @@ ProviderCompaction provider-compaction-mutation-refold-keeps-bound SentAfterRead
 ProviderCompaction provider-compaction-mutation-refold-misses-open-turn SentAfterRead -deadlock
 ProviderCompaction provider-compaction-mutation-blocked-refold-sends SentAfterRead -deadlock
 ProviderCompaction provider-compaction-refold-effort - -deadlock
+ProviderCompaction provider-compaction-mutation-drop-keeps-kept NoDroppedReasoning -deadlock
 CompactionCancel compaction-cancel - -deadlock
 CompactionCancel compaction-cancel-today FinishedKept -deadlock
 CompactionCancel compaction-cancel-mutation-saves-at-request PromptKept -deadlock

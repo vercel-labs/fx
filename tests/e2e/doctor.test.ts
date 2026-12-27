@@ -1052,7 +1052,7 @@ describe("fx doctor MCP", () => {
     expect(report.checks.find((c: any) => c.name === "mcp" && c.detail.startsWith("broken")).status).toBe("fail");
   }, TIMEOUT);
 
-  test("a server whose name starts with a dash is not checked, and says why and how to fix it", async () => {
+  test("a server whose name starts with a dash is skipped as a config failure, not checked", async () => {
     const r = makeRoot();
     writeFileSync(join(r.home, ".fx", "mcp.json"), JSON.stringify({
       mcp: {
@@ -1063,18 +1063,18 @@ describe("fx doctor MCP", () => {
         normal: { command: [process.execPath, MODERN_FIXTURE] },
       },
     }));
-    // A project server waits for approval, which `fx mcp approve -w` cannot give.
+    // A project server whose name starts with a dash is skipped on load before approval or checks.
     writeFileSync(join(r.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { "-w": { command: "/bin/sh", args: ["-c", "exit 0"] } } }));
     const trace = join(r.root, "trace.log");
     const result = await doctor(r, env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key", FX_TEST_DOCTOR_DEADLINE_MS: "3000", FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "doctor" }), ["mcp"]);
-    for (const name of ["--help", "-x"]) {
-      expect(result.stdout).toContain(`  ! mcp        ${name} was not checked: fx mcp show reads a name that starts with "-" as an option\n               fix: rename the server in ~/.fx/mcp.json so its name does not start with "-"\n`);
-      expect(readFileSync(trace, "utf8")).not.toContain(`starting check ${name}`);
+    const traceText = readFileSync(trace, "utf8");
+    for (const name of ["--help", "-x", "-s", "-h"]) {
+      expect(result.stdout).toContain(`  ✗ mcp_config ~/.fx/mcp.json server '${name}' was skipped: its name starts with "-".\n               fix: fix ~/.fx/mcp.json, then run fx doctor mcp again\n`);
+      expect(traceText).not.toContain(`starting check ${name}`);
     }
-    expect(result.stdout).toContain('  ! mcp        -s uses a transport fx does not support\n               fix: rename the server in ~/.fx/mcp.json so its name does not start with "-"\n');
-    // Also in a state whose fix would otherwise name the variable to set.
-    expect(result.stdout).toContain('  ✗ mcp        -h needs NOPE_TOKEN_1677\n               fix: rename the server in ~/.fx/mcp.json so its name does not start with "-"\n');
-    expect(result.stdout).toContain('  ! mcp        -w is waiting for approval\n               fix: rename the server in .mcp.json so its name does not start with "-"\n');
+    expect(result.stdout).toContain('  ✗ mcp_config .mcp.json server \'-w\' was skipped: its name starts with "-".\n               fix: fix .mcp.json, then run fx doctor mcp again\n');
+    expect(traceText).not.toContain("starting check -w");
+    expect(result.stdout).not.toMatch(/^  [!✗✓] mcp +-(?:-help|x|s|h|w)\b/m);
     expect(result.stdout).not.toMatch(/fix: fx mcp \w+ -/);
     expect(result.stdout).toMatch(/^  ✓ mcp +normal ready · 1 tool$/m);
     expect(result.code).toBe(1);

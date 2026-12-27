@@ -1,11 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -710,5 +712,293 @@ describe("generic permission typed errors", () => {
         TIMEOUT,
       );
     }
+  });
+
+  function rawShellToolCallSse(id: string, command: string, rawTimeoutMs: string | null) {
+    const timeoutField = rawTimeoutMs === null ? "" : `,"timeout_ms":${rawTimeoutMs}`;
+    const event = `{"type":"tool-call","toolCallId":${JSON.stringify(id)},"toolName":"shell","input":{"action":"run","command":${JSON.stringify(command)},"profile":"clean","yield_time_ms":30000${timeoutField}}}`;
+    const finish = `{"type":"finish","finishReason":{"unified":"tool-calls","raw":"tool-calls"}}`;
+    return new Response(`data: ${event}\n\ndata: ${finish}\n\ndata: [DONE]\n\n`, {
+      headers: { "content-type": "text/event-stream" },
+    });
+  }
+
+  test(
+    "direct read-only shell command completes when timeout_ms exceeds max int64",
+    async () => {
+      const root = createIsolatedRoot("fx-large-timeout-");
+      const traceLog = join(root.root, "trace.log");
+      let called = false;
+      const gateway = startDynamicFakeGateway((body) => {
+        if (!called) {
+          called = true;
+          return rawShellToolCallSse("call_big_timeout", "pwd", "9223372036854775808");
+        }
+        expect(body).toContain(root.workspace);
+        return fakeGatewayFinalText("LARGE_TIMEOUT_OK");
+      });
+      try {
+        const result = await runFx(["ask", "--json", "Print working directory."], {
+          cwd: root.workspace,
+          env: {
+            ...permissionEnv(root.home, gateway),
+            FX_TRACE_LOG: traceLog,
+          },
+          timeoutMs: TIMEOUT,
+        });
+        expect(result.code, `trace=${traceLog}\nstderr=${result.stderr}`).toBe(0);
+        const parsed = parseFxJson(result);
+        expect(parsed.output).toBe("LARGE_TIMEOUT_OK");
+        expect(existsSync(join(root.home, ".fx", "diagnostics", "last-crash.jsonl"))).toBe(false);
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "outside fuzz (fixed seed): large shell timeout_ms values above max int64 never crash fx",
+    async () => {
+      const SEED = 6282026;
+      let state = SEED;
+      const nextU32 = (): number => {
+        state = (state + 0x6d2b79f5) | 0;
+        let t = Math.imul(state ^ (state >>> 15), 1 | state);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return (t ^ (t >>> 14)) >>> 0;
+      };
+      const base = 1n << 63n;
+      const mask = (1n << 63n) - 1n;
+      const values: Array<string | null> = [
+        null,
+        "9223372036854775808",
+        "18446744073709551615",
+      ];
+      for (let i = 0; i < 4; i += 1) {
+        const hi = BigInt(nextU32());
+        const lo = BigInt(nextU32());
+        values.push((base + (((hi << 32n) | lo) & mask)).toString());
+      }
+      const root = createIsolatedRoot("fx-large-timeout-fuzz-");
+      const traceLog = join(root.root, "trace.log");
+      let step = 0;
+      const gateway = startDynamicFakeGateway(() => {
+        if (step < values.length) {
+          const raw = values[step]!;
+          const id = `call_fuzz_timeout_${step}`;
+          step += 1;
+          return rawShellToolCallSse(id, "pwd", raw);
+        }
+        return fakeGatewayFinalText("FUZZ_TIMEOUT_OK");
+      });
+      try {
+        const result = await runFx(
+          ["ask", "--json", "--timeout", "9223372036854776", "Check directory with large timeouts."],
+          {
+            cwd: root.workspace,
+            env: {
+              ...permissionEnv(root.home, gateway),
+              FX_TRACE_LOG: traceLog,
+            },
+            timeoutMs: TIMEOUT,
+          },
+        );
+        expect(result.code, `seed=${SEED} trace=${traceLog}\nstderr=${result.stderr}`).toBe(0);
+        const parsed = parseFxJson(result);
+        expect(parsed.output).toBe("FUZZ_TIMEOUT_OK");
+        expect(step).toBe(values.length);
+        expect(parsed.tool_calls.map((c) => c.status), `seed=${SEED}`).toEqual(values.map(() => "success"));
+        const rawParsed = JSON.parse(result.stdout.trim()) as {
+          tool_calls: Array<{ result?: { text?: string } }>;
+        };
+        for (let i = 0; i < values.length; i += 1) {
+          expect(rawParsed.tool_calls[i]?.result?.text ?? "", `seed=${SEED} i=${i} timeout=${values[i]}`).toContain(
+            root.workspace,
+          );
+        }
+        expect(existsSync(join(root.home, ".fx", "diagnostics", "last-crash.jsonl"))).toBe(false);
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  describe("terminal shell path permission rules", () => {
+    test(
+      "bash allow rule does not run a custom executable shell path in tty mode",
+      async () => {
+        const root = createIsolatedRoot("fx-shell-allow-tty-");
+        const tracePath = join(root.root, "trace.log");
+        try {
+          const customBash = join(root.workspace, "bash");
+          const customZsh = join(root.workspace, "zsh");
+          const linkedDir = join(root.workspace, "linked");
+          mkdirSync(linkedDir, { recursive: true });
+          const linkedBash = join(linkedDir, "bash");
+          const markerBash = join(root.workspace, "ran-bash.txt");
+          const markerZsh = join(root.workspace, "ran-zsh.txt");
+          writeFileSync(customBash, `#!/bin/sh\necho ran > "${markerBash}"\n`);
+          chmodSync(customBash, 0o755);
+          writeFileSync(customZsh, `#!/bin/sh\necho ran > "${markerZsh}"\n`);
+          chmodSync(customZsh, 0o755);
+          if (existsSync("/bin/bash")) symlinkSync("/bin/bash", linkedBash);
+
+          writeFileSync(
+            join(root.home, ".fx", "settings.json"),
+            JSON.stringify({ permission: { bash: { "echo ok": "allow" } } }),
+          );
+
+          const runTty = async (shellPath: string, modeFlag: "--ask" | "--yolo", id: string) => {
+            let step = 0;
+            const gateway = startDynamicFakeGateway(() =>
+              ++step === 1
+                ? fakeGatewayToolCall(id, "shell", {
+                    action: "run",
+                    tty: true,
+                    command: "echo ok",
+                    shell: { kind: "executable", path: shellPath, clean_start: true },
+                    yield_time_ms: 5000,
+                  })
+                : fakeGatewayFinalText("done"),
+            );
+            try {
+              const result = await runFx(["ask", "--json", modeFlag, "run"], {
+                cwd: root.workspace,
+                env: {
+                  ...permissionEnv(root.home, gateway),
+                  FX_TRACE_LOG: tracePath,
+                  FX_TRACE_SCOPES: "permission,shell,tool",
+                },
+                timeoutMs: TIMEOUT,
+              });
+              const json = JSON.parse(result.stdout.trim()) as FxJson & { error?: string };
+              return { code: result.code, json, requests: gateway.requests.map((r) => r.body) };
+            } finally {
+              gateway.stop();
+            }
+          };
+
+          const expectBlocked = (res: Awaited<ReturnType<typeof runTty>>, callId: string, label: string) => {
+            if (res.code === 0) {
+              executionDeniedReason(res.requests[1]!, callId);
+            } else {
+              expect(res.code, `${label} (trace: ${tracePath})`).toBe(1);
+              expect(res.json.error, `${label} (trace: ${tracePath})`).toBe("NonInteractivePermissionRequired");
+            }
+          };
+
+          const bashRes = await runTty(customBash, "--ask", "custom_bash");
+          expect(existsSync(markerBash), `custom bash ran (trace: ${tracePath})`).toBe(false);
+          expectBlocked(bashRes, "custom_bash", "custom bash");
+
+          const zshRes = await runTty(customZsh, "--ask", "custom_zsh");
+          expect(existsSync(markerZsh), `custom zsh ran (trace: ${tracePath})`).toBe(false);
+          expectBlocked(zshRes, "custom_zsh", "custom zsh");
+
+          if (existsSync(linkedBash)) {
+            const linkedRes = await runTty(linkedBash, "--ask", "linked_bash");
+            expectBlocked(linkedRes, "linked_bash", "linked bash");
+            // A non-system shell path still works when explicitly permitted.
+            const yoloLinked = await runTty(linkedBash, "--yolo", "yolo_linked_bash");
+            expect(yoloLinked.code, `yolo linked bash (trace: ${tracePath})`).toBe(0);
+            expect(yoloLinked.json.tool_calls[0]?.status).toBe("success");
+          }
+
+          if (existsSync("/bin/bash")) {
+            const sysRes = await runTty("/bin/bash", "--ask", "sys_bash");
+            expect(sysRes.code, `system bash (trace: ${tracePath})`).toBe(0);
+            expect(sysRes.json.tool_calls[0]?.status).toBe("success");
+          }
+
+          // An allow rule for a custom shell does not override an earlier deny rule.
+          writeFileSync(
+            join(root.home, ".fx", "settings.json"),
+            JSON.stringify({ permission: { bash: { "*": "deny", "echo ok": "allow" } } }),
+          );
+          const denyRes = await runTty(customBash, "--ask", "deny_stays");
+          expect(existsSync(markerBash)).toBe(false);
+          expectBlocked(denyRes, "deny_stays", "deny stays");
+        } finally {
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+
+    test(
+      "bash allow rule ignores custom shell paths across seeded tty cases",
+      async () => {
+        const mulberry32 = (seed: number) => {
+          let a = seed >>> 0;
+          return () => {
+            a = (a + 0x6d2b79f5) >>> 0;
+            let t = Math.imul(a ^ (a >>> 15), 1 | a);
+            t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+            return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+          };
+        };
+        const rng = mulberry32(0x5072b454);
+        const root = createIsolatedRoot("fx-shell-allow-fuzz-");
+        const tracePath = join(root.root, "trace.log");
+        try {
+          writeFileSync(
+            join(root.home, ".fx", "settings.json"),
+            JSON.stringify({ permission: { bash: { "echo *": "allow" } } }),
+          );
+          for (let i = 0; i < 12; i += 1) {
+            const useZsh = rng() < 0.5;
+            const useSymlink = rng() < 0.5;
+            const cleanStart = rng() < 0.5;
+            const name = useZsh ? "zsh" : "bash";
+            const dir = join(root.workspace, `d${i}`, rng() < 0.5 ? "bin" : "sub");
+            mkdirSync(dir, { recursive: true });
+            const marker = join(dir, "ran.txt");
+            const shellPath = join(dir, name);
+            const scriptPath = useSymlink ? join(dir, "impl.sh") : shellPath;
+            writeFileSync(scriptPath, `#!/bin/sh\necho ran > "${marker}"\n`);
+            chmodSync(scriptPath, 0o755);
+            if (useSymlink) symlinkSync("impl.sh", shellPath);
+
+            const callId = `seed_${i}`;
+            let step = 0;
+            const gateway = startDynamicFakeGateway(() =>
+              ++step === 1
+                ? fakeGatewayToolCall(callId, "shell", {
+                    action: "run",
+                    tty: true,
+                    command: "echo ok",
+                    shell: { kind: "executable", path: shellPath, clean_start: cleanStart },
+                    yield_time_ms: 5000,
+                  })
+                : fakeGatewayFinalText("done"),
+            );
+            try {
+              const result = await runFx(["ask", "--json", "--ask", "run"], {
+                cwd: root.workspace,
+                env: {
+                  ...permissionEnv(root.home, gateway),
+                  FX_TRACE_LOG: tracePath,
+                  FX_TRACE_SCOPES: "permission,shell,tool",
+                },
+                timeoutMs: TIMEOUT,
+              });
+              const json = JSON.parse(result.stdout.trim()) as FxJson & { error?: string };
+              expect(existsSync(marker), `trial=${i} path=${shellPath} trace=${tracePath}`).toBe(false);
+              expect(result.code, `trial=${i} trace=${tracePath}`).toBe(1);
+              expect(json.error, `trial=${i} trace=${tracePath}`).toBe("NonInteractivePermissionRequired");
+            } finally {
+              gateway.stop();
+            }
+          }
+        } finally {
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
   });
 });

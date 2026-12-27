@@ -397,3 +397,358 @@ fn fuzzCertificate(_: void, smith: *std.testing.Smith) anyerror!void {
     const bytes = buffer[0..@intCast(smith.slice(&buffer))];
     try expectParsesWhenFits(bytes);
 }
+
+fn appendTestTlv(out: *std.ArrayList(u8), alloc: std.mem.Allocator, tag: u8, body: []const u8) !void {
+    try out.append(alloc, tag);
+    if (body.len < 0x80) {
+        try out.append(alloc, @intCast(body.len));
+    } else if (body.len <= 0xff) {
+        try out.appendSlice(alloc, &.{ 0x81, @intCast(body.len) });
+    } else {
+        try out.appendSlice(alloc, &.{ 0x82, @intCast((body.len >> 8) & 0xff), @intCast(body.len & 0xff) });
+    }
+    try out.appendSlice(alloc, body);
+}
+
+fn wrapTestTlv(alloc: std.mem.Allocator, tag: u8, body: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try appendTestTlv(&out, alloc, tag, body);
+    return out.toOwnedSlice(alloc);
+}
+
+fn appendTls12Record(out: *std.ArrayList(u8), alloc: std.mem.Allocator, hs_type: u8, body: []const u8) !void {
+    const hs_len = 4 + body.len;
+    try out.appendSlice(alloc, &.{
+        0x16,
+        0x03,
+        0x03,
+        @intCast((hs_len >> 8) & 0xff),
+        @intCast(hs_len & 0xff),
+        hs_type,
+        @intCast((body.len >> 16) & 0xff),
+        @intCast((body.len >> 8) & 0xff),
+        @intCast(body.len & 0xff),
+    });
+    try out.appendSlice(alloc, body);
+}
+
+fn buildMinimalTestCert(alloc: std.mem.Allocator, pub_key_oid: []const u8, pub_key_tlv: []const u8, san_value: ?[]const u8) ![]u8 {
+    var alg_body: std.ArrayList(u8) = .empty;
+    defer alg_body.deinit(alloc);
+    try appendTestTlv(&alg_body, alloc, 0x06, "\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0b");
+    const alg = try wrapTestTlv(alloc, 0x30, alg_body.items);
+    defer alloc.free(alg);
+
+    var spki_alg_body: std.ArrayList(u8) = .empty;
+    defer spki_alg_body.deinit(alloc);
+    try appendTestTlv(&spki_alg_body, alloc, 0x06, pub_key_oid);
+    var spki_body: std.ArrayList(u8) = .empty;
+    defer spki_body.deinit(alloc);
+    try appendTestTlv(&spki_body, alloc, 0x30, spki_alg_body.items);
+    try spki_body.appendSlice(alloc, pub_key_tlv);
+    const spki = try wrapTestTlv(alloc, 0x30, spki_body.items);
+    defer alloc.free(spki);
+
+    var validity_body: std.ArrayList(u8) = .empty;
+    defer validity_body.deinit(alloc);
+    try appendTestTlv(&validity_body, alloc, 0x17, "260101000000Z");
+    try appendTestTlv(&validity_body, alloc, 0x17, "360101000000Z");
+    const validity = try wrapTestTlv(alloc, 0x30, validity_body.items);
+    defer alloc.free(validity);
+
+    var tbs_body: std.ArrayList(u8) = .empty;
+    defer tbs_body.deinit(alloc);
+    try appendTestTlv(&tbs_body, alloc, 0xa0, "\x02\x01\x02");
+    try appendTestTlv(&tbs_body, alloc, 0x02, "\x01");
+    try tbs_body.appendSlice(alloc, alg);
+    try appendTestTlv(&tbs_body, alloc, 0x30, "");
+    try tbs_body.appendSlice(alloc, validity);
+    try appendTestTlv(&tbs_body, alloc, 0x30, "");
+    try tbs_body.appendSlice(alloc, spki);
+    if (san_value) |san| {
+        var ext_body: std.ArrayList(u8) = .empty;
+        defer ext_body.deinit(alloc);
+        try appendTestTlv(&ext_body, alloc, 0x06, "\x55\x1d\x11");
+        try appendTestTlv(&ext_body, alloc, 0x04, san);
+        const ext = try wrapTestTlv(alloc, 0x30, ext_body.items);
+        defer alloc.free(ext);
+        const seq = try wrapTestTlv(alloc, 0x30, ext);
+        defer alloc.free(seq);
+        try appendTestTlv(&tbs_body, alloc, 0xa3, seq);
+    }
+
+    var cert_body: std.ArrayList(u8) = .empty;
+    defer cert_body.deinit(alloc);
+    try appendTestTlv(&cert_body, alloc, 0x30, tbs_body.items);
+    try cert_body.appendSlice(alloc, alg);
+    try cert_body.appendSlice(alloc, "\x03\x02\x00\x01");
+    return wrapTestTlv(alloc, 0x30, cert_body.items);
+}
+
+fn runInMemoryTls12(
+    alloc: std.mem.Allocator,
+    server_records: []const u8,
+    bundle: *Certificate.Bundle,
+    host: @FieldType(std.crypto.tls.Client.Options, "host"),
+    now_sec: i64,
+) anyerror!void {
+    const min_len = std.crypto.tls.Client.min_buffer_len;
+    const in_buf = try alloc.alloc(u8, min_len);
+    defer alloc.free(in_buf);
+    @memcpy(in_buf[0..server_records.len], server_records);
+    var reader: std.Io.Reader = .fixed(in_buf);
+    reader.end = server_records.len;
+
+    const out_buf = try alloc.alloc(u8, min_len);
+    defer alloc.free(out_buf);
+    var writer: std.Io.Writer = .fixed(out_buf);
+
+    const tls_read = try alloc.alloc(u8, min_len);
+    defer alloc.free(tls_read);
+    const tls_write = try alloc.alloc(u8, min_len);
+    defer alloc.free(tls_write);
+
+    var entropy: [std.crypto.tls.Client.Options.entropy_len]u8 = @splat(0x42);
+    var lock: std.Io.RwLock = .init;
+    _ = try std.crypto.tls.Client.init(&reader, &writer, .{
+        .host = host,
+        .ca = .{ .bundle = .{ .gpa = alloc, .io = std.testing.io, .lock = &lock, .bundle = bundle } },
+        .read_buffer = tls_read,
+        .write_buffer = tls_write,
+        .entropy = &entropy,
+        .realtime_now = .{ .nanoseconds = @as(i96, now_sec) * std.time.ns_per_s },
+    });
+}
+
+test "std_cert_der_bounds: std DER parser, bit string, SAN, RSA key, and Bundle reject out-of-range inputs" {
+    const alloc = std.testing.allocator;
+    const bad_elements = [_][]const u8{
+        "",
+        "\x30",
+        "\x30\x05\x01",
+        "\x30\x80",
+        "\x30\x81",
+        "\x30\x82\x01\x00",
+        "\x30\x84\xff\xff\xff\xff",
+        "\x30\x85\x00\x00\x00\x00\x01",
+    };
+    for (bad_elements) |input| {
+        try std.testing.expectError(error.CertificateFieldHasInvalidLength, Element.parse(input, 0));
+    }
+    try std.testing.expectError(error.CertificateFieldHasInvalidLength, Element.parse("\x30\x00", std.math.maxInt(u32)));
+    try std.testing.expectError(error.CertificateFieldHasInvalidLength, Element.parse("\x30\x00", 2));
+
+    const empty_bs: Certificate = .{ .buffer = "\x03\x00", .index = 0 };
+    const bs_elem = try Element.parse(empty_bs.buffer, 0);
+    try std.testing.expectError(error.CertificateHasInvalidBitString, Certificate.parseBitString(empty_bs, bs_elem));
+    try std.testing.expectError(error.CertificateHasInvalidBitString, Certificate.parseBitString(empty_bs, .{
+        .identifier = bs_elem.identifier,
+        .slice = .{ .start = 1, .end = 99 },
+    }));
+
+    // Every prefix of valid EC and RSA certificates must return an error without panicking.
+    for ([_][]const u8{ test_ca_base64, test_rsa_ca_base64 }) |b64| {
+        const der = try decodeBase64(alloc, b64);
+        defer alloc.free(der);
+        for (0..der.len) |prefix_len| {
+            if (Certificate.parse(.{ .buffer = der[0..prefix_len], .index = 0 })) |_| {
+                return error.TestUnexpectedResult;
+            } else |_| {}
+        }
+    }
+
+    // Truncated RSA public key DER (used for both rsaEncryption and rsassa_pss).
+    for ([_][]const u8{ "", "\x30", "\x30\x03\x02\x05", "\x30\x04\x02\x01\x01\x02" }) |key| {
+        try std.testing.expectError(error.CertificateFieldHasInvalidLength, Certificate.rsa.PublicKey.parseDer(key));
+    }
+
+    // Truncated SAN DER inside a parsed certificate.
+    const rsa_oid = "\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01";
+    const san_cert = try buildMinimalTestCert(alloc, rsa_oid, "\x03\x02\x00\x01", "\x30\x82\x00\x20");
+    defer alloc.free(san_cert);
+    const parsed_san = try Certificate.parse(.{ .buffer = san_cert, .index = 0 });
+    try std.testing.expectError(error.CertificateFieldHasInvalidLength, parsed_san.verifyHostName("example.test"));
+
+    // Bundle.parseCert rejects truncated DER without panicking.
+    var bundle: Certificate.Bundle = .empty;
+    defer bundle.deinit(alloc);
+    try bundle.bytes.appendSlice(alloc, "\x30\x82\x01\x00");
+    try std.testing.expectError(error.CertificateFieldHasInvalidLength, bundle.parseCert(alloc, 0, 1798300000));
+}
+
+test "std_cert_der_bounds: TLS 1.2 handshake rejects malformed peer DER and mismatched RSA signature lengths" {
+    const alloc = std.testing.allocator;
+    const rsa_ca = try testRsaCaDer(alloc);
+    defer alloc.free(rsa_ca);
+    const parsed_ca = try Certificate.parse(.{ .buffer = rsa_ca, .index = 0 });
+    const now_sec: i64 = @intCast(parsed_ca.validity.not_before);
+
+    var bundle: Certificate.Bundle = .empty;
+    defer bundle.deinit(alloc);
+    try bundle.bytes.appendSlice(alloc, rsa_ca);
+    try bundle.parseCert(alloc, 0, now_sec);
+
+    const pss_oid = "\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0a";
+    const bad_pss_cert = try buildMinimalTestCert(alloc, pss_oid, "\x03\x05\x00\x30\x82\x00\x20", null);
+    defer alloc.free(bad_pss_cert);
+
+    const rsa_oid = "\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01";
+    const bad_san_cert = try buildMinimalTestCert(alloc, rsa_oid, "\x03\x02\x00\x01", "\x30\x82\x00\x20");
+    defer alloc.free(bad_san_cert);
+
+    const server_hello = [_]u8{ 0x03, 0x03 } ++ @as([32]u8, @splat(0x11)) ++ [_]u8{ 0x00, 0xc0, 0x2f, 0x00 };
+
+    const appendCert = struct {
+        fn call(out: *std.ArrayList(u8), a: std.mem.Allocator, der: []const u8) !void {
+            var body: std.ArrayList(u8) = .empty;
+            defer body.deinit(a);
+            const total = 3 + der.len;
+            try body.appendSlice(a, &.{
+                @intCast((total >> 16) & 0xff),
+                @intCast((total >> 8) & 0xff),
+                @intCast(total & 0xff),
+                @intCast((der.len >> 16) & 0xff),
+                @intCast((der.len >> 8) & 0xff),
+                @intCast(der.len & 0xff),
+            });
+            try body.appendSlice(a, der);
+            try appendTls12Record(out, a, 0x0b, body.items);
+        }
+    }.call;
+
+    const appendSke = struct {
+        fn call(out: *std.ArrayList(u8), a: std.mem.Allocator, scheme: [2]u8, sig_len: usize) !void {
+            var body: std.ArrayList(u8) = .empty;
+            defer body.deinit(a);
+            try body.appendSlice(a, &.{ 0x03, 0x00, 0x1d, 32 });
+            try body.appendNTimes(a, 0x22, 32);
+            try body.appendSlice(a, &scheme);
+            try body.appendSlice(a, &.{ @intCast((sig_len >> 8) & 0xff), @intCast(sig_len & 0xff) });
+            try body.appendNTimes(a, 0x41, sig_len);
+            try appendTls12Record(out, a, 0x0c, body.items);
+        }
+    }.call;
+
+    // 1. Truncated and empty remote peer certificates.
+    for ([_][]const u8{ "", "\x30\x82\x01\x00" }) |der| {
+        var wire: std.ArrayList(u8) = .empty;
+        defer wire.deinit(alloc);
+        try appendTls12Record(&wire, alloc, 0x02, &server_hello);
+        try appendCert(&wire, alloc, der);
+        try std.testing.expectError(error.CertificateFieldHasInvalidLength, runInMemoryTls12(alloc, wire.items, &bundle, .no_verification, now_sec));
+    }
+
+    // 2. Truncated SAN DER checked on explicit host.
+    {
+        var wire: std.ArrayList(u8) = .empty;
+        defer wire.deinit(alloc);
+        try appendTls12Record(&wire, alloc, 0x02, &server_hello);
+        try appendCert(&wire, alloc, bad_san_cert);
+        try std.testing.expectError(error.CertificateFieldHasInvalidLength, runInMemoryTls12(alloc, wire.items, &bundle, .{ .explicit = "example.test" }, now_sec));
+    }
+
+    // 3. Truncated rsassa_pss key DER during verifySignature (self-signed mode skips anchor lookup).
+    {
+        var wire: std.ArrayList(u8) = .empty;
+        defer wire.deinit(alloc);
+        try appendTls12Record(&wire, alloc, 0x02, &server_hello);
+        try appendCert(&wire, alloc, bad_pss_cert);
+        try appendSke(&wire, alloc, .{ 0x08, 0x09 }, 256); // rsa_pss_pss_sha256
+        const min_len = std.crypto.tls.Client.min_buffer_len;
+        const in_buf = try alloc.alloc(u8, min_len);
+        defer alloc.free(in_buf);
+        @memcpy(in_buf[0..wire.items.len], wire.items);
+        var reader: std.Io.Reader = .fixed(in_buf);
+        reader.end = wire.items.len;
+        const out_buf = try alloc.alloc(u8, min_len);
+        defer alloc.free(out_buf);
+        var writer: std.Io.Writer = .fixed(out_buf);
+        const tls_read = try alloc.alloc(u8, min_len);
+        defer alloc.free(tls_read);
+        const tls_write = try alloc.alloc(u8, min_len);
+        defer alloc.free(tls_write);
+        var entropy: [std.crypto.tls.Client.Options.entropy_len]u8 = @splat(0x42);
+        try std.testing.expectError(error.CertificateFieldHasInvalidLength, std.crypto.tls.Client.init(&reader, &writer, .{
+            .host = .no_verification,
+            .ca = .no_verification,
+            .read_buffer = tls_read,
+            .write_buffer = tls_write,
+            .entropy = &entropy,
+            .realtime_now = .{ .nanoseconds = @as(i96, now_sec) * std.time.ns_per_s },
+        }));
+    }
+
+    // 4. Oversized and undersized RSA signatures in ServerKeyExchange (2048-bit key expects 256 bytes).
+    for ([_]usize{ 0, 100, 255, 257, 500, 4096 }) |sig_len| {
+        var wire: std.ArrayList(u8) = .empty;
+        defer wire.deinit(alloc);
+        try appendTls12Record(&wire, alloc, 0x02, &server_hello);
+        try appendCert(&wire, alloc, rsa_ca);
+        try appendSke(&wire, alloc, .{ 0x04, 0x01 }, sig_len);
+        try appendTls12Record(&wire, alloc, 0x0e, "");
+        try std.testing.expectError(error.InvalidEncoding, runInMemoryTls12(alloc, wire.items, &bundle, .no_verification, now_sec));
+    }
+}
+
+test "std_cert_der_bounds: fixed-seed mutations never panic std Certificate parsers" {
+    const alloc = std.testing.allocator;
+    const seeds = [_][]const u8{
+        try testCaDer(alloc),
+        try testRsaCaDer(alloc),
+    };
+    defer for (seeds) |s| alloc.free(s);
+
+    var prng = std.Random.DefaultPrng.init(0x20261226);
+    const rand = prng.random();
+    var scratch: [1024]u8 = undefined;
+
+    for (0..1000) |_| {
+        const base = seeds[rand.uintLessThan(usize, seeds.len)];
+        const len = rand.uintAtMost(usize, @min(base.len, scratch.len));
+        @memcpy(scratch[0..len], base[0..len]);
+        const flips = rand.uintLessThan(usize, 6);
+        for (0..flips) |_| {
+            if (len > 0) scratch[rand.uintLessThan(usize, len)] = rand.int(u8);
+        }
+        const bytes = scratch[0..len];
+        exerciseStdDerParsers(bytes);
+    }
+}
+
+const std_cert_der_bounds_buffer_bytes = 4096;
+
+test "std_cert_der_bounds: std Certificate parsers handle arbitrary bytes without crashing" {
+    try std.testing.fuzz({}, fuzzStdCertDerBounds, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "\x30",
+            "\x30\x80",
+            "\x30\x82\x01\x00",
+            "\x30\x84\xff\xff\xff\xff",
+            "\x03\x00",
+        }) ++ @import("fuzz_corpus").std_cert_der_bounds.*),
+    });
+}
+
+test "std_cert_der_bounds: saved fuzz inputs fit within the fuzz buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").std_cert_der_bounds, std_cert_der_bounds_buffer_bytes);
+}
+
+fn fuzzStdCertDerBounds(_: void, smith: *std.testing.Smith) anyerror!void {
+    var buffer: [std_cert_der_bounds_buffer_bytes]u8 = undefined;
+    const bytes = buffer[0..@intCast(smith.slice(&buffer))];
+    exerciseStdDerParsers(bytes);
+}
+
+fn exerciseStdDerParsers(bytes: []const u8) void {
+    _ = Element.parse(bytes, 0) catch {}; // Fuzz target checks crash-freedom; refusal is expected on malformed DER.
+    _ = Certificate.rsa.PublicKey.parseDer(bytes) catch {}; // Fuzz target checks crash-freedom; refusal is expected on malformed DER.
+    if (Certificate.parse(.{ .buffer = bytes, .index = 0 })) |parsed| {
+        _ = parsed.verifyHostName("example.test") catch {}; // Hostname mismatch or malformed SAN is an expected refusal.
+        _ = parsed.verifyHostName("127.0.0.1") catch {}; // Hostname mismatch or malformed SAN is an expected refusal.
+        if (parsed.pub_key_algo == .rsaEncryption or parsed.pub_key_algo == .rsassa_pss) {
+            _ = Certificate.rsa.PublicKey.parseDer(parsed.pubKey()) catch {}; // Malformed RSA key is an expected refusal.
+        }
+    } else |_| {} // Malformed certificate DER is an expected refusal.
+}

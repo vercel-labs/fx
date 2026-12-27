@@ -26,9 +26,10 @@ import pathlib
 import shutil
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 
 from scripts import child_process
 from scripts.clean_git import clean_git_environment, git_command
@@ -256,6 +257,79 @@ def _place(folder: pathlib.Path, parts: tuple[str, ...], source: pathlib.Path) -
     copy_file(source, destination, f"the file to place at {shown}", f"the snapshot's {shown}")
 
 
+def _restore_owner_access(root: pathlib.Path) -> None:
+    """Restore owner read/write/execute bits on `root` and every real folder
+    inside it without following symlinks, so `shutil.rmtree` can remove
+    read-only directories created during a run."""
+    folders = [root]
+    while folders:
+        current = folders.pop()
+        try:
+            mode = current.lstat().st_mode
+            if not stat.S_ISDIR(mode):
+                continue
+            if mode & stat.S_IRWXU != stat.S_IRWXU:
+                os.chmod(current, stat.S_IMODE(mode) | stat.S_IRWXU)
+            folders.extend(current.iterdir())
+        except OSError:
+            continue
+
+
+def _chmod_owner_writable(target: pathlib.Path) -> bool:
+    try:
+        mode = target.lstat().st_mode
+    except OSError:
+        return False
+    if stat.S_ISLNK(mode):
+        return False
+    needed = stat.S_IRWXU if stat.S_ISDIR(mode) else (stat.S_IRUSR | stat.S_IWUSR)
+    if mode & needed == needed:
+        return False
+    try:
+        os.chmod(target, stat.S_IMODE(mode) | needed)
+    except OSError:
+        return False
+    return True
+
+
+def _remove_snapshot(folder: pathlib.Path) -> None:
+    """Remove the temporary snapshot `folder`, relaxing read-only permissions
+    only inside `folder` and never through symlinks."""
+    _restore_owner_access(folder)
+    root = resolved(folder, "repository snapshot")
+
+    def handle_error(func: Callable[[str], object], path: str, exc: BaseException) -> None:
+        if not isinstance(exc, PermissionError):
+            raise exc
+        target = pathlib.Path(path)
+        try:
+            rel = target.relative_to(folder)
+        except ValueError:
+            try:
+                rel = target.relative_to(root)
+            except ValueError:
+                raise exc from None
+        changed = False
+        if rel.parts:
+            changed |= _chmod_owner_writable(target.parent)
+        changed |= _chmod_owner_writable(target)
+        if not changed or func not in (os.unlink, os.remove, os.rmdir):
+            raise exc
+        func(path)
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(folder, onexc=handle_error)
+    else:
+        def handle_legacy(
+            func: Callable[[str], object],
+            path: str,
+            exc_info: tuple[object, BaseException, object],
+        ) -> None:
+            handle_error(func, path, exc_info[1])
+
+        shutil.rmtree(folder, onerror=handle_legacy)
+
+
 @contextlib.contextmanager
 def repository_copy(
     repo_root: pathlib.Path, label: str, placed: Mapping[str, pathlib.Path], linked: Sequence[str] = (),
@@ -292,8 +366,8 @@ def repository_copy(
         yield folder
     finally:
         try:
-            shutil.rmtree(folder)
-        except OSError as error:
+            _remove_snapshot(folder)
+        except (OSError, PgsoError) as error:
             # The snapshot is in a temporary folder of its own, so one left
             # behind changes nothing the repository holds; say so and go on.
             emit_progress(f"could not remove the repository snapshot {display(str(folder))}: {display(str(error))}")

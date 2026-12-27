@@ -247,6 +247,7 @@ class PlanAndIsolationTests(unittest.TestCase):
 
         corpus = distributed.load_corpus(distributed.DEFAULT_CORPUS, repo_root=parallel.REPO_ROOT)
         training = [scenario.name for scenario in corpus.scenarios]
+        behavior = [scenario.name for scenario in corpus.candidate_scenarios]
         for count in (1, 7, 8, 9, 12, 16, 24, 32):
             with self.subTest(workers=count):
                 plan = parallel.build_plans(
@@ -259,24 +260,57 @@ class PlanAndIsolationTests(unittest.TestCase):
                 self.assertEqual(min(count, len(training)), len(plan["training"]))
                 assigned = [name for row in plan["training"] for name in row["scenarios"].split(",")]
                 self.assertCountEqual(training, assigned)
-                self.assertEqual(count, len(plan["behavior"]))
+                self.assertEqual(min(count, len(behavior)), len(plan["behavior"]))
+                assigned_behavior = [name for row in plan["behavior"] for name in row["scenarios"].split(",")]
+                self.assertCountEqual(behavior, assigned_behavior)
                 self.assertEqual(2, len(plan["measure"]))
                 self.assertEqual(count, plan["workers"])
 
     def test_long_verification_files_have_exactly_one_partitioned_plan_row(self) -> None:
+        expected = distributed.load_corpus(distributed.DEFAULT_CORPUS, repo_root=parallel.REPO_ROOT)
         plan = parallel.build_plans(
             target="aarch64-macos", workers=32, source_sha=FAKE_SHA,
             corpus_path=distributed.DEFAULT_CORPUS, weights_path=distributed.DEFAULT_WEIGHTS,
         )
+        # pr_ci_only_scenarios (including split-only files) are excluded from behavior scheduling
+        # so the plan matches distributed.py aggregate.
         split = {r["scenarios"]: r["parts"] for r in plan["behavior"] if "parts" in r}
-        self.assertEqual({"verify-tui-resume": 3, "verify-tui-auth-source-selection": 2}, split)
+        self.assertEqual({}, split)
         assigned = [name for row in plan["behavior"] for name in row["scenarios"].split(",")]
-        expected = distributed.load_corpus(distributed.DEFAULT_CORPUS, repo_root=parallel.REPO_ROOT)
-        self.assertCountEqual(
-            [s.name for s in (*expected.candidate_scenarios, *expected.pr_ci_only_scenarios)],
-            assigned,
-        )
+        self.assertCountEqual([s.name for s in expected.candidate_scenarios], assigned)
         self.assertFalse(any("parts" in row for row in plan["training"]))
+
+        # A split scenario inside candidate_scenarios gets its own partitioned row while a
+        # split pr_ci_only scenario stays excluded.
+        candidate_verify = expected.verification_scenarios[0].name
+        pr_ci_only_name = expected.pr_ci_only_scenarios[0].name
+        with mock.patch.object(
+            parallel.behavior_parts,
+            "split_counts",
+            return_value={candidate_verify: 2, pr_ci_only_name: 3},
+        ):
+            split_plan = parallel.build_plans(
+                target="aarch64-macos", workers=32, source_sha=FAKE_SHA,
+                corpus_path=distributed.DEFAULT_CORPUS, weights_path=distributed.DEFAULT_WEIGHTS,
+            )
+        self.assertEqual(
+            {candidate_verify: 2},
+            {r["scenarios"]: r["parts"] for r in split_plan["behavior"] if "parts" in r},
+        )
+        split_assigned = [name for row in split_plan["behavior"] for name in row["scenarios"].split(",")]
+        self.assertCountEqual([s.name for s in expected.candidate_scenarios], split_assigned)
+
+        # Weight validation still requires pr_ci_only_scenarios in shard-weights.json.
+        with tempfile.TemporaryDirectory() as tmp:
+            weights_doc = json.loads(distributed.DEFAULT_WEIGHTS.read_text(encoding="utf-8"))
+            del weights_doc["scenarios"][pr_ci_only_name]
+            weights_path = pathlib.Path(tmp) / "weights.json"
+            weights_path.write_text(json.dumps(weights_doc), encoding="utf-8")
+            with self.assertRaisesRegex(PgsoError, pr_ci_only_name):
+                parallel.build_plans(
+                    target="aarch64-macos", workers=4, source_sha=FAKE_SHA,
+                    corpus_path=distributed.DEFAULT_CORPUS, weights_path=weights_path,
+                )
 
     def test_parts_share_the_pool_and_do_not_publish_an_incomplete_scenario(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -682,6 +716,7 @@ class PlanAndIsolationTests(unittest.TestCase):
 
                     assert seen_tmp is not None
                     self.assertFalse(seen_tmp.exists())
+                    self.assertFalse((workers_root / name).exists())
 
             # _git_head_and_clean rejects shallow checkouts.
             shallow = root / "shallow"
@@ -693,6 +728,89 @@ class PlanAndIsolationTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(PgsoError, "non-shallow"):
                 parallel._git_head_and_clean(shallow, root / "logs")
+
+    def test_worker_and_stage_env_cleanup_preserves_prepare_log_and_primary_error(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="fx-pgso-parallel-test-") as tmp:
+            root = pathlib.Path(tmp)
+            workers_root = root / "workers"
+            workers_root.mkdir()
+            worker_dir = workers_root / "setup-fail"
+
+            def fake_fetch(*, src: pathlib.Path, prepare_log: pathlib.Path, **_kwargs) -> None:
+                (src / "tests" / "e2e").mkdir(parents=True, exist_ok=True)
+                prepare_log.write_text("fetch ok\n", encoding="utf-8")
+
+            seen_tmp: list[pathlib.Path] = []
+            real_mktemp = parallel.create_worker_temp_dir
+
+            def track_tmp(target: str) -> pathlib.Path:
+                created = real_mktemp(target)
+                seen_tmp.append(created)
+                return created
+
+            with (
+                mock.patch.object(parallel, "create_worker_temp_dir", side_effect=track_tmp),
+                mock.patch.object(parallel, "_fetch_worker_checkout", side_effect=fake_fetch),
+                mock.patch.object(parallel, "_run_to_log", return_value=1),
+                self.assertRaisesRegex(PgsoError, "bun install failed"),
+            ):
+                with parallel.prepared_isolated_worker(
+                    workers_root=workers_root,
+                    worker_name="setup-fail",
+                    repo_root=root,
+                    source_sha=FAKE_SHA,
+                    target="x86_64-linux",
+                    base_env={},
+                    bun=pathlib.Path("bun"),
+                    install_e2e=True,
+                ):
+                    pass
+
+            self.assertEqual(1, len(seen_tmp))
+            self.assertFalse(seen_tmp[0].exists())
+            self.assertEqual("fetch ok\n", (worker_dir / "prepare.log").read_text(encoding="utf-8"))
+            for subdir in ("src", "home", "zig-local", "zig-global"):
+                self.assertFalse((worker_dir / subdir).exists(), subdir)
+
+            # Cleanup failure during an active exception attaches a note without masking it.
+            real_remove = parallel.parallel_native.remove_owned_dir
+
+            def fail_on_exit(path: pathlib.Path, owned_root: pathlib.Path) -> None:
+                if path == workers_root / "boom" and path.exists():
+                    raise PgsoError("busy dir")
+                real_remove(path, owned_root)
+
+            with (
+                mock.patch.object(parallel, "_fetch_worker_checkout"),
+                mock.patch.object(parallel.parallel_native, "remove_owned_dir", side_effect=fail_on_exit),
+                self.assertRaisesRegex(RuntimeError, "primary") as caught,
+            ):
+                with parallel.prepared_isolated_worker(
+                    workers_root=workers_root,
+                    worker_name="boom",
+                    repo_root=root,
+                    source_sha=FAKE_SHA,
+                    target="x86_64-linux",
+                    base_env={},
+                    bun=None,
+                    install_e2e=False,
+                ):
+                    raise RuntimeError("primary")
+            self.assertTrue(any("busy dir" in note for note in caught.exception.__notes__))
+
+            # _isolated_stage_env removes env_dir on exit as well as tmp_dir.
+            stage_env_dir = root / "seed-env"
+            with parallel._isolated_stage_env(
+                env_dir=stage_env_dir,
+                env_root=root,
+                target="x86_64-linux",
+                base_env={},
+            ) as env:
+                stage_tmp = pathlib.Path(env["TEMP"])
+                self.assertTrue(stage_env_dir.is_dir())
+                self.assertTrue(stage_tmp.is_dir())
+            self.assertFalse(stage_env_dir.exists())
+            self.assertFalse(stage_tmp.exists())
 
 
 def _write_unit_summary(command, passed):
@@ -1037,8 +1155,8 @@ class OrchestrationAndCheckpointTests(unittest.TestCase):
                     {"id": "behavior-03", "scenarios": "direct-version"},
                 ],
                 "measure": [
-                    {"id": "measure-01", "startup": "help", "heavy": ""},
-                    {"id": "measure-02", "startup": "", "heavy": "file-index-100k"},
+                    {"id": "measure-01", "startup": "help", "heavy": "", "interactive": "ff-bare"},
+                    {"id": "measure-02", "startup": "", "heavy": "file-index-100k", "interactive": ""},
                 ],
             }
 
@@ -1201,7 +1319,8 @@ class OrchestrationAndCheckpointTests(unittest.TestCase):
                             return 1
                         startup = argv_list[argv_list.index("--startup") + 1]
                         heavy = argv_list[argv_list.index("--heavy") + 1]
-                        for kind, items in (("startup", startup), ("heavy", heavy)):
+                        interactive = argv_list[argv_list.index("--interactive") + 1] if "--interactive" in argv_list else ""
+                        for kind, items in (("startup", startup), ("heavy", heavy), ("interactive", interactive)):
                             if not items:
                                 continue
                             for item in items.split(","):
@@ -1228,7 +1347,10 @@ class OrchestrationAndCheckpointTests(unittest.TestCase):
                     record("aggregate", env)
                     agg_out = pathlib.Path(argv_list[argv_list.index("--output-dir") + 1])
                     cand_dir = pathlib.Path(argv_list[argv_list.index("--candidate-dir") + 1])
-                    proofs = [pathlib.Path(argv_list[argv_list.index(flag) + 1]) for flag in ("--startup-dir", "--heavy-dir")]
+                    proofs = [
+                        pathlib.Path(argv_list[argv_list.index(flag) + 1])
+                        for flag in ("--startup-dir", "--heavy-dir", "--interactive-dir")
+                    ]
                     eligible = all(distributed.measurements_eligible(distributed._load_documents(folder)) for folder in proofs)
                     cand_bytes = (cand_dir / "candidate" / "fx").read_bytes()
                     cand_sha = make_binary(agg_out / "candidate" / "fx", cand_bytes)
@@ -1401,7 +1523,11 @@ class OrchestrationAndCheckpointTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp).resolve()
             incoming = root / "incoming"
-            for group, kind, item in (("measure-01", "startup", "help"), ("measure-02", "heavy", "file-index-100k")):
+            for group, kind, item in (
+                ("measure-01", "startup", "help"),
+                ("measure-01", "interactive", "ff-bare"),
+                ("measure-02", "heavy", "file-index-100k"),
+            ):
                 name = "startup-help" if kind == "startup" else item
                 identity = {"source_sha": FAKE_SHA, "target": "x86_64-linux", "update_channel": "stable"}
                 digest = hashlib.sha256(b"cand-v1").hexdigest()
@@ -1420,7 +1546,7 @@ class OrchestrationAndCheckpointTests(unittest.TestCase):
             self.assertEqual(1, counts["aggregate"])
             self.assertNotIn("measure-01", order)
             self.assertNotIn("measure-02", order)
-            self.assertEqual(2, len(list((root / "run/proof").glob("*/*/*/manifest.json"))))
+            self.assertEqual(3, len(list((root / "run/proof").glob("*/*/*/manifest.json"))))
             with mock.patch.object(distributed, "measurements_eligible", return_value=True):
                 with self.assertRaisesRegex(PgsoError, "imported measurements must produce an ineligible diagnostic manifest"):
                     self._run_mocked_qualification(root, retry=True, measurements_dir=incoming)

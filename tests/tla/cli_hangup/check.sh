@@ -25,4 +25,5 @@ CliHangupAsk ask-today-quiet RefusedAfterGoneIsQuiet
 CliHangupAsk ask-today-tree NoTurnAfterGone
 CliHangupAsk ask-mutant-presenter-only RefusedAfterGoneIsQuiet
 CliHangupAsk ask-mutant-tree-question-only NoTurnAfterGone
+CliHangupAsk ask-mutant-late-prompt-stop QuietAfterQuestionGone
 EOF

@@ -11,6 +11,7 @@ from unittest import mock
 
 from scripts.pgso import profile_supplement
 from scripts.pgso.model import PgsoError
+from scripts.pgso.pipeline import TEMPORAL_PROFILE_TRACE_RESERVOIR_FLAG
 from scripts.pgso.profile_supplement import (
     PROFILE_SUMMARY_CUTOFF_COLD,
     SUPPLEMENT_COLD_THRESHOLD_MULTIPLIER,
@@ -71,7 +72,7 @@ class ProfileSupplementTests(unittest.TestCase):
 
     def test_supplements_follow_the_production_cold_cutoff(self) -> None:
         self.assertEqual(600_000, PROFILE_SUMMARY_CUTOFF_COLD)
-        self.assertEqual(2, SUPPLEMENT_COLD_THRESHOLD_MULTIPLIER)
+        self.assertEqual(1.5, SUPPLEMENT_COLD_THRESHOLD_MULTIPLIER)
 
     def test_reads_speed_shaped_functions_from_profile_use_ir(self) -> None:
         ir = """
@@ -246,7 +247,9 @@ attributes #4 = { cold minsize nounwind }
             ("fx;core.workspace.file_index.scoreAsciiRange",),
             supplement.function_names,
         )
-        self.assertEqual(3, supplement.total_counter_value)
+        # cold_threshold = 1, target_peak = 2; scoreAsciiRange already has (1, 0)
+        # so deficit is 1 -> normalized (1, 1) (merging to (2, 1)), no pad at cutoff 1.
+        self.assertEqual(2, supplement.total_counter_value)
         self.assertIn(
             "fx;core.workspace.file_index.scoreAsciiRange",
             supplement.text,
@@ -310,8 +313,11 @@ attributes #4 = { cold minsize nounwind }
             )
 
     def test_normalizes_workload_counts_relative_to_production_cold_cutoff(self) -> None:
+        # Keep the hot background separate from the cold target (previously the
+        # single record was already at 2x cutoff and was still blindly doubled).
         production = profile_text(
-            ("fx;core.output.diff.compute", 7, (100, 50, 25, 25)),
+            ("fx;core.sessions.hot", 9, (100, 50, 25, 25)),
+            ("fx;core.output.diff.compute", 7, (0, 0, 0, 0)),
         )
         benchmark = profile_text(
             (
@@ -330,12 +336,16 @@ attributes #4 = { cold minsize nounwind }
             speed_functions=("core.output.diff.compute",),
         )
 
-        self.assertIn("\n100\n50\n0\n25\n", supplement.text)
-        self.assertEqual(175, supplement.total_counter_value)
+        # cold_threshold = 50, target_peak = ceil(50 * 3 / 2) = 75 -> (75, 37, 0, 18).
+        # delta_above = 75 <= 0.6 * 130 = 78, so no balancing pad is emitted.
+        self.assertIn("\n75\n37\n0\n18\n", supplement.text)
+        self.assertNotIn("__fx_profile_summary.supplement_pad.", supplement.text)
+        self.assertEqual(130, supplement.total_counter_value)
 
     def test_raises_a_low_workload_count_above_the_production_cold_cutoff(self) -> None:
         production = profile_text(
-            ("fx;core.output.diff.compute", 7, (100, 50, 25, 25)),
+            ("fx;core.sessions.hot", 9, (100, 50, 25, 25)),
+            ("fx;core.output.diff.compute", 7, (0, 0, 0, 0)),
         )
         benchmark = profile_text(
             ("approval-review-bench;core.output.diff.compute", 7, (10, 5, 0, 1)),
@@ -350,8 +360,257 @@ attributes #4 = { cold minsize nounwind }
             speed_functions=("core.output.diff.compute",),
         )
 
-        self.assertIn("\n100\n50\n0\n10\n", supplement.text)
-        self.assertEqual(160, supplement.total_counter_value)
+        # cold_threshold = 50, target_peak = 75 -> (75, 37, 0, 7), sum = 119.
+        # delta_above = 75 > 0.6 * 119 = 71.4 -> pad_mass = ceil(3.6 / 0.6) = 6.
+        self.assertIn("\n75\n37\n0\n7\n", supplement.text)
+        self.assertIn(
+            "fx;__fx_profile_summary.supplement_pad.approval-review-bench\n"
+            "# Func Hash:\n1\n# Num Counters:\n1\n# Counter Values:\n6\n",
+            supplement.text,
+        )
+        self.assertEqual(
+            ("fx;core.output.diff.compute",),
+            supplement.function_names,
+        )
+        self.assertEqual(125, supplement.total_counter_value)
+
+    def _merge_profile_texts(self, *texts: str) -> tuple[profile_supplement.ProfileRecord, ...]:
+        merged: dict[str, tuple[int, list[int]]] = {}
+        for text in texts:
+            for record in profile_supplement._parse_profile(text):
+                if record.name in merged:
+                    existing_hash, existing_counts = merged[record.name]
+                    self.assertEqual(existing_hash, record.function_hash)
+                    self.assertEqual(len(existing_counts), len(record.counters))
+                    merged[record.name] = (
+                        existing_hash,
+                        [a + b for a, b in zip(existing_counts, record.counters, strict=True)],
+                    )
+                else:
+                    merged[record.name] = (record.function_hash, list(record.counters))
+        return tuple(
+            profile_supplement.ProfileRecord(
+                name=name,
+                function_hash=function_hash,
+                counters=tuple(counters),
+                lines=(),
+            )
+            for name, (function_hash, counters) in merged.items()
+        )
+
+    def test_already_hot_function_is_not_inflated_while_cold_peer_is_lifted(self) -> None:
+        production = profile_text(
+            ("fx;core.output.diff.already_hot", 11, (200, 10, 5)),
+            ("fx;core.output.diff.cold_peer", 12, (0, 0, 0)),
+            ("fx;core.sessions.bg", 13, (100, 50, 50, 50, 50)),
+        )
+        # total = 515, 0.6 * 515 = 309: 200 + 100 = 300 < 309, +50 = 350 -> cutoff = 50, target = 75.
+        benchmark = profile_text(
+            ("approval-review-bench;core.output.diff.already_hot", 11, (5, 500, 5)),
+            ("approval-review-bench;core.output.diff.cold_peer", 12, (100, 50, 0)),
+        )
+
+        supplement = extract_compatible_profile(
+            production,
+            benchmark,
+            source_module="approval-review-bench",
+            destination_module="fx",
+            allowed_prefixes=("core.output.diff.",),
+            speed_functions=(
+                "core.output.diff.already_hot",
+                "core.output.diff.cold_peer",
+            ),
+        )
+
+        self.assertEqual(
+            (
+                "fx;core.output.diff.already_hot",
+                "fx;core.output.diff.cold_peer",
+            ),
+            supplement.function_names,
+        )
+        parsed = {r.name: r.counters for r in profile_supplement._parse_profile(supplement.text)}
+        # already_hot (200 >= 75) gets all-zero counts so its branch ratios stay intact.
+        self.assertEqual((0, 0, 0), parsed["fx;core.output.diff.already_hot"])
+        self.assertEqual((75, 37, 0), parsed["fx;core.output.diff.cold_peer"])
+
+    def test_all_already_hot_supplement_stays_nonzero_without_inflating_cutoff(self) -> None:
+        production = profile_text(
+            ("fx;core.output.diff.compute", 7, (100, 50, 25, 25)),
+        )
+        benchmark = profile_text(
+            ("approval-review-bench;core.output.diff.compute", 7, (1_000, 500, 0, 250)),
+        )
+
+        supplement = extract_compatible_profile(
+            production,
+            benchmark,
+            source_module="approval-review-bench",
+            destination_module="fx",
+            allowed_prefixes=("core.output.diff.",),
+            speed_functions=("core.output.diff.compute",),
+        )
+
+        self.assertEqual(("fx;core.output.diff.compute",), supplement.function_names)
+        self.assertGreater(supplement.total_counter_value, 0)
+        parsed = {r.name: r.counters for r in profile_supplement._parse_profile(supplement.text)}
+        self.assertEqual((1, 0, 0, 0), parsed["fx;core.output.diff.compute"])
+        merged = self._merge_profile_texts(production, supplement.text)
+        self.assertLessEqual(profile_supplement._cold_counter_threshold(merged), 50)
+
+    def test_peak_aligned_deficit_handles_mismatched_peak_blocks(self) -> None:
+        production = profile_text(
+            ("fx;core.sessions.hot", 9, (100, 50, 25, 25)),
+            ("fx;core.output.diff.compute", 7, (0, 60)),
+        )
+        # total = 260, target = 156: 100 + 60 = 160 -> cutoff = 60, target_peak = 90.
+        # Production peaks at index 1 (60), benchmark peaks at index 0 (1000).
+        # Naive `90 - 60 = 30` would add `(30, 1)` -> merged `(30, 61)` (< 90!).
+        # Peak-aligned deficit `90 - 0 = 90` guarantees merged peak `>= 90`.
+        benchmark = profile_text(
+            ("approval-review-bench;core.output.diff.compute", 7, (1_000, 1)),
+        )
+
+        supplement = extract_compatible_profile(
+            production,
+            benchmark,
+            source_module="approval-review-bench",
+            destination_module="fx",
+            allowed_prefixes=("core.output.diff.",),
+            speed_functions=("core.output.diff.compute",),
+        )
+
+        merged = {
+            r.name: r.counters
+            for r in self._merge_profile_texts(production, supplement.text)
+        }
+        self.assertGreaterEqual(max(merged["fx;core.output.diff.compute"]), 90)
+
+    def test_parallel_supplements_do_not_inflate_production_cold_cutoff(self) -> None:
+        # Three independent benchmark families computed concurrently against the
+        # same unmerged production profile, each full of single-counter cold
+        # functions (worst case for 60% cutoff inflation).
+        prod_records: list[tuple[str, int, tuple[int, ...]]] = [
+            ("fx;core.prod.hot_a", 1, (10_000,)),
+            ("fx;core.prod.hot_b", 2, (8_000,)),
+            ("fx;core.prod.borderline_warm", 3, (1_100,)),
+            ("fx;core.prod.tail", 4, (1_000,) * 12 + (100,) * 20),
+        ]
+        for fam_idx, family in enumerate(("core.a.", "core.b.", "core.c."), start=1):
+            for fn_idx in range(20):
+                prod_records.append((f"fx;{family}fn_{fn_idx}", fam_idx * 100 + fn_idx, (0,)))
+        production = profile_text(*prod_records)
+        pre_cutoff = profile_supplement._cold_counter_threshold(
+            profile_supplement._parse_profile(production)
+        )
+        self.assertEqual(1_000, pre_cutoff)
+        expected_target = profile_supplement._supplement_target_peak(pre_cutoff)
+
+        supplements = []
+        for fam_idx, (mod, family) in enumerate(
+            (("bench-a", "core.a."), ("bench-b", "core.b."), ("bench-c", "core.c.")),
+            start=1,
+        ):
+            bench_records = [
+                (f"{mod};{family}fn_{fn_idx}", fam_idx * 100 + fn_idx, (500,))
+                for fn_idx in range(20)
+            ]
+            supplements.append(
+                extract_compatible_profile(
+                    production,
+                    profile_text(*bench_records),
+                    source_module=mod,
+                    destination_module="fx",
+                    allowed_prefixes=(family,),
+                    speed_functions=tuple(f"{family}fn_{fn_idx}" for fn_idx in range(20)),
+                )
+            )
+
+        merged_records = self._merge_profile_texts(
+            production, *(supp.text for supp in supplements)
+        )
+        post_cutoff = profile_supplement._cold_counter_threshold(merged_records)
+        self.assertLessEqual(post_cutoff, pre_cutoff)
+        merged_by_name = {r.name: r.counters for r in merged_records}
+        # Pre-existing warm function above pre_cutoff stays strictly above post_cutoff.
+        self.assertGreater(max(merged_by_name["fx;core.prod.borderline_warm"]), post_cutoff)
+        # Every supplemented function reaches target_peak > post_cutoff.
+        for supp in supplements:
+            for name in supp.function_names:
+                self.assertGreaterEqual(max(merged_by_name[name]), expected_target)
+                self.assertGreater(max(merged_by_name[name]), post_cutoff)
+
+    def test_pad_record_name_avoids_colliding_with_existing_record(self) -> None:
+        production = profile_text(
+            ("fx;core.sessions.hot", 9, (100, 50, 25, 25)),
+            ("fx;core.output.diff.compute", 7, (0,)),
+            ("fx;__fx_profile_summary.supplement_pad.bench", 1, (1,)),
+        )
+        benchmark = profile_text(("bench;core.output.diff.compute", 7, (10,)))
+
+        supplement = extract_compatible_profile(
+            production,
+            benchmark,
+            source_module="bench",
+            destination_module="fx",
+            allowed_prefixes=("core.output.diff.",),
+            speed_functions=("core.output.diff.compute",),
+        )
+
+        self.assertIn("fx;__fx_profile_summary.supplement_pad.bench.2\n", supplement.text)
+
+    def test_all_profdata_merge_calls_preserve_temporal_trace_reservoir_size(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            prod = root / "prod.profdata"
+            bench = root / "bench.profdata"
+            supp = root / "supp.proftext"
+            prod.write_bytes(b"prod")
+            bench.write_bytes(b"bench")
+            supp.write_text("# IR level Instrumentation Flag\n:ir\n", encoding="utf-8")
+            tc = mock.Mock(llvm_profdata=root / "llvm-profdata")
+            merge_calls: list[tuple[str, ...]] = []
+
+            def fake_run(argv, **_kwargs):
+                merge_calls.append(tuple(str(part) for part in argv))
+                pathlib.Path(argv[argv.index("-o") + 1]).write_bytes(b"out")
+                return mock.Mock(stdout="")
+
+            with mock.patch.object(profile_supplement, "run_checked", side_effect=fake_run):
+                profile_supplement._dump_profile_text(
+                    tc,
+                    prod,
+                    root / "dump.txt",
+                    label="production",
+                    log_dir=root / "logs",
+                    progress=profile_supplement._TemporaryProgress(),
+                )
+                with mock.patch.object(
+                    profile_supplement,
+                    "map_production_profile",
+                    return_value=mock.Mock(text="mapped"),
+                ):
+                    profile_supplement.create_mapped_benchmark_profile(
+                        tc,
+                        production_profile=prod,
+                        benchmark_profile=bench,
+                        output_text=root / "mapped.txt",
+                        output_profile=root / "mapped.profdata",
+                        source_module="fx",
+                        destination_module="bench",
+                        log_dir=root / "logs",
+                    )
+                profile_supplement.merge_profile_supplement(
+                    tc,
+                    production_profile=prod,
+                    supplement_text=supp,
+                    log_path=root / "logs" / "merge.json",
+                )
+
+            self.assertEqual(5, len(merge_calls))
+            for argv in merge_calls:
+                self.assertEqual("merge", argv[1])
+                self.assertIn(TEMPORAL_PROFILE_TRACE_RESERVOIR_FLAG, argv)
 
     def test_rejects_malformed_counter_count(self) -> None:
         production = profile_text(("fx;core.output.diff.compute", 7, (1,)))
