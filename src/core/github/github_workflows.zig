@@ -300,7 +300,7 @@ test "workflow prompt separates and escapes seeded snapshots (inside fuzz)" {
         const trimmed_ctx = std.mem.trim(u8, raw_ctx.items, " \t\r\n");
 
         var sentinel_buf: [32]u8 = undefined;
-        const sentinel = try std.fmt.bufPrint(&sentinel_buf, "SNAP-{d}-{x:0>8}", .{ iter, random.int(u32) });
+        const sentinel = try std.mem.print(&sentinel_buf, "SNAP-{d}-{x:0>8}", .{ iter, random.int(u32) });
         const snap_count = random.uintLessThan(usize, 16);
         const sentinel_at = random.uintLessThan(usize, snap_count + 1);
         for (0..snap_count + 1) |pos| {
