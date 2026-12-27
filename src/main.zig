@@ -3420,8 +3420,8 @@ const App = struct {
         return agent.session.hasContextToCompact();
     }
 
-    pub fn loadMcpHost(self: *App, agent: *agents.Agent, load: mcp_host.LoadFn) !void {
-        try self.mcp.loadHost(load, self.alloc, io_mod.homeDir(), self.workspace_root, self.toolRegistry(agent), .{ .form = true, .url = true });
+    pub fn loadMcpHost(self: *App, _: *agents.Agent, load: mcp_host.LoadFn) !void {
+        try self.mcp.loadHost(load, self.alloc, io_mod.homeDir(), self.workspace_root, self.baseToolSet().registry, .{ .form = true, .url = true });
     }
 
     /// Before a `/mcp` command runs: what changed outside this session is
@@ -3496,14 +3496,14 @@ const App = struct {
     /// asked for, or the one more that a change during the last reload asked
     /// for. A reload a prompt started changes the host only while no turn of
     /// any agent runs, so each turn keeps the servers it started with.
-    pub fn applyMcpHostReload(self: *App, agent: *agents.Agent) void {
+    pub fn applyMcpHostReload(self: *App, _: *agents.Agent) void {
         self.mcp.gateReload(self.noTurnGoing());
         if (self.mcp.takeReload()) {
             // Every view built from the host is out of date, so each rebuilds in this pass.
             self.refreshMcpHostViews();
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         }
-        _ = self.mcp.refreshHost(self.alloc, io_mod.homeDir(), self.workspace_root, self.toolRegistry(agent), .requested);
+        _ = self.mcp.refreshHost(self.alloc, io_mod.homeDir(), self.workspace_root, self.baseToolSet().registry, .requested);
         self.mcp.signInAfterAdd();
     }
 
@@ -3528,8 +3528,8 @@ const App = struct {
         return self.mcp.holdReloadPastTurn();
     }
 
-    pub fn refreshMcpHostFromFiles(self: *App, agent: *agents.Agent) bool {
-        return self.mcp.refreshHost(self.alloc, io_mod.homeDir(), self.workspace_root, self.toolRegistry(agent), .files);
+    pub fn refreshMcpHostFromFiles(self: *App, _: *agents.Agent) bool {
+        return self.mcp.refreshHost(self.alloc, io_mod.homeDir(), self.workspace_root, self.baseToolSet().registry, .files);
     }
 
     /// Before `agent`'s prompt: starts a reload of the MCP config when it
@@ -3540,9 +3540,9 @@ const App = struct {
     /// the limit it goes with the servers fx has, and the reload changes
     /// them after its turn (`collectPendingMcpReload`). True when a reload
     /// started.
-    pub fn refreshMcpHostForPrompt(self: *App, agent: *agents.Agent) bool {
+    pub fn refreshMcpHostForPrompt(self: *App, _: *agents.Agent) bool {
         if (AgentsAppRuntime.anyWorkGoing(self)) return false;
-        return self.mcp.refreshHost(self.alloc, io_mod.homeDir(), self.workspace_root, self.toolRegistry(agent), .prompt);
+        return self.mcp.refreshHost(self.alloc, io_mod.homeDir(), self.workspace_root, self.baseToolSet().registry, .prompt);
     }
 
     pub fn mcpServerNames(self: *App, alloc: Allocator) ![]const []const u8 {
@@ -15846,6 +15846,57 @@ test "a screen switch advances the provider choice generation" {
     try App.AgentsAppRuntime.show(&app, second);
     try std.testing.expect(app.provider_selection.choice_generation != before);
     try App.AgentsAppRuntime.show(&app, null);
+}
+
+test "full transcript screen isolation: showWith closes alternate screen and retires busy load without guard reports" {
+    const alloc = std.testing.allocator;
+    const guard = @import("core/shared/input_loop_guard.zig");
+    const WindowTask = std.meta.Child(std.meta.Child(@FieldType(@FieldType(@TypeOf((@as(App, undefined)).shell), "full_transcript_window_load"), "task")));
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{
+        .alloc = alloc,
+        .shell = .{
+            .stdout_file = sink,
+            .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 },
+        },
+    };
+    defer app.deinit();
+    const second = try addTestInstanceAgent(&app, "second");
+    second.view_built = true;
+    second.session_attached = true;
+
+    app.shell.full_transcript.depth = .full;
+    app.terminal.alternate_screen_owner = .full_transcript;
+    defer app.terminal.alternate_screen_owner = .none;
+    app.shell.full_transcript_installed_page = .{
+        .source = .{ .request = .{ .content_revision = 0, .cols = 80, .anchor = .tail }, .range = .{ .start = 0, .end = 0 } },
+        .projection = .{ .styles = .{} },
+    };
+    const task = try std.heap.c_allocator.create(WindowTask);
+    task.* = .{
+        .request = .{
+            .page_request = app.shell.full_transcript_installed_page.?.source.request,
+            .target_offset = 0,
+            .start_row = 0,
+            .row_count = 4,
+        },
+        .projection = &app.shell.full_transcript_installed_page.?.projection,
+        .capability = null,
+    };
+    app.shell.full_transcript_window_load.task = task;
+
+    const reports_before = guard.reportCountForTest();
+    guard.enter();
+    defer guard.leave();
+
+    try App.AgentsAppRuntime.show(&app, second);
+    try std.testing.expectEqual(@TypeOf(app.terminal.alternate_screen_owner).none, app.terminal.alternate_screen_owner);
+    try std.testing.expectEqual(@TypeOf(app.shell.full_transcript.depth).inline_mode, app.shell.full_transcript.depth);
+    try std.testing.expect(app.shell.full_transcript_installed_page != null);
+    try std.testing.expect(app.shell.full_transcript_installed_page_retired);
+    try std.testing.expect(task.cancel_requested.load(.acquire));
+    try std.testing.expectEqual(reports_before, guard.reportCountForTest());
 }
 
 test "a fork's submission advances the provider choice generation before the fork opens" {
@@ -34429,4 +34480,455 @@ test "monitor readmission native App restarts in every mode without a rule and h
     });
     const disabled_hooks_out = try app_agent_runtime.Runtime(App).monitorStartReadmissionOutcome(&app, &app.main_agent, arena, sched_5m, null);
     try std.testing.expectEqual(types.ToolPermissionDecision.once, disabled_hooks_out.decision);
+}
+
+const McpBuiltinSliceRange = struct {
+    start: usize = 0,
+    end: usize = 0,
+
+    fn from(registry: tool_dispatch.Registry) McpBuiltinSliceRange {
+        if (registry.tools.len == 0) return .{};
+        const start = @intFromPtr(registry.tools.ptr);
+        return .{ .start = start, .end = start + registry.tools.len * @sizeOf(tool_dispatch.Tool) };
+    }
+
+    fn overlaps(self: McpBuiltinSliceRange, ptr: usize, len: usize) bool {
+        if (self.start == self.end or len == 0) return false;
+        const end = ptr + len * @sizeOf(tool_dispatch.Tool);
+        return ptr < self.end and end > self.start;
+    }
+};
+
+fn expectValidFullMcpBuiltins(builtins: tool_dispatch.Registry, forbidden: []const McpBuiltinSliceRange) !void {
+    const ptr = @intFromPtr(builtins.tools.ptr);
+    for (forbidden) |range| {
+        try std.testing.expect(!range.overlaps(ptr, builtins.tools.len));
+    }
+    try std.testing.expectEqual(builtin_tools.advertisement_set.registry.tools.len, builtins.tools.len);
+    for (builtin_tools.advertisement_set.registry.tools) |tool| {
+        try std.testing.expect(builtins.lookup(tool.name) != null);
+    }
+}
+
+fn writeTestProfileJson(dir: std.Io.Dir, name: []const u8, body: []const u8) !void {
+    var path_buf: [192]u8 = undefined;
+    const folder = try std.mem.print(&path_buf, ".fx/agents/{s}", .{name});
+    try dir.createDirPath(io_mod.getIo(), folder);
+    const file = try std.mem.print(&path_buf, ".fx/agents/{s}/profile.json", .{name});
+    try dir.writeFile(io_mod.getIo(), .{ .sub_path = file, .data = body });
+}
+
+fn writeTestMcpConfigStamp(dir: std.Io.Dir, seq: usize) !void {
+    var body_buf: [128]u8 = undefined;
+    const body = try std.mem.print(&body_buf, "{{\"mcp\":{{\"s{d}\":{{\"url\":\"http://127.0.0.1:1/m{d}\"}}}}}}", .{ seq, seq });
+    try dir.createDirPath(io_mod.getIo(), ".fx");
+    try dir.writeFile(io_mod.getIo(), .{ .sub_path = ".fx/mcp.json", .data = body });
+}
+
+const HeldMcpBuiltinLoader = struct {
+    const Fixture = @import("core/mcp_host/fake_server.zig").Fixture;
+    const mcp_contract = @import("core/mcp/mcp_contract.zig");
+
+    var hold: std.atomic.Value(u32) = .init(0);
+    var started: std.atomic.Value(u32) = .init(0);
+    var release: std.atomic.Value(u32) = .init(0);
+    var cancel_return: std.atomic.Value(u32) = .init(0);
+    var attach_server: std.atomic.Value(u32) = .init(0);
+    var freed_start: std.atomic.Value(usize) = .init(0);
+    var freed_end: std.atomic.Value(usize) = .init(0);
+    var saw_dangling: std.atomic.Value(u32) = .init(0);
+    var saw_hidden_builtin: std.atomic.Value(u32) = .init(0);
+    var active_fixture: ?*Fixture = null;
+
+    fn reset(fixture: *Fixture, should_hold: bool, with_server: bool, should_cancel: bool) void {
+        active_fixture = fixture;
+        hold.store(@intFromBool(should_hold), .release);
+        started.store(0, .release);
+        release.store(0, .release);
+        cancel_return.store(@intFromBool(should_cancel), .release);
+        attach_server.store(@intFromBool(with_server), .release);
+        freed_start.store(0, .release);
+        freed_end.store(0, .release);
+        saw_dangling.store(0, .release);
+        saw_hidden_builtin.store(0, .release);
+    }
+
+    fn markFreed(range: McpBuiltinSliceRange) void {
+        freed_start.store(range.start, .release);
+        freed_end.store(range.end, .release);
+    }
+
+    fn waitStarted() !void {
+        while (started.load(.acquire) == 0) {
+            try io_mod.getIo().futexWait(u32, &started.raw, 0);
+        }
+    }
+
+    fn letGo() void {
+        release.store(1, .release);
+        io_mod.getIo().futexWake(u32, &release.raw, std.math.maxInt(u32));
+    }
+
+    fn load(
+        alloc: Allocator,
+        _: []const u8,
+        builtins: tool_dispatch.Registry,
+        extras: mcp_host.Extras,
+    ) anyerror!?*mcp_host.Host {
+        started.store(1, .release);
+        io_mod.getIo().futexWake(u32, &started.raw, std.math.maxInt(u32));
+        if (hold.load(.acquire) != 0) {
+            while (release.load(.acquire) == 0) {
+                io_mod.getIo().futexWait(u32, &release.raw, 0) catch |err| switch (err) {
+                    error.Canceled => break,
+                };
+            }
+        }
+        const range: McpBuiltinSliceRange = .{
+            .start = freed_start.load(.acquire),
+            .end = freed_end.load(.acquire),
+        };
+        if (range.overlaps(@intFromPtr(builtins.tools.ptr), builtins.tools.len)) {
+            saw_dangling.store(1, .release);
+            return if (cancel_return.load(.acquire) != 0) error.Canceled else null;
+        }
+        if (builtins.lookup("shell") != null and builtins.lookup("read_file") != null) {
+            saw_hidden_builtin.store(1, .release);
+        }
+        if (cancel_return.load(.acquire) != 0) return error.Canceled;
+        if (extras.before_change) |hook| try hook.wait(hook.context);
+        const f = active_fixture.?;
+        if (attach_server.load(.acquire) != 0) {
+            const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+            return try mcp_host.Host.create(alloc, std.testing.io, &configs, &f.inherited, f.options(), builtins);
+        }
+        return try mcp_host.Host.create(alloc, std.testing.io, &.{}, &f.inherited, f.options(), builtins);
+    }
+};
+
+test "MCP host catalog keeps a valid full builtin registry after closing a narrowed profile instance" {
+    const alloc = std.testing.allocator;
+    const Fixture = @import("core/mcp_host/fake_server.zig").Fixture;
+    const lexical_relevance = @import("core/shared/lexical_relevance.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const test_home = try TestHome.install(alloc, home);
+    defer test_home.deinit();
+    try writeTestProfileJson(tmp.dir, "narrow", "{\"description\":\"Read only\",\"tools\":[\"read_file\"]}");
+
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    app.workspace_root = home;
+    defer {
+        app.mcp.deinit();
+        App.AgentsAppRuntime.shutdownChildren(&app);
+        app.main_agent.profile.deinit();
+        deinitClosingApp(&app);
+    }
+
+    try App.ProfileAppRuntime.applyLaunchProfile(&app, "narrow", "", builtin_tools.advertisement_set);
+    const narrowed = app.main_agent.profile_tools orelse return error.TestUnexpectedResult;
+    try std.testing.expect(narrowed.registry.tools.len > 0);
+    try std.testing.expect(narrowed.registry.tools.len < builtin_tools.advertisement_set.registry.tools.len);
+    const freed_range = McpBuiltinSliceRange.from(narrowed.registry);
+
+    HeldMcpBuiltinLoader.reset(&f, false, true, false);
+    try app.loadMcpHost(&app.main_agent, HeldMcpBuiltinLoader.load);
+    _ = try addTestInstanceAgent(&app, "second");
+
+    // Closing the first instance frees main_agent.profile.arena on the testing allocator.
+    try App.AgentsAppRuntime.closeFirstInstance(&app);
+
+    const lease = app.mcp.leaseHost() orelse return error.TestUnexpectedResult;
+    defer lease.deinit();
+    try expectValidFullMcpBuiltins(lease.host.catalog.builtins, &.{freed_range});
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{ "echo", "read_file", "edit_file", "shell" }) |tool_name| {
+        const expected = try arena.print("mcp_fake_{s}", .{tool_name});
+        const alias = (try lease.host.catalog.names.peek(arena, lease.host.catalog.builtins, "fake", tool_name)) orelse
+            return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings(expected, alias);
+    }
+    const query = try lexical_relevance.prepare("echo");
+    const found = try lease.host.catalog.searchTools(arena, .{ .query = &query, .kind = .mcp }, .{}, .{}, .unrestricted, null);
+    try std.testing.expectEqual(@as(usize, 1), found.selected_tools.len);
+    try std.testing.expectEqualStrings("mcp_fake_echo", found.selected_tools[0].name);
+}
+
+test "in-flight MCP host reloads keep a valid builtin registry when the profiled instance closes" {
+    const alloc = std.testing.allocator;
+    const Fixture = @import("core/mcp_host/fake_server.zig").Fixture;
+    const Mode = enum { requested, files, prompt, cancelled_files };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const test_home = try TestHome.install(alloc, home);
+    defer test_home.deinit();
+    try writeTestProfileJson(tmp.dir, "narrow", "{\"description\":\"Read only\",\"tools\":[\"read_file\"]}");
+
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    var seq: usize = 0;
+    for (std.meta.tags(Mode)) |mode| {
+        errdefer std.debug.print("mode={t}\n", .{mode});
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = closingAppForTest(alloc, sink);
+        app.workspace_root = home;
+        defer {
+            HeldMcpBuiltinLoader.letGo();
+            app.mcp.gateReload(true);
+            app.mcp.deinit();
+            App.AgentsAppRuntime.shutdownChildren(&app);
+            app.main_agent.profile.deinit();
+            deinitClosingApp(&app);
+        }
+
+        HeldMcpBuiltinLoader.reset(&f, false, false, false);
+        try app.loadMcpHost(&app.main_agent, HeldMcpBuiltinLoader.load);
+
+        const child = try addTestInstanceAgent(&app, "profiled");
+        try app.applyInstanceProfile(&child.agent, "narrow");
+        const narrowed = child.agent.profile_tools orelse return error.TestUnexpectedResult;
+        const freed_range = McpBuiltinSliceRange.from(narrowed.registry);
+
+        HeldMcpBuiltinLoader.reset(&f, true, false, mode == .cancelled_files);
+        switch (mode) {
+            .requested => {
+                app.mcp.host_reload_requested.store(true, .release);
+                app.applyMcpHostReload(&child.agent);
+                try std.testing.expect(app.mcp.reloading());
+            },
+            .files, .cancelled_files => {
+                seq += 1;
+                try writeTestMcpConfigStamp(tmp.dir, seq);
+                try std.testing.expect(app.refreshMcpHostFromFiles(&child.agent));
+            },
+            .prompt => {
+                seq += 1;
+                try writeTestMcpConfigStamp(tmp.dir, seq);
+                try std.testing.expect(app.refreshMcpHostForPrompt(&child.agent));
+            },
+        }
+
+        try HeldMcpBuiltinLoader.waitStarted();
+        if (mode == .cancelled_files) app.mcp.cancelReload();
+        HeldMcpBuiltinLoader.markFreed(freed_range);
+        try App.AgentsAppRuntime.closeInstance(&app, child);
+        HeldMcpBuiltinLoader.letGo();
+        app.mcp.gateReload(true);
+
+        if (mode == .cancelled_files) {
+            app.mcp.deinit();
+            try std.testing.expectEqual(@as(u32, 0), HeldMcpBuiltinLoader.saw_dangling.load(.acquire));
+            try std.testing.expectEqual(@as(u32, 1), HeldMcpBuiltinLoader.saw_hidden_builtin.load(.acquire));
+            continue;
+        }
+
+        app.mcp.host_reload.awaitForTest();
+        try std.testing.expect(app.mcp.takeReload());
+        try std.testing.expectEqual(@as(u32, 0), HeldMcpBuiltinLoader.saw_dangling.load(.acquire));
+
+        const lease = app.mcp.leaseHost() orelse return error.TestUnexpectedResult;
+        defer lease.deinit();
+        try expectValidFullMcpBuiltins(lease.host.catalog.builtins, &.{freed_range});
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const alias = (try lease.host.catalog.names.peek(arena, lease.host.catalog.builtins, "fake", "shell")) orelse
+            return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings("mcp_fake_shell", alias);
+    }
+}
+
+test "randomized profile narrowing, MCP host reloads, and instance closes never leave dangling builtins" {
+    const alloc = std.testing.allocator;
+    const Fixture = @import("core/mcp_host/fake_server.zig").Fixture;
+    const all_tools = builtin_tools.advertisement_set.registry.tools;
+    try std.testing.expect(all_tools.len >= 2);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const test_home = try TestHome.install(alloc, home);
+    defer test_home.deinit();
+
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    app.workspace_root = home;
+    defer {
+        HeldMcpBuiltinLoader.letGo();
+        app.mcp.gateReload(true);
+        app.mcp.deinit();
+        App.AgentsAppRuntime.shutdownChildren(&app);
+        app.main_agent.profile.deinit();
+        deinitClosingApp(&app);
+    }
+
+    HeldMcpBuiltinLoader.reset(&f, false, false, false);
+    try app.loadMcpHost(&app.main_agent, HeldMcpBuiltinLoader.load);
+
+    const Slot = struct {
+        child: *app_agents_runtime.ChildAgent,
+        range: McpBuiltinSliceRange,
+        hidden_name: []const u8,
+    };
+    var slots: [4]?Slot = .{ null, null, null, null };
+    var prng = std.Random.DefaultPrng.init(0x2026_1227_4d43_5007);
+    const rand = prng.random();
+    var next_id: usize = 0;
+    var seq: usize = 0;
+    var last_hidden: []const u8 = "shell";
+
+    var step: usize = 0;
+    while (step < 80) : (step += 1) {
+        errdefer std.debug.print("fuzz step={d}\n", .{step});
+        var live_indices: [4]usize = undefined;
+        var live_count: usize = 0;
+        var free_slot: ?usize = null;
+        for (slots, 0..) |slot, i| {
+            if (slot != null) {
+                live_indices[live_count] = i;
+                live_count += 1;
+            } else if (free_slot == null) {
+                free_slot = i;
+            }
+        }
+
+        const action: u8 = if (live_count == 0) 0 else rand.uintLessThan(u8, 6);
+        var freed_range: McpBuiltinSliceRange = .{};
+        switch (action) {
+            0 => if (free_slot) |idx| {
+                var id_buf: [32]u8 = undefined;
+                next_id += 1;
+                const id = try std.mem.print(&id_buf, "inst-{d}", .{next_id});
+                const child = try addTestInstanceAgent(&app, id);
+                child.agent.profile.arena = std.heap.ArenaAllocator.init(alloc);
+                const pa = child.agent.profile.arena.?.allocator();
+                // Pick a strict subset of builtins (1..len-1) or empty occasionally.
+                const keep_count = if (rand.uintLessThan(u8, 8) == 0)
+                    0
+                else
+                    1 + rand.uintLessThan(usize, all_tools.len - 1);
+                var names: std.ArrayList([]const u8) = .empty;
+                var hidden: []const u8 = all_tools[0].name;
+                var mask: u64 = 0;
+                var picked: usize = 0;
+                while (picked < keep_count) {
+                    const pick = rand.uintLessThan(usize, all_tools.len);
+                    const bit = @as(u64, 1) << @intCast(pick & 63);
+                    if (pick < 64 and (mask & bit) != 0) continue;
+                    if (pick < 64) mask |= bit;
+                    try names.append(pa, all_tools[pick].name);
+                    picked += 1;
+                }
+                for (all_tools, 0..) |tool, i| {
+                    if (i >= 64 or (mask & (@as(u64, 1) << @intCast(i))) == 0) {
+                        hidden = tool.name;
+                        break;
+                    }
+                }
+                child.agent.profile.profile.tools = names.items;
+                try App.ProfileAppRuntime.narrowProfileTools(&app, &child.agent, builtin_tools.advertisement_set);
+                const range = if (child.agent.profile_tools) |set| McpBuiltinSliceRange.from(set.registry) else McpBuiltinSliceRange{};
+                slots[idx] = .{ .child = child, .range = range, .hidden_name = hidden };
+                last_hidden = hidden;
+            },
+            1 => {
+                const slot = slots[live_indices[rand.uintLessThan(usize, live_count)]].?;
+                HeldMcpBuiltinLoader.reset(&f, false, false, false);
+                try app.loadMcpHost(&slot.child.agent, HeldMcpBuiltinLoader.load);
+            },
+            2, 3, 4 => {
+                const slot_idx = live_indices[rand.uintLessThan(usize, live_count)];
+                const slot = slots[slot_idx].?;
+                const close_mid_flight = rand.boolean();
+                HeldMcpBuiltinLoader.reset(&f, close_mid_flight, false, false);
+                var started_reload = false;
+                if (action == 2) {
+                    app.mcp.host_reload_requested.store(true, .release);
+                    app.applyMcpHostReload(&slot.child.agent);
+                    started_reload = app.mcp.reloading();
+                } else if (action == 3) {
+                    seq += 1;
+                    try writeTestMcpConfigStamp(tmp.dir, seq);
+                    started_reload = app.refreshMcpHostFromFiles(&slot.child.agent);
+                } else {
+                    seq += 1;
+                    try writeTestMcpConfigStamp(tmp.dir, seq);
+                    started_reload = app.refreshMcpHostForPrompt(&slot.child.agent);
+                }
+                try std.testing.expect(started_reload);
+                if (close_mid_flight) {
+                    try HeldMcpBuiltinLoader.waitStarted();
+                    freed_range = slot.range;
+                    last_hidden = slot.hidden_name;
+                    HeldMcpBuiltinLoader.markFreed(freed_range);
+                    try App.AgentsAppRuntime.closeInstance(&app, slot.child);
+                    slots[slot_idx] = null;
+                    HeldMcpBuiltinLoader.letGo();
+                }
+                app.mcp.gateReload(true);
+                app.mcp.host_reload.awaitForTest();
+                try std.testing.expect(app.mcp.takeReload());
+                try std.testing.expectEqual(@as(u32, 0), HeldMcpBuiltinLoader.saw_dangling.load(.acquire));
+            },
+            else => {
+                const slot_idx = live_indices[rand.uintLessThan(usize, live_count)];
+                const slot = slots[slot_idx].?;
+                freed_range = slot.range;
+                last_hidden = slot.hidden_name;
+                try App.AgentsAppRuntime.closeInstance(&app, slot.child);
+                slots[slot_idx] = null;
+            },
+        }
+
+        var live_ranges: [5]McpBuiltinSliceRange = .{ freed_range, .{}, .{}, .{}, .{} };
+        var range_count: usize = 1;
+        for (slots) |maybe_slot| {
+            if (maybe_slot) |slot| {
+                live_ranges[range_count] = slot.range;
+                range_count += 1;
+            }
+        }
+        const lease = app.mcp.leaseHost() orelse return error.TestUnexpectedResult;
+        defer lease.deinit();
+        try expectValidFullMcpBuiltins(lease.host.catalog.builtins, live_ranges[0..range_count]);
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        try std.testing.expect((try lease.host.catalog.names.peek(arena, lease.host.catalog.builtins, "fake", "echo")) != null);
+        try std.testing.expect((try lease.host.catalog.names.peek(arena, lease.host.catalog.builtins, "fake", last_hidden)) != null);
+    }
+
+    for (&slots) |*maybe_slot| {
+        if (maybe_slot.*) |slot| {
+            try App.AgentsAppRuntime.closeInstance(&app, slot.child);
+            maybe_slot.* = null;
+        }
+    }
+    const final_lease = app.mcp.leaseHost() orelse return error.TestUnexpectedResult;
+    defer final_lease.deinit();
+    try expectValidFullMcpBuiltins(final_lease.host.catalog.builtins, &.{});
 }

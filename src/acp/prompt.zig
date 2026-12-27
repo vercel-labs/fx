@@ -5312,12 +5312,15 @@ fn openMcpCall(raw: *anyopaque, arena: Allocator, opening: mcp_call_capability.O
         .session_id = try arena.dupe(u8, session.session_id),
         .captured_mode = try arena.dupe(u8, session.mode),
         .captured_permission_mode = session.permission_mode,
-        .captured_mcp_host = .{ .host = session.mcp_host },
+        .captured_mcp_host = .{ .host = null },
         .route = route,
     };
     const sign_in = try ctx.toolSignInLocked(arena);
     const grants = try types.dupePermissionGrantSlice(arena, session.session_grants);
     var tc = ctx.toolContextWithSignIn(sign_in, grants);
+    if (comptime !host_target.is_wasm) if (state.cfg.allowsAcpMcp() and session.mcp_host != null) {
+        mcp_host.Catalog.wireVia(server.ServerState, state, &tc);
+    };
     tc.session_grants = grants;
     tc.permission_prompter = try state.mcp_call_lease.prompter(arena);
     // No turn's cancel, observer, or progress applies to the call.
@@ -13874,6 +13877,236 @@ test "ACP manual /compact records a stopped confirmed price only with provider_u
         } else {
             try std.testing.expect(raw == null);
             try std.testing.expect(v2.usage == null);
+        }
+    }
+}
+
+fn formatFakeMcpParams(
+    alloc: Allocator,
+    session_id: ?[]const u8,
+    server_path: ?[]const u8,
+) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try out.writer.writeByte('{');
+    if (session_id) |sid| {
+        try out.writer.writeAll("\"sessionId\":");
+        try jsonrpc.writeJsonStr(sid, &out.writer);
+        try out.writer.writeByte(',');
+    }
+    try out.writer.writeAll("\"mcpServers\":[");
+    if (server_path) |path| {
+        try out.writer.writeAll("{\"name\":\"fake\",\"command\":");
+        try jsonrpc.writeJsonStr(path, &out.writer);
+        try out.writer.writeAll(",\"args\":[],\"env\":[],\"_meta\":{\"fx\":{\"shared\":false}}}");
+    }
+    try out.writer.writeAll("]}");
+    return try alloc.dupe(u8, out.written());
+}
+
+test "ACP same-session reload keeps an opened bridge MCP capability usable" {
+    if (comptime host_target.is_wasm or !mcp_call_bridge.supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture: fake_server.Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_path);
+    const workspace_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_path);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home_path);
+    try env.put("PATH", "/usr/bin:/bin");
+    try env.put("FX_AUTO_UPGRADE", "0");
+    try env.put("FX_SOUND", "0");
+    try env.put("FX_DISABLE_KEYCHAIN", "1");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "acp-bridge-reload.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+    var state = try sessions.initAcpSessionTestState(alloc, workspace_path, capture);
+    defer state.deinit();
+    state.initialized = true;
+    state.cfg.allow_acp_mcp = true;
+    state.cfg.allow_native_tools = true;
+    state.sessions_v2 = try session_adapter.Store.open(alloc, home_path);
+
+    const new_params = try formatFakeMcpParams(alloc, null, fixture.server);
+    defer alloc.free(new_params);
+    var new_msg = jsonrpc.Message{
+        .id = .{ .integer = 1 },
+        .method = "session/new",
+        .params_raw = new_params,
+    };
+    try sessions.handleNewSession(&state, alloc, &new_msg);
+    const session_id = try alloc.dupe(u8, state.active_session.?.session_id);
+    defer alloc.free(session_id);
+    try std.testing.expect(state.active_session.?.mcp_host != null);
+    try std.testing.expect(state.subagent_host == null or state.subagent_host.?.quiet());
+
+    const reloads = [_]struct {
+        method: []const u8,
+        handler: *const fn (*server.ServerState, Allocator, *jsonrpc.Message) anyerror!void,
+    }{
+        .{ .method = "session/load", .handler = sessions.handleLoadSession },
+        .{ .method = "session/resume", .handler = sessions.handleResumeSession },
+    };
+    for (reloads, 0..) |reload, idx| {
+        state.active_session.?.permission_mode = .yolo;
+        const agent = mcpCallAgent(&state);
+        var req_arena = std.heap.ArenaAllocator.init(alloc);
+        defer req_arena.deinit();
+        const cap = try openMcpCall(@ptrCast(&state), req_arena.allocator(), .{ .agent_id = agent.id });
+
+        const reload_params = try formatFakeMcpParams(alloc, session_id, fixture.server);
+        defer alloc.free(reload_params);
+        var reload_msg = jsonrpc.Message{
+            .id = .{ .integer = @intCast(idx + 2) },
+            .method = reload.method,
+            .params_raw = reload_params,
+        };
+        try reload.handler(&state, alloc, &reload_msg);
+        try std.testing.expect(mcp_host.retiredGoneWithin(30_000));
+
+        var cancel = std.atomic.Value(bool).init(false);
+        const listed = try cap.lookup(req_arena.allocator(), .{ .list = "fake" }, &cancel);
+        try std.testing.expectEqual(mcp_call_capability.CallStatus.ok, listed.status);
+        try std.testing.expect(std.mem.find(u8, listed.bytes, "echo") != null);
+        const auth = try cap.authorize(req_arena.allocator(), "req-reload", "mcp_fake_echo", "{}");
+        try std.testing.expect(auth == .allow);
+        const called = try cap.call(req_arena.allocator(), "req-reload", "mcp_fake_echo", "{}", auth.allow, &cancel);
+        try std.testing.expectEqual(mcp_call_capability.CallStatus.ok, called.status);
+    }
+}
+
+test "ACP randomized bridge capability and same-session reload sequence stays usable" {
+    if (comptime host_target.is_wasm or !mcp_call_bridge.supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture: fake_server.Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_path);
+    const workspace_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_path);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home_path);
+    try env.put("PATH", "/usr/bin:/bin");
+    try env.put("FX_AUTO_UPGRADE", "0");
+    try env.put("FX_SOUND", "0");
+    try env.put("FX_DISABLE_KEYCHAIN", "1");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "acp-bridge-reload-seq.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+    var state = try sessions.initAcpSessionTestState(alloc, workspace_path, capture);
+    defer state.deinit();
+    state.initialized = true;
+    state.cfg.allow_acp_mcp = true;
+    state.cfg.allow_native_tools = true;
+    state.sessions_v2 = try session_adapter.Store.open(alloc, home_path);
+
+    const new_params = try formatFakeMcpParams(alloc, null, fixture.server);
+    defer alloc.free(new_params);
+    var new_msg = jsonrpc.Message{
+        .id = .{ .integer = 1 },
+        .method = "session/new",
+        .params_raw = new_params,
+    };
+    try sessions.handleNewSession(&state, alloc, &new_msg);
+    const session_id = try alloc.dupe(u8, state.active_session.?.session_id);
+    defer alloc.free(session_id);
+
+    const Slot = struct {
+        arena: std.heap.ArenaAllocator,
+        cap: mcp_call_capability.Capability,
+    };
+    var slots: [4]?Slot = .{ null, null, null, null };
+    defer for (&slots) |*slot| {
+        if (slot.*) |*owned| {
+            owned.arena.deinit();
+            slot.* = null;
+        }
+    };
+
+    var prng = std.Random.DefaultPrng.init(0x2026_9b4d_17e3_8a51);
+    const rng = prng.random();
+    var next_id: i64 = 2;
+
+    for (0..24) |_| {
+        const op = rng.uintLessThan(u8, 5);
+        switch (op) {
+            0, 1 => {
+                // Open a bridge capability into a chosen slot while the server is configured.
+                const idx = rng.uintLessThan(usize, slots.len);
+                if (slots[idx]) |*owned| {
+                    owned.arena.deinit();
+                    slots[idx] = null;
+                }
+                state.active_session.?.permission_mode = .yolo;
+                const agent = mcpCallAgent(&state);
+                var req_arena = std.heap.ArenaAllocator.init(alloc);
+                errdefer req_arena.deinit();
+                const cap = try openMcpCall(@ptrCast(&state), req_arena.allocator(), .{ .agent_id = agent.id });
+                slots[idx] = .{ .arena = req_arena, .cap = cap };
+            },
+            2 => {
+                // Same-session load or resume with the same server configuration.
+                const use_resume = rng.boolean();
+                const params = try formatFakeMcpParams(alloc, session_id, fixture.server);
+                defer alloc.free(params);
+                var msg = jsonrpc.Message{
+                    .id = .{ .integer = next_id },
+                    .method = if (use_resume) "session/resume" else "session/load",
+                    .params_raw = params,
+                };
+                next_id += 1;
+                if (use_resume) {
+                    try sessions.handleResumeSession(&state, alloc, &msg);
+                } else {
+                    try sessions.handleLoadSession(&state, alloc, &msg);
+                }
+                try std.testing.expect(mcp_host.retiredGoneWithin(30_000));
+            },
+            3 => {
+                // Exercise a live opened capability with a read-only lookup.
+                const idx = rng.uintLessThan(usize, slots.len);
+                if (slots[idx]) |*owned| {
+                    var cancel = std.atomic.Value(bool).init(false);
+                    const lookup: mcp_call_capability.Lookup = switch (rng.uintLessThan(u8, 3)) {
+                        0 => .{ .list = "fake" },
+                        1 => .{ .search = "echo" },
+                        else => .{ .help = "mcp_fake_echo" },
+                    };
+                    const outcome = try owned.cap.lookup(owned.arena.allocator(), lookup, &cancel);
+                    try std.testing.expectEqual(mcp_call_capability.CallStatus.ok, outcome.status);
+                    try std.testing.expect(std.mem.find(u8, outcome.bytes, "echo") != null);
+                }
+            },
+            else => {
+                // Release a capability slot.
+                const idx = rng.uintLessThan(usize, slots.len);
+                if (slots[idx]) |*owned| {
+                    owned.arena.deinit();
+                    slots[idx] = null;
+                }
+            },
         }
     }
 }

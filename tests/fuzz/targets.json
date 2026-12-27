@@ -565,6 +565,12 @@
       "iterations": 20000
     },
     {
+      "name": "cli_ask_permission_prompt",
+      "module": "fx",
+      "test": "cli_ask_permission_prompt: prompt formatting stays terminal-safe and bounded on fuzzed bytes",
+      "iterations": 100000
+    },
+    {
       "name": "display_width",
       "module": "fx",
       "test": "fuzz display unit boundaries",
@@ -665,6 +671,12 @@
       "module": "fx",
       "test": "parseSkillFile keeps fuzzed borrowed slices inside the input",
       "iterations": 5000000
+    },
+    {
+      "name": "skill_install_source",
+      "module": "fx",
+      "test": "skill install source parses or is refused on fuzzed bytes",
+      "iterations": 200000
     },
     {
       "name": "command_output_content",
@@ -1888,6 +1900,12 @@
       "name": "terminal_safe_label",
       "module": "fx",
       "test": "terminal_safe_label: encodeTerminalSafeLabel stays bounded, valid UTF-8, terminal-safe, and idempotent on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
+      "name": "permission_label_safe",
+      "module": "fx",
+      "test": "permission_label_safe: formatPermissionLabelWithRiskNote returns terminal-safe idempotent labels on fuzzed bytes",
       "iterations": 200000
     }
   ]
