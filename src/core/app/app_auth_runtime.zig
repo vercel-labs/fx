@@ -4433,6 +4433,7 @@ pub fn Runtime(comptime App: type) type {
                 error.ClientIdMissing => .{ .topic = "auth", .tone = .@"error", .body = "fx login is not configured yet. The current credential is unchanged." },
                 error.AccessDenied => .{ .topic = "auth", .tone = .@"error", .body = "Vercel sign-in was denied. The current credential is unchanged." },
                 error.TeamRequestFailed => .{ .topic = "auth", .tone = .@"error", .body = "Your Vercel teams could not be loaded. The current credential is unchanged." },
+                error.FxLoginAccountChanged => .{ .topic = "auth", .tone = .@"error", .body = "The Vercel team sign-in finished with a different or unverified account, so it was rejected. The current credential is unchanged." },
                 error.ExpiredToken, error.LoginTimedOut => .{ .topic = "auth", .tone = .warning, .body = "The Vercel sign-in code expired. The current credential is unchanged; run /login to try again." },
                 else => return writeSignInFailed(app, "Vercel", source, err),
             };
@@ -7226,6 +7227,19 @@ test "a denied Vercel sign-in and one fx has no words for keep their notices" {
     app.auth.sign_in_transition = .{ .failed = error.OAuthRequestFailed };
     try Runtime(TestApp).collectSignInFacts(&app, (&app).agent());
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "Vercel sign-in failed. The current credential is unchanged.") != null);
+}
+
+test "a Vercel team sign-in rejected for a mismatched account prints the exact refusal notice" {
+    var app: TestApp = .{};
+    defer app.deinit();
+    app.auth.sign_in_transition = .{ .failed = error.FxLoginAccountChanged };
+    try Runtime(TestApp).collectSignInFacts(&app, (&app).agent());
+    try std.testing.expectEqual(@as(usize, 1), app.auth.picker_pop_count);
+    try std.testing.expectEqualStrings(
+        "The Vercel team sign-in finished with a different or unverified account, so it was rejected. The current credential is unchanged.\n",
+        app.transcript.items,
+    );
+    try std.testing.expectEqual(@as(usize, 0), app.preference_write_count);
 }
 
 test "gemini API key save writes notice, remembers gemini_api_key preference, and reports store failure" {

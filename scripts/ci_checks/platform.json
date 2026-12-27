@@ -3526,6 +3526,19 @@
       },
       "why": "Fuzz target teams_page covering src/core/auth/login_flow.zig."
     },
+    "fuzz:team_sign_in_account_match": {
+      "covers": [
+        "src/core/auth/login_flow.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/team_sign_in_account_match/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "team_sign_in_account_match"
+      },
+      "why": "Fuzz target team_sign_in_account_match covering src/core/auth/login_flow.zig."
+    },
     "fuzz:login_picker_keys": {
       "covers": [
         "src/core/auth/login_flow.zig"

@@ -220,6 +220,7 @@ pub fn classifyCredentialFailure(
             => .persistence_uncertain,
             error.CredentialAuthorityChanged,
             error.SessionChanged,
+            error.FxLoginAccountChanged,
             error.ChatGptAccountChanged,
             error.GrokAccountChanged,
             error.GoogleAccountChanged,
@@ -4423,10 +4424,14 @@ pub const Runtime = struct {
         defer if (!request_kept) owned.deinit(alloc);
 
         self.exitSignInStage(alloc);
+        var stored_account_id: ?[]u8 = null;
+        defer if (stored_account_id) |id| alloc.free(id);
+        const expected_account_id = try self.teamSignInExpectedAccountId(alloc, &stored_account_id);
         const box = if (check) |value| try boxTeamCheck(alloc, value) else null;
         self.sign_in_flow.source = .fx_login;
         const started = try self.sign_in_flow.startTeamSignIn(alloc, self.oauth_transport, .{
             .team_id = owned.target.id,
+            .expected_account_id = expected_account_id,
             .checker = if (box) |value| value.checker() else null,
             .checker_deinit = if (box != null) freeBoxedTeamCheck else null,
         });
@@ -4443,6 +4448,44 @@ pub const Runtime = struct {
         request_kept = true;
         sign_in_trace.record(.team_sso, false, "outcome=opened", .{});
         return true;
+    }
+
+    /// Resolves the expected Vercel account ID for a team sign-in from the
+    /// active `fx_login` credential, else the loaded team selection, else the
+    /// stored `fx_login` session. Never borrows a non-Vercel source's account
+    /// ID. When loaded from storage, writes the owned slice to `owned` so the
+    /// caller frees it with `alloc.free` (RULES A8).
+    fn teamSignInExpectedAccountId(self: *Self, alloc: Allocator, owned: *?[]u8) Allocator.Error!?[]const u8 {
+        const active: ?[]const u8 = if (self.credentialSource() == .fx_login) self.accountId() else null;
+        const selected: ?[]const u8 = if (self.loadedTeamSelection()) |selection|
+            if (selection.session) |session| session.account_id orelse session.fx_account else null
+        else
+            null;
+        if (active orelse selected) |id| return id;
+        owned.* = try self.storedFxAccountId(alloc);
+        return owned.*;
+    }
+
+    /// Returns an owned copy of the stored Vercel login's account ID
+    /// (`account_id`, falling back to verified legacy `fx_account`), or null
+    /// when unavailable, unverified, or host-managed. The caller frees a
+    /// non-null slice with `alloc.free` (RULES A8).
+    fn storedFxAccountId(self: *const Self, alloc: Allocator) Allocator.Error!?[]u8 {
+        if (comptime host_target.is_wasm) return null;
+        if (self.auth_mode == .host_managed) return null;
+        const checked = oauth_session.loadChecked(alloc) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+        switch (checked) {
+            .use, .learn => |loaded| {
+                var session = loaded;
+                defer session.deinit(alloc);
+                if (session.account_id orelse session.fx_account) |id| return try alloc.dupe(u8, id);
+            },
+            .none, .verify, .changed => {},
+        }
+        return null;
     }
 
     /// The team sign-in that just finished, once. The caller owns it.
@@ -9945,4 +9988,176 @@ test "an issuer outage during an fx login account check is a failure to retry, n
     const again = classifyCredentialFailure(.fx_login, prepared);
     try std.testing.expectEqual(CredentialFailureReason.temporary_unavailable, again.reason);
     try std.testing.expect(again.account_check_unavailable);
+}
+
+test "team sign-in account mismatch is classified as authority_changed" {
+    const failure = classifyCredentialFailure(.fx_login, error.FxLoginAccountChanged);
+    try std.testing.expectEqual(CredentialFailureReason.authority_changed, failure.reason);
+    try std.testing.expect(signInFailureReason(.fx_login, error.FxLoginAccountChanged) == null);
+}
+
+test "team sign-in expected account follows active fx_login, team selection, and stored session with fx_account fallback" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const Helper = struct {
+        fn makeSession(a: Allocator, account_id: ?[]const u8, fx_account: ?[]const u8) !oauth_session.Session {
+            const issuer = try a.dupe(u8, oauth_session.issuer);
+            errdefer a.free(issuer);
+            const client_id = try a.dupe(u8, "client");
+            errdefer a.free(client_id);
+            const access = try a.dupe(u8, "access");
+            errdefer secret.zeroAndFree(a, access);
+            const refresh = try a.dupe(u8, "refresh");
+            errdefer secret.zeroAndFree(a, refresh);
+            const scope = try a.dupe(u8, "openid offline_access");
+            errdefer a.free(scope);
+            const token_type = try a.dupe(u8, "Bearer");
+            errdefer a.free(token_type);
+            const owned_account = if (account_id) |id| try a.dupe(u8, id) else null;
+            errdefer if (owned_account) |id| a.free(id);
+            const owned_fx = if (fx_account) |id| try a.dupe(u8, id) else null;
+            return .{
+                .issuer = issuer,
+                .client_id = client_id,
+                .access_token = access,
+                .refresh_token = refresh,
+                .expires_at_ms = stored_login_testing.far_future_ms,
+                .scope = scope,
+                .token_type = token_type,
+                .account_id = owned_account,
+                .fx_account = owned_fx,
+            };
+        }
+    };
+
+    const keyed_json =
+        \\{"version":1,"issuer":"https://vercel.com","client_id":"client","access_token":"tok","refresh_token":"ref","expires_at_ms":4102444800000,"scope":"openid offline_access","token_type":"Bearer","team_id":"team_1","account_id":"acct_stored"}
+    ;
+    const legacy_json =
+        \\{"version":1,"issuer":"https://vercel.com","client_id":"client","access_token":"tok","refresh_token":"ref","expires_at_ms":4102444800000,"scope":"openid offline_access","token_type":"Bearer","team_id":"team_legacy","fx_account":"acct_legacy_disk"}
+    ;
+
+    {
+        var home: stored_login_testing.StoredLoginHome = undefined;
+        try home.install(alloc);
+        defer home.deinit();
+        try oauth_session.seedLoginForTest(alloc, null, keyed_json);
+
+        var runtime: Runtime = .{};
+        defer runtime.deinit(alloc);
+
+        // Active fx_login beats stale team_selection and stored session.
+        var active = try makeTestCredential(alloc, "fx-tok", .fx_login, "team_1", null);
+        defer active.deinit(alloc);
+        active.account_id = try alloc.dupe(u8, "acct_active");
+        _ = runtime.adoptCredential(alloc, &active);
+        runtime.team_selection = .{ .session = try Helper.makeSession(alloc, "acct_selection", null) };
+
+        var owned: ?[]u8 = null;
+        try std.testing.expectEqualStrings("acct_active", (try runtime.teamSignInExpectedAccountId(alloc, &owned)).?);
+        try std.testing.expect(owned == null);
+
+        // Non-Vercel active credential is never borrowed; falls back to team_selection.
+        var codex = try makeTestCredential(alloc, "codex-tok", .chatgpt_subscription, null, null);
+        defer codex.deinit(alloc);
+        codex.account_id = try alloc.dupe(u8, "codex_user");
+        _ = runtime.adoptCredential(alloc, &codex);
+        try std.testing.expectEqualStrings("acct_selection", (try runtime.teamSignInExpectedAccountId(alloc, &owned)).?);
+        try std.testing.expect(owned == null);
+
+        // Team selection falls back to verified legacy fx_account when account_id is null.
+        runtime.clearTeamSelection(alloc);
+        runtime.team_selection = .{ .session = try Helper.makeSession(alloc, null, "acct_legacy_sel") };
+        try std.testing.expectEqualStrings("acct_legacy_sel", (try runtime.teamSignInExpectedAccountId(alloc, &owned)).?);
+        try std.testing.expect(owned == null);
+
+        // Without active fx_login account or selection session, reads stored session.
+        runtime.clearTeamSelection(alloc);
+        const stored = (try runtime.teamSignInExpectedAccountId(alloc, &owned)).?;
+        defer if (owned) |id| alloc.free(id);
+        try std.testing.expectEqualStrings("acct_stored", stored);
+        try std.testing.expect(owned != null);
+
+        // Host-managed runtime never reads stored credentials.
+        var managed = Runtime.initWithMode(
+            api_key_validator.unavailable_provider,
+            oauth_transport.unavailable_provider,
+            host.unavailable_secret_store,
+            .host_managed,
+        );
+        defer managed.deinit(alloc);
+        try std.testing.expect((try managed.storedFxAccountId(alloc)) == null);
+    }
+
+    {
+        var home: stored_login_testing.StoredLoginHome = undefined;
+        try home.install(alloc);
+        defer home.deinit();
+        try home.tmp.dir.writeFile(io_mod.getIo(), .{
+            .sub_path = ".fx/" ++ oauth_session.auth_file_name,
+            .data = legacy_json,
+            .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) },
+        });
+        var runtime: Runtime = .{};
+        defer runtime.deinit(alloc);
+        var owned: ?[]u8 = null;
+        const stored = (try runtime.teamSignInExpectedAccountId(alloc, &owned)).?;
+        defer if (owned) |id| alloc.free(id);
+        try std.testing.expectEqualStrings("acct_legacy_disk", stored);
+    }
+
+    {
+        var home: stored_login_testing.StoredLoginHome = undefined;
+        try home.install(alloc);
+        defer home.deinit();
+        var runtime: Runtime = .{};
+        defer runtime.deinit(alloc);
+        var owned: ?[]u8 = null;
+        try std.testing.expect((try runtime.teamSignInExpectedAccountId(alloc, &owned)) == null);
+        try std.testing.expect(owned == null);
+    }
+}
+
+test "openTeamSignIn propagates OutOfMemory from stored account lookup before boxing team check" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const DummyCatalog = struct {
+        fn fetch(_: ?*anyopaque, _: Allocator, _: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
+            return .{ .catalog = .empty };
+        }
+    };
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    try oauth_session.seedLoginForTest(
+        alloc,
+        null,
+        "{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\",\"access_token\":\"tok\",\"refresh_token\":\"ref\",\"expires_at_ms\":4102444800000,\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\",\"team_id\":\"team_1\",\"account_id\":\"acct_stored\"}",
+    );
+
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    // Warm the process key binding so `probe` measures the steady-state lookup.
+    const warmed = (try runtime.storedFxAccountId(alloc)).?;
+    alloc.free(warmed);
+
+    var probe = std.testing.FailingAllocator.init(alloc, .{});
+    const probed = (try runtime.storedFxAccountId(probe.allocator())).?;
+    try std.testing.expectEqualStrings("acct_stored", probed);
+    probe.allocator().free(probed);
+    try std.testing.expectEqual(probe.allocated_bytes, probe.freed_bytes);
+    try std.testing.expect(probe.alloc_index > 0);
+
+    const target: login_flow.Team = .{ .id = @constCast("team_saml"), .slug = @constCast("saml"), .name = @constCast("SAML") };
+    const check: GatewayTeamCheck = .{ .catalog_provider = .{ .fetch_fn = DummyCatalog.fetch }, .models_path = "/models" };
+    // Covers every allocation in `storedFxAccountId` plus both allocations in `boxTeamCheck`.
+    for (0..probe.alloc_index + 2) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(alloc, .{});
+        var request = try TeamSignInRequest.init(failing.allocator(), target, &.{});
+        failing.fail_index = failing.alloc_index + fail_index;
+        try std.testing.expectError(error.OutOfMemory, runtime.openTeamSignIn(failing.allocator(), &request, check));
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        try std.testing.expect(!runtime.picker_active);
+        try std.testing.expect(runtime.team_sign_in == null);
+    }
 }

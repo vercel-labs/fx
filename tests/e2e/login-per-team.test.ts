@@ -8,12 +8,12 @@
 //
 // Tokens are named `tok-<login>-<generation>`: `tok-a1-1` is login a1 as
 // issued, `tok-a1-2` is its first renewal. A new sign-in is a new login.
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runFx } from "../evals/eval-helpers";
 import { bearer, unauthorized } from "./fx-login-fakes";
-import { anyFxLoginStored, signInKeyedFxLogin } from "./fx-login-store";
+import { anyFxLoginStored, fxLoginStoreSnapshot, lastFxLoginKey, signInKeyedFxLogin, storedKeyedFxLogin } from "./fx-login-store";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -1312,3 +1312,580 @@ for (const [label, bytes, why] of [
     TEST_TIMEOUT,
   );
 }
+
+const TEAM_SIGN_IN_ACCOUNT_MISMATCH_NOTICE =
+  "The Vercel team sign-in finished with a different or unverified account, so it was rejected. The current credential is unchanged.";
+const TEAM_SIGN_IN_MATRIX_TIMEOUT = 120_000;
+const SEED = 20261227;
+
+const TEAM_ONE: Team = { id: "team_one", slug: "team-one", name: "Team One" };
+const TEAM_TWO: Team = { id: "team_two", slug: "team-two", name: "Team Two" };
+
+type TeamSignInSeedMode = "keyed" | "legacy_fx_account" | "keyed_accountless";
+type TeamSignInMatrixKind =
+  | "same_account"
+  | "different_account"
+  | "missing_actual_account"
+  | "legacy_fx_account_mismatch"
+  | "accountless_expected";
+
+type TeamSignInCase = {
+  label: string;
+  seedMode: TeamSignInSeedMode;
+  expectedAccount?: string;
+  actualAccount?: string;
+  apiKey?: string;
+  shouldAccept: boolean;
+  checkFollowupPrompt?: boolean;
+};
+
+type RevocationCall = {
+  clientId: string;
+  token: string;
+  tokenTypeHint: string;
+};
+
+function collapseWhitespace(text: string): string {
+  return text.replace(/\s+/g, " ");
+}
+
+function mulberry32(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let mixed = Math.imul(state ^ (state >>> 15), 1 | state);
+    mixed = (mixed + Math.imul(mixed ^ (mixed >>> 7), 61 | mixed)) ^ mixed;
+    return ((mixed ^ (mixed >>> 14)) >>> 0) / 0x1_0000_0000;
+  };
+}
+
+function randomAccountId(next: () => number): string {
+  const hex = Math.floor(next() * 0x1_0000_0000).toString(16).padStart(8, "0");
+  return `acct_${hex}`;
+}
+
+function writePrivateFileAtomically(path: string, content: string): void {
+  const staged = `${path}.staged`;
+  writeFileSync(staged, content, { mode: 0o600 });
+  chmodSync(staged, 0o600);
+  renameSync(staged, path);
+}
+
+describe("team sign-in account matching", () => {
+  type IsolatedTeamWorld = ReturnType<typeof createTeamSignInWorld>;
+  const activeWorlds = new Set<IsolatedTeamWorld>();
+
+  function createTeamSignInWorld() {
+    const home = createIsolatedTestHome();
+    chmodSync(home, 0o700);
+    const fxDir = join(home, ".fx");
+    mkdirSync(fxDir, { recursive: true, mode: 0o700 });
+    chmodSync(fxDir, 0o700);
+
+    const unlockedTokens = new Set<string>();
+    const acceptedTokens = new Set<string>();
+    const generations = new Map<string, number>();
+    const codes: Array<{ deviceCode: string; userCode: string; grant?: Grant; redeemed: boolean }> = [];
+    const issuedGrants: Array<{ login: string; account?: string; access: string; refresh: string }> = [];
+    const issuerRequests: Array<{ method: string; path: string; query: string; authorization: string }> = [];
+    const revocations: RevocationCall[] = [];
+    const modelRequests: Array<{ url: string; token: string }> = [];
+    const chatRequests: Array<{ prompt: string; token: string; team: string }> = [];
+
+    const issueGrant = (login: string, account?: string) => {
+      const generation = (generations.get(login) ?? 0) + 1;
+      generations.set(login, generation);
+      const access = `tok-${login}-${generation}`;
+      const refresh = `${access}-refresh`;
+      const record = { login, account, access, refresh };
+      issuedGrants.push(record);
+      return record;
+    };
+
+    const issuerServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request) {
+        const url = new URL(request.url);
+        const base = `http://127.0.0.1:${issuerServer.port}`;
+        const authorization = request.headers.get("authorization") ?? "";
+        issuerRequests.push({ method: request.method, path: url.pathname, query: url.search, authorization });
+        switch (url.pathname) {
+          case "/.well-known/openid-configuration":
+            return Response.json({
+              issuer: base,
+              device_authorization_endpoint: `${base}/oauth/device`,
+              token_endpoint: `${base}/oauth/token`,
+              revocation_endpoint: `${base}/oauth/revoke`,
+            });
+          case "/oauth/device": {
+            const number = codes.length + 1;
+            codes.push({ deviceCode: `device-${number}`, userCode: `CODE-${number}`, redeemed: false });
+            return Response.json({
+              device_code: `device-${number}`,
+              user_code: `CODE-${number}`,
+              verification_uri: `${base}/verify`,
+              verification_uri_complete: `${base}/verify?code=CODE-${number}`,
+              expires_in: 300,
+              interval: 1,
+            });
+          }
+          case "/oauth/token": {
+            const form = await request.formData();
+            if (form.get("grant_type") !== "urn:ietf:params:oauth:grant-type:device_code") {
+              return Response.json({ error: "invalid_grant" }, { status: 400 });
+            }
+            const code = codes.find((entry) => entry.deviceCode === form.get("device_code"));
+            if (!code || code.redeemed) return Response.json({ error: "invalid_grant" }, { status: 400 });
+            if (!code.grant) return Response.json({ error: "authorization_pending" }, { status: 400 });
+            code.redeemed = true;
+            const granted = issueGrant(code.grant.login, code.grant.account);
+            unlockedTokens.add(granted.access);
+            acceptedTokens.add(granted.access);
+            return Response.json({
+              access_token: granted.access,
+              refresh_token: granted.refresh,
+              expires_in: 3600,
+              scope: "openid offline_access use:ai-gateway",
+              token_type: "Bearer",
+              ...(granted.account !== undefined ? { id_token: idToken(base, granted.account) } : {}),
+            });
+          }
+          case "/v2/teams": {
+            const token = bearer(request.headers);
+            const secondTeam = unlockedTokens.has(token)
+              ? TEAM_TWO
+              : { ...TEAM_TWO, limited: true, saml: { enforced: true } };
+            return Response.json({ teams: [TEAM_ONE, secondTeam] });
+          }
+          case "/oauth/revoke": {
+            const form = await request.formData();
+            revocations.push({
+              clientId: String(form.get("client_id") ?? ""),
+              token: String(form.get("token") ?? ""),
+              tokenTypeHint: String(form.get("token_type_hint") ?? ""),
+            });
+            return Response.json({ revoked: true });
+          }
+          default:
+            return new Response("not found", { status: 404 });
+        }
+      },
+    });
+
+    const gateway = startDynamicFakeGateway(
+      (body) => {
+        const request = gateway.requests.at(-1)!;
+        const prompt = body.match(PROMPT_MARK)?.at(-1) ?? "?";
+        const token = bearer(request.headers);
+        const team = request.headers.get("x-vercel-ai-gateway-team") ?? "-";
+        chatRequests.push({ prompt, token, team });
+        if (!acceptedTokens.has(token)) return unauthorized();
+        return fakeGatewayFinalText(answerOf(prompt));
+      },
+      {
+        models: (request) => {
+          const token = bearer(request.headers);
+          modelRequests.push({ url: request.url, token });
+          const teamId = new URL(request.url).searchParams.get("teamId");
+          if (teamId === TEAM_TWO.id && !unlockedTokens.has(token)) return unauthorized();
+          return [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }];
+        },
+      },
+    );
+
+    const world = {
+      home,
+      issuerUrl: `http://127.0.0.1:${issuerServer.port}`,
+      issuerServer,
+      gateway,
+      acceptedTokens,
+      codes,
+      issuedGrants,
+      issuerRequests,
+      revocations,
+      modelRequests,
+      chatRequests,
+      sessions: [] as TmuxSession[],
+      seed(login: string, account?: string) {
+        return issueGrant(login, account);
+      },
+      approve(userCode: string, grant: Grant) {
+        const code = codes.find((entry) => entry.userCode === userCode);
+        if (!code) throw new Error(`no sign-in device code ${userCode}`);
+        code.grant = grant;
+      },
+    };
+    activeWorlds.add(world);
+    return world;
+  }
+
+  async function cleanupTeamSignInWorld(world: IsolatedTeamWorld): Promise<void> {
+    if (!activeWorlds.delete(world)) return;
+    for (const session of world.sessions.splice(0).reverse()) await session.kill();
+    world.gateway.stop();
+    world.issuerServer.stop(true);
+    cleanupIsolatedTestHome(world.home);
+  }
+
+  afterEach(async () => {
+    for (const world of [...activeWorlds]) await cleanupTeamSignInWorld(world);
+  });
+
+  function readTraceTail(tracePath: string): string {
+    if (!existsSync(tracePath)) return "(missing)";
+    const lines = readFileSync(tracePath, "utf8").split("\n").filter((line) => line.length > 0);
+    return lines.slice(-25).join(" | ");
+  }
+
+  async function runTeamSignInCase(spec: TeamSignInCase): Promise<void> {
+    const world = createTeamSignInWorld();
+    const tracePath = join(world.home, "team-signin-trace.log");
+    const stderrPath = join(world.home, "team-signin-stderr.log");
+    writeFileSync(stderrPath, "", { mode: 0o600 });
+    chmodSync(stderrPath, 0o600);
+    try {
+      const initial = world.seed("base", spec.expectedAccount);
+      world.acceptedTokens.add(initial.access);
+      if (spec.apiKey) world.acceptedTokens.add(spec.apiKey);
+
+      const expiresAtMs = Date.now() + 60 * 60 * 1000;
+      if (spec.seedMode === "keyed") {
+        signInKeyedFxLogin(world.home, {
+          issuer: world.issuerUrl,
+          client_id: CLIENT_ID,
+          access_token: initial.access,
+          refresh_token: initial.refresh,
+          expires_at_ms: expiresAtMs,
+          scope: "openid offline_access use:ai-gateway",
+          token_type: "Bearer",
+          team_id: TEAM_ONE.id,
+          team_slug: TEAM_ONE.slug,
+          account_id: spec.expectedAccount,
+        });
+      } else if (spec.seedMode === "keyed_accountless") {
+        signInKeyedFxLogin(world.home, {
+          issuer: world.issuerUrl,
+          client_id: CLIENT_ID,
+          access_token: initial.access,
+          refresh_token: initial.refresh,
+          expires_at_ms: expiresAtMs,
+          scope: "openid offline_access use:ai-gateway",
+          token_type: "Bearer",
+          team_id: TEAM_ONE.id,
+          team_slug: TEAM_ONE.slug,
+        });
+      } else {
+        writePrivateFileAtomically(
+          join(world.home, ".fx", "auth.json"),
+          JSON.stringify({
+            version: 1,
+            issuer: world.issuerUrl,
+            client_id: CLIENT_ID,
+            access_token: initial.access,
+            refresh_token: initial.refresh,
+            expires_at_ms: expiresAtMs,
+            scope: "openid offline_access use:ai-gateway",
+            token_type: "Bearer",
+            team_id: TEAM_ONE.id,
+            team_slug: TEAM_ONE.slug,
+            fx_account: spec.expectedAccount,
+          }) + "\n",
+        );
+      }
+
+      const beforeSnapshot = fxLoginStoreSnapshot(world.home);
+      const chat = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        env: {
+          HOME: world.home,
+          AI_GATEWAY_API_KEY: spec.apiKey,
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_TEST_SKIP_ONBOARDING: "1",
+          FX_AUTO_UPGRADE: "0",
+          FX_NO_OPEN_BROWSER: "1",
+          FX_OAUTH_CLIENT_ID: CLIENT_ID,
+          FX_TEST_OAUTH_ISSUER_URL: world.issuerUrl,
+          FX_GATEWAY_BASE_URL: world.gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: world.gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: undefined,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "auth,gateway,provider,command_auth",
+        },
+        stderrPath,
+        width: 140,
+        height: 36,
+      });
+      world.sessions.push(chat);
+      await chat.waitForComposer(TIMEOUT);
+
+      if (spec.apiKey) {
+        await chat.waitForPane(() => world.modelRequests.some((entry) => entry.token === spec.apiKey), TIMEOUT);
+      }
+
+      await chat.sendText("/login");
+      await chat.waitForPane((pane) => pane.includes("vercel") && pane.includes("codex"), TIMEOUT);
+      await chat.sendKeys("Enter");
+      await chat.waitForPane((pane) => pane.includes("oauth") && pane.includes("api-key"), TIMEOUT);
+      await chat.sendKeys("Enter");
+      await chat.waitForPane((pane) => pane.includes(TEAM_TWO.slug) && pane.includes("needs SSO sign-in"), TIMEOUT);
+      await chat.sendKeys("Down");
+      await chat.sendKeys("Enter");
+
+      const codePane = await chat.waitForPane((pane) => /CODE-\d+/.test(pane), TIMEOUT);
+      const userCode = codePane.match(/(CODE-\d+)/)![1]!;
+      world.approve(userCode, { login: "stepup", account: spec.actualAccount });
+
+      await chat.waitForPane((pane) => {
+        const redeemed = world.codes.some((entry) => entry.userCode === userCode && entry.redeemed);
+        if (!redeemed) return false;
+        const text = collapseWhitespace(pane);
+        return (
+          text.includes(TEAM_SIGN_IN_ACCOUNT_MISMATCH_NOTICE) ||
+          text.includes(`Changed Vercel team to ${TEAM_TWO.name}`) ||
+          text.includes("The sign-in finished, but") ||
+          text.includes("✗ auth:")
+        );
+      }, TIMEOUT);
+
+      const granted = world.issuedGrants.find((entry) => entry.login === "stepup");
+      const scrollback = collapseWhitespace(await chat.captureFullScrollback());
+      const diagnostics = () =>
+        JSON.stringify({
+          label: spec.label,
+          seedMode: spec.seedMode,
+          expectedAccount: spec.expectedAccount ?? null,
+          actualAccount: spec.actualAccount ?? null,
+          hasApiKey: Boolean(spec.apiKey),
+          shouldAccept: spec.shouldAccept,
+          lastKey: lastFxLoginKey(world.home),
+          storeFiles: Object.keys(fxLoginStoreSnapshot(world.home)).sort(),
+          revocations: world.revocations,
+          issuerWithGranted: granted
+            ? world.issuerRequests.filter((entry) => entry.path !== "/oauth/revoke" && entry.authorization.includes(granted.access))
+            : [],
+          modelsWithGranted: granted ? world.modelRequests.filter((entry) => entry.token === granted.access) : [],
+          chatRequests: world.chatRequests,
+          stderr: readFileSync(stderrPath, "utf8"),
+          tracePath,
+          traceTail: readTraceTail(tracePath),
+          scrollbackTail: scrollback.slice(-400),
+        });
+
+      expect(granted, diagnostics()).toBeDefined();
+      const issued = granted!;
+
+      if (!spec.shouldAccept) {
+        expect(scrollback, diagnostics()).toContain(TEAM_SIGN_IN_ACCOUNT_MISMATCH_NOTICE);
+        await chat.waitForPane(
+          () =>
+            world.revocations.some((entry) => entry.token === issued.refresh && entry.tokenTypeHint === "refresh_token") &&
+            world.revocations.some((entry) => entry.token === issued.access && entry.tokenTypeHint === "access_token"),
+          TIMEOUT,
+        );
+        expect(
+          world.revocations.map((entry) => `${entry.clientId}:${entry.tokenTypeHint}:${entry.token}`).sort(),
+          diagnostics(),
+        ).toEqual([
+          `${CLIENT_ID}:access_token:${issued.access}`,
+          `${CLIENT_ID}:refresh_token:${issued.refresh}`,
+        ]);
+        expect(
+          world.issuerRequests.filter((entry) => entry.path !== "/oauth/revoke" && entry.authorization.includes(issued.access)),
+          diagnostics(),
+        ).toEqual([]);
+        expect(
+          world.modelRequests.filter((entry) => entry.token === issued.access),
+          diagnostics(),
+        ).toEqual([]);
+        expect(
+          world.chatRequests.filter((entry) => entry.token === issued.access),
+          diagnostics(),
+        ).toEqual([]);
+        expect(fxLoginStoreSnapshot(world.home), diagnostics()).toEqual(beforeSnapshot);
+        if (spec.checkFollowupPrompt) {
+          await chat.sendText("Q-c1-1 verify unchanged credential.");
+          await chat.waitForReplyAndTurnEnd("ANSWER-c1-1", TIMEOUT);
+          const lastChat = world.chatRequests.at(-1);
+          if (spec.apiKey) {
+            expect(lastChat?.token, diagnostics()).toBe(spec.apiKey);
+          } else {
+            expect(lastChat, diagnostics()).toEqual({ prompt: "Q-c1-1", token: initial.access, team: TEAM_ONE.id });
+          }
+          expect(world.chatRequests.filter((entry) => entry.token === issued.access), diagnostics()).toEqual([]);
+        }
+      } else {
+        expect(scrollback, diagnostics()).toContain(`Changed Vercel team to ${TEAM_TWO.name}`);
+        expect(world.revocations, diagnostics()).toEqual([]);
+        const saved = storedKeyedFxLogin(world.home);
+        expect(saved?.access_token, diagnostics()).toBe(issued.access);
+        expect(saved?.team_id, diagnostics()).toBe(TEAM_TWO.id);
+        if (spec.checkFollowupPrompt) {
+          await chat.sendText("Q-c1-1 verify accepted credential.");
+          await chat.waitForReplyAndTurnEnd("ANSWER-c1-1", TIMEOUT);
+          const lastChat = world.chatRequests.at(-1);
+          expect(lastChat, diagnostics()).toEqual({ prompt: "Q-c1-1", token: issued.access, team: TEAM_TWO.id });
+        }
+      }
+      expect(readFileSync(stderrPath, "utf8"), diagnostics()).toBe("");
+    } catch (err) {
+      if (existsSync(tracePath)) console.log(`--- trace ${spec.label} (${tracePath})\n${readTraceTail(tracePath)}`);
+      throw err;
+    } finally {
+      await cleanupTeamSignInWorld(world);
+    }
+  }
+
+  tmuxTest(
+    "rejects a team sign-in returning a different account, revokes its tokens, sends no requests with it, and keeps the saved login",
+    async () => {
+      await runTeamSignInCase({
+        label: "different-account",
+        seedMode: "keyed",
+        expectedAccount: "acct_alpha",
+        actualAccount: "acct_beta",
+        shouldAccept: false,
+        checkFollowupPrompt: true,
+      });
+    },
+    TIMEOUT * 2,
+  );
+
+  tmuxTest(
+    "rejects a team sign-in returning no account when an account is expected",
+    async () => {
+      await runTeamSignInCase({
+        label: "missing-actual-account",
+        seedMode: "keyed",
+        expectedAccount: "acct_alpha",
+        actualAccount: undefined,
+        shouldAccept: false,
+        checkFollowupPrompt: true,
+      });
+    },
+    TIMEOUT * 2,
+  );
+
+  tmuxTest(
+    "accepts a team sign-in returning the same account",
+    async () => {
+      await runTeamSignInCase({
+        label: "same-account",
+        seedMode: "keyed",
+        expectedAccount: "acct_alpha",
+        actualAccount: "acct_alpha",
+        shouldAccept: true,
+        checkFollowupPrompt: true,
+      });
+    },
+    TIMEOUT * 2,
+  );
+
+  tmuxTest(
+    "rejects a team sign-in returning a different account for a verified legacy auth record",
+    async () => {
+      await runTeamSignInCase({
+        label: "legacy-fx-account-mismatch",
+        seedMode: "legacy_fx_account",
+        expectedAccount: "acct_alpha",
+        actualAccount: "acct_beta",
+        shouldAccept: false,
+        checkFollowupPrompt: true,
+      });
+    },
+    TIMEOUT * 2,
+  );
+
+  tmuxTest(
+    "rejects a team sign-in returning a different account while an API key is active",
+    async () => {
+      await runTeamSignInCase({
+        label: "different-account-with-api-key",
+        seedMode: "keyed",
+        expectedAccount: "acct_alpha",
+        actualAccount: "acct_beta",
+        apiKey: "test-gateway-api-key",
+        shouldAccept: false,
+        checkFollowupPrompt: true,
+      });
+    },
+    TIMEOUT * 2,
+  );
+
+  tmuxTest(
+    "enforces team sign-in account matching across a seeded matrix of account states",
+    async () => {
+      const next = mulberry32(SEED);
+      const baseKinds: TeamSignInMatrixKind[] = [
+        "same_account",
+        "different_account",
+        "missing_actual_account",
+        "legacy_fx_account_mismatch",
+        "accountless_expected",
+      ];
+      const schedule: TeamSignInMatrixKind[] = [...baseKinds];
+      for (let i = schedule.length - 1; i > 0; i--) {
+        const swap = Math.floor(next() * (i + 1));
+        [schedule[i], schedule[swap]] = [schedule[swap]!, schedule[i]!];
+      }
+      while (schedule.length < 10) {
+        schedule.push(baseKinds[Math.floor(next() * baseKinds.length)]!);
+      }
+
+      for (let i = 0; i < schedule.length; i++) {
+        const kind = schedule[i]!;
+        const expected = randomAccountId(next);
+        let other = randomAccountId(next);
+        while (other === expected) other = randomAccountId(next);
+        const upper = `acct_${expected.slice("acct_".length).toUpperCase()}`;
+        const label = `seed=${SEED} iter=${i} kind=${kind}`;
+
+        if (kind === "same_account") {
+          await runTeamSignInCase({
+            label,
+            seedMode: "keyed",
+            expectedAccount: expected,
+            actualAccount: expected,
+            shouldAccept: true,
+          });
+        } else if (kind === "different_account") {
+          const actual = next() < 0.35 && upper !== expected ? upper : other;
+          await runTeamSignInCase({
+            label,
+            seedMode: "keyed",
+            expectedAccount: expected,
+            actualAccount: actual,
+            shouldAccept: false,
+          });
+        } else if (kind === "missing_actual_account") {
+          await runTeamSignInCase({
+            label,
+            seedMode: "keyed",
+            expectedAccount: expected,
+            actualAccount: undefined,
+            shouldAccept: false,
+          });
+        } else if (kind === "legacy_fx_account_mismatch") {
+          await runTeamSignInCase({
+            label,
+            seedMode: "legacy_fx_account",
+            expectedAccount: expected,
+            actualAccount: other,
+            shouldAccept: false,
+          });
+        } else {
+          await runTeamSignInCase({
+            label,
+            seedMode: "keyed_accountless",
+            expectedAccount: undefined,
+            actualAccount: next() < 0.5 ? undefined : other,
+            shouldAccept: true,
+          });
+        }
+      }
+    },
+    TEAM_SIGN_IN_MATRIX_TIMEOUT,
+  );
+});

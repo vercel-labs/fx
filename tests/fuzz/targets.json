@@ -1189,6 +1189,12 @@
       "iterations": 400000
     },
     {
+      "name": "team_sign_in_account_match",
+      "module": "fx",
+      "test": "team_sign_in_account_match: account matching rejects mismatches and missing accounts before team fetches on fuzzed inputs",
+      "iterations": 200000
+    },
+    {
       "name": "old_login_swap_digest",
       "module": "fx",
       "test": "old_login_swap_digest: unlearned legacy auth.json digest and raw team checks reject swaps on fuzzed bytes",

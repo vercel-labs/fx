@@ -61,6 +61,7 @@ const LoginError = error{
     NoRefreshToken,
     NoTeams,
     InvalidTeamSelection,
+    FxLoginAccountChanged,
 };
 
 const LogoutError = error{SessionDeleteFailed};
@@ -764,6 +765,8 @@ const SignInRuntimeDeps = struct {
 /// What a team sign-in needs besides the sign-in itself.
 const TeamSignInOptions = struct {
     team_id: []const u8,
+    /// Expected Vercel account ID for the completed login; null skips account matching.
+    expected_account_id: ?[]const u8 = null,
     /// Checks the teams with the new login; null skips the checks.
     checker: ?TeamChecker = null,
     /// Frees `checker`'s context when the sign-in ends. Runs once, also
@@ -774,6 +777,7 @@ const TeamSignInOptions = struct {
 /// The sign-in runtime's context during a team sign-in.
 const TeamSignInContext = struct {
     team_id: []u8,
+    expected_account_id: ?[]u8 = null,
     checker: ?TeamChecker,
     checker_deinit: ?*const fn (?*anyopaque, Allocator) void,
     cancel_flag: *std.atomic.Value(bool),
@@ -785,6 +789,7 @@ const TeamSignInContext = struct {
     fn deinit(raw: ?*anyopaque, alloc: Allocator) void {
         const self = of(raw);
         releaseChecker(alloc, self.checker, self.checker_deinit);
+        if (self.expected_account_id) |expected| alloc.free(expected);
         alloc.free(self.team_id);
         alloc.destroy(self);
     }
@@ -1074,8 +1079,18 @@ pub const SignInRuntime = struct {
             releaseChecker(alloc, options.checker, options.checker_deinit);
             return err;
         };
+        const expected_account_id: ?[]u8 = if (options.expected_account_id) |expected|
+            alloc.dupe(u8, expected) catch |err| {
+                alloc.free(team_id);
+                alloc.destroy(context);
+                releaseChecker(alloc, options.checker, options.checker_deinit);
+                return err;
+            }
+        else
+            null;
         context.* = .{
             .team_id = team_id,
+            .expected_account_id = expected_account_id,
             .checker = options.checker,
             .checker_deinit = options.checker_deinit,
             // The attempt's own flag, through `cancel_slot`.
@@ -1852,9 +1867,24 @@ fn saveSignIn(_: ?*anyopaque, alloc: Allocator, completion: SignInCompletion, ga
     try oauth_session.saveNewSessionGated(alloc, session, gate);
 }
 
+/// Returns whether `actual_account_id` fails to match `expected_account_id`
+/// using exact case-sensitive comparison. Returns false when
+/// `expected_account_id` is null, and returns true when either ID is empty or
+/// `actual_account_id` is null while an account is expected.
+fn accountMismatches(expected_account_id: ?[]const u8, actual_account_id: ?[]const u8) bool {
+    const expected = expected_account_id orelse return false;
+    if (expected.len == 0) return true;
+    const actual = actual_account_id orelse return true;
+    if (actual.len == 0) return true;
+    return !std.mem.eql(u8, expected, actual);
+}
+
 /// Lists and checks the teams with a team sign-in's new login, on the
-/// sign-in worker. A login that cannot use the team is revoked and left out
-/// of the completion, so nothing saves it.
+/// sign-in worker. When `expected_account_id` is set and `token.account_id`
+/// does not match (including empty expected or missing/empty actual), returns
+/// `LoginError.FxLoginAccountChanged` before fetching teams or taking the
+/// token, leaving `token` intact for the caller to revoke. A login that cannot
+/// use the team is revoked and left out of the completion, so nothing saves it.
 fn completeTeamSignIn(
     raw_context: ?*anyopaque,
     alloc: Allocator,
@@ -1864,6 +1894,10 @@ fn completeTeamSignIn(
     token: *oauth.TokenSet,
 ) !SignInCompletion {
     const context = TeamSignInContext.of(raw_context);
+    if (accountMismatches(context.expected_account_id, token.account_id)) {
+        sign_in_trace.record(.team_sso, true, "outcome=account_mismatch", .{});
+        return LoginError.FxLoginAccountChanged;
+    }
     var selection: TeamSelection = .{ .teams = try fetchTeamsForSignIn(alloc, transport, token.access_token, issuer_url) };
     errdefer selection.deinit(alloc);
     const target_index = teamIndexById(selection.teams.items, context.team_id);
@@ -4978,6 +5012,7 @@ test "a team page's kept fields stay readable after the page and its parse are w
 /// and token revocation, which it counts.
 const TeamSignInTransport = struct {
     teams_body: []const u8,
+    teams_requests: usize = 0,
     revocations: usize = 0,
     /// When set, a revocation sets this flag and fails, as Esc during it does.
     cancel_on_revoke: ?*std.atomic.Value(bool) = null,
@@ -4990,9 +5025,10 @@ const TeamSignInTransport = struct {
 
     fn execute(raw: ?*anyopaque, alloc: Allocator, request: oauth_transport.Request) !oauth_transport.Response {
         const self: *TeamSignInTransport = @ptrCast(@alignCast(raw.?));
-        const body: []const u8 = if (std.mem.find(u8, request.url, "/v2/teams") != null)
-            self.teams_body
-        else if (std.mem.find(u8, request.url, "/.well-known/") != null)
+        const body: []const u8 = if (std.mem.find(u8, request.url, "/v2/teams") != null) body: {
+            self.teams_requests += 1;
+            break :body self.teams_body;
+        } else if (std.mem.find(u8, request.url, "/.well-known/") != null)
             "{\"issuer\":\"https://vercel.test\",\"device_authorization_endpoint\":\"https://vercel.test/device\",\"token_endpoint\":\"https://vercel.test/token\",\"revocation_endpoint\":\"https://vercel.test/revoke\"}"
         else if (std.mem.endsWith(u8, request.url, "/revoke")) body: {
             self.revocations += 1;
@@ -5359,6 +5395,270 @@ test "a team sign-in that cannot start frees its checker once" {
         .checker_deinit = Release.release,
     }));
     try std.testing.expectEqual(@as(usize, 1), Release.count);
+}
+
+test "accountMismatches rejects mismatches, empty expected, and missing or empty actual accounts" {
+    try std.testing.expect(!accountMismatches(null, null));
+    try std.testing.expect(!accountMismatches(null, ""));
+    try std.testing.expect(!accountMismatches(null, "acct_b"));
+    try std.testing.expect(!accountMismatches("acct_a", "acct_a"));
+    try std.testing.expect(accountMismatches("", null));
+    try std.testing.expect(accountMismatches("", ""));
+    try std.testing.expect(accountMismatches("", "acct_a"));
+    try std.testing.expect(accountMismatches("acct_a", null));
+    try std.testing.expect(accountMismatches("acct_a", ""));
+    try std.testing.expect(accountMismatches("acct_a", "acct_b"));
+    try std.testing.expect(accountMismatches("acct_a", "ACCT_A"));
+}
+
+test "completeTeamSignIn rejects wrong, missing, or empty accounts before fetching teams and keeps tokens intact" {
+    const alloc = std.testing.allocator;
+    const teams_body = "{\"teams\":[{\"id\":\"team_saml\",\"slug\":\"saml\",\"name\":\"SAML\"}]}";
+    const Case = struct { expected: ?[]const u8, actual: ?[]const u8, rejected: bool };
+    const cases = [_]Case{
+        .{ .expected = "acct_a", .actual = "acct_b", .rejected = true },
+        .{ .expected = "acct_a", .actual = "ACCT_A", .rejected = true },
+        .{ .expected = "acct_a", .actual = null, .rejected = true },
+        .{ .expected = "acct_a", .actual = "", .rejected = true },
+        .{ .expected = "", .actual = "", .rejected = true },
+        .{ .expected = "", .actual = "acct_a", .rejected = true },
+        .{ .expected = "acct_a", .actual = "acct_a", .rejected = false },
+        .{ .expected = null, .actual = "acct_b", .rejected = false },
+        .{ .expected = null, .actual = null, .rejected = false },
+    };
+    sign_in_trace.reset();
+    defer sign_in_trace.reset();
+    for (cases) |case| {
+        sign_in_trace.reset();
+        var transport: TeamSignInTransport = .{ .teams_body = teams_body };
+        var calls = std.atomic.Value(usize).init(0);
+        const answers: TeamAnswers = .{ .answers = &.{.{ .team_id = "team_saml", .answer = .{ .models = 1 } }}, .calls = &calls };
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        const context = try testTeamSignInContext(alloc, "team_saml", &answers, &cancel_flag);
+        defer TeamSignInContext.deinit(context, alloc);
+        context.expected_account_id = if (case.expected) |id| try alloc.dupe(u8, id) else null;
+        var token = try testTokenSet(alloc);
+        defer token.deinit(alloc);
+        token.account_id = if (case.actual) |id| try alloc.dupe(u8, id) else null;
+
+        if (case.rejected) {
+            try std.testing.expectError(
+                LoginError.FxLoginAccountChanged,
+                completeTeamSignIn(context, alloc, transport.provider(), "https://vercel.test", "client", &token),
+            );
+            try std.testing.expectEqual(@as(usize, 0), transport.teams_requests);
+            try std.testing.expectEqual(@as(usize, 0), transport.revocations);
+            try std.testing.expectEqual(@as(usize, 0), calls.load(.seq_cst));
+            try std.testing.expectEqualStrings("access", token.access_token);
+            try std.testing.expectEqualStrings("refresh", token.refresh_token.?);
+            var events: [1]sign_in_trace.Event = undefined;
+            try std.testing.expectEqual(@as(usize, 1), sign_in_trace.snapshotFailures(&events));
+            try std.testing.expectEqual(sign_in_trace.Kind.team_sso, events[0].kind);
+            try std.testing.expectEqualStrings("outcome=account_mismatch", events[0].detail());
+        } else {
+            var completion = try completeTeamSignIn(context, alloc, transport.provider(), "https://vercel.test", "client", &token);
+            defer completion.deinit(alloc);
+            try std.testing.expectEqual(@as(usize, 1), transport.teams_requests);
+            try std.testing.expectEqual(@as(usize, 0), transport.revocations);
+            try std.testing.expectEqual(@as(usize, 1), calls.load(.seq_cst));
+            const session = completion.vercel.session orelse return error.TestUnexpectedResult;
+            if (case.actual) |want| {
+                try std.testing.expectEqualStrings(want, session.account_id.?);
+            } else {
+                try std.testing.expect(session.account_id == null);
+            }
+        }
+    }
+}
+
+test "SignInRuntime keeps discarded tokens when a team sign-in fails with a mismatched account" {
+    if (comptime builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const Poll = struct {
+        fn poll(_: ?*anyopaque, poll_alloc: Allocator, _: oauth_transport.Provider, _: oauth.Metadata, _: []const u8, _: []const u8, _: *std.atomic.Value(bool), _: std.Io.Clock.Timestamp) !oauth.PollResult {
+            var token = try testTokenSet(poll_alloc);
+            errdefer token.deinit(poll_alloc);
+            token.account_id = try poll_alloc.dupe(u8, "acct_b");
+            return .{ .success = token };
+        }
+    };
+    const Save = struct {
+        var count: std.atomic.Value(usize) = .init(0);
+        fn save(_: ?*anyopaque, _: Allocator, _: SignInCompletion, gate: save_gate.SaveGate) !void {
+            if (!gate.enter()) return error.Cancelled;
+            _ = count.fetchAdd(1, .seq_cst);
+        }
+    };
+    Save.count.store(0, .seq_cst);
+
+    var runtime: SignInRuntime = .{};
+    defer runtime.deinit(alloc);
+    var prepared = try makeTestPreparedLogin(alloc);
+    var owns_prepared = true;
+    errdefer if (owns_prepared) prepared.deinit(alloc);
+    const context = try alloc.create(TeamSignInContext);
+    var owns_context = true;
+    errdefer if (owns_context) alloc.destroy(context);
+    const team_id = try alloc.dupe(u8, "team_saml");
+    errdefer if (owns_context) alloc.free(team_id);
+    const expected_account_id = try alloc.dupe(u8, "acct_a");
+    context.* = .{
+        .team_id = team_id,
+        .expected_account_id = expected_account_id,
+        .checker = null,
+        .checker_deinit = null,
+        .cancel_flag = undefined,
+    };
+    owns_prepared = false;
+    owns_context = false;
+    try std.testing.expect(try runtime.startPrepared(alloc, prepared, .{
+        .ctx = context,
+        .deinit_ctx = TeamSignInContext.deinit,
+        .poll = .{ .ctx = null, .poll_device_token = Poll.poll },
+        .complete = completeTeamSignIn,
+        .save = Save.save,
+        .cancel_slot = &context.cancel_flag,
+    }));
+    switch (waitForSignInTransition(&runtime, alloc, 2000)) {
+        .failed => |err| try std.testing.expectEqual(LoginError.FxLoginAccountChanged, err),
+        else => return error.TestExpectedFailedSignIn,
+    }
+    var discarded = runtime.takeDiscarded() orelse return error.TestExpectedDiscardedTokens;
+    defer discarded.deinit(alloc);
+    try std.testing.expectEqualStrings("access", discarded.access_token);
+    try std.testing.expectEqualStrings("refresh", discarded.refresh_token.?);
+    try std.testing.expectEqual(@as(usize, 0), Save.count.load(.seq_cst));
+}
+
+test "startTeamSignIn cleans up context, team id, and checker on allocation failure while copying expected account" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const Release = struct {
+        var count: usize = 0;
+        fn release(_: ?*anyopaque, _: Allocator) void {
+            count += 1;
+        }
+    };
+    const answers: TeamAnswers = .{ .answers = &.{} };
+    for ([_]usize{ 0, 1, 2 }) |fail_index| {
+        Release.count = 0;
+        var runtime: SignInRuntime = .{};
+        defer runtime.deinit(alloc);
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        try std.testing.expectError(error.OutOfMemory, runtime.startTeamSignIn(failing.allocator(), oauth_transport.unavailable_provider, .{
+            .team_id = "team_saml",
+            .expected_account_id = "acct_a",
+            .checker = answers.checker(),
+            .checker_deinit = Release.release,
+        }));
+        try std.testing.expectEqual(@as(usize, 1), Release.count);
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+    }
+}
+
+/// The most bytes read from `smith.slice` by `fuzzTeamSignInAccountMatch`.
+const team_sign_in_account_match_buffer_bytes = 256;
+
+fn fuzzTeamSignInAccountMatch(_: void, smith: *std.testing.Smith) anyerror!void {
+    const alloc = std.testing.allocator;
+    var buffer: [team_sign_in_account_match_buffer_bytes]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    const input = buffer[0..len];
+
+    const flags: u8 = if (input.len > 0) input[0] else 0;
+    const has_expected = (flags & 0x01) != 0;
+    const has_actual = (flags & 0x02) != 0;
+    const target_present = (flags & 0x04) != 0;
+    const target_limited = (flags & 0x08) != 0;
+    const expected_len_raw: usize = if (input.len > 1) input[1] else 0;
+    const actual_len_raw: usize = if (input.len > 2) input[2] else 0;
+    const status_raw: u8 = if (input.len > 3) input[3] else 0;
+    const payload = if (input.len > 4) input[4..] else input[0..0];
+
+    const expected_len = @min(expected_len_raw, payload.len);
+    const expected_bytes = payload[0..expected_len];
+    const rest = payload[expected_len..];
+    const actual_len = @min(actual_len_raw, rest.len);
+    const actual_bytes = rest[0..actual_len];
+
+    const expected: ?[]const u8 = if (has_expected) expected_bytes else null;
+    const actual: ?[]const u8 = if (has_actual) actual_bytes else null;
+    const want_mismatch = if (expected) |exp|
+        exp.len == 0 or actual == null or actual.?.len == 0 or !std.mem.eql(u8, exp, actual.?)
+    else
+        false;
+    try std.testing.expectEqual(want_mismatch, accountMismatches(expected, actual));
+
+    // Map to non-retryable answers so `checkOneTeam` never sleeps on `retry_wait_ms`.
+    const status_bucket = status_raw % 5;
+    const answer: team_readiness.Answer = switch (status_bucket) {
+        0 => .{ .models = 1 },
+        1 => .{ .models = 0 },
+        2 => .{ .http_status = 401 },
+        3 => .{ .http_status = 403 },
+        else => .{ .http_status = 402 },
+    };
+    const target_usable = target_present and !target_limited and status_bucket == 0;
+    const teams_body: []const u8 = if (!target_present)
+        "{\"teams\":[]}"
+    else if (target_limited)
+        "{\"teams\":[{\"id\":\"team_saml\",\"slug\":\"saml\",\"name\":\"SAML\",\"limited\":true,\"saml\":{\"enforced\":true}}]}"
+    else
+        "{\"teams\":[{\"id\":\"team_saml\",\"slug\":\"saml\",\"name\":\"SAML\"}]}";
+
+    var transport: TeamSignInTransport = .{ .teams_body = teams_body };
+    var calls = std.atomic.Value(usize).init(0);
+    const entries = [_]std.meta.Elem(@FieldType(TeamAnswers, "answers")){
+        .{ .team_id = "team_saml", .answer = answer },
+    };
+    const answers: TeamAnswers = .{ .answers = &entries, .calls = &calls };
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    // Omit `checker` on matching usable cases so `checkTeamsWithin` does not spawn its watcher thread.
+    var context: TeamSignInContext = .{
+        .team_id = @constCast("team_saml"),
+        .expected_account_id = if (expected) |exp| @constCast(exp) else null,
+        .checker = if (want_mismatch or !target_usable) answers.checker() else null,
+        .checker_deinit = null,
+        .cancel_flag = &cancel_flag,
+    };
+    var token = try testTokenSet(alloc);
+    defer token.deinit(alloc);
+    token.account_id = if (actual) |act| try alloc.dupe(u8, act) else null;
+
+    if (want_mismatch) {
+        try std.testing.expectError(
+            LoginError.FxLoginAccountChanged,
+            completeTeamSignIn(&context, alloc, transport.provider(), "https://vercel.test", "client", &token),
+        );
+        try std.testing.expectEqual(@as(usize, 0), transport.teams_requests);
+        try std.testing.expectEqual(@as(usize, 0), transport.revocations);
+        try std.testing.expectEqual(@as(usize, 0), calls.load(.seq_cst));
+        try std.testing.expectEqualStrings("access", token.access_token);
+        try std.testing.expectEqualStrings("refresh", token.refresh_token.?);
+        return;
+    }
+
+    var completion = try completeTeamSignIn(&context, alloc, transport.provider(), "https://vercel.test", "client", &token);
+    defer completion.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), transport.teams_requests);
+    try std.testing.expectEqual(target_usable, completion.vercel.session != null);
+    try std.testing.expectEqual(@as(usize, if (target_usable) 0 else 2), transport.revocations);
+}
+
+test "team_sign_in_account_match: account matching rejects mismatches and missing accounts before team fetches on fuzzed inputs" {
+    try std.testing.fuzz({}, fuzzTeamSignInAccountMatch, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "\x07\x06\x06\x00" ++ "acct_a" ++ "acct_b",
+            "\x05\x06\x00\x00" ++ "acct_a",
+            "\x07\x00\x00\x00",
+            "\x07\x06\x06\x00" ++ "acct_a" ++ "acct_a",
+            "\x02\x00\x06\x03" ++ "acct_b",
+        }) ++ @import("fuzz_corpus").team_sign_in_account_match.*),
+    });
+}
+
+test "every saved input of the team_sign_in_account_match fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").team_sign_in_account_match, team_sign_in_account_match_buffer_bytes);
 }
 
 fn makeTestPreparedLogin(alloc: Allocator) !PreparedLogin {
