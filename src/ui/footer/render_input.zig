@@ -1285,7 +1285,6 @@ fn turnActivityProjection(
     shell: *TranscriptRuntime,
     ctx: RenderContext,
 ) ActivityProjection {
-    _ = shell;
     if (!ctx.stream.active) {
         if (ctx.completed_assistant_presentation_tail) {
             var deferred_stream = ctx.stream;
@@ -1305,6 +1304,11 @@ fn turnActivityProjection(
 
     var visible_stream = ctx.stream;
     visible_stream.last_activity_kind = null;
+    visible_stream.phase = activity_status.displayTurnPhase(
+        visible_stream.phase,
+        shell.collapse_tool_calls,
+        shell.activeToolActivityCount(),
+    );
     if (activity_status.buildTurnLabel(buf, visible_stream, ctx.now_ms)) |label| {
         return .{ .turn_thinking = .{ .label = label } };
     }
@@ -1480,6 +1484,65 @@ test "frame-owned thinking activity projects the thinking label" {
         .turn_thinking => |thinking| try std.testing.expectEqualStrings("• Thinking", thinking.label),
         .none, .tool_slot => return error.TestUnexpectedResult,
     }
+}
+
+test "collapsed mode shows Thinking instead of Running when no tool is active" {
+    const alloc = std.testing.allocator;
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var shell = TranscriptRuntime{};
+    defer shell.deinit(alloc);
+    const ctx: RenderContext = .{
+        .stream = .{ .active = true, .phase = .running },
+        .has_api_key = true,
+        .model = "gpt-5.1",
+        .shimmer_pos = 0,
+        .input = &input,
+    };
+
+    var dot_buf: [128]u8 = undefined;
+    // Expanded mode keeps the held Running label unchanged.
+    try std.testing.expectEqualStrings("• Running", frameOwnedActivityProjection(&dot_buf, &shell, ctx, null).turn_thinking.label);
+
+    // Collapsed mode with zero active tools flips held Running to Thinking.
+    shell.collapse_tool_calls = true;
+    try std.testing.expectEqualStrings("• Thinking", frameOwnedActivityProjection(&dot_buf, &shell, ctx, null).turn_thinking.label);
+
+    // Once a tool is active (provisional or authoritative), collapsed mode shows Running again.
+    _ = try shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = .{ .turn_id = 1, .step_id = 1, .call_id = "c1" },
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+    } });
+    try std.testing.expectEqualStrings("• Running", frameOwnedActivityProjection(&dot_buf, &shell, ctx, null).turn_thinking.label);
+
+    // After the tool finishes, it returns to Thinking while waiting on the next step.
+    _ = try shell.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = .{ .turn_id = 1, .step_id = 1, .call_id = "c1" },
+        .outcome = .{ .kind = .completed, .summary = "Ran" },
+    } });
+    try std.testing.expectEqualStrings("• Thinking", frameOwnedActivityProjection(&dot_buf, &shell, ctx, null).turn_thinking.label);
+
+    // A provisional (streaming) tool still counts as active so Running stays up.
+    _ = try shell.applyToolLifecycle(alloc, .{ .provisional = .{
+        .id = .{ .turn_id = 1, .step_id = 2, .call_id = "c2" },
+        .tool_name = "shell",
+        .activity_kind = .command,
+    } });
+    try std.testing.expectEqualStrings("• Running", frameOwnedActivityProjection(&dot_buf, &shell, ctx, null).turn_thinking.label);
+
+    // Non-running phases (working, waiting_for_subagent) stay unchanged even when collapsed.
+    _ = try shell.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = .{ .turn_id = 1, .step_id = 2, .call_id = "c2" },
+        .outcome = .{ .kind = .completed, .summary = "Ran" },
+    } });
+    var working_ctx = ctx;
+    working_ctx.stream.phase = .working;
+    try std.testing.expectEqualStrings("• Working", frameOwnedActivityProjection(&dot_buf, &shell, working_ctx, null).turn_thinking.label);
+    var subagent_ctx = ctx;
+    subagent_ctx.stream.phase = .waiting_for_subagent;
+    try std.testing.expectEqualStrings("• Running", frameOwnedActivityProjection(&dot_buf, &shell, subagent_ctx, null).turn_thinking.label);
 }
 
 test "frame compaction overrides idle and tool activity but not blocking feedback or questions" {

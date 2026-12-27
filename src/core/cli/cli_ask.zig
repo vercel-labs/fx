@@ -2741,6 +2741,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             error.TerminalTooLarge => return terminalTooLargeResult(alloc, options),
             else => |other| return other,
         };
+        presenter.?.setCollapseToolCalls(startup.collapse_tool_calls);
         presenter.?.command_rows = .{
             .registry = ctx.toolRegistry(),
             .workspace_root = ctx.workspace_root,

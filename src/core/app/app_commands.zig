@@ -3119,6 +3119,7 @@ fn applyCollapseToolCallsNow(app: anytype, enabled: bool) !void {
     const runtime_changed = enabled != app.shell.collapse_tool_calls;
     if (runtime_changed) {
         app.shell.collapse_tool_calls = enabled;
+        if (comptime @hasDecl(@TypeOf(app.shell), "refreshCollapsedRunningStage")) app.shell.refreshCollapsedRunningStage();
         app.shell.markTranscriptStructureDirty();
         app.shell.render_requests.request(.transcript);
     }

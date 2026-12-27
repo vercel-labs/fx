@@ -1904,7 +1904,11 @@ pub fn Runtime(comptime App: type) type {
                 return waited or subagent_waited;
             }
             const animated = advanceTurnAnimation(app, agent, presenter, compaction, now_ms);
-            return waited or animated;
+            const stage_changed = if (comptime @hasDecl(@TypeOf(app.shell), "syncCollapsedRunningStage"))
+                !offScreen(app, agent) and app.shell.syncCollapsedRunningStage(now_ms)
+            else
+                false;
+            return waited or animated or stage_changed;
         }
 
         /// Asks for the frames of the turn's own row, such as Thinking's
