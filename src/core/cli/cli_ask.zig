@@ -7188,9 +7188,7 @@ noinline fn formatCliPermissionPrompt(
             .workspace_files => try w.writeAll("  scope: workspace\n"),
             .external_tree => |root| try writeSafeField(w, "  scope: outside workspace: ", root, true),
         }
-        var masked_review = if (review) |r| try diff_mod.OwnedReview.initMaskedDisplay(alloc, r) else null;
-        defer if (masked_review) |*mr| mr.deinit(alloc);
-        const vp = if (masked_review) |*mr| try mr.view().viewport(alloc, 0, max_prompt_diff_rows) else null;
+        const vp = if (review) |r| try r.maskedViewport(alloc, 0, max_prompt_diff_rows) else null;
         defer if (vp) |v| v.deinit(alloc);
         var masked_preview = if (review == null)
             try diff_mod.maskPreviewLinesForDisplay(alloc, file.preview.lines)
@@ -17959,6 +17957,43 @@ test "interactive CLI permission prompt masks multiline credentials across line 
     try writeCliPermissionPrompt(alloc, @ptrCast(&cap), TestCapture.write, &preview_split_req, null, null);
     try std.testing.expect(std.mem.find(u8, cap.bytes.items, "PreviewSplitOld917") == null);
     try std.testing.expect(std.mem.find(u8, cap.bytes.items, "PreviewSplitNew918") == null);
+
+    // 7. YAML `#` comment lines (indented and multi-line) between key and value on both old and new sides.
+    cap.bytes.clearRetainingCapacity();
+    const yaml_comment_before =
+        "service:\n" ++
+        "  password:\n" ++
+        "    # rotated weekly\n" ++
+        "    # managed by vault\n" ++
+        "    YamlCommentOld999\n" ++
+        "  token:\n" ++
+        "# unindented note\n" ++
+        "      # indented note\n" ++
+        "    YamlCommentTokenCtx998\n";
+    const yaml_comment_after =
+        "service:\n" ++
+        "  password:\n" ++
+        "    # rotated weekly\n" ++
+        "    # managed by vault\n" ++
+        "    YamlCommentNew997\n" ++
+        "  token:\n" ++
+        "# unindented note\n" ++
+        "      # indented note\n" ++
+        "    YamlCommentTokenCtx998\n";
+    var yaml_comment_rev = try diff_mod.FileReview.init(alloc, yaml_comment_before, yaml_comment_after);
+    defer yaml_comment_rev.deinit(alloc);
+    const yaml_comment_req = makeReq("service.yaml", yaml_comment_rev.additions, yaml_comment_rev.deletions);
+    try writeCliPermissionPrompt(alloc, @ptrCast(&cap), TestCapture.write, &yaml_comment_req, &yaml_comment_rev, null);
+    for ([_][]const u8{
+        "YamlCommentOld999",
+        "YamlCommentNew997",
+        "YamlCommentTokenCtx998",
+    }) |secret_val| {
+        try std.testing.expect(std.mem.find(u8, cap.bytes.items, secret_val) == null);
+    }
+    try std.testing.expect(std.mem.find(u8, cap.bytes.items, "# rotated weekly") != null);
+    try std.testing.expect(std.mem.find(u8, cap.bytes.items, "# managed by vault") != null);
+    try std.testing.expect(std.mem.find(u8, cap.bytes.items, "[redacted]") != null);
 }
 
 test "interactive CLI permission prompt encodes unsafe bytes across all fields and propagates WriteFn errors and cancel" {

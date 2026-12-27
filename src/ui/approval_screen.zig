@@ -856,9 +856,9 @@ const FileReviewSource = union(enum) {
         alloc: Allocator,
         start_row: usize,
         max_rows: usize,
-    ) Allocator.Error!diff_mod.ReviewViewport {
+    ) Allocator.Error!diff_mod.MaskedReviewViewport {
         return switch (self) {
-            .full => |review| review.viewport(alloc, start_row, max_rows),
+            .full => |review| review.maskedViewport(alloc, start_row, max_rows),
             .preview => |value| blk: {
                 const total_rows = @max(value.lines.len, 1);
                 const start = @min(start_row, total_rows);
@@ -878,7 +878,7 @@ const FileReviewSource = union(enum) {
                         };
                     }
                 }
-                break :blk .{ .lines = lines, .total_rows = total_rows };
+                break :blk .{ .lines = lines, .total_rows = total_rows, .storage = &.{} };
             },
         };
     }

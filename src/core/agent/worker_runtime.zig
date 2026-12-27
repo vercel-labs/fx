@@ -4733,7 +4733,7 @@ pub const WorkerRuntime = struct {
         if (!self.permissionRequestAwaitingDecisionLocked()) return null;
         if (self.pending_permission_request_shared.?.id != request_id) return null;
         const review = self.pending_permission_review orelse return null;
-        return try diff_mod.OwnedReview.initMaskedDisplay(alloc, review);
+        return try diff_mod.OwnedReview.init(alloc, review);
     }
 
     pub fn activeTurnId(self: *WorkerRuntime) u64 {
