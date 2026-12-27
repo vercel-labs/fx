@@ -808,6 +808,7 @@ const RunOptions = struct {
     /// Set to the index in `images` of the image that capture refused as
     /// too large, so the caller can name it.
     refused_image: ?*?usize = null,
+    untrusted_context: ?[]const u8 = null,
     deps: RunDeps,
 };
 
@@ -2286,8 +2287,8 @@ fn reportAskImageRefusal(
     }
 }
 
-pub fn runPrompt(alloc: Allocator, prompt: []const u8, agent: agent_run_flags.Overrides, cfg: Config, context_registry: context_contract.Registry, tool_set: tool_set_contract.ToolSet) !u8 {
-    const result = try runPromptWithRunFlags(alloc, prompt, agent, cfg, context_registry, tool_set, .raw);
+pub fn runPrompt(alloc: Allocator, prompt: []const u8, untrusted_context: ?[]const u8, agent: agent_run_flags.Overrides, cfg: Config, context_registry: context_contract.Registry, tool_set: tool_set_contract.ToolSet) !u8 {
+    const result = try runPromptWithRunFlags(alloc, prompt, untrusted_context, agent, cfg, context_registry, tool_set, .raw);
     defer result.deinit(alloc);
     if (result.output_reader_gone) return error.OutputReaderGone;
     if (result.mcp_terminal_hung_up or result.output_terminal_hung_up) return error.TerminalHungUp;
@@ -2295,8 +2296,8 @@ pub fn runPrompt(alloc: Allocator, prompt: []const u8, agent: agent_run_flags.Ov
     return result.exit_code;
 }
 
-pub fn runPromptCapture(alloc: Allocator, prompt: []const u8, agent: agent_run_flags.Overrides, cfg: Config, context_registry: context_contract.Registry, tool_set: tool_set_contract.ToolSet) !PromptRunResult {
-    return runPromptWithRunFlags(alloc, prompt, agent, cfg, context_registry, tool_set, .json);
+pub fn runPromptCapture(alloc: Allocator, prompt: []const u8, untrusted_context: ?[]const u8, agent: agent_run_flags.Overrides, cfg: Config, context_registry: context_contract.Registry, tool_set: tool_set_contract.ToolSet) !PromptRunResult {
+    return runPromptWithRunFlags(alloc, prompt, untrusted_context, agent, cfg, context_registry, tool_set, .json);
 }
 
 /// Runs `prompt` with the run flags a caller parsed, such as `fx pr` or
@@ -2304,6 +2305,7 @@ pub fn runPromptCapture(alloc: Allocator, prompt: []const u8, agent: agent_run_f
 fn runPromptWithRunFlags(
     alloc: Allocator,
     prompt: []const u8,
+    untrusted_context: ?[]const u8,
     agent: agent_run_flags.Overrides,
     cfg: Config,
     context_registry: context_contract.Registry,
@@ -2320,6 +2322,7 @@ fn runPromptWithRunFlags(
         .ultrafast_override = agent.ultrafast,
         .provider_order_override = agent.provider_order,
         .provider_strict_override = agent.provider_strict,
+        .untrusted_context = untrusted_context,
         .deps = .{
             .context_registry = context_registry,
             .tool_set = tool_set,
@@ -3003,6 +3006,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         // process_queued_prompt is synchronous here; AskContext keeps the
         // immutable snapshot allocations alive for the whole call.
         .context_snapshot = ctx.context_snapshot,
+        .untrusted_context = options.untrusted_context,
         .stale_shell_handles = ctx.session.takeStaleShellHandles(),
         // The loop reads the turn's settings from the job, as it does for
         // the terminal's and ACP's turns.
@@ -3112,6 +3116,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         follow.author = next.author;
         follow.delivery = .continuation;
         follow.images = &.{};
+        follow.untrusted_context = null;
         follow.authorized_image_catalog = image_catalog;
         follow.history = history;
         follow.unversioned_history_count = ctx.session.unversionedHistoryEnd();
