@@ -51,12 +51,14 @@ test {
     _ = @import("core/cli/cli_config.zig");
     _ = @import("core/cli/cli_flags.zig");
     _ = @import("core/cli/cli_replay.zig");
+    _ = @import("core/cli/cli_surface.zig");
     _ = @import("core/config/config_runtime.zig");
     _ = @import("core/config/configured_provider.zig");
     _ = @import("core/config/fast_talker.zig");
     _ = @import("core/execution/process_tree.zig");
     _ = @import("core/shortcuts/shortcut_map.zig");
     _ = @import("core/app/app_agents_runtime.zig");
+    _ = @import("core/app/app_entry_runtime.zig");
     _ = @import("core/app/app_session_runtime.zig");
     _ = @import("core/app/input_submit_runtime.zig");
     _ = @import("core/session/session_display_metadata.zig");
@@ -68,6 +70,7 @@ test {
     _ = @import("core/app/copy_targets.zig");
     _ = @import("core/app/trace_report.zig");
     _ = @import("core/compactor/compactor.zig");
+    _ = @import("core/compactor/ledger.zig");
     _ = @import("core/app/host_record.zig");
     _ = @import("core/intercom/contact.zig");
     _ = @import("core/app/app_control_runtime.zig");
@@ -110,6 +113,7 @@ test {
     _ = @import("core/mcp_host/wire_tests.zig");
     _ = @import("core/permissions/auto_classifier.zig");
     _ = @import("core/permissions/control_file_targets.zig");
+    _ = @import("core/permissions/permissions.zig");
     _ = @import("core/session/session_adapter.zig");
     _ = @import("core/profiles/profiles.zig");
     _ = @import("core/profiles/started_with.zig");
@@ -120,6 +124,7 @@ test {
     _ = @import("core/session/session_event.zig");
     _ = @import("core/session/session_summary_codec.zig");
     _ = @import("core/shell_command/safe_git.zig");
+    _ = @import("core/shared/cert_chain_check.zig");
     _ = @import("core/shared/cert_der_check.zig");
     _ = @import("core/shared/debug_trace.zig");
     _ = @import("core/shared/display_width.zig");
@@ -212,4 +217,5 @@ test {
     _ = @import("core/regex/regex_fuzz.zig");
     _ = @import("core/mcp_host/saved_tool_names.zig");
     _ = @import("core/model_catalog_cache/model_catalog_cache.zig");
+    _ = @import("core/terminal/shell_resolver.zig");
 }

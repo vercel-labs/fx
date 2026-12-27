@@ -9888,6 +9888,7 @@ fn conversationToolCall(call: types.ToolCall) session_event.ConversationToolCall
         .provider_result = call.provider_result,
         .final_identity = call.final_identity,
         .provenance = call.provenance,
+        .provenance_known = call.provenance_known,
     };
 }
 
@@ -9901,6 +9902,7 @@ fn historyToolCall(call: session_event.ConversationToolCall) types.ToolCall {
         .provider_result = call.provider_result,
         .final_identity = call.final_identity,
         .provenance = call.provenance,
+        .provenance_known = call.provenance_known,
     };
 }
 
@@ -11368,6 +11370,9 @@ test "v2 conversation pieces stay bounded under fuzzed bytes" {
             "{\"text\":[255]}",
             "{\"messages\":[[27,91,50,74]]}",
             "{\"call_id\":[99]}",
+            "{\"call_id\":\"c1\",\"tool_name\":\"ask_user_question\",\"arguments_json\":\"{}\",\"provider_result\":null}",
+            "{\"call_id\":\"c2\",\"tool_name\":\"ask_user_question\",\"arguments_json\":\"{}\",\"provider_result\":null,\"provenance\":\"provider_executed\"}",
+            "{\"call_id\":\"c3\",\"tool_name\":\"read_file\",\"arguments_json\":\"{}\",\"provenance_known\":true}",
             // A context note (D93) and a saved runtime context (D94), as v2 writes them.
             "{\"text\":\"<scoped-rules from=\\\"sub/AGENTS.md\\\" scope=\\\"sub\\\">\\nR\\n</scoped-rules>\",\"sources\":[{\"path\":\"/w/sub/AGENTS.md\",\"stamp\":7}]}",
             "{\"text\":\"n\",\"sources\":[{\"path\":\"\",\"stamp\":0}]}",

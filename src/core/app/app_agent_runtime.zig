@@ -1662,10 +1662,18 @@ pub fn Runtime(comptime App: type) type {
 
             const workspace = turnWorkspace(app);
             var instructions = instructionFilterState(app, agent);
+            var rules_arena_state = std.heap.ArenaAllocator.init(app.alloc);
+            defer rules_arena_state.deinit();
+            const read_rules: permissions.InstructionReadRules = .{
+                .mode = if (comptime @hasField(App, "permission_engine")) app_permission_runtime.Runtime(App).livePermissionSnapshot(app, agent).mode else .auto,
+                .rules = if (comptime @hasField(App, "permission_engine")) try app_permission_runtime.Runtime(App).rulesCopy(app, rules_arena_state.allocator()) else .{},
+                .workspace_root = workspace.root,
+            };
             agent.context_snapshot = app.contextRegistry().gatherDefaultSnapshot(app.alloc, .{
                 .workspace_root = workspace.root,
                 .access_scope = workspace.access_scope,
                 .instruction_filter = instructions.filter(),
+                .read_policy = read_rules.policy(),
                 .context_limits = if (comptime @hasField(App, "context_limits")) app.context_limits else .{},
             }) catch |err| {
                 debug_trace.logf("context", "gather failed err={s}", .{@errorName(err)});

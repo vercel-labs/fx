@@ -181,6 +181,12 @@
       "iterations": 100000
     },
     {
+      "name": "permission_merge_rules",
+      "module": "fx",
+      "test": "permission_merge_rules keeps global deny and ask rules across fuzzed settings",
+      "iterations": 100000
+    },
+    {
       "name": "token_pass_memory",
       "module": "fx",
       "test": "token pass memory: a saved-answers file reads and rewrites on fuzzed bytes",
@@ -1561,6 +1567,12 @@
       "iterations": 100000
     },
     {
+      "name": "cert_chain_check",
+      "module": "fx",
+      "test": "cert_chain_check: decoders accept or refuse arbitrary bytes without crashing",
+      "iterations": 200000
+    },
+    {
       "name": "cert_der_check",
       "module": "fx",
       "test": "certificateFits accepts only DER that std parses without a panic, for fuzzed bytes",
@@ -1679,6 +1691,24 @@
       "module": "fx",
       "test": "a settings change is judged on fuzzed text before and after it, and text fx cannot read needs the person",
       "iterations": 120000
+    },
+    {
+      "name": "instruction_read_rules",
+      "module": "fx",
+      "test": "instruction_read_rules: InstructionReadRules evaluates fuzzed patterns and paths safely",
+      "iterations": 400000
+    },
+    {
+      "name": "sensitive_auto_write_target",
+      "module": "fx",
+      "test": "sensitive auto write target matcher recognizes git and control paths without crashing on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
+      "name": "control_file_fx_folder",
+      "module": "fx",
+      "test": "fx home folder path check matches the folder and its children without matching siblings, on fuzzed bytes",
+      "iterations": 200000
     },
     {
       "name": "project_settings_profile_only",
@@ -1801,9 +1831,21 @@
       "iterations": 200000
     },
     {
+      "name": "shells_file_contains",
+      "module": "fx",
+      "test": "shells_file_contains: shellsFileContains parses fuzzed entries safely",
+      "iterations": 400000
+    },
+    {
       "name": "pty_partial_write_outcome",
       "module": "fx",
       "test": "pty_partial_write_outcome: writeNonblocking stops on WouldBlock with exact prefix and bounds calls on fuzzed input",
+      "iterations": 200000
+    },
+    {
+      "name": "std_cert_der_bounds",
+      "module": "fx",
+      "test": "std_cert_der_bounds: std Certificate parsers handle arbitrary bytes without crashing",
       "iterations": 200000
     },
     {
@@ -1811,6 +1853,24 @@
       "module": "fx",
       "test": "terminal checkpoint restore and replay stay bounded on fuzzed bytes",
       "iterations": 100000
+    },
+    {
+      "name": "cli_acp_launch_modifiers",
+      "module": "fx",
+      "test": "cli_acp_launch_modifiers: hasOnlyUltrafastOverride never allows permission or other agent-run overrides on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
+      "name": "compactor_ledger_read",
+      "module": "fx",
+      "test": "compactor ledger read handles malformed earlier entries and fuzzed replies without panicking",
+      "iterations": 200000
+    },
+    {
+      "name": "upgrade_relaunch_args",
+      "module": "fx",
+      "test": "upgrade_relaunch_args: UpgradeArgs.build preserves launch flags and round-trips through parseInteractiveLaunch on fuzzed bytes",
+      "iterations": 200000
     }
   ]
 }
