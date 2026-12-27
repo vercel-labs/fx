@@ -169,6 +169,12 @@
       "iterations": 3000000
     },
     {
+      "name": "upgrade_redirect",
+      "module": "fx",
+      "test": "upgrade_redirect: resolved HTTPS upgrade redirects stay on the same origin or fail on fuzzed bytes",
+      "iterations": 1000000
+    },
+    {
       "name": "gateway_endpoint_settings",
       "module": "fx",
       "test": "gateway endpoint settings, keys and addresses decode or are refused on fuzzed bytes",
