@@ -565,6 +565,12 @@
       "iterations": 20000
     },
     {
+      "name": "cli_ask_permission_prompt",
+      "module": "fx",
+      "test": "cli_ask_permission_prompt: prompt formatting stays terminal-safe and bounded on fuzzed bytes",
+      "iterations": 100000
+    },
+    {
       "name": "display_width",
       "module": "fx",
       "test": "fuzz display unit boundaries",
