@@ -3317,8 +3317,12 @@ fn formatSnapshotWithLimitTracked(
     }
 
     const has_handle = snapshot.output_file != null;
+    const preview_max_bytes = if (has_handle)
+        tool_result_limits.effectiveInlineCap(max_bytes, .unsized_external)
+    else
+        inline_max_bytes;
     var minimum: usize = 0;
-    var maximum: usize = inline_max_bytes;
+    var maximum: usize = preview_max_bytes;
     var best: ?[]u8 = null;
     errdefer if (best) |value| alloc.free(value);
     while (minimum <= maximum) {
@@ -3345,13 +3349,13 @@ fn formatSnapshotWithLimitTracked(
             split.head,
             marker,
             split.tail,
-            inline_max_bytes,
+            preview_max_bytes,
         )) orelse {
             if (content_budget == 0) break;
             maximum = content_budget - 1;
             continue;
         };
-        if (candidate.body.len <= inline_max_bytes) {
+        if (candidate.body.len <= preview_max_bytes) {
             if (best) |value| alloc.free(value);
             best = candidate.body;
             minimum = content_budget + 1;
@@ -6311,7 +6315,7 @@ test "shell snapshot keeps bounded head tail and control metadata" {
     }, null);
     defer alloc.free(body);
 
-    try std.testing.expect(body.len > 60 * 1024 and body.len <= 64 * 1024);
+    try std.testing.expect(body.len > 12 * 1024 and body.len <= 16 * 1024);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
     defer parsed.deinit();
     const object = parsed.value.object;
@@ -6352,11 +6356,11 @@ test "shell snapshot keeps 48 KiB output inline and truncates over 64 KiB with h
     try std.testing.expect(running_parsed.value.object.get("output_truncated") == null);
     try std.testing.expectEqualStrings(output_40k, running_parsed.value.object.get("output_delta").?.string);
 
-    // 50 KiB raw output whose JSON-escaped form exceeds 64 KiB still truncates to <= 64 KiB with handle.
+    // 50 KiB raw output whose JSON-escaped form exceeds 64 KiB truncates to a 16 KiB preview with handle.
     const escaped_over = "ESC_HEAD\n" ++ text_utils.repeat("a", 30 * 1024) ++ text_utils.repeat("\n", 20 * 1024) ++ "ESC_TAIL";
     const escaped_body = try formatSnapshot(alloc, testReplaySnapshot(completed, escaped_over, false, false, test_replay_handle), null);
     defer alloc.free(escaped_body);
-    try std.testing.expect(escaped_body.len > 60 * 1024 and escaped_body.len <= 64 * 1024);
+    try std.testing.expect(escaped_body.len > 12 * 1024 and escaped_body.len <= 16 * 1024);
     var escaped_parsed = try std.json.parseFromSlice(std.json.Value, alloc, escaped_body, .{});
     defer escaped_parsed.deinit();
     const escaped_obj = escaped_parsed.value.object;
@@ -6416,7 +6420,7 @@ test "shell snapshot keeps a hostile output tail within the result limit" {
     }, null);
     defer alloc.free(body);
 
-    try std.testing.expect(body.len <= 64 * 1024);
+    try std.testing.expect(body.len <= 16 * 1024);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
     defer parsed.deinit();
     const output_value = parsed.value.object.get("output_delta") orelse

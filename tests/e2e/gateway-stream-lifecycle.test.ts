@@ -7520,16 +7520,16 @@ describe("gateway stream lifecycle", () => {
       expect(unsaved210.output).toContain("TAIL_210K");
       expect(saved210.queried).toContain("MID_210K");
 
-      // 100 KB shell stays capped at 64 KiB head+tail in both saved and --no-save.
+      // 100 KB shell exceeds the 64 KiB fit-whole cap, so with a replay handle it drops to a 16 KiB head+tail preview in both saved and --no-save.
       writeFileSync(join(root.workspace, ".fx.json"), "{}");
       const shCmd =
         "python3 -c 'print(\"SH_HEAD\"); [print(\"s\"*95) for _ in range(520)]; print(\"SH_MID\"); [print(\"s\"*95) for _ in range(520)]; print(\"SH_TAIL\")'";
       const shSaved = await runTool("shell", { action: "run", command: shCmd }, [], "SH_MID");
       const shUnsaved = await runTool("shell", { action: "run", command: shCmd }, ["--no-save"]);
-      expect(Buffer.byteLength(shSaved.output)).toBeGreaterThan(60 * 1024);
-      expect(Buffer.byteLength(shSaved.output)).toBeLessThanOrEqual(64 * 1024);
-      expect(Buffer.byteLength(shUnsaved.output)).toBeGreaterThan(60 * 1024);
-      expect(Buffer.byteLength(shUnsaved.output)).toBeLessThanOrEqual(64 * 1024);
+      expect(Buffer.byteLength(shSaved.output)).toBeGreaterThan(12 * 1024);
+      expect(Buffer.byteLength(shSaved.output)).toBeLessThanOrEqual(16 * 1024);
+      expect(Buffer.byteLength(shUnsaved.output)).toBeGreaterThan(12 * 1024);
+      expect(Buffer.byteLength(shUnsaved.output)).toBeLessThanOrEqual(16 * 1024);
       expect(shSaved.output).toContain("SH_HEAD");
       expect(shSaved.output).toContain("SH_TAIL");
       expect(shUnsaved.output).toContain("SH_HEAD");
