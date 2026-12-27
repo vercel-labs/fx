@@ -21109,8 +21109,8 @@ test("a message whose optional fields are all empty starts a subagent, and a sec
   // Both calls set instructions, report, model, effort, and profile to empty
   // strings. Each means the field is absent: the first message starts
   // `worker`, and the second reaches it while it works. A present
-  // `instructions` would get `child_busy` there, and a present `model`
-  // `override_after_create`. A status call with an empty `agent` then lists
+  // `instructions` would get `child_busy` there, and a present `model` would
+  // add the kept settings to the reply. A status call with an empty `agent` then lists
   // the subagents, as it does with no `agent`.
   const { result, state, heldMarker } = await runStartGap("start-then-message-empty-fields", { releaseWhenWaiting: true, emptyOptionalFields: true });
   expect(state.statusAnswer).toContain("\"ok\":true");
@@ -21122,7 +21122,7 @@ test("a message whose optional fields are all empty starts a subagent, and a sec
   expect(state.noteAnswer).toContain("\"ok\":true");
   expect(state.noteAnswer).toContain("Sent into the subagent's running turn");
   expect(state.noteAnswer).not.toContain("child_busy");
-  expect(state.noteAnswer).not.toContain("override_after_create");
+  expect(state.noteAnswer).not.toContain("keeps its own settings");
   expect(result.code).toBe(0);
   expect(state.noteJoined).toBe(1);
   expect(state.noteTurns).toBe(0);
@@ -22074,10 +22074,58 @@ test("a repeated subagent message with the same model and effort is delivered an
     });
     expect(result.code).toBe(0);
     expect(secondSendToolResult).toContain('"ok":true');
-    expect(secondSendToolResult).not.toContain("override_after_create");
+    expect(secondSendToolResult).not.toContain("keeps its own settings");
     const json = parseAskJson(result.stdout);
     expect(parentReplies.at(-1)).toBe("ALL_REVIEWS_DONE");
     expect(json.final_output).toBe(parentReplies.join("\n\n"));
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 60_000);
+
+test("a message that names another model, effort, or profile reaches an idle subagent, which keeps its own", async () => {
+  const root = createFixtureRoot("subagent-keeps-settings");
+  const childModel = "anthropic/claude-opus-4.6";
+  const named: Array<Record<string, string>> = [
+    { model: childModel, effort: "low" },
+    { model: MODEL },
+    { effort: "high" },
+    { model: "no-such/model" },
+    { profile: "no-such-profile" },
+  ];
+  const results: string[] = [];
+  const gateway = startDynamicFakeGateway((body) => {
+    if (!body.includes('"name":"subagent"')) return fakeGatewayFinalText(`KEPT_DONE_${latestUserText(body).match(/KEPT_TASK_(\d)/)?.[1]}`);
+    const sent = results.length;
+    if (hasCurrentToolResult(body, `kept_${sent}`)) {
+      results.push(toolResultOutput(body, `kept_${sent}`));
+      return fakeGatewayFinalText(`KEPT_SENT_${sent}`);
+    }
+    if (sent === named.length || (sent > 0 && !allReports(body).some((report) => String(report.output).includes(`KEPT_DONE_${sent - 1}`)))) return fakeGatewayFinalText("KEPT_END");
+    return fakeGatewayToolCall(`kept_${sent}`, "subagent", { request: { action: "message", agent: "reviewer", message: `KEPT_TASK_${sent}`, ...named[sent] } });
+  }, {
+    models: [MODEL, childModel].map((id) => ({ id, type: "language", tags: ["tool-use", "reasoning"], reasoning_options: [{ type: "effort", values: ["low", "high"] }] })),
+  });
+  try {
+    const run = await runFx(["ask", "--yolo", "--json", "--", "Send five tasks to reviewer."], {
+      cwd: root.workspace,
+      env: fixtureEnv(root, gateway, join(root.root, "trace.log")),
+      timeoutMs: 40_000,
+    });
+    expect(run.code, run.stderr).toBe(0);
+    expect(results.length, results.join("\n")).toBe(named.length);
+    expect(results[0]).not.toContain("keeps its own settings");
+    for (const result of results) expect(result).toContain('"ok":true');
+    for (const result of results.slice(1)) {
+      expect(result).toContain(`The message was delivered, but reviewer keeps its own settings: model ${childModel}, effort low, profile main.`);
+    }
+    const children = gateway.requests.filter((request) => /KEPT_TASK_\d/.test(latestUserText(request.body)) && !request.body.includes('"name":"subagent"'));
+    expect(children.map((request) => latestUserText(request.body).match(/KEPT_TASK_(\d)/)![1])).toEqual(["0", "1", "2", "3", "4"]);
+    for (const request of children) {
+      expect(request.headers.get("ai-language-model-id")).toBe(childModel);
+      expect((JSON.parse(request.body) as { reasoning?: string }).reasoning).toBe("low");
+    }
   } finally {
     gateway.stop();
     rmSync(root.root, { recursive: true, force: true });

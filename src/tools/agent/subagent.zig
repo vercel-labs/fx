@@ -702,8 +702,7 @@ const optional_message_fields = [_][]const u8{ "instructions", "report", "model"
 /// No optional field survived decoding, so the message plans as a plain one on
 /// every path: a new subagent, an idle or interrupted one, and one at work.
 /// A present `instructions` would be refused as `child_busy` for a subagent at
-/// work, and any override as `override_after_create` for an existing one
-/// (`Runtime.admitManagedWork`).
+/// work, and any override would change the reply (`Runtime.keptSettings`).
 fn checkNoOptionalFields(request: model_contract.Request) anyerror!void {
     const sent = request.message;
     try std.testing.expect(sent.instructions == null);

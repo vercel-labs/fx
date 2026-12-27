@@ -1099,6 +1099,12 @@
       "iterations": 2000
     },
     {
+      "name": "subagent_kept_settings",
+      "module": "fx",
+      "test": "a message with fuzzed settings always reaches an open subagent, which keeps its own",
+      "iterations": 2000
+    },
+    {
       "name": "capture_retention_parse",
       "module": "fx",
       "test": "capture retention reads back every ref line and usage it accepts on fuzzed bytes",

@@ -47,7 +47,6 @@ pub const Refusal = union(enum) {
     wait_unavailable,
     // A message the named subagent cannot take now.
     child_busy,
-    override_after_create,
     child_closing,
     child_unavailable: Unavailable,
     child_not_persistent,
@@ -90,7 +89,6 @@ pub const Refusal = union(enum) {
             }),
             .wait_unavailable => try writer.writeAll("wait is not available here. A subagent's report arrives on its own when its work ends, so keep working or end your turn."),
             .child_busy => try writer.writeAll("The subagent is busy, and instructions can only be set while it is idle. Send the message again without instructions, or wait for its report and then send it with them."),
-            .override_after_create => try writer.writeAll("model, effort and profile are fixed when a subagent is created, so this one keeps its own: send the message again without them. To change them, close it and start a new one, which loses its conversation."),
             .child_closing => try writer.writeAll("The subagent is being closed and takes no message. Once it is gone, a message to its name starts a new one, or use another name."),
             .child_unavailable => |unavailable| switch (unavailable) {
                 .not_open => |named| try writeNotOpen(writer, named.agent, named.open),
@@ -295,7 +293,6 @@ const samples = [_]Refusal{
     .{ .caller_unavailable = .unidentified },
     .wait_unavailable,
     .child_busy,
-    .override_after_create,
     .child_closing,
     .{ .child_unavailable = .{ .not_open = .{ .agent = "ghost", .open = &.{ "reviewer", "fixer" } } } },
     .{ .child_unavailable = .{ .not_open = .{ .agent = "ghost", .open = &.{} } } },
@@ -429,11 +426,6 @@ test "a refusal says what to do next for the case it names" {
     out.clearRetainingCapacity();
     try (Refusal{ .host_failure = .subagent_limit }).sentence(&out.writer);
     try std.testing.expectEqualStrings("This session already has 256 open subagents, the most it holds. Close one you are done with, or send a message to one that exists.", out.written());
-
-    const fixed: Refusal = .override_after_create;
-    out.clearRetainingCapacity();
-    try fixed.sentence(&out.writer);
-    try std.testing.expectEqualStrings("model, effort and profile are fixed when a subagent is created, so this one keeps its own: send the message again without them. To change them, close it and start a new one, which loses its conversation.", out.written());
 }
 
 test "each validation failure and each turned-away message maps to a refusal with its own code" {
