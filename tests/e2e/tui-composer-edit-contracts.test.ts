@@ -2682,6 +2682,82 @@ test(
   TIMEOUT,
 );
 
+test(
+  "OSC 5522 chunked multi-packet image paste handles ESC abort and ignores protocol bytes",
+  async () => {
+    await startFxOnPty();
+    // 1. Mid-packet ESC abort leaves no protocol bytes in the composer; trailing key stays routed.
+    await requestClipboardImage();
+    writeToFx("\x1b[?5522;2$y");
+    writeToFx(
+      "\x1b]5522;type=read:status=OK\x1b\\\x1b]5522;type=read:status=DATA:mime=aW1hZ2UvcG5n;AAAA\x1bX\x1b]5522;type=read:status=DONE\x1b\\",
+    );
+    await waitForOutput(() => visibleText(ptyOutput).includes("unreadable clipboard image"), "the malformed notice");
+    expect(visibleText(ptyOutput)).not.toContain("status=DATA");
+
+    // 2. Valid multi-packet PNG split across packet boundaries inside one write attaches cleanly.
+    const before = ptyOutput.length;
+    await requestClipboardImage();
+    const mid = Math.floor(ONE_PIXEL_PNG_BASE64.length / 8) * 4;
+    const stream =
+      "\x1b[?5522;2$y" +
+      "\x1b]5522;type=read:status=OK\x1b\\" +
+      `\x1b]5522;type=read:status=DATA:mime=aW1hZ2UvcG5n;${ONE_PIXEL_PNG_BASE64.slice(0, mid)}\x1b\\` +
+      `\x1b]5522;type=read:status=DATA:mime=aW1hZ2UvcG5n;${ONE_PIXEL_PNG_BASE64.slice(mid)}\x1b\\` +
+      "\x1b]5522;type=read:status=DONE\x1b\\";
+    writeToFx(stream);
+    await waitForOutput(() => visibleText(ptyOutput.slice(before)).includes("[Image 1]"), "the multi-packet image badge");
+
+    writeToFx(" ok\r");
+    await waitForGatewayRequest();
+    expect(finalUserText()).toBe("[Image #1] ok");
+    expect(userParts().filter((part) => part.type === "file")).toHaveLength(1);
+    expect(visibleText(ptyOutput.slice(before))).not.toContain("status=");
+    expect(ptyFx!.exitCode).toBeNull();
+  },
+  TIMEOUT,
+);
+
+test(
+  "OSC 5522 stays alive and responsive across seeded random malformed chunk splits (outside fuzz)",
+  async () => {
+    await startFxOnPty();
+    let state = 0x55221227 >>> 0;
+    const nextU32 = () => {
+      state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+      return state;
+    };
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=!";
+    for (let i = 0; i < 25; i += 1) {
+      const len = 1 + (nextU32() % 512);
+      let payload = "";
+      for (let j = 0; j < len; j += 1) payload += alphabet[nextU32() % alphabet.length];
+      const kind = nextU32() % 5;
+      const seq =
+        kind === 0
+          ? `\x1b]5522;type=read:status=OK\x1b\\\x1b]5522;type=read:status=DATA:mime=aW1hZ2UvcG5n;${payload}\x1bZ\x1b]5522;type=read:status=DONE\x1b\\`
+          : kind === 1
+            ? `\x1b]5522;type=read:status=DATA:mime=aW1hZ2UvcG5n;${"A".repeat(9000)}\x1b\\`
+            : kind === 2
+              ? `\x1b]5522;type=read:status=DATA:mime=aW1hZ2UvcG5n;!!!!${payload}\x1b\\`
+              : kind === 3
+                ? "\x1b]5522;type=read:status=OK\x07\x1b]5522;type=read:status=DONE\x07"
+                : `\x1b]5522;${payload}\x1b\x1b\\`;
+      let off = 0;
+      while (off < seq.length) {
+        const step = 1 + (nextU32() % Math.min(128, seq.length - off));
+        writeToFx(seq.slice(off, off + step));
+        off += step;
+      }
+    }
+    const before = ptyOutput.length;
+    writeToFx("OSC_FUZZ_OK");
+    await waitForOutput(() => visibleText(ptyOutput.slice(before)).includes("OSC_FUZZ_OK"), "post-fuzz echo");
+    expect(ptyFx!.exitCode).toBeNull();
+  },
+  TIMEOUT,
+);
+
 // Two overlaps:
 // a paste event's listing, or the terminal's image reply, in the same read
 // as the start of a bracketed paste (`input_paste_runtime.pasteArriving`).
