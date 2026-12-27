@@ -81,8 +81,9 @@ function step(request: { body: Body }) {
  * A session of six turns on `model` through the fake gateway, then `body`
  * with it. The gateway's evidence is kept when `body` fails.
  */
-async function withSession(model: string, options: Partial<ProviderGatewayOptions>, body: (session: Session, gateway: Gateway) => Promise<void>, turnArgs: (turn: number) => string[] = () => []) {
+async function withSession(model: string, options: Partial<ProviderGatewayOptions>, body: (session: Session, gateway: Gateway) => Promise<void>, turnArgs: (turn: number) => string[] = () => [], beforeStart?: (home: string) => void) {
   const { root, home, cwd } = fixture(model);
+  beforeStart?.(home);
   const started = startProviderGateway({
     models: [{ id: model, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }],
     defaultModel: model,
@@ -621,6 +622,10 @@ describe("provider compaction", () => {
       const noted = JSON.stringify(eighthRequest.prompt.at(-1));
       expect(noted).toContain("The toolbox now holds something other than the toolbox menu above lists.");
       expect(noted).toContain("menu-added");
+    }, undefined, (home) => {
+      const skill = join(home, ".fx", "skills", "menu-first");
+      mkdirSync(skill, { recursive: true });
+      writeFileSync(join(skill, "SKILL.md"), "---\nname: menu-first\ndescription: The menu-first steps.\n---\n\n# menu-first\n");
     });
   }, 240_000);
 

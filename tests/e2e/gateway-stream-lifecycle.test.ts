@@ -1651,10 +1651,10 @@ describe("gateway stream lifecycle", () => {
       expect(serializedToolNames(oracleRequest)).toEqual(
         AUTO_EXA_WITHOUT_DURABLE_TOOLS_SERIALIZED_TOOL_NAMES,
       );
-      expect(request.tools).toHaveLength(11);
+      expect(request.tools).toHaveLength(10);
       expect(findUnavailableCapabilityReferences(oracleRequest)).toEqual([]);
       expect(customProviderGuidanceState(oracleRequest)).toEqual({
-        providerToolIndices: [8],
+        providerToolIndices: [7],
         guidanceMessageIndices: [1],
       });
       expect(request.prompt[0]?.role).toBe("system");
@@ -1664,9 +1664,7 @@ describe("gateway stream lifecycle", () => {
       expect(toolByName(oracleRequest, "shell")?.description).toBe(
         `Run a shell command. Each call starts a new shell with the user's startup files, so cd and export do not carry over. If the command is still running after yield_time_ms, you get a session_id: call again with action=interact to wait for more output, or action=stop to end it. Never rerun it. Owned sessions end when fx exits; & and nohup jobs end with their command. To keep a service running, use \`${DETACH_COMMAND}\` and check it is ready in that call. In zsh, quote globs meant for another program. To list, find, or read files, use glob_files, grep_files, and read_file, not ls, find, grep, or cat; use ls only for gitignored or hidden entries, or metadata.`,
       );
-      expect(toolByName(oracleRequest, "toolbox")?.description).toContain(
-        "Pass exactly one of open, run, or search.",
-      );
+      expect(toolByName(oracleRequest, "toolbox")).toBeUndefined();
       expect(toolByName(oracleRequest, "ask_user_question")).toBeUndefined();
       expect(gateway.requests[0]!.body).not.toContain(
         "Treat it as interrupting any previous tool plan.",

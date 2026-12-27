@@ -18,10 +18,12 @@ export const CANONICAL_BUILTIN_NAMES = [
   "toolbox",
 ] as const;
 
-// The built-in tools fx sends by default, in order. The rest of the registry
-// is reached through toolbox: skills and install_skill from its menu. The
-// names capability_search, mcp_select_tool, and skill stay in the canonical
-// list above so fx text naming those removed tools is still caught.
+// The built-in tools fx sends by default on an empty catalog in `fx ask` and
+// ACP, in order. When a fresh catalog has nothing beyond `install_skill`, fx
+// omits `toolbox` (interactive TUI promotes `install_skill` directly; `fx ask`,
+// ACP, and subagents omit both). The names `capability_search`,
+// `mcp_select_tool`, and `skill` stay in the canonical list above so fx text
+// naming those removed tools is still caught.
 export const DEFAULT_SERIALIZED_BUILTIN_NAMES = [
   "read_file",
   "glob_files",
@@ -30,7 +32,6 @@ export const DEFAULT_SERIALIZED_BUILTIN_NAMES = [
   "write_file",
   "shell",
   "subagent",
-  "toolbox",
   "ask_user_question",
   "web_fetch",
   "web_search",

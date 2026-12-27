@@ -207,9 +207,15 @@ function expectMenuKept(run: { bodies: string[]; menus: (string | null)[] }) {
   for (const [index, menu] of run.menus.entries()) expect({ index, same: menu === run.menus[0] }).toEqual({ index, same: true });
 }
 
+function writeProfileSkill(home: string, name: string) {
+  const dir = join(home, ".fx", "skills", name);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: The ${name} steps.\n---\n\n# ${name}\n`);
+}
+
 for (const model of ["anthropic/claude-sonnet-5.5", "openai/gpt-6.1-sol", "fixture/compaction"]) test(`automatic compaction keeps the toolbox menu the conversation sent first (${model})`, async () => {
   const run = await toolboxRun(model, `automatic ${model}`, [
-    { phase: "seed", prompt: "Start the work.", resume: false },
+    { phase: "seed", prompt: "Start the work.", resume: false, before: (home) => writeProfileSkill(home, "menu-first") },
     { phase: "continue", prompt: "Continue the work.", resume: true },
     { phase: "after", prompt: "One more turn.", resume: true },
   ], (_request, _raw, phase) => {
@@ -231,7 +237,7 @@ for (const model of ["anthropic/claude-sonnet-5.5", "openai/gpt-6.1-sol", "fixtu
 
 test("two automatic compactions in one session keep the toolbox menu the conversation sent first", async () => {
   const run = await toolboxRun("fixture/compaction", "two compactions", [
-    { phase: "seed", prompt: "Start the work.", resume: false },
+    { phase: "seed", prompt: "Start the work.", resume: false, before: (home) => writeProfileSkill(home, "menu-first") },
     { phase: "grow", prompt: "Add more detail.", resume: true },
     { phase: "after", prompt: "One more turn.", resume: true },
   ], (_request, _raw, phase) => {
@@ -362,18 +368,12 @@ test("text that looks like an image note never becomes one when its turn folds",
 // How a toolbox change note opens (src/core/tooling/toolbox.zig renderChangeNote).
 const TOOLBOX_CHANGE_NOTE = "The toolbox now holds something other than the toolbox menu above lists.";
 
-function writeProfileSkill(home: string, name: string) {
-  const dir = join(home, ".fx", "skills", name);
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: The ${name} steps.\n---\n\n# ${name}\n`);
-}
-
 // The compaction saves the menu with its summary, so a resume after it sends
 // that menu and notes a skill added since, as one process would
 // (tests/tla/toolbox/Toolbox.tla MenuFixed and Informed).
 test("a resume after a compaction sends the toolbox menu the conversation sent first and notes a skill added since", async () => {
   const run = await toolboxRun("fixture/compaction", "resume after compaction", [
-    { phase: "seed", prompt: "Start the work.", resume: false },
+    { phase: "seed", prompt: "Start the work.", resume: false, before: (home) => writeProfileSkill(home, "menu-first") },
     { phase: "continue", prompt: "Continue the work.", resume: true },
     { phase: "after", prompt: "One more turn.", resume: true, before: (home) => writeProfileSkill(home, "menu-added") },
     { phase: "last", prompt: "Last turn.", resume: true },
@@ -394,7 +394,7 @@ test("a resume after a compaction sends the toolbox menu the conversation sent f
 test("overflow recovery in the middle of a turn keeps the toolbox menu the conversation sent first", async () => {
   let attempt = 0;
   const run = await toolboxRun("fixture/compaction", "overflow", [
-    { phase: "seed", prompt: "Read notes.txt and reply.", resume: false },
+    { phase: "seed", prompt: "Read notes.txt and reply.", resume: false, before: (home) => writeProfileSkill(home, "menu-first") },
     { phase: "overflow", prompt: "Continue.", resume: true },
   ], (_request, raw, phase) => {
     if (phase === "summary") return fakeGatewayFinalText("Facts:\nF1: the earlier turn read notes.txt.");
