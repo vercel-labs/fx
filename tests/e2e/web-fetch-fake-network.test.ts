@@ -1428,3 +1428,210 @@ describe("the ACP test client's reader", () => {
     expect(await client.readLine(500)).toEqual({ id: 7, result: {} });
   });
 });
+
+function concatBytes(parts: Uint8Array[]): Uint8Array {
+  const out = new Uint8Array(parts.reduce((acc, p) => acc + p.length, 0));
+  let offset = 0;
+  for (const p of parts) {
+    out.set(p, offset);
+    offset += p.length;
+  }
+  return out;
+}
+
+function buildWindowedZstdFrame(args: {
+  rle128kBlocks: number;
+  smallRawBlocks: number;
+  smallRleBlocks?: number;
+  emptyBlocks?: number;
+  seed?: number;
+  truncate?: number;
+}): Uint8Array {
+  const parts: Uint8Array[] = [];
+  // Magic + FHD(0x00) + Window_Descriptor(0x68 = 8 MiB).
+  parts.push(new Uint8Array([0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x68]));
+  for (let i = 0; i < args.rle128kBlocks; i++) {
+    parts.push(new Uint8Array([0x02, 0x00, 0x10, 0x20]));
+  }
+  let x = (args.seed ?? 0x5a540001) >>> 0;
+  const raw = new Uint8Array(args.smallRawBlocks * 4);
+  for (let i = 0; i < args.smallRawBlocks; i++) {
+    x ^= x << 13;
+    x ^= x >>> 17;
+    x ^= x << 5;
+    raw[i * 4] = 0x08;
+    raw[i * 4 + 3] = 0x41 + ((x >>> 0) % 26);
+  }
+  parts.push(raw);
+  const rleCount = args.smallRleBlocks ?? 0;
+  const rle = new Uint8Array(rleCount * 4);
+  for (let i = 0; i < rleCount; i++) {
+    rle[i * 4] = 0x0a;
+    rle[i * 4 + 3] = 0x5a;
+  }
+  parts.push(rle);
+  const emptyCount = args.emptyBlocks ?? 0;
+  if (emptyCount > 0) parts.push(new Uint8Array(emptyCount * 3));
+  parts.push(new Uint8Array([0x01, 0x00, 0x00]));
+  const full = concatBytes(parts);
+  return args.truncate ? full.subarray(0, Math.max(0, full.length - args.truncate)) : full;
+}
+
+describe("web_fetch zstd window wrapping", () => {
+  let fixtureDir: string | null = null;
+  let interposerLib: string | null = null;
+  let caPath: string | null = null;
+  let tlsCert = "";
+  let tlsKey = "";
+
+  beforeAll(() => {
+    if (!SUPPORTS_NET_INTERPOSER) return;
+    fixtureDir = mkdtempSync(join(tmpdir(), "fx-web-fetch-wrap-"));
+    const ca = makePrivateCa(fixtureDir, "DNS:example.com");
+    caPath = ca.caPath;
+    tlsCert = ca.cert;
+    tlsKey = ca.key;
+    const isDarwin = process.platform === "darwin";
+    const srcPath = join(fixtureDir, "wrap-interposer.c");
+    interposerLib = join(fixtureDir, isDarwin ? "libwrap-interposer.dylib" : "libwrap-interposer.so");
+    writeFileSync(srcPath, LOOPBACK_HTTPS_INTERPOSER_C);
+    const args = isDarwin
+      ? ["cc", "-dynamiclib", "-O2", "-Wall", "-Wextra", srcPath, "-o", interposerLib]
+      : ["cc", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", srcPath, "-o", interposerLib, "-ldl"];
+    const built = Bun.spawnSync(args, { stdout: "pipe", stderr: "pipe" });
+    if (built.exitCode !== 0) {
+      throw new Error(`failed to compile loopback net interposer: ${built.stderr.toString("utf8")}`);
+    }
+  });
+
+  afterAll(() => {
+    if (fixtureDir) rmSync(fixtureDir, { recursive: true, force: true });
+    fixtureDir = null;
+  });
+
+  test.skipIf(!SUPPORTS_NET_INTERPOSER)(
+    "web_fetch decodes many small zstd blocks past an 8 MiB window promptly",
+    async () => {
+      // 65 * 128 KiB + 180,000 = 8,699,680 B (> 8 MiB + 128 KiB buffer, so wrapping triggers; <= 10 MiB cap).
+      const payload = buildWindowedZstdFrame({ rle128kBlocks: 65, smallRawBlocks: 180_000, seed: 0x5a540001 });
+      const root = createIsolatedRoot({ webFetchPermission: "allow" });
+      const tracePath = join(root.root, "trace.jsonl");
+      const tlsServer = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        tls: { cert: tlsCert, key: tlsKey },
+        fetch() {
+          return new Response(payload, {
+            headers: { "content-type": "text/plain", "content-encoding": "zstd" },
+          });
+        },
+      });
+      const gateway = startFakeGateway([
+        outerWebFetchCall({ url: "https://example.com/small-blocks" }),
+        outerText("wrapped ok"),
+      ]);
+      try {
+        const result = await runFx(
+          ["ask", "--auto", "--json", "--no-save", "Fetch the zstd page."],
+          {
+            cwd: root.workspace,
+            timeoutMs: TIMEOUT,
+            env: fakeGatewayEnv(root, gateway, {
+              FX_TRACE_LOG: tracePath,
+              SSL_CERT_FILE: caPath!,
+              FX_TEST_LOOPBACK_TLS_PORT: String(tlsServer.port),
+              [PRELOAD_KEY]: interposerLib!,
+            }),
+          },
+        );
+        expect(result.stderr, `trace: ${tracePath}`).not.toMatch(CRASH_STDERR_RE);
+        expect(result.code, `stderr: ${result.stderr} trace: ${tracePath}`).toBe(0);
+        const parsed = parseFxJson(result);
+        expect(parsed.output).toBe("wrapped ok");
+        const toolRes = gateway.requests[1]?.body.match(/"tool-result".{0,800}/)?.[0] ?? "";
+        expect(parsed.tool_calls[0]?.status, `tool_result=${toolRes} stderr=${result.stderr} trace=${tracePath}`).toBe("success");
+      } finally {
+        gateway.stop();
+        tlsServer.stop(true);
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT + 10_000,
+  );
+
+  test.skipIf(!SUPPORTS_NET_INTERPOSER)(
+    "web_fetch handles fixed-seed split and multi-block windowed zstd frames without stalling or crashing",
+    async () => {
+      const payloads = [
+        buildWindowedZstdFrame({ rle128kBlocks: 65, smallRawBlocks: 260_000, seed: 0x5a540002 }),
+        buildWindowedZstdFrame({ rle128kBlocks: 65, smallRawBlocks: 500, smallRleBlocks: 2_000, seed: 0x5a540003 }),
+        buildWindowedZstdFrame({ rle128kBlocks: 65, smallRawBlocks: 100, emptyBlocks: 5_000, seed: 0x5a540004 }),
+        buildWindowedZstdFrame({ rle128kBlocks: 65, smallRawBlocks: 1_000, seed: 0x5a540005, truncate: 5 }),
+        concatBytes([
+          buildWindowedZstdFrame({ rle128kBlocks: 65, smallRawBlocks: 10, seed: 0x5a540006 }),
+          new Uint8Array([0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x05, 0x29, 0x00, 0x00, 0x68, 0x65, 0x6c, 0x6c, 0x6f]),
+        ]),
+      ];
+      const root = createIsolatedRoot({ webFetchPermission: "allow" });
+      const tracePath = join(root.root, "trace.jsonl");
+      const splitRng = { value: 0x5a5400ff };
+      const tlsServer = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        tls: { cert: tlsCert, key: tlsKey },
+        fetch(req) {
+          const idx = Number(new URL(req.url).searchParams.get("i") ?? "0");
+          const data = payloads[idx] ?? payloads[0]!;
+          const split = 1 + (nextDnsU32(splitRng) % Math.max(1, data.length - 1));
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(data.subarray(0, split));
+              controller.enqueue(data.subarray(split));
+              controller.close();
+            },
+          });
+          return new Response(stream, {
+            headers: { "content-type": "text/plain", "content-encoding": "zstd" },
+          });
+        },
+      });
+      const gateway = startFakeGateway([
+        ...payloads.map((_, i) =>
+          outerToolCalls([{ id: `wrap_${i}`, name: "web_fetch", input: { url: `https://example.com/w?i=${i}` } }]),
+        ),
+        outerText("all wrapped"),
+      ]);
+      try {
+        const result = await runFx(
+          ["ask", "--auto", "--json", "--no-save", "Fetch the wrapped pages."],
+          {
+            cwd: root.workspace,
+            timeoutMs: TIMEOUT * 2,
+            env: fakeGatewayEnv(root, gateway, {
+              FX_TRACE_LOG: tracePath,
+              SSL_CERT_FILE: caPath!,
+              FX_TEST_LOOPBACK_TLS_PORT: String(tlsServer.port),
+              [PRELOAD_KEY]: interposerLib!,
+            }),
+          },
+        );
+        expect(result.stderr, `trace: ${tracePath}`).not.toMatch(CRASH_STDERR_RE);
+        expect(result.code, `stderr: ${result.stderr} trace: ${tracePath}`).toBe(0);
+        const parsed = parseFxJson(result);
+        expect(parsed.output).toBe("all wrapped");
+        expect(parsed.tool_calls.map((c) => c.status)).toEqual([
+          "success",
+          "success",
+          "success",
+          "error",
+          "success",
+        ]);
+      } finally {
+        gateway.stop();
+        tlsServer.stop(true);
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2 + 10_000,
+  );
+});
