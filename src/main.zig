@@ -15848,6 +15848,57 @@ test "a screen switch advances the provider choice generation" {
     try App.AgentsAppRuntime.show(&app, null);
 }
 
+test "full transcript screen isolation: showWith closes alternate screen and retires busy load without guard reports" {
+    const alloc = std.testing.allocator;
+    const guard = @import("core/shared/input_loop_guard.zig");
+    const WindowTask = std.meta.Child(std.meta.Child(@FieldType(@FieldType(@TypeOf((@as(App, undefined)).shell), "full_transcript_window_load"), "task")));
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{
+        .alloc = alloc,
+        .shell = .{
+            .stdout_file = sink,
+            .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 },
+        },
+    };
+    defer app.deinit();
+    const second = try addTestInstanceAgent(&app, "second");
+    second.view_built = true;
+    second.session_attached = true;
+
+    app.shell.full_transcript.depth = .full;
+    app.terminal.alternate_screen_owner = .full_transcript;
+    defer app.terminal.alternate_screen_owner = .none;
+    app.shell.full_transcript_installed_page = .{
+        .source = .{ .request = .{ .content_revision = 0, .cols = 80, .anchor = .tail }, .range = .{ .start = 0, .end = 0 } },
+        .projection = .{ .styles = .{} },
+    };
+    const task = try std.heap.c_allocator.create(WindowTask);
+    task.* = .{
+        .request = .{
+            .page_request = app.shell.full_transcript_installed_page.?.source.request,
+            .target_offset = 0,
+            .start_row = 0,
+            .row_count = 4,
+        },
+        .projection = &app.shell.full_transcript_installed_page.?.projection,
+        .capability = null,
+    };
+    app.shell.full_transcript_window_load.task = task;
+
+    const reports_before = guard.reportCountForTest();
+    guard.enter();
+    defer guard.leave();
+
+    try App.AgentsAppRuntime.show(&app, second);
+    try std.testing.expectEqual(@TypeOf(app.terminal.alternate_screen_owner).none, app.terminal.alternate_screen_owner);
+    try std.testing.expectEqual(@TypeOf(app.shell.full_transcript.depth).inline_mode, app.shell.full_transcript.depth);
+    try std.testing.expect(app.shell.full_transcript_installed_page != null);
+    try std.testing.expect(app.shell.full_transcript_installed_page_retired);
+    try std.testing.expect(task.cancel_requested.load(.acquire));
+    try std.testing.expectEqual(reports_before, guard.reportCountForTest());
+}
+
 test "a fork's submission advances the provider choice generation before the fork opens" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
