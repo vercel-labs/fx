@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, makeSkillFixtureRoot, runFx } from "../evals/eval-helpers";
 import { contentText } from "./conditional-guidance-oracle";
@@ -507,6 +507,271 @@ describe("toolbox", () => {
     expect(result.code).toBe(0);
     expect(readFileSync(seenPath, "utf8")).toBe("git socket= token= end\n");
   }, 40_000);
+
+  function setupSkillSourceFixture(root: Root) {
+    const cwd = join(root.workspace, "sub");
+    const bin = join(root.root, "bin");
+    const gitLogPath = join(root.root, "git.log");
+    const skillsDir = join(root.home, ".fx", "skills");
+    const extPath = makeSkillFixtureRoot("1-", "/tmp");
+    cleanupRoots.push(extPath);
+    mkdirSync(cwd, { recursive: true });
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(gitLogPath, "");
+
+    const plant = (dir: string, name: string, marker: string) => {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: fixture ${marker}\n---\n\n${marker}\n`);
+    };
+
+    plant(join(cwd, "owner", "repo"), "my-skill", "FROM_OWNER_REPO");
+    plant(join(cwd, "https:", "example.com", "owner", "repo"), "ex-skill", "FROM_HTTPS_EXAMPLE");
+    plant(join(cwd, "evil-skills.sh", "owner", "repo"), "evil-sh-skill", "FROM_EVIL_SKILLS_SH");
+    plant(join(cwd, "foo", "skills.sh", "owner", "repo"), "foo-sh-skill", "FROM_FOO_SKILLS_SH");
+    plant(join(cwd, "httpfoo", "bar"), "httpfoo-skill", "FROM_HTTPFOO");
+    plant(join(cwd, "git@foo"), "git-foo-skill", "FROM_GIT_FOO");
+    plant(join(cwd, "git@a", "b:c"), "git-abc-skill", "FROM_GIT_ABC");
+    plant(join(cwd, "git@github.com:owner", "repo"), "git-ssh-skill", "FROM_GIT_SSH");
+    plant(join(cwd, "skills.sh", "a", "b"), "local-sh-skill", "FROM_LOCAL_SKILLS_SH");
+    plant(join(root.workspace, "sibling"), "sibling-skill", "FROM_SIBLING");
+    plant(extPath, "ext-skill", "FROM_EXT_TMP");
+    plant(join(root.home, "home-skill"), "home-skill", "FROM_HOME_SKILL");
+
+    for (const tool of ["git", "npx", "bunx"]) {
+      writeFileSync(
+        join(bin, tool),
+        tool === "git"
+          ? `#!/bin/sh\nprintf '%s\\n' "$*" >> '${gitLogPath}'\nexit 1\n`
+          : `#!/bin/sh\nprintf 'UNEXPECTED:%s %s\\n' '${tool}' "$*" >> '${gitLogPath}'\nexit 1\n`,
+        { mode: 0o755 },
+      );
+    }
+
+    const baseline = new Set(readdirSync(skillsDir).filter((name) => !name.startsWith(".")));
+    const snapshot = () => {
+      const added = readdirSync(skillsDir)
+        .filter((name) => !name.startsWith(".") && !baseline.has(name))
+        .sort()
+        .map((name) => {
+          const text = existsSync(join(skillsDir, name, "SKILL.md"))
+            ? readFileSync(join(skillsDir, name, "SKILL.md"), "utf8")
+            : "";
+          const match = text.match(/FROM_[A-Z_]+/);
+          return `${name}:${match ? match[0] : "?"}`;
+        });
+      const git = readFileSync(gitLogPath, "utf8").trim().split("\n").filter(Boolean);
+      return { added, git };
+    };
+    const reset = () => {
+      for (const name of readdirSync(skillsDir)) {
+        if (!name.startsWith(".") && !baseline.has(name)) {
+          rmSync(join(skillsDir, name), { recursive: true, force: true });
+        }
+      }
+      writeFileSync(gitLogPath, "");
+    };
+    return { cwd, bin, extPath, snapshot, reset };
+  }
+
+  test("install_skill resolves only explicit local paths and routes remote sources through git", async () => {
+    const root = createRoot();
+    const tracePath = join(root.root, "trace.log");
+    const fx = setupSkillSourceFixture(root);
+
+    type Case = {
+      source: string;
+      expectAdded?: string[];
+      expectGit?: string;
+      forbidGit?: string;
+      noGit?: boolean;
+    };
+    const extUrlPath = fx.extPath.startsWith("/private/tmp/") ? fx.extPath.slice("/private".length) : fx.extPath;
+    const cases: Case[] = [
+      { source: "owner/repo", expectGit: "https://github.com/owner/repo.git" },
+      { source: "https://example.com/owner/repo" },
+      { source: "https://skills.sh/owner/repo/my-skill" },
+      { source: "https://evil-skills.sh/owner/repo", forbidGit: "github.com/owner/repo" },
+      { source: "evil-skills.sh/owner/repo", forbidGit: "github.com/owner/repo" },
+      { source: "foo/skills.sh/owner/repo", forbidGit: "github.com/owner/repo" },
+      { source: "npx skills add owner/repo" },
+      { source: "httpfoo/bar", expectGit: "https://github.com/httpfoo/bar.git" },
+      { source: "git@github.com:owner/repo" },
+      { source: "git@foo", noGit: true },
+      { source: "git@foo\u0000:bar", noGit: true },
+      { source: "git@a/b:c", noGit: true },
+      { source: "https://skills.sh/git@host:a/b", noGit: true },
+      { source: "https://skills.sh/../sibling", noGit: true },
+      { source: `https://skills.sh/${extUrlPath}p`, noGit: true },
+      { source: "./missing", noGit: true },
+      { source: "./owner/repo", expectAdded: ["repo:FROM_OWNER_REPO"], noGit: true },
+      { source: "./skills.sh/a/b", expectAdded: ["b:FROM_LOCAL_SKILLS_SH"], noGit: true },
+      { source: join(fx.cwd, "owner", "repo"), expectAdded: ["repo:FROM_OWNER_REPO"], noGit: true },
+      { source: "~/home-skill", expectAdded: ["home-skill:FROM_HOME_SKILL"], noGit: true },
+    ];
+
+    const violations: string[] = [];
+    const record = (c: Case) => {
+      const { added, git } = fx.snapshot();
+      const gitJoined = git.join(" | ");
+      if (gitJoined.includes("UNEXPECTED:")) violations.push(`${c.source}: ran ${gitJoined}`);
+      if (c.expectAdded) {
+        if (JSON.stringify(added) !== JSON.stringify(c.expectAdded)) {
+          violations.push(`${c.source}: expected added=${JSON.stringify(c.expectAdded)}, got ${JSON.stringify(added)}`);
+        }
+      } else if (added.length > 0) {
+        violations.push(`${c.source}: copied locally ${JSON.stringify(added)}`);
+      }
+      if (c.expectGit && !gitJoined.includes(c.expectGit)) {
+        violations.push(`${c.source}: expected git containing ${c.expectGit}, got ${JSON.stringify(gitJoined)}`);
+      }
+      if (c.forbidGit && gitJoined.includes(c.forbidGit)) {
+        violations.push(`${c.source}: git matched forbidden ${c.forbidGit} in ${JSON.stringify(gitJoined)}`);
+      }
+      if (c.noGit && git.length > 0) {
+        violations.push(`${c.source}: unexpected git call ${JSON.stringify(gitJoined)}`);
+      }
+      fx.reset();
+    };
+
+    const steps: Array<() => Response> = cases.map((c, index) => () => {
+      if (index > 0) record(cases[index - 1]!);
+      return fakeGatewayToolCall(`install_src_${index}`, "toolbox", {
+        run: "install_skill",
+        arguments: { source: c.source },
+      });
+    });
+    steps.push(() => {
+      record(cases[cases.length - 1]!);
+      return fakeGatewayFinalText("SKILL_SOURCE_CASES_DONE");
+    });
+
+    const active = start(steps);
+    const result = await runFx(["ask", "--json", "--full-access", "--no-save", "Run each skill install."], {
+      cwd: fx.cwd,
+      env: {
+        ...env(root, active),
+        FX_PERMISSION_MODE: "full-access",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_TRACE_LOG: tracePath,
+        FX_TEST_GATEWAY_MODELS_URL: `${active.baseUrl}/coding-agent/v1/models`,
+        PATH: `${fx.bin}:/usr/bin:/bin`,
+      },
+      timeoutMs: 60_000,
+    });
+
+    expect({ code: result.code, stderr: result.stderr, tracePath }).toMatchObject({ code: 0, tracePath });
+    expect(result.stdout).toContain("SKILL_SOURCE_CASES_DONE");
+    expect({ violations, tracePath }).toEqual({ violations: [], tracePath });
+  }, 90_000);
+
+  test("install_skill keeps remote and explicit local sources separate across deterministic generated inputs", async () => {
+    const root = createRoot();
+    const tracePath = join(root.root, "trace-fuzz.log");
+    const fx = setupSkillSourceFixture(root);
+
+    let state = 0x2468ace1 >>> 0;
+    const nextInt = (max: number) => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) % max;
+    };
+    const pick = <T,>(items: readonly T[]): T => items[nextInt(items.length)]!;
+
+    const cmdPrefixes = ["", "", "", "npx skills add "] as const;
+    const heads = [
+      "",
+      "./",
+      "../",
+      "~/",
+      "~",
+      "//",
+      "skills.sh",
+      "https://skills.sh",
+      "https://example.com",
+      "httpfoo",
+      "git@foo",
+      "git@a/b:c",
+      "owner",
+      "repo",
+    ] as const;
+    const remoteSegments = ["owner", "repo", "httpfoo", "bar", "git@foo", "git@a/b:c", "skills.sh", "sibling", "home-skill", "..", "."] as const;
+    const localSegments = ["owner", "repo", "httpfoo", "bar", "skills.sh", "sibling", "home-skill", "missing"] as const;
+    const joiners = ["/", "/", "//"] as const;
+
+    const generated: Array<{ source: string; explicitLocal: boolean }> = [];
+    const seen = new Set<string>();
+    while (generated.length < 30) {
+      const cmd = pick(cmdPrefixes);
+      const head = pick(heads);
+      const count = 1 + nextInt(2);
+      const isLocalHead = head === "./" || head === "../" || head === "~/" || head === "~" || head === "//";
+      const pool = isLocalHead ? localSegments : remoteSegments;
+      const parts: string[] = [];
+      for (let i = 0; i < count; i++) parts.push(pick(pool));
+      let body: string;
+      if (head === "") {
+        body = parts.join(pick(joiners));
+      } else if (head.endsWith("/")) {
+        body = head + parts.join("/");
+      } else if (head === "~") {
+        body = `~/${parts[0]!}`;
+      } else if (head === "git@foo" || head === "git@a/b:c") {
+        body = count === 1 ? head : `${head}/${parts[0]!}`;
+      } else {
+        body = head + pick(joiners) + parts.join(pick(joiners));
+      }
+      if (body === "." || body === ".." || body === "~" || body.startsWith("~/..")) continue;
+      const source = `${cmd}${body}`;
+      if (seen.has(source)) continue;
+      seen.add(source);
+      const explicitLocal = /^(?:\.\.?\/|~\/|\/)/.test(body);
+      generated.push({ source, explicitLocal });
+    }
+
+    const violations: string[] = [];
+    const record = (entry: { source: string; explicitLocal: boolean }) => {
+      const { added, git } = fx.snapshot();
+      const gitJoined = git.join(" | ");
+      if (gitJoined.includes("UNEXPECTED:")) violations.push(`${entry.source}: ran ${gitJoined}`);
+      if (entry.explicitLocal) {
+        if (git.length > 0) violations.push(`${entry.source}: explicit local invoked git (${gitJoined})`);
+      } else if (added.length > 0) {
+        violations.push(`${entry.source}: remote-shaped installed locally (${JSON.stringify(added)})`);
+      }
+      fx.reset();
+    };
+
+    const steps: Array<() => Response> = generated.map((entry, index) => () => {
+      if (index > 0) record(generated[index - 1]!);
+      return fakeGatewayToolCall(`fuzz_src_${index}`, "toolbox", {
+        run: "install_skill",
+        arguments: { source: entry.source },
+      });
+    });
+    steps.push(() => {
+      record(generated[generated.length - 1]!);
+      return fakeGatewayFinalText("SKILL_SOURCE_FUZZ_DONE");
+    });
+
+    const active = start(steps);
+    const result = await runFx(["ask", "--json", "--full-access", "--no-save", "Run generated skill installs."], {
+      cwd: fx.cwd,
+      env: {
+        ...env(root, active),
+        FX_PERMISSION_MODE: "full-access",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_TRACE_LOG: tracePath,
+        FX_TEST_GATEWAY_MODELS_URL: `${active.baseUrl}/coding-agent/v1/models`,
+        PATH: `${fx.bin}:/usr/bin:/bin`,
+      },
+      timeoutMs: 60_000,
+    });
+
+    expect({ code: result.code, stderr: result.stderr, tracePath }).toMatchObject({ code: 0, tracePath });
+    expect(result.stdout).toContain("SKILL_SOURCE_FUZZ_DONE");
+    expect({ violations, tracePath }).toEqual({ violations: [], tracePath });
+  }, 90_000);
 
   test("a deny rule on the real tool stops toolbox run before the tool runs", async () => {
     const root = createRoot();
