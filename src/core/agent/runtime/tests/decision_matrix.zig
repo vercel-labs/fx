@@ -259,22 +259,22 @@ const Harness = struct {
         const id = @tagName(kind);
         return switch (kind) {
             .a_read_in, .c_read => .{ .id = id, .name = "read_file", .arguments_json = "{\"path\":\"in.txt\"}" },
-            .a_read_out => .{ .id = id, .name = "read_file", .arguments_json = try std.fmt.allocPrint(arena, "{{\"path\":\"{s}/read.txt\"}}", .{self.outside}) },
+            .a_read_out => .{ .id = id, .name = "read_file", .arguments_json = try arena.print("{{\"path\":\"{s}/read.txt\"}}", .{self.outside}) },
             .a_glob_in => .{ .id = id, .name = "glob_files", .arguments_json = "{\"pattern\":\"*\",\"path\":\".\"}" },
-            .a_grep_out => .{ .id = id, .name = "grep_files", .arguments_json = try std.fmt.allocPrint(arena, "{{\"pattern\":\"needle\",\"path\":\"{s}\"}}", .{self.outside}) },
+            .a_grep_out => .{ .id = id, .name = "grep_files", .arguments_json = try arena.print("{{\"pattern\":\"needle\",\"path\":\"{s}\"}}", .{self.outside}) },
             .a_write_in, .c_write => .{ .id = id, .name = "write_file", .arguments_json = "{\"path\":\"written.txt\",\"content\":\"hi\"}" },
-            .a_write_out => .{ .id = id, .name = "write_file", .arguments_json = try std.fmt.allocPrint(arena, "{{\"path\":\"{s}/written.txt\",\"content\":\"hi\"}}", .{self.outside}) },
+            .a_write_out => .{ .id = id, .name = "write_file", .arguments_json = try arena.print("{{\"path\":\"{s}/written.txt\",\"content\":\"hi\"}}", .{self.outside}) },
             .a_edit_in => .{ .id = id, .name = "edit_file", .arguments_json = "{\"path\":\"edit.txt\",\"old_string\":\"old\",\"new_string\":\"new\"}" },
-            .a_edit_out => .{ .id = id, .name = "edit_file", .arguments_json = try std.fmt.allocPrint(arena, "{{\"path\":\"{s}/edit.txt\",\"old_string\":\"old\",\"new_string\":\"new\"}}", .{self.outside}) },
+            .a_edit_out => .{ .id = id, .name = "edit_file", .arguments_json = try arena.print("{{\"path\":\"{s}/edit.txt\",\"old_string\":\"old\",\"new_string\":\"new\"}}", .{self.outside}) },
             .a_shell_run_in => .{ .id = id, .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"echo hi\"}" },
-            .a_shell_run_out => .{ .id = id, .name = "shell", .arguments_json = try std.fmt.allocPrint(arena, "{{\"action\":\"run\",\"cwd\":\"{s}\",\"command\":\"echo hi\"}}", .{self.outside}) },
+            .a_shell_run_out => .{ .id = id, .name = "shell", .arguments_json = try arena.print("{{\"action\":\"run\",\"cwd\":\"{s}\",\"command\":\"echo hi\"}}", .{self.outside}) },
             .a_shell_interact => .{ .id = id, .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-1\"}" },
             .a_shell_stop => .{ .id = id, .name = "shell", .arguments_json = "{\"action\":\"stop\",\"session_id\":\"shell-1\"}" },
             .a_subagent, .c_subagent => .{ .id = id, .name = "subagent", .arguments_json = "{\"action\":\"status\"}" },
             .r_shell_run_touch => .{ .id = id, .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"touch x\"}" },
             .b_direct => .{ .id = id, .name = files_alias, .arguments_json = "{}" },
-            .b_open => .{ .id = id, .name = "toolbox", .arguments_json = try std.fmt.allocPrint(arena, "{{\"open\":\"{s}\"}}", .{files_alias}) },
-            .b_run => .{ .id = id, .name = "toolbox", .arguments_json = try std.fmt.allocPrint(arena, "{{\"run\":\"{s}\",\"arguments\":{{}}}}", .{files_alias}) },
+            .b_open => .{ .id = id, .name = "toolbox", .arguments_json = try arena.print("{{\"open\":\"{s}\"}}", .{files_alias}) },
+            .b_run => .{ .id = id, .name = "toolbox", .arguments_json = try arena.print("{{\"run\":\"{s}\",\"arguments\":{{}}}}", .{files_alias}) },
             .b_bridge => .{ .id = id, .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"fx mcp call files read_page\"}" },
             .c_mcp_files => .{ .id = id, .name = files_alias, .arguments_json = "{}" },
             .c_mcp_slack => .{ .id = id, .name = slack_alias, .arguments_json = "{}" },
@@ -375,12 +375,12 @@ fn makeGrants(arena: Allocator, h: *Harness, cfg: Config, kinds: []const Kind) !
             else => continue,
         };
         const target: []const u8 = switch (kind) {
-            .a_read_in => try std.fmt.allocPrint(arena, "{s}/in.txt", .{h.workspace}),
-            .a_read_out => try std.fmt.allocPrint(arena, "{s}/read.txt", .{h.outside}),
+            .a_read_in => try arena.print("{s}/in.txt", .{h.workspace}),
+            .a_read_out => try arena.print("{s}/read.txt", .{h.outside}),
             .a_glob_in => h.workspace,
             .a_grep_out => h.outside,
-            .a_write_in, .a_edit_in => try std.fmt.allocPrint(arena, "{s}/**", .{h.workspace}),
-            .a_write_out, .a_edit_out => try std.fmt.allocPrint(arena, "{s}/**", .{h.outside}),
+            .a_write_in, .a_edit_in => try arena.print("{s}/**", .{h.workspace}),
+            .a_write_out, .a_edit_out => try arena.print("{s}/**", .{h.outside}),
             .a_shell_run_in, .a_shell_run_out => h.shell_identity,
             .a_shell_interact, .a_shell_stop => "shell",
             .a_subagent => "subagent",
@@ -526,7 +526,7 @@ fn wasExecuted(hooks: *const FakeAgentRuntimeDeps, id: []const u8) bool {
 }
 
 fn runLabeled(h: *Harness, alloc: Allocator, comptime fmt: []const u8, args: anytype, cfg: Config) !void {
-    const label = try std.fmt.allocPrint(alloc, fmt, args);
+    const label = try alloc.print(fmt, args);
     defer alloc.free(label);
     var labeled = cfg;
     labeled.label = label;
@@ -543,14 +543,14 @@ fn runConfig(h: *Harness, cfg: Config) !void {
     const scratch = scratch_state.allocator();
     h.total_configs += 1;
     h.next_child += 1;
-    const child_id = try std.fmt.allocPrint(alloc, "matrix-child-{d}", .{h.next_child});
+    const child_id = try alloc.print("matrix-child-{d}", .{h.next_child});
     defer alloc.free(child_id);
     var local_parent: subagent_child_state.TestParent = undefined;
     try local_parent.init(alloc);
     defer local_parent.deinit();
     var registry = try subagent_child_state.Registry.init(alloc, local_parent.parent.id());
     defer registry.deinit(alloc);
-    var work = subagent_child_state.ActiveWork{ .id = try std.fmt.allocPrint(alloc, "work-{d}", .{h.next_child}), .message = try alloc.dupe(u8, "matrix"), .permission_mode = .ask, .created_at_ms = 1 };
+    var work = subagent_child_state.ActiveWork{ .id = try alloc.print("work-{d}", .{h.next_child}), .message = try alloc.dupe(u8, "matrix"), .permission_mode = .ask, .created_at_ms = 1 };
     defer work.deinit(alloc);
     try registry.appendOneOff(alloc, child_id, work);
     if (cfg.profile_shape != .none) {
@@ -719,7 +719,7 @@ test "permission decision matrix: built-in tools, modes, rules, grants, MCP, pro
         .clean => |path| path,
         else => return error.TestUnexpectedResult,
     };
-    const shell_identity = try std.fmt.allocPrint(alloc, "@fx-terminal-env:user:{d}:{s}::echo hi", .{ shell_path.len, shell_path });
+    const shell_identity = try alloc.print("@fx-terminal-env:user:{d}:{s}::echo hi", .{ shell_path.len, shell_path });
     defer alloc.free(shell_identity);
     const epoch = shell_snapshot.processOwner().approvalEpoch();
     var parsed_schema = try std.json.parseFromSlice(std.json.Value, alloc, "{\"type\":\"object\",\"properties\":{}}", .{});

@@ -49,7 +49,7 @@ const Poison = struct {
     memory: []align(std.heap.page_size_min) u8,
     cursor: usize = 0,
     live: std.AutoHashMapUnmanaged(usize, usize) = .{},
-    freed: std.ArrayListUnmanaged([]const u8) = .empty,
+    freed: std.ArrayList([]const u8) = .empty,
     double_frees: usize = 0,
     saw_failure_text_freed: bool = false,
 
@@ -127,7 +127,7 @@ fn hasId(ids: []const []const u8, id: []const u8) bool {
 
 fn containsGen(text: []const u8, gen: u64) bool {
     var buf: [32]u8 = undefined;
-    const marker = std.fmt.bufPrint(&buf, "gen{d}", .{gen}) catch unreachable;
+    const marker = std.mem.print(&buf, "gen{d}", .{gen}) catch unreachable;
     return std.mem.find(u8, text, marker) != null;
 }
 
@@ -223,7 +223,7 @@ const Auth = struct {
         self.checks += 1;
         const gen = live.generation;
         var buf: [64]u8 = undefined;
-        const expected_root = std.fmt.bufPrint(&buf, "root-gen{d}", .{gen}) catch unreachable;
+        const expected_root = std.mem.print(&buf, "root-gen{d}", .{gen}) catch unreachable;
         if (!std.mem.eql(u8, live.root_id, expected_root) or live.tools.len != 4 or
             !std.mem.eql(u8, live.tools[0], "read_file") or !containsGen(live.tools[1], gen) or
             !std.mem.eql(u8, live.tools[2], "write_file") or !std.mem.eql(u8, live.tools[3], "edit_file") or
@@ -427,6 +427,7 @@ const ExecIds = struct {
     provider: *Auth,
     poison: *Poison,
     ids: [8][]const u8 = undefined,
+    id_storage: [8][32]u8 = undefined,
     count: usize = 0,
 
     fn run(raw: *anyopaque, request: runtime_tool_contracts.ToolExecutionRequest) !runtime_tool_contracts.ToolExecutionResult {
@@ -434,9 +435,14 @@ const ExecIds = struct {
         const live = request.live_authority orelse return error.TestExpectedLiveAuthority;
         try self.provider.checkLive(live, request.call.id);
         if (std.mem.eql(u8, request.call.id, "after")) try std.testing.expect(!self.poison.saw_failure_text_freed);
-        if (self.count < self.ids.len) self.ids[self.count] = request.call.id;
+        if (self.count < self.ids.len) {
+            // The call's own ID is freed with the turn, before the test reads it.
+            const copy = self.id_storage[self.count][0..request.call.id.len];
+            @memcpy(copy, request.call.id);
+            self.ids[self.count] = copy;
+        }
         self.count += 1;
-        return .{ .status = .success, .model_output = try std.fmt.allocPrint(request.result_allocator, "out:{s}", .{request.call.id}) };
+        return .{ .status = .success, .model_output = try request.result_allocator.print("out:{s}", .{request.call.id}) };
     }
 };
 
@@ -771,7 +777,7 @@ const FileExec = struct {
             }
         }
         self.executes += 1;
-        return .{ .status = .success, .model_output = try std.fmt.allocPrint(request.result_allocator, "out:{s}", .{request.call.name}) };
+        return .{ .status = .success, .model_output = try request.result_allocator.print("out:{s}", .{request.call.name}) };
     }
 
     fn checkFreed(self: *@This(), tool: []const u8, target: []const u8) void {

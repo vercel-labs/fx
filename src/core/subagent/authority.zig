@@ -3040,7 +3040,7 @@ test "liveMode returns its memory to the backing allocator while the caller's ar
     defer work.deinit(alloc);
     for (0..12) |index| {
         var id_buf: [32]u8 = undefined;
-        try registry.appendOneOff(alloc, try std.fmt.bufPrint(&id_buf, "filler-child-{d}", .{index}), work);
+        try registry.appendOneOff(alloc, try std.mem.print(&id_buf, "filler-child-{d}", .{index}), work);
     }
     try registry.appendOneOff(alloc, "worker-child", work);
     try store.save(alloc, registry);

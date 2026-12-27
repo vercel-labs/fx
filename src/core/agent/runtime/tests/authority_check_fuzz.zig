@@ -355,7 +355,7 @@ const Fixture = struct {
         const child = registry.findById(id) orelse return;
         const active = child.active orelse return;
         var work_buf: [32]u8 = undefined;
-        const work_id = try std.fmt.bufPrint(&work_buf, "{s}", .{active.id});
+        const work_id = try std.mem.print(&work_buf, "{s}", .{active.id});
         try registry.finish(self.alloc, id, work_id, .completed, null);
         try self.parent.stateStore().save(self.alloc, registry);
         for (self.children[0..self.child_count]) |*slot| {
@@ -552,7 +552,7 @@ const read_args = [_][]const u8{ "{\"path\":\"a\"}", "{\"path\":\"b\"}", "{\"pat
 const subagent_args = "{\"request\":{\"action\":\"message\",\"agent\":\"worker\",\"message\":\"m\"}}";
 fn makeCall(f: *Fixture, name: []const u8, args: []const u8) ToolCall {
     const slot = &f.id_storage[f.id_count];
-    const id = std.fmt.bufPrint(slot, "c{d}", .{f.id_count}) catch "c";
+    const id = std.mem.print(slot, "c{d}", .{f.id_count}) catch "c";
     f.id_count += 1;
     return .{ .id = id, .name = name, .arguments_json = args };
 }
