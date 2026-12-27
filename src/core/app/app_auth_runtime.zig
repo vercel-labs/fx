@@ -1185,20 +1185,26 @@ pub fn Runtime(comptime App: type) type {
         /// team, as the sign-in before the choice did (`renewsOwnAnswerWait`),
         /// so only queued prompts hold it then.
         fn teamChoiceBusy(app: *App, agent: *AppAgent) bool {
-            if (otherAgentHoldsGatewayTeam(app, agent)) return true;
+            if (otherAgentHoldsGatewayTeam(app, agent, renewsSubagentAnswerWait(app, agent, .gateway))) return true;
             if (!renewsOwnAnswerWait(app, agent, .gateway)) return providerWorkBusy(app, agent);
             return auth_transition.provider_work_busy(false, agent.worker.queuedPromptCount());
         }
 
         /// Whether any open agent other than `agent` has active or queued AI
-        /// Gateway work. Out-of-line because both `teamChoiceBusy` and
-        /// `signInWorkBusy` consult it.
-        noinline fn otherAgentHoldsGatewayTeam(app: *App, agent: *const AppAgent) bool {
+        /// Gateway work. When `subagents_only` is true, only other subagents
+        /// count so a subagent renewing its own answer wait is not blocked by
+        /// main or another instance. Out-of-line because both `teamChoiceBusy`
+        /// and `signInWorkBusy` consult it.
+        noinline fn otherAgentHoldsGatewayTeam(app: *App, agent: *const AppAgent, subagents_only: bool) bool {
             if (comptime !@hasField(App, "child_agents") or !@hasField(App, "main_agent")) return false;
-            if (app_agents_runtime.Runtime(App).firstOpen(app) and
+            if (!subagents_only and app_agents_runtime.Runtime(App).firstOpen(app) and
                 &app.main_agent != agent and agentHoldsGatewayTeam(app, &app.main_agent)) return true;
             for (app.child_agents.items) |child| {
-                if (&child.agent != agent and agentHoldsGatewayTeam(app, &child.agent)) return true;
+                if (&child.agent == agent) continue;
+                if (comptime agents.hasAgentField(App, "role")) {
+                    if (subagents_only and child.agent.role != .subagent) continue;
+                }
+                if (agentHoldsGatewayTeam(app, &child.agent)) return true;
             }
             return false;
         }
@@ -2639,7 +2645,8 @@ pub fn Runtime(comptime App: type) type {
         /// waits for active and queued work, as a provider switch after a sign-in does.
         fn signInWorkBusy(app: *App, agent: *AppAgent, provider: model_provider.ProviderId) bool {
             if (comptime !provider_runtime.supported(App)) return false;
-            if (provider.eql(.gateway) and otherAgentHoldsGatewayTeam(app, agent)) return true;
+            if (provider.eql(.gateway) and fxLoginInUse(app) and
+                otherAgentHoldsGatewayTeam(app, agent, renewsSubagentAnswerWait(app, agent, .gateway))) return true;
             return decideProviderSwitch(.{
                 .current = provider_runtime.providerOf(app, agent),
                 .target = provider,
@@ -2650,6 +2657,16 @@ pub fn Runtime(comptime App: type) type {
                 .stream_active = turnBlocksProviderSwitch(app, agent) and !renewsOwnAnswerWait(app, agent, provider),
                 .queued_prompts = agent.worker.queuedPromptCount(),
             }) == .busy;
+        }
+
+        /// Whether an fx login is active in memory (including after removal on
+        /// disk) or present in source inventory, so a fresh Vercel sign-in
+        /// could rebind the login a running AI Gateway agent uses.
+        fn fxLoginInUse(app: *App) bool {
+            if (comptime !@hasField(App, "auth")) return true;
+            if (comptime @hasDecl(@TypeOf(app.auth), "credentialSource")) if (app.auth.credentialSource() == .fx_login) return true;
+            if (comptime @hasDecl(@TypeOf(app.auth), "pickerView")) return app.auth.pickerView().fx_login_session_available;
+            return false;
         }
 
         /// `agent`'s request, a subagent's too, waits for the person's answer
@@ -5944,6 +5961,7 @@ const TestAuth = struct {
     refresh_error: ?anyerror = null,
     selected_source: ?credentials.Source = null,
     active_source: ?credentials.Source = .ai_gateway_api_key,
+    fx_login_session_available: bool = false,
     onboarding_skipped: bool = false,
     refresh_count: usize = 0,
     logout_reconcile_count: usize = 0,
@@ -6028,7 +6046,7 @@ const TestAuth = struct {
         return self.kept_sign_outs_dropped;
     }
 
-    fn credentialSource(self: *const TestAuth) ?credentials.Source {
+    pub fn credentialSource(self: *const TestAuth) ?credentials.Source {
         return self.active_source;
     }
 
@@ -6172,6 +6190,7 @@ const TestAuth = struct {
             .selected_choice = null,
             .active_source = null,
             .include_skip = false,
+            .fx_login_session_available = self.fx_login_session_available,
             .api_key_mask_count = if (self.api_key_entry_active) 1 else 0,
         };
     }
@@ -9639,6 +9658,7 @@ test "team choice and gateway sign-in wait for another active or queued gateway 
     var codex_id = "codex".*;
     var sub: SignInWaitersApp.ChildAgent = .{ .id = &sub_id, .agent = .{ .role = .subagent } };
     var codex_sub: SignInWaitersApp.ChildAgent = .{ .id = &codex_id, .agent = .{ .role = .subagent } };
+    defer app.main_agent.worker.queued_prompts.deinit(alloc);
     defer sub.agent.worker.queued_prompts.deinit(alloc);
     defer sub.agent.submission.pending = null;
     try app.host(&sub, .gateway);
@@ -9648,6 +9668,19 @@ test "team choice and gateway sign-in wait for another active or queued gateway 
     try std.testing.expect(!R.teamChoiceBusy(&app, &app.main_agent));
     try std.testing.expect(!R.signInWorkBusy(&app, &app.main_agent, .gateway));
     try std.testing.expectEqual(@as(usize, 0), app.readCount(&sub.agent));
+
+    // Without an active or stored fx login, an active gateway subagent blocks
+    // team choice but still allows opening a fresh Vercel sign-in.
+    sub.agent.stream.active = true;
+    try std.testing.expect(R.teamChoiceBusy(&app, &app.main_agent));
+    try std.testing.expect(!R.signInWorkBusy(&app, &app.main_agent, .gateway));
+    app.auth.fx_login_session_available = true;
+    try std.testing.expect(R.signInWorkBusy(&app, &app.main_agent, .gateway));
+    app.auth.fx_login_session_available = false;
+    // Active in-memory fx login keeps blocking even after removal from disk.
+    app.auth.active_source = .fx_login;
+    try std.testing.expect(R.signInWorkBusy(&app, &app.main_agent, .gateway));
+    sub.agent.stream.active = false;
 
     // A non-gateway subagent active on its own provider does not block gateway work.
     codex_sub.agent.stream.active = true;
@@ -9699,10 +9732,42 @@ test "team choice and gateway sign-in wait for another active or queued gateway 
     try std.testing.expect(!R.signInWorkBusy(&app, &sub.agent, .codex));
     app.main_agent.stream.active = false;
 
-    // Caller skips itself when renewing its own answer wait.
+    // Caller skips itself when renewing its own answer wait, and is not
+    // blocked by main or another instance (active, queued, or waiting on
+    // sign-in with queued child-wait mail), while another running gateway
+    // subagent still blocks it.
     sub.agent.stream.active = true;
     try app.answering.append(alloc, &sub.agent);
     try std.testing.expect(!R.teamChoiceBusy(&app, &sub.agent));
+    try std.testing.expect(!R.signInWorkBusy(&app, &sub.agent, .gateway));
+
+    app.main_agent.stream.active = true;
+    try std.testing.expect(!R.signInWorkBusy(&app, &sub.agent, .gateway));
+    try std.testing.expect(!R.teamChoiceBusy(&app, &sub.agent));
+    try app.waiting.append(alloc, &app.main_agent);
+    try app.main_agent.worker.queued_prompts.append(alloc, .{ .author = .user, .prompt = &.{}, .images = &.{}, .model = &.{}, .api_key = &.{}, .permission_mode = .auto, .history = &.{}, .grants = &.{} });
+    try std.testing.expect(!R.signInWorkBusy(&app, &sub.agent, .gateway));
+    try std.testing.expect(!R.teamChoiceBusy(&app, &sub.agent));
+    app.main_agent.worker.queued_prompts.clearRetainingCapacity();
+    app.waiting.clearRetainingCapacity();
+    app.main_agent.stream.active = false;
+
+    // A hidden subagent on an answer wait still blocks main when main acts.
+    try std.testing.expect(R.teamChoiceBusy(&app, &app.main_agent));
+    try std.testing.expect(R.signInWorkBusy(&app, &app.main_agent, .gateway));
+
+    // Another active gateway instance is skipped, while a sibling subagent blocks.
+    codex_sub.agent.stream.active = true;
+    codex_sub.agent.worker.active_turn_selection = .{ .provider = .gateway, .effort = .auto, .fast_mode = false, .ultrafast_mode = false };
+    codex_sub.agent.role = .instance;
+    try std.testing.expect(!R.signInWorkBusy(&app, &sub.agent, .gateway));
+    try std.testing.expect(!R.teamChoiceBusy(&app, &sub.agent));
+    codex_sub.agent.role = .subagent;
+    try std.testing.expect(R.signInWorkBusy(&app, &sub.agent, .gateway));
+    try std.testing.expect(R.teamChoiceBusy(&app, &sub.agent));
+    try std.testing.expect(R.signInWorkBusy(&app, &sub.agent, .codex));
+    sub.agent.stream.active = false;
+    try std.testing.expect(!R.signInWorkBusy(&app, &sub.agent, .codex));
 }
 
 const team_choice_busy_agents_buffer_bytes = 64;
@@ -9799,6 +9864,7 @@ fn fuzzTeamChoiceBusyAgents(_: void, smith: *std.testing.Smith) anyerror!void {
     var children: [max_children]TeamBusyFuzzApp.Child = @splat(.{});
     var child_ptrs: [max_children]*TeamBusyFuzzApp.Child = undefined;
     var other_holds = false;
+    var other_subagent_holds = false;
     var caller_provider: model_provider.ProviderId = .gateway;
 
     for (0..total) |idx| {
@@ -9873,6 +9939,7 @@ fn fuzzTeamChoiceBusyAgents(_: void, smith: *std.testing.Smith) anyerror!void {
                 (in_flight and run_provider.eql(.gateway));
             if (is_open and (queued or (active and !waits_sign_in)) and uses_gateway) {
                 other_holds = true;
+                if (idx != 0 and target.role == .subagent) other_subagent_holds = true;
             }
         }
     }
@@ -9886,9 +9953,11 @@ fn fuzzTeamChoiceBusyAgents(_: void, smith: *std.testing.Smith) anyerror!void {
     const R = Runtime(TeamBusyFuzzApp);
     const solo_team = R.teamChoiceBusy(&solo, &solo.main_agent);
     const solo_sign_in = R.signInWorkBusy(&solo, &solo.main_agent, query_provider);
+    const subagents_only = caller.role == .subagent and caller_provider.eql(.gateway) and caller.waits_answer;
+    const peer_holds = if (subagents_only) other_subagent_holds else other_holds;
 
-    try std.testing.expectEqual(other_holds or solo_team, R.teamChoiceBusy(&app, caller));
-    try std.testing.expectEqual((query_provider.eql(.gateway) and other_holds) or solo_sign_in, R.signInWorkBusy(&app, caller, query_provider));
+    try std.testing.expectEqual(peer_holds or solo_team, R.teamChoiceBusy(&app, caller));
+    try std.testing.expectEqual((query_provider.eql(.gateway) and peer_holds) or solo_sign_in, R.signInWorkBusy(&app, caller, query_provider));
 }
 
 test "team choice and gateway sign-in stay blocked whenever another gateway agent is active or queued on fuzzed agent states" {

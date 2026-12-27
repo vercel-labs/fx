@@ -25,7 +25,7 @@ import { readWholeTape } from "./render-lab/tape";
 import { tapeHoldsText } from "./tape-writes";
 import { equivalentPngEncodings, solidPng } from "./fixtures/image-encoding";
 import { rotateFxLogin, startFakeIssuer, storedFxLoginToken, writeFxLogin } from "./fx-login-fakes";
-import { anyFxLoginStored, fxLoginCredentialPath, fxLoginStoreSnapshot, fxLoginTokensPath, oldFxRecord, signInKeyedFxLogin, storedFxLogin, storedKeyedFxLogin } from "./fx-login-store";
+import { anyFxLoginStored, fxLoginCredentialPath, fxLoginStoreSnapshot, fxLoginTokensPath, oldFxRecord, signInKeyedFxLogin, signOutKeyedFxLogin, storedFxLogin, storedKeyedFxLogin } from "./fx-login-store";
 import { parseCompleteJsonlLines, rootSessionIds, savedText, sessionDir } from "./saved-sessions";
 import {
   FAKE_GATEWAY_MODEL,
@@ -19216,15 +19216,22 @@ tmuxTest(
       return fakeGatewayFinalText("MAIN_SIGNIN_BUSY_REPORTED");
     }, { models: teamSwitchModels });
     try {
-      session = await startPinFx(paths, gateway, pinOauth.issuerUrl, {
-        AI_GATEWAY_API_KEY: ENV_TOKEN,
+      seedPinAccountLogin(paths.root, pinOauth.issuerUrl, SUBAGENT_TEAM_ONE);
+      writePrivateJson(join(paths.fxDir, "settings.json"), {
+        provider: "gateway",
+        credential_source: "fx_login",
+        models: { gateway: FAKE_GATEWAY_MODEL },
       });
+      session = await startPinFx(paths, gateway, pinOauth.issuerUrl);
       await session.waitForComposer(TIMEOUT);
 
       await session.sendText(mainMarker);
       await subHeld.promise;
       await session.waitForReplyAndTurnEnd("MAIN_SIGNIN_BUSY_IDLE", TIMEOUT);
 
+      // Remove the stored fx login as if another process signed out while the
+      // subagent's in-flight request still holds the in-memory fx login.
+      signOutKeyedFxLogin(paths.root);
       await session.sendText("/login vercel oauth");
       const outcomePane = await session.waitForPane(
         (pane) => collapsedText(pane).includes(VERCEL_SIGN_IN_BUSY_BODY) || pane.includes("TEST-CODE"),
@@ -19234,9 +19241,11 @@ tmuxTest(
       expect(collapsedText(outcomePane), `${summarizePinTrace(paths.trace)}\npane=${collapsedText(outcomePane)}`).toContain(VERCEL_SIGN_IN_BUSY_BODY);
       expect(outcomePane).not.toContain("TEST-CODE");
       expect(pinOauth.deviceCalls()).toBe(0);
+      expect(anyFxLoginStored(paths.root)).toBe(false);
 
       releaseSub.resolve();
       await session.waitForReplyAndTurnEnd("MAIN_SIGNIN_BUSY_REPORTED", TIMEOUT);
+      expect(subagentTeams(gateway, mainMarker, subMarker), summarizePinTrace(paths.trace)).toEqual([SUBAGENT_TEAM_ONE.id]);
       expect(readFileSync(paths.stderr, "utf8")).toBe("");
     } finally {
       releaseSub.resolve();
