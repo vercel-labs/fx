@@ -131,7 +131,7 @@ function contactsDir(profile: Profile): string | null {
 function contactFiles(profile: Profile): string[] {
   const dir = contactsDir(profile);
   if (!dir || !existsSync(dir)) return [];
-  return readdirSync(dir).filter((name) => name !== ".tmp");
+  return readdirSync(dir).filter((name) => name !== ".tmp" && name !== "d" && name !== "inbox" && name !== ".gc");
 }
 
 function hasLockFor(profile: Profile, id: string): boolean {

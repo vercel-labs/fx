@@ -646,7 +646,7 @@ pub const TerminalState = struct {
     /// the tty now: they came while it was read, with no pause, and their
     /// text joins the paste (`Typeahead.join`). A key typed right after raw
     /// mode is then no suffix of the paste, which drops it, and a tail of a
-    /// paste that raw mode cut sends nothing (`RULES.md` R3.8). A tty whose
+    /// paste that raw mode cut sends nothing (`RULES.md` D9). A tty whose
     /// queue can't be read joins nothing.
     fn joinTypeahead(self: *TerminalState) void {
         const space = self.typeahead.joinSpace();
@@ -664,7 +664,7 @@ pub const TerminalState = struct {
     /// text (`Typeahead.takeEnd`). Its reader ends the delivery there only
     /// when nothing waits right after that read either, so a key typed later
     /// is a delivery of its own, never the paste's suffix, which would drop it
-    /// (`RULES.md` R3.8), and a byte that already waits stays the suffix.
+    /// (`RULES.md` D9), and a byte that already waits stays the suffix.
     pub fn takeTypeaheadEnd(self: *TerminalState) bool {
         return self.typeahead.takeEnd();
     }
@@ -1805,7 +1805,7 @@ test "inputWaiting finds nothing to read on a closed descriptor, and peekInput r
 
 /// Test support for SIGWINCH. The handler wakes `pollInput` and then counts its
 /// runs, so a peer thread can wait for the handler and for `pollInput` to take
-/// the wake instead of sleeping (RULES.md R7.3).
+/// the wake instead of sleeping (RULES.md V6).
 pub const test_winch = if (builtin.is_test) struct {
     /// How long a test lets `pollInput` or a probe wait. A lost wake waits all
     /// of it; the tests expect the wake in under half, which leaves a loaded

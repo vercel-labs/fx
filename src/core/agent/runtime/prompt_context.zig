@@ -29,9 +29,9 @@ pub const RequestCost = struct {
     image_order: ?types.ImageOrderDigest = null,
 };
 
-/// The most images whose order a measurement keeps. A request re-sends at
-/// most 100 images (`request_image_budget`); past this many, only the same
-/// images match a calibration.
+/// The most images whose order a measurement keeps. Past this many (for
+/// providers allowing more than 128 images), calibration falls back to matching
+/// only the exact same images (`image_identity`).
 const max_ordered_images: usize = 128;
 
 /// A request's images in the order it sends them, one 64-bit digest each.
@@ -66,51 +66,7 @@ pub const RequestTokenCalibration = struct {
         if (after.len <= before.count) return false;
         return after.digestOf(@intCast(before.count)) == before.digest;
     }
-
-    /// Whether the provider's count for `later`, a request of the same turn
-    /// on the same route with no compaction since this one, is wrong. Inside
-    /// a turn fx only adds to a request, so one no smaller than this, with
-    /// the same images or more, holds everything this one held, and the
-    /// provider cannot count fewer tokens for it. A smaller count leaves out
-    /// part of the request, as a server does that reports its prompt without
-    /// the part it cached. The caller keeps this calibration then: it still
-    /// holds, and the new request's added text scales from it.
-    pub fn contradictedBy(self: RequestTokenCalibration, later: RequestTokenCalibration) bool {
-        if (later.request.serialized_bytes < self.request.serialized_bytes) return false;
-        if (!self.applies(later.request)) return false;
-        return later.exact_input_tokens < self.exact_input_tokens;
-    }
 };
-
-test "a smaller count for a request that only grew contradicts the calibration, and nothing else does" {
-    const earlier: RequestTokenCalibration = .{
-        .request = .{ .serialized_bytes = 400_000, .text_tokens = 100_000, .estimated_input_tokens = 100_000, .images = .{} },
-        .exact_input_tokens = 100_000,
-    };
-    const grown: RequestCost = .{ .serialized_bytes = 500_000, .text_tokens = 125_000, .estimated_input_tokens = 125_000, .images = .{} };
-    // A server that leaves out the prompt it cached reports only what is new.
-    try std.testing.expect(earlier.contradictedBy(.{ .request = grown, .exact_input_tokens = 25_000 }));
-    // A count of the whole request, even one barely above or equal, stands.
-    try std.testing.expect(!earlier.contradictedBy(.{ .request = grown, .exact_input_tokens = 125_000 }));
-    try std.testing.expect(!earlier.contradictedBy(.{ .request = grown, .exact_input_tokens = 100_000 }));
-    // The same request counted again lower is wrong too.
-    try std.testing.expect(earlier.contradictedBy(.{ .request = earlier.request, .exact_input_tokens = 99_999 }));
-    // A request fx made smaller, such as a resend with shortened results,
-    // can count fewer tokens.
-    const shrunk: RequestCost = .{ .serialized_bytes = 399_999, .text_tokens = 99_999, .estimated_input_tokens = 99_999, .images = .{} };
-    try std.testing.expect(!earlier.contradictedBy(.{ .request = shrunk, .exact_input_tokens = 1_000 }));
-    // Other images, such as descriptions in place of images, can count fewer.
-    var described = grown;
-    described.image_identity = @splat(7);
-    described.images = null;
-    var with_image = earlier;
-    with_image.request.image_identity = @splat(9);
-    try std.testing.expect(!with_image.contradictedBy(.{ .request = described, .exact_input_tokens = 1_000 }));
-    // No count yet: nothing to contradict.
-    var uncounted = earlier;
-    uncounted.exact_input_tokens = 0;
-    try std.testing.expect(!uncounted.contradictedBy(.{ .request = grown, .exact_input_tokens = 1 }));
-}
 
 pub fn estimateOf(cost: RequestCost) types.RequestEstimate {
     return .{

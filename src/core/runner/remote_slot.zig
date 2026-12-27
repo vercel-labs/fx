@@ -8,7 +8,7 @@ const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const setup = @import("setup.zig");
 
-/// How often a waiter checks its cancel flag while another setup runs (R2.4).
+/// How often a waiter checks its cancel flag while another setup runs (RULES D6).
 pub const wait_poll_ms: i64 = 50;
 
 /// The remote destination that launch uses.
@@ -511,7 +511,7 @@ const Reader = struct {
     }
 };
 
-test "R1.5: the mutex is free while a setup's own work runs" {
+test "RULES A2: the mutex is free while a setup's own work runs" {
     const io = io_mod.getIo();
     const slot = try Slot.create(testing.allocator);
     defer slot.destroy();
