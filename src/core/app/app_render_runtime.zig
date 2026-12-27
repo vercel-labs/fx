@@ -563,6 +563,14 @@ pub fn Runtime(comptime App: type) type {
             app: *App,
             trigger: VisualEpochResetTrigger,
         ) !bool {
+            return resetVisualEpochBefore(app, trigger, null);
+        }
+
+        pub fn resetVisualEpochBefore(
+            app: *App,
+            trigger: VisualEpochResetTrigger,
+            hide_before_entry_id: ?u32,
+        ) !bool {
             const welcome = try ui_render.welcomeMessage(app.alloc);
             defer app.alloc.free(welcome);
 
@@ -584,9 +592,18 @@ pub fn Runtime(comptime App: type) type {
                     .{@errorName(failure)},
                 );
             };
-            app.pacer.discardDeferredPresentationForVisualEpoch(app.alloc);
+            const keep_live_stream_pacer = trigger == .native_clear_probe and
+                hide_before_entry_id != null and
+                (if (comptime agents.hasAgentField(App, "stream")) agents.screenAgentOf(app).stream.active else false);
+            if (!keep_live_stream_pacer) {
+                app.pacer.discardDeferredPresentationForVisualEpoch(app.alloc);
+            }
 
-            try app.shell.resetVisualEpoch(app.alloc, welcome);
+            if (hide_before_entry_id) |floor_id| {
+                try app.shell.resetVisualEpochBefore(app.alloc, welcome, floor_id);
+            } else {
+                try app.shell.resetVisualEpoch(app.alloc, welcome);
+            }
             if (unpainted_save_failure) |failure| {
                 app_session_runtime.Runtime(App).writeDroppedSaveFailureNotice(app, failure, "visual_epoch");
             }
@@ -710,7 +727,7 @@ pub fn Runtime(comptime App: type) type {
                 },
             }
             if (!may_ask) {
-                // A reply would go into the paste or the probe (R3.8), so fx
+                // A reply would go into the paste or the probe (RULES D9), so fx
                 // writes no theme byte now. Once they end, the loop turns the
                 // notifications on and asks for the color scheme, and then
                 // writes the read's query (`main.zig` `collectThemeFacts`).
@@ -733,7 +750,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// Whether fx writes no theme byte now: a paste or the native clear
         /// probe holds its input, and a reply would go into the held bytes
-        /// (R3.8), as would tmux's color-scheme report, which follows the
+        /// (RULES D9), as would tmux's color-scheme report, which follows the
         /// background a frame sets. The loop asks nothing then either
         /// (`main.zig` `collectThemeFacts`).
         pub fn themeWritesHeld(app: *const App) bool {
@@ -1471,11 +1488,11 @@ pub fn Runtime(comptime App: type) type {
 
         /// Writes any transcript rows still owed to the primary screen or
         /// scrollback before process exit takes owed notices, hands the
-        /// terminal back, and prints the resume hint (UI-7.1, R1.8). Leaves
+        /// terminal back, and prints the resume hint (UI-7.1, RULES A4). Leaves
         /// `Ctrl+O` through the same `closeFullTranscript` + `flow_unwritten` /
         /// `historyCatchupPending` replay that interactive close uses, routed
         /// through the single `flush_frame` coordinator and bounded in frames
-        /// and time so exit stays instant on busy terminals (R2.5).
+        /// and time so exit stays instant on busy terminals (RULES P2).
         pub fn flushOwedTranscriptForExit(
             app: *App,
             flush_frame: *const fn (*App) anyerror!void,
@@ -1555,7 +1572,7 @@ pub fn Runtime(comptime App: type) type {
 
             // Process exit ends all live streaming; freeze any already-shown
             // provisional tail and release finality-held rows into scrollback
-            // before handing the terminal back (UI-7.1, R1.8).
+            // before handing the terminal back (UI-7.1, RULES A4).
             if (!froze_held_block) {
                 app.shell.freezeAssistantTail(app.alloc, "exit") catch {};
             }
@@ -1585,7 +1602,7 @@ pub fn Runtime(comptime App: type) type {
                 }
 
                 // Best effort: a write failure or hangup during exit stops the
-                // flush immediately so terminal restore still runs (R2.5).
+                // flush immediately so terminal restore still runs (RULES P2).
                 flush_frame(app) catch break;
 
                 if (!app.shell.drainOwedBytesUntilWithClock(&app.metrics, replay_deadline_ms, now_ms_fn)) break;
@@ -2581,6 +2598,13 @@ pub fn Runtime(comptime App: type) type {
                 paste_events_enabled,
             );
             const keep_terminal_background = keepsTerminalBackground(app);
+            if (comptime @hasDecl(App, "maybeProbeNativeClearBeforeFrame")) {
+                app.maybeProbeNativeClearBeforeFrame(
+                    render_reconciliation.alternate_screen_owns_rendering,
+                    footer_frame.paint.reset_terminal,
+                    footer_ctx.stream.active,
+                );
+            }
             const result = try render_engine.frame_builder.buildAndFlushFrame(
                 app.alloc,
                 &frame_shell,
@@ -2659,7 +2683,7 @@ pub fn Runtime(comptime App: type) type {
                 if (footer_measurement) |*measurement| surface_frame.noteShownSurface(presentation_shell, measurement.shown_surface);
                 if (comptime @hasField(App, "terminal_input_runtime")) {
                     if (comptime @hasField(@TypeOf(app.terminal_input_runtime), "native_clear_probe")) {
-                        app.terminal_input_runtime.native_clear_probe.noteFrameCommitted();
+                        app.terminal_input_runtime.native_clear_probe.noteFrameCommitted(io_mod.milliTimestamp());
                     }
                 }
             }
@@ -2684,7 +2708,7 @@ pub fn Runtime(comptime App: type) type {
                 presentation_shell.has_committed_frame = true;
                 if (comptime @hasField(App, "terminal_input_runtime")) {
                     if (comptime @hasField(@TypeOf(app.terminal_input_runtime), "native_clear_probe")) {
-                        app.terminal_input_runtime.native_clear_probe.noteFrameCommitted();
+                        app.terminal_input_runtime.native_clear_probe.noteFrameCommitted(io_mod.milliTimestamp());
                     }
                 }
                 app_session_runtime.Runtime(App).notePaintedSaveFailure(app, agent);
@@ -2880,7 +2904,7 @@ pub fn Runtime(comptime App: type) type {
             // it is owed its cleanup, and the rows it did not take go out
             // once it takes bytes again (`writeScreenFrame`), so a screen
             // larger than one write still reaches it whole. The request
-            // stays open: a busy terminal never decides it (R3.8).
+            // stays open: a busy terminal never decides it (RULES D9).
             const painted = app.shell.writeScreenFrame(app.alloc, &app.metrics, screen_bytes) catch |err| {
                 if (attaches_fence) {
                     if (comptime @hasField(App, "terminal_input_runtime")) {
@@ -2890,7 +2914,7 @@ pub fn Runtime(comptime App: type) type {
                 return failApprovalScreen(app, agent, request.id, err);
             };
             if (painted == .cut) {
-                // Wire-accurate DA1 accounting on WouldBlock (`RULES.md` R4.1):
+                // Wire-accurate DA1 accounting on WouldBlock (`RULES.md` S1):
                 // - If the entire fence prefix crossed the PTY before the cut
                 //   (`last_screen_write_accepted_bytes >= fence_prefix_len`),
                 //   commit it now so the ledger stays exact and later resumed
@@ -2968,7 +2992,7 @@ pub fn Runtime(comptime App: type) type {
             };
             // The screen can show a request a subagent lent it, and that
             // request waits on the subagent's worker, so the deny goes to the
-            // worker that owns it (R1.8, `tests/tla/subagent/TuiParentApproval.tla`
+            // worker that owns it (RULES A4, `tests/tla/subagent/TuiParentApproval.tla`
             // NoAnswerToNonOwner).
             const worker = if (comptime @hasDecl(App, "approvalWorker"))
                 app.approvalWorker(agent)
@@ -2998,7 +3022,7 @@ pub fn Runtime(comptime App: type) type {
                     agent.approval_prompt.clearWithReason(app.alloc, "screen_failure");
                     app.approval_screen.clear();
                     // The answered request's registry binding goes with it, as
-                    // the key path's does (R1.8), so main's later answer reads
+                    // the key path's does (RULES A4), so main's later answer reads
                     // that it no longer waits instead of answering a binding
                     // whose worker is gone (`tests/tla/subagent/TuiParentApproval.tla`
                     // AnswerOnce).
@@ -4246,7 +4270,7 @@ const PinExitTestApp = struct {
 test "a switch out of a pinned theme during a paste or the native clear probe writes no theme byte until it ends" {
     // A settings change that leaves a pin during a bracketed paste holds the
     // theme notifications and the color-scheme request, so the terminal's
-    // `CSI ?997;1n` never goes into the paste (R3.8).
+    // `CSI ?997;1n` never goes into the paste (RULES D9).
     // After the paste the loop sends what the switch held, and then the read's
     // query, so the read's guess waits for the report.
     const alloc = std.testing.allocator;
@@ -4265,7 +4289,7 @@ test "a switch out of a pinned theme during a paste or the native clear probe wr
         const probe = &app.terminal_input_runtime.native_clear_probe;
         switch (hold) {
             .paste => app.input_runtime.paste.on = true,
-            .probe => probe.begin(1),
+            .probe => probe.begin(.{ .expected_row = 1 }),
         }
 
         try std.testing.expect(try Runtime(PinExitTestApp).applyThemeSetting(&app, "geist"));
@@ -5464,7 +5488,7 @@ test "prompts held behind a waiting prompt show as queued rows under its card, w
         const third = (try findGridRow(alloc, &physical, "┋ the third")) orelse return error.HeldPromptNotPainted;
         try std.testing.expect(card < second);
         try std.testing.expectEqual(second + 1, third);
-        // The escape shows as text instead of reaching the terminal (R4.6).
+        // The escape shows as text instead of reaching the terminal (RULES S8).
         try std.testing.expectEqual(@as(?u16, third), try findGridRow(alloc, &physical, "[31mprompt"));
     }
 }
@@ -11780,7 +11804,7 @@ test "flushOwedTranscriptForExit finishes owed history rows after a scheduling s
     // `CTRLD_LINE_01` was already committed on the primary screen before the
     // job-control reanchor and stays there without being duplicated on exit,
     // while `CTRLD_LINE_02..40` streamed under Ctrl+O and must all flush in
-    // `exit_wire` (`RULES.md` R1.8; pinned by `ui/resize_tests.zig` "job-control
+    // `exit_wire` (`RULES.md` A4; pinned by `ui/resize_tests.zig` "job-control
     // suspend and resume in a short session keeps rows readable without
     // duplicating them").
     try std.testing.expect(std.mem.find(u8, pre_exit_wire, "CTRLD_LINE_01") != null);

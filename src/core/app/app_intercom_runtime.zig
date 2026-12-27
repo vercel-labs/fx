@@ -3871,7 +3871,7 @@ fn slotForGuarded(guard_mutex: ?*std.Io.Mutex, alloc: Allocator, slots: *[max_ch
 
 /// Leaf-locked snapshot of the currently offered `<id>.<nonce16>` stems so
 /// `closer.setRemoveFiles` can unlink only this launch's files without
-/// allocating or touching `App` state (`RULES.md` P2, RULES D7).
+/// allocating or touching `App` state (`RULES.md` P2, D7).
 const CloseSnapshot = struct {
     closed: bool = false,
     dir: ?std.Io.Dir = null,

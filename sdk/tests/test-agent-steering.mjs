@@ -981,3 +981,83 @@ try {
   toolServer.closeAllConnections();
   await new Promise((resolveClose) => toolServer.close(resolveClose));
 }
+
+// Steering during a held read-only provider-executed search aborts the stream
+// before finish/EOF and joins the turn in both native and wasm libfx.
+{
+  let searchRequests = 0;
+  let searchClosedBeforeRelease = false;
+  let releaseSearch = () => {};
+  let nextSearchBody = "";
+  let closeResolved = () => {};
+  const searchClosed = new Promise((resolveClose) => { closeResolved = resolveClose; });
+  const searchServer = createServer((request, response) => {
+    let body = "";
+    request.setEncoding("utf8");
+    request.on("data", (chunk) => { body += chunk; });
+    request.on("end", () => {
+      if (request.method === "GET") {
+        response.writeHead(200, { "content-type": "application/json" });
+        response.end(JSON.stringify({ object: "list", data: [{ id: "steering/model", type: "language" }] }));
+        return;
+      }
+      searchRequests += 1;
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      if (searchRequests === 1) {
+        const frames = [
+          { type: "tool-input-start", id: "sdk_search_1", toolName: "exa_search", providerExecuted: true },
+          { type: "tool-input-delta", id: "sdk_search_1", delta: '{"query":"sdk notes"}' },
+          { type: "tool-input-end", id: "sdk_search_1" },
+          { type: "tool-call", toolCallId: "sdk_search_1", toolName: "exa_search", input: { query: "sdk notes" }, providerExecuted: true },
+        ];
+        response.write(frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join(""));
+        let released = false;
+        const keepAlive = setInterval(() => {
+          if (!response.writableEnded) response.write(": hold\n\n");
+        }, 50);
+        releaseSearch = () => {
+          if (released) return;
+          released = true;
+          clearInterval(keepAlive);
+          if (!response.writableEnded) finish(response, "UNEXPECTED_UNABORTED");
+        };
+        response.on("close", () => {
+          clearInterval(keepAlive);
+          if (!released) searchClosedBeforeRelease = true;
+          closeResolved();
+        });
+        return;
+      }
+      nextSearchBody = body;
+      finish(response, "SDK_SEARCH_STEERED");
+    });
+  });
+  await new Promise((resolveListen) => searchServer.listen(0, "127.0.0.1", resolveListen));
+  let searchAgent;
+  try {
+    searchAgent = await createFxEngine({
+      ...options(),
+      gatewayChatUrl: `http://127.0.0.1:${searchServer.address().port}/chat`,
+    });
+    const turn = searchAgent.prompt("search for sdk notes");
+    let steered = null;
+    for await (const event of turn) {
+      if (!steered && event.type === "tool_start" && event.id === "sdk_search_1") {
+        steered = turn.steer("STEER_DURING_SDK_SEARCH");
+        steered.catch(() => {});
+      }
+    }
+    await searchClosed;
+    assert.equal(searchClosedBeforeRelease, true, "held provider search stream must abort before release");
+    assert.equal((await turn.result).stopReason, "end_turn");
+    assert.ok(nextSearchBody.includes("<user_steering>"), "follow-up request omitted steering wrapper");
+    assert.ok(nextSearchBody.includes("STEER_DURING_SDK_SEARCH"), "follow-up request omitted steering text");
+    assert.equal(searchRequests, 2);
+    console.log(`${backend} steering during read-only provider search passed`);
+  } finally {
+    releaseSearch();
+    await searchAgent?.close().catch(() => {});
+    searchServer.closeAllConnections();
+    await new Promise((resolveClose) => searchServer.close(resolveClose));
+  }
+}

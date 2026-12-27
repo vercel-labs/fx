@@ -724,7 +724,7 @@ fn appendFormFields(writer: *std.Io.Writer, fields: []const [2][]const u8) !void
 /// A form body that holds the authorization code, the code verifier, the
 /// client secret, or a token. It grows as it is written, so it is written
 /// through `secret.Wiping`: each block the growth gives back is wiped first
-/// (R4.8, `tests/tla/secret/SecretWipe.tla` NoSecretReleased).
+/// (RULES S3, `tests/tla/secret/SecretWipe.tla` NoSecretReleased).
 const SecretFormBody = struct {
     alloc: Allocator,
     bytes: []u8,
@@ -831,7 +831,7 @@ fn parseCodeExchangeResponse(
     dpop_nonce: ?[]u8,
     now_s: i64,
 ) !CodeExchangeResult {
-    // The parse holds the tokens, so every block it gives back is wiped (R4.8).
+    // The parse holds the tokens, so every block it gives back is wiped (RULES S3).
     var wiping: secret.Wiping = .init(alloc);
     var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), bytes, .{}) catch
         return error.InvalidGoogleOAuthResponse;
@@ -1189,7 +1189,7 @@ fn optionalPositiveInt(obj: std.json.ObjectMap, key: []const u8) !?i64 {
 }
 
 fn parseRefreshResponse(alloc: Allocator, bytes: []const u8) !RefreshResponseData {
-    // The parse holds the tokens, so every block it gives back is wiped (R4.8).
+    // The parse holds the tokens, so every block it gives back is wiped (RULES S3).
     var wiping: secret.Wiping = .init(alloc);
     var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), bytes, .{}) catch
         return error.InvalidGoogleOAuthResponse;
@@ -1413,7 +1413,7 @@ fn effectiveHttpStatus(resp: oauth_transport.Response) u16 {
 
 fn parseErrorCodeAlloc(alloc: Allocator, body: []const u8) ?[]u8 {
     // A refused reply can quote the token it refused, so every block the
-    // parse gives back is wiped (R4.8).
+    // parse gives back is wiped (RULES S3).
     var wiping: secret.Wiping = .init(alloc);
     var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), body, .{}) catch return null;
     defer parsed.deinit();

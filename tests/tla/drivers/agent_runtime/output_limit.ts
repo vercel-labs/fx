@@ -42,14 +42,16 @@ import { TLA_ROOT, outDir, tlcToolchain, writeJson } from "../lib/tlc";
 
 type Kind = "tool" | "text" | "cut_complete" | "cut_only" | "cut_closed" | "cut_text" | "cut_empty";
 // A reply the gateway serves; each is the model's kind of the same name, but
-// cut_dropped is a cut_only.
-type Served = Kind | "cut_dropped";
+// cut_dropped is a cut_only (at the fallback, so it still raises), and
+// cut_*_over exceed the fallback by one token (so a first cut leaves it unset).
+type Served = Kind | "cut_dropped" | "cut_text_over" | "cut_empty_over" | "cut_complete_over";
 type Carry = "prompt" | "tools" | "ran_note" | "ran_note_again" | "note" | "note_again" | "text_note" | "text_note_again" | "unknown";
 type Outcome = "answered" | "failed_cut" | "step_limit" | "unknown";
 type Observation = {
   id: string;
   limit: number;
   replies: Kind[];
+  over: boolean[];
   sent: Carry[];
   big: boolean[];
   answer: number;
@@ -66,16 +68,27 @@ type Verdict = "ACCEPTED" | "REJECTED" | "TOOL_ERROR";
 
 const KINDS: Kind[] = ["tool", "text", "cut_complete", "cut_only", "cut_closed", "cut_text", "cut_empty"];
 const SERVED: Served[] = [...KINDS, "cut_dropped"];
-const modelKind = (served: Served): Kind => (served === "cut_dropped" ? "cut_only" : served);
+const isOver = (served: Served): boolean => served === "cut_text_over" || served === "cut_empty_over" || served === "cut_complete_over";
+const modelKind = (served: Served): Kind => {
+  switch (served) {
+    case "cut_dropped": return "cut_only";
+    case "cut_text_over": return "cut_text";
+    case "cut_empty_over": return "cut_empty";
+    case "cut_complete_over": return "cut_complete";
+    default: return served;
+  }
+};
 // Every kind the model knows, including one the gateway cannot produce: its
 // client gives a call with no id an id of fx's own.
 const MODEL_KINDS = [...KINDS, "cut_bad_id"];
 const LIMITS = [0, 1, 2];
 const MODEL = "google/gemini-4-carbon";
 // An unset catalog output limit starts absent and a cut reply raises it to
-// fx's full-window bound (src/core/config/model_capabilities.zig).
+// fx's full-window bound unless observed output already exceeded that bound
+// (src/core/config/model_capabilities.zig).
 const BOUND: number | null = null;
 const RAISED = 65536;
+const OVER = RAISED + 1;
 // What fx sends back and shows (src/core/agent/runtime/orchestrator.zig).
 const NOTE = "Your last reply reached";
 const RAN = "fx ran its";
@@ -135,6 +148,22 @@ function scripts(): Array<{ limit: number; script: Served[] }> {
     const script = Array.from({ length }, () => SERVED[Math.floor(next() * SERVED.length)]!);
     cases.push({ limit: LIMITS[Math.floor(next() * LIMITS.length)]!, script });
   }
+  // Over-fallback cut sequences cover NeverLowerBelowObserved (including a
+  // shorter second cut staying unset and a second over-fallback cut after a
+  // normal raise staying raised) without expanding the exhaustive sweep.
+  const overScripts: Served[][] = [
+    ["cut_text_over"],
+    ["cut_empty_over"],
+    ["cut_complete_over"],
+    ["cut_text_over", "cut_text"],
+    ["cut_text_over", "cut_empty"],
+    ["cut_text_over", "cut_text_over", "cut_text_over"],
+    ["cut_text_over", "tool", "cut_text"],
+    ["cut_text", "cut_text_over"],
+    ["cut_dropped", "cut_text_over"],
+    ["tool", "cut_empty_over", "cut_empty"],
+  ];
+  for (const script of overScripts) for (const limit of LIMITS) cases.push({ limit, script });
   return cases;
 }
 
@@ -236,6 +265,26 @@ async function runTurn(helpers: any, id: string, limit: number, script: Served[]
           { type: "text-delta", id: `t${n}`, delta: DROPPED_PREAMBLE },
           { ...cutFinish, usage: { outputTokens: { total: RAISED, text: RAISED - 4096, reasoning: 4096 } } },
         ]);
+      case "cut_text_over":
+        return fakeGatewaySse([
+          { type: "text-delta", id: `t${n}`, delta: `PART_${id}_${n} ` },
+          { ...cutFinish, usage: { outputTokens: { total: OVER } } },
+        ]);
+      case "cut_empty_over":
+        return fakeGatewaySse([
+          { type: "reasoning-start", id: `r${n}` },
+          { type: "reasoning-delta", id: `r${n}`, delta: "thinking past the fallback" },
+          { type: "reasoning-end", id: `r${n}` },
+          { ...cutFinish, usage: { outputTokens: { total: OVER } } },
+        ]);
+      case "cut_complete_over":
+        return fakeGatewaySse([
+          { type: "tool-input-start", id: `read_${n}`, toolName: "read_file" },
+          { type: "tool-call", toolCallId: `read_${n}`, toolName: "read_file", input: { path: "notes.txt" } },
+          { type: "tool-input-start", id: `cut_${n}`, toolName: "edit_file" },
+          { type: "tool-input-delta", id: `cut_${n}`, delta: '{"path":"notes.txt","old_string":"fix' },
+          { ...cutFinish, usage: { outputTokens: { total: OVER } } },
+        ]);
     }
   };
   const gateway = helpers.startDynamicFakeGateway(() => {
@@ -313,6 +362,7 @@ async function runTurn(helpers: any, id: string, limit: number, script: Served[]
       id,
       limit,
       replies: served,
+      over: servedAs.map(isOver),
       sent,
       big: limits.map((value) => value === RAISED),
       answer,
@@ -331,7 +381,7 @@ const seq = (values: Array<string | boolean>) =>
 
 function observedModule(observations: Observation[]): string {
   const value = (o: Observation) =>
-    `[limit |-> ${o.limit}, replies |-> ${seq(o.replies)}, sent |-> ${seq(o.sent)}, ` +
+    `[limit |-> ${o.limit}, replies |-> ${seq(o.replies)}, over |-> ${seq(o.over)}, sent |-> ${seq(o.sent)}, ` +
     `big |-> ${seq(o.big)}, answer |-> ${o.answer}, outcome |-> ${str(o.outcome)}]`;
   return [
     "----------------------- MODULE OutputLimitObserved -----------------------",
@@ -451,9 +501,14 @@ async function main(): Promise<number> {
     return 1;
   }
   if (options.selfCheck) {
-    const today = await runTrace(observations, "today", out);
-    console.log(`self-check, the model of fx before the change: ${today.verdict} (must be REJECTED)`);
-    if (today.verdict !== "REJECTED") return today.verdict === "TOOL_ERROR" ? 2 : 1;
+    for (const [bug, label] of [
+      ["today", "the model of fx before the change"],
+      ["lower_below_observed", "the model that caps below observed output"],
+    ] as const) {
+      const check = await runTrace(observations, bug, out);
+      console.log(`self-check, ${label}: ${check.verdict} (must be REJECTED)`);
+      if (check.verdict !== "REJECTED") return check.verdict === "TOOL_ERROR" ? 2 : 1;
+    }
   }
   console.log("ACCEPTED");
   return 0;

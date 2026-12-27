@@ -72,6 +72,8 @@ pub const EndFacts = struct {
     /// never began, as for a start that failed or that the child's worker
     /// refused; null for a work whose turn began.
     unrun_messages: ?usize = null,
+    /// True when a completed work experienced at least one automatic retry.
+    recovered_from_retry: bool = false,
 };
 
 pub const ActiveWork = struct {
@@ -1394,6 +1396,8 @@ const FinishData = struct {
     cause: ?json_decode.Text = null,
     /// `EndFacts.unrun_messages`. Older fx ignores it.
     unrun: ?usize = null,
+    /// `EndFacts.recovered_from_retry`. Older fx ignores it.
+    recovered: ?bool = null,
     /// The child is closed for good (`closeLines`). Older fx ignores it.
     closed: ?bool = null,
     /// The report rule the work ended under, when a message changed it while
@@ -1529,10 +1533,11 @@ fn endFactsOf(by: ?[]const u8, cause: ?[]const u8) EndFacts {
 fn finishEndFacts(data: ?[]const u8) EndFacts {
     const bytes = data orelse return .{};
     var buf: ChildDataBuffer = undefined;
-    const Wire = struct { by: ?[]const u8 = null, cause: ?[]const u8 = null, unrun: ?usize = null };
+    const Wire = struct { by: ?[]const u8 = null, cause: ?[]const u8 = null, unrun: ?usize = null, recovered: ?bool = null };
     const wire = parseChildData(Wire, .string, &buf, bytes) orelse return .{};
     var end = endFactsOf(wire.by, wire.cause);
     end.unrun_messages = wire.unrun;
+    end.recovered_from_retry = wire.recovered orelse false;
     return end;
 }
 
@@ -1628,6 +1633,7 @@ fn finishDataWithTaint(arena: Allocator, failure: ?[]const u8, report_owed: bool
             .by = if (report_owed and end.started_by != .parent) .{ .text = @tagName(end.started_by) } else null,
             .cause = if (!report_owed) null else if (end.cause) |cause| .{ .text = @tagName(cause) } else null,
             .unrun = if (report_owed) end.unrun_messages else null,
+            .recovered = if (report_owed and end.recovered_from_retry) true else null,
             .rule = if (rule) |value| .{ .text = @tagName(value) } else null,
             .peer_tainted = if (peer_tainted) true else null,
         },
@@ -1659,6 +1665,44 @@ test "a finish whose work never began saves its failure and how many messages ne
     try std.testing.expectEqual(longest.len, finishFailure(escaped).?.view().len);
 }
 
+test "childFromFolded rejects failure on non-failed outcome and masks failure on failed outcome" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const fingerprint: [64]u8 = @splat('0');
+    const work: ActiveWork = .{ .id = @constCast("w1"), .message = @constCast(""), .created_at_ms = 0 };
+    const spawn = try spawnData(arena_state.allocator(), "worker", &fingerprint, null, .final, .parent, null, null, work);
+    var entry: session_adapter.Child = .{
+        .id = @constCast("c1"),
+        .work_id = @constCast("w1"),
+        .open = false,
+        .outcome = .ok,
+        .spawn_data = @constCast(spawn),
+        .finish_data = @constCast("{\"failure\":\"stale boom\",\"report\":false}"),
+        .seq = 1,
+    };
+    try std.testing.expectError(error.InvalidState, childFromFolded(std.testing.allocator, entry));
+    entry.outcome = .failed;
+    entry.finish_data = @constCast("{\"failure\":\"HTTP 401 Bearer sk-proj-SyntheticFixtureSecret9876543210abcdef\",\"report\":true}");
+    var child = try childFromFolded(std.testing.allocator, entry);
+    defer child.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(?Outcome, .failed), child.last_outcome);
+    const loaded = child.last_failure.?.view();
+    try std.testing.expect(std.mem.find(u8, loaded, "HTTP 401") != null);
+    try std.testing.expect(std.mem.find(u8, loaded, "SyntheticFixture") == null);
+}
+
+test "finishData persists recovered_from_retry only when a report is owed and defaults false on old records" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const owed = (try finishData(arena, null, true, .{ .recovered_from_retry = true }, null)).?;
+    try std.testing.expect(std.mem.find(u8, owed, "\"recovered\":true") != null);
+    try std.testing.expect(finishEndFacts(owed).recovered_from_retry);
+    try std.testing.expect(try finishData(arena, null, false, .{ .recovered_from_retry = true }, null) == null);
+    try std.testing.expect(!finishEndFacts("{\"report\":true}").recovered_from_retry);
+    try std.testing.expect(!finishEndFacts("{\"report\":true,\"recovered\":\"yes\"}").recovered_from_retry);
+}
+
 /// The most bytes of a child line's data that the session keeps, so the most
 /// that a decoder of saved child bytes reads.
 const fuzz_child_data_bytes = session_adapter.max_child_data_bytes;
@@ -1666,7 +1710,7 @@ const fuzz_child_data_bytes = session_adapter.max_child_data_bytes;
 /// Every decoder of a child line's saved data in this file, on fuzzed input:
 /// first on raw bytes (`fuzzChildBytes`), then on facts fx writes
 /// (`fuzzChildFacts`). A new decoder of saved child bytes belongs in both
-/// (R3.2).
+/// (RULES H8).
 fn fuzzChildData(_: void, smith: *std.testing.Smith) anyerror!void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -1809,7 +1853,8 @@ fn fuzzChildFacts(arena: Allocator, smith: *std.testing.Smith) !void {
     const causes = std.enums.values(Cause);
     const cause_index = smith.index(causes.len + 1);
     const unrun: ?usize = if (smith.value(bool)) smith.value(usize) else null;
-    const end: EndFacts = .{ .started_by = started_by, .cause = if (cause_index < causes.len) causes[cause_index] else null, .unrun_messages = unrun };
+    const recovered_from_retry = smith.value(bool);
+    const end: EndFacts = .{ .started_by = started_by, .cause = if (cause_index < causes.len) causes[cause_index] else null, .unrun_messages = unrun, .recovered_from_retry = recovered_from_retry };
     var failure_buffer: [types.ModelFailureDiagnostic.max_bytes]u8 = undefined;
     const failure_bytes = failure_buffer[0..smith.slice(&failure_buffer)];
     const owed = smith.value(bool);
@@ -1818,7 +1863,8 @@ fn fuzzChildFacts(arena: Allocator, smith: *std.testing.Smith) !void {
     const outcome_index = smith.index(outcomes.len + 1);
     const outcome: ?session_adapter.ChildOutcome = if (outcome_index < outcomes.len) outcomes[outcome_index] else null;
     // fx saves a failure only for a work that failed.
-    const failure: ?[]const u8 = if (outcome == .failed and failure_bytes.len > 0) failure_bytes else null;
+    const failure_diag: ?types.ModelFailureDiagnostic = if (outcome == .failed and failure_bytes.len > 0) types.ModelFailureDiagnostic.init(failure_bytes) else null;
+    const failure: ?[]const u8 = if (failure_diag) |*diag| diag.view() else null;
     // The rule a message set while the work ran, which its finish names. On
     // open work it is the finish of the work before, which fold keeps.
     const finish_rule_index = smith.index(rules.len + 1);
@@ -1912,7 +1958,7 @@ fn expectSameName(expected: ?[]const u8, found: ?[]const u8) !void {
 }
 
 /// Fails unless `found` is the failure `expected`, or both are none. A
-/// failure is any text, so a mismatch prints it escaped (R4.6).
+/// failure is any text, so a mismatch prints it escaped (RULES S8).
 fn expectSameFailure(expected: ?[]const u8, found: ?types.ModelFailureDiagnostic) !void {
     try std.testing.expectEqual(expected == null, found == null);
     if (expected) |text| try @import("fuzz_seed").expectEqualEscaped(text, found.?.view());
@@ -1928,6 +1974,8 @@ test "every saved child line's data reads without a crash on fuzzed bytes, and w
             "{\"failure\":\"start_failed: ReceiverRestarting\",\"report\":true,\"unrun\":2}",
             "{\"report\":true,\"by\":\"user\",\"cause\":\"user_stop\"}",
             "{\"report\":true,\"by\":\"child\",\"cause\":\"fx_quit\",\"unrun\":0}",
+            "{\"report\":true,\"recovered\":true}",
+            "{\"report\":true,\"recovered\":\"yes\"}",
             "{\"failure\":\"model refused\",\"report\":false}",
             "{\"closed\":true}",
             "{\"by\":[\"user\"],\"cause\":7,\"unrun\":-1}",
@@ -1955,9 +2003,9 @@ const fuzz_child_fact_seeds = seeds: {
     const seed = @import("fuzz_seed");
     const no_bytes = [_]seed.Read{ .{ .bytes = "" }, .{ .bytes = "" }, .{ .bytes = "" }, seed.value(bool, false), variantRead(session_adapter.ChildOutcome, .ok) };
     break :seeds [_][]const u8{
-        seed.encode(&(no_bytes ++ [_]seed.Read{ .{ .bytes = "reviewer" }, variantRead(reports.Rule, .every_turn), variantRead(reports.StartedBy, .child), .{ .bytes = "w1" }, variantRead(Cause, .fx_quit), seed.value(bool, true), seed.value(usize, 3), .{ .bytes = "boom" }, seed.value(bool, true), seed.value(bool, false), variantRead(session_adapter.ChildOutcome, .failed) })),
-        seed.encode(&(no_bytes ++ [_]seed.Read{ .{ .bytes = "" }, variantRead(reports.Rule, null), variantRead(reports.StartedBy, .user), .{ .bytes = "" }, variantRead(Cause, null), seed.value(bool, false), .{ .bytes = "" }, seed.value(bool, false), seed.value(bool, false), variantRead(session_adapter.ChildOutcome, .ok) })),
-        seed.encode(&(no_bytes ++ [_]seed.Read{ .{ .bytes = "" }, variantRead(reports.Rule, .final), variantRead(reports.StartedBy, .parent), .{ .bytes = "\x1d" }, variantRead(Cause, .user_close), seed.value(bool, true), seed.value(usize, 0), .{ .bytes = "" }, seed.value(bool, true), seed.value(bool, false), variantRead(session_adapter.ChildOutcome, .lost) })),
+        seed.encode(&(no_bytes ++ [_]seed.Read{ .{ .bytes = "reviewer" }, variantRead(reports.Rule, .every_turn), variantRead(reports.StartedBy, .child), .{ .bytes = "w1" }, variantRead(Cause, .fx_quit), seed.value(bool, true), seed.value(usize, 3), seed.value(bool, false), .{ .bytes = "boom" }, seed.value(bool, true), seed.value(bool, false), variantRead(session_adapter.ChildOutcome, .failed) })),
+        seed.encode(&(no_bytes ++ [_]seed.Read{ .{ .bytes = "" }, variantRead(reports.Rule, null), variantRead(reports.StartedBy, .user), .{ .bytes = "" }, variantRead(Cause, null), seed.value(bool, false), seed.value(bool, true), .{ .bytes = "" }, seed.value(bool, false), seed.value(bool, false), variantRead(session_adapter.ChildOutcome, .ok) })),
+        seed.encode(&(no_bytes ++ [_]seed.Read{ .{ .bytes = "" }, variantRead(reports.Rule, .final), variantRead(reports.StartedBy, .parent), .{ .bytes = "\x1d" }, variantRead(Cause, .user_close), seed.value(bool, true), seed.value(usize, 0), seed.value(bool, true), .{ .bytes = "" }, seed.value(bool, true), seed.value(bool, false), variantRead(session_adapter.ChildOutcome, .lost) })),
     };
 };
 
@@ -2560,7 +2608,7 @@ test "a work without the admission fields writes its spawn line as before" {
 /// child from before it was saved or one whose profile did not fit. A block
 /// from the retired `mod` source returns `error.InvalidState` so the child is
 /// left out instead of dropping its saved restrictions and reloading a
-/// same-named profile from another source (R4.2, R4.3). Any other block fx
+/// same-named profile from another source (RULES S1, RULES S7). Any other block fx
 /// would not have written, or one with no profile named beside it, is not
 /// believed: the child has none, reads its profile by name again, and a trace
 /// line says so. `scratch` holds only the parse.
@@ -2745,7 +2793,7 @@ fn childFromFolded(alloc: Allocator, entry: session_adapter.Child) !Child {
         .last_work_id = work_id,
         .last_request_fingerprint = fingerprint,
         .last_outcome = last_outcome,
-        .last_failure = finishFailure(entry.finish_data),
+        .last_failure = if (last_outcome == .failed) finishFailure(entry.finish_data) else null,
         .last_report_owed = owed.owed,
         .last_end = if (owed.owed) owed.end else .{},
         .report_rule = rule,

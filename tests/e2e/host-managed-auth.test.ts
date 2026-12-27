@@ -257,7 +257,7 @@ describe("host-managed authentication", () => {
     expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
   }, TIMEOUT);
 
-  test("an empty reply cut short gets a note with fx's limit through Grok and at low effort through Codex", async () => {
+  test("an empty reply cut short gets a note with fx's limit through Grok and keeps configured effort through Codex", async () => {
     const childEnv = env();
     const turnBodies = (path: string) => responseBodies
       .filter((entry) => entry.path === path && !entry.body.includes("Generate a short title"))
@@ -283,14 +283,14 @@ describe("host-managed authentication", () => {
       expect(sent[0]!.max_output_tokens).toBeUndefined();
       if (provider === "codex") {
         // The Codex endpoint ignores fx's limit, so the request after the
-        // note asks for less reasoning instead, which the selected model
-        // offers.
+        // note keeps the configured effort unchanged.
         expect(sent).toHaveLength(2);
         expect(sent[1]!.max_output_tokens).toBeUndefined();
         expect(sent[0]!.reasoning?.effort).toBeUndefined();
-        expect(sent[1]!.reasoning?.effort).toBe("low");
+        expect(sent[1]!.reasoning?.effort).toBeUndefined();
         expect(JSON.stringify(sent[1])).toContain("before any text or tool call, likely while thinking.");
-        expect(asked.stderr).toContain("Asking the model to take a smaller step, at low effort.");
+        expect(asked.stderr).toContain("Asking the model to take a smaller step.");
+        expect(asked.stderr).not.toContain("low effort");
         expect(asked.stderr).not.toContain("The next requests allow");
         expect(asked.stdout).toContain("CODEX_HOST_MANAGED_OK");
       } else {
