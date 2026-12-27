@@ -140,8 +140,8 @@
 //! - `interrupted_turn`, only when the last turn was interrupted by the user:
 //!   `in_flight_tool`, `in_flight_args` (masked, the first 1200 bytes),
 //!   `in_flight_args_bytes`, and `completed_tools`, a list of names. A
-//!   `web_fetch` call, and a toolbox run that may hold its URL, has no
-//!   `in_flight_args` or `in_flight_args_bytes`.
+//!   peer-tainted turn, a `web_fetch` call, and a toolbox run that may hold
+//!   its URL have no `in_flight_args` or `in_flight_args_bytes`.
 //! - `key_stops`: `retained`, the stop keys the bounded ring holds for this
 //!   chat, at most 16; `capacity`; and `overwritten_before`, the stop keys
 //!   since fx started, in any chat, that the ring no longer holds. A stop
@@ -526,6 +526,8 @@ const profile_paths = @import("../shared/profile_paths.zig");
 const shell_resolver = @import("../terminal/shell_resolver.zig");
 const shell_snapshot = @import("../terminal/shell_snapshot.zig");
 const display_width = @import("../shared/display_width.zig");
+const agent_frame = @import("../shared/agent_frame.zig");
+const history_range = @import("../shared/history_range.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const tool_presentation = @import("../tooling/tool_presentation.zig");
 const types = @import("../shared/types.zig");
@@ -2224,14 +2226,27 @@ fn lastInterruptedTurn(items: []const types.HistoryTurn) ?types.InterruptedHisto
     };
 }
 
+fn executionHasPeerTaint(execution: types.ExecutionMemory) bool {
+    return execution.peer_tainted_prefix or history_range.steeringHasPeerTaint(execution.steering);
+}
+
+fn interruptedTurnIsPeerTainted(entry: types.InterruptedHistoryTurn) bool {
+    if (entry.user.author == .peer) return true;
+    if (entry.user.author != .user and agent_frame.isPeerTaintedFrameNoAlloc(entry.user.text)) return true;
+    if (executionHasPeerTaint(entry.execution)) return true;
+    if (entry.saved_execution) |saved| return executionHasPeerTaint(saved);
+    return false;
+}
+
 fn writeInterruptedTurn(r: *Records, history: []const types.HistoryTurn) !void {
     const entry = lastInterruptedTurn(history) orelse return;
+    const peer_tainted = interruptedTurnIsPeerTainted(entry);
     try r.begin("interrupted_turn");
     if (entry.tool_call) |call| {
         try r.text("in_flight_tool", traceToolDisplayName(call.name));
-        // A call that may hold a fetch's URL keeps no arguments, as a
-        // finished one keeps none.
-        if (call.arguments_json.len > 0 and !diagnostics.omitsToolPayloads(call.name, call.arguments_json)) {
+        // A peer-tainted turn or a call that may hold a fetch's URL keeps no
+        // arguments, as a finished one keeps none.
+        if (call.arguments_json.len > 0 and !peer_tainted and !diagnostics.omitsToolPayloads(call.name, call.arguments_json)) {
             try r.maskedTool("in_flight_args", call.arguments_json[0..text_utils.secretSafePrefixLen(call.arguments_json, tool_args_max_bytes)]);
             try r.number("in_flight_args_bytes", call.arguments_json.len);
         }
@@ -9292,6 +9307,68 @@ test "trace interrupted toolbox run of web_fetch carries no URL, as an interrupt
     var trace = try w.trace();
     defer trace.deinit();
     try std.testing.expectEqualStrings("{\"open\":\"zig\"}", try testString(try trace.one("interrupted_turn"), "in_flight_args"));
+}
+
+test "trace interrupted peer-tainted turn omits in_flight_args and in_flight_args_bytes" {
+    const tainted_frame = agent_frame.report_header ++ "{\"agent\":\"reviewer\",\"output\":\"ok\",\"peer_tainted\":true}\n";
+    const peer_steer_frame = agent_frame.message_header ++ "{\"agent\":\"@peer\",\"source\":\"intercom\",\"peer_id\":\"p1\",\"message_id\":\"m1\",\"message\":\"hi\"}\n";
+    const clean_frame = agent_frame.report_header ++ "{\"agent\":\"reviewer\",\"output\":\"ok\"}\n";
+    const call: types.ToolCall = .{
+        .id = "call_1",
+        .name = "read_file",
+        .arguments_json = "{\"path\":\"PEER_ARG_SECRET_999\"}",
+    };
+    var flag_steering = [_]types.PersistedSteering{.{
+        .text = @constCast("redirect"),
+        .after_tool_step_count = 0,
+        .peer_tainted = true,
+    }};
+    var framed_steering = [_]types.PersistedSteering{.{
+        .text = @constCast(peer_steer_frame),
+        .after_tool_step_count = 0,
+    }};
+    var saved_flag_steering = [_]types.PersistedSteering{.{
+        .text = @constCast("later"),
+        .after_tool_step_count = 0,
+        .peer_tainted = true,
+    }};
+    const tainted_cases = [_]types.InterruptedHistoryTurn{
+        .{ .user = .{ .text = @constCast("from peer"), .author = .peer }, .tool_call = call },
+        .{ .user = .{ .text = @constCast(tainted_frame), .author = .child }, .tool_call = call },
+        .{ .user = .{ .text = @constCast("go") }, .tool_call = call, .execution = .{ .peer_tainted_prefix = true } },
+        .{ .user = .{ .text = @constCast("go") }, .tool_call = call, .execution = .{ .steering = &flag_steering } },
+        .{ .user = .{ .text = @constCast("go") }, .tool_call = call, .execution = .{ .steering = &framed_steering } },
+        .{ .user = .{ .text = @constCast("go") }, .tool_call = call, .saved_execution = .{ .peer_tainted_prefix = true } },
+        .{ .user = .{ .text = @constCast("go") }, .tool_call = call, .saved_execution = .{ .steering = &saved_flag_steering } },
+    };
+    for (tainted_cases) |entry| {
+        const history = [_]types.HistoryTurn{.{ .interrupted = entry }};
+        const w = try TestWriter.create();
+        defer w.destroy();
+        try writeInterruptedTurn(&w.records, &history);
+        var trace = try w.trace();
+        defer trace.deinit();
+        try expectNotIn(w.out.written(), "PEER_ARG_SECRET_999");
+        const record = try trace.one("interrupted_turn");
+        try std.testing.expectEqualStrings("read_file", try testString(record, "in_flight_tool"));
+        try expectAbsent(record, "in_flight_args");
+        try expectAbsent(record, "in_flight_args_bytes");
+    }
+
+    // A user quoting a tainted frame or a clean child report keeps its arguments.
+    const clean_cases = [_]types.InterruptedHistoryTurn{
+        .{ .user = .{ .text = @constCast(tainted_frame), .author = .user }, .tool_call = call },
+        .{ .user = .{ .text = @constCast(clean_frame), .author = .child }, .tool_call = call },
+    };
+    for (clean_cases) |entry| {
+        const history = [_]types.HistoryTurn{.{ .interrupted = entry }};
+        const w = try TestWriter.create();
+        defer w.destroy();
+        try writeInterruptedTurn(&w.records, &history);
+        var trace = try w.trace();
+        defer trace.deinit();
+        try std.testing.expectEqualStrings(call.arguments_json, try testString(try trace.one("interrupted_turn"), "in_flight_args"));
+    }
 }
 
 test "a report does not say an MCP server is signed out before fx has read the saved logins" {

@@ -13,6 +13,33 @@ const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
 
+/// Three-state atomic latch for `ChildRun` peer taint: keeps initial
+/// `ChildRun.peer_tainted` immutable (avoiding data races) while letting a
+/// clean user turn on a reused run clear it and a later taint re-latch it.
+const PeerTaintLatch = struct {
+    const initial: u8 = 0;
+    const cleared: u8 = 1;
+    const tainted: u8 = 2;
+
+    state: std.atomic.Value(u8) = .init(initial),
+
+    pub fn init(value: bool) PeerTaintLatch {
+        return .{ .state = .init(if (value) tainted else initial) };
+    }
+
+    pub fn load(self: *const PeerTaintLatch, comptime order: std.lang.AtomicOrder) bool {
+        return self.state.load(order) == tainted;
+    }
+
+    pub fn store(self: *PeerTaintLatch, value: bool, comptime order: std.lang.AtomicOrder) void {
+        self.state.store(if (value) tainted else cleared, order);
+    }
+
+    pub fn swap(self: *PeerTaintLatch, value: bool, comptime order: std.lang.AtomicOrder) bool {
+        return self.state.swap(if (value) tainted else cleared, order) == tainted;
+    }
+};
+
 pub const ChildRun = struct {
     /// The child's session id. Owned.
     child_id: []u8,
@@ -38,11 +65,14 @@ pub const ChildRun = struct {
     root_user_intent_context: []u8 = &.{},
     root_user_messages: [][]u8 = &.{},
     root_user_evidence_complete: bool = false,
+    /// Whether the run started peer-tainted. Immutable after initialization;
+    /// `acquired_peer_taint` tracks mid-turn latches and clean user-turn resets
+    /// atomically without racing on this field.
     peer_tainted: bool = false,
     /// Atomic latch set when the active turn acquires peer taint mid-turn (such
-    /// as delayed tainted steering), so both worker and main loop observe it
-    /// without racing.
-    acquired_peer_taint: std.atomic.Value(bool) = .init(false),
+    /// as delayed tainted steering), and cleared when a reused run starts a
+    /// clean user turn, so both worker and main loop observe it without racing.
+    acquired_peer_taint: PeerTaintLatch = .{},
     /// The worker turn id queued for this managed run's prompt, or 0 when not
     /// yet named.
     prompt_turn_id: u64 = 0,
@@ -92,14 +122,26 @@ pub const ChildRun = struct {
         };
     }
 
-    /// True when the run started peer-tainted or acquired taint mid-turn.
+    /// True when the run started peer-tainted (and was not cleared for a later
+    /// clean user turn) or acquired taint mid-turn.
     pub fn isPeerTainted(self: *const ChildRun) bool {
-        return self.peer_tainted or self.acquired_peer_taint.load(.acquire);
+        return switch (self.acquired_peer_taint.state.load(.acquire)) {
+            PeerTaintLatch.initial => self.peer_tainted,
+            PeerTaintLatch.cleared => false,
+            else => true,
+        };
     }
 
     /// Latches peer taint acquired during the active turn.
     pub fn markPeerTainted(self: *ChildRun) void {
-        self.acquired_peer_taint.store(true, .release);
+        self.acquired_peer_taint.state.store(PeerTaintLatch.tainted, .seq_cst);
+    }
+
+    /// Resets initial and acquired peer taint for a new user turn on a reused
+    /// run. Callers must order this with `markPeerTainted` (for example on the
+    /// worker at turn start, or before checking worker taint with a re-check).
+    pub fn resetPeerTaint(self: *ChildRun, is_tainted: bool) void {
+        self.acquired_peer_taint.store(is_tainted, .seq_cst);
     }
 
     /// True while the run's turn is in flight on the child agent.
@@ -214,4 +256,29 @@ test "freeing a child's run frees its owned subagent_context" {
     run.system_prompt = try alloc.dupe(u8, "base");
     run.subagent_context = try alloc.dupe(u8, "<subagent_role>worker</subagent_role>");
     run.deinit(alloc);
+}
+
+test "clearing acquired_peer_taint resets initial peer_tainted for a reused run and allows re-latching" {
+    const alloc = std.testing.allocator;
+    var completion: Completion = .{};
+    var run = try testRun(alloc, &completion);
+    defer run.deinit(alloc);
+    run.peer_tainted = true;
+
+    try std.testing.expect(run.isPeerTainted());
+    try std.testing.expect(!run.acquired_peer_taint.load(.acquire));
+
+    run.acquired_peer_taint.store(false, .release);
+    try std.testing.expect(!run.isPeerTainted());
+    try std.testing.expect(!run.acquired_peer_taint.load(.acquire));
+    try std.testing.expect(run.peer_tainted);
+
+    run.markPeerTainted();
+    try std.testing.expect(run.isPeerTainted());
+    try std.testing.expect(run.acquired_peer_taint.load(.acquire));
+
+    run.resetPeerTaint(false);
+    try std.testing.expect(!run.isPeerTainted());
+    run.resetPeerTaint(true);
+    try std.testing.expect(run.isPeerTainted());
 }

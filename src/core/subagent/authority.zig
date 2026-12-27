@@ -500,22 +500,14 @@ pub const Resolver = struct {
     /// the mode its own subagents follow. Reads the registry without the
     /// store lock, so the main loop can call it while a save runs.
     pub fn currentMode(self: *Resolver, alloc: Allocator, child_id: []const u8) Error!types.PermissionMode {
-        return self.liveMode(alloc, child_id, null);
+        return self.liveModeWithTaint(alloc, child_id, null, false);
     }
 
     /// `currentMode`, but a turn the user typed (`user_mode`) stands in for
-    /// the mode its work was sent under, as `resolveForUser` decides it. It
-    /// reads only the registry and the hosts' modes and keeps nothing in
-    /// `alloc`, so its hooks can ask it at every event.
-    pub fn liveMode(
-        self: *Resolver,
-        alloc: Allocator,
-        child_id: []const u8,
-        user_mode: ?types.PermissionMode,
-    ) Error!types.PermissionMode {
-        return self.liveModeWithTaint(alloc, child_id, user_mode, false);
-    }
-
+    /// the mode its work was sent under, as `resolveForUser` decides it, and
+    /// `user_peer_tainted` folds in live turn taint. It reads only the
+    /// registry and the hosts' modes and keeps nothing in `alloc`, so its
+    /// hooks can ask it at every event.
     pub fn liveModeWithTaint(
         self: *Resolver,
         alloc: Allocator,

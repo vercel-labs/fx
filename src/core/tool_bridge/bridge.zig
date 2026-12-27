@@ -144,7 +144,8 @@ pub const Registration = struct {
     /// only after they end. Guarded by the bridge mutex.
     in_use: u32 = 0,
     /// The user's requests as the shell call that started the command saw
-    /// them, owned, for each check's automatic review.
+    /// them, owned, for each check's automatic review. Guarded by the bridge
+    /// mutex; cleared once `facts.peer_tainted` latches and `in_use` is zero.
     root_user_intent_context: []u8,
     /// One permission check of this command at a time, so a person answers
     /// its prompts in the order its calls came. Another command's checks,
@@ -155,6 +156,8 @@ pub const Registration = struct {
     /// in that order.
     variables: [child_env.bridge_variable_names.len]command_runner.EnvironmentVariable = undefined,
     /// What `hello` and `info` answer, with owned copies of the strings.
+    /// `facts.peer_tainted` is guarded by the bridge mutex and latches only
+    /// from false to true.
     facts: Facts = .{},
 
     /// The variables a command needs to reach the bridge as this owner,
@@ -277,7 +280,7 @@ pub fn registerForBuild(comptime session_commands: bool, agent: capability_mod.A
     // The core holds the bridge's own registration and its owners.
     if (bridge.registrations.items.len + 1 >= mcp_call.max_owners) return error.McpCallBridgeFull;
     try bridge.registrations.ensureUnusedCapacity(gpa, 1);
-    const intent = try gpa.dupe(u8, root_user_intent_context);
+    const intent = try gpa.dupe(u8, if (facts.peer_tainted) "" else root_user_intent_context);
     errdefer gpa.free(intent);
     const owned = try ownFacts(facts);
     errdefer freeFacts(owned);
@@ -357,6 +360,32 @@ pub fn follow(id: u64, agent_id: u32, row: ?capability_mod.RowTarget) ?*Registra
     registration.row = row;
     debug_trace.logf("mcp-call", "a shell call follows command owner={d}; its calls' rows show in its group", .{id});
     return registration;
+}
+
+/// Monotonically latches peer taint onto the registered command `id` of agent
+/// `agent_id`, whether or not a shell call is currently following it, and
+/// clears its stored `root_user_intent_context` once no request borrows it.
+/// Later openings see `peer_tainted = true` and an empty intent context.
+pub fn markPeerTainted(id: u64, agent_id: u32) void {
+    const io = io_mod.getIo();
+    bridge.mutex.lockUncancelable(io);
+    defer bridge.mutex.unlock(io);
+    const registration = findLocked(id) orelse return;
+    if (registration.agent.id != agent_id) {
+        debug_trace.logf("mcp-call", "a shell call of another agent does not taint this command owner={d} owner_agent={d} caller_agent={d}", .{ id, registration.agent.id, agent_id });
+        return;
+    }
+    registration.facts.peer_tainted = true;
+    clearTaintedIntentLocked(registration);
+}
+
+/// Frees a tainted registration's saved intent context once no request can
+/// still borrow the slice. Called with `bridge.mutex` held.
+fn clearTaintedIntentLocked(registration: *Registration) void {
+    if (registration.in_use == 0 and registration.facts.peer_tainted and registration.root_user_intent_context.len != 0) {
+        gpa.free(registration.root_user_intent_context);
+        registration.root_user_intent_context = &.{};
+    }
 }
 
 /// Ends a shell call's following of its command: a running call goes on, and
@@ -1288,12 +1317,15 @@ fn showStatus(io: std.Io, arena: Allocator, stream: std.Io.net.Stream, registrat
         _ = writeReply(stream, .failed, null, "fx could not show the status: out of memory.");
         return;
     };
+    const peer_tainted = registration.facts.peer_tainted;
+    const root_user_intent_context: []const u8 = if (peer_tainted) "" else registration.root_user_intent_context;
     registration.in_use += 1;
     bridge.mutex.unlock(io);
     defer {
         bridge.mutex.lockUncancelable(io);
         registration.in_use -= 1;
         bridge.changed.broadcast(io);
+        clearTaintedIntentLocked(registration);
         // As a request's end in `serve`: the command ended and no shell call
         // follows it while this ran, so the registration ends now.
         if (registration.in_use == 0 and !registration.command_running and !registration.followed) endUnusedLocked(io, registration);
@@ -1307,8 +1339,8 @@ fn showStatus(io: std.Io, arena: Allocator, stream: std.Io.net.Stream, registrat
     const capability = registration.agent.open(arena, .{
         .agent_id = registration.agent.id,
         .row = row,
-        .root_user_intent_context = registration.root_user_intent_context,
-        .peer_tainted = registration.facts.peer_tainted,
+        .root_user_intent_context = root_user_intent_context,
+        .peer_tainted = peer_tainted,
     }) catch |err| {
         debug_trace.logf("mcp-call", "status of owner={d} not shown: its agent opened no capability err={s} dropped=status bytes={d}", .{ owner, @errorName(err), text.len });
         _ = writeReply(stream, .failed, null, if (err == error.AgentEnded)
@@ -1415,6 +1447,7 @@ fn serve(stream: std.Io.net.Stream, wake_read: posix.fd_t, comptime session_comm
         }
         registration.in_use -= 1;
         bridge.changed.broadcast(io);
+        clearTaintedIntentLocked(registration);
         // The command ended and no shell call follows it while this request
         // ran: the registration ends with its last request.
         if (registration.in_use == 0 and !registration.command_running and !registration.followed) endUnusedLocked(io, registration);
@@ -1627,12 +1660,14 @@ const Check = struct {
             bridge.mutex.unlock(io);
             return .{ .capability = null, .authorization = .{ .deny = "fx could not check this call for its agent: out of memory." } };
         } else null;
+        const peer_tainted = registration.facts.peer_tainted;
+        const root_user_intent_context: []const u8 = if (peer_tainted) "" else registration.root_user_intent_context;
         bridge.mutex.unlock(io);
         const capability = registration.agent.open(arena, .{
             .agent_id = registration.agent.id,
             .row = row,
-            .root_user_intent_context = registration.root_user_intent_context,
-            .peer_tainted = registration.facts.peer_tainted,
+            .root_user_intent_context = root_user_intent_context,
+            .peer_tainted = peer_tainted,
             .cancel = cancel,
         }) catch |err| return .{
             .capability = null,
@@ -1755,6 +1790,7 @@ const FakeTool = struct {
     /// test's thread only after the request ends.
     last_intent: [64]u8 = undefined,
     last_intent_len: std.atomic.Value(usize) = .init(0),
+    last_peer_tainted: std.atomic.Value(bool) = .init(false),
     /// Whether the agent's surface shows a status (`Capability.status_fn`).
     shows_status: bool = true,
     /// Statuses shown, and the last one's text and the shell call of the row
@@ -1791,6 +1827,7 @@ const FakeTool = struct {
         const intent = opening.root_user_intent_context[0..@min(opening.root_user_intent_context.len, self.last_intent.len)];
         @memcpy(self.last_intent[0..intent.len], intent);
         self.last_intent_len.store(intent.len, .release);
+        self.last_peer_tainted.store(opening.peer_tainted, .release);
         if (opening.row) |row| {
             const call_id = row.shell_call.call_id[0..@min(row.shell_call.call_id.len, self.last_row_call.len)];
             @memcpy(self.last_row_call[0..call_id.len], call_id);
@@ -3043,6 +3080,100 @@ test "each check of a command's request is given the user's requests that its sh
     const reply = try client.call(arena, std.testing.io, registration.environment(untold)[0].value, wire.parseToken(registration.environment(untold)[1].value).?, .{ .call = .{ .tool = "mcp_s_t", .arguments_json = "{}" } });
     try std.testing.expectEqual(wire.Status.ok, reply.header.status);
     try std.testing.expectEqualStrings("current_request: post the summary\n", tool.last_intent[0..tool.last_intent_len.load(.acquire)]);
+}
+
+test "markPeerTainted latches peer taint and suppresses root_user_intent_context for calls and status" {
+    if (!supported) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tool: FakeTool = .{};
+    const row: capability_mod.RowTarget = .{ .shell_call = .{ .turn_id = 4, .call_id = "shell-1" } };
+
+    // A registration started peer-tainted never retains its intent context.
+    {
+        const tainted = try register(tool.agentCapability(), row, "current_request: secret\n", .{ .peer_tainted = true });
+        defer endCommandAndUnfollow(tainted);
+        try std.testing.expectEqualStrings("", tainted.root_user_intent_context);
+        const vars = tainted.environment(untold);
+        const reply = try client.call(arena, std.testing.io, vars[0].value, wire.parseToken(vars[1].value).?, .{ .call = .{ .tool = "mcp_s_t", .arguments_json = "{}" } });
+        try std.testing.expectEqual(wire.Status.ok, reply.header.status);
+        try std.testing.expect(tool.last_peer_tainted.load(.acquire));
+        try std.testing.expectEqualStrings("", tool.last_intent[0..tool.last_intent_len.load(.acquire)]);
+    }
+
+    // A clean registration ignores taint from another agent, latches for its own
+    // agent even while followed, and stays tainted across unfollow/follow.
+    {
+        const registration = try register(tool.agentCapability(), row, "current_request: deploy\n", .{});
+        const id = commandId(registration);
+        const socket_path = try arena.dupe(u8, registration.environment(untold)[0].value);
+        const token = wire.parseToken(registration.environment(untold)[1].value).?;
+        var followed: ?*Registration = registration;
+        defer {
+            commandEnded(id);
+            if (followed) |reg| unfollow(reg);
+            settle() catch |err| std.debug.panic("the bridge did not settle: {t}", .{err});
+        }
+
+        _ = try client.call(arena, std.testing.io, socket_path, token, .{ .call = .{ .tool = "mcp_s_t", .arguments_json = "{}" } });
+        try std.testing.expect(!tool.last_peer_tainted.load(.acquire));
+        try std.testing.expectEqualStrings("current_request: deploy\n", tool.last_intent[0..tool.last_intent_len.load(.acquire)]);
+
+        markPeerTainted(id, tool.agent_id + 1);
+        try std.testing.expect(!registration.facts.peer_tainted);
+        try std.testing.expectEqualStrings("current_request: deploy\n", registration.root_user_intent_context);
+
+        try std.testing.expectEqual(@as(?*Registration, null), follow(id, tool.agent_id, row));
+        markPeerTainted(id, tool.agent_id);
+        try std.testing.expect(registration.facts.peer_tainted);
+        try std.testing.expectEqualStrings("", registration.root_user_intent_context);
+
+        _ = try client.call(arena, std.testing.io, socket_path, token, .{ .call = .{ .tool = "mcp_s_t", .arguments_json = "{}" } });
+        try std.testing.expect(tool.last_peer_tainted.load(.acquire));
+        try std.testing.expectEqualStrings("", tool.last_intent[0..tool.last_intent_len.load(.acquire)]);
+
+        tool.last_peer_tainted.store(false, .release);
+        tool.last_intent_len.store(3, .release);
+        _ = try client.call(arena, std.testing.io, socket_path, token, .{ .status = "working" });
+        try std.testing.expect(tool.last_peer_tainted.load(.acquire));
+        try std.testing.expectEqualStrings("", tool.last_intent[0..tool.last_intent_len.load(.acquire)]);
+
+        unfollow(followed.?);
+        followed = null;
+        followed = follow(id, tool.agent_id, row) orelse return error.TestUnexpectedResult;
+        tool.last_peer_tainted.store(false, .release);
+        _ = try client.call(arena, std.testing.io, socket_path, token, .{ .call = .{ .tool = "mcp_s_t", .arguments_json = "{}" } });
+        try std.testing.expect(tool.last_peer_tainted.load(.acquire));
+        try std.testing.expectEqualStrings("", tool.last_intent[0..tool.last_intent_len.load(.acquire)]);
+    }
+
+    // Tainting while a request is in flight defers freeing the stored intent
+    // slice until the request ends, while suppressing it on later openings.
+    {
+        var gated: FakeTool = .{};
+        gated.gate.store(true, .release);
+        const registration = try register(gated.agentCapability(), row, "current_request: in-flight\n", .{});
+        defer endCommandAndUnfollow(registration);
+        var calls: [1]PendingCall = undefined;
+        var threads: [1]std.Thread = undefined;
+        try startCalls(&calls, &threads, registration);
+        defer finishCalls(&calls, &threads);
+        defer releaseGate(&gated);
+
+        try waitFor(&gated.authorizing);
+        markPeerTainted(commandId(registration), gated.agent_id);
+        releaseGate(&gated);
+        try waitFor(&calls[0].done);
+        try waitForConnections(std.testing.io, 0);
+
+        try std.testing.expect(registration.facts.peer_tainted);
+        try std.testing.expectEqualStrings("", registration.root_user_intent_context);
+        const vars = registration.environment(untold);
+        _ = try client.call(arena, std.testing.io, vars[0].value, wire.parseToken(vars[1].value).?, .{ .call = .{ .tool = "mcp_s_t", .arguments_json = "{}" } });
+        try std.testing.expect(gated.last_peer_tainted.load(.acquire));
+        try std.testing.expectEqualStrings("", gated.last_intent[0..gated.last_intent_len.load(.acquire)]);
+    }
 }
 
 test "the turn-wait limit is two minutes unless a positive number of milliseconds is given" {

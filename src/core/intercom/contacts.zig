@@ -12,14 +12,17 @@
 //! `syncDir`.
 //!
 //! Scanning is read-only by default (`prune_stale = false`, `O_RDONLY` +
-//! `LOCK_SH | LOCK_NB`). When `prune_stale = true`, scanners upgrade to
-//! `O_RDWR` + `LOCK_EX | LOCK_NB`, verify `(st_dev, st_ino)` via `stillAt`
+//! `LOCK_SH | LOCK_NB`). When `prune_stale = true`, scanners serialize behind
+//! `.tmp/.prune.lock`, prove each candidate is dead under `O_RDONLY` +
+//! `LOCK_SH | LOCK_NB` (never taking `LOCK_EX` on a contact lock, so probes do
+//! not mistake a stale record for live), verify `(st_dev, st_ino)` via `stillAt`
 //! before unlinking a stale pair or orphan lock, and sweep `.tmp/` entries
 //! older than `tmp_ttl_ms`. If `flock` is unsupported on the filesystem
 //! (including Darwin errno 102), records are marked `.unreadable` and kept.
 
 const std = @import("std");
 const contact_mod = @import("contact.zig");
+const doorbell = @import("doorbell.zig");
 const spool = @import("spool.zig");
 const sys = @import("sys.zig");
 
@@ -31,6 +34,7 @@ const folder_name = "intercom";
 const v2_dir_name = "v2";
 const tmp_dir_name = ".tmp";
 const take_lock_name = ".take.lock";
+const prune_lock_name = ".prune.lock";
 const record_suffix = ".json";
 const lock_suffix = ".lock";
 const tmp_suffix = ".tmp";
@@ -165,6 +169,7 @@ pub const Offer = struct {
             .busy => return error.Busy,
             .unsupported => return error.FileLocksUnsupported,
         }
+        if (!sys.stillAt(tmp_dir, take_lock, take_lock_name) or !sys.dirStillAt(dir, tmp_dir, tmp_dir_name)) return error.Busy;
 
         var nonce: [nonce_bytes]u8 = undefined;
         sys.randomHex16(io, &nonce);
@@ -260,7 +265,7 @@ const Scan = struct {
     /// Session ids whose record was stale (and unlinked when `prune_stale`).
     stale: []const []const u8 = &.{},
     /// Records skipped due to another host, incompatible version, invalid
-    /// payload, missing lock, or non-record filename.
+    /// payload, or missing lock. Non-record entries are ignored without counting.
     skipped: usize = 0,
     /// Whether the folder held more than `max_scan_files` entries.
     truncated: bool = false,
@@ -278,8 +283,8 @@ const ScanOptions = struct {
     host: []const u8,
     /// When false (default), scans open locks `O_RDONLY` with `LOCK_SH|LOCK_NB`
     /// and never unlink files. When true, stale records and orphan locks are
-    /// locked exclusively (`O_RDWR`), verified via `stillAt`, and unlinked, and
-    /// `.tmp/` entries older than 60s are swept.
+    /// serialized behind `.tmp/.prune.lock`, verified under `LOCK_SH|LOCK_NB`
+    /// and `stillAt`, and unlinked, and `.tmp/` entries older than 60s are swept.
     prune_stale: bool = false,
     /// Current Unix wall time in milliseconds (used to age `.tmp/` entries when
     /// `prune_stale` is true; `0` disables `.tmp/` sweeping).
@@ -331,7 +336,7 @@ pub fn scan(alloc: Allocator, io: Io, dir: Io.Dir, options: ScanOptions) (Alloca
                 try record_stems.append(arena, stem);
                 try seen_records.put(arena, stem, {});
             }
-        } else if (parseName(entry.name, lock_suffix) != null) {
+        } else if (options.prune_stale and parseName(entry.name, lock_suffix) != null) {
             const stem = try arena.dupe(u8, entry.name[0 .. entry.name.len - lock_suffix.len]);
             try lock_stems.append(arena, stem);
         }
@@ -344,6 +349,8 @@ pub fn scan(alloc: Allocator, io: Io, dir: Io.Dir, options: ScanOptions) (Alloca
     var winners: std.array_hash_map.String(Winner) = .empty;
     var unreadable: std.ArrayList([]const u8) = .empty;
     var stale: std.ArrayList([]const u8) = .empty;
+    var prune_lock: PruneLock = .{};
+    defer prune_lock.release(io);
 
     var scratch_state: std.heap.ArenaAllocator = .init(alloc);
     defer scratch_state.deinit();
@@ -353,7 +360,7 @@ pub fn scan(alloc: Allocator, io: Io, dir: Io.Dir, options: ScanOptions) (Alloca
         const id = stem[0..dot];
         var nonce: [nonce_bytes]u8 = undefined;
         @memcpy(&nonce, stem[dot + 1 ..]);
-        switch (try readOne(scratch_state.allocator(), io, dir, id, &nonce, options)) {
+        switch (try readOne(scratch_state.allocator(), io, dir, id, &nonce, options, &prune_lock)) {
             .found => |contact| {
                 const gop = try winners.getOrPut(arena, id);
                 if (!gop.found_existing or isNewer(contact, &nonce, gop.value_ptr.contact, &gop.value_ptr.nonce)) {
@@ -370,11 +377,10 @@ pub fn scan(alloc: Allocator, io: Io, dir: Io.Dir, options: ScanOptions) (Alloca
     }
 
     if (options.prune_stale) {
-        if (!result.truncated) {
-            for (lock_stems.items) |stem| {
-                if (seen_records.contains(stem)) continue;
-                pruneOrphanLock(io, dir, stem);
-            }
+        for (lock_stems.items) |stem| {
+            if (seen_records.contains(stem)) continue;
+            if (!prune_lock.ensure(io, dir, true)) break;
+            pruneOrphanLock(io, dir, stem);
         }
         if (options.now_ms > 0) sweepTmp(io, dir, @as(i128, options.now_ms) * std.time.ns_per_ms);
     }
@@ -399,10 +405,45 @@ fn cloneContact(arena: Allocator, c: Contact) Allocator.Error!Contact {
         .started_ms = c.started_ms,
         .host = try arena.dupe(u8, c.host),
         .blocked = c.blocked,
-        .launch_id = if (c.launch_id) |s| try arena.dupe(u8, s) else null,
         .doorbell = if (c.doorbell) |s| try arena.dupe(u8, s) else null,
     };
 }
+
+/// Lazily acquired exclusive scope-wide lock at `.tmp/.prune.lock` that
+/// serializes mutating pruners so they never take `LOCK_EX` on contact locks.
+const PruneLock = struct {
+    file: ?Io.File = null,
+    attempted: bool = false,
+
+    fn ensure(self: *PruneLock, io: Io, dir: Io.Dir, create_tmp_dir: bool) bool {
+        if (self.file != null) return true;
+        if (self.attempted) return false;
+        self.attempted = true;
+        const tmp_dir = if (create_tmp_dir)
+            sys.openOrCreatePrivateDirAt(dir, tmp_dir_name) catch return false
+        else
+            sys.openPrivateDirAt(dir, tmp_dir_name) catch return false;
+        defer tmp_dir.close(io);
+        const f = sys.openOrCreateRegularAt(tmp_dir, prune_lock_name, 0o600) catch return false;
+        const state = sys.tryLock(f, true) catch {
+            f.close(io);
+            return false;
+        };
+        if (state != .acquired or !sys.stillAt(tmp_dir, f, prune_lock_name) or !sys.dirStillAt(dir, tmp_dir, tmp_dir_name)) {
+            f.close(io);
+            return false;
+        }
+        self.file = f;
+        return true;
+    }
+
+    fn release(self: *PruneLock, io: Io) void {
+        if (self.file) |f| {
+            f.close(io);
+            self.file = null;
+        }
+    }
+};
 
 fn isNewer(a: Contact, a_nonce: *const [nonce_bytes]u8, b: Contact, b_nonce: *const [nonce_bytes]u8) bool {
     if (a.started_ms != b.started_ms) return a.started_ms > b.started_ms;
@@ -419,6 +460,7 @@ fn readOne(
     id: []const u8,
     nonce: *const [nonce_bytes]u8,
     options: ScanOptions,
+    prune_lock: *PruneLock,
 ) Allocator.Error!Read {
     var lock_buf: [name_buffer_bytes]u8 = undefined;
     var json_buf: [name_buffer_bytes]u8 = undefined;
@@ -426,66 +468,46 @@ fn readOne(
     const lock_name = formatName(&lock_buf, id, nonce, lock_suffix);
     const json_name = formatName(&json_buf, id, nonce, record_suffix);
 
-    // Open O_RDONLY + LOCK_SH (never O_RDONLY + LOCK_EX, which returns EBADF on NFS).
-    // Even when pruning, an unlocked shared lock proves no live owner holds LOCK_EX.
+    // Open O_RDONLY + LOCK_SH (never take LOCK_EX on an existing contact lock,
+    // which is reserved for `Offer.take` so concurrent probes never observe a
+    // stale record as live).
     const lock = sys.openRegularAt(dir, lock_name, false) catch |err| return switch (err) {
         error.FileNotFound => if (options.prune_stale and options.now_ms > 0)
-            try pruneOrphanRecord(arena, io, dir, json_name, lock_name, options.host, @as(i128, options.now_ms) * std.time.ns_per_ms, &raw_buf)
+            try pruneOrphanRecord(arena, io, dir, json_name, lock_name, options.host, @as(i128, options.now_ms) * std.time.ns_per_ms, prune_lock, &raw_buf)
         else
             .skipped,
         else => .unreadable,
     };
-    var lock_open = true;
-    defer if (lock_open) lock.close(io);
+    defer lock.close(io);
 
     const lock_state = sys.tryLock(lock, false) catch return .unreadable;
     switch (lock_state) {
         .unsupported => return .unreadable,
         .acquired => {
-            const orig_info = sys.statFd(lock.handle) catch return .unreadable;
-            if (!options.prune_stale) {
-                return switch (try classifyRecord(arena, io, dir, json_name, options.host, &raw_buf)) {
-                    .local => .stale,
-                    .foreign, .incompatible, .invalid => .skipped,
-                    .missing => .gone,
-                    .unreadable => .unreadable,
-                };
-            }
-            // Release the O_RDONLY shared-lock fd before opening a fresh O_RDWR fd:
-            // `flock` is per open file description, so keeping LOCK_SH would self-conflict.
-            lock.close(io);
-            lock_open = false;
-
-            const ex_lock = sys.openRegularAt(dir, lock_name, true) catch |err| return switch (err) {
-                error.FileNotFound => .gone,
-                else => .unreadable,
-            };
-            defer ex_lock.close(io);
-            switch (sys.tryLock(ex_lock, true) catch return .unreadable) {
-                .acquired => {},
-                .busy => return .skipped,
-                .unsupported => return .unreadable,
-            }
-            const ex_info = sys.statFd(ex_lock.handle) catch return .unreadable;
-            if (ex_info.dev != orig_info.dev or ex_info.ino != orig_info.ino) return .skipped;
-
-            switch (try classifyRecord(arena, io, dir, json_name, options.host, &raw_buf)) {
-                .local => {},
-                .missing => {
-                    if (sys.stillAt(dir, ex_lock, lock_name)) {
-                        if (sys.statAtNoFollow(dir.handle, json_name)) |_| {} else |err| {
-                            if (err == error.FileNotFound) sys.unlinkAt(dir, lock_name);
+            const json_file = sys.openRegularAt(dir, json_name, false) catch |err| return switch (err) {
+                error.FileNotFound => blk: {
+                    if (options.prune_stale and prune_lock.ensure(io, dir, true) and sys.stillAt(dir, lock, lock_name)) {
+                        if (sys.statAtNoFollow(dir.handle, json_name)) |_| {} else |stat_err| {
+                            if (stat_err == error.FileNotFound) sys.unlinkAt(dir, lock_name);
                         }
                     }
-                    return .gone;
+                    break :blk .gone;
                 },
+                else => .unreadable,
+            };
+            defer json_file.close(io);
+
+            switch (try classifyOpenRecord(arena, json_file, options.host, &raw_buf)) {
+                .local => {},
+                .missing => return .gone,
                 .foreign, .incompatible, .invalid => return .skipped,
                 .unreadable => return .unreadable,
             }
-            // Re-check `stillAt` after record I/O so a swapped/unlinked lock is never unlinked.
-            if (!sys.stillAt(dir, ex_lock, lock_name)) return .skipped;
-            sys.unlinkAt(dir, json_name);
-            sys.unlinkAt(dir, lock_name);
+            if (!options.prune_stale) return .stale;
+            if (!prune_lock.ensure(io, dir, true)) return .stale;
+            if (!sys.stillAt(dir, lock, lock_name) or !sys.stillAt(dir, json_file, json_name)) return .skipped;
+            if (sys.unlinkAtStatus(dir, json_name) == .failed) return .unreadable;
+            if (sys.stillAt(dir, lock, lock_name)) sys.unlinkAt(dir, lock_name);
             return .stale;
         },
         .busy => {},
@@ -519,32 +541,16 @@ fn classifyOpenRecord(
     local_host: []const u8,
     raw_buf: *[contact_mod.max_record_bytes + 1]u8,
 ) Allocator.Error!RecordHostKind {
-    const bytes = sys.readFileLimited(file, raw_buf, contact_mod.max_record_bytes) catch return .unreadable;
+    const bytes = sys.readFileLimited(file, raw_buf, contact_mod.max_record_bytes) catch |err| return switch (err) {
+        error.StreamTooLong => .invalid,
+        error.ReadFailed => .unreadable,
+    };
     const contact = contact_mod.decode(arena, bytes) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.Incompatible => .incompatible,
         error.Invalid => .invalid,
     };
     return if (std.mem.eql(u8, contact.host, local_host)) .local else .foreign;
-}
-
-/// Inspects an unlocked `.json` record, failing closed (never `.local`) on any
-/// error or non-matching host so unreadable, foreign-host, and future-version
-/// records are never unlinked.
-fn classifyRecord(
-    arena: Allocator,
-    io: Io,
-    dir: Io.Dir,
-    json_name: []const u8,
-    local_host: []const u8,
-    raw_buf: *[contact_mod.max_record_bytes + 1]u8,
-) Allocator.Error!RecordHostKind {
-    const file = sys.openRegularAt(dir, json_name, false) catch |err| return switch (err) {
-        error.FileNotFound => .missing,
-        else => .unreadable,
-    };
-    defer file.close(io);
-    return classifyOpenRecord(arena, file, local_host, raw_buf);
 }
 
 /// Unlinks a lockless orphan `.json` only after it has aged past `tmp_ttl_ns`,
@@ -558,6 +564,7 @@ fn pruneOrphanRecord(
     lock_name: []const u8,
     local_host: []const u8,
     now_ns: i128,
+    prune_lock: *PruneLock,
     raw_buf: *[contact_mod.max_record_bytes + 1]u8,
 ) Allocator.Error!Read {
     const file = sys.openRegularAt(dir, json_name, false) catch |err| return switch (err) {
@@ -568,6 +575,7 @@ fn pruneOrphanRecord(
     const info = sys.statFd(file.handle) catch return .skipped;
     if (now_ns -| @max(info.mtime_ns, info.ctime_ns) < tmp_ttl_ns) return .skipped;
     if (try classifyOpenRecord(arena, file, local_host, raw_buf) != .local) return .skipped;
+    if (!prune_lock.ensure(io, dir, true)) return .skipped;
     if (sys.statAtNoFollow(dir.handle, lock_name)) |_| {
         return .skipped;
     } else |err| switch (err) {
@@ -624,9 +632,11 @@ fn pruneOrphanLock(io: Io, dir: Io.Dir, stem: []const u8) void {
     var json_buf: [name_buffer_bytes]u8 = undefined;
     const lock_name = std.mem.print(&lock_buf, "{s}{s}", .{ stem, lock_suffix }) catch return;
     const json_name = std.mem.print(&json_buf, "{s}{s}", .{ stem, record_suffix }) catch return;
-    const lock = sys.openRegularAt(dir, lock_name, true) catch return;
+    // Probe with O_RDONLY + LOCK_SH (callers hold `.tmp/.prune.lock` exclusively)
+    // so concurrent liveness probes never mistake an orphan lock for live.
+    const lock = sys.openRegularAt(dir, lock_name, false) catch return;
     defer lock.close(io);
-    const state = sys.tryLock(lock, true) catch return;
+    const state = sys.tryLock(lock, false) catch return;
     if (state != .acquired) return;
     if (sys.statAtNoFollow(dir.handle, json_name)) |_| {
         return;
@@ -646,20 +656,19 @@ fn sweepTmp(io: Io, dir: Io.Dir, now_ns: i128) void {
     while (it.next(io) catch null) |entry| {
         if (scanned == max_scan_files) break;
         scanned += 1;
-        if (std.mem.eql(u8, entry.name, take_lock_name)) continue;
+        if (std.mem.eql(u8, entry.name, take_lock_name) or std.mem.eql(u8, entry.name, prune_lock_name)) continue;
         const is_lock = std.mem.endsWith(u8, entry.name, lock_suffix);
         const is_json = std.mem.endsWith(u8, entry.name, record_suffix);
         const is_tmp = std.mem.endsWith(u8, entry.name, tmp_suffix);
         if (!is_lock and !is_json and !is_tmp) continue;
         const info = sys.statAtNoFollow(tmp_dir.handle, entry.name) catch continue;
         if (!sys.isRegularOwnedSingleLink(info)) continue;
-        if (now_ns -| info.mtime_ns < tmp_ttl_ns) continue;
+        if (now_ns -| @max(info.mtime_ns, info.ctime_ns) < tmp_ttl_ns) continue;
         if (is_lock) {
-            const lock = sys.openRegularAt(tmp_dir, entry.name, true) catch continue;
+            const lock = sys.openRegularAt(tmp_dir, entry.name, false) catch continue;
             defer lock.close(io);
-            if ((sys.tryLock(lock, true) catch .busy) != .acquired) continue;
+            if ((sys.tryLock(lock, false) catch .busy) != .acquired) continue;
             if (!sys.stillAt(tmp_dir, lock, entry.name)) continue;
-            // Unlink while the exclusive lock fd is still open.
             sys.unlinkAt(tmp_dir, entry.name);
         } else {
             sys.unlinkAt(tmp_dir, entry.name);
@@ -676,7 +685,7 @@ fn formatName(buf: *[name_buffer_bytes]u8, id: []const u8, nonce: *const [nonce_
 }
 
 /// Fixed byte overhead around `fx_home` and `local_scope` in a doorbell socket path.
-const doorbell_path_overhead = ("/" ++ folder_name ++ "/" ++ v2_dir_name ++ "/").len + "/d/0123456789abcdef".len;
+const doorbell_path_overhead = ("/" ++ folder_name ++ "/" ++ v2_dir_name ++ "/").len + doorbell.primary_suffix_len;
 
 /// Findings and repair counts returned by `auditOrRepair`.
 pub const DoctorReport = struct {
@@ -692,64 +701,65 @@ fn isOversizedSocketPath(fx_home: []const u8, local_scope: []const u8) bool {
     return fx_home.len +| doorbell_path_overhead +| local_scope.len > contact_mod.max_doorbell_bytes;
 }
 
-/// Inspects `<fx_home>/intercom/`, `<fx_home>/intercom/v2/`, and
-/// `<fx_home>/intercom/v2/<local_scope>/` without creating directories.
-/// When `repair` is true and no inspected ancestor has unsafe permissions or
-/// symlinks, removes only stale unlocked `local_host` contact pairs and owned
-/// orphan spool entries under `local_scope`. Never runs `chmod`, never touches
-/// live `flock`-locked contacts or foreign scopes, never removes unread `new/`
-/// mail, and never unlinks `drain.lock` or `.retire.lock` in place.
+/// Inspects `<fx_home>`, `<fx_home>/intercom/`, `<fx_home>/intercom/v2/`, and
+/// `<fx_home>/intercom/v2/<local_scope>/` (including `.tmp/`, `d/`, and spool
+/// subdirectories) without creating directories or following symlinks on the
+/// inspected leaves. When `repair` is true and no inspected directory has unsafe
+/// permissions (`0o077 != 0`), wrong ownership, symlinks, or non-directory
+/// collisions, removes only stale unlocked `local_host` contact pairs and aged,
+/// owned, lock-guarded orphan spool entries under `local_scope`. Never runs
+/// `chmod`, never touches live `flock`-locked contacts or foreign scopes, never
+/// removes unread `new/` mail, and never unlinks `drain.lock` or `.retire.lock`
+/// in place.
 pub fn auditOrRepair(io: Io, fx_home: []const u8, local_scope: []const u8, local_host: []const u8, repair: bool) DoctorReport {
+    return auditOrRepairAt(io, fx_home, local_scope, local_host, repair, Io.Clock.real.now(io).toNanoseconds());
+}
+
+fn auditOrRepairAt(io: Io, fx_home: []const u8, local_scope: []const u8, local_host: []const u8, repair: bool, now_ns: i128) DoctorReport {
     var report: DoctorReport = .{};
     if (comptime !sys.supported) return report;
     if (!Io.Dir.path.isAbsolute(fx_home) or !sys.validScope(local_scope)) return report;
 
-    const home_dir = Io.Dir.openDirAbsolute(io, fx_home, .{ .iterate = true }) catch return report;
+    const trimmed_home = std.mem.trimEnd(u8, fx_home, "/");
+    if (trimmed_home.len == 0) {
+        report.bad_permissions += 1;
+        return report;
+    }
+    const parent_path = Io.Dir.path.dirname(trimmed_home) orelse "/";
+    const root_name = Io.Dir.path.basename(trimmed_home);
+    if (root_name.len == 0) {
+        report.bad_permissions += 1;
+        return report;
+    }
+
+    const parent_dir = Io.Dir.openDirAbsolute(io, parent_path, .{ .iterate = true }) catch return report;
+    defer parent_dir.close(io);
+    const home_entry = sys.openInspectedDirAt(parent_dir, root_name, &report.bad_permissions) orelse return report;
+    const home_dir = home_entry.dir;
     defer home_dir.close(io);
 
-    const intercom_entry = switch (sys.inspectDirAt(home_dir, folder_name)) {
-        .dir => |d| d,
-        .unsafe => {
-            report.bad_permissions += 1;
-            return report;
-        },
-        .missing, .other => return report,
-    };
+    const intercom_entry = sys.openInspectedDirAt(home_dir, folder_name, &report.bad_permissions) orelse return report;
     const intercom_dir = intercom_entry.dir;
     defer intercom_dir.close(io);
-    if (intercom_entry.writable) report.bad_permissions += 1;
 
-    const v2_entry = switch (sys.inspectDirAt(intercom_dir, v2_dir_name)) {
-        .dir => |d| d,
-        .unsafe => {
-            report.bad_permissions += 1;
-            return report;
-        },
-        .missing, .other => return report,
-    };
+    const v2_entry = sys.openInspectedDirAt(intercom_dir, v2_dir_name, &report.bad_permissions) orelse return report;
     const v2_dir = v2_entry.dir;
     defer v2_dir.close(io);
-    if (v2_entry.writable) report.bad_permissions += 1;
 
     report.oversized_socket_path = isOversizedSocketPath(fx_home, local_scope);
 
-    const scope_entry = switch (sys.inspectDirAt(v2_dir, local_scope)) {
-        .dir => |d| d,
-        .unsafe => {
-            report.bad_permissions += 1;
-            return report;
-        },
-        .missing, .other => return report,
-    };
+    const scope_entry = sys.openInspectedDirAt(v2_dir, local_scope, &report.bad_permissions) orelse return report;
     const scope_dir = scope_entry.dir;
     defer scope_dir.close(io);
-    if (scope_entry.writable) report.bad_permissions += 1;
 
-    // Fail closed (R4.2): never mutate under a group/other-writable ancestor.
+    if (sys.openInspectedDirAt(scope_dir, tmp_dir_name, &report.bad_permissions)) |d| d.dir.close(io);
+    if (sys.openInspectedDirAt(scope_dir, doorbell.dir_name, &report.bad_permissions)) |d| d.dir.close(io);
+
+    // Fail closed (RULES S1): never mutate under a group/other-accessible or unsafe ancestor.
     const can_repair = repair and report.bad_permissions == 0;
     auditContacts(io, scope_dir, local_host, can_repair, &report);
 
-    const spool_report = spool.auditOrRepairScope(io, scope_dir, can_repair);
+    const spool_report = spool.auditOrRepairScope(io, scope_dir, can_repair, now_ns);
     report.bad_permissions += spool_report.bad_permissions;
     report.orphan_spool_files += spool_report.orphans;
     report.removed_orphans += spool_report.removed;
@@ -762,6 +772,8 @@ fn auditContacts(io: Io, scope_dir: Io.Dir, local_host: []const u8, can_repair: 
     var raw_buf: [contact_mod.max_record_bytes + 1]u8 = undefined;
     var decode_buf: [contact_mod.max_record_bytes * 4]u8 = undefined;
     var fba: std.heap.FixedBufferAllocator = .init(&decode_buf);
+    var prune_lock: PruneLock = .{};
+    defer prune_lock.release(io);
 
     var it = scope_dir.iterate();
     var scanned: usize = 0;
@@ -769,7 +781,7 @@ fn auditContacts(io: Io, scope_dir: Io.Dir, local_host: []const u8, can_repair: 
         if (scanned == max_scan_files) break;
         scanned += 1;
         const parsed = parseName(entry.name, record_suffix) orelse continue;
-        switch (auditOneContact(io, scope_dir, entry.name, parsed.id, &parsed.nonce, local_host, can_repair, &fba, &raw_buf)) {
+        switch (auditOneContact(io, scope_dir, entry.name, parsed.id, &parsed.nonce, local_host, can_repair, &prune_lock, &fba, &raw_buf)) {
             .none => {},
             .stale => report.stale_contacts += 1,
             .removed => {
@@ -788,6 +800,7 @@ fn auditOneContact(
     nonce: *const [nonce_bytes]u8,
     local_host: []const u8,
     can_repair: bool,
+    prune_lock: *PruneLock,
     fba: *std.heap.FixedBufferAllocator,
     raw_buf: *[contact_mod.max_record_bytes + 1]u8,
 ) ContactAuditOutcome {
@@ -795,39 +808,25 @@ fn auditOneContact(
     const lock_name = formatName(&lock_buf, id, nonce, lock_suffix);
 
     const lock = sys.openRegularAt(scope_dir, lock_name, false) catch return .none;
-    var lock_open = true;
-    defer if (lock_open) lock.close(io);
+    defer lock.close(io);
 
     const lock_state = sys.tryLock(lock, false) catch return .none;
     if (lock_state != .acquired) return .none;
 
-    const orig_info = sys.statFd(lock.handle) catch return .none;
+    const json_file = sys.openRegularAt(scope_dir, json_name, false) catch return .none;
+    defer json_file.close(io);
+
     fba.reset();
-    const kind = classifyRecord(fba.allocator(), io, scope_dir, json_name, local_host, raw_buf) catch return .none;
+    const kind = classifyOpenRecord(fba.allocator(), json_file, local_host, raw_buf) catch return .none;
     if (kind != .local) return .none;
     if (!can_repair) return .stale;
+    if (!prune_lock.ensure(io, scope_dir, false)) return .stale;
+    if (!sys.stillAt(scope_dir, lock, lock_name) or !sys.stillAt(scope_dir, json_file, json_name)) return .none;
 
-    // Close the shared-lock fd before opening a fresh O_RDWR fd so `flock` does not self-conflict.
-    lock.close(io);
-    lock_open = false;
-
-    const ex_lock = sys.openRegularAt(scope_dir, lock_name, true) catch return .stale;
-    defer ex_lock.close(io);
-    const ex_state = sys.tryLock(ex_lock, true) catch return .stale;
-    if (ex_state == .busy) return .none;
-    if (ex_state != .acquired) return .stale;
-
-    const ex_info = sys.statFd(ex_lock.handle) catch return .stale;
-    if (ex_info.dev != orig_info.dev or ex_info.ino != orig_info.ino) return .none;
-
-    fba.reset();
-    const recheck = classifyRecord(fba.allocator(), io, scope_dir, json_name, local_host, raw_buf) catch return .stale;
-    if (recheck != .local) return .none;
-    if (!sys.stillAt(scope_dir, ex_lock, lock_name)) return .none;
-
-    const json_removed = sys.tryUnlinkAt(scope_dir, json_name);
-    const lock_removed = sys.tryUnlinkAt(scope_dir, lock_name);
-    return if (json_removed or lock_removed) .removed else .stale;
+    const json_status = sys.unlinkAtStatus(scope_dir, json_name);
+    if (json_status == .failed) return .stale;
+    const lock_removed = if (sys.stillAt(scope_dir, lock, lock_name)) sys.tryUnlinkAt(scope_dir, lock_name) else false;
+    return if (json_status == .removed or lock_removed) .removed else .none;
 }
 
 const testing = std.testing;
@@ -1028,7 +1027,7 @@ test "openScopeFolder creates 0700 directories" {
     try testing.expectEqual(@as(std.posix.mode_t, 0o700), @backingInt(stat.permissions) & 0o777);
 }
 
-test "scan pruning fails closed on unreadable, foreign, future, and LOCK_SH records and preserves paired locks" {
+test "scan pruning fails closed on unreadable, foreign, future, oversized, and prune-locked records and preserves paired locks" {
     if (comptime !sys.supported) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -1051,7 +1050,14 @@ test "scan pruning fails closed on unreadable, foreign, future, and LOCK_SH reco
     try writeRaw(tmp.dir, "dirjson." ++ n ++ ".lock", "");
     try tmp.dir.createDir(testing.io, "dirjson." ++ n ++ ".json", .fromMode(0o700));
 
-    // Unlocked local record held under LOCK_SH by another fd is not unlinked.
+    // Unlocked oversized record maps StreamTooLong to .invalid -> .skipped (not .unreadable) and stays.
+    var huge_buf: [contact_mod.max_record_bytes + 1]u8 = @splat(' ');
+    huge_buf[0] = '{';
+    try writeRaw(tmp.dir, "oversized." ++ n ++ ".lock", "");
+    try writeRaw(tmp.dir, "oversized." ++ n ++ ".json", &huge_buf);
+
+    // Unlocked local record held only under LOCK_SH is still stale and pruned
+    // (LOCK_EX is reserved for Offer.take so probes never mistake stale locks for live).
     var lc = sample("shared");
     var lb: [1024]u8 = undefined;
     var lw: Io.Writer = .fixed(&lb);
@@ -1076,10 +1082,31 @@ test "scan pruning fails closed on unreadable, foreign, future, and LOCK_SH reco
     {
         var ro = try scan(testing.allocator, testing.io, tmp.dir, .{ .host = "studio" });
         defer ro.deinit();
-        // Only `shared` is local-host unlocked; foreign/future/orphan* are skipped, dirjson is unreadable.
+        // Only `shared` is local-host unlocked; foreign/future/oversized/orphan* are skipped, dirjson is unreadable.
         try testing.expectEqual(@as(usize, 1), ro.stale.len);
         try testing.expectEqual(@as(usize, 1), ro.unreadable.len);
-        try testing.expectEqual(@as(usize, 4), ro.skipped);
+        try testing.expectEqual(@as(usize, 5), ro.skipped);
+    }
+
+    // Holding `.tmp/.prune.lock` exclusively prevents mutating prune without marking dead contacts live.
+    {
+        const tmp_sub = try sys.openOrCreatePrivateDirAt(tmp.dir, tmp_dir_name);
+        defer tmp_sub.close(testing.io);
+        const held_prune = try sys.openOrCreateRegularAt(tmp_sub, prune_lock_name, 0o600);
+        defer held_prune.close(testing.io);
+        try testing.expect((try sys.tryLock(held_prune, true)) == .acquired);
+
+        var busy = try scan(testing.allocator, testing.io, tmp.dir, .{
+            .host = "studio",
+            .prune_stale = true,
+            .now_ms = 4_000_000_000_000,
+        });
+        defer busy.deinit();
+        try testing.expectEqual(@as(usize, 0), busy.found.len);
+        try testing.expectEqual(@as(usize, 1), busy.stale.len);
+        try testing.expect(exists(tmp.dir, "shared." ++ n ++ ".json"));
+        try testing.expect(exists(tmp.dir, "shared." ++ n ++ ".lock"));
+        try testing.expect(exists(tmp.dir, "orphanloc." ++ n ++ ".json"));
     }
 
     {
@@ -1095,8 +1122,10 @@ test "scan pruning fails closed on unreadable, foreign, future, and LOCK_SH reco
         try testing.expect(exists(tmp.dir, "future." ++ n ++ ".lock"));
         try testing.expect(exists(tmp.dir, "dirjson." ++ n ++ ".json"));
         try testing.expect(exists(tmp.dir, "dirjson." ++ n ++ ".lock"));
-        try testing.expect(exists(tmp.dir, "shared." ++ n ++ ".json"));
-        try testing.expect(exists(tmp.dir, "shared." ++ n ++ ".lock"));
+        try testing.expect(exists(tmp.dir, "oversized." ++ n ++ ".json"));
+        try testing.expect(exists(tmp.dir, "oversized." ++ n ++ ".lock"));
+        try testing.expect(!exists(tmp.dir, "shared." ++ n ++ ".json"));
+        try testing.expect(!exists(tmp.dir, "shared." ++ n ++ ".lock"));
         try testing.expect(!exists(tmp.dir, "orphanloc." ++ n ++ ".json"));
         try testing.expect(exists(tmp.dir, "orphanfor." ++ n ++ ".json"));
     }
@@ -1469,6 +1498,22 @@ test "auditOrRepair is read-only on absent/read-only dirs and detects bad perms,
     try testing.expectEqual(@as(usize, 1), sym_report.bad_permissions);
     try testing.expect(exists(sym_home, "intercom"));
 
+    // Symlinked or 0o755 fx_home itself is rejected without following.
+    try tmp.dir.symLink(io, "no-v2", "sym-root", .{});
+    const sym_root_path = try Io.Dir.path.join(alloc, &.{ base, "sym-root" });
+    defer alloc.free(sym_root_path);
+    try testing.expectEqual(@as(usize, 1), auditOrRepair(io, sym_root_path, "scope1", "studio", true).bad_permissions);
+    try testing.expectEqual(@as(usize, 1), auditOrRepair(io, "/", "scope1", "studio", false).bad_permissions);
+
+    // Regular file standing in for `intercom` is counted as unsafe (not silently missing).
+    try tmp.dir.createDir(io, "file-home", .fromMode(0o700));
+    const file_home = try tmp.dir.openDir(io, "file-home", .{ .iterate = true });
+    defer file_home.close(io);
+    try writeRaw(file_home, "intercom", "not-a-dir");
+    const file_home_path = try Io.Dir.path.join(alloc, &.{ base, "file-home" });
+    defer alloc.free(file_home_path);
+    try testing.expectEqual(@as(usize, 1), auditOrRepair(io, file_home_path, "scope1", "studio", false).bad_permissions);
+
     const long_seg_buf: [70]u8 = @splat('x');
     const long_seg: []const u8 = &long_seg_buf;
     try tmp.dir.createDir(io, long_seg, .fromMode(0o700));
@@ -1492,10 +1537,17 @@ test "auditOrRepair removes stale contacts and spool orphans while preserving li
 
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    const fx_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    const fx_dir = try sys.openOrCreatePrivateDirAt(tmp.dir, "fx");
+    defer {
+        fx_dir.setPermissions(io, .fromMode(0o700)) catch {
+            // Restore mode so tmpDir cleanup succeeds.
+        };
+        fx_dir.close(io);
+    }
+    const fx_path = try fx_dir.realPathFileAlloc(io, ".", alloc);
     defer alloc.free(fx_path);
 
-    const scope_dirs = try openScopeFolder(io, tmp.dir, "scope1");
+    const scope_dirs = try openScopeFolder(io, fx_dir, "scope1");
     defer scope_dirs.close(io);
     const scope_dir = scope_dirs.scope;
 
@@ -1516,7 +1568,7 @@ test "auditOrRepair removes stale contacts and spool orphans while preserving li
     try foreign_host.write(io, scope_dir, foreign_contact);
     foreign_host.lock.close(io);
 
-    const foreign_scope_dirs = try openScopeFolder(io, tmp.dir, "other-scope");
+    const foreign_scope_dirs = try openScopeFolder(io, fx_dir, "other-scope");
     defer foreign_scope_dirs.close(io);
     var remote = try Offer.take(io, foreign_scope_dirs.scope, "remote-1");
     const remote_nonce = remote.nonce;
@@ -1583,36 +1635,90 @@ test "auditOrRepair removes stale contacts and spool orphans while preserving li
     const remote_j = formatName(&remote_jbuf, "remote-1", &remote_nonce, record_suffix);
     const remote_l = formatName(&remote_lbuf, "remote-1", &remote_nonce, lock_suffix);
 
-    const ic_dir = try tmp.dir.openDir(io, "intercom", .{ .iterate = true });
+    const ic_dir = try fx_dir.openDir(io, "intercom", .{ .iterate = true });
     defer {
         ic_dir.setPermissions(io, .fromMode(0o700)) catch {
             // Restore mode so tmpDir cleanup succeeds.
         };
         ic_dir.close(io);
     }
-    try ic_dir.setPermissions(io, .fromMode(0o775));
+    // 0o755 (group/other-readable/executable) is rejected by 0o077 inspection and blocks repair.
+    try ic_dir.setPermissions(io, .fromMode(0o755));
     const wide = auditOrRepair(io, fx_path, "scope1", "studio", true);
     try testing.expectEqual(@as(usize, 1), wide.bad_permissions);
     try testing.expectEqual(@as(usize, 0), wide.removed_contacts);
     try testing.expectEqual(@as(usize, 0), wide.removed_orphans);
-    try testing.expectEqual(@as(u32, 0o775), (try sys.statFd(ic_dir.handle)).mode & 0o777);
+    try testing.expectEqual(@as(u32, 0o755), (try sys.statFd(ic_dir.handle)).mode & 0o777);
 
+    // Non-private fx_home itself is flagged and blocks repair.
     try ic_dir.setPermissions(io, .fromMode(0o700));
+    try fx_dir.setPermissions(io, .fromMode(0o755));
+    const wide_home = auditOrRepair(io, fx_path, "scope1", "studio", true);
+    try testing.expectEqual(@as(usize, 1), wide_home.bad_permissions);
+    try testing.expectEqual(@as(usize, 0), wide_home.removed_contacts);
+    try testing.expectEqual(@as(usize, 0), wide_home.removed_orphans);
+    try fx_dir.setPermissions(io, .fromMode(0o700));
+
+    // Non-private `.tmp`, `d`, `new`, and `ack` are all inspected and reported.
+    const scope_tmp = try scope_dir.openDir(io, tmp_dir_name, .{ .iterate = true });
+    defer {
+        scope_tmp.setPermissions(io, .fromMode(0o700)) catch {};
+        scope_tmp.close(io);
+    }
+    const scope_d = try sys.openOrCreatePrivateDirAt(scope_dir, doorbell.dir_name);
+    defer {
+        scope_d.setPermissions(io, .fromMode(0o700)) catch {};
+        scope_d.close(io);
+    }
+    const inbox_new = try inbox_dir.openDir(io, "new", .{ .iterate = true });
+    defer {
+        inbox_new.setPermissions(io, .fromMode(0o700)) catch {};
+        inbox_new.close(io);
+    }
+    const inbox_ack = try inbox_dir.openDir(io, "ack", .{ .iterate = true });
+    defer {
+        inbox_ack.setPermissions(io, .fromMode(0o700)) catch {};
+        inbox_ack.close(io);
+    }
+    try scope_tmp.setPermissions(io, .fromMode(0o755));
+    try scope_d.setPermissions(io, .fromMode(0o755));
+    try inbox_new.setPermissions(io, .fromMode(0o755));
+    try inbox_ack.setPermissions(io, .fromMode(0o755));
+    const wide_subs = auditOrRepair(io, fx_path, "scope1", "studio", true);
+    try testing.expectEqual(@as(usize, 4), wide_subs.bad_permissions);
+    try testing.expectEqual(@as(usize, 0), wide_subs.removed_contacts);
+    try testing.expectEqual(@as(usize, 0), wide_subs.removed_orphans);
+    try scope_tmp.setPermissions(io, .fromMode(0o700));
+    try scope_d.setPermissions(io, .fromMode(0o700));
+    try inbox_new.setPermissions(io, .fromMode(0o700));
+    try inbox_ack.setPermissions(io, .fromMode(0o700));
+
+    // At current time, 0-age `orphan.tmp` is preserved (only the 2 `.gc/` entries are orphans).
+    const aged_ns: i128 = @as(i128, Io.Clock.real.now(io).toNanoseconds()) + 2 * std.time.ns_per_hour;
     const ro = auditOrRepair(io, fx_path, "scope1", "studio", false);
     try testing.expectEqual(@as(usize, 0), ro.bad_permissions);
     try testing.expectEqual(@as(usize, 1), ro.stale_contacts);
-    try testing.expectEqual(@as(usize, 3), ro.orphan_spool_files);
+    try testing.expectEqual(@as(usize, 2), ro.orphan_spool_files);
     try testing.expectEqual(@as(usize, 0), ro.removed_contacts);
     try testing.expectEqual(@as(usize, 0), ro.removed_orphans);
     try testing.expect(exists(scope_dir, stale_j));
     try testing.expect(exists(scope_dir, stale_l));
 
-    const fixed = auditOrRepair(io, fx_path, "scope1", "studio", true);
+    const ro_aged = auditOrRepairAt(io, fx_path, "scope1", "studio", false, aged_ns);
+    try testing.expectEqual(@as(usize, 3), ro_aged.orphan_spool_files);
+
+    const fixed_now = auditOrRepair(io, fx_path, "scope1", "studio", true);
+    try testing.expectEqual(@as(usize, 0), fixed_now.bad_permissions);
+    try testing.expectEqual(@as(usize, 1), fixed_now.stale_contacts);
+    try testing.expectEqual(@as(usize, 1), fixed_now.removed_contacts);
+    try testing.expectEqual(@as(usize, 2), fixed_now.orphan_spool_files);
+    try testing.expectEqual(@as(usize, 2), fixed_now.removed_orphans);
+    try testing.expect(exists(inbox_tmp, "orphan.tmp"));
+
+    const fixed = auditOrRepairAt(io, fx_path, "scope1", "studio", true, aged_ns);
     try testing.expectEqual(@as(usize, 0), fixed.bad_permissions);
-    try testing.expectEqual(@as(usize, 1), fixed.stale_contacts);
-    try testing.expectEqual(@as(usize, 1), fixed.removed_contacts);
-    try testing.expectEqual(@as(usize, 3), fixed.orphan_spool_files);
-    try testing.expectEqual(@as(usize, 3), fixed.removed_orphans);
+    try testing.expectEqual(@as(usize, 1), fixed.orphan_spool_files);
+    try testing.expectEqual(@as(usize, 1), fixed.removed_orphans);
 
     try testing.expect(!exists(scope_dir, stale_j));
     try testing.expect(!exists(scope_dir, stale_l));
@@ -1628,7 +1734,7 @@ test "auditOrRepair removes stale contacts and spool orphans while preserving li
     try testing.expect(!exists(gc_dir, "deadbeef.0123456789abcdef"));
     try testing.expect(!exists(gc_dir, "stray.tmp"));
 
-    const after = auditOrRepair(io, fx_path, "scope1", "studio", false);
+    const after = auditOrRepairAt(io, fx_path, "scope1", "studio", false, aged_ns);
     try testing.expectEqual(@as(usize, 0), after.bad_permissions);
     try testing.expectEqual(@as(usize, 0), after.stale_contacts);
     try testing.expectEqual(@as(usize, 0), after.orphan_spool_files);
@@ -1636,7 +1742,7 @@ test "auditOrRepair removes stale contacts and spool orphans while preserving li
     var held = spool.DrainSession.open(io, scope_dir, "target-b") orelse return error.TestUnexpectedResult;
     defer held.close(io);
     try writeRaw(inbox_tmp, "inflight.tmp", "tmp");
-    const busy = auditOrRepair(io, fx_path, "scope1", "studio", true);
+    const busy = auditOrRepairAt(io, fx_path, "scope1", "studio", true, aged_ns);
     try testing.expectEqual(@as(usize, 1), busy.orphan_spool_files);
     try testing.expectEqual(@as(usize, 0), busy.removed_orphans);
     try testing.expect(exists(inbox_tmp, "inflight.tmp"));

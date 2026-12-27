@@ -7,7 +7,9 @@
 //! imports in `libfx`'s import closure.
 
 const std = @import("std");
+const closer = @import("../agent/runtime/closer.zig");
 const intercom = @import("../intercom/intercom.zig");
+const close_latch = @import("../shared/close_latch.zig");
 const io_mod = @import("../shared/io.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
@@ -64,6 +66,18 @@ pub const Host = struct {
         self_id: []const u8,
         out: []intercom.SentReceipt,
     ) usize,
+    /// Optional hook recording a verified outbound `notify_when_idle` watch so
+    /// the watcher can accept a subsequent `.closed` notice after the target
+    /// withdraws its live contact offer.
+    record_outbound_watch_fn: ?*const fn (
+        ctx: *anyopaque,
+        io: std.Io,
+        self_id: []const u8,
+        target_id: []const u8,
+        target_class: intercom.PeerClass,
+        target_started_ms: i64,
+        target_folder: []const u8,
+    ) void = null,
 
     fn info(self: Host, io: std.Io, out: *intercom.ToolInfo) bool {
         return self.info_fn(self.ctx, io, out);
@@ -98,6 +112,19 @@ pub const Host = struct {
 
     fn notePeerSeen(self: Host) void {
         if (self.peer_seen) |flag| flag.store(true, .release);
+    }
+
+    fn recordOutboundWatch(
+        self: Host,
+        io: std.Io,
+        target_id: []const u8,
+        target_class: intercom.PeerClass,
+        target_started_ms: i64,
+        target_folder: []const u8,
+    ) void {
+        if (self.record_outbound_watch_fn) |func| {
+            func(self.ctx, io, self.self_id, target_id, target_class, target_started_ms, target_folder);
+        }
     }
 };
 
@@ -207,11 +234,8 @@ fn failEnvelope(
     });
 }
 
-fn displayMode(raw: []const u8) []const u8 {
-    if (std.mem.eql(u8, raw, "full-access")) return "full access";
-    if (std.mem.eql(u8, raw, "auto")) return "auto";
-    if (std.mem.eql(u8, raw, "ask")) return "ask";
-    return raw;
+fn isCloseLatched() bool {
+    return close_latch.isClosing() or closer.closeTaken();
 }
 
 fn folderBasename(folder: []const u8) []const u8 {
@@ -279,7 +303,7 @@ fn callList(
             .state = @tagName(entry.state),
             .blocked = if (entry.blocked) |b| @tagName(b) else null,
             .folder = folderBasename(entry.folder),
-            .mode = displayMode(entry.mode),
+            .mode = intercom.PeerClass.modeUiLabel(entry.mode),
         };
         written += 1;
     }
@@ -325,14 +349,14 @@ fn resolveMessageId(
     return buf[0..];
 }
 
-fn toSpoolMsgId(message_id: []const u8, buf: *[intercom.msg_id_bytes]u8) []const u8 {
-    if (intercom.validMsgId(message_id)) {
-        @memcpy(buf, message_id);
-        return buf[0..];
-    }
+fn toSpoolMsgId(self_id: []const u8, to_id: []const u8, message_id: []const u8, buf: *[intercom.msg_id_bytes]u8) []const u8 {
+    // Always domain-hash with sender and recipient IDs (including for 32-hex
+    // inputs) so distinct senders or CLI sends can never collide in the spool.
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     hasher.update(wire_msg_id_domain);
-    hasher.update(message_id);
+    updateLenPrefixed(&hasher, self_id);
+    updateLenPrefixed(&hasher, to_id);
+    updateLenPrefixed(&hasher, message_id);
     var digest: [32]u8 = undefined;
     hasher.final(&digest);
     buf.* = std.fmt.bytesToHex(digest[0..16].*, .lower);
@@ -454,6 +478,7 @@ fn callSend(
     handle: Host,
     input: *const session_message.Input,
 ) error{OutOfMemory}!tool_dispatch.ToolResult {
+    if (isCloseLatched()) return unavailableResult(ctx.allocator);
     const io = io_mod.getIo();
     var derived_id_buf: [intercom.msg_id_bytes]u8 = undefined;
     const message_id = resolveMessageId(io, input.message_id, ctx.tool_call_id, &derived_id_buf) orelse
@@ -501,9 +526,56 @@ fn callSend(
     var matches_buf: [max_ambiguous_candidates]*const intercom.Contact = undefined;
     const resolved = if (std.mem.startsWith(u8, input.to, "@"))
         intercom.resolveTarget(scanned.found, scanned.truncated, scanned.unreadable.len, handle.self_id, .{ .handle = input.to }, &matches_buf)
-    else switch (intercom.resolveTarget(scanned.found, scanned.truncated, scanned.unreadable.len, handle.self_id, .{ .id = input.to }, &matches_buf)) {
-        .not_found => intercom.resolveTarget(scanned.found, scanned.truncated, scanned.unreadable.len, handle.self_id, .{ .handle = input.to }, &matches_buf),
-        else => |other| other,
+    else blk: {
+        // Never allow bare `self_id` to fall through to another peer whose
+        // handle happens to share the caller's session id.
+        if (std.mem.eql(u8, input.to, handle.self_id)) {
+            return failEnvelope(ctx.allocator, .not_found, message_id, "No matching live session found.", null, false);
+        }
+        // Evaluate both `.handle` and `.id` for bare inputs rather than falling
+        // back `.id -> .handle`, failing closed on distinct matches or
+        // incomplete scans so a chosen session id cannot shadow a handle.
+        const by_handle = intercom.resolveTarget(scanned.found, scanned.truncated, scanned.unreadable.len, handle.self_id, .{ .handle = input.to }, &matches_buf);
+        var id_matches: [1]*const intercom.Contact = undefined;
+        const by_id = intercom.resolveTarget(scanned.found, scanned.truncated, scanned.unreadable.len, handle.self_id, .{ .id = input.to }, &id_matches);
+        var combined: @TypeOf(by_handle) = by_handle;
+        switch (by_id) {
+            .not_found => {},
+            .incomplete => combined = .incomplete,
+            .ambiguous => |n| {
+                const shown = @min(n, id_matches.len);
+                @memcpy(matches_buf[0..shown], id_matches[0..shown]);
+                combined = .{ .ambiguous = shown };
+            },
+            .match => |id_contact| switch (by_handle) {
+                .not_found => combined = .{ .match = id_contact },
+                .incomplete => combined = .incomplete,
+                .match => |h_contact| {
+                    if (std.mem.eql(u8, id_contact.id, h_contact.id)) {
+                        combined = .{ .match = id_contact };
+                    } else {
+                        matches_buf[0] = id_contact;
+                        matches_buf[1] = h_contact;
+                        combined = .{ .ambiguous = 2 };
+                    }
+                },
+                .ambiguous => |count| {
+                    const shown = @min(count, matches_buf.len);
+                    var already = false;
+                    for (matches_buf[0..shown]) |entry| {
+                        if (std.mem.eql(u8, entry.id, id_contact.id)) {
+                            already = true;
+                            break;
+                        }
+                    }
+                    if (!already) {
+                        if (shown < matches_buf.len) matches_buf[shown] = id_contact;
+                        combined = .{ .ambiguous = count + 1 };
+                    }
+                },
+            },
+        }
+        break :blk combined;
     };
 
     const target: *const intercom.Contact = switch (resolved) {
@@ -565,12 +637,14 @@ fn callSend(
     };
 
     var spool_id_buf: [intercom.msg_id_bytes]u8 = undefined;
-    const spool_msg_id = toSpoolMsgId(message_id, &spool_id_buf);
+    const spool_msg_id = toSpoolMsgId(handle.self_id, target.id, message_id, &spool_id_buf);
     var from_name_buf: [intercom.max_handle_bytes]u8 = undefined;
     const from_name = intercom.formatHandle(handle.self_id, false, &from_name_buf) orelse handle.self_id;
     const from_mode = intercom.SenderMode.parse(ctx.permission_mode.label()) orelse .ask;
     const now_ms: i64 = @max(io_mod.milliTimestamp(), 0);
     const arm_idle_watch = input.notify_when_idle and !is_held and target.state == .working;
+
+    if (isCloseLatched()) return unavailableResult(ctx.allocator);
 
     const enqueued = intercom.spoolEnqueue(io, scope_dir, .{
         .msg_id = spool_msg_id,
@@ -594,6 +668,14 @@ fn callSend(
     const receipt_status: intercom.ReceiptStatus = if (is_held) .held else .queued;
     switch (enqueued) {
         .queued => {
+            if (input.wake) {
+                if (target.doorbell) |doorbell_path| intercom.ringDoorbell(doorbell_path);
+            }
+            if (arm_idle_watch) {
+                if (intercom.PeerClass.classifyMode(target.mode)) |target_class| {
+                    handle.recordOutboundWatch(io, target.id, target_class, target.started_ms, target.folder);
+                }
+            }
             const receipt = intercom.SentReceipt.init(message_id, spool_id_buf, target.id, payload_hash, receipt_status);
             handle.recordSend(io, receipt, true);
             const resolved_status = receiptFallbackStatus(receipt_status);
@@ -607,8 +689,24 @@ fn callSend(
             });
         },
         .duplicate => {
-            const receipt = intercom.SentReceipt.init(message_id, spool_id_buf, target.id, payload_hash, receipt_status);
-            handle.recordSend(io, receipt, false);
+            const body_verified = switch (try intercom.matchPendingBodyForSender(scratch, io, scope_dir, target.id, handle.self_id, spool_msg_id, .intercom, input.message)) {
+                .match => true,
+                .not_found => switch (try intercom.readAckForSender(scratch, io, scope_dir, target.id, handle.self_id, spool_msg_id)) {
+                    .found => |ack| if (intercom.ackBodyHashMatches(ack, input.message))
+                        true
+                    else
+                        return failEnvelope(ctx.allocator, .failed, message_id, "message_id was already sent with a different target or payload.", .idempotency_conflict, false),
+                    .not_found => false,
+                    .invalid, .read_error => false,
+                },
+                .mismatch => return failEnvelope(ctx.allocator, .failed, message_id, "message_id was already sent with a different target or payload.", .idempotency_conflict, false),
+                .invalid => return failEnvelope(ctx.allocator, .failed, message_id, "Existing pending message for message_id is invalid.", .invalid, false),
+                .read_error => return failEnvelope(ctx.allocator, .failed, message_id, "Could not inspect existing pending message for message_id.", .io_error, true),
+            };
+            if (body_verified) {
+                const receipt = intercom.SentReceipt.init(message_id, spool_id_buf, target.id, payload_hash, receipt_status);
+                handle.recordSend(io, receipt, false);
+            }
             const ack = try readReceiptStatus(scratch, io, scope_dir, target.id, spool_msg_id, receipt_status);
             return encodeResult(ctx.allocator, .{
                 .ok = ack.ok,
@@ -766,6 +864,18 @@ const TestHarness = struct {
         state: intercom.State,
         blocked: ?intercom.Blocked,
     ) !intercom.Offer {
+        return self.addPeerWithDoorbell(id, folder, mode, state, blocked, null);
+    }
+
+    fn addPeerWithDoorbell(
+        self: *TestHarness,
+        id: []const u8,
+        folder: []const u8,
+        mode: []const u8,
+        state: intercom.State,
+        blocked: ?intercom.Blocked,
+        doorbell: ?[]const u8,
+    ) !intercom.Offer {
         const io = io_mod.getIo();
         var offer = try intercom.Offer.take(io, self.scope, id);
         errdefer offer.withdraw(io, self.scope);
@@ -779,6 +889,7 @@ const TestHarness = struct {
             .pid = 4242,
             .started_ms = 500,
             .host = self.host,
+            .doorbell = doorbell,
             .blocked = blocked,
         });
         return offer;
@@ -959,9 +1070,9 @@ test "session_message send covers 7 statuses, dedup, idempotency_conflict, and s
         var s1: [intercom.msg_id_bytes]u8 = undefined;
         var s2: [intercom.msg_id_bytes]u8 = undefined;
         var s3: [intercom.msg_id_bytes]u8 = undefined;
-        const id1 = toSpoolMsgId("req-1", &s1);
-        const id2 = toSpoolMsgId("req-deny", &s2);
-        const id3 = toSpoolMsgId("req-exp", &s3);
+        const id1 = toSpoolMsgId("self-1", "peer-alpha", "req-1", &s1);
+        const id2 = toSpoolMsgId("self-1", "peer-alpha", "req-deny", &s2);
+        const id3 = toSpoolMsgId("self-1", "peer-alpha", "req-exp", &s3);
         for (pending[0..n]) |*entry| {
             if (std.mem.eql(u8, &entry.parsed.msg_id, id1)) {
                 _ = try drain.ackAndUnlink(io, entry.name(), .{ .msg_id = id1, .status = .delivered, .at_ms = 2_000 });
@@ -1148,7 +1259,7 @@ test "session_message enforces 8/32 queue_full, hop_limit, pair_cap, and peer_mu
         var id_buf: [16]u8 = undefined;
         const mid = std.mem.print(&id_buf, "hist-{d}", .{i}) catch unreachable;
         var sp: [intercom.msg_id_bytes]u8 = undefined;
-        _ = toSpoolMsgId(mid, &sp);
+        _ = toSpoolMsgId("sender-fresh", "peer-q", mid, &sp);
         h.receipts.put(intercom.SentReceipt.init(mid, sp, "peer-q", @splat(0), .queued));
     }
     const r_all = try runCall(alloc, ctx, "{\"action\":\"status\"}");
@@ -1157,4 +1268,123 @@ test "session_message enforces 8/32 queue_full, hop_limit, pair_cap, and peer_mu
     try std.testing.expect(std.mem.find(u8, resultText(r_all), "\"20 tracked messages.\"") != null);
     try std.testing.expect(std.mem.find(u8, resultText(r_all), "\"hist-24\"") != null);
     try std.testing.expect(std.mem.find(u8, resultText(r_all), "\"hist-4\"") == null);
+}
+
+test "session_message rejects bare self_id and flags bare handle shadowed by another peer id" {
+    if (comptime !tool_dispatch.session_message_supported or !intercom.supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var h = try TestHarness.init();
+    defer h.deinit();
+
+    var victim = try h.addPeer("victim-session-1", "/Users/example/repo", "auto", .idle, null);
+    defer victim.withdraw(io, h.scope);
+    var hbuf: [intercom.max_handle_bytes]u8 = undefined;
+    const victim_handle = intercom.formatHandle("victim-session-1", false, &hbuf).?;
+
+    // Bare `self_id` matching another peer's handle must return not_found.
+    const self_ctx: tool_dispatch.DispatchContext = .{
+        .allocator = alloc,
+        .scratch_allocator = alloc,
+        .permission_mode = .auto,
+        .session_message = h.handleFor(victim_handle),
+    };
+    const self_args = try alloc.print("{{\"action\":\"send\",\"to\":\"{s}\",\"message\":\"hi\"}}", .{victim_handle});
+    defer alloc.free(self_args);
+    const r_self = try runCall(alloc, self_ctx, self_args);
+    defer r_self.deinit(alloc);
+    try std.testing.expect(r_self == .failure);
+    try std.testing.expect(std.mem.find(u8, resultText(r_self), "\"status\":\"not_found\"") != null);
+
+    // Another peer whose raw id equals victim's bare handle makes bare lookup ambiguous.
+    var shadow = try h.addPeer(victim_handle, "/Users/example/repo", "auto", .idle, null);
+    defer shadow.withdraw(io, h.scope);
+    const ctx: tool_dispatch.DispatchContext = .{
+        .allocator = alloc,
+        .scratch_allocator = alloc,
+        .permission_mode = .auto,
+        .session_message = h.handleFor("caller-1"),
+    };
+    const r_amb = try runCall(alloc, ctx, self_args);
+    defer r_amb.deinit(alloc);
+    try std.testing.expect(r_amb == .failure);
+    try std.testing.expect(std.mem.find(u8, resultText(r_amb), "\"status\":\"ambiguous\"") != null);
+
+    // Explicit `@` prefix still resolves strictly by handle to victim.
+    const at_args = try alloc.print("{{\"action\":\"send\",\"to\":\"@{s}\",\"message\":\"hi\"}}", .{victim_handle});
+    defer alloc.free(at_args);
+    const r_at = try runCall(alloc, ctx, at_args);
+    defer r_at.deinit(alloc);
+    try std.testing.expect(r_at == .success);
+    try std.testing.expect(intercom.hasPendingMail(io, h.scope, "victim-session-1"));
+    try std.testing.expect(!intercom.hasPendingMail(io, h.scope, victim_handle));
+}
+
+test "session_message scopes spool_msg_id by sender, checks duplicate payload, rings doorbell on wake, and gates on close_latch" {
+    if (comptime !tool_dispatch.session_message_supported or !intercom.supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var h = try TestHarness.init();
+    defer h.deinit();
+
+    var long_scope: [90]u8 = @splat('s');
+    long_scope[0] = '/';
+    var peer_db = try intercom.Doorbell.bind(io, h.scope, &long_scope, null);
+    defer peer_db.close(io);
+
+    var peer = try h.addPeerWithDoorbell("peer-wake", "/Users/example/repo", "auto", .idle, null, peer_db.path());
+    defer peer.withdraw(io, h.scope);
+
+    var ctx: tool_dispatch.DispatchContext = .{
+        .allocator = alloc,
+        .scratch_allocator = alloc,
+        .permission_mode = .auto,
+        .session_message = h.handleFor("sender-1"),
+    };
+
+    // wake=false skips ringing doorbell; wake=true rings doorbell.
+    const r_quiet = try runCall(alloc, ctx, "{\"action\":\"send\",\"to\":\"peer-wake\",\"message\":\"quiet\",\"message_id\":\"shared-1\",\"wake\":false}");
+    defer r_quiet.deinit(alloc);
+    try std.testing.expect(r_quiet == .success);
+    try std.testing.expect(!peer_db.drain());
+
+    const r_loud = try runCall(alloc, ctx, "{\"action\":\"send\",\"to\":\"peer-wake\",\"message\":\"loud\",\"message_id\":\"0123456789abcdef0123456789abcdef\",\"wake\":true}");
+    defer r_loud.deinit(alloc);
+    try std.testing.expect(r_loud == .success);
+    try std.testing.expect(peer_db.drain());
+
+    // A second sender reusing the same explicit and 32-hex message_ids does not collide.
+    ctx.session_message = h.handleFor("sender-2");
+    h.receipts = .{};
+    const r_s2_a = try runCall(alloc, ctx, "{\"action\":\"send\",\"to\":\"peer-wake\",\"message\":\"from-2\",\"message_id\":\"shared-1\"}");
+    defer r_s2_a.deinit(alloc);
+    try std.testing.expect(r_s2_a == .success);
+    try std.testing.expect(std.mem.find(u8, resultText(r_s2_a), "\"deduplicated\":true") == null);
+
+    const r_s2_b = try runCall(alloc, ctx, "{\"action\":\"send\",\"to\":\"peer-wake\",\"message\":\"from-2-hex\",\"message_id\":\"0123456789abcdef0123456789abcdef\"}");
+    defer r_s2_b.deinit(alloc);
+    try std.testing.expect(r_s2_b == .success);
+    try std.testing.expect(std.mem.find(u8, resultText(r_s2_b), "\"deduplicated\":true") == null);
+
+    // After receipt-cache eviction, a changed body with the same message_id returns idempotency_conflict without poisoning the cache.
+    ctx.session_message = h.handleFor("sender-1");
+    h.receipts = .{};
+    const r_conflict = try runCall(alloc, ctx, "{\"action\":\"send\",\"to\":\"peer-wake\",\"message\":\"tampered\",\"message_id\":\"shared-1\"}");
+    defer r_conflict.deinit(alloc);
+    try std.testing.expect(r_conflict == .failure);
+    try std.testing.expect(std.mem.find(u8, resultText(r_conflict), "\"reason\":\"idempotency_conflict\"") != null);
+    try std.testing.expect(h.receipts.peek("shared-1") == null);
+
+    const r_same = try runCall(alloc, ctx, "{\"action\":\"send\",\"to\":\"peer-wake\",\"message\":\"quiet\",\"message_id\":\"shared-1\",\"wake\":false}");
+    defer r_same.deinit(alloc);
+    try std.testing.expect(r_same == .success);
+    try std.testing.expect(std.mem.find(u8, resultText(r_same), "\"deduplicated\":true") != null);
+
+    // close_latch blocks new sends immediately.
+    close_latch.close();
+    defer close_latch.resetForTest();
+    const r_closed = try runCall(alloc, ctx, "{\"action\":\"send\",\"to\":\"peer-wake\",\"message\":\"late\",\"message_id\":\"late-1\"}");
+    defer r_closed.deinit(alloc);
+    try std.testing.expect(r_closed == .failure);
+    try std.testing.expectEqualStrings(tool_dispatch.session_message_unavailable_message, resultText(r_closed));
 }

@@ -2919,7 +2919,7 @@ pub const MessageAuthor = enum {
     /// sender frames the text, as `subagent/reports.zig` does.
     child,
     /// The agent of another fx session. fx frames its explicit text as
-    /// `agent_frame.peerMessage` writes it, with no words of either person (D125).
+    /// `agent_frame.peerMessage` writes it, with no words of either person (D127).
     peer,
 
     /// Whether the sender framed the text as another agent's message, so no

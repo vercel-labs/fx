@@ -19,6 +19,7 @@ const skill_contract = @import("../skills/skill_contract.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
 const tool_args = @import("tool_args.zig");
 const json_depth = @import("../shared/json_depth.zig");
+const command_lex = @import("../shell_command/command_lex.zig");
 const experiment_build = @import("../config/experiment_build.zig");
 const build_options = @import("build_options");
 
@@ -340,11 +341,42 @@ pub fn fetchUrlHold(name: []const u8, value: ?std.json.Value, too_deep: bool) Fe
 }
 
 const session_message_compiled_in = experiment_build.native and build_options.builtin_tools;
+const max_shell_scan_depth: u8 = 4;
+const max_unescaped_span_bytes: usize = 1024;
 
-fn skipLineContinuations(input: []const u8, start: usize) usize {
-    var at = start;
-    while (at + 1 < input.len and input[at] == '\\' and input[at + 1] == '\n') at += 2;
-    return at;
+const QuoteKind = enum { single, double, ansi_c };
+
+const WordBuf = struct {
+    bytes: [8]u8 = undefined,
+    len: usize = 0,
+    overflow: bool = false,
+
+    fn push(self: *WordBuf, byte: u8) void {
+        if (self.len < self.bytes.len) {
+            self.bytes[self.len] = byte;
+            self.len += 1;
+        } else {
+            self.overflow = true;
+        }
+    }
+
+    fn slice(self: *const WordBuf) []const u8 {
+        return self.bytes[0..self.len];
+    }
+};
+
+const DecodedEscape = struct {
+    bytes: [4]u8 = undefined,
+    len: usize = 0,
+    nul: bool = false,
+};
+
+fn isShellTool(name: []const u8) bool {
+    return namesTool(name, "shell") or namesTool(name, "run_command");
+}
+
+fn isCommandTool(name: []const u8) bool {
+    return isShellTool(name) or namesTool(name, "monitor");
 }
 
 fn isShellMeta(byte: u8) bool {
@@ -362,12 +394,269 @@ fn allAsciiDigits(bytes: []const u8) bool {
     return true;
 }
 
+/// If `command[start..]` begins a bash/zsh `{var}>` or `{var}<` redirection
+/// prefix, returns the index of the `<` or `>` operator; otherwise null.
+fn skipBraceFdRedir(command: []const u8, start: usize) ?usize {
+    std.debug.assert(command[start] == '{');
+    var j = command_lex.skipLineContinuations(command, start + 1);
+    const name_start = j;
+    while (j < command.len) {
+        j = command_lex.skipLineContinuations(command, j);
+        if (j >= command.len) return null;
+        const b = command[j];
+        if (b == '}') {
+            if (j == name_start) return null;
+            const after = command_lex.skipLineContinuations(command, j + 1);
+            if (after < command.len and (command[after] == '<' or command[after] == '>')) return after;
+            return null;
+        }
+        if (isShellMeta(b) or b == '\'' or b == '"' or b == '\\') return null;
+        j += 1;
+    }
+    return null;
+}
+
+fn decodeAnsiCEscape(command: []const u8, index: *usize) DecodedEscape {
+    std.debug.assert(command[index.*] == '\\');
+    var out: DecodedEscape = .{};
+    if (index.* + 1 >= command.len) {
+        index.* += 1;
+        return out;
+    }
+    const esc = command[index.* + 1];
+    index.* += 2;
+    const single: ?u8 = switch (esc) {
+        '\\', '\'', '"', '?' => esc,
+        'a' => 0x07,
+        'b' => 0x08,
+        'e', 'E' => 0x1b,
+        'f' => 0x0c,
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        'v' => 0x0b,
+        else => null,
+    };
+    if (single) |byte| {
+        out.bytes[0] = byte;
+        out.len = 1;
+        return out;
+    }
+    if (esc == 'c') {
+        if (index.* < command.len) {
+            const ch = command[index.*];
+            index.* += 1;
+            const ctrl = std.ascii.toUpper(ch) ^ 0x40;
+            if (ctrl == 0) {
+                out.nul = true;
+            } else {
+                out.bytes[0] = ctrl;
+                out.len = 1;
+            }
+            return out;
+        }
+        out.bytes[0] = '\\';
+        out.bytes[1] = esc;
+        out.len = 2;
+        return out;
+    }
+    if (esc >= '0' and esc <= '7') {
+        var val: u32 = esc - '0';
+        var digits: usize = 1;
+        while (digits < 3 and index.* < command.len and command[index.*] >= '0' and command[index.*] <= '7') : (digits += 1) {
+            val = val * 8 + (command[index.*] - '0');
+            index.* += 1;
+        }
+        const byte: u8 = @truncate(val);
+        if (byte == 0) {
+            out.nul = true;
+        } else {
+            out.bytes[0] = byte;
+            out.len = 1;
+        }
+        return out;
+    }
+    if (esc == 'x' or esc == 'u' or esc == 'U') {
+        const max_digits: usize = switch (esc) {
+            'x' => 2,
+            'u' => 4,
+            else => 8,
+        };
+        var val: u32 = 0;
+        var digits: usize = 0;
+        while (digits < max_digits and index.* < command.len) : (digits += 1) {
+            const digit = std.fmt.charToDigit(command[index.*], 16) catch break;
+            val = val * 16 + digit;
+            index.* += 1;
+        }
+        if (digits > 0) {
+            if (esc == 'x') {
+                const byte: u8 = @truncate(val);
+                if (byte == 0) {
+                    out.nul = true;
+                } else {
+                    out.bytes[0] = byte;
+                    out.len = 1;
+                }
+                return out;
+            }
+            if (val == 0) {
+                out.nul = true;
+                return out;
+            }
+            if (std.math.cast(u21, val)) |cp| {
+                if (std.unicode.utf8Encode(cp, &out.bytes)) |utf8_len| {
+                    out.len = utf8_len;
+                    return out;
+                } else |_| {}
+            }
+        }
+    }
+    out.bytes[0] = '\\';
+    out.bytes[1] = esc;
+    out.len = 2;
+    return out;
+}
+
+fn scanEscapedQuotedSpan(kind: enum { double, ansi_c }, span: []const u8, depth: u8) bool {
+    var buf: [max_unescaped_span_bytes]u8 = undefined;
+    var out_len: usize = 0;
+    var i: usize = 0;
+    while (i < span.len) {
+        switch (kind) {
+            .double => {
+                if (i + 1 < span.len and span[i] == '\\' and span[i + 1] == '\n') {
+                    i += 2;
+                    continue;
+                }
+                if (span[i] == '\\' and i + 1 < span.len) {
+                    const next = span[i + 1];
+                    if (next == '"' or next == '\\' or next == '`' or next == '$') {
+                        if (out_len >= buf.len) return true;
+                        buf[out_len] = next;
+                        out_len += 1;
+                        i += 2;
+                        continue;
+                    }
+                }
+                if (out_len >= buf.len) return true;
+                buf[out_len] = span[i];
+                out_len += 1;
+                i += 1;
+            },
+            .ansi_c => {
+                if (span[i] == '\\') {
+                    const decoded = decodeAnsiCEscape(span, &i);
+                    if (decoded.nul) break;
+                    if (decoded.len > buf.len - out_len) return true;
+                    @memcpy(buf[out_len .. out_len + decoded.len], decoded.bytes[0..decoded.len]);
+                    out_len += decoded.len;
+                } else {
+                    if (span[i] == 0) break;
+                    if (out_len >= buf.len) return true;
+                    buf[out_len] = span[i];
+                    out_len += 1;
+                    i += 1;
+                }
+            },
+        }
+    }
+    return commandRunsSessionSendDepth(buf[0..out_len], depth);
+}
+
+fn scanQuotedSegment(
+    command: []const u8,
+    index: *usize,
+    kind: QuoteKind,
+    word: *WordBuf,
+    depth: u8,
+) bool {
+    const span_start = index.*;
+    const quote: u8 = if (kind == .double) '"' else '\'';
+    var has_meta = false;
+    var has_escape = false;
+    var truncated = false;
+    while (index.* < command.len) {
+        const b = command[index.*];
+        if (b == quote) break;
+        switch (kind) {
+            .single => {
+                if (isShellMeta(b)) has_meta = true;
+                word.push(b);
+                index.* += 1;
+            },
+            .double => {
+                if (index.* + 1 < command.len and b == '\\' and command[index.* + 1] == '\n') {
+                    has_escape = true;
+                    index.* += 2;
+                    continue;
+                }
+                if (b == '\\' and index.* + 1 < command.len) {
+                    const next = command[index.* + 1];
+                    if (next == '"' or next == '\\' or next == '`' or next == '$') {
+                        has_escape = true;
+                        if (isShellMeta(next)) has_meta = true;
+                        word.push(next);
+                        index.* += 2;
+                        continue;
+                    }
+                }
+                if (isShellMeta(b)) has_meta = true;
+                word.push(b);
+                index.* += 1;
+            },
+            .ansi_c => {
+                if (b == '\\') {
+                    has_escape = true;
+                    const decoded = decodeAnsiCEscape(command, index);
+                    if (decoded.nul) {
+                        truncated = true;
+                    } else if (!truncated) {
+                        for (decoded.bytes[0..decoded.len]) |db| {
+                            if (isShellMeta(db)) has_meta = true;
+                            word.push(db);
+                        }
+                    }
+                } else {
+                    if (b == 0) {
+                        truncated = true;
+                    } else if (!truncated) {
+                        if (isShellMeta(b)) has_meta = true;
+                        word.push(b);
+                    }
+                    index.* += 1;
+                }
+            },
+        }
+    }
+    const span_end = index.*;
+    if (index.* < command.len and command[index.*] == quote) index.* += 1;
+    if (!has_meta) return false;
+    if (depth >= max_shell_scan_depth) return true;
+    const inner = command[span_start..span_end];
+    return switch (kind) {
+        .single => commandRunsSessionSendDepth(inner, depth + 1),
+        .double => if (has_escape)
+            scanEscapedQuotedSpan(.double, inner, depth + 1)
+        else
+            commandRunsSessionSendDepth(inner, depth + 1),
+        .ansi_c => if (has_escape)
+            scanEscapedQuotedSpan(.ansi_c, inner, depth + 1)
+        else
+            commandRunsSessionSendDepth(inner, depth + 1),
+    };
+}
+
 fn commandRunsSessionSend(command: []const u8) bool {
+    return commandRunsSessionSendDepth(command, 0);
+}
+
+fn commandRunsSessionSendDepth(command: []const u8, depth: u8) bool {
     var prev_is_session = false;
     var skip_redir_target = false;
     var i: usize = 0;
     while (i < command.len) {
-        i = skipLineContinuations(command, i);
+        i = command_lex.skipLineContinuations(command, i);
         if (i >= command.len) break;
         const c = command[i];
         if (std.ascii.isWhitespace(c)) {
@@ -375,10 +664,33 @@ fn commandRunsSessionSend(command: []const u8) bool {
             i += 1;
             continue;
         }
+        if (c == '{' and !skip_redir_target) {
+            if (skipBraceFdRedir(command, i)) |after| {
+                i = after;
+                continue;
+            }
+        }
+        if (c == '&') {
+            const next = command_lex.skipLineContinuations(command, i + 1);
+            if (next < command.len and command[next] == '>') {
+                skip_redir_target = true;
+                i = next + 1;
+                const after = command_lex.skipLineContinuations(command, i);
+                if (after < command.len and (command[after] == '>' or command[after] == '|')) i = after + 1;
+                continue;
+            }
+        }
         if (c == '<' or c == '>') {
             skip_redir_target = true;
             i += 1;
-            if (i < command.len and (command[i] == c or command[i] == '&' or (c == '<' and command[i] == '>'))) i += 1;
+            const next = command_lex.skipLineContinuations(command, i);
+            if (next < command.len and (command[next] == c or command[next] == '&' or (c == '<' and command[next] == '>') or (c == '>' and command[next] == '|'))) {
+                i = next + 1;
+                if (c == '<' and command[next] == '<') {
+                    const third = command_lex.skipLineContinuations(command, i);
+                    if (third < command.len and (command[third] == '<' or command[third] == '-')) i = third + 1;
+                }
+            }
             continue;
         }
         if (isShellMeta(c)) {
@@ -388,60 +700,54 @@ fn commandRunsSessionSend(command: []const u8) bool {
             continue;
         }
         // Only "session", "sessions", and "send" (<= 8 bytes) can match.
-        var word: [8]u8 = undefined;
-        var len: usize = 0;
-        var overflow = false;
+        var word: WordBuf = .{};
         while (i < command.len) {
-            if (i + 1 < command.len and command[i] == '\\' and command[i + 1] == '\n') {
-                i += 2;
+            i = command_lex.skipLineContinuations(command, i);
+            if (i >= command.len) break;
+            const b = command[i];
+            if (b == '\'') {
+                i += 1;
+                if (scanQuotedSegment(command, &i, .single, &word, depth)) return true;
                 continue;
             }
-            const b = command[i];
-            if (b == '\'' or b == '"') {
+            if (b == '"') {
                 i += 1;
+                if (scanQuotedSegment(command, &i, .double, &word, depth)) return true;
                 continue;
             }
             if (b == '$') {
-                const next = skipLineContinuations(command, i + 1);
+                const next = command_lex.skipLineContinuations(command, i + 1);
                 if (next < command.len and (command[next] == '\'' or command[next] == '"')) {
-                    i = next;
+                    const kind: QuoteKind = if (command[next] == '\'') .ansi_c else .double;
+                    i = next + 1;
+                    if (scanQuotedSegment(command, &i, kind, &word, depth)) return true;
                     continue;
                 }
             }
             if (b == '\\') {
                 i += 1;
                 if (i >= command.len) break;
-                if (len < word.len) {
-                    word[len] = command[i];
-                    len += 1;
-                } else {
-                    overflow = true;
-                }
+                word.push(command[i]);
                 i += 1;
                 continue;
             }
             if (isShellMeta(b)) break;
-            if (len < word.len) {
-                word[len] = b;
-                len += 1;
-            } else {
-                overflow = true;
-            }
+            word.push(b);
             i += 1;
         }
         if (skip_redir_target) {
             skip_redir_target = false;
             continue;
         }
-        if (!overflow and allAsciiDigits(word[0..len])) {
-            const after = skipLineContinuations(command, i);
+        if (!word.overflow and allAsciiDigits(word.slice())) {
+            const after = command_lex.skipLineContinuations(command, i);
             if (after < command.len and (command[after] == '<' or command[after] == '>')) continue;
         }
-        if (overflow) {
+        if (word.overflow) {
             prev_is_session = false;
             continue;
         }
-        const tok = word[0..len];
+        const tok = word.slice();
         if (prev_is_session and std.mem.eql(u8, tok, "send")) return true;
         prev_is_session = std.mem.eql(u8, tok, "session") or std.mem.eql(u8, tok, "sessions");
     }
@@ -465,9 +771,8 @@ fn valueOmitsPeerPayload(arena: Allocator, name: []const u8, args: std.json.Valu
             current_args = current_args.object.get("arguments") orelse std.json.Value{ .object = .empty };
             continue;
         }
-        const is_shell = namesTool(current_name, "shell") or namesTool(current_name, "run_command");
-        const is_monitor = namesTool(current_name, "monitor");
-        if (is_shell or is_monitor) {
+        const is_shell = isShellTool(current_name);
+        if (is_shell or namesTool(current_name, "monitor")) {
             if (depth > 0 and current_args == .string) {
                 current_args = (try runArguments(arena, current_args)) orelse return true;
             }
@@ -508,10 +813,7 @@ fn valueOmitsPeerPayload(arena: Allocator, name: []const u8, args: std.json.Valu
 pub fn inspectsArgsForOmission(name: []const u8) bool {
     if (namesTool(name, "web_fetch") or namesToolbox(name)) return true;
     if (comptime !session_message_compiled_in) return false;
-    return namesTool(name, "session_message") or
-        namesTool(name, "shell") or
-        namesTool(name, "run_command") or
-        namesTool(name, "monitor");
+    return namesTool(name, "session_message") or isCommandTool(name);
 }
 
 /// Whether a call's payload may carry a peer session message (via
@@ -524,8 +826,7 @@ pub fn omitsPeerPayload(name: []const u8, arguments_json: []const u8) bool {
     if (comptime !session_message_compiled_in) return false;
     if (namesTool(name, "session_message")) return true;
     const is_toolbox = namesToolbox(name);
-    const is_command = namesTool(name, "shell") or namesTool(name, "run_command") or namesTool(name, "monitor");
-    if (!is_toolbox and !is_command) return false;
+    if (!is_toolbox and !isCommandTool(name)) return false;
     const trimmed = std.mem.trimStart(u8, arguments_json, " \t\r\n");
     if (!is_toolbox and !std.mem.startsWith(u8, trimmed, "{")) {
         if (std.mem.startsWith(u8, trimmed, "[") or std.mem.startsWith(u8, trimmed, "\"")) return true;
@@ -1682,6 +1983,52 @@ test "omitsPeerPayload covers quoted shell forms, stringified toolbox args, malf
     try std.testing.expect(!omitsPeerPayload("shell", "{\"command\":\"git status src/core/tooling/toolbox.zig\"}"));
     try std.testing.expect(!omitsPeerPayload("toolbox", "{\"run\":\"shell\",\"arguments\":\"{\\\"command\\\":\\\"git status\\\"}\"}"));
     try std.testing.expect(!omitsPeerPayload("shell", "{\"action\":\"interact\",\"session_id\":\"s1\",\"chars\":\"ls\\n\"}"));
+}
+
+test "commandRunsSessionSend handles clobber, combined, and brace-fd redirections, quoted targets, and ANSI-C escapes" {
+    const matches = [_][]const u8{
+        "fx session >|/dev/null send @peer hi",
+        "fx session >| /dev/null send @peer hi",
+        "fx session 1>|/dev/null send @peer hi",
+        "fx session &>/dev/null send @peer hi",
+        "fx session &> /dev/null send @peer hi",
+        "fx session &>>/tmp/log send @peer hi",
+        "fx session {fd}>/dev/null send @peer hi",
+        "fx session {fd}>|/dev/null send @peer hi",
+        "fx session {fd}>&1 send @peer hi",
+        "fx session {fd}<&- send @peer hi",
+        "fx session {fds[0]}>/dev/null send @peer hi",
+        "fx session >\"/tmp/a b\" send @peer hi",
+        "fx session >'/tmp/a b' send @peer hi",
+        "fx session <<<'a b' send @peer hi",
+        "fx session $'s\\x65nd' @peer hi",
+        "fx session $'\\x73end' @peer hi",
+        "fx $'sess\\x69on' send @peer hi",
+        "fx session $'\\163end' @peer hi",
+        "fx session $'\\u0073end' @peer hi",
+        "fx session $'\\U00000073end' @peer hi",
+        "fx session $'send\\x00ignored-tail' @peer hi",
+        "sh -c $'fx\\x20session\\x20send @peer hi'",
+        "sh -c 'fx session >\"/tmp/a b\" send @peer hi'",
+        "sh -c \"fx \\\"session\\\" send @peer hi\"",
+        "echo \"a >\" ; fx session send @peer hi",
+    };
+    for (matches) |cmd| {
+        try std.testing.expect(commandRunsSessionSend(cmd));
+    }
+
+    const non_matches = [_][]const u8{
+        "git status",
+        "printf $'hello\\nworld'",
+        "fx session && echo send",
+        "fx session | send",
+        "fx session; { echo send; }",
+        "fx session {a,b} send",
+        "fx session $'s\\'end'",
+    };
+    for (non_matches) |cmd| {
+        try std.testing.expect(!commandRunsSessionSend(cmd));
+    }
 }
 
 test "omitsPeerPayload and mayHoldFetchUrl stay consistent and fail closed on fuzzed calls" {

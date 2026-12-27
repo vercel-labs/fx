@@ -1215,6 +1215,15 @@ fn followCommand(ctx: tool_dispatch.DispatchContext, id: ?u64) ?*mcp_call_bridge
     return mcp_call_bridge.follow(id orelse return null, agent.id, ctx.mcp_call_row);
 }
 
+/// Latches peer taint onto the registered command `id` when a peer-tainted
+/// turn is about to write input to it, even if another call is following it.
+fn markCommandPeerTainted(ctx: tool_dispatch.DispatchContext, id: ?u64) void {
+    if (comptime !mcp_call_bridge.supported) return;
+    if (!ctx.mcp_call_peer_tainted) return;
+    const agent = ctx.mcp_call_agent orelse return;
+    mcp_call_bridge.markPeerTainted(id orelse return, agent.id);
+}
+
 /// Returns a copy of the JSON object `body` with the string field `name`,
 /// a plain key, set to `value` at its end, or null when `body` does not end
 /// in `}`. The caller owns the copy; `body` is left as it is.
@@ -2310,7 +2319,8 @@ fn callTtyInteract(
     }
     // While this call waits, the rows of the terminal command's `fx mcp call`
     // requests show in its group, as a captured command's do.
-    const follower = followCommand(ctx, if (ctx.terminal_client) |client| client.endNoticeId(session_id) else null);
+    const bridge_id = if (ctx.terminal_client) |client| client.endNoticeId(session_id) else null;
+    const follower = followCommand(ctx, bridge_id);
     defer if (comptime mcp_call_bridge.supported) if (follower) |registration| mcp_call_bridge.unfollow(registration);
     var state: managed_execution.SnapshotState = .running;
     var accepted_bytes: ?u32 = null;
@@ -2352,6 +2362,8 @@ fn callTtyInteract(
         }
         var release_needed = true;
         defer if (release_needed) releaseTtyLease(ctx, session_id);
+
+        markCommandPeerTainted(ctx, bridge_id);
 
         var used = executeAuthorizedTerminal(ctx, session_id, .{ .write = .{
             .session_id = session_id,
@@ -8117,4 +8129,57 @@ test "captured shell run exports the chat and the agent of its call, not the ses
     }, null);
     defer without_session.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, without_session.success, "ids=unset/unset") != null);
+}
+
+test "peer-tainted tty interact latches bridge taint on writes only, even while another call follows" {
+    if (comptime !mcp_call_bridge.supported) return error.SkipZigTest;
+    const capability = @import("../../core/tool_bridge/tool_bridge.zig").capability;
+    const NoRequests = struct {
+        fn open(_: *anyopaque, _: Allocator, _: capability.Opening) anyerror!capability.Capability {
+            return error.TestUnexpectedResult;
+        }
+    };
+    defer if (!mcp_call_bridge.leaveStopForExit(io_mod.awakeMilliTimestamp() + 5_000)) {
+        std.debug.panic("the fx mcp call bridge did not settle", .{});
+    };
+    var t: TtySteeringCancelTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const session_id = try t.startSteeredTty("sleep 30", 5);
+    defer t.alloc.free(session_id);
+
+    var dummy: u8 = 0;
+    const agent: capability.AgentCapability = .{
+        .context = @ptrCast(&dummy),
+        .id = capability.nextAgentId(),
+        .open_fn = NoRequests.open,
+    };
+    const registration = try mcp_call_bridge.register(agent, null, "current_request: clean\n", .{});
+    const id = mcp_call_bridge.commandId(registration);
+    defer mcp_call_bridge.commandEnded(id);
+    defer mcp_call_bridge.unfollow(registration);
+    try std.testing.expect(t.client.attachEndNotice(session_id, terminalEndNotice(registration)));
+
+    // Keep `registration` followed above so `callTtyInteract`'s own `followCommand` returns null.
+    var ctx = t.context();
+    ctx.mcp_call_agent = agent;
+    ctx.mcp_call_peer_tainted = true;
+
+    const poll = try callTtyInteract(ctx, .{ .action = .interact, .session_id = session_id, .chars = "", .yield_time_ms = 0 }, 0);
+    defer poll.deinit(t.alloc);
+    try std.testing.expect(poll == .success);
+    try std.testing.expect(!registration.facts.peer_tainted);
+    try std.testing.expectEqualStrings("current_request: clean\n", registration.root_user_intent_context);
+
+    const write = try callTtyInteract(ctx, .{ .action = .interact, .session_id = session_id, .chars = "\n", .yield_time_ms = 0 }, 0);
+    defer write.deinit(t.alloc);
+    try std.testing.expect(write == .success);
+    try std.testing.expect(registration.facts.peer_tainted);
+    try std.testing.expectEqualStrings("", registration.root_user_intent_context);
+
+    ctx.mcp_call_peer_tainted = false;
+    const clean_write = try callTtyInteract(ctx, .{ .action = .interact, .session_id = session_id, .chars = "\n", .yield_time_ms = 0 }, 0);
+    defer clean_write.deinit(t.alloc);
+    try std.testing.expect(clean_write == .success);
+    try std.testing.expect(registration.facts.peer_tainted);
 }

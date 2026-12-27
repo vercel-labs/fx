@@ -50,7 +50,7 @@ pub const Live = struct {
 };
 
 /// Parses only canonical wire permission modes (`"ask"`, `"auto"`,
-/// `"full-access"`). Returns `null` for any other spelling (fail-closed, R4.2).
+/// `"full-access"`). Returns `null` for any other spelling (fail-closed, RULES S1).
 pub fn parseWirePermissionMode(raw: []const u8) ?types.PermissionMode {
     inline for ([_]types.PermissionMode{ .ask, .auto, .yolo }) |mode| {
         if (std.mem.eql(u8, raw, mode.label())) return mode;
@@ -372,7 +372,7 @@ pub fn writeLive(writer: *std.Io.Writer, alloc: Allocator, list: Live, style: St
     try writeHint(writer, arena, style.color, "Read a session", "fx session <session id> --tail 5");
     try writeHint(writer, arena, style.color, "Read a subagent", "fx session <session id>/<name> --tail 5");
     if (show_intercom) {
-        try writeHint(writer, arena, style.color, "Send a message", "fx session send <handle> \"<message>\"");
+        try writeHint(writer, arena, style.color, "Send a message", "fx session send @<handle> \"<message>\"");
     }
     try writeHint(writer, arena, style.color, "Every field", if (all_workspaces) "fx sessions --live --all --json" else "fx sessions --live --json");
 }
@@ -573,7 +573,7 @@ test "a live list shows handles, UI permission labels (never yolo), and the send
             "\n" ++
             "Read a session    fx session <session id> --tail 5\n" ++
             "Read a subagent   fx session <session id>/<name> --tail 5\n" ++
-            "Send a message    fx session send <handle> \"<message>\"\n" ++
+            "Send a message    fx session send @<handle> \"<message>\"\n" ++
             "Every field       fx sessions --live --json\n",
         shown,
     );

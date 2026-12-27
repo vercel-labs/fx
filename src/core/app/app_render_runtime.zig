@@ -1258,7 +1258,7 @@ pub fn Runtime(comptime App: type) type {
                 .file_query_active = file_query != null,
                 .file_completions = file_view.items,
                 .file_completion_index = file_selection orelse 0,
-                .file_completion_has_selection = file_selection != null and (if (mentions_compiled) mention_rows.agent_selected == null else true),
+                .file_completion_has_selection = file_selection != null and (if (mentions_compiled) mention_rows.agent_selected == null and !mention_rows.stale_agent else true),
                 .mention = mention_rows,
                 .file_completion_status = file_status,
                 .file_completion_window_start = app.input_runtime.picker.draft.file_completion_window_start,

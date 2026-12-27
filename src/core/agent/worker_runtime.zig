@@ -351,18 +351,29 @@ pub const SteeringReceipt = struct {
 
 pub const MessageAuthor = types.MessageAuthor;
 
+/// Fixed capacity for an in-flight peer message's spool ID (32-byte hex IDs
+/// with headroom), kept inline to avoid heap allocations on steering and queue
+/// teardown.
+pub const peer_msg_id_bytes: usize = 64;
+
 /// One message a turn takes at a steering boundary, with who wrote it.
 pub const SteeringMessage = struct {
     text: []u8,
     author: MessageAuthor = .user,
     peer_tainted: bool = false,
     input_id: ?u64 = null,
+    peer_msg_id: [peer_msg_id_bytes]u8 = @splat(0),
+    peer_msg_id_len: u8 = 0,
     /// Immutable peer mentions carried into a running turn; probed at context
     /// entry outside `worker_mutex`. Compiled to `void` when disabled.
     peer_mentions: if (peer_mentions_enabled) []agent_mentions.Ref else void = if (peer_mentions_enabled) &.{} else {},
     /// Formatted `<agent_mentions>` context note populated at context entry in
     /// the caller's turn/boundary arena (not freed by `freeSteeringMessages`).
     mention_note: if (peer_mentions_enabled) ?[]u8 else void = if (peer_mentions_enabled) null else {},
+
+    pub fn peerMsgId(self: *const SteeringMessage) []const u8 {
+        return self.peer_msg_id[0..@min(@as(usize, self.peer_msg_id_len), self.peer_msg_id.len)];
+    }
 };
 
 /// Host persistence callbacks for crash-safe accepted user inputs.
@@ -476,6 +487,10 @@ pub const QueuedPrompt = struct {
     /// In-memory only: true when a non-peer delivery (such as a report or note
     /// from a peer-tainted subagent) carries peer taint into the turn.
     peer_tainted: bool = false,
+    /// Spool message ID for an inbound peer message awaiting durable log
+    /// persistence acknowledgement. Stored inline so teardown needs no free.
+    peer_msg_id: [peer_msg_id_bytes]u8 = @splat(0),
+    peer_msg_id_len: u8 = 0,
     /// Runtime-derived delivery state. The worker retains ownership in every state.
     delivery: PromptDelivery = .ordinary,
     /// Steering that would have stopped the running turn as it came, but
@@ -528,6 +543,10 @@ pub const QueuedPrompt = struct {
     /// The first turn after a resume whose history names shell handles this
     /// process does not own. The turn starts with a note saying so (D93).
     stale_shell_handles: bool = false,
+
+    pub fn peerMsgId(self: *const QueuedPrompt) []const u8 {
+        return self.peer_msg_id[0..@min(@as(usize, self.peer_msg_id_len), self.peer_msg_id.len)];
+    }
 };
 
 pub const ContextCompactionTask = struct {
@@ -2047,7 +2066,8 @@ pub const WorkerRuntime = struct {
     }
 
     fn activeTurnIsPeerLocked(self: *const WorkerRuntime) bool {
-        return self.worker_processing and self.active_turn_id != 0 and self.active_turn_author == .peer;
+        return self.worker_processing and self.active_turn_id != 0 and
+            (self.active_turn_author == .peer or self.last_begun_turn_peer_tainted);
     }
 
     pub fn recoverySignInWaitingForUser(self: *WorkerRuntime) bool {
@@ -2519,18 +2539,31 @@ pub const WorkerRuntime = struct {
         return prompt.delivery.activeTurnId() == self.active_turn_id;
     }
 
+    pub const AgentReserveResult = enum { reserved, closed, queue_full };
+
     /// Holds a place in this queue for another agent's message that is on
-    /// its way, so the sender can be told at once.
-    /// False when the queue already holds `agent_frame.queue_cap` of them,
-    /// waiting or on their way. `postMail` of that message uses the place;
-    /// `releaseAgentMessage` gives it back when the message never comes.
-    pub fn reserveAgentMessage(self: *WorkerRuntime) bool {
+    /// its way, so the sender can be told at once. Returns `.closed` when
+    /// admission has closed (`closedForAdmission`), and `.queue_full` when the
+    /// queue already holds `agent_frame.queue_cap` of them, waiting or on their
+    /// way. `postReservedMail` uses the place; `releaseAgentMessage` gives it
+    /// back when the message never comes.
+    pub fn tryReserveAgentMessage(self: *WorkerRuntime) AgentReserveResult {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
-        if (self.closedForAdmissionLocked()) return false;
-        if (self.agentMessageCountLocked() >= agent_frame.queue_cap) return false;
+        if (self.closedForAdmissionLocked()) return .closed;
+        if (self.agentMessageCountLocked() >= agent_frame.queue_cap) return .queue_full;
         self.reserved_agent_messages += 1;
-        return true;
+        return .reserved;
+    }
+
+    /// Holds a place in this queue for another agent's message that is on
+    /// its way, so the sender can be told at once.
+    /// False when admission is closed (`closedForAdmission`) or the queue
+    /// already holds `agent_frame.queue_cap` of them, waiting or on their way.
+    /// `postReservedMail` uses the place; `releaseAgentMessage` gives it back
+    /// when the message never comes.
+    pub fn reserveAgentMessage(self: *WorkerRuntime) bool {
+        return self.tryReserveAgentMessage() == .reserved;
     }
 
     pub fn releaseAgentMessage(self: *WorkerRuntime) void {
@@ -3618,25 +3651,34 @@ pub const WorkerRuntime = struct {
         }
         for (self.queued_prompts.items) |prompt| {
             if (prompt.delivery.activeTurnId() != turn_id) continue;
-            const steer_text = try result_alloc.dupe(u8, prompt.prompt);
-            errdefer result_alloc.free(steer_text);
-            const steer_mentions = if (comptime peer_mentions_enabled)
-                try agent_mentions.dupeRefs(result_alloc, prompt.peer_mentions)
-            else {};
-            messages[copied] = .{
-                .text = steer_text,
-                .author = prompt.author,
-                .peer_tainted = prompt.peer_tainted or prompt.author == .peer or (prompt.author != .user and agent_frame.isPeerTaintedFrameNoAlloc(prompt.prompt)),
-                .input_id = prompt.input_id,
-                .peer_mentions = steer_mentions,
+            const entry = blk: {
+                const steer_text = try result_alloc.dupe(u8, prompt.prompt);
+                errdefer result_alloc.free(steer_text);
+                const steer_mentions = if (comptime peer_mentions_enabled)
+                    try agent_mentions.dupeRefs(result_alloc, prompt.peer_mentions)
+                else {};
+                errdefer if (comptime peer_mentions_enabled) agent_mentions.freeRefs(result_alloc, steer_mentions);
+                const text = try alloc.dupe(u8, prompt.prompt);
+                break :blk .{
+                    .message = SteeringMessage{
+                        .text = steer_text,
+                        .author = prompt.author,
+                        .peer_tainted = prompt.peer_tainted or prompt.author == .peer or (prompt.author != .user and agent_frame.isPeerTaintedFrameNoAlloc(prompt.prompt)),
+                        .input_id = prompt.input_id,
+                        .peer_msg_id = prompt.peer_msg_id,
+                        .peer_msg_id_len = prompt.peer_msg_id_len,
+                        .peer_mentions = steer_mentions,
+                    },
+                    .text = text,
+                };
             };
+            messages[copied] = entry.message;
             copied += 1;
             // Every steer the turn takes gets its card, a parent's too, so the screen shows what the model read.
-            const text = try alloc.dupe(u8, prompt.prompt);
             events[event_count] = if (prompt.author.framedBySender())
-                .{ .append_agent_message = .{ .text = text, .author = prompt.author } }
+                .{ .append_agent_message = .{ .text = entry.text, .author = prompt.author } }
             else
-                .{ .append_user_feedback = text };
+                .{ .append_user_feedback = entry.text };
             event_count += 1;
         }
         try self.worker_events.ensureUnusedCapacity(alloc, event_count);
@@ -10010,6 +10052,83 @@ test "direct steering output allocation failure preserves feedback and cancellat
     try std.testing.expectEqual(SteeringDelivery.not_applied, receipt.state.load(.seq_cst));
 }
 
+test "takeSteeringLocked avoids double-free and leaks when alloc fails after result_alloc.dupe" {
+    const alloc = testing_allocator.no_resize;
+    const msg_id = "0123456789abcdef0123456789abcdef";
+
+    var fail_index: usize = 0;
+    while (fail_index < 16) : (fail_index += 1) {
+        var runtime: WorkerRuntime = .{};
+        defer runtime.deinit(alloc);
+        try std.testing.expect(runtime.beginDirectProcessing(41));
+        {
+            var prompt = try makePrompt(alloc, "must not double-free on alloc OOM", "model");
+            errdefer freeQueuedPrompt(alloc, prompt);
+            prompt.author = .peer;
+            prompt.mail = .message;
+            prompt.peer_tainted = true;
+            @memcpy(prompt.peer_msg_id[0..msg_id.len], msg_id);
+            prompt.peer_msg_id_len = msg_id.len;
+            if (comptime peer_mentions_enabled) {
+                prompt.peer_mentions = try agent_mentions.dupeRefs(alloc, &.{.{
+                    .start = 0,
+                    .len = "@calm-fox".len,
+                    .relation = .peer,
+                    .id = "sess-peer-1",
+                    .label = "calm-fox",
+                }});
+            }
+            if (!try runtime.admitActiveSteering(alloc, prompt)) return error.TestUnexpectedResult;
+        }
+        // Index 1 fails `alloc.dupe` right after `result_alloc.dupe` (and `dupeRefs`) succeed.
+        var failing_queue = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        if (runtime.takeSteeringBoundaryInto(failing_queue.allocator(), std.testing.allocator, 41, .model)) |boundary| {
+            try std.testing.expect(fail_index >= 2);
+            const messages = boundary.continue_turn;
+            defer freeSteeringMessages(std.testing.allocator, messages);
+            try std.testing.expectEqual(@as(usize, 1), messages.len);
+            try std.testing.expectEqualStrings(msg_id, messages[0].peerMsgId());
+            try std.testing.expectEqual(@as(usize, 0), runtime.queuedPromptCount());
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expectEqual(@as(usize, 1), runtime.queuedPromptCount());
+            try std.testing.expectEqual(@as(usize, 0), runtime.worker_events.pending().len);
+        }
+    } else return error.TestUnexpectedResult;
+
+    var shared_fail: usize = 0;
+    while (shared_fail < 32) : (shared_fail += 1) {
+        var runtime: WorkerRuntime = .{};
+        defer runtime.deinit(alloc);
+        try std.testing.expect(runtime.beginDirectProcessing(42));
+        {
+            var prompt = try makePrompt(alloc, "shared allocator OOM sweep", "model");
+            errdefer freeQueuedPrompt(alloc, prompt);
+            if (comptime peer_mentions_enabled) {
+                prompt.peer_mentions = try agent_mentions.dupeRefs(alloc, &.{.{
+                    .start = 0,
+                    .len = "@calm-fox".len,
+                    .relation = .peer,
+                    .id = "sess-peer-2",
+                    .label = "calm-fox",
+                }});
+            }
+            if (!try runtime.admitActiveSteering(alloc, prompt)) return error.TestUnexpectedResult;
+        }
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = shared_fail });
+        if (runtime.takeSteeringBoundary(failing.allocator(), 42, .model)) |boundary| {
+            const messages = boundary.continue_turn;
+            defer freeSteeringMessages(alloc, messages);
+            try std.testing.expectEqual(@as(usize, 1), messages.len);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expectEqual(@as(usize, 1), runtime.queuedPromptCount());
+        }
+    } else return error.TestUnexpectedResult;
+}
+
 test "direct steering rejects inactive cancelled and full-allocation admission without taking ownership" {
     const alloc = testing_allocator.no_resize;
     var runtime = WorkerRuntime{};
@@ -16257,6 +16376,55 @@ test "pushEvent stamps picker events with peer turn origin under worker_mutex" {
     try std.testing.expect(!events.items[3].open_model_picker.from_peer);
 }
 
+test "activeTurnIsPeerLocked covers peer-tainted child, parent, and mid-turn steered turns" {
+    const alloc = std.testing.allocator;
+    var runtime: WorkerRuntime = .{};
+    defer runtime.deinit(alloc);
+    runtime.recovery_sign_in_waiting.store(true, .seq_cst);
+
+    for ([_]MessageAuthor{ .child, .parent }, 0..) |author, idx| {
+        const turn_id: u64 = 10 + @as(u64, idx);
+        runtime.worker_mutex.lockUncancelable(io_mod.getIo());
+        runtime.worker_processing = true;
+        runtime.beginActiveTurnLocked(turn_id, author, true);
+        runtime.worker_mutex.unlock(io_mod.getIo());
+        try std.testing.expect(!runtime.recoverySignInWaitingForUser());
+        try runtime.pushEvent(alloc, .{ .open_model_picker = .{} });
+        runtime.finishProcessing();
+    }
+
+    // Clean user turn starts unlocked, then locks after absorbing a peer-tainted steer.
+    try std.testing.expect(runtime.beginDirectProcessing(20));
+    try std.testing.expect(runtime.recoverySignInWaitingForUser());
+    try runtime.pushEvent(alloc, .{ .open_provider_picker = .{} });
+    {
+        var steer = try makePrompt(alloc, "tainted child steer", "model");
+        errdefer freeQueuedPrompt(alloc, steer);
+        steer.author = .child;
+        steer.peer_tainted = true;
+        if (!try runtime.admitActiveSteering(alloc, steer)) return error.TestUnexpectedResult;
+    }
+    const boundary = try runtime.takeSteeringBoundary(alloc, 20, .model);
+    freeSteeringMessages(alloc, boundary.continue_turn);
+    try std.testing.expect(!runtime.recoverySignInWaitingForUser());
+    try runtime.pushEvent(alloc, .{ .open_google_api_key_picker = .{} });
+    runtime.finishProcessing();
+
+    // A subsequent clean turn is unlocked again.
+    try std.testing.expect(runtime.beginDirectProcessing(21));
+    try std.testing.expect(runtime.recoverySignInWaitingForUser());
+    runtime.finishProcessing();
+
+    var events = runtime.takeEvents();
+    defer freeEventList(alloc, &events);
+    try std.testing.expectEqual(@as(usize, 5), events.items.len);
+    try std.testing.expect(events.items[0].open_model_picker.from_peer);
+    try std.testing.expect(events.items[1].open_model_picker.from_peer);
+    try std.testing.expect(!events.items[2].open_provider_picker.from_peer);
+    try std.testing.expectEqual(MessageAuthor.child, events.items[3].append_agent_message.author);
+    try std.testing.expect(events.items[4].open_google_api_key_picker.from_peer);
+}
+
 /// Mail posted after the worker finished a turn that the loop has not committed:
 /// the history it brings is the one the loop had then, without that turn.
 fn postMailWithEarlierHistory(alloc: std.mem.Allocator, runtime: *WorkerRuntime, text: []const u8, mail: agent_frame.MailKind) !void {
@@ -17731,6 +17899,31 @@ test "tryReservePeerMessage caps peers at max_queued_peer_messages and reserves 
     for (0..agent_frame.queue_cap - 1) |_| try std.testing.expect(shared.reserveAgentMessage());
     try std.testing.expectEqual(WorkerRuntime.PeerReserveResult.reserved, shared.tryReservePeerMessage());
     try std.testing.expectEqual(WorkerRuntime.PeerReserveResult.queue_full, shared.tryReservePeerMessage());
+}
+
+test "tryReserveAgentMessage distinguishes closed admission from queue_full" {
+    const alloc = std.testing.allocator;
+    var exiting: WorkerRuntime = .{};
+    defer exiting.deinit(alloc);
+    try std.testing.expectEqual(WorkerRuntime.AgentReserveResult.reserved, exiting.tryReserveAgentMessage());
+    exiting.closeQueueForExitDecision();
+    try std.testing.expectEqual(WorkerRuntime.AgentReserveResult.closed, exiting.tryReserveAgentMessage());
+    try std.testing.expect(!exiting.reserveAgentMessage());
+    try std.testing.expect(exiting.closedForAdmission());
+
+    var stopping: WorkerRuntime = .{};
+    defer stopping.deinit(alloc);
+    stopping.requestShutdown();
+    try std.testing.expectEqual(WorkerRuntime.AgentReserveResult.closed, stopping.tryReserveAgentMessage());
+    try std.testing.expect(!stopping.reserveAgentMessage());
+
+    var full: WorkerRuntime = .{};
+    defer full.deinit(alloc);
+    for (0..agent_frame.queue_cap) |_| {
+        try std.testing.expectEqual(WorkerRuntime.AgentReserveResult.reserved, full.tryReserveAgentMessage());
+    }
+    try std.testing.expectEqual(WorkerRuntime.AgentReserveResult.queue_full, full.tryReserveAgentMessage());
+    try std.testing.expect(!full.reserveAgentMessage());
 }
 
 test "releasePeerMessage and postReservedMail decrement both reservation counters" {

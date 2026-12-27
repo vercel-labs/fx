@@ -501,7 +501,7 @@ pub const Row = struct {
 
 /// The row for a turn whose prompt is `user`, or null when the user wrote it
 /// or it is not a report or message. A turn a peer session's message opened
-/// always draws as that session's row, never as the user's card (D125): from
+/// always draws as that session's row, never as the user's card (D127): from
 /// its sender, `@` and its name, when the frame names one, and from "another
 /// session" with the whole text when it does not. `user.text` is borrowed.
 pub fn row(alloc: Allocator, user: types.UserTurn) error{OutOfMemory}!?Row {
@@ -527,7 +527,7 @@ pub fn row(alloc: Allocator, user: types.UserTurn) error{OutOfMemory}!?Row {
     // fx writes each as a JSON string (`message`, `messageText`, and
     // `monitor/event.zig`'s `frame`), so a frame with one as an array of
     // numbers or invalid JSON falls back to a body-free row instead of a user
-    // prompt card (R4.4, D125).
+    // prompt card (RULES S2; D127).
     const fields = json_decode.text_only.parseFromSliceLeaky(Fields, scratch, json_line, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return try unreadableFrameRow(alloc, user.text, is_report, is_monitor),
@@ -563,7 +563,7 @@ pub fn row(alloc: Allocator, user: types.UserTurn) error{OutOfMemory}!?Row {
 
 /// Fallback row for a framed `.child` turn whose JSON line cannot be parsed,
 /// keeping unreadable untrusted frames out of user prompt cards and body-free
-/// inline (R4.4, D125). Owned.
+/// inline (RULES S2; D127). Owned.
 fn unreadableFrameRow(alloc: Allocator, text: []const u8, is_report: bool, is_monitor: bool) error{OutOfMemory}!Row {
     const label = if (is_report) "report from a subagent" else if (is_monitor) "from a monitor" else "from a subagent";
     const status = try alloc.dupe(u8, label);
@@ -825,7 +825,7 @@ test "a subagent row keeps control characters out of what it shows" {
 }
 
 /// Fails unless `status` is terminal-safe UTF-8: no C0/DEL/C1 control, bidi
-/// override, line separator, tag character, or invalid UTF-8 byte (R4.6).
+/// override, line separator, tag character, or invalid UTF-8 byte (RULES S8).
 fn expectShowable(status: []const u8) !void {
     try std.testing.expect(text_utils.isTerminalSafe(status));
 }

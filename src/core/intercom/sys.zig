@@ -66,7 +66,7 @@ pub const FileInfo = struct {
     ctime_ns: i128,
 };
 
-pub const StatError = error{ FileNotFound, AccessDenied, NotDir, NameTooLong, Unsupported, Unexpected };
+const StatError = error{ FileNotFound, AccessDenied, NotDir, NameTooLong, Unsupported, Unexpected };
 pub const OpenError = error{
     FileNotFound,
     PathAlreadyExists,
@@ -151,17 +151,41 @@ pub fn isSymlinkOwned(info: FileInfo) bool {
     return (info.mode & posix.S.IFMT) == posix.S.IFLNK and info.uid == effectiveUid();
 }
 
+/// Whether `info` describes a Unix socket owned by the effective UID.
+pub fn isSocketOwned(info: FileInfo) bool {
+    if (comptime !supported) return false;
+    return (info.mode & posix.S.IFMT) == posix.S.IFSOCK and info.uid == effectiveUid();
+}
+
+/// Whether `info` describes a Unix socket owned by the effective UID with no
+/// group or world permission bits (`mode & 0o077 == 0`).
+pub fn isSocketPrivate(info: FileInfo) bool {
+    return isSocketOwned(info) and (info.mode & 0o077) == 0;
+}
+
 /// Whether `info` describes a directory owned by the effective UID with no
 /// group or world permission bits (`mode & 0o077 == 0`).
 pub fn isDirPrivate(info: FileInfo) bool {
     return isDirOwned(info) and (info.mode & 0o077) == 0;
 }
 
+/// Whether `info` describes a safe fallback temporary base directory: either
+/// owned by the effective UID with no group/other write bits (`0o022 == 0`),
+/// or sticky (`S_ISVTX`) and owned by root or the effective UID (such as `/tmp`).
+pub fn isSafeFallbackBase(info: FileInfo) bool {
+    if (comptime !supported) return false;
+    if ((info.mode & posix.S.IFMT) != posix.S.IFDIR) return false;
+    if (info.uid == effectiveUid() and (info.mode & 0o022) == 0) return true;
+    return (info.uid == 0 or info.uid == effectiveUid()) and (info.mode & posix.S.ISVTX) != 0;
+}
+
+const OpenedDir = struct {
+    dir: Io.Dir,
+    private: bool,
+};
+
 const InspectedDir = union(enum) {
-    dir: struct {
-        dir: Io.Dir,
-        writable: bool,
-    },
+    dir: OpenedDir,
     missing,
     unsafe,
     other,
@@ -169,9 +193,9 @@ const InspectedDir = union(enum) {
 
 /// Opens an existing single-component directory inside `parent` read-only
 /// without following symlinks, classifying missing entries, symlinks or
-/// unowned/unreadable group-or-other-writable entries (`.unsafe`), and open
-/// owned directories with whether group/other write bits (`0o022`) are set.
-pub fn inspectDirAt(parent: Io.Dir, name: []const u8) InspectedDir {
+/// unowned/non-private unreadable entries (`.unsafe`), and open owned
+/// directories with whether no group/other permission bits (`0o077`) are set.
+fn inspectDirAt(parent: Io.Dir, name: []const u8) InspectedDir {
     if (comptime !supported) return .other;
     var z_buf: [max_name_bytes + 1]u8 = undefined;
     const z = toSingleComponentName(&z_buf, name) orelse return .other;
@@ -189,7 +213,7 @@ pub fn inspectDirAt(parent: Io.Dir, name: []const u8) InspectedDir {
             };
             const kind = info.mode & posix.S.IFMT;
             if (kind == posix.S.IFLNK) break :blk .unsafe;
-            if (kind == posix.S.IFDIR and (info.uid != effectiveUid() or (info.mode & 0o022) != 0)) break :blk .unsafe;
+            if (kind == posix.S.IFDIR and !isDirPrivate(info)) break :blk .unsafe;
             break :blk .other;
         },
         else => .other,
@@ -208,8 +232,72 @@ pub fn inspectDirAt(parent: Io.Dir, name: []const u8) InspectedDir {
     }
     return .{ .dir = .{
         .dir = .{ .handle = fd },
-        .writable = (info.mode & 0o022) != 0,
+        .private = isDirPrivate(info),
     } };
+}
+
+/// Inspects an existing single-component directory inside `parent`, counting
+/// `.unsafe`, `.other`, and non-private (`0o077 != 0`) directories in
+/// `bad_permissions`. Returns `null` when missing or not safely openable as an
+/// owned directory (only `.missing` leaves `bad_permissions` unchanged).
+pub fn openInspectedDirAt(parent: Io.Dir, name: []const u8, bad_permissions: *usize) ?OpenedDir {
+    return switch (inspectDirAt(parent, name)) {
+        .dir => |d| {
+            if (!d.private) bad_permissions.* += 1;
+            return d;
+        },
+        .missing => null,
+        .unsafe, .other => {
+            bad_permissions.* += 1;
+            return null;
+        },
+    };
+}
+
+/// Opens an existing directory at `path` (up to 255 bytes) without requiring an
+/// `Io` handle, allowing symlinks in ancestor components (such as `/tmp`).
+pub fn openExistingDirPath(path: []const u8) OpenError!Io.Dir {
+    if (comptime !supported) return error.Unsupported;
+    var z_buf: [max_name_bytes + 1]u8 = undefined;
+    const z = toPosixPath(&z_buf, path) orelse return error.NameTooLong;
+    const fd = try rawOpenAt(system.AT.FDCWD, z, .{
+        .ACCMODE = .RDONLY,
+        .DIRECTORY = true,
+        .NONBLOCK = true,
+        .CLOEXEC = true,
+    }, 0);
+    return .{ .handle = fd };
+}
+
+/// On Linux, opens a single-component entry inside `dir_fd` with
+/// `O_PATH | O_NOFOLLOW | O_CLOEXEC` so the caller can pin and stat a socket
+/// inode before addressing it via `/proc/self/fd/<fd>`.
+pub fn openPathNoFollowAt(dir_fd: posix.fd_t, name: []const u8) OpenError!posix.fd_t {
+    if (comptime builtin.target.os.tag != .linux) return error.Unsupported;
+    var z_buf: [max_name_bytes + 1]u8 = undefined;
+    const z = toSingleComponentName(&z_buf, name) orelse return error.NameTooLong;
+    while (true) {
+        const rc = linux.openat(dir_fd, z, .{ .PATH = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+        return switch (linux.errno(rc)) {
+            .SUCCESS => @intCast(rc),
+            .INTR => continue,
+            .NOENT => error.FileNotFound,
+            .ACCES, .PERM, .ROFS => error.AccessDenied,
+            .LOOP => error.SymLinkLoop,
+            .NOTDIR => error.NotDir,
+            .NAMETOOLONG => error.NameTooLong,
+            else => error.Unexpected,
+        };
+    }
+}
+
+/// Closes a raw descriptor without requiring an `Io` handle.
+pub fn closeFd(fd: posix.fd_t) void {
+    if (comptime builtin.target.os.tag == .linux) {
+        _ = linux.close(fd);
+    } else if (comptime builtin.target.os.tag == .macos) {
+        _ = system.close(fd);
+    }
 }
 
 /// Opens an existing single-component directory inside `parent` without
@@ -568,19 +656,26 @@ pub fn renameAt(old_dir: Io.Dir, old_name: []const u8, new_dir: Io.Dir, new_name
     }
 }
 
-/// Unlinks `name` inside `dir`, returning `true` when the entry was removed.
-pub fn tryUnlinkAt(dir: Io.Dir, name: []const u8) bool {
-    if (comptime !supported) return false;
+const UnlinkResult = enum { removed, missing, failed };
+
+/// Unlinks `name` inside `dir`, distinguishing removal, absence, and failure.
+pub fn unlinkAtStatus(dir: Io.Dir, name: []const u8) UnlinkResult {
+    if (comptime !supported) return .failed;
     var z_buf: [max_name_bytes + 1]u8 = undefined;
-    const z = toSingleComponentName(&z_buf, name) orelse return false;
+    const z = toSingleComponentName(&z_buf, name) orelse return .failed;
     while (true) {
         switch (posix.errno(system.unlinkat(dir.handle, z, 0))) {
-            .SUCCESS => return true,
+            .SUCCESS => return .removed,
+            .NOENT => return .missing,
             .INTR => continue,
-            // Best-effort cleanup: concurrent unlink/ENOENT or permission failure returns false.
-            else => return false,
+            else => return .failed,
         }
     }
+}
+
+/// Unlinks `name` inside `dir`, returning `true` when the entry was removed.
+pub fn tryUnlinkAt(dir: Io.Dir, name: []const u8) bool {
+    return unlinkAtStatus(dir, name) == .removed;
 }
 
 /// Best-effort unlink of `name` inside `dir`.
@@ -635,25 +730,62 @@ pub fn createExclusivePrivateDirAt(parent: Io.Dir, name: []const u8) PrivateDirE
     return openPrivateDirAt(parent, name);
 }
 
-/// Sets the mode bits of a single-component entry `name` inside `dir`.
+/// Sets the mode bits of a single-component entry `name` inside `dir` without
+/// following a trailing symlink (uses `fchmodat2` with `AT_SYMLINK_NOFOLLOW` on
+/// Linux, verifying `!IFLNK` before `fchmodat` only on `ENOSYS`).
 pub fn chmodAt(dir: Io.Dir, name: []const u8, mode: u32) OpenError!void {
     if (comptime !supported) return error.Unsupported;
     var z_buf: [max_name_bytes + 1]u8 = undefined;
     const z = toSingleComponentName(&z_buf, name) orelse return error.NameTooLong;
-    while (true) {
-        const err = if (comptime builtin.target.os.tag == .linux)
-            linux.errno(linux.fchmodat(dir.handle, z, mode))
-        else
-            posix.errno(system.fchmodat(dir.handle, z, @intCast(mode), posix.AT.SYMLINK_NOFOLLOW));
-        switch (err) {
-            .SUCCESS => return,
-            .INTR => continue,
-            .NOENT => return error.FileNotFound,
-            .ACCES, .PERM, .ROFS => return error.AccessDenied,
-            .LOOP => return error.SymLinkLoop,
-            .NOTDIR => return error.NotDir,
-            .NAMETOOLONG => return error.NameTooLong,
-            else => return error.Unexpected,
+    if (comptime builtin.target.os.tag == .linux) {
+        var use_fallback = false;
+        while (true) {
+            const err = if (!use_fallback)
+                linux.errno(linux.fchmodat2(dir.handle, z, mode, linux.AT.SYMLINK_NOFOLLOW))
+            else
+                linux.errno(linux.fchmodat(dir.handle, z, mode));
+            switch (err) {
+                .SUCCESS => return,
+                .INTR => continue,
+                .NOSYS => if (!use_fallback) {
+                    const info = statAtNoFollow(dir.handle, name) catch |stat_err| return switch (stat_err) {
+                        error.FileNotFound => error.FileNotFound,
+                        error.AccessDenied => error.AccessDenied,
+                        error.NotDir => error.NotDir,
+                        error.NameTooLong => error.NameTooLong,
+                        error.Unsupported => error.Unsupported,
+                        error.Unexpected => error.Unexpected,
+                    };
+                    if ((info.mode & posix.S.IFMT) == posix.S.IFLNK) return error.SymLinkLoop;
+                    use_fallback = true;
+                    continue;
+                } else return error.Unsupported,
+                .OPNOTSUPP => {
+                    if (statAtNoFollow(dir.handle, name)) |info| {
+                        if ((info.mode & posix.S.IFMT) == posix.S.IFLNK) return error.SymLinkLoop;
+                    } else |_| {}
+                    return error.Unsupported;
+                },
+                .NOENT => return error.FileNotFound,
+                .ACCES, .PERM, .ROFS => return error.AccessDenied,
+                .LOOP => return error.SymLinkLoop,
+                .NOTDIR => return error.NotDir,
+                .NAMETOOLONG => return error.NameTooLong,
+                else => return error.Unexpected,
+            }
+        }
+    } else {
+        while (true) {
+            switch (posix.errno(system.fchmodat(dir.handle, z, @intCast(mode), posix.AT.SYMLINK_NOFOLLOW))) {
+                .SUCCESS => return,
+                .INTR => continue,
+                .NOENT => return error.FileNotFound,
+                .ACCES, .PERM, .ROFS => return error.AccessDenied,
+                .LOOP => return error.SymLinkLoop,
+                .NOTDIR => return error.NotDir,
+                .NAMETOOLONG => return error.NameTooLong,
+                else => return error.Unexpected,
+            }
         }
     }
 }
@@ -684,7 +816,7 @@ pub fn scopeId(buf: *[max_scope_bytes]u8) ?[]const u8 {
     }
 }
 
-pub const HardLinkError = error{ PathAlreadyExists, FileNotFound, NotSameFileSystem, NameTooLong, Unsupported, Unexpected };
+const HardLinkError = error{ PathAlreadyExists, FileNotFound, NotSameFileSystem, NameTooLong, Unsupported, Unexpected };
 
 /// Creates a hard link `new_name` in `new_dir` pointing to `old_name` in
 /// `old_dir` without following symlinks (`flags = 0`). Uses raw syscalls so
@@ -1032,4 +1164,64 @@ test "renameNoReplaceAt, dirStillAt, and trySyncDir work atomically without over
     try renameAt(tmp.dir, "sub", tmp.dir, "sub2");
     try std.testing.expect(!dirStillAt(tmp.dir, sub, "sub"));
     try std.testing.expect(dirStillAt(tmp.dir, sub, "sub2"));
+}
+
+test "openInspectedDirAt enforces 0o077 and flags symlinks and non-directories, and unlinkAtStatus classifies outcomes" {
+    if (comptime !supported) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var bad: usize = 0;
+    try std.testing.expect(openInspectedDirAt(tmp.dir, "absent", &bad) == null);
+    try std.testing.expectEqual(@as(usize, 0), bad);
+
+    try tmp.dir.createDir(io, "priv", .fromMode(0o700));
+    const priv = openInspectedDirAt(tmp.dir, "priv", &bad) orelse return error.TestUnexpectedResult;
+    defer priv.dir.close(io);
+    try std.testing.expect(priv.private);
+    try std.testing.expectEqual(@as(usize, 0), bad);
+
+    try tmp.dir.createDir(io, "ro", .fromMode(0o700));
+    const ro_setup = try tmp.dir.openDir(io, "ro", .{ .iterate = true });
+    defer {
+        ro_setup.setPermissions(io, .fromMode(0o700)) catch {};
+        ro_setup.close(io);
+    }
+    try ro_setup.setPermissions(io, .fromMode(0o500));
+    const ro = openInspectedDirAt(tmp.dir, "ro", &bad) orelse return error.TestUnexpectedResult;
+    defer ro.dir.close(io);
+    try std.testing.expect(ro.private);
+    try std.testing.expectEqual(@as(usize, 0), bad);
+
+    try tmp.dir.createDir(io, "rx", .fromMode(0o755));
+    const rx_setup = try tmp.dir.openDir(io, "rx", .{ .iterate = true });
+    try rx_setup.setPermissions(io, .fromMode(0o755));
+    rx_setup.close(io);
+    const rx = openInspectedDirAt(tmp.dir, "rx", &bad) orelse return error.TestUnexpectedResult;
+    defer rx.dir.close(io);
+    try std.testing.expect(!rx.private);
+    try std.testing.expectEqual(@as(usize, 1), bad);
+
+    try tmp.dir.symLink(io, "priv", "sym", .{});
+    try std.testing.expect(openInspectedDirAt(tmp.dir, "sym", &bad) == null);
+    try std.testing.expectEqual(@as(usize, 2), bad);
+
+    const f = try createExclusiveAt(tmp.dir, "file", false, 0o600);
+    f.close(io);
+    try std.testing.expect(openInspectedDirAt(tmp.dir, "file", &bad) == null);
+    try std.testing.expectEqual(@as(usize, 3), bad);
+
+    try std.testing.expectEqual(UnlinkResult.removed, unlinkAtStatus(tmp.dir, "file"));
+    try std.testing.expectEqual(UnlinkResult.missing, unlinkAtStatus(tmp.dir, "file"));
+    try std.testing.expectEqual(UnlinkResult.failed, unlinkAtStatus(tmp.dir, "a/b"));
+
+    const priv_info = try statFd(priv.dir.handle);
+    try std.testing.expect(isSafeFallbackBase(priv_info));
+    var wide_info = priv_info;
+    wide_info.mode = (wide_info.mode & ~@as(u32, 0o7777)) | 0o777;
+    try std.testing.expect(!isSafeFallbackBase(wide_info));
+    wide_info.mode = (wide_info.mode & ~@as(u32, 0o7777)) | posix.S.ISVTX | 0o777;
+    wide_info.uid = 0;
+    try std.testing.expect(isSafeFallbackBase(wide_info));
 }
