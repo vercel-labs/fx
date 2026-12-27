@@ -819,6 +819,7 @@ const RunOptions = struct {
     /// Set to the index in `images` of the image that capture refused as
     /// too large, so the caller can name it.
     refused_image: ?*?usize = null,
+    untrusted_context: ?[]const u8 = null,
     deps: RunDeps,
 };
 
@@ -2297,8 +2298,8 @@ fn reportAskImageRefusal(
     }
 }
 
-pub fn runPrompt(alloc: Allocator, prompt: []const u8, agent: agent_run_flags.Overrides, cfg: Config, context_registry: context_contract.Registry, tool_set: tool_set_contract.ToolSet) !u8 {
-    const result = try runPromptWithRunFlags(alloc, prompt, agent, cfg, context_registry, tool_set, .raw);
+pub fn runPrompt(alloc: Allocator, prompt: []const u8, untrusted_context: ?[]const u8, agent: agent_run_flags.Overrides, cfg: Config, context_registry: context_contract.Registry, tool_set: tool_set_contract.ToolSet) !u8 {
+    const result = try runPromptWithRunFlags(alloc, prompt, untrusted_context, agent, cfg, context_registry, tool_set, .raw);
     defer result.deinit(alloc);
     if (result.output_reader_gone) return error.OutputReaderGone;
     if (result.mcp_terminal_hung_up or result.output_terminal_hung_up) return error.TerminalHungUp;
@@ -2306,8 +2307,8 @@ pub fn runPrompt(alloc: Allocator, prompt: []const u8, agent: agent_run_flags.Ov
     return result.exit_code;
 }
 
-pub fn runPromptCapture(alloc: Allocator, prompt: []const u8, agent: agent_run_flags.Overrides, cfg: Config, context_registry: context_contract.Registry, tool_set: tool_set_contract.ToolSet) !PromptRunResult {
-    return runPromptWithRunFlags(alloc, prompt, agent, cfg, context_registry, tool_set, .json);
+pub fn runPromptCapture(alloc: Allocator, prompt: []const u8, untrusted_context: ?[]const u8, agent: agent_run_flags.Overrides, cfg: Config, context_registry: context_contract.Registry, tool_set: tool_set_contract.ToolSet) !PromptRunResult {
+    return runPromptWithRunFlags(alloc, prompt, untrusted_context, agent, cfg, context_registry, tool_set, .json);
 }
 
 /// Runs `prompt` with the run flags a caller parsed, such as `fx pr` or
@@ -2315,6 +2316,7 @@ pub fn runPromptCapture(alloc: Allocator, prompt: []const u8, agent: agent_run_f
 fn runPromptWithRunFlags(
     alloc: Allocator,
     prompt: []const u8,
+    untrusted_context: ?[]const u8,
     agent: agent_run_flags.Overrides,
     cfg: Config,
     context_registry: context_contract.Registry,
@@ -2331,6 +2333,7 @@ fn runPromptWithRunFlags(
         .ultrafast_override = agent.ultrafast,
         .provider_order_override = agent.provider_order,
         .provider_strict_override = agent.provider_strict,
+        .untrusted_context = untrusted_context,
         .deps = .{
             .context_registry = context_registry,
             .tool_set = tool_set,
@@ -3014,6 +3017,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         // process_queued_prompt is synchronous here; AskContext keeps the
         // immutable snapshot allocations alive for the whole call.
         .context_snapshot = ctx.context_snapshot,
+        .untrusted_context = options.untrusted_context,
         .stale_shell_handles = ctx.session.takeStaleShellHandles(),
         // The loop reads the turn's settings from the job, as it does for
         // the terminal's and ACP's turns.
@@ -3123,6 +3127,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         follow.author = next.author;
         follow.delivery = .continuation;
         follow.images = &.{};
+        follow.untrusted_context = null;
         follow.authorized_image_catalog = image_catalog;
         follow.history = history;
         follow.unversioned_history_count = ctx.session.unversionedHistoryEnd();
@@ -5688,9 +5693,35 @@ fn recordNotice(ctx: *AskContext, topic: []const u8, tone: []const u8, text: []c
     ctx.notice_log.record(ctx.alloc, topic, tone, text);
 }
 
+/// Writes `raw` to `write_fn` via `text_utils.terminalSafe` using a stack
+/// buffer so callers without an allocator stay allocation-free (RULES S8,
+/// RULES A8), preserving the exact error returned by `write_fn`.
+fn writeTerminalSafe(ctx: ?*anyopaque, write_fn: WriteFn, raw: []const u8) !void {
+    if (text_utils.isTerminalSafe(raw)) return write_fn(ctx, raw);
+    var buf: [256]u8 = undefined;
+    var sink: WriteFnWriter = .{
+        .ctx = ctx,
+        .write_fn = write_fn,
+        .cancel = null,
+        .interface = .{ .vtable = &.{ .drain = WriteFnWriter.drain }, .buffer = &buf },
+    };
+    text_utils.terminalSafe(raw).format(&sink.interface) catch return sink.err orelse error.WriteFailed;
+    sink.interface.flush() catch return sink.err orelse error.WriteFailed;
+}
+
 fn writeNoticeLine(ctx: *AskContext, text: []const u8) !void {
     try ctx.writeStderr("[notice] ");
-    try ctx.writeStderr(text);
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var index: usize = 0;
+    while (lines.next()) |line| : (index += 1) {
+        if (index > 0) {
+            try ctx.writeStderr("\n");
+            // Indent continuation lines so an embedded newline cannot start a
+            // column-0 prompt line, while keeping refusal-detail `└ ` lines verbatim.
+            if (line.len > 0 and !std.mem.startsWith(u8, line, "└ ")) try ctx.writeStderr("  ");
+        }
+        try writeTerminalSafe(ctx, writeAskStderr, line);
+    }
     try ctx.writeStderr("\n");
 }
 
@@ -7187,7 +7218,7 @@ noinline fn formatCliPermissionPrompt(
         if (total_rows > shown_rows and (review != null or !file.preview.truncated)) {
             try writeCount(w, "  ... (", total_rows - shown_rows, " more diff lines omitted)\n");
         }
-        if (cut or (review == null and file.preview.truncated) or (total_rows > shown_rows and review == null)) {
+        if (cut or (review == null and file.preview.truncated)) {
             try w.writeAll("  ... (diff truncated)\n");
         }
     } else if (request.command) |command| {
@@ -17067,6 +17098,315 @@ test "streaming repetition breaker: empty assistant_restarted clears json previe
     try std.testing.expectEqualStrings("", ctx.assistant_output.items);
     try std.testing.expect(!ctx.has_model_output);
     try std.testing.expectEqualStrings("open", stderr_capture.bytes.items);
+}
+
+test "ask-safe-labels: writeNoticeLine escapes control and bidi bytes" {
+    const Checker = struct {
+        fn isBidi(cp: u21) bool {
+            return cp == 0x061c or
+                (cp >= 0x200e and cp <= 0x200f) or
+                (cp >= 0x202a and cp <= 0x202e) or
+                (cp >= 0x2066 and cp <= 0x2069);
+        }
+
+        fn expectNoticeSafe(case_name: []const u8, body: []const u8) !void {
+            if (!std.unicode.utf8ValidateSlice(body)) {
+                std.debug.print("case={s}: invalid UTF-8 in notice\n", .{case_name});
+                return error.UnsafeTerminalNotice;
+            }
+            var it = std.unicode.Utf8View.initUnchecked(body).iterator();
+            while (it.nextCodepoint()) |cp| {
+                const allowed_ws = cp == '\n' or cp == '\t';
+                if ((!allowed_ws and cp < 0x20) or cp == 0x7f or (cp >= 0x80 and cp <= 0x9f) or isBidi(cp)) {
+                    std.debug.print("case={s}: unsafe codepoint U+{x:0>4}\n", .{ case_name, cp });
+                    return error.UnsafeTerminalNotice;
+                }
+            }
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { name: []const u8, text: []const u8 }{
+        .{ .name = "esc", .text = "hello \x1b[31mred\x1b[0m" },
+        .{ .name = "bel", .text = "hello \x07bell" },
+        .{ .name = "cr", .text = "hello \roverwrite" },
+        .{ .name = "c1", .text = "hello \xc2\x9b2Jclear" },
+        .{ .name = "del", .text = "hello \x7fdel" },
+        .{ .name = "nul", .text = "hello \x00nul" },
+        .{ .name = "bidi", .text = "hello \u{202e}rtl" },
+        .{ .name = "invalid_utf8", .text = "hello \xffend" },
+        .{ .name = "multiline", .text = "hello\nsecond line" },
+    };
+
+    var failures: usize = 0;
+    for (cases) |case| {
+        var stdout_capture = TestCapture{};
+        defer stdout_capture.deinit(alloc);
+        var stderr_capture = TestCapture{};
+        defer stderr_capture.deinit(alloc);
+        var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/Users/example/workspace");
+        defer ctx.deinit();
+        try writeNoticeLine(&ctx, case.text);
+        const out = stderr_capture.bytes.items;
+        try std.testing.expect(std.mem.startsWith(u8, out, "[notice] "));
+        try std.testing.expect(std.mem.endsWith(u8, out, "\n"));
+        const body = out["[notice] ".len .. out.len - 1];
+        try std.testing.expect(std.mem.find(u8, body, "hello") != null);
+        Checker.expectNoticeSafe(case.name, body) catch {
+            failures += 1;
+        };
+    }
+    try std.testing.expectEqual(@as(usize, 0), failures);
+}
+
+test "ask-safe-labels: promptRealPermissionApproval escapes control and bidi bytes" {
+    const test_pty = @import("../shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+
+    const Responder = struct {
+        master: std.posix.fd_t,
+        fn notify(raw: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            _ = std.c.write(self.master, "n\n", 2);
+        }
+    };
+    const Checker = struct {
+        fn isBidi(cp: u21) bool {
+            return cp == 0x061c or
+                (cp >= 0x200e and cp <= 0x200f) or
+                (cp >= 0x202a and cp <= 0x202e) or
+                (cp >= 0x2066 and cp <= 0x2069);
+        }
+
+        fn expectSingleLineSafe(case_name: []const u8, text: []const u8) !void {
+            if (!std.unicode.utf8ValidateSlice(text)) {
+                std.debug.print("case={s}: invalid UTF-8 in prompt label\n", .{case_name});
+                return error.UnsafeTerminalPrompt;
+            }
+            var it = std.unicode.Utf8View.initUnchecked(text).iterator();
+            while (it.nextCodepoint()) |cp| {
+                if (cp < 0x20 or cp == 0x7f or (cp >= 0x80 and cp <= 0x9f) or isBidi(cp)) {
+                    std.debug.print("case={s}: unsafe codepoint U+{x:0>4}\n", .{ case_name, cp });
+                    return error.UnsafeTerminalPrompt;
+                }
+            }
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    const pty = try test_pty.TestPty.open();
+    defer pty.close();
+    const saved_stdin = std.c.dup(std.posix.STDIN_FILENO);
+    if (saved_stdin < 0) return error.StdinUnavailable;
+    defer {
+        _ = std.c.dup2(saved_stdin, std.posix.STDIN_FILENO);
+        _ = std.c.close(saved_stdin);
+    }
+    if (std.c.dup2(pty.slave, std.posix.STDIN_FILENO) < 0) return error.StdinUnavailable;
+
+    var responder = Responder{ .master = pty.master };
+    const prefix = "fx wants to run:\n  ";
+    const suffix = "\n\nApprove? [y/N] ";
+    const cases = [_]struct { name: []const u8, label: []const u8 }{
+        .{ .name = "esc", .label = "tool \x1b[31mred\x1b[0m" },
+        .{ .name = "bel", .label = "tool \x07bell" },
+        .{ .name = "cr", .label = "tool \roverwrite" },
+        .{ .name = "lf", .label = "tool \nApprove? [y/N]" },
+        .{ .name = "c1", .label = "tool \xc2\x9b2J" },
+        .{ .name = "del", .label = "tool \x7f" },
+        .{ .name = "nul", .label = "tool \x00nul" },
+        .{ .name = "bidi", .label = "tool \u{202e}rtl" },
+        .{ .name = "invalid_utf8", .label = "tool \xffend" },
+    };
+
+    var failures: usize = 0;
+    for (cases) |case| {
+        var stderr_capture = TestCapture{};
+        defer stderr_capture.deinit(alloc);
+        const result = try promptRealPermissionApproval(
+            null,
+            alloc,
+            @ptrCast(&stderr_capture),
+            TestCapture.write,
+            .{ .label = case.label },
+            null,
+            @ptrCast(&responder),
+            Responder.notify,
+            null,
+        );
+        try std.testing.expectEqual(PermissionApprovalPromptResult.deny, result);
+        const out = stderr_capture.bytes.items;
+        try std.testing.expect(std.mem.startsWith(u8, out, prefix));
+        try std.testing.expect(std.mem.endsWith(u8, out, suffix));
+        const rendered = out[prefix.len .. out.len - suffix.len];
+        Checker.expectSingleLineSafe(case.name, rendered) catch {
+            failures += 1;
+        };
+    }
+    try std.testing.expectEqual(@as(usize, 0), failures);
+}
+
+test "ask-safe-labels: promptRealPermissionApproval and writeNoticeLine seeded fuzz" {
+    const test_pty = @import("../shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+
+    const Responder = struct {
+        master: std.posix.fd_t,
+        fn notify(raw: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            _ = std.c.write(self.master, "n\n", 2);
+        }
+    };
+    const Checker = struct {
+        fn isBidi(cp: u21) bool {
+            return cp == 0x061c or
+                (cp >= 0x200e and cp <= 0x200f) or
+                (cp >= 0x202a and cp <= 0x202e) or
+                (cp >= 0x2066 and cp <= 0x2069);
+        }
+
+        fn isSafe(text: []const u8, allow_nl_tab: bool) bool {
+            if (!std.unicode.utf8ValidateSlice(text)) return false;
+            var it = std.unicode.Utf8View.initUnchecked(text).iterator();
+            while (it.nextCodepoint()) |cp| {
+                const ws_ok = allow_nl_tab and (cp == '\n' or cp == '\t');
+                if ((!ws_ok and cp < 0x20) or cp == 0x7f or (cp >= 0x80 and cp <= 0x9f) or isBidi(cp)) return false;
+            }
+            return true;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    const pty = try test_pty.TestPty.open();
+    defer pty.close();
+    const saved_stdin = std.c.dup(std.posix.STDIN_FILENO);
+    if (saved_stdin < 0) return error.StdinUnavailable;
+    defer {
+        _ = std.c.dup2(saved_stdin, std.posix.STDIN_FILENO);
+        _ = std.c.close(saved_stdin);
+    }
+    if (std.c.dup2(pty.slave, std.posix.STDIN_FILENO) < 0) return error.StdinUnavailable;
+
+    var responder = Responder{ .master = pty.master };
+    const prefix = "fx wants to run:\n  ";
+    const suffix = "\n\nApprove? [y/N] ";
+    const fragments = [_][]const u8{
+        "item",
+        " ",
+        "\x00",
+        "\x07",
+        "\r",
+        "\n",
+        "\t",
+        "\x1b[31m",
+        "\x1b]2;x\x07",
+        "\x7f",
+        "\xc2\x9b2J",
+        "\u{061c}",
+        "\u{202e}",
+        "\u{2066}",
+        "\xff",
+    };
+    var prng = std.Random.DefaultPrng.init(0x2026_1227);
+    const rand = prng.random();
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(alloc);
+
+    var prompt_failures: usize = 0;
+    var notice_failures: usize = 0;
+    for (0..64) |_| {
+        buf.clearRetainingCapacity();
+        const count = rand.uintAtMost(usize, 6);
+        for (0..count) |_| try buf.appendSlice(alloc, fragments[rand.uintLessThan(usize, fragments.len)]);
+
+        var stdout_capture = TestCapture{};
+        defer stdout_capture.deinit(alloc);
+        var stderr_capture = TestCapture{};
+        defer stderr_capture.deinit(alloc);
+        var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/Users/example/workspace");
+        defer ctx.deinit();
+        try writeNoticeLine(&ctx, buf.items);
+        const notice_out = stderr_capture.bytes.items;
+        const notice_body = notice_out["[notice] ".len .. notice_out.len - 1];
+        if (!Checker.isSafe(notice_body, true)) notice_failures += 1;
+
+        var prompt_capture = TestCapture{};
+        defer prompt_capture.deinit(alloc);
+        const result = try promptRealPermissionApproval(
+            null,
+            alloc,
+            @ptrCast(&prompt_capture),
+            TestCapture.write,
+            .{ .label = buf.items },
+            null,
+            @ptrCast(&responder),
+            Responder.notify,
+            null,
+        );
+        try std.testing.expectEqual(PermissionApprovalPromptResult.deny, result);
+        const prompt_out = prompt_capture.bytes.items;
+        const rendered = prompt_out[prefix.len .. prompt_out.len - suffix.len];
+        if (!Checker.isSafe(rendered, false)) prompt_failures += 1;
+    }
+    if (prompt_failures > 0 or notice_failures > 0) {
+        std.debug.print("seeded fuzz failures: prompt={d}/64 notice={d}/64\n", .{ prompt_failures, notice_failures });
+        return error.UnsafeTerminalOutput;
+    }
+}
+
+test "ask-safe-labels: writeNoticeLine indents continuation lines while preserving refusal prefix" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { input: []const u8, expected: []const u8 }{
+        .{
+            .input = "The provider refused the request to remote-model.\n└ invalid_api_key: refused",
+            .expected = "[notice] The provider refused the request to remote-model.\n└ invalid_api_key: refused\n",
+        },
+        .{
+            .input = "first line\nsecond line\n\n└ detail\x1b[31m\nthird\u{202e}line",
+            .expected = "[notice] first line\n  second line\n\n└ detail\\x1b[31m\n  third\\u{202e}line\n",
+        },
+        .{
+            .input = "warn ⚠ · ok",
+            .expected = "[notice] warn ⚠ · ok\n",
+        },
+    };
+    for (cases) |case| {
+        var stdout_capture = TestCapture{};
+        defer stdout_capture.deinit(alloc);
+        var stderr_capture = TestCapture{};
+        defer stderr_capture.deinit(alloc);
+        var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/Users/example/workspace");
+        defer ctx.deinit();
+        try writeNoticeLine(&ctx, case.input);
+        try std.testing.expectEqualStrings(case.expected, stderr_capture.bytes.items);
+    }
+}
+
+test "ask-safe-labels: writeTerminalSafe streams past buffer and preserves writer errors" {
+    const alloc = std.testing.allocator;
+    const Failer = struct {
+        calls_before_fail: usize,
+        calls: usize = 0,
+        fn write(raw_ctx: ?*anyopaque, _: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
+            if (self.calls >= self.calls_before_fail) return error.TerminalHungUp;
+            self.calls += 1;
+        }
+    };
+    var fast_fail: Failer = .{ .calls_before_fail = 0 };
+    try std.testing.expectError(error.TerminalHungUp, writeTerminalSafe(@ptrCast(&fast_fail), Failer.write, "plain"));
+
+    var flush_fail: Failer = .{ .calls_before_fail = 0 };
+    try std.testing.expectError(error.TerminalHungUp, writeTerminalSafe(@ptrCast(&flush_fail), Failer.write, "bad\x1b[31m"));
+
+    const long_raw = text_utils.repeat("a\x1b", 200);
+    var drain_fail: Failer = .{ .calls_before_fail = 1 };
+    try std.testing.expectError(error.TerminalHungUp, writeTerminalSafe(@ptrCast(&drain_fail), Failer.write, long_raw));
+
+    var capture = TestCapture{};
+    defer capture.deinit(alloc);
+    try writeTerminalSafe(@ptrCast(&capture), TestCapture.write, long_raw);
+    try std.testing.expectEqualStrings(text_utils.repeat("a\\x1b", 200), capture.bytes.items);
 }
 
 fn expectPromptLinesTerminalSafe(bytes: []const u8) !void {

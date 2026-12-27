@@ -12,7 +12,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN, runFx } from "../evals/eval-helpers";
+import { FX_BIN, makeSkillFixtureRoot, runFx } from "../evals/eval-helpers";
 import { waitForCondition } from "./fixtures/shared-helpers";
 import { parseToolResultJson } from "./tool-result-json";
 import {
@@ -45,6 +45,15 @@ type PermissionEcho = {
   reason: string;
   denied: boolean;
 };
+
+function createSkillFixtureRoot() {
+  const root = realpathSync(makeSkillFixtureRoot());
+  const home = join(root, "home");
+  const workspace = join(root, "workspace");
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+  return { root, home, workspace };
+}
 
 function createIsolatedRoot(prefix: string) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
@@ -1000,6 +1009,284 @@ describe("generic permission typed errors", () => {
         } finally {
           rmSync(root.root, { recursive: true, force: true });
         }
+      },
+      TIMEOUT,
+    );
+  });
+
+  describe("ask-safe-labels terminal output safety", () => {
+    const PROMPT_TIMEOUT = 20_000;
+    const UNSAFE_LABEL_RE = /[\x00-\x1f\x7f\u0080-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/;
+    const UNSAFE_NOTICE_RE = /[\x00-\x08\x0b-\x1f\x7f\u0080-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/;
+
+    function mulberry32(seed: number) {
+      let a = seed >>> 0;
+      return () => {
+        a = (a + 0x6d2b79f5) >>> 0;
+        let t = Math.imul(a ^ (a >>> 15), 1 | a);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+    }
+
+    function shellQuote(value: string): string {
+      return `'${value.replaceAll("'", `'\\''`)}'`;
+    }
+
+    function expectNoUnsafeBytes(buf: Buffer, kind: "label" | "notice", context: string) {
+      const text = buf.toString("utf8");
+      const re = kind === "label" ? UNSAFE_LABEL_RE : UNSAFE_NOTICE_RE;
+      const match = re.exec(text);
+      if (match) {
+        const cp = match[0]!.codePointAt(0)!.toString(16).padStart(4, "0");
+        throw new Error(`${context}: unsafe ${kind} codepoint U+${cp} (hex=${buf.toString("hex")})`);
+      }
+      if (buf.includes(0x1b) || buf.includes(0x07) || buf.includes(0x0d) || buf.includes(0x00) || buf.includes(0x7f)) {
+        throw new Error(`${context}: raw C0/DEL control byte in ${kind} (hex=${buf.toString("hex")})`);
+      }
+    }
+
+    async function runPromptCapture(
+      prefix: string,
+      settings: Record<string, unknown>,
+      buildCall: (root: { root: string; home: string; workspace: string }) => ReturnType<typeof fakeGatewayToolCall>,
+    ): Promise<{ stderr: Buffer; stdout: string; tracePath: string }> {
+      const root = createIsolatedRoot(prefix);
+      const tracePath = join(root.root, "trace.log");
+      const stdoutPath = join(root.root, "ask.stdout");
+      const stderrPath = join(root.root, "ask.stderr");
+      const fifoPath = join(root.root, "ask.fifo");
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify(settings));
+      writeFileSync(stdoutPath, "");
+      writeFileSync(stderrPath, "");
+      const toolCall = buildCall(root);
+      const gateway = startFakeGateway([toolCall, fakeGatewayFinalText("done")]);
+      let session: TmuxSession | null = null;
+      try {
+        const cmd = [
+          "/bin/sh -c",
+          shellQuote(
+            'mkfifo "$1"; tee "$2" < "$1" >&2 & tp=$!; "$3" ask --quiet --prompt-permissions --no-save "Run the fixture tool." > "$4" 2> "$1"; rc=$?; wait "$tp"; exit "$rc"',
+          ),
+          "sh",
+          shellQuote(fifoPath),
+          shellQuote(stderrPath),
+          shellQuote(FX_BIN),
+          shellQuote(stdoutPath),
+        ].join(" ");
+        session = await TmuxSession.create({
+          cmd,
+          cwd: root.workspace,
+          env: {
+            ...permissionEnv(root.home, gateway),
+            FX_SOUND: "0",
+            FX_TRACE_LOG: tracePath,
+            FX_TRACE_SCOPES: "permission,cli_ask,tool",
+          },
+          remainOnExit: true,
+        });
+        await session.waitForText("Approve? [y/N]", PROMPT_TIMEOUT);
+        await session.sendText("n");
+        await waitForPaneExit(session, 0);
+        return {
+          stderr: readFileSync(stderrPath),
+          stdout: readFileSync(stdoutPath, "utf8"),
+          tracePath,
+        };
+      } finally {
+        if (session) await session.kill();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+
+    function extractPromptLabel(stderr: Buffer, context: string): Buffer {
+      const startMarker = Buffer.from("fx wants to run:\n  ", "utf8");
+      const endMarker = Buffer.from("\n\nApprove? [y/N] ", "utf8");
+      const start = stderr.indexOf(startMarker);
+      const end = stderr.indexOf(endMarker, start === -1 ? 0 : start + startMarker.length);
+      if (start === -1 || end === -1) {
+        throw new Error(`${context}: missing prompt markers in stderr hex=${stderr.toString("hex")}`);
+      }
+      return stderr.subarray(start + startMarker.length, end);
+    }
+
+    test(
+      "ask-safe-labels: notice stderr escapes control, C1, and bidi bytes",
+      async () => {
+        const root = createSkillFixtureRoot();
+        const tracePath = join(root.root, "trace.log");
+        const gateway = startFakeGateway([fakeGatewayFinalText("ok")]);
+        try {
+          const badSkill = join(root.home, ".fx", "skills", "bad\x1b[31m\x07\r\u009b\x7f\u202eskill");
+          mkdirSync(badSkill, { recursive: true });
+          writeFileSync(join(badSkill, "SKILL.md"), "not valid frontmatter");
+          const result = await runFx(["ask", "--no-save", "Say hello."], {
+            cwd: root.workspace,
+            env: {
+              ...permissionEnv(root.home, gateway),
+              FX_SOUND: "0",
+              FX_TRACE_LOG: tracePath,
+              FX_TRACE_SCOPES: "cli_ask,skills",
+            },
+            timeoutMs: TIMEOUT,
+          });
+          expect(result.code, `trace=${tracePath} stderr=${result.stderr}`).toBe(0);
+          const noticePrefix = "[notice] skill discovery warning:";
+          expect(result.stderr, `trace=${tracePath}`).toContain(noticePrefix);
+          const idx = result.stderr.indexOf(noticePrefix);
+          const noticeEnd = result.stderr.indexOf("\n", idx);
+          const noticeLine = result.stderr.slice(idx, noticeEnd === -1 ? undefined : noticeEnd);
+          expectNoUnsafeBytes(Buffer.from(noticeLine, "utf8"), "notice", `notice line trace=${tracePath}`);
+        } finally {
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+
+    test.skipIf(!tmuxAvailable())(
+      "ask-safe-labels: interactive prompt escapes control bytes in tool arguments",
+      async () => {
+        const settings = {
+          permission_mode: "ask",
+          sandbox: "none",
+          permission: { grep_files: "ask", glob_files: "ask", read_file: "ask" },
+        };
+        const cases: Array<{
+          name: string;
+          build: (root: { root: string; home: string; workspace: string }) => ReturnType<typeof fakeGatewayToolCall>;
+        }> = [
+          {
+            name: "grep_pattern_controls",
+            build: () =>
+              fakeGatewayToolCall("grep_ctrl", "grep_files", {
+                pattern: "needle\x1b[31m\x07\r\u009b\x7f\u202eend",
+              }),
+          },
+          {
+            name: "glob_pattern_controls",
+            build: () =>
+              fakeGatewayToolCall("glob_ctrl", "glob_files", {
+                pattern: "*.ts\x1b[31m\x07\r\u009b\x7f\u202e",
+              }),
+          },
+          {
+            name: "read_file_path_controls",
+            build: (root) => {
+              const outside = join(root.root, "out");
+              mkdirSync(outside, { recursive: true });
+              const target = join(outside, "a\x1b[31m\x07\r\u009b\x7f\u202eb.txt");
+              writeFileSync(target, "sample");
+              return fakeGatewayToolCall("read_ctrl", "read_file", { path: target });
+            },
+          },
+        ];
+        const errors: string[] = [];
+        for (const item of cases) {
+          const { stderr, tracePath } = await runPromptCapture(`fx-safe-prompt-${item.name}-`, settings, item.build);
+          try {
+            const label = extractPromptLabel(stderr, `${item.name} trace=${tracePath}`);
+            expectNoUnsafeBytes(label, "label", `${item.name} trace=${tracePath}`);
+          } catch (err) {
+            errors.push(String(err));
+          }
+        }
+        expect(errors).toEqual([]);
+      },
+      TIMEOUT,
+    );
+
+    test.skipIf(!tmuxAvailable())(
+      "ask-safe-labels: interactive prompt redacts URL query secrets",
+      async () => {
+        const settings = {
+          permission_mode: "ask",
+          sandbox: "none",
+          permission: { web_fetch: "ask" },
+        };
+        const { stderr, tracePath } = await runPromptCapture("fx-safe-prompt-url-", settings, () =>
+          fakeGatewayToolCall("fetch_token", "web_fetch", {
+            url: "https://example.com/path?token=tok_example_1&q=ok",
+          }),
+        );
+        const label = extractPromptLabel(stderr, `web_fetch_token trace=${tracePath}`).toString("utf8");
+        expect(label, `trace=${tracePath}`).not.toContain("tok_example_1");
+        expect(label, `trace=${tracePath}`).toBe("web_fetch https://example.com/path?token=[redacted]&q=ok");
+      },
+      TIMEOUT,
+    );
+
+    test.skipIf(!tmuxAvailable())(
+      "ask-safe-labels: seeded outside fuzz over interactive prompt and notice stderr",
+      async () => {
+        const rng = mulberry32(0x20261227);
+        const promptTokens = ["tok", "\x1b[31m", "\x07", "\r", "\u009b", "\x7f", "\u202e", "\u061c", "_x"];
+        const settings = {
+          permission_mode: "ask",
+          sandbox: "none",
+          permission: { grep_files: "ask", glob_files: "ask", read_file: "ask" },
+        };
+        const failures: string[] = [];
+        for (let i = 0; i < 6; i += 1) {
+          let payload = `s${i}_`;
+          const n = 2 + Math.floor(rng() * 3);
+          for (let j = 0; j < n; j += 1) {
+            payload += promptTokens[Math.floor(rng() * promptTokens.length)]!;
+          }
+          payload += promptTokens[1 + Math.floor(rng() * (promptTokens.length - 2))]!;
+          const kind = i % 3;
+          const { stderr, tracePath } = await runPromptCapture(`fx-safe-fuzz-${i}-`, settings, (root) => {
+            if (kind === 0) return fakeGatewayToolCall(`fuzz_${i}`, "grep_files", { pattern: payload });
+            if (kind === 1) return fakeGatewayToolCall(`fuzz_${i}`, "glob_files", { pattern: payload });
+            const outside = join(root.root, "out");
+            mkdirSync(outside, { recursive: true });
+            const target = join(outside, `${payload}.txt`);
+            writeFileSync(target, "sample");
+            return fakeGatewayToolCall(`fuzz_${i}`, "read_file", { path: target });
+          });
+          try {
+            const label = extractPromptLabel(stderr, `prompt_trial=${i} trace=${tracePath}`);
+            expectNoUnsafeBytes(label, "label", `prompt_trial=${i} trace=${tracePath}`);
+          } catch (err) {
+            failures.push(String(err));
+          }
+        }
+        const noticeTokens = ["n", "\x1b[31m", "\u009b", "\u202e", "\u061c", "\u2066"];
+        for (let i = 0; i < 4; i += 1) {
+          const root = createSkillFixtureRoot();
+          const tracePath = join(root.root, "trace.log");
+          const gateway = startFakeGateway([fakeGatewayFinalText("ok")]);
+          try {
+            const token = noticeTokens[2 + Math.floor(rng() * (noticeTokens.length - 2))]!;
+            const badSkill = join(root.home, ".fx", "skills", `sk${i}_\x1b_${token}_end`);
+            mkdirSync(badSkill, { recursive: true });
+            writeFileSync(join(badSkill, "SKILL.md"), "not valid frontmatter");
+            const result = await runFx(["ask", "--no-save", "hi"], {
+              cwd: root.workspace,
+              env: {
+                ...permissionEnv(root.home, gateway),
+                FX_SOUND: "0",
+                FX_TRACE_LOG: tracePath,
+                FX_TRACE_SCOPES: "cli_ask,skills",
+              },
+              timeoutMs: TIMEOUT,
+            });
+            expect(result.code, `notice_trial=${i} trace=${tracePath}`).toBe(0);
+            const idx = result.stderr.indexOf("[notice] ");
+            const end = idx === -1 ? -1 : result.stderr.indexOf("\n", idx);
+            const line = idx === -1 ? "" : result.stderr.slice(idx, end === -1 ? undefined : end);
+            expect(line.length, `notice_trial=${i} trace=${tracePath}`).toBeGreaterThan(0);
+            expectNoUnsafeBytes(Buffer.from(line, "utf8"), "notice", `notice_trial=${i} trace=${tracePath}`);
+          } catch (err) {
+            failures.push(String(err));
+          } finally {
+            gateway.stop();
+            rmSync(root.root, { recursive: true, force: true });
+          }
+        }
+        expect(failures).toEqual([]);
       },
       TIMEOUT,
     );
