@@ -2553,6 +2553,79 @@ describe.skipIf(SKIP)("tui: resize", () => {
     expectEmptyStderr(stderrPath);
   }, TIMEOUT * 3);
 
+  test("a settled resize while a tall tool batch is executing never commits a live header to scrollback", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-mid-batch-reset-")));
+    tempDirs.push(root);
+    const workspace = join(root, "workspace");
+    mkdirSync(workspace);
+    const started = join(root, "gate.started");
+    const release = join(root, "gate.release");
+    writeFileSync(
+      join(workspace, "gate.sh"),
+      `: > ${shellQuote(started)}\nwhile [ ! -f ${shellQuote(release)} ]; do sleep 0.02; done\n`,
+    );
+    const paths = Array.from({ length: 24 }, (_, i) => `file-${String(i).padStart(2, "0")}.txt`);
+    const held = heldFakeGatewayFinalText();
+    const calls = [
+      ...paths.slice(0, 22).map((path) => ({
+        type: "tool-call",
+        toolCallId: path,
+        toolName: "write_file",
+        input: JSON.stringify({ path, content: "ok\n" }),
+      })),
+      {
+        type: "tool-call",
+        toolCallId: "gate",
+        toolName: "shell",
+        input: JSON.stringify({ action: "run", command: "sh gate.sh" }),
+      },
+      ...paths.slice(22).map((path) => ({
+        type: "tool-call",
+        toolCallId: path,
+        toolName: "write_file",
+        input: JSON.stringify({ path, content: "ok\n" }),
+      })),
+      { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+    ];
+    const gateway = startFakeGateway([() => fakeGatewaySse(calls), () => held.response]);
+    gateways.push(gateway);
+    const stderrPath = join(root, "stderr.log");
+    const tracePath = join(root, "trace.log");
+    session = await createResizeSession({
+      cwd: workspace, width: 85, height: 16, minimumHistoryLines: 500, stderrPath,
+      env: {
+        HOME: join(root, "home"), AI_GATEWAY_API_KEY: "fake-mid-batch-reset", FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_PERMISSION_MODE: "full-access", FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "scroll,resize,tool",
+      },
+    });
+    const files = (text: string) => text.match(/file-\d+\.txt/g) ?? [];
+    try {
+      await session.waitForComposer();
+      await session.sendText("Change the files and run the gate.");
+      await waitForCondition(() => existsSync(started), "gate.sh to start executing", TIMEOUT);
+      await session.waitForText("Wrote file-21.txt", TIMEOUT);
+      await session.resizeWindow(99, 22, 0);
+      await waitForTraceCount(tracePath, "settled_reset_committed", 1, TIMEOUT);
+      const trace = readFileSync(tracePath, "utf8");
+      const resetLine = trace.split("\n").find((line) => line.includes("source_state=reset")) ?? "";
+      expect(resetLine, `trace: ${tracePath}`).toContain("finality_hold=true");
+      const midHistory = (await session.captureFullScrollback()).split("\n").slice(0, -22).join("\n");
+      expect(midHistory, `trace: ${tracePath}`).not.toMatch(/running|Writing|Preparing|preparing|Pending/);
+    } finally {
+      writeFileSync(release, "go\n");
+      held.release("MID_BATCH_DONE");
+    }
+    await session.waitForReplyAndTurnEnd("MID_BATCH_DONE", TIMEOUT);
+    const final = await session.captureFullScrollback();
+    expect(files(final), `trace: ${tracePath}`).toEqual(paths);
+    expect(final.match(/● Wrote files, ran a command ✓/g) ?? [], `trace: ${tracePath}`).toHaveLength(1);
+    expect(final, `trace: ${tracePath}`).toMatch(/● Wrote files, ran a command ✓\n\s*├ Wrote file-00\.txt/);
+    expect(final, `trace: ${tracePath}`).not.toMatch(/running|Writing|Preparing|preparing|Pending/);
+    expectEmptyStderr(stderrPath);
+  }, TIMEOUT * 3);
+
   test("streamed tool groups enter native scrollback once and in order", async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tool-history-")));
     tempDirs.push(root);

@@ -8294,9 +8294,9 @@ pub const TranscriptRuntime = struct {
         return self.terminal_reset_pending or self.transcript_commit_state != .stable;
     }
 
-    fn deferResetHistoryReplay(self: *const TranscriptRuntime) bool {
+    fn deferResetHistoryReplay(self: *const TranscriptRuntime, finality_hold: bool) bool {
         return self.flowStartsUnwritten() or
-            (self.terminal_reset_pending and self.history_fill_hold.isHeld());
+            (self.terminal_reset_pending and (self.history_fill_hold.isHeld() or finality_hold));
     }
 
     pub fn committedRowProvenance(
@@ -13635,20 +13635,25 @@ pub const TranscriptRuntime = struct {
         const target_offset = prepared.sourceVisualOffset();
         const target_total_visual_rows = prepared.sourceTotalVisualRows();
         if (self.terminal_reset_pending) {
+            const releasable_offset = self.finalityReleasableOffset(prepared, 0, target_offset);
+            const finality_hold = !self.fullTranscriptActive() and releasable_offset < target_offset;
             debug_trace.logf(
                 "scroll",
-                "transcript_transition_plan source_state=reset target_visual_offset={d} target_total_visual_rows={d} planned_rows=0",
-                .{ target_offset, target_total_visual_rows },
+                "transcript_transition_plan source_state=reset target_visual_offset={d} target_total_visual_rows={d} planned_rows=0 releasable_visual_offset={d} finality_hold={}",
+                .{ target_offset, target_total_visual_rows, releasable_offset, finality_hold },
             );
-            // A reset replays every row, so it owes none behind the view and
-            // defers no projection.
+            // A reset replays every row when every row above the viewport is
+            // final, so it owes none behind the view. When the finality floor
+            // stops above the viewport, defer the replay so unfinalized rows
+            // stay out of scrollback until final
+            // (`tests/tla/flow_ledger/FlowLedger.tla` Replay).
             return .{
                 .target_visual_offset = target_offset,
                 .recovery_rebase = true,
                 .recovery_tracks_semantic_progress = false,
                 .recovery_projection_deferred = false,
                 .history_behind_live_view = false,
-                .finality_hold = false,
+                .finality_hold = finality_hold,
                 .publication_hold = .none,
                 .resize_reflow_rows = 0,
                 .semantic_rows = 0,
@@ -14981,7 +14986,7 @@ pub const TranscriptRuntime = struct {
                 );
             },
         };
-        if (self.deferResetHistoryReplay()) {
+        if (self.deferResetHistoryReplay(scroll_facts.finality_hold)) {
             const resume_floor = self.resumeCommittedFloor(prepared.bytes, target.total_visual_rows);
             if (resume_floor > 0) {
                 if (target.visual_offset < resume_floor and !projection_area.isEmpty()) {
@@ -16631,7 +16636,7 @@ pub const TranscriptRuntime = struct {
         errdefer if (document_append_bytes.len > 0) {
             alloc.free(document_append_bytes);
         };
-        if (plan.reset_terminal and !self.deferResetHistoryReplay()) {
+        if (plan.reset_terminal and !self.deferResetHistoryReplay(scroll_facts.finality_hold)) {
             // The replay's last row lands where the frame paints the view's
             // last row; the cursor may stay on that row (the area's last), so
             // it does not say how far the replay moves down.

@@ -16156,6 +16156,136 @@ fn checkStreamingGroup(completed: usize) !void {
     try expectGridContains(&h, "Wrote file-17.txt");
 }
 
+test "a settled resize reset during a tall live tool batch holds unfinalized rows out of scrollback" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 85, 16, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(85, 16);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    try h.shell.initViewport(&h.metrics, 1);
+    const group = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+    _ = try h.shell.appendUserTurnOwned(alloc, .{ .text = try alloc.dupe(u8, "Change the files.") });
+    try fillFrame(&h, &screen, &input, &approval);
+
+    var paths: [24]["file-00.txt".len]u8 = undefined;
+    var args: [24]["{\"path\":\"file-00.txt\"}".len]u8 = undefined;
+    for (&paths, &args, 0..) |*name, *arg, i| {
+        const path = try std.mem.print(name, "file-{d:0>2}.txt", .{i});
+        _ = try std.mem.print(arg, "{{\"path\":\"{s}\"}}", .{path});
+        const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = path };
+        if (i < 6) {
+            _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+                .id = id,
+                .presentation_group_id = group,
+                .reconciles_provisional_call_id = null,
+                .tool_name = "write_file",
+                .activity_kind = .write,
+                .arguments_json = arg,
+            } });
+            var text: [64]u8 = undefined;
+            _ = try h.shell.applyToolLifecycle(alloc, .{ .terminal = .{
+                .id = id,
+                .outcome = .{ .kind = .completed, .summary = try std.mem.print(&text, "Wrote {s}", .{path}) },
+            } });
+        } else {
+            _ = try h.shell.applyToolLifecycle(alloc, .{ .provisional = .{
+                .id = id,
+                .presentation_group_id = group,
+                .tool_name = "write_file",
+                .activity_kind = .write,
+                .arguments_json = arg,
+            } });
+            var text: [64]u8 = undefined;
+            _ = try h.shell.applyToolLifecycle(alloc, .{ .progress = .{
+                .id = id,
+                .text = try std.mem.print(&text, "● Writing {s}", .{path}),
+            } });
+        }
+        try fillFrame(&h, &screen, &input, &approval);
+    }
+
+    // Complete through file-20 and leave file-21 running so the live group is
+    // taller than the resized 99x22 viewport with a "Writing files" header.
+    for (6..21) |i| {
+        const path = paths[i][0..];
+        const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = path };
+        _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+            .id = id,
+            .presentation_group_id = group,
+            .reconciles_provisional_call_id = path,
+            .tool_name = "write_file",
+            .activity_kind = .write,
+            .arguments_json = args[i][0..],
+        } });
+        var text: [64]u8 = undefined;
+        _ = try h.shell.applyToolLifecycle(alloc, .{ .terminal = .{
+            .id = id,
+            .outcome = .{ .kind = .completed, .summary = try std.mem.print(&text, "Wrote {s}", .{path}) },
+        } });
+    }
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = .{ .turn_id = 1, .call_id = paths[21][0..] },
+        .presentation_group_id = group,
+        .reconciles_provisional_call_id = paths[21][0..],
+        .tool_name = "write_file",
+        .activity_kind = .write,
+        .arguments_json = args[21][0..],
+    } });
+    try fillFrame(&h, &screen, &input, &approval);
+
+    // Fire a settled resize reset mid-batch while file-21 is still running.
+    try screen.grid.resize(99, 22);
+    try h.vt.resize(99, 22);
+    try shell_runtime.applyResizeWithLayout(&h.shell, &h.metrics, layoutFor(99, 22, 4), true);
+    for (0..4) |_| try fillFrame(&h, &screen, &input, &approval);
+    for (screen.rows.items) |line| {
+        if (std.mem.find(u8, line, "Writing") != null or std.mem.find(u8, line, "Preparing") != null) {
+            std.debug.print("unexpected live row in scrollback: {s}\n", .{line});
+            return error.TestExpectedEqual;
+        }
+    }
+
+    // Finish the remaining calls and close the turn; scrollback gets one final header.
+    for (21..24) |i| {
+        const path = paths[i][0..];
+        const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = path };
+        if (i > 21) {
+            _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+                .id = id,
+                .presentation_group_id = group,
+                .reconciles_provisional_call_id = path,
+                .tool_name = "write_file",
+                .activity_kind = .write,
+                .arguments_json = args[i][0..],
+            } });
+        }
+        var text: [64]u8 = undefined;
+        _ = try h.shell.applyToolLifecycle(alloc, .{ .terminal = .{
+            .id = id,
+            .outcome = .{ .kind = .completed, .summary = try std.mem.print(&text, "Wrote {s}", .{path}) },
+        } });
+    }
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .turn_finished = .{ .turn_id = 1, .outcome = .completed } });
+    try h.shell.finishLifecycleBatch(alloc);
+    for (0..8) |_| try fillFrame(&h, &screen, &input, &approval);
+
+    try expectFillScrollbackIsStore(&h, &screen, &.{});
+    var all = try screen.allRows(alloc, h.shell.committed_frame_layout.transcript_area.bottom);
+    defer freeFillRows(alloc, &all);
+    var wrote_headers: usize = 0;
+    for (all.items) |line| {
+        if (std.mem.find(u8, line, "● Wrote files") != null) wrote_headers += 1;
+        try std.testing.expect(std.mem.find(u8, line, "Writing") == null);
+        try std.testing.expect(std.mem.find(u8, line, "Preparing") == null);
+    }
+    try std.testing.expectEqual(@as(usize, 1), wrote_headers);
+    try expectGridContains(&h, "Wrote file-23.txt");
+}
+
 fn expectLiveWrites(h: *Harness, screen: *FillScrollback, count: usize) !void {
     var rows = try screen.allRows(h.alloc, h.shell.committed_frame_layout.transcript_area.bottom);
     defer freeFillRows(h.alloc, &rows);
@@ -18820,7 +18950,14 @@ fn expectResizeWhileRecoveringKeepsRows(accept: usize, resize: RecoveryResize, l
         try fillFrame(&h, &screen, &input, &approval);
     }
     try shell_runtime.applyResizeWithLayout(&h.shell, &h.metrics, layoutFor(cols, rows, 4), true);
-    if (rewrite) try transcript_store.replacePinnedSemanticNoticeForTest(&h.shell, alloc, notice, .{ .topic = "t", .tone = .information, .body = "longer line one\nlonger line two" });
+    // Unpin the test-only notice once the cut and resize have happened (leaving
+    // its text unchanged when `!rewrite`), matching `settleResetChain`, so the
+    // finality-gated reset can flush final history instead of holding row 0.
+    try transcript_store.replacePinnedSemanticNoticeForTest(&h.shell, alloc, notice, .{
+        .topic = "t",
+        .tone = .information,
+        .body = if (rewrite) "longer line one\nlonger line two" else "a\nb\nc",
+    });
     var frames: usize = 0;
     for ([_][]const u8{ "live A\n", "live B\n", "live C\n" }) |row| {
         _ = try h.shell.appendRawTranscriptEntryClassified(alloc, row, .unknown_raw);
@@ -19651,9 +19788,13 @@ const ResetTry = enum { none, part, whole };
 fn expectResetLeavesHistoryAtView(tries: []const ResetTry) !void {
     var chain = ResetChain{ .h = try Harness.init(std.testing.allocator, 40, 12, 4), .screen = try FillScrollback.init(40, 12) };
     defer chain.deinit();
-    var run, _ = try chain.start(.{ 0, 30, 0, 0, 30, 0 });
+    var run, const notice = try chain.start(.{ 0, 30, 0, 0, 30, 0 });
     defer chain.h.shell.test_tty = null;
     for (0..12) |_| try run.row(0);
+    // Finalize the test-only pinned notice from `chain.start` (matching
+    // `settleResetChain`) so this test exercises a reset whose rows above the
+    // view are final rather than held by an unfinalized mutation pin.
+    try transcript_store.replacePinnedSemanticNoticeForTest(&chain.h.shell, chain.h.alloc, notice, .{ .topic = "t", .tone = .information, .body = "a\nb\nc" });
     try run.frame();
     try chain.h.shell.requestTerminalReset(&chain.h.metrics);
     for (tries, 0..) |take, index| {

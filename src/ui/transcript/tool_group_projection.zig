@@ -8975,8 +8975,11 @@ fn writeGroupBlock(
             }
         }
         const base_mark = if (succeeded_command) " ✓" else if (unnamed_failure) try std.mem.concat(scratch, u8, &.{ " ", try inFailureStyle(scratch, "✗", style) }) else "";
-        const pending_note = if (header_pending > 0)
-            try countNote(scratch, " · preparing ", header_pending, pluralWord(header_pending, " call", " calls"))
+        // When collapsed, a promoted single row is the visible header itself,
+        // so leave out the waiting calls its own text already names (UI-4.1, UI-4.14).
+        const single_pending: usize = if (collapse_tool_calls) header_pending -| waitingCallsShown(row) else header_pending;
+        const pending_note = if (single_pending > 0)
+            try countNote(scratch, " · preparing ", single_pending, pluralWord(single_pending, " call", " calls"))
         else
             "";
         const mark = if (runner_note.len > 0 or pending_note.len > 0) try std.mem.concat(scratch, u8, &.{ runner_note, base_mark, pending_note }) else base_mark;
@@ -12631,6 +12634,76 @@ test "collapsed running header appends duration suffix at 10s, 30s, and 60s only
     details[0].outcome = .completed;
     details[0].command_process_presentation = .{ .exit_code = 0 };
     try expectWithStage(alloc, entries[0..1], details[0..1], true, .taking_a_while, "● Ran grep ✓");
+}
+
+test "collapsed pending single row does not duplicate preparing count" {
+    const alloc = std.testing.allocator;
+    const expectCollapsed = struct {
+        fn run(a: std.mem.Allocator, e: []const TranscriptEntry, d: []const ToolDetailRecord, want: []const u8) !void {
+            var p = try buildWithStyleAndStats(a, e, d, 120, null, true, .{}, .{}, .compact, null, null);
+            defer p.deinit(a);
+            var shown: ?[]const u8 = null;
+            for (p.entry_actions.items) |action| switch (action) {
+                .override => |o| {
+                    try std.testing.expect(shown == null);
+                    shown = o.bytes;
+                },
+                else => {},
+            };
+            const painted = try std.mem.concat(a, u8, &.{ shown.?, "\n" });
+            defer a.free(painted);
+            const visible = try visibleLinesForTest(a, painted, 120);
+            defer a.free(visible);
+            try std.testing.expectEqualStrings(want, std.mem.trimEnd(u8, firstLineForTest(visible), "\n"));
+        }
+    }.run;
+
+    // 1. Single pending read.
+    {
+        const entries = [_]TranscriptEntry{.{ .raw_bytes = .{ .id = 1, .bytes = "● Preparing to read main.ts\n", .class = .tool_status } }};
+        const details = [_]ToolDetailRecord{.{ .entry_id = 1, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast("{\"path\":\"main.ts\"}"), .streaming = true }};
+        try expectCollapsed(alloc, &entries, &details, "● Preparing to read main.ts");
+    }
+    // 2. Merged pending commands row.
+    {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● Writing a command\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 2, .bytes = "● Writing a command\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 3, .bytes = "● Writing a command\n", .class = .tool_status } },
+        };
+        const details = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"action\":\"run\",\"command\":\"echo 1\"}"), .streaming = true },
+            .{ .entry_id = 2, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"action\":\"run\",\"command\":\"echo 1\"}"), .streaming = true },
+            .{ .entry_id = 3, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"action\":\"run\",\"command\":\"echo 1\"}"), .streaming = true },
+        };
+        try expectCollapsed(alloc, &entries, &details, "● Writing 3 commands");
+    }
+    // 3. Completed read plus a distinct hidden pending read still counts the queued call once.
+    {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● Read a.txt\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 2, .bytes = "● Preparing to read b.txt\n", .class = .tool_status } },
+        };
+        var done = storyReadDetailForTest(1, "a.txt");
+        done.outcome = .completed;
+        const details = [_]ToolDetailRecord{
+            done,
+            .{ .entry_id = 2, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast("{\"path\":\"b.txt\"}"), .streaming = true },
+        };
+        try expectCollapsed(alloc, &entries, &details, "● Read 1 file · preparing 1 call");
+    }
+    // 4. Failed command plus a pending repeat joined onto the same row still counts the queued retry once.
+    {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● Ran ls\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 2, .bytes = "● Writing a command\n", .class = .tool_status } },
+        };
+        const details = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"action\":\"run\",\"command\":\"ls\"}"), .outcome = .completed, .command_process_presentation = .{ .exit_code = 1 } },
+            .{ .entry_id = 2, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"action\":\"run\",\"command\":\"ls\"}"), .streaming = true },
+        };
+        try expectCollapsed(alloc, &entries, &details, "● Ran ls ✗ · preparing 1 call");
+    }
 }
 
 test "tool relationship grouping retries cleanly after cancellation" {
