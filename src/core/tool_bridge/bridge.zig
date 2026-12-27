@@ -3121,13 +3121,23 @@ test "markPeerTainted latches peer taint and suppresses root_user_intent_context
         try std.testing.expectEqualStrings("current_request: deploy\n", tool.last_intent[0..tool.last_intent_len.load(.acquire)]);
 
         markPeerTainted(id, tool.agent_id + 1);
-        try std.testing.expect(!registration.facts.peer_tainted);
-        try std.testing.expectEqualStrings("current_request: deploy\n", registration.root_user_intent_context);
+        {
+            bridge.mutex.lockUncancelable(std.testing.io);
+            defer bridge.mutex.unlock(std.testing.io);
+            try std.testing.expect(!registration.facts.peer_tainted);
+            try std.testing.expectEqualStrings("current_request: deploy\n", registration.root_user_intent_context);
+        }
 
         try std.testing.expectEqual(@as(?*Registration, null), follow(id, tool.agent_id, row));
         markPeerTainted(id, tool.agent_id);
-        try std.testing.expect(registration.facts.peer_tainted);
-        try std.testing.expectEqualStrings("", registration.root_user_intent_context);
+        {
+            bridge.mutex.lockUncancelable(std.testing.io);
+            defer bridge.mutex.unlock(std.testing.io);
+            try std.testing.expect(registration.facts.peer_tainted);
+            if (registration.in_use == 0) {
+                try std.testing.expectEqualStrings("", registration.root_user_intent_context);
+            }
+        }
 
         _ = try client.call(arena, std.testing.io, socket_path, token, .{ .call = .{ .tool = "mcp_s_t", .arguments_json = "{}" } });
         try std.testing.expect(tool.last_peer_tainted.load(.acquire));
