@@ -1837,6 +1837,12 @@
       "iterations": 200000
     },
     {
+      "name": "shell_decode",
+      "module": "fx",
+      "test": "shell_decode: shell argument decode enforces strict JSON types on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
       "name": "shells_file_contains",
       "module": "fx",
       "test": "shells_file_contains: shellsFileContains parses fuzzed entries safely",
@@ -1876,6 +1882,12 @@
       "name": "upgrade_relaunch_args",
       "module": "fx",
       "test": "upgrade_relaunch_args: UpgradeArgs.build preserves launch flags and round-trips through parseInteractiveLaunch on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
+      "name": "terminal_safe_label",
+      "module": "fx",
+      "test": "terminal_safe_label: encodeTerminalSafeLabel stays bounded, valid UTF-8, terminal-safe, and idempotent on fuzzed bytes",
       "iterations": 200000
     }
   ]

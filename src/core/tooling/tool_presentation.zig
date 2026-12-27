@@ -2633,37 +2633,40 @@ pub fn formatPermissionLabelWithRiskNote(alloc: Allocator, registry: tool_dispat
 pub fn formatWebSearchActionDetail(alloc: Allocator, args: std.json.ObjectMap) Allocator.Error![]const u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    writeWebSearchActionDetail(&out.writer, args) catch |err| switch (err) {
-        error.WriteFailed => return error.OutOfMemory,
+    writeWebSearchActionDetail(alloc, &out.writer, args) catch |err| switch (err) {
+        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
     };
     return try out.toOwnedSlice();
 }
 
-fn writeWebSearchActionDetail(writer: *std.Io.Writer, args: std.json.ObjectMap) std.Io.Writer.Error!void {
-    var label_buf: [160]u8 = undefined;
+fn writeWebSearchActionDetail(alloc: Allocator, writer: *std.Io.Writer, args: std.json.ObjectMap) (Allocator.Error || std.Io.Writer.Error)!void {
     const query = tool_args.optionalStringArg(args, "query") orelse "web";
-    try writer.writeAll(text_utils.clippedLabel(&label_buf, query, 120));
-    try appendWebSearchDomains(writer, "allowed", args.get("allowed_domains"));
-    try appendWebSearchDomains(writer, "blocked", args.get("blocked_domains"));
+    const shown = try text_utils.encodeTerminalSafeLabel(alloc, query, 160, web_search_progress_query_width);
+    defer alloc.free(shown);
+    try writer.writeAll(shown);
+    try appendWebSearchDomains(alloc, writer, "allowed", args.get("allowed_domains"));
+    try appendWebSearchDomains(alloc, writer, "blocked", args.get("blocked_domains"));
 }
 
 /// The caller owns the returned allocation and must free it with `alloc`.
 pub fn formatWebSearchProgressPlain(alloc: Allocator, progress: types.WebSearchProgress) ![]u8 {
-    var query_buf: [160]u8 = undefined;
     const query = switch (progress) {
         .query_started => |value| value,
         .results_received => |entry| entry.query,
     };
-    return formatWebSearchProgressShown(alloc, progress, text_utils.clippedLabel(&query_buf, query, web_search_progress_query_width));
+    const shown = try text_utils.encodeTerminalSafeLabel(alloc, query, 160, web_search_progress_query_width);
+    defer alloc.free(shown);
+    return formatWebSearchProgressShown(alloc, progress, shown);
 }
 
 /// The caller owns the returned allocation and must free it with `alloc`.
 pub fn formatWebFetchProgressPlain(alloc: Allocator, progress: types.WebFetchProgress) ![]u8 {
-    var url_buf: [types.WebFetchCompletion.max_url_len]u8 = undefined;
     const url = switch (progress) {
         .fetching, .converting => |value| value,
     };
-    return formatWebFetchProgressShown(alloc, progress, text_utils.clippedLabel(&url_buf, url, web_fetch_progress_url_width));
+    const shown = try text_utils.encodeTerminalSafeLabel(alloc, url, types.WebFetchCompletion.max_url_len, web_fetch_progress_url_width);
+    defer alloc.free(shown);
+    return formatWebFetchProgressShown(alloc, progress, shown);
 }
 
 /// The columns of the query that a web search progress line shows.
@@ -2695,11 +2698,10 @@ pub fn formatWebFetchProgressShown(alloc: Allocator, progress: types.WebFetchPro
     };
 }
 
-fn appendWebSearchDomains(writer: *std.Io.Writer, label: []const u8, value: ?std.json.Value) !void {
+fn appendWebSearchDomains(alloc: Allocator, writer: *std.Io.Writer, label: []const u8, value: ?std.json.Value) (Allocator.Error || std.Io.Writer.Error)!void {
     const array = value orelse return;
     if (array != .array or array.array.items.len == 0) return;
     try writer.print(" | {s}: ", .{label});
-    var domain_buf: [64]u8 = undefined;
     const shown = @min(array.array.items.len, 3);
     for (array.array.items[0..shown], 0..) |item, index| {
         if (index > 0) try writer.writeAll(", ");
@@ -2707,7 +2709,9 @@ fn appendWebSearchDomains(writer: *std.Io.Writer, label: []const u8, value: ?std
             try writer.writeAll("?");
             continue;
         }
-        try writer.writeAll(text_utils.clippedLabel(&domain_buf, item.string, 48));
+        const domain = try text_utils.encodeTerminalSafeLabel(alloc, item.string, 64, 48);
+        defer alloc.free(domain);
+        try writer.writeAll(domain);
     }
     if (array.array.items.len > shown) try writer.print(" +{d}", .{array.array.items.len - shown});
 }
@@ -3850,6 +3854,43 @@ test "formatWebSearchActionDetail reports OutOfMemory when its writer cannot all
     defer parsed.deinit();
     // Every allocation fails in turn, and nothing leaks.
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, formatWebSearchActionDetailForSweep, .{parsed.value.object});
+}
+
+test "web progress plain and action detail encode controls, C1, BiDi, and bound zero-width runs" {
+    const alloc = std.testing.allocator;
+    const unsafe = "a\x1b[31m\xc2\x9b\u{202e}\u{200b}\r\n" ++ text_utils.repeat("\u{0301}", 1024);
+
+    const search = try formatWebSearchProgressPlain(alloc, .{ .query_started = unsafe });
+    defer alloc.free(search);
+    try std.testing.expect(text_utils.isTerminalSafe(search));
+    try std.testing.expect(std.mem.startsWith(u8, search, "Searching "));
+    try std.testing.expect(search.len <= "Searching ".len + 160);
+    try std.testing.expect(std.mem.find(u8, search, "\\x1b[31m") != null);
+
+    const found = try formatWebSearchProgressPlain(alloc, .{ .results_received = .{ .query = unsafe, .result_count = 1 } });
+    defer alloc.free(found);
+    try std.testing.expect(text_utils.isTerminalSafe(found));
+    try std.testing.expect(found.len <= "Found 1 result for ".len + 160);
+
+    const fetch = try formatWebFetchProgressPlain(alloc, .{ .fetching = "https://example.com/" ++ unsafe });
+    defer alloc.free(fetch);
+    try std.testing.expect(text_utils.isTerminalSafe(fetch));
+    try std.testing.expect(fetch.len <= "Fetching ".len + types.WebFetchCompletion.max_url_len);
+
+    const converting = try formatWebFetchProgressPlain(alloc, .{ .converting = "https://example.com/\xc2\x9d0;t\u{202e}" });
+    defer alloc.free(converting);
+    try std.testing.expect(text_utils.isTerminalSafe(converting));
+    try std.testing.expect(std.mem.find(u8, converting, "\\u{009d}") != null);
+
+    const json = "{\"query\":\"q\\u001b[31m\\u009b\\u202e\\u200b\",\"allowed_domains\":[\"a\\u001b[32m.example\"],\"blocked_domains\":[\"b\\u202e.example\"]}";
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
+    defer parsed.deinit();
+    const detail = try formatWebSearchActionDetail(alloc, parsed.value.object);
+    defer alloc.free(detail);
+    try std.testing.expect(text_utils.isTerminalSafe(detail));
+    try std.testing.expect(std.mem.find(u8, detail, "q\\x1b[31m") != null);
+    try std.testing.expect(std.mem.find(u8, detail, "a\\x1b[32m.example") != null);
+    try std.testing.expect(std.mem.find(u8, detail, "b\\u{202e}.example") != null);
 }
 
 fn expectContains(text: []const u8, needle: []const u8) !void {
