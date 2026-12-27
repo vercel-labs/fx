@@ -11,7 +11,7 @@
 \*     lines (`NoRejectedCommit`, `NoStalePrefixAcrossRetry`, `StagedNeverInHistory`).
 \*
 \* Separate from StreamTail.tla so S1 owns TUI pacing changes without conflict.
-\* RULES.md R7.2 requires this model and its planted mutants.
+\* RULES.md V1 requires this model and its planted mutants.
 EXTENDS Naturals, Sequences
 
 CONSTANTS Variant, MaxLines, Threshold, MaxAttempts

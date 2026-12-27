@@ -67,7 +67,7 @@ pub const Approval = struct { path: []u8, workspace: ?[]u8, hooks_sha256: HashHe
 pub const Disabled = struct { workspace: []u8, id: []u8 };
 
 /// An entry an older fx wrote when it trusted one hook by a digest. fx no longer decides by it, and keeps it on save
-/// so that the older fx still finds its own data (R3.5). Owns its strings.
+/// so that the older fx still finds its own data (RULES H2). Owns its strings.
 const LegacyEntry = struct { digest: HashHex, label: []u8, identity: ?[]u8, by_agent: bool };
 
 /// Everything the trust file holds. Owns its memory; free it with deinit.

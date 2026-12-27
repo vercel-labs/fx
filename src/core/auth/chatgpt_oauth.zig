@@ -622,7 +622,7 @@ fn requestRefreshToken(
     });
     defer response.deinit(alloc);
     // A redirect's body is not the token endpoint's answer, so its
-    // `invalid_grant` must not end the saved login (RULES.md R4.8).
+    // `invalid_grant` must not end the saved login (RULES.md S3).
     if (response.redirected()) {
         debug_trace.logf("auth", "Codex refresh request redirected status={d}", .{response.status});
         return error.ChatGptOAuthRequestFailed;

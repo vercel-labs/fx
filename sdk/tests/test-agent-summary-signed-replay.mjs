@@ -82,7 +82,7 @@ function mockGateway() {
       { type: "reasoning-start", id },
       { type: "reasoning-delta", id, delta: `Thinking about turn ${turn}.` },
       { type: "reasoning-end", id, providerMetadata: { anthropic: { signature: `SIG_s${turn}` } } },
-      { type: "text-delta", id: "answer", delta: `Turn ${turn} done.\n${"alpha beta gamma delta sample line\n".repeat(600)}` },
+      { type: "text-delta", id: "answer", delta: `Turn ${turn} done.\n${Array.from({ length: 600 }, (_, i) => `alpha beta gamma delta sample line ${turn}-${i}\n`).join("")}` },
       { type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage },
     ]);
   };

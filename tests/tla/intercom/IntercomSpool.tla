@@ -110,7 +110,7 @@ FinishScan ==
            /\ lost_scan_wake' = (lost_scan_wake \/ (arrived_during_scan /\ doorbell))
        ELSE
            /\ doorbell' = doorbell
-           /\ woken' = (new_dir \ (held \ approved)) # {}
+           /\ woken' = ((new_dir \ (held \ approved)) # {})
            /\ UNCHANGED lost_scan_wake
     /\ arrived_during_scan' = FALSE
     /\ UNCHANGED <<new_dir, acked, synced, held, approved, restarted, paused, need_poll>>

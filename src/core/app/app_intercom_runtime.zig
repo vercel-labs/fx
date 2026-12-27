@@ -240,7 +240,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Withdraws a single offered session synchronously before a session
-        /// switch or instance tree close (`RULES.md` R3.9).
+        /// switch or instance tree close (`RULES.md` D7).
         pub fn withdrawSession(app: *App, session_id: []const u8) void {
             const state = &app.intercom;
             const slots = state.slots orelse return;
@@ -1268,7 +1268,7 @@ fn slotFor(alloc: Allocator, slots: *[max_chats]OfferSlot, io: std.Io, dir: std.
 
 /// Leaf-locked snapshot of the currently offered `<id>.<nonce16>` stems so
 /// `closer.setRemoveFiles` can unlink only this launch's files without
-/// allocating or touching `App` state (`RULES.md` R2.5, R3.9).
+/// allocating or touching `App` state (`RULES.md` P2, D7).
 const CloseSnapshot = struct {
     closed: bool = false,
     dir: ?std.Io.Dir = null,

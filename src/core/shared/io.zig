@@ -4,6 +4,7 @@ const testing_fifo = @import("testing_fifo.zig");
 const darwin_process_spawn = @import("darwin_process_spawn.zig");
 const net_connect = @import("net_connect.zig");
 const os_errors = @import("os_errors.zig");
+const net_steps = @import("../net_steps/net_steps.zig");
 const input_loop_guard = @import("input_loop_guard.zig");
 const profile_paths = @import("profile_paths.zig");
 
@@ -14,9 +15,10 @@ var real_io: ?std.Io = null;
 
 // The fallback is built once, by the first thread that needs it, because
 // building it installs process storage: the Darwin process adapter,
-// `net_connect.wrap`, and `os_errors.wrap` each write one vtable there before
-// returning it, so a second builder would race with the first. The other
-// threads read the finished value after `fallback_phase` turns `ready`.
+// `net_connect.wrap`, `os_errors.wrap`, and `net_steps.wrap` each write one
+// vtable there before returning it, so a second builder would race with the
+// first. The other threads read the finished value after `fallback_phase`
+// turns `ready`.
 var fallback_io: std.Io = undefined;
 
 const FallbackPhase = enum(u8) { empty, building, ready };
@@ -46,10 +48,11 @@ pub fn setIo(zio: std.Io) void {
 
 /// `zio` with fx's process spawn on Darwin and fx's TCP connect, with the
 /// errno kept for `/trace` when a network read, write, receive, send, or DNS
-/// lookup returns `error.Unexpected`, and with each task and group wait
-/// reported to the input loop guard.
+/// lookup returns `error.Unexpected`, with each DNS lookup timed for
+/// `/trace`, and with each task and group wait reported to the input loop
+/// guard.
 fn processIo(zio: std.Io) std.Io {
-    return input_loop_guard.wrap(os_errors.wrap(net_connect.wrap(process_io_for(builtin.target.os.tag, zio))));
+    return input_loop_guard.wrap(net_steps.wrap(os_errors.wrap(net_connect.wrap(process_io_for(builtin.target.os.tag, zio)))));
 }
 
 /// Tests only: `getIo` returns `zio`, as given, until `restoreIoForTest`
@@ -303,6 +306,29 @@ test "process I/O keeps the errno behind a network read that std reports as Unex
     } else {
         try std.testing.expectEqualStrings("NOTSOCK", notes[0].errnoName().?);
     }
+}
+
+test "process I/O times a DNS lookup as a net step and skips an IP address" {
+    if (comptime !net_steps.supported) return error.SkipZigTest;
+    const io = processIo(std.testing.io);
+    net_steps.reset(io);
+    defer net_steps.reset(io);
+
+    var canonical: [std.Io.net.HostName.max_len]u8 = undefined;
+    // localhost resolves from the hosts file, with no network.
+    for ([_][]const u8{ "localhost", "127.0.0.1" }) |text| {
+        var results: [8]std.Io.net.HostName.LookupResult = undefined;
+        var queue: std.Io.Queue(std.Io.net.HostName.LookupResult) = .init(&results);
+        const name: std.Io.net.HostName = try .init(text);
+        try name.lookup(io, &queue, .{ .port = 443, .canonical_name_buffer = &canonical });
+    }
+
+    var steps: [net_steps.capacity]net_steps.Step = undefined;
+    try std.testing.expectEqual(@as(usize, 1), net_steps.snapshot(io, &steps));
+    try std.testing.expectEqual(net_steps.Kind.lookup, steps[0].kind);
+    try std.testing.expectEqualStrings("localhost", steps[0].target());
+    try std.testing.expectEqual(net_steps.Result.ok, steps[0].result);
+    try std.testing.expect(steps[0].started_at_ms > 0);
 }
 
 test "non-Darwin process I/O keeps the original vtable" {
@@ -1745,7 +1771,7 @@ pub noinline fn nanoTimestamp() i128 {
 /// A file time in milliseconds on the real clock, held at the ends of `i64`.
 /// A file system can report any time, also one whose milliseconds do not fit
 /// an `i64`, so a time far in the past stays the oldest and one far in the
-/// future stays the newest when files are sorted by it (R3.1).
+/// future stays the newest when files are sorted by it (RULES S6).
 pub fn fileTimeMs(time: std.Io.Timestamp) i64 {
     const ms = @divFloor(time.nanoseconds, std.time.ns_per_ms);
     return std.math.cast(i64, ms) orelse if (ms < 0) std.math.minInt(i64) else std.math.maxInt(i64);
@@ -1776,7 +1802,7 @@ pub fn addMillis(now_ms: i64, duration_ms: i64) i64 {
 /// How long before `now_ms`, on the real clock, a file was last changed at
 /// `modified`, in milliseconds, held at the ends of `i64`. A file system can
 /// report any time, also one whose milliseconds do not fit an `i64`, so the
-/// difference is taken in nanoseconds, where it always fits (R3.1). A time
+/// difference is taken in nanoseconds, where it always fits (RULES S6). A time
 /// after `now_ms` gives a negative age.
 pub fn fileAgeMs(now_ms: i64, modified: std.Io.Timestamp) i64 {
     const age_ns = @as(i128, now_ms) * std.time.ns_per_ms - modified.nanoseconds;
@@ -2368,7 +2394,7 @@ pub fn lockWithin(mutex: *std.Io.Mutex, ms: u64) bool {
     while (!mutex.tryLock()) {
         if (awakeMilliTimestamp() - started_ms >= budget_ms) return false;
         // Dropped on purpose: the clock check above ends the wait, so a failed
-        // sleep cannot stretch it (RULES R3.1).
+        // sleep cannot stretch it (RULES S6).
         getIo().sleep(.fromNanoseconds(5 * std.time.ns_per_ms), .awake) catch {};
     }
     return true;
@@ -3753,7 +3779,7 @@ const SeenReadBuffer = struct {
 const read_buffer_needle = "SECRET_MARK_read_buffer";
 const read_buffer_filler: [read_chunk_bytes]u8 = @splat('x');
 
-test "readFileToEnd leaves no byte past its limit in the reader's buffer when the file is too long (R4.8)" {
+test "readFileToEnd leaves no byte past its limit in the reader's buffer when the file is too long (RULES S3)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try writeTempFile(tmp.dir, "login.json", "8 bytes " ++ read_buffer_needle ++ "\n");
@@ -3767,7 +3793,7 @@ test "readFileToEnd leaves no byte past its limit in the reader's buffer when th
     try std.testing.expect(!SeenReadBuffer.holds(read_buffer_needle));
 }
 
-test "readFileToEnd leaves none of a file's bytes in the reader's buffer after a whole read (R4.8)" {
+test "readFileToEnd leaves none of a file's bytes in the reader's buffer after a whole read (RULES S3)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     // The first step takes the filler, so the needle after it goes to the reader's buffer.
