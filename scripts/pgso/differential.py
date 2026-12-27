@@ -240,13 +240,18 @@ def normalize_json_value(
             isinstance(value.get(field), str) and '"duration_ms"' in str(value.get(field))
             for field in ("text", "preview")
         )
-        out_dict: dict[str, object] = {}
-        for k, v in sorted(value.items(), key=lambda pair: str(pair[0])):
-            ks = str(k)
-            if has_timed_payload and ks in ("bytes", "output_bytes", "stored_bytes") and isinstance(v, int):
-                out_dict[ks] = "<TIMED_BYTES>"
+        normalized_items: list[tuple[str, object]] = []
+        for k, v in value.items():
+            raw_k = str(k)
+            norm_k = normalize_text(raw_k, roots=roots, id_map=id_map)
+            if has_timed_payload and raw_k in ("bytes", "output_bytes", "stored_bytes") and isinstance(v, int):
+                norm_v: object = "<TIMED_BYTES>"
             else:
-                out_dict[ks] = normalize_json_value(v, roots=roots, id_map=id_map, key=ks)
+                norm_v = normalize_json_value(v, roots=roots, id_map=id_map, key=raw_k)
+            normalized_items.append((norm_k, norm_v))
+        out_dict: dict[str, object] = {}
+        for norm_k, norm_v in sorted(normalized_items, key=lambda pair: pair[0]):
+            out_dict[norm_k] = norm_v
         return out_dict
     return value
 
@@ -318,8 +323,17 @@ def normalize_workload_snapshot(raw: Mapping[str, object], *, extra_roots: Seque
         sessions = entry.get("sessions")
         if isinstance(sessions, list):
             for sess in sessions:
-                if isinstance(sess, dict) and isinstance(sess.get("files"), dict) and "log.jsonl" in sess["files"]:
-                    valid_sessions.append(sess)
+                if not isinstance(sess, dict):
+                    raise PgsoError("workload session snapshot entry must be an object")
+                sid = sess.get("id")
+                # src/core/session_manager/schema.zig (validId) reserves names
+                # starting with `.` (such as `.tmp` and `.trash`) for layout use.
+                if isinstance(sid, str) and sid.startswith("."):
+                    continue
+                files = sess.get("files")
+                if not isinstance(files, dict) or not isinstance(files.get("log.jsonl"), str):
+                    raise PgsoError(f"workload session snapshot {sid!r} is missing log.jsonl")
+                valid_sessions.append(sess)
         ordered_sessions_per_root.append(valid_sessions)
 
     # Canonicalize session order by normalized content BEFORE assigning <SESSION_N>
@@ -602,10 +616,19 @@ def _run_one_side(
     }
     if scenario.workload_file is not None:
         if diff_out_path is not None and checked_is_file(diff_out_path):
-            raw_workload = json.loads(read_text(diff_out_path, "workload differential snapshot"))
-            snapshot["workload"] = normalize_workload_snapshot(raw_workload, extra_roots=extra_roots)
+            try:
+                raw_workload = json.loads(read_text(diff_out_path, "workload differential snapshot"))
+                if not isinstance(raw_workload, Mapping):
+                    raise PgsoError("workload differential snapshot must be a JSON object")
+                snapshot["workload"] = normalize_workload_snapshot(raw_workload, extra_roots=extra_roots)
+            except (PgsoError, ValueError) as error:
+                snapshot["workload"] = None
+                if error_text is None:
+                    error_text = f"invalid FX_PGSO_DIFF_OUT snapshot: {error_with_notes(error)}"
         else:
             snapshot["workload"] = None
+            if error_text is None:
+                error_text = f"workload did not write FX_PGSO_DIFF_OUT snapshot: {diff_out_path}"
     else:
         snapshot["home_fx"] = _snapshot_direct_home(scenario_home, roots=extra_roots, id_map=id_map)
     return snapshot, elapsed, returncode, error_text
@@ -641,6 +664,8 @@ def _append_diff_step_summary(results: Sequence[ScenarioDiffResult]) -> None:
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _BUN_TEST_RESULT_RE = re.compile(r"^\((pass|skip|fail)\)\s+(.+?)(?:\s+\[[0-9.]+m?s\])?$")
+# Verification files whose entire suite is gated on `process.platform === "darwin"`.
+_DARWIN_ONLY_VERIFICATION_FILES = frozenset({"oauth-keychain-migration.test.ts"})
 
 
 def parse_bun_test_results(text: str) -> dict[str, str]:
@@ -778,6 +803,18 @@ def _compare_parity_outcomes(
             mismatches,
             f"{scenario.name} produced no passing bun test cases (parsed={len(ctrl_tests)})",
         )
+    if not any(status == "pass" for status in ctrl_tests.values()):
+        allow_all_skipped = (
+            sys.platform != "darwin"
+            and scenario.test_file in _DARWIN_ONLY_VERIFICATION_FILES
+        )
+        if not allow_all_skipped:
+            return (
+                ctrl_snap,
+                cand_snap,
+                mismatches,
+                f"{scenario.name} skipped all bun test cases (parsed={len(ctrl_tests)})",
+            )
     return ctrl_snap, cand_snap, (), None
 
 
@@ -808,8 +845,7 @@ def run_differential_corpus(
     diff_dir = output_dir / "diff"
     make_folder(diff_dir, "differential output folder")
 
-    results: list[ScenarioDiffResult] = []
-    for scenario in selected_corpus:
+    def run_snapshot_scenario(scenario: Scenario) -> ScenarioDiffResult:
         emit_progress(f"differential scenario: {scenario.name}")
         ctrl_snap, ctrl_elapsed, ctrl_code, ctrl_err = _run_one_side(
             corpus,
@@ -867,18 +903,23 @@ def run_differential_corpus(
             json.dumps(scenario_record, indent=2) + "\n",
             f"differential report for {scenario.name}",
         )
-        results.append(
-            ScenarioDiffResult(
-                name=scenario.name,
-                status=status,
-                control_elapsed_seconds=ctrl_elapsed,
-                candidate_elapsed_seconds=cand_elapsed,
-                mismatches=mismatches,
-                error=err_msg,
-            )
+        return ScenarioDiffResult(
+            name=scenario.name,
+            status=status,
+            control_elapsed_seconds=ctrl_elapsed,
+            candidate_elapsed_seconds=cand_elapsed,
+            mismatches=mismatches,
+            error=err_msg,
         )
 
+    results: list[ScenarioDiffResult] = []
+    for scenario in selected_corpus:
+        results.append(run_snapshot_scenario(scenario))
+
     for scenario in selected_verification:
+        if scenario.workload_file is not None:
+            results.append(run_snapshot_scenario(scenario))
+            continue
         emit_progress(f"verification parity scenario: {scenario.name}")
         ctrl_code, ctrl_out, ctrl_err, ctrl_elapsed = _run_parity_e2e_file(
             corpus,

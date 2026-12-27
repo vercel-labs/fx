@@ -33,6 +33,7 @@ type Result = {
   running: boolean;
   waiting: boolean;
   armed: boolean;
+  deferred: boolean;
   quiet_ms: number;
   end: string | null;
   crossed: boolean | null;
@@ -115,11 +116,12 @@ async function loadGraph(out: string): Promise<Graph> {
   let init = "";
   const unescape = (label: string) => label.replace(/\\(.)/g, (_, char) => (char === "n" ? "\n" : char));
   for (const line of dot.split("\n")) {
-    const edge = /^(-?\d+) -> (-?\d+) \[label="(\w+)"/.exec(line);
+    const edge = /^(-?\d+) -> (-?\d+) \[label="(\w+)(?:\([^"]*\))?"/.exec(line);
     if (edge) {
-      const [, from, to, label] = edge;
+      const [, from, to, rawLabel] = edge;
+      const label = rawLabel === "PollWith" ? "Poll" : rawLabel!;
       if (!next.has(from!)) next.set(from!, []);
-      next.get(from!)!.push({ to: to!, label: label! });
+      next.get(from!)!.push({ to: to!, label });
       continue;
     }
     const node = /^(-?\d+) \[label="((?:[^"\\]|\\.)*)"(.*)$/.exec(line);
@@ -140,7 +142,7 @@ async function loadGraph(out: string): Promise<Graph> {
 
 // What the code can see of a model state: everything but the ghosts and the
 // last result.
-const codeView = (s: Model) => JSON.stringify([s.cmd, s.quiet, s.waiting, s.ceil, s.waitAge, s.armed, s.polled, s.steerDue]);
+const codeView = (s: Model) => JSON.stringify([s.cmd, s.quiet, s.waiting, s.ceil, s.waitAge, s.armed, s.polled, s.steerDue, s.deferred]);
 
 // The operations one model step becomes, at the driver's clock `now` after
 // the step's time has passed.
@@ -149,7 +151,7 @@ function opsFor(label: string, t: Model, now: number): Op[] {
     case "Output": return [{ op: "output", now }];
     case "Finish": return [{ op: "finish", now }];
     case "Begin": return [{ op: "begin", now, ceiling: t.ceil * TickMs }];
-    case "Poll": return [{ op: "poll", now }];
+    case "Poll": return [{ op: "poll", now, active: Boolean(t.result?.active) }];
     case "Steer": return [{ op: "steer", now }];
     case "Tick": return [];
     default: throw new Error(`no mapping for model action ${label}`);
@@ -275,6 +277,7 @@ function check(walks: Walk[], graph: Graph, results: Result[], tamper: boolean):
       if (step.label === "Init") return;
       expect("running", t.cmd === "running", real.running);
       expect("waiting", t.waiting, real.waiting);
+      expect("deferred", t.deferred, real.deferred);
       expect("quiet ticks", t.quiet, Math.min(Math.floor(real.quiet_ms / TickMs), QSat));
       if (t.waiting) expect("armed", t.armed, real.armed);
       if (step.label !== "Poll" && step.label !== "Steer") return;

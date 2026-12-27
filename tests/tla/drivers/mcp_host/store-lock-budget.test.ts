@@ -84,7 +84,7 @@ function scene(name: string): Scene {
 /**
  * The scenes that cleanup has not cleaned yet. A test that times out never
  * reaches its `finally`, so afterEach cleans its scene: no Keychain call is
- * left stopped, and no slowReads loop runs on (RULES.md R3.9).
+ * left stopped, and no slowReads loop runs on (RULES.md D7).
  */
 const openScenes = new Set<Scene>();
 function cleanupOpenScenes() {

@@ -284,7 +284,7 @@ pub const Index = struct {
 
 /// Reads an index. An object of a later version is
 /// `error.NewerLoginIndex`, which a newer fx wrote and this one must not
-/// rewrite (R3.5). Anything else but a version 2 object with valid, unique
+/// rewrite (RULES H2). Anything else but a version 2 object with valid, unique
 /// keys, and a `last` that is one of them, is `error.InvalidLoginIndex`. The
 /// caller owns the result.
 pub fn parseIndex(alloc: Allocator, bytes: []const u8) !Index {

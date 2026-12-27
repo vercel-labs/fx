@@ -65,10 +65,72 @@ pub const Note = struct {
     }
 };
 
+const dns_capacity: usize = if (supported) 32 else 0;
+
+const DnsNote = struct {
+    host_buf: [255]u8 = @splat(0),
+    host_len: u8 = 0,
+    eai_code: i32 = 0,
+    at_boot_ms: i64 = 0,
+};
+
+/// Records the `getaddrinfo` `EAI_*` code for a failed DNS lookup of `host` in
+/// the process-wide mutex-guarded ring so callers can read it even when
+/// `netLookup` ran on a different worker thread.
+pub fn noteDns(io: std.Io, host: []const u8, eai_code: i32) void {
+    if (comptime !supported) return;
+    const at_boot_ms: i64 = @intCast(@divFloor(std.Io.Clock.Timestamp.now(io, .boot).raw.nanoseconds, std.time.ns_per_ms));
+    var entry: DnsNote = .{
+        .eai_code = eai_code,
+        .at_boot_ms = at_boot_ms,
+    };
+    const len = @min(host.len, entry.host_buf.len);
+    @memcpy(entry.host_buf[0..len], host[0..len]);
+    entry.host_len = @intCast(len);
+    mutex.lockUncancelable(io);
+    defer mutex.unlock(io);
+    dns_notes[dns_head] = entry;
+    dns_head = (dns_head + 1) % dns_capacity;
+    if (dns_stored < dns_capacity) dns_stored += 1;
+}
+
+/// Returns the static `EAI_*` name of the newest recorded failed DNS lookup for
+/// `host` at or after `since_boot_ms`, or null when none matches or the code
+/// has no name on this OS.
+pub fn lastDnsErrorNameForHost(io: std.Io, host: []const u8, since_boot_ms: i64) ?[]const u8 {
+    if (comptime !supported) return null;
+    const code: i32 = blk: {
+        mutex.lockUncancelable(io);
+        defer mutex.unlock(io);
+        var i: usize = 0;
+        while (i < dns_stored) : (i += 1) {
+            const idx = (dns_head + dns_capacity - 1 - i) % dns_capacity;
+            const entry = &dns_notes[idx];
+            if (entry.at_boot_ms < since_boot_ms) continue;
+            if (std.ascii.eqlIgnoreCase(entry.host_buf[0..entry.host_len], host)) break :blk entry.eai_code;
+        }
+        return null;
+    };
+    return eaiName(code);
+}
+
+fn eaiName(code: i32) ?[]const u8 {
+    if (code == 0) return null;
+    const info = @typeInfo(std.c.EAI).@"enum";
+    inline for (info.field_names, info.field_values) |name, value| {
+        if (comptime std.mem.eql(u8, name, "MAX")) continue;
+        if (code == value) return "EAI_" ++ name;
+    }
+    return null;
+}
+
 var mutex: std.Io.Mutex = .init;
 var notes: [capacity]Note = @splat(.{});
 var head: usize = 0;
 var stored: usize = 0;
+var dns_notes: [dns_capacity]DnsNote = @splat(.{});
+var dns_head: usize = 0;
+var dns_stored: usize = 0;
 /// Notes this session, including those no longer kept.
 var total: u64 = 0;
 
@@ -114,6 +176,8 @@ pub fn reset(io: std.Io) void {
     head = 0;
     stored = 0;
     total = 0;
+    dns_head = 0;
+    dns_stored = 0;
 }
 
 /// libc's `errno` on this thread right after std returned `error.Unexpected`,
@@ -210,4 +274,42 @@ test "only network results that are error.Unexpected are noted" {
     try std.testing.expectEqual(@as(?Call, null), unexpectedCall(.{ .net_receive = .{ null, 1 } }));
     try std.testing.expectEqual(@as(?Call, .send), unexpectedCall(.{ .net_send = .{ error.Unexpected, 0 } }));
     try std.testing.expectEqual(@as(?Call, null), unexpectedCall(.{ .file_read_streaming = error.Unexpected }));
+}
+
+test "DNS error ring matches newest host entry case-insensitively and honors boot cutoff" {
+    if (comptime !supported) return error.SkipZigTest;
+    const io = std.testing.io;
+    reset(io);
+    defer reset(io);
+    const before_ms: i64 = @intCast(@divFloor(std.Io.Clock.Timestamp.now(io, .boot).raw.nanoseconds, std.time.ns_per_ms));
+    try std.testing.expectEqual(@as(?[]const u8, null), lastDnsErrorNameForHost(io, "api.example.com", before_ms));
+
+    noteDns(io, "api.example.com", @intCast(@backingInt(std.c.EAI.NONAME)));
+    noteDns(io, "other.example.com", @intCast(@backingInt(std.c.EAI.FAIL)));
+    try std.testing.expectEqualStrings("EAI_NONAME", lastDnsErrorNameForHost(io, "API.EXAMPLE.COM", before_ms).?);
+    try std.testing.expectEqualStrings("EAI_FAIL", lastDnsErrorNameForHost(io, "other.example.com", before_ms).?);
+    try std.testing.expectEqual(@as(?[]const u8, null), lastDnsErrorNameForHost(io, "missing.example.com", before_ms));
+
+    // Newer entry wins for the same host.
+    noteDns(io, "api.example.com", @intCast(@backingInt(std.c.EAI.AGAIN)));
+    try std.testing.expectEqualStrings("EAI_AGAIN", lastDnsErrorNameForHost(io, "api.example.com", before_ms).?);
+
+    // Cutoff after the recorded boot timestamp filters out older entries.
+    const future_ms: i64 = @intCast(@divFloor(std.Io.Clock.Timestamp.now(io, .boot).raw.nanoseconds, std.time.ns_per_ms) + 60_000);
+    try std.testing.expectEqual(@as(?[]const u8, null), lastDnsErrorNameForHost(io, "api.example.com", future_ms));
+
+    // Zero and unknown codes return null.
+    noteDns(io, "api.example.com", 0);
+    try std.testing.expectEqual(@as(?[]const u8, null), lastDnsErrorNameForHost(io, "api.example.com", before_ms));
+    noteDns(io, "api.example.com", std.math.maxInt(i32));
+    try std.testing.expectEqual(@as(?[]const u8, null), lastDnsErrorNameForHost(io, "api.example.com", before_ms));
+
+    // Filling past dns_capacity evicts the oldest entry.
+    noteDns(io, "evicted.example.com", @intCast(@backingInt(std.c.EAI.NONAME)));
+    for (0..dns_capacity) |_| noteDns(io, "fill.example.com", @intCast(@backingInt(std.c.EAI.AGAIN)));
+    try std.testing.expectEqual(@as(?[]const u8, null), lastDnsErrorNameForHost(io, "evicted.example.com", before_ms));
+    try std.testing.expectEqualStrings("EAI_AGAIN", lastDnsErrorNameForHost(io, "fill.example.com", before_ms).?);
+
+    reset(io);
+    try std.testing.expectEqual(@as(?[]const u8, null), lastDnsErrorNameForHost(io, "fill.example.com", before_ms));
 }

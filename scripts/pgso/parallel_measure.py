@@ -69,8 +69,9 @@ def import_groups(
             hosts.add(host)
             make_folder(stage / group, "measurement group")
             write_text(stage / group / "host.json", json.dumps(receipt), "host receipt")
-            for kind in ("startup", "heavy"):
-                names = str(row[kind]).split(",") if row[kind] else []
+            for kind in ("startup", "heavy", "interactive"):
+                raw_names = row.get(kind, "")
+                names = str(raw_names).split(",") if raw_names else []
                 if matching_names(root / kind, "*") != set(names):
                     raise PgsoError(f"{group}: wrong {kind} measurements")
                 for item in names:

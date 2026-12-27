@@ -8,6 +8,7 @@ const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const stream_provider = @import("../core/agent/stream_provider.zig");
 const types = @import("../core/shared/types.zig");
 const error_codes = @import("error_codes.zig");
+const gemini_errors = @import("gemini_errors.zig");
 const model_tool_schema = @import("../core/tooling/model_tool_schema.zig");
 const image_attachments = @import("../core/images/image_attachments.zig");
 const tool_call_ids = @import("tool_call_ids.zig");
@@ -533,6 +534,7 @@ const Failure = struct {
     /// Owned: the error event or failed interaction payload as sent. It can
     /// quote the key, and only the caller masks it, so a drop wipes it.
     detail: []u8,
+    image_refusal: stream_provider.ImageRefusal,
 };
 
 const Counts = struct {
@@ -842,7 +844,7 @@ const Reducer = struct {
         if (non_null(interaction, "usage")) |usage| try self.accept_usage(usage);
         const status = try string(interaction.get("status") orelse return error.InvalidEvent);
         if (std.mem.eql(u8, status, "failed") or std.mem.eql(u8, status, "cancelled")) {
-            try self.set_failure(.provider_error, data);
+            try self.set_failure(.provider_error, data, first_error(interaction));
             return;
         }
         const finish_reasons = std.StaticStringMap(types.ProviderFinishReason).initComptime(.{
@@ -865,13 +867,25 @@ const Reducer = struct {
     }
 
     fn accept_error(self: *Reducer, data: []const u8, root: std.json.ObjectMap) Error!void {
-        const kind = if (error_code(root)) |code| failure_kind(code) else .provider_error;
-        try self.set_failure(kind, data);
+        const kind = if (cause_text(non_null(root, "error"), "code")) |code| failure_kind(code) else .provider_error;
+        try self.set_failure(kind, data, non_null(root, "error"));
     }
 
-    fn set_failure(self: *Reducer, kind: stream_provider.FailureKind, data: []const u8) Allocator.Error!void {
-        const detail = try self.alloc.dupe(u8, if (data.len > max_error_detail_bytes) "Provider error details exceeded the local limit" else data);
-        self.failure = .{ .kind = kind, .detail = detail };
+    fn set_failure(self: *Reducer, kind: stream_provider.FailureKind, data: []const u8, cause: ?std.json.Value) Allocator.Error!void {
+        const message = cause_text(cause, "message") orelse "";
+        const too_long = gemini_errors.namesContextOverflow(message);
+        // Copied first: a failed copy must leave no half-set failure.
+        const detail = try self.alloc.dupe(u8, if (too_long)
+            context_overflow_message
+        else if (data.len > max_error_detail_bytes)
+            "Provider error details exceeded the local limit"
+        else
+            data);
+        self.failure = .{
+            .kind = if (too_long) .invalid_request else kind,
+            .detail = detail,
+            .image_refusal = if (too_long) .other_cause else gemini_errors.imageRefusal(cause_text(cause, "code"), message),
+        };
         self.phase = .failed;
     }
 
@@ -927,7 +941,7 @@ const Reducer = struct {
                 const failure = self.failure.?;
                 self.failure = null;
                 self.phase = .closed;
-                return .{ .failed = .{ .kind = failure.kind, .detail = failure.detail, .ownership = .owned } };
+                return .{ .failed = .{ .kind = failure.kind, .detail = failure.detail, .image_refusal = failure.image_refusal, .ownership = .owned } };
             },
             .completed, .done => {},
             .initial, .streaming => return error.IncompleteStream,
@@ -986,11 +1000,23 @@ const Reducer = struct {
     }
 };
 
-fn error_code(root: std.json.ObjectMap) ?[]const u8 {
-    const value = non_null(root, "error") orelse return null;
-    if (value != .object) return null;
-    const code = non_null(value.object, "code") orelse return null;
-    return if (code == .string) code.string else null;
+/// Worded as `stream_provider.isContextOverflow` reads it, so the turn makes
+/// the conversation shorter and goes on.
+pub const context_overflow_message = "Gemini request exceeds the context window.";
+
+/// The first of a failed interaction's `errors`.
+fn first_error(interaction: std.json.ObjectMap) ?std.json.Value {
+    const errors = non_null(interaction, "errors") orelse return null;
+    if (errors != .array or errors.array.items.len == 0) return null;
+    return errors.array.items[0];
+}
+
+/// The text under `key` in an error object of the stream.
+fn cause_text(cause: ?std.json.Value, key: []const u8) ?[]const u8 {
+    const fields = cause orelse return null;
+    if (fields != .object) return null;
+    const value = fields.object.get(key) orelse return null;
+    return if (value == .string) value.string else null;
 }
 
 fn failure_kind(code: []const u8) stream_provider.FailureKind {

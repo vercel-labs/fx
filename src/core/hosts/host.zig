@@ -252,7 +252,7 @@ pub const Clipboard = struct {
 
     /// Returns the clipboard text, owned by the caller, who frees it with
     /// `secret.zeroAndFree`: it may be a key the person copied (`RULES.md`
-    /// R4.8). Returns null when the host
+    /// S3). Returns null when the host
     /// has no clipboard reader, or when the read worked and found no text (the
     /// native host maps xclip's "target STRING not available" to this). A failed
     /// read returns an error instead, so it is never taken for an empty clipboard.
