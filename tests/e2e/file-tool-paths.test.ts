@@ -2695,6 +2695,91 @@ describe("filesystem path handling", () => {
   );
 
   test(
+    "glob_files evaluates large-bracket and multi-rule gitignore globs independently",
+    async () => {
+      const root = createIsolatedRoot();
+      const tracePath = join(root.root, "trace.log");
+      const gitEnv = {
+        PATH: process.env.PATH ?? "/usr/bin:/bin",
+        HOME: root.root,
+        XDG_CONFIG_HOME: root.root,
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_CONFIG_GLOBAL: "/dev/null",
+      };
+      const runGit = (args: string[]) => {
+        const res = Bun.spawnSync(["git", ...args], { cwd: root.workspace, env: gitEnv });
+        if (res.exitCode !== 0) {
+          throw new Error(`git ${args.join(" ")} failed (${res.exitCode}): ${res.stderr.toString()}`);
+        }
+      };
+      const writeRel = (rel: string, content: string) => {
+        const slash = rel.lastIndexOf("/");
+        if (slash > 0) mkdirSync(join(root.workspace, rel.slice(0, slash)), { recursive: true });
+        writeFileSync(join(root.workspace, rel), content);
+      };
+      let globOut = "";
+      const gateway = startFakeGateway([
+        toolCall("glob_all", "glob_files", { pattern: "**/*" }),
+        (body) => {
+          globOut = toolResultOutput(body, "glob_all");
+          return finalText("large-bracket gitignore verified");
+        },
+      ]);
+      try {
+        runGit(["init", "-q"]);
+        runGit(["config", "core.ignorecase", "false"]);
+        runGit(["config", "core.precomposeunicode", "false"]);
+        runGit(["config", "core.quotepath", "false"]);
+
+        const fillerRule = `*[${"a".repeat(2000)}]z\n`;
+        const hugeBracketRule = `*[${"a".repeat(70_000)}]b\n`;
+        const hugeMatch = `${"a".repeat(200)}b`;
+        writeRel(".gitignore", `a/*/target[0-9].txt\n${hugeBracketRule}${fillerRule.repeat(200)}`);
+        writeRel("a/x/target1.txt", "x\n");
+        writeRel(hugeMatch, "x\n");
+        writeRel("keep.txt", "x\n");
+
+        const result = await runFx(
+          ["ask", "--auto", "--json", "--no-save", "List matching workspace files."],
+          {
+            cwd: root.workspace,
+            env: gatewayEnv(root, gateway, root.home, {
+              XDG_CONFIG_HOME: root.root,
+              GIT_CONFIG_NOSYSTEM: "1",
+              GIT_CONFIG_GLOBAL: "/dev/null",
+              FX_TRACE_LOG: tracePath,
+              FX_TRACE_SCOPES: "indexer",
+            }),
+            timeoutMs: TIMEOUT,
+          },
+        );
+        const json = parseFxJson(result);
+        expect(gateway.requests).toHaveLength(2);
+        expect(gateway.classifierRequests).toHaveLength(0);
+        expect(gateway.remainingResponseCount()).toBe(0);
+        expect(json.output).toContain("large-bracket gitignore verified");
+        expect(withoutCallDetails(json.tool_calls)).toEqual([{ name: "glob_files", status: "success" }]);
+
+        const entries = new Set(
+          globOut
+            .split("\n")
+            .filter((line) => line.startsWith(" - "))
+            .map((line) => line.slice(3)),
+        );
+        expect(entries.has("keep.txt"), `expected keep.txt (trace: ${tracePath}) in:\n${globOut}`).toBe(true);
+        expect(entries.has("a/x/target1.txt"), `unexpected a/x/target1.txt (trace: ${tracePath}) in:\n${globOut}`).toBe(
+          false,
+        );
+        expect(entries.has(hugeMatch), `unexpected ${hugeMatch} (trace: ${tracePath}) in:\n${globOut}`).toBe(false);
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "glob_files keeps literal-prefixed double-star and nested gitignore parity with git",
     async () => {
       const root = createIsolatedRoot();

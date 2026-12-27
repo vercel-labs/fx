@@ -9,25 +9,6 @@ const wildmatch = @import("wildmatch.zig");
 /// `PatternList.parse` does not enforce this cap on its `contents` slice.
 pub const max_pattern_file_bytes: usize = 1024 * 1024;
 
-/// Maximum `wildmatch` steps consumed by `.glob` rules within a single
-/// `PatternList` per `decide` or `isPathExcluded` call.
-const max_list_glob_steps: usize = 1 << 16;
-
-/// Number of `PatternList` entries given dedicated stack budgets in
-/// `isPathExcluded`; indices 0 and 1 (global excludes and `info/exclude`)
-/// stay isolated from deeper lists, while indices at or above this cap share
-/// an overflow budget.
-const max_tracked_lists: usize = 256;
-
-const ListBudgets = struct {
-    tracked: [max_tracked_lists]usize,
-    overflow: usize,
-
-    fn get(self: *ListBudgets, idx: usize) *usize {
-        return if (idx < max_tracked_lists) &self.tracked[idx] else &self.overflow;
-    }
-};
-
 const Kind = enum(u3) {
     /// Matches any target (e.g. `*` or `**` unanchored; `**` anchored).
     any,
@@ -39,7 +20,7 @@ const Kind = enum(u3) {
     suffix,
     /// Anchored only: matches when `rel` starts with `pattern` followed by `/`.
     subtree,
-    /// Fallback evaluated via `wildmatch.matchBounded`.
+    /// Fallback evaluated via `wildmatch.matchChecked`.
     glob,
 };
 
@@ -60,10 +41,16 @@ const Rule = struct {
     flags: RuleFlags,
 };
 
+const CopyMode = enum {
+    none,
+    unescape,
+    collapse_stars,
+};
+
 const ParsedLine = struct {
     raw: []const u8,
     stored_len: usize,
-    unescape: bool,
+    copy_mode: CopyMode,
     flags: RuleFlags,
 };
 
@@ -115,21 +102,27 @@ pub const PatternList = struct {
             const parsed = parseLine(raw_line) orelse continue;
             const start = byte_idx;
             if (parsed.stored_len > 0) {
-                if (parsed.unescape) {
-                    var i: usize = 0;
-                    while (i < parsed.raw.len) {
-                        if (parsed.raw[i] == '\\') {
-                            storage_buf[byte_idx] = parsed.raw[i + 1];
-                            i += 2;
-                        } else {
-                            storage_buf[byte_idx] = parsed.raw[i];
-                            i += 1;
+                switch (parsed.copy_mode) {
+                    .none => {
+                        @memcpy(storage_buf[byte_idx..][0..parsed.stored_len], parsed.raw);
+                        byte_idx += parsed.stored_len;
+                    },
+                    .unescape => {
+                        var i: usize = 0;
+                        while (i < parsed.raw.len) {
+                            if (parsed.raw[i] == '\\') {
+                                storage_buf[byte_idx] = parsed.raw[i + 1];
+                                i += 2;
+                            } else {
+                                storage_buf[byte_idx] = parsed.raw[i];
+                                i += 1;
+                            }
+                            byte_idx += 1;
                         }
-                        byte_idx += 1;
-                    }
-                } else {
-                    @memcpy(storage_buf[byte_idx..][0..parsed.stored_len], parsed.raw);
-                    byte_idx += parsed.stored_len;
+                    },
+                    .collapse_stars => {
+                        byte_idx += copyCollapsedStars(storage_buf[byte_idx..], parsed.raw);
+                    },
                 }
             }
             rules[rule_idx] = .{
@@ -159,35 +152,33 @@ pub const Decision = enum {
 
 /// Evaluates `path` alone (without checking ancestor directories) against
 /// `lists`, ordered from lowest to highest precedence. The last matching rule
-/// across applicable lists decides. Each list gets an independent `.glob` step
-/// budget so one hostile list cannot starve another or skip non-glob rules.
+/// across applicable lists decides. Each `.glob` rule runs with independent
+/// per-call budgets; on exhaustion, positive rules exclude and negated rules do
+/// not match.
 pub fn decide(lists: []const *const PatternList, path: []const u8, is_dir: bool, fold_case: bool) Decision {
     if (lists.len == 0) return .none;
-    return decideTrimmed(lists, trimNul(path), is_dir, fold_case, null);
+    return decideTrimmed(lists, trimNul(path), is_dir, fold_case, true);
 }
 
 /// Returns `true` if `decide` yields `.excluded` for any `'/'`-delimited
 /// ancestor prefix of `path` (with `is_dir = true`) or for `path` itself.
-/// Each list's `.glob` step budget is shared across ancestor prefixes without
-/// sharing across distinct tracked lists.
+/// On `.glob` budget exhaustion, rules evaluate as non-matching rather than
+/// excluding so callers keep repository-wide rules active.
 pub fn isPathExcluded(lists: []const *const PatternList, path: []const u8, is_dir: bool, fold_case: bool) bool {
     if (lists.len == 0) return false;
     const trimmed = trimNul(path);
+    // scan.zig treats a `true` root check as plain-mode fallback, so keeping `false` on exhaustion retains repository-wide rules while `decide` filters each entry conservatively.
     const first_slash = std.mem.findScalar(u8, trimmed, '/') orelse {
-        return decideTrimmed(lists, trimmed, is_dir, fold_case, null) == .excluded;
+        return decideTrimmed(lists, trimmed, is_dir, fold_case, false) == .excluded;
     };
-    // Fill at runtime to avoid emitting a 2 KiB static constant.
-    var budgets: ListBudgets = undefined;
-    @memset(&budgets.tracked, max_list_glob_steps);
-    budgets.overflow = max_list_glob_steps;
     var pos = first_slash;
     while (std.mem.findScalar(u8, trimmed[pos..], '/')) |rel_slash| {
         const slash = pos + rel_slash;
         pos = slash + 1;
         if (slash == 0 or trimmed[slash - 1] == '/') continue;
-        if (decideTrimmed(lists, trimmed[0..slash], true, fold_case, &budgets) == .excluded) return true;
+        if (decideTrimmed(lists, trimmed[0..slash], true, fold_case, false) == .excluded) return true;
     }
-    return decideTrimmed(lists, trimmed, is_dir, fold_case, &budgets) == .excluded;
+    return decideTrimmed(lists, trimmed, is_dir, fold_case, false) == .excluded;
 }
 
 noinline fn decideTrimmed(
@@ -195,7 +186,7 @@ noinline fn decideTrimmed(
     path: []const u8,
     is_dir: bool,
     fold_case: bool,
-    shared_budgets: ?*ListBudgets,
+    exclude_on_exhaust: bool,
 ) Decision {
     const basename = if (std.mem.findScalarLast(u8, path, '/')) |slash| path[slash + 1 ..] else path;
 
@@ -209,8 +200,6 @@ noinline fn decideTrimmed(
             if (!eqlFold(path[0..list.base.len], list.base, fold_case)) continue;
         }
         const rel = path[list.base.len..];
-        var local_budget: usize = max_list_glob_steps;
-        const glob_budget = if (shared_budgets) |b| b.get(list_idx) else &local_budget;
 
         var rule_idx = list.rules.len;
         while (rule_idx > 0) {
@@ -233,12 +222,12 @@ noinline fn decideTrimmed(
                 .subtree => rel.len > pat.len and
                     rel[pat.len] == '/' and
                     eqlFold(rel[0..pat.len], pat, fold_case),
-                .glob => if (glob_budget.* == 0) continue else wildmatch.matchBounded(
-                    pat,
-                    target,
-                    .{ .pathname = true, .casefold = fold_case },
-                    glob_budget,
-                ),
+                .glob => switch (wildmatch.matchChecked(pat, target, .{ .pathname = true, .casefold = fold_case })) {
+                    .matched => true,
+                    .unmatched => false,
+                    // Conservative on step/scan exhaustion: positive exclusions hide when requested; negations never reveal.
+                    .exhausted => exclude_on_exhaust and !rule.flags.negated,
+                },
             };
             if (matched) return if (rule.flags.negated) .included else .excluded;
         }
@@ -312,47 +301,83 @@ noinline fn parseLine(raw_line: []const u8) ?ParsedLine {
     }
 
     if (!has_glob) {
-        return makeParsed(line, unescaped_len, has_escape, .exact, negated, dir_only, anchored, has_escaped_upper);
+        return makeParsed(line, unescaped_len, if (has_escape) .unescape else .none, .exact, negated, dir_only, anchored, has_escaped_upper);
     }
 
     if (!has_escape) {
         if (all_stars and line.len > 0) {
             // `line.len >= 2` matches `***`+ acting as globstar in wildmatch.
             if (!anchored or line.len >= 2) {
-                return makeParsed("", 0, false, .any, negated, dir_only, anchored, false);
+                return makeParsed("", 0, .none, .any, negated, dir_only, anchored, false);
             }
-            return makeParsed("", 0, false, .prefix, negated, dir_only, true, false);
+            return makeParsed("", 0, .none, .prefix, negated, dir_only, true, false);
         }
 
         if (line.len > 3 and std.mem.endsWith(u8, line, "/**")) {
             const head = line[0 .. line.len - 3];
             if (std.mem.findAny(u8, head, "*?[") == null) {
-                return makeParsed(head, head.len, false, .subtree, negated, dir_only, true, false);
+                return makeParsed(head, head.len, .none, .subtree, negated, dir_only, true, false);
             }
         }
 
         if (line[0] == '*') {
             const tail = line[1..];
             if (std.mem.findAny(u8, tail, "*?[/") == null) {
-                return makeParsed(tail, tail.len, false, .suffix, negated, dir_only, anchored, false);
+                return makeParsed(tail, tail.len, .none, .suffix, negated, dir_only, anchored, false);
             }
         }
 
         if (line[line.len - 1] == '*') {
             const head = line[0 .. line.len - 1];
             if (std.mem.findAny(u8, head, "*?[") == null) {
-                return makeParsed(head, head.len, false, .prefix, negated, dir_only, anchored, false);
+                return makeParsed(head, head.len, .none, .prefix, negated, dir_only, anchored, false);
             }
         }
     }
 
-    return makeParsed(line, line.len, false, .glob, negated, dir_only, anchored, false);
+    if (std.mem.findScalar(u8, line, '[') == null) {
+        const collapsed_len = copyCollapsedStars(null, line);
+        if (collapsed_len < line.len) {
+            return makeParsed(line, collapsed_len, .collapse_stars, .glob, negated, dir_only, anchored, false);
+        }
+    }
+    return makeParsed(line, line.len, .none, .glob, negated, dir_only, anchored, false);
+}
+
+fn copyCollapsedStars(dst: ?[]u8, line: []const u8) usize {
+    var out: usize = 0;
+    var star_run: usize = 0;
+    var i: usize = 0;
+    while (i < line.len) {
+        if (line[i] == '\\') {
+            if (dst) |buf| {
+                buf[out] = '\\';
+                buf[out + 1] = line[i + 1];
+            }
+            out += 2;
+            star_run = 0;
+            i += 2;
+        } else if (line[i] == '*') {
+            star_run += 1;
+            if (star_run <= 2) {
+                if (dst) |buf| buf[out] = '*';
+                out += 1;
+            }
+            i += 1;
+        } else {
+            if (dst) |buf| buf[out] = line[i];
+            out += 1;
+            star_run = 0;
+            i += 1;
+        }
+    }
+    return out;
 }
 
 fn makeParsed(
     raw: []const u8,
     stored_len: usize,
-    unescape: bool,
+    copy_mode: CopyMode,
     kind: Kind,
     negated: bool,
     dir_only: bool,
@@ -362,7 +387,7 @@ fn makeParsed(
     return .{
         .raw = raw,
         .stored_len = stored_len,
-        .unescape = unescape,
+        .copy_mode = copy_mode,
         .flags = .{
             .kind = kind,
             .negated = negated,
@@ -654,7 +679,7 @@ test "ignore fast paths agree with raw wildmatch across fixed-seed random patter
     }
 }
 
-test "ignore per-list glob budget isolates lists and preserves fast paths" {
+test "ignore independent per-rule budgets, exhaustion semantics, and large brackets" {
     const testing = std.testing;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -666,43 +691,100 @@ test "ignore per-list glob budget isolates lists and preserves fast paths" {
     @memset(bad_rule[1..201], 'a');
     @memcpy(bad_rule[201..205], "[b]\n");
 
-    // Earlier-listed `.glob` is skipped after later pathological `.glob` lines
-    // exhaust this list's budget (rules are evaluated in reverse).
-    const hostile_glob_src = try std.mem.concat(arena, u8, &.{ "*aaa*\n", &bad_rule, &bad_rule, &bad_rule, &bad_rule });
-    const hostile_glob = try PatternList.parse(arena, "", hostile_glob_src);
-    try testing.expectEqual(Kind.glob, hostile_glob.rules[0].flags.kind);
-    try testing.expectEqual(Kind.glob, hostile_glob.rules[1].flags.kind);
-    try testing.expectEqual(Decision.none, decide(&.{&hostile_glob}, &long_name, false, false));
+    // Exhausting positive rule excludes in `decide` and stays `false` in `isPathExcluded`.
+    const pos_list = try PatternList.parse(arena, "", &bad_rule);
+    try testing.expectEqual(Decision.excluded, decide(&.{&pos_list}, &long_name, false, false));
+    try testing.expect(!isPathExcluded(&.{&pos_list}, &long_name, false, false));
+    const deep_exhaust = try std.mem.concat(arena, u8, &.{ &long_name, "/child.txt" });
+    try testing.expect(!isPathExcluded(&.{&pos_list}, deep_exhaust, false, false));
 
-    // `.exact` rules in the same list are not skipped when `.glob` budget hits zero.
-    const hostile_exact_src = try std.mem.concat(arena, u8, &.{ &long_name, "\n", &bad_rule, &bad_rule, &bad_rule, &bad_rule });
-    const hostile_exact = try PatternList.parse(arena, "", hostile_exact_src);
-    try testing.expectEqual(Kind.exact, hostile_exact.rules[0].flags.kind);
-    try testing.expectEqual(Decision.excluded, decide(&.{&hostile_exact}, &long_name, false, false));
+    // Dir-only check runs before `matchChecked`, so an exhausting dir-only rule skips files.
+    const dir_bad_src = try std.mem.concat(arena, u8, &.{ bad_rule[0..204], "/\n" });
+    const dir_bad = try PatternList.parse(arena, "", dir_bad_src);
+    try testing.expectEqual(Decision.none, decide(&.{&dir_bad}, &long_name, false, false));
+    try testing.expectEqual(Decision.excluded, decide(&.{&dir_bad}, &long_name, true, false));
 
-    // Lower-precedence list keeps its own full `.glob` budget.
-    const lower_glob = try PatternList.parse(arena, "", "*aaa*\n");
-    try testing.expectEqual(Kind.glob, lower_glob.rules[0].flags.kind);
-    try testing.expectEqual(Decision.excluded, decide(&.{ &lower_glob, &hostile_glob }, &long_name, false, false));
+    // Exhausting negated rule never re-includes: keeps earlier exclusion or returns `.none`.
+    const neg_only_src = try std.mem.concat(arena, u8, &.{ "!", &bad_rule });
+    const neg_only = try PatternList.parse(arena, "", neg_only_src);
+    try testing.expectEqual(Decision.none, decide(&.{&neg_only}, &long_name, false, false));
+    const neg_over_pos_src = try std.mem.concat(arena, u8, &.{ "*aaa*\n!", &bad_rule });
+    const neg_over_pos = try PatternList.parse(arena, "", neg_over_pos_src);
+    try testing.expectEqual(Decision.excluded, decide(&.{&neg_over_pos}, &long_name, false, false));
 
-    // `isPathExcluded` shares each list's budget across ancestor prefixes while
-    // keeping lower-precedence lists isolated.
-    var seg: [240]u8 = @splat('a');
-    var mid_rule: [165]u8 = undefined;
-    mid_rule[0] = '*';
-    @memset(mid_rule[1..161], 'a');
-    @memcpy(mid_rule[161..165], "[b]\n");
-    const prefix_hostile = try PatternList.parse(arena, "", try std.mem.concat(arena, u8, &.{ "a?z\n", &mid_rule }));
-    try testing.expectEqual(Kind.glob, prefix_hostile.rules[0].flags.kind);
-    try testing.expectEqual(Kind.glob, prefix_hostile.rules[1].flags.kind);
-    const deep = try std.mem.concat(arena, u8, &.{ &seg, "/", &seg, "/", &seg, "/", &seg, "/abz" });
-    // Single `decide` call on the full path still has enough budget for `a?z`.
-    try testing.expectEqual(Decision.excluded, decide(&.{&prefix_hostile}, deep, false, false));
-    // Across ancestor prefixes, cumulative `.glob` steps exhaust `prefix_hostile`.
-    try testing.expect(!isPathExcluded(&.{&prefix_hostile}, deep, false, false));
-    // A lower-precedence `.glob` still matches with its own untouched budget.
-    const lower_leaf = try PatternList.parse(arena, "", "a?z\n");
-    try testing.expect(isPathExcluded(&.{ &lower_leaf, &prefix_hostile }, deep, false, false));
+    // Malformed bracket syntax returns `.none`, never `.excluded`.
+    const malformed = try PatternList.parse(arena, "", "[a[:bogus:]]\n[unclosed\n");
+    try testing.expectEqual(Decision.none, decide(&.{&malformed}, "a", false, false));
+
+    // 200 non-matching 2 KB bracket rules after `a/*/target[0-9].txt` do not starve it.
+    var many_buf: std.ArrayList(u8) = .empty;
+    try many_buf.appendSlice(arena, "a/*/target[0-9].txt\n");
+    var big_nonmatch: [2005]u8 = undefined;
+    big_nonmatch[0] = '*';
+    big_nonmatch[1] = '[';
+    @memset(big_nonmatch[2..2002], 'a');
+    @memcpy(big_nonmatch[2002..2005], "]z\n");
+    for (0..200) |_| try many_buf.appendSlice(arena, &big_nonmatch);
+    const many_list = try PatternList.parse(arena, "", many_buf.items);
+    try testing.expectEqual(Decision.excluded, decide(&.{&many_list}, "a/x/target1.txt", false, false));
+    try testing.expect(isPathExcluded(&.{&many_list}, "a/x/target1.txt", false, false));
+    try testing.expectEqual(Decision.none, decide(&.{&many_list}, "a/x/targetx.txt", false, false));
+    try testing.expectEqual(Decision.none, decide(&.{&many_list}, "keep.txt", false, false));
+
+    // 30,000 non-matching `*[0-9]` rules after `keep[0].txt` do not starve it.
+    var thirty_k: std.ArrayList(u8) = .empty;
+    try thirty_k.appendSlice(arena, "keep[0].txt\n");
+    for (0..30_000) |_| try thirty_k.appendSlice(arena, "*[0-9]\n");
+    const thirty_k_list = try PatternList.parse(arena, "", thirty_k.items);
+    try testing.expectEqual(Decision.excluded, decide(&.{&thirty_k_list}, "keep0.txt", false, false));
+    try testing.expect(isPathExcluded(&.{&thirty_k_list}, "keep0.txt", false, false));
+    try testing.expectEqual(Decision.none, decide(&.{&thirty_k_list}, "keep.txt", false, false));
+    try testing.expectEqual(Decision.none, decide(&.{&thirty_k_list}, "a/x/targetx.txt", false, false));
+
+    // Single 70 KB bracket rule succeeds via the bracket cache.
+    const huge_rule = try arena.alloc(u8, 70_005);
+    huge_rule[0] = '*';
+    huge_rule[1] = '[';
+    @memset(huge_rule[2..70_002], 'a');
+    @memcpy(huge_rule[70_002..70_005], "]b\n");
+    const huge_list = try PatternList.parse(arena, "", huge_rule);
+    var match_name: [201]u8 = undefined;
+    @memset(match_name[0..200], 'a');
+    match_name[200] = 'b';
+    var miss_name = match_name;
+    miss_name[200] = 'c';
+    try testing.expectEqual(Decision.excluded, decide(&.{&huge_list}, &match_name, false, false));
+    try testing.expect(isPathExcluded(&.{&huge_list}, &match_name, false, false));
+    try testing.expectEqual(Decision.none, decide(&.{&huge_list}, &miss_name, false, false));
+    try testing.expectEqual(Decision.none, decide(&.{&huge_list}, "keep.txt", false, false));
+}
+
+test "ignore parseLine collapses consecutive unescaped stars outside brackets" {
+    const testing = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 20,001 stars + 'z' collapses to "**z" and does not exhaust on a mismatch.
+    const stars_src = try arena.alloc(u8, 20_003);
+    @memset(stars_src[0..20_001], '*');
+    @memcpy(stars_src[20_001..20_003], "z\n");
+    const stars_list = try PatternList.parse(arena, "", stars_src);
+    try testing.expectEqual(@as(usize, 1), stars_list.rules.len);
+    try testing.expectEqualStrings("**z", stars_list.storage);
+    try testing.expectEqual(Decision.none, decide(&.{&stars_list}, "abc", false, false));
+    try testing.expectEqual(Decision.excluded, decide(&.{&stars_list}, "abcz", false, false));
+
+    // Escaped star stays literal and following run of 3 unescaped stars collapses to 2.
+    const esc_list = try PatternList.parse(arena, "", "a\\****b\n");
+    try testing.expectEqualStrings("a\\***b", esc_list.storage);
+    try testing.expectEqual(Decision.excluded, decide(&.{&esc_list}, "a*xyb", false, false));
+    try testing.expectEqual(Decision.none, decide(&.{&esc_list}, "a*x/yb", false, false));
+    try testing.expectEqual(Decision.none, decide(&.{&esc_list}, "axyb", false, false));
+
+    // Glob containing '[' keeps raw bytes without collapsing.
+    const brk_list = try PatternList.parse(arena, "", "***[***]z\n");
+    try testing.expectEqualStrings("***[***]z", brk_list.storage);
 }
 
 const ignore_parse_buffer_bytes: usize = 4096;
