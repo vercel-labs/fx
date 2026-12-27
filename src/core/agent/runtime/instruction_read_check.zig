@@ -16,7 +16,6 @@ const Allocator = std.mem.Allocator;
 /// its policy.
 pub const InstructionReadCheck = struct {
     deps: *const deps_mod.AgentRuntimeDeps,
-    arena: Allocator,
     workspace_root: []const u8,
     captured_permission_mode: types.PermissionMode,
     local_grants: *const std.ArrayList(types.PermissionGrant),
@@ -41,11 +40,14 @@ pub const InstructionReadCheck = struct {
         const host_check = self.deps.instruction_read_allowed orelse return false;
         const read_tool = self.deps.tool_registry.lookup("read_file") orelse return false;
         if (read_tool.executor_kind != .read_file) return false;
-        const call = try tool_admission.instructionReadCall(self.arena, path);
+        var arena_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const call = try tool_admission.instructionReadCall(arena, path);
         var live_authority: ?deps_mod.LiveToolAuthority = null;
         if (self.deps.live_tool_authority) |provider| {
-            const target = self.deps.permission_target_for_call(self.deps.ctx, self.arena, call, &.{}) catch return false;
-            const resolved = try provider.resolve(self.arena, call, self.workspace_root, target, read_tool.permission_target_kind);
+            const target = self.deps.permission_target_for_call(self.deps.ctx, arena, call, &.{}) catch return false;
+            const resolved = try provider.resolve(arena, call, self.workspace_root, target, read_tool.permission_target_kind);
             if (resolved.decision == .deny or resolved.decision == .unavailable) return false;
             live_authority = resolved.authority;
         }
@@ -56,7 +58,7 @@ pub const InstructionReadCheck = struct {
             if (live_authority) |authority| authority.permission_mode else null,
         );
         const grants = if (live_authority) |authority| authority.grants else self.local_grants.items;
-        return host_check(self.deps.ctx, self.arena, path, mode, grants, live_authority);
+        return host_check(self.deps.ctx, arena, path, mode, grants, live_authority);
     }
 };
 
@@ -132,12 +134,10 @@ const rules_path_for_test = "/Users/example/code/front/AGENTS.md";
 
 fn testCheck(
     deps: *const deps_mod.AgentRuntimeDeps,
-    arena: Allocator,
     local_grants: *const std.ArrayList(types.PermissionGrant),
 ) InstructionReadCheck {
     return .{
         .deps = deps,
-        .arena = arena,
         .workspace_root = "/Users/example/code/api",
         .captured_permission_mode = .auto,
         .local_grants = local_grants,
@@ -145,8 +145,6 @@ fn testCheck(
 }
 
 test "a child's outside rule file is judged under the child's own mode, grants, and authority, not the root's" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
     var fake = test_support.FakeAgentRuntimeDeps.init(std.testing.allocator);
     defer fake.deinit();
     // The root runs with full access; the child runs in ask mode.
@@ -164,7 +162,7 @@ test "a child's outside rule file is judged under the child's own mode, grants, 
     var local_grants: std.ArrayList(types.PermissionGrant) = .empty;
     defer local_grants.deinit(std.testing.allocator);
     try local_grants.appendSlice(std.testing.allocator, &root_grants);
-    var check = testCheck(&deps, arena_state.allocator(), &local_grants);
+    var check = testCheck(&deps, &local_grants);
     const policy = check.policy().?;
 
     TestHost.reset();
@@ -184,8 +182,6 @@ test "a child's outside rule file is judged under the child's own mode, grants, 
 }
 
 test "an agent whose tool set has no built-in read_file loads no outside rule file" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
     var fake = test_support.FakeAgentRuntimeDeps.init(std.testing.allocator);
     defer fake.deinit();
     const glob_only = [_]tool_dispatch.Tool{test_support.test_tools[0]};
@@ -193,7 +189,7 @@ test "an agent whose tool set has no built-in read_file loads no outside rule fi
     var deps = fake.deps();
     deps.instruction_read_allowed = TestHost.check;
     var local_grants: std.ArrayList(types.PermissionGrant) = .empty;
-    var check = testCheck(&deps, arena_state.allocator(), &local_grants);
+    var check = testCheck(&deps, &local_grants);
     const policy = check.policy().?;
 
     TestHost.reset();
@@ -210,8 +206,6 @@ test "an agent whose tool set has no built-in read_file loads no outside rule fi
 }
 
 test "a root agent's outside rule file is judged under the live root mode and the turn's grants" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
     var fake = test_support.FakeAgentRuntimeDeps.init(std.testing.allocator);
     defer fake.deinit();
     fake.root_permission_mode = .ask;
@@ -220,7 +214,7 @@ test "a root agent's outside rule file is judged under the live root mode and th
     var local_grants: std.ArrayList(types.PermissionGrant) = .empty;
     defer local_grants.deinit(std.testing.allocator);
     try local_grants.append(std.testing.allocator, .{ .tool_name = @constCast("read"), .target_path = @constCast("/a"), .shell_epoch = 0 });
-    var check = testCheck(&deps, arena_state.allocator(), &local_grants);
+    var check = testCheck(&deps, &local_grants);
     const policy = check.policy().?;
 
     TestHost.reset();

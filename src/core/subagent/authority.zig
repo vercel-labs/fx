@@ -10,6 +10,7 @@ const profiles = @import("../profiles/profiles.zig");
 const started_with_mod = @import("../profiles/started_with.zig");
 const tool_placement = @import("../config/tool_placement.zig");
 const tool_admission = @import("../tooling/tool_admission.zig");
+const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const toolbox = @import("../tooling/toolbox.zig");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -451,16 +452,20 @@ pub const Resolver = struct {
 
     /// `currentMode`, but a turn the user typed (`user_mode`) stands in for
     /// the mode its work was sent under, as `resolveForUser` decides it. It
-    /// reads only the registry and the hosts' modes and keeps nothing in
-    /// `alloc`, so its hooks can ask it at every event.
+    /// reads only the registry and the hosts' modes and frees its own copies
+    /// in a short-lived arena before returning, so its hooks can ask it at
+    /// every event. The allocator argument is kept for callers and is unused.
     pub fn liveMode(
         self: *Resolver,
-        alloc: Allocator,
+        _: Allocator,
         child_id: []const u8,
         user_mode: ?types.PermissionMode,
     ) Error!types.PermissionMode {
         domain.validateId(child_id) catch return error.ChildNotAttached;
         domain.validateId(self.root_id) catch return error.ChildNotAttached;
+        var scratch = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
+        defer scratch.deinit();
+        const alloc = scratch.allocator();
         const parent_mode = self.host.parentPermissionMode(alloc, self.root_id);
         const store = child_state.Store{ .children = self.children, .parent_id = self.root_id };
         var registry = store.load(alloc) catch |err| return switch (err) {

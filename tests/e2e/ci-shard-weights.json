@@ -128,5 +128,6 @@
   { "file": "gateway-replay.test.ts", "weight": 3 },
   { "file": "subagent-failure-diagnostics.test.ts", "weight": 15 },
   { "file": "tui-subagent-failure-diagnostics.test.ts", "weight": 45 },
-  { "file": "shell-action-repair.test.ts", "weight": 25 }
+  { "file": "shell-action-repair.test.ts", "weight": 25 },
+  { "file": "subagent-authority-memory.test.ts", "weight": 5 }
 ]
