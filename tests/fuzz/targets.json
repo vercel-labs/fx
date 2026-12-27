@@ -1837,6 +1837,12 @@
       "iterations": 200000
     },
     {
+      "name": "shell_decode",
+      "module": "fx",
+      "test": "shell_decode: shell argument decode enforces strict JSON types on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
       "name": "shells_file_contains",
       "module": "fx",
       "test": "shells_file_contains: shellsFileContains parses fuzzed entries safely",
