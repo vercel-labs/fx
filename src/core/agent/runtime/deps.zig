@@ -18,6 +18,8 @@ const file_mutation = @import("../../tooling/file_mutation.zig");
 const tool_admission = @import("../../tooling/tool_admission.zig");
 const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
 const tool_contracts = @import("tool_contracts.zig");
+const deferred_batch = @import("deferred_batch.zig");
+const managed_execution = @import("../../execution/managed_execution.zig");
 const close_latch = @import("../../shared/close_latch.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const turn_marks = @import("../../session/turn_marks.zig");
@@ -667,6 +669,16 @@ pub const AgentRuntimeDeps = struct {
     // Captured by value at construction; that is safe only while the marker
     // colors never change after startup (they are theme-independent).
     diff_marker_styles: DiffMarkerStyles = .{},
+    /// Enqueues remaining unexecuted calls after a tool yields for steering.
+    /// Null disables deferral; callers fall back to waiting or running inline.
+    defer_remaining_calls: ?*const fn (ctx: *anyopaque, turn_id: u64, items: []const deferred_batch.QueuedItem, wait_for_exec_id: ?[]const u8, remaining_yield_ms: u64) anyerror!deferred_batch.EnqueueResult = null,
+    /// Removes and returns the next ready deferred batch, or null when none is
+    /// ready. The caller frees the returned batch with `deinit`.
+    take_ready_deferred_batch: ?*const fn (ctx: *anyopaque, alloc: Allocator) anyerror!?deferred_batch.DeferredBatch = null,
+    /// Waits read-only for `execution_id` to finish or `max_wait_ms` to expire.
+    wait_for_execution_barrier: ?*const fn (ctx: *anyopaque, execution_id: []const u8, max_wait_ms: u64) managed_execution.BarrierOutcome = null,
+    /// Reports whether any deferred batch is currently waiting for this agent.
+    has_deferred_batches: ?*const fn (ctx: *anyopaque) bool = null,
 
     /// Shows a hook's notice with its tone. Without `push_hook_notice`, the text goes out as a system notice.
     pub fn pushHookNotice(self: *const AgentRuntimeDeps, tone: HookNoticeTone, text: []const u8) !void {
@@ -772,4 +784,23 @@ pub fn permissionModeForAction(
     child_live: ?PermissionMode,
 ) PermissionMode {
     return child_live orelse root_live orelse captured;
+}
+
+test "default deps: deferred batch hooks default to null" {
+    const info = @typeInfo(AgentRuntimeDeps).@"struct";
+    inline for (.{
+        "defer_remaining_calls",
+        "take_ready_deferred_batch",
+        "wait_for_execution_barrier",
+        "has_deferred_batches",
+    }) |target_name| {
+        const default_val = comptime blk: {
+            @setEvalBranchQuota(10_000);
+            for (info.field_names, info.field_types, info.field_attrs) |fname, ftype, fattrs| {
+                if (std.mem.eql(u8, fname, target_name)) break :blk fattrs.defaultValue(ftype);
+            }
+            @compileError("missing field: " ++ target_name);
+        };
+        try std.testing.expect(default_val.? == null);
+    }
 }

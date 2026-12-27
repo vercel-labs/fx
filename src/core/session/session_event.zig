@@ -277,6 +277,10 @@ pub const ConversationToolResult = struct {
     /// Never in the piece, which an older fx reads strictly: a v2 session
     /// saves it as a `subagent_started` item right after it (D101).
     subagent_started: bool = false,
+    /// Never in the piece either: a v2 session saves it as a
+    /// `background_queued` item right after it (`RULES.md` H2). Optional so
+    /// legacy `history_snapshot` caches decode it as null without a schema bump.
+    background_queued: ?bool = null,
     /// Never in the piece either: a v2 session saves it as an
     /// `opened_record` item right after it (D105).
     opened_record: ?types.OpenedRecord = null,
@@ -291,7 +295,7 @@ pub const ConversationToolResult = struct {
     /// The fields only their own items carry. The piece never holds one, and
     /// a piece that does is refused as any unknown field, so a name in it
     /// cannot skip its item's checks (`OpenedRecord.validTarget`).
-    const item_fields = [_][]const u8{ "subagent_started", "opened_record", "display_output", "view_cap_bytes" };
+    const item_fields = [_][]const u8{ "subagent_started", "background_queued", "opened_record", "display_output", "view_cap_bytes" };
 
     fn isItemField(comptime name: []const u8) bool {
         return isNamed(&item_fields, name);
@@ -1042,6 +1046,7 @@ pub fn appendExecutionConversationEvents(
                 .command_process_presentation = result.command_process_presentation,
                 .terminal_action_presentation = result.terminal_action_presentation,
                 .subagent_started = result.subagent_started,
+                .background_queued = if (result.background_queued) true else null,
                 .opened_record = result.opened_record,
                 .display_output = if (result.display_output) |d|
                     if (!std.mem.eql(u8, d, result.output)) d else null
@@ -3876,4 +3881,24 @@ fn fuzzConversationFrame(_: void, smith: *std.testing.Smith) !void {
         buffer[0..len],
     ) catch return;
     decoded.deinit();
+}
+
+test "background_queued: rejected inside tool_result piece JSON and omitted on serialize" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fields = "\"call_id\":\"c\",\"tool_name\":\"read_file\",\"status\":\"success\",\"artifact_ref\":\"r\",\"stored_bytes\":1,\"completeness\":\"complete\"";
+    const read = try json_decode.parseFromSliceLeaky(ConversationToolResult, arena, "{" ++ fields ++ "}", .{});
+    try std.testing.expectEqual(@as(?bool, null), read.background_queued);
+    try std.testing.expectError(
+        error.UnknownField,
+        json_decode.parseFromSliceLeaky(ConversationToolResult, arena, "{" ++ fields ++ ",\"background_queued\":true}", .{}),
+    );
+    var written = read;
+    written.background_queued = true;
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try text_utils.writeJsonCompact(written, &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"background_queued\":") == null);
+    const again = try json_decode.parseFromSliceLeaky(ConversationToolResult, arena, out.written(), .{});
+    try std.testing.expectEqual(@as(?bool, null), again.background_queued);
 }

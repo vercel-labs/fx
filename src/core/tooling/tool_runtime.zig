@@ -2105,6 +2105,7 @@ const DispatchMetadata = struct {
     display_output: ?[]u8 = null,
     status_detail: ?[]u8 = null,
     yielded_for_steering: bool = false,
+    yielded_execution: ?tool_dispatch.YieldedExecution = null,
 
     fn attach(self: *DispatchMetadata, ctx: *tool_dispatch.DispatchContext) void {
         ctx.model_content_kind_sink = &self.model_content_kind;
@@ -2116,6 +2117,7 @@ const DispatchMetadata = struct {
         ctx.display_output_sink = &self.display_output;
         ctx.status_detail_sink = &self.status_detail;
         ctx.yielded_for_steering_sink = &self.yielded_for_steering;
+        ctx.yielded_execution_sink = &self.yielded_execution;
     }
 };
 
@@ -2140,6 +2142,7 @@ fn toolExecutionResultFromDispatch(
             .tool_result_memory = memory,
             .command_result_json = metadata.command_result_json,
             .yielded_for_steering = metadata.yielded_for_steering,
+            .yielded_execution = metadata.yielded_execution,
         },
         .failure => .{
             .status = .failure,
@@ -2155,6 +2158,7 @@ fn toolExecutionResultFromDispatch(
             // `finishPrepared` can still return `.failure` (e.g. `output_incomplete`)
             // with `steering_notice` attached after delivery handoff succeeded.
             .yielded_for_steering = metadata.yielded_for_steering,
+            .yielded_execution = metadata.yielded_execution,
         },
     };
 }
@@ -10846,5 +10850,24 @@ test "sibling hints require the child's live glob_files tool in every permission
         live.tools = &.{ "read_file", "glob_files" };
         const permitted = try tool_admission.requestPermissionOutcome(ctx.admissionInputWithLiveAuthority(live), arena, call, mode, &.{});
         try std.testing.expect(std.mem.find(u8, permitted.tool_failure.?, "branch_store.rs") != null);
+    }
+}
+
+test "yielded_execution: DispatchMetadata forwards yielded_execution on success and failure" {
+    const alloc = std.testing.allocator;
+    for ([_]tool_dispatch.DispatchResult.Status{ .success, .failure }) |status| {
+        var meta: DispatchMetadata = .{};
+        var ctx: tool_dispatch.DispatchContext = .{ .allocator = alloc };
+        meta.attach(&ctx);
+        tool_dispatch.reportYieldedForSteering(ctx, .{ .execution_id = "shell-4", .remaining_yield_ms = 750 });
+        try std.testing.expect(meta.yielded_for_steering);
+        const body = try alloc.dupe(u8, "running");
+        const dispatched: tool_dispatch.AuthorizedDispatchResult = .{ .status = status, .body = body };
+        defer dispatched.deinit(alloc);
+        const out = toolExecutionResultFromDispatch(dispatched, meta);
+        try std.testing.expect(out.yielded_for_steering);
+        try std.testing.expectEqualStrings("shell-4", out.yielded_execution.?.execution_id);
+        try std.testing.expectEqual(@as(u64, 750), out.yielded_execution.?.remaining_yield_ms);
+        try std.testing.expectEqual(@as(@TypeOf(out.status), if (status == .success) .success else .failure), out.status);
     }
 }

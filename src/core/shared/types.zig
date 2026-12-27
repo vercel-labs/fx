@@ -1831,6 +1831,9 @@ pub const PersistedToolResult = struct {
     /// A `subagent` message that made a new subagent, which a v2 session
     /// saves as an item of its own beside the result (D101).
     subagent_started: bool = false,
+    /// A tool call moved to a deferred batch when a running command yielded
+    /// for steering, saved as a `background_queued` side item beside the result.
+    background_queued: bool = false,
     /// What the saved call a `read_tool_result` call reopened did, which a v2
     /// session saves as an item of its own beside the result (D105). Owned.
     opened_record: ?OpenedRecord = null,
@@ -2145,6 +2148,9 @@ pub const ToolResultMemory = struct {
     /// A `subagent` message that made a new subagent, so its row reads
     /// "Started" rather than "Messaged". The model never sees it.
     subagent_started: bool = false,
+    /// A tool call queued in a deferred batch behind a command that yielded
+    /// for steering, so its row shows "Waiting". The model never sees it.
+    background_queued: bool = false,
     /// What the saved call a `read_tool_result` call reopened did (D105).
     opened_record: ?OpenedRecord = null,
     /// Where an admitted shell command ran, when admission placed it.
@@ -2779,6 +2785,7 @@ pub fn dupeToolResultMemory(alloc: std.mem.Allocator, memory: ToolResultMemory) 
         .terminal_action_presentation = memory.terminal_action_presentation,
         .quiet_crossing = quiet_crossing,
         .subagent_started = memory.subagent_started,
+        .background_queued = memory.background_queued,
         .opened_record = opened_record,
         .command_placement = memory.command_placement,
         .display_output = display_output,
@@ -5399,6 +5406,7 @@ fn dupePersistedToolResult(alloc: std.mem.Allocator, result: PersistedToolResult
         .command_process_presentation = result.command_process_presentation,
         .terminal_action_presentation = result.terminal_action_presentation,
         .subagent_started = result.subagent_started,
+        .background_queued = result.background_queued,
         .opened_record = opened_record,
         .display_output = display_output,
         .view_cap_bytes = result.view_cap_bytes,

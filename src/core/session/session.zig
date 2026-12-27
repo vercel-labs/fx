@@ -4,6 +4,7 @@ const agent_frame = @import("../shared/agent_frame.zig");
 const recovery_prompt = @import("../shared/recovery_prompt.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const kernel_agent = @import("../agent/runtime/agent.zig");
+const deferred_batch = @import("../agent/runtime/deferred_batch.zig");
 const cache_warmer = @import("../agent/runtime/cache_warmer.zig");
 const host_target = @import("../hosts/target.zig");
 const core_types = @import("../shared/types.zig");
@@ -1401,6 +1402,8 @@ pub const WebFetchArtifactState = union(enum) {
 
 const shell_id_key_raw = "\"session_id\":\"shell-";
 const shell_id_key_escaped = "\\\"session_id\\\":\\\"shell-";
+const batch_id_key_raw = "\"batch_id\":\"" ++ deferred_batch.batch_id_prefix;
+const batch_id_key_escaped = "\\\"batch_id\\\":\\\"" ++ deferred_batch.batch_id_prefix;
 
 /// Collect every shell execution id referenced by restored history turns into
 /// `out` (deduplicated; slices borrow from the turns, so history must outlive
@@ -1476,29 +1479,50 @@ pub fn detectStaleShellHandles(
 }
 
 fn collectShellIdsFromText(alloc: Allocator, text: []const u8, out: *std.ArrayList([]const u8)) !void {
-    try collectShellIdsWithKey(alloc, text, shell_id_key_raw, out);
-    try collectShellIdsWithKey(alloc, text, shell_id_key_escaped, out);
+    try collectShellIdsWithKey(alloc, text, shell_id_key_raw, "shell-", out);
+    try collectShellIdsWithKey(alloc, text, shell_id_key_escaped, "shell-", out);
 }
 
-fn collectShellIdsWithKey(alloc: Allocator, text: []const u8, key: []const u8, out: *std.ArrayList([]const u8)) !void {
+fn collectShellIdsWithKey(alloc: Allocator, text: []const u8, key: []const u8, prefix: []const u8, out: *std.ArrayList([]const u8)) !void {
     var from: usize = 0;
     while (std.mem.find(u8, text[from..], key)) |rel| {
         const at = from + rel;
         from = at + key.len;
-        const id_start = at + key.len - "shell-".len;
-        var id_end = id_start + "shell-".len;
+        const id_start = at + key.len - prefix.len;
+        var id_end = id_start + prefix.len;
         // Counter ids are digits; interactive terminal ids are base64url. Both
         // share the charset checked by validHistoricalSessionId.
         while (id_end < text.len) : (id_end += 1) {
             const byte = text[id_end];
             if (!std.ascii.isAlphanumeric(byte) and byte != '-' and byte != '_') break;
         }
-        if (id_end == id_start + "shell-".len) continue;
+        if (id_end == id_start + prefix.len) continue;
         const id = text[id_start..id_end];
         for (out.items) |existing| {
             if (std.mem.eql(u8, existing, id)) break;
         } else try out.append(alloc, id);
     }
+}
+
+/// Fail-closed check for deferred batch handles absent from this process; scans
+/// only `tool_result` outputs marked `background_queued == true`.
+fn detectStaleBackgroundHandles(alloc: Allocator, history: []const HistoryTurn, has_active: ?*const fn (ctx: *anyopaque, id: []const u8) bool, ctx: *anyopaque) !bool {
+    var ids: std.ArrayList([]const u8) = .empty;
+    defer ids.deinit(alloc);
+    for (history) |turn| {
+        const exec = switch (turn) {
+            .assistant => |e| e.execution,
+            .interrupted => |e| e.execution,
+            .compacted_summary => continue,
+        };
+        for (exec.tool_steps) |step| for (step.tool_results) |res| {
+            if (!res.background_queued) continue;
+            for ([_][]const u8{ batch_id_key_raw, batch_id_key_escaped }) |key|
+                try collectShellIdsWithKey(alloc, res.output, key, deferred_batch.batch_id_prefix, &ids);
+        };
+    }
+    for (ids.items) |id| if (has_active == null or !has_active.?(ctx, id)) return true;
+    return false;
 }
 
 pub const SessionRuntime = struct {
@@ -1529,6 +1553,9 @@ pub const SessionRuntime = struct {
     /// first agent turn of the resumed session, so no lock is required. The
     /// next prompt takes it with `takeStaleShellHandles`.
     has_stale_shell_handles: bool = false,
+    /// True when restored history has `background_queued` results whose batch
+    /// handles this process no longer owns (fail-closed, cleared on reset/restore).
+    has_stale_background_handles: bool = false,
 
     pub fn init(max_history_turns: usize) SessionRuntime {
         return .{ .max_history_turns = max_history_turns };
@@ -1645,6 +1672,7 @@ pub const SessionRuntime = struct {
         self.clearContextNotices();
         self.setConversationLanguage(ConversationLanguage.default());
         self.has_stale_shell_handles = false;
+        self.has_stale_background_handles = false;
     }
 
     pub fn restore(self: *SessionRuntime, alloc: Allocator, language: ConversationLanguage, history: []const HistoryTurn) !void {
@@ -1654,6 +1682,7 @@ pub const SessionRuntime = struct {
         self.clearContextNotices();
         self.setConversationLanguage(language);
         self.has_stale_shell_handles = false;
+        self.has_stale_background_handles = false;
 
         for (history) |turn| {
             try self.appendHistoryEntry(alloc, turn);
@@ -3233,6 +3262,7 @@ fn toolResultMemory(result: core_types.PersistedToolResult) core_types.ToolResul
         .command_process_presentation = result.command_process_presentation,
         .terminal_action_presentation = result.terminal_action_presentation,
         .subagent_started = result.subagent_started,
+        .background_queued = result.background_queued,
         .opened_record = result.opened_record,
         .display_output = result.display_output,
         .view_cap_bytes = result.view_cap_bytes,
@@ -6114,4 +6144,72 @@ test "cache warming stop: SessionRuntime concurrent cacheWarmer and invalidate k
         rt.closeCacheWarmer();
         try std.testing.expect(rt.cache_warmer == null);
     }
+}
+
+test "detectStaleBackgroundHandles: scans only background_queued outputs and respects active handles" {
+    const alloc = std.testing.allocator;
+    var rt: SessionRuntime = .{ .max_history_turns = 2 };
+    defer rt.deinit(alloc);
+    try std.testing.expect(!rt.has_stale_background_handles);
+
+    // toolResultMemory propagates background_queued.
+    const mem_true = toolResultMemory(.{ .tool_call_id = @constCast("c1"), .tool_name = @constCast("read_file"), .status = .success, .output = @constCast("ok"), .output_bytes = 2, .stored_output_bytes = 2, .background_queued = true });
+    const mem_false = toolResultMemory(.{ .tool_call_id = @constCast("c2"), .tool_name = @constCast("read_file"), .status = .success, .output = @constCast("ok"), .output_bytes = 2, .stored_output_bytes = 2 });
+    try std.testing.expect(mem_true.background_queued);
+    try std.testing.expect(!mem_false.background_queued);
+
+    // restore and reset clear has_stale_background_handles.
+    rt.has_stale_background_handles = true;
+    const one = [_]HistoryTurn{try makeAssistantTurn(alloc, "u", "a")};
+    defer freeHistoryTurn(alloc, one[0]);
+    try rt.restore(alloc, ConversationLanguage.literal("en"), &one);
+    try std.testing.expect(!rt.has_stale_background_handles);
+    rt.has_stale_background_handles = true;
+    rt.reset(alloc);
+    try std.testing.expect(!rt.has_stale_background_handles);
+
+    var dummy: u8 = 0;
+    const Active = struct {
+        fn onlyOne(_: *anyopaque, id: []const u8) bool {
+            return std.mem.eql(u8, id, "bg-batch-1");
+        }
+        fn none(_: *anyopaque, _: []const u8) bool {
+            return false;
+        }
+    };
+
+    // Plain read_file output containing batch_id is ignored when background_queued == false.
+    const plain_out = "{\"batch_id\":\"bg-batch-99\"}";
+    var plain_res = [_]core_types.PersistedToolResult{.{
+        .tool_call_id = @constCast("c0"),
+        .tool_name = @constCast("read_file"),
+        .status = .success,
+        .output = @constCast(plain_out),
+        .output_bytes = plain_out.len,
+        .stored_output_bytes = plain_out.len,
+        .background_queued = false,
+    }};
+    var plain_steps = [_]core_types.ToolExecutionStep{.{ .tool_results = &plain_res }};
+    const plain_hist = [_]HistoryTurn{.{ .assistant = .{ .user = .{ .text = @constCast("u") }, .assistant = @constCast("a"), .execution = .{ .tool_steps = &plain_steps } } }};
+    try std.testing.expect(!try detectStaleBackgroundHandles(alloc, &plain_hist, null, &dummy));
+
+    // Raw & escaped batch_id inside background_queued == true are detected; active ones are skipped.
+    const queued_out = "{\"batch_id\":\"bg-batch-1\"}";
+    var queued_res = [_]core_types.PersistedToolResult{.{
+        .tool_call_id = @constCast("c1"),
+        .tool_name = @constCast("read_file"),
+        .status = .success,
+        .output = @constCast(queued_out),
+        .output_bytes = queued_out.len,
+        .stored_output_bytes = queued_out.len,
+        .background_queued = true,
+    }};
+    var queued_steps = [_]core_types.ToolExecutionStep{.{ .tool_results = &queued_res }};
+    const queued_hist = [_]HistoryTurn{.{ .assistant = .{ .user = .{ .text = @constCast("u") }, .assistant = @constCast("a"), .execution = .{ .tool_steps = &queued_steps } } }};
+    try std.testing.expect(try detectStaleBackgroundHandles(alloc, &queued_hist, null, &dummy));
+    try std.testing.expect(!try detectStaleBackgroundHandles(alloc, &queued_hist, Active.onlyOne, &dummy));
+    try std.testing.expect(try detectStaleBackgroundHandles(alloc, &queued_hist, Active.none, &dummy));
+
+    queued_res[0].output = @constCast("wrapped \\\"batch_id\\\":\\\"bg-batch-2\\\"");
+    try std.testing.expect(try detectStaleBackgroundHandles(alloc, &queued_hist, Active.onlyOne, &dummy));
 }

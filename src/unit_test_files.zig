@@ -58,6 +58,7 @@ test {
     _ = @import("core/agent/runtime/compaction_note.zig");
     _ = @import("core/agent/runtime/config.zig");
     _ = @import("core/agent/runtime/credential_renewal.zig");
+    _ = @import("core/agent/runtime/deferred_batch.zig");
     _ = @import("core/agent/runtime/deps.zig");
     _ = @import("core/agent/runtime/effort_anchor.zig");
     _ = @import("core/agent/runtime/execution_memory.zig");

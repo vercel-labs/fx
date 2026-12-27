@@ -415,6 +415,14 @@ pub const DispatchContext = struct {
     display_output_sink: ?*?[]u8 = null,
     status_detail_sink: ?*?[]u8 = null,
     yielded_for_steering_sink: ?*bool = null,
+    yielded_execution_sink: ?*?YieldedExecution = null,
+};
+
+/// Structured metadata for a running execution that yielded early for queued steering.
+/// `execution_id` is owned by the dispatch context's result allocator.
+pub const YieldedExecution = struct {
+    execution_id: []const u8,
+    remaining_yield_ms: u64,
 };
 
 /// Function pointer used by ask_user_question to request live user answers.
@@ -1411,9 +1419,9 @@ pub fn reportResultCommit(ctx: DispatchContext, token: result_commit.Token) void
 /// Records that the tool returned early for queued steering (with
 /// `steering_notice` committed in its result), so later unexecuted calls in the
 /// same tool batch are deferred until the model reads the steering.
-pub fn reportYieldedForSteering(ctx: DispatchContext) void {
-    const sink = ctx.yielded_for_steering_sink orelse return;
-    sink.* = true;
+pub fn reportYieldedForSteering(ctx: DispatchContext, yielded: ?YieldedExecution) void {
+    if (ctx.yielded_for_steering_sink) |sink| sink.* = true;
+    if (ctx.yielded_execution_sink) |sink| sink.* = yielded;
 }
 
 pub fn reportContextNotice(ctx: DispatchContext, notice: []const u8) error{OutOfMemory}!void {
@@ -2309,4 +2317,30 @@ test "ToolRegistry lookup returns hit and miss" {
     const found = registry.lookup("run_command") orelse return error.TestExpectedEqual;
     try std.testing.expectEqualStrings("run_command", found.name);
     try std.testing.expect(registry.lookup("missing") == null);
+}
+
+test "yielded_execution: reportYieldedForSteering populates both sinks and ignores nulls" {
+    const alloc = std.testing.allocator;
+    // Null sinks are safe no-ops.
+    reportYieldedForSteering(.{ .allocator = alloc }, .{ .execution_id = "shell-1", .remaining_yield_ms = 250 });
+
+    var yielded = false;
+    var exec: ?YieldedExecution = null;
+    reportYieldedForSteering(.{
+        .allocator = alloc,
+        .yielded_for_steering_sink = &yielded,
+        .yielded_execution_sink = &exec,
+    }, .{ .execution_id = "shell-9", .remaining_yield_ms = 1234 });
+    try std.testing.expect(yielded);
+    try std.testing.expectEqualStrings("shell-9", exec.?.execution_id);
+    try std.testing.expectEqual(@as(u64, 1234), exec.?.remaining_yield_ms);
+
+    // Passing null clears execution sink while still marking yielded_for_steering.
+    reportYieldedForSteering(.{
+        .allocator = alloc,
+        .yielded_for_steering_sink = &yielded,
+        .yielded_execution_sink = &exec,
+    }, null);
+    try std.testing.expect(yielded);
+    try std.testing.expect(exec == null);
 }

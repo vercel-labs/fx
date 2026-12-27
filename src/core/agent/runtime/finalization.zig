@@ -584,6 +584,7 @@ fn joinedFromSomeoneElse(text: []const u8) bool {
     if (text.len == 0) return false;
     if (recovery_prompt.fromSaved(text) != null) return false;
     if (std.mem.eql(u8, text, continuation.resume_notice)) return false;
+    if (std.mem.startsWith(u8, text, agent_frame.background_tool_header)) return false;
     return agent_frame.monitorHeaderLen(text) == null;
 }
 
@@ -946,4 +947,10 @@ test "TurnFinalizationGuard emits recovered_from_retry only on completed outcome
     fail_guard.noteRecoveredFromRetry();
     try fail_guard.finish(.failed, null, null);
     try std.testing.expect(!capture.last.?.recovered_from_retry);
+}
+
+test "background_tool_header: joinedFromSomeoneElse excludes background tool reports" {
+    try std.testing.expect(!joinedFromSomeoneElse(agent_frame.background_tool_header ++ "{\"child_id\":\"bg-batch-1\"}\n"));
+    try std.testing.expect(joinedFromSomeoneElse(std.mem.trimEnd(u8, agent_frame.background_tool_header, "\n")));
+    try std.testing.expect(joinedFromSomeoneElse("please check the logs"));
 }

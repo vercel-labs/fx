@@ -4937,8 +4937,11 @@ pub const Session = struct {
                 }
             }
             if (review) |data| try batch.append(a, .{ .item = try self.itemAs(a, file_review_type, data) });
-            if (try encodeSubagentStarted(a, event)) |data| {
+            if (try encodeCallIdItem(a, event, "subagent_started")) |data| {
                 try batch.append(a, .{ .item = try self.itemAs(a, subagent_started_type, data) });
+            }
+            if (try encodeCallIdItem(a, event, "background_queued")) |data| {
+                try batch.append(a, .{ .item = try self.itemAs(a, background_queued_type, data) });
             }
             if (try encodeOpenedRecord(a, event)) |data| {
                 try batch.append(a, .{ .item = try self.itemAs(a, opened_record_type, data) });
@@ -9369,7 +9372,11 @@ noinline fn replay(
                         continue;
                     }
                     if (std.mem.eql(u8, piece.type, subagent_started_type)) {
-                        try noteSubagentStarted(src, pa, &builder, piece);
+                        try noteCallIdItem(src, pa, &builder, piece, subagent_started_type, session_log.ConversationTurnBuilder.markSubagentStarted);
+                        continue;
+                    }
+                    if (std.mem.eql(u8, piece.type, background_queued_type)) {
+                        try noteCallIdItem(src, pa, &builder, piece, background_queued_type, session_log.ConversationTurnBuilder.markBackgroundQueued);
                         continue;
                     }
                     if (std.mem.eql(u8, piece.type, opened_record_type)) {
@@ -10809,53 +10816,68 @@ fn decodeCancelledWait(a: Allocator, data: []const u8) error{OutOfMemory}!?Cance
 /// not "Messaged" (D101). The result piece keeps its bytes: older fx versions
 /// reject an unknown field in a piece but skip an unknown item.
 const subagent_started_type = "subagent_started";
+/// The item right after the `tool_result` of a deferred tool call queued when a
+/// running command yielded for steering, `{"call_id":…}` (`RULES.md` H2).
+const background_queued_type = "background_queued";
 
-const SubagentStartedData = struct { call_id: []const u8 };
+const CallIdItemData = struct { call_id: []const u8 };
 
-/// The `subagent_started` item data for `event`, or null when it needs none.
-/// The data is owned by `a`.
-fn encodeSubagentStarted(a: Allocator, event: Event) !?[]u8 {
+/// Encodes `{"call_id":…}` when `event` is a `.tool_result` whose boolean (or
+/// optional boolean) `field` is true, or returns null otherwise. Owned by `a`.
+fn encodeCallIdItem(a: Allocator, event: Event, comptime field: []const u8) !?[]u8 {
     const result = switch (event) {
         .tool_result => |value| value,
         else => return null,
     };
-    if (!result.subagent_started) return null;
+    const flag = @field(result, field);
+    const enabled = if (@typeInfo(@TypeOf(flag)) == .optional) (flag orelse false) else flag;
+    if (!enabled) return null;
     if (result.call_id.len == 0 or result.call_id.len > session_event.max_conversation_identity_bytes) return error.InvalidConversationFrame;
     var out: std.Io.Writer.Allocating = .init(a);
     errdefer out.deinit();
-    try std.json.Stringify.value(SubagentStartedData{ .call_id = result.call_id }, .{}, &out.writer);
+    try std.json.Stringify.value(CallIdItemData{ .call_id = result.call_id }, .{}, &out.writer);
     return try out.toOwnedSlice();
 }
 
-/// Marks the turn's result a `subagent_started` item names. One that can't be
-/// read, or names no subagent result of the turn, is logged and left out, and
-/// the row reads "Messaged" as before the item existed.
-fn noteSubagentStarted(src: Source, a: Allocator, builder: *session_log.ConversationTurnBuilder, piece: sm.Body.Piece) !void {
+/// Decodes a `{"call_id":…}` side item and applies `mark_fn` to `builder`.
+/// Unreadable, invalid, or unmatched items are logged and ignored.
+fn noteCallIdItem(
+    src: Source,
+    a: Allocator,
+    builder: *session_log.ConversationTurnBuilder,
+    piece: sm.Body.Piece,
+    comptime item_type: []const u8,
+    comptime mark_fn: fn (*session_log.ConversationTurnBuilder, []const u8) bool,
+) !void {
     const data = src.pieceData(a, piece) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
-            debug_trace.logf("session", "event=sessions_v2_subagent_started_unreadable session={s} err={s} dropped=subagent_started", .{ src.id, @errorName(err) });
+            debug_trace.logf("session", "event=sessions_v2_" ++ item_type ++ "_unreadable session={s} err={s} dropped=" ++ item_type, .{ src.id, @errorName(err) });
             return;
         },
     };
-    const call_id = try decodeSubagentStarted(a, data) orelse {
-        debug_trace.logf("session", "event=sessions_v2_subagent_started_invalid session={s} dropped=subagent_started", .{src.id});
+    const call_id = try decodeCallIdItem(a, data) orelse {
+        debug_trace.logf("session", "event=sessions_v2_" ++ item_type ++ "_invalid session={s} dropped=" ++ item_type, .{src.id});
         return;
     };
-    if (!builder.markSubagentStarted(call_id)) {
-        debug_trace.logf("session", "event=sessions_v2_subagent_started_unmatched session={s} dropped=subagent_started", .{src.id});
+    if (!mark_fn(builder, call_id)) {
+        debug_trace.logf("session", "event=sessions_v2_" ++ item_type ++ "_unmatched session={s} dropped=" ++ item_type, .{src.id});
     }
 }
 
-/// The call id a `subagent_started` item's data names, or null when the data
-/// isn't one. Fields a newer fx adds are ignored. The id is in `a`.
-fn decodeSubagentStarted(a: Allocator, data: []const u8) error{OutOfMemory}!?[]const u8 {
-    const value = json_decode.text_only.parseFromSliceLeaky(SubagentStartedData, a, data, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
+/// The call id a `{"call_id":…}` side item names, or null when invalid.
+/// Fields a newer fx adds are ignored. The id is in `a`.
+fn decodeCallIdItem(a: Allocator, data: []const u8) error{OutOfMemory}!?[]const u8 {
+    const value = json_decode.text_only.parseFromSliceLeaky(CallIdItemData, a, data, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
     if (value.call_id.len == 0 or value.call_id.len > session_event.max_conversation_identity_bytes) return null;
     return value.call_id;
+}
+
+fn decodeSubagentStarted(a: Allocator, data: []const u8) error{OutOfMemory}!?[]const u8 {
+    return decodeCallIdItem(a, data);
 }
 
 /// The item right after the `tool_result` of a `read_tool_result` call that
@@ -30787,4 +30809,96 @@ test "discarding running calls clears prior tool_running and assistant_running o
         try testing.expect(!discardRunningItem(src, &builder, .{ .turn = 1, .type = running_discarded_type, .data = "{\"x\":1}" }));
         try testing.expect(discardRunningItem(src, &builder, .{ .turn = 1, .type = running_discarded_type, .data = "{}" }));
     }
+}
+
+test "background_queued: side item round-trips on non-subagent tool outside tool_result piece" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+    const user: types.UserTurn = .{ .text = @constCast("check two files") };
+    var calls = [_]types.ToolCall{
+        .{ .id = "call-q", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" },
+        .{ .id = "call-n", .name = "read_file", .arguments_json = "{\"path\":\"b.txt\"}" },
+    };
+    const body = "{\"batch_id\":\"bg-batch-1\",\"state\":\"queued\"}";
+    var results = [_]types.PersistedToolResult{
+        .{ .tool_call_id = @constCast("call-q"), .tool_name = @constCast("read_file"), .status = .success, .output = @constCast(body), .output_bytes = body.len, .stored_output_bytes = body.len, .background_queued = true },
+        .{ .tool_call_id = @constCast("call-n"), .tool_name = @constCast("read_file"), .status = .success, .output = @constCast("ok"), .output_bytes = 2, .stored_output_bytes = 2 },
+    };
+    var steps = [_]types.ToolExecutionStep{.{ .tool_calls = &calls, .tool_results = &results }};
+    const execution: types.ExecutionMemory = .{ .tool_steps = &steps };
+    try s.appendProgress(user, execution, .{});
+    var turn: types.HistoryTurn = .{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = execution } };
+    try s.prepareTurn(&turn);
+    defer for (&results) |result| {
+        if (result.output_handle) |handle| testing.allocator.free(handle);
+        if (result.preview) |preview| testing.allocator.free(preview);
+    };
+    try s.commitTurn(turn, types.ConversationLanguage.default());
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+
+    try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, id, background_queued_type));
+    const log_path = try std.Io.Dir.path.join(testing.allocator, &.{ ".fx", "sessions", "v2", id, "log.jsonl" });
+    defer testing.allocator.free(log_path);
+    const bytes = try t.tmp.dir.readFileAlloc(io_mod.getIo(), log_path, testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(bytes);
+    try testing.expect(std.mem.find(u8, bytes, "\"type\":\"" ++ background_queued_type ++ "\",\"data\":{\"call_id\":\"call-q\"}") != null);
+    try testing.expect(std.mem.find(u8, bytes, "\"background_queued\":") == null);
+
+    const history = try detailHistory(.{ .store = &t.store, .id = id }, testing.allocator);
+    defer types.freeHistoryTurnSlice(testing.allocator, history);
+    const restored = history[0].assistant.execution.tool_steps[0].tool_results;
+    try testing.expect(restored[0].background_queued);
+    try testing.expect(!restored[1].background_queued);
+}
+
+const session_background_queued_buffer_bytes: usize = 2048;
+
+fn fuzzBackgroundQueued(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [session_background_queued_buffer_bytes]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    if (try decodeCallIdItem(a, buffer[0..len])) |call_id| {
+        try std.testing.expect(call_id.len > 0 and call_id.len <= session_event.max_conversation_identity_bytes);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(call_id));
+        const ev: Event = .{ .tool_result = .{
+            .call_id = call_id,
+            .tool_name = "read_file",
+            .status = .success,
+            .artifact_ref = "r",
+            .stored_bytes = 0,
+            .completeness = .complete,
+            .background_queued = true,
+        } };
+        const encoded = (try encodeCallIdItem(a, ev, "background_queued")) orelse return error.RoundTripRejected;
+        const reparsed = (try decodeCallIdItem(a, encoded)) orelse return error.RoundTripRejected;
+        try std.testing.expectEqualStrings(call_id, reparsed);
+    }
+}
+
+test "background_queued: decodeCallIdItem decodes or refuses and round-trips on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzBackgroundQueued, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "{}",
+            "[]",
+            "{\"call_id\":\"call-1\"}",
+            "{\"call_id\":\"call-1\",\"extra\":true}",
+            "{\"call_id\":\"\"}",
+            "{\"call_id\":123}",
+            "{\"call_id\":[99,49]}",
+            "{\"other\":\"x\"}",
+            "{\"call_id\":\"a\\u001b[2J\"}",
+        }) ++ @import("fuzz_corpus").session_background_queued.*),
+    });
+}
+
+test "every saved input of the session_background_queued fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").session_background_queued, session_background_queued_buffer_bytes);
 }

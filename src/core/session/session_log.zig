@@ -1580,6 +1580,14 @@ pub const ConversationTurnBuilder = struct {
         return true;
     }
 
+    /// Marks the turn's result of `call_id` as queued in a deferred batch.
+    /// Accepts any tool name, since any trailing call can be deferred.
+    pub fn markBackgroundQueued(self: *ConversationTurnBuilder, call_id: []const u8) bool {
+        const result = self.findResult(call_id) orelse return false;
+        result.background_queued = true;
+        return true;
+    }
+
     /// Gives the `read_tool_result` result of `call_id`, already appended in
     /// this turn, what the saved call it reopened did (D105). Copies
     /// `record`. False, keeping nothing, when the turn has no such result or
@@ -2287,6 +2295,7 @@ fn dupeConversationToolResult(
         .command_process_presentation = value.command_process_presentation,
         .terminal_action_presentation = value.terminal_action_presentation,
         .subagent_started = value.subagent_started,
+        .background_queued = value.background_queued orelse false,
         .opened_record = opened_record,
         .display_output = display_output,
         .view_cap_bytes = value.view_cap_bytes,
@@ -2901,4 +2910,27 @@ test "isConversationMetadata scans the full JSON document and uses last schema_v
     try std.testing.expect(!try isConversationMetadata(alloc, "{\"schema_version\":4,\"schema_version\":{\"nested\":4}}"));
     try std.testing.expect(!try isConversationMetadata(alloc, "{\"schema_version\":4,\"broken\":"));
     try std.testing.expect(!try isConversationMetadata(alloc, "{\"schema_version\":4} junk"));
+}
+
+test "background_queued: markBackgroundQueued accepts any tool name and rejects missing" {
+    const alloc = std.testing.allocator;
+    var builder = ConversationTurnBuilder.init(alloc);
+    defer builder.deinit();
+    try builder.begin(.{ .text = "check files" });
+    try builder.appendToolCall(.{ .call_id = "r1", .tool_name = "read_file", .arguments_json = "{}" });
+    try builder.appendToolCall(.{ .call_id = "e1", .tool_name = "edit_file", .arguments_json = "{}" });
+    try builder.appendToolCall(.{ .call_id = "r2", .tool_name = "read_file", .arguments_json = "{}" });
+    for ([_][]const u8{ "r1", "e1", "r2" }, [_][]const u8{ "read_file", "edit_file", "read_file" }) |cid, name| {
+        try builder.appendToolResult(.{ .call_id = cid, .tool_name = name, .status = .success, .artifact_ref = "r.txt", .stored_bytes = 0, .completeness = .complete });
+    }
+    try std.testing.expect(!builder.markBackgroundQueued("missing"));
+    try std.testing.expect(builder.markBackgroundQueued("r1"));
+    try std.testing.expect(builder.markBackgroundQueued("e1"));
+    try builder.appendAssistant(.{ .text = "done" });
+    const turn = try builder.finishAssistant(.{});
+    defer types.freeHistoryTurn(alloc, turn);
+    const results = turn.assistant.execution.tool_steps[0].tool_results;
+    try std.testing.expect(results[0].background_queued);
+    try std.testing.expect(results[1].background_queued);
+    try std.testing.expect(!results[2].background_queued);
 }

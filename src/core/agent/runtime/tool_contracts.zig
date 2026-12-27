@@ -11,6 +11,8 @@ const result_commit = @import("../../tooling/result_commit.zig");
 const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
 const AgentTurnSettings = @import("../worker_runtime.zig").AgentTurnSettings;
 
+pub const YieldedExecution = tool_dispatch.YieldedExecution;
+
 pub const vision = @import("vision_contracts.zig");
 
 test {
@@ -122,6 +124,9 @@ pub const ToolExecutionResult = struct {
     /// example a `shell` call returning running with `steering_notice`), so
     /// the orchestrator defers remaining unexecuted calls in the same batch.
     yielded_for_steering: bool = false,
+    /// Structured execution identity and remaining yield budget when a tool
+    /// yielded early for queued steering; null when not applicable.
+    yielded_execution: ?YieldedExecution = null,
 };
 
 test "tool result retains one memory payload across preparation" {

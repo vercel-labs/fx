@@ -497,11 +497,11 @@ comptime {
         &.{ "call_allocator", "result_allocator" },
         &.{ "observer", "handoff_allocator", "authority", "root_user_messages", "expected_mcp_runtime_generation", "expected_mcp_binding", "command_timeout_started_ms", "command_replay_capture", "command_replay_unavailable", "has_trailing_ready_call" },
     });
-    // ToolExecutionResult (26 fields): copy_value, dupe_owned, reject, reject_and_release.
+    // ToolExecutionResult (27 fields): copy_value, dupe_owned, reject, reject_and_release.
     assertExhaustiveFieldGroups(ToolExecutionResult, &.{
         &.{ "model_content_kind", "status", "cancelled", "failure_kind", "web_search_completion", "web_fetch_completion", "inner_usage" },
         &.{ "model_output", "display_output", "status_detail", "system_notice", "interactive_notice", "context_notices", "command_result_json", "subagent_completion", "tool_result_memory" },
-        &.{ "diff_entry", "finish_turn", "selected_dynamic_tools", "retired_dynamic_tool_names", "tool_result_memory_prepared", "committed_file_handoff", "deferred_tool_completion", "yielded_for_steering" },
+        &.{ "diff_entry", "finish_turn", "selected_dynamic_tools", "retired_dynamic_tool_names", "tool_result_memory_prepared", "committed_file_handoff", "deferred_tool_completion", "yielded_for_steering", "yielded_execution" },
         &.{ "command_replay_capture", "result_commit" },
     });
 }
@@ -569,7 +569,8 @@ noinline fn duplicateParallelToolResult(
         execution.deferred_tool_completion != null or
         execution.command_replay_capture != null or
         execution.result_commit != null or
-        execution.yielded_for_steering;
+        execution.yielded_for_steering or
+        execution.yielded_execution != null;
     if (has_unsupported) {
         releaseMoveOwned(execution, source_alloc);
     }
@@ -1743,6 +1744,18 @@ test "parallel batch contract: duplicateParallelToolResult rejects and releases 
 
     // yielded_for_steering is rejected as an unsupported side-effect payload.
     var yielded: ToolExecutionResult = .{ .model_output = "running", .yielded_for_steering = true };
+    const rejected = try duplicateParallelToolResult(alloc, alloc, call, &yielded);
+    defer freeParallelToolResult(alloc, rejected);
+    try std.testing.expectEqual(runtime_tool_contracts.ToolExecutionStatus.failure, rejected.execution.status);
+}
+
+test "yielded_execution: duplicateParallelToolResult rejects non-null yielded_execution" {
+    const alloc = std.testing.allocator;
+    const call = toolCall("c1", "read_file", "{}");
+    var yielded: ToolExecutionResult = .{
+        .model_output = "running",
+        .yielded_execution = .{ .execution_id = "shell-1", .remaining_yield_ms = 500 },
+    };
     const rejected = try duplicateParallelToolResult(alloc, alloc, call, &yielded);
     defer freeParallelToolResult(alloc, rejected);
     try std.testing.expectEqual(runtime_tool_contracts.ToolExecutionStatus.failure, rejected.execution.status);

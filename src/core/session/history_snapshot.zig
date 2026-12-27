@@ -180,7 +180,8 @@ fn decodeAny(comptime T: type, alloc: Allocator, cur: *ByteCursor) DecodeError!T
 fn absentFromCaches(comptime T: type, comptime field_name: []const u8) bool {
     return (T == types.CommittedFilePresentation and std.mem.eql(u8, field_name, "review_lines")) or
         (T == session_event.ConversationUser and std.mem.eql(u8, field_name, "input_id")) or
-        (T == session_event.ConversationSteering and std.mem.eql(u8, field_name, "input_id"));
+        (T == session_event.ConversationSteering and std.mem.eql(u8, field_name, "input_id")) or
+        (T == session_event.ConversationToolResult and std.mem.eql(u8, field_name, "background_queued"));
 }
 
 /// Frees a decoded value tree. Only needed when decoding without an arena.
@@ -696,4 +697,66 @@ test "history snapshot decodes released cache user and steering frames with null
     try std.testing.expectEqual(@as(?u64, null), second.event.steering.input_id);
 
     try std.testing.expect((try cursor.next(arena.allocator())) == null);
+}
+
+test "background_queued: history_snapshot skips field in legacy cache decode without schema bump" {
+    try std.testing.expectEqual(@as(u16, 3), format_version);
+    try std.testing.expect(absentFromCaches(session_event.ConversationToolResult, "background_queued"));
+    try std.testing.expect(!absentFromCaches(session_event.ConversationToolResult, "subagent_started"));
+
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Encode a legacy ConversationToolResult omitting fields listed in absentFromCaches.
+    const Encoder = struct {
+        fn write(comptime T: type, out: *std.ArrayList(u8), a: Allocator, val: T) !void {
+            switch (@typeInfo(T)) {
+                .bool => try out.append(a, @intFromBool(val)),
+                .int => try appendCacheInt(out, a, if (@typeInfo(T).int.signedness == .signed) @bitCast(@as(i64, val)) else @intCast(val)),
+                .@"enum" => try out.append(a, @intCast(@backingInt(val))),
+                .optional => if (val) |inner| {
+                    try out.append(a, 1);
+                    try write(std.meta.Child(T), out, a, inner);
+                } else try out.append(a, 0),
+                .pointer => |info| {
+                    try appendCacheInt(out, a, val.len);
+                    if (info.child == u8) {
+                        try out.appendSlice(a, val);
+                    } else {
+                        for (val) |item| try write(info.child, out, a, item);
+                    }
+                },
+                .@"struct" => |info| inline for (info.field_names, info.field_types) |fname, ftype| {
+                    if (comptime !absentFromCaches(T, fname)) try write(ftype, out, a, @field(val, fname));
+                },
+                .@"union" => switch (val) {
+                    inline else => |payload, tag| {
+                        try out.append(a, @intCast(@backingInt(tag)));
+                        try write(@TypeOf(payload), out, a, payload);
+                    },
+                },
+                .void => {},
+                else => @compileError("unexpected field type: " ++ @typeName(T)),
+            }
+        }
+    };
+    const sample: session_event.ConversationToolResult = .{
+        .call_id = "c1",
+        .tool_name = "read_file",
+        .status = .success,
+        .artifact_ref = "r.txt",
+        .stored_bytes = 5,
+        .completeness = .complete,
+        .background_queued = true,
+    };
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(alloc);
+    try Encoder.write(session_event.ConversationToolResult, &buf, alloc, sample);
+    var cur: ByteCursor = .{ .bytes = buf.items };
+    const decoded = try decodeAny(session_event.ConversationToolResult, arena, &cur);
+    try std.testing.expectEqual(buf.items.len, cur.pos);
+    try std.testing.expectEqualStrings("c1", decoded.call_id);
+    try std.testing.expectEqual(@as(?bool, null), decoded.background_queued);
 }

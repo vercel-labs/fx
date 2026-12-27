@@ -50,6 +50,9 @@ const ToolResultAccounting = struct {
     increment_total: bool = true,
     increment_error: bool = false,
     escalate: bool = true,
+    /// When false, skips observing this result in `identical_failure_escalation`
+    /// so queued receipts neither escalate nor reset a prior failure streak.
+    record_escalation: bool = true,
     record_completion: bool = false,
     status: ?types.PersistedToolStatus = null,
     /// The tool ran, so the user's post-tool hooks see this result.
@@ -128,7 +131,7 @@ pub fn appendToolResultContent(
     // Only well-formed calls escalate: malformed-argument rejections never
     // execute and already have their own hard-stop path. Escalation adds to the
     // final output, so a hook's replacement keeps the escalation text.
-    if (tool_call.argument_integrity == .valid) {
+    if (tool_call.argument_integrity == .valid and accounting.record_escalation) {
         if (batch.identical_failure_escalation) |escalation| {
             const record_failure = accounting.increment_error and accounting.escalate;
             if (record_failure or result_status == .success) {
@@ -1038,4 +1041,33 @@ test "identical failure escalation: denials, deferrals, and escalate=false prese
     try appendToolResultContent(alloc, &suffix, &completed, &batch, sh, "{\"state\":\"completed\",\"exit_code\":1,\"duration_ms\":4,\"output_delta\":\"fail\\n\"}", null, .{ .increment_error = true });
     try appendToolResultContent(alloc, &suffix, &completed, &batch, sh, "{\"state\":\"completed\",\"exit_code\":1,\"duration_ms\":91,\"output_delta\":\"fail\\n\"}", null, .{ .increment_error = true });
     try std.testing.expect(std.mem.find(u8, suffix.items[9].content.?, "already failed 2 times this turn") != null);
+}
+
+test "record_escalation: false skips escalation without resetting prior failure streak" {
+    try std.testing.expect((ToolResultAccounting{}).record_escalation);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    var suffix: std.ArrayList(ChatMessage) = .empty;
+    var completed: std.ArrayList([]u8) = .empty;
+    var escalation: runtime_tool_admission.IdenticalFailureEscalationState = .{};
+    defer escalation.deinit(alloc);
+    var batch: StepBatchState = .{ .identical_failure_escalation = &escalation };
+    const call: ToolCall = .{ .id = "c1", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" };
+
+    try appendToolResultContent(alloc, &suffix, &completed, &batch, call, "err-a", null, .{ .increment_error = true });
+    // A queued success receipt with record_escalation=false must neither escalate nor reset the streak.
+    try appendToolResultContent(alloc, &suffix, &completed, &batch, call, "queued", null, .{
+        .increment_total = false,
+        .status = .success,
+        .record_escalation = false,
+    });
+    // A failure with record_escalation=false also leaves the streak untouched.
+    try appendToolResultContent(alloc, &suffix, &completed, &batch, call, "err-a", null, .{
+        .increment_error = true,
+        .record_escalation = false,
+    });
+    try std.testing.expectEqualStrings("err-a", suffix.items[2].content.?);
+    try appendToolResultContent(alloc, &suffix, &completed, &batch, call, "err-a", null, .{ .increment_error = true });
+    try std.testing.expect(std.mem.find(u8, suffix.items[3].content.?, "already failed 2 times this turn") != null);
 }

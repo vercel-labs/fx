@@ -126,15 +126,31 @@ for graph in ideal faults; do
     fi
     grep -E 'distinct states|depth of' "$work/steer-$graph.log"
 done
+no_te=""
+if "$java" -cp "$jar" tlc2.TLC -h 2>&1 | grep -q -- '-noGenerateSpecTE'; then
+    no_te="-noGenerateSpecTE"
+fi
+echo "== DurableSteer (batch)"
+# shellcheck disable=SC2086 # $no_te is one word or none
+if ! "$java" -XX:+UseParallelGC -cp "$jar" tlc2.TLC -deadlock -workers auto -cleanup \
+    $no_te -metadir "$work/steer-batch" \
+    -config "DurableSteer-batch.cfg" DurableSteer.tla > "$work/steer-batch.log" 2>&1; then
+    cat "$work/steer-batch.log"; status=1
+else
+    grep -E 'distinct states|depth of' "$work/steer-batch.log"
+fi
 # Each witness turns one rule off and must break the property it protects:
 # without Interrupt a steer waits on a streaming reply, without HandBack a
 # cancel loses a steer that never reached the model, without JoinBeforeStart
-# a steer sent before the first turn starts runs as a turn of its own, and
-# without Dedupe a retried steer reaches the model twice.
+# a steer sent before the first turn starts runs as a turn of its own, without
+# Dedupe a retried steer reaches the model twice, and without KeepRemaining a
+# yield skips the remaining calls in a batch.
 for pair in NoInterrupt:NoSteerWaitsOnReply NoHandBack:NothingLost \
-    NoJoinBeforeStart:PreStartJoins NoDedupe:AtMostOnce; do
+    NoJoinBeforeStart:PreStartJoins NoDedupe:AtMostOnce \
+    SkipRemaining:NoCallSkipped; do
     witness="${pair%%:*}" invariant="${pair#*:}"
-    if "$java" -cp "$jar" tlc2.TLC -deadlock -workers auto -cleanup -metadir "$work/sw-$witness" \
+    # shellcheck disable=SC2086 # $no_te is one word or none
+    if "$java" -cp "$jar" tlc2.TLC -deadlock -workers auto -cleanup $no_te -metadir "$work/sw-$witness" \
         -config "SteerWitness-$witness.cfg" DurableSteer.tla 2>&1 | grep -q -E "Invariant $invariant is violated"; then
         echo "== steer witness $witness reached"
     else

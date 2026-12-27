@@ -1098,6 +1098,7 @@ fn callRun(
         return runtimeFailure(ctx, err);
     const bridge_registration = if (bridgeServes(placed_ctx.placement)) registerWithBridge(ctx) else null;
     defer if (comptime mcp_call_bridge.supported) if (bridge_registration) |registration| mcp_call_bridge.unfollow(registration);
+    const wait_started_ms = io_mod.awakeMilliTimestamp();
     var prepared = runtime.startCaptured(ctx.allocator, .{
         .execution_id = execution_id,
         .command = command,
@@ -1137,6 +1138,7 @@ fn callRun(
         null;
     noteTimeoutYield(ctx, runtime, prepared.snapshot, input.yield_time_ms);
     const result = try finishPrepared(withoutSteeringYield(ctx, input.yield_time_ms), runtime, &prepared, .run);
+    finalizeYieldBudget(ctx, input.yield_time_ms, wait_started_ms);
     return attachSnapshotNotice(ctx.allocator, result, reason_line, host_line) catch |err| {
         result.deinit(ctx.allocator);
         return err;
@@ -2009,6 +2011,7 @@ fn callInteract(
     // show in its group. They run whether or not it follows the command.
     const follower = followCommand(ctx, runtime.endNoticeId(session_id));
     defer if (comptime mcp_call_bridge.supported) if (follower) |registration| mcp_call_bridge.unfollow(registration);
+    const wait_started_ms = io_mod.awakeMilliTimestamp();
     var prepared = runtime.waitOrYield(
         ctx.allocator,
         session_id,
@@ -2017,7 +2020,9 @@ fn callInteract(
         ctx.tool_yield_flag,
     ) catch |err| return runtimeFailure(ctx, err);
     defer prepared.deinit(ctx.allocator);
-    return finishPrepared(withoutSteeringYield(ctx, yield_time_ms), runtime, &prepared, .command);
+    const result = try finishPrepared(withoutSteeringYield(ctx, yield_time_ms), runtime, &prepared, .command);
+    finalizeYieldBudget(ctx, yield_time_ms, wait_started_ms);
+    return result;
 }
 
 /// A monitor's command is the monitor tool's: a read or a stop here would take
@@ -2360,6 +2365,7 @@ fn callTtyRun(
     var session_owned = true;
     defer if (session_owned) closeTtyBestEffort(ctx, started.session.session_id);
     if (builtin.is_test) if (test_after_start) |hook| hook(started.session.session_id);
+    const wait_started_ms = io_mod.awakeMilliTimestamp();
     var initial_state = terminal_managed_observer.snapshotState(started.session, started.outcome);
     if (split_wait and initial_state == .running) {
         switch (try waitTtyExitOrYield(ctx, started.session.session_id, input.yield_time_ms)) {
@@ -2399,6 +2405,7 @@ fn callTtyRun(
     _ = owner;
     noteTimeoutYield(ctx, runtime, prepared.snapshot, input.yield_time_ms);
     const result = try finishPrepared(withoutSteeringYield(ctx, input.yield_time_ms), runtime, &prepared, .run);
+    finalizeYieldBudget(ctx, input.yield_time_ms, wait_started_ms);
     // A tty run is local (admission refuses any other), so no host timeout line applies.
     return attachSnapshotNotice(ctx.allocator, result, reason_line, null) catch |err| {
         result.deinit(ctx.allocator);
@@ -2499,6 +2506,7 @@ fn callTtyInteract(
     const waiter_id = runtime.reserveExternalWait(session_id) catch |err|
         return runtimeFailure(ctx, err);
     defer runtime.releaseExternalWait(session_id, waiter_id);
+    const wait_started_ms = io_mod.awakeMilliTimestamp();
     if (state == .running and yield_time_ms != 0) {
         switch (try waitTtyExitOrYield(ctx, session_id, yield_time_ms)) {
             .state => |waited_state| state = waited_state,
@@ -2535,10 +2543,12 @@ fn callTtyInteract(
     }) catch |err| return runtimeFailure(ctx, err);
     defer prepared.deinit(ctx.allocator);
     const finish_ctx = withoutSteeringYield(ctx, yield_time_ms);
-    return if (accepted_bytes) |count|
-        finishPreparedWithAccepted(finish_ctx, runtime, &prepared, count)
+    const result = if (accepted_bytes) |count|
+        try finishPreparedWithAccepted(finish_ctx, runtime, &prepared, count)
     else
-        finishPrepared(finish_ctx, runtime, &prepared, .command);
+        try finishPrepared(finish_ctx, runtime, &prepared, .command);
+    finalizeYieldBudget(ctx, yield_time_ms, wait_started_ms);
+    return result;
 }
 
 fn callTtyStop(
@@ -2942,6 +2952,33 @@ const UnpublishedCloseRun = struct {
     }
 };
 
+fn finalizeYieldBudget(ctx: tool_dispatch.DispatchContext, yield_time_ms: u32, started_ms: i64) void {
+    const sink = ctx.yielded_execution_sink orelse return;
+    if (sink.*) |*yielded| {
+        yielded.remaining_yield_ms = @as(u64, yield_time_ms) -| @as(u64, @intCast(@max(0, io_mod.awakeMilliTimestamp() - started_ms)));
+    }
+}
+
+fn handoffAndReportYield(ctx: tool_dispatch.DispatchContext, runtime: *managed_execution.Runtime, prepared: *managed_execution.PreparedSnapshot, yielded: bool) Allocator.Error!bool {
+    var owned_id: ?[]u8 = if (yielded and ctx.yielded_execution_sink != null)
+        ctx.allocator.dupe(u8, prepared.snapshot.execution_id) catch |err| {
+            // Best-effort reservation release on OOM: the entry is already gone or
+            // no longer reserved on failure, and `err` must propagate unchanged (RULES S6).
+            runtime.cancelDelivery(prepared.snapshot.execution_id, prepared.reservation_id) catch {};
+            return err;
+        }
+    else
+        null;
+    defer if (owned_id) |id| ctx.allocator.free(id);
+    handoffPreparedDelivery(ctx, runtime, prepared.reservation_id) catch return false;
+    if (yielded) {
+        const info: ?tool_dispatch.YieldedExecution = if (owned_id) |id| .{ .execution_id = id, .remaining_yield_ms = 0 } else null;
+        tool_dispatch.reportYieldedForSteering(ctx, info);
+        owned_id = null;
+    }
+    return true;
+}
+
 fn finishPreparedWithAccepted(
     ctx: tool_dispatch.DispatchContext,
     runtime: *managed_execution.Runtime,
@@ -2976,9 +3013,8 @@ fn finishPreparedWithAccepted(
     if ((prepared.snapshot.state == .running or prepared.snapshot.output_file == null) and formatted.inexact) {
         runtime.markOutputTruncated(prepared.snapshot.execution_id);
     }
-    handoffPreparedDelivery(ctx, runtime, prepared.reservation_id) catch
+    if (!try handoffAndReportYield(ctx, runtime, prepared, steering_yield.yielded))
         return runtimeFailure(ctx, error.ResultCommitFailed);
-    if (steering_yield.yielded) tool_dispatch.reportYieldedForSteering(ctx);
     return .{ .success = body };
 }
 
@@ -3120,10 +3156,8 @@ fn finishPrepared(
     if ((prepared.snapshot.state == .running or prepared.snapshot.output_file == null) and formatted.inexact) {
         runtime.markOutputTruncated(prepared.snapshot.execution_id);
     }
-    handoffPreparedDelivery(ctx, runtime, prepared.reservation_id) catch {
+    if (!try handoffAndReportYield(ctx, runtime, prepared, yielded_for_steering))
         return .{ .failure = try ctx.allocator.dupe(u8, "shell result commit failed") };
-    };
-    if (yielded_for_steering) tool_dispatch.reportYieldedForSteering(ctx);
     const failed = switch (action) {
         .run, .command => snapshotFailed(prepared.snapshot),
         .stop => stop_result_failed(prepared.snapshot.state),
@@ -9428,4 +9462,64 @@ test "every saved input of the shell_decode fuzz target starts with the length o
         @import("fuzz_corpus").shell_decode,
         shell_decode_buffer_bytes,
     );
+}
+
+test "yielded_execution: shell reports allocated execution_id when sink is set and stays leak-free when null" {
+    if (comptime @import("builtin").target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    var t: SteeringCancelTest = undefined;
+    try t.init(alloc);
+    defer t.deinit();
+
+    const resolved_cwd = try resolveCwd(t.environment_arena.allocator(), .{ .allocator = alloc, .workspace_root = "/tmp" }, "/tmp", false);
+    const args = try alloc.print("{{\"action\":\"run\",\"command\":\"sleep 30\",\"cwd\":\"{s}\",\"profile\":\"clean\",\"yield_time_ms\":30000}}", .{resolved_cwd});
+    defer alloc.free(args);
+    const authority = command_admission.CommandExecutionAuthority{ .shell_allowed = .{
+        .fingerprint = .init(.{
+            .command = "sleep 30",
+            .resolved_cwd = resolved_cwd,
+            .target_os = @import("builtin").target.os.tag,
+            .environment = t.environment,
+        }),
+        .source = .yolo,
+    } };
+
+    // 1. With yielded_execution_sink wired: execution_id is allocated (owned by caller) and budget is bounded.
+    var yielded = false;
+    var exec_info: ?tool_dispatch.YieldedExecution = null;
+    defer if (exec_info) |info| alloc.free(info.execution_id);
+    const res1 = try tool_dispatch.dispatchAuthorizedToolCall(.{
+        .allocator = alloc,
+        .workspace_root = "/tmp",
+        .tool_call_id = "steered-sink",
+        .managed_executions = &t.runtime,
+        .execution_authority = .{ .run_command = authority },
+        .max_command_output_bytes = 4096,
+        .tool_yield_flag = &t.yield_flag,
+        .yielded_for_steering_sink = &yielded,
+        .yielded_execution_sink = &exec_info,
+        .output_chunk_lifecycle_id = .{ .turn_id = 1, .call_id = "steered-sink" },
+    }, SteeringCancelTest.registry, .{ .id = "steered-sink", .name = "shell", .arguments_json = args });
+    defer res1.deinit(alloc);
+    try std.testing.expect(yielded);
+    try std.testing.expect(exec_info != null);
+    try std.testing.expect(exec_info.?.execution_id.len > 0);
+    try std.testing.expect(exec_info.?.remaining_yield_ms <= 30_000);
+
+    // 2. With yielded_execution_sink null: yielded_for_steering still reports and nothing leaks.
+    var yielded_null = false;
+    const res2 = try tool_dispatch.dispatchAuthorizedToolCall(.{
+        .allocator = alloc,
+        .workspace_root = "/tmp",
+        .tool_call_id = "steered-null-sink",
+        .managed_executions = &t.runtime,
+        .execution_authority = .{ .run_command = authority },
+        .max_command_output_bytes = 4096,
+        .tool_yield_flag = &t.yield_flag,
+        .yielded_for_steering_sink = &yielded_null,
+        .yielded_execution_sink = null,
+        .output_chunk_lifecycle_id = .{ .turn_id = 1, .call_id = "steered-null-sink" },
+    }, SteeringCancelTest.registry, .{ .id = "steered-null-sink", .name = "shell", .arguments_json = args });
+    defer res2.deinit(alloc);
+    try std.testing.expect(yielded_null);
 }

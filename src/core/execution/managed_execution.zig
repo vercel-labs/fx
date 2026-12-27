@@ -964,6 +964,7 @@ const Entry = struct {
             self.barrier.output_drained = true;
             self.mutex.unlock(zio);
             self.worker_done.set(zio);
+            self.runtime.signalBarrierWaiters(zio);
             if (self.end_notice) |notice| notice.send();
             return;
         };
@@ -985,6 +986,7 @@ const Entry = struct {
         self.barrier = next.barrier;
         self.mutex.unlock(zio);
         self.worker_done.set(zio);
+        self.runtime.signalBarrierWaiters(zio);
         if (self.end_notice) |notice| notice.send();
     }
 
@@ -1108,9 +1110,22 @@ const Entry = struct {
     }
 };
 
+const BarrierResult = enum { terminal, timed_out, cancelled, stopping };
+
+pub const BarrierOutcome = struct {
+    result: BarrierResult,
+    state: ?contract.State = null,
+    exit_code: ?i64 = null,
+};
+
 pub const Runtime = struct {
     alloc: Allocator,
     mutex: std.Io.Mutex = .init,
+    /// Dedicated leaf lock guarding `barrier_epoch` and `barrier_cond`.
+    /// Never nested with `Runtime.mutex`, `Entry.mutex`, or worker mutexes.
+    barrier_mutex: std.Io.Mutex = .init,
+    barrier_cond: std.Io.Condition = .init,
+    barrier_epoch: u64 = 0,
     entries: [max_entries]?*Entry = @splat(null),
     next_reservation_id: u64 = 1,
     next_generated_id: u64 = 1,
@@ -2102,6 +2117,7 @@ pub const Runtime = struct {
             entry.mutex.unlock(zio);
         }
         self.mutex.unlock(zio);
+        self.signalBarrierWaiters(zio);
         // Read once: the same token decides the listed wait and the await.
         // `Group.await` would read it again, and a group that drained since
         // would return without the wait the listed site counts on.
@@ -2128,6 +2144,56 @@ pub const Runtime = struct {
         for (live[0..live_len]) |entry| {
             self.joinEntry(entry);
             self.releaseEntry(entry);
+        }
+    }
+
+    /// Wakes readers blocked in `waitForTerminal` (leaf lock; never nested).
+    /// Callers cancelling a waiter must call `cancel_flag.store(true, .release)` first.
+    pub fn signalBarrierWaiters(self: *Runtime, zio: std.Io) void {
+        self.barrier_mutex.lockUncancelable(zio);
+        defer self.barrier_mutex.unlock(zio);
+        self.barrier_epoch +%= 1;
+        self.barrier_cond.broadcast(zio);
+    }
+
+    /// Waits read-only for `execution_id` to end without mutating `active_waiter`
+    /// or `delivery.reservation`. Returns `.terminal` when absent (evicted tombstone).
+    pub fn waitForTerminal(self: *Runtime, zio: std.Io, execution_id: []const u8, max_wait_ms: u64, cancel_flag: ?*const std.atomic.Value(bool)) BarrierOutcome {
+        const entry = self.acquireEntry(execution_id) orelse return .{ .result = .terminal };
+        defer self.releaseEntry(entry);
+        const max_timeout_ms: u64 = @intCast(std.math.maxInt(i64) / std.time.ns_per_ms);
+        const started_ms = io_mod.awakeMilliTimestamp();
+        while (true) {
+            self.barrier_mutex.lockUncancelable(zio);
+            const epoch = self.barrier_epoch;
+            self.barrier_mutex.unlock(zio);
+            if (cancel_flag) |flag| if (flag.load(.acquire)) return .{ .result = .cancelled };
+            self.mutex.lockUncancelable(zio);
+            const stopping = self.shutting_down;
+            entry.mutex.lockUncancelable(zio);
+            const state = entry.state;
+            entry.mutex.unlock(zio);
+            self.mutex.unlock(zio);
+            if (stopping) return .{ .result = .stopping };
+            if (state.isTerminal()) {
+                const status: ?command_contract.CommandStatus = switch (state) {
+                    .completed => |v| v,
+                    .stopped => |v| v,
+                    else => null,
+                };
+                return .{ .result = .terminal, .state = state, .exit_code = if (status) |v| command_contract.projectStatus(v).exit_code else null };
+            }
+            const elapsed_ms: u64 = @intCast(@max(0, io_mod.awakeMilliTimestamp() - started_ms));
+            if (elapsed_ms >= max_wait_ms) return .{ .result = .timed_out };
+            const rem_ms = @min(max_wait_ms - elapsed_ms, max_timeout_ms);
+            self.barrier_mutex.lockUncancelable(zio);
+            defer self.barrier_mutex.unlock(zio);
+            if (self.barrier_epoch == epoch) {
+                self.barrier_cond.waitTimeout(zio, &self.barrier_mutex, .{ .duration = .{ .raw = .fromMilliseconds(@intCast(rem_ms)), .clock = .awake } }) catch |err| switch (err) {
+                    error.Timeout => {},
+                    error.Canceled => return .{ .result = .cancelled },
+                };
+            }
         }
     }
 
@@ -5601,4 +5667,191 @@ test "resolveQuietCrossingLocked defers active crossings until idle and resets o
     try std.testing.expect(!entry.resolveQuietCrossingLocked(false, true, .{}));
     try std.testing.expect(!entry.resolveQuietCrossingLocked(false, false, .{}));
     try std.testing.expectEqual(@as(?i64, null), entry.quiet_deferred_output_ms);
+}
+
+test "waitForTerminal: absent, already terminal, timeout, cancel, completion, shutdown, and read-only" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    const zio = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(cwd);
+
+    // 1. Absent / evicted tombstone returns .terminal immediately.
+    {
+        var rt = Runtime.init(alloc);
+        defer rt.deinit();
+        const out = rt.waitForTerminal(zio, "missing-tombstone", 10_000, null);
+        try std.testing.expectEqual(BarrierOutcome{ .result = .terminal }, out);
+    }
+
+    // 2. Already terminal returns exit_code without touching active_waiter or delivery.reservation.
+    {
+        var rt = Runtime.init(alloc);
+        defer rt.deinit();
+        var input = StartCapturedInput{
+            .execution_id = "barrier-done",
+            .command = "exit 7",
+            .cwd = cwd,
+            .environment = .legacy,
+            .authority = undefined,
+            .max_output_bytes = 1024,
+            .timeout_ms = state_wait_ms,
+            .command_artifact_dir = null,
+            .yield_time_ms = state_wait_ms,
+        };
+        input.authority = testAuthority(input);
+        var prepared = try rt.startCaptured(alloc, input);
+        defer prepared.deinit(alloc);
+        const entry = rt.acquireEntry("barrier-done").?;
+        defer rt.releaseEntry(entry);
+        entry.mutex.lockUncancelable(zio);
+        const waiter_before = entry.active_waiter;
+        const res_before = entry.delivery.reservation;
+        entry.mutex.unlock(zio);
+
+        const out = rt.waitForTerminal(zio, "barrier-done", 10_000, null);
+        try std.testing.expectEqual(@as(?i64, 7), out.exit_code);
+        try std.testing.expect(out.result == .terminal);
+
+        entry.mutex.lockUncancelable(zio);
+        try std.testing.expectEqual(waiter_before, entry.active_waiter);
+        try std.testing.expectEqual(res_before, entry.delivery.reservation);
+        entry.mutex.unlock(zio);
+        try rt.commitDelivery("barrier-done", prepared.reservation_id);
+    }
+
+    // 3. Running command: timeout, then cancel via signalBarrierWaiters, leaving reservation intact.
+    {
+        var rt = Runtime.init(alloc);
+        defer rt.deinit();
+        var input = StartCapturedInput{
+            .execution_id = "barrier-wait",
+            .command = "sleep 30",
+            .cwd = cwd,
+            .environment = .legacy,
+            .authority = undefined,
+            .max_output_bytes = 1024,
+            .timeout_ms = state_wait_ms,
+            .command_artifact_dir = null,
+            .yield_time_ms = 0,
+        };
+        input.authority = testAuthority(input);
+        var prepared = try rt.startCaptured(alloc, input);
+        defer prepared.deinit(alloc);
+        const entry = rt.acquireEntry("barrier-wait").?;
+        defer rt.releaseEntry(entry);
+        entry.mutex.lockUncancelable(zio);
+        const res_before = entry.delivery.reservation;
+        const waiter_before = entry.active_waiter;
+        entry.mutex.unlock(zio);
+
+        const timed = rt.waitForTerminal(zio, "barrier-wait", 25, null);
+        try std.testing.expect(timed.result == .timed_out);
+
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        const Ctx = struct {
+            rt: *Runtime,
+            zio: std.Io,
+            cancel: *std.atomic.Value(bool),
+            entered: std.Io.Event = .unset,
+            outcome: ?BarrierOutcome = null,
+            fn run(self: *@This()) void {
+                self.entered.set(self.zio);
+                self.outcome = self.rt.waitForTerminal(self.zio, "barrier-wait", 10_000, self.cancel);
+            }
+        };
+        var ctx: Ctx = .{ .rt = &rt, .zio = zio, .cancel = &cancel_flag };
+        const t = try std.Thread.spawn(.{}, Ctx.run, .{&ctx});
+        try ctx.entered.waitTimeout(zio, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+        cancel_flag.store(true, .release);
+        rt.signalBarrierWaiters(zio);
+        t.join();
+        try std.testing.expect(ctx.outcome.?.result == .cancelled);
+
+        entry.mutex.lockUncancelable(zio);
+        try std.testing.expectEqual(waiter_before, entry.active_waiter);
+        try std.testing.expectEqual(res_before, entry.delivery.reservation);
+        entry.mutex.unlock(zio);
+        try rt.commitDelivery("barrier-wait", prepared.reservation_id);
+    }
+
+    // 4. Wakes on workerMain completion without polling.
+    {
+        var rt = Runtime.init(alloc);
+        defer rt.deinit();
+        const release_path = try std.Io.Dir.path.join(alloc, &.{ cwd, "release" });
+        defer alloc.free(release_path);
+        const cmd = try alloc.print("while [ ! -f '{s}' ]; do sleep 0.01; done; exit 5", .{release_path});
+        defer alloc.free(cmd);
+        var input = StartCapturedInput{
+            .execution_id = "barrier-wake",
+            .command = cmd,
+            .cwd = cwd,
+            .environment = .legacy,
+            .authority = undefined,
+            .max_output_bytes = 1024,
+            .timeout_ms = state_wait_ms,
+            .command_artifact_dir = null,
+            .yield_time_ms = 0,
+        };
+        input.authority = testAuthority(input);
+        var prepared = try rt.startCaptured(alloc, input);
+        defer prepared.deinit(alloc);
+        const Ctx = struct {
+            rt: *Runtime,
+            zio: std.Io,
+            entered: std.Io.Event = .unset,
+            outcome: ?BarrierOutcome = null,
+            fn run(self: *@This()) void {
+                self.entered.set(self.zio);
+                self.outcome = self.rt.waitForTerminal(self.zio, "barrier-wake", 10_000, null);
+            }
+        };
+        var ctx: Ctx = .{ .rt = &rt, .zio = zio };
+        const t = try std.Thread.spawn(.{}, Ctx.run, .{&ctx});
+        try ctx.entered.waitTimeout(zio, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+        try tmp.dir.writeFile(zio, .{ .sub_path = "release", .data = "go\n" });
+        t.join();
+        try std.testing.expect(ctx.outcome.?.result == .terminal);
+        try std.testing.expectEqual(@as(?i64, 5), ctx.outcome.?.exit_code);
+        try rt.commitDelivery("barrier-wake", prepared.reservation_id);
+    }
+
+    // 5. stopAllAndJoin wakes background waitForTerminal on both .cooperative and .force.
+    inline for (.{ .cooperative, .force }) |mode| {
+        var rt = Runtime.init(alloc);
+        defer rt.deinit();
+        var input = StartCapturedInput{
+            .execution_id = "barrier-stop",
+            .command = "sleep 30",
+            .cwd = cwd,
+            .environment = .legacy,
+            .authority = undefined,
+            .max_output_bytes = 1024,
+            .timeout_ms = state_wait_ms,
+            .command_artifact_dir = null,
+            .yield_time_ms = 0,
+        };
+        input.authority = testAuthority(input);
+        var prepared = try rt.startCaptured(alloc, input);
+        defer prepared.deinit(alloc);
+        const Waiter = struct {
+            rt: *Runtime,
+            zio: std.Io,
+            entered: std.Io.Event = .unset,
+            outcome: ?BarrierOutcome = null,
+            fn run(self: *@This()) void {
+                self.entered.set(self.zio);
+                self.outcome = self.rt.waitForTerminal(self.zio, "barrier-stop", 10_000, null);
+            }
+        };
+        var waiter: Waiter = .{ .rt = &rt, .zio = zio };
+        try rt.startBackground(Waiter.run, .{&waiter});
+        try waiter.entered.waitTimeout(zio, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+        rt.stopAllAndJoin(mode);
+        try std.testing.expect(waiter.outcome.?.result == .stopping);
+        rt.cancelDelivery("barrier-stop", prepared.reservation_id) catch {};
+    }
 }

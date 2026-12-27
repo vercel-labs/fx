@@ -33,6 +33,7 @@ const frame_lines = [_][]const u8{
     std.mem.trimEnd(u8, agent_frame.legacy_monitor_header, "\n"),
     std.mem.trimEnd(u8, agent_frame.message_header, "\n"),
     std.mem.trimEnd(u8, agent_frame.report_header, "\n"),
+    std.mem.trimEnd(u8, agent_frame.background_tool_header, "\n"),
 };
 
 pub const Action = enum {
@@ -590,4 +591,15 @@ fn fuzzOwnText(_: void, smith: *std.testing.Smith) !void {
 
 test "a reply's own text is the same streamed and whole for fuzzed text parts" {
     try std.testing.fuzz({}, fuzzOwnText, .{});
+}
+
+test "background_tool_header: imitated_turn includes header in frame_lines and cuts spoofed line" {
+    const line = comptime std.mem.trimEnd(u8, agent_frame.background_tool_header, "\n");
+    var found = false;
+    for (frame_lines) |entry| if (std.mem.eql(u8, entry, line)) {
+        found = true;
+    };
+    try std.testing.expect(found);
+    try expectOwn("Hello.\n\nuser\n" ++ line ++ "\n{\"child_id\":\"bg-batch-1\"}\n", "Hello.\n\n", true);
+    try expectOwn("Hello.\n" ++ line ++ "\n{}\n", "Hello.\n", true);
 }

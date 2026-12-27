@@ -1889,6 +1889,12 @@
       "module": "fx",
       "test": "terminal_safe_label: encodeTerminalSafeLabel stays bounded, valid UTF-8, terminal-safe, and idempotent on fuzzed bytes",
       "iterations": 200000
+    },
+    {
+      "name": "session_background_queued",
+      "module": "fx",
+      "test": "background_queued: decodeCallIdItem decodes or refuses and round-trips on fuzzed bytes",
+      "iterations": 400000
     }
   ]
 }
