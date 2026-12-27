@@ -14964,6 +14964,12 @@ fn processQueuedPromptLoop(
     // attempt, and the step is not spent, nor does the host see a new one.
     // Steering after a reply starts the next step.
     var steering_joins_step = false;
+    // Insert after `runtime_context` is captured so turn 1's initial write
+    // stays a prefix of later writes (`session_event.zig` D94).
+    var pending_untrusted_context: ?[]const u8 = if (!job.delivery.isSteering() and !isResumedRequest(job) and job.resumed.checkpoint == null) blk: {
+        const note = job.untrusted_context orelse break :blk null;
+        break :blk if (note.len > 0) note else null;
+    } else null;
     agent_steps_loop: while (agent_steps.allowsStep(config.agent_step_limit, step)) : (step += @intFromBool(!steering_joins_step)) {
         const joined_by_steering = steering_joins_step;
         steering_joins_step = false;
@@ -15030,6 +15036,11 @@ fn processQueuedPromptLoop(
         if (!was_captured and runtime_context.captured != null) {
             finalization.captured_runtime_context = runtime_context.captured;
             debug_trace.logf("context", "runtime context captured step={d} messages={d}", .{ current_step_index, runtime_context.messages().len });
+        }
+        if (pending_untrusted_context) |note| {
+            pending_untrusted_context = null;
+            const untrusted = [_]ChatMessage{.{ .role = .system, .content = note, .context_note = true }};
+            try insertBoundaryNotes(arena, &within_turn_suffix, compacted_suffix_len, &untrusted);
         }
         if (runtime_update) |note| {
             const update = [_]ChatMessage{.{ .role = .system, .content = note, .context_note = true }};
