@@ -5150,9 +5150,10 @@ fn interactivePermissionRequest(
         const every = std.mem.trim(u8, every_raw, " \t\r\n");
         const prompt_raw = tool_args.nullablePlaceholderStringArg(args, "prompt") orelse "";
         if (every.len > 0) {
+            const encoded_every = try text_utils.encodeTerminalSafeInline(arena, every, 64);
             const encoded_prompt = try text_utils.encodeTerminalSafeInline(arena, prompt_raw, diff_mod.max_encoded_label_bytes);
-            const label = try arena.print("monitor.reminder {s} {s}", .{ every, encoded_prompt.bytes });
-            const explanation = try arena.print("Sends this reminder every {s} until it is stopped or reaches 100 events.", .{every});
+            const label = try arena.print("monitor.reminder {s} {s}", .{ encoded_every.bytes, encoded_prompt.bytes });
+            const explanation = try arena.print("Sends this reminder every {s} until it is stopped or reaches 100 events.", .{encoded_every.bytes});
             return .{
                 .label = label,
                 .explanation = explanation,
@@ -5188,7 +5189,7 @@ fn formatMonitorCommandLabel(
 ) ![]const u8 {
     const encoded = try text_utils.encodeTerminalSafeInline(arena, command, diff_mod.max_encoded_label_bytes);
     if (every) |cadence| {
-        return arena.print("{s} {s} {s}", .{ prefix, cadence, encoded.bytes });
+        return arena.print("{s} {f} {s}", .{ prefix, text_utils.terminalSafe(cadence), encoded.bytes });
     }
     return arena.print("{s} {s}", .{ prefix, encoded.bytes });
 }
@@ -5211,13 +5212,13 @@ fn monitorCommandExplanation(
             if (context.monitor_until) |until| {
                 const encoded = try text_utils.encodeTerminalSafeInline(arena, until, 64);
                 break :blk try arena.print(
-                    "Runs every {s} until a line matches \"{s}\", or until it is stopped, ends, or reaches 100 events.",
-                    .{ cadence, encoded.bytes },
+                    "Runs every {f} until a line matches \"{s}\", or until it is stopped, ends, or reaches 100 events.",
+                    .{ text_utils.terminalSafe(cadence), encoded.bytes },
                 );
             }
             break :blk try arena.print(
-                "Runs every {s} until it is stopped, ends, or reaches 100 events.",
-                .{cadence},
+                "Runs every {f} until it is stopped, ends, or reaches 100 events.",
+                .{text_utils.terminalSafe(cadence)},
             );
         },
     };
@@ -5243,7 +5244,10 @@ fn formatVisionPathPermissionLabel(
     try out.writer.writeAll("vision ");
     for (authority.targets, 0..) |target, index| {
         if (index > 0) try out.writer.writeAll(", ");
-        try out.writer.writeAll(target.canonical_path);
+        try out.writer.print("{f}", .{text_utils.terminalSafe(target.canonical_path)});
+    }
+    if (out.written().len > diff_mod.max_encoded_label_bytes) {
+        return error.RequestProjectionTooLarge;
     }
     return try out.toOwnedSlice();
 }
@@ -20702,4 +20706,73 @@ test "auto mode admission fixed-seed fuzz reviews non-direct shell commands" {
         }
     }
     try std.testing.expect(admitted > 0 and reviewed > 0);
+}
+
+test "ask-safe-labels: monitor and vision permission labels stay terminal-safe and bounded" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const unsafe_cadence = "5m\x1b[31m\xc2\x9b\u{202e}";
+    const sched_label = try formatMonitorCommandLabel(arena, "monitor.scheduled", unsafe_cadence, "echo ok");
+    try std.testing.expect(text_utils.isTerminalSafe(sched_label));
+    try std.testing.expect(std.mem.find(u8, sched_label, "\\x1b[31m\\u{009b}\\u{202e}") != null);
+
+    const ctx_with_until: command_admission.CommandContext = .{
+        .command = "echo ok",
+        .resolved_cwd = "/Users/example/ws",
+        .target_os = .linux,
+        .monitor_kind = .scheduled,
+        .monitor_every = unsafe_cadence,
+        .monitor_until = "done",
+    };
+    const expl_until = (try monitorCommandExplanation(arena, ctx_with_until)).?;
+    try std.testing.expect(text_utils.isTerminalSafe(expl_until));
+
+    var ctx_no_until = ctx_with_until;
+    ctx_no_until.monitor_until = null;
+    const expl_plain = (try monitorCommandExplanation(arena, ctx_no_until)).?;
+    try std.testing.expect(text_utils.isTerminalSafe(expl_plain));
+
+    const vision_targets = [_]command_admission.VisionPathExecutionTarget{
+        .{
+            .canonical_path = "/Users/example/img_\x1b[31m\u{202e}.png",
+            .identity = .{ .device = 1, .inode = 2, .kind = .file },
+        },
+    };
+    const vision_label = try formatVisionPathPermissionLabel(arena, .{ .targets = &vision_targets });
+    try std.testing.expect(text_utils.isTerminalSafe(vision_label));
+    try std.testing.expect(std.mem.find(u8, vision_label, "\\x1b[31m\\u{202e}") != null);
+
+    const expanded_path = try arena.alloc(u8, 2000);
+    @memset(expanded_path, 0x1b);
+    const oversized_targets = [_]command_admission.VisionPathExecutionTarget{
+        .{
+            .canonical_path = expanded_path,
+            .identity = .{ .device = 1, .inode = 3, .kind = .file },
+        },
+    };
+    try std.testing.expectError(error.RequestProjectionTooLarge, formatVisionPathPermissionLabel(arena, .{ .targets = &oversized_targets }));
+
+    if (comptime experiment_build.included) {
+        const registry = tool_dispatch.Registry{ .tools = &.{test_builtin_tools.monitor} };
+        var worker: WorkerRuntime = .{};
+        defer worker.deinit(std.testing.allocator);
+        const input = Input{
+            .worker = &worker,
+            .workspace_root = "/Users/example/ws",
+            .tool_registry = registry,
+            .permission_grants = &.{},
+            .permission_rules = .{},
+            .advertised_dynamic_tool_names = &.{},
+            .mcp_runtime = .{},
+        };
+        const long_every = "1m " ++ text_utils.repeat("x", 300) ++ "\x1b[2J\u{202e}";
+        const args = try arena.print("{{\"action\":\"start\",\"every\":{f},\"prompt\":\"ping\"}}", .{std.json.fmt(long_every, .{})});
+        const req = try interactivePermissionRequest(input, arena, .{ .id = "rem", .name = "monitor", .arguments_json = args }, null);
+        try std.testing.expect(text_utils.isTerminalSafe(req.label));
+        const rem_expl = req.explanation.?;
+        try std.testing.expect(text_utils.isTerminalSafe(rem_expl));
+        try std.testing.expect(rem_expl.len <= 256);
+    }
 }
