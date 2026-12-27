@@ -1955,7 +1955,7 @@ pub fn Runtime(comptime App: type) type {
             return turn_clock.turnStartMs(pending.clock, turn_id, now_ms);
         }
 
-        /// Keeps frames coming while the idle agent on screen shows "waiting
+        /// Keeps frames coming while the idle agent on screen shows "Waiting
         /// on ..." for subagents or active monitors, so its bullet blinks and
         /// its elapsed clock ticks like a turn's.
         fn advanceSubagentWaitBlink(app: *App, agent: *AppAgent, now_ms: i64) bool {

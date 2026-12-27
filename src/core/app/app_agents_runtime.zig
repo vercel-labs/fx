@@ -1076,7 +1076,7 @@ pub fn appOf(comptime App: type, agent: *@FieldType(App, "main_agent")) *App {
     return @alignCast(@fieldParentPtr("main_agent", agent));
 }
 
-/// The "waiting on ..." activity row for subagents and monitors and when its
+/// The "Waiting on ..." activity row for subagents and monitors and when its
 /// clock started, 0 without one. The label borrows `App.instances` until the
 /// next call.
 pub const SubagentWait = struct {
@@ -3238,7 +3238,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// The activity row for an agent on screen whose turn ended while its
         /// own subagents or active non-reminder monitors still run, such as
-        /// "• waiting on 1 monitor (18m42s) · ↓ to view" or "• waiting on 1
+        /// "• Waiting on 1 monitor (18m42s) · ↓ to view" or "• Waiting on 1
         /// subagent and 1 monitor (18m42s) · ↓ to view", so an idle parent does
         /// not look stopped. Monitor clocks count from the earliest live watch
         /// registration across turns; subagent-only clocks count from when the
@@ -3262,7 +3262,7 @@ pub fn Runtime(comptime App: type) type {
                 0;
             const since_ms = earliestPositive(subagent_since, monitor_since);
             var out: std.Io.Writer = .fixed(&app.instances.subagent_wait_buf);
-            out.writeAll("• waiting on ") catch return background;
+            out.writeAll(activity_status.wait_status_prefix) catch return background;
             if (subagent_count > 0) {
                 out.print("{d} subagent{s}", .{ subagent_count, if (subagent_count == 1) "" else "s" }) catch return background;
             }
