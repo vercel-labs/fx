@@ -20370,7 +20370,7 @@ test "every saved input of the mcp_admission_availability fuzz target starts wit
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").mcp_admission_availability, mcp_admission_availability_buffer_bytes);
 }
 
-test "auto mode admission routes commands outside the six-command set to review" {
+test "auto mode admission reviews non-direct shell commands" {
     const Helper = struct {
         fn shellArgs(arena: Allocator, command: []const u8, profile: ?[]const u8) ![]const u8 {
             if (profile) |p| {
@@ -20464,14 +20464,8 @@ test "auto mode admission routes commands outside the six-command set to review"
         "yarn test",
         "node -v",
         "which sh",
-        "printf x",
-        "wc -l",
-        "head -n 1",
-        "tail -n 1",
-        "grep x",
         "git status && ls",
         "git status 2>&1",
-        "git status | wc -l",
         "cat README.md",
         "fx session current",
         "fx session info",
@@ -20484,24 +20478,29 @@ test "auto mode admission routes commands outside the six-command set to review"
         }
     }
 
-    for ([_][]const u8{
+    const clean_only_direct = [_][]const u8{
         "pwd",
         "ls",
         "cat",
-        "git status",
-        "git diff",
-        "git log -n 5",
+        "printf x",
+        "wc -l",
+        "head -n 1",
+        "tail -n 1",
+        "grep x",
         "ls | cat",
         "pwd | cat",
-    }) |command| {
+        "git status | wc -l",
+        "ls | head -n 1",
+        "pwd | wc -l",
+    };
+    for (clean_only_direct) |command| {
         try Helper.expectDirectOnly(input, arena, &fake, command, "clean");
+        try Helper.expectReviewed(input, arena, &fake, command, null);
     }
 
     for ([_][]const u8{ "git status", "git diff", "git log -n 5" }) |command| {
+        try Helper.expectDirectOnly(input, arena, &fake, command, "clean");
         try Helper.expectDirectOnly(input, arena, &fake, command, null);
-    }
-    for ([_][]const u8{ "pwd", "ls", "cat" }) |command| {
-        try Helper.expectReviewed(input, arena, &fake, command, null);
     }
 
     var deny_rules = [_]types.PermissionRule{
@@ -20573,7 +20572,7 @@ test "auto mode admission routes commands outside the six-command set to review"
     input.permission_rules = .{};
     input.auto_classifier = permission_auto_classifier.Classifier.disabled();
     for (profiles) |profile| {
-        for ([_][]const u8{ "npm test", "zig build", "which sh", "printf x" }) |command| {
+        for ([_][]const u8{ "npm test", "zig build", "which sh", "node -v" }) |command| {
             const outcome = try requestPermissionOutcome(
                 input,
                 arena,
@@ -20585,18 +20584,20 @@ test "auto mode admission routes commands outside the six-command set to review"
             try std.testing.expectEqual(@as(?types.ToolPermissionDenialReason, .review_unavailable), outcome.denial_reason);
         }
     }
-    const clean_pwd = try requestPermissionOutcome(
-        input,
-        arena,
-        .{ .id = "disabled-pwd", .name = "shell", .arguments_json = try Helper.shellArgs(arena, "pwd", "clean") },
-        .auto,
-        &.{},
-    );
-    try std.testing.expectEqual(ToolPermissionDecision.once, clean_pwd.decision);
-    try std.testing.expect(clean_pwd.execution_authority.?.run_command == .direct_only);
+    for ([_][]const u8{ "pwd", "printf x" }) |command| {
+        const clean_direct = try requestPermissionOutcome(
+            input,
+            arena,
+            .{ .id = "disabled-direct", .name = "shell", .arguments_json = try Helper.shellArgs(arena, command, "clean") },
+            .auto,
+            &.{},
+        );
+        try std.testing.expectEqual(ToolPermissionDecision.once, clean_direct.decision);
+        try std.testing.expect(clean_direct.execution_authority.?.run_command == .direct_only);
+    }
 }
 
-test "auto mode admission fixed-seed fuzz reviews every non-allowlisted command" {
+test "auto mode admission fixed-seed fuzz reviews non-direct shell commands" {
     const alloc = std.testing.allocator;
     const Kind = enum { git_read, clean_read, reviewed };
     const Entry = struct { command: []const u8, kind: Kind };
@@ -20607,6 +20608,11 @@ test "auto mode admission fixed-seed fuzz reviews every non-allowlisted command"
         .{ .command = "pwd", .kind = .clean_read },
         .{ .command = "ls", .kind = .clean_read },
         .{ .command = "cat", .kind = .clean_read },
+        .{ .command = "printf x", .kind = .clean_read },
+        .{ .command = "wc -l", .kind = .clean_read },
+        .{ .command = "head -n 1", .kind = .clean_read },
+        .{ .command = "tail -n 1", .kind = .clean_read },
+        .{ .command = "grep x", .kind = .clean_read },
         .{ .command = "zig build", .kind = .reviewed },
         .{ .command = "npm test", .kind = .reviewed },
         .{ .command = "npm install", .kind = .reviewed },
@@ -20615,11 +20621,6 @@ test "auto mode admission fixed-seed fuzz reviews every non-allowlisted command"
         .{ .command = "yarn test", .kind = .reviewed },
         .{ .command = "node -v", .kind = .reviewed },
         .{ .command = "which sh", .kind = .reviewed },
-        .{ .command = "printf x", .kind = .reviewed },
-        .{ .command = "wc -l", .kind = .reviewed },
-        .{ .command = "head -n 1", .kind = .reviewed },
-        .{ .command = "tail -n 1", .kind = .reviewed },
-        .{ .command = "grep x", .kind = .reviewed },
         .{ .command = "cat README.md", .kind = .reviewed },
         .{ .command = "fx session current", .kind = .reviewed },
     };
@@ -20656,7 +20657,6 @@ test "auto mode admission fixed-seed fuzz reviews every non-allowlisted command"
         const arena = arena_state.allocator();
         const entry = base[rng.uintLessThan(usize, base.len)];
         const suffix_kind = rng.uintLessThan(u8, 6);
-        const composed = suffix_kind < 3;
         const command = switch (suffix_kind) {
             0 => try arena.print("{s} && {s}", .{ entry.command, base[rng.uintLessThan(usize, base.len)].command }),
             1 => try arena.print("{s} | wc -l", .{entry.command}),
@@ -20677,10 +20677,16 @@ test "auto mode admission fixed-seed fuzz reviews every non-allowlisted command"
             .auto,
             &.{},
         );
-        const expect_direct = !composed and switch (entry.kind) {
-            .git_read => true,
-            .clean_read => is_clean,
-            .reviewed => false,
+        const expect_direct = switch (suffix_kind) {
+            0, 2 => false,
+            // `wc -l` is a non-git direct stage, so piping to it stays direct
+            // only under `clean` when the upstream stage is also direct.
+            1 => is_clean and entry.kind != .reviewed,
+            else => switch (entry.kind) {
+                .git_read => true,
+                .clean_read => is_clean,
+                .reviewed => false,
+            },
         };
         if (expect_direct) {
             admitted += 1;

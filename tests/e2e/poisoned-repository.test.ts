@@ -3007,8 +3007,10 @@ describe("auto-mode git routing wrappers and paths", () => {
         expect(out.text, c.id).not.toContain("fx did not run this git command");
       }
       const p1 = toolOutputEntry(lastBody, "p1");
-      expect(p1.kind).toBe("execution-denied");
-      expect(p1.text).toMatch(CAUTION_DENIAL_RE);
+      expect(p1.kind).toBe("text");
+      const parsedP1 = JSON.parse(p1.text) as { exit_code?: number; output_delta?: string };
+      expect(parsedP1.exit_code).toBe(0);
+      expect(parsedP1.output_delta).toContain('git commit -m "git"');
     },
     TIMEOUT,
   );

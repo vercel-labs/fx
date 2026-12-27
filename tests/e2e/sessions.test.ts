@@ -7717,7 +7717,7 @@ test("[dev-experiment:child_cooperation] fx session current reads the session a 
 
 test("in auto mode fx session current and fx session last both get a safety review", async () => {
   // With experimental.child_cooperation off, `current` is a session id like
-  // any other; in either state it is outside the six review-free commands, so
+  // any other; in either state it is outside the direct read-only commands, so
   // both calls go to automatic review.
   for (const experiment of process.env.FX_E2E_BUILD_CHANNEL === "dev" ? [true, false] : [false]) {
     const fixture = createFixture("fx-v2-current-auto-");

@@ -5119,7 +5119,7 @@ describe("provider-executed question results stay untrusted", () => {
   );
 });
 
-describe("auto mode shell admission allowlist", () => {
+describe("auto mode shell admission", () => {
   function holdShellReview(id: string) {
     return (body: string) => {
       const quoted = reviewedActionEvidence(body);
@@ -5248,15 +5248,17 @@ describe("auto mode shell admission allowlist", () => {
   }
 
   test(
-    "auto mode reviews commands outside the six-command set and honors rules",
+    "auto mode reviews non-direct commands and honors rules",
     async () => {
       const cases: Array<Parameters<typeof runOne>[0]> = [
         { id: "rev_zig", command: "zig build --help", profile: "default", expectKind: "reviewed" },
         { id: "rev_npm", command: "npm test", profile: "default", expectKind: "reviewed" },
+        { id: "rev_bun", command: "bun -v", profile: "default", expectKind: "reviewed" },
+        { id: "rev_pnpm", command: "pnpm -v", profile: "default", expectKind: "reviewed" },
+        { id: "rev_yarn", command: "yarn -v", profile: "default", expectKind: "reviewed" },
         { id: "rev_node", command: "node -v", profile: "default", expectKind: "reviewed" },
         { id: "rev_which", command: "which sh", profile: "default", expectKind: "reviewed" },
-        { id: "rev_printf", command: "printf 'hi\\n'", profile: "clean", expectKind: "reviewed" },
-        { id: "rev_wc", command: "pwd | wc -l", profile: "clean", expectKind: "reviewed" },
+        { id: "rev_printf_def", command: "printf 'hi\\n'", profile: "default", expectKind: "reviewed" },
         { id: "rev_cat_file", command: "cat README.md", profile: "clean", expectKind: "reviewed" },
         { id: "rev_and", command: "ls && pwd", profile: "clean", expectKind: "reviewed" },
         { id: "rev_redir", command: "git status 2>&1", profile: "clean", expectKind: "reviewed" },
@@ -5265,6 +5267,11 @@ describe("auto mode shell admission allowlist", () => {
         { id: "dir_pwd_clean", command: "pwd", profile: "clean", expectKind: "direct" },
         { id: "dir_ls_clean", command: "ls", profile: "clean", expectKind: "direct" },
         { id: "dir_cat_pipe", command: "pwd | cat", profile: "clean", expectKind: "direct" },
+        { id: "dir_printf", command: "printf 'hi\\n'", profile: "clean", expectKind: "direct" },
+        { id: "dir_wc", command: "pwd | wc -l", profile: "clean", expectKind: "direct" },
+        { id: "dir_head", command: "pwd | head -n 1", profile: "clean", expectKind: "direct" },
+        { id: "dir_tail", command: "pwd | tail -n 1", profile: "clean", expectKind: "direct" },
+        { id: "dir_grep", command: "pwd | grep /", profile: "clean", expectKind: "direct" },
         {
           id: "rule_allow_npm",
           command: "npm test",
@@ -5303,7 +5310,7 @@ describe("auto mode shell admission allowlist", () => {
   );
 
   test(
-    "fixed-seed fuzz of auto mode shell admission reviews commands outside the six",
+    "fixed-seed fuzz of auto mode shell admission reviews non-direct commands",
     async () => {
       const SEED = 0x20261227 >>> 0;
       let state = SEED;
@@ -5316,22 +5323,32 @@ describe("auto mode shell admission allowlist", () => {
       const pick = <T,>(items: readonly T[]): T => items[Math.floor(next() * items.length)]!;
 
       const pools = {
-        reviewed_default: ["zig build --help", "npm test", "node -v", "which sh", "ls", "pwd"],
+        reviewed_default: ["zig build --help", "npm test", "node -v", "which sh", "ls", "pwd", "printf 'hi\\n'"],
         reviewed_clean: [
           "zig build --help",
           "npm test",
+          "bun -v",
+          "pnpm -v",
+          "yarn -v",
           "node -v",
           "which sh",
-          "printf hi",
-          "pwd | wc -l",
-          "pwd | head -n 1",
-          "pwd | tail -n 1",
-          "pwd | grep x",
           "ls && pwd",
           "git status 2>&1",
           "cat README.md",
         ],
-        direct_clean: ["pwd", "ls", "pwd | cat", "git status", "git diff", "git log -n 1"],
+        direct_clean: [
+          "pwd",
+          "ls",
+          "pwd | cat",
+          "printf 'hi\\n'",
+          "pwd | wc -l",
+          "pwd | head -n 1",
+          "pwd | tail -n 1",
+          "pwd | grep /",
+          "git status",
+          "git diff",
+          "git log -n 1",
+        ],
         direct_default: ["git status", "git diff", "git log -n 1"],
       } as const;
       const kinds = ["reviewed_default", "reviewed_clean", "direct_clean", "direct_default"] as const;
@@ -5343,7 +5360,7 @@ describe("auto mode shell admission allowlist", () => {
         let command: string = pick(pools[kind]);
         let expectReviewed = kind.startsWith("reviewed_");
         if (next() < 0.25) {
-          command = `${command}${pick([" && pwd", " | wc -l"])}`;
+          command = `${command}${pick([" && pwd", " 2>&1"])}`;
           expectReviewed = true;
         }
         return { index, kind, command, expectReviewed };
