@@ -651,6 +651,7 @@ pub fn Runtime(comptime App: type) type {
                 else
                     app.alloc.print("Couldn't use profile '{s}', which this session ran in: {s}.", .{ name, failureText(err) }) catch return;
                 defer app.alloc.free(body);
+                // Best-effort notice on an already-failing profile restore path.
                 app.writeDomainNotice(.{ .topic = "instances", .tone = .@"error", .body = body }, true) catch {};
             };
         }

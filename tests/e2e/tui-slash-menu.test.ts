@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import {
-  appendFileSync,
   chmodSync,
   copyFileSync,
   existsSync,
@@ -24,7 +23,6 @@ import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
   fakeGatewayRoutedFinalText,
-  fakeGatewaySse,
   fakeGatewayToolCall,
   fakeShellRun,
   hasEmptyComposer,
@@ -92,13 +90,6 @@ test("slash menu selection index ignores the welcome header help hint", () => {
 
 function capturePaneHistory(session: TmuxSession, start = -120): string {
   return session.run(["capture-pane", "-t", session.name, "-p", "-S", String(start)], {
-    stdio: "pipe",
-    encoding: "utf-8",
-  });
-}
-
-function captureViewportEscapes(session: TmuxSession): string {
-  return session.run(["capture-pane", "-t", session.name, "-e", "-p"], {
     stdio: "pipe",
     encoding: "utf-8",
   });
@@ -352,7 +343,7 @@ function sandboxSetupPrompt(options: {
     "1. Show my current choice from the facts above.",
     "2. If the Vercel CLI is installed, list my teams with `vercel teams ls`, and ask me with the ask tool which team to use, with keeping the current choice as one option.",
     "3. Then list the projects of that one team with `vercel project ls --scope <team>`, and ask me which project to use, with fx-sandbox as one option. If a Vercel command waits for a login, stop it and ask me instead.",
-    `4. Save my answer with \`${options.fxBin} config set sandbox_team <slug>\` and \`${options.fxBin} config set sandbox_project <name>\`, or go back to the defaults with \`${options.fxBin} config unset sandbox_team\` and \`${options.fxBin} config unset sandbox_project\`.`,
+    `4. Ask me to run \`${options.fxBin} config set sandbox_team <slug>\` and \`${options.fxBin} config set sandbox_project <name>\` to save my answer, or \`${options.fxBin} config unset sandbox_team\` and \`${options.fxBin} config unset sandbox_project\` to go back to the defaults.`,
     "fx asks me again before it first copies a repository to a team or project I have not used.",
   ].join("\n");
 }
@@ -2921,7 +2912,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         (pane) => !pane.includes("esc interrupt") && turnSettled(pane),
         5_000,
       );
-      await Bun.sleep(300);
+      await session.waitForComposer(5_000);
       await session.sendText("/quit");
       expect(await session.waitForSessionEnd(10_000)).toBe(true);
       await session.kill();

@@ -656,6 +656,8 @@ fn flushProvisionalRelativeFrame(
     if (transition_seq.len > 0) try wire_frame.writer.writeAll(transition_seq);
     if (input.paste_events_transition == .disable) {
         try wire_frame.writer.writeAll(ui_terminal.paste_events_disable_with_fence_sequence);
+    } else if (input.paste_events_transition == .fence_only) {
+        try wire_frame.writer.writeAll(ui_terminal.theme_response_fence_query);
     }
 
     const primary_autowrap = if (input.prepared_movement) |m| m.post_movement.autowrap else input.previous.autowrap;
@@ -1250,6 +1252,8 @@ fn composeWireFrame(
     try wire_frame.writer.writeAll("\x1b[?25l");
     if (input.paste_events_transition == .disable) {
         try wire_frame.writer.writeAll(ui_terminal.paste_events_disable_with_fence_sequence);
+    } else if (input.paste_events_transition == .fence_only) {
+        try wire_frame.writer.writeAll(ui_terminal.theme_response_fence_query);
     }
     const prefix_len = wire_frame.written().len - prefix_start;
     try wire_frame.writer.writeAll(movement.bytes[movement.sync_prefix_offset..]);
@@ -3191,7 +3195,7 @@ test "an append after a full row writes no link close while no link is open" {
 
 /// The OSC 8 closes and the closes written with no link open in `bytes`,
 /// for a terminal that holds a link before them when `link_open`. Each
-/// sequence is read by the one OSC 8 parser (R1.8), so a BEL ends it as ESC \
+/// sequence is read by the one OSC 8 parser (RULES A4), so a BEL ends it as ESC \
 /// does, and one with no second `;` is no link at all.
 fn countLinkCloses(bytes: []const u8, link_open: bool) struct { all: usize, lone: usize } {
     const display_width = @import("../../core/shared/display_width.zig");

@@ -59,7 +59,7 @@ function savedToolResults(history: any[]): Map<string, number> {
 const c25: Case = {
   id: "C25",
   title: "a resume after kill -9 in the middle of a tool answers it as partly run, once",
-  bugs: ["R3.4", "R3.3"],
+  bugs: ["RULES H1", "RULES D5"],
   covers: TURN_FILES,
   splits: ["kill-mid-tool"],
   async run(ctx) {
@@ -138,7 +138,7 @@ const c26: Case = {
       await tui.write("\x1b");
       await waitForTurnsEnded(ctx.run.home, 0);
       await tui.settle();
-      // Cancel stops the running command (R2.4); the others never start.
+      // Cancel stops the running command (RULES D6); the others never start.
       await until(() => holds.every((hold) => !hold.running()), "every command to stop");
       const grids = frameGrids(ctx.run.tape);
       const checked = grids.map(groupRow).filter((row) => row !== undefined && row.includes("✓"));

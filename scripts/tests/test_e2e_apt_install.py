@@ -1,4 +1,4 @@
-"""Checks the mirror fallback of the `Install E2E system dependencies` step in ci.yml.
+"""Checks the mirror fallback of the `Install E2E system dependencies` step in pr.yml.
 
 The step's run script is cut out of the workflow text and run with bash. Fake
 sudo, timeout, apt-get, sleep, tmux, zsh and fish stand on PATH, and the mirror

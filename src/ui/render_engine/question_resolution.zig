@@ -18,7 +18,7 @@ const unicode_classes = @import("../../core/shared/unicode_classes.zig");
 const Allocator = std.mem.Allocator;
 
 /// Copies `answers` and every string in them, terminal-safe as streamed text
-/// is (R4.6): the block draws them, and a saved result that a resume decodes
+/// is (RULES S8): the block draws them, and a saved result that a resume decodes
 /// can hold any byte. The caller owns the result and frees it with
 /// `freeAnswers`.
 pub fn dupeAnswers(alloc: Allocator, answers: []const types.QuestionAnswer) ![]types.QuestionAnswer {
@@ -84,7 +84,7 @@ pub fn compose(
 /// `compose` that counts its work for `checkpoint`: each answer pair, the
 /// rows it draws, and the bytes its pass for the characters no row holds
 /// reads, so a pending key stops many answers or one long one in Ctrl+O
-/// (R2.1).
+/// (RULES H3).
 pub fn composeInterruptible(
     alloc: Allocator,
     answers: []const types.QuestionAnswer,
@@ -552,7 +552,7 @@ test "dupeAnswers frees what it copied when an allocation fails" {
 
 test "an answered question draws the control bytes of its question and answer as text" {
     // A resume decodes the saved result, whose JSON can hold any control
-    // byte, so the block draws the question and the answer as text (R4.6).
+    // byte, so the block draws the question and the answer as text (RULES S8).
     const alloc = std.testing.allocator;
     const raw = "a \x1b[2J b \x1b[31mred c \x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\ d \xc2\x9b31m e";
     const answers = [_]types.QuestionAnswer{.{ .question = "Pick " ++ raw, .answer = "ans " ++ raw }};

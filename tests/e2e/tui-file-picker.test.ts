@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { processAlive } from "./process-alive";
+import { liveProcessGroupPids, processAlive } from "./process-alive";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -19,7 +19,8 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, HAS_API_KEY, runFx } from "../evals/eval-helpers";
-import { waitForCondition, waitForPath } from "./fixtures/shared-helpers";
+import { ignoresFileModes } from "./file-modes";
+import { waitForPath } from "./fixtures/shared-helpers";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -2803,22 +2804,20 @@ async function fxProcessGroup(pane: number): Promise<number> {
 }
 
 /// Kills everything in the pane's process group with SIGKILL, fx included,
-/// as a crash would, and waits until none of it is left.
+/// as a crash would, and waits until no live process remains in the group.
+/// Unreaped `<defunct>` (`Z`) zombies (left behind when tmux < 3.6 with
+/// libutempter loses a killed pane's SIGCHLD, tmux/tmux#4559) are already dead
+/// and cannot touch the snapshot.
 async function crashPane(pane: number): Promise<void> {
   process.kill(-pane, "SIGKILL");
   const started = Date.now();
+  let live: number[] = [];
   while (Date.now() - started < TIMEOUT) {
-    try {
-      execFileSync("pgrep", ["-g", String(pane)], { stdio: "pipe", timeout: 10_000 });
-    } catch (error) {
-      // pgrep exits 1 once the group is empty; a pgrep that did not answer
-      // throws, so the crash is never taken as done.
-      rethrowUnlessNothingFound(error, `pgrep -g ${pane}`);
-      return;
-    }
+    live = liveProcessGroupPids(pane);
+    if (live.length === 0) return;
     await Bun.sleep(5);
   }
-  throw new Error(`processes of pane ${pane} outlived SIGKILL`);
+  throw new Error(`processes of pane ${pane} outlived SIGKILL (live pids: ${live.join(", ")})`);
 }
 
 /// Waits until the file index's loader has started once more than `before`
@@ -2952,18 +2951,22 @@ describe("glob_files and grep_files with the @ snapshot", () => {
       }
 
       // A save the file system refuses leaves no snapshot to reuse.
-      rmSync(saved);
-      chmodSync(fileIndexDir(current), 0o500);
-      try {
-        await launchFileIndex(current);
-        await waitForFileText(current.tracePath, "file index cache not saved");
-        await closeFileIndex();
-      } finally {
-        chmodSync(fileIndexDir(current), 0o700);
+      if (!ignoresFileModes()) {
+        rmSync(saved);
+        chmodSync(fileIndexDir(current), 0o500);
+        try {
+          await launchFileIndex(current);
+          await waitForFileText(current.tracePath, "file index cache not saved");
+          await closeFileIndex();
+        } finally {
+          chmodSync(fileIndexDir(current), 0o700);
+        }
+        expect(savedSnapshot(current)).toBeNull();
+        const unsaved = await runSearches(current, "unsaved", SKIP_NOTE_SEARCHES);
+        expect(unsaved).toEqual({ outputs: SKIP_NOTE_RESULTS, listings: ["scanned", "scanned", "scanned"] });
+      } else {
+        console.log("tui-file-picker: this process ignores file permissions, so the read-only snapshot save check skips");
       }
-      expect(savedSnapshot(current)).toBeNull();
-      const unsaved = await runSearches(current, "unsaved", SKIP_NOTE_SEARCHES);
-      expect(unsaved).toEqual({ outputs: SKIP_NOTE_RESULTS, listings: ["scanned", "scanned", "scanned"] });
     },
     120_000,
   );

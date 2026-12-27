@@ -7,7 +7,6 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
-  readdirSync,
   realpathSync,
   rmSync,
   writeFileSync,
@@ -24,11 +23,9 @@ import {
   serializedToolNames,
   toolByName,
   toolShapesWithoutDescriptions,
-  VERIFY_SERIALIZED_TOOL_NAMES,
   WEB_SEARCH_GUIDANCE,
   contentText,
 } from "./conditional-guidance-oracle";
-import { expectPermissionModeContext } from "./permission-mode-context";
 import { fakeGatewayTitleDefault, TITLE_GENERATION_MARKER } from "./tmux-helpers";
 import { logLines, onlySessionId, savedText, sessionDir } from "./saved-sessions";
 import { bunSpawnFx, spawnFx } from "./fx-spawn";
@@ -86,29 +83,6 @@ function outerToolCalls(calls: Array<{ id: string; name: string; input: object }
       toolName: call.name,
       input: call.input,
     })),
-    {
-      type: "finish",
-      finishReason: { unified: "tool-calls", raw: "tool-calls" },
-    },
-  ]);
-}
-
-function outerSerializedToolCall(
-  id: string,
-  name: string,
-  input: string,
-  assistantText?: string,
-) {
-  return sse([
-    ...(assistantText
-      ? [{ type: "text-delta", id: "answer_1", delta: assistantText }]
-      : []),
-    {
-      type: "tool-call",
-      toolCallId: id,
-      toolName: name,
-      input,
-    },
     {
       type: "finish",
       finishReason: { unified: "tool-calls", raw: "tool-calls" },

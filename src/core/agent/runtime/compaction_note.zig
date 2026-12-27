@@ -3,6 +3,16 @@ const Allocator = std.mem.Allocator;
 const stream_provider = @import("../stream_provider.zig");
 const text_utils = @import("../../shared/text_utils.zig");
 
+/// The one question a typed `/compact` asks, in the terminal and over ACP,
+/// on a model whose provider compacts the conversation itself: automatic
+/// compaction stays with the provider, and this one is fx's own summary. It
+/// replaces the note below there.
+pub const local_compaction_question = "This compaction will happen locally, not server-side, and the model may lose some saved thinking. Continue?";
+/// Its answers. Any answer but `local_compaction_yes`, a dismissed question
+/// included, leaves the conversation as it was.
+pub const local_compaction_yes = "Yes";
+pub const local_compaction_no = "No";
+
 /// How the person cancels a manual compaction where the note shows.
 const CancelHint = enum {
     /// The terminal, where Esc cancels it.

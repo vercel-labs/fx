@@ -493,7 +493,7 @@ pub const Manager = struct {
 
     /// `lastOpened`, from only the newest entries of the index, for a check
     /// that runs at every start: its cost does not grow with saved sessions
-    /// (R2.2). A session `host` last worked in long ago is not found, and no
+    /// (RULES P1). A session `host` last worked in long ago is not found, and no
     /// log is read to check an entry (`Catalog.resolveRecent`). The caller
     /// frees the id.
     pub fn lastOpenedRecently(m: *Manager, gpa: std.mem.Allocator, workspace: []const u8, host: Host) OpenError!?[]u8 {
@@ -654,7 +654,7 @@ pub const Session = struct {
         const result = try s.inner.appendReport(events, ts_ms);
         // A turn's start is written at once, one index line per turn, so `-c`
         // finds the session a host worked in last even when fx dies before
-        // the close and another window worked meanwhile (D104, R3.7). Its end
+        // the close and another window worked meanwhile (D104, RULES D8). Its end
         // is written at once too, so the list's time and turn count are final
         // without waiting for a close that a crash or a closed tab never
         // reaches (D107). A turn whose first message comes after its start
@@ -1015,7 +1015,7 @@ const boundary_tests = struct {
     }
 
     fn allowed(name: []const u8) bool {
-        const packages = [_][]const u8{ "std", "builtin", "build_options" };
+        const packages = [_][]const u8{ "std", "builtin", "build_options", "testing_permissions" };
         for (packages) |package| {
             if (std.mem.eql(u8, name, package)) return true;
         }
@@ -1030,6 +1030,7 @@ const boundary_tests = struct {
             \\const std = @import("std");
             \\const log = @import("log.zig");
             \\const options = @import("build_options");
+            \\const perms = @import("testing_permissions");
         ));
     }
 
@@ -1240,6 +1241,8 @@ const api_tests = struct {
     }
 
     test "a read-only session folder fails with AccessDenied, not Io (D29)" {
+        const testing_permissions = @import("testing_permissions");
+        try testing_permissions.skipIfWritePermissionsBypassed();
         var f: Fixture = undefined;
         try f.init();
         defer f.deinit();
@@ -1453,7 +1456,7 @@ const api_tests = struct {
         try testing.expectEqualStrings(a_id, continued);
     }
 
-    test "a long turn writes the index at its start and its end, and at nothing else (D104, D107, R3.7)" {
+    test "a long turn writes the index at its start and its end, and at nothing else (D104, D107, RULES D8)" {
         var f: Fixture = undefined;
         try f.init();
         defer f.deinit();
@@ -2439,7 +2442,7 @@ const api_tests = struct {
         m.env.s.closeFile(file);
     }
 
-    test "a listing pays the store's lock wait once, however many entries need a write (D107, R2.3)" {
+    test "a listing pays the store's lock wait once, however many entries need a write (D107, RULES D10)" {
         const Marks = struct {
             waits: usize = 0,
 
@@ -3418,7 +3421,7 @@ const api_tests = struct {
     /// `io` with sleeps that return at once and move a fake monotonic clock
     /// `factor` times as far as they asked, as a loaded machine or a
     /// background process stretches every sleep. It never waits in real time
-    /// (`RULES.md` R7.3). The copied vtable and the clock are process
+    /// (`RULES.md` V6). The copied vtable and the clock are process
     /// storage, so one test uses it at a time.
     const SlowSleeps = struct {
         var vtable: std.Io.VTable = undefined;
@@ -3595,9 +3598,12 @@ const api_tests = struct {
             const path = try gpa.print("{s}/blobs/{s}", .{ id, &hash });
             defer gpa.free(path);
             if (overwrite) {
+                const testing_permissions = @import("testing_permissions");
                 // A blob is read-only (D49), so damage replaces the file, as
                 // an editor that renames over it would.
-                try testing.expectError(error.AccessDenied, root.writeFile(io, .{ .sub_path = path, .data = "x" }));
+                if (!testing_permissions.canBypassWritePermissions()) {
+                    try testing.expectError(error.AccessDenied, root.writeFile(io, .{ .sub_path = path, .data = "x" }));
+                }
                 try root.deleteFile(io, path);
                 try root.writeFile(io, .{ .sub_path = path, .data = "the body of a long ANSWER" });
             } else {
@@ -3786,6 +3792,8 @@ const api_tests = struct {
     }
 
     test "a blob is read-only and its path opens to its bytes, in the session and in a fork (D49)" {
+        const testing_permissions = @import("testing_permissions");
+        try testing_permissions.skipIfWritePermissionsBypassed();
         var f: Fixture = undefined;
         try f.init();
         defer f.deinit();

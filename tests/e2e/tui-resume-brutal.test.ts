@@ -47,6 +47,7 @@ type Config = {
 
 type Metrics = {
   coldProcessOpenMs?: number;
+  coldCatalogLoadMs?: number;
   open: number[];
   scope: number[];
   page: number[];
@@ -442,12 +443,37 @@ async function loadNextPage(session: TmuxSession, metrics: Metrics): Promise<voi
   );
 }
 
+function parseColdCatalogTrace(tracePath: string, totalSessions: number): {
+  reused: number;
+  read: number;
+  skippedInvalid: number;
+  elapsedUs: number;
+} {
+  const trace = readFileSync(tracePath, "utf8");
+  const cacheMatch = trace.match(/session catalog cache reused=(\d+) read=(\d+) skipped_invalid=(\d+)/);
+  const loadedMatch = trace.match(
+    new RegExp(`session picker catalog loaded sessions=${totalSessions} elapsed_us=(\\d+)`),
+  );
+  if (!cacheMatch || !loadedMatch) {
+    throw new Error(
+      `Expected cold catalog trace lines for ${totalSessions} sessions in ${tracePath}; got:\n${trace}`,
+    );
+  }
+  return {
+    reused: Number(cacheMatch[1]),
+    read: Number(cacheMatch[2]),
+    skippedInvalid: Number(cacheMatch[3]),
+    elapsedUs: Number(loadedMatch[1]),
+  };
+}
+
 async function thrash(
   session: TmuxSession,
   config: Config,
   metrics: Metrics,
-  pid: number,
+  paths: Paths,
   coldStarted: number,
+  afterColdOpen: () => number,
 ): Promise<void> {
   const sizes = [
     [60, 12],
@@ -455,6 +481,7 @@ async function thrash(
     [80, 24],
     [112, 32],
   ] as const;
+  let pid: number | undefined;
   for (let cycle = 0; cycle < config.cycles; cycle += 1) {
     await time(
       metrics.open,
@@ -463,15 +490,27 @@ async function thrash(
     );
     if (cycle === 0) {
       metrics.coldProcessOpenMs = performance.now() - coldStarted;
-      expect(metrics.coldProcessOpenMs).toBeLessThan(2_000);
+      // End-to-end wall-clock alarm includes TmuxSession.create subprocesses;
+      // fx's own 2_000 ms cold catalog load budget is asserted from paths.trace below.
+      expect(metrics.coldProcessOpenMs).toBeLessThan(10_000);
       expect(metrics.open[0]).toBeLessThan(2_000);
+      pid = afterColdOpen();
     }
     await time(
       metrics.scope,
       () => session.sendKeys("Tab"),
       () => waitForMenu(session, FOREIGN_TITLE, "All workspaces"),
     );
-    if (cycle === 0) expect(metrics.scope[0]).toBeLessThan(2_000);
+    if (cycle === 0) {
+      expect(metrics.scope[0]).toBeLessThan(2_000);
+      // Switching to All workspaces shows a v1 session, so the full catalog has landed.
+      const catalog = parseColdCatalogTrace(paths.trace, config.catalogEntries);
+      metrics.coldCatalogLoadMs = catalog.elapsedUs / 1_000;
+      expect(catalog.reused).toBe(config.catalogEntries - 1);
+      expect(catalog.read).toBe(0);
+      expect(catalog.skippedInvalid).toBe(0);
+      expect(metrics.coldCatalogLoadMs).toBeLessThan(2_000);
+    }
     await time(
       metrics.scope,
       () => session.sendKeys("Tab"),
@@ -496,7 +535,7 @@ async function thrash(
       }, TIMEOUT),
     );
     expect(session.paneStatus().dead).toBe(false);
-    const stats = processStats(pid);
+    const stats = processStats(pid!);
     metrics.rssKib.push(stats.rssKib);
     metrics.threads.push(stats.threads);
     metrics.fileDescriptors.push(stats.fileDescriptors);
@@ -560,6 +599,7 @@ async function runStress(config: Config): Promise<Paths> {
     session = null;
     expect(readFileSync(paths.stderr, "utf8")).toBe("");
     writeFileSync(paths.stderr, "");
+    writeFileSync(paths.trace, "");
     const coldStarted = performance.now();
     session = await TmuxSession.create({
       cmd: shellQuote(FX_BIN),
@@ -579,25 +619,27 @@ async function runStress(config: Config): Promise<Paths> {
       ),
     });
     await session.waitForComposer(TIMEOUT * 4);
-    const pid = session.processPid();
-    const initial = processStats(pid);
-    metrics.rssKib.push(initial.rssKib);
-    metrics.threads.push(initial.threads);
-    metrics.fileDescriptors.push(initial.fileDescriptors);
 
-    if (config.profileSeconds !== undefined) {
-      profiler = Bun.spawn([
-        "/usr/bin/sample",
-        String(pid),
-        String(config.profileSeconds),
-        "1",
-        "-mayDie",
-        "-file",
-        paths.profile,
-      ], { stdout: "pipe", stderr: "pipe" });
-    }
+    await thrash(session, config, metrics, paths, coldStarted, () => {
+      const pid = session!.processPid();
+      const initial = processStats(pid);
+      metrics.rssKib.push(initial.rssKib);
+      metrics.threads.push(initial.threads);
+      metrics.fileDescriptors.push(initial.fileDescriptors);
 
-    await thrash(session, config, metrics, pid, coldStarted);
+      if (config.profileSeconds !== undefined) {
+        profiler = Bun.spawn([
+          "/usr/bin/sample",
+          String(pid),
+          String(config.profileSeconds),
+          "1",
+          "-mayDie",
+          "-file",
+          paths.profile,
+        ], { stdout: "pipe", stderr: "pipe" });
+      }
+      return pid;
+    });
 
     await session.sendText("/resume");
     await waitForMenu(session, REAL_TITLE, "Current workspace");
@@ -635,6 +677,7 @@ async function runStress(config: Config): Promise<Paths> {
       },
       cacheBuildMs: Number(cacheBuildMs.toFixed(3)),
       coldProcessOpenMs: Number(metrics.coldProcessOpenMs!.toFixed(3)),
+      coldCatalogLoadMs: Number(metrics.coldCatalogLoadMs!.toFixed(3)),
       firstOpenMs: Number(metrics.open[0]!.toFixed(3)),
       firstScopeSwitchMs: Number(metrics.scope[0]!.toFixed(3)),
       samples: metrics,

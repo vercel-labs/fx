@@ -9,7 +9,9 @@
 //! same placement.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const testing_allocator = @import("../shared/testing_allocator.zig");
+const testing_event = @import("../shared/testing_event.zig");
 const file_picker_path = @import("../input/file_picker_path.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const display_width = @import("../shared/display_width.zig");
@@ -166,6 +168,7 @@ const Generation = struct {
     /// writes. The main thread performs an acquire load before deciding
     /// whether joining and adoption are permitted.
     state: std.atomic.Value(u8) = std.atomic.Value(u8).init(@backingInt(GenerationState.loading)),
+    test_done: if (builtin.is_test) std.Io.Event else void = if (builtin.is_test) .unset else {},
 
     fn create(alloc: Allocator, id: usize) !*Generation {
         const generation = try alloc.create(Generation);
@@ -184,6 +187,7 @@ const Generation = struct {
 
     fn finish(self: *Generation, state: GenerationState) void {
         self.state.store(@backingInt(state), .release);
+        if (comptime builtin.is_test) self.test_done.set(io_mod.getIo());
     }
 
     fn count(self: *const Generation) usize {
@@ -4231,9 +4235,9 @@ test "current candidate rejects an added-root selection after scope removal" {
 }
 
 const TestLoaderGate = struct {
-    started: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    started: std.Io.Event = .unset,
     release: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    cleanup_started: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    cleanup_started: std.Io.Event = .unset,
     cleanup_release: std.atomic.Value(bool) = std.atomic.Value(bool).init(true),
     cleanup_finished: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     publish_count: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
@@ -4241,9 +4245,9 @@ const TestLoaderGate = struct {
 };
 
 fn testLoaderThread(generation: *Generation, gate: *TestLoaderGate) void {
-    gate.started.store(true, .release);
+    gate.started.set(io_mod.getIo());
     while (!gate.release.load(.acquire)) std.atomic.spinLoopHint();
-    gate.cleanup_started.store(true, .release);
+    gate.cleanup_started.set(io_mod.getIo());
     while (!gate.cleanup_release.load(.acquire)) std.atomic.spinLoopHint();
     gate.cleanup_finished.store(true, .release);
     _ = gate.publish_count.fetchAdd(1, .seq_cst);
@@ -4256,38 +4260,27 @@ fn testLoaderThread(generation: *Generation, gate: *TestLoaderGate) void {
     publishLoaderOutcomeAfterCleanup(generation, outcome);
 }
 
-fn waitForTestFlag(flag: *const std.atomic.Value(bool)) !void {
-    const started = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
-    while (!flag.load(.acquire)) {
-        if (started.durationTo(std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake)).raw.toMilliseconds() > 5000) {
-            return error.TestUnexpectedResult;
-        }
-        sleepBlocking(1);
-    }
+fn waitForTestFlag(event: *std.Io.Event) !void {
+    if (!testing_event.setInTime(event)) return error.TestUnexpectedResult;
 }
 
-fn waitForGenerationState(generation: *const Generation, expected: GenerationState) !void {
-    const started = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
-    while (generation.currentState() != expected) {
-        if (started.durationTo(std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake)).raw.toMilliseconds() > 5000) {
-            return error.TestUnexpectedResult;
-        }
-        sleepBlocking(1);
-    }
+fn waitForGenerationState(generation: *Generation, expected: GenerationState) !void {
+    if (!testing_event.setInTime(&generation.test_done)) return error.TestUnexpectedResult;
+    if (generation.currentState() != expected) return error.TestUnexpectedResult;
 }
 
 const TestReapAttempt = struct {
     index: *FileIndex,
     alloc: Allocator,
-    started: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    finished: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    started: std.Io.Event = .unset,
+    finished: std.Io.Event = .unset,
     visible_changed: bool = false,
 };
 
 fn testReapThread(attempt: *TestReapAttempt) void {
-    attempt.started.store(true, .release);
+    attempt.started.set(io_mod.getIo());
     attempt.visible_changed = attempt.index.joinThreadIfDone(attempt.alloc);
-    attempt.finished.store(true, .release);
+    attempt.finished.set(io_mod.getIo());
 }
 
 fn expectReapReturnsDuringCleanup(index: *FileIndex, alloc: Allocator, gate: *TestLoaderGate) !void {
@@ -4652,13 +4645,7 @@ test "initial allocation failure reports failure and a later load retries" {
 
     try std.testing.expect(index.startLoad(alloc));
     const loading = index.loading_generation.?;
-    const retry_started = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
-    while (loading.currentState() == .loading) {
-        if (retry_started.durationTo(std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake)).raw.toMilliseconds() > 5000) {
-            return error.TestUnexpectedResult;
-        }
-        sleepBlocking(1);
-    }
+    if (!testing_event.setInTime(&loading.test_done)) return error.TestUnexpectedResult;
     try std.testing.expectEqual(GenerationState.ready, loading.currentState());
     try std.testing.expect(index.joinThreadIfDone(alloc));
     try std.testing.expectEqual(State.ready, index.currentState());
@@ -4744,13 +4731,7 @@ test "failed generation starts one queued refresh after reap" {
     try std.testing.expect(index.thread != null);
 
     const queued = index.loading_generation.?;
-    const queued_started = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
-    while (queued.currentState() == .loading) {
-        if (queued_started.durationTo(std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake)).raw.toMilliseconds() > 5000) {
-            return error.TestUnexpectedResult;
-        }
-        sleepBlocking(1);
-    }
+    if (!testing_event.setInTime(&queued.test_done)) return error.TestUnexpectedResult;
     try std.testing.expectEqual(GenerationState.ready, queued.currentState());
     try std.testing.expect(index.joinThreadIfDone(alloc));
     try std.testing.expect(index.active_generation.? != previous_active);

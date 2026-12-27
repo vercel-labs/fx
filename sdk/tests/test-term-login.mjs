@@ -10,7 +10,7 @@ const defaultWasm = resolve(scriptDir, "../../zig-out/bin/fx-term.wasm");
 const wasmPath = resolve(process.argv[2] || defaultWasm);
 
 if (!supportsJspi()) {
-  console.error("Node JSPI is disabled. Run with: node --experimental-wasm-jspi sdk/scripts/test-term-login.mjs");
+  console.error("Node JSPI is disabled. Run with: node --experimental-wasm-jspi sdk/tests/test-term-login.mjs");
   process.exit(2);
 }
 

@@ -6,6 +6,7 @@ const poll_once = @import("../shared/poll_once.zig");
 const signal_storm = @import("../shared/testing_signal_storm.zig");
 const secret = @import("secret.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
+const testing_event = @import("../shared/testing_event.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -567,7 +568,7 @@ const ResetPreconnectProbe = struct {
     port: u16,
     request: []const u8,
     hold_ms: u64,
-    connected: std.atomic.Value(bool) = .init(false),
+    connected: std.Io.Event = .unset,
     failed: std.atomic.Value(bool) = .init(false),
 
     fn run(self: *ResetPreconnectProbe) void {
@@ -602,11 +603,11 @@ const ResetPreconnectProbe = struct {
 
     fn finish(self: *ResetPreconnectProbe, failed: bool) void {
         self.failed.store(failed, .release);
-        self.connected.store(true, .release);
+        self.connected.set(io_mod.getIo());
     }
 
     fn waitUntilConnected(self: *ResetPreconnectProbe) !void {
-        while (!self.connected.load(.acquire)) io_mod.sleep(std.time.ns_per_ms);
+        try std.testing.expect(testing_event.setInTime(&self.connected));
         try std.testing.expect(!self.failed.load(.acquire));
     }
 };
@@ -614,8 +615,8 @@ const ResetPreconnectProbe = struct {
 const HeldPreconnectProbe = struct {
     port: u16,
     request: []const u8 = "",
-    delivered: std.atomic.Value(bool) = .init(false),
-    release: std.atomic.Value(bool) = .init(false),
+    delivered: std.Io.Event = .unset,
+    release: std.Io.Event = .unset,
     failed: std.atomic.Value(bool) = .init(false),
 
     fn run(self: *HeldPreconnectProbe) void {
@@ -642,15 +643,15 @@ const HeldPreconnectProbe = struct {
 
     fn finish(self: *HeldPreconnectProbe, failed: bool) void {
         self.failed.store(failed, .release);
-        self.delivered.store(true, .release);
+        self.delivered.set(io_mod.getIo());
     }
 
     fn wait(self: *HeldPreconnectProbe) void {
-        while (!self.release.load(.acquire)) io_mod.sleep(std.time.ns_per_ms);
+        self.release.waitUncancelable(io_mod.getIo());
     }
 
     fn waitUntilDelivered(self: *HeldPreconnectProbe) !void {
-        while (!self.delivered.load(.acquire)) io_mod.sleep(std.time.ns_per_ms);
+        try std.testing.expect(testing_event.setInTime(&self.delivered));
         try std.testing.expect(!self.failed.load(.acquire));
     }
 };
@@ -685,7 +686,7 @@ test "browser callback outruns an idle preconnect held open" {
     };
     const thread = try std.Thread.spawn(.{}, HeldPreconnectProbe.run, .{&probe});
     defer thread.join();
-    defer probe.release.store(true, .release);
+    defer probe.release.set(io_mod.getIo());
     try probe.waitUntilDelivered();
 
     var cancel_flag = std.atomic.Value(bool).init(false);
@@ -711,7 +712,7 @@ test "browser callback cancels while an idle preconnect is open" {
     var probe = HeldPreconnectProbe{ .port = listener.socket.address.getPort() };
     const thread = try std.Thread.spawn(.{}, HeldPreconnectProbe.run, .{&probe});
     defer thread.join();
-    defer probe.release.store(true, .release);
+    defer probe.release.set(io_mod.getIo());
     try probe.waitUntilDelivered();
 
     var cancel_flag = std.atomic.Value(bool).init(false);

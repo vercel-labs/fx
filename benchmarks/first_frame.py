@@ -6,8 +6,9 @@ fast emulator answers (background color, cursor position, color scheme,
 device attributes), and timestamps the output. After a fixed window it sends
 Ctrl+D and records exit latency plus the process's CPU time and peak RSS.
 
-Binaries are interleaved round-robin, after unrecorded warmup launches, so
-every candidate sees the same machine load. Results depend on the profile and
+Binaries are interleaved in a first-order predecessor-balanced schedule after
+unrecorded warmup launches, so every candidate sees the same machine load and
+predecessor carry-over. Results depend on the profile and
 working directory in use: by default fx runs with the caller's environment and
 HOME, which is what users feel. Pass --isolated-home for a reproducible empty
 profile. Auto-upgrade is disabled, and a binary that changes on disk during
@@ -266,6 +267,10 @@ def main():
     background_reply = not args.no_background_reply
 
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    from scripts.benchmark_schedule import balanced_schedule
+
     binaries = [os.path.abspath(b) for b in (args.binary or [os.path.join(repo_root, "zig-out", "bin", "fx")])]
     if len(set(binaries)) != len(binaries):
         sys.exit("error: pass each binary once")
@@ -277,45 +282,53 @@ def main():
     env.pop("TMUX", None)
     # fx updates its own executable in place; a measured binary must not change.
     env.setdefault("FX_AUTO_UPGRADE", "0")
+    env.setdefault("FX_SOUND", "0")
     env.setdefault("TERM_PROGRAM", "ghostty")
     env["TERM"] = "xterm-256color"
     temp_home = None
-    if args.isolated_home:
-        temp_home = tempfile.TemporaryDirectory(prefix="fx-first-frame-home-")
-        env["HOME"] = temp_home.name
-    for pair in args.env:
-        key, sep, value = pair.partition("=")
-        if not sep:
-            sys.exit(f"error: --env expects KEY=VALUE, got {pair!r}")
-        env[key] = value
+    try:
+        if args.isolated_home:
+            temp_home = tempfile.TemporaryDirectory(prefix="fx-first-frame-home-")
+            env["HOME"] = temp_home.name
+        for pair in args.env:
+            key, sep, value = pair.partition("=")
+            if not sep:
+                sys.exit(f"error: --env expects KEY=VALUE, got {pair!r}")
+            env[key] = value
 
-    hashes = {binary: file_sha256(binary) for binary in binaries}
-    for _ in range(args.warmup):
-        for binary in binaries:
-            run_once(binary, args.cwd, env, args.window, args.marker, args.rows, args.cols, background_reply)
+        hashes = {binary: file_sha256(binary) for binary in binaries}
+        schedule = balanced_schedule(len(binaries), args.runs, warmup_per_arm=args.warmup)
+        for arm_index in schedule.warmup:
+            run_once(binaries[arm_index], args.cwd, env, args.window, args.marker, args.rows, args.cols,
+                     background_reply)
 
-    samples = {binary: [] for binary in binaries}
-    for round_index in range(args.runs):
-        for binary in binaries:
+        samples = {binary: [] for binary in binaries}
+        total_steps = len(schedule.measured)
+        for step_index, arm_index in enumerate(schedule.measured):
+            binary = binaries[arm_index]
             sample = run_once(binary, args.cwd, env, args.window, args.marker, args.rows, args.cols,
                               background_reply)
-            sample["round"] = round_index
+            sample["round"] = len(samples[binary])
+            sample["step"] = step_index
             samples[binary].append(sample)
-        print(f"\rround {round_index + 1}/{args.runs}", end="", file=sys.stderr, flush=True)
-    print(file=sys.stderr)
-    changed = [binary for binary in binaries if file_sha256(binary) != hashes[binary]]
-    if changed:
-        sys.exit(f"error: binary changed during the run, results discarded: {', '.join(changed)}")
+            if (step_index + 1) % len(binaries) == 0 or step_index + 1 == total_steps:
+                completed = (step_index + 1) // len(binaries)
+                print(f"\rround {completed}/{args.runs}", end="", file=sys.stderr, flush=True)
+        print(file=sys.stderr)
+        changed = [binary for binary in binaries if file_sha256(binary) != hashes[binary]]
+        if changed:
+            sys.exit(f"error: binary changed during the run, results discarded: {', '.join(changed)}")
 
-    summaries = {binary: summarize(samples[binary]) for binary in binaries}
-    print_table(binaries, summaries)
-    if args.json:
-        with open(args.json, "w") as out:
-            json.dump({"binaries": binaries, "sha256": hashes, "cwd": args.cwd, "isolated_home": args.isolated_home,
-                       "background_reply": background_reply,
-                       "window_s": args.window, "samples": samples, "summaries": summaries}, out, indent=2)
-    if temp_home:
-        temp_home.cleanup()
+        summaries = {binary: summarize(samples[binary]) for binary in binaries}
+        print_table(binaries, summaries)
+        if args.json:
+            with open(args.json, "w") as out:
+                json.dump({"binaries": binaries, "sha256": hashes, "cwd": args.cwd, "isolated_home": args.isolated_home,
+                           "background_reply": background_reply,
+                           "window_s": args.window, "samples": samples, "summaries": summaries}, out, indent=2)
+    finally:
+        if temp_home:
+            temp_home.cleanup()
     if any(s["failed"] or s["missing_frame"] for s in summaries.values()):
         sys.exit(1)
 

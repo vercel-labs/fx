@@ -24,32 +24,36 @@ if (process.argv.includes("child")) {
   process.env.LIBFX_ENV_GROWTH_BEFORE = "1";
   const home = await mkdtemp(join(tmpdir(), "libfx-env-home-"));
   const workspaceRoot = await mkdtemp(join(tmpdir(), "libfx-env-workspace-"));
-  const stream = [
-    'data: {"type":"text-delta","delta":"ok"}\n\n',
-    'data: {"type":"finish","finishReason":{"unified":"stop","raw":"stop"},"usage":{"inputTokens":{"total":1},"outputTokens":{"total":1}},"providerMetadata":{"gateway":{"generationId":"gen_01ARZ3NDEKTSV4RRFFQ69G5FAV"}}}\n\n',
-    "data: [DONE]\n\n",
-  ].join("");
-  const engine = await createFxEngine({
-    nativeAddon: addon,
-    backend: "native",
-    fetch: async (_input, init) => (init.method === "GET"
-      ? Response.json({ object: "list", data: [{ id: "native/test-model", type: "language" }] })
-      : new Response(stream, { headers: { "content-type": "text/event-stream" } })),
-    home,
-    workspaceRoot,
-    apiKey: "env-growth-key",
-    gatewayChatUrl: "http://127.0.0.1:9/chat",
-    model: "native/test-model",
-  });
-  for (let index = 0; index < names; index += 1) process.env[`LIBFX_ENV_GROWTH_${index}`] = "x".repeat(32);
-  for (let round = 0; round < 3; round += 1) {
-    const turn = engine.prompt(`round ${round}`);
-    for await (const _ of turn) {}
-    assert.equal((await turn.result).stopReason, "end_turn");
+  let engine;
+  try {
+    const stream = [
+      'data: {"type":"text-delta","delta":"ok"}\n\n',
+      'data: {"type":"finish","finishReason":{"unified":"stop","raw":"stop"},"usage":{"inputTokens":{"total":1},"outputTokens":{"total":1}},"providerMetadata":{"gateway":{"generationId":"gen_01ARZ3NDEKTSV4RRFFQ69G5FAV"}}}\n\n',
+      "data: [DONE]\n\n",
+    ].join("");
+    engine = await createFxEngine({
+      nativeAddon: addon,
+      backend: "native",
+      fetch: async (_input, init) => (init.method === "GET"
+        ? Response.json({ object: "list", data: [{ id: "native/test-model", type: "language" }] })
+        : new Response(stream, { headers: { "content-type": "text/event-stream" } })),
+      home,
+      workspaceRoot,
+      apiKey: "env-growth-key",
+      gatewayChatUrl: "http://127.0.0.1:9/chat",
+      model: "native/test-model",
+    });
+    for (let index = 0; index < names; index += 1) process.env[`LIBFX_ENV_GROWTH_${index}`] = "x".repeat(32);
+    for (let round = 0; round < 3; round += 1) {
+      const turn = engine.prompt(`round ${round}`);
+      for await (const _ of turn) {}
+      assert.equal((await turn.result).stopReason, "end_turn");
+    }
+  } finally {
+    await engine?.close();
+    await rm(home, { recursive: true, force: true });
+    await rm(workspaceRoot, { recursive: true, force: true });
   }
-  await engine.close();
-  await rm(home, { recursive: true, force: true });
-  await rm(workspaceRoot, { recursive: true, force: true });
   process.exit(0);
 }
 

@@ -98,6 +98,15 @@ jobs:
             exit 1
           fi
 
+      - name: Guard arm64 PGSO binary
+        env:
+          EXPECTED_SHA256: ${{ inputs.expected_sha256 }}
+        run: |
+          python3 -m scripts.release_guard check-binary \
+            --binary "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx" \
+            --target aarch64-macos \
+            --expected-sha256 "$EXPECTED_SHA256"
+
       # Release's validate-only path also signs a 4096-byte page control and
       # its "Verify notarized arm64 binaries" step runs both binaries with
       # --version and help. This job must never run the downloaded binary, so

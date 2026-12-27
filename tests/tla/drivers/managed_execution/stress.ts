@@ -15,10 +15,10 @@
 //   bun tests/tla/drivers/managed_execution/stress.ts --rounds 300
 //
 // Exit codes: 0 every check held, 1 a check failed, 2 a harness failure.
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { binary, targetHelpers, testEnvironment } from "../lib/context";
+import { binary, parseToolResultJson, targetHelpers, testEnvironment } from "../lib/context";
 import { outDir } from "../lib/tlc";
 
 const MODEL = "openai/gpt-5.5";
@@ -34,22 +34,12 @@ function option(name: string, fallback: number): number {
 
 const options = { sessions: option("--sessions", 60), rounds: option("--rounds", 100), floodMb: option("--flood-mb", 200) };
 
-function contentText(content: unknown): string {
-  if (typeof content === "string") return content;
-  if (Array.isArray(content)) return content.map(contentText).join("");
-  if (content && typeof content === "object") {
-    const value = content as Record<string, unknown>;
-    return [contentText(value.text), contentText(value.value), contentText(value.content)].join("");
-  }
-  return "";
-}
-
 function shellResult(body: string, callId: string): Record<string, any> {
   const prompt = (JSON.parse(body) as { prompt: Array<{ content: unknown }> }).prompt;
   for (const message of prompt) {
     if (!Array.isArray(message.content)) continue;
     for (const part of message.content as Array<Record<string, unknown>>) {
-      if (part.type === "tool-result" && part.toolCallId === callId) return JSON.parse(contentText(part.output));
+      if (part.type === "tool-result" && part.toolCallId === callId) return parseToolResultJson(part.output);
     }
   }
   throw new Error(`missing tool result for ${callId}`);
@@ -222,10 +212,14 @@ async function rearm(out: string): Promise<string[]> {
   const { failures, trace } = await play("rearm", limitMs, (body, now, workspace) => {
     const k = step++;
     if (k === 0) {
+      // Wait on kernel file events instead of polling with `sleep 0.05`: a 20 Hz
+      // fork loop exceeds `min_cpu_growth_ns` (10 ms) and is treated as active CPU
+      // work, deferring `quiet_crossing` under QuietWait.tla.
+      writeFileSync(join(workspace, "events"), "");
       return fakeGatewayToolCall("rearm_run", "shell", {
         request: {
           action: "run",
-          command: "i=0; while :; do if [ -f \"step-$i\" ]; then rm -f \"step-$i\"; printf 'tick-%d\\n' \"$i\"; i=$((i+1)); fi; sleep 0.05; done",
+          command: "exec tail -n +1 -f events",
           profile: "clean",
           yield_time_ms: 0,
         },
@@ -245,7 +239,7 @@ async function rearm(out: string): Promise<string[]> {
     }
     if (k <= options.rounds) {
       const round = k - 1;
-      writeFileSync(join(workspace, `step-${round}`), "");
+      appendFileSync(join(workspace, "events"), `tick-${round}\n`);
       waitStarted = Date.now();
       return fakeGatewayToolCall(`rearm_wait_${round}`, "shell", {
         request: { action: "interact", session_id: sessionId, yield_time_ms: INTERACT_YIELD_MS },

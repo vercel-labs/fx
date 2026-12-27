@@ -193,7 +193,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_runs_on_a_schedule_and_on_request_only(self) -> None:
         self.assertEqual({"schedule", "workflow_dispatch"}, set(top_level_triggers(self.workflow)))
-        self.assertIn('cron: "17 1,4,19 * * *"', self.workflow)
+        self.assertIn('cron: "17 1,4,9 * * *"', self.workflow)
 
     def test_never_cancels_a_running_pass(self) -> None:
         group, cancel = concurrency(self.workflow)

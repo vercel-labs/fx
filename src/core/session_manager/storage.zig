@@ -84,7 +84,7 @@ const Stat = struct {
 
 /// `t` in whole milliseconds, as `std.Io.Timestamp.toMilliseconds` gives it,
 /// but held at the ends of `i64` where that would not fit: a file system can
-/// report a time whose milliseconds do not fit an `i64` (R3.1).
+/// report a time whose milliseconds do not fit an `i64` (RULES S6).
 fn timestampMs(t: std.Io.Timestamp) i64 {
     const ms = @divTrunc(t.nanoseconds, std.time.ns_per_ms);
     return std.math.cast(i64, ms) orelse if (ms < 0) std.math.minInt(i64) else std.math.maxInt(i64);
@@ -202,7 +202,7 @@ pub const Storage = struct {
 
     /// Opens an existing regular file. A symlink, a folder, or any other kind
     /// of file, such as a FIFO, is Refused. The open itself does not block: a
-    /// FIFO with no writer would hold a blocking open forever (RULES.md R3.1).
+    /// FIFO with no writer would hold a blocking open forever (RULES.md S6).
     pub fn openFile(s: Storage, dir: Dir, name: []const u8, access: Access) Error!File {
         try s.alive();
         assertComponent(name);
@@ -916,6 +916,8 @@ test "a failed open keeps its cause: EROFS is ReadOnly, and a socket or device i
 }
 
 test "a read-only file is written through its own handle and opens read-only only" {
+    const testing_permissions = @import("testing_permissions");
+    try testing_permissions.skipIfWritePermissionsBypassed();
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const s: Storage = .{ .io = testing.io };

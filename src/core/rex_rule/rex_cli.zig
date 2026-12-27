@@ -862,34 +862,27 @@ test "rex resume cli keeps a call's child listed until its group is killed when 
     try testing.expect(process_group.stopOfListedForTest(KillWhileListed.pid.load(.seq_cst)) == null);
 }
 
-const CancelLater = struct {
-    cancel: *std.atomic.Value(bool),
-
-    fn run(self: *CancelLater) void {
-        // Paces the cancel so it lands while the call waits; the test asserts the return time, not this delay.
-        io_mod.sleep(100 * std.time.ns_per_ms);
-        self.cancel.store(true, .release);
-    }
-};
-
 test "rex resume cli returns quickly when cancel is set during a call" {
-    var fake = try Fake.create(
-        \\#!/bin/sh
-        \\exec sleep 10
-        \\
-    );
+    var fake = try Fake.create("");
     defer fake.deinit();
+    const started = try fake.joinZ("started");
+    try testing_fifo.makeFifo(started);
+    const script = try fake.arena.allocator().print(
+        "#!/bin/sh\necho ready > \"{s}\"\nexec sleep 10\n",
+        .{started},
+    );
+    try fake.writeRex(script);
     var cancel = std.atomic.Value(bool).init(false);
     var cli = try fake.cli(&cancel);
-    var r = cli.rex();
-    var canceller: CancelLater = .{ .cancel = &cancel };
-    const canceller_thread = try std.Thread.spawn(.{}, CancelLater.run, .{&canceller});
-    var buf: [records.max_answer_bytes]u8 = undefined;
-    const started = io_mod.awakeMilliTimestamp();
-    const got = r.records(r.ctx, &buf);
-    canceller_thread.join();
-    try testing.expect(got == null);
-    try testing.expect(io_mod.awakeMilliTimestamp() - started < 2000);
+    var call: BoundedCall = .{ .cli = &cli };
+    try call.start();
+    const ready = waitForLine(started);
+    cancel.store(true, .release);
+    const ended = call.endsWithin(end_margin_ms);
+    call.finish();
+    try ready;
+    try testing.expect(ended);
+    try testing.expect(call.result == null);
 }
 
 test "rex resume cli pause returns false at once when cancel is already set" {

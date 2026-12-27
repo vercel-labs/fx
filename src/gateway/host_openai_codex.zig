@@ -28,6 +28,7 @@ pub fn provider(context: *Context) stream_provider.Provider {
         .project_replay_fn = responses_protocol.selectReplayParts,
         .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
         .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
+        .image_limits_fn = vercel_model_policy.openaiImageLimits,
     };
 }
 

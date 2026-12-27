@@ -1,4 +1,4 @@
-//! The HTTP side of the built-in remote runner (spec 3.10, R2, R4.8): the
+//! The HTTP side of the built-in remote runner (spec 3.10, R2, RULES S3): the
 //! origin each request goes to, the token it carries, and the one request
 //! function that setup and run calls share. Every request has the call's
 //! cancel flag and a deadline, and its response body is bounded.
@@ -11,13 +11,13 @@ const gateway_client = @import("../../../gateway/client.zig");
 const credentials = @import("credentials.zig");
 
 const default_origin = "https://api.vercel.com";
-/// The variable the caller reads for the override (spec 3.10, registered in R5.1).
+/// The variable the caller reads for the override (spec 3.10, registered in RULES W1).
 pub const override_env = "FX_TEST_VERCEL_API_URL";
 /// The token every request carries while the test override is honored (spec 3.10).
 pub const test_token = "fx-test-token";
-/// The deadline of one request, from its start to the end of its body (R2.3).
+/// The deadline of one request, from its start to the end of its body (RULES D10).
 pub const request_deadline_ms: i64 = 10_000;
-/// The largest response body one request reads (R3.7).
+/// The largest response body one request reads (RULES D8).
 pub const max_response_bytes: usize = 256 * 1024;
 
 pub const Kind = enum { default, loopback_test, ignored_override };
@@ -71,7 +71,7 @@ pub fn bearerToken(base: BaseUrl, real: credentials.Token) []const u8 {
 }
 
 /// One request. `step` names the caller's step in the trace line; the trace
-/// names the step and the HTTP status only (U12, R4.8), never the path, the
+/// names the step and the HTTP status only (U12, RULES S3), never the path, the
 /// body, the token or a header.
 pub const Call = struct {
     step: []const u8,

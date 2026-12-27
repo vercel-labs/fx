@@ -1,5 +1,6 @@
 const std = @import("std");
 const debug_trace = @import("../shared/debug_trace.zig");
+const display_width = @import("../shared/display_width.zig");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const tool_result_cut_marker = @import("../shared/tool_result_cut_marker.zig");
@@ -8,6 +9,8 @@ const testing_allocator = @import("../shared/testing_allocator.zig");
 const Allocator = std.mem.Allocator;
 
 pub const default_max_tool_result_bytes: usize = 64 * 1024;
+pub const default_max_query_line_bytes: usize = 2000;
+pub const line_clip_ellipsis = "...";
 const unsized_tool_view_max_bytes: usize = 16 * 1024;
 pub const min_configured_tool_result_bytes: usize = 1024;
 
@@ -47,6 +50,180 @@ pub fn decimalDigitCount(value: usize) usize {
     var digits: usize = 1;
     while (n >= 10) : (digits += 1) n /= 10;
     return digits;
+}
+
+const ClippedLine = struct {
+    start: usize,
+    end: usize,
+    clipped_head: bool,
+    clipped_tail: bool,
+
+    pub fn emittedBytes(self: ClippedLine) usize {
+        return (if (self.clipped_head) line_clip_ellipsis.len else 0) +
+            (self.end - self.start) +
+            (if (self.clipped_tail) line_clip_ellipsis.len else 0);
+    }
+
+    pub fn slice(self: ClippedLine, line: []const u8) []const u8 {
+        return line[self.start..self.end];
+    }
+};
+
+fn validUtf8Step(text: []const u8, index: usize) ?usize {
+    if (index >= text.len) return null;
+    if (text[index] < 0x80) return 1;
+    const seq_len = std.unicode.utf8ByteSequenceLength(text[index]) catch return null;
+    if (index + seq_len > text.len) return null;
+    _ = display_width.decodeUtf8Sequence(text[index .. index + seq_len]) catch return null;
+    return seq_len;
+}
+
+/// Snaps `index` forward to the start of a valid UTF-8 sequence at or after
+/// `index`, or `text.len` if only continuation or invalid bytes remain.
+pub fn utf8ValidForwardBoundary(text: []const u8, index: usize) usize {
+    var i = @min(index, text.len);
+    while (i < text.len) : (i += 1) {
+        if (validUtf8Step(text, i) != null) return i;
+    }
+    return text.len;
+}
+
+/// Snaps `index` backward so `text[0..result]` does not end with an incomplete
+/// or invalid UTF-8 sequence, including when `index == text.len`.
+pub fn utf8ValidBackwardBoundary(text: []const u8, index: usize) usize {
+    var end = @min(index, text.len);
+    while (end > 0) : (end -= 1) {
+        if (text[end - 1] < 0x80) return end;
+        const max_back = @min(end, 4);
+        var seq_start = end - 1;
+        while (end - seq_start < max_back and (text[seq_start] & 0b1100_0000) == 0b1000_0000) {
+            seq_start -= 1;
+        }
+        if (display_width.decodeUtf8Sequence(text[seq_start..end])) |_| {
+            return end;
+        } else |_| {}
+    }
+    return 0;
+}
+
+/// Computes a UTF-8-safe window of `line` centered around `[match_start, match_start + match_len)`
+/// so that the window plus any `"..."` head/tail markers fits within `max_bytes`.
+pub fn clipLineAroundMatch(line: []const u8, match_start_raw: usize, match_len_raw: usize, max_bytes: usize) ClippedLine {
+    const effective_len = utf8ValidBackwardBoundary(line, line.len);
+    const effective = line[0..effective_len];
+    if (effective.len <= max_bytes) {
+        return .{ .start = 0, .end = effective.len, .clipped_head = false, .clipped_tail = false };
+    }
+    if (max_bytes == 0) {
+        return .{ .start = 0, .end = 0, .clipped_head = false, .clipped_tail = false };
+    }
+
+    const match_start = @min(match_start_raw, effective.len);
+    const match_end = @min(match_start +| match_len_raw, effective.len);
+    const match_len = match_end - match_start;
+
+    if (max_bytes >= line_clip_ellipsis.len) {
+        const single_budget = max_bytes - line_clip_ellipsis.len;
+        const half_extra = if (match_len <= single_budget) (single_budget - match_len) / 2 else 0;
+        if (match_start == 0 or (match_len <= single_budget and match_start <= half_extra)) {
+            const safe_end = utf8ValidBackwardBoundary(effective, single_budget);
+            return .{ .start = 0, .end = safe_end, .clipped_head = false, .clipped_tail = safe_end < effective.len };
+        }
+        if (match_len <= single_budget and effective.len - match_end <= half_extra) {
+            const safe_start = utf8ValidForwardBoundary(effective, effective.len -| single_budget);
+            return .{ .start = safe_start, .end = effective.len, .clipped_head = safe_start > 0, .clipped_tail = false };
+        }
+    }
+
+    if (max_bytes >= 2 * line_clip_ellipsis.len) {
+        const double_budget = max_bytes - 2 * line_clip_ellipsis.len;
+        var raw_start: usize = undefined;
+        var raw_end: usize = undefined;
+        if (match_len <= double_budget) {
+            const before = (double_budget - match_len) / 2;
+            raw_start = match_start -| before;
+            raw_end = @min(effective.len, raw_start +| double_budget);
+            if (raw_end == effective.len) raw_start = effective.len -| double_budget;
+        } else {
+            raw_start = match_start;
+            raw_end = @min(effective.len, match_start +| double_budget);
+        }
+        const safe_start = utf8ValidForwardBoundary(effective, raw_start);
+        const safe_end = @max(safe_start, utf8ValidBackwardBoundary(effective, raw_end));
+        return .{ .start = safe_start, .end = safe_end, .clipped_head = safe_start > 0, .clipped_tail = safe_end < effective.len };
+    }
+
+    if (max_bytes >= line_clip_ellipsis.len) {
+        const budget = max_bytes - line_clip_ellipsis.len;
+        const safe_start = utf8ValidForwardBoundary(effective, match_start);
+        const safe_end = @max(safe_start, utf8ValidBackwardBoundary(effective, @min(effective.len, match_start +| budget)));
+        return .{ .start = safe_start, .end = safe_end, .clipped_head = true, .clipped_tail = false };
+    }
+
+    const safe_start = utf8ValidForwardBoundary(effective, match_start);
+    const safe_end = @max(safe_start, utf8ValidBackwardBoundary(effective, @min(effective.len, match_start +| max_bytes)));
+    return .{ .start = safe_start, .end = safe_end, .clipped_head = false, .clipped_tail = false };
+}
+
+fn jsonEncodedToken(slice: []const u8, buf: *[16]u8) ?[]const u8 {
+    var fixed = std.Io.Writer.fixed(buf);
+    text_utils.writeJsonString(&fixed, slice) catch return null;
+    const out = fixed.buffered();
+    if (out.len < 2) return null;
+    return out[1 .. out.len - 1];
+}
+
+fn jsonEncodedStringLen(query: []const u8) usize {
+    var len: usize = 2;
+    var index: usize = 0;
+    while (index < query.len) {
+        const b = query[index];
+        if (b >= 0x20 and b < 0x7f and b != '"' and b != '\\') {
+            len +|= 1;
+            index += 1;
+            continue;
+        }
+        const step = validUtf8Step(query, index) orelse return std.math.maxInt(usize);
+        var token_buf: [16]u8 = undefined;
+        const token = jsonEncodedToken(query[index .. index + step], &token_buf) orelse return std.math.maxInt(usize);
+        len +|= token.len;
+        index += step;
+    }
+    return len;
+}
+
+/// Writes `query` as a JSON string fitting within `max_json_bytes` (including
+/// quotes), truncating to a valid UTF-8 prefix plus `"..."` when it overflows.
+pub fn writeBoundedQueryJson(writer: *std.Io.Writer, query: []const u8, max_json_bytes: usize) std.Io.Writer.Error!void {
+    if (jsonEncodedStringLen(query) <= max_json_bytes) {
+        return text_utils.writeJsonCompact(query, writer);
+    }
+    if (max_json_bytes < 2 + line_clip_ellipsis.len) {
+        return writer.writeAll("\"\"");
+    }
+    const inner_budget = max_json_bytes - 2 - line_clip_ellipsis.len;
+    try writer.writeByte('"');
+    var written: usize = 0;
+    var index: usize = 0;
+    while (index < query.len) {
+        const b = query[index];
+        if (b >= 0x20 and b < 0x7f and b != '"' and b != '\\') {
+            if (written + 1 > inner_budget) break;
+            try writer.writeByte(b);
+            written += 1;
+            index += 1;
+            continue;
+        }
+        const step = validUtf8Step(query, index) orelse break;
+        var token_buf: [16]u8 = undefined;
+        const token = jsonEncodedToken(query[index .. index + step], &token_buf) orelse break;
+        if (written + token.len > inner_budget) break;
+        try writer.writeAll(token);
+        written += token.len;
+        index += step;
+    }
+    try writer.writeAll(line_clip_ellipsis);
+    try writer.writeByte('"');
 }
 
 /// Computes UTF-8-safe head and tail byte indices for cutting `text` to fit
@@ -373,4 +550,113 @@ test "prepareModelOutput keeps complete codepoints at the cap" {
         try std.testing.expect(std.unicode.utf8ValidateSlice(prefix));
         try std.testing.expect(std.mem.endsWith(u8, prefix, "\xc3\xa9"));
     }
+}
+
+test "w11 clipLineAroundMatch centers matches and keeps valid UTF-8 boundaries" {
+    // Short line passes through unchanged.
+    const short = clipLineAroundMatch("hello world", 6, 5, 100);
+    try std.testing.expectEqual(@as(usize, 0), short.start);
+    try std.testing.expectEqual(@as(usize, 11), short.end);
+    try std.testing.expect(!short.clipped_head and !short.clipped_tail);
+
+    // Match at start: no leading ellipsis.
+    const head_line = "NEEDLE" ++ text_utils.repeat("x", 100);
+    const head = clipLineAroundMatch(head_line, 0, 6, 20);
+    try std.testing.expectEqual(@as(usize, 0), head.start);
+    try std.testing.expectEqual(@as(usize, 17), head.end);
+    try std.testing.expect(!head.clipped_head and head.clipped_tail);
+    try std.testing.expectEqual(@as(usize, 20), head.emittedBytes());
+
+    // Match at end: no trailing ellipsis.
+    const tail_line = text_utils.repeat("x", 100) ++ "NEEDLE";
+    const tail = clipLineAroundMatch(tail_line, 100, 6, 20);
+    try std.testing.expectEqual(@as(usize, 106), tail.end);
+    try std.testing.expectEqual(@as(usize, 89), tail.start);
+    try std.testing.expect(tail.clipped_head and !tail.clipped_tail);
+    try std.testing.expectEqual(@as(usize, 20), tail.emittedBytes());
+
+    // Match in middle: both ellipses and balanced context.
+    const mid_line = text_utils.repeat("p", 500) ++ "NEEDLE" ++ text_utils.repeat("q", 500);
+    const mid = clipLineAroundMatch(mid_line, 500, 6, 40);
+    try std.testing.expect(mid.clipped_head and mid.clipped_tail);
+    try std.testing.expect(mid.emittedBytes() <= 40);
+    try std.testing.expect(std.mem.find(u8, mid.slice(mid_line), "ppppppNEEDLEqqqqqq") != null);
+
+    // Multi-byte UTF-8 and trailing incomplete codepoint (index == len).
+    const utf8_line = text_utils.repeat("\xf0\x9f\x98\x80", 20) ++ "HIT" ++ text_utils.repeat("\xc3\xa9", 20);
+    for (0..48) |cap| {
+        const c = clipLineAroundMatch(utf8_line, 80, 3, cap);
+        try std.testing.expect(c.emittedBytes() <= cap);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(c.slice(utf8_line)));
+        if (cap >= 9) try std.testing.expect(std.mem.find(u8, c.slice(utf8_line), "HIT") != null);
+    }
+
+    const truncated_tail = "abc\xe2\x98";
+    try std.testing.expectEqual(@as(usize, 3), utf8ValidBackwardBoundary(truncated_tail, truncated_tail.len));
+    const trimmed = clipLineAroundMatch(truncated_tail, 0, 1, 20);
+    try std.testing.expectEqualStrings("abc", trimmed.slice(truncated_tail));
+    try std.testing.expectEqual(@as(usize, 0), utf8ValidBackwardBoundary("\x80\xff\xc0\xaf", 4));
+    try std.testing.expectEqual(@as(usize, 4), utf8ValidForwardBoundary("\x80\xff\xc0\xaf", 0));
+
+    // Match longer than max_bytes still stays bounded.
+    const long_match = "xx" ++ text_utils.repeat("M", 50) ++ "yy";
+    const lm = clipLineAroundMatch(long_match, 2, 50, 16);
+    try std.testing.expect(lm.emittedBytes() <= 16);
+    try std.testing.expect(std.mem.startsWith(u8, lm.slice(long_match), "MMM"));
+
+    // writeBoundedQueryJson emits valid bounded JSON with ellipsis when oversized.
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try writeBoundedQueryJson(&out.writer, "ab\"cd\xf0\x9f\x98\x80ef", 12);
+    try std.testing.expect(out.written().len <= 12);
+    try std.testing.expect(std.mem.endsWith(u8, out.written(), "...\""));
+    var parsed = try std.json.parseFromSlice([]const u8, std.testing.allocator, out.written(), .{});
+    defer parsed.deinit();
+}
+
+const clip_line_around_match_buffer_bytes = 4096;
+
+fn fuzzClipLineAroundMatch(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [clip_line_around_match_buffer_bytes]u8 = undefined;
+    const raw = buffer[0..smith.slice(&buffer)];
+    const raw_len_u32: u32 = @intCast(raw.len);
+    const match_start: usize = smith.valueRangeAtMost(u32, 0, raw_len_u32 + 4);
+    const match_len: usize = smith.valueRangeAtMost(u32, 0, raw_len_u32 + 4);
+    const max_bytes: usize = smith.valueRangeAtMost(u32, 0, raw_len_u32 + 16);
+
+    const clipped = clipLineAroundMatch(raw, match_start, match_len, max_bytes);
+    try std.testing.expect(clipped.start <= clipped.end);
+    try std.testing.expect(clipped.end <= raw.len);
+    try std.testing.expect(clipped.emittedBytes() <= max_bytes);
+
+    if (std.unicode.utf8ValidateSlice(raw)) {
+        try std.testing.expect(std.unicode.utf8ValidateSlice(clipped.slice(raw)));
+        if (raw.len <= max_bytes) {
+            try std.testing.expectEqual(@as(usize, 0), clipped.start);
+            try std.testing.expectEqual(raw.len, clipped.end);
+            try std.testing.expect(!clipped.clipped_head and !clipped.clipped_tail);
+        } else if (match_start <= raw.len and match_len <= raw.len - match_start and
+            utf8ValidForwardBoundary(raw, match_start) == match_start and
+            utf8ValidBackwardBoundary(raw, match_start + match_len) == match_start + match_len and
+            max_bytes >= match_len + 2 * line_clip_ellipsis.len)
+        {
+            try std.testing.expect(clipped.start <= match_start);
+            try std.testing.expect(clipped.end >= match_start + match_len);
+        }
+    }
+}
+
+test "clipLineAroundMatch stays bounded and preserves valid UTF-8 boundaries on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzClipLineAroundMatch, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "abc\xe2\x98",
+            "prefix \xf0\x9f\x98\x80 NEEDLE \xc3\xa9 suffix",
+            "\x80\xff\xc0\xaf",
+        }) ++ @import("fuzz_corpus").clip_line_around_match.*),
+    });
+}
+
+test "every saved input of the clip_line_around_match fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").clip_line_around_match, clip_line_around_match_buffer_bytes);
 }

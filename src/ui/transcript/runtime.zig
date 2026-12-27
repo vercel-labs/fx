@@ -25,6 +25,7 @@ const footer_viewport_runtime = @import("../footer/viewport.zig");
 const footer_row_text = @import("../footer/row_text.zig");
 const render_request = @import("../render_request.zig");
 const command_output_runtime = @import("command_output_runtime.zig");
+const history_fill_test_controls = @import("history_fill_test_controls.zig");
 const input_visual_layout = @import("../input/visual_layout.zig");
 const render_engine = @import("../render_engine.zig");
 const build_checkpoint = @import("../render_engine/build_checkpoint.zig");
@@ -6713,87 +6714,6 @@ const proof_feed_bytes_with_input: usize = 16 * 1024;
 /// The smallest per-frame history budget `FX_TEST_HISTORY_SLICE_BYTES` may set.
 const min_test_history_bytes_per_frame: usize = 256;
 const history_slice_bytes_env = "FX_TEST_HISTORY_SLICE_BYTES";
-const history_fill_release_env = "FX_TEST_HISTORY_FILL_RELEASE";
-const history_fill_isolated_gateway_env = "FX_TEST_GATEWAY_CHAT_URL";
-const history_fill_max_hold_ms: i64 = 60_000;
-
-/// Non-blocking test-only gate for history catch-up slices
-/// (`FX_TEST_HISTORY_FILL_RELEASE`). When both `FX_TEST_GATEWAY_CHAT_URL` and
-/// an absolute release path are set, history catch-up pauses cleanly after the
-/// resumed view paints without blocking input, turns, or renders until the
-/// release file appears (or `history_fill_max_hold_ms` elapses), then
-/// permanently disables itself. Normal runs perform zero filesystem I/O.
-const HistoryFillHold = struct {
-    state: State = .uninitialized,
-    deadline_ms: i64 = 0,
-
-    const State = enum { uninitialized, disabled, active };
-
-    fn init(self: *HistoryFillHold) void {
-        if (comptime @import("builtin").target.os.tag == .wasi or @import("builtin").is_test) {
-            self.state = .disabled;
-            return;
-        }
-        if (self.state != .uninitialized) return;
-        _ = self.isHeldWith(
-            io_mod.getenvAbsolutePath(history_fill_release_env),
-            hasIsolatedTestGateway(),
-            io_mod.milliTimestamp(),
-            releasePathExists,
-        );
-    }
-
-    fn isActive(self: *const HistoryFillHold) bool {
-        return self.state == .active;
-    }
-
-    fn pollReleased(self: *HistoryFillHold) bool {
-        if (self.state != .active) return false;
-        return !self.isHeldWith(
-            io_mod.getenvAbsolutePath(history_fill_release_env),
-            hasIsolatedTestGateway(),
-            io_mod.milliTimestamp(),
-            releasePathExists,
-        );
-    }
-
-    fn isHeldWith(
-        self: *HistoryFillHold,
-        release_path: ?[]const u8,
-        has_test_gateway: bool,
-        now_ms: i64,
-        existsFn: *const fn ([]const u8) bool,
-    ) bool {
-        if (self.state == .disabled) return false;
-        const path = if (has_test_gateway) release_path orelse {
-            self.state = .disabled;
-            return false;
-        } else {
-            self.state = .disabled;
-            return false;
-        };
-        if (self.state == .uninitialized) {
-            self.state = .active;
-            self.deadline_ms = now_ms + history_fill_max_hold_ms;
-        }
-        if (now_ms >= self.deadline_ms or existsFn(path)) {
-            self.state = .disabled;
-            return false;
-        }
-        return true;
-    }
-
-    fn hasIsolatedTestGateway() bool {
-        const url = io_mod.getenv(history_fill_isolated_gateway_env) orelse return false;
-        return url.len > 0;
-    }
-
-    fn releasePathExists(path: []const u8) bool {
-        std.Io.Dir.accessAbsolute(io_mod.getIo(), path, .{}) catch return false;
-        return true;
-    }
-};
-
 /// Returns `history_bytes_per_frame`, or `value` parsed as base-10 bytes
 /// and clamped to `[min_test_history_bytes_per_frame, history_bytes_per_frame]`.
 /// Unset or non-integer values keep the default.
@@ -7094,6 +7014,13 @@ pub const TranscriptNotebook = struct {
     /// syncs every block; otherwise only the stale ones
     /// (`command_output_runtime.syncCommandOutputBlockEntriesAt`).
     command_entries_sync_key: ?u64 = null,
+    /// Lookup state for `command_output_blocks` (lifecycle and canonical entry
+    /// ids, override candidates). Rebuilt lazily when a direct edit leaves it
+    /// out of sync.
+    command_output_index: command_output_runtime.BlockIndex = .{},
+    /// False while a mutation may have left orphaned command state that a
+    /// prune must clean before an append may skip pruning.
+    command_output_state_clean: bool = true,
     full_transcript_content_revision: u64 = 0,
     compact_transcript_source_cache: CompactTranscriptSourceCache = .{},
     /// Structured-entry store used to regenerate transcript bytes at the
@@ -7157,6 +7084,7 @@ const transcript_slot_fields = [_][:0]const u8{
     "assistant_tail",
     "assistant_tail_revision",
     "tail_block_previews",
+    "held_block_buffer",
     "notebook",
     "cursor_row",
     "cursor_col",
@@ -7166,6 +7094,7 @@ const transcript_slot_fields = [_][:0]const u8{
     "transcript_band_dirty",
     "has_painted_transcript",
     "flow_unwritten",
+    "resume_committed_history",
     "last_visible_transcript_top_row",
     "last_visible_transcript_start_line",
     "last_visible_transcript_partial_skip_rows",
@@ -7183,6 +7112,7 @@ const transcript_slot_fields = [_][:0]const u8{
     "frozen_prefix",
     "frozen_prefix_source",
     "derived_source",
+    "preparation_read_only",
     "shadow_reply_follows",
     "transcript_window",
     "transcript_archive_available",
@@ -7276,6 +7206,7 @@ const transcript_screen_fields = [_][:0]const u8{
     "keeps_held_screen",
     "inline_images",
     "screen_paint_cut",
+    "last_screen_write_accepted_bytes",
     "detached_commit_alloc",
     "ui_observer",
     "tail_last_line",
@@ -7346,6 +7277,17 @@ pub const StagedAssistantTail = struct {
     }
 };
 
+pub const SuspendPrimaryCleanup = union(enum) {
+    keep_committed,
+    erase_from_row: u16,
+};
+
+const ResumeCommittedHistory = struct {
+    visual_offset: u32,
+    source_cols: u16,
+    visible_non_space_bytes: usize,
+};
+
 pub const TranscriptRuntime = struct {
     staged_assistant_tails: std.ArrayList(StagedAssistantTail) = .empty,
     staged_assistant_tails_alloc: ?Allocator = null,
@@ -7353,6 +7295,7 @@ pub const TranscriptRuntime = struct {
     staged_tail_prefix: StagedTailPrefixState = .{},
     /// The unfinished assistant text and blocks, drawn after the committed rows.
     assistant_tail: std.ArrayList(render_engine.transcript_blocks.TranscriptEntry) = .empty,
+    held_block_buffer: HeldBlockBuffer = .{},
     /// Monotonic counter bumped on every mutation to `assistant_tail` or its
     /// preview state, so `CompactTranscriptSourceCache` reuses and shares the
     /// prepared source across unchanged frames while a reply streams.
@@ -7423,7 +7366,7 @@ pub const TranscriptRuntime = struct {
     provisional_launch: ?render_engine.terminal_diff.ProvisionalRelativeState = null,
     /// Scoped flag set only during `commitStartupResumeReplayAnchor` so the
     /// startup resume first frame is not aborted by unread launch query replies
-    /// sitting in stdin before the event loop starts (R2.1, R2.2).
+    /// sitting in stdin before the event loop starts (RULES H3, RULES P1).
     suppress_input_pending_abort: bool = false,
     /// Set when a resize leaves no drawable rows below `owned_top_row`.
     /// The next successful repaint uses natural terminal scroll to
@@ -7468,7 +7411,7 @@ pub const TranscriptRuntime = struct {
     /// its earliest transient row (`activity_row`, `tool_activity_row`, or
     /// footer top). Retained across resize invalidation (`footer_viewport.has_frame
     /// = false`) so unanchored exit cleanup erases stale activity rows without
-    /// touching completed conversation lines above (UI-7.1, R1.8).
+    /// touching completed conversation lines above (UI-7.1, RULES A4).
     last_primary_cursor_to_cleanup_rows: u16 = 0,
     /// A reprint skipped while a surface opens is owed to the next plain composer frame.
     footer_close_reset_owed: bool = false,
@@ -7556,6 +7499,9 @@ pub const TranscriptRuntime = struct {
     /// Set on the mutation shadows cloned from a runtime: they read the
     /// runtime's projection memo and never change it.
     derived_source: ?*derived.Derived = null,
+    /// A preparation overlay passed to `source_preparation` that must not
+    /// change the live memo, frozen prefix, block caches, or retained state.
+    preparation_read_only: bool = false,
     /// A mutation shadow projects its source's reply without owning the tail.
     /// Late output keeps the reply; a handoff or turn boundary clears it.
     shadow_reply_follows: bool = false,
@@ -7598,12 +7544,16 @@ pub const TranscriptRuntime = struct {
     /// (`tests/tla/flow_ledger/FlowLedger.tla` Init: `ledger = 0`;
     /// SessionSwitch).
     flow_unwritten: bool = false,
+    /// Scrollback prefix already written to the terminal before a job-control
+    /// suspend (`Ctrl+Z`), so `fg` does not re-write those rows when reanchoring
+    /// without `ESC[3J]` (`RULES.md` A4).
+    resume_committed_history: ?ResumeCommittedHistory = null,
     /// The most history bytes one frame writes while rows are owed. Null uses
     /// `FX_TEST_HISTORY_SLICE_BYTES` (resolved once on viewport init) or
     /// `history_bytes_per_frame`. Tests may assign it directly so a short
     /// history takes many slices.
     history_slice_bytes: ?usize = null,
-    history_fill_hold: HistoryFillHold = .{},
+    history_fill_hold: history_fill_test_controls.Hold = .{},
     inline_burst_defer_bytes: usize = default_inline_burst_defer_bytes,
     footer_viewport: footer_viewport_runtime.FooterViewport = .{},
     extra_input_rows: u16 = 0,
@@ -7655,6 +7605,11 @@ pub const TranscriptRuntime = struct {
     /// last row it took whole; empty when no cut paint waits
     /// (`writeScreenFrame`).
     screen_paint_cut: std.ArrayList(u8) = .empty,
+    /// Bytes accepted from the start of `bytes` during the most recent
+    /// `writeScreenFrame` call when `resume_at == 0` (0 when resumed or blocked
+    /// before writing). Lets `renderApprovalScreen` know with wire accuracy
+    /// whether a prepended DA1 fence crossed the PTY before `WouldBlock` (RULES S1).
+    last_screen_write_accepted_bytes: usize = 0,
     /// Detached presentations share a physical terminal shadow with their
     /// owning surface, but retain independent transcript commit state.
     /// This allocator releases that commit state without claiming ownership
@@ -7749,6 +7704,7 @@ pub const TranscriptRuntime = struct {
         self.notebook.folded_command_blocks.deinit(alloc);
         for (self.notebook.command_output_blocks.items) |*block| block.deinit(alloc);
         self.notebook.command_output_blocks.deinit(alloc);
+        self.notebook.command_output_index.deinit(alloc);
         for (self.notebook.entries.items) |*entry| entry.deinit(alloc);
         self.notebook.entries.deinit(alloc);
         self.transcript_commit_state.deinit(alloc);
@@ -7772,6 +7728,7 @@ pub const TranscriptRuntime = struct {
             self.staged_assistant_tails.deinit(list_alloc);
             self.staged_assistant_tails_alloc = null;
         }
+        self.held_block_buffer.deinit(alloc);
         transcript_store.freeAssistantTail(self, alloc);
     }
 
@@ -7843,8 +7800,8 @@ pub const TranscriptRuntime = struct {
     }
 
     /// Merges `oldest.prefix_delta` ahead of `next.prefix_delta` while bounding
-    /// the combined slice to `notebook.max_transcript_bytes` (`RULES.md` R3.7).
-    /// Logs dropped bytes on cap trim or allocation failure (`RULES.md` R3.1, R3.8).
+    /// the combined slice to `notebook.max_transcript_bytes` (`RULES.md` D8).
+    /// Logs dropped bytes on cap trim or allocation failure (`RULES.md` S6, RULES D9).
     fn mergeEvictedStagedPrefix(
         self: *TranscriptRuntime,
         oldest: StagedAssistantTail,
@@ -8014,6 +7971,62 @@ pub const TranscriptRuntime = struct {
         transcript_store.clearAssistantTail(self, alloc);
     }
 
+    /// Non-rendered buffer of the currently held streaming code block or table,
+    /// fed by O(new bytes) `turn_held_block_update` deltas so `Ctrl+C` / `Esc Esc`
+    /// freezes the received block synchronously before `Cancelled`.
+    pub const HeldBlockBuffer = struct {
+        kind: ?types.HeldBlockProgress.Kind = null,
+        language: std.ArrayList(u8) = .empty,
+        committed: std.ArrayList(u8) = .empty,
+        open_line: std.ArrayList(u8) = .empty,
+
+        pub fn deinit(self: *HeldBlockBuffer, alloc: Allocator) void {
+            self.language.deinit(alloc);
+            self.committed.deinit(alloc);
+            self.open_line.deinit(alloc);
+        }
+
+        pub fn clear(self: *HeldBlockBuffer) void {
+            self.kind = null;
+            self.language.clearRetainingCapacity();
+            self.committed.clearRetainingCapacity();
+            self.open_line.clearRetainingCapacity();
+        }
+
+        pub fn hasContent(self: *const HeldBlockBuffer) bool {
+            return self.kind != null and (self.committed.items.len > 0 or self.open_line.items.len > 0);
+        }
+    };
+
+    pub fn clearHeldBlockBuffer(self: *TranscriptRuntime) void {
+        self.held_block_buffer.clear();
+    }
+
+    pub fn hasHeldBlock(self: *const TranscriptRuntime) bool {
+        return self.held_block_buffer.hasContent();
+    }
+
+    pub fn applyHeldBlockUpdate(self: *TranscriptRuntime, alloc: Allocator, update: types.HeldBlockUpdate) !void {
+        const progress = update.progress orelse {
+            self.held_block_buffer.clear();
+            return;
+        };
+        if (update.reset or self.held_block_buffer.kind != progress.kind) {
+            self.held_block_buffer.clear();
+            self.held_block_buffer.kind = progress.kind;
+            if (update.language.len > 0) {
+                try self.held_block_buffer.language.appendSlice(alloc, update.language);
+            }
+        }
+        if (update.committed_delta.len > 0) {
+            try self.held_block_buffer.committed.appendSlice(alloc, update.committed_delta);
+        }
+        self.held_block_buffer.open_line.clearRetainingCapacity();
+        if (update.open_line.len > 0) {
+            try self.held_block_buffer.open_line.appendSlice(alloc, update.open_line);
+        }
+    }
+
     /// A cancelled turn keeps the text and received block rows, as committed entries.
     pub fn freezeAssistantTail(self: *TranscriptRuntime, alloc: Allocator, reason: []const u8) !void {
         if (self.tail_block_previews.pausedBlock()) |paused| {
@@ -8041,8 +8054,51 @@ pub const TranscriptRuntime = struct {
                 }
             }
         }
+        try self.appendHeldBlockToTailForFreeze(alloc);
         try transcript_store.freezeAssistantTail(self, alloc, reason);
         self.discardStagedAssistantTail();
+        self.held_block_buffer.clear();
+    }
+
+    fn appendHeldBlockToTailForFreeze(self: *TranscriptRuntime, alloc: Allocator) !void {
+        const kind = self.held_block_buffer.kind orelse return;
+        if (!self.held_block_buffer.hasContent()) return;
+        var combined: std.ArrayList(u8) = .empty;
+        defer combined.deinit(alloc);
+        try combined.ensureTotalCapacity(alloc, self.held_block_buffer.committed.items.len + self.held_block_buffer.open_line.items.len);
+        combined.appendSliceAssumeCapacity(self.held_block_buffer.committed.items);
+        combined.appendSliceAssumeCapacity(self.held_block_buffer.open_line.items);
+        switch (kind) {
+            .code => {
+                // Defense-in-depth: `committed` passed `handleModelLine` and
+                // `open_line` passed `heldBlockRaw`, both using `appendTerminalSafeText`
+                // (idempotent on already-safe text), so escaping again guarantees
+                // raw model terminal controls can never reach `writeRawStyles(.all)`.
+                const lang = try text_utils.dupeTerminalSafeText(alloc, self.held_block_buffer.language.items);
+                errdefer alloc.free(lang);
+                const code = try text_utils.dupeTerminalSafeText(alloc, combined.items);
+                errdefer alloc.free(code);
+                const last_line_has_lf = code.len > 0 and code[code.len - 1] == '\n';
+                try self.assistant_tail.append(alloc, .{ .assistant_code_block = .{
+                    .id = std.math.maxInt(u32),
+                    .created_at_ms = 0,
+                    .block = .{
+                        .language = lang,
+                        .code = code,
+                        .last_line_has_lf = last_line_has_lf,
+                    },
+                } });
+            },
+            .table => {
+                var table = (try assistant_presentation.MarkdownProcessor.parseHeldTableForFreeze(alloc, combined.items)) orelse return;
+                errdefer table.deinit(alloc);
+                try self.assistant_tail.append(alloc, .{ .assistant_table = .{
+                    .id = std.math.maxInt(u32),
+                    .created_at_ms = 0,
+                    .table = table,
+                } });
+            },
+        }
     }
 
     fn stagedMatchesPausedTail(
@@ -8104,6 +8160,11 @@ pub const TranscriptRuntime = struct {
     fn flowStartsUnwritten(self: *const TranscriptRuntime) bool {
         if (!self.flow_unwritten) return false;
         return self.terminal_reset_pending or self.transcript_commit_state != .stable;
+    }
+
+    fn deferResetHistoryReplay(self: *const TranscriptRuntime) bool {
+        return self.flowStartsUnwritten() or
+            (self.terminal_reset_pending and self.history_fill_hold.isHeld());
     }
 
     pub fn committedRowProvenance(
@@ -8719,12 +8780,14 @@ pub const TranscriptRuntime = struct {
         }
         self.pending_session_scrollback_handoff = null;
         self.committed_frame_layout = render_engine.frame_layout.CommittedLayoutSnapshot.fromPaintPlan(plan);
+        self.footer_viewport.has_frame = false;
         self.cursor_row = 1;
         self.cursor_col = 1;
         debug_trace.logf("scroll", "session_scrollback_handoff rows={d} owned_top={d}", .{ pending.total_rows, scroll_plan.prior_owned_top });
     }
 
     pub fn clearTranscript(self: *TranscriptRuntime, alloc: Allocator) void {
+        self.resume_committed_history = null;
         if (self.pending_session_scrollback_handoff) |pending| {
             debug_trace.logf("scroll", "session_scrollback_handoff_discard remaining_rows={d} reason=transcript_clear", .{pending.remaining_rows});
             self.pending_session_scrollback_handoff = null;
@@ -8819,6 +8882,15 @@ pub const TranscriptRuntime = struct {
 
     pub fn resetVisualEpoch(self: *TranscriptRuntime, alloc: Allocator, welcome: []const u8) !void {
         return transcript_store.resetVisualEpoch(self, alloc, welcome);
+    }
+
+    pub fn resetVisualEpochBefore(
+        self: *TranscriptRuntime,
+        alloc: Allocator,
+        welcome: []const u8,
+        hide_before_entry_id: ?u32,
+    ) !void {
+        return transcript_store.resetVisualEpochBefore(self, alloc, welcome, hide_before_entry_id);
     }
 
     /// Keep the streamed label until the first execution update replaces it.
@@ -9469,24 +9541,35 @@ pub const TranscriptRuntime = struct {
             if (activity_kind == .command and
                 (detail.command_artifact_handle != null or has_stored_replay))
             {
-                for (self.notebook.command_output_blocks.items, 0..) |block, block_index| {
-                    const same_entry = command_output_runtime.commandBlockOwnsDetailOutput(block, detail.*);
-                    const same_lifecycle = command_output_runtime.sameLifecycleId(block.lifecycle_id, id);
-                    if (same_entry or same_lifecycle) {
-                        // A trim that fails leaves its block marked stale, so
-                        // the next sync renders it. Tests stop at a block the
-                        // trim's sync found out of sync.
-                        _ = command_output_runtime.trimFinishedCommandOutputBlock(self, alloc, block_index) catch |err| {
-                            if (@import("builtin").is_test and @as(anyerror, err) == error.TestOtherBlockOutOfSync) {
-                                std.debug.panic("trim of command block {d} found another block out of sync", .{block_index});
-                            }
-                            debug_trace.logf("command_output", "trim skipped err={s}", .{@errorName(err)});
-                        };
-                        break;
-                    }
+                if (self.commandOutputBlockIndexForDetail(detail.*, id)) |block_index| {
+                    // A trim that fails leaves its block marked stale, so
+                    // the next sync renders it. Tests stop at a block the
+                    // trim's sync found out of sync.
+                    _ = command_output_runtime.trimFinishedCommandOutputBlock(self, alloc, block_index) catch |err| {
+                        if (@import("builtin").is_test and @as(anyerror, err) == error.TestOtherBlockOutOfSync) {
+                            std.debug.panic("trim of command block {d} found another block out of sync", .{block_index});
+                        }
+                        debug_trace.logf("command_output", "trim skipped err={s}", .{@errorName(err)});
+                    };
                 }
             }
         }
+    }
+
+    /// The first block whose output or lifecycle matches the settled detail.
+    /// Ordered blocks check entry ownership via binary search instead of
+    /// walking every shown entry id.
+    fn commandOutputBlockIndexForDetail(
+        self: *const TranscriptRuntime,
+        detail: ToolDetailRecord,
+        lifecycle_id: types.ToolLifecycleId,
+    ) ?usize {
+        for (self.notebook.command_output_blocks.items, 0..) |block, index| {
+            const same_entry = command_output_runtime.commandBlockOwnsDetailOutput(block, detail);
+            const same_lifecycle = command_output_runtime.sameLifecycleId(block.lifecycle_id, lifecycle_id);
+            if (same_entry or same_lifecycle) return index;
+        }
+        return null;
     }
 
     fn applyTurnFinishedLifecycle(
@@ -10495,12 +10578,8 @@ pub const TranscriptRuntime = struct {
         self: *const TranscriptRuntime,
         lifecycle_id: ?types.ToolLifecycleId,
     ) ?u32 {
-        const id = lifecycle_id orelse return null;
-        for (self.notebook.command_output_blocks.items) |block| {
-            if (!command_output_runtime.sameLifecycleId(block.lifecycle_id, id)) continue;
-            return command_output_runtime.commandBlockEntryId(block);
-        }
-        return null;
+        const index = command_output_runtime.commandOutputFirstBlockIndexForLifecycle(self, lifecycle_id) orelse return null;
+        return command_output_runtime.commandBlockEntryId(self.notebook.command_output_blocks.items[index]);
     }
 
     fn prepareCommandProcessPresentationEntry(
@@ -10518,7 +10597,11 @@ pub const TranscriptRuntime = struct {
         const line_text = try alloc.alloc(u8, 0);
         var line_text_owned = true;
         errdefer if (line_text_owned) alloc.free(line_text);
-        pending.block = .{ .entry_id = pending.entry_id };
+        pending.block = .{
+            .entry_id = pending.entry_id,
+            .override_relevance = .none,
+            .entry_id_order = .ordered,
+        };
         const block = &pending.block.?;
         if (lifecycle_id) |id| {
             const call_id = try alloc.dupe(u8, id.call_id);
@@ -10538,6 +10621,7 @@ pub const TranscriptRuntime = struct {
         try block.source_entry_ids.append(alloc, pending.entry_id);
         try self.notebook.entries.ensureUnusedCapacity(alloc, 1);
         try self.notebook.command_output_blocks.ensureUnusedCapacity(alloc, 1);
+        try command_output_runtime.prepareBlockIndexAppend(self, alloc);
         return pending;
     }
 
@@ -10559,6 +10643,7 @@ pub const TranscriptRuntime = struct {
         pending.bytes = null;
         self.notebook.command_output_blocks.appendAssumeCapacity(pending.block.?);
         pending.block = null;
+        command_output_runtime.registerAppendedBlock(self, self.notebook.command_output_blocks.items.len - 1);
         // Its entry is empty until a sync renders its process row.
         command_output_runtime.noteBlockEntriesStale(self, self.notebook.command_output_blocks.items.len - 1);
         self.markTranscriptContentDirtyFrom(pending.entry_id);
@@ -11306,7 +11391,7 @@ pub const TranscriptRuntime = struct {
     /// Ctrl+O opened, or history catch-up is pending). A resize or job-control
     /// reanchor alone with unchanged content returns false so exit keeps the
     /// primary screen intact without clearing row 1 or duplicating rows that
-    /// were already committed above the shell (UI-7.1, R1.8).
+    /// were already committed above the shell (UI-7.1, RULES A4).
     pub fn fullTranscriptOwesPrimaryRows(self: *const TranscriptRuntime) bool {
         if (self.historyCatchupPending()) return true;
         const open_revision = self.full_transcript_open_content_revision orelse return true;
@@ -11737,6 +11822,7 @@ pub const TranscriptRuntime = struct {
             held.runtime.notebook.transcript.shrinkAndFree(held.alloc, 0);
             held.runtime.notebook.tool_details.shrinkAndFree(held.alloc, 0);
             held.runtime.notebook.command_output_blocks.shrinkAndFree(held.alloc, 0);
+            held.runtime.notebook.command_output_index.deinit(held.alloc);
             held.runtime.notebook.folded_command_blocks.shrinkAndFree(held.alloc, 0);
         }
         held.trimmed += drop_count;
@@ -11933,7 +12019,7 @@ pub const TranscriptRuntime = struct {
         if (self.history_slice_bytes == null) {
             self.history_slice_bytes = historySliceBytesFromValue(io_mod.getenv(history_slice_bytes_env));
         }
-        self.history_fill_hold.init();
+        self.history_fill_hold.armFromEnv();
         // A viewport that starts on this terminal has written none of the flow.
         self.flow_unwritten = true;
         return transcript_viewport_runtime.initViewportWithReservedRows(self, metrics, requested_start_row, min_body_rows);
@@ -11957,7 +12043,7 @@ pub const TranscriptRuntime = struct {
     }
 
     /// Adopts a late launch cursor row that arrived while an alternate screen
-    /// owned the terminal, once the primary screen is active again (R1.8).
+    /// owned the terminal, once the primary screen is active again (RULES A4).
     pub fn adoptPendingLaunchCursor(self: *TranscriptRuntime) void {
         if (comptime @import("builtin").target.os.tag == .wasi) return;
         const state = self.provisional_launch orelse return;
@@ -12144,6 +12230,150 @@ pub const TranscriptRuntime = struct {
         self.has_committed_frame = true;
     }
 
+    fn hasOpenAssistantLine(self: *const TranscriptRuntime) bool {
+        if (!self.notebook.transcript_release.assistant_tail_writable) return false;
+        const entries = self.notebook.entries.items;
+        if (entries.len == 0) return false;
+        return switch (entries[entries.len - 1]) {
+            .assistant_turn => |assistant| !assistant.sealed and
+                assistant.segments.text.items.len > 0 and
+                assistant.segments.text.items[assistant.segments.text.items.len - 1] != '\n',
+            else => false,
+        };
+    }
+
+    fn committedFlowPrefixForSuspend(
+        self: *const TranscriptRuntime,
+        anchor: CommittedTranscriptAnchor,
+    ) []const u8 {
+        const lines = anchor.retention_identity.lines;
+        const first_running = self.firstRunningToolEntryId();
+        var committed_lines: usize = 0;
+        while (committed_lines < lines.len) : (committed_lines += 1) {
+            if (lines[committed_lines] != .entry) continue;
+            const entry = lines[committed_lines].entry;
+            if (entry.entry_id == transcript_store.tail_entry_id) break;
+            if (first_running) |running_id| {
+                if (entry.entry_id >= running_id) break;
+            }
+            if (anchor.sealed_header_id) |header_id| {
+                if (entry.projection_part == .group_header and entry.entry_id == header_id) break;
+            }
+        }
+        var prefix = if (committed_lines < lines.len) blk: {
+            while (committed_lines > 0 and
+                (lines[committed_lines - 1] == .block_separator or
+                    lines[committed_lines - 1] == .boundary_blank))
+            {
+                committed_lines -= 1;
+            }
+            break :blk flowPrefixLines(anchor.flow, committed_lines);
+        } else anchor.flow;
+        if (self.notebook.replaceable_last_line and self.notebook.replaceable_start < prefix.len) {
+            prefix = prefix[0..self.notebook.replaceable_start];
+        }
+        if (committed_lines == lines.len and self.hasOpenAssistantLine() and
+            prefix.len > 0 and prefix[prefix.len - 1] != '\n')
+        {
+            prefix = if (std.mem.findScalarLast(u8, prefix, '\n')) |nl|
+                prefix[0 .. nl + 1]
+            else
+                prefix[0..0];
+        }
+        return prefix;
+    }
+
+    /// Records the scrollback and committed on-screen prefix already written to
+    /// the terminal before a job-control suspend (`Ctrl+Z`) so `fg` resumes from
+    /// that point without duplicating rows already on the terminal (`RULES.md` A4).
+    /// Returns which primary-screen rows are uncommitted (provisional tail,
+    /// running/pending-approval tool rows, or out-of-order mid-drain preview)
+    /// and should be erased before `SIGTSTP`, leaving every final committed row
+    /// readable while suspended.
+    pub fn captureResumeCommittedHistory(self: *TranscriptRuntime) SuspendPrimaryCleanup {
+        if (self.owedOutputHandle() != null) return .keep_committed;
+        if (self.resume_committed_history != null) return .keep_committed;
+        switch (self.transcript_commit_state) {
+            .stable => |anchor| {
+                const cols = self.committed_frame_layout.terminal_cols;
+                if (anchor.total_visual_rows == 0 or cols == 0) return .keep_committed;
+                // Mid-paced-drain with an un-drained gap behind the live tail:
+                // the visible screen holds an out-of-order tail preview ahead of
+                // `history_visual_offset`. Erase that preview so the shell does
+                // not push it into scrollback out of order.
+                if (anchor.history_catchup_pending and anchor.history_visual_offset < anchor.visual_offset) {
+                    const h = anchor.history_visual_offset;
+                    if (h > 0) {
+                        const prefix_end = transcript_painter.flowOffsetForVisualOffsetInBytes(anchor.flow, cols, h);
+                        self.resume_committed_history = .{
+                            .visual_offset = h,
+                            .source_cols = cols,
+                            .visible_non_space_bytes = transcript_painter.countVisibleNonSpaceBytes(anchor.flow[0..prefix_end]),
+                        };
+                    }
+                    return .{ .erase_from_row = @max(self.owned_top_row, 1) };
+                }
+                // Contiguous rows on screen (`H == V`, whether `H == 0` in a
+                // short session or `H > 0` after scrolling): keep every
+                // committed/final row readable on screen during suspend and
+                // include it in the resume floor; erase only provisional rows
+                // (live streaming tail, running/pending-approval tools,
+                // replaceable tail) plus the footer/composer.
+                var prefix = self.committedFlowPrefixForSuspend(anchor);
+                var committed_rows = @min(
+                    anchor.total_visual_rows,
+                    transcript_painter.visualRowsInBytes(prefix, cols),
+                );
+                if (committed_rows < anchor.history_visual_offset) {
+                    committed_rows = @min(anchor.total_visual_rows, anchor.history_visual_offset);
+                    const prefix_end = transcript_painter.flowOffsetForVisualOffsetInBytes(anchor.flow, cols, committed_rows);
+                    prefix = anchor.flow[0..prefix_end];
+                }
+                if (committed_rows > 0) {
+                    self.resume_committed_history = .{
+                        .visual_offset = committed_rows,
+                        .source_cols = cols,
+                        .visible_non_space_bytes = transcript_painter.countVisibleNonSpaceBytes(prefix),
+                    };
+                }
+                if (committed_rows >= anchor.total_visual_rows) return .keep_committed;
+                const kept_screen_rows: u16 = @intCast(@min(committed_rows -| anchor.visual_offset, self.layout.rows));
+                const top = @max(self.owned_top_row, 1);
+                return .{ .erase_from_row = @min(self.layout.rows, top +| kept_screen_rows) };
+            },
+            .recovering => |receipt| {
+                if (receipt.accepted_history_visual_offset == 0 or receipt.attempt_cols == 0) return .keep_committed;
+                const h = receipt.accepted_history_visual_offset;
+                const prefix_end = transcript_painter.flowOffsetForVisualOffsetInBytes(receipt.flow, receipt.attempt_cols, h);
+                self.resume_committed_history = .{
+                    .visual_offset = h,
+                    .source_cols = receipt.attempt_cols,
+                    .visible_non_space_bytes = transcript_painter.countVisibleNonSpaceBytes(receipt.flow[0..prefix_end]),
+                };
+                return .{ .erase_from_row = @max(self.owned_top_row, 1) };
+            },
+            .invalid => return .keep_committed,
+        }
+    }
+
+    fn resumeCommittedFloor(
+        self: *const TranscriptRuntime,
+        flow_bytes: []const u8,
+        total_visual_rows: u32,
+    ) u32 {
+        if (self.terminal_reset_pending) return 0;
+        const saved = self.resume_committed_history orelse return 0;
+        if (self.layout.cols == saved.source_cols) {
+            return @min(saved.visual_offset, total_visual_rows);
+        }
+        const mapped = transcript_painter.visualOffsetAfterVisibleNonSpaceBytesInFlow(
+            flow_bytes,
+            self.layout.cols,
+            saved.visible_non_space_bytes,
+        );
+        return @min(mapped, total_visual_rows);
+    }
+
     /// Reanchors the inline primary viewport below the shell cursor after a
     /// job-control continue (`fg`), without clearing row 1 or scrollback.
     pub fn reanchorAfterJobControlResume(
@@ -12157,6 +12387,7 @@ pub const TranscriptRuntime = struct {
             "resume state={s} view={d} history={d} terminal={d}x{d} owned_top={d} start_row={d}",
             .{ @tagName(before.state), before.visual_offset, before.history_visual_offset, self.layout.cols, self.layout.rows, self.owned_top_row, requested_start_row },
         );
+        _ = self.captureResumeCommittedHistory();
         self.forgetScreenPaintCut(.terminal_reset);
         self.provisional_launch = null;
         self.terminal_reset_pending = false;
@@ -12183,7 +12414,7 @@ pub const TranscriptRuntime = struct {
         // Starting a fresh non-reset inline viewport after resume has written
         // none of the current flow at this anchor, so delegate to the single
         // viewport-init owner (`flow_unwritten = true`) so every row above the
-        // live viewport is owed and written into scrollback in order (R1.8).
+        // live viewport is owed and written into scrollback in order (RULES A4).
         try self.initViewportWithReservedRows(metrics, requested_start_row, 0);
     }
 
@@ -12208,6 +12439,7 @@ pub const TranscriptRuntime = struct {
             .{ @tagName(before.state), before.visual_offset, before.history_visual_offset, self.layout.cols, self.layout.rows, self.owned_top_row, self.cursor_row, self.cursor_col },
         );
         self.forgetScreenPaintCut(.terminal_reset);
+        self.resume_committed_history = null;
         self.terminal_reset_pending = true;
         try self.anchorViewportForReset(metrics);
     }
@@ -12297,7 +12529,27 @@ pub const TranscriptRuntime = struct {
         footer_surface_opening: bool,
         prepared: *const ?transcript_painter.PreparedTranscriptSurfacePaint,
     ) !render_engine.frame_fixed_point.FramePlan {
-        const plan = try render_engine.frame_fixed_point.solve(Context, ctx, input, prepare_candidate, resolve_candidate);
+        var solve_input = input;
+        if (self.flowStartsUnwritten() and !self.terminal_reset_pending and self.resume_committed_history != null) {
+            const source_bytes: ?[]const u8 = if (comptime @hasField(Context, "source")) blk: {
+                const src = ctx.source;
+                if (comptime @typeInfo(@TypeOf(src)) == .optional) {
+                    break :blk if (src) |s| s.bytes else null;
+                } else {
+                    break :blk src.bytes;
+                }
+            } else null;
+            if (source_bytes) |bytes| {
+                const total_rows: u32 = solve_input.transcript.natural_visual_rows;
+                const floor = self.resumeCommittedFloor(bytes, total_rows);
+                if (floor > 0) {
+                    const unwritten = total_rows -| floor;
+                    solve_input.transcript.natural_visual_rows = @intCast(@min(@max(unwritten, 1), std.math.maxInt(u16)));
+                    solve_input.transcript.rows_above_projection = true;
+                }
+            }
+        }
+        const plan = try render_engine.frame_fixed_point.solve(Context, ctx, solve_input, prepare_candidate, resolve_candidate);
         const selection = if (prepared.*) |*paint| paint.selection else null;
         const source_rows = if (prepared.*) |*paint| paint.sourceTotalVisualRows() else 0;
         if (!self.footerCloseResetDecision(input.footer, plan.layout.footer_area, footer_surface_opening, selection, source_rows)) return plan;
@@ -12484,16 +12736,6 @@ pub const TranscriptRuntime = struct {
             .stable => |anchor| anchor.normal_buffer_recovery_pending,
             .recovering => |receipt| receipt.normal_buffer_recovery_pending,
         };
-    }
-
-    pub fn historyFillHoldActive(self: *const TranscriptRuntime) bool {
-        return self.history_fill_hold.isActive();
-    }
-
-    pub fn pollHistoryFillHoldRelease(self: *TranscriptRuntime) void {
-        if (self.history_fill_hold.pollReleased() and self.historyCatchupPending()) {
-            self.render_requests.request(.transcript);
-        }
     }
 
     pub fn historyCatchupPending(self: *const TranscriptRuntime) bool {
@@ -13573,16 +13815,15 @@ pub const TranscriptRuntime = struct {
         // flow order.
         // While a Ctrl+O open waits for its page, a frame writes none of
         // them: the full transcript takes the screen next, and rows written
-        // meanwhile only hold it back (RULES.md R2.1). The fill goes on once
+        // meanwhile only hold it back (RULES.md H3). The fill goes on once
         // the open ends (`endFullTranscriptOpenRequest`). A recovery still
         // restores the rows a frame the terminal took part of displaced.
         const fill_paused_for_open = history_behind_viewport and
             !anchor.normal_buffer_recovery_pending and
             self.full_transcript_open_request != null and
             !self.fullTranscriptActive();
-        const fill_paused_for_test = history_behind_viewport and
-            !anchor.normal_buffer_recovery_pending and
-            self.history_fill_hold.isActive();
+        const fill_paused_for_test = (history_behind_viewport or anchor.normal_buffer_recovery_pending) and
+            self.history_fill_hold.isHeld();
         // A frame that shows input fx just read writes none of them either,
         // so a key never waits behind a slice; the next frame goes on with
         // the fill (`tests/tla/flow_ledger/FlowLedger.tla` KeyBeforeSlices).
@@ -13823,7 +14064,7 @@ pub const TranscriptRuntime = struct {
                 semantic_rows,
                 semantic_rows,
             );
-        const debt_held_empty_view = empty_view_replay and !fill_paused_for_open and !fill_yields_to_input;
+        const debt_held_empty_view = empty_view_replay and !fill_paused_for_open and !fill_paused_for_test and !fill_yields_to_input;
         const debt_held_non_geometry = !geometry_rebase and
             (recovery_rebase or anchor.history_catchup_pending or unshown_view_hold);
         if (semantic_rows == 0 and releasable_advance > 0 and
@@ -13842,7 +14083,12 @@ pub const TranscriptRuntime = struct {
                     if (anchor.normal_buffer_recovery_pending) "true" else "false",
                     if (geometry_rebase) "true" else "false",
                     if (empty_view_replay) "true" else "false",
-                    if (unshown_view_hold) "unshown_view_hold" else "no_history_replay",
+                    if (fill_paused_for_test)
+                        "test_history_fill_held"
+                    else if (unshown_view_hold)
+                        "unshown_view_hold"
+                    else
+                        "no_history_replay",
                 },
             );
         }
@@ -13895,7 +14141,7 @@ pub const TranscriptRuntime = struct {
             // 0), also when a footer change replays them with the rows it
             // displaces, so a recovery from such a frame has no view to catch up:
             // live rows that land meanwhile grow the debt, never a scroll
-            // (`tests/tla/flow_ledger/FlowLedger.tla` Recover).
+            // (`tests/tla/flow_ledger/FlowLedger.tla` WholeFrame, RecoverHolds).
             .recovery_tracks_semantic_progress = !writes_behind_live_view and (source_compatible or geometry_rebase),
             .recovery_projection_deferred = false,
             .history_behind_live_view = writes_behind_live_view and semantic_rows > 0,
@@ -14575,10 +14821,26 @@ pub const TranscriptRuntime = struct {
                 );
             },
         };
-        if (self.flowStartsUnwritten()) {
-            target.history_visual_offset = 0;
-            target.history_catchup_pending = target.visual_offset > 0;
-            target.normal_buffer_recovery_pending = false;
+        if (self.deferResetHistoryReplay()) {
+            const resume_floor = self.resumeCommittedFloor(prepared.bytes, target.total_visual_rows);
+            if (resume_floor > 0) {
+                if (target.visual_offset < resume_floor and !projection_area.isEmpty()) {
+                    try target.stagePreparedProjection(
+                        alloc,
+                        self.layout,
+                        prepared,
+                        projection_area,
+                        resume_floor,
+                    );
+                }
+                target.history_visual_offset = @min(resume_floor, target.visual_offset);
+                target.history_catchup_pending = target.visual_offset > target.history_visual_offset;
+                target.normal_buffer_recovery_pending = false;
+            } else {
+                target.history_visual_offset = 0;
+                target.history_catchup_pending = target.visual_offset > 0;
+                target.normal_buffer_recovery_pending = false;
+            }
         }
         if (scroll_facts.publication_hold != .none) {
             if (target.history_catchup_pending) {
@@ -15039,7 +15301,7 @@ pub const TranscriptRuntime = struct {
     /// `[anchor.history_visual_offset .. target_end_row)` with the exact bytes
     /// of `prepared.bytes` (not a partial or mutated tail) and the shadow proves
     /// them cell for cell. Only then may a stable frame scroll those rows into
-    /// native scrollback without a `document_append` (`RULES.md` R1.8, R6.6).
+    /// native scrollback without a `document_append` (`RULES.md` A4, RULES W4).
     fn screenAlreadyMatchesTargetPrefix(
         self: *const TranscriptRuntime,
         prepared: *const transcript_painter.PreparedTranscriptSurfacePaint,
@@ -16209,7 +16471,7 @@ pub const TranscriptRuntime = struct {
         errdefer if (document_append_bytes.len > 0) {
             alloc.free(document_append_bytes);
         };
-        if (plan.reset_terminal and !self.flowStartsUnwritten()) {
+        if (plan.reset_terminal and !self.deferResetHistoryReplay()) {
             // The replay's last row lands where the frame paints the view's
             // last row; the cursor may stay on that row (the area's last), so
             // it does not say how far the replay moves down.
@@ -16438,9 +16700,24 @@ pub const TranscriptRuntime = struct {
         // model empty-view replay, layout_id mismatch, or same-width height changes.
         const history_settle_reason: ?[]const u8 = settle: {
             if (self.fullTranscriptActive()) break :settle null;
+            if (self.history_fill_hold.isHeld()) {
+                if ((target.history_catchup_pending or target.visual_offset > target.history_visual_offset) and
+                    self.history_fill_hold.claimHoldTrace())
+                {
+                    debug_trace.logf(
+                        "scroll",
+                        "transcript_history_fill_hold state=held reason=test_history_fill_held owed_rows={d} history={d} viewport={d}",
+                        .{
+                            target.visual_offset -| target.history_visual_offset,
+                            target.history_visual_offset,
+                            target.visual_offset,
+                        },
+                    );
+                }
+                break :settle null;
+            }
             const catchup_unpaused = target.history_catchup_pending and
-                self.full_transcript_open_request == null and
-                !self.history_fill_hold.isActive();
+                self.full_transcript_open_request == null;
             if (catchup_unpaused) {
                 // Rows are still owed above the live view: the next frame
                 // writes the next slice. Only a frame that moved history,
@@ -16743,6 +17020,7 @@ pub const TranscriptRuntime = struct {
                 self.flow_unwritten = true;
             } else if (self.flow_unwritten) {
                 self.flow_unwritten = false;
+                self.resume_committed_history = null;
                 if (comptime @import("builtin").is_test) {
                     if (transition.visual_offset > transition.history_visual_offset) self.test_first_commits_owing_rows += 1;
                 }
@@ -17102,6 +17380,48 @@ pub const TranscriptRuntime = struct {
         return true;
     }
 
+    pub fn insertAssistantTextBeforePinnedLine(self: *TranscriptRuntime, alloc: Allocator, before_entry_id: u32, text: []const u8) !bool {
+        if (before_entry_id == 0) return false;
+        if (!try transcript_store.insertAssistantTextBeforePinnedLineAtomic(self, alloc, before_entry_id, text)) return false;
+        try self.syncTranscriptWindow(alloc);
+        return true;
+    }
+
+    pub fn insertAssistantTableBeforePinnedLine(self: *TranscriptRuntime, alloc: Allocator, before_entry_id: u32, table: assistant_presentation.TablePayload) !bool {
+        if (before_entry_id == 0) return false;
+        const entry: TranscriptEntry = .{ .assistant_table = .{
+            .id = 0,
+            .created_at_ms = io_mod.milliTimestamp(),
+            .table = table,
+        } };
+        if (!try transcript_store.insertAssistantBlockBeforePinnedLineAtomic(self, alloc, before_entry_id, entry)) return false;
+        try self.syncTranscriptWindow(alloc);
+        return true;
+    }
+
+    pub fn insertAssistantCodeBlockBeforePinnedLine(self: *TranscriptRuntime, alloc: Allocator, before_entry_id: u32, block: assistant_presentation.CodeBlockPayload) !bool {
+        if (before_entry_id == 0) return false;
+        const entry: TranscriptEntry = .{ .assistant_code_block = .{
+            .id = 0,
+            .created_at_ms = io_mod.milliTimestamp(),
+            .block = block,
+        } };
+        if (!try transcript_store.insertAssistantBlockBeforePinnedLineAtomic(self, alloc, before_entry_id, entry)) return false;
+        try self.syncTranscriptWindow(alloc);
+        return true;
+    }
+
+    pub fn insertAssistantThematicRuleBeforePinnedLine(self: *TranscriptRuntime, alloc: Allocator, before_entry_id: u32) !bool {
+        if (before_entry_id == 0) return false;
+        const entry: TranscriptEntry = .{ .assistant_thematic_rule = .{
+            .id = 0,
+            .created_at_ms = io_mod.milliTimestamp(),
+        } };
+        if (!try transcript_store.insertAssistantBlockBeforePinnedLineAtomic(self, alloc, before_entry_id, entry)) return false;
+        try self.syncTranscriptWindow(alloc);
+        return true;
+    }
+
     /// Releases the pin of line `entry_id`, for a notice that will never
     /// settle it, and keeps its text.
     pub fn releasePinnedLine(self: *TranscriptRuntime, alloc: Allocator, entry_id: u32) !void {
@@ -17168,9 +17488,19 @@ pub const TranscriptRuntime = struct {
         record: bool,
         question: CancelQuestion,
     ) !void {
+        _ = try self.writeTurnCancellationReturningEntryId(alloc, metrics, record, question);
+    }
+
+    pub fn writeTurnCancellationReturningEntryId(
+        self: *TranscriptRuntime,
+        alloc: Allocator,
+        metrics: *Metrics,
+        record: bool,
+        question: CancelQuestion,
+    ) !u32 {
         const line = try lifecycleTerminalLineAsking(alloc, .cancelled, "Cancelled", question == .ask);
         defer alloc.free(line);
-        try transcript_writer.writeTranscriptClassified(
+        return transcript_writer.writeTranscriptReturningEntryIdClassified(
             self,
             alloc,
             metrics,
@@ -17389,6 +17719,7 @@ pub const TranscriptRuntime = struct {
     /// written from its first byte. A hang-up or another write error is
     /// returned.
     pub fn writeScreenFrame(self: *TranscriptRuntime, alloc: Allocator, metrics: *Metrics, bytes: []const u8) !ScreenWrite {
+        self.last_screen_write_accepted_bytes = 0;
         // The approval screen can show the transcript, and its images with
         // it: a paint whose images cannot go first waits, as a busy terminal
         // that took none of it would make it.
@@ -17403,12 +17734,14 @@ pub const TranscriptRuntime = struct {
         const wire = resumed orelse bytes;
         const partial = switch (transcript_io.writeFrameBytes(self, metrics, wire)) {
             .complete => {
+                self.last_screen_write_accepted_bytes = bytes.len;
                 self.forgetScreenPaintCut(.painted);
                 return .complete;
             },
             .partial => |partial| partial,
         };
         if (partial.err != error.WouldBlock) return partial.err;
+        if (resume_at == 0) self.last_screen_write_accepted_bytes = partial.accepted_bytes;
         if (partial.accepted_bytes > 0) {
             var cleanup_buf: render_engine.terminal_diff.CutCleanupBuffer = undefined;
             const autowrap = if (self.shadow_vt) |grid| grid.autowrap else false;
@@ -17507,6 +17840,12 @@ pub const TranscriptRuntime = struct {
     /// Whether the terminal takes a byte now (`transcript_io.terminalHasRoom`).
     pub fn terminalHasRoom(self: *TranscriptRuntime) bool {
         return transcript_io.terminalHasRoom(self);
+    }
+
+    /// Non-mutating readiness check for optional terminal probes
+    /// (`transcript_io.terminalOutputReadyForProbe`).
+    pub fn terminalOutputReadyForProbe(self: *const TranscriptRuntime) bool {
+        return transcript_io.terminalOutputReadyForProbe(self);
     }
 
     pub fn hasOwedFrameBytes(self: *const TranscriptRuntime) bool {
@@ -17624,9 +17963,13 @@ pub const TranscriptRuntime = struct {
     }
 
     pub fn recomputeCursorFromTranscript(self: *TranscriptRuntime) void {
+        self.recomputeCursorFromText(self.notebook.transcript.items);
+    }
+
+    pub fn recomputeCursorFromText(self: *TranscriptRuntime, text: []const u8) void {
         self.resetCursorTracking();
-        if (self.notebook.transcript.items.len == 0) return;
-        _ = self.advanceCursor(self.notebook.transcript.items);
+        if (text.len == 0) return;
+        _ = self.advanceCursor(text);
     }
 
     pub fn prepareTranscriptSurfacePaint(
@@ -18152,6 +18495,40 @@ pub const TranscriptRuntime = struct {
         self.full_transcript_open_request = null;
         if (self.historyCatchupPending() and !self.fullTranscriptOpenOrOpening()) {
             self.render_requests.request(.transcript);
+        }
+    }
+
+    /// Whether a test-only `FX_TEST_HISTORY_FILL_RELEASE` gate currently holds
+    /// resumed-history catch-up slices.
+    pub fn historyFillHeld(self: *const TranscriptRuntime) bool {
+        return self.history_fill_hold.isHeld();
+    }
+
+    /// Polls `FX_TEST_HISTORY_FILL_RELEASE` and requests a transcript frame
+    /// once the hold releases so owed history slices resume immediately.
+    pub fn pollHistoryFillHold(self: *TranscriptRuntime) void {
+        const reason = self.history_fill_hold.pollReleased() orelse return;
+        debug_trace.logf(
+            "scroll",
+            "transcript_history_fill_hold state=released reason={s} catchup={s}",
+            .{ @tagName(reason), if (self.historyCatchupPending()) "true" else "false" },
+        );
+        if (self.historyCatchupPending() and !self.fullTranscriptOpenOrOpening()) {
+            self.render_requests.request(.transcript);
+        }
+    }
+
+    /// Permanently releases any active history-fill test hold (for example on exit).
+    pub fn releaseHistoryFillHold(self: *TranscriptRuntime) void {
+        if (self.history_fill_hold.release()) {
+            debug_trace.logf(
+                "scroll",
+                "transcript_history_fill_hold state=released reason={s} catchup={s}",
+                .{
+                    @tagName(history_fill_test_controls.ReleaseReason.exit),
+                    if (self.historyCatchupPending()) "true" else "false",
+                },
+            );
         }
     }
 
@@ -22980,44 +23357,6 @@ test "initViewport resolves FX_TEST_HISTORY_SLICE_BYTES once and preserves expli
     try std.testing.expectEqual(@as(?usize, 1024), explicit.history_slice_bytes);
 }
 
-test "HistoryFillHold requires isolated test gateway, holds until release or deadline, and disables permanently" {
-    const State = struct {
-        var present: bool = false;
-        fn exists(_: []const u8) bool {
-            return present;
-        }
-    };
-    State.present = false;
-
-    // Disabled without isolated test gateway or without release path.
-    var no_gw = HistoryFillHold{};
-    try std.testing.expect(!no_gw.isHeldWith("/tmp/release", false, 1000, State.exists));
-    try std.testing.expect(!no_gw.isActive());
-
-    var no_path = HistoryFillHold{};
-    try std.testing.expect(!no_path.isHeldWith(null, true, 1000, State.exists));
-    try std.testing.expect(!no_path.isActive());
-
-    // Holds while release file is absent, then disables permanently once present.
-    var hold = HistoryFillHold{};
-    try std.testing.expect(hold.isHeldWith("/tmp/release", true, 1000, State.exists));
-    try std.testing.expect(hold.isActive());
-    try std.testing.expect(hold.isHeldWith("/tmp/release", true, 2000, State.exists));
-    State.present = true;
-    try std.testing.expect(!hold.isHeldWith("/tmp/release", true, 2500, State.exists));
-    try std.testing.expect(!hold.isActive());
-    State.present = false;
-    // Once disabled, never re-arms even if the release file disappears.
-    try std.testing.expect(!hold.isHeldWith("/tmp/release", true, 3000, State.exists));
-
-    // Expires at max_hold_ms if release file never arrives.
-    var timed = HistoryFillHold{};
-    try std.testing.expect(timed.isHeldWith("/tmp/release", true, 1000, State.exists));
-    try std.testing.expect(timed.isHeldWith("/tmp/release", true, 1000 + history_fill_max_hold_ms - 1, State.exists));
-    try std.testing.expect(!timed.isHeldWith("/tmp/release", true, 1000 + history_fill_max_hold_ms, State.exists));
-    try std.testing.expect(!timed.isActive());
-}
-
 fn testScreenPaint(alloc: Allocator, first_row: []const u8) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
@@ -24212,6 +24551,73 @@ fn testCopyToolDetailIntoPage(alloc: Allocator, detail: ToolDetailRecord) !void 
     try TranscriptRuntime.appendSnapshotToolDetail(alloc, &source, detail);
 }
 
+test "duplicate lifecycle lookups preserve pre-index semantics" {
+    const alloc = std.testing.allocator;
+    var runtime = testCommandOutputRuntime();
+    defer runtime.deinit(alloc);
+    const id = types.ToolLifecycleId{ .turn_id = 77, .call_id = "dup-lifecycle" };
+    // Insert an earlier tool detail sharing `id` before testStartCommand registers
+    // `id` in lifecycle_state; attachCommandOutputEntryForLifecycle must update
+    // the first matching detail (pre-PR behavior), not jump to the later record.
+    {
+        const dup_tool = try alloc.dupe(u8, "run_command");
+        errdefer alloc.free(dup_tool);
+        const dup_call = try alloc.dupe(u8, id.call_id);
+        errdefer alloc.free(dup_call);
+        try runtime.notebook.tool_details.append(alloc, .{
+            .entry_id = 0,
+            .tool_name = dup_tool,
+            .captured_command = true,
+            .lifecycle_id = .{ .turn_id = id.turn_id, .call_id = dup_call },
+        });
+    }
+    try testStartCommand(&runtime, alloc, id);
+    try std.testing.expectEqual(@as(usize, 2), runtime.notebook.tool_details.items.len);
+    runtime.attachCommandOutputEntryForLifecycle(id, 99);
+    try std.testing.expectEqual(@as(?u32, 99), runtime.notebook.tool_details.items[0].command_output_entry_id);
+    try std.testing.expectEqual(@as(?u32, null), runtime.notebook.tool_details.items[1].command_output_entry_id);
+
+    // Duplicate blocks with the same lifecycle_id: commandOutputEntryIdForLifecycle
+    // must return the oldest (first) matching block, not the newest (both unsynced
+    // and after ensureBlockIndex marks duplicate_lifecycles).
+    for ([_]u32{ 10, 20 }) |entry_id| {
+        const dup_call = try alloc.dupe(u8, id.call_id);
+        errdefer alloc.free(dup_call);
+        try runtime.notebook.command_output_blocks.append(alloc, .{
+            .entry_id = entry_id,
+            .lifecycle_id = .{ .turn_id = id.turn_id, .call_id = dup_call },
+        });
+    }
+    try std.testing.expectEqual(@as(?u32, 10), runtime.commandOutputEntryIdForLifecycle(id));
+    _ = try command_output_runtime.ensureBlockIndex(&runtime, alloc);
+    try std.testing.expectEqual(@as(?u32, 10), runtime.commandOutputEntryIdForLifecycle(id));
+    // Even if open_command_block points at the newer duplicate, oldest still wins.
+    runtime.notebook.command_output_display.open_command_block = 1;
+    try std.testing.expectEqual(@as(?u32, 10), runtime.commandOutputEntryIdForLifecycle(id));
+
+    // commandOutputBlockIndexForDetail must return the first block matching
+    // same_entry or same_lifecycle(block, id), not prefer a later lifecycle match.
+    var runtime2 = testCommandOutputRuntime();
+    defer runtime2.deinit(alloc);
+    try runtime2.notebook.command_output_blocks.append(alloc, .{ .entry_id = 10 });
+    {
+        const later_call = try alloc.dupe(u8, id.call_id);
+        errdefer alloc.free(later_call);
+        try runtime2.notebook.command_output_blocks.append(alloc, .{
+            .entry_id = 20,
+            .lifecycle_id = .{ .turn_id = id.turn_id, .call_id = later_call },
+        });
+    }
+    const detail = ToolDetailRecord{
+        .entry_id = 1,
+        .tool_name = @constCast("run_command"),
+        .captured_command = true,
+        .lifecycle_id = id,
+        .command_output_entry_id = 10,
+    };
+    try std.testing.expectEqual(@as(?usize, 0), runtime2.commandOutputBlockIndexForDetail(detail, id));
+}
+
 test "a Ctrl+O page frees its copy of a command block and a tool detail when it cannot take them" {
     const alloc = std.testing.allocator;
     var runtime = testCommandOutputRuntime();
@@ -24349,6 +24755,38 @@ fn liveGroupLines(alloc: Allocator, transcript: []const u8) !usize {
 
 const live_tool_rows_buffer_bytes = 64;
 
+/// The last frame painted: its transcript and the group's lines in it.
+const PaintedLiveRows = struct {
+    lines: usize = 0,
+    frame: std.ArrayList(u8) = .empty,
+
+    fn deinit(self: *@This()) void {
+        self.frame.deinit(std.testing.allocator);
+    }
+
+    /// Paints a frame as the screen commits one: it counts the group's
+    /// lines and marks the calls its rows show (`commitCompactToolRows`).
+    /// A frame with fewer lines than the one before fails, and the
+    /// failure shows both frames.
+    fn check(self: *@This(), rt: *TranscriptRuntime) !void {
+        const gpa = std.testing.allocator;
+        var source = try rt.prepareTranscriptSource(gpa, null);
+        defer source.deinit(gpa);
+        const shown = try liveGroupLines(gpa, source.bytes);
+        if (shown < self.lines) {
+            try std.testing.expectEqualStrings(self.frame.items, source.bytes);
+            return error.TestExpectedLinesNeverShrink;
+        }
+        self.lines = shown;
+        self.frame.clearRetainingCapacity();
+        try self.frame.appendSlice(gpa, source.bytes);
+        var rows: std.ArrayList(transcript_blocks.RowProvenance) = .empty;
+        defer rows.deinit(gpa);
+        for (source.line_provenance, 0..) |line, row| try rows.append(gpa, .{ .row = @intCast(row), .source = line });
+        rt.commitCompactToolRows(rows.items);
+    }
+};
+
 /// Plays the calls the bytes pick through the lifecycle events core sends
 /// for them, paints after each event, and fails when the group shows fewer
 /// lines than the frame before it: on a full screen the terminal cannot take
@@ -24383,38 +24821,7 @@ fn checkLiveToolRows(bytes: []const u8) !void {
         ids[i] = .{ 'c', '0' + @as(u8, @intCast(i)) };
     }
     const group = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
-    // The last frame painted: its transcript and the group's lines in it.
-    const Painted = struct {
-        lines: usize = 0,
-        frame: std.ArrayList(u8) = .empty,
-
-        fn deinit(self: *@This()) void {
-            self.frame.deinit(std.testing.allocator);
-        }
-
-        /// Paints a frame as the screen commits one: it counts the group's
-        /// lines and marks the calls its rows show (`commitCompactToolRows`).
-        /// A frame with fewer lines than the one before fails, and the
-        /// failure shows both frames.
-        fn check(self: *@This(), rt: *TranscriptRuntime) !void {
-            const gpa = std.testing.allocator;
-            var source = try rt.prepareTranscriptSource(gpa, null);
-            defer source.deinit(gpa);
-            const shown = try liveGroupLines(gpa, source.bytes);
-            if (shown < self.lines) {
-                try std.testing.expectEqualStrings(self.frame.items, source.bytes);
-                return error.TestExpectedLinesNeverShrink;
-            }
-            self.lines = shown;
-            self.frame.clearRetainingCapacity();
-            try self.frame.appendSlice(gpa, source.bytes);
-            var rows: std.ArrayList(transcript_blocks.RowProvenance) = .empty;
-            defer rows.deinit(gpa);
-            for (source.line_provenance, 0..) |line, row| try rows.append(gpa, .{ .row = @intCast(row), .source = line });
-            rt.commitCompactToolRows(rows.items);
-        }
-    };
-    var painted: Painted = .{};
+    var painted: PaintedLiveRows = .{};
     defer painted.deinit();
     const order_bytes = bytes[@min(bytes.len, 1 + 2 * count)..];
 
@@ -24504,6 +24911,64 @@ test "a live tool group never shows fewer lines than a frame painted, for fuzzed
             "\x05\x03\x00\x04\x00\x05\x00\x03\x00\x05\x00",
         }) ++ @import("fuzz_corpus").live_tool_rows.*),
     });
+}
+
+/// Plays random steps of reads, edits, searches, and commands into one live
+/// group on a screen of `tail_preview_max_rows` rows, paints after each event,
+/// and fails when the group shows fewer lines than the frame before it. A
+/// resize between steps starts a new count, since the screen is drawn again.
+fn checkFullScreenToolRows(random: std.Random) !void {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{ .layout = .{
+        .rows = 40,
+        .cols = 100,
+        .content_bottom = 36,
+        .divider_top_row = 37,
+        .input_row = 38,
+        .divider_bottom_row = 39,
+        .hint_row = 40,
+    } };
+    defer runtime.deinit(alloc);
+    _ = try runtime.appendUserTurnOwned(alloc, .{ .text = try alloc.dupe(u8, "Do the work.") });
+    const group = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+    const kinds = [_]u8{ 2, 3, 4, 6 };
+    var painted: PaintedLiveRows = .{};
+    defer painted.deinit();
+    for (1..8) |step| {
+        if (step == 1 or random.boolean()) {
+            runtime.tail_preview_max_rows = random.intRangeAtMost(u16, 2, 8);
+            painted.lines = 0;
+        }
+        const count = random.intRangeAtMost(usize, 1, 4);
+        var calls: [4]LiveRowCall = undefined;
+        var names: [4][2]u8 = undefined;
+        for (0..count) |i| {
+            calls[i] = liveRowCall(kinds[random.uintLessThan(usize, kinds.len)], random.int(u8));
+            names[i] = .{ 'c', '0' + @as(u8, @intCast(i)) };
+            const id = types.ToolLifecycleId{ .turn_id = 1, .step_id = step, .call_id = &names[i] };
+            _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{ .id = id, .presentation_group_id = group, .tool_name = calls[i].tool_name, .activity_kind = calls[i].activity_kind } });
+            try painted.check(&runtime);
+            _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{ .id = id, .presentation_group_id = group, .tool_name = calls[i].tool_name, .activity_kind = calls[i].activity_kind, .arguments_json = calls[i].arguments_json, .target = calls[i].target } });
+            _ = try runtime.applyToolLifecycle(alloc, .{ .progress = .{ .id = id, .text = calls[i].named } });
+            try painted.check(&runtime);
+        }
+        for (calls[0..count], 0..) |call, i| {
+            const id = types.ToolLifecycleId{ .turn_id = 1, .step_id = step, .call_id = &names[i] };
+            _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{ .id = id, .presentation_group_id = group, .reconciles_provisional_call_id = &names[i], .tool_name = call.tool_name, .activity_kind = call.activity_kind, .arguments_json = call.arguments_json } });
+            _ = try runtime.applyToolLifecycle(alloc, .{ .progress = .{ .id = id, .text = call.running } });
+            try painted.check(&runtime);
+            _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{ .id = id, .outcome = .{ .kind = .completed, .summary = call.done } } });
+            try painted.check(&runtime);
+        }
+    }
+}
+
+test "a live tool group on a full screen never shows fewer lines than a frame painted, for seeded steps and resizes" {
+    var prng = std.Random.DefaultPrng.init(0x5834);
+    for (0..40) |round| {
+        errdefer std.debug.print("round {d}\n", .{round});
+        try checkFullScreenToolRows(prng.random());
+    }
 }
 
 test "every saved input of the live_tool_rows fuzz target starts with the length of the bytes it holds, within its buffer" {

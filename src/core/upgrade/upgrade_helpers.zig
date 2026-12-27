@@ -32,7 +32,7 @@ const test_wait_seconds = 5;
 /// the socket it published in a `TransferInterrupt`. A socket receive timeout
 /// used to do this, but a blocking read that times out comes back as `EAGAIN`,
 /// which std reports as a programmer bug: a Debug build panics on it
-/// (RULES.md R3.1).
+/// (RULES.md S6).
 const IdleWatch = struct {
     slot: ?*TransferInterrupt = null,
     /// When the transfer last read something, or started, on the monotonic
@@ -149,7 +149,7 @@ pub fn isCheckModeRaw(raw_args: []const [*:0]const u8) bool {
 
 /// Runs one bounded release check in a short-lived child process so DNS
 /// (`getaddrinfo`), TLS roots, and HTTP client pages stay out of the long-lived
-/// idle parent process (`RULES.md` R3.9, R6.3).
+/// idle parent process (`RULES.md` D7, RULES A7).
 pub fn runCheckMode(raw_args: []const [*:0]const u8) u8 {
     if (comptime !subprocess_supported) return 1;
     if (!isCheckModeRaw(raw_args)) return 1;
@@ -167,7 +167,7 @@ pub fn runCheckMode(raw_args: []const [*:0]const u8) u8 {
 pub fn fetchTarget(alloc: Allocator, channel: Channel, base_url: []const u8, control: TransferControl) !Target {
     // Run the HTTP client, TLS CA bundle, and raw response reads in a
     // request-scoped page-backed arena so temporary pages return to the OS via
-    // munmap instead of staying retained in c_allocator magazines (`RULES.md` R6.3).
+    // munmap instead of staying retained in c_allocator magazines (`RULES.md` A7).
     // check_alloc_literals: page_allocator arena is freed via defer before return.
     var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer scratch.deinit();
@@ -177,7 +177,7 @@ pub fn fetchTarget(alloc: Allocator, channel: Channel, base_url: []const u8, con
 
 /// Runs the release check in a short-lived owned subprocess of the current
 /// binary through `process_group.spawn` so macOS/Linux resolver libraries,
-/// TLS CA bundles, and HTTP buffers are reclaimed by the OS on exit (`RULES.md` R3.9).
+/// TLS CA bundles, and HTTP buffers are reclaimed by the OS on exit (`RULES.md` D7).
 pub fn fetchTargetInSubprocess(alloc: Allocator, channel: Channel, control: TransferControl) !Target {
     if (comptime !subprocess_supported) return fetchTarget(alloc, channel, resolveCdnBase(), control);
     const exe_path = self_exe.pathForReexec(alloc) catch return error.FetchFailed;
@@ -615,11 +615,14 @@ const max_upgrade_redirects = 3;
 /// from them.
 const redirect_location_bytes = 8192;
 
-const GetError = error{ Failed, Cancelled, SslCertFileUnusable };
+/// Default port for HTTPS origins when omitted in a URL (RFC 9110 section 4.2.2).
+const https_default_port: u16 = 443;
+
+const GetError = error{ Failed, Cancelled, SslCertFileUnusable, UnsafeRedirect };
 
 /// How a request that never opened ends an upgrade transfer. A cancel the
 /// person made stays a cancel, so it stops the transfer at once instead of
-/// reading as a failed fetch (RULES.md R2.4).
+/// reading as a failed fetch (RULES.md D6).
 fn openFailure(err: anyerror) GetError {
     return if (err == error.Canceled) error.Cancelled else error.Failed;
 }
@@ -631,6 +634,32 @@ fn isRedirect(status: std.http.Status) bool {
         .moved_permanently, .found, .see_other, .temporary_redirect, .permanent_redirect => true,
         else => false,
     };
+}
+
+/// Whether `next` stays on `origin`'s HTTPS scheme, host, and port without URL
+/// credentials (RULES S2, RULES S6).
+fn sameHttpsOrigin(origin: std.Uri, next: std.Uri) bool {
+    if (!std.ascii.eqlIgnoreCase(next.scheme, "https")) return false;
+    if (next.user != null or next.password != null) return false;
+    if ((origin.port orelse https_default_port) != (next.port orelse https_default_port)) return false;
+    var origin_buf: [Io.net.HostName.max_len]u8 = undefined;
+    var next_buf: [Io.net.HostName.max_len]u8 = undefined;
+    const origin_host = Io.net.HostName.fromUri(origin, &origin_buf) catch return false;
+    const next_host = Io.net.HostName.fromUri(next, &next_buf) catch return false;
+    return origin_host.eql(next_host);
+}
+
+/// Resolves one `Location` header against `current` inside `unused` and stops
+/// redirects that leave an HTTPS `origin`'s scheme, host, or port. The returned
+/// URI borrows from `current` and the consumed prefix of `unused`.
+fn resolveRedirect(origin: std.Uri, current: std.Uri, location: []const u8, unused: *[]u8) GetError!std.Uri {
+    if (location.len > unused.len) return error.Failed;
+    @memcpy(unused.*[0..location.len], location);
+    const next = current.resolveInPlace(location.len, unused) catch return error.Failed;
+    if (std.ascii.eqlIgnoreCase(origin.scheme, "https") and !sameHttpsOrigin(origin, next)) {
+        return error.UnsafeRedirect;
+    }
+    return next;
 }
 
 /// Sends a GET for `url` in `req` and reads the answer's head, following up
@@ -649,6 +678,7 @@ fn getFollowingRedirects(
     req: *std.http.Client.Request,
 ) GetError!std.http.Client.Response {
     var uri = std.Uri.parse(url) catch return error.Failed;
+    const origin = uri;
     var unused = location_buf;
     var redirects: usize = 0;
     while (true) {
@@ -693,14 +723,11 @@ fn getFollowingRedirects(
             return response;
         }
         const location = response.head.location orelse return response;
-        // The head lives in the connection's buffer, so the location is
-        // copied out before the request ends.
-        const copied = location.len <= unused.len;
-        if (copied) @memcpy(unused[0..location.len], location);
-        clearConnection(control);
-        req.deinit();
-        if (!copied) return error.Failed;
-        uri = uri.resolveInPlace(location.len, &unused) catch return error.Failed;
+        // The head lives in the connection's buffer, so resolve into `unused`
+        // before ending the request.
+        const next = resolveRedirect(origin, uri, location, &unused);
+        abandon(control, req);
+        uri = try next;
         redirects += 1;
     }
 }
@@ -810,6 +837,7 @@ pub fn verifyChecksum(client: *std.http.Client, file_path: []const u8, checksum_
         control,
     ) catch |err| return switch (err) {
         error.Cancelled => error.Cancelled,
+        error.UnsafeRedirect => error.UnsafeRedirect,
         else => error.ChecksumFetchFailed,
     };
     defer client.allocator.free(raw);
@@ -1026,14 +1054,11 @@ test "replaceBinary fallback copy keeps the new binary executable" {
     defer src_dir.close(io_mod.getIo());
     try writeTempFile(src_dir, "fx-new", "new");
     try tmp.dir.setFilePermissions(io_mod.getIo(), "fx-src/fx-new", std.Io.File.Permissions.fromMode(0o755), .{});
+    const testing_permissions = @import("testing_permissions");
+    try testing_permissions.skipIfWritePermissionsBypassed();
     try tmp.dir.setFilePermissions(io_mod.getIo(), "fx-src", std.Io.File.Permissions.fromMode(0o555), .{});
     // Cleanup needs fx-src writable again; if this fails, only the temp dir is left, and cleanup ignores that.
     defer tmp.dir.setFilePermissions(io_mod.getIo(), "fx-src", std.Io.File.Permissions.fromMode(0o755), .{}) catch {};
-    // Root and CAP_DAC_OVERRIDE write into fx-src whatever its mode, so the rename
-    // succeeds, the copy never runs, and this test has nothing to prove.
-    if (tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "fx-src/mode-probe", .data = "" })) |_| {
-        return error.SkipZigTest;
-    } else |_| {}
     const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(root);
     const new_path = try std.Io.Dir.path.join(alloc, &.{ root, "fx-src", "fx-new" });
@@ -2583,4 +2608,228 @@ test "the subprocess upgrade check holds at the process door once a close saved"
         }
     };
     try std.testing.expect(try testing_close_hold.heldAfterSave(Check.run, .{}));
+}
+
+fn expectSameHttpsOriginParts(origin: std.Uri, next: std.Uri) !void {
+    try std.testing.expect(std.ascii.eqlIgnoreCase(next.scheme, "https"));
+    try std.testing.expect(next.user == null and next.password == null);
+    try std.testing.expectEqual(origin.port orelse https_default_port, next.port orelse https_default_port);
+    var origin_buf: [Io.net.HostName.max_len]u8 = undefined;
+    var next_buf: [Io.net.HostName.max_len]u8 = undefined;
+    const origin_host = try Io.net.HostName.fromUri(origin, &origin_buf);
+    const next_host = try Io.net.HostName.fromUri(next, &next_buf);
+    try std.testing.expect(std.ascii.eqlIgnoreCase(origin_host.bytes, next_host.bytes));
+}
+
+test "upgrade redirect stays on the same HTTPS scheme, host, and port" {
+    const origin = try std.Uri.parse("https://releases.fx.sh/latest.txt");
+    const custom_port_origin = try std.Uri.parse("https://releases.fx.sh:8443/latest.txt");
+
+    const refused = [_][]const u8{
+        // https to http
+        "http://releases.fx.sh/latest.txt",
+        "HTTP://releases.fx.sh/latest.txt",
+        "http://releases.fx.sh:443/latest.txt",
+        "http://other.invalid/latest.txt",
+        "http://127.0.0.1:8080/latest.txt",
+        // another host or non-https scheme
+        "https://other.invalid/latest.txt",
+        "//other.invalid/latest.txt",
+        "https://releases.fx.sh.other.invalid/latest.txt",
+        "https://sub.releases.fx.sh/latest.txt",
+        "https://releases.fx.sh./latest.txt",
+        "https://releases.fx.sh%2e/latest.txt",
+        "https://releases.fx.sh@other.invalid/latest.txt",
+        "https://user:pass@releases.fx.sh/latest.txt",
+        "https:///latest.txt",
+        "ftp://releases.fx.sh/latest.txt",
+        "wss://releases.fx.sh/latest.txt",
+        "file:///etc/passwd",
+        // another port
+        "https://releases.fx.sh:8443/latest.txt",
+        "https://releases.fx.sh:80/latest.txt",
+        "https://releases.fx.sh:0/latest.txt",
+        "//releases.fx.sh:8443/latest.txt",
+        // localhost
+        "https://localhost/latest.txt",
+        "https://localhost:443/latest.txt",
+        "https://127.0.0.1/latest.txt",
+        "https://[::1]/latest.txt",
+        "//localhost/latest.txt",
+    };
+    for (refused) |location| {
+        var buf: [redirect_location_bytes]u8 = undefined;
+        var unused: []u8 = &buf;
+        try std.testing.expectError(error.UnsafeRedirect, resolveRedirect(origin, origin, location, &unused));
+    }
+
+    // Scheme-relative and implicit-port redirects from a non-default port drop to 443.
+    for ([_][]const u8{ "//releases.fx.sh/latest.txt", "https://releases.fx.sh/latest.txt", "https://releases.fx.sh:443/latest.txt" }) |location| {
+        var buf: [redirect_location_bytes]u8 = undefined;
+        var unused: []u8 = &buf;
+        try std.testing.expectError(error.UnsafeRedirect, resolveRedirect(custom_port_origin, custom_port_origin, location, &unused));
+    }
+
+    // Relative and same-host redirects remain allowed.
+    for ([_][]const u8{
+        "/v2/latest.txt",
+        "v2/latest.txt",
+        "../v2/latest.txt",
+        "?v=2",
+        "https://releases.fx.sh/v2/latest.txt",
+        "https://releases.fx.sh:443/v2/latest.txt",
+        "https://RELEASES.FX.SH/v2/latest.txt",
+        "//releases.fx.sh/v2/latest.txt",
+        "HTTPS://releases.fx.sh/v2/latest.txt",
+    }) |location| {
+        var buf: [redirect_location_bytes]u8 = undefined;
+        var unused: []u8 = &buf;
+        const next = try resolveRedirect(origin, origin, location, &unused);
+        try expectSameHttpsOriginParts(origin, next);
+    }
+
+    {
+        var buf: [redirect_location_bytes]u8 = undefined;
+        var unused: []u8 = &buf;
+        const next = try resolveRedirect(custom_port_origin, custom_port_origin, "https://releases.fx.sh:8443/v2", &unused);
+        try expectSameHttpsOriginParts(custom_port_origin, next);
+    }
+
+    // Redirect chains: valid 3-hop chain succeeds; a later hop leaving origin fails.
+    {
+        var buf: [redirect_location_bytes]u8 = undefined;
+        var unused: []u8 = &buf;
+        var cur = origin;
+        for ([_][]const u8{ "/hop1", "https://releases.fx.sh:443/hop2", "final" }) |location| {
+            cur = try resolveRedirect(origin, cur, location, &unused);
+            try expectSameHttpsOriginParts(origin, cur);
+        }
+    }
+    for ([_][]const u8{
+        "http://releases.fx.sh/bad",
+        "https://other.invalid/bad",
+        "https://releases.fx.sh:8443/bad",
+        "https://localhost/bad",
+    }) |bad_hop| {
+        var buf: [redirect_location_bytes]u8 = undefined;
+        var unused: []u8 = &buf;
+        const hop1 = try resolveRedirect(origin, origin, "/hop1", &unused);
+        try std.testing.expectError(error.UnsafeRedirect, resolveRedirect(origin, hop1, bad_hop, &unused));
+    }
+
+    // Local HTTP origins used by tests keep following redirects across port/host/scheme.
+    const http_origin = try std.Uri.parse("http://127.0.0.1:1234/latest.txt");
+    for ([_][]const u8{ "http://127.0.0.1:5678/latest.txt", "https://cdn.invalid/latest.txt", "/next" }) |location| {
+        var buf: [redirect_location_bytes]u8 = undefined;
+        var unused: []u8 = &buf;
+        _ = try resolveRedirect(http_origin, http_origin, location, &unused);
+    }
+}
+
+test "upgrade redirect fixed-seed fuzz preserves HTTPS origin invariant" {
+    var prng = std.Random.DefaultPrng.init(0x5eed_0443);
+    const rand = prng.random();
+    const origins = [_][]const u8{
+        "https://releases.fx.sh/latest.txt",
+        "https://releases.fx.sh:8443/latest.txt",
+    };
+    const schemes = [_][]const u8{ "https://", "HTTPS://", "http://", "HTTP://", "ftp://", "wss://", "//", "" };
+    const users = [_][]const u8{ "", "user@", "user:pass@", "releases.fx.sh@" };
+    const hosts = [_][]const u8{
+        "releases.fx.sh",
+        "RELEASES.FX.SH",
+        "other.invalid",
+        "localhost",
+        "127.0.0.1",
+        "[::1]",
+        "releases.fx.sh.",
+        "releases.fx.sh.other.invalid",
+        "%72eleases.fx.sh",
+        "%6fther.invalid",
+        "",
+    };
+    const ports = [_][]const u8{ "", ":443", ":8443", ":80", ":0", ":99999" };
+    const paths = [_][]const u8{ "/v2/latest.txt", "sub/latest.txt", "../latest.txt", "?v=2", "#frag", "" };
+
+    for (0..4096) |_| {
+        const origin = try std.Uri.parse(origins[rand.uintLessThan(usize, origins.len)]);
+        var current = origin;
+        var loc_buf: [redirect_location_bytes]u8 = undefined;
+        var unused: []u8 = &loc_buf;
+        const hops = 1 + rand.uintLessThan(usize, max_upgrade_redirects);
+        for (0..hops) |_| {
+            var built: [256]u8 = undefined;
+            const scheme = schemes[rand.uintLessThan(usize, schemes.len)];
+            const location = if (scheme.len == 0)
+                paths[rand.uintLessThan(usize, paths.len)]
+            else
+                std.mem.print(&built, "{s}{s}{s}{s}{s}", .{
+                    scheme,
+                    users[rand.uintLessThan(usize, users.len)],
+                    hosts[rand.uintLessThan(usize, hosts.len)],
+                    ports[rand.uintLessThan(usize, ports.len)],
+                    paths[rand.uintLessThan(usize, paths.len)],
+                }) catch unreachable;
+            current = resolveRedirect(origin, current, location, &unused) catch |err| switch (err) {
+                error.Failed, error.UnsafeRedirect => break,
+                else => return err,
+            };
+            try expectSameHttpsOriginParts(origin, current);
+        }
+    }
+}
+
+const redirect_fuzz_max_bytes: usize = 1024;
+
+fn fuzzUpgradeRedirect(_: void, smith: *std.testing.Smith) anyerror!void {
+    var buffer: [redirect_fuzz_max_bytes]u8 = undefined;
+    const bytes = buffer[0..@intCast(smith.slice(&buffer))];
+    for ([_][]const u8{ "https://releases.fx.sh/latest.txt", "https://releases.fx.sh:8443/latest.txt" }) |origin_url| {
+        const origin = try std.Uri.parse(origin_url);
+        var current = origin;
+        var location_buf: [redirect_location_bytes]u8 = undefined;
+        var unused: []u8 = &location_buf;
+        var hops = std.mem.splitScalar(u8, bytes, '\n');
+        var count: usize = 0;
+        while (hops.next()) |location| : (count += 1) {
+            if (count == max_upgrade_redirects) break;
+            current = resolveRedirect(origin, current, location, &unused) catch |err| switch (err) {
+                error.Failed, error.UnsafeRedirect => break,
+                else => return err,
+            };
+            try expectSameHttpsOriginParts(origin, current);
+        }
+    }
+}
+
+test "upgrade_redirect: resolved HTTPS upgrade redirects stay on the same origin or fail on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzUpgradeRedirect, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "http://releases.fx.sh/latest.txt",
+            "https://other.invalid/latest.txt",
+            "//other.invalid/latest.txt",
+            "https://releases.fx.sh:8443/latest.txt",
+            "https://localhost/latest.txt",
+            "https://127.0.0.1/latest.txt",
+            "https://[::1]/latest.txt",
+            "https://releases.fx.sh@other.invalid/latest.txt",
+            "https://user:pass@releases.fx.sh/latest.txt",
+            "https://releases.fx.sh./latest.txt",
+            "/v2/latest.txt",
+            "v2/latest.txt",
+            "https://releases.fx.sh/v2/latest.txt",
+            "https://releases.fx.sh:443/v2/latest.txt",
+            "//releases.fx.sh/v2/latest.txt",
+            "/hop1\nhttps://releases.fx.sh:443/hop2\nfinal",
+            "/hop1\nhttp://releases.fx.sh/bad",
+            "/hop1\n/hop2\nhttps://other.invalid/bad",
+            "https:///empty-host",
+            "https://releases.fx.sh%00.other.invalid/x",
+            "\xff\x00://\xff",
+        }) ++ @import("fuzz_corpus").upgrade_redirect.*),
+    });
+}
+
+test "every saved input of the upgrade_redirect fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").upgrade_redirect, redirect_fuzz_max_bytes);
 }

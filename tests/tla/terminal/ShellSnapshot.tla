@@ -1,6 +1,6 @@
 ---------------------------- MODULE ShellSnapshot ----------------------------
 (***************************************************************************)
-(* fx's in-memory shell snapshot owner (src/core/terminal/shell_snapshot). *)
+(* fx's in-memory shell snapshot owner (src/core/terminal/shell_snapshot.zig). *)
 (*                                                                          *)
 (* One owner per fx process, shared by the root agent and every subagent.   *)
 (* After admission, a captured shell.run under the user profile does one    *)

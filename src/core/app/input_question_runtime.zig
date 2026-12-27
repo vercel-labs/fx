@@ -40,6 +40,22 @@ pub fn QuestionRuntime(comptime App: type) type {
             action: question_prompt.Action,
             max_len: ?usize,
         ) !edit_contract.ByteResult {
+            // Never let `Enter` or a digit ordinal submit a question option
+            // right after an earlier byte/action was dropped by the replay
+            // guard, CPR fence, or orphan discard (`RULES.md` S1).
+            if (comptime @hasField(App, "terminal_input_runtime")) {
+                const blocks_answer = switch (action) {
+                    .submit, .select_ordinal => true,
+                    else => false,
+                };
+                if (blocks_answer and app.terminal_input_runtime.decisionAffirmativeInputBlocked()) {
+                    app.terminal_input_runtime.decision_dropped_input_guard = true;
+                    app.terminal_input_runtime.orphan_discard_hint_shown = true;
+                    debug_trace.logf("input", "question_answer_blocked reason=dropped_input_before_enter", .{});
+                    try rerenderQuestionBlock(app);
+                    return .consumed;
+                }
+            }
             const event = if (max_len) |limit|
                 try agent.question_prompt.applyBounded(app.alloc, action, limit)
             else
@@ -68,16 +84,19 @@ pub fn QuestionRuntime(comptime App: type) type {
             }
             const route_recovery = isRouteRecoveryPrompt(agent);
             const mcp_elicitation = isMcpElicitationPrompt(agent);
+            // A /compact's question belongs to no turn: Esc answers it No,
+            // and the compaction's own line says so.
+            const compaction = isCompactionPrompt(agent);
             interrupt.traceInterruptRequested(app, agent, "input_question");
             // The turn the cancel reached, kept before the worker can end it
             // and clear its id.
             var cancelled_turn: ?agents.NoticeTurn = null;
-            if (!route_recovery) {
+            if (!route_recovery and !compaction) {
                 if (comptime @hasDecl(App, "noteUserStop")) app.noteUserStop(agent);
                 cancelled_turn = interrupt.cancelShownTurn(agent, .kept_in_log, interrupt.cancelQuestion(app));
             }
             app_worker_runtime.Runtime(App).clearPacer(app, agent, "cancel_question");
-            if (!route_recovery and !mcp_elicitation) try finalizeQuestionTranscript(app, agent, .{ .cancelled = cancelled_turn });
+            if (!route_recovery and !mcp_elicitation and !compaction) try finalizeQuestionTranscript(app, agent, .{ .cancelled = cancelled_turn });
             try agent.worker.submitQuestionBatchAnswer(std.heap.c_allocator, null, null);
             agent.question_prompt.discard(app.alloc, "cancelled");
             app.input_runtime.input_limit_rejection = input_limit_rejection.clear();
@@ -106,7 +125,7 @@ pub fn QuestionRuntime(comptime App: type) type {
                 labels.appendAssumeCapacity(entry.answer.?);
             }
 
-            if (!isRouteRecoveryPrompt(agent) and !isMcpElicitationPrompt(agent)) {
+            if (!isRouteRecoveryPrompt(agent) and !isMcpElicitationPrompt(agent) and !isCompactionPrompt(agent)) {
                 try finalizeQuestionTranscript(app, agent, .answered);
             }
             try agent.worker.submitQuestionBatchAnswer(std.heap.c_allocator, labels.items, null);
@@ -143,6 +162,14 @@ pub fn QuestionRuntime(comptime App: type) type {
             const Worker = @TypeOf(agent.worker);
             if (comptime @hasDecl(Worker, "pendingQuestionBatchSource")) {
                 return agent.worker.pendingQuestionBatchSource() == worker_runtime.QuestionPromptSource.mcp_elicitation;
+            }
+            return false;
+        }
+
+        fn isCompactionPrompt(agent: *AppAgent) bool {
+            const Worker = @TypeOf(agent.worker);
+            if (comptime @hasDecl(Worker, "pendingQuestionBatchSource")) {
+                return agent.worker.pendingQuestionBatchSource() == worker_runtime.QuestionPromptSource.compaction;
             }
             return false;
         }
