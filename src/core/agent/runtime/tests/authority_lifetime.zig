@@ -878,6 +878,8 @@ fn sweepRun(case_kind: SweepCase, fail_offset: ?usize) !SweepResult {
     return .{ .induced = once.induced, .allocations = allocations, .leaks = leaks, .double_frees = poison.double_frees, .ok = ok };
 }
 
+// Checks cleanup after a failed allocation; it does not detect the
+// live-authority copies retained until the turn ends.
 test "authority lifetime: failed allocation at every allocation of serial and parallel steps" {
     for ([_]SweepCase{ .serial, .parallel }) |case_kind| {
         const baseline = try sweepRun(case_kind, null);

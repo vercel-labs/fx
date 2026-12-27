@@ -684,6 +684,8 @@ const HostCtx = struct {
     }
 };
 
+// Proves unchanged decisions across the matrix; it also passes on code that
+// keeps the live-authority copies until the turn ends.
 test "permission decision matrix: built-in tools, modes, rules, grants, MCP, profiles, nesting" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
