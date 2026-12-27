@@ -46,6 +46,7 @@ const test_builtin_tools = if (builtin.is_test)
 else
     struct {};
 const types = @import("../shared/types.zig");
+const execution_memory = @import("../agent/execution_memory.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const context_limits = @import("../config/context_limits.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
@@ -5161,9 +5162,10 @@ fn interactivePermissionRequest(
         }
     }
     const tool_arguments_preview = if (try isAvailableDynamicTool(input, call.name)) blk: {
+        const redacted = try execution_memory.redactToolArgumentsJson(arena, call.name, call.arguments_json);
         const encoded = try text_utils.encodeTerminalSafe(
             arena,
-            call.arguments_json,
+            redacted,
             permission_request.max_tool_arguments_preview_bytes,
         );
         break :blk encoded.bytes;
@@ -7076,6 +7078,79 @@ test "interactive dynamic MCP approval projects bounded terminal-safe arguments 
         bounded.tool_arguments_preview.?,
         "...",
     ));
+}
+
+test "interactivePermissionRequest redacts dynamic tool argument secrets before truncation" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const AvailableMcp = struct {
+        fn hasTool(_: *anyopaque, name: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) tool_mcp_runtime.LookupError!tool_mcp_runtime.ToolAvailability {
+            return if (std.mem.eql(u8, name, "mcp_example")) .available else .unavailable;
+        }
+    };
+    var mcp: u8 = 0;
+    const advertised = [_][]const u8{"mcp_example"};
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    const input = Input{
+        .worker = &worker,
+        .workspace_root = "/tmp/workspace",
+        .tool_registry = .{ .tools = &.{} },
+        .permission_grants = &.{},
+        .permission_rules = .{},
+        .advertised_dynamic_tool_names = &advertised,
+        .mcp_runtime = .{
+            .context = @ptrCast(&mcp),
+            .has_tool = AvailableMcp.hasTool,
+        },
+    };
+
+    const raw_secrets =
+        "{\"password\":\"PassSecretAlpha991\"," ++
+        "\"authorization\":\"Bearer BearerSecretBeta882\"," ++
+        "\"api_key\":\"ApiKeySecretTheta111\"," ++
+        "\"note\":\"key=sk-proj-OpenAiSecretGamma773 gh=ghp_GithubSecretDelta664555444333222111000\"," ++
+        "\"url\":\"https://alice:UrlPassEpsilon555@db.example.com/v1\"," ++
+        "\"header\":\"Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.JwtSigZeta444333222\"}";
+    const req = try interactivePermissionRequest(input, arena, .{
+        .id = "mcp-sec",
+        .name = "mcp_example",
+        .arguments_json = raw_secrets,
+    }, null);
+    const preview = req.tool_arguments_preview.?;
+    for ([_][]const u8{
+        "PassSecretAlpha991",
+        "BearerSecretBeta882",
+        "ApiKeySecretTheta111",
+        "OpenAiSecretGamma773",
+        "GithubSecretDelta664",
+        "UrlPassEpsilon555",
+        "JwtSigZeta444333222",
+    }) |needle| {
+        try std.testing.expect(std.mem.find(u8, preview, needle) == null);
+    }
+    try std.testing.expect(std.mem.find(u8, preview, "[redacted]") != null);
+
+    // Multibyte UTF-8 before a secret that straddles max_tool_arguments_preview_bytes:
+    // redaction must run before truncation so no prefix of the secret survives the cut.
+    const pad_len = permission_request.max_tool_arguments_preview_bytes - 30;
+    const prefix = try arena.alloc(u8, pad_len);
+    @memset(prefix, 'a');
+    const boundary_args = try arena.print(
+        "{{\"note\":\"\xc3\xa9\xf0\x9f\x94\xa5{s} sk-proj-BoundarySecretTail998877665544332211\"}}",
+        .{prefix},
+    );
+    const boundary_req = try interactivePermissionRequest(input, arena, .{
+        .id = "mcp-boundary",
+        .name = "mcp_example",
+        .arguments_json = boundary_args,
+    }, null);
+    const boundary_preview = boundary_req.tool_arguments_preview.?;
+    try std.testing.expect(boundary_preview.len <= permission_request.max_tool_arguments_preview_bytes);
+    try std.testing.expect(std.mem.find(u8, boundary_preview, "BoundarySecret") == null);
+    try std.testing.expect(std.mem.find(u8, boundary_preview, "sk-proj-") == null);
 }
 
 test "file mutation preflight reports malformed input before authority construction" {
