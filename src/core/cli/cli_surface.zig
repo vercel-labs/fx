@@ -8688,7 +8688,7 @@ fn writeTargetOffline(
     format: output_contracts.OutputFormat,
     session_id: []const u8,
 ) !RunResult {
-    const message = try alloc.print("session {s} is offline; resume it with `fx ask --resume {s}`", .{ session_id, session_id });
+    const message = try alloc.print("session {s} is offline; resume it with `fx session resume {s}`", .{ session_id, session_id });
     defer alloc.free(message);
     try writeSessionSendFailure(alloc, deps, format, "TargetOffline", message);
     return .handled_failure;
@@ -10191,7 +10191,7 @@ test "runSessionSendWithEnv enforces FX_AGENT, offline fail-fast, stdin cap, ide
         defer cap.deinit();
         try std.testing.expectEqual(RunResult.handled_failure, try runSessionSendWithEnv(alloc, cap.deps(), &.{ "offline-1", "hi", "--json" }, base_env));
         try std.testing.expect(std.mem.find(u8, cap.stdout.written(), "\"code\":\"TargetOffline\"") != null);
-        try std.testing.expect(std.mem.find(u8, cap.stdout.written(), "fx ask --resume offline-1") != null);
+        try std.testing.expect(std.mem.find(u8, cap.stdout.written(), "fx session resume offline-1") != null);
     }
 
     // Bare handles (without `@`) never fall back from `.id` to `.handle` (live or stale).

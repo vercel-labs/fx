@@ -53,6 +53,7 @@ const peer_probe_interval_ms = 1_000;
 const max_write_backoff_ms = 60_000;
 const max_chats = agents.max_instances;
 const invalid_fd: std.posix.fd_t = if (@typeInfo(std.posix.fd_t) == .int) -1 else @ptrFromInt(std.math.maxInt(usize));
+const peer_muted_status_body = "Peer messages muted. Send a message to unmute.";
 
 /// One live peer chat captured by an asynchronous read-only Intercom scan.
 /// Every slice borrows `State.peer_snapshot`'s arena until the next snapshot
@@ -159,7 +160,8 @@ pub fn agentRunsSessionMessage(intercom_enabled: bool, role: agents.Role, is_fir
 /// `!experiment_build.native or !supported`).
 pub const State = struct {
     /// Strict leaf mutex guarding cross-thread reads/writes (`enabled`, `dirs`,
-    /// `slots`, `scope_buf`, `scope_len`, `host_buf`, `host_len`, `started_ms`,
+    /// `slots`, `scope_buf`, `scope_len`, `host_buf`, `host_len`,
+    /// `workspace_buf`, `workspace_len`, `started_ms`,
     /// `OfferSlot.active`, `OfferSlot.retry_id_*`, `OfferSlot.muted`,
     /// `OfferSlot.has_pending_mail`, `OfferSlot.guards`, `OfferSlot.receipts`,
     /// `OfferSlot.outbound_watches`, `OfferSlot.pending_in_flight`). Never held
@@ -193,6 +195,8 @@ pub const State = struct {
     host_len: usize = 0,
     scope_buf: [intercom.max_scope_bytes]u8 = undefined,
     scope_len: usize = 0,
+    workspace_buf: [intercom.ToolInfo.max_workspace_bytes]u8 = undefined,
+    workspace_len: usize = 0,
     started_ms: i64 = 0,
     /// Monotonic sequence for host-owned `peer_message` `ApprovalPrompt` IDs.
     peer_prompt_seq: u64 = 0,
@@ -233,6 +237,20 @@ pub const State = struct {
         const len = @min(self.host_len, buf.len);
         @memcpy(buf[0..len], self.host_buf[0..len]);
         return buf[0..len];
+    }
+
+    fn setWorkspace(self: *State, io: std.Io, ws: []const u8) void {
+        const valid = intercom.validFolder(ws) and ws.len <= self.workspace_buf.len;
+        self.guard_mutex.lockUncancelable(io);
+        defer self.guard_mutex.unlock(io);
+        if (valid) {
+            if (self.workspace_len != ws.len or !std.mem.eql(u8, self.workspace_buf[0..self.workspace_len], ws)) {
+                @memcpy(self.workspace_buf[0..ws.len], ws);
+                self.workspace_len = ws.len;
+            }
+        } else {
+            self.workspace_len = 0;
+        }
     }
 
     /// Main-thread-only view used by `currentHost` (all writers are on the main thread).
@@ -752,6 +770,7 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }
             const io = io_mod.getIo();
+            state.setWorkspace(io, app.workspace_root);
             if (!intercom.validFolder(app.workspace_root)) {
                 if (state.doorbell) |*db| {
                     if (db.drain()) state.force_drain_all = true;
@@ -1339,7 +1358,7 @@ pub fn Runtime(comptime App: type) type {
                     app.showStatusNote(.{
                         .topic = "intercom",
                         .tone = .neutral,
-                        .body = "Peer messages muted. Send a message to unmute.",
+                        .body = peer_muted_status_body,
                     });
                 }
                 if (comptime @hasField(App, "shell")) {
@@ -1528,6 +1547,11 @@ pub fn Runtime(comptime App: type) type {
             state.guard_mutex.unlock(io);
             if (was_muted_slot or was_muted_guards) {
                 debug_trace.logf("intercom", "event=peer_unmuted session={s}", .{id});
+                if (comptime @hasField(App, "status_note")) {
+                    if (std.mem.eql(u8, app.status_note.text(io_mod.milliTimestamp()), peer_muted_status_body)) {
+                        app.status_note.clear();
+                    }
+                }
                 if (comptime @hasField(App, "shell")) {
                     app.shell.render_requests.request(.footer);
                 }
@@ -2268,7 +2292,9 @@ pub fn Runtime(comptime App: type) type {
             const stamp_changed = if (stamp) |cur| (if (prev_stamp) |prev| !prev.eql(cur) else true) else prev_stamp != null;
             if (stamp_changed) {
                 slot.inbox_stamp = stamp;
-                debug_trace.logf("intercom", "event=inbox_changed session={s}", .{chat.id});
+                if (stamp != null and intercom.hasPendingMail(io, scope_dir, chat.id)) {
+                    debug_trace.logf("intercom", "event=inbox_changed session={s}", .{chat.id});
+                }
             }
             if (stamp == null) {
                 slot.drain_retry_needed = false;
@@ -2632,6 +2658,9 @@ pub fn Runtime(comptime App: type) type {
             flushPendingInFlight(state, io, slot, &drain, chat.id, now, slotIsMuted(state, io, slot));
             if (saw_non_inflight) slot.inbox_recheck_needed = true;
             setSlotHasPendingMail(state, io, slot, non_inflight_remaining or slot.drain_retry_needed);
+            if (!non_inflight_remaining and !slot.drain_retry_needed) {
+                slot.inbox_stamp = intercom.pollInboxStamp(io, scope_dir, chat.id);
+            }
         }
 
         const DeliverOutcome = enum { delivered, rejected_continue, deferred_stop };
@@ -2974,11 +3003,22 @@ pub fn Runtime(comptime App: type) type {
             }
             const self_id = SessionRuntime.activeSessionId(agent) orelse return null;
             if (!intercom.validId(self_id) or std.mem.eql(u8, self_id, "cli")) return null;
+            const io = io_mod.getIo();
+            const state = &app.intercom;
+            if (comptime @hasField(App, "alloc")) {
+                state.guard_mutex.lockUncancelable(io);
+                if (state.alloc == null) state.alloc = app.alloc;
+                state.guard_mutex.unlock(io);
+            }
+            if (comptime @hasField(App, "workspace_root")) {
+                state.setWorkspace(io, app.workspace_root);
+            }
             return .{
-                .ctx = &app.intercom,
+                .ctx = state,
                 .self_id = self_id,
                 .peer_seen = if (comptime hasPeerSeenField()) &agent.session.agent.peer_seen else null,
                 .execute_fn = toolExecuteFn,
+                .inspect_target_fn = sessionMessageInspectTargetFn,
             };
         }
     };
@@ -3971,14 +4011,12 @@ fn openScopeFolderReadOnly(io: std.Io, scope: []const u8) intercom.OpenScopeResu
     return if (dir_opt) |d| .{ .dir = d } else .missing;
 }
 
-fn toolExecuteFn(
+fn toolHost(
     raw: *anyopaque,
     self_id: []const u8,
     peer_seen: ?*std.atomic.Value(bool),
-    ctx: tool_dispatch.DispatchContext,
-    erased: tool_dispatch.ToolInput,
-) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
-    return app_session_message_tool.callWithHost(.{
+) app_session_message_tool.Host {
+    return .{
         .ctx = raw,
         .self_id = self_id,
         .peer_seen = peer_seen,
@@ -3989,7 +4027,32 @@ fn toolExecuteFn(
         .find_receipt_fn = toolFindReceiptFn,
         .recent_receipts_fn = toolRecentReceiptsFn,
         .record_outbound_watch_fn = toolRecordOutboundWatchFn,
-    }, ctx, erased);
+    };
+}
+
+fn toolExecuteFn(
+    raw: *anyopaque,
+    self_id: []const u8,
+    peer_seen: ?*std.atomic.Value(bool),
+    ctx: tool_dispatch.DispatchContext,
+    erased: tool_dispatch.ToolInput,
+) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+    return app_session_message_tool.callWithHost(toolHost(raw, self_id, peer_seen), ctx, erased);
+}
+
+fn sessionMessageInspectTargetFn(
+    raw: *anyopaque,
+    self_id: []const u8,
+    target: []const u8,
+    sender_mode: []const u8,
+) tool_dispatch.SessionMessageTargetInfo {
+    const io = io_mod.getIo();
+    const state: *State = @ptrCast(@alignCast(raw));
+    state.guard_mutex.lockUncancelable(io);
+    const alloc = state.alloc;
+    state.guard_mutex.unlock(io);
+    const host_alloc = alloc orelse return .{};
+    return app_session_message_tool.inspectTarget(io, host_alloc, toolHost(raw, self_id, null), target, sender_mode);
 }
 
 fn toolInfoFn(raw: *anyopaque, io: std.Io, out: *intercom.ToolInfo) bool {
@@ -3999,6 +4062,7 @@ fn toolInfoFn(raw: *anyopaque, io: std.Io, out: *intercom.ToolInfo) bool {
     var scope_len: usize = 0;
     var host_buf: [intercom.max_host_bytes]u8 = undefined;
     var host_len: usize = 0;
+    var workspace_len: usize = 0;
     {
         state.guard_mutex.lockUncancelable(io);
         defer state.guard_mutex.unlock(io);
@@ -4007,10 +4071,18 @@ fn toolInfoFn(raw: *anyopaque, io: std.Io, out: *intercom.ToolInfo) bool {
         @memcpy(scope_buf[0..scope_len], state.scope_buf[0..scope_len]);
         host_len = @min(state.host_len, host_buf.len);
         @memcpy(host_buf[0..host_len], state.host_buf[0..host_len]);
+        workspace_len = @min(state.workspace_len, out.workspace_buf.len);
+        @memcpy(out.workspace_buf[0..workspace_len], state.workspace_buf[0..workspace_len]);
     }
     const scope = if (scope_len > 0) scope_buf[0..scope_len] else intercom.scopeId(&scope_buf) orelse return false;
     const host = if (host_len > 0) host_buf[0..host_len] else intercom.hostName(&host_buf);
-    out.* = intercom.ToolInfo.init(scope, host);
+    const sl = @min(scope.len, out.scope_buf.len);
+    const hl = @min(host.len, out.host_buf.len);
+    @memcpy(out.scope_buf[0..sl], scope[0..sl]);
+    out.scope_len = sl;
+    @memcpy(out.host_buf[0..hl], host[0..hl]);
+    out.host_len = hl;
+    out.workspace_len = workspace_len;
     return true;
 }
 
@@ -5095,7 +5167,7 @@ fn popAllInboxBodies(alloc: Allocator, io: std.Io, scope: std.Io.Dir, session_id
     }
 }
 
-test "pollAndDrainSlot debounces idle mail 500 ms quiet / 2 s max and drains busy immediately" {
+test "pollAndDrainSlot debounces idle mail 25 ms quiet / 200 ms max and drains busy immediately" {
     if (comptime !supported) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const io = io_mod.getIo();
@@ -5114,6 +5186,8 @@ test "pollAndDrainSlot debounces idle mail 500 ms quiet / 2 s max and drains bus
     defer s1.withdraw(io, scope);
     var s2 = try publishTestContact(io, scope, "sender-2", "auto", "/Users/example/repo", "studio");
     defer s2.withdraw(io, scope);
+    var s3 = try publishTestContact(io, scope, "sender-3", "auto", "/Users/example/repo", "studio");
+    defer s3.withdraw(io, scope);
 
     const chat: FakeDrainRuntime.Chat = .{
         .id = "recv-deb",
@@ -5123,51 +5197,59 @@ test "pollAndDrainSlot debounces idle mail 500 ms quiet / 2 s max and drains bus
         .agent = &app.main_agent,
     };
 
+    const quiet = intercom.debounce_quiet_ms;
+    const max_wait = intercom.debounce_max_ms;
+    const mid: i64 = 1_000 + @divTrunc(quiet, 2);
+    const bump_at: i64 = 1_000 + quiet;
+    const flush_at: i64 = bump_at + quiet;
+
     try std.testing.expectEqual(@as(?i64, null), FakeDrainRuntime.nextWakeMs(&app));
 
-    // Arrival at 1_000 arms 500 ms quiet window and leaves mail in new/.
+    // Arrival at 1_000 arms debounce_quiet_ms quiet window and leaves mail in new/.
     try enqueueTestPeerMsg(io, scope, 0x301, "sender-1", "recv-deb", "first", 1_000, false);
     FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 1_000, 1_000, false);
     try std.testing.expectEqual(@as(usize, 0), app.posted.items.len);
     try std.testing.expect(intercom.hasPendingMail(io, scope, "recv-deb"));
-    try std.testing.expectEqual(@as(?i64, 1_000 + intercom.debounce_quiet_ms), FakeDrainRuntime.nextWakeMs(&app));
+    try std.testing.expectEqual(@as(?i64, bump_at), FakeDrainRuntime.nextWakeMs(&app));
 
-    // Still deferred before deadline; another arrival bumps deadline to 2_000.
-    FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 1_250, 1_250, false);
+    // Still deferred before deadline; another arrival bumps deadline by debounce_quiet_ms.
+    FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, mid, mid, false);
     try std.testing.expectEqual(@as(usize, 0), app.posted.items.len);
-    try enqueueTestPeerMsg(io, scope, 0x302, "sender-1", "recv-deb", "second", 1_400, false);
+    try enqueueTestPeerMsg(io, scope, 0x302, "sender-1", "recv-deb", "second", bump_at - 1, false);
     slot.inbox_stamp.?.mtime_ns -|= 1;
-    FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 1_500, 1_500, false);
+    FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, bump_at, bump_at, false);
     try std.testing.expectEqual(@as(usize, 0), app.posted.items.len);
-    try std.testing.expectEqual(@as(?i64, 1_500 + intercom.debounce_quiet_ms), FakeDrainRuntime.nextWakeMs(&app));
+    try std.testing.expectEqual(@as(?i64, flush_at), FakeDrainRuntime.nextWakeMs(&app));
 
-    // At 2_000 quiet deadline, both drain together in a single batch even before inbox_next_poll_ms.
-    slot.inbox_next_poll_ms = 2_200;
-    FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 2_000, 2_000, false);
+    // At the bumped quiet deadline, both drain together in a single batch even before inbox_next_poll_ms.
+    slot.inbox_next_poll_ms = flush_at + 200;
+    FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, flush_at, flush_at, false);
     try std.testing.expectEqual(@as(usize, 2), app.posted.items.len);
     try std.testing.expectEqual(@as(usize, 1), app.main_agent.worker.batch_count);
     try std.testing.expectEqual(@as(usize, 0), app.main_agent.worker.batch_depth);
     try std.testing.expectEqual(@as(?i64, null), FakeDrainRuntime.nextWakeMs(&app));
 
-    // Continuous burst (woken by doorbell before the 2 s fallback sweep) is capped at 2 s from first arrival.
+    // Continuous burst (woken by doorbell before the 2 s fallback sweep) is capped at debounce_max_ms from first arrival.
     try enqueueTestPeerMsg(io, scope, 0x310, "sender-2", "recv-deb", "b0", 5_000, false);
     slot.inbox_stamp.?.mtime_ns -|= 1;
     FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 5_000, 5_000, true);
-    try std.testing.expectEqual(@as(?i64, 5_500), FakeDrainRuntime.nextWakeMs(&app));
-    var t: i64 = 5_400;
+    try std.testing.expectEqual(@as(?i64, 5_000 + quiet), FakeDrainRuntime.nextWakeMs(&app));
+    const step = @max(@as(i64, 1), quiet - 5);
+    var t: i64 = 5_000 + @as(i64, step);
     var seq: usize = 0x311;
-    while (t < 5_000 + intercom.debounce_max_ms) : ({
-        t += 400;
+    while (t < 5_000 + max_wait) : ({
+        t += step;
         seq += 1;
     }) {
-        try enqueueTestPeerMsg(io, scope, seq, "sender-2", "recv-deb", "burst", t, false);
+        const sender = if (seq % 2 == 0) "sender-2" else "sender-3";
+        try enqueueTestPeerMsg(io, scope, seq, sender, "recv-deb", "burst", t, false);
         slot.inbox_stamp.?.mtime_ns -|= 1;
         FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, t, t, true);
         try std.testing.expectEqual(@as(usize, 2), app.posted.items.len);
     }
-    try std.testing.expectEqual(@as(?i64, 5_000 + intercom.debounce_max_ms), FakeDrainRuntime.nextWakeMs(&app));
+    try std.testing.expectEqual(@as(?i64, 5_000 + max_wait), FakeDrainRuntime.nextWakeMs(&app));
     slot.inbox_stamp.?.mtime_ns -|= 1;
-    FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 7_000, 7_000, false);
+    FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 5_000 + max_wait, 5_000 + max_wait, false);
     try std.testing.expect(app.posted.items.len > 2);
     try std.testing.expectEqual(@as(?i64, null), FakeDrainRuntime.nextWakeMs(&app));
 

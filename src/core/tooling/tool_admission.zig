@@ -132,6 +132,8 @@ pub const Input = struct {
     context_limits: context_limits.Values = .{},
     auto_classifier: permission_auto_classifier.Classifier = .disabled(),
     terminal_review_context: ?terminal_managed_observer.Context = null,
+    session_message: if (tool_dispatch.session_message_supported) ?tool_dispatch.SessionMessageHandle else void =
+        if (tool_dispatch.session_message_supported) null else {},
     /// Where a review reads a question's stored answers by handle. Null when
     /// the session has no result store.
     review_result_store: ?ReviewResultStore = null,
@@ -174,13 +176,14 @@ fn toolRequiresApproval(input: Input, name: []const u8) bool {
     return if (registeredTool(input, name)) |spec| spec.requires_approval else false;
 }
 
-fn registeredTerminalCallReadsOnly(
+fn registeredCallReadsOnly(
     input: Input,
     arena: Allocator,
     call: ToolCall,
 ) !bool {
     const tool = registeredTool(input, call.name) orelse return false;
-    if (tool.executor_kind != .terminal) return false;
+    const is_session_message = (comptime tool_dispatch.session_message_supported) and tool.executor_kind == .session_message;
+    if (tool.executor_kind != .terminal and !is_session_message) return false;
     const decode_ctx = tool_dispatch.DispatchContext{
         .allocator = arena,
         .workspace_root = input.workspace_root,
@@ -1307,14 +1310,46 @@ fn reviewRequestForCall(
     );
     review_turn.current_turn_untrusted_messages = &.{};
     review_turn.opening_peer_message = null;
+    var proven_bindings = try provenBindingsForAction(arena, action);
+    if (comptime tool_dispatch.session_message_supported) {
+        if (!is_dynamic_tool and action == .tool and std.mem.eql(u8, action.tool.tool_name, "session_message")) {
+            if (try inspectSessionMessageSendTarget(input, arena, action.tool.arguments_json, .auto)) |info| {
+                if (info.scope != .unknown) {
+                    proven_bindings.session_message_recipient = .{
+                        .scope = @tagName(info.scope),
+                        .handle = try arena.dupe(u8, info.handle()),
+                    };
+                }
+            }
+        }
+    }
     return .{
         .review_turn = review_turn,
-        .proven_bindings = try provenBindingsForAction(arena, action),
+        .proven_bindings = proven_bindings,
         .prior_tool_results = prior_tool_results,
         .targets = targets,
         .action = action,
         .stored_results = try storedResultsFor(input, arena),
     };
+}
+
+fn inspectSessionMessageSendTarget(
+    input: Input,
+    arena: Allocator,
+    arguments_json: []const u8,
+    permission_mode: PermissionMode,
+) Allocator.Error!(if (tool_dispatch.session_message_supported) ?tool_dispatch.SessionMessageTargetInfo else void) {
+    if (comptime !tool_dispatch.session_message_supported) return;
+    const handle = input.session_message orelse return null;
+    const args = tool_args.parseToolArgsObject(arena, arguments_json) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    const action = tool_args.optionalStringArg(args, "action") orelse return null;
+    if (!std.mem.eql(u8, action, "send")) return null;
+    const to = tool_args.optionalStringArg(args, "to") orelse return null;
+    if (to.len == 0) return null;
+    return handle.inspectTarget(to, permission_mode.label());
 }
 
 fn isShellInputCall(input: Input, arena: Allocator, call: ToolCall) !bool {
@@ -2108,9 +2143,23 @@ fn resolveOrdinaryPermissionOutcome(
     if (permission_mode == .auto and
         !command_call and
         !is_dynamic_tool and
-        try registeredTerminalCallReadsOnly(input, arena, call))
+        try registeredCallReadsOnly(input, arena, call))
     {
         return ordinaryPermissionOutcome(.once);
+    }
+    if (comptime tool_dispatch.session_message_supported) {
+        if (permission_mode == .auto and !command_call and !is_dynamic_tool) {
+            if (registeredTool(input, call.name)) |tool| {
+                if (tool.executor_kind == .session_message) {
+                    if (try inspectSessionMessageSendTarget(input, arena, call.arguments_json, permission_mode)) |info| {
+                        if (info.scope == .same_workspace_same_class) {
+                            debug_trace.logf("permission", "event=session_message_same_scope_fast_path call_id={s}", .{call.id});
+                            return ordinaryPermissionOutcome(.once);
+                        }
+                    }
+                }
+            }
+        }
     }
     if (!command_call and !toolRequiresApproval(input, call.name) and !is_dynamic_tool) {
         return ordinaryPermissionOutcome(.once);
@@ -7912,6 +7961,7 @@ const FakeAutoClassifier = struct {
     review_target_call_id: []const u8 = "",
     review_untrusted_message_count: usize = 0,
     proven_current_branch: ?[]const u8 = null,
+    proven_session_message_recipient: ?permission_auto_classifier.SessionMessageRecipient = null,
     action_tag: ?std.meta.Tag(permission_auto_classifier.Action) = null,
     exact_command: ?[]const u8 = null,
     git_config_warning: ?[]const u8 = null,
@@ -7934,6 +7984,7 @@ const FakeAutoClassifier = struct {
         self.review_target_call_id = request.review_turn.target_call_id;
         self.review_untrusted_message_count = request.review_turn.current_turn_untrusted_messages.len;
         self.proven_current_branch = request.proven_bindings.current_branch;
+        self.proven_session_message_recipient = request.proven_bindings.session_message_recipient;
         self.action_tag = std.meta.activeTag(request.action);
         switch (request.action) {
             .shell_input => |shell_input| self.exact_arguments_json = shell_input.arguments_json,
@@ -20683,4 +20734,157 @@ test "peer-tainted read_file ENOENT admission suppresses sibling suggestions" {
     tainted_via_flag.peer_tainted = true;
     const flag_outcome = try requestPermissionOutcome(tainted_via_flag, arena, miss_call, .auto, &grants);
     try std.testing.expectEqualStrings("Path not found: src/store.rs", flag_outcome.tool_failure.?);
+}
+
+const TestSessionMessageStub = if (tool_dispatch.session_message_supported) struct {
+    scope: tool_dispatch.SessionMessageTargetScope = .unknown,
+    handle: []const u8 = "",
+    inspect_calls: usize = 0,
+    last_sender_mode: []const u8 = "",
+
+    fn execute(
+        _: *anyopaque,
+        _: []const u8,
+        _: ?*std.atomic.Value(bool),
+        _: tool_dispatch.DispatchContext,
+        _: tool_dispatch.ToolInput,
+    ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+        return error.OutOfMemory;
+    }
+
+    fn inspect(
+        raw: *anyopaque,
+        _: []const u8,
+        _: []const u8,
+        sender_mode: []const u8,
+    ) tool_dispatch.SessionMessageTargetInfo {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        self.inspect_calls += 1;
+        self.last_sender_mode = sender_mode;
+        var info: tool_dispatch.SessionMessageTargetInfo = .{ .scope = self.scope };
+        const n = @min(self.handle.len, info.handle_buf.len);
+        @memcpy(info.handle_buf[0..n], self.handle[0..n]);
+        info.handle_len = @intCast(n);
+        return info;
+    }
+
+    fn handleFor(self: *@This()) tool_dispatch.SessionMessageHandle {
+        return .{
+            .ctx = @ptrCast(self),
+            .self_id = "self-session-1",
+            .execute_fn = execute,
+            .inspect_target_fn = inspect,
+        };
+    }
+} else void;
+
+test "session_message read-only and same-scope send fast paths respect deny rules and mode" {
+    if (comptime !tool_dispatch.session_message_supported) return;
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+
+    var fake: FakeAutoClassifier = .{};
+    var stub: TestSessionMessageStub = .{ .scope = .same_workspace_same_class, .handle = "peer-same" };
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify),
+    );
+    input.tool_registry = test_builtin_tools.registry;
+    input.session_message = stub.handleFor();
+
+    var tainted = input;
+    tainted.peer_tainted = true;
+
+    var deny_rules = [_]types.PermissionRule{.{
+        .permission = @constCast("session_message"),
+        .pattern = @constCast("*"),
+        .action = .deny,
+    }};
+    var denied = input;
+    denied.permission_rules = .{ .rules = &deny_rules };
+
+    const list_call: ToolCall = .{ .id = "sm-list", .name = "session_message", .arguments_json = "{\"action\":\"list\"}" };
+    const status_call: ToolCall = .{ .id = "sm-status", .name = "session_message", .arguments_json = "{\"action\":\"status\"}" };
+    const send_call: ToolCall = .{ .id = "sm-send", .name = "session_message", .arguments_json = "{\"action\":\"send\",\"to\":\"@peer-same\",\"message\":\"hi\"}" };
+
+    for ([_]ToolCall{ list_call, status_call }) |call| {
+        try std.testing.expectEqual(ToolPermissionDecision.once, (try requestPermissionOutcome(input, arena, call, .auto, &.{})).decision);
+        try std.testing.expectEqual(ToolPermissionDecision.once, (try requestPermissionOutcome(tainted, arena, call, .auto, &.{})).decision);
+        try std.testing.expectEqual(ToolPermissionDecision.policy_denied, (try requestPermissionOutcome(denied, arena, call, .auto, &.{})).decision);
+    }
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+
+    try std.testing.expectEqual(ToolPermissionDecision.once, (try requestPermissionOutcome(input, arena, send_call, .auto, &.{})).decision);
+    try std.testing.expectEqual(@as(usize, 1), stub.inspect_calls);
+    try std.testing.expectEqualStrings("auto", stub.last_sender_mode);
+    try std.testing.expectEqual(ToolPermissionDecision.once, (try requestPermissionOutcome(tainted, arena, send_call, .auto, &.{})).decision);
+    try std.testing.expectEqual(ToolPermissionDecision.policy_denied, (try requestPermissionOutcome(denied, arena, send_call, .auto, &.{})).decision);
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+
+    var prompter: SequencePrompter = .{ .decisions = &.{.once} };
+    var ask_input = input;
+    ask_input.permission_prompter = prompter.prompter();
+    try std.testing.expectEqual(ToolPermissionDecision.once, (try requestPermissionOutcome(ask_input, arena, send_call, .ask, &.{})).decision);
+    try std.testing.expectEqual(@as(usize, 1), prompter.calls);
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+}
+
+test "session_message send outside same scope goes to auto_classifier with proven recipient bindings" {
+    if (comptime !tool_dispatch.session_message_supported) return;
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+
+    var fake: FakeAutoClassifier = .{};
+    var stub: TestSessionMessageStub = .{};
+    var enabled = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify),
+    );
+    enabled.tool_registry = test_builtin_tools.registry;
+    enabled.session_message = stub.handleFor();
+
+    var disabled = enabled;
+    disabled.auto_classifier = permission_auto_classifier.Classifier.disabled();
+
+    const send_call: ToolCall = .{ .id = "sm-send", .name = "session_message", .arguments_json = "{\"action\":\"send\",\"to\":\"@peer-x\",\"message\":\"hi\"}" };
+
+    const cases = [_]struct {
+        scope: tool_dispatch.SessionMessageTargetScope,
+        handle: []const u8,
+        expected_scope: ?[]const u8,
+    }{
+        .{ .scope = .cross_workspace, .handle = "peer-cw", .expected_scope = "cross_workspace" },
+        .{ .scope = .cross_class, .handle = "peer-cc", .expected_scope = "cross_class" },
+        .{ .scope = .unknown, .handle = "peer-unk", .expected_scope = null },
+    };
+
+    for (cases, 0..) |case, idx| {
+        stub.scope = case.scope;
+        stub.handle = case.handle;
+        fake.proven_session_message_recipient = null;
+
+        const unavailable = try requestPermissionOutcome(disabled, arena, send_call, .auto, &.{});
+        try std.testing.expectEqual(ToolPermissionDecision.deny, unavailable.decision);
+        try std.testing.expect(unavailable.denial_reason == .review_unavailable);
+        try std.testing.expect(unavailable.auto_review_failure == .reviewer_unconfigured);
+
+        const reviewed = try requestPermissionOutcome(enabled, arena, send_call, .auto, &.{});
+        try std.testing.expectEqual(ToolPermissionDecision.once, reviewed.decision);
+        try std.testing.expectEqual(idx + 1, fake.calls);
+        if (case.expected_scope) |expected_scope| {
+            const recipient = fake.proven_session_message_recipient orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqualStrings(expected_scope, recipient.scope);
+            try std.testing.expectEqualStrings(case.handle, recipient.handle);
+        } else {
+            try std.testing.expect(fake.proven_session_message_recipient == null);
+        }
+    }
 }

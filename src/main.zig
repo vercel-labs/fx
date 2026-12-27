@@ -201,6 +201,7 @@ const tool_admission = @import("core/tooling/tool_admission.zig");
 const tool_projection = @import("core/tooling/tool_projection.zig");
 const command_output_content = @import("core/tooling/command_output_content.zig");
 const tool_dispatch = @import("core/tooling/tool_dispatch.zig");
+const tool_presentation = @import("core/tooling/tool_presentation.zig");
 const tool_set_contract = @import("core/tooling/tool_set.zig");
 const tool_mcp_runtime = @import("core/tooling/tool_mcp_runtime.zig");
 const tool_runtime = @import("core/tooling/tool_runtime.zig");
@@ -3748,21 +3749,20 @@ const App = struct {
         );
     }
 
-    /// Whether `agent` may see and call `session_message` behind `toolbox`: only
-    /// open top-level TUI instances when `experimental.walkie_talkie` is active
-    /// and this conversation has observed at least one live peer or peer frame.
+    /// Whether `agent` may see and call `session_message`: only open top-level
+    /// TUI instances when `experimental.walkie_talkie` and intercom are active,
+    /// fixed from turn 1 so advertised tool schemas stay stable mid-session.
     pub fn offersSessionMessage(self: *App, agent: *const agents.Agent) bool {
         if (comptime !experiment_build.native or !app_intercom_runtime.supported or !host_profile.durable_sessions or host_target.is_wasm) return false;
         if (!experiments.on(.walkie_talkie)) return false;
         if (!self.intercom.isEnabled()) return false;
         const first_open = @atomicLoad(bool, &self.instances.first_open, .acquire);
-        if (!app_intercom_runtime.agentRunsSessionMessage(
+        return app_intercom_runtime.agentRunsSessionMessage(
             true,
             agent.role,
             agent == &self.main_agent,
             first_open,
-        )) return false;
-        return agent.session.agent.peer_seen.load(.acquire);
+        );
     }
 
     /// Noninteractive monitor permission readmission gate for monitor controls.
@@ -3793,16 +3793,6 @@ const App = struct {
             break :listed try profiles.list(profile_arena.allocator(), roots);
         } else &.{};
         const session_message_available = self.offersSessionMessage(agent);
-        const base_behind = self.toolbox_behind.slice();
-        var behind_buf: [config_runtime.tool_placement.tool_count + 1][]const u8 = undefined;
-        @memcpy(behind_buf[0..base_behind.len], base_behind);
-        var behind_len = base_behind.len;
-        if (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) {
-            if (session_message_available) {
-                behind_buf[behind_len] = "session_message";
-                behind_len += 1;
-            }
-        }
         return shell_projection.buildModelToolProjectionForSet(alloc, self.toolAdvertisementSet(agent), .{
             .permission_mode = permission_mode,
             .permission_rules = permission_rules,
@@ -3813,7 +3803,7 @@ const App = struct {
             // parent (`tests/tla/subagent/QuestionRoute.tla`).
             .questions_answerable = true,
             .subagent_profiles = subagent_profiles,
-            .behind_toolbox = behind_buf[0..behind_len],
+            .behind_toolbox = self.toolbox_behind.slice(),
         }, .{ .runner = self.sandbox_policy != null });
     }
 
@@ -4157,7 +4147,8 @@ const App = struct {
     }
 
     pub fn describeToolActionDenied(self: *App, agent: *agents.Agent, arena: Allocator, call: ToolCall, display_target: ?[]const u8, label: []const u8, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
-        return AgentAppRuntime.describeToolActionDenied(self, agent, arena, call, display_target, label, advertised_dynamic_tool_names, &ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
+        const resolved_label = try tool_presentation.resolvedFailureLabel(self.toolRegistry(agent), call, label);
+        return AgentAppRuntime.describeToolActionDenied(self, agent, arena, call, display_target, resolved_label, advertised_dynamic_tool_names, &ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
     }
 
     pub fn describeToolActionDeniedWithAdvertised(self: *App, agent: *agents.Agent, arena: Allocator, call: ToolCall, display_target: ?[]const u8, label: []const u8, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {

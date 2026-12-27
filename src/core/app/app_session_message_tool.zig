@@ -411,6 +411,44 @@ fn receiptFallbackStatus(status: intercom.ReceiptStatus) ResolvedAck {
     };
 }
 
+const ScanSnapshot = @typeInfo(@typeInfo(@TypeOf(intercom.scan)).@"fn".return_type.?).error_union.payload;
+const TargetResolveResult = @typeInfo(@TypeOf(intercom.resolveTarget)).@"fn".return_type.?;
+
+const LazyPeerScan = struct {
+    scratch: Allocator,
+    io: std.Io,
+    scope_dir: std.Io.Dir,
+    self_id: []const u8,
+    host: []const u8,
+    attempted: bool = false,
+    scan: ?ScanSnapshot = null,
+
+    fn deinit(self: *LazyPeerScan) void {
+        if (self.scan) |*s| s.deinit();
+    }
+
+    fn isHeld(self: *LazyPeerScan, target_id: []const u8) error{OutOfMemory}!bool {
+        if (!self.attempted) {
+            self.attempted = true;
+            self.scan = intercom.scan(self.scratch, self.io, self.scope_dir, .{
+                .self_id = self.self_id,
+                .host = self.host,
+                .prune_stale = false,
+            }) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => null,
+            };
+        }
+        const scanned = if (self.scan) |*s| s else return false;
+        for (scanned.found) |entry| {
+            if (std.mem.eql(u8, entry.id, target_id) and std.mem.eql(u8, entry.host, self.host)) {
+                return entry.blocked == .hold;
+            }
+        }
+        return false;
+    }
+};
+
 fn readReceiptStatus(
     scratch: Allocator,
     io: std.Io,
@@ -418,10 +456,18 @@ fn readReceiptStatus(
     to_id: []const u8,
     spool_msg_id: []const u8,
     fallback: intercom.ReceiptStatus,
+    lazy_scan: ?*LazyPeerScan,
 ) error{OutOfMemory}!ResolvedAck {
     const dir = scope_dir orelse return receiptFallbackStatus(fallback);
     return switch (try intercom.readAck(scratch, io, dir, to_id, spool_msg_id)) {
-        .not_found => receiptFallbackStatus(fallback),
+        .not_found => blk: {
+            if (fallback == .queued) {
+                if (lazy_scan) |scan| {
+                    if (try scan.isHeld(to_id)) break :blk receiptFallbackStatus(.held);
+                }
+            }
+            break :blk receiptFallbackStatus(fallback);
+        },
         .invalid => .{
             .ok = false,
             .status = .failed,
@@ -471,6 +517,142 @@ fn readReceiptStatus(
             },
         },
     };
+}
+
+fn resolveSendTarget(
+    scanned: *const ScanSnapshot,
+    self_id: []const u8,
+    raw_target: []const u8,
+    matches_buf: *[max_ambiguous_candidates]*const intercom.Contact,
+) TargetResolveResult {
+    if (std.mem.startsWith(u8, raw_target, "@")) {
+        return intercom.resolveTarget(scanned.found, scanned.truncated, scanned.unreadable.len, self_id, .{ .handle = raw_target }, matches_buf);
+    }
+    // Never allow bare `self_id` to fall through to another peer whose
+    // handle happens to share the caller's session id.
+    if (std.mem.eql(u8, raw_target, self_id)) return .not_found;
+    // Evaluate both `.handle` and `.id` for bare inputs rather than falling
+    // back `.id -> .handle`, failing closed on distinct matches or
+    // incomplete scans so a chosen session id cannot shadow a handle.
+    const by_handle = intercom.resolveTarget(scanned.found, scanned.truncated, scanned.unreadable.len, self_id, .{ .handle = raw_target }, matches_buf);
+    var id_matches: [1]*const intercom.Contact = undefined;
+    const by_id = intercom.resolveTarget(scanned.found, scanned.truncated, scanned.unreadable.len, self_id, .{ .id = raw_target }, &id_matches);
+    var combined = by_handle;
+    switch (by_id) {
+        .not_found => {},
+        .incomplete => combined = .incomplete,
+        .ambiguous => |n| {
+            const shown = @min(n, id_matches.len);
+            @memcpy(matches_buf[0..shown], id_matches[0..shown]);
+            combined = .{ .ambiguous = shown };
+        },
+        .match => |id_contact| switch (by_handle) {
+            .not_found => combined = .{ .match = id_contact },
+            .incomplete => combined = .incomplete,
+            .match => |h_contact| {
+                if (std.mem.eql(u8, id_contact.id, h_contact.id)) {
+                    combined = .{ .match = id_contact };
+                } else {
+                    matches_buf[0] = id_contact;
+                    matches_buf[1] = h_contact;
+                    combined = .{ .ambiguous = 2 };
+                }
+            },
+            .ambiguous => |count| {
+                const shown = @min(count, matches_buf.len);
+                var already = false;
+                for (matches_buf[0..shown]) |entry| {
+                    if (std.mem.eql(u8, entry.id, id_contact.id)) {
+                        already = true;
+                        break;
+                    }
+                }
+                if (!already) {
+                    if (shown < matches_buf.len) matches_buf[shown] = id_contact;
+                    combined = .{ .ambiguous = count + 1 };
+                }
+            },
+        },
+    }
+    return combined;
+}
+
+/// Resolves `target` without mutating or pruning the scope directory and
+/// classifies its trust scope relative to `handle`'s workspace and `sender_mode`.
+pub fn inspectTarget(
+    io: std.Io,
+    alloc: Allocator,
+    handle: Host,
+    target: []const u8,
+    sender_mode: []const u8,
+) tool_dispatch.SessionMessageTargetInfo {
+    if (isCloseLatched()) return .{};
+    if (!intercom.validId(handle.self_id) or std.mem.eql(u8, handle.self_id, "cli")) return .{};
+    if (target.len == 0 or std.mem.eql(u8, target, "cli") or std.mem.eql(u8, target, handle.self_id)) return .{};
+
+    var info: intercom.ToolInfo = .{};
+    if (!handle.info(io, &info)) return .{};
+
+    const scope_dir = switch (handle.openScope(io, info.scope())) {
+        .dir => |d| d,
+        .missing, .failed => return .{},
+    };
+    defer scope_dir.close(io);
+
+    var scratch_state: std.heap.ArenaAllocator = .init(alloc);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
+
+    var scanned = intercom.scan(scratch, io, scope_dir, .{
+        .self_id = handle.self_id,
+        .host = info.host(),
+        .prune_stale = false,
+    }) catch return .{};
+    defer scanned.deinit();
+
+    var matches_buf: [max_ambiguous_candidates]*const intercom.Contact = undefined;
+    const entry: *const intercom.Contact = switch (resolveSendTarget(&scanned, handle.self_id, target, &matches_buf)) {
+        .match => |contact| contact,
+        .not_found, .incomplete, .ambiguous => return .{},
+    };
+    if (std.mem.eql(u8, entry.id, handle.self_id) or
+        std.mem.eql(u8, entry.id, "cli") or
+        !std.mem.eql(u8, entry.host, info.host()))
+    {
+        return .{};
+    }
+
+    var out: tool_dispatch.SessionMessageTargetInfo = .{};
+    var collides = false;
+    for (scanned.found) |other| {
+        if (!std.mem.eql(u8, other.id, entry.id) and
+            !std.mem.eql(u8, other.id, handle.self_id) and
+            std.mem.eql(u8, other.host, info.host()) and
+            intercom.sameBaseHandle(entry.id, other.id))
+        {
+            collides = true;
+            break;
+        }
+    }
+    var hbuf: [intercom.max_handle_bytes]u8 = undefined;
+    if (intercom.formatHandle(entry.id, collides, &hbuf)) |label| {
+        const n = @min(label.len, out.handle_buf.len);
+        @memcpy(out.handle_buf[0..n], label[0..n]);
+        out.handle_len = @intCast(n);
+    }
+
+    const normalized_sender = if (std.mem.eql(u8, sender_mode, "yolo")) "full-access" else sender_mode;
+    const sender_class = intercom.PeerClass.classifyMode(normalized_sender);
+    const recipient_class = intercom.PeerClass.classifyMode(entry.mode);
+    if (sender_class == null or recipient_class == null) return out;
+    if (sender_class != recipient_class) {
+        out.scope = .cross_class;
+        return out;
+    }
+    const workspace = info.workspace();
+    if (workspace.len == 0) return out;
+    out.scope = if (std.mem.eql(u8, entry.folder, workspace)) .same_workspace_same_class else .cross_workspace;
+    return out;
 }
 
 fn callSend(
@@ -524,59 +706,7 @@ fn callSend(
     defer scanned.deinit();
 
     var matches_buf: [max_ambiguous_candidates]*const intercom.Contact = undefined;
-    const resolved = if (std.mem.startsWith(u8, input.to, "@"))
-        intercom.resolveTarget(scanned.found, scanned.truncated, scanned.unreadable.len, handle.self_id, .{ .handle = input.to }, &matches_buf)
-    else blk: {
-        // Never allow bare `self_id` to fall through to another peer whose
-        // handle happens to share the caller's session id.
-        if (std.mem.eql(u8, input.to, handle.self_id)) {
-            return failEnvelope(ctx.allocator, .not_found, message_id, "No matching live session found.", null, false);
-        }
-        // Evaluate both `.handle` and `.id` for bare inputs rather than falling
-        // back `.id -> .handle`, failing closed on distinct matches or
-        // incomplete scans so a chosen session id cannot shadow a handle.
-        const by_handle = intercom.resolveTarget(scanned.found, scanned.truncated, scanned.unreadable.len, handle.self_id, .{ .handle = input.to }, &matches_buf);
-        var id_matches: [1]*const intercom.Contact = undefined;
-        const by_id = intercom.resolveTarget(scanned.found, scanned.truncated, scanned.unreadable.len, handle.self_id, .{ .id = input.to }, &id_matches);
-        var combined: @TypeOf(by_handle) = by_handle;
-        switch (by_id) {
-            .not_found => {},
-            .incomplete => combined = .incomplete,
-            .ambiguous => |n| {
-                const shown = @min(n, id_matches.len);
-                @memcpy(matches_buf[0..shown], id_matches[0..shown]);
-                combined = .{ .ambiguous = shown };
-            },
-            .match => |id_contact| switch (by_handle) {
-                .not_found => combined = .{ .match = id_contact },
-                .incomplete => combined = .incomplete,
-                .match => |h_contact| {
-                    if (std.mem.eql(u8, id_contact.id, h_contact.id)) {
-                        combined = .{ .match = id_contact };
-                    } else {
-                        matches_buf[0] = id_contact;
-                        matches_buf[1] = h_contact;
-                        combined = .{ .ambiguous = 2 };
-                    }
-                },
-                .ambiguous => |count| {
-                    const shown = @min(count, matches_buf.len);
-                    var already = false;
-                    for (matches_buf[0..shown]) |entry| {
-                        if (std.mem.eql(u8, entry.id, id_contact.id)) {
-                            already = true;
-                            break;
-                        }
-                    }
-                    if (!already) {
-                        if (shown < matches_buf.len) matches_buf[shown] = id_contact;
-                        combined = .{ .ambiguous = count + 1 };
-                    }
-                },
-            },
-        }
-        break :blk combined;
-    };
+    const resolved = resolveSendTarget(&scanned, handle.self_id, input.to, &matches_buf);
 
     const target: *const intercom.Contact = switch (resolved) {
         .match => |contact| contact,
@@ -620,7 +750,8 @@ fn callSend(
         .pair_cap => return failEnvelope(ctx.allocator, .failed, message_id, "Per-pair message limit reached for this turn.", .pair_cap, false),
         .idempotency_conflict => return failEnvelope(ctx.allocator, .failed, message_id, "message_id was already sent with a different target or payload.", .idempotency_conflict, false),
         .duplicate => |existing| {
-            const ack = try readReceiptStatus(scratch, io, scope_dir, existing.toId(), &existing.spool_msg_id, existing.status);
+            const fallback: intercom.ReceiptStatus = if (is_held and existing.status == .queued) .held else existing.status;
+            const ack = try readReceiptStatus(scratch, io, scope_dir, existing.toId(), &existing.spool_msg_id, fallback, null);
             return encodeResult(ctx.allocator, .{
                 .ok = ack.ok,
                 .status = @tagName(ack.status),
@@ -707,7 +838,7 @@ fn callSend(
                 const receipt = intercom.SentReceipt.init(message_id, spool_id_buf, target.id, payload_hash, receipt_status);
                 handle.recordSend(io, receipt, false);
             }
-            const ack = try readReceiptStatus(scratch, io, scope_dir, target.id, spool_msg_id, receipt_status);
+            const ack = try readReceiptStatus(scratch, io, scope_dir, target.id, spool_msg_id, receipt_status, null);
             return encodeResult(ctx.allocator, .{
                 .ok = ack.ok,
                 .status = @tagName(ack.status),
@@ -750,7 +881,15 @@ fn callStatus(
                 .failed => return failEnvelope(ctx.allocator, .failed, raw_id, "Could not open intercom scope directory.", .io_error, true),
             };
             defer if (scope_opt) |d| d.close(io);
-            const ack = try readReceiptStatus(scratch, io, scope_opt, receipt.toId(), &receipt.spool_msg_id, receipt.status);
+            var lazy_scan: ?LazyPeerScan = if (scope_opt) |d| .{
+                .scratch = scratch,
+                .io = io,
+                .scope_dir = d,
+                .self_id = handle.self_id,
+                .host = info.host(),
+            } else null;
+            defer if (lazy_scan) |*s| s.deinit();
+            const ack = try readReceiptStatus(scratch, io, scope_opt, receipt.toId(), &receipt.spool_msg_id, receipt.status, if (lazy_scan) |*s| s else null);
             return encodeResult(ctx.allocator, .{
                 .ok = ack.ok,
                 .status = @tagName(ack.status),
@@ -780,10 +919,19 @@ fn callStatus(
         .failed => return failEnvelope(ctx.allocator, .failed, "", "Could not open intercom scope directory.", .io_error, true),
     };
     defer if (scope_opt) |d| d.close(io);
+    var lazy_scan: ?LazyPeerScan = if (scope_opt) |d| .{
+        .scratch = scratch,
+        .io = io,
+        .scope_dir = d,
+        .self_id = handle.self_id,
+        .host = info.host(),
+    } else null;
+    defer if (lazy_scan) |*s| s.deinit();
+    const scan_ptr: ?*LazyPeerScan = if (lazy_scan) |*s| s else null;
 
     const items = try scratch.alloc(StatusItem, count);
     for (receipts_buf[0..count], 0..) |*receipt, i| {
-        const ack = try readReceiptStatus(scratch, io, scope_opt, receipt.toId(), &receipt.spool_msg_id, receipt.status);
+        const ack = try readReceiptStatus(scratch, io, scope_opt, receipt.toId(), &receipt.spool_msg_id, receipt.status, scan_ptr);
         items[i] = .{
             .message_id = try scratch.dupe(u8, receipt.messageId()),
             .status = @tagName(ack.status),
@@ -811,6 +959,7 @@ const TestHarness = struct {
     tmp: std.testing.TmpDir,
     scope: std.Io.Dir,
     host: []const u8 = "studio",
+    workspace: []const u8 = "/Users/example/repo",
     guards: intercom.PeerGuardState = .{},
     receipts: intercom.SentReceiptCache = .{},
     peer_seen: std.atomic.Value(bool) = .init(false),
@@ -845,6 +994,20 @@ const TestHarness = struct {
             .find_receipt_fn = findReceiptFn,
             .recent_receipts_fn = recentReceiptsFn,
         }, ctx, erased);
+    }
+
+    fn hostFor(self: *TestHarness, self_id: []const u8) Host {
+        return .{
+            .ctx = self,
+            .self_id = self_id,
+            .peer_seen = &self.peer_seen,
+            .info_fn = infoFn,
+            .open_scope_fn = openScopeFn,
+            .prepare_send_fn = prepareSendFn,
+            .record_send_fn = recordSendFn,
+            .find_receipt_fn = findReceiptFn,
+            .recent_receipts_fn = recentReceiptsFn,
+        };
     }
 
     fn handleFor(self: *TestHarness, self_id: []const u8) tool_dispatch.SessionMessageHandle {
@@ -897,7 +1060,7 @@ const TestHarness = struct {
 
     fn infoFn(raw: *anyopaque, _: std.Io, out: *intercom.ToolInfo) bool {
         const self: *TestHarness = @ptrCast(@alignCast(raw));
-        out.* = intercom.ToolInfo.init("scope", self.host);
+        out.* = intercom.ToolInfo.initWithWorkspace("scope", self.host, self.workspace);
         return true;
     }
 
@@ -1387,4 +1550,131 @@ test "session_message scopes spool_msg_id by sender, checks duplicate payload, r
     defer r_closed.deinit(alloc);
     try std.testing.expect(r_closed == .failure);
     try std.testing.expectEqualStrings(tool_dispatch.session_message_unavailable_message, resultText(r_closed));
+}
+
+test "session_message status reports queued receipt as held while target offer is on hold" {
+    if (comptime !tool_dispatch.session_message_supported or !intercom.supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var h = try TestHarness.init();
+    defer h.deinit();
+
+    var peer_hold = try h.addPeer("peer-hold", "/Users/example/repo", "auto", .working, null);
+    defer peer_hold.withdraw(io, h.scope);
+    var peer_free = try h.addPeer("peer-free", "/Users/example/repo", "auto", .working, null);
+    defer peer_free.withdraw(io, h.scope);
+
+    const ctx: tool_dispatch.DispatchContext = .{
+        .allocator = alloc,
+        .scratch_allocator = alloc,
+        .permission_mode = .auto,
+        .session_message = h.handleFor("self-status"),
+    };
+
+    const s_hold = try runCall(alloc, ctx, "{\"action\":\"send\",\"to\":\"peer-hold\",\"message\":\"hi\",\"message_id\":\"req-hold\"}");
+    defer s_hold.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, resultText(s_hold), "\"status\":\"queued\"") != null);
+
+    const s_free = try runCall(alloc, ctx, "{\"action\":\"send\",\"to\":\"peer-free\",\"message\":\"hi\",\"message_id\":\"req-free\"}");
+    defer s_free.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, resultText(s_free), "\"status\":\"queued\"") != null);
+
+    try peer_hold.write(io, h.scope, .{
+        .id = "peer-hold",
+        .title = "peer",
+        .folder = "/Users/example/repo",
+        .mode = "auto",
+        .state = .working,
+        .activity_ms = 2_000,
+        .pid = 4242,
+        .started_ms = 500,
+        .host = h.host,
+        .blocked = .hold,
+    });
+
+    const st_hold = try runCall(alloc, ctx, "{\"action\":\"status\",\"message_id\":\"req-hold\"}");
+    defer st_hold.deinit(alloc);
+    try std.testing.expect(st_hold == .success);
+    try std.testing.expect(std.mem.find(u8, resultText(st_hold), "\"status\":\"held\"") != null);
+    try std.testing.expect(std.mem.find(u8, resultText(st_hold), "Message is held while the target session is on hold.") != null);
+
+    const st_free = try runCall(alloc, ctx, "{\"action\":\"status\",\"message_id\":\"req-free\"}");
+    defer st_free.deinit(alloc);
+    try std.testing.expect(st_free == .success);
+    try std.testing.expect(std.mem.find(u8, resultText(st_free), "\"status\":\"queued\"") != null);
+
+    const st_list = try runCall(alloc, ctx, "{\"action\":\"status\"}");
+    defer st_list.deinit(alloc);
+    try std.testing.expect(st_list == .success);
+    try std.testing.expect(std.mem.find(u8, resultText(st_list), "\"message_id\":\"req-hold\",\"status\":\"held\"") != null);
+    try std.testing.expect(std.mem.find(u8, resultText(st_list), "\"message_id\":\"req-free\",\"status\":\"queued\"") != null);
+
+    try peer_hold.write(io, h.scope, .{
+        .id = "peer-hold",
+        .title = "peer",
+        .folder = "/Users/example/repo",
+        .mode = "auto",
+        .state = .working,
+        .activity_ms = 3_000,
+        .pid = 4242,
+        .started_ms = 500,
+        .host = h.host,
+        .blocked = null,
+    });
+
+    const st_resumed = try runCall(alloc, ctx, "{\"action\":\"status\",\"message_id\":\"req-hold\"}");
+    defer st_resumed.deinit(alloc);
+    try std.testing.expect(st_resumed == .success);
+    try std.testing.expect(std.mem.find(u8, resultText(st_resumed), "\"status\":\"queued\"") != null);
+}
+
+test "inspectTarget classifies same_workspace_same_class, cross_workspace, cross_class, and unknown" {
+    if (comptime !tool_dispatch.session_message_supported or !intercom.supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var h = try TestHarness.init();
+    defer h.deinit();
+
+    var same_peer = try h.addPeer("same-peer", "/Users/example/repo", "ask", .idle, null);
+    defer same_peer.withdraw(io, h.scope);
+    var other_ws = try h.addPeer("other-ws", "/Users/example/other", "auto", .idle, null);
+    defer other_ws.withdraw(io, h.scope);
+    var full_peer = try h.addPeer("full-peer", "/Users/example/repo", "full-access", .idle, null);
+    defer full_peer.withdraw(io, h.scope);
+
+    const host = h.hostFor("self-1");
+    const collides = intercom.sameBaseHandle("same-peer", "other-ws") or intercom.sameBaseHandle("same-peer", "full-peer");
+    var hbuf: [intercom.max_handle_bytes]u8 = undefined;
+    const same_handle = intercom.formatHandle("same-peer", collides, &hbuf).?;
+
+    const r_same = inspectTarget(io, alloc, host, "same-peer", "auto");
+    try std.testing.expectEqual(tool_dispatch.SessionMessageTargetScope.same_workspace_same_class, r_same.scope);
+    try std.testing.expectEqualStrings(same_handle, r_same.handle());
+
+    var at_buf: [intercom.max_handle_bytes + 1]u8 = undefined;
+    const at_handle = std.mem.print(&at_buf, "@{s}", .{same_handle}) catch unreachable;
+    const r_at = inspectTarget(io, alloc, host, at_handle, "auto");
+    try std.testing.expectEqual(tool_dispatch.SessionMessageTargetScope.same_workspace_same_class, r_at.scope);
+    try std.testing.expectEqualStrings(same_handle, r_at.handle());
+
+    const r_ws = inspectTarget(io, alloc, host, "other-ws", "auto");
+    try std.testing.expectEqual(tool_dispatch.SessionMessageTargetScope.cross_workspace, r_ws.scope);
+
+    const r_class = inspectTarget(io, alloc, host, "full-peer", "auto");
+    try std.testing.expectEqual(tool_dispatch.SessionMessageTargetScope.cross_class, r_class.scope);
+
+    const r_yolo_same = inspectTarget(io, alloc, host, "full-peer", "yolo");
+    try std.testing.expectEqual(tool_dispatch.SessionMessageTargetScope.same_workspace_same_class, r_yolo_same.scope);
+
+    const r_yolo_cross = inspectTarget(io, alloc, host, "same-peer", "yolo");
+    try std.testing.expectEqual(tool_dispatch.SessionMessageTargetScope.cross_class, r_yolo_cross.scope);
+
+    for ([_][]const u8{ "", "cli", "self-1", "missing-peer" }) |bad_target| {
+        const r_unk = inspectTarget(io, alloc, host, bad_target, "auto");
+        try std.testing.expectEqual(tool_dispatch.SessionMessageTargetScope.unknown, r_unk.scope);
+        try std.testing.expectEqualStrings("", r_unk.handle());
+    }
+
+    const r_bad_mode = inspectTarget(io, alloc, host, "same-peer", "unknown-mode");
+    try std.testing.expectEqual(tool_dispatch.SessionMessageTargetScope.unknown, r_bad_mode.scope);
 }

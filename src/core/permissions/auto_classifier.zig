@@ -194,10 +194,12 @@ pub const Action = union(enum) {
 const max_prior_tool_result_entries: usize = 16;
 const max_prior_tool_result_field_bytes: usize = 512;
 const max_prior_tool_result_content_bytes: usize = 1024;
+const max_peer_message_content_bytes: usize = 8 * 1024;
 const max_prior_tool_result_evidence_bytes: usize = 8 * 1024;
 /// Cumulative bytes of `ask_user_question` answers rendered verbatim inline in
 /// one review (`tests/tla/auto_classifier/ResultViewsTrust.tla` NoUnreadTrustedClear).
 const max_inline_review_answer_bytes: usize = 16 * 1024;
+const max_inline_review_peer_bytes: usize = 16 * 1024;
 
 const AnswerDelivery = enum { inline_whole, stored_read_required };
 
@@ -439,8 +441,14 @@ fn numberStoredAnswers(arena: std.mem.Allocator, entries: []PriorToolResultEntry
     }
 }
 
+pub const SessionMessageRecipient = struct {
+    scope: []const u8 = "",
+    handle: []const u8 = "",
+};
+
 pub const ProvenBindings = struct {
     current_branch: ?[]const u8 = null,
+    session_message_recipient: ?SessionMessageRecipient = null,
 };
 
 pub const ReviewOrigin = enum {
@@ -2015,6 +2023,9 @@ const copied_field_labels = [_][]const u8{
     "tool",
     "schema_json",
     "proven_current_branch",
+    "proven_recipient_local_fx_session",
+    "proven_recipient_scope",
+    "proven_recipient_handle",
     "receiver_session_id",
     "receiver_launch_command",
     "receiver_cwd",
@@ -2190,6 +2201,7 @@ fn refuseSignIn(source: ?types.CredentialSource) ParseOutcome {
 const max_action_field_bytes: usize = 64 * 1024;
 pub const max_review_evidence_bytes: usize = max_action_field_bytes;
 const current_branch_max_bytes: usize = 255;
+const proven_recipient_max_bytes: usize = 255;
 const review_viewport_rows: usize = 128;
 
 fn reviewRowPrefixLen(op: diff_mod.PreviewOp) usize {
@@ -2290,7 +2302,7 @@ fn renderPriorToolResult(
             &out.writer,
             alloc,
             entry.content,
-            max_prior_tool_result_content_bytes,
+            if (entry.peer_message) max_peer_message_content_bytes else max_prior_tool_result_content_bytes,
             &complete,
         );
     }
@@ -2369,6 +2381,7 @@ fn writePriorToolResults(
     defer alloc.free(included);
     @memset(included, false);
     var used_bytes: usize = 0;
+    var used_peer_bytes: usize = 0;
     var index = rendered.len;
     while (index > 0) {
         index -= 1;
@@ -2381,12 +2394,21 @@ fn writePriorToolResults(
             continue;
         }
         const entry_bytes = rendered[index].text.len;
+        if (isPeerMessageEntry(entry)) {
+            if (entry_bytes <= max_inline_review_peer_bytes -| used_peer_bytes) {
+                included[index] = true;
+                used_peer_bytes += entry_bytes;
+            } else {
+                evidence_complete = false;
+                peer_complete = false;
+            }
+            continue;
+        }
         if (entry_bytes <= max_prior_tool_result_evidence_bytes -| used_bytes) {
             included[index] = true;
             used_bytes += entry_bytes;
         } else {
             evidence_complete = false;
-            if (isPeerMessageEntry(entry)) peer_complete = false;
         }
     }
 
@@ -2471,6 +2493,34 @@ fn serializeEvidence(
             current_branch_max_bytes,
             &action_complete,
         );
+    }
+    if (request.proven_bindings.session_message_recipient) |recipient| {
+        if (recipient.scope.len > 0) {
+            try out.writer.writeAll("proven_recipient_local_fx_session: true\n");
+            try writeBoundedField(
+                &out.writer,
+                alloc,
+                "proven_recipient_scope",
+                recipient.scope,
+                proven_recipient_max_bytes,
+                &action_complete,
+            );
+            if (recipient.handle.len > 0) {
+                const prefixed = if (recipient.handle[0] == '@')
+                    null
+                else
+                    try alloc.print("@{s}", .{recipient.handle});
+                defer if (prefixed) |owned| alloc.free(owned);
+                try writeBoundedField(
+                    &out.writer,
+                    alloc,
+                    "proven_recipient_handle",
+                    prefixed orelse recipient.handle,
+                    proven_recipient_max_bytes,
+                    &action_complete,
+                );
+            }
+        }
     }
     for (request.targets) |target| {
         try checkBudget(deadline, cancel_flag);
@@ -2651,8 +2701,8 @@ test "peer messages enter prior tool results, force contextual review, and fail 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const exact_buf: [max_prior_tool_result_content_bytes]u8 = @splat('a');
-    const over_buf: [max_prior_tool_result_content_bytes + 1]u8 = @splat('b');
+    const exact_buf: [max_peer_message_content_bytes]u8 = @splat('a');
+    const over_buf: [max_peer_message_content_bytes + 1]u8 = @splat('b');
     const pending_call = [_]types.ToolCall{.{ .id = "c1", .name = "read_file", .arguments_json = "{}" }};
     const msgs_exact = [_]types.ChatMessage{
         .{ .role = .user, .author = .peer, .content = &exact_buf },
@@ -2678,9 +2728,43 @@ test "peer messages enter prior tool results, force contextual review, and fail 
         .review_turn = .{ .model = "m", .pending_assistant = .{ .role = .assistant }, .target_call_id = "c1", .origin = .root, .peer_tainted = true },
         .targets = &.{},
         .action = .{ .tool = .{ .tool_name = "read_file", .arguments_json = "{}" } },
-        .prior_tool_results = sel_over,
+        .prior_tool_results = sel_exact,
     };
     try std.testing.expectEqual(ReviewView.contextual, selectReviewView(req));
+    const ev_exact = try serializeEvidence(arena, req, deadline, &cancel);
+    try std.testing.expect(ev_exact.action_complete);
+
+    const medium_peer: [6 * 1024]u8 = @splat('p');
+    const ordinary_buf: [max_prior_tool_result_content_bytes]u8 = @splat('t');
+    var mixed_msgs: [12]types.ChatMessage = undefined;
+    mixed_msgs[0] = .{ .role = .user, .author = .peer, .content = &medium_peer };
+    for (mixed_msgs[1..11], 0..) |*slot, i| {
+        slot.* = .{
+            .role = .tool,
+            .tool_call_id = try arena.print("t{d}", .{i}),
+            .tool_name = "read_file",
+            .content = &ordinary_buf,
+        };
+    }
+    mixed_msgs[11] = .{ .role = .assistant, .tool_calls = &pending_call };
+    const sel_mixed = try selectPriorToolResults(arena, &mixed_msgs, "c1");
+    var mixed_req = req;
+    mixed_req.prior_tool_results = sel_mixed;
+    const ev_mixed = try serializeEvidence(arena, mixed_req, deadline, &cancel);
+    try std.testing.expect(ev_mixed.action_complete);
+
+    const two_peer_msgs = [_]types.ChatMessage{
+        .{ .role = .user, .author = .peer, .content = &exact_buf },
+        .{ .role = .user, .author = .peer, .content = &exact_buf },
+        .{ .role = .assistant, .tool_calls = &pending_call },
+    };
+    const sel_two = try selectPriorToolResults(arena, &two_peer_msgs, "c1");
+    var two_req = req;
+    two_req.prior_tool_results = sel_two;
+    const ev_two = try serializeEvidence(arena, two_req, deadline, &cancel);
+    try std.testing.expect(!ev_two.action_complete);
+
+    req.prior_tool_results = sel_over;
     const ev = try serializeEvidence(arena, req, deadline, &cancel);
     try std.testing.expect(!ev.action_complete);
     var empty_req = req;
@@ -2697,6 +2781,42 @@ test "peer messages enter prior tool results, force contextual review, and fail 
     } else {
         try std.testing.expectEqual(ReviewView.normal, selectReviewView(req));
     }
+}
+
+test "serializeEvidence emits bounded proven session_message recipient fields" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cancel = std.atomic.Value(bool).init(false);
+    const deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{ .clock = .awake, .raw = .fromSeconds(1) });
+    var req = ReviewRequest{
+        .review_turn = .{ .model = "m", .pending_assistant = .{ .role = .assistant }, .target_call_id = "c1", .origin = .root },
+        .targets = &.{},
+        .action = .{ .tool = .{ .tool_name = "session_message", .arguments_json = "{\"action\":\"send\",\"to\":\"@amber-fox\",\"message\":\"hi\"}" } },
+    };
+
+    req.proven_bindings.session_message_recipient = .{ .scope = "cross_workspace", .handle = "amber-fox" };
+    const with_handle = try serializeEvidence(arena, req, deadline, &cancel);
+    try std.testing.expect(with_handle.action_complete);
+    try std.testing.expect(std.mem.find(u8, with_handle.text, "proven_recipient_local_fx_session: true\n") != null);
+    try std.testing.expect(std.mem.find(u8, with_handle.text, "proven_recipient_scope: cross_workspace\n") != null);
+    try std.testing.expect(std.mem.find(u8, with_handle.text, "proven_recipient_handle: @amber-fox\n") != null);
+
+    req.proven_bindings.session_message_recipient = .{ .scope = "cross_class", .handle = "@amber-fox" };
+    const already_prefixed = try serializeEvidence(arena, req, deadline, &cancel);
+    try std.testing.expect(std.mem.find(u8, already_prefixed.text, "proven_recipient_handle: @amber-fox\n") != null);
+    try std.testing.expect(std.mem.find(u8, already_prefixed.text, "@@amber-fox") == null);
+
+    req.proven_bindings.session_message_recipient = .{ .scope = "cross_class", .handle = "" };
+    const without_handle = try serializeEvidence(arena, req, deadline, &cancel);
+    try std.testing.expect(std.mem.find(u8, without_handle.text, "proven_recipient_local_fx_session: true\n") != null);
+    try std.testing.expect(std.mem.find(u8, without_handle.text, "proven_recipient_handle:") == null);
+
+    req.proven_bindings.session_message_recipient = .{ .scope = "", .handle = "amber-fox" };
+    const empty_scope = try serializeEvidence(arena, req, deadline, &cancel);
+    try std.testing.expect(std.mem.find(u8, empty_scope.text, "proven_recipient_local_fx_session:") == null);
+    try std.testing.expect(std.mem.find(u8, empty_scope.text, "proven_recipient_scope:") == null);
+    try std.testing.expect(std.mem.find(u8, empty_scope.text, "proven_recipient_handle:") == null);
 }
 
 test "peer taint completeness fails closed on omitted sources, non-peer frames, and spoofed tool entries" {
@@ -3469,17 +3589,14 @@ test "a reviewer refuses at its own entry a sign-in its provider does not take" 
 
 test "automatic review policy matches the tested provider-neutral artifact" {
     const expected_digest = [_]u8{
-        0xe5, 0x9a, 0xd2, 0x3f, 0xe7, 0xb8, 0x50, 0xbe,
-        0x72, 0x8d, 0x1b, 0x26, 0x68, 0x18, 0xb9, 0xb0,
-        0xec, 0x9c, 0xc3, 0x0d, 0x27, 0xbe, 0xf0, 0xcc,
-        0x21, 0x43, 0x3f, 0xc3, 0xbe, 0xe5, 0x55, 0x92,
+        0xb0, 0xaa, 0xef, 0xab, 0xbb, 0xea, 0x88, 0xd6, 0x39, 0xd2, 0xbe, 0xcf, 0x00, 0x8d, 0xee, 0x73, 0xfd, 0x3e, 0x7a, 0x25, 0xa7, 0x79, 0x8b, 0xb1, 0x49, 0x48, 0xea, 0xc7, 0xac, 0x9b, 0x9b, 0x9d,
     };
     var actual_digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
     const template = reviewPolicyTemplate();
     std.crypto.hash.sha2.Sha256.hash(template, &actual_digest, .{});
 
     try std.testing.expectEqualStrings(@embedFile("review_policy_template.txt"), template);
-    try std.testing.expectEqual(@as(usize, 6312), template.len);
+    try std.testing.expectEqual(@as(usize, 6383), template.len);
     try std.testing.expectEqualSlices(u8, &expected_digest, &actual_digest);
     try std.testing.expect(std.mem.find(u8, template, "<review_data") == null);
     try std.testing.expect(std.mem.find(u8, template, "{{REVIEW_DATA}}") == null);

@@ -376,6 +376,7 @@ pub const Context = struct {
             .context_limits = self.context_limits,
             .auto_classifier = self.admissionAutoClassifier(),
             .terminal_review_context = if (builtin_tools_built) self.terminalReviewContext() else null,
+            .session_message = if (comptime tool_dispatch.session_message_supported) self.session_message else {},
             .review_result_store = .{
                 .capability = self.session_child_capability,
                 .result_dir = self.tool_result_dir,

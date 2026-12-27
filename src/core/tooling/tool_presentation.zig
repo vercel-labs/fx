@@ -2331,6 +2331,17 @@ const ShownAction = struct {
     value: ?[]const u8,
 };
 
+/// Replaces a generic `"Failed"` status label with `call`'s `failed_action_label`
+/// when its resolved presentation sets one, including for `toolbox`-wrapped calls.
+pub fn resolvedFailureLabel(registry: tool_dispatch.Registry, call: ToolCall, label: []const u8) Allocator.Error![]const u8 {
+    if (!std.mem.eql(u8, label, "Failed")) return label;
+    var shown_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
+    defer shown_state.deinit();
+    const shown = (try toolbox.shownBuiltinRun(shown_state.allocator(), registry, call)) orelse call;
+    const presentation = tool_dispatch.toolCallPresentation(registry, shown) orelse return label;
+    return presentation.failed_action_label orelse label;
+}
+
 /// Resolve display words separately from the raw targets kept in JSON.
 pub fn shownAction(arena: Allocator, registry: tool_dispatch.Registry, spec: *const tool_dispatch.Tool, args: std.json.ObjectMap, call: ToolCall) Allocator.Error!ShownAction {
     const base = tool_dispatch.presentationForArgs(spec.*, args);
@@ -4136,4 +4147,40 @@ test "tool requests use action labels with and without a target, without trailin
         try std.testing.expect(!std.mem.startsWith(u8, got, "Pending"));
         try std.testing.expect(!std.mem.endsWith(u8, got, "."));
     }
+}
+
+test "resolvedFailureLabel uses session_message failed_action_label for direct and toolbox failures" {
+    if (comptime !tool_dispatch.session_message_supported) return error.SkipZigTest;
+    const registry = test_builtin_tools.registry;
+    const send_call: ToolCall = .{
+        .id = "c1",
+        .name = "session_message",
+        .arguments_json = "{\"action\":\"send\",\"to\":\"@peer\",\"message\":\"hi\"}",
+    };
+    try std.testing.expectEqualStrings("Couldn't message", try resolvedFailureLabel(registry, send_call, "Failed"));
+    try std.testing.expectEqualStrings("Denied", try resolvedFailureLabel(registry, send_call, "Denied"));
+    const wrapped_call: ToolCall = .{
+        .id = "c2",
+        .name = toolbox.tool_name,
+        .arguments_json = "{\"run\":\"session_message\",\"arguments\":{\"action\":\"send\",\"to\":\"@peer\",\"message\":\"hi\"}}",
+    };
+    try std.testing.expectEqualStrings("Couldn't message", try resolvedFailureLabel(registry, wrapped_call, "Failed"));
+    const list_call: ToolCall = .{
+        .id = "c3",
+        .name = "session_message",
+        .arguments_json = "{\"action\":\"list\"}",
+    };
+    try std.testing.expectEqualStrings("Couldn't list", try resolvedFailureLabel(registry, list_call, "Failed"));
+    const status_call: ToolCall = .{
+        .id = "c4",
+        .name = "session_message",
+        .arguments_json = "{\"action\":\"status\"}",
+    };
+    try std.testing.expectEqualStrings("Couldn't check", try resolvedFailureLabel(registry, status_call, "Failed"));
+    const read_call: ToolCall = .{
+        .id = "c5",
+        .name = "read_file",
+        .arguments_json = "{\"path\":\"a.zig\"}",
+    };
+    try std.testing.expectEqualStrings("Failed", try resolvedFailureLabel(registry, read_call, "Failed"));
 }

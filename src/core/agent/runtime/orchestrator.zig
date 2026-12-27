@@ -13382,8 +13382,19 @@ noinline fn buildReviewTurnContext(
     user_hooks: *runtime_user_hooks.TurnHooks,
     review_wait_line: *runtime_tool_admission.ReviewWaitLine,
     credential_refresher: *ReviewCredentialRefresher,
+    peer_tainted_prefix: bool,
 ) permission_auto_classifier.ReviewTurnContext {
-    const peer_tainted = config.peer_tainted or hasPeerMessage(current_turn_messages);
+    const has_opening_peer = job.author == .peer and job.prompt.len > 0;
+    const checkpoint_peer_prefix = if (job.resumed.checkpoint) |checkpoint|
+        checkpoint.execution.peer_tainted_prefix
+    else
+        false;
+    const has_suffix_peer = hasPeerMessage(current_turn_messages);
+    const peer_tainted = config.peer_tainted or job.author == .peer or job.peer_tainted or
+        peer_tainted_prefix or checkpoint_peer_prefix or has_suffix_peer;
+    const peer_evidence_omitted = peer_tainted_prefix or checkpoint_peer_prefix or
+        (config.origin == .subagent and config.peer_tainted) or
+        ((config.peer_tainted or job.peer_tainted) and !has_opening_peer and !has_suffix_peer);
     const trusted_root_context = if (peer_tainted) "" else auto_classifier_context.rootUserRequestContext(
         root_user_intent_context,
     ) orelse "";
@@ -13400,7 +13411,8 @@ noinline fn buildReviewTurnContext(
         .trusted_root_context = trusted_root_context,
         .current_turn_untrusted_messages = current_turn_messages,
         .peer_tainted = peer_tainted,
-        .peer_evidence_omitted = config.peer_tainted and !hasPeerMessage(current_turn_messages),
+        .opening_peer_message = if (has_opening_peer) job.prompt else null,
+        .peer_evidence_omitted = peer_evidence_omitted,
         .hook_permission = hook_permission,
         .permission_request_hook = user_hooks.permissionRequestHook(),
         .wait_status = review_wait_line.status(),
@@ -16481,7 +16493,7 @@ fn processQueuedPromptLoop(
                             .tool_steps = finalization.compacted_execution.tool_steps + active_cut.tool_steps,
                             .steering = finalization.compacted_execution.steering + active_cut.steering,
                         };
-                        if (active_cut.steering > 0 and (config.peer_tainted or job.peer_tainted)) {
+                        if (active_cut.steering > 0 and (config.peer_tainted or job.peer_tainted or hasPeerMessage(within_turn_suffix.items[0..compacted_suffix_len]))) {
                             finalization.peer_tainted_prefix = true;
                         }
                         if (overflow_pending) {
@@ -20012,11 +20024,8 @@ fn processQueuedPromptLoop(
                         &user_hooks,
                         &review_wait_line,
                         &parallel_review_refresher,
+                        finalization.peer_tainted_prefix,
                     );
-                    if (job.author == .peer) {
-                        parallel_review_context.peer_tainted = true;
-                        parallel_review_context.opening_peer_message = job.prompt;
-                    }
                     if (parallel_preserved_review_hold) |hold| {
                         debug_trace.eventf(
                             "permission",
@@ -20149,11 +20158,8 @@ fn processQueuedPromptLoop(
                                 &user_hooks,
                                 &review_wait_line,
                                 &parallel_review_refresher,
+                                finalization.peer_tainted_prefix,
                             );
-                            if (job.author == .peer) {
-                                barrier_review_context.peer_tainted = true;
-                                barrier_review_context.opening_peer_message = job.prompt;
-                            }
                             const revalidated = (try revalidateLiveToolAuthority(deps, arena, arena, &config, authorityCall(slot.call), slot.call, slot.target_override, &barrier_review_context, &active_api_key, &job, &slot.live_authority, &slot.permission_outcome, current_live.authority.generation, advertised_dynamic_tool_names, advertised_dynamic_tools, step_ctx)) orelse {
                                 try parallel_cancel.finish(admitted_len, slot.call);
                                 return;
@@ -21147,11 +21153,8 @@ fn processQueuedPromptLoop(
                 &user_hooks,
                 &review_wait_line,
                 &review_refresher,
+                finalization.peer_tainted_prefix,
             );
-            if (job.author == .peer) {
-                review_context.peer_tainted = true;
-                review_context.opening_peer_message = job.prompt;
-            }
             const tool_execution_root_user_context = try buildToolExecutionRootUserContext(
                 call_allocator,
                 root_user_intent_context,
@@ -23664,6 +23667,137 @@ test "processAgentPrompt caps peer-tainted child and parent turns at max_peer_tu
         } else {
             try std.testing.expectEqual(@as(usize, completions.len), gateway.index);
             try std.testing.expectEqual(types.TurnPresentationOutcome.completed, fake.finalized_outcome.?);
+        }
+    }
+}
+
+test "buildReviewTurnContext sets peer taint, opener, and omission across root and subagent turns" {
+    const support = @import("tests/support.zig");
+    const alloc = std.testing.allocator;
+    const root_context = "current_request: trusted prompt\n";
+    try std.testing.expect(auto_classifier_context.rootUserRequestContext(root_context) != null);
+    const pending_assistant: ChatMessage = .{ .role = .assistant };
+
+    const Case = struct {
+        origin: @FieldType(Config, "origin") = .root,
+        config_peer_tainted: bool = false,
+        author: worker_runtime.MessageAuthor,
+        prompt: []const u8 = "peer hello",
+        job_peer_tainted: bool = false,
+        peer_tainted_prefix: bool = false,
+        checkpoint_peer_prefix: bool = false,
+        expect_opening: ?[]const u8,
+        expect_omitted: bool,
+    };
+    const cases = [_]Case{
+        .{
+            .config_peer_tainted = true,
+            .author = .peer,
+            .expect_opening = "peer hello",
+            .expect_omitted = false,
+        },
+        .{
+            .config_peer_tainted = true,
+            .author = .peer,
+            .peer_tainted_prefix = true,
+            .expect_opening = "peer hello",
+            .expect_omitted = true,
+        },
+        .{
+            .config_peer_tainted = true,
+            .author = .peer,
+            .checkpoint_peer_prefix = true,
+            .expect_opening = "peer hello",
+            .expect_omitted = true,
+        },
+        .{
+            .author = .child,
+            .prompt = "child report",
+            .job_peer_tainted = true,
+            .expect_opening = null,
+            .expect_omitted = true,
+        },
+        .{
+            .origin = .subagent,
+            .config_peer_tainted = true,
+            .author = .peer,
+            .expect_opening = "peer hello",
+            .expect_omitted = true,
+        },
+        .{
+            .origin = .subagent,
+            .config_peer_tainted = true,
+            .author = .parent,
+            .prompt = "parent task",
+            .expect_opening = null,
+            .expect_omitted = true,
+        },
+    };
+
+    for (cases) |case| {
+        var fake = support.FakeAgentRuntimeDeps.init(alloc);
+        defer fake.deinit();
+        const deps = fake.deps();
+        var fixture: support.PromptFixture = .{};
+        var config = fixture.config();
+        config.origin = case.origin;
+        config.peer_tainted = case.config_peer_tainted;
+        var job = fixture.job();
+        job.author = case.author;
+        job.prompt = @constCast(case.prompt);
+        job.peer_tainted = case.job_peer_tainted;
+        job.permission_mode = .auto;
+        if (case.checkpoint_peer_prefix) {
+            job.resumed.checkpoint = session_codec.unsentTurnCheckpoint(
+                .{ .text = @constCast(case.prompt) },
+                .{ .peer_tainted_prefix = true },
+                .gateway,
+                job.model,
+            );
+        }
+        var active_api_key: []const u8 = "key";
+        var owned_api_key: ?[]u8 = null;
+        var user_hooks = runtime_user_hooks.TurnHooks.init(
+            support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, config.workspace_root),
+            &deps,
+            null,
+            null,
+            .auto,
+        );
+        var review_wait_line: runtime_tool_admission.ReviewWaitLine = .{ .deps = &deps };
+        var credential_refresher: ReviewCredentialRefresher = .{
+            .deps = &deps,
+            .job = &job,
+            .job_arena = alloc,
+            .active_api_key = &active_api_key,
+            .owned_api_key = &owned_api_key,
+            .trace_ctx = .{},
+        };
+
+        const ctx = buildReviewTurnContext(
+            &config,
+            job.model,
+            root_context,
+            &.{},
+            &pending_assistant,
+            active_api_key,
+            &job,
+            "c1",
+            true,
+            .none,
+            &user_hooks,
+            &review_wait_line,
+            &credential_refresher,
+            case.peer_tainted_prefix,
+        );
+        try std.testing.expect(ctx.peer_tainted);
+        try std.testing.expectEqual(case.expect_omitted, ctx.peer_evidence_omitted);
+        try std.testing.expectEqualStrings("", ctx.trusted_root_context);
+        if (case.expect_opening) |expected| {
+            try std.testing.expect(ctx.opening_peer_message != null);
+            try std.testing.expectEqualStrings(expected, ctx.opening_peer_message.?);
+        } else {
+            try std.testing.expectEqual(@as(?[]const u8, null), ctx.opening_peer_message);
         }
     }
 }

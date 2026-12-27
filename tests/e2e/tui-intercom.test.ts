@@ -403,7 +403,7 @@ test.skipIf(!tmuxAvailable())("fx session send stays dark when off, refuses FX_A
     expect(offline.code).toBe(1);
     const offlineJson = JSON.parse(offline.stdout);
     expect(offlineJson).toMatchObject({ kind: "session_send", code: "TargetOffline" });
-    expect(offlineJson.error).toContain(`fx ask --resume ${autoId}`);
+    expect(offlineJson.error).toContain(`fx session resume ${autoId}`);
 
     // Cross-class hold: CLI is clamped to prompting even when FX_PERMISSION_MODE=full-access.
     const fullShell = await launchIn(profile, "full-peer");

@@ -80,6 +80,23 @@ pub const session_message_supported = experiment_build.native and build_options.
 pub const session_message_unavailable_message =
     "{\"ok\":false,\"status\":\"failed\",\"message_id\":\"\",\"detail\":\"session_message is unavailable in this session.\",\"retryable\":false}";
 
+pub const SessionMessageTargetScope = if (session_message_supported) enum {
+    unknown,
+    same_workspace_same_class,
+    cross_workspace,
+    cross_class,
+} else void;
+
+pub const SessionMessageTargetInfo = if (session_message_supported) struct {
+    scope: SessionMessageTargetScope = .unknown,
+    handle_buf: [64]u8 = undefined,
+    handle_len: u8 = 0,
+
+    pub fn handle(self: *const @This()) []const u8 {
+        return self.handle_buf[0..self.handle_len];
+    }
+} else void;
+
 /// Per-instance capability handle for `session_message`. Always `null` for
 /// subagents, `fx ask`, ACP, libfx, or when `experimental.walkie_talkie` is off.
 pub const SessionMessageHandle = if (session_message_supported) struct {
@@ -97,9 +114,20 @@ pub const SessionMessageHandle = if (session_message_supported) struct {
         dispatch_ctx: DispatchContext,
         input: ToolInput,
     ) DispatchError!ToolResult,
+    inspect_target_fn: ?*const fn (
+        ctx: *anyopaque,
+        self_id: []const u8,
+        target: []const u8,
+        sender_mode: []const u8,
+    ) SessionMessageTargetInfo = null,
 
     pub fn execute(self: @This(), dispatch_ctx: DispatchContext, input: ToolInput) DispatchError!ToolResult {
         return self.execute_fn(self.ctx, self.self_id, self.peer_seen, dispatch_ctx, input);
+    }
+
+    pub fn inspectTarget(self: @This(), target: []const u8, sender_mode: []const u8) SessionMessageTargetInfo {
+        const f = self.inspect_target_fn orelse return .{};
+        return f(self.ctx, self.self_id, target, sender_mode);
     }
 } else void;
 
@@ -648,6 +676,7 @@ pub const CallPresentation = struct {
     activity_kind: core_types.ToolActivityKind,
     action_label: []const u8,
     completed_action_label: []const u8,
+    failed_action_label: ?[]const u8 = null,
     label_arg_kind: LabelArgKind,
     label_arg_default: []const u8,
 };

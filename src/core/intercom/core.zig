@@ -686,9 +686,9 @@ pub const PeerGuardState = struct {
 };
 
 /// Quiet window (awake ms) before draining newly arrived mail on an idle chat.
-pub const debounce_quiet_ms: i64 = 500;
+pub const debounce_quiet_ms: i64 = 25;
 /// Maximum delay (awake ms) from the first arrival before draining a burst.
-pub const debounce_max_ms: i64 = 2_000;
+pub const debounce_max_ms: i64 = 200;
 /// Cumulative delivered body-byte cap per drain pass (always allows at least 1 message).
 pub const max_drain_batch_bytes: usize = 256 * 1024;
 /// Maximum distinct `notify_when_idle` watchers retained per session.
@@ -1064,19 +1064,29 @@ pub fn evalSendPreflight(
     return .{ .ready = if (is_peer_turn) 1 else 0 };
 }
 
-/// Value-copied scope and host metadata returned under the host's leaf mutex.
+/// Value-copied scope, host, and workspace metadata returned under the host's leaf mutex.
 pub const ToolInfo = struct {
+    pub const max_workspace_bytes: usize = 4096;
+
     scope_buf: [sys.max_scope_bytes]u8 = undefined,
     scope_len: usize = 0,
     host_buf: [contact.max_host_bytes]u8 = undefined,
     host_len: usize = 0,
+    workspace_buf: [max_workspace_bytes]u8 = undefined,
+    workspace_len: usize = 0,
 
     pub fn init(scope_slice: []const u8, host_slice: []const u8) ToolInfo {
+        return initWithWorkspace(scope_slice, host_slice, "");
+    }
+
+    pub fn initWithWorkspace(scope_slice: []const u8, host_slice: []const u8, workspace_slice: []const u8) ToolInfo {
         const sl = @min(scope_slice.len, sys.max_scope_bytes);
         const hl = @min(host_slice.len, contact.max_host_bytes);
-        var info: ToolInfo = .{ .scope_len = sl, .host_len = hl };
+        const wl = if (workspace_slice.len <= max_workspace_bytes) workspace_slice.len else 0;
+        var info: ToolInfo = .{ .scope_len = sl, .host_len = hl, .workspace_len = wl };
         @memcpy(info.scope_buf[0..sl], scope_slice[0..sl]);
         @memcpy(info.host_buf[0..hl], host_slice[0..hl]);
+        @memcpy(info.workspace_buf[0..wl], workspace_slice[0..wl]);
         return info;
     }
 
@@ -1087,9 +1097,13 @@ pub const ToolInfo = struct {
     pub fn host(self: *const ToolInfo) []const u8 {
         return self.host_buf[0..self.host_len];
     }
+
+    pub fn workspace(self: *const ToolInfo) []const u8 {
+        return self.workspace_buf[0..self.workspace_len];
+    }
 };
 
-test "IdleDebounce enforces 500 ms quiet window, 2 s max cap, bump, clear, and clock edges" {
+test "IdleDebounce enforces 25 ms quiet window, 200 ms max cap, bump, clear, and clock edges" {
     var d: IdleDebounce = .{};
     try std.testing.expect(!d.active());
     try std.testing.expect(d.deadlineMs() == null);
@@ -1097,28 +1111,28 @@ test "IdleDebounce enforces 500 ms quiet window, 2 s max cap, bump, clear, and c
 
     d.armOrBump(1_000);
     try std.testing.expect(d.active());
-    try std.testing.expectEqual(@as(?i64, 1_500), d.deadlineMs());
-    try std.testing.expect(!d.ready(1_499));
-    try std.testing.expect(d.ready(1_500));
+    try std.testing.expectEqual(@as(?i64, 1_000 + debounce_quiet_ms), d.deadlineMs());
+    try std.testing.expect(!d.ready(1_000 + debounce_quiet_ms - 1));
+    try std.testing.expect(d.ready(1_000 + debounce_quiet_ms));
 
     // Backwards timestamp does not rewind last_ms.
     d.armOrBump(900);
-    try std.testing.expectEqual(@as(?i64, 1_500), d.deadlineMs());
+    try std.testing.expectEqual(@as(?i64, 1_000 + debounce_quiet_ms), d.deadlineMs());
 
     // Bumping resets the quiet window without moving first_ms.
-    d.armOrBump(1_300);
+    d.armOrBump(1_015);
     try std.testing.expectEqual(@as(?i64, 1_000), d.first_ms);
-    try std.testing.expectEqual(@as(?i64, 1_800), d.deadlineMs());
-    try std.testing.expect(!d.ready(1_799));
+    try std.testing.expectEqual(@as(?i64, 1_015 + debounce_quiet_ms), d.deadlineMs());
+    try std.testing.expect(!d.ready(1_015 + debounce_quiet_ms - 1));
 
-    // Continuous bursts are capped at first_ms + 2 s.
-    d.armOrBump(1_700);
-    d.armOrBump(2_100);
-    d.armOrBump(2_500);
-    d.armOrBump(2_900);
-    try std.testing.expectEqual(@as(?i64, 3_000), d.deadlineMs());
-    try std.testing.expect(!d.ready(2_999));
-    try std.testing.expect(d.ready(3_000));
+    // Continuous bursts are capped at first_ms + 200 ms.
+    var t: i64 = 1_035;
+    while (t < 1_000 + debounce_max_ms) : (t += 20) {
+        d.armOrBump(t);
+    }
+    try std.testing.expectEqual(@as(?i64, 1_000 + debounce_max_ms), d.deadlineMs());
+    try std.testing.expect(!d.ready(1_000 + debounce_max_ms - 1));
+    try std.testing.expect(d.ready(1_000 + debounce_max_ms));
 
     d.clear();
     try std.testing.expect(!d.active());
