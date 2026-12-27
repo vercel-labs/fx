@@ -259,6 +259,7 @@ fn beginCopy(stop: InstallStop) error{Canceled}!CopyHold {
 fn normalizeInstallRequest(alloc: Allocator, raw_source: []const u8, explicit_filter: ?[]const u8) !InstallRequest {
     const trimmed = std.mem.trim(u8, raw_source, " \t\r\n");
     if (trimmed.len == 0) return error.InvalidSkillInstallSource;
+    if (std.mem.findScalar(u8, trimmed, 0) != null) return error.InvalidSkillInstallSource;
 
     const command_source = parseNpxInstallSource(trimmed) orelse ParsedSource{ .source = trimmed };
     const inline_source = try parseInlineInstallSource(command_source.source);
@@ -483,12 +484,9 @@ fn isExplicitLocalPath(input: []const u8) bool {
 /// Resolves an explicit local skill directory to an existing absolute path.
 /// The caller frees the returned slice with `alloc`.
 fn resolveInstallDirectory(alloc: Allocator, source: []const u8) ![]u8 {
-    const resolved = if (std.mem.eql(u8, source, "~")) blk: {
+    const resolved = if (std.mem.eql(u8, source, "~") or std.mem.startsWith(u8, source, "~/")) blk: {
         const home = io_mod.homeDir() orelse return error.InvalidSkillInstallSource;
-        break :blk try alloc.dupe(u8, home);
-    } else if (std.mem.startsWith(u8, source, "~/")) blk: {
-        const home = io_mod.homeDir() orelse return error.InvalidSkillInstallSource;
-        break :blk try std.Io.Dir.path.join(alloc, &.{ home, source[2..] });
+        break :blk if (source.len == 1) try alloc.dupe(u8, home) else try std.Io.Dir.path.join(alloc, &.{ home, source[2..] });
     } else if (std.Io.Dir.path.isAbsolute(source))
         try alloc.dupe(u8, source)
     else
@@ -542,7 +540,7 @@ fn parseInlineInstallSource(input: []const u8) error{InvalidSkillInstallSource}!
 }
 
 fn isInvalidSkillsDotShSegment(seg: []const u8) bool {
-    return seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..");
+    return seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..") or std.mem.findAny(u8, seg, "@:\\\x00") != null;
 }
 
 fn parseSkillsDotShSource(input: []const u8) error{InvalidSkillInstallSource}!?ParsedSource {
@@ -604,6 +602,7 @@ fn mergeInstallFilters(a: ?[]const u8, b: ?[]const u8, c: ?[]const u8) !?[]const
 }
 
 fn cloneUrlForSource(alloc: Allocator, url: []const u8) ![]u8 {
+    if (std.mem.findScalar(u8, url, 0) != null) return error.InvalidSkillInstallSource;
     if (std.mem.startsWith(u8, url, "https://") or std.mem.startsWith(u8, url, "http://")) {
         return alloc.dupe(u8, url);
     }
@@ -1988,6 +1987,12 @@ test "skill source: normalizeInstallRequest anchors skills.sh host and rejects i
         "skills.sh/a/..",
         "skills.sh/~/repo",
         "skills.sh/a/b/c/d",
+        "git@foo\x00:bar",
+        "./owner/repo\x00x",
+        "https://skills.sh/git@host:a/b",
+        "https://skills.sh/git@foo\x00:a/b",
+        "https://skills.sh/http:/a",
+        "https://skills.sh/a\\b/c",
     };
     for (rejected) |raw| {
         if (normalizeInstallRequest(alloc, raw, null)) |req| {
@@ -2019,6 +2024,8 @@ test "skill source: cloneUrlForSource handles http prefixes and validates scp sy
         "git@:r",
         "git@h:",
         "git@a/b:c",
+        "git@foo\x00:bar",
+        "https://example.com\x00/a",
     };
     for (rejected) |input| {
         if (cloneUrlForSource(alloc, input)) |url| {
@@ -2134,7 +2141,10 @@ test "skill source: installFromSource fails on missing explicit local paths with
             var owned = installed;
             owned.deinit(alloc);
             return error.TestExpectedError;
-        } else |_| {}
+        } else |err| {
+            // Missing explicit local path must fail without invoking git (checked below).
+            try std.testing.expectEqual(@as(anyerror, error.FileNotFound), @as(anyerror, err));
+        }
         try expectNoAbsoluteFile(git_marker);
     }
 
@@ -2385,6 +2395,13 @@ test "skill install source parses or is refused on fuzzed bytes" {
             "git@:repo",
             "git@host:",
             "git@a/b:c",
+            "git@foo\x00:bar",
+            "./owner/repo\x00x",
+            "https://skills.sh/git@host:a/b",
+            "https://skills.sh/git@foo\x00:a/b",
+            "https://skills.sh/http:/a",
+            "https://skills.sh/a\\b/c",
+            "https://example.com\x00/a",
             "npx skills add owner/repo --skill review -g -y",
             "bunx skills add ./skills.sh/a/b --skill=review",
             "npx skills add https://skills.sh/owner/repo/review",

@@ -597,7 +597,9 @@ describe("toolbox", () => {
       { source: "httpfoo/bar", expectGit: "https://github.com/httpfoo/bar.git" },
       { source: "git@github.com:owner/repo" },
       { source: "git@foo", noGit: true },
+      { source: "git@foo\u0000:bar", noGit: true },
       { source: "git@a/b:c", noGit: true },
+      { source: "https://skills.sh/git@host:a/b", noGit: true },
       { source: "https://skills.sh/../sibling", noGit: true },
       { source: `https://skills.sh/${extUrlPath}p`, noGit: true },
       { source: "./missing", noGit: true },
@@ -703,7 +705,7 @@ describe("toolbox", () => {
       const cmd = pick(cmdPrefixes);
       const head = pick(heads);
       const count = 1 + nextInt(2);
-      const isLocalHead = head === "./" || head === "../" || head === "~/" || head === "//";
+      const isLocalHead = head === "./" || head === "../" || head === "~/" || head === "~" || head === "//";
       const pool = isLocalHead ? localSegments : remoteSegments;
       const parts: string[] = [];
       for (let i = 0; i < count; i++) parts.push(pick(pool));
