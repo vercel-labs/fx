@@ -1528,6 +1528,7 @@ describe("custom connection options", () => {
     const f = fixture(body => body.model === "title-model" ? completion(body.model, "Renderer Loop Refactor") : completion(body.model));
     try {
       connection(f).title_model = "title-model";
+      (f.settings as any).session_titles = true;
       f.save();
       const result = await runFx(["ask", "refactor the renderer loop to fix the crash"], { cwd: f.workspace, env: f.env, timeoutMs: 30000 });
       if (result.code !== 0) throw new Error(result.stdout + result.stderr);
@@ -1722,6 +1723,7 @@ describe.each(OTHER_PROTOCOLS)("custom connection on $protocol", ({ protocol, fa
     );
     try {
       Object.assign(connection(f), { title_model: "title-model", fetch_models: true, model_defaults: { max_output_tokens: 777 } });
+      (f.settings as any).session_titles = true;
       f.save();
       const listed = await runFx(["models", "--json"], { cwd: f.workspace, env: f.env, timeoutMs: 15000 });
       if (listed.code !== 0) throw new Error(listed.stdout + listed.stderr);

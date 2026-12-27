@@ -26161,8 +26161,8 @@ describe("acp: model-independent", () => {
         const result = await runPrompt(acp, "Where do your commands run?", TIMEOUT);
         expect(result.promptResult.result.stopReason).toBe("end_turn");
         const told = acpPromptText(gateway.requests[0]!.body);
-        expect(told).toContain(`workspace_root: ${root.external}\ncurrent_directory: ${root.external}\n`);
-        expect(told).not.toContain(`current_directory: ${root.workspace}`);
+        expect(told).toContain(`workspace_root: ${root.external}\n`);
+        expect(told).not.toContain(`current_directory: `);
         expect(acpToolResultText(gateway.requests[1]!.body, "cwd_shell")).toContain(root.external);
         expect(acp.stderr).toBe("");
       } finally {

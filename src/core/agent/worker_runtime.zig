@@ -210,6 +210,7 @@ const outside_turn_settings = [_]OutsideSetting{
     .{ .field = "statusline_session", .reason = "a terminal preference" },
     .{ .field = "statusline_workspace", .reason = "a terminal preference" },
     .{ .field = "session_title_generation", .reason = "a host service that titles a session" },
+    .{ .field = "session_title_generation_source", .reason = "records whether session_titles was explicitly set for headless fx ask" },
     .{ .field = "cache_warming", .reason = "a host service between turns" },
     .{ .field = "rex_session_rename", .reason = "a terminal preference" },
     .{ .field = "message_background", .reason = "a terminal preference" },

@@ -379,7 +379,10 @@ async function runSchedule(helpers: any, fakes: any, saved: any, s: Schedule, sc
   const workspace = join(root, "workspace");
   mkdirSync(join(home, ".fx"), { recursive: true });
   mkdirSync(workspace, { recursive: true });
-  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ status_line: { session: true } }));
+  writeFileSync(
+    join(home, ".fx", "settings.json"),
+    JSON.stringify(s.surface === "ask" ? { status_line: { session: true }, session_titles: true } : { status_line: { session: true } }),
+  );
   const tracePath = join(root, "trace.log");
   let world!: World;
   const issuer = fakes.startFakeIssuer({ refresh: () => world.refresh() });
@@ -638,7 +641,7 @@ async function stress(count: number, out: string): Promise<number> {
   const workspace = join(root, "workspace");
   mkdirSync(join(home, ".fx"), { recursive: true });
   mkdirSync(workspace, { recursive: true });
-  writeFileSync(join(home, ".fx", "settings.json"), "{}");
+  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ session_titles: true }));
   let version = 1;
   const accepted = new Set(["tok-v1"]);
   let refreshes = 0;
