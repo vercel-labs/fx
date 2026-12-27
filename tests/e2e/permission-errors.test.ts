@@ -1857,5 +1857,102 @@ describe("generic permission typed errors", () => {
       },
       TIMEOUT,
     );
+
+    test.skipIf(!tmuxAvailable())(
+      "redacts credentials in MCP argument previews and deleted/context file diffs on stderr",
+      async () => {
+        const root = createTmpIsolatedRoot("fx-ask-secret-redact-");
+        const wireLogPath = join(root.root, "mcp-wire.jsonl");
+        const stdoutPath = join(root.root, "ask.stdout");
+        const envPath = join(root.workspace, "secrets.env");
+        const originalEnv =
+          "CONTEXT_API_KEY=sk-proj-ContextKeyAlpha111222333\n" +
+          "DATABASE_URL=postgres://admin:DeletedDbPassBeta444@db.internal/app\n" +
+          "Authorization: Bearer DeletedBearerGamma555666\n" +
+          "KEEP_LINE=ok\n";
+        writeFileSync(envPath, originalEnv);
+        writeMcpFixtureConfig(root, wireLogPath);
+        writeFileSync(
+          join(root.home, ".fx", "settings.json"),
+          JSON.stringify({ permission_mode: "ask", sandbox: "none" }),
+        );
+
+        const boundaryPrefix = `é🔥${"a".repeat(4060)} `;
+        const gateway = startFakeGateway([
+          fakeGatewayToolCall("mcp_secrets", "toolbox", {
+            run: MCP_TOOL_NAME,
+            arguments: {
+              password: "McpPasswordAlpha991",
+              authorization: "Bearer McpBearerBeta882",
+              token: "ghp_McpGithubGamma773666555444333222111",
+              text: "url=https://u:McpUrlPassDelta664@api.example.com/v1",
+            },
+          }),
+          fakeGatewayToolCall("mcp_boundary", "toolbox", {
+            run: MCP_TOOL_NAME,
+            arguments: {
+              text: `${boundaryPrefix}sk-proj-McpBoundarySecretEpsilon555444333`,
+            },
+          }),
+          fakeGatewayToolCall("edit_secrets", "edit_file", {
+            path: "secrets.env",
+            old_string:
+              "DATABASE_URL=postgres://admin:DeletedDbPassBeta444@db.internal/app\n" +
+              "Authorization: Bearer DeletedBearerGamma555666",
+            new_string:
+              "DATABASE_URL=postgres://admin:AddedDbPassZeta777@db.internal/app\n" +
+              "GITHUB_TOKEN=ghp_AddedGithubEta888999000111222333444",
+          }),
+          fakeGatewayFinalText("all denied"),
+        ]);
+
+        let session: TmuxSession | null = null;
+        try {
+          const started = await startCapturedAsk({
+            root,
+            args: ["ask", "--json", "--prompt-permissions", "--no-save", "Run secret-bearing actions."],
+            gateway,
+            stdoutPath,
+          });
+          session = started.session;
+          const rawPath = started.rawPath;
+
+          for (let i = 0; i < 3; i += 1) {
+            expect(
+              await waitForCondition(() => countPrompts(readRawLatin1(rawPath)) >= i + 1, TIMEOUT),
+              `prompt ${i} missing (trace=${root.traceLog})`,
+            ).toBe(true);
+            await session.sendText("n");
+          }
+          await waitForPaneExit(session, 0);
+
+          const rawAll = normalizeLineEndings(readRawLatin1(rawPath));
+          const forbidden = [
+            "McpPasswordAlpha991",
+            "McpBearerBeta882",
+            "McpGithubGamma773",
+            "McpUrlPassDelta664",
+            "McpBoundarySecret",
+            "ContextKeyAlpha111222333",
+            "DeletedDbPassBeta444",
+            "DeletedBearerGamma555666",
+            "AddedDbPassZeta777",
+            "AddedGithubEta888999",
+          ];
+          for (const secretVal of forbidden) {
+            expect(rawAll, `leaked ${secretVal} in stderr (trace=${root.traceLog})\n${rawAll}`).not.toContain(secretVal);
+          }
+          expect(extractPromptBody(rawAll, 0)).toContain("[redacted]");
+          expect(extractPromptBody(rawAll, 2)).toContain("[redacted]");
+          expect(readFileSync(envPath, "utf8")).toBe(originalEnv);
+          expect(readMcpToolCalls(wireLogPath)).toHaveLength(0);
+        } finally {
+          if (session) await session.kill();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
   });
 });

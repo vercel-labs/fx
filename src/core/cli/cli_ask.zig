@@ -93,6 +93,8 @@ const subagent_child_state = @import("../subagent/child_state.zig");
 const subagent_model_contract = @import("../subagent/model_contract.zig");
 const subagent_usage = @import("../subagent/usage_ledger.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const url_reader = @import("../shared/url_reader.zig");
+const execution_memory = @import("../agent/execution_memory.zig");
 const local_time = @import("../shared/local_time.zig");
 const ask_tool_call_json = @import("ask_tool_call_json.zig");
 const observation = @import("../agent/runtime/observation.zig");
@@ -7164,6 +7166,10 @@ noinline fn formatCliPermissionPrompt(
     request: *const permission_request.PermissionRequest,
     review: ?*const diff_mod.FileReview,
 ) !void {
+    var mask_arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer mask_arena_state.deinit();
+    const mask_arena = mask_arena_state.allocator();
+
     try w.writeAll("fx wants to run:\n");
     const base_label = permission_request.labelWithoutRiskNote(request.label, request.risk_note);
     if (request.file) |file| {
@@ -7200,7 +7206,7 @@ noinline fn formatCliPermissionPrompt(
                 var fb = std.Io.Writer.fixed(&elision_buf);
                 writeCount(&fb, "... ", row.elision_count, " unchanged lines") catch break :blk "...";
                 break :blk fb.buffered();
-            } else row.text;
+            } else try url_reader.maskForDisplay(mask_arena, row.text);
             var enc = try text_utils.encodeTerminalSafe(alloc, body, @min(diff_mod.max_encoded_line_bytes, rem - 5));
             defer enc.deinit(alloc);
             const prefix: []const u8 = switch (row.op) {
@@ -7238,7 +7244,8 @@ noinline fn formatCliPermissionPrompt(
         while (lines.next()) |line| try writeSafeField(w, "  | ", line, true);
     } else try writeSafeField(w, "  ", base_label, true);
     if (request.tool_arguments_preview) |args| if (args.len > 0) {
-        try writeSafeField(w, "  args: ", args, true);
+        const redacted = try execution_memory.redactToolArgumentsJson(mask_arena, "", args);
+        try writeSafeField(w, "  args: ", redacted, true);
         if (args.len >= permission_request.max_tool_arguments_preview_bytes - 8 and
             std.mem.endsWith(u8, args, "...")) try w.writeAll("  ... (truncated)\n");
     };
@@ -17680,6 +17687,89 @@ test "interactive CLI permission prompt bounds file diffs, handles equality disc
     };
     try writeCliPermissionPrompt(alloc, @ptrCast(&cap), TestCapture.write, &one_req, &one_rev, null);
     try std.testing.expect(std.mem.find(u8, cap.bytes.items, "  ... (diff truncated)\n") != null);
+}
+
+test "interactive CLI permission prompt masks secrets in file diffs and tool previews before truncation" {
+    const alloc = std.testing.allocator;
+    var cap: TestCapture = .{};
+    defer cap.deinit(alloc);
+
+    const before =
+        "CONTEXT_SECRET=sk-proj-ContextSecretAlpha111222333\n" ++
+        "DATABASE_URL=postgres://admin:DeletedUrlPassBeta444@db.internal/app\n" ++
+        "Authorization: Bearer DeletedBearerGamma555666\n" ++
+        "keep_line\n";
+    const after =
+        "CONTEXT_SECRET=sk-proj-ContextSecretAlpha111222333\n" ++
+        "DATABASE_URL=postgres://admin:AddedUrlPassDelta777@db.internal/app\n" ++
+        "GITHUB_TOKEN=ghp_AddedGithubEpsilon888999000111222333444\n" ++
+        "keep_line\n";
+    var rev = try diff_mod.FileReview.init(alloc, before, after);
+    defer rev.deinit(alloc);
+
+    const fallback_lines = [_]diff_mod.PreviewLine{.{ .op = .notice, .text = "unused" }};
+    const file_req: permission_request.PermissionRequest = .{
+        .label = "edit_file .env",
+        .file = .{
+            .kind = .edit,
+            .intent = .mutation,
+            .scope = .workspace_files,
+            .preview = .{ .path = ".env", .lines = &fallback_lines, .additions = 2, .deletions = 2, .truncated = false },
+        },
+    };
+    try writeCliPermissionPrompt(alloc, @ptrCast(&cap), TestCapture.write, &file_req, &rev, null);
+    for ([_][]const u8{
+        "ContextSecretAlpha111222333",
+        "DeletedUrlPassBeta444",
+        "DeletedBearerGamma555666",
+        "AddedUrlPassDelta777",
+        "AddedGithubEpsilon888999",
+    }) |secret_val| {
+        try std.testing.expect(std.mem.find(u8, cap.bytes.items, secret_val) == null);
+    }
+    try std.testing.expect(std.mem.find(u8, cap.bytes.items, "[redacted]") != null);
+
+    // Canonical FileReview must remain unmodified.
+    var vp = try rev.viewport(alloc, 0, 10);
+    defer vp.deinit(alloc);
+    var saw_canonical_deleted = false;
+    for (vp.lines) |line| {
+        if (std.mem.find(u8, line.text, "DeletedUrlPassBeta444") != null) saw_canonical_deleted = true;
+    }
+    try std.testing.expect(saw_canonical_deleted);
+
+    // Null review path (file.preview) + secret straddling max_encoded_line_bytes with multibyte prefix.
+    cap.bytes.clearRetainingCapacity();
+    const pad_len = diff_mod.max_encoded_line_bytes - 25;
+    const pad = try alloc.alloc(u8, pad_len);
+    defer alloc.free(pad);
+    @memset(pad, 'p');
+    const long_line = try alloc.print("\xc3\xa9\xf0\x9f\x94\xa5{s} sk-proj-LineCutSecretZeta9988776655", .{pad});
+    defer alloc.free(long_line);
+    const preview_lines = [_]diff_mod.PreviewLine{
+        .{ .op = .deletion, .old_line = 1, .text = "password: \"PreviewDeletedPass123\"" },
+        .{ .op = .context, .old_line = 2, .new_line = 1, .text = long_line },
+    };
+    const preview_req: permission_request.PermissionRequest = .{
+        .label = "edit_file config.yml",
+        .file = .{
+            .kind = .edit,
+            .intent = .mutation,
+            .scope = .workspace_files,
+            .preview = .{ .path = "config.yml", .lines = &preview_lines, .additions = 0, .deletions = 1, .truncated = false },
+        },
+        .tool_arguments_preview = "{\"password\":\"DirectPreviewPass888\",\"token\":\"ghp_DirectToken999000111222333444555666\"}",
+    };
+    try writeCliPermissionPrompt(alloc, @ptrCast(&cap), TestCapture.write, &preview_req, null, null);
+    for ([_][]const u8{
+        "PreviewDeletedPass123",
+        "LineCutSecretZeta",
+        "sk-proj-",
+        "DirectPreviewPass888",
+        "DirectToken999000",
+    }) |secret_val| {
+        try std.testing.expect(std.mem.find(u8, cap.bytes.items, secret_val) == null);
+    }
 }
 
 test "interactive CLI permission prompt encodes unsafe bytes across all fields and propagates WriteFn errors and cancel" {
