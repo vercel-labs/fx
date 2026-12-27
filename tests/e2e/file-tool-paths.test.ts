@@ -13,10 +13,22 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { EVAL_MODEL, HAS_API_KEY, runFx } from "../evals/eval-helpers";
-import { gifFrameCount, solidGif, solidPng } from "./fixtures/image-encoding";
+import {
+  cleanupIsolatedTestHome,
+  createIsolatedTestHome,
+  EVAL_MODEL,
+  HAS_API_KEY,
+  runFx,
+} from "../evals/eval-helpers";
+import { gifFrameCount, paddedPng, solidGif, solidPng } from "./fixtures/image-encoding";
 import { sessionDir } from "./saved-sessions";
-import { confirmationReplay, fakeGatewayHeldDecision, fakeGatewayTitleDefault, TITLE_GENERATION_MARKER } from "./tmux-helpers";
+import {
+  confirmationReplay,
+  fakeGatewayHeldDecision,
+  fakeGatewayTitleDefault,
+  startDynamicFakeGateway,
+  TITLE_GENERATION_MARKER,
+} from "./tmux-helpers";
 import { withoutCallDetails } from "./ask-tool-calls";
 
 const TIMEOUT = 20_000;
@@ -198,8 +210,9 @@ function firstCallToolResponses(args: {
 
 function startFakeGateway(
   responses: GatewayResponse[],
-  options: { classifierDecision?: "clear" | "caution"; modelTags?: string[]; contextWindow?: number } = {},
+  options: { classifierDecision?: "clear" | "caution"; model?: string; modelTags?: string[]; contextWindow?: number } = {},
 ) {
+  const modelId = options.model ?? MODEL;
   const requests: GatewayRequest[] = [];
   const classifierRequests: GatewayRequest[] = [];
   const confirmationRequests: GatewayRequest[] = [];
@@ -210,7 +223,7 @@ function startFakeGateway(
       const url = new URL(req.url);
       if (url.pathname === "/coding-agent/v1/models") {
         return Response.json({
-          data: [{ id: MODEL, type: "language", tags: options.modelTags ?? ["tool-use"], ...(options.contextWindow ? { context_window: options.contextWindow } : {}) }],
+          data: [{ id: modelId, type: "language", tags: options.modelTags ?? ["tool-use"], ...(options.contextWindow ? { context_window: options.contextWindow } : {}) }],
         });
       }
       if (req.method !== "POST") return new Response("not found", { status: 404 });
@@ -850,51 +863,117 @@ describe("filesystem path handling", () => {
   );
 
   test(
-    "read_file withholds images over the strict request limit when more than 20 are requested",
+    "read_file traces rejected images over 8000 pixels per side under images",
     async () => {
       const root = createIsolatedRoot();
-      const frame = solidPng(3420, 2224);
+      const tracePath = join(root.root, "images-trace.log");
+      const gateway = startFakeGateway(
+        [
+          toolCall("read_oversized_trace", "read_file", { path: "oversized.png" }),
+          (body) => {
+            expect(toolResultOutput(body, "read_oversized_trace")).toContain("exceeds 8000 pixels per side");
+            expect(requestFiles(body)).toEqual([]);
+            return finalText("oversized rejected");
+          },
+        ],
+        { modelTags: ["tool-use", "vision", "file-input"] },
+      );
+      try {
+        writeFileSync(join(root.workspace, "oversized.png"), solidPng(8001, 2));
+        const result = await runFx(
+          ["ask", "--auto", "--json", "--no-save", "Read oversized.png once, then stop."],
+          {
+            cwd: root.workspace,
+            env: gatewayEnv(root, gateway, root.home, {
+              FX_SOUND: "0",
+              FX_DISABLE_KEYCHAIN: "1",
+              FX_TRACE_LOG: tracePath,
+              FX_TRACE_SCOPES: "images",
+            }),
+            timeoutMs: TIMEOUT,
+          },
+        );
+        expect(parseFxJson(result).output).toContain("oversized rejected");
+        const withholdToken = /(?:withh|reject|limit|cap|cliff|dim|pixel|count|size|budget|evict|drop|cut|oversiz|refus|max_image|max_side|too_many|too_large|exceed)/i;
+        const lines = existsSync(tracePath)
+          ? readFileSync(tracePath, "utf8").split("\n").filter((line) => line.includes("[images]"))
+          : [];
+        const matched = lines.some((line) => {
+          const tail = line.slice(line.indexOf("[images]") + "[images]".length);
+          const hasReason = [...tail.matchAll(/\breason=([^\s,;]+)/g)].some((m) => withholdToken.test(m[1]!));
+          return hasReason && /\bcount=1\b/.test(tail);
+        });
+        expect(matched, `expected [images] trace line with explicit reason= and count=1, got:\n${lines.join("\n")}`).toBe(true);
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "read_file applies the 20-image dimension cliff only to Anthropic and drops the oldest oversized image",
+    async () => {
+      const root = createIsolatedRoot();
+      const baseFrame = solidPng(3420, 2224);
+      const frames = Array.from({ length: 21 }, (_, index) => paddedPng(baseFrame, index + 1));
+      const frameBase64 = frames.map((bytes) => bytes.toString("base64"));
       const calls = Array.from({ length: 21 }, (_, index) => ({
         type: "tool-call",
         toolCallId: `read_frame_${index + 1}`,
         toolName: "read_file",
         input: { path: `frame-${index + 1}.png` },
       }));
-      const gateway = startFakeGateway(
-        [
-          sse([
-            ...calls,
-            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
-          ]),
-          (body) => {
-            expect(occurrenceCount(body, "this request permits at most 2000 per side")).toBe(21);
-            expect(body).not.toContain('"type":"file"');
-            return finalText("frames withheld");
-          },
-        ],
-        { modelTags: ["tool-use", "vision", "file-input"] },
-      );
       try {
-        for (let index = 0; index < calls.length; index++) {
-          writeFileSync(join(root.workspace, `frame-${index + 1}.png`), frame);
+        for (let index = 0; index < frames.length; index++) {
+          writeFileSync(join(root.workspace, `frame-${index + 1}.png`), frames[index]!);
         }
-        const result = await runFx(
-          ["ask", "--auto", "--json", "--no-save", "Read every requested frame, then stop."],
-          {
-            cwd: root.workspace,
-            env: gatewayEnv(root, gateway, root.home),
-            timeoutMs: TIMEOUT,
-          },
-        );
-        const json = parseFxJson(result);
-        expect(json.tool_calls).toHaveLength(21);
-        expect(withoutCallDetails(json.tool_calls)).toEqual(
-          Array.from({ length: 21 }, () => ({ name: "read_file", status: "success" })),
-        );
-        expect(gateway.requests).toHaveLength(2);
-        expect(gateway.remainingResponseCount()).toBe(0);
+        for (const scenario of [
+          { model: MODEL, contextWindow: 400_000, expectedKept: frameBase64, expectedNotices: 0 },
+          { model: "anthropic/claude-sonnet-4.6", contextWindow: 1_000_000, expectedKept: frameBase64.slice(1), expectedNotices: 1 },
+        ]) {
+          const gateway = startFakeGateway(
+            [
+              sse([
+                ...calls,
+                { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+              ]),
+              () => finalText("frames checked"),
+            ],
+            { model: scenario.model, modelTags: ["tool-use", "vision", "file-input"], contextWindow: scenario.contextWindow },
+          );
+          try {
+            const result = await runFx(
+              ["ask", "--auto", "--json", "--no-save", "Read every requested frame, then stop."],
+              {
+                cwd: root.workspace,
+                env: gatewayEnv(root, gateway, root.home, {
+                  FX_MODEL: scenario.model,
+                  FX_SOUND: "0",
+                  FX_DISABLE_KEYCHAIN: "1",
+                }),
+                timeoutMs: TIMEOUT,
+              },
+            );
+            const json = parseFxJson(result);
+            expect(json.tool_calls).toHaveLength(21);
+            expect(gateway.requests).toHaveLength(2);
+            const body = gateway.requests[1]!.body;
+            const sent = requestFiles(body).map((file) => file.data);
+            expect(sent, `${scenario.model} kept image count`).toHaveLength(scenario.expectedKept.length);
+            expect(sent, `${scenario.model} kept images`).toEqual(scenario.expectedKept);
+            const cliffNoticeRe = /this request permits at most (?:2000|3000) per side/;
+            const cliffMatches = body.match(new RegExp(cliffNoticeRe.source, "g")) ?? [];
+            expect(cliffMatches, `${scenario.model} cliff notices`).toHaveLength(scenario.expectedNotices);
+            if (scenario.expectedNotices === 1) {
+              expect(toolResultOutput(body, "read_frame_1")).toMatch(cliffNoticeRe);
+            }
+          } finally {
+            gateway.stop();
+          }
+        }
       } finally {
-        gateway.stop();
         rmSync(root.root, { recursive: true, force: true });
       }
     },
@@ -1024,6 +1103,86 @@ describe("filesystem path handling", () => {
         expect(JSON.stringify(next.tools)).toBe(JSON.stringify(live.tools));
       } finally {
         secondGateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "resumed read_file image result preserves Saved images line byte for byte while keeping artifact blob clean",
+    async () => {
+      const root = createIsolatedRoot();
+      try {
+        writeFileSync(join(root.workspace, "pixel.png"), solidPng(64, 64));
+        const firstGateway = startFakeGateway(
+          [
+            toolCall("read_parity_img_1", "read_file", { path: "pixel.png" }),
+            finalText("image parity done"),
+          ],
+          { modelTags: ["tool-use", "vision", "file-input"] },
+        );
+        let sessionId = "";
+        let liveBody = "";
+        try {
+          const first = await runFx(
+            ["ask", "--auto", "--json", "Read pixel.png once, then stop."],
+            {
+              cwd: root.workspace,
+              env: gatewayEnv(root, firstGateway, root.home, { FX_SOUND: "0", FX_DISABLE_KEYCHAIN: "1" }),
+              timeoutMs: TIMEOUT,
+            },
+          );
+          sessionId = (parseFxJson(first) as { session_id: string }).session_id;
+          expect(sessionId).toBeTruthy();
+          expect(firstGateway.requests).toHaveLength(2);
+          liveBody = firstGateway.requests[1]!.body;
+          expect(toolResultOutput(liveBody, "read_parity_img_1")).toContain("Saved images: image-result-");
+        } finally {
+          firstGateway.stop();
+        }
+
+        const logLines = readFileSync(join(sessionDir(root.home, sessionId), "log.jsonl"), "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as { kind?: string; type?: string; data?: Record<string, unknown> });
+        const savedResult = logLines.find(
+          (entry) => entry.kind === "item" && entry.type === "tool_result" && entry.data?.call_id === "read_parity_img_1",
+        );
+        expect(savedResult).toBeDefined();
+        const artifactRef = String(savedResult!.data?.artifact_ref ?? "");
+        expect(artifactRef).toMatch(/^result-[0-9a-f]+\.txt$/);
+        const artifactHash = artifactRef.slice("result-".length, -".txt".length);
+        const artifactBytes = readFileSync(join(sessionDir(root.home, sessionId), "blobs", artifactHash), "utf8");
+        expect(artifactBytes).not.toContain("Saved images:");
+        const preview = String(savedResult!.data?.preview ?? "");
+        expect(preview).not.toContain("Saved images:");
+        expect(preview.length).toBeLessThanOrEqual(4096);
+        expect(String(savedResult!.data?.tool_image_handle ?? "")).toMatch(/^image-result-[0-9a-f]+\.txt$/);
+
+        const secondGateway = startFakeGateway(
+          [finalText("image parity follow-up done")],
+          { modelTags: ["tool-use", "vision", "file-input"] },
+        );
+        try {
+          const resumed = await runFx(
+            ["ask", "--auto", "--json", "--resume", sessionId, "What did pixel.png show?"],
+            {
+              cwd: root.workspace,
+              env: gatewayEnv(root, secondGateway, root.home, { FX_SOUND: "0", FX_DISABLE_KEYCHAIN: "1" }),
+              timeoutMs: TIMEOUT,
+            },
+          );
+          expect(parseFxJson(resumed).output).toContain("image parity follow-up done");
+          expect(secondGateway.requests).toHaveLength(1);
+          const livePrompt = (JSON.parse(liveBody) as { prompt: unknown[] }).prompt.map((m) => JSON.stringify(m));
+          const nextPrompt = (JSON.parse(secondGateway.requests[0]!.body) as { prompt: unknown[] }).prompt.map((m) => JSON.stringify(m));
+          expect(nextPrompt.length).toBeGreaterThan(livePrompt.length);
+          expect(nextPrompt.slice(0, livePrompt.length)).toEqual(livePrompt);
+        } finally {
+          secondGateway.stop();
+        }
+      } finally {
         rmSync(root.root, { recursive: true, force: true });
       }
     },
@@ -2535,6 +2694,514 @@ describe("filesystem path handling", () => {
     TIMEOUT,
   );
 
+  test(
+    "read_file preserves valid UTF-8 across 2000-byte and 10 MiB clips, prints a truthful clipped footer when all lines are shown, and omits line-number padding",
+    async () => {
+      const root = createIsolatedRoot();
+      try {
+        const lineClipCases = [
+          { name: "e_acute.txt", asciiLen: 1999, char: "é" },
+          { name: "cjk_1998.txt", asciiLen: 1998, char: "界" },
+          { name: "cjk_1999.txt", asciiLen: 1999, char: "界" },
+          { name: "smp_1997.txt", asciiLen: 1997, char: "𐐀" },
+          { name: "smp_1999.txt", asciiLen: 1999, char: "𐐀" },
+        ] as const;
+        for (const item of lineClipCases) {
+          writeFileSync(
+            join(root.workspace, item.name),
+            Buffer.concat([
+              Buffer.alloc(item.asciiLen, 0x61),
+              Buffer.from(item.char, "utf8"),
+              Buffer.from("\n"),
+            ]),
+          );
+        }
+
+        const TEN_MIB = 10 * 1024 * 1024;
+        const unitLine = Buffer.concat([Buffer.alloc(1023, 0x61), Buffer.from("\n")]);
+        const prefixLines = Buffer.alloc(TEN_MIB - unitLine.length);
+        for (let offset = 0; offset < prefixLines.length; offset += unitLine.length) {
+          unitLine.copy(prefixLines, offset);
+        }
+        writeFileSync(
+          join(root.workspace, "over10mib_e.txt"),
+          Buffer.concat([prefixLines, Buffer.alloc(1023, 0x62), Buffer.from("é\ntail\n", "utf8")]),
+        );
+        writeFileSync(
+          join(root.workspace, "over10mib_smp.txt"),
+          Buffer.concat([prefixLines, Buffer.alloc(1021, 0x62), Buffer.from("𐐀\ntail\n", "utf8")]),
+        );
+
+        writeFileSync(join(root.workspace, "clip2.txt"), `${"a".repeat(2500)}\nend\n`);
+        writeFileSync(
+          join(root.workspace, "clip12.txt"),
+          `${["a".repeat(2500), ...Array.from({ length: 11 }, (_, i) => `L${i + 2}`)].join("\n")}\n`,
+        );
+        writeFileSync(
+          join(root.workspace, "pad100.txt"),
+          `${Array.from({ length: 100 }, (_, i) => `L${i + 1}`).join("\n")}\n`,
+        );
+
+        const outputs = await runToolSequence(root, [
+          ...lineClipCases.map((item) => ({ name: "read_file", input: { path: item.name } })),
+          { name: "read_file", input: { path: "over10mib_e.txt", start_line: 1, line_count: 2 } },
+          { name: "read_file", input: { path: "over10mib_e.txt", start_line: 10240, line_count: 2 } },
+          { name: "read_file", input: { path: "over10mib_smp.txt", start_line: 10240, line_count: 2 } },
+          { name: "read_file", input: { path: "clip2.txt" } },
+          { name: "read_file", input: { path: "clip12.txt" } },
+          { name: "read_file", input: { path: "pad100.txt" } },
+        ]);
+
+        const contentBody = (out: string): string | null => {
+          const match = out.match(/<content>\n([\s\S]*?)\n<\/content>$/);
+          return match ? match[1]! : null;
+        };
+        const summarize = (out: string) =>
+          out.length > 220 ? `${out.slice(0, 90)} ... ${out.slice(-110)}` : out;
+        const isCleanUtf8 = (out: string) =>
+          !/binary or non-utf8/i.test(out) &&
+          !out.includes("\uFFFD") &&
+          !/\\x[0-9a-f]{2}/i.test(out) &&
+          Buffer.from(out, "utf8").toString("utf8") === out;
+
+        const failures: string[] = [];
+
+        lineClipCases.forEach((item, index) => {
+          const out = outputs[index]!;
+          const body = contentBody(out);
+          const firstLine = body?.split("\n")[0] ?? "";
+          const footer = body?.split("\n").slice(1).join("\n") ?? "";
+          const expectedPrefix = `1\t${"a".repeat(item.asciiLen)}`;
+          const suffix = firstLine.startsWith(expectedPrefix)
+            ? firstLine.slice(expectedPrefix.length)
+            : "";
+          const ok =
+            isCleanUtf8(out) &&
+            out.includes(`<path>${item.name}</path>`) &&
+            !out.includes(item.char) &&
+            firstLine.startsWith(expectedPrefix) &&
+            !firstLine.startsWith(`${expectedPrefix}a`) &&
+            /clipped|truncated|\.\.\.|…/i.test(suffix) &&
+            !/use\s+start_line\/line_count/i.test(out) &&
+            /clipped/i.test(footer) &&
+            /2,?000\s*bytes/i.test(footer);
+          if (!ok) {
+            failures.push(`${item.name}: ${JSON.stringify(summarize(out))}`);
+          }
+        });
+
+        const over10Head = outputs[5]!;
+        if (
+          !isCleanUtf8(over10Head) ||
+          !over10Head.includes("<path>over10mib_e.txt</path>") ||
+          !over10Head.includes(`<content>\n1\t${"a".repeat(1023)}\n`)
+        ) {
+          failures.push(`over10mib_e(head): ${JSON.stringify(summarize(over10Head))}`);
+        }
+
+        const over10TailE = outputs[6]!;
+        if (
+          !isCleanUtf8(over10TailE) ||
+          over10TailE.includes("é") ||
+          !over10TailE.includes(`<content>\n10240\t${"b".repeat(1023)}\n`)
+        ) {
+          failures.push(`over10mib_e(tail): ${JSON.stringify(summarize(over10TailE))}`);
+        }
+
+        const over10TailSmp = outputs[7]!;
+        if (
+          !isCleanUtf8(over10TailSmp) ||
+          over10TailSmp.includes("𐐀") ||
+          !over10TailSmp.includes(`<content>\n10240\t${"b".repeat(1021)}\n`)
+        ) {
+          failures.push(`over10mib_smp(tail): ${JSON.stringify(summarize(over10TailSmp))}`);
+        }
+
+        const clip2 = outputs[8]!;
+        const clip2Body = contentBody(clip2) ?? "";
+        const clip2Footer = clip2Body.split("\n").slice(2).join("\n");
+        if (
+          !isCleanUtf8(clip2) ||
+          !clip2Body.startsWith(`1\t${"a".repeat(2000)}`) ||
+          clip2Body.startsWith(`1\t${"a".repeat(2001)}`) ||
+          !clip2Body.includes("\n2\tend\n") ||
+          /use\s+start_line\/line_count/i.test(clip2) ||
+          !/clipped/i.test(clip2Footer) ||
+          !/2,?000\s*bytes/i.test(clip2Footer)
+        ) {
+          failures.push(`clip2.txt: ${JSON.stringify(summarize(clip2))}`);
+        }
+
+        const clip12 = outputs[9]!;
+        const clip12Body = contentBody(clip12) ?? "";
+        const clip12Footer = clip12Body.split("\n").slice(12).join("\n");
+        if (
+          !isCleanUtf8(clip12) ||
+          /^\d+ +\t/m.test(clip12Body) ||
+          !clip12Body.startsWith(`1\t${"a".repeat(2000)}`) ||
+          clip12Body.startsWith(`1\t${"a".repeat(2001)}`) ||
+          !clip12Body.includes("\n2\tL2\n") ||
+          !clip12Body.includes("\n9\tL9\n") ||
+          !clip12Body.includes("\n10\tL10\n") ||
+          !clip12Body.includes("\n12\tL12\n") ||
+          /use\s+start_line\/line_count/i.test(clip12) ||
+          !/clipped/i.test(clip12Footer) ||
+          !/2,?000\s*bytes/i.test(clip12Footer)
+        ) {
+          failures.push(`clip12.txt: ${JSON.stringify(summarize(clip12))}`);
+        }
+
+        const pad100 = outputs[10]!;
+        const pad100Body = contentBody(pad100) ?? "";
+        const pad100Lines = pad100Body.split("\n");
+        if (
+          pad100Lines.length !== 100 ||
+          pad100Lines.some((line, i) => line !== `${i + 1}\tL${i + 1}`)
+        ) {
+          failures.push(`pad100.txt: ${JSON.stringify(summarize(pad100))}`);
+        }
+
+        expect(failures).toEqual([]);
+      } finally {
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "read_file still rejects genuine binary or invalid UTF-8 files, keeps start_line and line_count guidance when lines remain, and keeps a multibyte char fitting at byte 2000",
+    async () => {
+      const root = createIsolatedRoot();
+      try {
+        writeFileSync(join(root.workspace, "nul.bin"), Buffer.from([0x61, 0x62, 0x00, 0x63, 0x0a]));
+        writeFileSync(join(root.workspace, "badutf8.txt"), Buffer.from([0x61, 0xff, 0xfe, 0x62, 0x0a]));
+        writeFileSync(join(root.workspace, "small_bad_tail.txt"), Buffer.from([0x61, 0x62, 0xc3]));
+        writeFileSync(
+          join(root.workspace, "bad_at_1999.txt"),
+          Buffer.concat([Buffer.alloc(1999, 0x61), Buffer.from([0xc3, 0x28, 0x0a])]),
+        );
+        writeFileSync(
+          join(root.workspace, "pad12.txt"),
+          `${Array.from({ length: 12 }, (_, i) => `L${i + 1}`).join("\n")}\n`,
+        );
+        writeFileSync(
+          join(root.workspace, "clip12.txt"),
+          `${["a".repeat(2500), ...Array.from({ length: 11 }, (_, i) => `L${i + 2}`)].join("\n")}\n`,
+        );
+        writeFileSync(
+          join(root.workspace, "e_fits.txt"),
+          Buffer.concat([Buffer.alloc(1998, 0x61), Buffer.from("é\n", "utf8")]),
+        );
+        writeFileSync(
+          join(root.workspace, "e_fits_z.txt"),
+          Buffer.concat([Buffer.alloc(1998, 0x61), Buffer.from("éz\n", "utf8")]),
+        );
+        writeFileSync(join(root.workspace, "short2.txt"), "foo\nbar\n");
+
+        const [
+          nulOut,
+          badUtf8Out,
+          smallBadTailOut,
+          badAt1999Out,
+          pagedHead,
+          pagedMid,
+          clippedPaged,
+          eFits,
+          eFitsZ,
+          short2,
+        ] = await runToolSequence(root, [
+          { name: "read_file", input: { path: "nul.bin" } },
+          { name: "read_file", input: { path: "badutf8.txt" } },
+          { name: "read_file", input: { path: "small_bad_tail.txt" } },
+          { name: "read_file", input: { path: "bad_at_1999.txt" } },
+          { name: "read_file", input: { path: "pad12.txt", line_count: 5 } },
+          { name: "read_file", input: { path: "pad12.txt", start_line: 3, line_count: 4 } },
+          { name: "read_file", input: { path: "clip12.txt", line_count: 5 } },
+          { name: "read_file", input: { path: "e_fits.txt" } },
+          { name: "read_file", input: { path: "e_fits_z.txt" } },
+          { name: "read_file", input: { path: "short2.txt" } },
+        ]);
+
+        for (const rejected of [nulOut!, badUtf8Out!, smallBadTailOut!, badAt1999Out!]) {
+          expect(rejected).toMatch(/binary or non-utf8/i);
+          expect(rejected).not.toContain("1\t");
+        }
+
+        expect(pagedHead).toContain("1\tL1\n");
+        expect(pagedHead).toContain("5\tL5\n");
+        expect(pagedHead).not.toContain("L6");
+        expect(pagedHead).toContain("start_line/line_count");
+
+        expect(pagedMid).toContain("3\tL3\n");
+        expect(pagedMid).toContain("6\tL6\n");
+        expect(pagedMid).not.toContain("L2");
+        expect(pagedMid).not.toContain("L7");
+        expect(pagedMid).toContain("start_line/line_count");
+
+        expect(clippedPaged).toContain(`1\t${"a".repeat(2000)}`);
+        expect(clippedPaged).toContain("5\tL5\n");
+        expect(clippedPaged).not.toContain("L6");
+        expect(clippedPaged).toContain("start_line/line_count");
+
+        expect(eFits).not.toMatch(/binary or non-utf8/i);
+        expect(eFits).toContain(`<content>\n1\t${"a".repeat(1998)}é\n</content>`);
+
+        expect(eFitsZ).not.toMatch(/binary or non-utf8/i);
+        expect(eFitsZ).toContain(`<content>\n1\t${"a".repeat(1998)}é`);
+        expect(eFitsZ).not.toContain(`${"a".repeat(1998)}éz`);
+
+        expect(short2).toBe("<path>short2.txt</path>\n<content>\n1\tfoo\n2\tbar\n</content>");
+      } finally {
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "grep_files files_with_matches scans past 2000 matching lines in an earlier file",
+    async () => {
+      const root = createIsolatedRoot();
+      try {
+        writeFileSync(join(root.workspace, "a.txt"), "NEEDLE_TOKEN line\n".repeat(2500));
+        writeFileSync(join(root.workspace, "b.txt"), "NEEDLE_TOKEN line\n");
+        writeFileSync(join(root.workspace, "c.txt"), "other line\n");
+
+        const [output] = await runToolSequence(root, [
+          { name: "grep_files", input: { pattern: "NEEDLE_TOKEN", mode: "files_with_matches" } },
+        ]);
+
+        const failures: string[] = [];
+        if (!output!.includes("[grep] 2 files with matches for NEEDLE_TOKEN")) {
+          failures.push(`expected 2 files with matches header, got: ${JSON.stringify(output)}`);
+        }
+        if (occurrenceCount(output!, " - a.txt\n") !== 1) {
+          failures.push(`expected a.txt once, got: ${JSON.stringify(output)}`);
+        }
+        if (occurrenceCount(output!, " - b.txt\n") !== 1) {
+          failures.push(`expected b.txt once, got: ${JSON.stringify(output)}`);
+        }
+        if (output!.includes("c.txt")) {
+          failures.push(`unexpected non-matching c.txt in: ${JSON.stringify(output)}`);
+        }
+        if (output!.includes("match collection cap reached")) {
+          failures.push(`unexpected match collection cap note in: ${JSON.stringify(output)}`);
+        }
+        expect(failures).toEqual([]);
+      } finally {
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "glob_files skips target outside a git repository while keeping explicit path and tracked git files",
+    async () => {
+      const root = createIsolatedRoot();
+      try {
+        mkdirSync(join(root.workspace, "target"), { recursive: true });
+        mkdirSync(join(root.workspace, "src"), { recursive: true });
+        writeFileSync(join(root.workspace, "target", "artifact.rs"), "fn art() {}\n");
+        writeFileSync(join(root.workspace, "src", "main.rs"), "fn main() {}\n");
+
+        const note = "... skipped 1 entry named target outside a git repository; pass path to search one\n";
+        const [nonGitGlob, nonGitCount, explicitTarget] = await runToolSequence(root, [
+          { name: "glob_files", input: { pattern: "**/*.rs" } },
+          { name: "glob_files", input: { pattern: "**/*.rs", mode: "count" } },
+          { name: "glob_files", input: { pattern: "**/*.rs", path: "target" } },
+        ]);
+
+        const failures: string[] = [];
+        const expectedNonGitGlob = `[glob] 1 matches for **/*.rs\n - src/main.rs\n${note}`;
+        const expectedNonGitCount = `[glob] count 1 matches for **/*.rs\n${note}`;
+        const expectedExplicitTarget = "[glob] 1 matches for **/*.rs\n - target/artifact.rs\n";
+        if (nonGitGlob !== expectedNonGitGlob) {
+          failures.push(`non-git glob mismatch: got ${JSON.stringify(nonGitGlob)}, expected ${JSON.stringify(expectedNonGitGlob)}`);
+        }
+        if (nonGitCount !== expectedNonGitCount) {
+          failures.push(`non-git count mismatch: got ${JSON.stringify(nonGitCount)}, expected ${JSON.stringify(expectedNonGitCount)}`);
+        }
+        if (explicitTarget !== expectedExplicitTarget) {
+          failures.push(`explicit target path mismatch: got ${JSON.stringify(explicitTarget)}, expected ${JSON.stringify(expectedExplicitTarget)}`);
+        }
+
+        const init = Bun.spawnSync(["git", "init", "-q"], { cwd: root.workspace });
+        expect(init.exitCode).toBe(0);
+        const add = Bun.spawnSync(["git", "add", "src/main.rs", "target/artifact.rs"], { cwd: root.workspace });
+        expect(add.exitCode).toBe(0);
+
+        const [gitTrackedGlob] = await runToolSequence(root, [
+          { name: "glob_files", input: { pattern: "**/*.rs" } },
+        ]);
+        const expectedGitTracked = "[glob] 2 matches for **/*.rs\n - src/main.rs\n - target/artifact.rs\n";
+        if (gitTrackedGlob !== expectedGitTracked) {
+          failures.push(`git tracked glob mismatch: got ${JSON.stringify(gitTrackedGlob)}, expected ${JSON.stringify(expectedGitTracked)}`);
+        }
+        expect(failures).toEqual([]);
+      } finally {
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "edit_file reports trailing context for duplicate matches and code points for replacement or control characters",
+    async () => {
+      const root = createIsolatedRoot();
+      try {
+        const dupPath = join(root.workspace, "dup.txt");
+        const dupContent = [
+          "one_before_3",
+          "one_before_2",
+          "one_before_1",
+          "DUPLICATE_TARGET",
+          "one_after_1",
+          "one_after_2",
+          "one_after_3",
+          "spacer",
+          "two_before_3",
+          "two_before_2",
+          "two_before_1",
+          "DUPLICATE_TARGET",
+          "two_after_1",
+          "two_after_2",
+          "two_after_3",
+          "",
+        ].join("\n");
+        writeFileSync(dupPath, dupContent);
+        writeFileSync(
+          join(root.workspace, "replacement.txt"),
+          'alpha line\nconst greeting_message = "hello_world_\uFFFD_marker";\ndelta line\n',
+        );
+        writeFileSync(
+          join(root.workspace, "control.txt"),
+          'alpha line\nconst greeting_message = "hello_world_\x0b_marker";\ndelta line\n',
+        );
+
+        const [dupOut, replacementOut, controlOut] = await runToolSequence(root, [
+          {
+            name: "edit_file",
+            input: { path: "dup.txt", old_string: "DUPLICATE_TARGET", new_string: "REPLACED" },
+            status: "error",
+          },
+          {
+            name: "edit_file",
+            input: {
+              path: "replacement.txt",
+              old_string: 'const greeting_message = "hello_world_?_marker";',
+              new_string: 'const greeting_message = "ok";',
+            },
+            status: "error",
+          },
+          {
+            name: "edit_file",
+            input: {
+              path: "control.txt",
+              old_string: 'const greeting_message = "hello_world_ _marker";',
+              new_string: 'const greeting_message = "ok";',
+            },
+            status: "error",
+          },
+        ]);
+
+        expect(readFileSync(dupPath, "utf8")).toBe(dupContent);
+
+        const failures: string[] = [];
+        for (const required of [
+          "not unique",
+          "Lines 2-6 read:",
+          "one_before_2",
+          "one_before_1",
+          "one_after_1",
+          "one_after_2",
+          "Lines 10-14 read:",
+          "two_before_2",
+          "two_before_1",
+          "two_after_1",
+          "two_after_2",
+        ]) {
+          if (!dupOut!.includes(required)) {
+            failures.push(`duplicate output missing ${JSON.stringify(required)}: ${JSON.stringify(dupOut)}`);
+          }
+        }
+        for (const excluded of ["one_before_3", "one_after_3", "two_before_3", "two_after_3"]) {
+          if (dupOut!.includes(excluded)) {
+            failures.push(`duplicate output unexpectedly included ${JSON.stringify(excluded)}: ${JSON.stringify(dupOut)}`);
+          }
+        }
+
+        if (!replacementOut!.includes("closest match")) {
+          failures.push(`replacement char edit missing closest match: ${JSON.stringify(replacementOut)}`);
+        }
+        if (!/U\+FFFD/i.test(replacementOut!)) {
+          failures.push(`replacement char edit missing U+FFFD note: ${JSON.stringify(replacementOut)}`);
+        }
+
+        if (!controlOut!.includes("closest match")) {
+          failures.push(`control char edit missing closest match: ${JSON.stringify(controlOut)}`);
+        }
+        if (!/U\+000B/i.test(controlOut!)) {
+          failures.push(`control char edit missing U+000B note: ${JSON.stringify(controlOut)}`);
+        }
+
+        expect(failures).toEqual([]);
+      } finally {
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "grep_files returns normal matches, glob_files returns non-skipped source files, and plain edit_file mismatches omit code point notes",
+    async () => {
+      const root = createIsolatedRoot();
+      try {
+        mkdirSync(join(root.workspace, "src"), { recursive: true });
+        writeFileSync(join(root.workspace, "src", "main.rs"), "fn main() {}\n");
+        writeFileSync(join(root.workspace, "one.txt"), "TOKEN_CTRL first\nTOKEN_CTRL second\n");
+        writeFileSync(join(root.workspace, "two.txt"), "TOKEN_CTRL third\n");
+        writeFileSync(join(root.workspace, "heavy.txt"), "COUNT_ONLY\n".repeat(2500));
+        writeFileSync(join(root.workspace, "tail.txt"), "COUNT_ONLY\n");
+        writeFileSync(
+          join(root.workspace, "plain.txt"),
+          'alpha line\nconst greeting_message = "hello_world_alpha";\ndelta line\n',
+        );
+
+        const [filesOut, matchesOut, countOut, globOut, plainEditOut] = await runToolSequence(root, [
+          { name: "grep_files", input: { pattern: "TOKEN_CTRL", mode: "files_with_matches" } },
+          { name: "grep_files", input: { pattern: "TOKEN_CTRL", mode: "matches", head_limit: 2 } },
+          { name: "grep_files", input: { pattern: "COUNT_ONLY", mode: "count" } },
+          { name: "glob_files", input: { pattern: "**/*.rs" } },
+          {
+            name: "edit_file",
+            input: {
+              path: "plain.txt",
+              old_string: 'const greeting_message = "hello_world_alphb";',
+              new_string: 'const greeting_message = "ok";',
+            },
+            status: "error",
+          },
+        ]);
+
+        expect(filesOut).toBe("[grep] 2 files with matches for TOKEN_CTRL\n - one.txt\n - two.txt\n");
+        expect(matchesOut).toContain("TOKEN_CTRL first");
+        expect(matchesOut).toContain("TOKEN_CTRL second");
+        expect(matchesOut).not.toContain("TOKEN_CTRL third");
+        expect(countOut).toBe("[grep] count 2501 matching lines in 2 files for COUNT_ONLY\n");
+        expect(globOut).toContain(" - src/main.rs\n");
+        expect(plainEditOut).toContain("closest match");
+        expect(plainEditOut).not.toMatch(/U\+[0-9A-F]{4}/i);
+      } finally {
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
   liveTest(
     "live Gateway uses shell for removed filesystem operations",
     async () => {
@@ -2583,4 +3250,848 @@ describe("filesystem path handling", () => {
     120_000,
   );
 
+});
+
+describe("edit_file miss hints", () => {
+  const PLAIN_NOT_FOUND =
+    "edit_file failed: old_string not found in file. Re-read the file to see its current contents; if the change is already applied, do not retry this edit.";
+  const MAX_HINT_LINES = 40;
+  const MAX_HINT_BYTES = 4096;
+
+  type HintSandbox = {
+    root: string;
+    home: string;
+    fxHome: string;
+    workspace: string;
+    external: string;
+    cleanup: () => void;
+  };
+
+  type StepCall = {
+    id: string;
+    name: string;
+    input: object;
+  };
+
+  function createHintSandbox(settings: object = {}): HintSandbox {
+    const root = realpathSync(createIsolatedTestHome());
+    const home = join(root, "home");
+    const fxHome = join(home, ".fx");
+    const workspace = join(root, "workspace");
+    const external = join(root, "external");
+    mkdirSync(fxHome, { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(external, { recursive: true });
+    writeFileSync(join(fxHome, "settings.json"), `${JSON.stringify(settings)}\n`);
+    return {
+      root,
+      home: realpathSync(home),
+      fxHome: realpathSync(fxHome),
+      workspace: realpathSync(workspace),
+      external: realpathSync(external),
+      cleanup: () => cleanupIsolatedTestHome(root),
+    };
+  }
+
+  function batchToolCalls(calls: StepCall[]): Response {
+    return sse([
+      ...calls.map((call) => ({
+        type: "tool-call",
+        toolCallId: call.id,
+        toolName: call.name,
+        input: call.input,
+      })),
+      {
+        type: "finish",
+        finishReason: { unified: "tool-calls", raw: "tool-calls" },
+      },
+    ]);
+  }
+
+  async function runHintSteps(
+    sandbox: HintSandbox,
+    steps: StepCall[][],
+    options: {
+      mode?: "--auto" | "--yolo" | "--ask";
+      classifierDecision?: "clear" | "caution";
+      allowNonZero?: boolean;
+      timeoutMs?: number;
+    } = {},
+  ) {
+    let stepIndex = 0;
+    const issuedIds: string[] = [];
+    const gateway = startDynamicFakeGateway(
+      () => {
+        if (stepIndex < steps.length) {
+          const calls = steps[stepIndex++]!;
+          for (const call of calls) issuedIds.push(call.id);
+          return batchToolCalls(calls);
+        }
+        return finalText("hint checks complete");
+      },
+      { classifierDecision: options.classifierDecision ?? "clear" },
+    );
+    try {
+      const result = await runFx(
+        ["ask", options.mode ?? "--auto", "--json", "--no-save", "Execute the edit_file checks."],
+        {
+          cwd: sandbox.workspace,
+          env: {
+            HOME: sandbox.home,
+            FX_HOME: sandbox.fxHome,
+            AI_GATEWAY_API_KEY: "fake-edit-hint-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+            FX_TEST_GEMINI_BASE_URL: gateway.baseUrl,
+            FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/coding-agent/v1/credits",
+            FX_MODEL: MODEL,
+            FX_AUTO_UPGRADE: "0",
+            FX_SOUND: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+          },
+          timeoutMs: options.timeoutMs ?? TIMEOUT,
+        },
+      );
+      expect(result.timedOut).toBe(false);
+      if (!options.allowNonZero) {
+        parseFxJson(result);
+        expect(gateway.requests).toHaveLength(steps.length + 1);
+      }
+      const outputs = new Map<string, string>();
+      if (gateway.requests.length > steps.length) {
+        const finalBody = gateway.requests[gateway.requests.length - 1]!.body;
+        for (const id of issuedIds) {
+          outputs.set(id, toolResultOutput(finalBody, id));
+        }
+      }
+      return {
+        result,
+        requests: gateway.requests,
+        classifierRequests: gateway.classifierRequests,
+        outputs,
+      };
+    } finally {
+      gateway.stop();
+    }
+  }
+
+  function extractQuotedSnippet(
+    output: string,
+  ): { firstLine: number; lastLine: number; snippet: string } | null {
+    const header = output.match(
+      /^edit_file failed: old_string not found in file; the closest match is lines? (\d+)(?:-(\d+))?\.\n(?:It currently reads|They currently read):\n/,
+    );
+    if (!header) return null;
+    const firstLine = Number(header[1]);
+    const lastLine = header[2] ? Number(header[2]) : firstLine;
+    const bodyStart = header[0].length;
+    const footer = "\nIf the change is already applied, do not retry this edit.";
+    const bodyEnd = output.lastIndexOf(footer);
+    if (bodyEnd < bodyStart) {
+      throw new Error(`hint missing closing advice footer: ${JSON.stringify(output)}`);
+    }
+    return { firstLine, lastLine, snippet: output.slice(bodyStart, bodyEnd) };
+  }
+
+  function singleLineHint(lineNumber: number, lineText: string): string {
+    return (
+      `edit_file failed: old_string not found in file; the closest match is line ${lineNumber}.\n` +
+      `It currently reads:\n${lineText}\n` +
+      "If the change is already applied, do not retry this edit."
+    );
+  }
+
+  function normalizeBlockedOutcome(
+    root: string,
+    result: { code: number | null; stdout: string; stderr: string },
+  ) {
+    const parsed = JSON.parse(result.stdout.replaceAll(root, "<ROOT>")) as {
+      tool_calls?: Array<Record<string, unknown>>;
+      [key: string]: unknown;
+    };
+    const sanitizedCalls = (parsed.tool_calls ?? []).map((entry) => {
+      const copy = { ...entry };
+      delete copy.arguments;
+      delete copy.started_at;
+      delete copy.ended_at;
+      delete copy.duration_ms;
+      return copy;
+    });
+    const normalizedStdout = { ...parsed, tool_calls: sanitizedCalls };
+    return {
+      code: result.code,
+      stderr: result.stderr.replaceAll(root, "<ROOT>"),
+      stdout: normalizedStdout,
+      stdoutText: JSON.stringify(normalizedStdout),
+    };
+  }
+
+  test(
+    "shows closest-match hints for bounded interior and both-ends single-line misses without modifying the file",
+    async () => {
+      const sandbox = createHintSandbox();
+      try {
+        const lines = [
+          "// header",
+          "const totalAmount = computeTotalAmount(items);",
+          "export function renderInvoiceSummary(order: Order): string {",
+          'const padded = "prefix_MIDDLE88_suffix";',
+          'const greeting_message = "hello_world_\uFFFD_marker";',
+          "0000,0000,0000,0000,12300004",
+          "// footer",
+        ];
+        const original = `${lines.join("\n")}\n`;
+        const filePath = join(sandbox.workspace, "src.ts");
+        const int4096Line = `Z${"A".repeat(2048)}${"B".repeat(2046)}W`;
+        writeFileSync(filePath, original);
+        writeFileSync(join(sandbox.workspace, "int4096.txt"), `${int4096Line}\n`);
+
+        const { outputs } = await runHintSteps(sandbox, [
+          [
+            { id: "both_ends", name: "edit_file", input: { path: "src.ts", old_string: "let totalAmount = computeTotalAmount(other),", new_string: "REPLACED" } },
+            { id: "interior_typo", name: "edit_file", input: { path: "src.ts", old_string: "function renderInvoiceSummary(item: Order)", new_string: "REPLACED" } },
+            { id: "exact_floor_8_of_16", name: "edit_file", input: { path: "src.ts", old_string: "XXXXMIDDLE88YYYY", new_string: "REPLACED" } },
+            { id: "indented_both_ends", name: "edit_file", input: { path: "src.ts", old_string: "    let totalAmount = computeTotalAmount(other),   ", new_string: "REPLACED" } },
+            { id: "hidden_codepoint_both_ends", name: "edit_file", input: { path: "src.ts", old_string: 'let greeting_message = "hello_world_?_marker",', new_string: "REPLACED" } },
+            { id: "repeated_probe_interior", name: "edit_file", input: { path: "src.ts", old_string: "Q12300004567WXYZ", new_string: "REPLACED" } },
+            { id: "at_4096_int", name: "edit_file", input: { path: "int4096.txt", old_string: `X${"A".repeat(2048)}${"C".repeat(2046)}Y`, new_string: "REPLACED" } },
+          ],
+        ]);
+
+        expect(readFileSync(filePath, "utf8")).toBe(original);
+        const failures: string[] = [];
+        const cases: Array<{ id: string; line: number; text: string; requireReplacementNote?: boolean }> = [
+          { id: "both_ends", line: 2, text: lines[1]! },
+          { id: "interior_typo", line: 3, text: lines[2]! },
+          { id: "exact_floor_8_of_16", line: 4, text: lines[3]! },
+          { id: "indented_both_ends", line: 2, text: lines[1]! },
+          { id: "hidden_codepoint_both_ends", line: 5, text: lines[4]!, requireReplacementNote: true },
+          { id: "repeated_probe_interior", line: 6, text: lines[5]! },
+          { id: "at_4096_int", line: 1, text: int4096Line },
+        ];
+        for (const item of cases) {
+          const out = outputs.get(item.id) ?? "";
+          const quoted = extractQuotedSnippet(out);
+          if (!quoted || quoted.firstLine !== item.line || quoted.lastLine !== item.line) {
+            failures.push(`${item.id}: expected hint for line ${item.line}, got ${JSON.stringify(out)}`);
+            continue;
+          }
+          if (quoted.snippet !== item.text) {
+            failures.push(`${item.id}: snippet mismatch`);
+          }
+          if (item.requireReplacementNote && !/U\+FFFD/i.test(out)) {
+            failures.push(`${item.id}: expected U+FFFD codepoint note, got ${JSON.stringify(out)}`);
+          }
+        }
+        expect(failures).toEqual([]);
+      } finally {
+        sandbox.cleanup();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "falls back to remaining lines in a multi-line miss when the longest trimmed line fails to match",
+    async () => {
+      const sandbox = createHintSandbox();
+      try {
+        const original = [
+          "function syncLedger() {",
+          "  const firstLineAlpha = computeAlpha(1);",
+          "  const secondLineBeta = computeBeta(2);",
+          "  const thirdLineGamma = computeGamma(3);",
+          "  return true;",
+          "}",
+          "",
+        ].join("\n");
+        const filePath = join(sandbox.workspace, "multi.ts");
+        writeFileSync(filePath, original);
+
+        const { outputs } = await runHintSteps(sandbox, [
+          [
+            { id: "longest_first_miss", name: "edit_file", input: { path: "multi.ts", old_string: "ZZZZ_COMPLETELY_UNRELATED_LONG_LINE_WITH_NO_OVERLAP_99999999999999\nconst secondLineBeta = computeBeta(99)", new_string: "REPLACED" } },
+            { id: "longest_last_miss", name: "edit_file", input: { path: "multi.ts", old_string: "let   x = computeAlpha(1);\nYYYY_COMPLETELY_UNRELATED_LONG_LINE_WITH_NO_OVERLAP_88888888888888", new_string: "REPLACED" } },
+            { id: "equal_length_tie_first_miss", name: "edit_file", input: { path: "multi.ts", old_string: "QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ\nconst secondLineBeta = computeBeta(99)", new_string: "REPLACED" } },
+            { id: "longest_miss_second_interior", name: "edit_file", input: { path: "multi.ts", old_string: "WWWW_COMPLETELY_UNRELATED_LONG_LINE_WITH_NO_OVERLAP_77777777777777\nlet thirdLineGamma = computeGamma(99),", new_string: "REPLACED" } },
+            { id: "three_line_mid_longest_miss", name: "edit_file", input: { path: "multi.ts", old_string: "QQQQ_SHORT_MISS\nWWWW_COMPLETELY_UNRELATED_LONG_LINE_WITH_NO_OVERLAP_77777777777777\nconst thirdLineGamma = computeGamma(99)", new_string: "REPLACED" } },
+            { id: "three_line_last_interior", name: "edit_file", input: { path: "multi.ts", old_string: "ZZZZ_COMPLETELY_UNRELATED_LONG_LINE_WITH_NO_OVERLAP_99999999999999\nXXXX_SHORT_MISS\nlet thirdLineGamma = computeGamma(99),", new_string: "REPLACED" } },
+          ],
+        ]);
+
+        expect(readFileSync(filePath, "utf8")).toBe(original);
+        const failures: string[] = [];
+        const expected: Array<{ id: string; first: number; last: number; marker: string }> = [
+          { id: "longest_first_miss", first: 2, last: 3, marker: "secondLineBeta = computeBeta(2);" },
+          { id: "longest_last_miss", first: 2, last: 3, marker: "firstLineAlpha = computeAlpha(1);" },
+          { id: "equal_length_tie_first_miss", first: 2, last: 3, marker: "secondLineBeta = computeBeta(2);" },
+          { id: "longest_miss_second_interior", first: 3, last: 4, marker: "thirdLineGamma = computeGamma(3);" },
+          { id: "three_line_mid_longest_miss", first: 2, last: 4, marker: "thirdLineGamma = computeGamma(3);" },
+          { id: "three_line_last_interior", first: 2, last: 4, marker: "thirdLineGamma = computeGamma(3);" },
+        ];
+        for (const item of expected) {
+          const out = outputs.get(item.id) ?? "";
+          const quoted = extractQuotedSnippet(out);
+          if (!quoted || quoted.firstLine !== item.first || quoted.lastLine !== item.last || !quoted.snippet.includes(item.marker)) {
+            failures.push(`${item.id}: expected lines ${item.first}-${item.last} containing ${JSON.stringify(item.marker)}, got ${JSON.stringify(out)}`);
+          }
+        }
+        expect(failures).toEqual([]);
+      } finally {
+        sandbox.cleanup();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "keeps punctuation-only misses hintless for long prefixes, multi-line banners, and Unicode dashes",
+    async () => {
+      const sandbox = createHintSandbox();
+      try {
+        const original = "----------------\n----------------\n=----------------=\n————————\n";
+        const filePath = join(sandbox.workspace, "punct.txt");
+        writeFileSync(filePath, original);
+
+        const { outputs } = await runHintSteps(sandbox, [
+          [
+            { id: "dash_prefix", name: "edit_file", input: { path: "punct.txt", old_string: "----------------!", new_string: "x" } },
+            { id: "dash_multiline", name: "edit_file", input: { path: "punct.txt", old_string: "----------------\n----------------!", new_string: "x" } },
+            { id: "dash_interior", name: "edit_file", input: { path: "punct.txt", old_string: "!----------------!", new_string: "x" } },
+            { id: "unicode_emdash_prefix", name: "edit_file", input: { path: "punct.txt", old_string: "————————!", new_string: "x" } },
+          ],
+        ]);
+
+        expect(readFileSync(filePath, "utf8")).toBe(original);
+        const failures: string[] = [];
+        for (const id of ["dash_prefix", "dash_multiline", "dash_interior", "unicode_emdash_prefix"]) {
+          const out = outputs.get(id) ?? "";
+          if (out !== PLAIN_NOT_FOUND) {
+            failures.push(`${id}: expected hintless message, got ${JSON.stringify(out)}`);
+          }
+        }
+        expect(failures).toEqual([]);
+      } finally {
+        sandbox.cleanup();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "keeps existing edge hints, 8-byte and 50-percent floors, and hintless unrelated or punctuation-only misses",
+    async () => {
+      const sandbox = createHintSandbox();
+      try {
+        const lines = [
+          "const prefixMatchTarget = computeValue(1);",
+          "const suffixMatchTarget = computeSharedSuffixHelper(1, 2, 3);",
+          "ABCDEFGH11111111",
+          "ABCDEFGH222222222",
+          "ABCDEFG3333333",
+          "=----------------=",
+          "function block() {",
+          "  return (1 + 2);",
+          "}",
+        ];
+        const original = `${lines.join("\n")}\n`;
+        const filePath = join(sandbox.workspace, "code.ts");
+        writeFileSync(filePath, original);
+
+        const { outputs } = await runHintSteps(sandbox, [
+          [
+            { id: "prefix", name: "edit_file", input: { path: "code.ts", old_string: "const prefixMatchTarget = computeValue(999);", new_string: "x" } },
+            { id: "suffix", name: "edit_file", input: { path: "code.ts", old_string: "let   y = computeSharedSuffixHelper(1, 2, 3);", new_string: "x" } },
+            { id: "floor_8_16", name: "edit_file", input: { path: "code.ts", old_string: "ABCDEFGH99999999", new_string: "x" } },
+            { id: "below_8_prefix", name: "edit_file", input: { path: "code.ts", old_string: "ABCDEFG9999999", new_string: "x" } },
+            { id: "below_50_prefix", name: "edit_file", input: { path: "code.ts", old_string: "ABCDEFGH999999999", new_string: "x" } },
+            { id: "below_8_interior", name: "edit_file", input: { path: "code.ts", old_string: "9999ABCDEFG888", new_string: "x" } },
+            { id: "below_50_interior", name: "edit_file", input: { path: "code.ts", old_string: "99999ABCDEFGH8888", new_string: "x" } },
+            { id: "unrelated", name: "edit_file", input: { path: "code.ts", old_string: "completely nonexistent identifier zzz_999", new_string: "x" } },
+            { id: "punct_braces", name: "edit_file", input: { path: "code.ts", old_string: "}\n)\n", new_string: "x" } },
+            { id: "punct_mixed", name: "edit_file", input: { path: "code.ts", old_string: ";;{{}}[[()]];;", new_string: "x" } },
+            { id: "punct_dots", name: "edit_file", input: { path: "code.ts", old_string: "... --- *** :::", new_string: "x" } },
+            { id: "punct_banner_interior", name: "edit_file", input: { path: "code.ts", old_string: "!----------------!", new_string: "x" } },
+          ],
+        ]);
+
+        expect(readFileSync(filePath, "utf8")).toBe(original);
+        expect(outputs.get("prefix")).toBe(singleLineHint(1, lines[0]!));
+        expect(outputs.get("suffix")).toBe(singleLineHint(2, lines[1]!));
+        expect(outputs.get("floor_8_16")).toBe(singleLineHint(3, lines[2]!));
+        for (const id of [
+          "below_8_prefix",
+          "below_50_prefix",
+          "below_8_interior",
+          "below_50_interior",
+          "unrelated",
+          "punct_braces",
+          "punct_mixed",
+          "punct_dots",
+          "punct_banner_interior",
+        ]) {
+          expect(outputs.get(id), id).toBe(PLAIN_NOT_FOUND);
+        }
+      } finally {
+        sandbox.cleanup();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "preserves hint bounds of 100000 file lines, 40 quoted lines, and 4096 quoted bytes",
+    async () => {
+      const sandbox = createHintSandbox();
+      try {
+        const at4096 = `${"A".repeat(2048)}${"B".repeat(2048)}\n`;
+        const over4096 = `${"A".repeat(2049)}${"B".repeat(2048)}\n`;
+        const over4096Int = `Z${"A".repeat(2049)}${"B".repeat(2046)}W\n`;
+        const multi4096 = `${Array.from({ length: 10 }, (_, i) => `L${i}_${"x".repeat(500)}`).join("\n")}\n`;
+        const manyLines = `${Array.from({ length: 50 }, (_, i) => `const row_${String(i + 1).padStart(2, "0")} = ${i + 1};`).join("\n")}\n`;
+        const limit100k = `const anchorLineAlpha = 1;\n${"\n".repeat(99_999)}`;
+        const over100k = `const anchorLineAlpha = 1;\n${"\n".repeat(100_000)}`;
+        writeFileSync(join(sandbox.workspace, "at4096.txt"), at4096);
+        writeFileSync(join(sandbox.workspace, "over4096.txt"), over4096);
+        writeFileSync(join(sandbox.workspace, "over4096int.txt"), over4096Int);
+        writeFileSync(join(sandbox.workspace, "multi4096.txt"), multi4096);
+        writeFileSync(join(sandbox.workspace, "many.txt"), manyLines);
+        writeFileSync(join(sandbox.workspace, "limit100k.txt"), limit100k);
+        writeFileSync(join(sandbox.workspace, "over100k.txt"), over100k);
+
+        const { outputs } = await runHintSteps(sandbox, [
+          [
+            { id: "at_4096", name: "edit_file", input: { path: "at4096.txt", old_string: `${"A".repeat(2048)}${"C".repeat(2048)}`, new_string: "x" } },
+            { id: "over_4096", name: "edit_file", input: { path: "over4096.txt", old_string: `${"A".repeat(2049)}${"C".repeat(2048)}`, new_string: "x" } },
+            { id: "over_4096_int", name: "edit_file", input: { path: "over4096int.txt", old_string: `X${"A".repeat(2049)}${"C".repeat(2046)}Y`, new_string: "x" } },
+            {
+              id: "multi_4096",
+              name: "edit_file",
+              input: {
+                path: "multi4096.txt",
+                old_string: Array.from({ length: 10 }, (_, i) => `L${i}_${"x".repeat(i === 0 ? 499 : 500)}`).join("\n"),
+                new_string: "x",
+              },
+            },
+            {
+              id: "many_45",
+              name: "edit_file",
+              input: {
+                path: "many.txt",
+                old_string: Array.from({ length: 45 }, (_, i) => `const row_${String(i + 1).padStart(2, "0")} = ${i === 0 ? 999 : i + 1};`).join("\n"),
+                new_string: "x",
+              },
+            },
+            { id: "at_100k", name: "edit_file", input: { path: "limit100k.txt", old_string: "const anchorLineAlpha = 2;", new_string: "x" } },
+            { id: "over_100k", name: "edit_file", input: { path: "over100k.txt", old_string: "const anchorLineAlpha = 2;", new_string: "x" } },
+            { id: "over_100k_interior", name: "edit_file", input: { path: "over100k.txt", old_string: "let anchorLineAlpha = 2,", new_string: "x" } },
+          ],
+        ]);
+
+        const qAt = extractQuotedSnippet(outputs.get("at_4096") ?? "");
+        expect(qAt?.firstLine).toBe(1);
+        expect(Buffer.byteLength(qAt?.snippet ?? "", "utf8")).toBe(MAX_HINT_BYTES);
+        expect(outputs.get("over_4096")).toBe(PLAIN_NOT_FOUND);
+        expect(outputs.get("over_4096_int")).toBe(PLAIN_NOT_FOUND);
+
+        const qMulti = extractQuotedSnippet(outputs.get("multi_4096") ?? "");
+        expect(qMulti?.firstLine).toBe(1);
+        expect(qMulti?.lastLine).toBe(8);
+        expect(Buffer.byteLength(qMulti?.snippet ?? "", "utf8")).toBeLessThanOrEqual(MAX_HINT_BYTES);
+        expect(qMulti?.snippet).not.toContain("L8_");
+
+        const qMany = extractQuotedSnippet(outputs.get("many_45") ?? "");
+        expect(qMany?.firstLine).toBe(1);
+        expect(qMany?.lastLine).toBe(MAX_HINT_LINES);
+        expect(qMany?.snippet).not.toContain("row_41");
+
+        expect(outputs.get("at_100k")).toBe(singleLineHint(1, "const anchorLineAlpha = 1;"));
+        expect(outputs.get("over_100k")).toBe(PLAIN_NOT_FOUND);
+        expect(outputs.get("over_100k_interior")).toBe(PLAIN_NOT_FOUND);
+        expect(readFileSync(join(sandbox.workspace, "at4096.txt"), "utf8")).toBe(at4096);
+        expect(readFileSync(join(sandbox.workspace, "over100k.txt"), "utf8")).toBe(over100k);
+      } finally {
+        sandbox.cleanup();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "leaks zero hints and keeps 0-, 1-, and 2-match outputs indistinguishable under read deny",
+    async () => {
+      const secretBody = [
+        "HDR_MARKER_A",
+        "DUP_TOKEN_77",
+        "SECRET_ALPHA_CANARY_987654",
+        "DUP_TOKEN_77",
+        "TAIL_MARKER_Z",
+        "",
+      ].join("\n");
+      const hiddenBody = 'const secret_line = "CANARY_HIDDEN_\uFFFD_99";\n';
+      const probes: Array<{ label: string; oldString: string }> = [
+        { label: "0-unrelated", oldString: "NO_SUCH_LINE_ANYWHERE_XYZ" },
+        { label: "0-prefix", oldString: "SECRET_ALPHA_CANARY_000000" },
+        { label: "0-interior", oldString: "xxCRET_ALPHA_CANARY_9876xx" },
+        { label: "0-both-ends", oldString: "let ALPHA_CANARY_987654;" },
+        { label: "1-exact", oldString: "SECRET_ALPHA_CANARY_987654" },
+        { label: "2-dup", oldString: "DUP_TOKEN_77" },
+      ];
+
+      for (const scope of ["workspace", "external"] as const) {
+        const sandbox = createHintSandbox();
+        try {
+          const target =
+            scope === "workspace"
+              ? join(sandbox.workspace, "secret.txt")
+              : join(sandbox.external, "secret.txt");
+          const toolPath = scope === "workspace" ? "secret.txt" : target;
+          writeFileSync(target, secretBody);
+          const ruleKey = scope === "workspace" ? "secret.txt" : `${sandbox.external}/**`;
+          writeFileSync(
+            join(sandbox.fxHome, "settings.json"),
+            `${JSON.stringify({ permission: { read: { [ruleKey]: "deny" } } })}\n`,
+          );
+
+          let baseline: Omit<ReturnType<typeof normalizeBlockedOutcome>, "stdoutText"> | null = null;
+          for (const probe of probes) {
+            const run = await runHintSteps(
+              sandbox,
+              [[{ id: "p", name: "edit_file", input: { path: toolPath, old_string: probe.oldString, new_string: "NEW" } }]],
+              { mode: "--auto", classifierDecision: "caution", allowNonZero: true },
+            );
+            expect(run.result.code, `${scope}/${probe.label}`).toBe(1);
+            expect(run.requests.length, `${scope}/${probe.label}`).toBe(1);
+            expect(run.classifierRequests.length, `${scope}/${probe.label}`).toBe(0);
+            expect(readFileSync(target, "utf8"), `${scope}/${probe.label}`).toBe(secretBody);
+            const normalized = normalizeBlockedOutcome(sandbox.root, run.result);
+            expect((normalized.stdout.tool_calls?.[0] as Record<string, unknown> | undefined)?.result, `${scope}/${probe.label}`).toBeUndefined();
+            const combined = `${normalized.stdoutText}\n${normalized.stderr}`;
+            for (const forbidden of [
+              "closest match",
+              "not unique",
+              "occurrences",
+              "earlier",
+              "HDR_MARKER_A",
+              "TAIL_MARKER_Z",
+              "SECRET_ALPHA_CANARY_987654",
+            ]) {
+              expect(combined, `${scope}/${probe.label}`).not.toContain(forbidden);
+            }
+            const shape = {
+              code: normalized.code,
+              stderr: normalized.stderr,
+              stdout: normalized.stdout,
+            };
+            if (!baseline) {
+              baseline = shape;
+            } else {
+              expect(shape, `${scope}/${probe.label}`).toEqual(baseline);
+            }
+          }
+        } finally {
+          sandbox.cleanup();
+        }
+      }
+
+      const allowSandbox = createHintSandbox();
+      try {
+        const extSecret = join(allowSandbox.external, "secret.txt");
+        const extHidden = join(allowSandbox.external, "hidden.txt");
+        writeFileSync(extSecret, secretBody);
+        writeFileSync(extHidden, hiddenBody);
+        writeFileSync(
+          join(allowSandbox.fxHome, "settings.json"),
+          `${JSON.stringify({
+            permission: {
+              read: { [`${allowSandbox.external}/**`]: "deny" },
+              edit: { [`${allowSandbox.external}/**`]: "allow" },
+            },
+          })}\n`,
+        );
+        const run = await runHintSteps(allowSandbox, [
+          [
+            { id: "a_unrel", name: "edit_file", input: { path: extSecret, old_string: "NO_SUCH_LINE_ANYWHERE_XYZ", new_string: "NEW" } },
+            { id: "a_pref", name: "edit_file", input: { path: extSecret, old_string: "SECRET_ALPHA_CANARY_000000", new_string: "NEW" } },
+            { id: "a_int", name: "edit_file", input: { path: extSecret, old_string: "xxCRET_ALPHA_CANARY_9876xx", new_string: "NEW" } },
+            { id: "a_both", name: "edit_file", input: { path: extSecret, old_string: "let ALPHA_CANARY_987654;", new_string: "NEW" } },
+            { id: "a_hid", name: "edit_file", input: { path: extHidden, old_string: 'const secret_line = "CANARY_HIDDEN_?_99";', new_string: "NEW" } },
+          ],
+        ]);
+        for (const id of ["a_unrel", "a_pref", "a_int", "a_both", "a_hid"]) {
+          const out = run.outputs.get(id) ?? "";
+          expect(out, id).toBe(PLAIN_NOT_FOUND);
+          expect(out, id).not.toMatch(/U\+FFFD|SECRET_ALPHA|CANARY_HIDDEN/);
+        }
+        expect(readFileSync(extSecret, "utf8")).toBe(secretBody);
+        expect(readFileSync(extHidden, "utf8")).toBe(hiddenBody);
+      } finally {
+        allowSandbox.cleanup();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "seeded randomized edit_file misses stay diagnostic, bounded, recall planted anchors, reject colliding punctuation, and stay leak-free under read deny",
+    async () => {
+      let state = 0x5eedb811 >>> 0;
+      const nextU32 = (): number => {
+        state = (state + 0x6d2b79f5) >>> 0;
+        let t = Math.imul(state ^ (state >>> 15), 1 | state);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return (t ^ (t >>> 14)) >>> 0;
+      };
+      const randInt = (min: number, max: number): number => min + (nextU32() % (max - min + 1));
+      const randStr = (len: number, alphabet: string): string => {
+        let out = "";
+        for (let i = 0; i < len; i += 1) out += alphabet[nextU32() % alphabet.length]!;
+        return out;
+      };
+
+      const LOWER = "abcdefghijkmnoprstuvw01234567_";
+      const DISJOINT_UPPER = "QXZJ89";
+      const PUNCT = "()[]{};:,.-=!?/\\<>";
+
+      const sandbox = createHintSandbox();
+      try {
+        const fuzzLines = Array.from({ length: 60 }, (_, i) => {
+          if (i === 5) return "=----------------=";
+          if (i === 11) return "----------------";
+          if (i === 17) return "————————";
+          if (i % 19 === 0) return "  };";
+          if (i % 23 === 0) return "// ---";
+          const name = `item_${String(i).padStart(2, "0")}_${randStr(randInt(10, 24), LOWER)}`;
+          const arg = randStr(randInt(8, 22), LOWER);
+          return `const ${name} = compute(${arg});`;
+        });
+        const fuzzA = `${fuzzLines.join("\n")}\n`;
+        const fuzzWideLines = Array.from({ length: 12 }, (_, i) => `w${String(i).padStart(2, "0")}_${randStr(580, LOWER)}`);
+        const fuzzWide = `${fuzzWideLines.join("\n")}\n`;
+        const fuzzHugeLine = randStr(4200, LOWER);
+        const fuzzHuge = `${fuzzHugeLine}\n`;
+        const deniedBody = [
+          "DENIED_HDR_1",
+          "FUZZ_DUP_333",
+          "const label = FUZZ_CANARY_ALPHA_111;",
+          "const other = FUZZ_CANARY_BETA_222;",
+          "FUZZ_DUP_333",
+          "",
+        ].join("\n");
+        const lockedBody = "LOCKED_HDR\nLOCKED_DUP_888\nLOCKED_CANARY_999\nLOCKED_DUP_888\n";
+
+        const pathA = join(sandbox.workspace, "fuzz_a.txt");
+        const pathWide = join(sandbox.workspace, "fuzz_wide.txt");
+        const pathHuge = join(sandbox.workspace, "fuzz_huge.txt");
+        const pathDenied = join(sandbox.external, "denied_fuzz.txt");
+        const pathLocked = join(sandbox.workspace, "locked.txt");
+        writeFileSync(pathA, fuzzA);
+        writeFileSync(pathWide, fuzzWide);
+        writeFileSync(pathHuge, fuzzHuge);
+        writeFileSync(pathDenied, deniedBody);
+        writeFileSync(pathLocked, lockedBody);
+        writeFileSync(
+          join(sandbox.fxHome, "settings.json"),
+          `${JSON.stringify({
+            permission: {
+              read: { [`${sandbox.external}/**`]: "deny", "locked.txt": "deny" },
+              edit: { [`${sandbox.external}/**`]: "allow" },
+            },
+          })}\n`,
+        );
+
+        const contentByPath: Record<string, string> = {
+          "fuzz_a.txt": fuzzA,
+          "fuzz_wide.txt": fuzzWide,
+          "fuzz_huge.txt": fuzzHuge,
+          [pathDenied]: deniedBody,
+        };
+        const linesByPath: Record<string, string[]> = {
+          "fuzz_a.txt": fuzzLines,
+          "fuzz_wide.txt": fuzzWideLines,
+          "fuzz_huge.txt": [fuzzHugeLine],
+          [pathDenied]: deniedBody.trimEnd().split("\n"),
+        };
+        type FuzzCall = StepCall & {
+          path: string;
+          mustStayPlain: boolean;
+          expectedLine?: number;
+          exactSingleLine?: boolean;
+        };
+        const seen = new Set<string>();
+        const batchCalls: FuzzCall[] = [];
+        const addCall = (
+          id: string,
+          path: string,
+          oldString: string,
+          mustStayPlain: boolean,
+          recall?: { expectedLine: number; exactSingleLine?: boolean },
+        ): boolean => {
+          if (oldString.length === 0 || contentByPath[path]!.includes(oldString)) return false;
+          const key = `${path}\0${oldString}`;
+          if (seen.has(key)) return false;
+          seen.add(key);
+          batchCalls.push({
+            id,
+            name: "edit_file",
+            path,
+            mustStayPlain,
+            expectedLine: recall?.expectedLine,
+            exactSingleLine: recall?.exactSingleLine,
+            input: { path, old_string: oldString, new_string: `REPL_${id}` },
+          });
+          return true;
+        };
+
+        const codeEntries = fuzzLines
+          .map((line, idx) => ({ line, lineNo: idx + 1 }))
+          .filter((entry) => entry.line.startsWith("const "));
+        for (let i = 0; i < 10; i += 1) {
+          const entry = codeEntries[randInt(0, codeEntries.length - 1)]!;
+          const cutL = randInt(2, 5);
+          const cutR = randInt(2, 5);
+          const mid = entry.line.slice(cutL, entry.line.length - cutR);
+          addCall(`int_${i}`, "fuzz_a.txt", `Q${mid}Z`, false, { expectedLine: entry.lineNo, exactSingleLine: true });
+        }
+        for (let i = 0; i < 8; i += 1) {
+          const entry = codeEntries[randInt(0, codeEntries.length - 1)]!;
+          const longNoise = randStr(entry.line.length + randInt(12, 30), DISJOINT_UPPER);
+          const mutated =
+            i % 2 === 0
+              ? `${entry.line.slice(0, entry.line.length - 3)}89;`
+              : `Q${entry.line.slice(3, entry.line.length - 3)}Z`;
+          const block = i % 2 === 0 ? `${longNoise}\n${mutated}` : `${mutated}\n${longNoise}`;
+          addCall(`ml_${i}`, "fuzz_a.txt", block, false, { expectedLine: entry.lineNo });
+        }
+        for (let i = 0; i < 8; i += 1) {
+          addCall(`unrel_${i}`, "fuzz_a.txt", randStr(randInt(8, 36), DISJOINT_UPPER), true);
+        }
+        const collidingPunct = ["----------------!", "!----------------!", "=----------------!", "————————!"];
+        for (let i = 0; i < collidingPunct.length; i += 1) {
+          addCall(`punct_col_${i}`, "fuzz_a.txt", collidingPunct[i]!, true);
+        }
+        for (let i = 0; i < 6; i += 1) {
+          const run = i % 2 === 0 ? "--------" : "————";
+          const padL = randStr(randInt(1, 3), PUNCT);
+          const padR = randStr(randInt(1, 3), PUNCT);
+          addCall(`punct_rand_${i}`, "fuzz_a.txt", i < 4 ? `${padL}${run}${padR}` : randStr(randInt(5, 20), PUNCT), true);
+        }
+        for (let i = 0; i < 4; i += 1) {
+          const start = randInt(0, 2);
+          const count = randInt(8, 10);
+          const slice = fuzzWideLines.slice(start, start + count);
+          slice[0] = `${slice[0]!.slice(0, slice[0]!.length - 2)}ZZ`;
+          addCall(`wide_${i}`, "fuzz_wide.txt", slice.join("\n"), false);
+        }
+        addCall("huge_pref", "fuzz_huge.txt", `${fuzzHuge.slice(0, 2500)}${randStr(1700, DISJOINT_UPPER)}`, true);
+        addCall("huge_int", "fuzz_huge.txt", `Q${fuzzHuge.slice(50, 3050)}${randStr(1000, DISJOINT_UPPER)}`, true);
+        for (let i = 0; i < 2; i += 1) {
+          const start = randInt(0, 10);
+          const slice = fuzzLines.slice(start, start + 46);
+          slice[i] = `Q${slice[i]!}Z`;
+          addCall(`many_${i}`, "fuzz_a.txt", slice.join("\n"), false);
+        }
+        const deniedTargets = ["FUZZ_CANARY_ALPHA_111", "FUZZ_CANARY_BETA_222"];
+        for (let i = 0; i < 10; i += 1) {
+          const base = deniedTargets[i % deniedTargets.length]!;
+          const candidate =
+            i % 3 === 0
+              ? `${base.slice(0, 14)}${randStr(6, DISJOINT_UPPER)}`
+              : i % 3 === 1
+                ? `Q${base.slice(2, base.length - 2)}Z`
+                : randStr(16, DISJOINT_UPPER);
+          addCall(`denied_${i}`, pathDenied, candidate, true);
+        }
+
+        expect(batchCalls.length).toBeGreaterThanOrEqual(45);
+        const batchRun = await runHintSteps(sandbox, [batchCalls]);
+        const failures: string[] = [];
+        for (const call of batchCalls) {
+          const out = batchRun.outputs.get(call.id) ?? "";
+          if (out.startsWith("edited ")) {
+            failures.push(`${call.id}: miss unexpectedly modified file: ${JSON.stringify(out)}`);
+            continue;
+          }
+          if (call.mustStayPlain) {
+            if (out !== PLAIN_NOT_FOUND) {
+              failures.push(`${call.id}: expected plain message, got ${JSON.stringify(out)}`);
+            }
+            continue;
+          }
+          const quoted = extractQuotedSnippet(out);
+          if (!quoted) {
+            if (call.expectedLine !== undefined) {
+              failures.push(`${call.id}: missed planted line ${call.expectedLine}`);
+            } else if (out !== PLAIN_NOT_FOUND) {
+              failures.push(`${call.id}: unexpected non-hint output ${JSON.stringify(out)}`);
+            }
+            continue;
+          }
+          const quotedLines = quoted.lastLine - quoted.firstLine + 1;
+          const quotedBytes = Buffer.byteLength(quoted.snippet, "utf8");
+          if (quotedLines > MAX_HINT_LINES) {
+            failures.push(`${call.id}: hint exceeded ${MAX_HINT_LINES} lines (${quotedLines})`);
+          }
+          if (quotedBytes > MAX_HINT_BYTES) {
+            failures.push(`${call.id}: hint exceeded ${MAX_HINT_BYTES} bytes (${quotedBytes})`);
+          }
+          const expectedSlice = linesByPath[call.path]!.slice(quoted.firstLine - 1, quoted.lastLine).join("\n");
+          if (expectedSlice !== quoted.snippet) {
+            failures.push(`${call.id}: hint lines ${quoted.firstLine}-${quoted.lastLine} did not match ${call.path}`);
+          }
+          if (call.expectedLine !== undefined) {
+            const hit = call.exactSingleLine
+              ? quoted.firstLine === call.expectedLine && quoted.lastLine === call.expectedLine
+              : quoted.firstLine <= call.expectedLine && call.expectedLine <= quoted.lastLine;
+            if (!hit) {
+              failures.push(`${call.id}: expected line ${call.expectedLine}, got ${quoted.firstLine}-${quoted.lastLine}`);
+            }
+          }
+        }
+        const lockedProbes = [
+          { label: "0-unrel", oldString: randStr(18, DISJOINT_UPPER) },
+          { label: "0-pref", oldString: `LOCKED_CANARY_${randStr(3, DISJOINT_UPPER)}` },
+          { label: "0-int", oldString: "QOCKED_CANARY_99Z" },
+          { label: "1-exact", oldString: "LOCKED_CANARY_999" },
+          { label: "2-dup", oldString: "LOCKED_DUP_888" },
+        ];
+        let lockedBaseline: Omit<ReturnType<typeof normalizeBlockedOutcome>, "stdoutText"> | null = null;
+        for (const probe of lockedProbes) {
+          const run = await runHintSteps(
+            sandbox,
+            [[{ id: "lp", name: "edit_file", input: { path: "locked.txt", old_string: probe.oldString, new_string: "NEW" } }]],
+            { mode: "--auto", classifierDecision: "caution", allowNonZero: true },
+          );
+          expect(run.result.code, probe.label).toBe(1);
+          expect(run.requests.length, probe.label).toBe(1);
+          expect(run.classifierRequests.length, probe.label).toBe(0);
+          const normalized = normalizeBlockedOutcome(sandbox.root, run.result);
+          const combined = `${normalized.stdoutText}\n${normalized.stderr}`;
+          expect(combined, probe.label).not.toContain("closest match");
+          expect(combined, probe.label).not.toContain("LOCKED_HDR");
+          expect(combined, probe.label).not.toContain("LOCKED_CANARY_999");
+          const shape = {
+            code: normalized.code,
+            stderr: normalized.stderr,
+            stdout: normalized.stdout,
+          };
+          if (!lockedBaseline) lockedBaseline = shape;
+          else expect(shape, probe.label).toEqual(lockedBaseline);
+        }
+
+        expect(readFileSync(pathA, "utf8")).toBe(fuzzA);
+        expect(readFileSync(pathWide, "utf8")).toBe(fuzzWide);
+        expect(readFileSync(pathHuge, "utf8")).toBe(fuzzHuge);
+        expect(readFileSync(pathDenied, "utf8")).toBe(deniedBody);
+        expect(readFileSync(pathLocked, "utf8")).toBe(lockedBody);
+        expect(failures).toEqual([]);
+      } finally {
+        sandbox.cleanup();
+      }
+    },
+    TIMEOUT,
+  );
 });

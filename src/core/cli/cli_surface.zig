@@ -254,10 +254,11 @@ pub const LaunchModifiers = struct {
     }
 
     pub fn hasOnlyUltrafastOverride(self: LaunchModifiers) bool {
-        return self.ultrafast_override != null and self.provider_override == null and
-            self.model_override == null and self.effort_override == null and
-            self.fast_override != true and self.provider_order_override == null and
-            self.provider_strict_override == null;
+        if (self.ultrafast_override == null) return false;
+        var rest = self;
+        rest.ultrafast_override = null;
+        if (rest.fast_override == false) rest.fast_override = null;
+        return !rest.hasModelOverrides();
     }
 };
 
@@ -295,16 +296,36 @@ pub fn dupeArgs(alloc: Allocator, args: []const []const u8) ![][]u8 {
 }
 
 /// One launch flag as one argv word: `--ask`, or `--model=x`, which keeps a
-/// value that starts with `-` from reading as a flag. A relative `--add-dir`
-/// joins `launch_folder`, when known. Caller owns the word.
+/// value that starts with `-` from reading as a flag. `--add-dir` resolves to
+/// its canonical path when it exists so a later symlink retarget cannot redirect
+/// a restart; otherwise a relative path joins `launch_folder`, when known.
+/// Caller owns the word.
 fn relaunchWord(alloc: Allocator, name: []const u8, value: ?[]const u8, add_dir: bool, launch_folder: ?[]const u8) ![]u8 {
     const text = value orelse return alloc.dupe(u8, name);
-    if (add_dir and !std.Io.Dir.path.isAbsolute(text)) if (launch_folder) |folder| {
-        const absolute = try std.Io.Dir.path.join(alloc, &.{ folder, text });
-        defer alloc.free(absolute);
-        return std.mem.concat(alloc, u8, &.{ name, "=", absolute });
-    };
+    if (add_dir) {
+        if (io_mod.realpathAlloc(alloc, text)) |canonical| {
+            defer alloc.free(canonical);
+            return std.mem.concat(alloc, u8, &.{ name, "=", canonical });
+        } else |err| if (err == error.OutOfMemory) return err;
+        if (!std.Io.Dir.path.isAbsolute(text)) if (launch_folder) |folder| {
+            const absolute = try std.Io.Dir.path.join(alloc, &.{ folder, text });
+            defer alloc.free(absolute);
+            return std.mem.concat(alloc, u8, &.{ name, "=", absolute });
+        };
+    }
     return std.mem.concat(alloc, u8, &.{ name, "=", text });
+}
+
+/// Returns the path of an `--add-dir=<path>` word from `relaunch_args`, using
+/// `builtin_commands.launch_options` so no flag spelling is repeated by hand.
+pub fn addDirFromRelaunchWord(word: []const u8) ?[]const u8 {
+    for (launch_flag_ids, 0..) |maybe_id, idx| {
+        if (maybe_id != .add_dir) continue;
+        const name = cli_flags.flagName(builtin_commands.launch_options.flag(idx));
+        if (!std.mem.startsWith(u8, word, name) or word.len <= name.len or word[name.len] != '=') return null;
+        return word[name.len + 1 ..];
+    }
+    return null;
 }
 
 pub const InteractiveLaunch = struct {
@@ -418,7 +439,7 @@ fn parseLoginArgs(rest: []const [:0]const u8) error{ InvalidLoginProviderArgs, A
 
 /// The provider `fx login` signs in to. With none named, fx asks in a terminal,
 /// as `/login` does in the TUI. `--api-key`, pipes, and scripts keep Vercel,
-/// so a run with no terminal never waits on the question (R5.2). Null when
+/// so a run with no terminal never waits on the question (RULES H2). Null when
 /// the person leaves the question without a choice.
 fn loginProvider(alloc: Allocator, deps: RunDeps, args: LoginArgs) !?model_provider.ProviderId {
     if (args.provider) |provider| return provider;
@@ -1793,7 +1814,7 @@ const CliTeamCreditsTask = struct {
     }
 };
 
-/// Waits until `task` is done, `wait_ms` passes (`RULES.md` R2.3), or the
+/// Waits until `task` is done, `wait_ms` passes (`RULES.md` D10), or the
 /// terminal hangs up. The last two cancel the task's request.
 fn waitForTeamCredits(task: *CliTeamCreditsTask, hung_up: *const std.atomic.Value(bool), wait_ms: i64) void {
     const deadline = io_mod.awakeMilliTimestamp() + wait_ms;
@@ -4567,8 +4588,8 @@ fn printHookRun(
     defer stdout_text.deinit();
     var stderr_text: std.Io.Writer.Allocating = .init(alloc);
     defer stderr_text.deinit();
-    // A signal ends the hook group too (R3.9). Only this command-line path installs the handlers: the TUI runs the same
-    // verbs on its job thread, and a handler there would replace the TUI's own signal closer (R2.5).
+    // A signal ends the hook group too (RULES D7). Only this command-line path installs the handlers: the TUI runs the same
+    // verbs on its job thread, and a handler there would replace the TUI's own signal closer (RULES P2).
     const code = blk: {
         hooks_host.installExitSignals(&hooks_host.surface_exit_signals);
         defer hooks_host.restoreExitSignals(&hooks_host.surface_exit_signals);
@@ -4640,11 +4661,11 @@ test "a config problem names its file and says what is wrong in words, never a c
     try writeConfigDiagnostics(alloc, capture.deps(), &diagnostics);
     try std.testing.expectEqualStrings(
         "fx: ~/.fx/settings.json is ignored: fx can't read it as settings\n" ++
-            "fx: ~/.fx/settings.json is ignored: each tool_placement key must be a built-in tool that can move (" ++
+            "fx: ~/.fx/settings.json: tool_placement is ignored, and other settings still load; each key must be a built-in tool that can move (" ++
             config_runtime.tool_placement.movable_list ++ "), with the value \"always\" or \"on_demand\"\n" ++
-            "fx: ~/.fx/settings.json is ignored: it sets skill_match_fuzzy, which fx no longer reads; remove it, " ++
+            "fx: ~/.fx/settings.json: skill_match_fuzzy is ignored, and other settings still load; fx no longer reads it; remove it, " ++
             "since fx now loads a skill only when it is asked for by name\n" ++
-            "fx: ~/.fx/settings.json is ignored: each context_limits key must be one of " ++
+            "fx: ~/.fx/settings.json: context_limits is ignored, and other settings still load; each key must be one of " ++
             config_runtime.context_limits.name_list ++ ", with a whole number of bytes or \"off\"\n" ++
             "fx: .fx.json: model is ignored, since only ~/.fx/settings.json can set it\n" ++
             "fx: ~/.fx/settings.json: a backup you can restore is at /Users/example/.fx/settings.json.bak\n" ++
@@ -5464,6 +5485,7 @@ fn permissionRulesForSnapshot(alloc: Allocator, active_rules: anytype) !types.Pe
                 .ask => .ask,
                 .deny => .deny,
             },
+            .inherited = rule.inherited,
         };
     }
     return .{ .rules = rules };
@@ -6654,7 +6676,7 @@ fn writeSessionDetailFailure(
 }
 
 /// `message` can name a file in a v1 session's folder, which may hold any
-/// bytes, so its line shows them as text (R4.6). JSON keeps the name as it
+/// bytes, so its line shows them as text (RULES S8). JSON keeps the name as it
 /// is: its encoder escapes the bytes below U+0020, and a reader decodes it.
 fn writeSessionReasonLine(alloc: Allocator, deps: RunDeps, message: []const u8) !void {
     const line = try alloc.print("fx session: {f}\n", .{text_utils.terminalSafeTextLine(message)});
@@ -6726,7 +6748,7 @@ test "session detail failure names an older fx's damaged file and points at doct
     try std.testing.expect(std.mem.find(u8, json.stdout.written(), "run `fx doctor sessions`") != null);
 }
 
-test "session detail failure shows a v1 file name's escape bytes as text and keeps them in JSON (R4.6)" {
+test "session detail failure shows a v1 file name's escape bytes as text and keeps them in JSON (RULES S8)" {
     const reason = "images/bad\x1b[31m\x1b]999;owned\x07img \u{1f469}\u{200d}\u{1f4bb}\n.png can't be read (DurablePathUnsafe)";
     var text = CaptureOutput.init(std.testing.allocator);
     defer text.deinit();
@@ -6745,7 +6767,7 @@ test "session detail failure shows a v1 file name's escape bytes as text and kee
     try std.testing.expect(std.mem.find(u8, message, reason) != null);
 }
 
-test "an unsafe recovery's reason shows a v1 name's escape bytes as text and keeps them in JSON (R4.6)" {
+test "an unsafe recovery's reason shows a v1 name's escape bytes as text and keeps them in JSON (RULES S8)" {
     const reason = "subagent/bad\x1b]0;owned\x07 \u{1f469}\u{200d}\u{1f4bb}\n can be written by others";
     var text = CaptureOutput.init(std.testing.allocator);
     defer text.deinit();
@@ -7195,8 +7217,9 @@ const workspace_write_message = "preferences apply to every workspace, so set an
 /// `fx theme set`, and names it in each message.
 fn runConfigWrite(alloc: Allocator, deps: RunDeps, opts: cli_config.Options, comptime command: []const u8) !RunResult {
     const message_line = "fx " ++ command ++ ": {s}\n";
+    const agent_is_fx = hooks_host.trust.refusedForAgent(io_mod.getenv("AI_AGENT"));
     var problem: cli_config.WriteProblem = .none;
-    const planned = cli_config.change(opts, &problem) catch |err| {
+    const planned = cli_config.change(opts, agent_is_fx, &problem) catch |err| {
         const message = try cli_config.formatWriteProblem(alloc, opts.key.?, opts.value, problem, "fx " ++ command);
         defer alloc.free(message);
         if (opts.format == .json) {
@@ -11500,6 +11523,61 @@ test "global ultrafast launch modifier is ACP-only" {
     try std.testing.expectEqualStrings("acp", acp.remaining[0]);
 }
 
+test "hasOnlyUltrafastOverride and runIfRequested reject pre-command permission flags with ultrafast" {
+    const alloc = std.testing.allocator;
+    const cases = [_][]const [:0]const u8{
+        &.{ "--ask", "--ultrafast", "acp" },
+        &.{ "--ultrafast", "--ask", "acp" },
+        &.{ "--ask", "--no-ultrafast", "acp" },
+        &.{ "--no-ultrafast", "--ask", "acp" },
+        &.{ "--permission-mode", "ask", "--ultrafast", "acp" },
+        &.{ "--permission-mode=ask", "--ultrafast", "acp" },
+        &.{ "--auto", "--ultrafast", "acp" },
+        &.{ "--full-access", "--ultrafast", "acp" },
+        &.{ "--yolo", "--ultrafast", "acp" },
+        &.{ "--ask", "--ultrafast", "acp", "--full-access" },
+    };
+    for (cases) |argv| {
+        var parsed = try parseGlobalLaunchArgs(alloc, argv);
+        defer parsed.deinit(alloc);
+        try std.testing.expect(parsed.modifiers.permission_override != null);
+        try std.testing.expect(!parsed.modifiers.hasOnlyUltrafastOverride());
+
+        var capture = CaptureOutput.init(alloc);
+        defer capture.deinit();
+        const result = try runIfRequestedWithDeps(alloc, argv, testConfig(), capture.deps());
+        try std.testing.expectEqual(usage_failure, result);
+        try std.testing.expectEqualStrings("", capture.stdout.written());
+        try std.testing.expectEqualStrings(
+            "fx: put agent-run flags after the command, as in fx acp --permission-mode <mode>\n",
+            capture.stderr.written(),
+        );
+    }
+
+    const Recorder = struct {
+        calls: usize = 0,
+        ultrafast: ?bool = null,
+        permission: ?types.PermissionMode = null,
+
+        fn run(raw: ?*anyopaque, _: Allocator, cfg: acp_runner.Config) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.calls += 1;
+            self.ultrafast = cfg.ultrafast_override;
+            self.permission = cfg.permission_override;
+        }
+    };
+    var cfg = testConfig();
+    var rec: Recorder = .{};
+    cfg.acp_runner = .{ .context = &rec, .run_fn = Recorder.run };
+    var ok_capture = CaptureOutput.init(alloc);
+    defer ok_capture.deinit();
+    const ok = try runIfRequestedWithDeps(alloc, &.{ "--ultrafast", "acp", "--ask" }, cfg, ok_capture.deps());
+    try std.testing.expectEqual(RunResult.handled_success, ok);
+    try std.testing.expectEqual(@as(usize, 1), rec.calls);
+    try std.testing.expectEqual(@as(?bool, true), rec.ultrafast);
+    try std.testing.expectEqual(@as(?types.PermissionMode, .ask), rec.permission);
+}
+
 test "runNoConfigIfRequested renders plain command help without entering the command" {
     const alloc = std.testing.allocator;
     const catalog = testCommandCatalog();
@@ -13251,4 +13329,115 @@ test "promptYesNoConsentRetryFromFd returns TerminalHungUp on a closed pty on ev
     defer _ = std.c.close(pty.slave);
     _ = std.c.close(pty.master);
     try std.testing.expectError(error.TerminalHungUp, promptYesNoConsentRetryFromFd(cap.deps(), pty.slave, &one_shot));
+}
+
+const cli_acp_launch_modifiers_buffer_bytes = 512;
+
+fn checkAcpLaunchModifierBytes(raw: []const u8) !void {
+    const alloc = std.testing.allocator;
+    var owned: std.ArrayList([:0]u8) = .empty;
+    defer {
+        for (owned.items) |word| alloc.free(word);
+        owned.deinit(alloc);
+    }
+    var it = std.mem.tokenizeScalar(u8, raw, 0);
+    while (it.next()) |tok| {
+        if (owned.items.len >= 32) break;
+        try owned.append(alloc, try alloc.dupeSentinel(u8, tok, 0));
+    }
+    const argv = try alloc.alloc([:0]const u8, owned.items.len);
+    defer alloc.free(argv);
+    for (owned.items, 0..) |w, i| argv[i] = w;
+
+    var parsed = parseGlobalLaunchArgs(alloc, argv) catch return;
+    defer parsed.deinit(alloc);
+    if (parsed.modifiers.hasOnlyUltrafastOverride()) {
+        try std.testing.expect(parsed.modifiers.ultrafast_override != null);
+        try std.testing.expectEqual(@as(?types.PermissionMode, null), parsed.modifiers.permission_override);
+        try std.testing.expectEqual(@as(?model_provider.ProviderId, null), parsed.modifiers.provider_override);
+        try std.testing.expectEqual(@as(?[]u8, null), parsed.modifiers.model_override);
+        try std.testing.expectEqual(@as(?types.ReasoningEffort, null), parsed.modifiers.effort_override);
+        try std.testing.expect(parsed.modifiers.fast_override != true);
+        try std.testing.expect(parsed.modifiers.provider_order_override == null);
+        try std.testing.expectEqual(@as(?bool, null), parsed.modifiers.provider_strict_override);
+    }
+}
+
+fn fuzzAcpLaunchModifiers(_: void, smith: *std.testing.Smith) !void {
+    var input: [cli_acp_launch_modifiers_buffer_bytes]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&input));
+    try checkAcpLaunchModifierBytes(input[0..len]);
+}
+
+test "cli_acp_launch_modifiers: hasOnlyUltrafastOverride never allows permission or other agent-run overrides on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzAcpLaunchModifiers, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "--ultrafast",
+            "--no-ultrafast",
+            "--ask\x00--ultrafast",
+            "--ultrafast\x00--ask",
+            "--permission-mode\x00ask\x00--no-ultrafast",
+            "--full-access\x00--ultrafast",
+            "--auto\x00--ultrafast",
+            "--yolo\x00--ultrafast",
+            "--model\x00x\x00--ultrafast",
+            "--fast\x00--ultrafast",
+            "--provider-strict\x00--ultrafast",
+        }) ++ @import("fuzz_corpus").cli_acp_launch_modifiers.*),
+    });
+}
+
+test "every saved input of the cli_acp_launch_modifiers fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").cli_acp_launch_modifiers, cli_acp_launch_modifiers_buffer_bytes);
+}
+
+test "cli_acp_launch_modifiers: fixed-seed random flag combinations never accept permission overrides with ultrafast" {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x4a7c_91d3);
+    const rng = prng.random();
+    const tokens = [_][]const [:0]const u8{
+        &.{"--ask"},
+        &.{"--auto"},
+        &.{"--full-access"},
+        &.{"--yolo"},
+        &.{ "--permission-mode", "ask" },
+        &.{"--permission-mode=auto"},
+        &.{"--ultrafast"},
+        &.{"--no-ultrafast"},
+        &.{"--fast"},
+        &.{"--no-fast"},
+        &.{"--no-additional-dirs"},
+        &.{ "--context-limit", "skill_file_bytes=123" },
+        &.{ "--model", "openai/gpt-5" },
+        &.{ "--effort", "low" },
+        &.{"--provider-strict"},
+        &.{"--no-provider-strict"},
+        &.{ "--provider-order", "gateway,codex" },
+    };
+    var buf: [48][:0]const u8 = undefined;
+    for (0..2000) |_| {
+        var n: usize = 0;
+        const count = rng.intRangeAtMost(usize, 0, 10);
+        for (0..count) |_| {
+            const pick = tokens[rng.uintLessThan(usize, tokens.len)];
+            if (n + pick.len >= buf.len) break;
+            @memcpy(buf[n..][0..pick.len], pick);
+            n += pick.len;
+        }
+        buf[n] = "acp";
+        n += 1;
+        var parsed = try parseGlobalLaunchArgs(alloc, buf[0..n]);
+        defer parsed.deinit(alloc);
+        const m = parsed.modifiers;
+        if (m.permission_override != null or m.model_override != null or m.effort_override != null or
+            m.provider_override != null or m.fast_override == true or
+            m.provider_order_override != null or m.provider_strict_override != null)
+        {
+            try std.testing.expect(!m.hasOnlyUltrafastOverride());
+        }
+        if (m.permission_override != null) {
+            try std.testing.expect(m.hasModelOverrides() and !m.hasOnlyUltrafastOverride());
+        }
+    }
 }

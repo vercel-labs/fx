@@ -94,6 +94,7 @@ EVERYTHING = (
     "build.zig",
     "build.zig.zon",
     "build_cold_blobs.zig",
+    "build_std_tls.zig",
     "build_test_env.zig",
     ".github/workflows/",
     ".github/actions/",

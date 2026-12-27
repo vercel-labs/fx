@@ -265,7 +265,7 @@ pub const Decoder = struct {
     /// Writes the bytes of an escape that did not end as text. Its bytes
     /// 0x80 and above take the text's own UTF-8 path, so a C1 control among
     /// them is written as `\u{00NN}` and a byte that is no UTF-8 as `\xNN`
-    /// (R4.6).
+    /// (RULES S8).
     fn flushIncompleteEscape(self: *Decoder, sink: anytype) !void {
         for (self.escape_bytes[0..self.escape_len]) |byte| {
             if (byte >= 0x80) {

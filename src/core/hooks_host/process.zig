@@ -250,7 +250,7 @@ fn stopGroup(pid: std.posix.pid_t, argv0: []const u8, reason: []const u8) void {
 }
 
 /// The result for a hook that does not start because the registry is full. The trace gives the size of
-/// the command, never its text (R3.8).
+/// the command, never its text (RULES D9).
 fn refuseFull(alloc: std.mem.Allocator, argv: []const []const u8) std.mem.Allocator.Error!hooks.host.ProcessResult {
     debug_trace.logf("hooks", "refused kind=hook process bytes={d} reason=too many live groups", .{argvBytes(argv)});
     return .{ .spawn_failed = try alloc.dupe(u8, "fx could not start the hook: too many hook processes are running") };
