@@ -421,7 +421,7 @@ pub fn Runtime(comptime App: type) type {
                 };
             }
             const system_prompt_bytes: ?usize = if (comptime @hasDecl(App, "promptPolicy"))
-                app.promptPolicy(agent).system_prompt.len
+                app.promptPolicy(agent).systemPrompt().len
             else
                 null;
             const tool_names: []const []const u8 = if (comptime @hasDecl(App, "toolAdvertisementSet"))

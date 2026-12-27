@@ -147,7 +147,8 @@ pub const Profile = struct {
     }
 };
 
-fn poolSlice(off: u16, len: usize) []const u8 {
+// Kept out of line so callers that never highlight a code block do not pin `pool`.
+noinline fn poolSlice(off: u16, len: usize) []const u8 {
     return pool[off..][0..len];
 }
 
@@ -608,7 +609,8 @@ const packed_table = packProfileTable(&profile_specs);
 const pool: [packed_table.blob_len]u8 = packed_table.blob[0..packed_table.blob_len].*;
 const profiles: [profile_specs.len]Profile = packed_table.entries;
 
-pub fn resolve(label: []const u8) ?*const Profile {
+// Kept out of line so cold-rodata pruning can compress `profiles` and `pool` when uncalled.
+pub noinline fn resolve(label: []const u8) ?*const Profile {
     for (&profiles) |*profile| {
         const alias_bytes = profile.aliases();
         var offset: usize = 0;
@@ -623,7 +625,7 @@ pub fn resolve(label: []const u8) ?*const Profile {
     return null;
 }
 
-pub fn infer(alloc: Allocator, source: []const u8) ?*const Profile {
+pub noinline fn infer(alloc: Allocator, source: []const u8) ?*const Profile {
     for (&profiles) |*profile| {
         if (matchesDetection(alloc, profile.detection, source)) return profile;
     }

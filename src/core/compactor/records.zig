@@ -523,7 +523,7 @@ fn termWeights(arena: Allocator, doc_count: usize, counts: []const u32, terms: u
         for (0..doc_count) |doc| {
             if (counts[doc * terms + term] > 0) containing += 1;
         }
-        weight.* = @log(1 + (n - containing + 0.5) / (containing + 0.5));
+        weight.* = @log(@as(f32, @floatCast(1 + (n - containing + 0.5) / (containing + 0.5))));
     }
     return weights;
 }

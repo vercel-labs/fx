@@ -14,44 +14,40 @@ const flate = std.compress.flate;
 pub const Span = cold_blobs.Span;
 
 var inflate_mutex: std.Io.Mutex = .init;
-var total_inflations: std.atomic.Value(u32) = .init(0);
+var total_inflations: if (builtin.is_test) std.atomic.Value(u32) else void =
+    if (builtin.is_test) .init(0) else {};
 
 /// Number of distinct cold blobs inflated in this process so far.
 fn inflationCount() u32 {
+    if (comptime !builtin.is_test) @compileError("inflationCount is for tests");
     return total_inflations.load(.acquire);
 }
 
-fn LazyBlob(
-    comptime name: []const u8,
-    comptime compressed: []const u8,
-    comptime raw_len: usize,
-) type {
+// Take a nominal `Spec` type instead of `comptime compressed: []const u8` so
+// Zig mangles `LazyBlob(ThemesSpec)` instead of embedding raw compressed bytes
+// into LLVM and linker symbol names.
+fn LazyBlob(comptime Spec: type) type {
     return struct {
         var state: std.atomic.Value(u8) = .init(0);
-        var storage: [raw_len]u8 = undefined;
+        var storage: [Spec.raw_len]u8 = undefined;
 
         pub fn get() []const u8 {
-            if (state.load(.acquire) == 2) return storage[0..raw_len];
-            return ensureInflated(&state, compressed, storage[0..raw_len], name);
+            if (state.load(.acquire) == 2) return storage[0..Spec.raw_len];
+            return ensureInflated(&state, Spec.compressed, storage[0..Spec.raw_len], Spec.name);
         }
     };
 }
 
-fn LazyPack(
-    comptime name: []const u8,
-    comptime compressed: []const u8,
-    comptime raw_len: usize,
-    comptime spans: anytype,
-) type {
+fn LazyPack(comptime Spec: type) type {
     return struct {
-        const blob = LazyBlob(name, compressed, raw_len);
+        const blob = LazyBlob(Spec);
 
         pub fn all() []const u8 {
             return blob.get();
         }
 
         pub fn slice(index: usize) []const u8 {
-            const span = spans[index];
+            const span = Spec.spans[index];
             return blob.get()[span.offset..][0..span.len];
         }
     };
@@ -67,7 +63,7 @@ noinline fn ensureInflated(
     defer inflate_mutex.unlock(io_mod.getIo());
     if (state.load(.acquire) == 2) return out;
     inflateRawInto(compressed, out);
-    _ = total_inflations.fetchAdd(1, .release);
+    if (comptime builtin.is_test) _ = total_inflations.fetchAdd(1, .release);
     state.store(2, .release);
     debug_trace.logf(
         "cold_blob",
@@ -88,45 +84,66 @@ noinline fn inflateRawInto(compressed: []const u8, out: []u8) void {
     }
 }
 
-pub const themes = LazyPack(
-    "themes",
-    cold_blobs.themes_compressed,
-    cold_blobs.themes_raw_len,
-    cold_blobs.themes_spans,
-);
+const ThemesSpec = struct {
+    const name: []const u8 = "themes";
+    const compressed: []const u8 = cold_blobs.themes_compressed;
+    const raw_len: usize = cold_blobs.themes_raw_len;
+    const spans = cold_blobs.themes_spans;
+};
 
-pub const review_policy = LazyBlob(
-    "review_policy",
-    cold_blobs.review_policy_compressed,
-    cold_blobs.review_policy_raw_len,
-);
+const ReviewPolicySpec = struct {
+    const name: []const u8 = "review_policy";
+    const compressed: []const u8 = cold_blobs.review_policy_compressed;
+    const raw_len: usize = cold_blobs.review_policy_raw_len;
+};
 
-pub const bring_back = LazyBlob(
-    "bring_back",
-    cold_blobs.bring_back_compressed,
-    cold_blobs.bring_back_raw_len,
-);
+const BringBackSpec = struct {
+    const name: []const u8 = "bring_back";
+    const compressed: []const u8 = cold_blobs.bring_back_compressed;
+    const raw_len: usize = cold_blobs.bring_back_raw_len;
+};
 
-pub const shell_capture = LazyPack(
-    "shell_capture",
-    cold_blobs.shell_capture_compressed,
-    cold_blobs.shell_capture_raw_len,
-    cold_blobs.shell_capture_spans,
-);
+const SystemPromptSpec = struct {
+    const name: []const u8 = "system_prompt";
+    const compressed: []const u8 = cold_blobs.system_prompt_compressed;
+    const raw_len: usize = cold_blobs.system_prompt_raw_len;
+};
 
-pub const completion_scripts = LazyPack(
-    "completion_scripts",
-    cold_blobs.completion_scripts_compressed,
-    cold_blobs.completion_scripts_raw_len,
-    cold_blobs.completion_scripts_spans,
-);
+const ClickCafSpec = struct {
+    const name: []const u8 = "click_caf";
+    const compressed: []const u8 = cold_blobs.click_caf_compressed;
+    const raw_len: usize = cold_blobs.click_caf_raw_len;
+};
 
-pub const browser_callback = LazyPack(
-    "browser_callback",
-    cold_blobs.browser_callback_compressed,
-    cold_blobs.browser_callback_raw_len,
-    cold_blobs.browser_callback_spans,
-);
+const ShellCaptureSpec = struct {
+    const name: []const u8 = "shell_capture";
+    const compressed: []const u8 = cold_blobs.shell_capture_compressed;
+    const raw_len: usize = cold_blobs.shell_capture_raw_len;
+    const spans = cold_blobs.shell_capture_spans;
+};
+
+const CompletionScriptsSpec = struct {
+    const name: []const u8 = "completion_scripts";
+    const compressed: []const u8 = cold_blobs.completion_scripts_compressed;
+    const raw_len: usize = cold_blobs.completion_scripts_raw_len;
+    const spans = cold_blobs.completion_scripts_spans;
+};
+
+const BrowserCallbackSpec = struct {
+    const name: []const u8 = "browser_callback";
+    const compressed: []const u8 = cold_blobs.browser_callback_compressed;
+    const raw_len: usize = cold_blobs.browser_callback_raw_len;
+    const spans = cold_blobs.browser_callback_spans;
+};
+
+pub const themes = LazyPack(ThemesSpec);
+pub const review_policy = LazyBlob(ReviewPolicySpec);
+pub const bring_back = LazyBlob(BringBackSpec);
+pub const system_prompt = LazyBlob(SystemPromptSpec);
+pub const click_caf = LazyBlob(ClickCafSpec);
+pub const shell_capture = LazyPack(ShellCaptureSpec);
+pub const completion_scripts = LazyPack(CompletionScriptsSpec);
+pub const browser_callback = LazyPack(BrowserCallbackSpec);
 
 pub const browser_callback_logo_len: usize = cold_blobs.browser_callback_spans[0].len;
 
@@ -147,6 +164,16 @@ test "cold_blob inflates each blob once and stays idempotent" {
     const bb_b = bring_back.get();
     try std.testing.expectEqual(bb_a.ptr, bb_b.ptr);
     try std.testing.expectEqual(cold_blobs.bring_back_raw_len, bb_a.len);
+
+    const sp_a = system_prompt.get();
+    const sp_b = system_prompt.get();
+    try std.testing.expectEqual(sp_a.ptr, sp_b.ptr);
+    try std.testing.expectEqual(cold_blobs.system_prompt_raw_len, sp_a.len);
+
+    const click_a = click_caf.get();
+    const click_b = click_caf.get();
+    try std.testing.expectEqual(click_a.ptr, click_b.ptr);
+    try std.testing.expectEqual(cold_blobs.click_caf_raw_len, click_a.len);
 
     const zsh_a = shell_capture.slice(0);
     const bash_a = shell_capture.slice(1);
@@ -174,6 +201,8 @@ test "cold_blob inflates each blob once and stays idempotent" {
     const after_first_pass = inflationCount();
     _ = review_policy.get();
     _ = bring_back.get();
+    _ = system_prompt.get();
+    _ = click_caf.get();
     _ = shell_capture.slice(0);
     _ = themes.slice(0);
     _ = completion_scripts.slice(0);
@@ -184,11 +213,12 @@ test "cold_blob inflates each blob once and stays idempotent" {
 test "cold_blob LazyBlob is thread-safe on concurrent first access" {
     if (comptime builtin.single_threaded) return error.SkipZigTest;
 
-    const ProbeBlob = LazyBlob(
-        "thread_probe",
-        cold_blobs.review_policy_compressed,
-        cold_blobs.review_policy_raw_len,
-    );
+    const ThreadProbeSpec = struct {
+        const name: []const u8 = "thread_probe";
+        const compressed: []const u8 = cold_blobs.review_policy_compressed;
+        const raw_len: usize = cold_blobs.review_policy_raw_len;
+    };
+    const ProbeBlob = LazyBlob(ThreadProbeSpec);
 
     const Worker = struct {
         fn run(expected: []const u8, start: *std.atomic.Value(bool), ok: *std.atomic.Value(bool)) void {

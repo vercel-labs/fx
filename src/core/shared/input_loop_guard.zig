@@ -14,6 +14,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const debug_trace = @import("debug_trace.zig");
+const fmt_rt = @import("fmt_rt.zig");
 const io_mod = @import("io.zig");
 
 const strict_env = "FX_TEST_INPUT_LOOP_NETWORK_GUARD";
@@ -110,7 +111,10 @@ pub fn noteBlockingWork(kind: WaitKind) void {
         _ = report_count_for_test.fetchAdd(1, .release);
     }
     debug_trace.logf("input_loop", "blocking work on input loop kind={t}", .{kind});
-    if (strict()) std.debug.panic("blocking work on the input loop: {t}", .{kind});
+    if (strict()) {
+        var buf: [128]u8 = undefined;
+        @panic(fmt_rt.bufPrint(&buf, "blocking work on the input loop: {s}", .{@tagName(kind)}) catch "blocking work on the input loop");
+    }
 }
 
 /// Tests only: how many waits the guard reported so far, on any thread.
@@ -177,7 +181,10 @@ pub const KnownWaitScope = struct {
         if (waited) return;
         if (comptime builtin.is_test) stale_reports_for_test += 1;
         debug_trace.logf("input_loop", "listed wait did not wait site={t}", .{site});
-        if (strict()) std.debug.panic("input loop wait {t} is listed but did not wait: remove it from input_loop_guard.KnownWait", .{site});
+        if (strict()) {
+            var buf: [256]u8 = undefined;
+            @panic(fmt_rt.bufPrint(&buf, "input loop wait {s} is listed but did not wait: remove it from input_loop_guard.KnownWait", .{@tagName(site)}) catch "input loop wait is listed but did not wait: remove it from input_loop_guard.KnownWait");
+        }
     }
 };
 

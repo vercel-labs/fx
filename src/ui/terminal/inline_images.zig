@@ -236,7 +236,7 @@ pub const Screen = struct {
 /// `q=2` keeps the terminal from answering.
 pub fn writeTransmit(writer: *std.Io.Writer, path: []const u8, placement: Placement) std.Io.Writer.Error!void {
     try writer.print("\x1b_Ga=T,U=1,q=2,f=100,t=f,i={d},c={d},r={d};", .{ placement.id, placement.cols, placement.rows });
-    try std.base64.standard.Encoder.encodeWriter(writer, path);
+    try std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encodeWriter(writer, path);
     try writer.writeAll("\x1b\\");
 }
 
