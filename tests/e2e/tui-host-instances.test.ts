@@ -10,6 +10,7 @@ import { pidWrittenTo, processAlive, signalProcess } from "./process-alive";
 import { runTrace, type TraceReport } from "./trace-report";
 import {
   composerContains,
+  droppedPath,
   FAKE_GATEWAY_MODEL,
   fakeGatewaySse,
   fakeGatewayToolCall,
@@ -203,7 +204,9 @@ async function withHost(
     args?: string;
     instances?: number;
     // A value of undefined removes the variable, such as FX_MODEL.
-    env?: Record<string, string | undefined>;
+    env?:
+      | Record<string, string | undefined>
+      | ((gateway: { baseUrl: string; chatUrl: string }) => Record<string, string | undefined>);
     // The fake gateway's model catalog.
     models?: unknown[];
     // Filled with every request the fake gateway received, headers included.
@@ -213,6 +216,8 @@ async function withHost(
     reuse?: { home: string; workspace: string };
     // Settings beside `sandbox`, written to the profile before fx starts.
     settings?: Record<string, unknown>;
+    // Captures fx stderr from the pane wrapper when set.
+    stderrPath?: string;
   },
   run: (host: Host) => Promise<void>,
 ): Promise<string[]> {
@@ -226,6 +231,7 @@ async function withHost(
     session = await TmuxSession.create({
       cmd: options.args ? `${JSON.stringify(FX_BIN)} ${options.args}` : shellQuote(FX_BIN),
       cwd: workspace,
+      stderrPath: options.stderrPath,
       env: {
         HOME: home,
         AI_GATEWAY_API_KEY: "fake-host-key",
@@ -237,7 +243,7 @@ async function withHost(
         FX_AUTO_UPGRADE: "0",
         FX_SOUND: "0",
         ...(options.instances ? { FX_TEST_INSTANCES: String(options.instances) } : {}),
-        ...options.env,
+        ...(typeof options.env === "function" ? options.env(gateway) : options.env),
       },
       width: 120,
       height: 40,
@@ -5518,5 +5524,234 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
     },
     TIMEOUT,
   );
+
+  // 1x1 PNG used to attach a valid image placeholder through bracketed paste.
+  const IMAGE_CLOSE_PNG_BASE64 =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+  async function withImageCloseHost(
+    instances: number,
+    run: (ctx: {
+      imagePath: string;
+      crashPath: string;
+      session: TmuxSession;
+    }) => Promise<void>,
+  ): Promise<void> {
+    const home = createIsolatedTestHome();
+    let workspace = "";
+    let stderrPath = "";
+    let tracePath = "";
+    let failed = false;
+    try {
+      workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-img-close-")));
+      stderrPath = join(home, "stderr.log");
+      tracePath = join(home, "trace.log");
+      writeFileSync(stderrPath, "");
+      const imagePath = join(workspace, "dot.png");
+      writeFileSync(imagePath, Buffer.from(IMAGE_CLOSE_PNG_BASE64, "base64"));
+      const fxHome = join(home, ".fx");
+      const crashPath = join(fxHome, "diagnostics", "last-crash.jsonl");
+      await withHost(
+        echoMarker,
+        {
+          args: instances > 1 ? `--instances ${instances}` : undefined,
+          env: ({ baseUrl, chatUrl }) => ({
+            FX_HOME: fxHome,
+            FX_TRACE_LOG: tracePath,
+            FX_TEST_GATEWAY_CHAT_URL: chatUrl,
+            FX_TEST_GEMINI_BASE_URL: baseUrl,
+          }),
+          models: [{
+            id: FAKE_GATEWAY_MODEL,
+            type: "language",
+            tags: ["vision", "file-input", "tool-use"],
+          }],
+          remainOnExit: true,
+          reuse: { home, workspace },
+          stderrPath,
+        },
+        async ({ session }) => {
+          if (instances > 1) {
+            await session.waitForPane((pane) => pane.includes(`fx 1/${instances}`) && hasEmptyComposer(pane), 15_000);
+          }
+          await run({ imagePath, crashPath, session });
+        },
+      );
+    } catch (error) {
+      failed = true;
+      const stderr = stderrPath && existsSync(stderrPath) ? readFileSync(stderrPath, "utf8").trim() : "";
+      const traceNote = tracePath ? `\ntrace: ${tracePath}` : "";
+      const stderrNote = stderr ? `\n--- fx stderr ---\n${stderr}` : "";
+      if (traceNote || stderrNote) {
+        const message = error instanceof Error ? error.message : String(error);
+        throw new Error(`${message}${traceNote}${stderrNote}`, { cause: error });
+      }
+      throw error;
+    } finally {
+      if (!failed) cleanupIsolatedTestHome(home);
+      if (workspace) rmSync(workspace, { recursive: true, force: true });
+    }
+  }
+
+  async function attachTinyImage(session: TmuxSession, imagePath: string): Promise<void> {
+    await session.pasteText(droppedPath(imagePath));
+    await session.waitForPane((pane) => composerContains(pane, "[Image 1]"), 15_000);
+  }
+
+  async function clearDraftAndQuitCleanly(session: TmuxSession, crashPath: string): Promise<void> {
+    expect(existsSync(crashPath)).toBe(false);
+    if (!hasEmptyComposer(await session.capturePane())) {
+      await session.sendKeys("C-c");
+      await session.waitForComposer(15_000);
+    }
+    await quitWith(session, "/quit");
+    expect(session.paneStatus()).toEqual({ dead: true, status: 0 });
+    expect(existsSync(crashPath)).toBe(false);
+  }
+
+  async function closeWithImage(session: TmuxSession, imagePath: string, cmd: string): Promise<void> {
+    await attachTinyImage(session, imagePath);
+    await session.sendLiteralText(cmd);
+    await session.waitForPane((pane) => composerContains(pane, "[Image 1]") && composerContains(pane, "/close"), 15_000);
+    await session.sendKeys("Enter");
+  }
+
+  const badgeOk = (pane: string, index: number, total: number) =>
+    total === 1 ? !/fx \d+\/\d+/.test(pane) : pane.includes(`fx ${index + 1}/${total}`);
+
+  test("image-prefixed close preserves survivor draft: plain /close from fx 1 keeps fx 2 draft", async () => {
+    await withImageCloseHost(2, async ({ crashPath, session }) => {
+      await promptMarker(session, "INST_ONE");
+      await switchAgent(session, 2);
+      await session.waitForPane((p) => p.includes("fx 2/2") && !p.includes("DONE_INST_ONE"), 15_000);
+      await promptMarker(session, "INST_TWO");
+      await session.sendLiteralText("KEEP_CTRL_DRAFT");
+      await session.waitForPane((p) => composerContains(p, "KEEP_CTRL_DRAFT"), 15_000);
+      await switchAgent(session, 1);
+      await session.waitForPane((p) => p.includes("fx 1/2") && p.includes("DONE_INST_ONE"), 15_000);
+      await session.sendText("/close");
+      const after = await session.waitForSteadyPane((p) => badgeOk(p, 0, 1) && p.includes("DONE_INST_TWO"), 15_000);
+      expect(composerContains(after, "KEEP_CTRL_DRAFT")).toBe(true);
+      await clearDraftAndQuitCleanly(session, crashPath);
+    });
+  }, TIMEOUT);
+
+  test("image-prefixed close preserves survivor draft: closing fx 1 with attached image keeps fx 2 draft and image", async () => {
+    await withImageCloseHost(2, async ({ imagePath, crashPath, session }) => {
+      await promptMarker(session, "INST_ONE");
+      await switchAgent(session, 2);
+      await session.waitForPane((p) => p.includes("fx 2/2") && !p.includes("DONE_INST_ONE"), 15_000);
+      await promptMarker(session, "INST_TWO");
+      await attachTinyImage(session, imagePath);
+      await session.sendLiteralText(" KEEP_FIRST_DRAFT");
+      await session.waitForPane((p) => composerContains(p, "[Image 1]") && composerContains(p, "KEEP_FIRST_DRAFT"), 15_000);
+      await switchAgent(session, 1);
+      await session.waitForPane((p) => p.includes("fx 1/2") && p.includes("DONE_INST_ONE"), 15_000);
+      await closeWithImage(session, imagePath, " /close");
+      const after = await session.waitForSteadyPane((p) => badgeOk(p, 0, 1) && p.includes("DONE_INST_TWO"), 15_000);
+      expect(existsSync(crashPath)).toBe(false);
+      expect({ text: composerContains(after, "KEEP_FIRST_DRAFT"), image: composerContains(after, "[Image 1]") }, `survivor pane:\n${after.trimEnd()}`).toEqual({ text: true, image: true });
+      await clearDraftAndQuitCleanly(session, crashPath);
+    });
+  }, TIMEOUT);
+
+  test("image-prefixed close preserves survivor draft: closing fx 2 with attached image keeps fx 1 draft", async () => {
+    await withImageCloseHost(2, async ({ imagePath, crashPath, session }) => {
+      await promptMarker(session, "INST_ONE");
+      await session.sendLiteralText("KEEP_SECOND_DRAFT");
+      await session.waitForPane((p) => composerContains(p, "KEEP_SECOND_DRAFT"), 15_000);
+      await switchAgent(session, 2);
+      await session.waitForPane((p) => p.includes("fx 2/2") && !p.includes("DONE_INST_ONE"), 15_000);
+      await promptMarker(session, "INST_TWO");
+      await closeWithImage(session, imagePath, "/close");
+      const after = await session.waitForSteadyPane((p) => badgeOk(p, 0, 1) && p.includes("DONE_INST_ONE"), 15_000);
+      expect(existsSync(crashPath)).toBe(false);
+      expect(composerContains(after, "KEEP_SECOND_DRAFT"), `survivor pane:\n${after.trimEnd()}`).toBe(true);
+      await clearDraftAndQuitCleanly(session, crashPath);
+    });
+  }, TIMEOUT);
+
+  test("image-prefixed close preserves survivor draft: closing last instance with attached image exits cleanly", async () => {
+    await withImageCloseHost(1, async ({ imagePath, crashPath, session }) => {
+      await promptMarker(session, "LAST_ONE");
+      await closeWithImage(session, imagePath, " /close");
+      expect(await waitForCondition(() => session.paneStatus().dead, 15_000)).toBe(true);
+      expect(session.paneStatus()).toEqual({ dead: true, status: 0 });
+      expect(existsSync(crashPath)).toBe(false);
+    });
+  }, TIMEOUT);
+
+  test("image-prefixed close preserves survivor draft: fixed-seed launch, switch, and close sequence matches model", async () => {
+    let rng = 0x7398;
+    const next = (bound: number) => ((rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0), rng % bound);
+    await withImageCloseHost(2, async ({ imagePath, crashPath, session }) => {
+      const slots = [{ marker: "SEED_1", draft: "" }, { marker: "SEED_2", draft: "" }];
+      let nextId = 3;
+      let cur = 0;
+      let closes = 0;
+      const clearComposer = async () => {
+        if (!slots[cur].draft) return;
+        await session.sendKeys("C-c");
+        await session.waitForComposer(15_000);
+        slots[cur].draft = "";
+      };
+      const setDraft = async (text: string) => {
+        await clearComposer();
+        await session.sendLiteralText(text);
+        await session.waitForPane((p) => composerContains(p, text), 15_000);
+        slots[cur].draft = text;
+      };
+      const focus = async (target: number) => {
+        if (target === cur) return;
+        const want = slots[target];
+        await switchAgent(session, target + 1);
+        const pane = await session.waitForSteadyPane((p) => badgeOk(p, target, slots.length) && p.includes(`DONE_${want.marker}`), 15_000);
+        if (want.draft) expect(composerContains(pane, want.draft), `switch ${want.marker}:\n${pane.trimEnd()}`).toBe(true);
+        cur = target;
+      };
+      await promptMarker(session, "SEED_1");
+      await setDraft("KEEP_SEED_1");
+      await switchAgent(session, 2);
+      await session.waitForPane((p) => p.includes("fx 2/2") && hasEmptyComposer(p), 15_000);
+      cur = 1;
+      await promptMarker(session, "SEED_2");
+      await setDraft("KEEP_SEED_2");
+      for (let step = 0; step < 5; step += 1) {
+        if (slots.length === 1 || (slots.length < 3 && next(3) === 0)) {
+          await clearComposer();
+          const marker = `SEED_${nextId++}`;
+          await session.sendText("/launch");
+          await session.waitForPane((p) => p.includes(`fx ${slots.length + 1}/${slots.length + 1}`) && hasEmptyComposer(p), 15_000);
+          slots.push({ marker, draft: "" });
+          cur = slots.length - 1;
+          await promptMarker(session, marker);
+          await setDraft(`KEEP_${marker}`);
+        } else if (next(3) === 0) {
+          await focus((cur + 1 + next(slots.length - 1)) % slots.length);
+          if (!slots[cur].draft) await setDraft(`KEEP_${slots[cur].marker}_${step}`);
+        } else {
+          const survIdx = cur > 0 ? cur - 1 : 1;
+          if (!slots[survIdx].draft) {
+            const closing = cur;
+            await focus(survIdx);
+            await setDraft(`KEEP_${slots[survIdx].marker}_${step}`);
+            await focus(closing);
+          }
+          const closed = slots[cur].marker;
+          const survivor = slots[survIdx];
+          await clearComposer();
+          await closeWithImage(session, imagePath, next(2) === 0 ? " /close" : "/close");
+          slots.splice(cur, 1);
+          cur = cur > 0 ? cur - 1 : 0;
+          const after = await session.waitForSteadyPane((p) => badgeOk(p, cur, slots.length) && p.includes(`DONE_${survivor.marker}`), 15_000);
+          expect(existsSync(crashPath)).toBe(false);
+          expect(composerContains(after, survivor.draft), `step ${step} closed ${closed}, expected ${survivor.draft}:\n${after.trimEnd()}`).toBe(true);
+          closes += 1;
+        }
+      }
+      expect(closes).toBeGreaterThanOrEqual(2);
+      await clearDraftAndQuitCleanly(session, crashPath);
+    });
+  }, TIMEOUT);
 
 });
