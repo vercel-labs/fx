@@ -12653,7 +12653,6 @@ test "toolbox catalog transitions from empty to non-empty and stays pinned when 
                 defer alloc.free(trace);
                 const body = gateway.request_bodies.items[turn];
                 const seen = try inspect.tools(alloc, body);
-                errdefer std.debug.print("kind={s} use_skill={} turn={d} toolbox={d} install={d} trace={s}\n", .{ @tagName(kind), use_skill, turn, seen.toolbox_count, seen.install_count, trace });
                 switch (turn) {
                     0 => {
                         try std.testing.expectEqual(@as(usize, 0), seen.toolbox_count);
