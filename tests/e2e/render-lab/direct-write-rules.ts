@@ -137,6 +137,10 @@ export const allowlist: AllowRule[] = [
   rule("src/core/execution/command_runner.zig", "expectDrainStopReasonForTest", /debug_print/, "tests", "test diagnostics: shows the trace that holds no drain stop of the expected reason, called only from test blocks"),
   rule("src/core/tooling/command_output_content.zig", "expectPresentationSafe", /debug_print/, "tests", "test diagnostics: names the record that holds a control byte, called only from test blocks"),
   rule("src/core/shared/testing_timeout.zig", "doubleUntilStarted", /debug_print/, "tests", "test diagnostics: names the last timeout a timeout test tried, called only from test blocks"),
+  rule("src/core/agent/runtime/tests/authority_check_fuzz.zig", "(?:auditStep|printInput|providerResolve|providerMode|failDenied|runCase|probeFreedAuthority)", /debug_print/, "tests", "test diagnostics: names the fuzzed input and the authority check that failed, called only from a fuzz test"),
+  rule("src/core/agent/runtime/tests/authority_lifetime.zig", "checkLive", /debug_print/, "tests", "test diagnostics: names the call whose authority fields are wrong, called only from test blocks"),
+  rule("src/core/agent/runtime/tests/decision_matrix.zig", "(?:runLabeled|runConfig)", /debug_print/, "tests", "test diagnostics: names the setup and the permission decision that differ, called only from test blocks"),
+  rule("src/core/agent/runtime/tests/tool_flow.zig", "(?:expectSentinelsHeldInStep|expectNoSentinelFromEarlierStep|expectBackingFreedBeforeNextStep|request)", /debug_print/, "tests", "test diagnostics: names the step that still holds, or already freed, authority copies, called only from test blocks"),
 ];
 
 /**
