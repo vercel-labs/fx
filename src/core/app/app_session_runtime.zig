@@ -5788,15 +5788,16 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// Shows one notice when the Rex resume rule was added. Every other
-        /// outcome is only traced.
+        /// Shows one notice when the Rex resume rule was added, or when only the
+        /// person can add it. Every other outcome is only traced.
         pub fn noticeRexRule(app: *App) void {
             if (comptime !@hasField(App, "rex_rule")) return;
             const outcome = app.rex_rule.takeOutcome() orelse return;
-            if (outcome != .added) {
+            var body_buffer: [@import("../rex_rule/installer.zig").max_notice_bytes]u8 = undefined;
+            const body = app.rex_rule.notice(outcome, &body_buffer) orelse {
                 debug_trace.logf("rex_rule", "outcome={s}", .{@tagName(outcome)});
                 return;
-            }
+            };
             const agent = @import("app_agents_runtime.zig").Runtime(App).firstInstance(app) orelse {
                 debug_trace.logf("rex_rule", "notice dropped reason=no_open_instance", .{});
                 return;
@@ -5804,7 +5805,7 @@ pub fn Runtime(comptime App: type) type {
             app_worker_runtime.Runtime(App).pushSemanticNotice(app, agent, .{
                 .topic = "rex",
                 .tone = .information,
-                .body = "fx added its Rex resume rule",
+                .body = body,
             }) catch |err| debug_trace.logf("rex_rule", "notice dropped err={s}", .{@errorName(err)});
         }
 
@@ -5964,6 +5965,7 @@ pub fn Runtime(comptime App: type) type {
                     .rex_bin_dir = io_mod.getenv("REX_BIN_DIR"),
                     .rex_block = io_mod.getenv("REX_BLOCK"),
                     .rex_server = io_mod.getenv("REX_SERVER"),
+                    .home = io_mod.getenv("HOME"),
                 },
                 .workspace_root = app.workspace_root,
                 .setting_on = app.rex_session_rename_enabled,
@@ -20552,6 +20554,10 @@ test "the Rex resume rule notice reaches the open instance once the first instan
             self.outcome = null;
             return outcome;
         }
+
+        pub fn notice(_: *const @This(), outcome: Outcome, _: []u8) ?[]const u8 {
+            return if (outcome == .added) "fx added its Rex resume rule" else null;
+        }
     };
     const Child = struct { agent: agents.Agent };
     const FakeApp = struct {
@@ -20586,6 +20592,10 @@ test "the Rex resume rule notice is dropped, and main takes none, when no instan
             const outcome = self.outcome;
             self.outcome = null;
             return outcome;
+        }
+
+        pub fn notice(_: *const @This(), outcome: Outcome, _: []u8) ?[]const u8 {
+            return if (outcome == .added) "fx added its Rex resume rule" else null;
         }
     };
     const FakeApp = struct {
