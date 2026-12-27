@@ -544,7 +544,6 @@ for (const provider of ["codex", "grok"] as const) {
       afterTest.push(() => server.stop(true));
       const base = `http://127.0.0.1:${server.port}`;
       writeExpiredSubscriptionLogin(home, provider, stale, Date.now() + 60 * 60 * 1000);
-      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ session_titles: true }));
       // Unused: keeps fx away from the real gateway.
       const gateway = startFakeGateway([]);
       const env = {

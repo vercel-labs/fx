@@ -11971,8 +11971,6 @@ describe("cli: credits", () => {
       const home = createIsolatedTestHome();
       const workspace = join(home, "workspace");
       mkdirSync(workspace);
-      mkdirSync(join(home, ".fx"), { recursive: true });
-      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ session_titles: true }));
       const tracePath = join(home, "title-trace.log");
       let titleSent = false;
       // The test's end stops the title wait, so it does not poll a removed folder.

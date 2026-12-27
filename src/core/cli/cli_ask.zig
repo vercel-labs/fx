@@ -3018,7 +3018,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     try ctx.checkCancellation();
     const title_task = maybeStartAskTitleTask(
         &ctx,
-        startup.session_title_generation and startup.session_title_generation_source != .compiled_default,
+        startup.session_title_generation,
         owned_prompt,
         options.save_session and ctx.requested_resume == null,
         if (token_pass_run) |*tp| tp else null,

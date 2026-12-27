@@ -130,7 +130,6 @@ pub const StartupState = struct {
     statusline_session: bool = false,
     statusline_workspace: bool = false,
     session_title_generation: bool = true,
-    session_title_generation_source: config_runtime.ConfigSource = .compiled_default,
     /// Resolved `cache_warming` preference.
     cache_warming: bool = true,
     /// Resolved `rex_session_rename` preference.
@@ -847,11 +846,7 @@ fn loadStartupStateWithKeychainRead(
         .fast_mode_model_bound_source = detailed.sources.fast_mode_model_bound,
         .ultrafast_mode = detailed.settings.ultrafast_mode orelse false,
     };
-    const session_titles_before_overrides = detailed.settings.session_titles;
     try config_runtime.applySettingOverrides(alloc, &detailed.settings, settings_overrides);
-    if (detailed.settings.session_titles != session_titles_before_overrides) {
-        detailed.sources.session_titles = .process_override;
-    }
     const settings = &detailed.settings;
     // A malformed process override must never silently fall through to a
     // potentially paid profile preference, or to sending past the providers
@@ -1031,7 +1026,6 @@ pub fn resolveSettings(alloc: Allocator, state: *StartupState, detailed: *const 
     state.statusline_session = settings.statusline_session orelse false;
     state.statusline_workspace = settings.statusline_workspace orelse false;
     state.session_title_generation = settings.session_titles orelse true;
-    state.session_title_generation_source = detailed.sources.session_titles;
     state.cache_warming = settings.cache_warming orelse true;
     state.rex_session_rename = settings.rex_session_rename orelse true;
     state.message_background = settings.message_background orelse false;
@@ -2220,38 +2214,4 @@ test "host-managed startup enforces profile refusal and preserves rules on skipp
     try std.testing.expectEqual(config_runtime.ConfigDiagnosticCause.invalid_tool_placement, ok.config_diagnostics[0].cause);
     try std.testing.expectEqual(@as(usize, 1), ok.permission_rules.rules.len);
     try std.testing.expectEqual(types.PermissionAction.deny, ok.permission_rules.rules[0].action);
-}
-
-test "startup state records session_titles source across default, file, and process override" {
-    const alloc = std.testing.allocator;
-    defer config_runtime.setProfileRefusal(null);
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home_root);
-    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace_root);
-
-    var env = try TestEnv.install(alloc, &.{.{ .key = "HOME", .value = home_root }});
-    defer env.deinit();
-
-    var default_state = try loadStartupStateWithKeychainRead(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, try alloc.dupe(u8, workspace_root), "default-model", 12, .host_managed, home_root, null, null, null, .deferred, &.{});
-    defer default_state.deinit(alloc);
-    try std.testing.expect(default_state.session_title_generation);
-    try std.testing.expectEqual(config_runtime.ConfigSource.compiled_default, default_state.session_title_generation_source);
-
-    const overrides = [_]config_runtime.SettingOverride{.{ .key = "session_titles", .value = .{ .bool = true } }};
-    var override_state = try loadStartupStateWithKeychainRead(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, try alloc.dupe(u8, workspace_root), "default-model", 12, .host_managed, home_root, null, null, null, .deferred, &overrides);
-    defer override_state.deinit(alloc);
-    try std.testing.expect(override_state.session_title_generation);
-    try std.testing.expectEqual(config_runtime.ConfigSource.process_override, override_state.session_title_generation_source);
-
-    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"session_titles\":true}");
-    var file_state = try loadStartupStateWithKeychainRead(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, try alloc.dupe(u8, workspace_root), "default-model", 12, .host_managed, home_root, null, null, null, .deferred, &.{});
-    defer file_state.deinit(alloc);
-    try std.testing.expect(file_state.session_title_generation);
-    try std.testing.expectEqual(config_runtime.ConfigSource.user_global, file_state.session_title_generation_source);
 }

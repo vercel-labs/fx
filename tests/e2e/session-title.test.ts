@@ -102,31 +102,8 @@ function titleRequests(gateway: ReturnType<typeof startTitleAwareGateway>) {
   return gateway.titleRequests;
 }
 
-test("fx ask skips model title generation by default for a fresh session", async () => {
-  const root = createFixtureRoot("ask-default");
-  const gateway = startTitleAwareGateway();
-  try {
-    const result = await runFx(["ask", "refactor the renderer loop to fix the crash"], {
-      cwd: root.workspace,
-      env: baseEnv(root, gateway),
-      timeoutMs: 30_000,
-    });
-    expect(result.code).toBe(0);
-    expect(result.stdout).toContain("MAIN_ANSWER_OK");
-    expect(titleRequests(gateway).length).toBe(0);
-
-    const titles = sessionTitles(root, endedLogLines);
-    expect(titles).toHaveLength(1);
-    expect(titles[0]).toContain("refactor the renderer loop");
-    expect(titles).not.toContain(GENERATED_TITLE);
-  } finally {
-    gateway.stop();
-    rmSync(root.root, { recursive: true, force: true });
-  }
-}, 45_000);
-
-test("fx ask generates a model title for a fresh session when session_titles is enabled", async () => {
-  const root = createFixtureRoot("ask", JSON.stringify({ session_titles: true }));
+test("fx ask generates a model title for a fresh session", async () => {
+  const root = createFixtureRoot("ask");
   const tracePath = join(root.root, "trace.log");
   const gateway = startTitleAwareGateway(tracePath);
   try {
@@ -170,7 +147,7 @@ function gatewayRouting(body: string): { order?: string[]; only?: string[] } {
 for (const strict of [false, true]) {
   test(`fx ask sends provider_order ${strict ? "with provider_strict as only on its title and its safety review too" : "on its own requests only"}`, async () => {
     const order = ["azure", "anthropic"];
-    const root = createFixtureRoot(`routing-${strict}`, JSON.stringify({ provider_order: order, provider_strict: strict, session_titles: true }));
+    const root = createFixtureRoot(`routing-${strict}`, JSON.stringify({ provider_order: order, provider_strict: strict }));
     const marker = join(root.workspace, "reviewed.txt");
     let titleSent!: () => void;
     const titled = new Promise<void>((resolve) => (titleSent = resolve));
@@ -366,7 +343,7 @@ test("fx ask keeps the derived title when session_titles is off", async () => {
 }, 45_000);
 
 test("fx ask keeps the derived title when the title model output is unusable", async () => {
-  const root = createFixtureRoot("unusable", JSON.stringify({ session_titles: true }));
+  const root = createFixtureRoot("unusable");
   const tracePath = join(root.root, "trace.log");
   let titleSent = false;
   const gateway = startDynamicFakeGateway(async () => {
@@ -453,7 +430,7 @@ function watchTraceFor(tracePath: string, needle: string): { ready: Promise<void
 }
 
 test("fx ask skips installing a generated title truncated by length finish reason", async () => {
-  const root = createFixtureRoot("truncated-length", JSON.stringify({ session_titles: true }));
+  const root = createFixtureRoot("truncated-length");
   const tracePath = join(root.root, "trace.log");
   const traceWatch = watchTraceFor(tracePath, "event=title_generation_done");
   const truncatedTitle = "Truncated Titl";
@@ -513,7 +490,7 @@ test("fx ask skips installing a generated title truncated by length finish reaso
 }, 45_000);
 
 test("fx ask installs a generated title when finish reason is stop", async () => {
-  const root = createFixtureRoot("finish-stop", JSON.stringify({ session_titles: true }));
+  const root = createFixtureRoot("finish-stop");
   const tracePath = join(root.root, "trace.log");
   const traceWatch = watchTraceFor(tracePath, "event=title_generation_done");
   const completeTitle = "Clean Complete Title";
@@ -567,7 +544,7 @@ test("fx ask installs a generated title when finish reason is stop", async () =>
 }, 45_000);
 
 test("fx ask exits soon after its answer while the title request never answers", async () => {
-  const root = createFixtureRoot("title-hang", JSON.stringify({ session_titles: true }));
+  const root = createFixtureRoot("title-hang");
   const tracePath = join(root.root, "trace.log");
   let titleArrived = false;
   let markTitleArrived!: () => void;
@@ -622,7 +599,7 @@ test("fx ask exits soon after its answer while the title request never answers",
 }, 45_000);
 
 test("fx ask exits right after its answer when a title takes 3 s and fx sessions --json keeps the fallback title", async () => {
-  const root = createFixtureRoot("title-slow-3s", JSON.stringify({ session_titles: true }));
+  const root = createFixtureRoot("title-slow-3s");
   const tracePath = join(root.root, "trace.log");
   let titleArrived = false;
   let markTitleArrived!: () => void;
@@ -678,7 +655,7 @@ test("fx ask exits right after its answer when a title takes 3 s and fx sessions
 }, 45_000);
 
 test("fx ask keeps a generated title that finishes before the answer without waiting at exit", async () => {
-  const root = createFixtureRoot("title-fast-ready", JSON.stringify({ session_titles: true }));
+  const root = createFixtureRoot("title-fast-ready");
   const tracePath = join(root.root, "trace.log");
   const gateway = startDynamicFakeGateway(async () => {
     await waitUntil(() => traceHas(tracePath, "event=title_generation_done status=generated"), "the title task to finish before the main answer");
@@ -714,7 +691,7 @@ test("fx ask keeps a generated title that finishes before the answer without wai
 }, 45_000);
 
 test("fx ask exits promptly on SIGINT while its title request never answers", async () => {
-  const root = createFixtureRoot("interrupt", JSON.stringify({ session_titles: true }));
+  const root = createFixtureRoot("interrupt");
   let chatArrived!: () => void;
   let titleArrived!: () => void;
   const chatRequest = new Promise<void>((resolve) => { chatArrived = resolve; });
@@ -992,7 +969,7 @@ function titleSystemInstruction(body: string): string {
 }
 
 test("fx ask tells the title model that you means fx while keeping the request prefix", async () => {
-  const root = createFixtureRoot("ask-identity", JSON.stringify({ session_titles: true }));
+  const root = createFixtureRoot("ask-identity");
   const tracePath = join(root.home, "trace.log");
   const gateway = startTitleAwareGateway(tracePath);
   try {
@@ -1172,7 +1149,7 @@ function startLoginGateway(titles: Array<(body: string, headers: Headers) => Res
 }
 
 async function askWithLogin(label: string, titles: (home: string) => Array<(body: string, headers: Headers) => Response>) {
-  const root = createFixtureRoot(label, JSON.stringify({ session_titles: true }));
+  const root = createFixtureRoot(label);
   const tracePath = join(root.root, "trace.log");
   const issuer = startFakeIssuer({ refresh: () => "unexpected-refresh" });
   writeFxLogin(root.home, issuer.issuerUrl, "launch-token");
@@ -1432,7 +1409,7 @@ test("fx ask does not send the title again when the gateway refuses it with 403"
 }, 45_000);
 
 test("fx ask sends a static key's rejected title once", async () => {
-  const root = createFixtureRoot("static-key-401", JSON.stringify({ session_titles: true }));
+  const root = createFixtureRoot("static-key-401");
   const tracePath = join(root.root, "trace.log");
   const rejected = titleFor(() => false);
   const gateway = startLoginGateway([rejected, rejected], tracePath);
@@ -1717,7 +1694,7 @@ function createIsolatedReasoningFixture(): { home: string; workspace: string } {
   const workspace = join(home, "workspace");
   mkdirSync(join(home, ".fx"), { recursive: true });
   mkdirSync(workspace, { recursive: true });
-  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ session_titles: true }));
+  writeFileSync(join(home, ".fx", "settings.json"), "{}");
   return { home, workspace: realpathSync(workspace) };
 }
 
