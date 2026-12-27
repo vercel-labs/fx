@@ -13,6 +13,7 @@ const build_options = @import("build_options");
 const skills_built = !build_options.libfx_kernel;
 // libfx's kernel leaves `cache_warmer` null, and single-threaded builds (wasm) run no warmer task.
 const cache_warming_built = !build_options.libfx_kernel and !builtin.single_threaded;
+const own_fitted_body = cache_warming_built or builtin.is_test;
 // libfx artifacts start no subagent host, so `deps.live_tool_authority` is never populated.
 const live_tool_authority_built = !build_options.libfx;
 const agent_steps = @import("../../config/agent_steps.zig");
@@ -9974,7 +9975,7 @@ noinline fn buildFittedRequest(
     tool_text_limit: usize,
     trace_ctx: TraceContext,
 ) !?[]u8 {
-    const alloc_body = if (comptime cache_warming_built) body_alloc else arena;
+    const alloc_body = if (comptime own_fitted_body) body_alloc else arena;
     const built = (try provider.buildRequest(alloc_body, request.*)) orelse return null;
     var evicted_for_bytes = prebuild_for_bytes;
     const fitted = try fitRequestImages(arena, alloc_body, provider, request, built, limits, &evicted_for_bytes, tool_text_limit, trace_ctx);
@@ -9997,7 +9998,7 @@ fn fitRequestImages(
     trace_ctx: TraceContext,
 ) ![]u8 {
     var body = first_body;
-    errdefer if (comptime cache_warming_built) mem_utils.free(body_alloc, body);
+    errdefer if (comptime own_fitted_body) mem_utils.free(body_alloc, body);
     while (true) {
         const projection = try request_image_budget.withholdOldestImages(arena, request.messages, body.len, limits, tool_text_limit);
         if (projection.withheld == 0) return body;
@@ -10014,7 +10015,7 @@ fn fitRequestImages(
             rebuilt.len,
             limits.max_request_bytes,
         });
-        if (comptime cache_warming_built) mem_utils.free(body_alloc, body);
+        if (comptime own_fitted_body) mem_utils.free(body_alloc, body);
         request.* = smaller;
         body = rebuilt;
     }
@@ -10039,7 +10040,7 @@ fn holdImagesToBlocks(
     tool_text_limit: usize,
     trace_ctx: TraceContext,
 ) ![]u8 {
-    errdefer if (comptime cache_warming_built) mem_utils.free(body_alloc, body);
+    errdefer if (comptime own_fitted_body) mem_utils.free(body_alloc, body);
     const kept = (try request_image_budget.imageSizes(arena, request.messages)).len;
     const cut = sizes.len -| kept;
     const rounded_cut = request_image_budget.blockCut(sizes, cut, limits);
@@ -10057,7 +10058,7 @@ fn holdImagesToBlocks(
             rebuilt.len,
             limits.max_request_bytes,
         });
-        if (comptime cache_warming_built) mem_utils.free(body_alloc, rebuilt);
+        if (comptime own_fitted_body) mem_utils.free(body_alloc, rebuilt);
         return body;
     }
     debug_trace.eventf("images", "request_images_withheld_to_block", trace_ctx, "reason={s} count={d} withheld={d} cut={d} block_cut={d} request_bytes_before={d} request_bytes_after={d}", .{
@@ -10069,7 +10070,7 @@ fn holdImagesToBlocks(
         body.len,
         rebuilt.len,
     });
-    if (comptime cache_warming_built) mem_utils.free(body_alloc, body);
+    if (comptime own_fitted_body) mem_utils.free(body_alloc, body);
     request.* = rounded;
     return rebuilt;
 }
