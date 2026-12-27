@@ -2537,53 +2537,41 @@ pub fn clipboardImageAttachmentFromBytes(alloc: std.mem.Allocator, bytes: []cons
     };
 }
 
-const clipboard_export_too_large_exit: u8 = 2;
-
-const ClipboardExportStatus = enum {
-    exported,
-    no_image,
-    too_large,
-};
-
-fn classifyClipboardExportExit(exit_code: ?u8) ClipboardExportStatus {
-    const code = exit_code orelse return .no_image;
-    return switch (code) {
-        0 => .exported,
-        clipboard_export_too_large_exit => .too_large,
-        else => .no_image,
-    };
-}
+// Distinct from osascript's own exit 1 (script error) and exit 2 (usage error).
+const clipboard_export_too_large_exit: u8 = 65;
+// Cap uncompressed pasteboard input (e.g. RGBA TIFF) before NSBitmapImageRep decode.
+const max_raw_clipboard_image_bytes: usize = max_source_image_bytes * 4;
 
 const clipboard_export_script = std.fmt.comptimePrint(
     \\function run(argv) {{
     \\  ObjC.import("AppKit");
     \\  ObjC.import("stdlib");
     \\  var maxBytes = {d};
+    \\  var maxRawBytes = {d};
     \\  var outPath = argv[0];
     \\  if (!outPath) $.exit(1);
     \\  var pb = $.NSPasteboard.generalPasteboard;
     \\  var out = pb.dataForType("public.png");
-    \\  if (out && !out.isNil()) {{
-    \\    var n = Number(out.length);
-    \\    if (!(n > 0)) $.exit(1);
-    \\    if (n > maxBytes) $.exit({d});
+    \\  var outLen = out && !out.isNil() ? Number(out.length) : 0;
+    \\  if (outLen > 0) {{
+    \\    if (outLen > maxBytes) $.exit({d});
     \\  }} else {{
     \\    var types = ["public.jpeg", "com.compuserve.gif", "public.heic", "org.webmproject.webp", "public.tiff"];
     \\    var kind = pb.availableTypeFromArray($.NSArray.arrayWithArray(types));
     \\    if (!kind || kind.isNil()) $.exit(1);
     \\    var raw = pb.dataForType(kind);
     \\    var rawLen = raw && !raw.isNil() ? Number(raw.length) : 0;
-    \\    if (rawLen > maxBytes * 4) $.exit({d});
+    \\    if (rawLen > maxRawBytes) $.exit({d});
     \\    var rep = rawLen > 0 ? $.NSBitmapImageRep.imageRepWithData(raw) : null;
     \\    if ((!rep || rep.isNil()) && ObjC.unwrap(kind) !== "public.tiff") {{
     \\      raw = pb.dataForType("public.tiff");
     \\      rawLen = raw && !raw.isNil() ? Number(raw.length) : 0;
-    \\      if (rawLen > maxBytes * 4) $.exit({d});
+    \\      if (rawLen > maxRawBytes) $.exit({d});
     \\      rep = rawLen > 0 ? $.NSBitmapImageRep.imageRepWithData(raw) : null;
     \\    }}
     \\    if (!rep || rep.isNil()) $.exit(1);
     \\    out = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $({{}}));
-    \\    var outLen = out && !out.isNil() ? Number(out.length) : 0;
+    \\    outLen = out && !out.isNil() ? Number(out.length) : 0;
     \\    if (!(outLen > 0)) $.exit(1);
     \\    if (outLen > maxBytes) $.exit({d});
     \\  }}
@@ -2593,6 +2581,7 @@ const clipboard_export_script = std.fmt.comptimePrint(
     \\
 , .{
     max_source_image_bytes,
+    max_raw_clipboard_image_bytes,
     clipboard_export_too_large_exit,
     clipboard_export_too_large_exit,
     clipboard_export_too_large_exit,
@@ -2623,13 +2612,17 @@ pub fn loadClipboardImageAttachment(alloc: std.mem.Allocator, budget: CaptureBud
     defer alloc.free(temp_path);
 
     const argv = clipboardExportArgv(temp_path);
-    return switch (classifyClipboardExportExit(try runBoundedChildExit(&argv, budget))) {
-        .exported => .{
+    const exit_code = try runBoundedChildExit(&argv, budget) orelse return error.NoClipboardImage;
+    return switch (exit_code) {
+        0 => .{
             .attachment = try loadImageAttachment(alloc, temp_path),
             .source_dir = source_dir,
         },
-        .too_large => error.ImageTooLarge,
-        .no_image => error.NoClipboardImage,
+        clipboard_export_too_large_exit => {
+            debug_trace.logf("images", "event=clipboard_export_stopped reason=too_large limit={d}", .{max_source_image_bytes});
+            return error.ImageTooLarge;
+        },
+        else => error.NoClipboardImage,
     };
 }
 
@@ -6066,18 +6059,15 @@ test "clipboard export argv uses JXA and passes the output path verbatim after -
     try std.testing.expect(std.mem.find(u8, argv[4], "set outFile") == null);
 }
 
-test "clipboard export exit classification and bounded child exit code" {
-    try std.testing.expectEqual(ClipboardExportStatus.exported, classifyClipboardExportExit(0));
-    try std.testing.expectEqual(ClipboardExportStatus.no_image, classifyClipboardExportExit(1));
-    try std.testing.expectEqual(ClipboardExportStatus.too_large, classifyClipboardExportExit(clipboard_export_too_large_exit));
-    try std.testing.expectEqual(ClipboardExportStatus.no_image, classifyClipboardExportExit(3));
-    try std.testing.expectEqual(ClipboardExportStatus.no_image, classifyClipboardExportExit(null));
+test "bounded child exit code distinguishes exit 0, 1, 2, 65, and signal" {
     try std.testing.expectEqual(@as(?u8, 0), try runBoundedChildExit(&.{ "/bin/sh", "-c", "exit 0" }, .{}));
+    try std.testing.expectEqual(@as(?u8, 1), try runBoundedChildExit(&.{ "/bin/sh", "-c", "exit 1" }, .{}));
     try std.testing.expectEqual(@as(?u8, 2), try runBoundedChildExit(&.{ "/bin/sh", "-c", "exit 2" }, .{}));
+    try std.testing.expectEqual(@as(?u8, clipboard_export_too_large_exit), try runBoundedChildExit(&.{ "/bin/sh", "-c", "exit 65" }, .{}));
     try std.testing.expectEqual(@as(?u8, null), try runBoundedChildExit(&.{ "/bin/sh", "-c", "kill -9 $$" }, .{}));
 }
 
-test "clipboard export argv and exit classifier hold invariants on seeded random inputs" {
+test "clipboard export argv keeps the output path verbatim after -- on seeded random paths" {
     var prng: std.Random.DefaultPrng = .init(0xc11b_e907);
     const random = prng.random();
     var buf: [256]u8 = undefined;
@@ -6108,14 +6098,4 @@ test "clipboard export argv and exit classifier hold invariants on seeded random
         try std.testing.expectEqual(sample.ptr, argv[6].ptr);
         try std.testing.expectEqual(sample.len, argv[6].len);
     }
-    for (0..256) |code| {
-        const byte: u8 = @intCast(code);
-        const expected: ClipboardExportStatus = switch (byte) {
-            0 => .exported,
-            clipboard_export_too_large_exit => .too_large,
-            else => .no_image,
-        };
-        try std.testing.expectEqual(expected, classifyClipboardExportExit(byte));
-    }
-    try std.testing.expectEqual(ClipboardExportStatus.no_image, classifyClipboardExportExit(null));
 }

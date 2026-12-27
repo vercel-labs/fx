@@ -1942,9 +1942,14 @@ function writeClipboardStub(binDir: string, stubDir: string): void {
       "  echo \"exit 0 $$\" >> \"$dir/log\"",
       "  exit 0",
       "fi",
-      "if [ \"$kind\" = too_large ]; then",
-      "  echo \"exit 2 $$\" >> \"$dir/log\"",
-      "  exit 2",
+      "if [ \"$kind\" = too_large ] && [ -n \"$out\" ]; then",
+      "  echo \"exit 65 $$\" >> \"$dir/log\"",
+      "  exit 65",
+      "fi",
+      "if [ \"$kind\" = payload ] && [ -n \"$out\" ] && [ -f \"$dir/payload\" ]; then",
+      "  cp \"$dir/payload\" \"$out\"",
+      "  echo \"exit 0 $$\" >> \"$dir/log\"",
+      "  exit 0",
       "fi",
       "echo \"exit 1 $$\" >> \"$dir/log\"",
       "exit 1",
@@ -2119,7 +2124,7 @@ describe.skipIf(!tmuxAvailable() || process.platform !== "darwin")("tui: clipboa
   );
 
   test(
-    "Ctrl+V shows the too-large notice on exit 2 without falling back to pbpaste",
+    "Ctrl+V shows the too-large notice on exit 65 without falling back to pbpaste",
     async () => {
       const workDir = mkdtempSync(join(tmpdir(), "fx-clipboard-toolarge-"));
       const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("unused"));
@@ -2131,7 +2136,7 @@ describe.skipIf(!tmuxAvailable() || process.platform !== "darwin")("tui: clipboa
         await session.waitForComposer(10_000);
 
         await session.sendKeys("C-v");
-        await waitForStubLog(launched.stubDir, (lines) => lines.some((line) => line.startsWith("exit 2 ")), 5_000);
+        await waitForStubLog(launched.stubDir, (lines) => lines.some((line) => line.startsWith("exit 65 ")), 5_000);
         await session.waitForText("more than the 64 MiB fx reads", 5_000);
         const log = clipboardStubLog(launched.stubDir);
         expect(log.some((line) => line.startsWith("pbpaste "))).toBe(false);
@@ -2168,6 +2173,70 @@ describe.skipIf(!tmuxAvailable() || process.platform !== "darwin")("tui: clipboa
 
         writeFileSync(join(launched.stubDir, "release"), "");
         await session.waitForPane((pane) => pane.includes("[Image 1]"), 10_000);
+        expect(readFileSync(launched.stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway.stop();
+        rmSync(workDir, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "/paste stays alive across seeded random clipboard export outcomes (outside fuzz)",
+    async () => {
+      const workDir = mkdtempSync(join(tmpdir(), "fx-clipboard-fuzz-"));
+      const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("unused"));
+      try {
+        const launched = await launchClipboardSession(workDir, gateway);
+        session = launched.tui;
+        writeFileSync(join(launched.stubDir, "release"), "");
+        await session.waitForComposer(10_000);
+
+        // Fixed-seed deterministic LCG over random export outcomes (no real clipboard).
+        let state = 0x20261227 >>> 0;
+        const nextU32 = () => {
+          state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+          return state;
+        };
+        const trials = 12;
+        for (let i = 0; i < trials; i += 1) {
+          const mode = nextU32() % 4;
+          if (mode === 0) {
+            writeFileSync(join(launched.stubDir, "result"), "none");
+          } else if (mode === 1) {
+            writeFileSync(join(launched.stubDir, "result"), "too_large");
+          } else if (mode === 2) {
+            const len = nextU32() % 64;
+            const bytes = Buffer.alloc(len);
+            for (let j = 0; j < len; j += 1) bytes[j] = nextU32() & 0xff;
+            if (nextU32() % 2 === 0 && len >= 8) {
+              Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(bytes);
+            }
+            writeFileSync(join(launched.stubDir, "payload"), bytes);
+            writeFileSync(join(launched.stubDir, "result"), "payload");
+          } else {
+            writeFileSync(join(launched.stubDir, "result"), "image");
+          }
+          const prevExits = clipboardStubLog(launched.stubDir).filter((l) => l.startsWith("exit ")).length;
+          await session.sendText("/paste");
+          await waitForStubLog(
+            launched.stubDir,
+            (lines) => lines.filter((l) => l.startsWith("exit ")).length > prevExits,
+            5_000,
+          );
+          if (mode === 3) {
+            await session.waitForPane((pane) => pane.includes("[Image "), 5_000);
+            await session.sendKeys("C-u");
+          }
+        }
+        await session.sendLiteral("FUZZ_ALIVE");
+        await session.waitForPane((pane) => pane.includes("FUZZ_ALIVE"), 5_000);
+        expect(gateway.requests).toHaveLength(0);
         expect(readFileSync(launched.stderrPath, "utf8")).toBe("");
       } finally {
         if (session) {
