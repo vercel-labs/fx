@@ -2537,9 +2537,76 @@ pub fn clipboardImageAttachmentFromBytes(alloc: std.mem.Allocator, bytes: []cons
     };
 }
 
-/// Exports the clipboard image with osascript into a temp folder and loads
-/// it. osascript can take seconds on a large image, so this runs off the
-/// input loop (`clipboard_read.zig`), and `budget` stops it: a set cancel
+const clipboard_export_too_large_exit: u8 = 2;
+
+const ClipboardExportStatus = enum {
+    exported,
+    no_image,
+    too_large,
+};
+
+fn classifyClipboardExportExit(exit_code: ?u8) ClipboardExportStatus {
+    const code = exit_code orelse return .no_image;
+    return switch (code) {
+        0 => .exported,
+        clipboard_export_too_large_exit => .too_large,
+        else => .no_image,
+    };
+}
+
+const clipboard_export_script = std.fmt.comptimePrint(
+    \\function run(argv) {{
+    \\  ObjC.import("AppKit");
+    \\  ObjC.import("stdlib");
+    \\  var maxBytes = {d};
+    \\  var outPath = argv[0];
+    \\  if (!outPath) $.exit(1);
+    \\  var pb = $.NSPasteboard.generalPasteboard;
+    \\  var out = pb.dataForType("public.png");
+    \\  if (out && !out.isNil()) {{
+    \\    var n = Number(out.length);
+    \\    if (!(n > 0)) $.exit(1);
+    \\    if (n > maxBytes) $.exit({d});
+    \\  }} else {{
+    \\    var types = ["public.jpeg", "com.compuserve.gif", "public.heic", "org.webmproject.webp", "public.tiff"];
+    \\    var kind = pb.availableTypeFromArray($.NSArray.arrayWithArray(types));
+    \\    if (!kind || kind.isNil()) $.exit(1);
+    \\    var raw = pb.dataForType(kind);
+    \\    var rawLen = raw && !raw.isNil() ? Number(raw.length) : 0;
+    \\    if (rawLen > maxBytes * 4) $.exit({d});
+    \\    var rep = rawLen > 0 ? $.NSBitmapImageRep.imageRepWithData(raw) : null;
+    \\    if ((!rep || rep.isNil()) && ObjC.unwrap(kind) !== "public.tiff") {{
+    \\      raw = pb.dataForType("public.tiff");
+    \\      rawLen = raw && !raw.isNil() ? Number(raw.length) : 0;
+    \\      if (rawLen > maxBytes * 4) $.exit({d});
+    \\      rep = rawLen > 0 ? $.NSBitmapImageRep.imageRepWithData(raw) : null;
+    \\    }}
+    \\    if (!rep || rep.isNil()) $.exit(1);
+    \\    out = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $({{}}));
+    \\    var outLen = out && !out.isNil() ? Number(out.length) : 0;
+    \\    if (!(outLen > 0)) $.exit(1);
+    \\    if (outLen > maxBytes) $.exit({d});
+    \\  }}
+    \\  if (!out.writeToFileAtomically(outPath, false)) $.exit(1);
+    \\  $.exit(0);
+    \\}}
+    \\
+, .{
+    max_source_image_bytes,
+    clipboard_export_too_large_exit,
+    clipboard_export_too_large_exit,
+    clipboard_export_too_large_exit,
+    clipboard_export_too_large_exit,
+});
+
+fn clipboardExportArgv(temp_path: []const u8) [7][]const u8 {
+    return .{ "osascript", "-l", "JavaScript", "-e", clipboard_export_script, "--", temp_path };
+}
+
+/// Exports the clipboard image with osascript (JXA via `NSPasteboard`) into a
+/// temp folder and loads it. PNG bytes are written unchanged; other image types
+/// are converted to PNG so `fitPng` can still shrink oversized copies. Runs off
+/// the input loop (`clipboard_read.zig`), and `budget` stops it: a set cancel
 /// flag or a passed deadline kills osascript within one poll and returns
 /// `error.Cancelled` or `error.TimedOut`. Over SSH the callers ask the
 /// terminal instead (`nativeClipboardImageReadable`), so this never runs there.
@@ -2555,27 +2622,15 @@ pub fn loadClipboardImageAttachment(alloc: std.mem.Allocator, budget: CaptureBud
     const temp_path = try std.Io.Dir.path.join(alloc, &.{ source_dir, "clipboard.png" });
     defer alloc.free(temp_path);
 
-    const write_script = try alloc.print(
-        "set outFile to POSIX file \"{s}\"\n" ++
-            "set pngData to the clipboard as «class PNGf»\n" ++
-            "set fileRef to open for access outFile with write permission\n" ++
-            "set eof fileRef to 0\n" ++
-            "write pngData to fileRef\n" ++
-            "close access fileRef\n",
-        .{temp_path},
-    );
-    defer alloc.free(write_script);
-
-    const argv = [_][]const u8{ "osascript", "-e", write_script };
-    if (try runBoundedChild(&argv, budget)) {
-        const attachment = try loadImageAttachment(alloc, temp_path);
-        return .{
-            .attachment = attachment,
+    const argv = clipboardExportArgv(temp_path);
+    return switch (classifyClipboardExportExit(try runBoundedChildExit(&argv, budget))) {
+        .exported => .{
+            .attachment = try loadImageAttachment(alloc, temp_path),
             .source_dir = source_dir,
-        };
-    }
-
-    return error.NoClipboardImage;
+        },
+        .too_large => error.ImageTooLarge,
+        .no_image => error.NoClipboardImage,
+    };
 }
 
 const bounded_child_poll_ns: u64 = 10 * std.time.ns_per_ms;
@@ -2586,6 +2641,10 @@ const bounded_child_poll_ns: u64 = 10 * std.time.ns_per_ms;
 /// the child with SIGKILL, reaps it, then returns `error.Cancelled` or
 /// `error.TimedOut`.
 fn runBoundedChild(argv: []const []const u8, budget: CaptureBudget) !bool {
+    return (try runBoundedChildExit(argv, budget)) == 0;
+}
+
+fn runBoundedChildExit(argv: []const []const u8, budget: CaptureBudget) !?u8 {
     const zio = io_mod.getIo();
     const spawned = try process_group.spawn(zio, .{
         .argv = argv,
@@ -2598,7 +2657,7 @@ fn runBoundedChild(argv: []const []const u8, budget: CaptureBudget) !bool {
     defer process_group.killAndReap(&child, spawned.slot, "clipboard image read");
     while (true) {
         const reaped = process_group.reapIfExited(&child, spawned.slot) catch return error.ProcessNotFound;
-        if (reaped) |term| return term == .exited and term.exited == 0;
+        if (reaped) |term| return if (term == .exited) term.exited else null;
         budget.check() catch |err| {
             debug_trace.logf("images", "event=clipboard_export_stopped reason={s}", .{@errorName(err)});
             return err;
@@ -5987,4 +6046,76 @@ test "the clipboard image export holds at the process door once a close saved" {
         }
     };
     try std.testing.expect(try testing_close_hold.heldAfterSave(Export.run, .{}));
+}
+
+test "clipboard export argv uses JXA and passes the output path verbatim after --" {
+    const path = "/tmp/fx-image-snapshots-0123456789abcdef/clipboard.png";
+    const argv = clipboardExportArgv(path);
+    try std.testing.expectEqualStrings("osascript", argv[0]);
+    try std.testing.expectEqualStrings("-l", argv[1]);
+    try std.testing.expectEqualStrings("JavaScript", argv[2]);
+    try std.testing.expectEqualStrings("-e", argv[3]);
+    try std.testing.expectEqualStrings("--", argv[5]);
+    try std.testing.expectEqualStrings(path, argv[6]);
+    try std.testing.expect(std.mem.find(u8, argv[4], path) == null);
+    var cap_buf: [32]u8 = undefined;
+    const cap_text = try std.mem.print(&cap_buf, "{d}", .{max_source_image_bytes});
+    try std.testing.expect(std.mem.find(u8, argv[4], cap_text) != null);
+    try std.testing.expect(std.mem.find(u8, argv[4], "public.png") != null);
+    try std.testing.expect(std.mem.find(u8, argv[4], "Number(") != null);
+    try std.testing.expect(std.mem.find(u8, argv[4], "set outFile") == null);
+}
+
+test "clipboard export exit classification and bounded child exit code" {
+    try std.testing.expectEqual(ClipboardExportStatus.exported, classifyClipboardExportExit(0));
+    try std.testing.expectEqual(ClipboardExportStatus.no_image, classifyClipboardExportExit(1));
+    try std.testing.expectEqual(ClipboardExportStatus.too_large, classifyClipboardExportExit(clipboard_export_too_large_exit));
+    try std.testing.expectEqual(ClipboardExportStatus.no_image, classifyClipboardExportExit(3));
+    try std.testing.expectEqual(ClipboardExportStatus.no_image, classifyClipboardExportExit(null));
+    try std.testing.expectEqual(@as(?u8, 0), try runBoundedChildExit(&.{ "/bin/sh", "-c", "exit 0" }, .{}));
+    try std.testing.expectEqual(@as(?u8, 2), try runBoundedChildExit(&.{ "/bin/sh", "-c", "exit 2" }, .{}));
+    try std.testing.expectEqual(@as(?u8, null), try runBoundedChildExit(&.{ "/bin/sh", "-c", "kill -9 $$" }, .{}));
+}
+
+test "clipboard export argv and exit classifier hold invariants on seeded random inputs" {
+    var prng: std.Random.DefaultPrng = .init(0xc11b_e907);
+    const random = prng.random();
+    var buf: [256]u8 = undefined;
+    const special = [_][]const u8{
+        "",
+        "-leading",
+        "--flag",
+        "path with spaces/clipboard.png",
+        "quote\"and'and\\and\nnewline",
+        "«class PNGf»",
+    };
+    for (special) |sample| {
+        const argv = clipboardExportArgv(sample);
+        try std.testing.expectEqualStrings("--", argv[5]);
+        try std.testing.expectEqual(sample.ptr, argv[6].ptr);
+        try std.testing.expectEqual(sample.len, argv[6].len);
+    }
+    for (0..500) |_| {
+        const len = random.uintLessThan(usize, buf.len + 1);
+        random.bytes(buf[0..len]);
+        const sample = buf[0..len];
+        const argv = clipboardExportArgv(sample);
+        try std.testing.expectEqualStrings("osascript", argv[0]);
+        try std.testing.expectEqualStrings("-l", argv[1]);
+        try std.testing.expectEqualStrings("JavaScript", argv[2]);
+        try std.testing.expectEqualStrings("-e", argv[3]);
+        try std.testing.expectEqualStrings("--", argv[5]);
+        try std.testing.expectEqual(sample.ptr, argv[6].ptr);
+        try std.testing.expectEqual(sample.len, argv[6].len);
+    }
+    for (0..256) |code| {
+        const byte: u8 = @intCast(code);
+        const expected: ClipboardExportStatus = switch (byte) {
+            0 => .exported,
+            clipboard_export_too_large_exit => .too_large,
+            else => .no_image,
+        };
+        try std.testing.expectEqual(expected, classifyClipboardExportExit(byte));
+    }
+    try std.testing.expectEqual(ClipboardExportStatus.no_image, classifyClipboardExportExit(null));
 }

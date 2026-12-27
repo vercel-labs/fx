@@ -1934,11 +1934,17 @@ function writeClipboardStub(binDir: string, stubDir: string): void {
       "  if [ \"$i\" -gt 600 ]; then echo \"gave-up $$\" >> \"$dir/log\"; exit 1; fi",
       "  sleep 0.05",
       "done",
-      "out=$(printf '%s\\n' \"$2\" | sed -n 's/^set outFile to POSIX file \"\\(.*\\)\"$/\\1/p')",
-      "if [ \"$(cat \"$dir/result\" 2>/dev/null)\" = image ] && [ -n \"$out\" ]; then",
+      "out=''",
+      "if [ \"$1\" = '-l' ] && [ \"$2\" = 'JavaScript' ] && [ \"$3\" = '-e' ] && [ \"$5\" = '--' ]; then out=\"$6\"; fi",
+      "kind=\"$(cat \"$dir/result\" 2>/dev/null)\"",
+      "if [ \"$kind\" = image ] && [ -n \"$out\" ]; then",
       `  cp '${CLIPBOARD_PNG}' "$out"`,
       "  echo \"exit 0 $$\" >> \"$dir/log\"",
       "  exit 0",
+      "fi",
+      "if [ \"$kind\" = too_large ]; then",
+      "  echo \"exit 2 $$\" >> \"$dir/log\"",
+      "  exit 2",
       "fi",
       "echo \"exit 1 $$\" >> \"$dir/log\"",
       "exit 1",
@@ -1949,7 +1955,10 @@ function writeClipboardStub(binDir: string, stubDir: string): void {
   // Ctrl+V pastes the clipboard text when the read finds no image; this keeps
   // that read off the developer's clipboard too.
   const pbpaste = join(binDir, "pbpaste");
-  writeFileSync(pbpaste, "#!/bin/sh\nexit 0\n");
+  writeFileSync(
+    pbpaste,
+    `#!/bin/sh\necho "pbpaste $$" >> '${stubDir}/log'\nexit 0\n`,
+  );
   chmodSync(pbpaste, 0o755);
 }
 
@@ -2096,6 +2105,69 @@ describe.skipIf(!tmuxAvailable() || process.platform !== "darwin")("tui: clipboa
         // Killed, not finished: the stub never logged its exit.
         expect(clipboardStubLog(launched.stubDir).some((line) => line.startsWith("exit "))).toBe(false);
         expect(gateway.requests).toHaveLength(0);
+        expect(readFileSync(launched.stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway.stop();
+        rmSync(workDir, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "Ctrl+V shows the too-large notice on exit 2 without falling back to pbpaste",
+    async () => {
+      const workDir = mkdtempSync(join(tmpdir(), "fx-clipboard-toolarge-"));
+      const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("unused"));
+      try {
+        const launched = await launchClipboardSession(workDir, gateway);
+        session = launched.tui;
+        writeFileSync(join(launched.stubDir, "result"), "too_large");
+        writeFileSync(join(launched.stubDir, "release"), "");
+        await session.waitForComposer(10_000);
+
+        await session.sendKeys("C-v");
+        await waitForStubLog(launched.stubDir, (lines) => lines.some((line) => line.startsWith("exit 2 ")), 5_000);
+        await session.waitForText("more than the 64 MiB fx reads", 5_000);
+        const log = clipboardStubLog(launched.stubDir);
+        expect(log.some((line) => line.startsWith("pbpaste "))).toBe(false);
+        expect(gateway.requests).toHaveLength(0);
+        expect(readFileSync(launched.stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway.stop();
+        rmSync(workDir, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "Esc during a slow clipboard read keeps the composer responsive and lets the read finish",
+    async () => {
+      const workDir = mkdtempSync(join(tmpdir(), "fx-clipboard-esc-"));
+      const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("unused"));
+      try {
+        const launched = await launchClipboardSession(workDir, gateway);
+        session = launched.tui;
+        writeFileSync(join(launched.stubDir, "result"), "image");
+        await session.waitForComposer(10_000);
+
+        await session.sendKeys("C-v");
+        await waitForStubLog(launched.stubDir, (lines) => lines.some((line) => line.startsWith("start ")), 5_000);
+        await session.sendKeys("Escape");
+        await session.sendLiteral("still alive");
+        await session.waitForPane((pane) => pane.includes("still alive"), 3_000);
+
+        writeFileSync(join(launched.stubDir, "release"), "");
+        await session.waitForPane((pane) => pane.includes("[Image 1]"), 10_000);
         expect(readFileSync(launched.stderrPath, "utf8")).toBe("");
       } finally {
         if (session) {
