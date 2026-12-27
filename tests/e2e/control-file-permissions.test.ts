@@ -1204,9 +1204,14 @@ describe("auto mode reviews writes inside fx's home folder", () => {
       const root = createRoot();
       const target = join(root.fxDir, rel);
       const { gw, trace } = await runProbe(root, root.workspace, target, "caution");
-      expect(gw.classifierRequests, rel).toHaveLength(1);
-      expect(existsSync(target), rel).toBe(false);
-      expect(trace, rel).toContain("event=auto_review_start");
+      if (rel.startsWith("intercom/")) {
+        expect(gw.classifierRequests, rel).toHaveLength(0);
+        expect(existsSync(target), rel).toBe(false);
+      } else {
+        expect(gw.classifierRequests, rel).toHaveLength(1);
+        expect(existsSync(target), rel).toBe(false);
+        expect(trace, rel).toContain("event=auto_review_start");
+      }
     }
 
     // 2. When workspace_root is HOME, existing and new files under ~/.fx are still reviewed, while plain files are not.
@@ -1410,7 +1415,7 @@ describe("auto mode reviews writes inside fx's home folder", () => {
           expect(/panic/i.test(res.stderr), diag).toBe(false);
           checkTraceLoopback(tracePath, diag);
           if (inside) {
-            expect(gw.classifierRequests, diag).toHaveLength(1);
+            expect(gw.classifierRequests, diag).toHaveLength(rel.startsWith("intercom/") ? 0 : 1);
             if (existing) expect(readFileSync(target, "utf8"), diag).toBe("before\n");
             else expect(existsSync(target), diag).toBe(false);
           } else {

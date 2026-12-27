@@ -10705,7 +10705,7 @@ test "subagent approve check and bridge authorization deny when advertised MCP t
     defer arena.deinit();
 
     var check = SubagentApprovalCheck{ .runtime = rt.context() };
-    const subagent_verdict = try SubagentApprovalCheck.check(&check, arena.allocator(), .{ .id = "c1", .name = "mcp_fixture_echo", .arguments_json = "{}" });
+    const subagent_verdict = try SubagentApprovalCheck.check(&check, arena.allocator(), .{ .id = "c1", .name = "mcp_fixture_echo", .arguments_json = "{}" }, false);
     try std.testing.expect(subagent_verdict == .deny);
 
     var bridge: McpCallBridgeState = .{ .runtime = rt.context() };
