@@ -10,12 +10,16 @@ const io_mod = @import("../shared/io.zig");
 pub const Access = workspace_access.WorkspaceAccess;
 pub const AccessScope = workspace_access.AccessScope;
 pub const Error = workspace_access.Error;
+pub const UpgradeLaunchError = workspace_access.UpgradeLaunchError;
 pub const FileCompletionError = file_index.SearchError || path_completion.Error;
 
 pub const State = struct {
     access: Access = .{},
     scope_epoch: u64 = 0,
     directory_completion: directory_completion_job.Job = .{},
+    /// True once a `--add-dir` entry from startup is removed or cleared at runtime,
+    /// so an update restart does not replay the removed launch flag.
+    launch_dir_removed: bool = false,
 };
 
 pub fn Runtime(comptime App: type) type {
@@ -125,8 +129,23 @@ pub fn Runtime(comptime App: type) type {
             invalidateScope(app);
         }
 
+        pub fn applyUpgradeLaunch(
+            app: *App,
+            command_line_directories: []const []const u8,
+            saved_suppressed: bool,
+        ) UpgradeLaunchError!void {
+            try app.workspace.access.applyUpgradeLaunch(
+                app.alloc,
+                app.workspace_root,
+                command_line_directories,
+                saved_suppressed,
+            );
+            invalidateScope(app);
+        }
+
         /// Installs `replacement` and clears it after taking ownership.
         pub fn install(app: *App, replacement: *Access) bool {
+            if (app.workspace.access.commandLineSourceRemoved(replacement)) app.workspace.launch_dir_removed = true;
             if (comptime !runtime_profile.allows(App, .file_index)) {
                 app.workspace.access.deinit(app.alloc);
                 app.workspace.access = replacement.*;
@@ -256,11 +275,51 @@ test "interactive workspace runtime owns scope and index lifecycle" {
     try std.testing.expect(try TestRuntime.refreshAvailability(&app));
     try std.testing.expect(TestRuntime.scope(&app).additional_directories[0].active);
     try std.testing.expectEqual(@as(usize, 2), app.file_index.refreshed_count);
+    try std.testing.expect(!app.workspace.launch_dir_removed);
 
     var replacement = TestRuntime.access(&app).stageClear();
     const changed = TestRuntime.install(&app, &replacement);
     try std.testing.expect(changed);
+    try std.testing.expect(app.workspace.launch_dir_removed);
     try std.testing.expectEqual(@as(usize, 3), app.file_index.refreshed_count);
     try std.testing.expectEqual(@as(usize, 0), app.file_index.last_additional_count);
     try std.testing.expectEqual(@as(usize, 0), replacement.entries.len);
+}
+
+test "interactive workspace runtime rejects retargeted upgrade add-dir without advancing scope" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "primary", .default_dir);
+    try tmp.dir.createDir(io, "approved", .default_dir);
+    try tmp.dir.createDir(io, "victim", .default_dir);
+
+    const primary = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "primary");
+    defer alloc.free(primary);
+    const approved = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "approved");
+    defer alloc.free(approved);
+
+    try tmp.dir.deleteDir(io, "approved");
+    tmp.dir.symLink(io, "victim", "approved", .{ .is_directory = true }) catch |err| switch (err) {
+        error.AccessDenied => return error.SkipZigTest,
+        else => return err,
+    };
+
+    const TestApp = struct {
+        alloc: std.mem.Allocator,
+        workspace_root: []const u8,
+        workspace: State = .{},
+        file_index: TestFileIndex = .{},
+    };
+    const TestRuntime = Runtime(TestApp);
+    var app = TestApp{ .alloc = alloc, .workspace_root = primary };
+    defer TestRuntime.deinit(&app);
+
+    try std.testing.expectError(
+        error.RetargetedAdditionalDirectory,
+        TestRuntime.applyUpgradeLaunch(&app, &.{approved}, false),
+    );
+    try std.testing.expectEqual(@as(u64, 0), app.workspace.scope_epoch);
+    try std.testing.expectEqual(@as(usize, 0), TestRuntime.scope(&app).additional_directories.len);
 }

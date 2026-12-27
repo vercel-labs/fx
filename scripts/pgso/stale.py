@@ -77,6 +77,7 @@ from scripts.pgso.corpus import load_corpus, run_corpus
 from scripts.pgso.model import (
     PgsoError,
     copy_file,
+    entry_present,
     generic_base,
     is_renumbered_generic,
     move_file,
@@ -91,14 +92,14 @@ from scripts.pgso.pipeline import (
     ArtifactSpec,
     PipelinePaths,
     apply_profile,
-    build_control,
+    build_control_and_bitcode,
     build_instrumented,
     check_profile_use_stderr,
     collect_cold_rodata_exclude_functions,
     collect_no_merge_functions,
-    emit_bitcode,
     exempt_cold_startup_functions,
     GENERATION_FLAGS,
+    TEMPORAL_PROFILE_TRACE_RESERVOIR_FLAG,
     instrumentation_argv,
     link_candidate,
     merge_profile_batch,
@@ -499,7 +500,15 @@ def read_night_records(toolchain: Toolchain, paths: PipelinePaths) -> dict[str, 
     text = paths.logs / "stale-night-profile.proftext"
     try:
         run_checked(
-            (str(toolchain.llvm_profdata), "merge", "--text", str(paths.merged_profile), "-o", str(text)),
+            (
+                str(toolchain.llvm_profdata),
+                "merge",
+                "--text",
+                TEMPORAL_PROFILE_TRACE_RESERVOIR_FLAG,
+                str(paths.merged_profile),
+                "-o",
+                str(text),
+            ),
             cwd=paths.root,
             env=os.environ.copy(),
             timeout_s=300,
@@ -554,7 +563,15 @@ def add_zero_records(toolchain: Toolchain, paths: PipelinePaths, records: StaleR
     write_text(zero, text, "stale zero-count records")
     merged = paths.merged_profile.with_name("stale-merged.profdata")
     run_checked(
-        (str(toolchain.llvm_profdata), "merge", str(paths.merged_profile), str(zero), "-o", str(merged)),
+        (
+            str(toolchain.llvm_profdata),
+            "merge",
+            TEMPORAL_PROFILE_TRACE_RESERVOIR_FLAG,
+            str(paths.merged_profile),
+            str(zero),
+            "-o",
+            str(merged),
+        ),
         cwd=paths.root,
         env=os.environ.copy(),
         timeout_s=300,
@@ -617,9 +634,18 @@ def load_night_profile(directory: pathlib.Path, target: str) -> NightProfile:
     profile_sha256 = read_sha256(profile, "night's profile")
     if profile_sha256 != profile_record.get("sha256"):
         raise PgsoError("the night's profile does not match its manifest")
-    lists = {name: directory / "logs" / name for name in night_lists(target)}
+    expected_lists = night_lists(target)
+    if (
+        target == "aarch64-macos"
+        and "startup_exemption" not in profile_record
+        and not any(entry_present(directory / "logs" / name) for name in STARTUP_LISTS)
+    ):
+        expected_lists = NIGHT_LISTS
+    lists = {name: directory / "logs" / name for name in expected_lists}
     for name, path in lists.items():
-        read_text(path, f"night's {name}")
+        content = read_text(path, f"night's {name}")
+        if name == "startup-order.txt" and not content.strip():
+            raise PgsoError("night's startup-order.txt is empty")
     source_sha = identity.get("source_sha")
     update_channel = identity.get("update_channel")
     if not isinstance(source_sha, str) or not isinstance(update_channel, str):
@@ -646,16 +672,15 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
     toolchain = Toolchain.discover(arguments.zig, arguments.llvm_bin, arguments.target)
     spec = ArtifactSpec(repo_root=REPO_ROOT, target=arguments.target, update_channel=night.update_channel)
 
-    control = build_control(toolchain, spec, paths)
+    control, bitcode_sha256 = build_control_and_bitcode(toolchain, spec, paths)
     control_identity = toolchain.platform.read_control_identity(toolchain, control, paths.logs / "control-load-commands.json")
-    bitcode_sha256 = emit_bitcode(toolchain, spec, paths)
 
     copy_file(night.profile, paths.merged_profile, "night's profile", "stale candidate profile")
     for name, path in night.lists.items():
         copy_file(path, paths.logs / name, f"night's {name}", f"stale candidate {name}")
     profiled_functions = profiled_function_count(toolchain, paths.merged_profile, paths.logs)
     # The same lists the nightly's candidate build passes for this target.
-    startup = has_startup_lists(arguments.target)
+    startup = "startup-exempt.txt" in night.lists
     exempt = (
         frozenset(line.strip() for line in read_text(paths.startup_exempt, "night's startup-exempt.txt").splitlines() if line.strip())
         if startup
@@ -773,9 +798,8 @@ def run_refresh(arguments: argparse.Namespace) -> pathlib.Path:
     corpus = load_corpus(arguments.corpus)
     spec = ArtifactSpec(repo_root=REPO_ROOT, target=arguments.target, update_channel="stable")
 
-    control = build_control(toolchain, spec, paths)
+    control, bitcode_sha256 = build_control_and_bitcode(toolchain, spec, paths)
     control_identity = toolchain.platform.read_control_identity(toolchain, control, paths.logs / "control-load-commands.json")
-    bitcode_sha256 = emit_bitcode(toolchain, spec, paths)
 
     smoke_profiles = build_instrumented(toolchain, paths, control_identity)
     merge_profile_batch(
@@ -800,8 +824,9 @@ def run_refresh(arguments: argparse.Namespace) -> pathlib.Path:
         startup_scenarios=startup_exclude_scenarios,
         startup_profile_dir=paths.startup_profiles,
     )
+    startup_exemption = None
     if startup_scenarios:
-        exempt_cold_startup_functions(
+        startup_exemption = exempt_cold_startup_functions(
             toolchain,
             paths,
             bitcode_sha256,
@@ -847,6 +872,7 @@ def run_refresh(arguments: argparse.Namespace) -> pathlib.Path:
             },
             "profile": {
                 "sha256": read_sha256(paths.merged_profile, "refreshed stale profile"),
+                **({"startup_exemption": startup_exemption} if startup_exemption is not None else {}),
             },
             "training_corpus": training_evidence,
         },

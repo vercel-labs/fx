@@ -36,6 +36,7 @@ import {
   tmuxAvailable,
   tmuxRawPasteFlags,
   tmuxShellCommand,
+  nonRepeatingText,
   shellQuote,
   shellWord,
 } from "./tmux-helpers";
@@ -2647,8 +2648,9 @@ describe.skipIf(SKIP)("tui: resize", () => {
         streams[turn].close();
       };
       // Long inert link destinations make each row large without thousands of rows.
+      let linkSeed = 0;
       const inertRow = (marker: string) => Array.from({ length: 14 }, (_, index) =>
-        `[${index === 0 ? marker : "."}](https://example.invalid/${"x".repeat(1000)})`
+        `[${index === 0 ? marker : "."}](https://example.invalid/xxxxxxxx${nonRepeatingText(992, linkSeed++ * 10)})`
       ).join("") + "\n\n";
       const old = (id: number) => id === 0
         ? inertRow("RETAIN_OLD_0000")

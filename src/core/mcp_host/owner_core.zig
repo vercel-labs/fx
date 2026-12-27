@@ -149,6 +149,7 @@ pub const Event = union(enum) {
     issue_failed: IssueFailed,
     engine_phase: struct { key: Key, phase: engine.Phase },
     engine_tools: struct { key: Key, ok: bool, fresh: bool, needs_auth: bool },
+    engine_tools_stale: struct { key: Key },
     engine_called: EngineCalled,
     engine_progress: EngineProgress,
     /// The call's 2026 input requests, as JSON text that lives until the
@@ -169,6 +170,7 @@ pub const Broadcast = union(enum) {
     tools: struct { ok: bool, fresh: bool, needs_auth: bool },
     status,
     stopped_idle,
+    tools_stale,
     elicitation_complete: u8,
     elicit_withdrawn: u8,
 };
@@ -262,6 +264,7 @@ pub fn step(state: *State, event: Event, out: *Output) void {
         .issue_failed => |failed| onIssueFailed(state, failed.call, out),
         .engine_phase => |phase| out.push(.{ .broadcast = .{ .key = phase.key, .what = .{ .phase = phase.phase } } }),
         .engine_tools => |tools| out.push(.{ .broadcast = .{ .key = tools.key, .what = .{ .tools = .{ .ok = tools.ok, .fresh = tools.fresh, .needs_auth = tools.needs_auth } } } }),
+        .engine_tools_stale => |stale| out.push(.{ .broadcast = .{ .key = stale.key, .what = .tools_stale } }),
         .engine_status => |status| out.push(.{ .broadcast = .{ .key = status.key, .what = .status } }),
         .engine_stopped_idle => |stopped| out.push(.{ .broadcast = .{ .key = stopped.key, .what = .stopped_idle } }),
         .engine_called => |called| onEngineCalled(state, called, out),
@@ -946,12 +949,16 @@ test "phase, tools, status, and stopped_idle go to every registered client" {
         .{ .engine_tools = .{ .key = key_a, .ok = true, .fresh = false, .needs_auth = false } },
         .{ .engine_status = .{ .key = key_a } },
         .{ .engine_stopped_idle = .{ .key = key_a } },
+        .{ .engine_tools_stale = .{ .key = key_a } },
     }) |event| {
         output = .{};
         step(&s, event, &output);
         try testing.expectEqual(@as(usize, 1), output.len);
         try testing.expectEqual(key_a[0], output.effects()[0].broadcast.key[0]);
     }
+    output = .{};
+    step(&s, .{ .engine_tools_stale = .{ .key = key_a } }, &output);
+    try testing.expect(output.effects()[0].broadcast.what == .tools_stale);
 }
 
 test "a cancel that comes before its call's handle is applied when it arrives" {

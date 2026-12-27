@@ -5,7 +5,7 @@ For each session count it builds a made-up profile, then runs
 `benchmarks/first_frame.py` with that profile as HOME and its workspace as the
 working directory. Plain fx checks at every launch whether the session `fx -c`
 opens there left an interrupted turn, so the CPU time of a launch shows any
-work that grows with saved sessions (RULES.md R2.2).
+work that grows with saved sessions (RULES.md P1).
 
 Each session is a closed root session with one committed turn, written the way
 fx writes it: `~/.fx/sessions/v2/<id>/log.jsonl` with checksummed lines, and one

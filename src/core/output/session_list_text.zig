@@ -50,7 +50,7 @@ pub const Live = struct {
 };
 
 /// Parses only canonical wire permission modes (`"ask"`, `"auto"`,
-/// `"full-access"`). Returns `null` for any other spelling (fail-closed, R4.2).
+/// `"full-access"`). Returns `null` for any other spelling (fail-closed, S1).
 pub fn parseWirePermissionMode(raw: []const u8) ?types.PermissionMode {
     inline for ([_]types.PermissionMode{ .ask, .auto, .yolo }) |mode| {
         if (std.mem.eql(u8, raw, mode.label())) return mode;
