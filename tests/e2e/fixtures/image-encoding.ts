@@ -96,7 +96,7 @@ export function pngPixelSize(png: Buffer): { width: number; height: number } {
   return { width: png.readUInt32BE(16), height: png.readUInt32BE(20) };
 }
 
-function pngChunk(type: string, data: Buffer): Buffer {
+export function pngChunk(type: string, data: Buffer): Buffer {
   const tag = Buffer.from(type), length = Buffer.alloc(4), checksum = Buffer.alloc(4);
   length.writeUInt32BE(data.length);
   let crc = 0xffffffff;

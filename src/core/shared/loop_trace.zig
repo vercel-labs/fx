@@ -73,6 +73,10 @@ pub fn noteKey() void {
     if (pass.on) pass.keys +|= 1;
 }
 
+pub fn noteKeys(count: usize) void {
+    if (pass.on) pass.keys +|= @intCast(@min(count, std.math.maxInt(@TypeOf(pass.keys))));
+}
+
 pub fn noteFrame() void {
     if (pass.on) pass.frames +|= 1;
 }
