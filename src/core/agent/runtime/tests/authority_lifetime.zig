@@ -139,6 +139,7 @@ const Obs = struct {
 const Auth = struct {
     poison: *Poison,
     gen: std.atomic.Value(u64) = std.atomic.Value(u64).init(1),
+    gens: []const u64 = &.{},
     live_mode: types.PermissionMode = .auto,
     authority_mode: types.PermissionMode = .auto,
     gen1_mode: ?types.PermissionMode = null,
@@ -156,7 +157,7 @@ const Auth = struct {
 
     fn resolve(raw: *anyopaque, alloc: Allocator, call: ToolCall, _: []const u8, _: []const u8, _: tool_dispatch.PermissionTargetKind) !runtime_deps.ResolvedLiveToolAuthority {
         const self: *@This() = @ptrCast(@alignCast(raw));
-        const gen = self.gen.load(.seq_cst);
+        const gen = if (self.resolves < self.gens.len) self.gens[self.resolves] else self.gen.load(.seq_cst);
         self.resolves += 1;
         _ = try alloc.alloc(u8, 4096);
         const root_id = try alloc.print("root-gen{d}", .{gen});
@@ -254,6 +255,7 @@ const Perm = struct {
     check_live: bool = true,
     decision: types.ToolPermissionDecision = .once,
     deny_ids: []const []const u8 = &.{},
+    deny_generation: ?u64 = null,
     waiting: ?*std.atomic.Value(bool) = null,
     release: ?*std.atomic.Value(bool) = null,
     requests: usize = 0,
@@ -281,6 +283,7 @@ const Perm = struct {
             }
         }
         if (hasId(self.deny_ids, call.id)) return .{ .decision = .policy_denied };
+        if (self.deny_generation) |deny_gen| if (live.generation == deny_gen) return .{ .decision = .policy_denied };
         return .{ .decision = self.decision, .execution_authority = .ordinary };
     }
 };
@@ -895,4 +898,64 @@ test "authority lifetime: failed allocation at every allocation of serial and pa
             try std.testing.expectEqual(@as(usize, 0), r.double_frees);
         }
     }
+}
+
+test "authority lifetime: two permission changes in one wait re-ask and the second denial blocks the call" {
+    const alloc = std.testing.allocator;
+    var poison = try Poison.init(64 * 1024 * 1024);
+    defer poison.deinit();
+    var guard = Guard.install(&poison);
+    defer guard.finish();
+    const calls = [_]ToolCall{toolCall("two-changes", "read_file", "{\"path\":\"a\"}")};
+    const completions = [_]FakeCompletion{ .{ .tool_calls = &calls }, .{ .content = "done" } };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var waiting = std.atomic.Value(bool).init(false);
+    var release = std.atomic.Value(bool).init(false);
+    var provider = Auth{ .poison = &poison, .gens = &.{ 1, 2, 3, 3, 3, 3 }, .gen1_mode = .ask, .authority_mode = .auto };
+    var perm = Perm{ .provider = &provider, .waiting = &waiting, .release = &release, .deny_generation = 3 };
+    hooks.permission_request_override = .{ .context = &perm, .request_fn = Perm.request };
+    hooks.live_tool_authority = provider.provider();
+    var exec_count: usize = 0;
+    const Exec = struct {
+        count: *usize,
+        fn run(raw: *anyopaque, _: runtime_tool_contracts.ToolExecutionRequest) !runtime_tool_contracts.ToolExecutionResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.count.* += 1;
+            return .{ .status = .success, .model_output = "ran" };
+        }
+    };
+    var exec = Exec{ .count = &exec_count };
+    hooks.tool_execution_override = .{ .context = &exec, .execute_fn = Exec.run };
+    var deps = hooks.deps();
+    deps.agent_stream_provider = gateway.provider();
+    deps.live_tool_authority = provider.provider();
+    var fixture = PromptFixture{};
+    const config = fixture.config();
+    var job = fixture.job();
+    job.permission_mode = .auto;
+    var run: PromptRun = .{ .alloc = alloc, .deps = &deps, .config = config, .job = job };
+    var joined = false;
+    const thread = try std.Thread.spawn(.{}, PromptRun.run, .{&run});
+    defer {
+        release.store(true, .seq_cst);
+        if (!joined) thread.join();
+        run.deinit();
+    }
+    try waitBarrier(&waiting, &run.done);
+    release.store(true, .seq_cst);
+    thread.join();
+    joined = true;
+    if (run.failure) |err| return err;
+    try std.testing.expectEqual(@as(usize, 0), exec_count);
+    try std.testing.expectEqual(@as(usize, 0), hooks.executed_call_ids.items.len);
+    try std.testing.expectEqual(@as(usize, 3), perm.requests);
+    try std.testing.expectEqual(@as(usize, 3), provider.resolves);
+    try std.testing.expectEqual(types.PermissionMode.ask, perm.modes[0]);
+    try std.testing.expectEqual(types.PermissionMode.auto, perm.modes[1]);
+    try std.testing.expectEqual(types.PermissionMode.auto, perm.modes[2]);
+    try provider.expectPoisoned();
+    try expectSessionRoundTrip(alloc, &hooks);
 }

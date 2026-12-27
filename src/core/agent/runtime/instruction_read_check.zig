@@ -2,6 +2,7 @@ const std = @import("std");
 const context_contract = @import("../../workspace/context_contract.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const types = @import("../../shared/types.zig");
+const testing_allocator = @import("../../shared/testing_allocator.zig");
 const tool_admission = @import("../../tooling/tool_admission.zig");
 const deps_mod = @import("deps.zig");
 
@@ -222,4 +223,77 @@ test "a root agent's outside rule file is judged under the live root mode and th
     try std.testing.expectEqual(types.PermissionMode.ask, TestHost.mode.?);
     try std.testing.expectEqual(@as(usize, 1), TestHost.grants.len);
     try std.testing.expect(!TestHost.had_live_authority);
+}
+
+const ReadAuthorityContent = struct {
+    fn resolve(_: *anyopaque, alloc: Allocator, call: types.ToolCall, _: []const u8, _: []const u8, _: tool_dispatch.PermissionTargetKind) anyerror!deps_mod.ResolvedLiveToolAuthority {
+        if (!std.mem.eql(u8, call.name, "read_file")) return error.TestUnexpectedCall;
+        _ = try alloc.alloc(u8, 64 * 1024);
+        const root_id = try alloc.dupe(u8, "read-root");
+        const tools = try alloc.alloc([]const u8, 1);
+        tools[0] = try alloc.dupe(u8, "read_file");
+        const integrations = try alloc.alloc([]const u8, 1);
+        integrations[0] = try alloc.dupe(u8, "mcp__server__tool");
+        const grants = try alloc.alloc(types.PermissionGrant, 1);
+        grants[0] = .{ .tool_name = try alloc.dupe(u8, "read"), .target_path = try alloc.dupe(u8, rules_path_for_test), .shell_epoch = 9 };
+        return .{ .authority = .{ .generation = 1, .root_id = root_id, .tools = tools, .integrations = integrations, .rules = .{}, .grants = grants, .permission_mode = .auto }, .decision = .allow };
+    }
+};
+
+const ReadAuthorityHost = struct {
+    var content_ok: bool = false;
+    fn check(_: *anyopaque, _: Allocator, path: []const u8, mode: types.PermissionMode, granted: []const types.PermissionGrant, live_opt: ?deps_mod.LiveToolAuthority) anyerror!bool {
+        const live = live_opt orelse return error.TestExpectedLiveAuthority;
+        content_ok = std.mem.eql(u8, live.root_id, "read-root") and live.tools.len == 1 and std.mem.eql(u8, live.tools[0], "read_file") and
+            live.integrations.len == 1 and std.mem.eql(u8, live.integrations[0], "mcp__server__tool") and
+            live.grants.len == 1 and std.mem.eql(u8, live.grants[0].tool_name, "read") and std.mem.eql(u8, live.grants[0].target_path, rules_path_for_test) and
+            live.grants[0].shell_epoch == 9 and granted.ptr == live.grants.ptr and live.permission_mode == .auto and mode == .auto and
+            std.mem.eql(u8, path, rules_path_for_test);
+        return true;
+    }
+};
+
+fn stopReadAllocator(saved: std.heap.SafeAllocator) usize {
+    const leaks = std.testing.allocator_instance.deinit();
+    std.testing.allocator_instance = saved;
+    return leaks;
+}
+
+test "an instruction read check returns its authority memory to the backing allocator" {
+    const alloc = std.testing.allocator;
+    var live_bytes = testing_allocator.LiveBytes{ .child = std.heap.page_allocator };
+    const saved = std.testing.allocator_instance;
+    std.testing.allocator_instance = std.heap.SafeAllocator.init(live_bytes.allocator(), .{ .bucket_size_log2 = 8, .stack_trace_frames = 0 });
+    var stopped = false;
+    defer {
+        if (!stopped) _ = stopReadAllocator(saved);
+    }
+
+    const warm = try std.testing.allocator.alloc(u8, 64 * 1024);
+    std.testing.allocator.free(warm);
+    var fake = test_support.FakeAgentRuntimeDeps.init(alloc);
+    var fake_deinited = false;
+    defer {
+        if (!fake_deinited) fake.deinit();
+    }
+    fake.permission_target = rules_path_for_test;
+    var provider: ReadAuthorityContent = .{};
+    fake.live_tool_authority = .{ .context = &provider, .resolve_fn = ReadAuthorityContent.resolve };
+    var deps = fake.deps();
+    deps.instruction_read_allowed = ReadAuthorityHost.check;
+    var local_grants: std.ArrayList(types.PermissionGrant) = .empty;
+    var check = testCheck(&deps, &local_grants);
+    const policy = check.policy().?;
+    const before = live_bytes.live;
+    ReadAuthorityHost.content_ok = false;
+    try std.testing.expect(policy.allows(policy.context, rules_path_for_test));
+    try std.testing.expect(ReadAuthorityHost.content_ok);
+    const after = live_bytes.live;
+    local_grants.deinit(alloc);
+    fake.deinit();
+    fake_deinited = true;
+    const leaks = stopReadAllocator(saved);
+    stopped = true;
+    try std.testing.expectEqual(before, after);
+    try std.testing.expectEqual(@as(usize, 0), leaks);
 }
