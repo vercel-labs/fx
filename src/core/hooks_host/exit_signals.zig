@@ -1,5 +1,5 @@
 //! Stops every child a signal stops, the hook process groups among them,
-//! when a CLI surface ends by a signal (R3.9). The handler calls only
+//! when a CLI surface ends by a signal (RULES D7). The handler calls only
 //! async-signal-safe functions: `killLive`, which loads atomics and calls
 //! `kill(2)`, then `sigaction(2)` and `raise(3)`. It allocates nothing, takes
 //! no lock, and writes no trace.

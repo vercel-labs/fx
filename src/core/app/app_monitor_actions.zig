@@ -88,7 +88,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Restore and Resume use the same unattended check. The approval the
-        /// monitor's start got covers it until it ends (R4.2), so only a deny
+        /// monitor's start got covers it until it ends (RULES S1), so only a deny
         /// rule, a changed placement, or hooks hold it. The result borrows arena.
         pub fn admit(app: *App, agent: *AppAgent, arena: Allocator, entry: saved.Entry) Admission {
             const args = saved.buildStartArgsJson(arena, entry) catch

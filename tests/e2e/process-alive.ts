@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { shownFileState } from "./fixtures/shared-helpers";
+import { psStateRuns, rethrowUnlessNothingFound } from "./tmux-helpers";
 
 // Whether the process `pid` still runs, for tests that check one.
 //
@@ -30,6 +31,52 @@ export function processGroupAlive(pid: number): boolean {
   } catch {
     return false;
   }
+}
+
+// Live (non-zombie) process IDs still in process group `pgid`.
+//
+// `pgrep -g` also matches `<defunct>` (`Z`) zombies that a parent (such as
+// tmux < 3.6 with libutempter, tmux/tmux#4559) failed to reap after SIGKILL,
+// so waiting for a killed process group filters out `Z` states through `ps`.
+export function liveProcessGroupPids(pgid: number): number[] {
+  if (!Number.isSafeInteger(pgid) || pgid <= 0) throw new Error(`not a process group id: ${pgid}`);
+  let rawPids: string;
+  try {
+    rawPids = execFileSync("pgrep", ["-g", String(pgid)], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: 10_000,
+    });
+  } catch (error) {
+    rethrowUnlessNothingFound(error, `pgrep -g ${pgid}`);
+    return [];
+  }
+  const pids = rawPids
+    .split(/\s+/)
+    .map(Number)
+    .filter((pid) => Number.isSafeInteger(pid) && pid > 0);
+  if (pids.length === 0) return [];
+  let rawStates: string;
+  try {
+    rawStates = execFileSync("ps", ["-o", "pid=,stat=", "-p", pids.join(",")], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: 10_000,
+    });
+  } catch (error) {
+    rethrowUnlessNothingFound(error, `ps -o pid=,stat= -p ${pids.join(",")}`);
+    return [];
+  }
+  const live: number[] = [];
+  for (const line of rawStates.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const [pidText, stat] = trimmed.split(/\s+/);
+    const pid = Number(pidText);
+    if (!Number.isSafeInteger(pid) || pid <= 0 || !stat) continue;
+    if (psStateRuns(stat)) live.push(pid);
+  }
+  return live;
 }
 
 let testGroup: number | undefined;
