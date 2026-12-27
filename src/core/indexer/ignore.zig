@@ -20,8 +20,8 @@ const max_list_glob_steps: usize = 1 << 16;
 const max_tracked_lists: usize = 256;
 
 const ListBudgets = struct {
-    tracked: [max_tracked_lists]usize = @splat(max_list_glob_steps),
-    overflow: usize = max_list_glob_steps,
+    tracked: [max_tracked_lists]usize,
+    overflow: usize,
 
     fn get(self: *ListBudgets, idx: usize) *usize {
         return if (idx < max_tracked_lists) &self.tracked[idx] else &self.overflow;
@@ -173,8 +173,14 @@ pub fn decide(lists: []const *const PatternList, path: []const u8, is_dir: bool,
 pub fn isPathExcluded(lists: []const *const PatternList, path: []const u8, is_dir: bool, fold_case: bool) bool {
     if (lists.len == 0) return false;
     const trimmed = trimNul(path);
-    var budgets: ListBudgets = .{};
-    var pos: usize = 0;
+    const first_slash = std.mem.findScalar(u8, trimmed, '/') orelse {
+        return decideTrimmed(lists, trimmed, is_dir, fold_case, null) == .excluded;
+    };
+    // Fill at runtime to avoid emitting a 2 KiB static constant.
+    var budgets: ListBudgets = undefined;
+    @memset(&budgets.tracked, max_list_glob_steps);
+    budgets.overflow = max_list_glob_steps;
+    var pos = first_slash;
     while (std.mem.findScalar(u8, trimmed[pos..], '/')) |rel_slash| {
         const slash = pos + rel_slash;
         pos = slash + 1;
@@ -184,7 +190,7 @@ pub fn isPathExcluded(lists: []const *const PatternList, path: []const u8, is_di
     return decideTrimmed(lists, trimmed, is_dir, fold_case, &budgets) == .excluded;
 }
 
-fn decideTrimmed(
+noinline fn decideTrimmed(
     lists: []const *const PatternList,
     path: []const u8,
     is_dir: bool,
@@ -240,7 +246,7 @@ fn decideTrimmed(
     return .none;
 }
 
-fn parseLine(raw_line: []const u8) ?ParsedLine {
+noinline fn parseLine(raw_line: []const u8) ?ParsedLine {
     // Strip one trailing '\r' before NUL truncation (handles CRLF and EOF CR).
     var line = raw_line;
     if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
