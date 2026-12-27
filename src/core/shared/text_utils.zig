@@ -428,6 +428,18 @@ fn terminalSafeEscapeLen(encoded: []const u8) ?usize {
     return null;
 }
 
+/// Snaps `index` in valid-UTF-8 `encoded` out of any UTF-8 sequence or terminal-safe escape.
+pub fn terminalSafeBoundary(encoded: []const u8, index: usize, dir: enum { backward, forward }) usize {
+    const pos = if (dir == .backward) utf8BackwardBoundary(encoded, index) else utf8ForwardBoundary(encoded, index);
+    var i = pos -| 11;
+    while (i < pos) : (i += 1) {
+        if (terminalSafeEscapeLen(encoded[i..])) |esc_len| {
+            if (i + esc_len > pos) return if (dir == .backward) i else i + esc_len;
+        }
+    }
+    return pos;
+}
+
 pub fn encodeTerminalSafe(
     alloc: std.mem.Allocator,
     raw: []const u8,
@@ -568,6 +580,117 @@ test "encodeTerminalSafePreservingWhitespace preserves CR LF TAB while matching 
     defer exact.deinit(alloc);
     try std.testing.expectEqualStrings("a\n\\x1b", exact.bytes);
     try std.testing.expect(!exact.truncated);
+}
+
+test "terminalSafeBoundary snaps out of UTF-8 sequences and terminal-safe escapes" {
+    for ([_]usize{ 0, 1, 5 }) |i| {
+        try std.testing.expectEqual(@as(usize, 0), terminalSafeBoundary("", i, .backward));
+        try std.testing.expectEqual(@as(usize, 0), terminalSafeBoundary("", i, .forward));
+    }
+    try std.testing.expectEqual(@as(usize, 3), terminalSafeBoundary("abc", 99, .backward));
+    try std.testing.expectEqual(@as(usize, 3), terminalSafeBoundary("abc", 99, .forward));
+
+    const utf8 = "a\u{00e9}\u{2603}\u{1f600}z";
+    const utf8_expected = [_][2]usize{
+        .{ 0, 0 },   .{ 1, 1 },  .{ 1, 3 },   .{ 3, 3 },
+        .{ 3, 6 },   .{ 3, 6 },  .{ 6, 6 },   .{ 6, 10 },
+        .{ 6, 10 },  .{ 6, 10 }, .{ 10, 10 }, .{ 11, 11 },
+        .{ 11, 11 },
+    };
+    for (utf8_expected, 0..) |pair, i| {
+        try std.testing.expectEqual(pair[0], terminalSafeBoundary(utf8, i, .backward));
+        try std.testing.expectEqual(pair[1], terminalSafeBoundary(utf8, i, .forward));
+    }
+
+    for ([_]struct { text: []const u8, start: usize, end: usize }{
+        .{ .text = "a\\x1bb", .start = 1, .end = 5 },
+        .{ .text = "a\\u{202e}b", .start = 1, .end = 9 },
+        .{ .text = "a\\u{10ffff}b", .start = 1, .end = 11 },
+        .{ .text = "a\\u{12345678}b", .start = 1, .end = 13 },
+    }) |case| {
+        for (0..case.text.len + 1) |i| {
+            const exp_b = if (case.start < i and i < case.end) case.start else i;
+            const exp_f = if (case.start < i and i < case.end) case.end else i;
+            try std.testing.expectEqual(exp_b, terminalSafeBoundary(case.text, i, .backward));
+            try std.testing.expectEqual(exp_f, terminalSafeBoundary(case.text, i, .forward));
+        }
+    }
+
+    const adj = "\\x00\\x1b\\u{009b}\\u{e0041}";
+    const adj_spans = [_][2]usize{ .{ 0, 4 }, .{ 4, 8 }, .{ 8, 16 }, .{ 16, 25 } };
+    for (adj_spans) |sp| {
+        try std.testing.expectEqual(sp[0], terminalSafeBoundary(adj, sp[0], .backward));
+        try std.testing.expectEqual(sp[0], terminalSafeBoundary(adj, sp[0], .forward));
+        for (sp[0] + 1..sp[1]) |i| {
+            try std.testing.expectEqual(sp[0], terminalSafeBoundary(adj, i, .backward));
+            try std.testing.expectEqual(sp[1], terminalSafeBoundary(adj, i, .forward));
+        }
+    }
+
+    const double_slash = "\\\\x1b";
+    try std.testing.expectEqual(@as(usize, 0), terminalSafeBoundary(double_slash, 0, .backward));
+    try std.testing.expectEqual(@as(usize, 1), terminalSafeBoundary(double_slash, 1, .backward));
+    try std.testing.expectEqual(@as(usize, 1), terminalSafeBoundary(double_slash, 1, .forward));
+    for (2..5) |i| {
+        try std.testing.expectEqual(@as(usize, 1), terminalSafeBoundary(double_slash, i, .backward));
+        try std.testing.expectEqual(@as(usize, 5), terminalSafeBoundary(double_slash, i, .forward));
+    }
+
+    for ([_][]const u8{ "\\xZZ", "\\x1", "\\u{}", "\\u{12g4}", "\\u1234", "\\n", "\\u{123456789}" }) |non_esc| {
+        for (0..non_esc.len + 1) |i| {
+            try std.testing.expectEqual(i, terminalSafeBoundary(non_esc, i, .backward));
+            try std.testing.expectEqual(i, terminalSafeBoundary(non_esc, i, .forward));
+        }
+    }
+}
+
+test "terminalSafeBoundary fixed-seed property: idempotent, monotonic, and never splits escapes or UTF-8" {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x9e3779b1);
+    const rng = prng.random();
+    const parts = [_][]const u8{
+        "a",          "0",           "\\",            "x",              "u",
+        "{",          "}",           "f",             "\\x00",          "\\x1b",
+        "\\xff",      "\\xZZ",       "\\u{0}",        "\\u{009b}",      "\\u{202e}",
+        "\\u{e0041}", "\\u{10ffff}", "\\u{12345678}", "\\u{123456789}", "\\u{}",
+        "\n",         "\t",          "\u{00e9}",      "\u{2603}",       "\u{1f600}",
+    };
+
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(alloc);
+    for (0..300) |_| {
+        buf.clearRetainingCapacity();
+        const count = rng.intRangeAtMost(usize, 0, 24);
+        for (0..count) |_| try buf.appendSlice(alloc, parts[rng.uintLessThan(usize, parts.len)]);
+        const s = buf.items;
+        var prev_b: usize = 0;
+        var prev_f: usize = 0;
+        for (0..s.len + 3) |i| {
+            const clamped = @min(i, s.len);
+            const b = terminalSafeBoundary(s, i, .backward);
+            const f = terminalSafeBoundary(s, i, .forward);
+            try std.testing.expect(b <= clamped and clamped <= f and f <= s.len);
+            if (i > 0) {
+                try std.testing.expect(b >= prev_b);
+                try std.testing.expect(f >= prev_f);
+            }
+            prev_b = b;
+            prev_f = f;
+            try std.testing.expectEqual(b, terminalSafeBoundary(s, b, .backward));
+            try std.testing.expectEqual(b, terminalSafeBoundary(s, b, .forward));
+            try std.testing.expectEqual(f, terminalSafeBoundary(s, f, .backward));
+            try std.testing.expectEqual(f, terminalSafeBoundary(s, f, .forward));
+            for ([_]usize{ b, f }) |pos| {
+                if (pos < s.len) try std.testing.expect((s[pos] & 0b1100_0000) != 0b1000_0000);
+                var k: usize = 0;
+                while (k < s.len) : (k += 1) {
+                    if (terminalSafeEscapeLen(s[k..])) |esc_len| {
+                        try std.testing.expect(!(k < pos and pos < k + esc_len));
+                    }
+                }
+            }
+        }
+    }
 }
 
 const terminal_safe_whitespace_fuzz_bytes = 600;
