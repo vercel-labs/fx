@@ -190,6 +190,7 @@ fn callWithList(
             options.file_filter = tool_files.patternFilter(&compiled_pattern);
         }
     }
+    options.dir_filter = .{ .context = &compiled_pattern, .matches = rootDirMatches };
     if (options.max_depth == null) options.max_depth = compiled_pattern.maxDepth();
 
     if (root.is_directory) {
@@ -489,6 +490,11 @@ const HiddenPatternFilter = struct {
         return filter.matchesCandidate(relative_path);
     }
 };
+
+fn rootDirMatches(context: ?*const anyopaque, dir_name: []const u8) bool {
+    const pattern: *const glob_pattern.Pattern = @ptrCast(@alignCast(context.?));
+    return pattern.canMatchBelowDir(dir_name);
+}
 
 fn pathHasAnyHiddenComponent(path: []const u8) bool {
     var start: usize = 0;
@@ -830,6 +836,65 @@ test "glob_files returns error.Cancelled when the turn cancel flag is set" {
     } else |err| {
         try std.testing.expectEqual(error.Cancelled, err);
     }
+}
+
+test "glob_files still finds matches inside matching root folders after pruning" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+
+    const found = try writeTempFile(alloc, &tmp, "my-circuits-site/deep/nested/vercel.json", "{}\n");
+    defer alloc.free(found);
+    const other = try writeTempFile(alloc, &tmp, "Documents/deep/vercel.json", "{}\n");
+    defer alloc.free(other);
+    const project = try writeTempFile(alloc, &tmp, "delorean-v2/src/.vercel/project.json", "{}\n");
+    defer alloc.free(project);
+
+    var circuits_result = try dispatchGlobFiles(alloc, workspace, "*circuits*/**/vercel.json", ".");
+    defer circuits_result.deinit(alloc);
+    try std.testing.expectEqual(.success, circuits_result.status);
+    try std.testing.expectEqualStrings(
+        "[glob] 1 matches for *circuits*/**/vercel.json\n - my-circuits-site/deep/nested/vercel.json\n",
+        circuits_result.body,
+    );
+
+    var delorean_result = try dispatchGlobFiles(alloc, workspace, "*delorean*/**/.vercel/project.json", ".");
+    defer delorean_result.deinit(alloc);
+    try std.testing.expectEqual(.success, delorean_result.status);
+    try std.testing.expectEqualStrings(
+        "[glob] 1 matches for *delorean*/**/.vercel/project.json\n - delorean-v2/src/.vercel/project.json\n",
+        delorean_result.body,
+    );
+}
+
+test "glob_files skipped-name note omits names inside pruned folders" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    const kept = try writeTempFile(alloc, &tmp, "keep/a.txt", "x\n");
+    defer alloc.free(kept);
+    const skipped = try writeTempFile(alloc, &tmp, "Library/build/out.txt", "x\n");
+    defer alloc.free(skipped);
+
+    var pruned = try dispatchGlobFiles(alloc, workspace, "keep*/**/*.txt", ".");
+    defer pruned.deinit(alloc);
+    try std.testing.expectEqual(.success, pruned.status);
+    try std.testing.expectEqualStrings(
+        "[glob] 1 matches for keep*/**/*.txt\n - keep/a.txt\n",
+        pruned.body,
+    );
+
+    var plain = try dispatchGlobFiles(alloc, workspace, "**/*.txt", ".");
+    defer plain.deinit(alloc);
+    try std.testing.expectEqual(.success, plain.status);
+    try std.testing.expectEqualStrings(
+        "[glob] 1 matches for **/*.txt\n - keep/a.txt\n... skipped 1 entry named build outside a git repository; pass path to search one\n",
+        plain.body,
+    );
 }
 
 fn stubHiddenListing(_: Allocator, arena: Allocator, _: []const u8, _: []const u8, _: tool_files.Options) tool_files.Error!tool_files.Listing {

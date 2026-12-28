@@ -67,6 +67,9 @@ pub const Tree = struct {
     /// Only set when `file_filter` is active alongside `incomplete = true`, so
     /// snapshots do not store it.
     visit_limit_reached: bool = false,
+    /// A root-level folder filter left folders and their subtrees out of this
+    /// tree. The tree is partial and `saveSnapshot` refuses it.
+    dir_filtered: bool = false,
     skipped_overlong: usize,
     skipped_names: []const []const u8,
     /// The entries left out because their name is in `skipped_names`,

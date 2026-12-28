@@ -41,6 +41,12 @@ pub const Options = struct {
     /// When set, a cached snapshot cut at its cap is skipped so matching files
     /// past the unfiltered prefix are still discovered.
     file_filter: ?indexer.FileFilter = null,
+    /// Optional filter applied to each root-level folder name before a fresh
+    /// scan enters it. The scan tree is marked `dir_filtered`, and
+    /// `saveSnapshot` refuses it; pruned folders' skipped-name entries are not
+    /// named in the listing's skipped-by-name note because their files cannot
+    /// match the filter that pruned them.
+    dir_filter: ?indexer.FileFilter = null,
     include_hidden: bool = false,
     /// Keep hidden folders inside a repository, where git's rules alone
     /// decide, as `git grep` did. Outside one, `include_hidden` decides.
@@ -91,6 +97,7 @@ pub fn list(alloc: Allocator, arena: Allocator, workspace_root: []const u8, abso
         if (try listFromSnapshot(alloc, arena, workspace_root, subtree, options)) |listing| return listing;
     }
     var result = indexer.scan(alloc, absolute_root, .{
+        .dir_filter = options.dir_filter,
         .candidate_cap = options.candidate_cap,
         .max_depth = options.max_depth,
         .max_path_bytes = max_relative_path_bytes,
@@ -205,7 +212,9 @@ fn skippedNoteName(path: []const u8, skipped_names: []const []const u8, keep_hid
 /// a skip below a hidden folder and a hidden name such as `.next`, whose files
 /// the hidden filter drops anyway (`tests/tla/indexer/SkipNote.tla`
 /// NoteHonest). Only names in `skipped_names` count, so a snapshot can never
-/// put other text in the note.
+/// put other text in the note. Folders pruned by `dir_filter` were never read,
+/// so entries skipped by name inside them are not named: no file below a
+/// pruned folder can match the pattern that pruned it.
 fn skippedByName(arena: Allocator, tree: *const indexer.Tree, subtree: []const u8, skipped_names: []const []const u8, keep_hidden: bool, max_depth: ?usize) Allocator.Error!SkippedByName {
     var count: usize = 0;
     var names: std.ArrayList([]const u8) = .empty;
@@ -315,7 +324,8 @@ pub const Completeness = struct {
 
     /// Names the reason files may be missing: the cap, the visited file limit,
     /// folders and git files fx could not read, overlong paths, or entries
-    /// skipped by name.
+    /// skipped by name. Entries skipped by name inside dir-filtered pruned
+    /// folders are not named; no file there can match the pruning pattern.
     pub fn writeNotes(self: Completeness, writer: *std.Io.Writer) error{OutOfMemory}!void {
         if (self.cap_reached) {
             fmt_rt.print(writer, "... candidate list may be incomplete; candidate cap {d} reached before all files were discovered\n", .{self.candidate_cap}) catch return error.OutOfMemory;
@@ -368,6 +378,28 @@ test "hidden directory components exclude descendants but not hidden files" {
     try std.testing.expect(isHiddenName(".env"));
     try std.testing.expect(isHiddenName("..hidden"));
     try std.testing.expect(isHiddenName(".github"));
+}
+
+test "listing with a root dir filter omits folders whose names cannot start a match" {
+    const KeepOnly = struct {
+        fn matches(_: ?*const anyopaque, name: []const u8) bool {
+            return std.mem.eql(u8, name, "kept");
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    for ([_][]const u8{ "root/kept/a.txt", "root/other/b.txt" }) |sub_path| {
+        try tmp.dir.createDirPath(io, std.Io.Dir.path.dirname(sub_path).?);
+        try tmp.dir.writeFile(io, .{ .sub_path = sub_path, .data = "x" });
+    }
+    const root = try @import("../shared/io.zig").dirRealpathAlloc(arena, tmp.dir, "root");
+    const listing = try list(std.testing.allocator, arena, root, root, .{ .dir_filter = .{ .matches = KeepOnly.matches } });
+    try std.testing.expectEqual(@as(usize, 1), listing.files.len);
+    try std.testing.expectEqualStrings("kept/a.txt", listing.files[0]);
 }
 
 test "listing stops promptly when the cancel flag is raised during a walk" {
