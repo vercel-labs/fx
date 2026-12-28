@@ -1185,3 +1185,140 @@ describe("[dev-experiment:hooks] hook trust", () => {
     }
   }, 180_000);
 });
+
+
+async function rawAsk(world: HookWorld, args: string[], responses: FakeGatewayResponse[]) {
+  const gateway = startFakeGateway(responses);
+  try {
+    const result = await world.fx(args, world.gatewayEnv(gateway));
+    let json: any = null;
+    try { json = JSON.parse(result.stdout.trim()); } catch {}
+    return { ...result, json, requests: gateway.requests.map((request) => request.body) };
+  } finally {
+    gateway.stop();
+  }
+}
+
+test("[D01] fx ask JSON notices show the waiting-for-trust message and run no hook", async () => {
+  const world = makeWorld();
+  world.writeProject({ hooks: { UserPromptSubmit: [{ id: "guard", command: world.script("guard", "exit 0") }] } });
+  const turn = await world.ask("Say hello.", [fakeGatewayFinalText("hello")]);
+  expect(turn.code, turn.stderr).toBe(0);
+  expect(world.runsOf("guard").length).toBe(0);
+  const waiting = `This folder has 1 hook (.fx/hooks.json). It doesn't run until you trust this folder: run fx hook trust in ${world.workspace}.`;
+  expect(turn.json?.notices).toContainEqual({ topic: "hooks", tone: "neutral", text: waiting });
+}, HOOK_TIMEOUT);
+
+test("[D01] fx ask --stream-events carries the waiting-for-trust notice in its result event", async () => {
+  const world = makeWorld();
+  world.writeProject({ hooks: { UserPromptSubmit: [{ id: "guard", command: world.script("guard", "exit 0") }] } });
+  const run = await rawAsk(world, ["ask", "--json", "--stream-events", "--yolo", "Say hello."], [fakeGatewayFinalText("hello")]);
+  expect(run.code, run.stderr).toBe(0);
+  const lines = run.stdout.trim().split("\n").map((line) => JSON.parse(line) as { type: string; notices?: unknown[] });
+  const final = lines.at(-1)!;
+  const waiting = `This folder has 1 hook (.fx/hooks.json). It doesn't run until you trust this folder: run fx hook trust in ${world.workspace}.`;
+  expect(final.notices).toContainEqual({ topic: "hooks", tone: "neutral", text: waiting });
+}, HOOK_TIMEOUT);
+
+test("[D01] fx ask prints the waiting-for-trust notice on stderr in text mode", async () => {
+  const world = makeWorld();
+  world.writeProject({ hooks: { UserPromptSubmit: [{ id: "guard", command: world.script("guard", "exit 0") }] } });
+  const run = await rawAsk(world, ["ask", "--yolo", "--no-save", "Say hello."], [fakeGatewayFinalText("hello")]);
+  expect(run.code, run.stderr).toBe(0);
+  const waiting = `This folder has 1 hook (.fx/hooks.json). It doesn't run until you trust this folder: run fx hook trust in ${world.workspace}.`;
+  expect(run.stderr).toContain(`[notice] ${waiting}`);
+}, HOOK_TIMEOUT);
+
+test("[D01] once the person trusts the hooks, fx ask stops telling them hooks wait", async () => {
+  const world = makeWorld();
+  world.writeProject({ hooks: { UserPromptSubmit: [{ id: "guard", command: world.script("guard", "exit 0") }] } });
+  await world.trust();
+  const run = await rawAsk(world, ["ask", "--yolo", "--no-save", "Say hello."], [fakeGatewayFinalText("hello")]);
+  expect(run.code, run.stderr).toBe(0);
+  expect(run.stderr).not.toContain("until you trust this folder");
+  const turn = await world.ask("Say hello again.", [fakeGatewayFinalText("again")]);
+  expect(turn.messages.filter((message) => message.includes("until you trust this folder"))).toEqual([]);
+}, HOOK_TIMEOUT);
+
+test("[D15] fx ask --no-save on an untrusted folder says two hooks wait and SessionStart does not run", async () => {
+  const world = makeWorld();
+  const startCount = join(world.workspace, "start-count");
+  world.writeProject({ hooks: {
+    SessionStart: [{ id: "start", command: world.script("start", `echo start >> '${startCount}'`) }],
+    PreToolUse: [{ id: "guard", tool: "shell", command: world.script("guard", "exit 2") }],
+  } });
+  const turn = await world.ask("Say hello.", [fakeGatewayFinalText("hello")], { flags: ["--yolo", "--no-save"] });
+  expect(turn.code, turn.stderr).toBe(0);
+  expect(existsSync(startCount)).toBe(false);
+  const waiting = `This folder has 2 hooks (.fx/hooks.json). They don't run until you trust this folder: run fx hook trust in ${world.workspace}.`;
+  expect(turn.json?.notices).toContainEqual({ topic: "hooks", tone: "neutral", text: waiting });
+}, HOOK_TIMEOUT);
+
+test("[D09] fx file tools refuse the hooks trust file in full access and leave it unchanged", async () => {
+  const world = makeWorld();
+  world.writeOwn({ hooks: { UserPromptSubmit: [{ id: "guard", command: world.script("guard", "exit 0") }] } });
+  await world.trust();
+  const before = readFileSync(world.trustFile, "utf8");
+  const turn = await world.ask("Overwrite the hooks trust file.", [
+    fakeGatewayToolCall("write_trust", "write_file", { path: world.trustFile, content: "{}\n" }),
+    fakeGatewayFinalText("refused"),
+  ]);
+  expect(turn.code, turn.stderr).toBe(0);
+  expect(readFileSync(world.trustFile, "utf8")).toBe(before);
+  expect(turn.bodies[1]).toContain("the hooks trust file changes only through fx hook trust");
+}, HOOK_TIMEOUT);
+
+test("[D06] the person's own guard file edited after approval blocks the next shell call until trusted again", async () => {
+  const world = makeWorld();
+  const first = world.script("first", "exit 0");
+  const second = world.script("second", "exit 0");
+  world.writeOwn({ hooks: { PreToolUse: [{ id: "guard", tool: "shell", command: first }] } });
+  await world.trust();
+  const one = await world.ask("Make file one.", toolResponses(world, "one"));
+  expect(one.code, one.stderr).toBe(0);
+  expect(world.runsOf("first").length).toBe(1);
+  expect(existsSync(toolFile(world, "one"))).toBe(true);
+  world.writeOwn({ hooks: { PreToolUse: [{ id: "guard", tool: "shell", command: second }] } });
+  const two = await world.ask("Make file two.", toolResponses(world, "two"));
+  expect(two.code, two.stderr).toBe(0);
+  expect(existsSync(toolFile(world, "two"))).toBe(false);
+  expect(world.runsOf("second").length).toBe(0);
+  expect(two.messages.some((message) => message.startsWith("Hook guard changed since you trusted it"))).toBe(true);
+}, HOOK_TIMEOUT);
+
+test("[D03] an own hook file that others can write runs until an edit blocks as changed", async () => {
+  const world = makeWorld();
+  const first = world.script("first", "exit 0");
+  const second = world.script("second", "exit 0");
+  world.writeOwn({ hooks: { PreToolUse: [{ id: "guard", tool: "shell", command: first }] } });
+  await world.trust();
+  chmodSync(world.ownFile, 0o664);
+  const one = await world.ask("Make file one.", toolResponses(world, "one"));
+  expect(one.code, one.stderr).toBe(0);
+  expect(existsSync(toolFile(world, "one"))).toBe(true);
+  world.writeOwn({ hooks: { PreToolUse: [{ id: "guard", tool: "shell", command: second }] } });
+  const two = await world.ask("Make file two.", toolResponses(world, "two"));
+  expect(existsSync(toolFile(world, "two"))).toBe(false);
+  expect(two.messages.some((message) => message.startsWith("Hook guard changed since you trusted it"))).toBe(true);
+}, HOOK_TIMEOUT);
+
+test("[D04] an old trust file keeps its per-hook entries on save", async () => {
+  const world = makeWorld();
+  world.writeOwn({ hooks: { Stop: [{ id: "home-stop", command: "/bin/true" }] } });
+  const digest = "ab".repeat(32);
+  const old = JSON.stringify({
+    version: 1,
+    trusted: [{ digest, label: "old" }, { digest, label: "agent hook", identity: "profile", by: "agent" }],
+    disabled: [{ workspace: "/w", id: "lint" }],
+  });
+  writeFileSync(world.trustFile, old);
+  chmodSync(world.trustFile, 0o600);
+  const trusted = await world.fx(["hook", "trust"]);
+  expect(trusted.code, trusted.stderr).toBe(0);
+  const saved = JSON.parse(readFileSync(world.trustFile, "utf8")) as { trusted: Array<{ label: string; identity?: string; by?: string }>; disabled: unknown[] };
+  expect(saved.trusted).toEqual([
+    { digest, label: "old" },
+    { digest, label: "agent hook", identity: "profile", by: "agent" },
+  ]);
+  expect(saved.disabled).toEqual([{ workspace: "/w", id: "lint" }]);
+}, HOOK_TIMEOUT);

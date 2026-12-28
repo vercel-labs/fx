@@ -13909,6 +13909,11 @@ fn containsImageId(image_ids: []const usize, candidate: usize) bool {
     return false;
 }
 
+fn matchPreToolUseHook(context: *anyopaque, tool_name: []const u8) bool {
+    const events: *const runtime_hook_events.TurnEvents = @ptrCast(@alignCast(context));
+    return events.matchesPreToolUse(tool_name);
+}
+
 noinline fn buildReviewTurnContext(
     config: *const Config,
     model: []const u8,
@@ -13920,6 +13925,7 @@ noinline fn buildReviewTurnContext(
     target_call_id: []const u8,
     review_attempt_available: bool,
     hook_permission: permission_auto_classifier.HookPermission,
+    turn_events: *const runtime_hook_events.TurnEvents,
     review_wait_line: *runtime_tool_admission.ReviewWaitLine,
     credential_refresher: *ReviewCredentialRefresher,
 ) permission_auto_classifier.ReviewTurnContext {
@@ -13939,6 +13945,7 @@ noinline fn buildReviewTurnContext(
         .trusted_root_context = trusted_root_context,
         .current_turn_untrusted_messages = current_turn_messages,
         .hook_permission = hook_permission,
+        .pre_tool_use_hook_matches = .{ .context = @ptrCast(@constCast(turn_events)), .matches = matchPreToolUseHook },
         .wait_status = review_wait_line.status(),
         .credential_refresher = credential_refresher.asCallback(),
     };
@@ -20443,6 +20450,7 @@ fn processQueuedPromptLoop(
                         parallel_call.id,
                         parallel_review_attempt_available,
                         hook_permissions[tool_call_index + group_index],
+                        turn_events,
                         &review_wait_line,
                         &parallel_review_refresher,
                     );
@@ -20584,6 +20592,7 @@ fn processQueuedPromptLoop(
                                 slot.call.id,
                                 slot.permission_mode != .auto or turn_review_cache.reviewAttemptAvailable(),
                                 hook_permissions[tool_call_index + slot.group_index],
+                                turn_events,
                                 &review_wait_line,
                                 &parallel_review_refresher,
                             );
@@ -21580,6 +21589,7 @@ fn processQueuedPromptLoop(
                 execution_call.id,
                 review_attempt_available,
                 hook_permissions[tool_call_index],
+                turn_events,
                 &review_wait_line,
                 &review_refresher,
             );

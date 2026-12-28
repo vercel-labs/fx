@@ -1,7 +1,7 @@
 // What a hook file does, and what the user then sees, in a real `fx ask` turn.
 // Each test proves one row of area C of the hooks behavior list, with its ID in the name.
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runFx } from "../evals/eval-helpers";
 import { expectHookRan, HOOK_TIMEOUT, HookWorld, type AskTurn } from "./hook-harness";
@@ -723,3 +723,107 @@ function extractNewFormatHooks(text: string): { text: string; parsed: { hooks: R
   }
   throw new Error("C09: hooks v2 did not print a valid new-format hooks JSON object in fx's output");
 }
+
+
+test("[C19] a home reached through a symlink loads the own hook file once", async () => {
+  const world = makeWorld();
+  world.writeOwn({ hooks: { Stop: [{ id: "home-stop", command: "/bin/true" }] } });
+  const link = join(world.top, "home-link");
+  symlinkSync(world.home, link);
+  const result = await runFx(["hook", "list", "--json"], {
+    cwd: world.home,
+    env: { HOME: link, AI_AGENT: undefined, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" },
+    timeoutMs: HOOK_TIMEOUT,
+  });
+  expect(result.code, result.stderr).toBe(0);
+  const doc = JSON.parse(result.stdout) as { hooks: Array<{ id: string; file: string }>; problems: unknown[] };
+  expect(doc.problems, "the same file must not be reported as a duplicate of itself").toEqual([]);
+  expect(doc.hooks.map((hook) => hook.id)).toEqual(["home-stop"]);
+  expect(doc.hooks[0]!.file).toContain(".fx/hooks.json");
+}, HOOK_TIMEOUT);
+
+test("[C19] a project hook file that links to the own file loads once and reloads when the link is replaced", async () => {
+  const world = makeWorld();
+  world.writeOwn({ hooks: { Stop: [{ id: "home-stop", command: "/bin/true" }] } });
+  symlinkSync(world.ownFile, world.projectFile);
+  const first = await fxIn(world, world.workspace, ["hook", "list", "--json"]);
+  expect(first.code, first.stderr).toBe(0);
+  const before = JSON.parse(first.stdout) as { hooks: Array<{ id: string }>; problems: unknown[] };
+  expect(before.problems, "a link to the own file loads once, not as a duplicate").toEqual([]);
+  expect(before.hooks.map((hook) => hook.id)).toEqual(["home-stop"]);
+  unlinkSync(world.projectFile);
+  world.writeProject({ hooks: { Stop: [{ id: "project-stop", command: "/bin/true" }] } });
+  const second = await fxIn(world, world.workspace, ["hook", "list", "--json"]);
+  expect(second.code, second.stderr).toBe(0);
+  const after = JSON.parse(second.stdout) as { hooks: Array<{ id: string }>; problems: unknown[] };
+  expect(after.hooks.map((hook) => hook.id)).toEqual(["home-stop", "project-stop"]);
+  expect(after.problems).toEqual([]);
+}, HOOK_TIMEOUT);
+
+test("[C19] fx in the home folder loads its hook file once as the own file", async () => {
+  const world = makeWorld();
+  world.writeOwn({ hooks: { Stop: [{ id: "home-stop", command: "/bin/true" }] } });
+  const listed = await fxIn(world, world.home, ["hook", "list", "--json"]);
+  expect(listed.code, listed.stderr).toBe(0);
+  const doc = JSON.parse(listed.stdout) as { hooks: Array<{ id: string; file: string }>; problems: unknown[] };
+  expect(doc.problems).toEqual([]);
+  expect(doc.hooks.map((hook) => hook.id)).toEqual(["home-stop"]);
+  const gateway = startFakeGateway([fakeGatewayFinalText("hello")]);
+  try {
+    const result = await runFx(["ask", "--json", "--yolo", "Say hello."], {
+      cwd: world.home,
+      env: world.gatewayEnv(gateway),
+      timeoutMs: HOOK_TIMEOUT,
+    });
+    expect(result.code, result.stderr).toBe(0);
+    const json = parseJson(result.stdout);
+    const notices = (json?.notices ?? []).map((notice) => notice.text as string);
+    expect(notices.some((text) => text.includes("This folder has 1 hook")), "no project waiting message").toBe(false);
+    expect(notices.some((text) => text.includes("~/.fx/hooks.json")), "the hook is announced as the own file").toBe(true);
+  } finally {
+    gateway.stop();
+  }
+}, HOOK_TIMEOUT);
+
+
+test("[C12] a candidate parent that is a regular file is a problem in words", async () => {
+  const world = makeWorld();
+  rmSync(join(world.workspace, ".fx"), { recursive: true, force: true });
+  writeFileSync(join(world.workspace, ".fx"), "not a folder");
+  const turn = await askIn(world, world.workspace, toolTurn(world.toolRan));
+  expect(turn.code, turn.stderr).toBe(0);
+  expect(visibleText(turn)).toContain(".fx/hooks.json");
+  expect(existsSync(world.toolRan)).toBe(true);
+}, HOOK_TIMEOUT);
+
+test("[C08] an old-format file with on_failure and onFailure that disagree skips the hook", async () => {
+  const world = makeWorld();
+  world.writeOwn(JSON.stringify({
+    hooks: { PreToolUse: [{ matcher: "shell", hooks: [{ type: "command", id: "bad", command: "/bin/true", on_failure: "block", onFailure: "continue" }] }] },
+  }));
+  const turn = await askIn(world, world.workspace, [fakeGatewayFinalText("never")]);
+  expect(turn.code, "conflicting old-format failure keys stop the turn").toBe(1);
+  expect(turn.bodies).toHaveLength(0);
+  expect(visibleText(turn)).toContain('hook "bad" has invalid "on_failure"');
+}, HOOK_TIMEOUT);
+
+test("[C08] an old-format hook with an unknown type is skipped and named", async () => {
+  const world = makeWorld();
+  world.writeOwn(JSON.stringify({
+    hooks: { PreToolUse: [{ matcher: "shell", hooks: [{ type: "http", id: "bad", command: "/bin/true" }] }] },
+  }));
+  const turn = await askIn(world, world.workspace, [fakeGatewayFinalText("never")]);
+  expect(turn.code, "an old-format unknown type stops the turn").toBe(1);
+  expect(turn.bodies).toHaveLength(0);
+  expect(visibleText(turn)).toContain('hook "bad" has invalid "type"');
+}, HOOK_TIMEOUT);
+
+test("[C01] a profile and a project file both load, in run order", async () => {
+  const world = makeWorld();
+  world.writeOwn({ hooks: { PreToolUse: [{ id: "own", tool: "shell", command: world.answers("own", { decision: "deny", reason: "OWN" }) }] } });
+  world.writeProject({ hooks: { PreToolUse: [{ id: "project", tool: "shell", command: world.answers("project", { decision: "deny", reason: "PROJECT" }) }] } });
+  await world.trust();
+  const turn = await askIn(world, world.workspace, [fakeShellRun("call_1", `touch '${world.toolRan}'`), fakeGatewayFinalText("done")]);
+  expect(turn.messages).toEqual(["Hook own blocked shell: OWN", "Hook project blocked shell: PROJECT"]);
+  expect(turn.bodies[1]).toContain("OWN");
+}, HOOK_TIMEOUT);

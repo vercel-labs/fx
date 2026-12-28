@@ -734,6 +734,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
                 "src/core/config/config_runtime.zig",
                 "src/core/config/experiment_build.zig",
                 "src/core/hosts/target.zig",
+                "src/core/workspace/pathing.zig",
             ),
         ),
     ),

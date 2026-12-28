@@ -440,6 +440,13 @@ pub const CredentialRefresher = struct {
 
 /// Borrowed view of the successful model turn. Every referenced slice must
 /// remain valid until `Reviewer.review` returns.
+/// Whether a PreToolUse hook would match `tool_name`, without reading a file
+/// or starting a hook.
+const PreToolUseHookMatch = struct {
+    context: *anyopaque,
+    matches: *const fn (context: *anyopaque, tool_name: []const u8) bool,
+};
+
 pub const ReviewTurnContext = struct {
     observer: ?*observation.Observer = null,
     model: []const u8,
@@ -451,6 +458,9 @@ pub const ReviewTurnContext = struct {
     review_attempt_available: bool = true,
     /// The PreToolUse hook's answer for this call; `none` when no hook answered.
     hook_permission: HookPermission = .none,
+    /// The front door's answer to whether a PreToolUse hook would match a
+    /// tool name, null when the host has no hooks.
+    pre_tool_use_hook_matches: ?PreToolUseHookMatch = null,
     /// Where the review shows that it waits to try again, or null when no
     /// one sees it.
     wait_status: ?WaitStatus = null,

@@ -11,6 +11,7 @@ const input_loop_guard = @import("../../core/shared/input_loop_guard.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const profile_paths = @import("../../core/shared/profile_paths.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
+const pathing = @import("../../core/workspace/pathing.zig");
 const testing_fifo = @import("../../core/shared/testing_fifo.zig");
 
 const Allocator = std.mem.Allocator;
@@ -87,7 +88,22 @@ pub const File = struct {
     problems: []const hooks_lib.Problem = &.{},
     old_format: ?hooks_lib.OldFormat = null,
     refusal: ?hooks_lib.Refusal = null,
+    identity: ?Identity = null,
 };
+
+const Identity = struct { device: u64, inode: u64 };
+
+fn identityOf(file: std.Io.File, stat: std.Io.File.Stat) ?Identity {
+    const device = pathing.descriptorDevice(file.handle) catch return null;
+    const identity = pathing.fileIdentity(device, stat);
+    return .{ .device = identity.device, .inode = identity.inode };
+}
+
+fn sameIdentity(left: ?Identity, right: ?Identity) bool {
+    const a = left orelse return false;
+    const b = right orelse return false;
+    return a.device == b.device and a.inode == b.inode;
+}
 
 /// One active hook of the snapshot in file order.
 pub const Entry = struct {
@@ -214,7 +230,7 @@ pub fn load(
         old_own = old.?.own;
         old_project = old.?.project;
     }
-    snapshot.own = try loadFile(arena, old_own, own_path, .own, own_stamp, folder_trusted, agent, cancel);
+    snapshot.own = try loadFile(arena, old_own, own_path, .own, own_stamp, folder_trusted, agent, cancel, null);
     if (cancel.requested()) return error.Cancelled;
     snapshot.own.path = try arena.dupe(u8, own_path);
     snapshot.own.display = ownDisplay();
@@ -227,7 +243,7 @@ pub fn load(
             .read = false,
         };
     } else {
-        snapshot.project = try loadFile(arena, old_project, project_path, .project, project_stamp, folder_trusted, agent, cancel);
+        snapshot.project = try loadFile(arena, old_project, project_path, .project, project_stamp, folder_trusted, agent, cancel, snapshot.own.identity);
         if (cancel.requested()) return error.Cancelled;
     }
     snapshot.project.path = try arena.dupe(u8, project_path);
@@ -320,6 +336,7 @@ fn loadFile(
     project_trusted: bool,
     agent: []const u8,
     cancel: Cancel,
+    same_as: ?Identity,
 ) (Allocator.Error || error{Cancelled})!File {
     if (cancel.requested()) return error.Cancelled;
     if (old_file) |previous| {
@@ -362,7 +379,7 @@ fn loadFile(
     }
 
     input_loop_guard.noteBlockingWork(.file_read);
-    var file = io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), file_path, .follow) catch |err| switch (err) {
+    const opened = io_mod.openExistingReadOnlyRegularFileWithStat(std.Io.Dir.cwd(), file_path, .follow) catch |err| switch (err) {
         error.FileNotFound => {
             steps.load(agent, source, .missing);
             return .{ .source = source, .stamp = .missing, .state = .missing, .exists = false };
@@ -373,7 +390,12 @@ fn loadFile(
             return .{ .source = source, .stamp = stamp, .state = state, .exists = true, .refusal = .no_permission };
         },
     };
+    var file = opened.file;
     defer file.close(io_mod.getIo());
+    const identity = identityOf(file, opened.stat);
+    if (sameIdentity(same_as, identity)) {
+        return .{ .source = source, .stamp = stamp, .state = .missing, .exists = false, .read = false, .identity = identity };
+    }
     const read_result = if (cancel.flag != null)
         io_mod.readFileToEndPassingCancel(arena, &file, max_file_bytes + 1)
     else
@@ -401,6 +423,7 @@ fn loadFile(
                 .exists = true,
                 .hooks = loaded.hooks,
                 .problems = loaded.problems,
+                .identity = identity,
             };
         },
         .old_format => |old_format| {
@@ -662,4 +685,35 @@ test "a FIFO own hook file is refused without waiting for a writer" {
     defer snapshot.deinit();
     try std.testing.expectEqual(steps.LoadState.invalid, snapshot.own.state);
     try std.testing.expect(snapshot.own.refusal != null);
+}
+
+test "a project link to the own hook file loads it once as the own file" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = try alloc.dupe(u8, buf[0..try tmp.dir.realPath(std.testing.io, &buf)]);
+    defer alloc.free(root);
+    const home = try std.Io.Dir.path.join(alloc, &.{ root, "home" });
+    defer alloc.free(home);
+    const workspace = try std.Io.Dir.path.join(alloc, &.{ root, "workspace" });
+    defer alloc.free(workspace);
+    try tmp.dir.createDirPath(std.testing.io, "home/.fx");
+    try tmp.dir.createDirPath(std.testing.io, "workspace/.fx");
+    const own_file = try std.Io.Dir.path.join(alloc, &.{ home, ".fx/hooks.json" });
+    defer alloc.free(own_file);
+    const project_file = try std.Io.Dir.path.join(alloc, &.{ workspace, ".fx/hooks.json" });
+    defer alloc.free(project_file);
+    try io_mod.writeFileAtomic(alloc, own_file, "{\"hooks\":{\"Stop\":[{\"id\":\"home-stop\",\"command\":\"/bin/true\"}]}}");
+    try tmp.dir.symLink(std.testing.io, own_file, project_file, .{});
+
+    var store: folder_trust.Store = .{};
+    defer store.deinit(alloc);
+    var snapshot = try load(alloc, null, home, workspace, .{ .ok = &store }, "session-1", .none);
+    defer snapshot.deinit();
+    try std.testing.expectEqual(@as(usize, 1), snapshot.entries.len);
+    try std.testing.expectEqual(hooks_lib.Source.own, snapshot.entries[0].source);
+    try std.testing.expectEqual(steps.LoadState.missing, snapshot.project.state);
+    try std.testing.expect(!snapshot.project.exists);
+    try std.testing.expectEqual(@as(usize, 0), snapshot.duplicates.len);
 }
