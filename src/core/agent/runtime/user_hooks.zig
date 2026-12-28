@@ -15,7 +15,7 @@ const permissions = @import("../../permissions/permissions.zig");
 const mcp_tool_names = @import("../../mcp/tool_names.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const host_target = @import("../../hosts/target.zig");
-const old_hooks = @import("../../hooks/hooks.zig");
+const old_hooks = @import("lifecycle.zig");
 const io_mod = @import("../../shared/io.zig");
 const testing_listener = @import("../../shared/testing_listener.zig");
 const testing_pid = @import("../../shared/testing_pid.zig");
@@ -1821,9 +1821,9 @@ fn writeTrustHint(w: *std.Io.Writer, hint: TrustHint, folder: []const u8, slash_
     }
 }
 
-fn testLifecycle(kind: @import("../../hooks/definitions.zig").ScopeKind) runtime_lifecycle.LifecycleContext {
+fn testLifecycle(kind: runtime_lifecycle.ScopeKind) runtime_lifecycle.LifecycleContext {
     return .{
-        .view = @import("../../hooks/hooks.zig").RuntimeView.empty(),
+        .view = runtime_lifecycle.RuntimeView.empty(),
         .scope = .{ .kind = kind, .workspace_root = "/fixture" },
         .outcome_allocator = std.testing.allocator,
     };
@@ -1988,7 +1988,7 @@ fn sessionStartsWithHooks(
     capture: *NoticeCapture,
     hooks_text: []const u8,
     trust_required: bool,
-    kind: @import("../../hooks/definitions.zig").ScopeKind,
+    kind: runtime_lifecycle.ScopeKind,
     turns: usize,
 ) !void {
     var tmp = std.testing.tmpDir(.{});

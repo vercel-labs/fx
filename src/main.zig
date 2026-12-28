@@ -157,7 +157,8 @@ const app_hook_gate_runtime = @import("core/app/app_hook_gate_runtime.zig");
 const skill_commands = @import("core/skills/skill_commands.zig");
 const skill_runtime = @import("core/skills/skill_runtime.zig");
 const cli_surface = @import("core/cli/cli_surface.zig");
-const hooks = @import("core/hooks/hooks.zig");
+const runtime_lifecycle = @import("core/agent/runtime/lifecycle.zig");
+const notification_contract = @import("core/notifications/notification_contract.zig");
 const subagent_domain = @import("core/subagent/domain.zig");
 const subagent_execution = @import("core/subagent/execution.zig");
 const subagent_reports = @import("core/subagent/reports.zig");
@@ -774,8 +775,7 @@ const App = struct {
         .provider = if (host_profile.web_search) builtin_providers.native.gateway.fx_search else null,
     }),
     web_search_models_path: []const u8 = builtin_gateway.models_path,
-    lifecycle_runtime: hooks.Runtime = hooks.Runtime.init(std.heap.c_allocator),
-    lifecycle_view: hooks.RuntimeView = hooks.RuntimeView.empty(),
+    lifecycle_view: runtime_lifecycle.RuntimeView = runtime_lifecycle.RuntimeView.empty(),
     /// The user's hooks runtime for this process, or null when hooks are off or on Wasm.
     user_hooks: UserHooksSlot = if (host_target.is_wasm) {} else null,
     notifications: builtin_hooks.notifications.State = .{},
@@ -971,7 +971,6 @@ const App = struct {
             .usage_dashboard = undefined,
             .input_runtime = undefined,
             .shell = TranscriptRuntime.init(),
-            .lifecycle_runtime = hooks.Runtime.init(alloc),
             .terminal_client = terminal_client_runtime.Runtime.init(if (comptime host_target.is_wasm)
                 process_provider.unavailable_provider
             else
@@ -1488,7 +1487,7 @@ const App = struct {
         self: *App,
         agent: *agents.Agent,
         turn_id: u64,
-        kind: hooks.AttentionKind,
+        kind: notification_contract.AttentionKind,
     ) void {
         NotificationAppRuntime.dispatchAttentionRequired(self, SessionAppRuntime.activeSessionId(agent), turn_id, kind);
     }
@@ -1938,7 +1937,6 @@ const App = struct {
         shutdown_trace.begin("file_index_join");
         self.file_index.deinit(std.heap.c_allocator);
         shutdown_trace.begin("hook_runtimes_stop");
-        self.lifecycle_runtime.deinit();
         if (comptime experiment_build.included and !host_target.is_wasm) {
             // The check holds the hook runtime, so it ends first (cancel, then join).
             self.hook_gate.deinit();
@@ -7196,7 +7194,6 @@ test "poll timeout is not 1 ms while only a held restore result waits" {
     defer {
         app.main_agent.session_persistence.pending_input_restore.deinit();
         sess.close();
-        app.lifecycle_runtime.deinit();
     }
     try app.main_agent.session_persistence.pending_input_restore.queue(
         sess.id(),
@@ -7214,7 +7211,6 @@ test "poll timeout is not 1 ms while only a held restore result waits" {
 
 test "poll timeout stays active 8 ms while theme monitor buffers an escape byte" {
     var app = App{ .alloc = std.testing.allocator };
-    defer app.lifecycle_runtime.deinit();
     defer loop_wake.disarm();
 
     app.terminal_input_runtime.terminal_theme_monitor.start();
@@ -7379,7 +7375,6 @@ test "inside tmux, a report read right after a frame set fx's background is drop
 
 test "poll timeout stays idle 250 ms while the turn waits for the person's answer to a question" {
     var app = App{ .alloc = std.testing.allocator };
-    defer app.lifecycle_runtime.deinit();
     // The worker runs the turn, blocked on the question, and the open
     // question keeps the stream active.
     app.main_agent.worker.worker_processing = true;
@@ -7396,7 +7391,6 @@ test "poll timeout stays idle 250 ms while the turn waits for the person's answe
 
 test "poll timeout stays idle 250 ms while the turn waits for the person's approval" {
     var app = App{ .alloc = std.testing.allocator };
-    defer app.lifecycle_runtime.deinit();
     app.main_agent.worker.worker_processing = true;
     app.main_agent.stream.active = true;
     _ = app.main_agent.worker.permission_waits.fetchAdd(1, .release);
@@ -7409,7 +7403,6 @@ test "poll timeout stays idle 250 ms while the turn waits for the person's appro
 
 test "a running turn polls at the active rate and arms no wake, so its events write no wake byte" {
     var app = App{ .alloc = std.testing.allocator };
-    defer app.lifecycle_runtime.deinit();
     defer loop_wake.disarm();
     loop_wake.disarm();
     app.main_agent.worker.worker_processing = true;
@@ -7422,7 +7415,6 @@ test "a ready frame checks input without waiting, but a blocked frame still slee
     var fixture: NullSinkApp = undefined;
     try fixture.init(std.testing.allocator);
     defer fixture.deinit();
-    defer fixture.app.lifecycle_runtime.deinit();
     defer loop_wake.disarm();
     const app = &fixture.app;
     const requests = &app.shell.render_requests;
@@ -7458,7 +7450,6 @@ test "long reply burst: loopPollTimeoutMs does not sleep between pending history
     var fixture: NullSinkApp = undefined;
     try fixture.init(std.testing.allocator);
     defer fixture.deinit();
-    defer fixture.app.lifecycle_runtime.deinit();
     defer loop_wake.disarm();
     const app = &fixture.app;
     const requests = &app.shell.render_requests;
@@ -7501,7 +7492,6 @@ test "a ready frame skips the wait for the first chunk but batches the rest of a
     var fixture: NullSinkApp = undefined;
     try fixture.init(std.testing.allocator);
     defer fixture.deinit();
-    defer fixture.app.lifecycle_runtime.deinit();
     defer loop_wake.disarm();
     const app = &fixture.app;
     app.main_agent.stream.active = true;
@@ -7521,7 +7511,6 @@ test "a ready frame with the last word of a reply skips only this poll's wait" {
     var fixture: NullSinkApp = undefined;
     try fixture.init(std.testing.allocator);
     defer fixture.deinit();
-    defer fixture.app.lifecycle_runtime.deinit();
     defer loop_wake.disarm();
     const app = &fixture.app;
     try app.pacer.enqueue(app.alloc, "done");
@@ -7538,7 +7527,6 @@ test "a reply that finishes after its text is out skips only this poll's wait" {
     var fixture: NullSinkApp = undefined;
     try fixture.init(std.testing.allocator);
     defer fixture.deinit();
-    defer fixture.app.lifecycle_runtime.deinit();
     defer loop_wake.disarm();
     const app = &fixture.app;
     const agent = &app.main_agent;
@@ -7568,7 +7556,6 @@ test "polling for a frame does not start the file picker's wait before input" {
     var fixture: NullSinkApp = undefined;
     try fixture.init(std.testing.allocator);
     defer fixture.deinit();
-    defer fixture.app.lifecycle_runtime.deinit();
     defer loop_wake.disarm();
     const app = &fixture.app;
     app.main_agent.stream.active = true;
@@ -7585,7 +7572,6 @@ test "polling for a frame does not start the file picker's wait before input" {
 test "a child agent's event queued before the loop arms its sleep is drawn at once" {
     const alloc = std.testing.allocator;
     var app = App{ .alloc = alloc };
-    defer app.lifecycle_runtime.deinit();
     defer App.AgentsAppRuntime.deinitChildren(&app);
     defer loop_wake.disarm();
     loop_wake.disarm();
@@ -7599,7 +7585,6 @@ test "a child agent's event queued before the loop arms its sleep is drawn at on
 test "an event queued before the loop arms its sleep is drawn at once, not slept on" {
     const alloc = std.testing.allocator;
     var app = App{ .alloc = alloc };
-    defer app.lifecycle_runtime.deinit();
     defer app.main_agent.worker.deinit(alloc);
     defer loop_wake.disarm();
     loop_wake.disarm();
@@ -7608,7 +7593,6 @@ test "an event queued before the loop arms its sleep is drawn at once, not slept
     try std.testing.expectEqual(@as(?*const fn () void, null), loop_wake.armedWake());
     // With no event waiting, the same sleep stays long and armed.
     var empty = App{ .alloc = alloc };
-    defer empty.lifecycle_runtime.deinit();
     try std.testing.expectEqual(@as(i32, 250), empty.armedPollTimeout(250));
     try std.testing.expectEqual(@as(?*const fn () void, shell_runtime.wakeLoop), loop_wake.armedWake());
 }
@@ -7641,7 +7625,6 @@ const ApprovalAsker = struct {
 test "an approval asked before the loop arms its sleep is drawn at once, not slept on" {
     const alloc = std.testing.allocator;
     var app = App{ .alloc = alloc };
-    defer app.lifecycle_runtime.deinit();
     defer app.main_agent.worker.deinit(alloc);
     defer loop_wake.disarm();
     loop_wake.disarm();
@@ -7662,7 +7645,6 @@ test "an approval asked before the loop arms its sleep is drawn at once, not sle
 test "poll timeout stays active 8 ms while a waiting turn has events to draw" {
     const alloc = std.testing.allocator;
     var app = App{ .alloc = alloc };
-    defer app.lifecycle_runtime.deinit();
     defer app.main_agent.worker.deinit(alloc);
     app.main_agent.worker.worker_processing = true;
     _ = app.main_agent.worker.question_waits.fetchAdd(1, .release);
@@ -8352,7 +8334,6 @@ test "a /new handoff that is the first frame to keep the terminal's background o
 
 test "poll timeout stays active 8 ms while session picker loads" {
     var app = App{ .alloc = std.testing.allocator };
-    defer app.lifecycle_runtime.deinit();
     defer loop_wake.disarm();
 
     try std.testing.expectEqual(@as(i32, 250), App.loopPollTimeoutMs(&app, 8));
@@ -8372,7 +8353,6 @@ test "poll timeout stays active 8 ms while session picker loads" {
 test "poll timeout is idle 250 ms while the picker's folder question waits on the person, and active while an open is queued" {
     const SessionPickerOpen = @import("core/session/session_persistence.zig").SessionPickerOpen;
     var app = App{ .alloc = std.testing.allocator };
-    defer app.lifecycle_runtime.deinit();
     defer loop_wake.disarm();
     const persistence = &app.screenAgent().session_persistence;
     persistence.session_picker.active = true;
@@ -8397,7 +8377,6 @@ test "footer runtime compatibility facade exports composeFooterFrame" {
 
 test "interactive app keeps notification handlers registered for live preference changes" {
     var app = App{ .alloc = std.testing.allocator };
-    defer app.lifecycle_runtime.deinit();
 
     try app.configureNotifications(app.screenAgent());
 
@@ -14656,10 +14635,6 @@ test {
     _ = @import("core/hosts/host.zig");
     _ = @import("core/hosts/native_keychain_reply_tests.zig");
     _ = @import("core/hosts/native.zig");
-    _ = @import("core/hooks/common.zig");
-    _ = @import("core/hooks/definitions.zig");
-    _ = @import("core/hooks/prompt.zig");
-    _ = @import("core/hooks/runtime.zig");
     _ = @import("core/images/clipboard_read.zig");
     _ = @import("core/images/image_attachments.zig");
     _ = @import("core/images/image_commands.zig");

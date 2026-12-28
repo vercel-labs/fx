@@ -1,5 +1,4 @@
 const std = @import("std");
-const hooks = @import("../hooks/hooks.zig");
 const notification_contract = @import("../notifications/notification_contract.zig");
 
 pub const Preferences = notification_contract.Preferences;
@@ -53,7 +52,7 @@ pub fn Runtime(
             app: *App,
             session_id: ?[]const u8,
             turn_id: u64,
-            kind: hooks.AttentionKind,
+            kind: notification_contract.AttentionKind,
         ) void {
             provider.dispatch_attention_required(app, session_id, turn_id, kind);
         }
@@ -73,7 +72,7 @@ test "notification runtime routes the full contract through its provider" {
         played_max_cue: ?Cue = null,
         attention_session_id: ?[]const u8 = null,
         attention_turn_id: ?u64 = null,
-        attention_kind: ?hooks.AttentionKind = null,
+        attention_kind: ?notification_contract.AttentionKind = null,
 
         const provider = Provider{
             .configure = configureProvider,
@@ -138,7 +137,7 @@ test "notification runtime routes the full contract through its provider" {
             raw: *anyopaque,
             session_id: ?[]const u8,
             turn_id: u64,
-            kind: hooks.AttentionKind,
+            kind: notification_contract.AttentionKind,
         ) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.attention_session_id = session_id;
@@ -187,5 +186,5 @@ test "notification runtime routes the full contract through its provider" {
     TestRuntime.dispatchAttentionRequired(&app, "background-session", 42, .permission);
     try std.testing.expectEqualStrings("background-session", app.attention_session_id.?);
     try std.testing.expectEqual(@as(u64, 42), app.attention_turn_id.?);
-    try std.testing.expectEqual(hooks.AttentionKind.permission, app.attention_kind.?);
+    try std.testing.expectEqual(notification_contract.AttentionKind.permission, app.attention_kind.?);
 }
