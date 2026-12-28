@@ -6953,8 +6953,8 @@ test "auth and upgrade commands use early threaded io without full entry config"
 }
 
 test "fx hook test uses early threaded io, and the other hook verbs do not" {
-    const test_pre = [_][:0]const u8{ "hook", "test", "PreToolUse" };
-    const test_stop = [_][:0]const u8{ "hooks", "test", "Stop" };
+    const test_pre = [_][:0]const u8{ "hook", "test", "guard" };
+    const test_stop = [_][:0]const u8{ "hooks", "test", "guard" };
     const list = [_][:0]const u8{ "hook", "list" };
     const bare = [_][:0]const u8{"hook"};
     try std.testing.expect(needsEarlyThreadedIo(&test_pre));

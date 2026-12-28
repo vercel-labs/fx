@@ -10,6 +10,7 @@ const experiment_build = @import("../../core/config/experiment_build.zig");
 const folder_trust = @import("../../core/folder_trust/folder_trust.zig");
 const host_target = @import("../../core/hosts/target.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
+const json_depth = @import("../../core/shared/json_depth.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const loader = @import("loader.zig");
@@ -587,14 +588,15 @@ fn maskString(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
     return text_utils.maskSecrets(arena, text);
 }
 
-fn maskJson(arena: Allocator, value: *std.json.Value) Allocator.Error!bool {
+fn maskJson(arena: Allocator, value: *std.json.Value, depth: usize) Allocator.Error!bool {
+    if (depth >= json_depth.stringify_max_depth) return false;
     switch (value.*) {
         .string => |text| {
             value.* = .{ .string = try maskString(arena, text) };
             return true;
         },
         .array => |*list| {
-            for (list.items) |*item| if (!try maskJson(arena, item)) return false;
+            for (list.items) |*item| if (!try maskJson(arena, item, depth + 1)) return false;
             return true;
         },
         .object => |*map| {
@@ -604,7 +606,7 @@ fn maskJson(arena: Allocator, value: *std.json.Value) Allocator.Error!bool {
                 const key = try maskString(arena, entry.key_ptr.*);
                 if (masked.contains(key)) return false;
                 var child = entry.value_ptr.*;
-                if (!try maskJson(arena, &child)) return false;
+                if (!try maskJson(arena, &child, depth + 1)) return false;
                 try masked.put(arena, key, child);
             }
             value.* = .{ .object = masked };
@@ -620,11 +622,12 @@ fn maskRawToolInput(arena: Allocator, text: []const u8) Allocator.Error![]const 
 }
 
 fn maskToolInput(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    if (json_depth.exceedsDepth(text, json_depth.stringify_max_depth)) return maskRawToolInput(arena, text);
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{ .parse_numbers = false }) catch {
         return maskRawToolInput(arena, text);
     };
     var value = parsed;
-    if (!try maskJson(arena, &value)) return maskRawToolInput(arena, text);
+    if (!try maskJson(arena, &value, 0)) return maskRawToolInput(arena, text);
     return std.json.Stringify.valueAlloc(arena, value, .{});
 }
 
@@ -778,6 +781,64 @@ fn Shared(comptime tag: Tag) type {
     };
 }
 
+const DirectLog = struct { alloc: Allocator, home: []const u8 };
+const LogTarget = union(enum) { hooks: *Hooks, direct: DirectLog };
+const TraceRun = struct { agent: []const u8, run_id: u32, input_hash: []const u8 };
+const CommandRun = struct { answer: ?hooks_lib.Answer = null, duration_ms: i64, stopped: bool };
+
+fn writeRunLog(target: LogTarget, event: []const u8, hook: []const u8, decision: []const u8, time_ms: i64, duration_ms: i64) void {
+    switch (target) {
+        .hooks => |hooks| hooks.writeLog(event, hook, decision, time_ms, duration_ms),
+        .direct => |direct| log_mod.append(direct.alloc, direct.home, .{
+            .time_ms = time_ms,
+            .event = event,
+            .hook = hook,
+            .decision = decision,
+            .duration_ms = duration_ms,
+        }),
+    }
+}
+
+fn runCommand(
+    arena: Allocator,
+    comptime tag: Tag,
+    file_path: []const u8,
+    hook: hooks_lib.Hook,
+    stdin: []const u8,
+    at: Scope,
+    environment: *const std.process.Environ.Map,
+    cancel: Cancel,
+    stop_extra: ?*const std.atomic.Value(bool),
+    log_target: LogTarget,
+    trace: ?TraceRun,
+) Allocator.Error!CommandRun {
+    const io = io_mod.getIo();
+    const command = try resolveCommand(arena, hook.command, file_path);
+    const started_wall_ms = io_mod.milliTimestamp();
+    const started_ms = io_mod.awakeMilliTimestamp();
+    if (trace) |run| steps.start(run.agent, run.run_id, hook.id, run.input_hash);
+    const finished = try process.runProcess(arena, io, .{
+        .command = command,
+        .args = hook.args,
+        .cwd = at.cwd,
+        .environment = environment,
+        .input = stdin,
+        .timeout_seconds = hook.timeout,
+        .owner = 0,
+        .cancel_extra = stop_extra,
+    }, cancel.flag);
+    const duration_ms = io_mod.awakeMilliTimestamp() - started_ms;
+    if (trace) |run| steps.exit(run.agent, run.run_id, hook.id, finished.exit);
+    if (finished.exit == .stopped) {
+        writeRunLog(log_target, tag.fileName(), hook.id, "stopped", started_wall_ms, duration_ms);
+        return .{ .duration_ms = duration_ms, .stopped = true };
+    }
+    const answer = try hooks_lib.readAnswer(arena, tag, finished.exit, finished.output);
+    if (trace) |run| steps.answer(run.agent, run.run_id, hook.id, answerValue(answer));
+    writeRunLog(log_target, tag.fileName(), hook.id, answerLogDecision(answer), started_wall_ms, duration_ms);
+    return .{ .answer = answer, .duration_ms = duration_ms, .stopped = false };
+}
+
 fn TaskSlot(comptime tag: Tag) type {
     return struct {
         shared: *Shared(tag),
@@ -804,7 +865,6 @@ fn TaskSlot(comptime tag: Tag) type {
         }
 
         fn run(self: *Self) Allocator.Error!void {
-            const io = io_mod.getIo();
             const hooks = self.shared.hooks;
             const agent = traceAgent(self.shared.at);
             const hook = self.entry.hook;
@@ -821,32 +881,25 @@ fn TaskSlot(comptime tag: Tag) type {
             steps.trust(agent, self.shared.run_id, hook.id, trust_state);
             switch (trust_state) {
                 .trusted => {
-                    steps.start(agent, self.shared.run_id, hook.id, self.shared.input_hash);
                     const arena = self.arena.allocator();
-                    const command = try resolveCommand(arena, hook.command, self.entry.file_path);
-                    const started_wall_ms = io_mod.milliTimestamp();
-                    const started_ms = io_mod.awakeMilliTimestamp();
-                    const finished = try process.runProcess(arena, io, .{
-                        .command = command,
-                        .args = hook.args,
-                        .cwd = self.shared.at.cwd,
-                        .environment = self.shared.environment,
-                        .input = self.shared.stdin,
-                        .timeout_seconds = hook.timeout,
-                        .owner = 0,
-                        .cancel_extra = &hooks.stop,
-                    }, self.shared.cancel.flag);
-                    const duration_ms = io_mod.awakeMilliTimestamp() - started_ms;
-                    steps.exit(agent, self.shared.run_id, hook.id, finished.exit);
-                    if (finished.exit == .stopped) {
+                    const command_run = try runCommand(
+                        arena,
+                        tag,
+                        self.entry.file_path,
+                        hook,
+                        self.shared.stdin,
+                        self.shared.at,
+                        self.shared.environment,
+                        self.shared.cancel,
+                        &hooks.stop,
+                        .{ .hooks = hooks },
+                        .{ .agent = agent, .run_id = self.shared.run_id, .input_hash = self.shared.input_hash },
+                    );
+                    if (command_run.stopped) {
                         self.stopped = true;
-                        hooks.writeLog(tag.fileName(), hook.id, "stopped", started_wall_ms, duration_ms);
                         return;
                     }
-                    const answer = try hooks_lib.readAnswer(arena, tag, finished.exit, finished.output);
-                    steps.answer(agent, self.shared.run_id, hook.id, answerValue(answer));
-                    self.verdict = .{ .answer = answer };
-                    hooks.writeLog(tag.fileName(), hook.id, answerLogDecision(answer), started_wall_ms, duration_ms);
+                    self.verdict = .{ .answer = command_run.answer.? };
                 },
                 .changed => {
                     steps.answer(agent, self.shared.run_id, hook.id, .changed);
@@ -856,6 +909,44 @@ fn TaskSlot(comptime tag: Tag) type {
             }
         }
     };
+}
+
+/// The answer and duration of one hook run through the same process, masking,
+/// environment, folder, and answer code as a real event.
+const SingleResult = struct {
+    answer: hooks_lib.Answer,
+    duration_ms: i64,
+};
+
+pub fn runSingle(
+    arena: Allocator,
+    home: []const u8,
+    file_path: []const u8,
+    hook: hooks_lib.Hook,
+    comptime tag: Tag,
+    event: hooks_lib.Payload(tag),
+    at: Scope,
+    cancel: Cancel,
+) error{ OutOfMemory, Cancelled }!SingleResult {
+    const masked = try maskEvent(arena, tag, event);
+    const stdin = try hooks_lib.encodeInput(arena, tag, masked, at.session_id, at.cwd);
+    var environment = try buildEnvironment(arena);
+    defer environment.deinit();
+    const run = try runCommand(
+        arena,
+        tag,
+        file_path,
+        hook,
+        stdin,
+        at,
+        &environment,
+        cancel,
+        null,
+        .{ .direct = .{ .alloc = arena, .home = home } },
+        null,
+    );
+    if (run.stopped) return error.Cancelled;
+    return .{ .answer = run.answer.?, .duration_ms = run.duration_ms };
 }
 
 fn runWithSnapshot(
@@ -3975,4 +4066,20 @@ test "S08 no hook fits: match -, act ask, no result" {
         "event=match agent=s8 run=1 hooks=-",
         "event=act agent=s8 run=1 do=ask",
     });
+}
+
+test "maskToolInput sends deeply nested JSON as a masked string" {
+    const alloc = std.testing.allocator;
+    for ([_]usize{ 300, 10_000, 500_000 }) |depth| {
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const text = try arena.alloc(u8, depth * 2);
+        @memset(text[0..depth], '[');
+        @memset(text[depth..], ']');
+        const masked = try maskToolInput(arena, text);
+        try std.testing.expect(masked.len > text.len);
+        try std.testing.expectEqual(@as(u8, '"'), masked[0]);
+        try std.testing.expectEqual(@as(u8, '"'), masked[masked.len - 1]);
+    }
 }

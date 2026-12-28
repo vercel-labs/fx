@@ -1551,7 +1551,7 @@ test "doctor's hooks check is ok with hooks that load and have no problem" {
     const alloc = std.testing.allocator;
     var checks = try runHooksCheck(
         alloc,
-        "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"command\":\"true\",\"id\":\"guard\"}]}]}}",
+        "{\"hooks\":{\"PreToolUse\":[{\"id\":\"guard\",\"tool\":\"shell\",\"command\":\"true\"}]}}",
     );
     defer {
         for (checks.items) |*entry| entry.deinit(alloc);
@@ -1565,14 +1565,14 @@ test "doctor's hooks check is ok with hooks that load and have no problem" {
 
 test "doctor's hooks check warns with each problem and its file, and gives the hint" {
     const alloc = std.testing.allocator;
-    var checks = try runHooksCheck(alloc, "{\"hooks\":{\"Nope\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"true\"}]}]}}");
+    var checks = try runHooksCheck(alloc, "{\"hooks\":{\"Nope\":[{\"id\":\"g\",\"command\":\"true\"}]}}");
     defer {
         for (checks.items) |*entry| entry.deinit(alloc);
         checks.deinit(alloc);
     }
     try std.testing.expectEqual(@as(usize, 1), checks.items.len);
     try std.testing.expectEqual(CheckStatus.warn, checks.items[0].status);
-    try std.testing.expect(std.mem.find(u8, checks.items[0].detail, "(hooks.Nope): unknown event \"Nope\"") != null);
+    try std.testing.expect(std.mem.find(u8, checks.items[0].detail, "fx has no event \"Nope\"") != null);
     try std.testing.expectEqualStrings("Run fx hook list for details.", checks.items[0].fix.?);
 }
 

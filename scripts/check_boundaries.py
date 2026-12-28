@@ -743,6 +743,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
             "The libfx hooks module does no I/O of its own: no files, processes, threads, clocks, random numbers, printing, or mutable globals:",
             globals=True,
         ),
+        FrontDoor("src/host/hooks", "hooks.zig", "Only src/host/hooks/hooks.zig may be imported from outside the host hooks module:"),
         OwnImports(
             "src/host/hooks",
             "The host hooks module may import only std, its own files, the libfx hooks module, and the shared helpers it runs on:",
@@ -750,6 +751,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
             paths=(
                 "src/core/shared/debug_trace.zig",
                 "src/core/shared/input_loop_guard.zig",
+                "src/core/shared/json_depth.zig",
                 "src/core/shared/net_connect.zig",
                 "src/core/shared/poll_once.zig",
                 "src/core/shared/process_group.zig",

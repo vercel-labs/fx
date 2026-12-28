@@ -268,7 +268,7 @@ test "a /hook job keeps its output for the tick, and the working line shows whil
     defer tmp.cleanup();
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(home);
-    try writeProfileHook(alloc, tmp.dir, home, "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"id\":\"job-hook\",\"command\":\"exit 0\"}]}]}}");
+    try writeProfileHook(alloc, tmp.dir, home, "{\"hooks\":{\"PreToolUse\":[{\"id\":\"job-hook\",\"tool\":\"shell\",\"command\":\"exit 0\"}]}}");
 
     var state: State = .{};
     defer state.deinit();
@@ -307,11 +307,11 @@ test "a second /hook job is refused while one runs, and Esc twice stops only a t
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(home);
     // The hook sleeps. Only the cancel flag can end this job early.
-    try writeProfileHook(alloc, tmp.dir, home, "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"id\":\"slow-hook\",\"command\":\"exec sleep 30\"}]}]}}");
+    try writeProfileHook(alloc, tmp.dir, home, "{\"hooks\":{\"PreToolUse\":[{\"id\":\"slow-hook\",\"tool\":\"shell\",\"command\":\"/bin/sh\",\"args\":[\"-c\",\"exec sleep 30\"]}]}}");
 
     var state: State = .{};
     defer state.deinit();
-    const test_words = [_][:0]const u8{ "test", "PreToolUse", "--match", "shell" };
+    const test_words = [_][:0]const u8{ "test", "slow-hook", "--input", "{}" };
     try state.start(testing.allocator, home, home, false, &test_words);
     try testing.expect(state.cancelable());
     try testing.expectEqualStrings("Running /hook test… Esc twice stops it", state.statusText());
@@ -337,16 +337,16 @@ test "a cancelled /hook test prints no result, even for a hook set to block on f
     const command = try std.mem.concat(alloc, u8, &.{ "echo $$ > '", pid_signal.path, "'; exec sleep 30" });
     defer alloc.free(command);
     const text = try std.mem.concat(alloc, u8, &.{
-        "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"id\":\"slow-block\",\"command\":\"",
+        "{\"hooks\":{\"PreToolUse\":[{\"id\":\"slow-block\",\"tool\":\"shell\",\"command\":\"/bin/sh\",\"args\":[\"-c\",\"",
         command,
-        "\",\"on_failure\":\"block\"}]}]}}",
+        "\"],\"if_broken\":\"block\"}]}}",
     });
     defer alloc.free(text);
     try writeProfileHook(alloc, tmp.dir, home, text);
 
     var state: State = .{};
     defer state.deinit();
-    const test_words = [_][:0]const u8{ "test", "PreToolUse", "--match", "shell" };
+    const test_words = [_][:0]const u8{ "test", "slow-block", "--input", "{}" };
     try state.start(testing.allocator, home, home, false, &test_words);
     var line: [64]u8 = undefined;
     const started = pid_signal.waitLine(&line, 5000);
@@ -365,11 +365,11 @@ test "Esc does not cancel a /hook test that already finished, so its result keep
     defer tmp.cleanup();
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(home);
-    try writeProfileHook(alloc, tmp.dir, home, "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"id\":\"quick-hook\",\"command\":\"exit 0\"}]}]}}");
+    try writeProfileHook(alloc, tmp.dir, home, "{\"hooks\":{\"PreToolUse\":[{\"id\":\"quick-hook\",\"tool\":\"shell\",\"command\":\"/bin/true\"}]}}");
 
     var state: State = .{};
     defer state.deinit();
-    const test_words = [_][:0]const u8{ "test", "PreToolUse", "--match", "shell" };
+    const test_words = [_][:0]const u8{ "test", "quick-hook", "--input", "{}" };
     try state.start(testing.allocator, home, home, false, &test_words);
     const output = try waitFinished(&state);
     try testing.expect(!output.cancelled);
@@ -377,7 +377,7 @@ test "Esc does not cancel a /hook test that already finished, so its result keep
     try testing.expect(!state.cancelable());
     try testing.expect(!state.cancel());
     try testing.expect(!state.finished().?.cancelled);
-    try testing.expect(std.mem.find(u8, state.finished().?.out, "Ran 1 hook") != null);
+    try testing.expect(std.mem.find(u8, state.finished().?.out, "quick-hook: none") != null);
     state.finish();
 }
 
@@ -460,7 +460,7 @@ test "/hook untrust after a plain /hook trust takes back the .mcp.json servers t
     defer alloc.free(workspace);
     try tmp.dir.writeFile(io_mod.getIo(), .{
         .sub_path = "workspace/.fx/hooks.json",
-        .data = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"id\":\"g\",\"command\":\"true\"}]}]}}",
+        .data = "{\"hooks\":{\"PreToolUse\":[{\"id\":\"g\",\"tool\":\"shell\",\"command\":\"true\"}]}}",
     });
     try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "workspace/.mcp.json", .data = "{\"mcpServers\":{\"docs\":{\"command\":\"true\"}}}" });
     // The settings store finds the profile through HOME, as the app does.

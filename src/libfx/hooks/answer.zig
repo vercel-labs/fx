@@ -592,3 +592,19 @@ fn causeEql(a: Cause, b: Cause) bool {
         .other => |name| std.mem.eql(u8, name, b.other),
     };
 }
+
+test "answers nested 300, 10000, and 500000 levels are broken without a crash" {
+    for ([_]usize{ 300, 10_000, 500_000 }) |depth| {
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const bytes = try arena.alloc(u8, depth * 2);
+        @memset(bytes[0..depth], '[');
+        @memset(bytes[depth..], ']');
+        const answer = try readAnswer(arena, .pre_tool_use, .{ .code = 0 }, .{ .stdout = bytes });
+        try std.testing.expect(answer == .broken);
+        const object = try std.mem.concat(arena, u8, &.{ "{\"decision\":\"deny\",\"reason\":", bytes, "}" });
+        const answer_with_nested = try readAnswer(arena, .pre_tool_use, .{ .code = 0 }, .{ .stdout = object });
+        try std.testing.expect(answer_with_nested == .broken);
+    }
+}

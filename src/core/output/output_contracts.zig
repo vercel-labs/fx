@@ -80,9 +80,6 @@ fn omitStr(v: ?[]const u8) OmitStr {
 fn emptyNullStr(v: []const u8) EmptyNullStr {
     return .{ .v = v };
 }
-fn rawJson(v: ?[]const u8) RawJson {
-    return .{ .v = v };
-}
 fn u64Val(v: u64) u64 {
     return v;
 }
@@ -104,16 +101,10 @@ fn boolVal(v: bool) bool {
 fn trueOnly(v: bool) TrueOnly {
     return .{ .v = v };
 }
-fn secondsMs(v: u32) SecondsMs {
-    return .{ .v = v };
-}
 fn safeStr(v: []const u8) SafeStr {
     return .{ .v = v };
 }
 fn omitSafeStr(v: ?[]const u8) OmitSafeStr {
-    return .{ .v = v };
-}
-fn pathSafe(v: []const u8) PathSafe {
     return .{ .v = v };
 }
 
@@ -499,181 +490,11 @@ inline fn writeKv(w: *std.Io.Writer, alloc: Allocator, prefix: []const u8, sep: 
 /// that fails after the command line is accepted exits 1.
 pub const usage_exit_code: u8 = 2;
 
-/// Whether a hook runs. `trusted` runs, `waiting` needs the person's trust (of its folder, or of their own file),
-/// `changed` comes from a hook file whose hooks changed since the person trusted them, so it does not run until they
-/// trust it again, and `disabled` is switched off by the person. The JSON names stay as they are (RULES H2); text says
-/// `runs`, `waits for trust`, `changed`, and `disabled`.
-pub const HookStatus = enum { trusted, waiting, changed, disabled };
-
-/// One hook as `fx hook list` and `fx hook show` report it.
-pub const HookRow = struct {
-    id: []const u8,
-    event: []const u8,
-    /// Null when the hook has no matcher.
-    matcher: ?[]const u8,
-    /// The shell text, or the argv items joined by spaces.
-    command: []const u8,
-    layer: []const u8,
-    /// The file the hook came from, as fx read it.
-    file: []const u8,
-    status: HookStatus,
-};
-
 /// A problem fx found while it read a hook file.
 pub const HookProblem = struct {
     file: []const u8,
     where: []const u8,
     message: []const u8,
-};
-
-/// `fx hook list`, as text or JSON. Both formats come from this one snapshot.
-pub const HookListSnapshot = struct {
-    enabled: bool,
-    workspace: []const u8,
-    trust_refused: bool,
-    hooks: []const HookRow = &.{},
-    problems: []const HookProblem = &.{},
-    /// The hook files fx reads. Text lists them when there are no hooks; JSON leaves them out.
-    checked_files: []const []const u8 = &.{},
-
-    pub fn render(self: HookListSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
-        return switch (format) {
-            .text => self.renderText(alloc),
-            .json => self.renderJson(alloc),
-        };
-    }
-
-    fn renderJson(self: HookListSnapshot, alloc: Allocator) ![]u8 {
-        var out: std.Io.Writer.Allocating = .init(alloc);
-        defer out.deinit();
-        var j: JsonOut = .{ .w = &out.writer };
-        try j.beginObj();
-        try j.fields(.{
-            .kind = strVal("hook_list"),
-            .enabled = self.enabled,
-            .workspace = self.workspace,
-            .trust_refused = self.trust_refused,
-        });
-        try j.beginArrayField("hooks");
-        for (self.hooks, 0..) |hook, index| {
-            if (index > 0) try j.w.writeByte(',');
-            try j.beginObj();
-            try writeHookRowFields(&j, hook);
-            try j.endObj();
-        }
-        try j.endArray();
-        try j.beginArrayField("problems");
-        for (self.problems, 0..) |problem, index| {
-            if (index > 0) try j.w.writeByte(',');
-            try j.obj(.{
-                .file = problem.file,
-                .where = problem.where,
-                .message = problem.message,
-            });
-        }
-        try j.endArray();
-        try j.endObj();
-        return try out.toOwnedSlice();
-    }
-
-    fn renderText(self: HookListSnapshot, alloc: Allocator) ![]u8 {
-        var arena_state = std.heap.ArenaAllocator.init(alloc);
-        defer arena_state.deinit();
-        var out: std.Io.Writer.Allocating = .init(alloc);
-        defer out.deinit();
-        const w = &out.writer;
-
-        try w.writeAll("Hooks for ");
-        try writeSafe(w, self.workspace);
-        if (!self.enabled) try w.writeAll(" (experimental.hooks is off: no hook runs)");
-        try w.writeByte('\n');
-        if (self.hooks.len == 0) {
-            try w.writeAll("No hooks for this workspace.\nfx reads hook files from:\n");
-            for (self.checked_files) |file| {
-                try w.writeAll("  ");
-                try writeSafePath(alloc, w, file);
-                try w.writeByte('\n');
-            }
-        } else {
-            try writeHookTable(arena_state.allocator(), w, self.hooks);
-            try w.writeByte('\n');
-            try writeHookSummary(w, self.hooks, self.trust_refused);
-        }
-        if (self.trust_refused) try w.writeAll("\nThe trust file was refused, so no hook runs. See the problems below.\n");
-        if (self.problems.len > 0) {
-            try w.writeAll("\nProblems:\n");
-            for (self.problems) |problem| {
-                try w.writeAll("  ");
-                try writeSafePath(alloc, w, problem.file);
-                if (problem.where.len > 0) {
-                    try w.writeAll(" (");
-                    try writeSafe(w, problem.where);
-                    try w.writeByte(')');
-                }
-                try w.writeAll(": ");
-                try writeSafe(w, problem.message);
-                try w.writeByte('\n');
-            }
-        }
-        return try out.toOwnedSlice();
-    }
-};
-
-/// `fx hook show ID`, as text or JSON.
-pub const HookShowSnapshot = struct {
-    hook: HookRow,
-    /// The only hook type fx runs today.
-    hook_type: []const u8 = "command",
-    timeout_ms: u32,
-    on_failure: []const u8,
-
-    pub fn render(self: HookShowSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
-        return switch (format) {
-            .text => self.renderText(alloc),
-            .json => self.renderJson(alloc),
-        };
-    }
-
-    fn renderJson(self: HookShowSnapshot, alloc: Allocator) ![]u8 {
-        var out: std.Io.Writer.Allocating = .init(alloc);
-        defer out.deinit();
-        var j: JsonOut = .{ .w = &out.writer };
-        try j.beginObj();
-        try j.fields(.{ .kind = strVal("hook_show") });
-        try j.key("hook");
-        try j.beginObj();
-        try writeHookRowFields(&j, self.hook);
-        // Trust no longer covers the files a command names, so these fields are always empty. They stay because
-        // `--json` fields are only added (RULES H2).
-        try j.fields(.{
-            .type = self.hook_type,
-            .timeout_seconds = secondsMs(self.timeout_ms),
-            .on_failure = self.on_failure,
-            .named_files = rawJson("[]"),
-            .named_files_dropped = u64Val(0),
-        });
-        try j.endObj();
-        try j.endObj();
-        return try out.toOwnedSlice();
-    }
-
-    fn renderText(self: HookShowSnapshot, alloc: Allocator) ![]u8 {
-        var out: std.Io.Writer.Allocating = .init(alloc);
-        defer out.deinit();
-        try writeKv(&out.writer, alloc, "", ": ", .{
-            .id = safeStr(self.hook.id),
-            .event = self.hook.event,
-            .matcher = safeStr(self.hook.matcher orelse "none"),
-            .command = safeStr(self.hook.command),
-            .layer = self.hook.layer,
-            .file = pathSafe(self.hook.file),
-            .status = hookStatusText(self.hook),
-            .type = self.hook_type,
-            .timeout_seconds = secondsMs(self.timeout_ms),
-            .on_failure = self.on_failure,
-        });
-        return try out.toOwnedSlice();
-    }
 };
 
 /// One hook run, as `fx hook log` reads it from the run log.
@@ -787,138 +608,6 @@ fn formatLogTime(buf: *[19]u8, ms: i64) []const u8 {
         reading.minute,
         reading.second,
     }) catch "unknown";
-}
-
-/// One notice a hook left during `fx hook test`.
-pub const HookNoticeRow = struct {
-    kind: []const u8,
-    hook_id: []const u8,
-    text: []const u8,
-};
-
-/// `fx hook test EVENT`: the answer the matching hooks gave, merged the way fx merges it. Text and JSON come from this one snapshot.
-pub const HookTestSnapshot = struct {
-    event: []const u8,
-    /// The value the hooks matched on, when the person gave one.
-    match: ?[]const u8 = null,
-    ran: usize,
-    trust_refused: bool,
-    /// Matching hooks that waited for trust and did not run, because fx's own agent runs only trusted hooks.
-    skipped_waiting: usize = 0,
-    decision: []const u8,
-    reason: ?[]const u8 = null,
-    decided_by: ?[]const u8 = null,
-    updated_input: ?[]const u8 = null,
-    /// True when `updated_input` is raw JSON, as a PreToolUse answer carries it. Otherwise JSON writes it as a string.
-    updated_input_is_json: bool = false,
-    additional_context: ?[]const u8 = null,
-    continue_reason: ?[]const u8 = null,
-    stop_reason: ?[]const u8 = null,
-    /// Always a JSON string: a PostToolUse answer may be plain text or JSON.
-    updated_output: ?[]const u8 = null,
-    retry: bool = false,
-    notices: []const HookNoticeRow = &.{},
-
-    pub fn render(self: HookTestSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
-        return switch (format) {
-            .text => self.renderText(alloc),
-            .json => self.renderJson(alloc),
-        };
-    }
-
-    fn renderJson(self: HookTestSnapshot, alloc: Allocator) ![]u8 {
-        var out: std.Io.Writer.Allocating = .init(alloc);
-        defer out.deinit();
-        var j: JsonOut = .{ .w = &out.writer };
-        try j.beginObj();
-        try j.fields(.{
-            .kind = strVal("hook_test"),
-            .event = self.event,
-            .ran = self.ran,
-            .decision = self.decision,
-            .reason = self.reason,
-            .decided_by = self.decided_by,
-        });
-        try j.key("updated_input");
-        if (self.updated_input) |text| {
-            if (self.updated_input_is_json) try j.w.writeAll(text) else try text_utils.writeJsonCompact(text, j.w);
-        } else {
-            try j.w.writeAll("null");
-        }
-        try j.fields(.{
-            .additional_context = self.additional_context,
-            .continue_reason = self.continue_reason,
-            .stop_reason = self.stop_reason,
-            .updated_output = self.updated_output,
-            .retry = self.retry,
-        });
-        try j.beginArrayField("notices");
-        for (self.notices, 0..) |notice, index| {
-            if (index > 0) try j.w.writeByte(',');
-            try j.obj(notice);
-        }
-        try j.endArray();
-        try j.fields(.{
-            .trust_refused = self.trust_refused,
-            .skipped_waiting = self.skipped_waiting,
-        });
-        try j.endObj();
-        return try out.toOwnedSlice();
-    }
-
-    fn renderText(self: HookTestSnapshot, alloc: Allocator) ![]u8 {
-        var out: std.Io.Writer.Allocating = .init(alloc);
-        defer out.deinit();
-        const w = &out.writer;
-        if (self.ran == 0) {
-            try w.writeAll("No hook matched ");
-            try w.writeAll(self.event);
-            if (self.match) |value| {
-                try w.writeAll(" for \"");
-                try writeSafe(w, value);
-                try w.writeByte('"');
-            }
-            try w.writeAll(".\n");
-            if (self.trust_refused) try w.writeAll("The trust file was refused, so no hook runs.\n");
-            try writeSkippedWaiting(w, self.skipped_waiting);
-            return try out.toOwnedSlice();
-        }
-        try w.writeAll("Ran ");
-        try writeDecU64(w, self.ran);
-        try w.writeAll(if (self.ran == 1) " hook for " else " hooks for ");
-        try w.writeAll(self.event);
-        try w.writeAll(".\n");
-        try writeSkippedWaiting(w, self.skipped_waiting);
-        try writeKv(w, alloc, "", ": ", .{
-            .decision = self.decision,
-            .reason = omitSafeStr(self.reason),
-            .decided_by = omitSafeStr(self.decided_by),
-            .updated_input = omitSafeStr(self.updated_input),
-            .additional_context = omitSafeStr(self.additional_context),
-            .continue_reason = omitSafeStr(self.continue_reason),
-            .stop_reason = omitSafeStr(self.stop_reason),
-            .updated_output = omitSafeStr(self.updated_output),
-            .retry = trueOnly(self.retry),
-        });
-        for (self.notices) |notice| {
-            try w.writeAll("notice: ");
-            try w.writeAll(notice.kind);
-            try w.writeAll(" from ");
-            try writeSafe(w, notice.hook_id);
-            try w.writeAll(": ");
-            try writeSafe(w, notice.text);
-            try w.writeByte('\n');
-        }
-        return try out.toOwnedSlice();
-    }
-};
-
-/// Says how many matching hooks fx's own agent skipped because they wait for trust. Writes nothing for zero.
-noinline fn writeSkippedWaiting(writer: *std.Io.Writer, count: usize) !void {
-    if (count == 0) return;
-    try writer.writeAll("Skipped ");
-    try writeDecU64(writer, count);
-    try writer.writeAll(if (count == 1) " waiting hook: fx's own agent runs only trusted hooks.\n" else " waiting hooks: fx's own agent runs only trusted hooks.\n");
 }
 
 /// `fx hook trust`: the folder, each hook file this call turned on with its hooks, whether it trusted the folder's MCP
@@ -1092,98 +781,6 @@ pub const HookStateSnapshot = struct {
         return try out.toOwnedSlice();
     }
 };
-
-/// The fields a hook row shares between list and show, without the braces.
-noinline fn writeHookRowFields(j: *JsonOut, hook: HookRow) !void {
-    try j.fields(.{
-        .id = hook.id,
-        .event = hook.event,
-        .matcher = hook.matcher,
-        .command = hook.command,
-        .layer = hook.layer,
-        .file = hook.file,
-        .status = @tagName(hook.status),
-    });
-}
-
-/// The status a person reads.
-fn hookStatusText(hook: HookRow) []const u8 {
-    return switch (hook.status) {
-        .trusted => "runs",
-        .waiting => "waits for trust",
-        .changed => "changed",
-        .disabled => "disabled",
-    };
-}
-
-/// The table `fx hook list` prints: ID, EVENT, MATCHER, STATUS, FILE. The last column is not padded.
-fn writeHookTable(arena: Allocator, w: *std.Io.Writer, hooks: []const HookRow) !void {
-    const header = [_][]const u8{ "ID", "EVENT", "MATCHER", "STATUS", "FILE" };
-    const cells = try arena.alloc([5][]const u8, hooks.len + 1);
-    cells[0] = header;
-    for (hooks, 1..) |hook, row| {
-        cells[row] = .{
-            try safeCell(arena, hook.id),
-            hook.event,
-            try safeCell(arena, hook.matcher orelse "-"),
-            hookStatusText(hook),
-            try safeCell(arena, try displayPath(arena, hook.file)),
-        };
-    }
-    var widths: [5]usize = @splat(0);
-    for (cells) |row| for (row, 0..) |cell, column| {
-        widths[column] = @max(widths[column], cell.len);
-    };
-    for (cells) |row| {
-        for (row, 0..) |cell, column| {
-            try w.writeAll(cell);
-            if (column + 1 == row.len) break;
-            for (0..widths[column] - cell.len + 2) |_| try w.writeByte(' ');
-        }
-        try w.writeByte('\n');
-    }
-}
-
-fn writeHookSummary(w: *std.Io.Writer, hooks: []const HookRow, trust_refused: bool) !void {
-    var trusted: usize = 0;
-    var waiting: usize = 0;
-    var changed: usize = 0;
-    var disabled: usize = 0;
-    for (hooks) |hook| switch (hook.status) {
-        .trusted => trusted += 1,
-        .waiting => waiting += 1,
-        .changed => changed += 1,
-        .disabled => disabled += 1,
-    };
-    try writeDecU64(w, hooks.len);
-    try w.writeAll(if (hooks.len == 1) " hook: " else " hooks: ");
-    try writeDecU64(w, trusted);
-    try w.writeAll(" running, ");
-    try writeDecU64(w, waiting);
-    try w.writeAll(" waiting for trust");
-    if (changed > 0) {
-        try w.writeAll(", ");
-        try writeDecU64(w, changed);
-        try w.writeAll(" changed");
-    }
-    if (disabled > 0) {
-        try w.writeAll(", ");
-        try writeDecU64(w, disabled);
-        try w.writeAll(" disabled");
-    }
-    try w.writeByte('.');
-    // One trust step turns on every hook that waits or changed. The hint is left out when the trust file is refused,
-    // since the trust command would refuse too.
-    if (!trust_refused and (waiting > 0 or changed > 0)) try w.writeAll(" Run fx hook trust to trust them.");
-    try w.writeByte('\n');
-}
-
-/// A path as the person sees it: `~/.fx` when the profile is the default one.
-fn displayPath(arena: Allocator, path: []const u8) ![]u8 {
-    var out: std.Io.Writer.Allocating = .init(arena);
-    try profile_paths.writeDisplayText(&out.writer, path);
-    return try out.toOwnedSlice();
-}
 
 /// `text` as a table cell, in arena memory, with control bytes escaped. The table measures the cell,
 /// so the width it pads to is the width the terminal shows.
@@ -7616,87 +7213,6 @@ pub const SlackSnapshot = struct {
     }
 };
 
-test "hook list renders text and JSON from one snapshot" {
-    const alloc = std.testing.allocator;
-    const hooks = [_]HookRow{
-        .{ .id = "lint", .event = "PreToolUse", .matcher = "Bash", .command = "./check.sh", .layer = "profile", .file = "/home/visitor/.fx/hooks.json", .status = .trusted },
-        .{ .id = "notes", .event = "Stop", .matcher = null, .command = "./notes.sh", .layer = "project", .file = "/work/app/.fx/hooks.json", .status = .waiting },
-    };
-    const problems = [_]HookProblem{.{ .file = "/work/app/.fx/hooks.json", .where = "hooks.Nope", .message = "unknown event Nope" }};
-    const snapshot: HookListSnapshot = .{ .enabled = false, .workspace = "/work/app", .trust_refused = false, .hooks = &hooks, .problems = &problems };
-
-    const text = try snapshot.render(alloc, .text);
-    defer alloc.free(text);
-    try std.testing.expectEqualStrings(
-        \\Hooks for /work/app (experimental.hooks is off: no hook runs)
-        \\ID     EVENT       MATCHER  STATUS           FILE
-        \\lint   PreToolUse  Bash     runs             /home/visitor/.fx/hooks.json
-        \\notes  Stop        -        waits for trust  /work/app/.fx/hooks.json
-        \\
-        \\2 hooks: 1 running, 1 waiting for trust. Run fx hook trust to trust them.
-        \\
-        \\Problems:
-        \\  /work/app/.fx/hooks.json (hooks.Nope): unknown event Nope
-        \\
-    , text);
-
-    const json = try snapshot.render(alloc, .json);
-    defer alloc.free(json);
-    try std.testing.expectEqualStrings(
-        "{\"kind\":\"hook_list\",\"enabled\":false,\"workspace\":\"/work/app\",\"trust_refused\":false,\"hooks\":[" ++
-            "{\"id\":\"lint\",\"event\":\"PreToolUse\",\"matcher\":\"Bash\",\"command\":\"./check.sh\",\"layer\":\"profile\",\"file\":\"/home/visitor/.fx/hooks.json\",\"status\":\"trusted\"}," ++
-            "{\"id\":\"notes\",\"event\":\"Stop\",\"matcher\":null,\"command\":\"./notes.sh\",\"layer\":\"project\",\"file\":\"/work/app/.fx/hooks.json\",\"status\":\"waiting\"}" ++
-            "],\"problems\":[{\"file\":\"/work/app/.fx/hooks.json\",\"where\":\"hooks.Nope\",\"message\":\"unknown event Nope\"}]}",
-        json,
-    );
-}
-
-test "hook show renders text and JSON, with the timeout in exact seconds" {
-    const alloc = std.testing.allocator;
-    const row: HookRow = .{ .id = "lint", .event = "PreToolUse", .matcher = "Bash", .command = "./check.sh", .layer = "profile", .file = "/home/visitor/.fx/hooks.json", .status = .trusted };
-    const snapshot: HookShowSnapshot = .{ .hook = row, .timeout_ms = 60_000, .on_failure = "proceed" };
-
-    const json = try snapshot.render(alloc, .json);
-    defer alloc.free(json);
-    try std.testing.expectEqualStrings(
-        "{\"kind\":\"hook_show\",\"hook\":{\"id\":\"lint\",\"event\":\"PreToolUse\",\"matcher\":\"Bash\",\"command\":\"./check.sh\",\"layer\":\"profile\",\"file\":\"/home/visitor/.fx/hooks.json\",\"status\":\"trusted\",\"type\":\"command\",\"timeout_seconds\":60,\"on_failure\":\"proceed\",\"named_files\":[],\"named_files_dropped\":0}}",
-        json,
-    );
-
-    const text = try snapshot.render(alloc, .text);
-    defer alloc.free(text);
-    try std.testing.expect(std.mem.find(u8, text, "matcher: Bash\n") != null);
-    try std.testing.expect(std.mem.find(u8, text, "timeout_seconds: 60\n") != null);
-    try std.testing.expect(std.mem.find(u8, text, "status: runs\n") != null);
-
-    const fractional: HookShowSnapshot = .{ .hook = row, .timeout_ms = 1_500, .on_failure = "block" };
-    const half = try fractional.render(alloc, .json);
-    defer alloc.free(half);
-    try std.testing.expect(std.mem.find(u8, half, "\"timeout_seconds\":1.5,") != null);
-    try std.testing.expect(std.mem.find(u8, half, "\"named_files\":[]") != null);
-}
-
-test "hook list with no hooks names the files it reads and a refused trust file" {
-    const alloc = std.testing.allocator;
-    const files = [_][]const u8{ "/home/visitor/.fx/hooks.json", "/work/app/.fx/hooks.json" };
-    const snapshot: HookListSnapshot = .{ .enabled = true, .workspace = "/work/app", .trust_refused = false, .checked_files = &files };
-
-    const text = try snapshot.render(alloc, .text);
-    defer alloc.free(text);
-    try std.testing.expectEqualStrings(
-        "Hooks for /work/app\nNo hooks for this workspace.\nfx reads hook files from:\n  /home/visitor/.fx/hooks.json\n  /work/app/.fx/hooks.json\n",
-        text,
-    );
-
-    const refused: HookListSnapshot = .{ .enabled = true, .workspace = "/work/app", .trust_refused = true, .checked_files = &files };
-    const refused_text = try refused.render(alloc, .text);
-    defer alloc.free(refused_text);
-    try std.testing.expect(std.mem.find(u8, refused_text, "The trust file was refused, so no hook runs. See the problems below.\n") != null);
-    const refused_json = try refused.render(alloc, .json);
-    defer alloc.free(refused_json);
-    try std.testing.expect(std.mem.find(u8, refused_json, "\"trust_refused\":true,\"hooks\":[]") != null);
-}
-
 test "hook trust, untrust, and state render text and JSON" {
     const alloc = std.testing.allocator;
     const file = "/home/visitor/.fx/hooks-trust.json";
@@ -7766,138 +7282,9 @@ test "a refused trust change renders its failure as JSON" {
     );
 }
 
-test "hook show keeps its named-file fields, always empty" {
-    const alloc = std.testing.allocator;
-    const row: HookRow = .{ .id = "lint", .event = "PreToolUse", .matcher = null, .command = "./check.sh", .layer = "project", .file = "/work/app/.fx/hooks.json", .status = .waiting };
-    const snapshot: HookShowSnapshot = .{ .hook = row, .timeout_ms = 500, .on_failure = "proceed" };
-
-    const text = try snapshot.render(alloc, .text);
-    defer alloc.free(text);
-    try std.testing.expect(std.mem.find(u8, text, "timeout_seconds: 0.5\n") != null);
-    try std.testing.expect(std.mem.find(u8, text, "status: waits for trust\n") != null);
-    try std.testing.expect(std.mem.find(u8, text, "named_files") == null);
-
-    const json = try snapshot.render(alloc, .json);
-    defer alloc.free(json);
-    try std.testing.expect(std.mem.find(u8, json, "\"named_files\":[],\"named_files_dropped\":0}}") != null);
-}
-
-test "the list hint is left out when the trust file is refused" {
-    const alloc = std.testing.allocator;
-    const hooks = [_]HookRow{
-        .{ .id = "lint", .event = "PreToolUse", .matcher = null, .command = "./check.sh", .layer = "project", .file = "/work/app/.fx/hooks.json", .status = .waiting },
-    };
-    const snapshot: HookListSnapshot = .{ .enabled = true, .workspace = "/work/app", .trust_refused = true, .hooks = &hooks };
-
-    const text = try snapshot.render(alloc, .text);
-    defer alloc.free(text);
-    try std.testing.expect(std.mem.find(u8, text, "Run fx hook trust") == null);
-    try std.testing.expect(std.mem.find(u8, text, "1 waiting for trust.\n") != null);
-}
-
-test "hook test renders a deny with its notice as text and JSON" {
-    const alloc = std.testing.allocator;
-    const notices = [_]HookNoticeRow{.{ .kind = "message", .hook_id = "lint", .text = "no rm" }};
-    const snapshot: HookTestSnapshot = .{
-        .event = "PreToolUse",
-        .match = "shell",
-        .ran = 1,
-        .trust_refused = false,
-        .decision = "deny",
-        .reason = "no rm",
-        .decided_by = "lint",
-        .notices = &notices,
-    };
-
-    const text = try snapshot.render(alloc, .text);
-    defer alloc.free(text);
-    try std.testing.expectEqualStrings("Ran 1 hook for PreToolUse.\ndecision: deny\nreason: no rm\ndecided_by: lint\nnotice: message from lint: no rm\n", text);
-
-    const json = try snapshot.render(alloc, .json);
-    defer alloc.free(json);
-    try std.testing.expectEqualStrings(
-        "{\"kind\":\"hook_test\",\"event\":\"PreToolUse\",\"ran\":1,\"decision\":\"deny\",\"reason\":\"no rm\",\"decided_by\":\"lint\",\"updated_input\":null,\"additional_context\":null,\"continue_reason\":null,\"stop_reason\":null,\"updated_output\":null,\"retry\":false,\"notices\":[{\"kind\":\"message\",\"hook_id\":\"lint\",\"text\":\"no rm\"}],\"trust_refused\":false,\"skipped_waiting\":0}",
-        json,
-    );
-}
-
-test "hook test with no matching hook says so, and says why when trust is refused" {
-    const alloc = std.testing.allocator;
-    const none: HookTestSnapshot = .{ .event = "PreToolUse", .match = "read_file", .ran = 0, .trust_refused = false, .decision = "proceed" };
-    const none_text = try none.render(alloc, .text);
-    defer alloc.free(none_text);
-    try std.testing.expectEqualStrings("No hook matched PreToolUse for \"read_file\".\n", none_text);
-
-    const refused: HookTestSnapshot = .{ .event = "PreToolUse", .ran = 0, .trust_refused = true, .decision = "proceed" };
-    const refused_text = try refused.render(alloc, .text);
-    defer alloc.free(refused_text);
-    try std.testing.expectEqualStrings("No hook matched PreToolUse.\nThe trust file was refused, so no hook runs.\n", refused_text);
-    const refused_json = try refused.render(alloc, .json);
-    defer alloc.free(refused_json);
-    try std.testing.expectEqualStrings(
-        "{\"kind\":\"hook_test\",\"event\":\"PreToolUse\",\"ran\":0,\"decision\":\"proceed\",\"reason\":null,\"decided_by\":null,\"updated_input\":null,\"additional_context\":null,\"continue_reason\":null,\"stop_reason\":null,\"updated_output\":null,\"retry\":false,\"notices\":[],\"trust_refused\":true,\"skipped_waiting\":0}",
-        refused_json,
-    );
-}
-
-test "hook test says how many waiting hooks fx's own agent skipped, in text and in JSON" {
-    const alloc = std.testing.allocator;
-    const skipped: HookTestSnapshot = .{ .event = "PreToolUse", .match = "shell", .ran = 0, .trust_refused = false, .decision = "proceed", .skipped_waiting = 2 };
-    const text = try skipped.render(alloc, .text);
-    defer alloc.free(text);
-    try std.testing.expectEqualStrings(
-        "No hook matched PreToolUse for \"shell\".\nSkipped 2 waiting hooks: fx's own agent runs only trusted hooks.\n",
-        text,
-    );
-    const json = try skipped.render(alloc, .json);
-    defer alloc.free(json);
-    try std.testing.expect(std.mem.endsWith(u8, json, ",\"trust_refused\":false,\"skipped_waiting\":2}"));
-}
-
-test "hook text escapes control bytes from the hook's own text in each text render, and JSON keeps them escaped" {
+test "hook log text escapes control bytes from the hook's own text, and JSON keeps them escaped" {
     const alloc = std.testing.allocator;
     const esc = "\x1b[31m";
-
-    const row: HookRow = .{
-        .id = "bad" ++ esc,
-        .event = "PreToolUse",
-        .matcher = "shell" ++ esc,
-        .command = "true",
-        .layer = "project",
-        .file = "/fixture/.fx/hooks.json",
-        .status = .waiting,
-    };
-    const list: HookListSnapshot = .{ .enabled = true, .workspace = "/fixture", .trust_refused = false, .hooks = &.{row} };
-    const list_text = try list.render(alloc, .text);
-    defer alloc.free(list_text);
-    try std.testing.expect(std.mem.findScalar(u8, list_text, 0x1b) == null);
-    try std.testing.expectEqualStrings(
-        \\Hooks for /fixture
-        \\ID           EVENT       MATCHER        STATUS           FILE
-        \\bad\x1b[31m  PreToolUse  shell\x1b[31m  waits for trust  /fixture/.fx/hooks.json
-        \\
-        \\1 hook: 0 running, 1 waiting for trust. Run fx hook trust to trust them.
-        \\
-    , list_text);
-
-    const test_result: HookTestSnapshot = .{
-        .event = "PreToolUse",
-        .match = "shell" ++ esc,
-        .ran = 1,
-        .trust_refused = false,
-        .decision = "deny",
-        .reason = "no" ++ esc,
-        .decided_by = "guard",
-        .notices = &.{.{ .kind = "message", .hook_id = "guard", .text = "hi" ++ esc }},
-    };
-    const test_text = try test_result.render(alloc, .text);
-    defer alloc.free(test_text);
-    try std.testing.expect(std.mem.findScalar(u8, test_text, 0x1b) == null);
-    try std.testing.expect(std.mem.find(u8, test_text, "reason: no") != null);
-    const test_json = try test_result.render(alloc, .json);
-    defer alloc.free(test_json);
-    try std.testing.expect(std.mem.find(u8, test_json, "no\\u001b[31m") != null);
-
     const entry: HookLogEntry = .{
         .time_ms = 1700000000000,
         .event = "PreToolUse",
@@ -7915,6 +7302,9 @@ test "hook text escapes control bytes from the hook's own text in each text rend
     defer alloc.free(log_text);
     try std.testing.expect(std.mem.findScalar(u8, log_text, 0x1b) == null);
     try std.testing.expect(std.mem.find(u8, log_text, "reason: no") != null);
+    const log_json = try log.render(alloc, .json);
+    defer alloc.free(log_json);
+    try std.testing.expect(std.mem.find(u8, log_json, "no\\u001b[31m") != null);
 }
 
 test "hook log table escapes control bytes in the event and decision cells" {
@@ -7939,35 +7329,6 @@ test "hook log table escapes control bytes in the event and decision cells" {
     try std.testing.expect(std.mem.findScalar(u8, text, 0x1b) == null);
     try std.testing.expect(std.mem.find(u8, text, "PreTool\\x1b") != null);
     try std.testing.expect(std.mem.find(u8, text, "deny\\x1b") != null);
-}
-
-test "hook test writes a PreToolUse input as JSON and a prompt rewrite as a string" {
-    const alloc = std.testing.allocator;
-    const pre: HookTestSnapshot = .{
-        .event = "PreToolUse",
-        .ran = 1,
-        .trust_refused = false,
-        .decision = "allow",
-        .updated_input = "{\"command\":\"ls\"}",
-        .updated_input_is_json = true,
-    };
-    const pre_json = try pre.render(alloc, .json);
-    defer alloc.free(pre_json);
-    try std.testing.expect(std.mem.find(u8, pre_json, "\"updated_input\":{\"command\":\"ls\"},") != null);
-    const pre_text = try pre.render(alloc, .text);
-    defer alloc.free(pre_text);
-    try std.testing.expect(std.mem.find(u8, pre_text, "updated_input: {\"command\":\"ls\"}\n") != null);
-
-    const prompt: HookTestSnapshot = .{
-        .event = "UserPromptSubmit",
-        .ran = 1,
-        .trust_refused = false,
-        .decision = "proceed",
-        .updated_input = "rewritten text",
-    };
-    const prompt_json = try prompt.render(alloc, .json);
-    defer alloc.free(prompt_json);
-    try std.testing.expect(std.mem.find(u8, prompt_json, "\"updated_input\":\"rewritten text\",") != null);
 }
 
 test "hook log renders text and JSON from one snapshot" {
@@ -8300,57 +7661,6 @@ test "golden byte-exact text and JSON for output_contracts snapshots" {
             try std.testing.expectEqualStrings(want_json, got_json);
         }
     };
-
-    // 1. HookShowSnapshot
-    const hook_row: HookRow = .{
-        .id = "h1",
-        .event = "pre_tool_use",
-        .matcher = "shell",
-        .command = "echo ok",
-        .layer = "project",
-        .file = "/Users/example/w/.fx/hooks.json",
-        .status = .trusted,
-    };
-    try expect.pair(
-        HookShowSnapshot{ .hook = hook_row, .timeout_ms = 5_000, .on_failure = "warn" },
-        "id: h1\nevent: pre_tool_use\nmatcher: shell\ncommand: echo ok\nlayer: project\nfile: /Users/example/w/.fx/hooks.json\nstatus: runs\ntype: command\ntimeout_seconds: 5\non_failure: warn\n",
-        "{\"kind\":\"hook_show\",\"hook\":{\"id\":\"h1\",\"event\":\"pre_tool_use\",\"matcher\":\"shell\",\"command\":\"echo ok\",\"layer\":\"project\",\"file\":\"/Users/example/w/.fx/hooks.json\",\"status\":\"trusted\",\"type\":\"command\",\"timeout_seconds\":5,\"on_failure\":\"warn\",\"named_files\":[],\"named_files_dropped\":0}}",
-    );
-
-    // 2. HookListSnapshot
-    const hook_rows = [_]HookRow{hook_row};
-    const hook_probs = [_]HookProblem{.{ .file = "/Users/example/w/.fx/hooks.json", .where = "line 2", .message = "bad json" }};
-    try expect.pair(
-        HookListSnapshot{
-            .enabled = true,
-            .workspace = "/Users/example/w",
-            .trust_refused = false,
-            .hooks = &hook_rows,
-            .problems = &hook_probs,
-        },
-        "Hooks for /Users/example/w\nID  EVENT         MATCHER  STATUS  FILE\nh1  pre_tool_use  shell    runs    /Users/example/w/.fx/hooks.json\n\n1 hook: 1 running, 0 waiting for trust.\n\nProblems:\n  /Users/example/w/.fx/hooks.json (line 2): bad json\n",
-        "{\"kind\":\"hook_list\",\"enabled\":true,\"workspace\":\"/Users/example/w\",\"trust_refused\":false,\"hooks\":[{\"id\":\"h1\",\"event\":\"pre_tool_use\",\"matcher\":\"shell\",\"command\":\"echo ok\",\"layer\":\"project\",\"file\":\"/Users/example/w/.fx/hooks.json\",\"status\":\"trusted\"}],\"problems\":[{\"file\":\"/Users/example/w/.fx/hooks.json\",\"where\":\"line 2\",\"message\":\"bad json\"}]}",
-    );
-
-    // 3. HookTestSnapshot
-    const notices = [_]HookNoticeRow{.{ .kind = "warn", .hook_id = "h1", .text = "heads up" }};
-    try expect.pair(
-        HookTestSnapshot{
-            .event = "pre_tool_use",
-            .ran = 1,
-            .decision = "allow",
-            .reason = "clean",
-            .decided_by = "h1",
-            .updated_input = "{\"x\":1}",
-            .updated_input_is_json = true,
-            .retry = true,
-            .notices = &notices,
-            .trust_refused = false,
-            .skipped_waiting = 1,
-        },
-        "Ran 1 hook for pre_tool_use.\nSkipped 1 waiting hook: fx's own agent runs only trusted hooks.\ndecision: allow\nreason: clean\ndecided_by: h1\nupdated_input: {\"x\":1}\nretry: true\nnotice: warn from h1: heads up\n",
-        "{\"kind\":\"hook_test\",\"event\":\"pre_tool_use\",\"ran\":1,\"decision\":\"allow\",\"reason\":\"clean\",\"decided_by\":\"h1\",\"updated_input\":{\"x\":1},\"additional_context\":null,\"continue_reason\":null,\"stop_reason\":null,\"updated_output\":null,\"retry\":true,\"notices\":[{\"kind\":\"warn\",\"hook_id\":\"h1\",\"text\":\"heads up\"}],\"trust_refused\":false,\"skipped_waiting\":1}",
-    );
 
     // 4. HookUntrustSnapshot + HookStateSnapshot
     try expect.pair(

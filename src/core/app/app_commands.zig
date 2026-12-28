@@ -3377,18 +3377,24 @@ test "a /hook test whose cancel flag lands after its last check shows the cancel
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(home);
 
+    try tmp.dir.createDirPath(io_mod.getIo(), ".fx");
+    const hooks_path = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "hooks.json" });
+    defer alloc.free(hooks_path);
+    try io_mod.writeFileAtomic(alloc, hooks_path, "{\"hooks\":{\"PreToolUse\":[{\"id\":\"empty\",\"tool\":\"shell\",\"command\":\"/bin/true\"}]}}");
+    try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), hooks_path, std.Io.File.Permissions.fromMode(0o600), .{});
+
     var app = HookJobFakeApp{ .alloc = alloc };
     defer app.deinit();
-    const test_words = [_][:0]const u8{ "test", "PreToolUse", "--match", "shell" };
+    const test_words = [_][:0]const u8{ "test", "empty", "--input", "{}" };
     try app.hook_job.start(alloc, home, home, true, &test_words);
     const job = app.hook_job.job.?;
     if (!waitFor(&job.done, 5000)) return error.JobDidNotFinish;
     // The run printed its result, and Esc's flag arrives before the tick takes the job: the window the fix closes.
     job.cancel.store(true, .seq_cst);
-    try std.testing.expect(std.mem.find(u8, app.hook_job.finished().?.out, "No hook matched") != null);
+    try std.testing.expect(std.mem.find(u8, app.hook_job.finished().?.out, "empty: none") != null);
 
     try Handlers(HookJobFakeApp).collectHookVerbFacts(&app);
-    try std.testing.expect(std.mem.find(u8, app.shown.items, "No hook matched") == null);
+    try std.testing.expect(std.mem.find(u8, app.shown.items, "empty: none") == null);
     try std.testing.expect(std.mem.find(u8, app.shown.items, "/hook test was cancelled. Its hooks were stopped.") != null);
 }
 

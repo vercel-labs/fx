@@ -33,7 +33,7 @@ pub fn path(alloc: Allocator, home: []const u8) Allocator.Error![]u8 {
 }
 
 /// `<profile>/logs/hook-runs.jsonl.1`. The caller frees the result.
-fn oldPath(alloc: Allocator, home: []const u8) Allocator.Error![]u8 {
+pub fn oldPath(alloc: Allocator, home: []const u8) Allocator.Error![]u8 {
     const dir = try profile_paths.logsDir(alloc, home);
     defer alloc.free(dir);
     return std.Io.Dir.path.join(alloc, &.{ dir, old_name });

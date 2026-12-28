@@ -125,6 +125,22 @@ function guardHooks(workspace: string) {
   };
 }
 
+function newGuardHooks(workspace: string) {
+  const mark = join(workspace, "hook-ran");
+  return {
+    hooks: {
+      PreToolUse: [
+        {
+          id: "guard",
+          tool: "shell",
+          command: "/bin/sh",
+          args: ["-c", `touch '${mark}'; echo 'no rm' >&2; exit 2`],
+        },
+      ],
+    },
+  };
+}
+
 // A ConfigChange hook that fails: fx keeps the change and shows a warning.
 function failingConfigChangeHooks() {
   return {
@@ -219,7 +235,7 @@ test.skipIf(!tmuxAvailable())(
   "/hook list shows the hooks of the workspace on the screen",
   async () => {
     const fixture = makeFixture();
-    writeProjectHooks(fixture, guardHooks(fixture.workspace));
+    writeProjectHooks(fixture, newGuardHooks(fixture.workspace));
     const current = await launch(fixture, []);
 
     await current.session.sendText("/hook list");
@@ -236,7 +252,7 @@ test.skipIf(!tmuxAvailable())(
   "/hook reads a blank after a backslash as part of the last word, the way the shell does",
   async () => {
     const fixture = makeFixture();
-    writeProjectHooks(fixture, guardHooks(fixture.workspace));
+    writeProjectHooks(fixture, newGuardHooks(fixture.workspace));
     const current = await launch(fixture, []);
 
     // `guard\ ` is the word `guard `, so /hook looks for that id and finds none.
@@ -599,8 +615,12 @@ function sleepingHookFixture(onFailure?: "block"): { fixture: Fixture; pidFile: 
     hooks: {
       PreToolUse: [
         {
-          matcher: "shell",
-          hooks: [{ type: "command", id: "sleepy", command: `exec 3> '${fifo}'; echo $$ > '${pidFile}'; exec sleep 30`, timeout: 60, ...(onFailure ? { on_failure: onFailure } : {}) }],
+          id: "sleepy",
+          tool: "shell",
+          command: "/bin/sh",
+          args: ["-c", `exec 3> '${fifo}'; echo $$ > '${pidFile}'; exec sleep 30`],
+          timeout: 60,
+          ...(onFailure ? { if_broken: "block" } : {}),
         },
       ],
     },
@@ -617,7 +637,7 @@ test.skipIf(!tmuxAvailable())(
 
     // The reader must be open before the hook opens the FIFO's write end.
     const hookGone = untilWritersGone(fifo);
-    await session.sendText("/hook test PreToolUse --match shell");
+    await session.sendText("/hook test sleepy");
     await untilChange(fixture.workspace, () => pidWritten(pidFile));
     const pid = Number(readFileSync(pidFile, "utf8").trim());
     await session.waitForText("Running /hook test", 5_000);
@@ -646,7 +666,7 @@ test.skipIf(!tmuxAvailable())(
 
     // The reader must be open before the hook opens the FIFO's write end.
     const hookGone = untilWritersGone(fifo);
-    await session.sendText("/hook test PreToolUse --match shell");
+    await session.sendText("/hook test sleepy");
     await untilChange(fixture.workspace, () => pidWritten(pidFile));
     const pid = Number(readFileSync(pidFile, "utf8").trim());
     expect(processGroupAlive(pid)).toBe(true);
@@ -677,7 +697,7 @@ test.skipIf(!tmuxAvailable())(
 
     // The reader must be open before the hook opens the FIFO's write end.
     const hookGone = untilWritersGone(fifo);
-    await session.sendText("/hook test PreToolUse --match shell");
+    await session.sendText("/hook test sleepy");
     await untilChange(fixture.workspace, () => pidWritten(pidFile));
     const pid = Number(readFileSync(pidFile, "utf8").trim());
     expect(processGroupAlive(pid)).toBe(true);
@@ -696,13 +716,12 @@ test.skipIf(!tmuxAvailable())(
 
     // The run log is written before the job ends, so it is on disk once the notice shows; the wait still checks for it.
     const logs = join(fixture.home, ".fx", "logs");
-    const logPath = join(logs, "hooks.jsonl");
+    const logPath = join(logs, "hook-runs.jsonl");
     await untilChange(logs, () => runLogWritten(logPath));
     const lines = readFileSync(logPath, "utf8").trimEnd().split("\n");
     const last = JSON.parse(lines[lines.length - 1]);
-    expect(last.decision).toBe("cancelled");
-    expect(last.decided_by).toBeNull();
-    expect(last.reason).toBeNull();
+    expect(last.decision).toBe("stopped");
+    expect(last.hook).toBe("sleepy");
   },
   TEST_TIMEOUT,
 );
