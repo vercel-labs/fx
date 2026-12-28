@@ -12,9 +12,9 @@
        over the prepared calls breaks once the flag is set; several calls of
        one reply each get their own run; the Stop gate runs the user's Stop
        hooks on the reply, and a continue request reopens the loop
-     src/core/agent/runtime/lifecycle.zig, dispatchPreToolUseCheckpoint and
-       prepareToolCallFromCheckpoint
-       each returns Cancelled before a call, when the cancel flag is set
+     src/core/agent/runtime/orchestrator.zig, processQueuedPromptLoop
+       before prepareToolCallForLifecycle it returns Cancelled when the cancel
+       flag is set
      src/core/host/hooks/hooks.zig, run and Outcome
        PreToolUse returns none, allow, or deny; Stop returns none or continue
        with reasons; PermissionDenied is gone in v2
