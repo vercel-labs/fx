@@ -156,6 +156,75 @@ const certificate_replacements = [_]Replacement{
         \\
         ,
     },
+    .{
+        .old =
+        \\    pub const PSSSignature = struct {
+        \\
+        ,
+        .new =
+        \\    pub const PSSSignature = struct {
+        \\        pub const PssTraceEvent = struct {
+        \\            pub const Kind = enum { pss_padding_check, pss_padding_rejected, pss_padding_ok, pss_separator_rejected, pss_digest_rejected, pss_verified };
+        \\            v: u8 = 1,
+        \\            kind: Kind,
+        \\            ps_len: usize = 0,
+        \\        };
+        \\        const PssTraceHook = if (builtin.is_test) ?*const fn (PssTraceEvent) void else void;
+        \\        threadlocal var pss_trace_hook: PssTraceHook = if (builtin.is_test) null else {};
+        \\        pub fn setPssTraceHookForTest(hook: PssTraceHook) PssTraceHook {
+        \\            if (comptime !builtin.is_test) @compileError("setPssTraceHookForTest is test-only");
+        \\            const prev = pss_trace_hook;
+        \\            pss_trace_hook = hook;
+        \\            return prev;
+        \\        }
+        \\        inline fn emitPssTrace(kind: PssTraceEvent.Kind, ps_len: usize) void {
+        \\            if (comptime builtin.is_test) if (pss_trace_hook) |h| h(.{ .kind = kind, .ps_len = ps_len });
+        \\        }
+        \\
+        ,
+    },
+    .{
+        .old =
+        \\            if (dbMask[mgf_len - sLen - 2] != 0x00) {
+        \\                return error.InvalidSignature;
+        \\            }
+        \\
+        \\            if (dbMask[mgf_len - sLen - 1] != 0x01) {
+        \\                return error.InvalidSignature;
+        \\            }
+        \\
+        ,
+        .new =
+        \\            const ps_len = mgf_len - sLen - 1;
+        \\            emitPssTrace(.pss_padding_check, ps_len);
+        \\            if (dbMask[mgf_len - sLen - 2] != 0x00) {
+        \\                emitPssTrace(.pss_padding_rejected, ps_len);
+        \\                return error.InvalidSignature;
+        \\            }
+        \\            emitPssTrace(.pss_padding_ok, ps_len);
+        \\            if (dbMask[ps_len] != 0x01) {
+        \\                emitPssTrace(.pss_separator_rejected, ps_len);
+        \\                return error.InvalidSignature;
+        \\            }
+        \\
+        ,
+    },
+    .{
+        .old =
+        \\            if (!std.mem.eql(u8, h, &h_p)) {
+        \\                return error.InvalidSignature;
+        \\            }
+        \\
+        ,
+        .new =
+        \\            if (!std.mem.eql(u8, h, &h_p)) {
+        \\                emitPssTrace(.pss_digest_rejected, ps_len);
+        \\                return error.InvalidSignature;
+        \\            }
+        \\            emitPssTrace(.pss_verified, ps_len);
+        \\
+        ,
+    },
 };
 
 const tls_client_replacements = [_]Replacement{
