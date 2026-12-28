@@ -945,10 +945,17 @@ for (const [name, settings, listed] of [
       await shell.session.waitForText("HELLO_TOOLBOX", 30_000);
       const menu = toolboxMenu(profile);
       if ((settings as { permission?: Record<string, string> }).permission?.shell) expect(offeredTools(profile)).not.toContain("shell");
-      // The menu is there, with the default tool behind it, so a missing
-      // monitor line is a real absence.
-      expect(menu).toContain("- install_skill:");
-      expect(menu.includes(MONITOR_MENU_LINE)).toBe(listed);
+      if (listed) {
+        // The menu is there, with monitor and the default tool behind it.
+        expect(menu).toContain("- install_skill:");
+        expect(menu).toContain(MONITOR_MENU_LINE);
+      } else {
+        // Without monitor, nothing beyond install_skill stays behind toolbox,
+        // so the interactive TUI omits the menu and promotes install_skill.
+        expect(menu).toBe("");
+        expect(offeredTools(profile)).not.toContain("toolbox");
+        expect(offeredTools(profile)).toContain("install_skill");
+      }
       expect(offeredTools(profile)).not.toContain("monitor");
       // Open gives its definition and run lists the monitors only where the
       // tool is offered.

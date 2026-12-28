@@ -16,6 +16,9 @@
 (*   "text"         a final answer                                         *)
 (*   "text_other"   text whose finish reason is other                      *)
 (*   "empty_other"  no text and no tool call, finish reason other          *)
+(*   "media"        only an image, sound, or video, which fx cannot show.  *)
+(*                  Asking again would get media again, so the turn ends   *)
+(*                  as failed at once                                      *)
 (* Each request carries one of:                                            *)
 (*   "prompt"       the user's prompt (the first request)                  *)
 (*   "tools"        the results of the reply's tool calls                  *)
@@ -32,9 +35,9 @@ EXTENDS Naturals, Sequences
 
 CONSTANTS Limits, MaxRequests, Bug
 
-Kinds == {"tool", "tool_silent", "text", "text_other", "empty_other"}
+Kinds == {"tool", "tool_silent", "text", "text_other", "empty_other", "media"}
 Carries == {"prompt", "tools", "nudge", "summarize"}
-Outcomes == {"none", "answered", "failed_empty", "step_limit", "placeholder"}
+Outcomes == {"none", "answered", "failed_empty", "failed_media", "step_limit", "placeholder"}
 
 VARIABLES
     phase,       \* "waiting" for a reply, or "done"
@@ -75,7 +78,11 @@ Reset(l) ==
 Allows(n) == limit = 0 \/ n < limit
 
 \* nudge_text: a reply with text that stops for `other` is treated as empty.
-Effect(k) == IF Bug = "nudge_text" /\ k = "text_other" THEN "empty_other" ELSE k
+\* nudge_media: an answer of only media is treated as empty.
+Effect(k) ==
+    IF \/ Bug = "nudge_text" /\ k = "text_other"
+       \/ Bug = "nudge_media" /\ k = "media"
+    THEN "empty_other" ELSE k
 
 Continue(carry) == /\ sent' = Append(sent, carry)
                    /\ phase' = "waiting"
@@ -127,6 +134,9 @@ Reply(k) ==
                 /\ Finish("answered")
            [] e \in {"tool", "tool_silent"} -> ToolReply(e)
            [] e = "empty_other" -> EmptyReply
+           [] e = "media" ->
+                /\ UNCHANGED <<nudged, silent, summarized>>
+                /\ Finish("failed_media")
 
 Ended == phase = "done" /\ UNCHANGED vars
 

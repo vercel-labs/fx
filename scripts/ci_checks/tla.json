@@ -275,7 +275,8 @@
     "tla-hooks": {
       "covers": [
         "src/hooks/",
-        "src/core/hooks_host/"
+        "src/core/hooks_host/",
+        "src/core/folder_trust/"
       ],
       "own": [
         "tests/tla/hooks/",
