@@ -2770,8 +2770,8 @@ test "realFolderAlloc resolves a link to the folder it names, and names no folde
 }
 
 pub fn realpathAlloc(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
-    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const path_z = std.mem.printSentinel(&buf, "{s}", .{path}, 0) catch return error.NameTooLong;
+    var buf: [std.posix.PATH_MAX]u8 = undefined;
+    const path_z = try std.Io.Threaded.pathToPosix(path, &buf);
     var result_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const ptr = std.c.realpath(path_z, &result_buf) orelse {
         return switch (std.posix.errno(-1)) {
@@ -2824,8 +2824,8 @@ pub fn onDiskPathAlloc(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
 
 /// The stored path of the folder at `path`, or null when it is not a folder fx can open.
 fn storedFolderPathAlloc(alloc: std.mem.Allocator, path: []const u8) !?[]u8 {
-    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const path_z = std.mem.printSentinel(&buf, "{s}", .{path}, 0) catch return null;
+    var buf: [std.posix.PATH_MAX]u8 = undefined;
+    const path_z = std.Io.Threaded.pathToPosix(path, &buf) catch return null;
     const fd = std.c.open(path_z, .{ .EVTONLY = true, .DIRECTORY = true, .NOFOLLOW = true, .NONBLOCK = true, .NOCTTY = true, .CLOEXEC = true });
     if (fd < 0) return null;
     defer _ = std.c.close(fd);
@@ -3408,6 +3408,47 @@ test "realpathAlloc distinguishes non-directory and symlink-loop paths" {
 
     try std.testing.expectError(error.NotDir, realpathAlloc(alloc, not_dir));
     try std.testing.expectError(error.SymLinkLoop, realpathAlloc(alloc, loop));
+}
+
+test "realpathAlloc and storedFolderPathAlloc reject embedded NUL bytes" {
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try dirRealpathAlloc(aa, tmp.dir, ".");
+    const pad: [std.posix.PATH_MAX]u8 = @splat('a');
+    const bad_paths = [_][]const u8{
+        try aa.print("{s}\x00/missing", .{root}),
+        try aa.print("{s}\x00", .{root}),
+        try aa.print("\x00{s}", .{root}),
+        "\x00",
+        try aa.print("{s}\x00{s}", .{ root, pad }),
+        try aa.print("/{s}\x00", .{pad}),
+    };
+    for (bad_paths) |path| {
+        const res = realpathAlloc(alloc, path);
+        defer if (res) |resolved| alloc.free(resolved) else |_| {};
+        try std.testing.expectError(error.BadPathName, res);
+    }
+    try std.testing.expectError(error.NameTooLong, realpathAlloc(alloc, &pad));
+    try std.testing.expectError(error.BadPathName, dirRealpathAlloc(alloc, tmp.dir, ".\x00/x"));
+    try std.testing.expect((try realHomeAlloc(alloc, bad_paths[0])) == null);
+
+    const resolved = try realpathAlloc(alloc, root);
+    defer alloc.free(resolved);
+    try std.testing.expectEqualStrings(root, resolved);
+
+    if (comptime builtin.target.os.tag == .macos) {
+        const stored_bad = try storedFolderPathAlloc(alloc, bad_paths[0]);
+        defer if (stored_bad) |path| alloc.free(path);
+        try std.testing.expect(stored_bad == null);
+        try std.testing.expect((try storedFolderPathAlloc(alloc, &pad)) == null);
+        const stored_ok = (try storedFolderPathAlloc(alloc, root)).?;
+        defer alloc.free(stored_ok);
+        try std.testing.expectEqualStrings(root, stored_ok);
+    }
 }
 
 const DurableFailureState = struct {

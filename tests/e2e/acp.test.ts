@@ -14107,6 +14107,82 @@ describe("acp: model-independent", () => {
     );
   }
 
+  async function expectNulCwdRefused(method: string, cwd: string, id: number, tracePath: string, sessionId?: string) {
+    const params = sessionId ? { sessionId, cwd, mcpServers: [] } : { cwd, mcpServers: [] };
+    const resp = (await client.request(method, params, id)) as any;
+    const ctx = `method=${method} cwd=${JSON.stringify(cwd)} resp=${JSON.stringify(resp)} trace=${tracePath}`;
+    expect(resp.result, ctx).toBeUndefined();
+    expect(resp.error?.code, ctx).toBe(-32602);
+    const expected = cwd.startsWith("/") ? "cwd must name an existing directory" : "cwd must be an absolute path";
+    expect(resp.error?.message, ctx).toBe(expected);
+  }
+
+  async function withNulCwdClient(
+    prefix: string,
+    run: (root: ReturnType<typeof createIsolatedRoot>, sessionId: string, tracePath: string) => Promise<void>,
+  ): Promise<void> {
+    const root = createIsolatedRoot(prefix);
+    const gateway = startFakeGateway([finalText("saved")]);
+    const tracePath = join(root.root, "trace.log");
+    try {
+      const sessionId = await saveAcpSessionIn(root, gateway, root.external);
+      const beforeLog = logLines(root.home, sessionId);
+      const env = { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0", FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "acp" };
+      client = await AcpClient.create({ cwd: root.workspace, env });
+      await client.request("initialize", { protocolVersion: 1 }, 1);
+      await run(root, sessionId, tracePath);
+      expect(savedSessionIds(root.home)).toEqual([sessionId]);
+      expect(logLines(root.home, sessionId)).toEqual(beforeLog);
+      client.endStdin();
+      expect(await client.waitForExit(), `trace=${tracePath}`).toBe(0);
+      expect(client.stderr, `trace=${tracePath}`).toBe("");
+      const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+      expect(trace, `trace=${tracePath}`).not.toMatch(/event=restore_cwd_missing|session workspace rebound/);
+      expect(client.rawLines.join("\n") + trace, `trace=${tracePath}`).not.toContain("AFTER_NUL_SENTINEL");
+    } finally {
+      await client?.close();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }
+
+  test("ACP session/new and session/load refuse cwd with embedded NUL bytes", async () => {
+    await withNulCwdClient("acp-nul-cwd", async (root, sessionId, tracePath) => {
+      const missing = join(root.root, "missing-nul");
+      const m = "AFTER_NUL_SENTINEL";
+      const newCwds = [`${root.external}\0/${m}`, `${root.workspace}\0`, `${missing}\0/${m}`, `\0${root.workspace}`];
+      const loadCwds = [`${root.external}\0/${m}`, `${root.workspace}\0/${m}`, `${missing}\0/${m}`];
+      let id = 2;
+      for (const cwd of newCwds) await expectNulCwdRefused("session/new", cwd, id++, tracePath);
+      for (const cwd of loadCwds) await expectNulCwdRefused("session/load", cwd, id++, tracePath, sessionId);
+    });
+  }, LIVE_TIMEOUT);
+
+  test("ACP fixed-seed randomized embedded NUL cwd requests are refused", async () => {
+    await withNulCwdClient("acp-nul-cwd-rand", async (root, sessionId, tracePath) => {
+      let state = 0x4e554c41 >>> 0;
+      const nextU32 = () => {
+        state ^= (state << 13) >>> 0;
+        state ^= state >>> 17;
+        state ^= (state << 5) >>> 0;
+        return state >>> 0;
+      };
+      const methods = ["session/new", "session/load", "session/resume"] as const;
+      const bases = [root.workspace, root.external, "/", join(root.root, "missing-rand")];
+      for (let i = 0; i < 16; i += 1) {
+        const method = methods[nextU32() % methods.length]!;
+        const base = bases[nextU32() % bases.length]!;
+        let cwd = `${base}/AFTER_NUL_SENTINEL`;
+        const count = 1 + (nextU32() % 3);
+        for (let j = 0; j < count; j += 1) {
+          const pos = j === 0 && (nextU32() & 1) === 0 ? base.length : nextU32() % (cwd.length + 1);
+          cwd = `${cwd.slice(0, pos)}\0${cwd.slice(pos)}`;
+        }
+        await expectNulCwdRefused(method, cwd, i + 2, tracePath, method === "session/new" ? undefined : sessionId);
+      }
+    });
+  }, LIVE_TIMEOUT);
+
   // ---- the test client's reader ----
   //
   // A read that times out must leave nothing behind: the next line goes to the next read. Each
