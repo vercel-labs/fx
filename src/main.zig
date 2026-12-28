@@ -22509,8 +22509,8 @@ fn screenRowsForTest(alloc: std.mem.Allocator, app: *App) ![]u8 {
     for (1..grid.rows + 1) |row| {
         row_text.clearRetainingCapacity();
         try grid.rowTextTrimmed(@intCast(row), &row_text);
-        if (std.mem.startsWith(u8, row_text.items, "    Waiting on ")) row_text.items[2] = '*';
-        if (std.mem.startsWith(u8, row_text.items, "  • Waiting on ")) try row_text.replaceRange(alloc, 2, "•".len, "*");
+        if (std.mem.startsWith(u8, row_text.items, "  Waiting on ")) row_text.items[0] = '*';
+        if (std.mem.startsWith(u8, row_text.items, "• Waiting on ")) try row_text.replaceRange(alloc, 0, "•".len, "*");
         for ([_][]const u8{ "Working", "Thinking" }) |word| {
             if (std.mem.startsWith(u8, row_text.items, "  ") and std.mem.startsWith(u8, row_text.items[2..], word)) row_text.items[0] = '*';
             if (std.mem.startsWith(u8, row_text.items, "• ") and std.mem.startsWith(u8, row_text.items["• ".len..], word)) try row_text.replaceRange(alloc, 0, "•".len, "*");
@@ -22583,7 +22583,7 @@ test "main's waiting row holds its place until the turn a subagent's message sta
         "previous answer\n" ++
         "previous answer\n" ++
         "\n" ++
-        "  * Waiting on 1 subagent · 6m 25s (↑14 ↓30k)\n";
+        "* Waiting on 1 subagent · 6m 25s (↑14 ↓30k)\n";
     try std.testing.expectEqualStrings(
         text_utils.repeat("previous answer\n", 6) ++ summary_to_wait ++ "\n" ++ "┃\n" ++ "\n" ++ idle_footer,
         idle,
@@ -34173,7 +34173,7 @@ test "monitor activity: VT grid renders single and mixed wait rows, switchKey fo
     try flushFrameForTest(&app);
     const mon_screen = try screenRowsForTest(alloc, &app);
     defer alloc.free(mon_screen);
-    try std.testing.expect(std.mem.find(u8, mon_screen, "  * Waiting on 1 monitor (18m4") != null);
+    try std.testing.expect(std.mem.find(u8, mon_screen, "* Waiting on 1 monitor (18m4") != null);
     try std.testing.expect(std.mem.find(u8, mon_screen, "· 3s (↑1 ↓2)") != null);
     try std.testing.expect(std.mem.find(u8, mon_screen, "to view") == null);
     const mon_hint_start = std.mem.find(u8, mon_screen, "run /login · ask").?;
@@ -34211,7 +34211,7 @@ test "monitor activity: VT grid renders single and mixed wait rows, switchKey fo
     try flushFrameForTest(&app);
     const mixed_screen = try screenRowsForTest(alloc, &app);
     defer alloc.free(mixed_screen);
-    try std.testing.expect(std.mem.find(u8, mixed_screen, "  * Waiting on 1 subagent and 1 monitor (18m4") != null);
+    try std.testing.expect(std.mem.find(u8, mixed_screen, "* Waiting on 1 subagent and 1 monitor (18m4") != null);
     const mixed_hint_start = std.mem.find(u8, mixed_screen, "run /login · ask").?;
     const mixed_hint_end = std.mem.findPos(u8, mixed_screen, mixed_hint_start, "\n") orelse mixed_screen.len;
     try std.testing.expect(std.mem.find(u8, mixed_screen[mixed_hint_start..mixed_hint_end], "1 subagent working") == null);
@@ -34230,7 +34230,7 @@ test "monitor activity: VT grid renders single and mixed wait rows, switchKey fo
         var saw_wait = false;
         var narrow_lines = std.mem.splitScalar(u8, narrow_screen, '\n');
         while (narrow_lines.next()) |line| {
-            if (std.mem.startsWith(u8, line, "  * Waiting on ")) {
+            if (std.mem.startsWith(u8, line, "* Waiting on ")) {
                 saw_wait = true;
                 try std.testing.expect(std.mem.endsWith(u8, line, "…"));
                 try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= cols);
@@ -35043,13 +35043,13 @@ const InlineWaitFx = struct {
         var buf: [512]u8 = undefined;
         const src = try self.row(r);
         var len: usize = src.len;
-        if (std.mem.startsWith(u8, src, "  •")) {
-            @memcpy(buf[0..3], "  *");
-            len = 3 + src.len - "  •".len;
-            @memcpy(buf[3..len], src["  •".len..]);
+        if (std.mem.startsWith(u8, src, "•")) {
+            buf[0] = '*';
+            len = 1 + src.len - "•".len;
+            @memcpy(buf[1..len], src["•".len..]);
         } else {
             @memcpy(buf[0..len], src);
-            if (std.mem.startsWith(u8, buf[0..len], "    ")) buf[2] = '*';
+            if (std.mem.startsWith(u8, buf[0..len], "  ")) buf[0] = '*';
         }
         if (std.mem.find(u8, buf[0..len], "(31s)")) |p| @memcpy(buf[p .. p + 5], "(30s)");
         if (std.mem.find(u8, buf[0..len], "(31…")) |p| @memcpy(buf[p .. p + 3], "(30");
@@ -35093,7 +35093,7 @@ test "inline idle wait hosts on turn summary across sizes, all approved texts, a
 
         a1.agent.worker.worker_processing = true;
         try flushFrameForTest(&fx.app);
-        try fx.expectRow(base_row, "  * Waiting on 1 subagent (30s) · Ran 4 commands · 42s (↑11 ↓2.5k)");
+        try fx.expectRow(base_row, "* Waiting on 1 subagent (30s) · Ran 4 commands · 42s (↑11 ↓2.5k)");
         try std.testing.expect(std.mem.find(u8, fx.app.subagentWaitStatus().label, "to view") == null);
         try std.testing.expectEqual(@as(u16, 0), fx.app.shell.committed_frame_layout.activity_rows);
         try std.testing.expectEqual(base_footer, fx.app.shell.committed_frame_layout.footer_area);
@@ -35113,7 +35113,7 @@ test "inline idle wait hosts on turn summary across sizes, all approved texts, a
             defer alloc.free(mid);
             fx.app.main_agent.monitors.items.items[0].started_at_ms = io_mod.milliTimestamp() - 30 * std.time.ms_per_s;
             try flushFrameForTest(&fx.app);
-            try fx.expectRow(base_row, "  * Waiting on 2 subagents and 1 monitor (30s) · Ran 4 commands · 42s (↑11 ↓2.5k)");
+            try fx.expectRow(base_row, "* Waiting on 2 subagents and 1 monitor (30s) · Ran 4 commands · 42s (↑11 ↓2.5k)");
             try std.testing.expectEqual(base_footer, fx.app.shell.committed_frame_layout.footer_area);
             const multi_hint = try fx.footerRow();
             try std.testing.expect(std.mem.endsWith(u8, multi_hint, "main ↓") and std.mem.find(u8, multi_hint, "subagent") == null and std.mem.find(u8, multi_hint, "monitor") == null);
@@ -35136,7 +35136,7 @@ test "inline idle wait hosts on turn summary across sizes, all approved texts, a
     try fx.seedHistory(alloc, 30);
     _ = try fx.addChild("a", true);
     try flushFrameForTest(&fx.app);
-    try fx.expectRow(fx.summaryRow() orelse return error.TestUnexpectedResult, "  * Waiting on 1 subagent (30s) · 42s (↑11 ↓2.5k)");
+    try fx.expectRow(fx.summaryRow() orelse return error.TestUnexpectedResult, "* Waiting on 1 subagent (30s) · 42s (↑11 ↓2.5k)");
 }
 
 test "inline idle wait truncates narrow rows, skips notices, stops at cancel, and yields to wait card" {
@@ -35148,7 +35148,7 @@ test "inline idle wait truncates narrow rows, skips notices, stops at cancel, an
         try act.writeElapsed(&w, ec[0]);
         try std.testing.expectEqualStrings(ec[1], w.buffered());
     }
-    for ([_]struct { u16, []const u8, ?[]const u8 }{ .{ 60, "  Ran 4 commands · 42s (↑11 ↓2.5k)", "  * Waiting on 1 subagent (30s) · Ran 4 commands · 42s (↑11…" }, .{ 40, "  Ran 4 commands · 42s (↑11 ↓2.5k)", "  * Waiting on 1 subagent (30s) · Ran 4…" }, .{ 30, "  Ran 4 commands · 42s (↑11 ↓2.5k)", null }, .{ 30, "  42s (↑11 ↓2.5k)", "  * Waiting on 1 subagent (30…" }, .{ 20, "  42s (↑11 ↓2.5k)", "  * Waiting on 1 su…" }, .{ 10, "  42s", "  * Waiti…" } }) |nc| {
+    for ([_]struct { u16, []const u8, ?[]const u8 }{ .{ 60, "  Ran 4 commands · 42s (↑11 ↓2.5k)", "* Waiting on 1 subagent (30s) · Ran 4 commands · 42s (↑11 ↓…" }, .{ 40, "  Ran 4 commands · 42s (↑11 ↓2.5k)", "* Waiting on 1 subagent (30s) · Ran 4 c…" }, .{ 30, "  Ran 4 commands · 42s (↑11 ↓2.5k)", null }, .{ 30, "  42s (↑11 ↓2.5k)", "* Waiting on 1 subagent (30s)…" }, .{ 20, "  42s (↑11 ↓2.5k)", "* Waiting on 1 suba…" }, .{ 10, "  42s", "* Waiting…" } }) |nc| {
         var fx: InlineWaitFx = .{};
         try fx.init(alloc, nc[0], 12);
         defer fx.deinit(alloc);
@@ -35177,7 +35177,7 @@ test "inline idle wait truncates narrow rows, skips notices, stops at cancel, an
     try fx.seedHistory(alloc, 30);
     try flushFrameForTest(&fx.app);
     const srow = fx.summaryRow() orelse return error.TestUnexpectedResult;
-    try fx.expectRow(srow, "  * Waiting on 1 subagent (30s) · 42s");
+    try fx.expectRow(srow, "* Waiting on 1 subagent (30s) · 42s");
     const notice_hint = try fx.footerRow();
     try std.testing.expect(std.mem.endsWith(u8, notice_hint, "main ↓") and std.mem.find(u8, notice_hint, "subagent") == null);
     const waiter = try fx.addChild("waiter", false);
@@ -35259,10 +35259,10 @@ test "inline idle wait fuzz: fixed seed preserves single-row width, constant hei
         if (subs + mons > 0 and !busy and !card and base_row != null) {
             try std.testing.expectEqual(@as(u16, 0), fx.app.shell.committed_frame_layout.activity_rows);
             try std.testing.expectEqual(base_footer, fx.app.shell.committed_frame_layout.footer_area);
-            if (ci == 0) try fx.expectRow(base_row.?, "  * Waiting on 1 subagent (30s) · xxx");
+            if (ci == 0) try fx.expectRow(base_row.?, "* Waiting on 1 subagent (30s) · xxx");
             const line = try fx.row(base_row.?);
             try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= cols and !hint_cnt);
-            const full_w = 2 + display_width.visibleWidthIgnoringAnsi(label) + (if (slen > 0) 3 + slen else 0);
+            const full_w = display_width.visibleWidthIgnoringAnsi(label) + (if (slen > 0) 3 + slen else 0);
             if (cols >= 2 and label.len > 0 and full_w > cols) try std.testing.expect(std.mem.endsWith(u8, line, "…"));
             if (cols >= 32) try std.testing.expect(std.mem.endsWith(u8, hint, "main ↓"));
         } else if (subs + mons > 0 and !card and cols >= 64) try std.testing.expect(hint_cnt);
