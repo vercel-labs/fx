@@ -174,8 +174,21 @@ function releaseHook(held: HeldHook): void {
   releaseFiles.delete(held.release);
 }
 
-function selectionVisible(pane: string, ordinal: number, label: string): boolean {
-  return visibleText(pane).includes(visibleText(`❯ ${ordinal}. ${label}`));
+/// The text style that `label` is drawn in on a pane with its colors, or null while it does not show. The question
+/// marks its selected option only by its style.
+function styleOf(escapes: string, label: string): string | null {
+  let style = "";
+  let rest = escapes;
+  while (rest.length > 0) {
+    const sequence = /\x1b\[([0-9;:]*)m/.exec(rest);
+    const text = sequence ? rest.slice(0, sequence.index) : rest;
+    if (text.includes(label)) return style;
+    if (!sequence) return null;
+    const codes = sequence[1]!;
+    style = codes === "" || codes === "0" ? "" : codes.startsWith("0;") ? codes.slice(2) : `${style};${codes}`;
+    rest = rest.slice(sequence.index + sequence[0].length);
+  }
+  return null;
 }
 
 function normalizedHookRow(text: string, id: string): string {
@@ -455,10 +468,15 @@ describe("[dev-experiment:hooks] the terminal", () => {
 
     if (event === "Notification") {
       await session.waitForText(QUESTION_PROMPT, TIMEOUT);
-      await session.waitForPane((pane) => selectionVisible(pane, 1, "Inspect repo state"), TIMEOUT);
+      const styles = (escapes: string) => [styleOf(escapes, "Inspect repo state"), styleOf(escapes, "Run tests")];
+      const before = styles(await session.waitForEscapes((escapes) => !styles(escapes).includes(null), TIMEOUT));
+      expect(before[0], "the selected option must look different").not.toBe(before[1]);
       const started = Date.now();
       session.sendKeysImmediate(["Down"]);
-      await session.waitForPane((pane) => selectionVisible(pane, 2, "Run tests"), 1_000);
+      await session.waitForEscapes((escapes) => {
+        const [first, second] = styles(escapes);
+        return first !== null && first !== before[0] && second !== null && second !== before[1];
+      }, 1_000);
       expect(Date.now() - started).toBeLessThanOrEqual(1_000);
       expect(world.runsOf(id)[0]?.end).toBeNull();
       releaseHook(held);
