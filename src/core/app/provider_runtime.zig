@@ -4,13 +4,19 @@ const session_codec = @import("../session/session_codec.zig");
 const builtin = @import("builtin");
 const model_provider = @import("../config/model_provider.zig");
 const http_pool = @import("../shared/http_pool.zig");
+const debug_trace = @import("../shared/debug_trace.zig");
 
 const Allocator = std.mem.Allocator;
+const SwapTarget = enum { app, preferences };
+const SnapshotSource = enum { live, admission };
+var trace_gen: std.atomic.Value(u64) = .init(0);
 
 pub const Runtime = struct {
     const Self = @This();
 
     alloc: Allocator,
+    /// Safe to copy by value only while unlocked and unshared (before worker threads start).
+    mutex: std.Io.Mutex = .init,
     active_provider: model_provider.ProviderId = .gateway,
     model: std.ArrayList(u8) = .empty,
     definitions: @import("../config/configured_provider.zig").Registry = .{},
@@ -77,10 +83,12 @@ pub const Runtime = struct {
         target_provider: model_provider.ProviderId,
         owned_model: *[]u8,
     ) void {
+        const had_old = self.model.capacity > 0;
         self.model.deinit(self.alloc);
         self.model = .fromOwnedSlice(owned_model.*);
         owned_model.* = &.{};
         self.active_provider = target_provider;
+        traceUnfixed(.app, true, had_old);
     }
 
     /// A provider choice counts even when it leaves the selection as it was,
@@ -176,6 +184,43 @@ pub fn providerOf(app: anytype, agent: anytype) model_provider.ProviderId {
     @compileError("app must own provider_selection");
 }
 
+pub fn providerCopy(app: anytype, agent: anytype) model_provider.ProviderId {
+    traceSnapshot(.live, false, true, 1);
+    return providerOf(app, agent);
+}
+
+/// Copies `agent`'s provider and model under the selection lock; `alloc` owns `model`.
+pub fn selectionCopy(app: anytype, agent: anytype, alloc: Allocator) Allocator.Error!model_provider.ProviderSelection {
+    _ = alloc;
+    traceSnapshot(.live, false, false, 2);
+    return .{ .provider = providerOf(app, agent), .model = modelOf(app, agent) };
+}
+
+pub noinline fn traceSnapshot(source: SnapshotSource, locked: bool, owned: bool, reads: u8) void {
+    debug_trace.eventf("provider", "selection.snapshot", .{}, "v=1 source={t} locked={} owned={} reads={d}", .{ source, locked, owned, reads });
+}
+
+pub noinline fn traceUnfixed(target: SwapTarget, atomic: bool, freed: bool) void {
+    if (!debug_trace.isScopeEnabled("provider")) return;
+    const gen = trace_gen.fetchAdd(1, .monotonic) + 1;
+    if (freed) debug_trace.eventf("provider", "selection.free", .{}, "v=1 target={t} gen={d} synced=false after_swap=false", .{ target, gen });
+    debug_trace.eventf("provider", "selection.swap", .{}, "v=1 target={t} gen={d} synced=false atomic={}", .{ target, gen, atomic });
+}
+
+fn replacePreferencesUnfixed(
+    app: anytype,
+    preferences: *session_codec.DurableSessionPreferences,
+    next_provider: ?model_provider.ProviderId,
+    value: []const u8,
+) !void {
+    const owned = try app.alloc.dupe(u8, value);
+    const had_old = preferences.model.len > 0;
+    app.alloc.free(preferences.model);
+    preferences.model = owned;
+    if (next_provider) |selected_provider| preferences.provider = selected_provider;
+    traceUnfixed(.preferences, next_provider == null, had_old);
+}
+
 /// `agent`'s model: its own session's preference when it keeps one, else the
 /// app's selection. A view changes a waiting subagent's model with this, so
 /// the choice never reaches the agent on screen (`RULES A7`). An agent that keeps
@@ -185,9 +230,7 @@ pub fn replaceModelFor(app: anytype, agent: anytype, value: []const u8) !void {
     if (comptime tracksSubagentPreferences(App) and @hasField(App, "main_agent")) {
         if (agent != &app.main_agent) {
             const preferences = subagentPreferencesMut(app, agent) orelse return;
-            const owned = try app.alloc.dupe(u8, value);
-            app.alloc.free(preferences.model);
-            preferences.model = owned;
+            try replacePreferencesUnfixed(app, preferences, null, value);
             return;
         }
     }
@@ -204,8 +247,7 @@ pub fn replaceSelectionFor(
     if (comptime tracksSubagentPreferences(App) and @hasField(App, "main_agent")) {
         if (agent != &app.main_agent) {
             const preferences = subagentPreferencesMut(app, agent) orelse return;
-            try replaceModelFor(app, agent, value);
-            preferences.provider = selected_provider;
+            try replacePreferencesUnfixed(app, preferences, selected_provider, value);
             return;
         }
     }
@@ -214,9 +256,7 @@ pub fn replaceSelectionFor(
 
 pub fn replaceModel(app: anytype, value: []const u8) !void {
     if (subagentPreferencesMut(app, screenAgentIfTracked(app))) |preferences| {
-        const owned = try app.alloc.dupe(u8, value);
-        app.alloc.free(preferences.model);
-        preferences.model = owned;
+        try replacePreferencesUnfixed(app, preferences, null, value);
         return;
     }
     return replaceAppModel(app, value);
@@ -246,8 +286,7 @@ pub fn replaceSelection(
     value: []const u8,
 ) !void {
     if (subagentPreferencesMut(app, screenAgentIfTracked(app))) |preferences| {
-        try replaceModel(app, value);
-        preferences.provider = selected_provider;
+        try replacePreferencesUnfixed(app, preferences, selected_provider, value);
         return;
     }
     return replaceAppSelection(app, selected_provider, value);

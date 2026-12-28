@@ -646,6 +646,7 @@ pub fn Runtime(comptime App: type) type {
             }
             if (comptime agents.hasAgentField(App, "mcp_call")) ctx.mcp_call_agent = mcpCallAgent(agent);
             if (childRun(agent)) |run| applyChildToolContext(app, &ctx, run);
+            provider_runtime.traceSnapshot(.live, false, false, 2 + @as(u8, @intFromBool(@hasDecl(App, "agentStreamProvider"))) + @as(u8, @intFromBool(@hasDecl(App, "permissionReviewerProvider"))));
             return ctx;
         }
 
@@ -1336,6 +1337,9 @@ pub fn Runtime(comptime App: type) type {
                     });
                     ctx.web_search_backend = app.web_search_runtime.dispatchBackend();
                 }
+                const child = childRun(agent) != null or (if (comptime agents.hasAgentField(App, "role")) agent.role == .subagent else false);
+                const configured = ctx.provider_capabilities.fx_search;
+                debug_trace.eventf("provider", "selection.lease_apply", .{}, "v=1 child={} web_search={} source={s}", .{ child, configured, if (configured) @as([]const u8, "live") else "none" });
             }
         }
 
