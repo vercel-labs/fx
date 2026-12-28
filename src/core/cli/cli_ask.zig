@@ -40,7 +40,8 @@ const gateway_error_format = @import("../shared/gateway_error_format.zig");
 const http_pool = @import("../shared/http_pool.zig");
 const gateway_client = @import("../../gateway/client.zig");
 const image_attachments = @import("../images/image_attachments.zig");
-const hooks = @import("../hooks/hooks.zig");
+const runtime_lifecycle = @import("../agent/runtime/lifecycle.zig");
+const notification_contract = @import("../notifications/notification_contract.zig");
 const io_mod = @import("../shared/io.zig");
 const hooks_host = @import("../hooks_host/hooks_host.zig");
 const closer = @import("../agent/runtime/closer.zig");
@@ -401,7 +402,6 @@ fn runAskChild(
         .context_registry = ctx.deps.context_registry,
         .context_enabled = ctx.context_enabled,
         .project_context = ctx.modelVisibleProjectContext(),
-        .lifecycle_view = ctx.lifecycle_view,
         .workspace_capture = if (ctx.workspaceCaptureContext()) |context| .{ .home = context.home, .path = context.path } else null,
         .user_hooks = if (ctx.user_hooks) |*rt| rt else null,
         .hooks_trust_required = true,
@@ -1067,8 +1067,6 @@ const AskContext = struct {
     web_fetch_runtime: web_fetch_runtime.Runtime = web_fetch_runtime.Runtime.init(.{}),
     web_search_runtime: web_search_runtime.Runtime,
     capability_resolver: gateway_provider.CapabilityResolver = .{},
-    lifecycle_runtime: hooks.Runtime,
-    lifecycle_view: hooks.RuntimeView,
     /// The user's hooks runtime for this run, or null when hooks are off.
     user_hooks: ?hooks_host.Runtime = null,
     active_turn_id: u64 = 0,
@@ -1087,7 +1085,6 @@ const AskContext = struct {
     retry_budget_exhausted: bool = false,
 
     fn init(alloc: Allocator, cfg: Config, deps: RunDeps, workspace_root: []const u8) AskContext {
-        const lifecycle_runtime = hooks.Runtime.init(alloc);
         return .{
             .alloc = alloc,
             .cfg = cfg,
@@ -1105,12 +1102,10 @@ const AskContext = struct {
             ),
             .managed_executions = managed_execution.Runtime.init(alloc),
             .ephemeral_command_replay = command_replay_store.EphemeralStore.init(alloc),
-            .lifecycle_runtime = lifecycle_runtime,
-            .lifecycle_view = hooks.RuntimeView.empty(),
         };
     }
 
-    fn dispatchAttentionRequired(self: *AskContext, kind: hooks.AttentionKind) void {
+    fn dispatchAttentionRequired(self: *AskContext, kind: notification_contract.AttentionKind) void {
         agent_runtime.dispatchAttentionRequiredCheckpoint(self.lifecycleContext(), .{
             .turn_id = self.active_turn_id,
             .kind = kind,
@@ -1148,7 +1143,6 @@ const AskContext = struct {
         self.web_search_runtime.deinit();
         if (self.refreshed_credential) |*credential| credential.deinit(self.alloc);
         self.capability_resolver.discardForExit(self.alloc);
-        self.lifecycle_runtime.deinit();
         if (comptime experiment_build.included) {
             if (self.user_hooks) |*rt| rt.deinit();
         }
@@ -1197,7 +1191,6 @@ const AskContext = struct {
 
     fn lifecycleContext(self: *AskContext) agent_runtime.LifecycleContext {
         return .{
-            .view = self.lifecycle_view,
             .scope = .{
                 .kind = .ask,
                 .workspace_root = self.workspace_root,
@@ -1544,7 +1537,6 @@ const AskContext = struct {
                 .resolve_fn = resolveModelOverride,
             },
             .interactive = false,
-            .lifecycle_view = self.lifecycle_view,
             .lifecycle_scope = self.lifecycleContext().scope,
             .agent_trace = self.lifecycleContext().agentTrace(),
             .user_turn_id = self.user_turn_id,
@@ -7496,19 +7488,6 @@ const TestFailingStderr = struct {
     }
 };
 
-const AskAttentionCapture = struct {
-    calls: usize = 0,
-    turn_id: u64 = 0,
-    kind: ?hooks.AttentionKind = null,
-
-    fn run(raw: *anyopaque, input: hooks.AttentionRequiredInput) hooks.HandlerError!void {
-        const self: *AskAttentionCapture = @ptrCast(@alignCast(raw));
-        self.calls += 1;
-        self.turn_id = input.invocation.turn_id orelse 0;
-        self.kind = input.kind;
-    }
-};
-
 const test_modes = [_]mode_registry.ModeSpec{
     .{
         .id = "inspect",
@@ -7608,14 +7587,14 @@ fn testPushAssistantText(deps: *const agent_runtime.AgentRuntimeDeps, text: []co
 
 fn testProcessQueuedPrompt(_: *agent_runtime.Agent, deps: *const agent_runtime.AgentRuntimeDeps, semantic_presentation: ?agent_runtime.SemanticPresentationSink, lifecycle: agent_runtime.LifecycleContext, _: agent_runtime.Config, _: worker_runtime.QueuedPrompt) !void {
     try std.testing.expect(semantic_presentation == null);
-    try std.testing.expectEqual(hooks.ScopeKind.ask, lifecycle.scope.kind);
+    try std.testing.expectEqual(runtime_lifecycle.ScopeKind.ask, lifecycle.scope.kind);
     try std.testing.expectEqualStrings("/tmp/fx-test", lifecycle.scope.workspace_root);
     try testPushAssistantText(deps, "assistant text");
 }
 
 fn testProcessQueuedPromptRecoveryLifecycle(_: *agent_runtime.Agent, deps: *const agent_runtime.AgentRuntimeDeps, semantic_presentation: ?agent_runtime.SemanticPresentationSink, lifecycle: agent_runtime.LifecycleContext, _: agent_runtime.Config, _: worker_runtime.QueuedPrompt) !void {
     try std.testing.expect(semantic_presentation == null);
-    try std.testing.expectEqual(hooks.ScopeKind.ask, lifecycle.scope.kind);
+    try std.testing.expectEqual(runtime_lifecycle.ScopeKind.ask, lifecycle.scope.kind);
     // One-second refreshes of the same kind print once.
     try deps.push_route_recovery_status(deps.ctx, .{ .kind = .waiting, .text = testRecoveryText("Offline · retrying in 2s (try 2) · 0s"), .attempt = 1 });
     try deps.push_route_recovery_status(deps.ctx, .{ .kind = .waiting, .text = testRecoveryText("Offline · retrying in 1s (try 2) · 1s"), .attempt = 1 });
@@ -10766,6 +10745,7 @@ test "fx ask terminal permission prompt approves and denies run_command" {
 }
 
 test "fx ask permission attention fires once after a prompt is published" {
+    const profile_paths = @import("../shared/profile_paths.zig");
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -10778,26 +10758,64 @@ test "fx ask permission attention fires once after a prompt is published" {
     var deps = testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup);
     deps.permission_approval_prompt_ctx = @ptrCast(&prompt);
     deps.permission_approval_prompt = TestPermissionPrompt.prompt;
-    var ctx = AskContext.init(alloc, testConfig(), deps, "/tmp/workspace");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("PATH", "/usr/bin:/bin");
+
+    const log_path = try std.Io.Dir.path.join(alloc, &.{ workspace, "attention.log" });
+    defer alloc.free(log_path);
+    const command = try std.mem.concat(alloc, u8, &.{ "cat >> '", log_path, "'" });
+    defer alloc.free(command);
+    var escaped: std.ArrayList(u8) = .empty;
+    defer escaped.deinit(alloc);
+    for (command) |byte| {
+        if (byte == '"' or byte == '\\') try escaped.append(alloc, '\\');
+        try escaped.append(alloc, byte);
+    }
+    const hooks_json = try std.mem.concat(alloc, u8, &.{ "{\"hooks\":{\"Notification\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"", escaped.items, "\"}]}]}}" });
+    defer alloc.free(hooks_json);
+    const hooks_path = try profile_paths.rootPath(alloc, home, &.{"hooks.json"});
+    defer alloc.free(hooks_path);
+    try io_mod.writeFileAtomic(alloc, hooks_path, hooks_json);
+    var listed = try hooks_host.folder_trust.review(alloc, .{ .home = home, .workspace_root = workspace });
+    defer listed.deinit();
+    _ = try hooks_host.folder_trust.apply(alloc, home, &listed);
+
+    var ctx = AskContext.init(alloc, testConfig(), deps, workspace);
     defer ctx.deinit();
     ctx.active_turn_id = 42;
-    var capture = AskAttentionCapture{};
-    try ctx.lifecycle_runtime.registerAttentionRequired(.{
-        .name = "capture",
-        .ctx = &capture,
-        .run = AskAttentionCapture.run,
+    ctx.user_hooks = try hooks_host.Runtime.init(alloc, .{
+        .enabled = true,
+        .home = home,
+        .workspace_root = workspace,
     });
-    ctx.lifecycle_view = ctx.lifecycle_runtime.freeze();
+    ctx.user_hooks.?.native.base_env = &env;
+    ctx.user_hooks.?.refresh();
 
     _ = try requestToolPermissionOutcome(&ctx, arena, .{
         .id = "attention",
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"touch attention.txt\"}",
     }, .ask, &.{}, &.{});
+    ctx.user_hooks.?.waitDetached();
 
-    try std.testing.expectEqual(@as(usize, 1), capture.calls);
-    try std.testing.expectEqual(@as(u64, 42), capture.turn_id);
-    try std.testing.expectEqual(@as(?hooks.AttentionKind, .permission), capture.kind);
+    const first = blk: {
+        var file = try tmp.dir.openFile(io_mod.getIo(), "workspace/attention.log", .{});
+        defer file.close(io_mod.getIo());
+        break :blk try io_mod.readFileToEnd(alloc, &file, 65536);
+    };
+    defer alloc.free(first);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, first, "\"notification_type\":\"permission_prompt\""));
+    try std.testing.expect(std.mem.find(u8, first, "\"message\":\"fx needs your permission to continue\"") != null);
 
     prompt.result = .unavailable;
     try std.testing.expectError(error.NonInteractivePermissionRequired, requestToolPermissionOutcome(&ctx, arena, .{
@@ -10805,7 +10823,14 @@ test "fx ask permission attention fires once after a prompt is published" {
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"touch unavailable.txt\"}",
     }, .ask, &.{}, &.{}));
-    try std.testing.expectEqual(@as(usize, 1), capture.calls);
+    ctx.user_hooks.?.waitDetached();
+    const again = blk: {
+        var file = try tmp.dir.openFile(io_mod.getIo(), "workspace/attention.log", .{});
+        defer file.close(io_mod.getIo());
+        break :blk try io_mod.readFileToEnd(alloc, &file, 65536);
+    };
+    defer alloc.free(again);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, again, "\"notification_type\":\"permission_prompt\""));
 }
 
 test "fx ask skips sound notification handlers and terminal bells even when sound settings are enabled" {
