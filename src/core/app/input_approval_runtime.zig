@@ -1,6 +1,7 @@
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const io_mod = @import("../shared/io.zig");
 const edit_contract = @import("../input/editor_state.zig");
 const input_action = @import("../input/input_action.zig");
 const input_limit_rejection = @import("../input/input_limit_rejection.zig");
@@ -78,12 +79,23 @@ pub fn ApprovalRuntime(comptime App: type) type {
                             return .consumed;
                         }
                     }
+                    const request_id = if (agent.approval_prompt.request) |r| r.id else 0;
+                    const now_ms = io_mod.awakeMilliTimestamp();
+                    if (action == .submit and decision != .deny and agent.approval_prompt.rule_management == null and agent.approval_prompt.isTrailingEnterAfterDigit(request_id, now_ms)) {
+                        agent.approval_prompt.decision.choice_index = shown_choice;
+                        traceBlockedAnswer(request_id, decision, "trailing_enter_after_digit");
+                        return .consumed;
+                    }
                     // A digit that picks and answers at once moves the choice
                     // first; a yes the gate drops leaves the choice the
                     // person saw.
                     const picked = agent.approval_prompt.decision.choice_index;
-                    if (try submitPermissionChoice(app, agent, decision, shown_choice, picked, .keys) == .blocked) {
+                    const submit_result = try submitPermissionChoice(app, agent, decision, shown_choice, picked, .keys);
+                    if (submit_result == .blocked) {
                         agent.approval_prompt.decision.choice_index = shown_choice;
+                    } else if (submit_result == .submitted and action == .number) {
+                        agent.approval_prompt.last_digit_submit_ms = now_ms;
+                        agent.approval_prompt.last_digit_request_id = request_id;
                     }
                     return .consumed;
                 },

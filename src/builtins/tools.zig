@@ -76,7 +76,7 @@ comptime {
 }
 
 const shell_base_description =
-    "Run a shell command. Each call starts a new shell with the user's startup files, so cd and export do not carry over. If the command is still running after yield_time_ms, you get a session_id: call again with action=interact to wait for more output, or action=stop to end it. Never rerun it. Owned sessions end when fx exits; & and nohup jobs end with their command. To keep a service running, use `" ++ detach_command ++ "` and check it is ready in that call.";
+    "Run a shell command. Each call starts a new shell with the user's startup files, so cd and export do not carry over. If the command is still running after yield_time_ms, you get a session_id: call again with action=interact to wait for more output, or action=stop to end it. Never rerun it. Owned sessions end when fx exits; & and nohup jobs end with their command. To keep a service running, use `" ++ detach_command ++ "` and check it is ready in that call. All calls in one step run in parallel; for order, chain with && or use a later step.";
 const shell_file_tools_sentence =
     " To list, find, or read files, use glob_files, grep_files, and read_file, not ls, find, grep, or cat; use ls only for gitignored or hidden entries, or metadata.";
 const shell_process_description = shell_base_description ++ shell_file_tools_sentence;
@@ -553,6 +553,7 @@ pub const shell = ToolSpec{
     .captured_command_action = "run",
     .captured_command_fn = shell_impl.isCapturedCommand,
     .infer_action_fn = shell_impl.inferAction,
+    .pending_conflict_fn = shell_impl.pendingConflict,
     .input_rules = shell_impl.input_rules,
     .process_local_fn = shell_impl.isProcessLocal,
     .reads_only_fn = shell_impl.readsOnly,
@@ -604,6 +605,7 @@ pub const monitor = blk: {
     spec.captured_command_action = "start";
     spec.captured_command_fn = monitor_impl.isCapturedCommand;
     spec.infer_action_fn = null;
+    spec.pending_conflict_fn = null;
     spec.input_rules = .{};
     spec.process_local_fn = monitor_impl.isProcessLocal;
     spec.reads_only_fn = monitor_impl.readsOnly;
@@ -953,9 +955,9 @@ test "built-in model-facing tool contract stays byte exact" {
     const actual_hex = std.fmt.bytesToHex(hasher.finalResult(), .lower);
     try std.testing.expectEqualStrings(
         if (builtin.target.os.tag.isDarwin())
-            "3e32bedff5220f738fe81b0af1db8c28cc706dd27e9cd919bffbb7ecde05112b"
+            "6168d60c624b6290c191dcf94d28e2e146e7c9fe29c8e350996f0132cca96ff8"
         else
-            "d7049ab41b783459d05e3ef99a2cb27f2bb5c13eb87e81185943611cc1c6dcd4",
+            "bcef6a012ba8128f9e0b39b0b206ef9b9165e2d5dc42751560f4909ad5ea42bc",
         &actual_hex,
     );
 }

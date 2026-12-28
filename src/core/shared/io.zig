@@ -753,6 +753,20 @@ pub fn openExistingReadOnlyRegularFile(
     });
 }
 
+/// Opens an existing read-only regular file according to `final_symlink` and
+/// returns both the handle and its post-open stat. The caller owns `file`.
+pub fn openExistingReadOnlyRegularFileWithStat(
+    dir: std.Io.Dir,
+    sub_path: []const u8,
+    final_symlink: FinalSymlinkPolicy,
+) !OpenedRegularFile {
+    return openExistingRegularFileWithPolicyStat(dir, sub_path, .{
+        .mode = .read_only,
+        .final_symlink = final_symlink,
+        .hardlinks = .allow,
+    });
+}
+
 pub const FinalSymlinkPolicy = enum {
     no_follow,
     follow,

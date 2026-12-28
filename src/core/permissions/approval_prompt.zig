@@ -60,6 +60,13 @@ pub const ApprovalPrompt = struct {
     /// screen whether or not a turn runs. A subagent's is the person's even in
     /// a run its parent started, so it shows wherever the person looks.
     any_time: bool = false,
+    /// Preserved across `clearWithReason` to ignore a trailing Enter for a replacement prompt.
+    last_digit_submit_ms: i64 = 0,
+    last_digit_request_id: u64 = 0,
+
+    pub noinline fn isTrailingEnterAfterDigit(self: *const ApprovalPrompt, request_id: u64, now_ms: i64) bool {
+        return self.last_digit_request_id != 0 and request_id != self.last_digit_request_id and now_ms - self.last_digit_submit_ms <= 300;
+    }
 
     pub fn deinit(self: *ApprovalPrompt, alloc: Allocator) void {
         self.clearWithReason(alloc, "deinit");
@@ -147,6 +154,7 @@ pub const ApprovalPrompt = struct {
             event,
         );
         self.clearWithReason(alloc, "rule_management_started");
+        self.last_digit_request_id = 0;
         self.request = owned_request;
         request_owned = false;
         self.rule_management = owned_event;

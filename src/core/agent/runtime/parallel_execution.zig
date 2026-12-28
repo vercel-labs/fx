@@ -175,6 +175,7 @@ pub const AdmittedParallelCall = struct {
     permission_mode: ?types.PermissionMode = null,
     session_grants: []const PermissionGrant = &.{},
     classification_complete: bool = false,
+    expected_read_identity: @FieldType(ToolExecutionRequest, "expected_read_identity") = null,
 };
 
 pub const ParallelHookExecContext = struct {
@@ -488,21 +489,18 @@ fn assertExhaustiveFieldGroups(comptime T: type, comptime groups: []const []cons
 }
 
 comptime {
-    // ToolExecutionRequest (27 fields): shared, per_call, worker_alloc, omitted_by_contract (parallel excludes MCP/shell/file mutations).
+    // ToolExecutionRequest (31 fields): shared, per_call, worker_alloc, omitted_by_contract (parallel excludes MCP/shell/file mutations).
     assertExhaustiveFieldGroups(ToolExecutionRequest, &.{
         &.{ "skill_locations", "credential", "root_user_intent_context", "root_user_evidence_complete", "authorized_image_catalog", "current_turn_messages", "advertised_dynamic_tool_names", "agent_settings", "toolbox_behind", "toolbox_mcp_servers", "presentation_group_id", "trace_turn_id", "trace_step_id" },
-        &.{ "call", "permission_mode", "session_grants", "live_authority", "classification_complete", "lifecycle_id" },
+        &.{ "call", "permission_mode", "session_grants", "live_authority", "classification_complete", "lifecycle_id", "expected_read_identity" },
         &.{ "call_allocator", "result_allocator" },
-        &.{ "observer", "handoff_allocator", "authority", "expected_mcp_runtime_generation", "expected_mcp_binding", "has_trailing_ready_call" },
+        &.{ "observer", "handoff_allocator", "authority", "expected_mcp_runtime_generation", "expected_mcp_binding", "has_trailing_ready_call", "defer_wait", "steer_yield_immediate", "await_call" },
     });
-}
-
-comptime {
-    // ToolExecutionResult (24 fields): copy_value, dupe_owned, reject, reject_and_release.
+    // ToolExecutionResult (25 fields): copy_value, dupe_owned, reject, reject_and_release.
     assertExhaustiveFieldGroups(ToolExecutionResult, &.{
         &.{ "model_content_kind", "status", "cancelled", "failure_kind", "web_search_completion", "web_fetch_completion", "inner_usage" },
         &.{ "model_output", "display_output", "status_detail", "system_notice", "interactive_notice", "context_notices", "command_result_json", "subagent_completion", "tool_result_memory" },
-        &.{ "selected_dynamic_tools", "retired_dynamic_tool_names", "tool_result_memory_prepared", "committed_file_handoff", "deferred_tool_completion", "yielded_for_steering" },
+        &.{ "selected_dynamic_tools", "retired_dynamic_tool_names", "tool_result_memory_prepared", "committed_file_handoff", "deferred_tool_completion", "yielded_for_steering", "pending_call" },
         &.{ "command_replay_capture", "result_commit" },
     });
 }
@@ -543,6 +541,7 @@ pub fn parallelHookExecute(ctx: *anyopaque, alloc: Allocator, call: ToolCall, in
         .toolbox_behind = exec_ctx.toolbox_behind,
         .toolbox_mcp_servers = exec_ctx.toolbox_mcp_servers,
         .classification_complete = admitted.classification_complete,
+        .expected_read_identity = admitted.expected_read_identity,
         .lifecycle_id = .{ .turn_id = exec_ctx.turn_id, .step_id = exec_ctx.step_id, .call_id = call.id },
         .presentation_group_id = exec_ctx.presentation_group_id,
         .trace_turn_id = exec_ctx.turn_id,
@@ -566,6 +565,7 @@ noinline fn duplicateParallelToolResult(
         execution.tool_result_memory_prepared or
         execution.committed_file_handoff != null or
         execution.deferred_tool_completion != null or
+        execution.pending_call != null or
         execution.command_replay_capture != null or
         execution.result_commit != null or
         execution.yielded_for_steering;

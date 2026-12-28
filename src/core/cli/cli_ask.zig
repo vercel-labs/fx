@@ -1451,9 +1451,13 @@ const AskContext = struct {
         self.subagent_host.?.resumeReports(v2);
     }
 
-    fn toolContext(self: *AskContext) tool_runtime.Context {
+    noinline fn toolContext(self: *AskContext) tool_runtime.Context {
+        return self.toolContextWithSearch(true);
+    }
+
+    noinline fn toolContextWithSearch(self: *AskContext, configure_search: bool) tool_runtime.Context {
         const provider_capabilities = self.cfg.provider_set.select(self.provider).capabilities;
-        if (provider_capabilities.fx_search) {
+        if (configure_search and provider_capabilities.fx_search) {
             self.web_search_runtime.configure(.{
                 .api_key = self.api_key,
                 .credential_source = self.credential_source,
@@ -4326,6 +4330,14 @@ fn executeToolCallAuthorized(
     request: agent_runtime.ToolExecutionRequest,
 ) !ToolExecutionResult {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
+    if (request.await_call != null) {
+        const result = tool_runtime.executeToolCallAuthorized(ctx.toolContextWithSearch(false), request) catch |err| {
+            captureToolExecutionError(ctx, request, err);
+            return err;
+        };
+        if (result.pending_call == null) captureToolExecutionResult(ctx, request, result);
+        return result;
+    }
     try markQuestionBreak(ctx, request.call_allocator, request.call);
     if (ctx.output_mode.capturesJson()) {
         _ = noteToolCallStarted(ctx, request.call.id) catch |err| {
@@ -4346,6 +4358,7 @@ fn executeToolCallAuthorized(
         captureToolExecutionError(ctx, request, err);
         return err;
     };
+    if (result.pending_call != null) return result;
     rememberMcpTool(ctx, request.call) catch |err| {
         debug_trace.logf("cli_ask", "MCP tool identity not recorded for replay err={s}", .{@errorName(err)});
     };

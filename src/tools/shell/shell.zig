@@ -132,6 +132,59 @@ pub fn actionFieldContractFor(action: Action, runner_field: bool) ActionFieldCon
 /// before the call is stored or admitted, so permission admission and decode
 /// read the same arguments
 /// (`tests/tla/shell_command/ShellContract.tla` AdmissionConsistency).
+pub noinline fn pendingConflict(alloc: Allocator, arguments_json: []const u8) ?tool_dispatch.PendingConflict {
+    const Obj = struct { action: ?[]const u8 = null, session_id: ?[]const u8 = null };
+    const root = std.json.parseFromSliceLeaky(struct { action: ?[]const u8 = null, session_id: ?[]const u8 = null, request: ?Obj = null }, alloc, arguments_json, .{ .ignore_unknown_fields = true }) catch return null;
+    const obj: Obj = root.request orelse .{ .action = root.action, .session_id = root.session_id };
+    const action = obj.action orelse return null;
+    const is_stop = std.mem.eql(u8, action, "stop");
+    if (!is_stop and !std.mem.eql(u8, action, "interact")) return null;
+    const sid = obj.session_id orelse return null;
+    return if (sid.len > 0) .{ .handle_id = sid, .immediate_stop = is_stop } else null;
+}
+
+noinline fn completePreparedRun(ctx: *const tool_dispatch.DispatchContext, request_arena: Allocator, runtime: *managed_execution.Runtime, execution_id: []const u8, yield_time_ms: u32, reason_line: ?[]const u8, prepared: *managed_execution.PreparedSnapshot) !tool_dispatch.ToolResult {
+    const host_line: ?[]const u8 = if (comptime !has_runner) null else if (runtime.takeHostNoteAtEnd(execution_id, prepared.snapshot.state)) |note| try hostNoteLine(request_arena, note) else null;
+    noteTimeoutYield(ctx.*, runtime, prepared.snapshot, yield_time_ms);
+    const result = try finishPrepared(withoutSteeringYield(ctx.*, yield_time_ms), runtime, prepared, .run);
+    return attachSnapshotNotice(ctx.allocator, result, reason_line, host_line) catch |err| {
+        result.deinit(ctx.allocator);
+        return err;
+    };
+}
+
+pub noinline fn awaitDeferred(ctx: *const tool_dispatch.DispatchContext, await_call: *const tool_dispatch.AwaitCall) !tool_dispatch.ToolResult {
+    const runtime = ctx.managed_executions orelse return unavailable(ctx.*);
+    const pending = await_call.call;
+    pending.run.steer_yield_immediate = pending.run.steer_yield_immediate or ctx.steer_yield_immediate;
+    if (await_call.action == .wait) {
+        pending.change_seq = runtime.waitAnyChanged(await_call.since_seq, await_call.timeout_ms);
+        if (ctx.pending_call_sink) |sink| sink.* = pending;
+        return .{ .success = &.{} };
+    }
+    var unfollow = true;
+    defer if (comptime mcp_call_bridge.supported) if (unfollow) if (pending.bridge_registration) |p| {
+        pending.bridge_registration = null;
+        mcp_call_bridge.unfollow(@ptrCast(@alignCast(p)));
+    };
+    if (await_call.action == .cancel) {
+        runtime.cancelUnpublished(pending.run.execution_id);
+        return .{ .failure = ctx.allocator.dupe(u8, "command cancelled\n") catch &.{} }; // Empty body on OOM after cancelling.
+    }
+    const seq_before = runtime.waitAnyChanged(0, 0);
+    const polled = try runtime.pollPendingRun(ctx.allocator, &pending.run, ctx.cancel_flag, ctx.tool_yield_flag);
+    if (polled == .still_running) {
+        unfollow = false;
+        pending.change_seq = seq_before;
+        if (ctx.pending_call_sink) |sink| sink.* = pending;
+        return .{ .success = &.{} };
+    }
+    if (polled == .cancelled) return error.Cancelled;
+    var prepared = polled.ready;
+    defer prepared.deinit(ctx.allocator);
+    return completePreparedRun(ctx, ctx.allocator, runtime, pending.run.execution_id, pending.run.yield_time_ms, pending.reason_line, &prepared);
+}
+
 pub fn inferAction(object: std.json.ObjectMap) ?[]const u8 {
     if (object.get("action") != null) return null;
     return switch (fittingAction(object, .counted)) {
@@ -1092,8 +1145,9 @@ fn callRun(
     const execution_id = runtime.generatedId(&execution_id_buffer) catch |err|
         return runtimeFailure(ctx, err);
     const bridge_registration = if (bridgeServes(placed_ctx.placement)) registerWithBridge(ctx) else null;
-    defer if (comptime mcp_call_bridge.supported) if (bridge_registration) |registration| mcp_call_bridge.unfollow(registration);
-    var prepared = runtime.startCaptured(ctx.allocator, .{
+    var bridge_handed_off = false;
+    defer if (comptime mcp_call_bridge.supported) if (!bridge_handed_off) if (bridge_registration) |registration| mcp_call_bridge.unfollow(registration);
+    const start_input: managed_execution.StartCapturedInput = .{
         .execution_id = execution_id,
         .command = command,
         .cwd = cwd,
@@ -1114,28 +1168,28 @@ fn callRun(
         .yield_time_ms = input.yield_time_ms,
         .cancel_flag = ctx.cancel_flag,
         .tool_yield_flag = ctx.tool_yield_flag,
-    }) catch |err| {
-        if (err == error.Cancelled and
-            ctx.cancel_flag != null and
-            ctx.cancel_flag.?.load(.seq_cst))
-        {
-            return error.Cancelled;
-        }
+        .steer_yield_immediate = ctx.steer_yield_immediate,
+    };
+    const start_res: anyerror!managed_execution.PreparedSnapshot = if (ctx.defer_wait and input.yield_time_ms > 0 and ctx.pending_call_sink != null) blk: {
+        const deferred = runtime.startCapturedDeferred(ctx.allocator, &start_input) catch |err| break :blk err;
+        if (deferred != .pending) break :blk deferred.existing;
+        var run = deferred.pending;
+        errdefer runtime.cancelUnpublished(run.execution_id);
+        const owned_id = try ctx.allocator.dupe(u8, run.execution_id);
+        const owned_reason = if (reason_line) |line| try ctx.allocator.dupe(u8, line) else null;
+        run.execution_id = owned_id;
+        const slot = try ctx.allocator.create(tool_dispatch.PendingCall);
+        slot.* = .{ .handle_id = owned_id, .change_seq = runtime.waitAnyChanged(0, 0), .run = run, .reason_line = owned_reason, .bridge_registration = if (comptime mcp_call_bridge.supported) (if (bridge_registration) |reg| @ptrCast(reg) else null) else null };
+        ctx.pending_call_sink.?.* = slot;
+        bridge_handed_off = true;
+        return .{ .success = &.{} };
+    } else runtime.startCaptured(ctx.allocator, start_input);
+    var prepared = start_res catch |err| {
+        if (err == error.Cancelled and ctx.cancel_flag != null and ctx.cancel_flag.?.load(.seq_cst)) return error.Cancelled;
         return runtimeFailure(ctx, err);
     };
     defer prepared.deinit(ctx.allocator);
-    // The host's note for a placed run (N7, N6) goes in the notice of the call that reports its
-    // end, with the reason line. `finishPrepared` leaves a run's note to this call.
-    const host_line: ?[]const u8 = if (comptime !has_runner) null else if (runtime.takeHostNoteAtEnd(execution_id, prepared.snapshot.state)) |note|
-        try hostNoteLine(request_arena, note)
-    else
-        null;
-    noteTimeoutYield(ctx, runtime, prepared.snapshot, input.yield_time_ms);
-    const result = try finishPrepared(withoutSteeringYield(ctx, input.yield_time_ms), runtime, &prepared, .run);
-    return attachSnapshotNotice(ctx.allocator, result, reason_line, host_line) catch |err| {
-        result.deinit(ctx.allocator);
-        return err;
-    };
+    return completePreparedRun(&ctx, request_arena, runtime, execution_id, input.yield_time_ms, reason_line, &prepared);
 }
 
 /// Whether fx's own timeout ended the command (the snapshot's error is `TimeoutExpired`).
@@ -2001,6 +2055,7 @@ fn callInteract(
         yield_time_ms,
         ctx.cancel_flag,
         ctx.tool_yield_flag,
+        ctx.steer_yield_immediate,
     ) catch |err| return runtimeFailure(ctx, err);
     defer prepared.deinit(ctx.allocator);
     return finishPrepared(withoutSteeringYield(ctx, yield_time_ms), runtime, &prepared, .command);
@@ -2724,7 +2779,7 @@ fn waitTtyExitOrYield(
         .runtime = ctx.terminal_client orelse return .{ .failure = try unavailable(ctx) },
         .cancel_flag = ctx.cancel_flag,
         .yield_flag = ctx.tool_yield_flag,
-        .yield_grace_ms = managed_execution.steerYieldGraceMs(),
+        .yield_grace_ms = if (ctx.steer_yield_immediate) 0 else managed_execution.steerYieldGraceMs(),
     }, .{ .wait = .{
         .session_id = session_id,
         .return_when = .exit,
@@ -2736,7 +2791,7 @@ fn waitTtyExitOrYield(
         .failure => |failure| {
             const user_cancelled = if (ctx.cancel_flag) |flag| flag.load(.seq_cst) else false;
             if (failure.code == .cancelled and !user_cancelled and steerYieldRequested(ctx)) {
-                debug_trace.logf("shell", "tty wait yielded for steering session={s}", .{session_id});
+                debug_trace.logf("shell", "tty wait yielded for steering session={s} grace_ms={d}", .{ session_id, if (ctx.steer_yield_immediate) @as(i64, 0) else managed_execution.steerYieldGraceMs() });
                 return .{ .state = .running };
             }
             return .{ .failure = try cloneTerminalFailure(ctx, waited.result.view()) };
