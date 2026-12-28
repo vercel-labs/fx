@@ -6,9 +6,8 @@ This document captures the full baseline audit, hard constraints, verified anoma
 
 ## 1. Environment, Worktree & Artifacts
 
-- **Git repo:** `/Users/ec2-user/Developer/Fx/fx` *(do **not** modify — externally switched to `c7107fb2a4 [fix/responses-plaintext-reasoning]` during the audit)*
-- **Audit / working worktree:** originally `/tmp/fx-size-audit-wt` (cleared externally after Phase 2 verification); recovered and committed from the permanent on-disk worktree `/Users/ec2-user/Developer/Fx/worktrees/fx-size-opt` on branch `perf/binary-size-reduction` (based on **`18c20ba45bbff2878c79751028743b11845e1902`**, `Merge pull request #7719`).
-- **Audit artifact directory (untracked):** `/tmp/fx-size-audit-wt/audit/`
+- **Base commit:** **`18c20ba45bbff2878c79751028743b11845e1902`** (`Merge pull request #7719`), branch `perf/binary-size-reduction`.
+- **Audit artifact directory (untracked, not committed):** `audit/` (original scratch worktree was cleared externally after Phase 2 verification; keep future worktrees on persistent disk, not `/tmp`)
   - `step0-build.log`, `step0-unstripped-build.log`, `baseline-breakdown.txt`, `unstripped-breakdown.txt`
   - `macho_breakdown.py` (exact Mach-O byte parser; `diff = 0`)
   - `unstripped-prefix/bin/fx` (`19,533,376` B, `-Dstrip=false`), `fx-unstripped.dSYM/` (`75,990,650` B)
@@ -21,7 +20,7 @@ This document captures the full baseline audit, hard constraints, verified anoma
   - `cc1_sections.json`, `cc3_generics.json`, `cc4_inlining.json`, `cc5_fmt.json`, `cc6_json.json`, `cc7_embedded.json`, `cc8_cdeps.json`, `cc9_std.json`, `cc10_diagnostics.json`, `cc11_safety.json`, `cc12_hardening.json`
 - **Host:** macOS `27.3` (`26C62`), Darwin `27.3.0`, `arm64`, `10` CPUs, `24 GiB` RAM (`449 GiB` disk free).
 - **Toolchain:**
-  - `zig 0.17.1` (`/Users/ec2-user/.local/share/zig-0.17.1/zig`, `lib_dir` `.../lib`, `std_dir` `.../lib/std`)
+  - `zig 0.17.1` (`$HOME/.local/share/zig-0.17.1/zig`, `lib_dir` `.../lib`, `std_dir` `.../lib/std`)
   - Homebrew `LLVM 22.1.8` (`/opt/homebrew/opt/llvm@22/bin/{opt,llc,llvm-objdump,llvm-readobj,llvm-dwarfdump,llvm-symbolizer,llvm-nm}`) — **not** on `PATH`
   - `hyperfine 2.0.0` (`/opt/homebrew/bin/hyperfine`), Apple `ld-27200`, `xcrun`, `codesign`, `dsymutil`, `otool`, `nm`, `strip`
   - `bloaty` (`/opt/homebrew/bin/bloaty`) is **broken** (`libprotobuf.37.0.0.dylib` missing) — use `audit/macho_breakdown.py` / `llvm-*` instead.
