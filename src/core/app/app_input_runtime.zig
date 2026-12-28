@@ -4115,6 +4115,10 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
+        fn cancelPromptRetryAfterAuthToComposer(app: *App, agent: *AppAgent) void {
+            if (comptime @hasDecl(App, "cancelPromptRetryAfterAuthToComposer")) app.cancelPromptRetryAfterAuthToComposer(agent);
+        }
+
         /// The agent the open sign-in acts for (`app_agents_runtime.signInAgent`).
         fn signInAgent(app: *App, agent: *AppAgent) *AppAgent {
             if (comptime !@hasDecl(App, "signInAgentFor")) return agent;
@@ -6012,7 +6016,7 @@ pub fn Runtime(comptime App: type) type {
             }
             if (!draftHasState(app, agent)) {
                 if (comptime agents.hasAgentField(App, "submission")) {
-                    if (agent.submission.pending) |p| if (p.phase == .awaiting_auth) cancelPromptRetryAfterAuth(app, agent);
+                    if (agent.submission.pending) |p| if (p.phase == .awaiting_auth) cancelPromptRetryAfterAuthToComposer(app, agent);
                 }
                 _ = disarmEscapeClear(app);
                 return;
@@ -6240,6 +6244,8 @@ const FakeApprovalCancelWorker = struct {
     }
 
     pub fn submitQuestionBatchAnswer(_: *FakeApprovalCancelWorker, _: std.mem.Allocator, _: ?[]const []const u8, _: ?worker_runtime.QuestionResumeObserver) !void {}
+
+    pub fn releaseTurnStartHold(_: *FakeApprovalCancelWorker) void {}
 };
 
 const FakeApprovalPacer = struct {
@@ -6334,7 +6340,6 @@ const FakeApprovalCancelApp = struct {
     notice_topic: std.ArrayList(u8) = .empty,
     notice_body: std.ArrayList(u8) = .empty,
     notice_tone: types.NoticeTone = .information,
-    retry_cancel_count: usize = 0,
 
     pub fn slashRegistry(_: *const FakeApprovalCancelApp) command_specs.SlashRegistry {
         return routing_test_slash_registry;
@@ -6343,6 +6348,10 @@ const FakeApprovalCancelApp = struct {
     fn deinit(self: *FakeApprovalCancelApp) void {
         self.agent().approval_prompt.deinit(self.alloc);
         self.agent().question_prompt.deinit(self.alloc);
+        if (self.agent().submission.pending) |*pending| pending.deinit(self.alloc);
+        self.agent().submission.pending = null;
+        for (self.agent().submission.held.items) |draft| draft.deinit(self.alloc);
+        self.agent().submission.held.deinit(self.alloc);
         self.clearPendingImages(&self.main_agent);
         self.agent().pending_images.deinit(self.alloc);
         self.input_runtime.deinit(self.alloc);
@@ -6381,9 +6390,8 @@ const FakeApprovalCancelApp = struct {
         self.agent().stream = .{};
     }
 
-    pub fn cancelPromptRetryAfterAuth(self: *FakeApprovalCancelApp, prompt_agent: anytype) void {
-        self.retry_cancel_count += 1;
-        prompt_agent.submission.retry_after_auth = false;
+    pub fn cancelPromptRetryAfterAuthToComposer(self: *FakeApprovalCancelApp, prompt_agent: anytype) void {
+        input_submit_runtime.SubmitRuntime(FakeApprovalCancelApp).cancelPromptRetryAfterAuthToComposer(self, prompt_agent);
     }
 
     fn appendReplaceableTranscriptLine(self: *FakeApprovalCancelApp, content: []const u8) !u32 {
@@ -23201,34 +23209,39 @@ test "direct escape on empty draft cancels parked awaiting_auth prompt" {
     defer app.deinit();
     app.agent().stream.active = false;
     app.agent().submission.pending = .{
-        .draft = .{ .turn_id = 1, .prompt = &.{}, .images = &.{}, .skill_display_spans = &.{} },
+        .draft = .{ .turn_id = 1, .prompt = try alloc.dupe(u8, "parked prompt"), .images = &.{}, .skill_display_spans = &.{} },
         .phase = .awaiting_auth,
     };
     app.agent().submission.retry_after_auth = true;
-    defer app.agent().submission.pending = null;
 
     // Non-empty draft keeps double-Escape clearing ahead of cancelling the parked prompt.
     try app.input_runtime.edit_state.input.appendSlice(alloc, "draft");
     app.input_runtime.edit_state.cursor = "draft".len;
     try Runtime(FakeApprovalCancelApp).resolveEscape(&app, (&app).agent(), false, 1);
-    try std.testing.expectEqual(@as(usize, 0), app.retry_cancel_count);
     try std.testing.expectEqualStrings("draft", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.agent().submission.pending != null);
+    try std.testing.expectEqualStrings("", app.notice_body.items);
 
     try Runtime(FakeApprovalCancelApp).resolveEscape(&app, (&app).agent(), false, 2);
-    try std.testing.expectEqual(@as(usize, 0), app.retry_cancel_count);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.agent().submission.pending != null);
     try std.testing.expect(app.agent().submission.retry_after_auth);
+    try std.testing.expectEqualStrings("", app.notice_body.items);
 
     // Non-awaiting_auth pending phases remain untouched.
     app.agent().submission.pending.?.phase = .adopted;
     try Runtime(FakeApprovalCancelApp).resolveEscape(&app, (&app).agent(), false, 3);
-    try std.testing.expectEqual(@as(usize, 0), app.retry_cancel_count);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.agent().submission.pending != null);
+    try std.testing.expectEqualStrings("", app.notice_body.items);
 
-    // With an empty draft and no picker open, direct Escape cancels awaiting_auth.
+    // With an empty draft and no picker open, direct Escape cancels awaiting_auth and restores the prompt.
     app.agent().submission.pending.?.phase = .awaiting_auth;
     try Runtime(FakeApprovalCancelApp).resolveEscape(&app, (&app).agent(), false, 4);
-    try std.testing.expectEqual(@as(usize, 1), app.retry_cancel_count);
+    try std.testing.expect(app.agent().submission.pending == null);
     try std.testing.expect(!app.agent().submission.retry_after_auth);
+    try std.testing.expectEqualStrings("parked prompt", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("Your last prompt had not started, so it was not sent.", app.notice_body.items);
 }
 
 test "bare escape during approval uses worker-owned cancellation" {

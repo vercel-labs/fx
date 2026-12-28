@@ -3,6 +3,7 @@ const agents = @import("../agents/agents.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const paste_blocks = @import("../input/pasted_blocks.zig");
+const composer_history = @import("../input/composer_history.zig");
 const registered_entities = @import("../input/registered_entities.zig");
 const image_attachments = @import("../images/image_attachments.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
@@ -18,6 +19,7 @@ const input_completion_runtime = @import("input_completion_runtime.zig");
 const input_limit_feedback = @import("input_limit_feedback.zig");
 const app_upgrade_runtime = @import("app_upgrade_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
+const app_worker_runtime = @import("app_worker_runtime.zig");
 
 const submission_state = @import("../session/submission_state.zig");
 const composer_menu = @import("composer_menu.zig");
@@ -78,6 +80,44 @@ fn buildPendingPromptDraft(
         .images = images,
         .skill_display_spans = spans,
     };
+}
+
+/// Builds an owned recalled `composer_history.Snapshot` for `draft` via
+/// `Snapshot.prepareRecall`, rewriting matched image placeholders and cloning
+/// verified snapshots starting at `first_image_id` while projecting skill spans.
+/// Caller frees the result with `composer_history.Snapshot.deinit` (RULES A8, RULES D7).
+noinline fn preparePendingDraftRecall(alloc: std.mem.Allocator, draft: PendingPromptDraft, first_image_id: usize) !composer_history.Snapshot {
+    const image_tokens = try alloc.alloc(entity_spans.ImageTokenSpan, draft.images.len);
+    defer alloc.free(image_tokens);
+    if (draft.images.len > 0) {
+        const used = try alloc.alloc(bool, draft.images.len);
+        defer alloc.free(used);
+        @memset(used, false);
+        var found: usize = 0;
+        var cursor: usize = 0;
+        while (cursor < draft.prompt.len) {
+            if (image_attachments.matchImagePlaceholder(draft.prompt, cursor)) |match| {
+                if (image_attachments.findImageIndexById(draft.images, match.id)) |index| if (!used[index]) {
+                    used[index] = true;
+                    image_tokens[found] = .{ .id = match.id, .span = .{ .raw_start = cursor, .raw_end = cursor + match.length } };
+                    found += 1;
+                };
+                cursor += match.length;
+            } else cursor += 1;
+        }
+        if (found != draft.images.len) return error.InvalidImageOccurrence;
+    }
+    const skill_tokens = try alloc.alloc(registered_entities.SkillTokenSpan, draft.skill_display_spans.len);
+    defer alloc.free(skill_tokens);
+    for (draft.skill_display_spans, skill_tokens) |s, *out| out.* = .{ .raw_start = s.raw_start, .raw_end = s.raw_end, .name = s.name, .path = s.path, .display_source = s.display_source, .owns_trailing_separator = s.owns_trailing_separator };
+    const view: composer_history.Snapshot = .{ .text = .fromOwnedSlice(draft.prompt), .images = .fromOwnedSlice(draft.images), .image_tokens = .fromOwnedSlice(image_tokens), .skill_tokens = .fromOwnedSlice(skill_tokens) };
+    return view.prepareRecall(alloc, first_image_id);
+}
+
+fn ensureRestoredEntityCapacity(alloc: std.mem.Allocator, entities: *registered_entities.State, pending_images: ?*std.ArrayList(types.ImageAttachment), prepared: *const composer_history.Snapshot) !void {
+    try entities.image_tokens.ensureUnusedCapacity(alloc, prepared.image_tokens.items.len);
+    try entities.skill_tokens.ensureUnusedCapacity(alloc, prepared.skill_tokens.items.len);
+    if (pending_images) |images| try images.ensureUnusedCapacity(alloc, prepared.images.items.len);
 }
 
 const collapsed_paste_slash_command_notice = "Slash commands can't include a collapsed paste.";
@@ -265,13 +305,85 @@ pub fn SubmitRuntime(comptime App: type) type {
         /// sign-in, so none takes its place, as on Ctrl+C: each would only ask for it again. They all leave, and
         /// fx says how many (`tests/tla/submit_gate/SubmitGate.tla` NoWaitOnCancelledSignIn).
         pub fn cancelPromptRetryAfterAuth(app: *App, agent: *AppAgent) void {
+            cancelPromptRetryAfterAuthImpl(app, agent, false);
+        }
+
+        /// Same as `cancelPromptRetryAfterAuth`, restoring `pending.draft` and held prompts into the composer in order
+        /// before discarding them (RULES D9).
+        pub fn cancelPromptRetryAfterAuthToComposer(app: *App, agent: *AppAgent) void {
+            cancelPromptRetryAfterAuthImpl(app, agent, true);
+        }
+
+        noinline fn cancelPromptRetryAfterAuthImpl(app: *App, agent: *AppAgent, restore_to_composer: bool) void {
             agent.submission.retry_after_auth = false;
             const pending = agent.submission.pending orelse return;
             if (pending.phase != .awaiting_auth) return;
+            if (restore_to_composer) restorePendingDraftsToComposer(app, agent, pending.draft);
             const dropped = discardSubmissions(app, agent, "auth_retry_cancelled");
             app_session_runtime.Runtime(App).noteDroppedPrompts(app, .{ .unsent = dropped });
             app.shell.render_requests.request(.transcript);
             app.shell.render_requests.request(.footer);
+        }
+
+        noinline fn restorePendingDraftsToComposer(app: *App, agent: *AppAgent, first_draft: PendingPromptDraft) void {
+            if (comptime !@hasField(App, "input_runtime")) return;
+            const Input = @TypeOf(app.input_runtime);
+            if (comptime !@hasDecl(Input, "composerHoldsInput") or !@hasDecl(Input, "textReplacementState") or !@hasDecl(Input, "insertionState")) return;
+            for (0..agent.submission.held.items.len + 1) |i| {
+                const draft = if (i == 0) first_draft else agent.submission.held.items[i - 1];
+                restorePendingDraftToComposer(app, agent, draft) catch |err| debug_trace.logf("input", "event=pending_prompt_restore_failed err={s}", .{@errorName(err)});
+            }
+        }
+
+        noinline fn restorePendingDraftToComposer(app: *App, agent: *AppAgent, draft: PendingPromptDraft) !void {
+            if (draft.prompt.len == 0 and draft.images.len == 0) return;
+            const worker_rt = app_worker_runtime.Runtime(App);
+            if (worker_rt.offScreen(app, agent)) {
+                _ = try worker_rt.placeGivenBackPrompt(app, agent, draft.prompt, .after_draft);
+                return;
+            }
+            const has_images = comptime agents.hasAgentField(App, "pending_images");
+            if (!has_images and draft.images.len > 0) return;
+            var first_image_id = firstRemappedImageId(app, agent);
+            if (draft.images.len > 0) {
+                if (comptime has_images) for (agent.pending_images.items) |img| {
+                    first_image_id = @max(first_image_id, try std.math.add(usize, img.id, 1));
+                };
+                for (draft.images) |img| first_image_id = @max(first_image_id, try std.math.add(usize, img.id, 1));
+            }
+            var prepared = try preparePendingDraftRecall(app.alloc, draft, first_image_id);
+            defer prepared.deinit(app.alloc);
+
+            const max_bytes = if (comptime @hasDecl(App, "input_limits")) App.input_limits.composer_bytes else std.math.maxInt(usize);
+            if (prepared.text.items.len > max_bytes) return;
+            const input = &app.input_runtime;
+            const pending_images: ?*std.ArrayList(types.ImageAttachment) = if (comptime has_images) &agent.pending_images else null;
+            try ensureRestoredEntityCapacity(app.alloc, &input.entities, pending_images, &prepared);
+            if (!try worker_rt.placeGivenBackPrompt(app, agent, prepared.text.items, .after_draft)) return;
+            if (comptime @hasField(@TypeOf(input.*), "model_picker_draft")) if (input.model_picker_draft != null) return;
+            // Re-check in case `placeGivenBackPrompt` swapped in a set-aside draft list.
+            try ensureRestoredEntityCapacity(app.alloc, &input.entities, pending_images, &prepared);
+
+            const base = input.edit_state.input.items.len - prepared.text.items.len;
+            for (prepared.image_tokens.items) |token| input.entities.registerImageTokenAssumeCapacity(.{
+                .id = token.id,
+                .span = .{ .raw_start = base + token.span.raw_start, .raw_end = base + token.span.raw_end },
+            });
+            const had_skills = prepared.skill_tokens.items.len > 0;
+            for (prepared.skill_tokens.items) |token| {
+                var shifted = token;
+                shifted.raw_start += base;
+                shifted.raw_end += base;
+                input.entities.registerSkillTokenAssumeCapacity(shifted);
+            }
+            prepared.skill_tokens.clearRetainingCapacity();
+            const image_count = prepared.images.items.len;
+            if (pending_images) |images| if (image_count > 0) {
+                images.appendSliceAssumeCapacity(prepared.images.items);
+                prepared.images.clearRetainingCapacity();
+                commitRemappedImageIds(app, agent, first_image_id + image_count);
+            };
+            if (comptime @hasDecl(App, "syncSkillListToDraft")) if (had_skills) app.syncSkillListToDraft();
         }
 
         fn takePromptRetryAfterAuth(agent: *AppAgent) bool {
@@ -5347,5 +5459,212 @@ test "stale screen agent image-prefixed submit matches model across fixed-seed f
         const input = try std.mem.print(&input_buf, "{s}{s}", .{ prefixes[rng.uintLessThan(usize, prefixes.len)], cmd });
         const tag = try std.mem.print(&tag_buf, "K{d}", .{step});
         try runSlashCloseCase(alloc, mode, input, rng.boolean(), tag);
+    }
+}
+
+const restore_test_png = [_]u8{
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+    0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0x00,
+    0x00, 0x03, 0x01, 0x01, 0x00, 0xc9, 0xfe, 0x92, 0xef, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e,
+    0x44, 0xae, 0x42, 0x60, 0x82,
+};
+
+fn RestoreComposerFakeApp(comptime composer_bytes: usize) type {
+    return struct {
+        pub const input_limits = .{ .composer_bytes = composer_bytes };
+        alloc: std.mem.Allocator,
+        input_runtime: @import("../input/runtime.zig").Runtime = .{},
+        main_agent: struct {
+            submission: State = .{},
+            pending_images: std.ArrayList(types.ImageAttachment) = .empty,
+            next_image_id: usize = 1,
+            worker: struct {
+                release_count: usize = 0,
+                withdrawn: [4]u64 = undefined,
+                withdrawn_len: usize = 0,
+                pub fn releaseTurnStartHold(self: *@This()) void {
+                    self.release_count += 1;
+                }
+                pub fn withdrawAcceptedInput(self: *@This(), input_id: u64) void {
+                    self.withdrawn[self.withdrawn_len] = input_id;
+                    self.withdrawn_len += 1;
+                }
+            } = .{},
+        } = .{},
+        shell: struct { render_requests: @import("../../ui/render_request.zig").RenderRequestState = .{} } = .{},
+        notice_body: std.ArrayList(u8) = .empty,
+
+        fn deinit(self: *@This()) void {
+            if (self.main_agent.submission.pending) |*pending| pending.deinit(self.alloc);
+            for (self.main_agent.submission.held.items) |draft| draft.deinit(self.alloc);
+            self.main_agent.submission.held.deinit(self.alloc);
+            for (self.main_agent.pending_images.items) |image| image_attachments.discardImageAttachment(self.alloc, image);
+            self.main_agent.pending_images.deinit(self.alloc);
+            self.input_runtime.deinit(self.alloc);
+            self.notice_body.deinit(self.alloc);
+        }
+        pub fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
+            self.notice_body.clearRetainingCapacity();
+            try self.notice_body.appendSlice(self.alloc, notice.body);
+        }
+        pub fn peekNextImageId(_: *const @This(), target: anytype) usize {
+            return target.next_image_id;
+        }
+        pub fn nextImageId(_: *@This(), target: anytype) usize {
+            return image_attachments.allocateImageId(&target.next_image_id);
+        }
+        pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+            return &self.main_agent;
+        }
+    };
+}
+
+fn countSnapshotDirEntries(path: []const u8) !usize {
+    var dir = try std.Io.Dir.openDirAbsolute(std.testing.io, path, .{ .iterate = true });
+    defer dir.close(std.testing.io);
+    var count: usize = 0;
+    var it = dir.iterate();
+    while (try it.next(std.testing.io)) |_| count += 1;
+    return count;
+}
+
+test "cancelPromptRetryAfterAuthToComposer restores text, cloned images, skill spans, and held order" {
+    const alloc = std.testing.allocator;
+    const App256 = RestoreComposerFakeApp(256);
+    const Rt256 = SubmitRuntime(App256);
+
+    // 1. Empty composer restores text + cloned image snapshot after original snapshot is discarded.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(root);
+        const snap_dir = try std.Io.Dir.path.join(alloc, &.{ root, "snapshots" });
+        defer alloc.free(snap_dir);
+
+        var app: App256 = .{ .alloc = alloc };
+        defer app.deinit();
+        const img = try image_attachments.captureInlineImageBytes(alloc, 1, "image/png", &restore_test_png, snap_dir);
+        defer types.freeImageAttachment(alloc, img);
+        var draft = try buildPendingPromptDraft(alloc, 1, "[Image #1] restore me", &.{img}, &.{});
+        draft.input_id = 11;
+        app.main_agent.next_image_id = 2;
+        app.main_agent.submission.pending = .{ .draft = draft, .phase = .awaiting_auth };
+
+        Rt256.cancelPromptRetryAfterAuthToComposer(&app, app.agent());
+
+        try std.testing.expect(app.main_agent.submission.pending == null);
+        try std.testing.expectEqual(@as(usize, 1), app.main_agent.worker.release_count);
+        try std.testing.expectEqualSlices(u64, &.{11}, app.main_agent.worker.withdrawn[0..app.main_agent.worker.withdrawn_len]);
+        try std.testing.expectEqualStrings("[Image #2] restore me", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, 1), app.main_agent.pending_images.items.len);
+        try std.testing.expectEqual(@as(usize, 2), app.main_agent.pending_images.items[0].id);
+        try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.image_tokens.items.len);
+        try std.testing.expectEqual(@as(usize, 2), app.input_runtime.entities.image_tokens.items[0].id);
+        try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.image_tokens.items[0].span.raw_start);
+        try std.testing.expectEqual(@as(usize, 10), app.input_runtime.entities.image_tokens.items[0].span.raw_end);
+        try std.testing.expectEqual(@as(usize, 3), app.main_agent.next_image_id);
+        try std.testing.expectEqualStrings("Your last prompt had not started, so it was not sent.", app.notice_body.items);
+        try expectPendingSnapshotMissing(img.snapshot_path.?);
+        var cloned = try std.Io.Dir.openFileAbsolute(std.testing.io, app.main_agent.pending_images.items[0].snapshot_path.?, .{});
+        cloned.close(std.testing.io);
+    }
+
+    // 2. Non-empty composer appends with blank line, distinct image IDs, and projected skill token offset.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(root);
+        const snap_dir = try std.Io.Dir.path.join(alloc, &.{ root, "snapshots" });
+        defer alloc.free(snap_dir);
+
+        var app: App256 = .{ .alloc = alloc };
+        defer app.deinit();
+        const staged = try image_attachments.captureInlineImageBytes(alloc, 2, "image/png", &restore_test_png, snap_dir);
+        try app.main_agent.pending_images.append(alloc, staged);
+        try app.input_runtime.edit_state.input.appendSlice(alloc, "[Image #2] ");
+        app.input_runtime.edit_state.cursor = "[Image #2] ".len;
+        try app.input_runtime.entities.image_tokens.append(alloc, .{ .id = 2, .span = .{ .raw_start = 0, .raw_end = 10 } });
+        app.main_agent.next_image_id = 10;
+
+        const parked_img = try image_attachments.captureInlineImageBytes(alloc, 1, "image/png", &restore_test_png, snap_dir);
+        defer types.freeImageAttachment(alloc, parked_img);
+        const draft = try buildPendingPromptDraft(
+            alloc,
+            2,
+            "[Image #1] $demo",
+            &.{parked_img},
+            &.{.{ .raw_start = 11, .raw_end = 16, .name = "demo", .path = "/tmp/demo/SKILL.md" }},
+        );
+        app.main_agent.submission.pending = .{ .draft = draft, .phase = .awaiting_auth };
+
+        Rt256.cancelPromptRetryAfterAuthToComposer(&app, app.agent());
+
+        try std.testing.expectEqualStrings("[Image #2] \n\n[Image #10] $demo", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, 2), app.main_agent.pending_images.items.len);
+        try std.testing.expectEqual(@as(usize, 2), app.main_agent.pending_images.items[0].id);
+        try std.testing.expectEqual(@as(usize, 10), app.main_agent.pending_images.items[1].id);
+        try std.testing.expectEqual(@as(usize, 2), app.input_runtime.entities.image_tokens.items.len);
+        try std.testing.expectEqual(@as(usize, 13), app.input_runtime.entities.image_tokens.items[1].span.raw_start);
+        try std.testing.expectEqual(@as(usize, 24), app.input_runtime.entities.image_tokens.items[1].span.raw_end);
+        try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.skill_tokens.items.len);
+        try std.testing.expectEqual(@as(usize, 25), app.input_runtime.entities.skill_tokens.items[0].raw_start);
+        try std.testing.expectEqual(@as(usize, 30), app.input_runtime.entities.skill_tokens.items[0].raw_end);
+        try std.testing.expectEqualStrings("demo", app.input_runtime.entities.skill_tokens.items[0].name);
+        try std.testing.expectEqual(@as(usize, 11), app.main_agent.next_image_id);
+    }
+
+    // 3. Overflow leaves existing draft untouched and discards cloned snapshot files without advancing next_image_id.
+    {
+        const App20 = RestoreComposerFakeApp(20);
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(root);
+        const snap_dir = try std.Io.Dir.path.join(alloc, &.{ root, "snapshots" });
+        defer alloc.free(snap_dir);
+
+        var app: App20 = .{ .alloc = alloc };
+        defer app.deinit();
+        try app.input_runtime.edit_state.input.appendSlice(alloc, "keep");
+        app.input_runtime.edit_state.cursor = 4;
+        app.main_agent.next_image_id = 2;
+        const img = try image_attachments.captureInlineImageBytes(alloc, 1, "image/png", &restore_test_png, snap_dir);
+        defer types.freeImageAttachment(alloc, img);
+        const draft = try buildPendingPromptDraft(alloc, 3, "[Image #1] 12345", &.{img}, &.{});
+        app.main_agent.submission.pending = .{ .draft = draft, .phase = .awaiting_auth };
+
+        SubmitRuntime(App20).cancelPromptRetryAfterAuthToComposer(&app, app.agent());
+
+        try std.testing.expect(app.main_agent.submission.pending == null);
+        try std.testing.expectEqualStrings("keep", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, 0), app.main_agent.pending_images.items.len);
+        try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.image_tokens.items.len);
+        try std.testing.expectEqual(@as(usize, 2), app.main_agent.next_image_id);
+        try std.testing.expectEqualStrings("Your last prompt had not started, so it was not sent.", app.notice_body.items);
+        try std.testing.expectEqual(@as(usize, 0), try countSnapshotDirEntries(snap_dir));
+    }
+
+    // 4. Pending plus held prompts restore in order separated by a blank line.
+    {
+        var app: App256 = .{ .alloc = alloc };
+        defer app.deinit();
+        var first = try buildPendingPromptDraft(alloc, 4, "first parked", &.{}, &.{});
+        first.input_id = 21;
+        app.main_agent.submission.pending = .{ .draft = first, .phase = .awaiting_auth };
+        var second = try buildPendingPromptDraft(alloc, 5, "second held", &.{}, &.{});
+        second.input_id = 22;
+        try app.main_agent.submission.held.append(alloc, second);
+
+        Rt256.cancelPromptRetryAfterAuthToComposer(&app, app.agent());
+
+        try std.testing.expect(app.main_agent.submission.pending == null);
+        try std.testing.expectEqual(@as(usize, 0), app.main_agent.submission.held.items.len);
+        try std.testing.expectEqual(@as(usize, 1), app.main_agent.worker.release_count);
+        try std.testing.expectEqualSlices(u64, &.{ 22, 21 }, app.main_agent.worker.withdrawn[0..app.main_agent.worker.withdrawn_len]);
+        try std.testing.expectEqualStrings("first parked\n\nsecond held", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqualStrings("Your last 2 prompts had not started, so they were not sent.", app.notice_body.items);
     }
 }

@@ -2043,25 +2043,7 @@ pub fn attemptUserPreferencesInHome(
 pub noinline fn clearSavedGatewayFxLoginSourceForWorkspace(alloc: Allocator, workspace_root: ?[]const u8) !bool {
     if (comptime host_target.is_wasm) return false;
     const home = io_mod.homeDir() orelse return false;
-    const ws_root: ?[]const u8 = if (workspace_root) |ws| if (ws.len > 0) ws else null else null;
-    {
-        var read_store = try settings_store.Store.initFromHome(alloc, home, .read_only);
-        defer read_store.deinit(alloc);
-        var primary = try read_store.loadPrimary(alloc);
-        defer primary.deinit(alloc);
-        const bytes = switch (primary) {
-            .valid => |v| v,
-            .absent, .invalid, .oversized => return false,
-        };
-        var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch |err| return if (err == error.OutOfMemory) err else false;
-        defer parsed.deinit();
-        if (parsed.value != .object or !settings_store.clearOrMatchCredentialSource(&parsed.value.object, ws_root, .fx_login, false)) return false;
-    }
-    var store = try settings_store.Store.initFromHome(alloc, home, .writable);
-    defer store.deinit(alloc);
-    var outcome = try store.applyUserPatch(alloc, .{ .clear_credential_source_if = .fx_login, .clear_workspace_credential_source_root = ws_root });
-    defer outcome.deinit(alloc);
-    return outcome == .committed;
+    return settings_store.clearCredentialSourceInHome(alloc, home, .fx_login, workspace_root);
 }
 
 pub fn attemptProjectMcpMutation(

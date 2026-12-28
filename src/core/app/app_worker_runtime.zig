@@ -1584,7 +1584,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// True when `agent` is not the one on screen. What fx shows app-wide,
         /// such as the terminal's program status, follows the agent on screen.
-        fn offScreen(app: *const App, agent: *const AppAgent) bool {
+        pub fn offScreen(app: *const App, agent: *const AppAgent) bool {
             if (comptime !@hasField(App, "agent_on_screen")) return false;
             const on_screen: *const agents.Agent = if (app.agent_on_screen) |child| &child.agent else &app.main_agent;
             return agent != on_screen;
@@ -2720,7 +2720,7 @@ pub fn Runtime(comptime App: type) type {
         /// aside. False, changing nothing, when it does not fit, or a key
         /// field's line holds the composer and set no draft aside. With
         /// `.when_empty`, also false when that draft holds input.
-        fn placeGivenBackPrompt(app: *App, agent: *AppAgent, prompt: []const u8, fill: PromptFill) !bool {
+        pub fn placeGivenBackPrompt(app: *App, agent: *AppAgent, prompt: []const u8, fill: PromptFill) !bool {
             const max_bytes = composerLimit(App);
             // The composer and its menus belong to the agent on screen. A
             // hidden agent's prompt goes to the draft that agent keeps until
@@ -2785,7 +2785,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// Where `placeGivenBackPrompt` puts a prompt in a draft that holds
         /// input: after it, or nowhere.
-        const PromptFill = enum { after_draft, when_empty };
+        pub const PromptFill = enum { after_draft, when_empty };
 
         fn notPlacedOverDraft(prompt: []const u8) bool {
             debug_trace.logf("worker", "event=given_back_prompt_not_placed reason=draft_occupied prompt_bytes={d}", .{prompt.len});

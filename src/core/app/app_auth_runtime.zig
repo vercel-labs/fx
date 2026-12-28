@@ -794,7 +794,7 @@ pub fn Runtime(comptime App: type) type {
             if (logout_provider.eql(selected_provider) and promptAwaitsSignIn(agent) and
                 (!hold_turn_start or (!agent.stream.active and agent.worker.queuedPromptCount() == 0)))
             {
-                cancelPromptRetryAfterAuth(app, agent);
+                cancelPromptRetryAfterAuthToComposer(app, agent);
             }
             if (hold_turn_start and (agent.stream.active or !agent.worker.tryHoldTurnStart())) {
                 try writeAuthNotice(app, .{ .topic = "auth", .tone = .warning, .body = sign_out_busy_message });
@@ -3960,6 +3960,10 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
+        fn cancelPromptRetryAfterAuthToComposer(app: *App, agent: *AppAgent) void {
+            if (comptime @hasDecl(App, "cancelPromptRetryAfterAuthToComposer")) app.cancelPromptRetryAfterAuthToComposer(agent);
+        }
+
         fn resumePromptAfterAuth(app: *App, agent: *AppAgent) !void {
             continueRequestsWaitingForSignIn(app, agent);
             if (comptime @hasDecl(App, "resumePromptAfterAuth")) {
@@ -5943,6 +5947,9 @@ test "logout cancels awaiting_auth prompts according to provider hold rules" {
                 prompt_agent.worker.try_hold_turn_start = true;
             }
         }
+        pub fn cancelPromptRetryAfterAuthToComposer(self: *@This(), prompt_agent: anytype) void {
+            self.cancelPromptRetryAfterAuth(prompt_agent);
+        }
         pub fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
             try self.transcript.appendSlice(self.alloc, notice.body);
         }
@@ -6590,6 +6597,10 @@ const TestApp = struct {
             prompt_agent.submission.pending = null;
             prompt_agent.worker.try_hold_turn_start = true;
         }
+    }
+
+    pub fn cancelPromptRetryAfterAuthToComposer(self: *TestApp, prompt_agent: anytype) void {
+        self.cancelPromptRetryAfterAuth(prompt_agent);
     }
 
     pub fn resumePromptAfterAuth(self: *TestApp, _: anytype) !void {

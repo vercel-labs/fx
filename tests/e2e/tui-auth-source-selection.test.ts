@@ -18913,6 +18913,11 @@ const LOGOUT_MATRIX_SIBLING_SOURCES = [
   "vercel_oidc_token",
 ] as const;
 const DROPPED_UNSTARTED_PROMPT_NOTICE = "Your last prompt had not started, so it was not sent.";
+const DROPPED_TWO_UNSTARTED_PROMPTS_NOTICE = "Your last 2 prompts had not started, so they were not sent.";
+const TINY_RED_PNG_BASE64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+const TINY_BLUE_PNG_BASE64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC";
 
 function makeSeededPrng(seed: number): () => number {
   let state = seed >>> 0 || 1;
@@ -18929,7 +18934,7 @@ function ensurePrivateDir(dir: string): void {
   chmodSync(dir, 0o700);
 }
 
-function writePrivateFile(filePath: string, content: string): void {
+function writePrivateFile(filePath: string, content: string | Uint8Array): void {
   writeFileSync(filePath, content, { mode: 0o600 });
   chmodSync(filePath, 0o600);
 }
@@ -19053,6 +19058,105 @@ const PARKED_PROMPT_TEAMS = [
   { id: "team_alpha", slug: "alpha-team", name: "Alpha Team" },
   { id: "team_beta", slug: "beta-team", name: "Beta Team" },
 ];
+
+const PARKED_PROMPT_VISION_MODELS = [
+  {
+    id: FAKE_GATEWAY_MODEL,
+    type: "language" as const,
+    tags: ["vision", "file-input", "tool-use"],
+    context_window: 1_000_000,
+  },
+];
+
+const BRACKETED_PASTE_START = ["1b", "5b", "32", "30", "30", "7e"] as const;
+const BRACKETED_PASTE_END = ["1b", "5b", "32", "30", "31", "7e"] as const;
+const GATEWAY_IMAGE_LOCATION_NOTES = /^(\[Image #\d+ \(image\/[a-z]+\) [^\n]*\]\n)+/;
+
+type GatewayUserMessagePart = {
+  type: string;
+  text?: string;
+  mediaType?: string;
+  data?: { type?: string; data?: string };
+};
+
+function parkedPromptEnv(): Record<string, string | undefined> {
+  return {
+    AI_GATEWAY_API_KEY: undefined,
+    VERCEL_OIDC_TOKEN: undefined,
+    GEMINI_API_KEY: undefined,
+    FX_HOME: undefined,
+    FX_DISABLE_KEYCHAIN: "1",
+    FX_SOUND: "0",
+    FX_E2E_DISABLE_DOTENV: "1",
+    FX_TRACE_SCOPES: "auth,input,prompt",
+  };
+}
+
+function writePrivatePngFixture(filePath: string, base64: string): Buffer {
+  const bytes = Buffer.from(base64, "base64");
+  writePrivateFile(filePath, bytes);
+  return bytes;
+}
+
+async function pasteBracketedText(target: TmuxSession, text: string): Promise<void> {
+  const payload = Array.from(new TextEncoder().encode(text), (byte) => byte.toString(16).padStart(2, "0"));
+  await target.sendHexBytes([...BRACKETED_PASTE_START, ...payload, ...BRACKETED_PASTE_END]);
+}
+
+function composerBlockLines(pane: string): string[] {
+  const rows = pane.split("\n").map((line) => line.trimEnd());
+  let end = rows.length - 1;
+  while (end >= 0 && !rows[end]!.startsWith("┃")) end -= 1;
+  if (end < 0) return [];
+  let start = end;
+  while (start > 0 && rows[start - 1]!.startsWith("┃")) start -= 1;
+  return rows.slice(start, end + 1);
+}
+
+function composerText(pane: string): string {
+  return composerBlockLines(pane)
+    .map((line) => (line.startsWith("┃ ") ? line.slice(2) : line.slice(1)))
+    .join("\n");
+}
+
+async function clearComposerWithDoubleEscape(target: TmuxSession): Promise<void> {
+  await target.sendKeys("Escape");
+  await target.waitForPane((pane) => pane.includes("esc again to clear"), TIMEOUT);
+  await target.sendKeys("Escape");
+  await target.waitForPane(
+    (pane) => composerText(pane) === "" && !pane.includes("esc again to clear"),
+    TIMEOUT,
+  );
+}
+
+async function attachImageAndSendPrompt(
+  target: TmuxSession,
+  imagePath: string,
+  expectedChip: string,
+  promptText: string,
+): Promise<void> {
+  await pasteBracketedText(target, imagePath);
+  await target.waitForPane((pane) => composerText(pane).includes(expectedChip), TIMEOUT);
+  await target.sendLiteralText(` ${promptText}`);
+  await target.waitForPane((pane) => composerText(pane) === `${expectedChip} ${promptText}`, TIMEOUT);
+  await target.sendKeys("Enter");
+}
+
+function parseRestoredImageChip(line: string, expectedPrompt: string, context: string): number {
+  const match = /^\[Image (\d+)\] (.*)$/.exec(line);
+  expect(match, `${context}: expected live image chip in composer line ${JSON.stringify(line)}`).not.toBeNull();
+  const imageId = Number(match![1]);
+  expect(imageId, `${context}: expected positive restored image id`).toBeGreaterThanOrEqual(1);
+  expect(match![2], `${context}: expected restored prompt text`).toBe(expectedPrompt);
+  return imageId;
+}
+
+function gatewayUserMessageParts(rawBody: string): GatewayUserMessagePart[] {
+  const parsed = JSON.parse(rawBody) as {
+    prompt: Array<{ role: string; content: GatewayUserMessagePart[] }>;
+  };
+  return parsed.prompt.findLast((entry) => entry.role === "user")?.content ?? [];
+}
 
 describe("logout saved credential selection and parked prompt dismissal", () => {
   test(
@@ -19318,17 +19422,22 @@ describe("logout saved credential selection and parked prompt dismissal", () => 
   );
 
   tmuxTest(
-    "direct Escape on an empty draft drops a parked prompt so the next sign-in does not send it",
+    "direct Escape on an empty draft restores a parked prompt with its image and does not replay it on next sign-in",
     async () => {
       home = mkdtempSync(join(tmpdir(), "fx-tui-esc-parked-prompt-"));
       stderrPath = join(home, "stderr.log");
       writePrivateFile(stderrPath, "");
       const { caseHome, wsReal, tracePath } = createCaseDirs(home, "run");
+      const imagePath = join(home, "parked-escape.png");
+      writePrivatePngFixture(imagePath, TINY_RED_PNG_BASE64);
       const parkedPrompt = "PARKED_PROMPT_FOR_DIRECT_ESCAPE";
       const freshPrompt = "FRESH_PROMPT_AFTER_DIRECT_ESCAPE";
+      const ctx = `trace=${tracePath}`;
 
-      gateway = startDynamicFakeGateway((body) =>
-        fakeGatewayFinalText(body.includes(parkedPrompt) ? "UNEXPECTED_PARKED_REPLY" : "FRESH_AFTER_ESCAPE_REPLY"),
+      gateway = startDynamicFakeGateway(
+        (body) =>
+          fakeGatewayFinalText(body.includes(parkedPrompt) ? "UNEXPECTED_PARKED_REPLY" : "FRESH_AFTER_ESCAPE_REPLY"),
+        { models: PARKED_PROMPT_VISION_MODELS },
       );
       oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Number.POSITIVE_INFINITY, {
         rejectRefreshGrant: true,
@@ -19336,65 +19445,62 @@ describe("logout saved credential selection and parked prompt dismissal", () => 
       });
       seedExpiredTwoTeamLogin(caseHome, oauth.issuerUrl);
 
-      session = await startFx(
-        caseHome,
-        stderrPath,
-        gateway,
-        oauth.issuerUrl,
-        tracePath,
-        {
-          AI_GATEWAY_API_KEY: undefined,
-          VERCEL_OIDC_TOKEN: undefined,
-          GEMINI_API_KEY: undefined,
-          FX_HOME: undefined,
-          FX_SOUND: "0",
-          FX_E2E_DISABLE_DOTENV: "1",
-          FX_TRACE_SCOPES: "auth,input,prompt",
-        },
-        wsReal,
-      );
+      session = await startFx(caseHome, stderrPath, gateway, oauth.issuerUrl, tracePath, parkedPromptEnv(), wsReal);
       await session.waitForComposer(TIMEOUT);
-      await session.sendText(parkedPrompt);
+      await attachImageAndSendPrompt(session, imagePath, "[Image 1]", parkedPrompt);
       const parkedPane = await session.waitForPane(
         (pane) => pane.includes("Your prompt is saved.") && turnSettled(pane),
         TIMEOUT,
       );
-      expect(lastComposerLine(parkedPane), `trace=${tracePath}`).not.toContain(parkedPrompt);
-      expect(gateway.requests, `trace=${tracePath}`).toHaveLength(0);
+      expect(composerText(parkedPane), ctx).toBe("");
+      expect(gateway.requests, ctx).toHaveLength(0);
 
       await session.sendKeys("Escape");
-      await session.waitForPane(
-        (pane) => collapsedText(pane).includes(DROPPED_UNSTARTED_PROMPT_NOTICE),
+      const afterEscapePane = await session.waitForPane(
+        (pane) =>
+          collapsedText(pane).includes(DROPPED_UNSTARTED_PROMPT_NOTICE) &&
+          composerText(pane).includes(parkedPrompt),
         TIMEOUT,
       );
+      parseRestoredImageChip(composerText(afterEscapePane), parkedPrompt, ctx);
+      expect(gateway.requests, ctx).toHaveLength(0);
 
+      await clearComposerWithDoubleEscape(session);
       await signInAndSelectBetaTeam(session);
-      expect(savedTeamId(caseHome), `trace=${tracePath}`).toBe("team_beta");
-      expect(gateway.requests, `trace=${tracePath}`).toHaveLength(0);
+      expect(savedTeamId(caseHome), ctx).toBe("team_beta");
+      expect(gateway.requests, ctx).toHaveLength(0);
 
       await session.sendText(freshPrompt);
       await session.waitForReplyAndTurnEnd("FRESH_AFTER_ESCAPE_REPLY", TIMEOUT);
-      expect(gateway.requests, `trace=${tracePath}`).toHaveLength(1);
-      expect(gateway.requests[0]!.headers.get("authorization")).toBe(`Bearer ${ACQUIRED_LOGIN_TOKEN}`);
-      expect(gateway.requests[0]!.body).toContain(freshPrompt);
-      expect(gateway.requests[0]!.body).not.toContain(parkedPrompt);
-      expect(readFileSync(stderrPath, "utf8")).toBe("");
+      expect(gateway.requests, ctx).toHaveLength(1);
+      expect(gateway.requests[0]!.headers.get("authorization"), ctx).toBe(`Bearer ${ACQUIRED_LOGIN_TOKEN}`);
+      expect(gateway.requests[0]!.body, ctx).toContain(freshPrompt);
+      expect(gateway.requests[0]!.body, ctx).not.toContain(parkedPrompt);
+      expect(gatewayUserMessageParts(gateway.requests[0]!.body).filter((part) => part.type === "file"), ctx).toHaveLength(
+        0,
+      );
+      expect(readFileSync(stderrPath, "utf8"), ctx).toBe("");
     },
     60_000,
   );
 
   tmuxTest(
-    "/logout while a prompt awaits sign-in drops the parked prompt and clears only the workspace fx_login pin",
+    "/logout while a prompt awaits sign-in restores the parked prompt with its image and clears only the workspace fx_login pin",
     async () => {
       home = mkdtempSync(join(tmpdir(), "fx-tui-logout-parked-prompt-"));
       stderrPath = join(home, "stderr.log");
       writePrivateFile(stderrPath, "");
       const { caseHome, wsReal, otherReal, tracePath } = createCaseDirs(home, "run");
+      const imagePath = join(home, "parked-logout.png");
+      writePrivatePngFixture(imagePath, TINY_RED_PNG_BASE64);
       const parkedPrompt = "PARKED_PROMPT_FOR_LOGOUT";
       const freshPrompt = "FRESH_PROMPT_AFTER_LOGOUT";
+      const ctx = `trace=${tracePath}`;
 
-      gateway = startDynamicFakeGateway((body) =>
-        fakeGatewayFinalText(body.includes(parkedPrompt) ? "UNEXPECTED_PARKED_REPLY" : "FRESH_AFTER_LOGOUT_REPLY"),
+      gateway = startDynamicFakeGateway(
+        (body) =>
+          fakeGatewayFinalText(body.includes(parkedPrompt) ? "UNEXPECTED_PARKED_REPLY" : "FRESH_AFTER_LOGOUT_REPLY"),
+        { models: PARKED_PROMPT_VISION_MODELS },
       );
       oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Number.POSITIVE_INFINITY, {
         rejectRefreshGrant: true,
@@ -19410,31 +19516,15 @@ describe("logout saved credential selection and parked prompt dismissal", () => 
         },
       });
 
-      session = await startFx(
-        caseHome,
-        stderrPath,
-        gateway,
-        oauth.issuerUrl,
-        tracePath,
-        {
-          AI_GATEWAY_API_KEY: undefined,
-          VERCEL_OIDC_TOKEN: undefined,
-          GEMINI_API_KEY: undefined,
-          FX_HOME: undefined,
-          FX_SOUND: "0",
-          FX_E2E_DISABLE_DOTENV: "1",
-          FX_TRACE_SCOPES: "auth,input,prompt",
-        },
-        wsReal,
-      );
+      session = await startFx(caseHome, stderrPath, gateway, oauth.issuerUrl, tracePath, parkedPromptEnv(), wsReal);
       await session.waitForComposer(TIMEOUT);
-      await session.sendText(parkedPrompt);
+      await attachImageAndSendPrompt(session, imagePath, "[Image 1]", parkedPrompt);
       const parkedPane = await session.waitForPane(
         (pane) => pane.includes("Your prompt is saved.") && turnSettled(pane),
         TIMEOUT,
       );
-      expect(lastComposerLine(parkedPane), `trace=${tracePath}`).not.toContain(parkedPrompt);
-      expect(gateway.requests, `trace=${tracePath}`).toHaveLength(0);
+      expect(composerText(parkedPane), ctx).toBe("");
+      expect(gateway.requests, ctx).toHaveLength(0);
 
       await session.sendText("/logout");
       await session.waitForPane(
@@ -19442,39 +19532,368 @@ describe("logout saved credential selection and parked prompt dismissal", () => 
         TIMEOUT,
       );
       const scrollback = collapsedText(await session.captureFullScrollback());
-      expect(scrollback, `trace=${tracePath}`).toContain(DROPPED_UNSTARTED_PROMPT_NOTICE);
+      expect(scrollback, ctx).toContain(DROPPED_UNSTARTED_PROMPT_NOTICE);
+      const restoredPane = await session.waitForPane((pane) => composerText(pane).includes(parkedPrompt), TIMEOUT);
+      parseRestoredImageChip(composerText(restoredPane), parkedPrompt, ctx);
 
       const afterLogout = JSON.parse(
         readFileSync(join(caseHome, ".fx", "settings.json"), "utf8"),
       ) as SavedSettingsObject;
-      expect(afterLogout.credential_source, `trace=${tracePath}`).toBe("stored_key");
+      expect(afterLogout.credential_source, ctx).toBe("stored_key");
       expectWorkspaceEntryState(
         afterLogout.workspaces,
         wsReal,
         { credential_source: "fx_login", theme: "light" },
         true,
-        `trace=${tracePath}`,
+        ctx,
       );
       expectWorkspaceEntryState(
         afterLogout.workspaces,
         otherReal,
         { credential_source: "fx_login" },
         false,
-        `trace=${tracePath}`,
+        ctx,
       );
-      expect(gateway.requests, `trace=${tracePath}`).toHaveLength(0);
+      expect(gateway.requests, ctx).toHaveLength(0);
 
+      await clearComposerWithDoubleEscape(session);
       await signInAndSelectBetaTeam(session);
-      expect(savedTeamId(caseHome), `trace=${tracePath}`).toBe("team_beta");
-      expect(gateway.requests, `trace=${tracePath}`).toHaveLength(0);
+      expect(savedTeamId(caseHome), ctx).toBe("team_beta");
+      expect(gateway.requests, ctx).toHaveLength(0);
 
       await session.sendText(freshPrompt);
       await session.waitForReplyAndTurnEnd("FRESH_AFTER_LOGOUT_REPLY", TIMEOUT);
-      expect(gateway.requests, `trace=${tracePath}`).toHaveLength(1);
-      expect(gateway.requests[0]!.headers.get("authorization")).toBe(`Bearer ${ACQUIRED_LOGIN_TOKEN}`);
-      expect(gateway.requests[0]!.body).toContain(freshPrompt);
-      expect(gateway.requests[0]!.body).not.toContain(parkedPrompt);
-      expect(readFileSync(stderrPath, "utf8")).toBe("");
+      expect(gateway.requests, ctx).toHaveLength(1);
+      expect(gateway.requests[0]!.headers.get("authorization"), ctx).toBe(`Bearer ${ACQUIRED_LOGIN_TOKEN}`);
+      expect(gateway.requests[0]!.body, ctx).toContain(freshPrompt);
+      expect(gateway.requests[0]!.body, ctx).not.toContain(parkedPrompt);
+      expect(gatewayUserMessageParts(gateway.requests[0]!.body).filter((part) => part.type === "file"), ctx).toHaveLength(
+        0,
+      );
+      expect(readFileSync(stderrPath, "utf8"), ctx).toBe("");
+    },
+    60_000,
+  );
+
+  tmuxTest(
+    "pressing Enter on a prompt restored by /logout sends its text and attached image",
+    async () => {
+      home = mkdtempSync(join(tmpdir(), "fx-tui-logout-resubmit-image-"));
+      stderrPath = join(home, "stderr.log");
+      writePrivateFile(stderrPath, "");
+      const { caseHome, wsReal, tracePath } = createCaseDirs(home, "run");
+      const imagePath = join(home, "resubmit-source.png");
+      const imageBytes = writePrivatePngFixture(imagePath, TINY_RED_PNG_BASE64);
+      const parkedPrompt = "PARKED_IMAGE_PROMPT_FOR_RESUBMIT";
+      const editSuffix = "RESUBMITTED";
+      const ctx = `trace=${tracePath}`;
+
+      gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("RESTORED_LOGOUT_REPLY"), {
+        models: PARKED_PROMPT_VISION_MODELS,
+      });
+      oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Number.POSITIVE_INFINITY, {
+        rejectRefreshGrant: true,
+        teams: PARKED_PROMPT_TEAMS,
+      });
+      seedExpiredTwoTeamLogin(caseHome, oauth.issuerUrl);
+      writePrivateStoredApiKey(caseHome);
+      writePrivateSettings(caseHome, {
+        credential_source: "stored_key",
+        workspaces: {
+          [wsReal]: { credential_source: "fx_login" },
+        },
+      });
+
+      session = await startFx(caseHome, stderrPath, gateway, oauth.issuerUrl, tracePath, parkedPromptEnv(), wsReal);
+      await session.waitForComposer(TIMEOUT);
+      await attachImageAndSendPrompt(session, imagePath, "[Image 1]", parkedPrompt);
+      const parkedPane = await session.waitForPane(
+        (pane) => pane.includes("Your prompt is saved.") && turnSettled(pane),
+        TIMEOUT,
+      );
+      expect(composerText(parkedPane), ctx).toBe("");
+      expect(gateway.requests, ctx).toHaveLength(0);
+
+      // Remove the source file before restore to confirm the restored attachment uses its own snapshot.
+      unlinkSync(imagePath);
+
+      await session.sendText("/logout");
+      await session.waitForPane(
+        (pane) => pane.includes("No fx login session found.") || pane.includes("Signed out of fx."),
+        TIMEOUT,
+      );
+      const scrollback = collapsedText(await session.captureFullScrollback());
+      expect(scrollback, ctx).toContain(DROPPED_UNSTARTED_PROMPT_NOTICE);
+      const restoredPane = await session.waitForPane((pane) => composerText(pane).includes(parkedPrompt), TIMEOUT);
+      const restoredId = parseRestoredImageChip(composerText(restoredPane), parkedPrompt, ctx);
+      expect(gateway.requests, ctx).toHaveLength(0);
+
+      await session.sendLiteralText(` ${editSuffix}`);
+      await session.waitForPane(
+        (pane) => composerText(pane) === `[Image ${restoredId}] ${parkedPrompt} ${editSuffix}`,
+        TIMEOUT,
+      );
+      await session.sendKeys("Enter");
+      await session.waitForReplyAndTurnEnd("RESTORED_LOGOUT_REPLY", TIMEOUT);
+
+      expect(gateway.requests, ctx).toHaveLength(1);
+      expect(gateway.requests[0]!.headers.get("authorization"), ctx).toBe(`Bearer ${STORED_TOKEN}`);
+      const parts = gatewayUserMessageParts(gateway.requests[0]!.body);
+      const fileParts = parts.filter((part) => part.type === "file");
+      expect(fileParts, ctx).toHaveLength(1);
+      expect(fileParts[0]!.mediaType, ctx).toBe("image/png");
+      expect(Buffer.from(fileParts[0]!.data?.data ?? "", "base64"), ctx).toEqual(imageBytes);
+      const textPart = parts.find((part) => part.type === "text")?.text ?? "";
+      expect(textPart, ctx).toContain(`[Image #${restoredId} (image/png)`);
+      expect(textPart, ctx).not.toContain("not sent");
+      expect(textPart, ctx).not.toContain(imagePath);
+      expect(textPart.replace(GATEWAY_IMAGE_LOCATION_NOTES, ""), ctx).toBe(
+        `[Image #${restoredId}] ${parkedPrompt} ${editSuffix}`,
+      );
+
+      await signInAndSelectBetaTeam(session);
+      expect(savedTeamId(caseHome), ctx).toBe("team_beta");
+      expect(gateway.requests, ctx).toHaveLength(1);
+      expect(readFileSync(stderrPath, "utf8"), ctx).toBe("");
+    },
+    60_000,
+  );
+
+  tmuxTest(
+    "/logout after a staged image keeps that image and appends the restored prompt and image with distinct ids",
+    async () => {
+      home = mkdtempSync(join(tmpdir(), "fx-tui-logout-staged-image-"));
+      stderrPath = join(home, "stderr.log");
+      writePrivateFile(stderrPath, "");
+      const { caseHome, wsReal, tracePath } = createCaseDirs(home, "run");
+      const firstImagePath = join(home, "first-red.png");
+      const secondImagePath = join(home, "second-blue.png");
+      const firstImageBytes = writePrivatePngFixture(firstImagePath, TINY_RED_PNG_BASE64);
+      const secondImageBytes = writePrivatePngFixture(secondImagePath, TINY_BLUE_PNG_BASE64);
+      const parkedPrompt = "FIRST_PARKED_IMAGE_PROMPT";
+      const ctx = `trace=${tracePath}`;
+
+      gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("RESTORED_BOTH_IMAGES_REPLY"), {
+        models: PARKED_PROMPT_VISION_MODELS,
+      });
+      oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Number.POSITIVE_INFINITY, {
+        rejectRefreshGrant: true,
+        teams: PARKED_PROMPT_TEAMS,
+      });
+      seedExpiredTwoTeamLogin(caseHome, oauth.issuerUrl);
+      writePrivateStoredApiKey(caseHome);
+      writePrivateSettings(caseHome, {
+        credential_source: "stored_key",
+        workspaces: {
+          [wsReal]: { credential_source: "fx_login" },
+        },
+      });
+
+      session = await startFx(caseHome, stderrPath, gateway, oauth.issuerUrl, tracePath, parkedPromptEnv(), wsReal);
+      await session.waitForComposer(TIMEOUT);
+      await attachImageAndSendPrompt(session, firstImagePath, "[Image 1]", parkedPrompt);
+      const parkedPane = await session.waitForPane(
+        (pane) => pane.includes("Your prompt is saved.") && turnSettled(pane),
+        TIMEOUT,
+      );
+      expect(composerText(parkedPane), ctx).toBe("");
+      expect(gateway.requests, ctx).toHaveLength(0);
+
+      await pasteBracketedText(session, secondImagePath);
+      await session.waitForPane((pane) => composerText(pane) === "[Image 2]", TIMEOUT);
+      await session.sendLiteralText(" /logout");
+      await session.waitForPane((pane) => composerText(pane) === "[Image 2] /logout", TIMEOUT);
+      await session.sendKeys("Enter");
+      await session.waitForPane(
+        (pane) => pane.includes("No fx login session found.") || pane.includes("Signed out of fx."),
+        TIMEOUT,
+      );
+      const scrollback = collapsedText(await session.captureFullScrollback());
+      expect(scrollback, ctx).toContain(DROPPED_UNSTARTED_PROMPT_NOTICE);
+      const restoredPane = await session.waitForPane((pane) => composerText(pane).includes(parkedPrompt), TIMEOUT);
+      const restoredLines = composerText(restoredPane).split("\n");
+      expect(restoredLines, `${ctx}: composer=${JSON.stringify(composerText(restoredPane))}`).toHaveLength(3);
+      expect(restoredLines[0], ctx).toBe("[Image 2]");
+      expect(restoredLines[1], ctx).toBe("");
+      const restoredId = parseRestoredImageChip(restoredLines[2]!, parkedPrompt, ctx);
+      expect(restoredId, ctx).not.toBe(2);
+      expect(gateway.requests, ctx).toHaveLength(0);
+
+      await session.sendKeys("Enter");
+      await session.waitForReplyAndTurnEnd("RESTORED_BOTH_IMAGES_REPLY", TIMEOUT);
+      expect(gateway.requests, ctx).toHaveLength(1);
+      expect(gateway.requests[0]!.headers.get("authorization"), ctx).toBe(`Bearer ${STORED_TOKEN}`);
+      const parts = gatewayUserMessageParts(gateway.requests[0]!.body);
+      const fileParts = parts.filter((part) => part.type === "file");
+      expect(fileParts, ctx).toHaveLength(2);
+      expect(fileParts[0]!.mediaType, ctx).toBe("image/png");
+      expect(fileParts[1]!.mediaType, ctx).toBe("image/png");
+      expect(Buffer.from(fileParts[0]!.data?.data ?? "", "base64"), ctx).toEqual(secondImageBytes);
+      expect(Buffer.from(fileParts[1]!.data?.data ?? "", "base64"), ctx).toEqual(firstImageBytes);
+      const textPart = parts.find((part) => part.type === "text")?.text ?? "";
+      expect(textPart, ctx).toContain("[Image #2 (image/png)");
+      expect(textPart, ctx).toContain(`[Image #${restoredId} (image/png)`);
+      expect(textPart, ctx).not.toContain("not sent");
+      expect(textPart, ctx).not.toContain(firstImagePath);
+      expect(textPart, ctx).not.toContain(secondImagePath);
+      expect(textPart.replace(GATEWAY_IMAGE_LOCATION_NOTES, ""), ctx).toMatch(
+        new RegExp(`^\\[Image #2\\] ?\\n\\n\\[Image #${restoredId}\\] ${parkedPrompt}$`),
+      );
+
+      await signInAndSelectBetaTeam(session);
+      expect(savedTeamId(caseHome), ctx).toBe("team_beta");
+      expect(gateway.requests, ctx).toHaveLength(1);
+      expect(readFileSync(stderrPath, "utf8"), ctx).toBe("");
+    },
+    60_000,
+  );
+
+  tmuxTest(
+    "Escape clears a typed draft first, then restores two parked prompts separated by a blank line",
+    async () => {
+      home = mkdtempSync(join(tmpdir(), "fx-tui-esc-draft-and-held-"));
+      stderrPath = join(home, "stderr.log");
+      writePrivateFile(stderrPath, "");
+      const { caseHome, wsReal, tracePath } = createCaseDirs(home, "run");
+      const firstPrompt = "FIRST_PARKED_FOR_ESCAPE";
+      const secondPrompt = "SECOND_HELD_FOR_ESCAPE";
+      const typedDraft = "DRAFT_KEEP";
+      const freshPrompt = "FRESH_PROMPT_AFTER_HELD_ESCAPE";
+      const ctx = `trace=${tracePath}`;
+
+      gateway = startDynamicFakeGateway((body) =>
+        fakeGatewayFinalText(
+          body.includes(firstPrompt) || body.includes(secondPrompt)
+            ? "UNEXPECTED_PARKED_REPLY"
+            : "FRESH_AFTER_HELD_ESCAPE_REPLY",
+        ),
+      );
+      oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Number.POSITIVE_INFINITY, {
+        rejectRefreshGrant: true,
+        teams: PARKED_PROMPT_TEAMS,
+      });
+      seedExpiredTwoTeamLogin(caseHome, oauth.issuerUrl);
+
+      session = await startFx(caseHome, stderrPath, gateway, oauth.issuerUrl, tracePath, parkedPromptEnv(), wsReal);
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText(firstPrompt);
+      await session.waitForPane((pane) => pane.includes("Your prompt is saved.") && turnSettled(pane), TIMEOUT);
+      await session.sendText(secondPrompt);
+      await session.waitForText(`┋ ${secondPrompt}`, TIMEOUT);
+
+      await session.sendLiteralText(typedDraft);
+      await session.waitForPane((pane) => composerText(pane) === typedDraft, TIMEOUT);
+
+      await session.sendKeys("Escape");
+      const armedPane = await session.waitForPane((pane) => pane.includes("esc again to clear"), TIMEOUT);
+      expect(composerText(armedPane), ctx).toBe(typedDraft);
+      expect(armedPane, ctx).toContain(`┋ ${secondPrompt}`);
+      expect(collapsedText(await session.captureFullScrollback()), ctx).not.toContain("had not started, so");
+
+      await session.sendKeys("Escape");
+      const clearedPane = await session.waitForPane(
+        (pane) => composerText(pane) === "" && !pane.includes("esc again to clear"),
+        TIMEOUT,
+      );
+      expect(clearedPane, ctx).toContain(`┋ ${secondPrompt}`);
+      expect(collapsedText(await session.captureFullScrollback()), ctx).not.toContain("had not started, so");
+      expect(gateway.requests, ctx).toHaveLength(0);
+
+      await session.sendKeys("Escape");
+      const restoredPane = await session.waitForPane(
+        (pane) =>
+          collapsedText(pane).includes(DROPPED_TWO_UNSTARTED_PROMPTS_NOTICE) &&
+          composerText(pane).includes(secondPrompt),
+        TIMEOUT,
+      );
+      expect(composerText(restoredPane), ctx).toBe(`${firstPrompt}\n\n${secondPrompt}`);
+      expect(restoredPane, ctx).not.toContain(`┋ ${secondPrompt}`);
+      expect(gateway.requests, ctx).toHaveLength(0);
+
+      await clearComposerWithDoubleEscape(session);
+      await signInAndSelectBetaTeam(session);
+      expect(savedTeamId(caseHome), ctx).toBe("team_beta");
+      expect(gateway.requests, ctx).toHaveLength(0);
+
+      await session.sendText(freshPrompt);
+      await session.waitForReplyAndTurnEnd("FRESH_AFTER_HELD_ESCAPE_REPLY", TIMEOUT);
+      expect(gateway.requests, ctx).toHaveLength(1);
+      expect(gateway.requests[0]!.headers.get("authorization"), ctx).toBe(`Bearer ${ACQUIRED_LOGIN_TOKEN}`);
+      expect(gateway.requests[0]!.body, ctx).toContain(freshPrompt);
+      expect(gateway.requests[0]!.body, ctx).not.toContain(firstPrompt);
+      expect(gateway.requests[0]!.body, ctx).not.toContain(secondPrompt);
+      expect(readFileSync(stderrPath, "utf8"), ctx).toBe("");
+    },
+    60_000,
+  );
+
+  tmuxTest(
+    "/logout restores two parked prompts in order separated by a blank line",
+    async () => {
+      home = mkdtempSync(join(tmpdir(), "fx-tui-logout-two-parked-"));
+      stderrPath = join(home, "stderr.log");
+      writePrivateFile(stderrPath, "");
+      const { caseHome, wsReal, tracePath } = createCaseDirs(home, "run");
+      const firstPrompt = "FIRST_PARKED_FOR_LOGOUT";
+      const secondPrompt = "SECOND_HELD_FOR_LOGOUT";
+      const freshPrompt = "FRESH_PROMPT_AFTER_HELD_LOGOUT";
+      const ctx = `trace=${tracePath}`;
+
+      gateway = startDynamicFakeGateway((body) =>
+        fakeGatewayFinalText(
+          body.includes(firstPrompt) || body.includes(secondPrompt)
+            ? "UNEXPECTED_PARKED_REPLY"
+            : "FRESH_AFTER_HELD_LOGOUT_REPLY",
+        ),
+      );
+      oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Number.POSITIVE_INFINITY, {
+        rejectRefreshGrant: true,
+        teams: PARKED_PROMPT_TEAMS,
+      });
+      seedExpiredTwoTeamLogin(caseHome, oauth.issuerUrl);
+      writePrivateStoredApiKey(caseHome);
+      writePrivateSettings(caseHome, {
+        credential_source: "stored_key",
+        workspaces: {
+          [wsReal]: { credential_source: "fx_login" },
+        },
+      });
+
+      session = await startFx(caseHome, stderrPath, gateway, oauth.issuerUrl, tracePath, parkedPromptEnv(), wsReal);
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText(firstPrompt);
+      await session.waitForPane((pane) => pane.includes("Your prompt is saved.") && turnSettled(pane), TIMEOUT);
+      await session.sendText(secondPrompt);
+      await session.waitForText(`┋ ${secondPrompt}`, TIMEOUT);
+
+      await session.sendText("/logout");
+      await session.waitForPane(
+        (pane) => pane.includes("No fx login session found.") || pane.includes("Signed out of fx."),
+        TIMEOUT,
+      );
+      const scrollback = collapsedText(await session.captureFullScrollback());
+      expect(scrollback, ctx).toContain(DROPPED_TWO_UNSTARTED_PROMPTS_NOTICE);
+      const restoredPane = await session.waitForPane(
+        (pane) => composerText(pane).includes(secondPrompt),
+        TIMEOUT,
+      );
+      expect(composerText(restoredPane), ctx).toBe(`${firstPrompt}\n\n${secondPrompt}`);
+      expect(restoredPane, ctx).not.toContain(`┋ ${secondPrompt}`);
+      expect(gateway.requests, ctx).toHaveLength(0);
+
+      await clearComposerWithDoubleEscape(session);
+      await signInAndSelectBetaTeam(session);
+      expect(savedTeamId(caseHome), ctx).toBe("team_beta");
+      expect(gateway.requests, ctx).toHaveLength(0);
+
+      await session.sendText(freshPrompt);
+      await session.waitForReplyAndTurnEnd("FRESH_AFTER_HELD_LOGOUT_REPLY", TIMEOUT);
+      expect(gateway.requests, ctx).toHaveLength(1);
+      expect(gateway.requests[0]!.headers.get("authorization"), ctx).toBe(`Bearer ${ACQUIRED_LOGIN_TOKEN}`);
+      expect(gateway.requests[0]!.body, ctx).toContain(freshPrompt);
+      expect(gateway.requests[0]!.body, ctx).not.toContain(firstPrompt);
+      expect(gateway.requests[0]!.body, ctx).not.toContain(secondPrompt);
+      expect(readFileSync(stderrPath, "utf8"), ctx).toBe("");
     },
     60_000,
   );
