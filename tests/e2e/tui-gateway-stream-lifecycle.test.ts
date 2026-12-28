@@ -3475,7 +3475,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         FX_MODEL: undefined,
       },
     });
-    await session.waitForText("launch-model · high · ⚡︎", TIMEOUT);
+    await session.waitForText("launch-model · high ⚡︎fast", TIMEOUT);
 
     await session.sendText("Prove the launch flags.");
     await session.waitForText("LAUNCH_FLAGS_OK", TIMEOUT);
@@ -3516,7 +3516,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         FX_MODEL: undefined,
       },
     });
-    await session.waitForText("launch-model · low · ⚡︎", TIMEOUT);
+    await session.waitForText("launch-model · low ⚡︎fast", TIMEOUT);
 
     await session.sendText("Continue with the resume flags.");
     await session.waitForText("RESUME_FLAGS_OK", TIMEOUT);
@@ -3585,7 +3585,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
     writeSettings(SESSION_MODEL);
     session = await launch(shellQuote(FX_BIN));
-    await session.waitForText("session-model · ⚡︎", TIMEOUT);
+    await session.waitForText("session-model ⚡︎fast", TIMEOUT);
     await session.sendText("Start the session.");
     await session.waitForText("FIRST_LEG_OK", TIMEOUT);
     await session.waitForStableComposer(TIMEOUT);
@@ -3597,7 +3597,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     // resumed selection no longer matches the one fast mode was bound to.
     writeSettings(SETTINGS_MODEL);
     session = await launch(`${shellQuote(FX_BIN)} --resume last`);
-    await session.waitForText("session-model · ⚡︎", TIMEOUT);
+    await session.waitForText("session-model ⚡︎fast", TIMEOUT);
 
     await session.sendText("Continue the session.");
     await session.waitForText("RESUMED_LEG_OK", TIMEOUT);

@@ -315,6 +315,29 @@ fn writeBuildLabel(
     return std.mem.print(out, "v{s} {s}[dev]{s}", .{ version_text, hint_style, dim_style });
 }
 
+const SpeedIndicator = enum {
+    fast,
+    ultrafast,
+
+    const Form = enum { full, bolt, initial };
+
+    fn fromModes(fast: bool, ultrafast: bool) ?SpeedIndicator {
+        return if (ultrafast) .ultrafast else if (fast) .fast else null;
+    }
+
+    fn write(self: SpeedIndicator, writer: *std.Io.Writer, form: Form, base_style: []const u8) !void {
+        if (form == .initial) return writer.writeByte(std.ascii.toUpper(@tagName(self)[0]));
+        const bolt_style = switch (self) {
+            .fast => hint_style,
+            .ultrafast => ultrafastMarkerStyle(),
+        };
+        try writer.print("{s}" ++ fast_marker ++ "{s}", .{ bolt_style, base_style });
+        // No space before the label: fx gives the bolt two cells, and a
+        // terminal that draws it in one leaves the second blank as the gap.
+        if (form == .full) try writer.writeAll(@tagName(self));
+    }
+};
+
 pub const AskHeader = struct {
     model: []const u8 = "",
     effort: []const u8 = "",
@@ -344,10 +367,9 @@ pub fn askHeaderMessage(alloc: std.mem.Allocator, header: AskHeader) ![]u8 {
         if (header.effort.len > 0) {
             try out.writer.print(" · {f}", .{text_utils.terminalSafe(header.effort)});
         }
-        if (header.ultrafast_mode) {
-            try out.writer.writeAll(" · ultrafast");
-        } else if (header.fast_mode) {
-            try out.writer.writeAll(" · fast");
+        if (SpeedIndicator.fromModes(header.fast_mode, header.ultrafast_mode)) |speed| {
+            try out.writer.writeByte(' ');
+            try speed.write(&out.writer, .full, dim_style);
         }
     }
     try out.writer.writeAll(" · fx ask --help" ++ reset_style ++ "\n\n");
@@ -571,6 +593,23 @@ fn appendWorkspaceIdentity(
     appendStatusSegment(out, end, identity);
 }
 
+fn appendFooterSpeed(out: []u8, end: *usize, limit: usize, speed: SpeedIndicator) ?usize {
+    const used = display_width.visibleWidthIgnoringAnsi(out[0..end.*]);
+    if (used >= limit) return null;
+    // Without color the bolt alone cannot tell the modes apart.
+    const compact: SpeedIndicator.Form = if (vt_emulator.colors_enabled) .bolt else .initial;
+    for ([_]SpeedIndicator.Form{ .full, compact }) |form| {
+        var writer = std.Io.Writer.fixed(out[end.*..]);
+        if (end.* > 0) writer.writeByte(' ') catch continue;
+        speed.write(&writer, form, statusline_style) catch continue;
+        const width = display_width.visibleWidthIgnoringAnsi(writer.buffered());
+        if (width > limit - used) continue;
+        end.* += writer.buffered().len;
+        return used + width;
+    }
+    return null;
+}
+
 fn appendSessionStatusSegments(
     out: []u8,
     end: *usize,
@@ -588,12 +627,9 @@ fn appendSessionStatusSegments(
     if (model_supports_effort and !effort.isDefault()) {
         appendStatusSegment(out, end, effort.displayLabel());
     }
-    if (statusline.ultrafast_indicator_active) {
-        var marker_buf: [64]u8 = undefined;
-        const marker = std.mem.print(&marker_buf, "{s}{s}{s}", .{ ultrafastMarkerStyle(), fast_marker, statusline_style }) catch fast_marker;
-        appendStatusSegment(out, end, marker);
-    } else if (fast_indicator_active) {
-        appendStatusSegment(out, end, fast_marker);
+    if (SpeedIndicator.fromModes(fast_indicator_active, statusline.ultrafast_indicator_active)) |speed| {
+        // A trailing segment would make the footer's ellipsis replace the last speed cell.
+        if (appendFooterSpeed(out, end, status_limit, speed) == status_limit) return;
     }
     if (statusline.session_title) |title| {
         appendStatusSegment(out, end, display_width.prefixByWidth(title, max_session_title_cells));
@@ -1204,8 +1240,8 @@ test "askHeaderMessage shows white version and muted model settings" {
     });
     defer alloc.free(fast);
     const expected_fast = try alloc.print(
-        "{s}𝒇x{s} {s}{s}{s}{s} · anthropic/claude-sonnet-5.5 · high · fast · fx ask --help{s}\n\n",
-        .{ bold_style, reset_style, hint_style, build_label, reset_style, dim_style, reset_style },
+        "{s}𝒇x{s} {s}{s}{s}{s} · anthropic/claude-sonnet-5.5 · high {s}⚡︎{s}fast · fx ask --help{s}\n\n",
+        .{ bold_style, reset_style, hint_style, build_label, reset_style, dim_style, hint_style, dim_style, reset_style },
     );
     defer alloc.free(expected_fast);
     try std.testing.expectEqualStrings(expected_fast, fast);
@@ -1217,7 +1253,9 @@ test "askHeaderMessage shows white version and muted model settings" {
         .ultrafast_mode = true,
     });
     defer alloc.free(ultrafast);
-    try std.testing.expect(std.mem.find(u8, ultrafast, " · openai/gpt-6-astra · ultrafast · fx ask --help") != null);
+    var ultrafast_buf: [128]u8 = undefined;
+    const expected_ultrafast = try std.mem.print(&ultrafast_buf, " · openai/gpt-6-astra {s}⚡︎{s}ultrafast · fx ask --help", .{ ultrafastMarkerStyle(), dim_style });
+    try std.testing.expect(std.mem.find(u8, ultrafast, expected_ultrafast) != null);
     try std.testing.expect(std.mem.find(u8, ultrafast, " · fast") == null);
 }
 
@@ -1294,14 +1332,16 @@ test "the hint and status lines draw escapes in the model id as text" {
     );
 }
 
-test "buildHintLine uses a monochrome lightning marker for fast mode" {
+test "buildHintLine uses a bright lightning marker and label for fast mode" {
     initTheme(false, null);
     defer initTheme(false, null);
 
     var buf: [128]u8 = undefined;
     const line = buildHintLine(false, true, "anthropic/claude-opus-4.8", .ask, true, types.ReasoningEffort.literal("low"), true, .{}, 80, &buf);
-    try std.testing.expectEqualStrings("ask · opus 4.8 · low · ⚡︎", line);
-    try std.testing.expectEqual(@as(usize, 25), display_width.visibleWidthIgnoringAnsi(line));
+    var expected_buf: [128]u8 = undefined;
+    const expected = try std.mem.print(&expected_buf, "ask · opus 4.8 · low {s}⚡︎{s}fast", .{ hint_style, statusline_style });
+    try std.testing.expectEqualStrings(expected, line);
+    try std.testing.expectEqual(@as(usize, 27), display_width.visibleWidthIgnoringAnsi(line));
 }
 
 test "buildHintLine uses one vivid yellow lightning marker for Ultrafast in both themes" {
@@ -1316,10 +1356,10 @@ test "buildHintLine uses one vivid yellow lightning marker for Ultrafast in both
             const line = buildHintLine(false, true, "openai/gpt-6-astra", .auto, true, types.ReasoningEffort.literal("xhigh"), true, .{ .ultrafast_indicator_active = true }, 80, &buf);
             var expected_buf: [128]u8 = undefined;
             const yellow = if (truecolor) "\x1b[38;2;255;204;0m" else "\x1b[38;5;220m";
-            const expected = try std.mem.print(&expected_buf, "{s}auto{s} · gpt-6-astra · xhigh · {s}⚡︎{s}", .{ permission_auto_style, statusline_style, yellow, statusline_style });
+            const expected = try std.mem.print(&expected_buf, "{s}auto{s} · gpt-6-astra · xhigh {s}⚡︎{s}ultrafast", .{ permission_auto_style, statusline_style, yellow, statusline_style });
             try std.testing.expectEqualStrings(expected, line);
             try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, line, "⚡︎"));
-            try std.testing.expectEqual(@as(usize, 31), display_width.visibleWidthIgnoringAnsi(line));
+            try std.testing.expectEqual(@as(usize, 38), display_width.visibleWidthIgnoringAnsi(line));
             var grid = try terminal_engine.Grid.init(std.testing.allocator, 80, 1);
             defer grid.deinit();
             try grid.feed(line);
@@ -1458,8 +1498,8 @@ test "buildHintLine keeps system labels and dot separators" {
         .context_total = 1_000_000,
     }, 256, &buf);
     const expected = try std.testing.allocator.print(
-        "run /login · {s}auto{s} · opus 4.8 · low · ⚡︎ · 43k/1000k 4%",
-        .{ permission_auto_style, statusline_style },
+        "run /login · {s}auto{s} · opus 4.8 · low {s}⚡︎{s}fast · 43k/1000k 4%",
+        .{ permission_auto_style, statusline_style, hint_style, statusline_style },
     );
     defer std.testing.allocator.free(expected);
     try std.testing.expectEqualStrings(
@@ -1565,18 +1605,18 @@ test "buildSessionStatusLine cuts at the Ultrafast marker without leaving its co
     const Case = struct { width: u16, want: []const u8, fg: terminal_engine.Color };
     const cases = [_]Case{
         // The cut comes right before the marker: its color stays out.
-        .{ .width = 22, .want = "gpt-6-astra · xhigh · ", .fg = .default },
-        .{ .width = 23, .want = "gpt-6-astra · xhigh · ", .fg = .default },
+        .{ .width = 19, .want = "gpt-6-astra · xhigh", .fg = .default },
+        .{ .width = 20, .want = "gpt-6-astra · xhigh ", .fg = .default },
         // The cut comes right after the marker: the status style comes back.
         .{
-            .width = 24,
-            .want = try std.mem.print(want_buf[0..64], "gpt-6-astra · xhigh · {s}⚡︎{s}", .{ yellow, statusline_style }),
+            .width = 22,
+            .want = try std.mem.print(want_buf[0..64], "gpt-6-astra · xhigh {s}⚡︎{s}", .{ yellow, statusline_style }),
             .fg = status_fg,
         },
         // Past the marker, the status style it ends with is there once.
         .{
-            .width = 26,
-            .want = try std.mem.print(want_buf[64..], "gpt-6-astra · xhigh · {s}⚡︎{s} ·", .{ yellow, statusline_style }),
+            .width = 24,
+            .want = try std.mem.print(want_buf[64..], "gpt-6-astra · xhigh {s}⚡︎{s} ·", .{ yellow, statusline_style }),
             .fg = status_fg,
         },
     };

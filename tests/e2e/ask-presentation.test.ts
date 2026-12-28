@@ -2877,14 +2877,14 @@ describe("fx ask presentation", () => {
       const scrollback = await session.captureFullScrollback();
       const escaped = await session.captureFullScrollbackEscapes();
       expect(scrollback).toContain("𝒇x v");
-      expect(scrollback).toContain("· anthropic/claude-sonnet-5.5 · high · fast · fx ask --help");
+      expect(scrollback).toContain("· anthropic/claude-sonnet-5.5 · high ⚡︎fast · fx ask --help");
       expect(scrollback).toContain("Header verified.");
       expect(scrollback).not.toContain("Run /help for commands");
       expect(scrollback).not.toContain("Secret prompt text that must not echo.");
       // The mark is bold in the terminal's own color, as on the welcome line;
       // the version carries the bright hint style and model metadata the dim style.
       expect(escaped).toMatch(
-        /\x1b\[1m𝒇x\x1b\[0m \x1b\[38;5;255mv[^\x1b]+\x1b\[38;5;245m · anthropic\/claude-sonnet-5\.5 · high · fast · fx ask --help/,
+        /\x1b\[1m𝒇x\x1b\[0m \x1b\[38;5;255mv[^\x1b]+\x1b\[38;5;245m · anthropic\/claude-sonnet-5\.5 · high \x1b\[38;5;255m⚡︎\x1b\[38;5;245mfast · fx ask --help/,
       );
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },

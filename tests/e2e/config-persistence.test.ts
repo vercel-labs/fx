@@ -482,12 +482,11 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
           stderrPath: stderrBPath,
         });
         const startup = await session.waitForText(
-          "auto · opus 4.7 · ⚡︎",
+          "auto · opus 4.7 ⚡︎fast",
           TIMEOUT,
         );
-        expect(startup).toContain("auto · opus 4.7 · ⚡︎");
+        expect(startup).toContain("auto · opus 4.7 ⚡︎fast");
         expect(startup).not.toContain("adaptive");
-        expect(startup).not.toContain("⚡︎ fast");
         await session.sendText("/settings");
         const pane = await session.waitForText("←→ change", TIMEOUT);
         expect(pane).toContain("anthropic/claude-opus-4.7");
@@ -1153,8 +1152,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         await session.sendLiteral("fast");
         await session.waitForText("/model anthropic/claude-opus-4.8 xhigh fast", TIMEOUT);
         await session.sendKeys("Enter");
-        const selectedFastStatus = await session.waitForText("opus 4.8 · xhigh · ⚡︎", TIMEOUT);
-        expect(selectedFastStatus).not.toContain("⚡︎ fast");
+        await session.waitForText("opus 4.8 · xhigh ⚡︎fast", TIMEOUT);
         await session.sendText("Use fast.");
         await session.waitForText("Opus fast complete", TIMEOUT);
         expect(gateway.requests).toHaveLength(1);
@@ -1187,8 +1185,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
           env: gatewayEnv,
           stderrPath,
         });
-        const restoredFastStatus = await session.waitForText("opus 4.8 · xhigh · ⚡︎", TIMEOUT);
-        expect(restoredFastStatus).not.toContain("⚡︎ fast");
+        await session.waitForText("opus 4.8 · xhigh ⚡︎fast", TIMEOUT);
         await session.sendText("/quit");
         await session.waitForSessionEnd(TIMEOUT);
         session = null;
@@ -1302,8 +1299,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         await session.sendLiteral("fast");
         await session.waitForText("/model openai/gpt-5.6-sol max fast", TIMEOUT);
         await session.sendKeys("Enter");
-        const selected = await session.waitForText("gpt-5.6-sol · max · ⚡︎", TIMEOUT);
-        expect(selected).not.toContain("⚡︎ fast");
+        await session.waitForText("gpt-5.6-sol · max ⚡︎fast", TIMEOUT);
         await session.waitForComposer(TIMEOUT);
 
         const stored = JSON.parse(
