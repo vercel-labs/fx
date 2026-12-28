@@ -3,6 +3,7 @@ const types = @import("../../../shared/types.zig");
 const io_mod = @import("../../../shared/io.zig");
 const profile_paths = @import("../../../shared/profile_paths.zig");
 const hooks_host = @import("../../../hooks_host/hooks_host.zig");
+const folder_trust = @import("../../../folder_trust/folder_trust.zig");
 const worker_runtime = @import("../../worker_runtime.zig");
 const runtime_lifecycle = @import("../lifecycle.zig");
 const test_support = @import("support.zig");
@@ -55,7 +56,7 @@ const StopFixture = struct {
         try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), file_path, std.Io.File.Permissions.fromMode(0o600), .{});
         var listed = try hooks_host.folder_trust.review(alloc, .{ .home = self.home, .workspace_root = self.workspace });
         defer listed.deinit();
-        _ = try hooks_host.folder_trust.apply(alloc, self.home, &listed);
+        _ = try folder_trust.apply(alloc, self.home, &listed);
         var runtime = try runtime_lifecycle.UserHooksRuntime.init(alloc, .{
             .enabled = true,
             .home = self.home,
