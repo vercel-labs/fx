@@ -1584,7 +1584,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// True when `agent` is not the one on screen. What fx shows app-wide,
         /// such as the terminal's program status, follows the agent on screen.
-        fn offScreen(app: *const App, agent: *const AppAgent) bool {
+        pub fn offScreen(app: *const App, agent: *const AppAgent) bool {
             if (comptime !@hasField(App, "agent_on_screen")) return false;
             const on_screen: *const agents.Agent = if (app.agent_on_screen) |child| &child.agent else &app.main_agent;
             return agent != on_screen;
@@ -2714,13 +2714,28 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
+        /// Closes menus borrowing the composer and returns from history
+        /// browsing when the live composer can accept a given-back prompt.
+        /// Returns false when `model_picker_draft` remains set aside or a key
+        /// entry holds the composer.
+        pub noinline fn prepareLiveComposerForGiveBack(app: *App, agent: *AppAgent) !bool {
+            if (giveBackBorrowedComposer(app, "prompt_given_back")) app.shell.render_requests.request(.footer);
+            if (comptime @hasField(@TypeOf(app.input_runtime), "model_picker_draft")) if (app.input_runtime.model_picker_draft != null) return false;
+            // A key field's line holds the composer, and text added to it
+            // would end the field mid-key (RULES S3).
+            if (app_session_runtime.Runtime(App).keyEntryHoldsComposer(app)) return false;
+            // History browsing would swap the prompt out on Up or Down.
+            if (comptime agents.hasAgentField(App, "session_persistence")) try app_session_runtime.Runtime(App).returnToBrowsedDraft(app, agent, comptime agents.hasAgentField(App, "pending_images") and agents.hasAgentField(App, "next_image_id"));
+            return true;
+        }
+
         /// Puts `prompt` after the person's own draft: in the composer, once
         /// the menus that borrow it close and history browsing gives the
         /// draft back, or in the draft a key entry or another screen set
         /// aside. False, changing nothing, when it does not fit, or a key
         /// field's line holds the composer and set no draft aside. With
         /// `.when_empty`, also false when that draft holds input.
-        fn placeGivenBackPrompt(app: *App, agent: *AppAgent, prompt: []const u8, fill: PromptFill) !bool {
+        pub fn placeGivenBackPrompt(app: *App, agent: *AppAgent, prompt: []const u8, fill: PromptFill) !bool {
             const max_bytes = composerLimit(App);
             // The composer and its menus belong to the agent on screen. A
             // hidden agent's prompt goes to the draft that agent keeps until
@@ -2737,32 +2752,25 @@ pub fn Runtime(comptime App: type) type {
                 debug_trace.logf("input", "event=given_back_prompt_kept_with_hidden_agent prompt_bytes={d} appended={}", .{ prompt.len, appended });
                 return true;
             }
-            if (giveBackBorrowedComposer(app, "prompt_given_back")) app.shell.render_requests.request(.footer);
-            if (comptime @hasField(@TypeOf(app.input_runtime), "model_picker_draft")) {
-                if (app.input_runtime.model_picker_draft) |*set_aside| {
-                    // Only a worker's Gemini key prompt whose field still takes
-                    // keys keeps the draft set aside, and its line holds the
-                    // composer until the field closes, so no key typed after
-                    // this lands in the plain composer (RULES S3). The prompt
-                    // waits in that draft, which comes back when it closes.
-                    const appended = set_aside.draft.holdsInput();
-                    if (appended and fill == .when_empty) return notPlacedOverDraft(prompt);
-                    if (!try set_aside.draft.appendToDraft(app.alloc, own_draft.separator, prompt, max_bytes)) return false;
-                    debug_trace.logf("worker", "event=given_back_prompt_kept_with_set_aside_draft prompt_bytes={d} appended={}", .{ prompt.len, appended });
-                    return true;
+            if (!try prepareLiveComposerForGiveBack(app, agent)) {
+                if (comptime @hasField(@TypeOf(app.input_runtime), "model_picker_draft")) {
+                    if (app.input_runtime.model_picker_draft) |*set_aside| {
+                        // Only a worker's Gemini key prompt whose field still takes
+                        // keys keeps the draft set aside, and its line holds the
+                        // composer until the field closes, so no key typed after
+                        // this lands in the plain composer (RULES S3). The prompt
+                        // waits in that draft, which comes back when it closes.
+                        const appended = set_aside.draft.holdsInput();
+                        if (appended and fill == .when_empty) return notPlacedOverDraft(prompt);
+                        if (!try set_aside.draft.appendToDraft(app.alloc, own_draft.separator, prompt, max_bytes)) return false;
+                        debug_trace.logf("worker", "event=given_back_prompt_kept_with_set_aside_draft prompt_bytes={d} appended={}", .{ prompt.len, appended });
+                        return true;
+                    }
                 }
-            }
-            // A key field's line holds the composer, and text added to it
-            // would end the field mid-key (RULES S3).
-            if (app_session_runtime.Runtime(App).keyEntryHoldsComposer(app)) {
                 debug_trace.logf("worker", "event=given_back_prompt_not_placed reason=key_entry prompt_bytes={d}", .{prompt.len});
                 return false;
             }
             const input = &app.input_runtime;
-            // History browsing would swap the prompt out on Up or Down.
-            if (comptime agents.hasAgentField(App, "session_persistence")) {
-                try app_session_runtime.Runtime(App).returnToBrowsedDraft(app, agent, comptime agents.hasAgentField(App, "pending_images") and agents.hasAgentField(App, "next_image_id"));
-            }
             if (!input.composerHoldsInput()) {
                 // One fresh edit, so Undo and Down find nothing from before it.
                 try input.textReplacementState().replace(app.alloc, prompt);
@@ -2785,7 +2793,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// Where `placeGivenBackPrompt` puts a prompt in a draft that holds
         /// input: after it, or nowhere.
-        const PromptFill = enum { after_draft, when_empty };
+        pub const PromptFill = enum { after_draft, when_empty };
 
         fn notPlacedOverDraft(prompt: []const u8) bool {
             debug_trace.logf("worker", "event=given_back_prompt_not_placed reason=draft_occupied prompt_bytes={d}", .{prompt.len});

@@ -1931,6 +1931,12 @@
       "module": "fx",
       "test": "ignore_parse parses and matches without crashing or hanging on fuzzed bytes",
       "iterations": 200000
+    },
+    {
+      "name": "collapse_prepared_text",
+      "module": "fx",
+      "test": "collapsePreparedText preserves text and entity spans or fails closed on fuzzed inputs",
+      "iterations": 400000
     }
   ]
 }

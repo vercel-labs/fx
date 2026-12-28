@@ -306,6 +306,7 @@
         "src/core/app/app_control_runtime.zig",
         "src/core/app/copy_targets.zig",
         "src/core/app/host_record.zig",
+        "src/core/app/input_submit_runtime.zig",
         "src/core/app/trace_report.zig",
         "src/core/auth/chatgpt_oauth.zig",
         "src/core/auth/command_helper.zig",
@@ -807,6 +808,19 @@
         "zig-test": "clipboard_read"
       },
       "why": "Fuzz target clipboard_read covering src/core/images/clipboard_read.zig."
+    },
+    "fuzz:collapse_prepared_text": {
+      "covers": [
+        "src/core/app/input_submit_runtime.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/collapse_prepared_text/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "collapse_prepared_text"
+      },
+      "why": "Fuzz target collapse_prepared_text covering src/core/app/input_submit_runtime.zig."
     },
     "fuzz:codex_refresh_reply": {
       "covers": [
