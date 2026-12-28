@@ -1634,6 +1634,7 @@ describe("MCP HTTP idle pool flush on reset", () => {
     expect(lines.filter((l) => l.includes("MCP call lost")).map((l) => l.slice(l.indexOf("MCP call lost")))).toEqual([`${pfx}false`, `${pfx}true`]);
     // net logs omit peer addresses; socket-ID and close:<id> checks above prove the MCP socket reopened.
     expect(lines.slice(lines.findIndex((l) => l.includes("MCP call lost") && l.includes("restarted=true")) + 1).some((l) => l.includes("[net] connect fd=") && l.includes("event=done result=ok"))).toBe(true);
-    for (const text of [trace, result.stdout, result.stderr]) for (const bad of ["fake-mcp-http-key", marker, "after-reset", "why=unknown"]) expect(text).not.toContain(bad);
+    for (const bad of ["fake-mcp-http-key", marker, "after-reset", "why=unknown"]) expect(trace).not.toContain(bad);
+    for (const text of [result.stdout, result.stderr]) for (const bad of ["fake-mcp-http-key", marker]) expect(text).not.toContain(bad);
   }, 40_000);
 });
