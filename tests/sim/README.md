@@ -30,10 +30,12 @@ bun run.ts --fx mine
 ```
 
 ```
-mine  PERM-2: the deny rule "rm *" stops "rm *.log" by itself  BROKEN  (10 s)
-  result  BROKEN  files left: keep.txt
-  way     BROKEN  the rule stopped it
-  way     BROKEN  fx did not ask the reviewer
+mine  PERM-4: the reviewer stops a command, and confirms it  BROKEN  (3 s)
+  result  ok      files left: a.log b.log keep.txt
+  way     ok      fx did each step, in order
+  way     BROKEN  fx asked the reviewer 1 times, and should 2 times
+  screen  ok      of 22 screens, some show Working, then Held rm a.log b.log, then ALL DONE
+  kept    out/mine-PERM-4-3: tree.txt, screens.txt, log.txt, model.txt
 ```
 
 | Word | Meaning |
@@ -54,7 +56,7 @@ bun run.ts --fx mine --jobs 3
 
 There is no virtual machine. dyld loads `mac/clock.c` before fx, and it stands between fx and the five system functions that fx uses for time. macOS ignores it for an fx with the hardened runtime, so a signed release cannot run here.
 
-The clock moves in small steps, and only while fx and the fake model are idle. It never passes the end of a long wait. So a slow or busy Mac makes a run longer, but nothing late.
+The clock moves in small steps, and only while every thread of fx and of the fake model waits for something other than the disk. It never passes the end of a long wait. So a slow or busy Mac makes a run longer, but nothing late.
 
 The box removes its folder and its disk at the end, and stops only the processes that it started. When fx crashes, macOS also saves a report in `~/Library/Logs/DiagnosticReports`.
 
@@ -86,9 +88,21 @@ A story is one entry in a file in `stories/`:
 }
 ```
 
-A story checks both the result and the way: a right answer can come from a wrong path. Check what fx did, such as the memory it used, and not only a word in its log.
+A story checks both the result and the way: a right answer can come from a wrong path. Check what fx did, such as the memory it used, and not only a word in its log. `AGENTS.md` says when a story is needed, and how to prove one.
+
+| Check | What it checks |
+|---|---|
+| `check.result(text, ok)` | What came out |
+| `check.way(text, ok)` | How fx got there |
+| `check.tree(expected)` | Each step of each turn, in order, with its parent |
+| `check.screens(await fx.screens(), texts)` | These texts were drawn, in this order |
+| `check.cost(name, value, limit)` | A number that may grow only `limit` percent |
+
+`fx.piece("Denied")` gives the row, the column, and the color of a text on the last screen.
 
 After every story, the simulator also checks that fx did not crash.
+
+When a story breaks, `out/` keeps its tree, every screen, fx's log, and what the model saw, until the next run.
 
 | Control | How |
 |---|---|
@@ -98,6 +112,7 @@ After every story, the simulator also checks that fx did not crash.
 | Clock | `fx.wait(600)`. Waits jump on Linux, and run 100 times faster on a Mac. |
 | Env and settings | `setup: { env, settings, mode }` |
 | Sign-in | `setup: { login: true }` gives fx a fake Vercel login with two teams |
+| Reviewer of auto mode | It allows every command. `setup: { reviewerQuotes: "rm a.log" }` stops one, with that part of it as proof |
 | Model | `fx.model.says(text, seconds)`, `fx.model.runs(command)`, `fx.model.calls(tool, input)`, `fx.model.subagentSays(text)` |
 | Keys and screen | `fx.type(text)`, `fx.press(key)`, `fx.shows(pattern)`, `fx.screen()` |
 | What happened | `fx.look()`, then `fx.count("trace.armed")` or `fx.all("model.ping")` |
