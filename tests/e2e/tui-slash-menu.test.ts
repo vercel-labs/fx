@@ -3998,6 +3998,178 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
     TEST_TIMEOUT,
   );
 
+  test("opening /statusline over a full screen keeps the queued steering banner visible", async () => {
+    const root = realpathSync(mkdtempSync(join("/tmp", "fx-sm-")));
+    workDirs.push(root);
+    const [home, ws, obs, tracePath, tapePath, gatePath] = ["h", "w", "o", "t.log", "t.fxtape", "g"].map((p) => join(root, p)) as [string, string, string, string, string, string];
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(ws, { recursive: true });
+    const fill = `${Array.from({ length: 30 }, (_, i) => `L${String(i + 1).padStart(3, "0")} body line`).join("\n")}\nFILL_DONE`;
+    let turn = 0;
+    gateway = startDynamicFakeGateway(() => {
+      turn += 1;
+      if (turn === 1) return fakeGatewayFinalText(fill);
+      if (turn === 2) return fakeShellRun("hold-steer", `while [ ! -f ${shellQuote(gatePath)} ]; do sleep 0.05; done; echo GATE_DONE`);
+      return fakeGatewayFinalText("TURN_DONE");
+    });
+    const release = () => { try { writeFileSync(gatePath, "1"); } catch {} };
+    heldCreditsGates.push(release);
+    try {
+      session = await TmuxSession.create({
+        cwd: ws, width: 80, height: 20,
+        env: {
+          HOME: home, FX_HOME: join(home, ".fx"), AI_GATEWAY_API_KEY: "fake-steer-modal-key", VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL, FX_PERMISSION_MODE: "full-access", FX_TEST_STEER_YIELD_GRACE_MS: "600000",
+          FX_AUTO_UPGRADE: "0", FX_SOUND: "0", FX_DISABLE_KEYCHAIN: "1", FX_NO_OPEN_BROWSER: "1",
+          FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "frame_plan,frame_commit,resize,scroll", FX_UI_OBSERVE_DIR: obs, FX_RECORD: tapePath,
+        },
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("fill");
+      await session.waitForPane((p) => p.includes("FILL_DONE") && turnSettled(p), TIMEOUT);
+      await session.sendText("hold");
+      await session.waitForText("Running", TIMEOUT);
+      await session.sendText("QUEUED_MODAL_MSG");
+      await session.waitForText("┋ QUEUED_MODAL_MSG", TIMEOUT);
+      const beforeGrid = await session.capturePaneGrid();
+
+      const traceBefore = existsSync(tracePath) ? readFileSync(tracePath, "utf8").length : 0;
+      const tapeBefore = existsSync(tapePath) ? readFileSync(tapePath).length : 0;
+      session.sendLiteralImmediate("/statusline\r");
+      const openGrid = await waitForStatuslineMenu(session);
+
+      type Frame = { kind: string; bands?: { footer: [number, number] }; visible_rows?: Array<{ row: number; owner: string; text: string }> };
+      let openFrame: Frame | undefined;
+      expect(await waitForCondition(() => {
+        const p = join(obs, "frames.jsonl");
+        if (!existsSync(p)) return false;
+        openFrame = readFileSync(p, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l) as Frame).reverse().find((f) => f.kind === "normal_frame" && f.visible_rows?.some((r) => r.text.includes("Status line")));
+        return openFrame !== undefined;
+      }, TIMEOUT)).toBe(true);
+
+      const openTrace = readFileSync(tracePath, "utf8").slice(traceBefore);
+      const lastFooter = [...openTrace.matchAll(/footer_layout top=(\d+) top_divider=(\d+)/g)].at(-1);
+      expect(lastFooter && Number(lastFooter[2]) - Number(lastFooter[1]) >= 2).toBe(true);
+      expect(openTrace).not.toContain("reset=clear");
+      expect(openTrace).not.toContain("footer_close_reset");
+      expect(readFileSync(tapePath).subarray(tapeBefore).includes(Buffer.from("\x1b[3J"))).toBe(false);
+
+      const fmt = (rows: string[]) => rows.map((r, i) => `${String(i + 1).padStart(2, " ")}|${r.trimEnd()}`).join("\n");
+      const dividerIdx = openGrid.findIndex((r) => r.startsWith("───"));
+      const bannerIdx = openGrid.findIndex((r) => r.includes("┋ QUEUED_MODAL_MSG"));
+      expect(dividerIdx).toBeGreaterThan(0);
+      expect(openGrid.findIndex((r) => r.includes("Status line"))).toBeGreaterThan(dividerIdx);
+      if (bannerIdx < 0 || bannerIdx >= dividerIdx) throw new Error(`queued banner missing above modal divider (banner=${bannerIdx}, divider=${dividerIdx})\n=== BEFORE ===\n${fmt(beforeGrid)}\n=== AFTER ===\n${fmt(openGrid)}`);
+      const [ft, fb] = openFrame!.bands!.footer;
+      expect(fb).toBe(20);
+      expect(openFrame!.visible_rows!.some((r) => r.row >= ft && r.row <= fb && r.owner === "footer" && r.text.includes("QUEUED_MODAL_MSG"))).toBe(true);
+
+      const resetsBefore = readFileSync(tracePath, "utf8").split("settled_reset_committed").length - 1;
+      process.kill(session.processPid(), "SIGWINCH");
+      expect(await waitForCondition(() => readFileSync(tracePath, "utf8").split("settled_reset_committed").length - 1 > resetsBefore, TIMEOUT)).toBe(true);
+      const resizedGrid = await session.capturePaneGrid();
+      const mask = (rows: string[]) => rows.map((r) => r.replace(/\(\d+(?:s|m ?\d+s)\)/g, "(Ts)").replace(/^([• ]) Running/, "  Running").trimEnd());
+      expect(mask(resizedGrid)).toEqual(mask(openGrid));
+      expect(resizedGrid.findIndex((r) => r.includes("┋ QUEUED_MODAL_MSG"))).toBeGreaterThanOrEqual(0);
+    } finally { release(); }
+  }, TEST_TIMEOUT);
+
+  test("outside fuzz (fixed seed): bottom-anchored modals keep queued steering banner visible", async () => {
+    const SEED = 20261228;
+    const CASES = 6;
+    const modals = [["/statusline", "Status line"], ["/status", "Status"], ["/permissions", "Permissions"], ["/workspace", "Workspace"]] as const;
+    const mulberry32 = (s: number) => () => { s = (s + 0x6d2b79f5) | 0; let t = Math.imul(s ^ (s >>> 15), 1 | s); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+    const rng = mulberry32(SEED);
+    const root = realpathSync(mkdtempSync(join("/tmp", "fx-smf-")));
+    workDirs.push(root);
+    const [home, ws, obs, tracePath, tapePath, gatePath] = ["h", "w", "o", "t.log", "t.fxtape", "g"].map((p) => join(root, p)) as [string, string, string, string, string, string];
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(ws, { recursive: true });
+    let turn = 0;
+    gateway = startDynamicFakeGateway(() => {
+      turn += 1;
+      if (turn === 1) return fakeGatewayFinalText(`${Array.from({ length: 45 }, (_, i) => `F${String(i + 1).padStart(3, "0")} line`).join("\n")}\nFILL_OK`);
+      if (turn === 2) return fakeShellRun("hold-fuzz", `while [ ! -f ${shellQuote(gatePath)} ]; do sleep 0.05; done; echo DONE`);
+      return fakeGatewayFinalText("OK");
+    });
+    const release = () => { try { writeFileSync(gatePath, "1"); } catch {} };
+    heldCreditsGates.push(release);
+    type Frame = { sequence: number; kind: string; rows: number; cols: number; bands?: { footer: [number, number] }; visible_rows?: Array<{ row: number; owner: string; text: string }> };
+    const latestFrame = (minSeq: number, pred: (f: Frame) => boolean): Frame | undefined => {
+      const p = join(obs, "frames.jsonl");
+      if (!existsSync(p)) return undefined;
+      return readFileSync(p, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l) as Frame).reverse().find((f) => f.sequence > minSeq && pred(f));
+    };
+    const waitUntil = async (fn: () => boolean, label: string) => { if (!(await waitForCondition(fn, TIMEOUT))) throw new Error(`timed out waiting for ${label}`); };
+    const traceNow = () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "");
+    const resetCount = () => traceNow().split("settled_reset_committed").length - 1;
+    const mask = (rows: string[]) => rows.map((r) => r.replace(/\(\d+(?:s|m ?\d+s)\)/g, "(Ts)").replace(/^([• ]) Running/, "  Running").trimEnd());
+    const ed3 = Buffer.from("\x1b[3J");
+    try {
+      session = await TmuxSession.create({
+        cwd: ws, width: 100, height: 24,
+        env: {
+          HOME: home, FX_HOME: join(home, ".fx"), AI_GATEWAY_API_KEY: "fake-steer-fuzz-key", VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL, FX_PERMISSION_MODE: "full-access", FX_TEST_STEER_YIELD_GRACE_MS: "600000",
+          FX_AUTO_UPGRADE: "0", FX_SOUND: "0", FX_DISABLE_KEYCHAIN: "1", FX_NO_OPEN_BROWSER: "1",
+          FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "frame_plan,frame_commit,resize", FX_UI_OBSERVE_DIR: obs, FX_RECORD: tapePath,
+        },
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("fill");
+      await session.waitForPane((p) => p.includes("FILL_OK") && turnSettled(p), TIMEOUT);
+      await session.sendText("hold");
+      await session.waitForText("Running", TIMEOUT);
+      await session.sendText("FUZZ_QUEUED_MSG");
+      await session.waitForText("┋ FUZZ_QUEUED_MSG", TIMEOUT);
+
+      let [curW, curH] = [100, 24];
+      for (let step = 0; step < CASES; step += 1) {
+        const w = 60 + Math.floor(rng() * 81);
+        const h = 18 + Math.floor(rng() * 19);
+        const [cmd, header] = modals[Math.floor(rng() * modals.length)]!;
+        const traceBeforeResize = traceNow().length;
+        const seqBeforeResize = latestFrame(0, () => true)?.sequence ?? 0;
+        if (w !== curW || h !== curH) { await session.resizeWindow(w, h, 0); curW = w; curH = h; } else { process.kill(session.processPid(), "SIGWINCH"); }
+        await waitUntil(() => {
+          const s = traceNow().slice(traceBeforeResize);
+          return s.includes(`new=${w}x${h}`) && s.includes("settled=true") && (!s.includes("mode=replay_viewport") || s.includes("settled_reset_committed"));
+        }, `seed=${SEED} step=${step} resize settle ${w}x${h}`);
+        let readyFrame: Frame | undefined;
+        await waitUntil(() => { readyFrame = latestFrame(seqBeforeResize, (f) => f.kind === "normal_frame" && f.rows === h && f.cols === w && f.bands?.footer[1] === h && Boolean(f.visible_rows?.some((r) => r.text.includes("FUZZ_QUEUED_MSG")))); return readyFrame !== undefined; }, `seed=${SEED} step=${step} anchored ${w}x${h}`);
+
+        const tapeBeforeOpen = existsSync(tapePath) ? readFileSync(tapePath).length : 0;
+        const seqBeforeOpen = readyFrame!.sequence;
+        session.sendLiteralImmediate(`${cmd}\r`);
+        await session.waitForPane((p) => p.includes(header) && p.includes("esc close"), TIMEOUT);
+        const openGrid = await session.capturePaneGrid();
+        let openFrame: Frame | undefined;
+        await waitUntil(() => { openFrame = latestFrame(seqBeforeOpen, (f) => f.kind === "normal_frame" && f.rows === h && f.cols === w && Boolean(f.visible_rows?.some((r) => r.text.includes(header)))); return openFrame !== undefined; }, `seed=${SEED} step=${step} ${cmd} observer`);
+        const divIdx = openGrid.findIndex((r) => r.startsWith("───"));
+        const hdrIdx = openGrid.findIndex((r) => r.includes(header));
+        const banIdx = openGrid.findIndex((r) => r.includes("┋ FUZZ_QUEUED_MSG"));
+        if (divIdx <= 0 || hdrIdx <= divIdx || banIdx < 0 || banIdx >= divIdx) throw new Error(`seed=${SEED} step=${step} ${cmd} ${w}x${h}: div=${divIdx} hdr=${hdrIdx} ban=${banIdx}\n${openGrid.map((r, i) => `${i + 1}|${r.trimEnd()}`).join("\n")}`);
+        const [ft, fb] = openFrame!.bands!.footer;
+        expect(fb).toBe(h);
+        expect(openFrame!.visible_rows!.some((r) => r.row >= ft && r.row <= fb && r.owner === "footer" && r.text.includes("FUZZ_QUEUED_MSG"))).toBe(true);
+        expect(readFileSync(tapePath).subarray(tapeBeforeOpen).includes(ed3)).toBe(false);
+
+        const beforeWinch = resetCount();
+        process.kill(session.processPid(), "SIGWINCH");
+        await waitUntil(() => resetCount() > beforeWinch, `seed=${SEED} step=${step} SIGWINCH`);
+        const resizedGrid = await session.capturePaneGrid();
+        expect(mask(resizedGrid)).toEqual(mask(openGrid));
+
+        const tapeBeforeClose = readFileSync(tapePath).length;
+        session.sendKeysImmediate(["Escape"]);
+        await session.waitForPane((p) => hasEmptyComposer(p) && !p.includes("esc close"), TIMEOUT);
+        expect(readFileSync(tapePath).subarray(tapeBeforeClose).includes(ed3)).toBe(false);
+      }
+    } finally { release(); }
+  }, TEST_TIMEOUT);
+
   test(
     "workspace command opens a compact inline manager and prepares existing commands",
     async () => {
