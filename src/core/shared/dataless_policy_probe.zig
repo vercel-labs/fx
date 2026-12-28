@@ -12,7 +12,7 @@ pub fn threadPolicy() c_int {
     return if (is_macos) getiopolicy_np(3, 1) else -1;
 }
 
-pub fn processPolicy() c_int {
+fn processPolicy() c_int {
     return if (is_macos) getiopolicy_np(3, 0) else -1;
 }
 

@@ -170,6 +170,7 @@
         "tests/e2e/ci-retry-filter.ts",
         "tests/e2e/ci-shards.ts",
         "tests/e2e/cli.test.ts",
+        "tests/e2e/cloud-files.test.ts",
         "tests/e2e/e2e-part.ts",
         "tests/e2e/file-tool-permissions.test.ts",
         "tests/e2e/gateway-stream-lifecycle.test.ts",

@@ -1490,6 +1490,18 @@
       ],
       "test_file": "shell-action-repair.test.ts",
       "requires_tmux": false
+    },
+    {
+      "name": "verify-cloud-files",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./cloud-files.test.ts"
+      ],
+      "test_file": "cloud-files.test.ts",
+      "requires_tmux": false
     }
   ]
 }
