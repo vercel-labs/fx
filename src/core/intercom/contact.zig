@@ -273,7 +273,7 @@ fn LenientString(comptime max_len: usize) type {
 
 /// JSON string only (rejects `std.json`'s byte-array coercion for `[]const u8`,
 /// keeping `core/intercom/` `std`-only).
-const StrictString = struct {
+pub const StrictString = struct {
     value: []const u8,
 
     pub fn jsonParse(
@@ -291,7 +291,7 @@ const StrictString = struct {
 
 /// JSON integer number only (rejects quoted strings, `-0`, floats, scientific
 /// notation, and `f128` rounding).
-fn StrictInt(comptime T: type) type {
+pub fn StrictInt(comptime T: type) type {
     return struct {
         value: T,
 

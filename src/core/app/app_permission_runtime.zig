@@ -563,6 +563,7 @@ pub fn Runtime(comptime App: type) type {
         fn resetNow(app: *App, agent: *AppAgent) !void {
             lockAuthority(app);
             const grant_owner = if (comptime per_instance) permissionOwner(app, agent) else agent;
+            const old_mode = if (comptime per_instance) instanceMode(app, grant_owner) else app.permission_engine.mode;
             if (comptime per_instance) {
                 grant_owner.permission_mode = .ask;
                 if (comptime agents.hasAgentField(App, "permission_mode_chosen")) grant_owner.permission_mode_chosen = true;
@@ -575,6 +576,9 @@ pub fn Runtime(comptime App: type) type {
             unlockAuthority(app);
             if (comptime @hasDecl(App, "clearIntercomGrants")) {
                 app.clearIntercomGrants(grant_owner);
+            }
+            if (comptime @hasDecl(App, "noteIntercomPermissionModeChanged")) {
+                app.noteIntercomPermissionModeChanged(grant_owner, old_mode, .ask);
             }
             try app_worker_runtime.Runtime(App).syncQueuedPromptPermissionState(
                 app,
@@ -958,6 +962,9 @@ test "app_permission_runtime reset clears grants before syncing permission state
     try std.testing.expectEqual(@as(usize, 0), snapshot.synced_state_grant_count);
     try std.testing.expectEqual(@as(usize, 1), snapshot.state_sync_count);
     try std.testing.expectEqual(@as(usize, 1), app.intercom_grant_clears);
+    try std.testing.expectEqual(@as(usize, 1), app.intercom_mode_changes);
+    try std.testing.expectEqual(@as(?types.PermissionMode, .auto), app.intercom_last_old_mode);
+    try std.testing.expectEqual(@as(?types.PermissionMode, .ask), app.intercom_last_new_mode);
 }
 
 test "app_permission_runtime reports old and new modes to intercom hook on setMode" {

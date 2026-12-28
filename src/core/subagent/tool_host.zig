@@ -4419,7 +4419,7 @@ pub const Runtime = struct {
         if (self.closingIndexLocked(child_id) != null) return .{ .drop = "closed" };
         const turn_work = if (self.findTurnWorkLocked(child_id)) |index| self.turn_works.items[index] else null;
         const turn_started_by: ?reports.StartedBy = if (turn_work) |tw| tw.started_by else null;
-        const turn_tainted = if (turn_work) |tw| tw.peer_tainted else false;
+        const turn_tainted = if (turn_work) |tw| tw.peer_tainted or turnWorkWorkerTainted(tw) else false;
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         var lock = self.managed.state_store.acquireLock();
@@ -17701,7 +17701,7 @@ test "askUnansweredApprovals forwards child peer taint and fails closed for unli
 /// Posts a note to the owner as child `child_id`'s own message, and traces one
 /// the sink lost, naming the kind of note and the error (`RULES D9`).
 fn postNote(runtime: *Runtime, sink: ReportSink, child_id: []const u8, name: []const u8, text: []const u8, kind: []const u8) void {
-    const peer_tainted = runtime.childListedTaint(child_id) orelse false;
+    const peer_tainted = runtime.childListedTaint(child_id) orelse true;
     sink.post(runtime, .{ .message = .{ .to = .owner, .agent = name, .child_id = child_id, .text = text, .peer_tainted = peer_tainted } }) catch |err|
         debug_trace.logf("mailbox", "note lost child={s} kind={s} err={s}", .{ child_id, kind, @errorName(err) });
 }

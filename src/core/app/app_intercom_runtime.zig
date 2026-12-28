@@ -16,6 +16,7 @@ const agents = @import("../agents/agents.zig");
 const agent_mentions = @import("../agent_mentions/agent_mentions.zig");
 const loop_wake = @import("../agent/loop_wake.zig");
 const closer = @import("../agent/runtime/closer.zig");
+const worker_runtime = @import("../agent/worker_runtime.zig");
 const experiment_build = @import("../config/experiment_build.zig");
 const experiments = @import("../config/experiments.zig");
 const host_target = @import("../hosts/target.zig");
@@ -47,12 +48,14 @@ pub const supported = intercom.supported;
 const retry_after_ms = 1000;
 const max_folder_backoff_ms = 30_000;
 const inbox_poll_interval_ms = 2_000;
+const inflight_retry_initial_ms = 250;
+const inflight_retry_max_ms = 2_000;
 const inbox_sweep_interval_ms = 60_000;
 const stale_prune_interval_ms = 5 * 60_000;
-const peer_probe_interval_ms = 1_000;
 const max_write_backoff_ms = 60_000;
 const max_chats = agents.max_instances;
 const invalid_fd: std.posix.fd_t = if (@typeInfo(std.posix.fd_t) == .int) -1 else @ptrFromInt(std.math.maxInt(usize));
+const peer_muted_status_body = "Peer messages muted. Send a message to unmute.";
 
 /// One live peer chat captured by an asynchronous read-only Intercom scan.
 /// Every slice borrows `State.peer_snapshot`'s arena until the next snapshot
@@ -159,7 +162,8 @@ pub fn agentRunsSessionMessage(intercom_enabled: bool, role: agents.Role, is_fir
 /// `!experiment_build.native or !supported`).
 pub const State = struct {
     /// Strict leaf mutex guarding cross-thread reads/writes (`enabled`, `dirs`,
-    /// `slots`, `scope_buf`, `scope_len`, `host_buf`, `host_len`, `started_ms`,
+    /// `slots`, `scope_buf`, `scope_len`, `host_buf`, `host_len`,
+    /// `workspace`, `started_ms`,
     /// `OfferSlot.active`, `OfferSlot.retry_id_*`, `OfferSlot.muted`,
     /// `OfferSlot.has_pending_mail`, `OfferSlot.guards`, `OfferSlot.receipts`,
     /// `OfferSlot.outbound_watches`, `OfferSlot.pending_in_flight`). Never held
@@ -181,10 +185,7 @@ pub const State = struct {
     scope_path_overflow: bool = false,
     folder_retry_at_ms: i64 = 0,
     folder_backoff_ms: i64 = retry_after_ms,
-    scope_stamp: ?intercom.DirStamp = null,
-    scope_recheck_needed: bool = false,
     stale_prune_next_ms: i64 = 0,
-    peer_probe_next_ms: i64 = 0,
     /// Last workspace root rejected by `intercom.validFolder`, so invalid paths
     /// (e.g. containing control characters) are skipped until the folder changes.
     invalid_folder_hash: ?u64 = null,
@@ -193,6 +194,7 @@ pub const State = struct {
     host_len: usize = 0,
     scope_buf: [intercom.max_scope_bytes]u8 = undefined,
     scope_len: usize = 0,
+    workspace: ?[]u8 = null,
     started_ms: i64 = 0,
     /// Monotonic sequence for host-owned `peer_message` `ApprovalPrompt` IDs.
     peer_prompt_seq: u64 = 0,
@@ -233,6 +235,52 @@ pub const State = struct {
         const len = @min(self.host_len, buf.len);
         @memcpy(buf[0..len], self.host_buf[0..len]);
         return buf[0..len];
+    }
+
+    fn setWorkspace(self: *State, io: std.Io, fallback_alloc: ?Allocator, ws: []const u8) void {
+        if (!intercom.validFolder(ws)) {
+            self.clearWorkspace(io, fallback_alloc);
+            return;
+        }
+        self.guard_mutex.lockUncancelable(io);
+        const enabled = self.enabled;
+        const unchanged = if (self.workspace) |cur| std.mem.eql(u8, cur, ws) else false;
+        if (enabled and self.alloc == null and fallback_alloc != null) self.alloc = fallback_alloc;
+        const alloc = self.alloc;
+        self.guard_mutex.unlock(io);
+        if (!enabled or unchanged) return;
+        const a = alloc orelse return;
+        const duped = a.dupe(u8, ws) catch {
+            self.clearWorkspace(io, a);
+            return;
+        };
+        self.guard_mutex.lockUncancelable(io);
+        var to_free: ?[]u8 = null;
+        if (!self.enabled) {
+            to_free = duped;
+        } else if (self.workspace) |cur| {
+            if (std.mem.eql(u8, cur, ws)) {
+                to_free = duped;
+            } else {
+                to_free = cur;
+                self.workspace = duped;
+            }
+        } else {
+            self.workspace = duped;
+        }
+        self.guard_mutex.unlock(io);
+        if (to_free) |old| a.free(old);
+    }
+
+    fn clearWorkspace(self: *State, io: std.Io, fallback_alloc: ?Allocator) void {
+        self.guard_mutex.lockUncancelable(io);
+        const old = self.workspace;
+        self.workspace = null;
+        const alloc = self.alloc orelse fallback_alloc;
+        self.guard_mutex.unlock(io);
+        if (old) |slice| {
+            if (alloc) |a| a.free(slice);
+        }
     }
 
     /// Main-thread-only view used by `currentHost` (all writers are on the main thread).
@@ -293,6 +341,11 @@ pub const State = struct {
             snap.deinit();
             self.peer_snapshot = null;
         }
+    }
+
+    pub fn deinit(self: *State) void {
+        self.clearWorkspace(io_mod.getIo(), null);
+        self.deinitPeerScan();
     }
 };
 
@@ -402,6 +455,7 @@ const HoldQueue = struct {
 const PendingInFlightEntry = struct {
     msg_id: [intercom.msg_id_bytes]u8,
     id16: [16]u8,
+    sender_hex: [16]u8,
     file_name: [intercom.file_name_bytes]u8,
     from_id_buf: [intercom.max_id_bytes]u8 = undefined,
     from_id_len: u8 = 0,
@@ -417,6 +471,7 @@ const PendingInFlightEntry = struct {
         var item: PendingInFlightEntry = .{
             .msg_id = entry.parsed.msg_id,
             .id16 = id16,
+            .sender_hex = entry.parsed.sender_hex,
             .file_name = entry.name_buf,
             .from_id_len = len,
             .hop = hop,
@@ -442,6 +497,8 @@ const PendingInFlightSet = struct {
     entries: [max_pending_in_flight]PendingInFlightEntry = undefined,
     len: u8 = 0,
     retry_needed: bool = false,
+    next_retry_ms: i64 = 0,
+    retry_backoff_ms: i64 = inflight_retry_initial_ms,
 
     fn count(self: *const PendingInFlightSet) usize {
         return @min(@as(usize, self.len), max_pending_in_flight);
@@ -489,14 +546,27 @@ const PendingInFlightSet = struct {
         return false;
     }
 
+    fn resetRetryBackoff(self: *PendingInFlightSet) void {
+        self.next_retry_ms = 0;
+        self.retry_backoff_ms = inflight_retry_initial_ms;
+    }
+
+    fn scheduleRetryBackoff(self: *PendingInFlightSet, awake_now: i64) void {
+        self.next_retry_ms = awake_now +| self.retry_backoff_ms;
+        self.retry_backoff_ms = @min(self.retry_backoff_ms *| 2, inflight_retry_max_ms);
+    }
+
     fn recomputeRetryNeeded(self: *PendingInFlightSet) void {
+        const was_needed = self.retry_needed;
         for (self.entries[0..self.count()]) |*entry| {
             if (!entry.acking and (entry.persisted or entry.pending_reject != null)) {
                 self.retry_needed = true;
+                if (!was_needed) self.resetRetryBackoff();
                 return;
             }
         }
         self.retry_needed = false;
+        self.resetRetryBackoff();
     }
 };
 
@@ -752,6 +822,7 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }
             const io = io_mod.getIo();
+            state.setWorkspace(io, app.alloc, app.workspace_root);
             if (!intercom.validFolder(app.workspace_root)) {
                 if (state.doorbell) |*db| {
                     if (db.drain()) state.force_drain_all = true;
@@ -911,7 +982,6 @@ pub fn Runtime(comptime App: type) type {
                     syncPresentedHold(app, slot, chat, dir);
                     syncWatches(app, slot, chat, dir, awake_now, now);
                 }
-                probePeersForLatch(app.alloc, state, io, dir, chats, awake_now);
             } else {
                 state.force_drain_all = false;
             }
@@ -1203,8 +1273,11 @@ pub fn Runtime(comptime App: type) type {
             state.slots = null;
             const dirs_opt = state.dirs;
             state.dirs = null;
+            const ws_opt = state.workspace;
+            state.workspace = null;
             const slot_alloc = state.alloc orelse app.alloc;
             state.guard_mutex.unlock(io);
+            if (ws_opt) |ws| slot_alloc.free(ws);
             // Unlink active offers while `close_snapshot` still points at the
             // open `dir` (so `removeFilesForClose` can still clean up if a close
             // signal wins a race), then clear the snapshot before closing `dir`.
@@ -1240,8 +1313,6 @@ pub fn Runtime(comptime App: type) type {
             state.scope_path_overflow = false;
             state.doorbell_attempted = false;
             state.force_drain_all = true;
-            state.scope_stamp = null;
-            state.scope_recheck_needed = false;
             state.stale_prune_next_ms = 0;
         }
 
@@ -1322,9 +1393,21 @@ pub fn Runtime(comptime App: type) type {
             const live_dirs = state.dirs;
             state.guard_mutex.unlock(io);
             slot.debounce.clear();
-            const dropped = agent.worker.dropPeerMessages(std.heap.c_allocator);
+            var dropped_ids: [max_pending_in_flight]worker_runtime.WorkerRuntime.DroppedPeerId = undefined;
+            const Worker = @TypeOf(agent.worker);
+            const drop_res: worker_runtime.WorkerRuntime.DropPeerResult = if (comptime @hasDecl(Worker, "dropPeerMessagesCollecting"))
+                agent.worker.dropPeerMessagesCollecting(std.heap.c_allocator, &dropped_ids)
+            else
+                .{ .dropped = agent.worker.dropPeerMessages(std.heap.c_allocator) };
+            const dropped = drop_res.dropped;
+            const captured_len = @min(drop_res.ids_len, dropped_ids.len);
             clearSlotWatches(slot_alloc, slot, io, if (live_dirs) |d| d.scope else null, id);
-            rejectPendingInFlight(app, id, .peer_muted);
+            if (captured_len > 0) {
+                rejectPendingInFlight(app, id, dropped_ids[0..captured_len], .peer_muted);
+            }
+            if (drop_res.overflow) {
+                debug_trace.logf("intercom", "event=peer_drop_ids_overflow session={s} dropped={d} captured={d}", .{ id, dropped, captured_len });
+            }
             if (live_dirs) |dirs| {
                 if (!isCloseLatched()) {
                     _ = drainMutedSlot(state, slot, guards, id, dirs.scope, io_mod.milliTimestamp());
@@ -1339,7 +1422,7 @@ pub fn Runtime(comptime App: type) type {
                     app.showStatusNote(.{
                         .topic = "intercom",
                         .tone = .neutral,
-                        .body = "Peer messages muted. Send a message to unmute.",
+                        .body = peer_muted_status_body,
                     });
                 }
                 if (comptime @hasField(App, "shell")) {
@@ -1415,22 +1498,36 @@ pub fn Runtime(comptime App: type) type {
             if (acked) {
                 _ = inflight.removeById16(id16);
                 inflight.recomputeRetryNeeded();
+                inflight.resetRetryBackoff();
             } else if (inflight.findById16(id16)) |entry| {
                 if (!entry.guards_recorded) {
                     if (slot.guards) |g| g.noteDelivered(entry.id16, entry.fromId(), entry.hop, entry.queued_at_ms);
                     entry.guards_recorded = true;
                 }
                 entry.acking = false;
-                inflight.retry_needed = true;
+                inflight.recomputeRetryNeeded();
             }
         }
 
-        /// Rejects and unlinks every unpersisted in-flight peer message queued
-        /// for `chat_id` (for example after `noteUserStop` or dropped worker
-        /// prompts). Entries already marked persisted are skipped so their
-        /// `.delivered` ack is preserved. Safe from any thread.
-        pub fn rejectPendingInFlight(app: *App, chat_id: []const u8, reason: intercom.RejectReason) void {
+        /// Rejects and unlinks only the unpersisted in-flight peer messages
+        /// whose IDs appear in `dropped_ids` (already-popped entries are left
+        /// intact so the worker can finish persisting them). Safe from any thread.
+        fn rejectPendingInFlight(
+            app: *App,
+            chat_id: []const u8,
+            dropped_ids: []const worker_runtime.WorkerRuntime.DroppedPeerId,
+            reason: intercom.RejectReason,
+        ) void {
             if (isCloseLatched()) return;
+            var target_ids: [max_pending_in_flight][16]u8 = undefined;
+            var target_count: usize = 0;
+            for (dropped_ids) |*did| {
+                if (target_count >= target_ids.len) break;
+                const id16 = intercom.DedupRing.parseHex16(did.slice()) orelse continue;
+                target_ids[target_count] = id16;
+                target_count += 1;
+            }
+            if (target_count == 0) return;
             const io = io_mod.getIo();
             const state = &app.intercom;
             var batch: [max_pending_in_flight]PendingInFlightEntry = undefined;
@@ -1442,7 +1539,8 @@ pub fn Runtime(comptime App: type) type {
                 if (!state.enabled) return;
                 const slot = findSlotById(state, chat_id) orelse return;
                 const inflight = slot.pending_in_flight orelse return;
-                for (inflight.entries[0..inflight.count()]) |*entry| {
+                for (target_ids[0..target_count]) |id16| {
+                    const entry = inflight.findById16(id16) orelse continue;
                     if (entry.acking or entry.persisted) continue;
                     entry.acking = true;
                     entry.pending_reject = reason;
@@ -1528,6 +1626,11 @@ pub fn Runtime(comptime App: type) type {
             state.guard_mutex.unlock(io);
             if (was_muted_slot or was_muted_guards) {
                 debug_trace.logf("intercom", "event=peer_unmuted session={s}", .{id});
+                if (comptime @hasField(App, "status_note")) {
+                    if (std.mem.eql(u8, app.status_note.text(io_mod.milliTimestamp()), peer_muted_status_body)) {
+                        app.status_note.clear();
+                    }
+                }
                 if (comptime @hasField(App, "shell")) {
                     app.shell.render_requests.request(.footer);
                 }
@@ -1883,8 +1986,6 @@ pub fn Runtime(comptime App: type) type {
                 const Term = @FieldType(App, "terminal");
                 if (comptime @hasField(Term, "alternate_screen_owner")) {
                     if (app.terminal.alternate_screen_owner != .none) return true;
-                } else if (comptime @hasDecl(Term, "fullTranscriptScreenActive")) {
-                    if (app.terminal.fullTranscriptScreenActive()) return true;
                 }
             }
             if (comptime agents.hasAgentField(App, "approval_prompt")) {
@@ -2259,7 +2360,7 @@ pub fn Runtime(comptime App: type) type {
             if (!slot.active or isCloseLatched()) return;
             const io = io_mod.getIo();
             const state = &app.intercom;
-            const inflight_retry = slotInFlightRetryNeeded(state, io, slot);
+            const inflight_retry = slotInFlightRetryDue(state, io, slot, awake_now);
             const debounce_due = slot.debounce.ready(awake_now);
             if (awake_now < slot.inbox_next_poll_ms and !debounce_due and !force_scan and !inflight_retry) return;
             slot.inbox_next_poll_ms = awake_now +| inbox_poll_interval_ms;
@@ -2268,12 +2369,15 @@ pub fn Runtime(comptime App: type) type {
             const stamp_changed = if (stamp) |cur| (if (prev_stamp) |prev| !prev.eql(cur) else true) else prev_stamp != null;
             if (stamp_changed) {
                 slot.inbox_stamp = stamp;
-                debug_trace.logf("intercom", "event=inbox_changed session={s}", .{chat.id});
+                if (stamp != null and intercom.hasPendingMail(io, scope_dir, chat.id)) {
+                    debug_trace.logf("intercom", "event=inbox_changed session={s}", .{chat.id});
+                }
             }
             if (stamp == null) {
                 slot.drain_retry_needed = false;
                 slot.inbox_recheck_needed = false;
                 slot.debounce.clear();
+                if (inflight_retry) scheduleSlotInFlightRetryBackoff(state, io, slot, awake_now);
                 setSlotHasPendingMail(state, io, slot, false);
                 return;
             }
@@ -2407,19 +2511,22 @@ pub fn Runtime(comptime App: type) type {
             if (isCloseLatched()) return;
             slot.debounce.clear();
             slot.last_mode = intercom.SenderMode.parse(chat.mode) orelse slot.last_mode;
-            if (isRestartingOrExiting(app)) {
-                slot.drain_retry_needed = true;
-                return;
-            }
             const io = io_mod.getIo();
             const state = &app.intercom;
+            if (isRestartingOrExiting(app)) {
+                slot.drain_retry_needed = true;
+                scheduleSlotInFlightRetryBackoff(state, io, slot, awake_now);
+                return;
+            }
             const initially_muted = slotIsMuted(state, io, slot);
             if (!initially_muted and drainDeferred(app, chat.agent)) {
                 slot.drain_retry_needed = true;
+                scheduleSlotInFlightRetryBackoff(state, io, slot, awake_now);
                 return;
             }
             var drain = intercom.DrainSession.open(io, scope_dir, chat.id) orelse {
                 slot.drain_retry_needed = true;
+                scheduleSlotInFlightRetryBackoff(state, io, slot, awake_now);
                 return;
             };
             defer drain.close(io);
@@ -2431,21 +2538,22 @@ pub fn Runtime(comptime App: type) type {
             state.guard_mutex.unlock(io);
             const guards = guards_opt orelse {
                 slot.drain_retry_needed = true;
+                scheduleSlotInFlightRetryBackoff(state, io, slot, awake_now);
                 return;
             };
             if (!guards.dedup_seeded) {
                 drain.seedDedup(io, &guards.dedup);
                 guards.dedup_seeded = true;
             }
+            const first_flush_failed = flushPendingInFlight(state, io, slot, &drain, chat.id, now, awake_now);
             if (awake_now -| guards.last_sweep_ms >= inbox_sweep_interval_ms) {
                 drain.sweepExpired(io, scope_dir, now);
                 guards.last_sweep_ms = awake_now;
             }
 
-            flushPendingInFlight(state, io, slot, &drain, chat.id, now, initially_muted);
-
             var pending_buf: [intercom.max_scan_entries]intercom.PendingEntry = undefined;
             const pending = pending_buf[0..drain.listPending(io, &pending_buf)];
+            reconcilePendingInFlight(state, io, slot, &drain, pending, guards);
             slot.drain_retry_needed = false;
             if (pending.len == 0) {
                 setSlotHasPendingMail(state, io, slot, false);
@@ -2629,7 +2737,7 @@ pub fn Runtime(comptime App: type) type {
             }
 
             // Flush any message whose worker already persisted while this pass held `drain.lock`.
-            flushPendingInFlight(state, io, slot, &drain, chat.id, now, slotIsMuted(state, io, slot));
+            if (!first_flush_failed) _ = flushPendingInFlight(state, io, slot, &drain, chat.id, now, awake_now);
             if (saw_non_inflight) slot.inbox_recheck_needed = true;
             setSlotHasPendingMail(state, io, slot, non_inflight_remaining or slot.drain_retry_needed);
         }
@@ -2728,11 +2836,7 @@ pub fn Runtime(comptime App: type) type {
                 return .deferred_stop;
             }
 
-            const post_res = if (comptime @hasDecl(App, "postPeerMailWithId"))
-                app.postPeerMailWithId(agent, framed, .peer, .message, true, msg.msg_id)
-            else
-                app.postAgentMessageWithTaint(agent, framed, .peer, .message, true);
-            post_res catch |err| {
+            app.postPeerMailWithId(agent, framed, .peer, .message, true, msg.msg_id) catch |err| {
                 state.guard_mutex.lockUncancelable(io);
                 if (slot.pending_in_flight) |inflight| {
                     _ = inflight.removeById16(id16);
@@ -2761,7 +2865,6 @@ pub fn Runtime(comptime App: type) type {
             }
             state.guard_mutex.unlock(io);
 
-            latchPeerSeen(agent);
             if (msg.notify_when_idle and msg.source == .intercom and blockedState(agent) != .hold and !slotIsMuted(state, io, slot)) {
                 loadWatchesIfNeeded(app.alloc, slot, io, scope_dir, chat_id, awake_now, now);
                 if (ensureWatches(app.alloc, slot, awake_now)) |watches| {
@@ -2900,71 +3003,6 @@ pub fn Runtime(comptime App: type) type {
             return dirs;
         }
 
-        fn hasPeerSeenField() bool {
-            if (!agents.hasAgentField(App, "session")) return false;
-            const Sess = @FieldType(AppAgent, "session");
-            if (!@hasField(Sess, "agent")) return false;
-            return @hasField(@FieldType(Sess, "agent"), "peer_seen");
-        }
-
-        fn isPeerSeen(agent: *const AppAgent) bool {
-            if (comptime !hasPeerSeenField()) return true;
-            return agent.session.agent.peer_seen.load(.acquire);
-        }
-
-        fn latchPeerSeen(agent: *AppAgent) void {
-            if (comptime !hasPeerSeenField()) return;
-            agent.session.agent.peer_seen.store(true, .release);
-        }
-
-        fn probePeersForLatch(
-            alloc: Allocator,
-            state: *State,
-            io: std.Io,
-            dir: std.Io.Dir,
-            chats: []const Chat,
-            awake_now: i64,
-        ) void {
-            if (comptime !hasPeerSeenField()) return;
-            var any_unseen = false;
-            for (chats) |chat| {
-                if (!isPeerSeen(chat.agent)) {
-                    any_unseen = true;
-                    break;
-                }
-            }
-            if (!any_unseen) return;
-            if (chats.len >= 2) {
-                for (chats) |chat| latchPeerSeen(chat.agent);
-                return;
-            }
-            if (awake_now < state.peer_probe_next_ms) return;
-            state.peer_probe_next_ms = awake_now +| peer_probe_interval_ms;
-            const stamp = intercom.dirStamp(dir) orelse return;
-            const stamp_changed = if (state.scope_stamp) |prev| !prev.eql(stamp) else true;
-            if (!stamp_changed and !state.scope_recheck_needed) return;
-            var host_buf: [intercom.max_host_bytes]u8 = undefined;
-            const host = state.copyHost(io, &host_buf);
-            var scanned = intercom.scan(alloc, io, dir, .{
-                .self_id = chats[0].id,
-                .host = host,
-                .prune_stale = false,
-            }) catch return;
-            defer scanned.deinit();
-            if (scanned.found.len > 0) {
-                state.scope_stamp = stamp;
-                state.scope_recheck_needed = false;
-                latchPeerSeen(chats[0].agent);
-                return;
-            }
-            if (!scanned.truncated and scanned.unreadable.len == 0) {
-                state.scope_stamp = stamp;
-                // Arm one follow-up scan after any stamp change so a peer
-                // published in the same coarse mtime tick as our own offer is not missed.
-                state.scope_recheck_needed = stamp_changed;
-            }
-        }
-
         /// Builds a per-instance `session_message` capability handle, or `null`
         /// for subagents or sessions without a valid active session id.
         pub fn sessionMessageHandle(app: *App, agent: *AppAgent) if (tool_dispatch.session_message_supported) ?tool_dispatch.SessionMessageHandle else void {
@@ -2974,11 +3012,22 @@ pub fn Runtime(comptime App: type) type {
             }
             const self_id = SessionRuntime.activeSessionId(agent) orelse return null;
             if (!intercom.validId(self_id) or std.mem.eql(u8, self_id, "cli")) return null;
+            const io = io_mod.getIo();
+            const state = &app.intercom;
+            const host_alloc: ?Allocator = if (comptime @hasField(App, "alloc")) app.alloc else null;
+            if (host_alloc) |a| {
+                state.guard_mutex.lockUncancelable(io);
+                if (state.alloc == null) state.alloc = a;
+                state.guard_mutex.unlock(io);
+            }
+            if (comptime @hasField(App, "workspace_root")) {
+                state.setWorkspace(io, host_alloc, app.workspace_root);
+            }
             return .{
-                .ctx = &app.intercom,
+                .ctx = state,
                 .self_id = self_id,
-                .peer_seen = if (comptime hasPeerSeenField()) &agent.session.agent.peer_seen else null,
                 .execute_fn = toolExecuteFn,
+                .inspect_target_fn = sessionMessageInspectTargetFn,
             };
         }
     };
@@ -3197,11 +3246,20 @@ fn slotInFlightContains(state: *State, io: std.Io, slot: *const OfferSlot, id16:
     return inflight.containsId16(id16);
 }
 
-fn slotInFlightRetryNeeded(state: *State, io: std.Io, slot: *const OfferSlot) bool {
+fn slotInFlightRetryDue(state: *State, io: std.Io, slot: *const OfferSlot, awake_now: i64) bool {
     state.guard_mutex.lockUncancelable(io);
     defer state.guard_mutex.unlock(io);
     const inflight = slot.pending_in_flight orelse return false;
-    return inflight.retry_needed;
+    return inflight.retry_needed and awake_now >= inflight.next_retry_ms;
+}
+
+fn scheduleSlotInFlightRetryBackoff(state: *State, io: std.Io, slot: *const OfferSlot, awake_now: i64) void {
+    state.guard_mutex.lockUncancelable(io);
+    defer state.guard_mutex.unlock(io);
+    const inflight = slot.pending_in_flight orelse return;
+    if (inflight.retry_needed and awake_now >= inflight.next_retry_ms) {
+        inflight.scheduleRetryBackoff(awake_now);
+    }
 }
 
 fn ensurePendingInFlight(alloc: Allocator, slot: *OfferSlot) ?*PendingInFlightSet {
@@ -3279,8 +3337,9 @@ fn maybePruneStaleContacts(
     defer scanned.deinit();
 }
 
-/// Flushes in-flight entries whose worker already persisted (or whose stop
-/// requested rejection) using the caller's already-held `DrainSession`.
+/// Flushes in-flight entries whose worker already persisted or whose dropped
+/// worker prompt requested rejection, using the caller's already-held
+/// `DrainSession`. Returns `true` if at least one ack write failed.
 fn flushPendingInFlight(
     state: *State,
     io: std.Io,
@@ -3288,29 +3347,34 @@ fn flushPendingInFlight(
     drain: *const intercom.DrainSession,
     session_id: []const u8,
     now: i64,
-    reject_all_as_muted: bool,
-) void {
+    awake_now: i64,
+) bool {
     var batch: [max_pending_in_flight]PendingInFlightEntry = undefined;
     var count: usize = 0;
     {
         state.guard_mutex.lockUncancelable(io);
         defer state.guard_mutex.unlock(io);
-        const inflight = slot.pending_in_flight orelse return;
+        const inflight = slot.pending_in_flight orelse return false;
         for (inflight.entries[0..inflight.count()]) |*entry| {
             if (entry.acking) continue;
-            if (!entry.persisted and entry.pending_reject == null and !reject_all_as_muted) continue;
+            if (!entry.persisted and entry.pending_reject == null) continue;
             entry.acking = true;
             batch[count] = entry.*;
             count += 1;
         }
         if (count == 0) {
             inflight.recomputeRetryNeeded();
-            return;
+            return false;
         }
     }
     var acked: [max_pending_in_flight]bool = @splat(false);
+    var any_acked = false;
+    var any_failed = false;
     for (batch[0..count], 0..) |*entry, i| {
-        if (isCloseLatched()) break;
+        if (isCloseLatched()) {
+            any_failed = true;
+            break;
+        }
         if (entry.persisted) {
             _ = drain.ackAndUnlink(io, entry.fileName(), .{
                 .msg_id = &entry.msg_id,
@@ -3318,11 +3382,12 @@ fn flushPendingInFlight(
                 .at_ms = now,
             }) catch |err| {
                 debug_trace.logf("intercom", "event=ack_failed session={s} err={s}", .{ session_id, @errorName(err) });
+                any_failed = true;
                 continue;
             };
             acked[i] = true;
-        } else {
-            const reason = entry.pending_reject orelse .peer_muted;
+            any_acked = true;
+        } else if (entry.pending_reject) |reason| {
             const status: intercom.AckStatus = switch (reason.ackStatus()) {
                 .denied => .denied,
                 .rejected => .rejected,
@@ -3334,14 +3399,16 @@ fn flushPendingInFlight(
                 .at_ms = now,
             }) catch |err| {
                 debug_trace.logf("intercom", "event=reject_ack_failed session={s} reason={s} err={s}", .{ session_id, reason.label(), @errorName(err) });
+                any_failed = true;
                 continue;
             };
             acked[i] = true;
+            any_acked = true;
         }
     }
     state.guard_mutex.lockUncancelable(io);
     defer state.guard_mutex.unlock(io);
-    const inflight = slot.pending_in_flight orelse return;
+    const inflight = slot.pending_in_flight orelse return any_failed;
     for (batch[0..count], 0..) |*entry, i| {
         if (acked[i]) {
             if (entry.persisted) {
@@ -3361,12 +3428,111 @@ fn flushPendingInFlight(
                 live.guards_recorded = true;
             }
             live.acking = false;
-            if (!live.persisted and live.pending_reject == null and reject_all_as_muted) {
-                live.pending_reject = .peer_muted;
-            }
         }
     }
     inflight.recomputeRetryNeeded();
+    if (any_failed and inflight.retry_needed) {
+        if (any_acked) inflight.retry_backoff_ms = inflight_retry_initial_ms;
+        inflight.scheduleRetryBackoff(awake_now);
+    } else if (any_acked) {
+        inflight.resetRetryBackoff();
+    }
+    return any_failed;
+}
+
+/// Prunes in-flight entries not currently being acked once their `new/` file
+/// is gone (if unpersisted) or a matching write-once ack already exists.
+fn reconcilePendingInFlight(
+    state: *State,
+    io: std.Io,
+    slot: *OfferSlot,
+    drain: *const intercom.DrainSession,
+    pending: []const intercom.PendingEntry,
+    guards: *intercom.PeerGuardState,
+) void {
+    const Candidate = struct {
+        id16: [16]u8,
+        msg_id: [intercom.msg_id_bytes]u8,
+        sender_hex: [16]u8,
+        file_name: [intercom.file_name_bytes]u8,
+        in_pending: bool,
+    };
+    var candidates: [max_pending_in_flight]Candidate = undefined;
+    var count: usize = 0;
+    {
+        state.guard_mutex.lockUncancelable(io);
+        defer state.guard_mutex.unlock(io);
+        const inflight = slot.pending_in_flight orelse return;
+        if (inflight.isEmpty()) return;
+        for (inflight.entries[0..inflight.count()]) |*entry| {
+            if (entry.acking) continue;
+            var in_pending = false;
+            for (pending) |*p| {
+                if (std.mem.eql(u8, &p.name_buf, &entry.file_name)) {
+                    in_pending = true;
+                    break;
+                }
+            }
+            candidates[count] = .{
+                .id16 = entry.id16,
+                .msg_id = entry.msg_id,
+                .sender_hex = entry.sender_hex,
+                .file_name = entry.file_name,
+                .in_pending = in_pending,
+            };
+            count += 1;
+        }
+    }
+    if (count == 0) return;
+
+    var remove_if_unpersisted: [max_pending_in_flight]bool = @splat(false);
+    var has_ack: [max_pending_in_flight]bool = @splat(false);
+    var any_change = false;
+    for (candidates[0..count], 0..) |*c, i| {
+        if (drain.hasAckForSender(&c.sender_hex, &c.msg_id)) {
+            has_ack[i] = true;
+            any_change = true;
+            continue;
+        }
+        if (!c.in_pending) {
+            const st = drain.new_dir.statFile(io, &c.file_name, .{ .follow_symlinks = false }) catch |err| {
+                if (err == error.FileNotFound) {
+                    remove_if_unpersisted[i] = true;
+                    any_change = true;
+                }
+                continue;
+            };
+            if (st.kind != .file) {
+                remove_if_unpersisted[i] = true;
+                any_change = true;
+            }
+        }
+    }
+    if (!any_change) return;
+
+    state.guard_mutex.lockUncancelable(io);
+    defer state.guard_mutex.unlock(io);
+    const inflight = slot.pending_in_flight orelse return;
+    var removed = false;
+    for (candidates[0..count], 0..) |*c, i| {
+        if (!has_ack[i] and !remove_if_unpersisted[i]) continue;
+        const live = inflight.findById16(c.id16) orelse continue;
+        if (live.acking) continue;
+        if (has_ack[i]) {
+            if (live.persisted and !live.guards_recorded) {
+                guards.noteDelivered(live.id16, live.fromId(), live.hop, live.queued_at_ms);
+                live.guards_recorded = true;
+            } else {
+                guards.dedup.insert(live.id16);
+            }
+            _ = inflight.removeById16(c.id16);
+            removed = true;
+        } else if (!live.persisted) {
+            _ = inflight.removeById16(c.id16);
+            removed = true;
+        }
+    }
+    if (removed) inflight.recomputeRetryNeeded();
 }
 
 fn ensureGuards(alloc: Allocator, slot: *OfferSlot) ?*intercom.PeerGuardState {
@@ -3556,7 +3722,9 @@ fn fireWatches(
                 }
                 state.guard_mutex.unlock(io);
             }
-            if (watcher_doorbell) |db_path| intercom.ringDoorbell(db_path);
+            if (watcher_doorbell) |db_path| {
+                intercom.ringInScope(resolveScopePath(alloc, state, scope_dir), io_mod.getenv("TMPDIR"), db_path);
+            }
             debug_trace.logf("intercom", "event=watch_fired session={s} state={s} hop={d}", .{ session_id, @tagName(event.state), out_hop });
         } else {
             debug_trace.logf("intercom", "event=watch_skipped session={s} state={s} reason={s}", .{ session_id, @tagName(event.state), @tagName(enq) });
@@ -3971,25 +4139,47 @@ fn openScopeFolderReadOnly(io: std.Io, scope: []const u8) intercom.OpenScopeResu
     return if (dir_opt) |d| .{ .dir = d } else .missing;
 }
 
-fn toolExecuteFn(
+fn toolHost(
     raw: *anyopaque,
     self_id: []const u8,
-    peer_seen: ?*std.atomic.Value(bool),
-    ctx: tool_dispatch.DispatchContext,
-    erased: tool_dispatch.ToolInput,
-) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
-    return app_session_message_tool.callWithHost(.{
+) app_session_message_tool.Host {
+    return .{
         .ctx = raw,
         .self_id = self_id,
-        .peer_seen = peer_seen,
         .info_fn = toolInfoFn,
+        .copy_workspace_fn = toolCopyWorkspaceFn,
         .open_scope_fn = toolOpenScopeFn,
         .prepare_send_fn = toolPrepareSendFn,
         .record_send_fn = toolRecordSendFn,
         .find_receipt_fn = toolFindReceiptFn,
         .recent_receipts_fn = toolRecentReceiptsFn,
         .record_outbound_watch_fn = toolRecordOutboundWatchFn,
-    }, ctx, erased);
+        .remove_outbound_watch_fn = toolRemoveOutboundWatchFn,
+    };
+}
+
+fn toolExecuteFn(
+    raw: *anyopaque,
+    self_id: []const u8,
+    ctx: tool_dispatch.DispatchContext,
+    erased: tool_dispatch.ToolInput,
+) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+    return app_session_message_tool.callWithHost(toolHost(raw, self_id), ctx, erased);
+}
+
+fn sessionMessageInspectTargetFn(
+    raw: *anyopaque,
+    self_id: []const u8,
+    target: []const u8,
+    sender_mode: []const u8,
+) tool_dispatch.SessionMessageTargetInfo {
+    const io = io_mod.getIo();
+    const state: *State = @ptrCast(@alignCast(raw));
+    state.guard_mutex.lockUncancelable(io);
+    const alloc = state.alloc;
+    state.guard_mutex.unlock(io);
+    const host_alloc = alloc orelse return .{};
+    return app_session_message_tool.inspectTarget(io, host_alloc, toolHost(raw, self_id), target, sender_mode);
 }
 
 fn toolInfoFn(raw: *anyopaque, io: std.Io, out: *intercom.ToolInfo) bool {
@@ -4010,8 +4200,26 @@ fn toolInfoFn(raw: *anyopaque, io: std.Io, out: *intercom.ToolInfo) bool {
     }
     const scope = if (scope_len > 0) scope_buf[0..scope_len] else intercom.scopeId(&scope_buf) orelse return false;
     const host = if (host_len > 0) host_buf[0..host_len] else intercom.hostName(&host_buf);
-    out.* = intercom.ToolInfo.init(scope, host);
+    const sl = @min(scope.len, out.scope_buf.len);
+    const hl = @min(host.len, out.host_buf.len);
+    @memcpy(out.scope_buf[0..sl], scope[0..sl]);
+    out.scope_len = sl;
+    @memcpy(out.host_buf[0..hl], host[0..hl]);
+    out.host_len = hl;
     return true;
+}
+
+/// Returns a newly allocated copy of the validated workspace path (caller frees
+/// with `alloc`), or `null` when unavailable.
+fn toolCopyWorkspaceFn(raw: *anyopaque, io: std.Io, alloc: Allocator) error{OutOfMemory}!?[]u8 {
+    if (isCloseLatched()) return null;
+    const state: *State = @ptrCast(@alignCast(raw));
+    state.guard_mutex.lockUncancelable(io);
+    defer state.guard_mutex.unlock(io);
+    if (!state.enabled) return null;
+    const ws = state.workspace orelse return null;
+    if (ws.len == 0) return null;
+    return try alloc.dupe(u8, ws);
 }
 
 fn toolOpenScopeFn(_: *anyopaque, io: std.Io, scope: []const u8) intercom.OpenScopeResult {
@@ -4082,6 +4290,15 @@ fn toolRecordOutboundWatchFn(
     if (ensureOutboundWatches(alloc, slot)) |watches| {
         watches.record(target_id, target_class, target_started_ms, folder_hash, now_ms);
     }
+}
+
+fn toolRemoveOutboundWatchFn(raw: *anyopaque, io: std.Io, self_id: []const u8, target_id: []const u8) void {
+    const state: *State = @ptrCast(@alignCast(raw));
+    state.guard_mutex.lockUncancelable(io);
+    defer state.guard_mutex.unlock(io);
+    if (!state.enabled) return;
+    const slot = findSlotById(state, self_id) orelse return;
+    if (slot.outbound_watches) |watches| watches.remove(target_id);
 }
 
 fn toolFindReceiptFn(raw: *anyopaque, io: std.Io, self_id: []const u8, message_id: []const u8) ?intercom.SentReceipt {
@@ -4228,9 +4445,15 @@ const FakeWorker = struct {
         author: types.MessageAuthor,
         sender_buf: [64]u8 = undefined,
         sender_len: usize = 0,
+        msg_id_buf: [worker_runtime.peer_msg_id_bytes]u8 = @splat(0),
+        msg_id_len: u8 = 0,
 
         fn sender(self: *const @This()) []const u8 {
             return self.sender_buf[0..self.sender_len];
+        }
+
+        fn msgId(self: *const @This()) []const u8 {
+            return self.msg_id_buf[0..self.msg_id_len];
         }
     };
 
@@ -4267,11 +4490,18 @@ const FakeWorker = struct {
     }
 
     fn pushQueued(self: *@This(), author: types.MessageAuthor, sender_id: []const u8) void {
+        self.pushQueuedWithId(author, sender_id, "");
+    }
+
+    fn pushQueuedWithId(self: *@This(), author: types.MessageAuthor, sender_id: []const u8, msg_id: []const u8) void {
         if (self.queued_len == self.queued.len) return;
         var item: QueuedItem = .{ .author = author };
         const n = @min(sender_id.len, item.sender_buf.len);
         @memcpy(item.sender_buf[0..n], sender_id[0..n]);
         item.sender_len = n;
+        const m = @min(msg_id.len, item.msg_id_buf.len);
+        @memcpy(item.msg_id_buf[0..m], msg_id[0..m]);
+        item.msg_id_len = @intCast(m);
         self.queued[self.queued_len] = item;
         self.queued_len += 1;
     }
@@ -4296,19 +4526,38 @@ const FakeWorker = struct {
         return counts;
     }
 
-    pub fn dropPeerMessages(self: *@This(), _: Allocator) usize {
-        var dropped: usize = 0;
+    pub fn dropPeerMessagesCollecting(
+        self: *@This(),
+        _: Allocator,
+        out: []worker_runtime.WorkerRuntime.DroppedPeerId,
+    ) worker_runtime.WorkerRuntime.DropPeerResult {
+        var result: worker_runtime.WorkerRuntime.DropPeerResult = .{};
         var write: usize = 0;
         for (0..self.queued_len) |read| {
             if (self.queued[read].author == .peer) {
-                dropped += 1;
+                result.dropped += 1;
+                const msg_id = self.queued[read].msgId();
+                if (msg_id.len > 0) {
+                    if (result.ids_len < out.len) {
+                        var entry: worker_runtime.WorkerRuntime.DroppedPeerId = .{ .len = @intCast(msg_id.len) };
+                        @memcpy(entry.buf[0..msg_id.len], msg_id);
+                        out[result.ids_len] = entry;
+                        result.ids_len += 1;
+                    } else {
+                        result.overflow = true;
+                    }
+                }
                 continue;
             }
             self.queued[write] = self.queued[read];
             write += 1;
         }
         self.queued_len = write;
-        return dropped;
+        return result;
+    }
+
+    pub fn dropPeerMessages(self: *@This(), alloc: Allocator) usize {
+        return self.dropPeerMessagesCollecting(alloc, &.{}).dropped;
     }
 
     pub fn hasPeerActivity(self: *const @This()) bool {
@@ -5095,7 +5344,7 @@ fn popAllInboxBodies(alloc: Allocator, io: std.Io, scope: std.Io.Dir, session_id
     }
 }
 
-test "pollAndDrainSlot debounces idle mail 500 ms quiet / 2 s max and drains busy immediately" {
+test "pollAndDrainSlot debounces idle mail 25 ms quiet / 200 ms max and drains busy immediately" {
     if (comptime !supported) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const io = io_mod.getIo();
@@ -5114,6 +5363,8 @@ test "pollAndDrainSlot debounces idle mail 500 ms quiet / 2 s max and drains bus
     defer s1.withdraw(io, scope);
     var s2 = try publishTestContact(io, scope, "sender-2", "auto", "/Users/example/repo", "studio");
     defer s2.withdraw(io, scope);
+    var s3 = try publishTestContact(io, scope, "sender-3", "auto", "/Users/example/repo", "studio");
+    defer s3.withdraw(io, scope);
 
     const chat: FakeDrainRuntime.Chat = .{
         .id = "recv-deb",
@@ -5123,51 +5374,59 @@ test "pollAndDrainSlot debounces idle mail 500 ms quiet / 2 s max and drains bus
         .agent = &app.main_agent,
     };
 
+    const quiet = intercom.debounce_quiet_ms;
+    const max_wait = intercom.debounce_max_ms;
+    const mid: i64 = 1_000 + @divTrunc(quiet, 2);
+    const bump_at: i64 = 1_000 + quiet;
+    const flush_at: i64 = bump_at + quiet;
+
     try std.testing.expectEqual(@as(?i64, null), FakeDrainRuntime.nextWakeMs(&app));
 
-    // Arrival at 1_000 arms 500 ms quiet window and leaves mail in new/.
+    // Arrival at 1_000 arms debounce_quiet_ms quiet window and leaves mail in new/.
     try enqueueTestPeerMsg(io, scope, 0x301, "sender-1", "recv-deb", "first", 1_000, false);
     FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 1_000, 1_000, false);
     try std.testing.expectEqual(@as(usize, 0), app.posted.items.len);
     try std.testing.expect(intercom.hasPendingMail(io, scope, "recv-deb"));
-    try std.testing.expectEqual(@as(?i64, 1_000 + intercom.debounce_quiet_ms), FakeDrainRuntime.nextWakeMs(&app));
+    try std.testing.expectEqual(@as(?i64, bump_at), FakeDrainRuntime.nextWakeMs(&app));
 
-    // Still deferred before deadline; another arrival bumps deadline to 2_000.
-    FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 1_250, 1_250, false);
+    // Still deferred before deadline; another arrival bumps deadline by debounce_quiet_ms.
+    FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, mid, mid, false);
     try std.testing.expectEqual(@as(usize, 0), app.posted.items.len);
-    try enqueueTestPeerMsg(io, scope, 0x302, "sender-1", "recv-deb", "second", 1_400, false);
+    try enqueueTestPeerMsg(io, scope, 0x302, "sender-1", "recv-deb", "second", bump_at - 1, false);
     slot.inbox_stamp.?.mtime_ns -|= 1;
-    FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 1_500, 1_500, false);
+    FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, bump_at, bump_at, false);
     try std.testing.expectEqual(@as(usize, 0), app.posted.items.len);
-    try std.testing.expectEqual(@as(?i64, 1_500 + intercom.debounce_quiet_ms), FakeDrainRuntime.nextWakeMs(&app));
+    try std.testing.expectEqual(@as(?i64, flush_at), FakeDrainRuntime.nextWakeMs(&app));
 
-    // At 2_000 quiet deadline, both drain together in a single batch even before inbox_next_poll_ms.
-    slot.inbox_next_poll_ms = 2_200;
-    FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 2_000, 2_000, false);
+    // At the bumped quiet deadline, both drain together in a single batch even before inbox_next_poll_ms.
+    slot.inbox_next_poll_ms = flush_at + 200;
+    FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, flush_at, flush_at, false);
     try std.testing.expectEqual(@as(usize, 2), app.posted.items.len);
     try std.testing.expectEqual(@as(usize, 1), app.main_agent.worker.batch_count);
     try std.testing.expectEqual(@as(usize, 0), app.main_agent.worker.batch_depth);
     try std.testing.expectEqual(@as(?i64, null), FakeDrainRuntime.nextWakeMs(&app));
 
-    // Continuous burst (woken by doorbell before the 2 s fallback sweep) is capped at 2 s from first arrival.
+    // Continuous burst (woken by doorbell before the 2 s fallback sweep) is capped at debounce_max_ms from first arrival.
     try enqueueTestPeerMsg(io, scope, 0x310, "sender-2", "recv-deb", "b0", 5_000, false);
     slot.inbox_stamp.?.mtime_ns -|= 1;
     FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 5_000, 5_000, true);
-    try std.testing.expectEqual(@as(?i64, 5_500), FakeDrainRuntime.nextWakeMs(&app));
-    var t: i64 = 5_400;
+    try std.testing.expectEqual(@as(?i64, 5_000 + quiet), FakeDrainRuntime.nextWakeMs(&app));
+    const step = @max(@as(i64, 1), quiet - 5);
+    var t: i64 = 5_000 + @as(i64, step);
     var seq: usize = 0x311;
-    while (t < 5_000 + intercom.debounce_max_ms) : ({
-        t += 400;
+    while (t < 5_000 + max_wait) : ({
+        t += step;
         seq += 1;
     }) {
-        try enqueueTestPeerMsg(io, scope, seq, "sender-2", "recv-deb", "burst", t, false);
+        const sender = if (seq % 2 == 0) "sender-2" else "sender-3";
+        try enqueueTestPeerMsg(io, scope, seq, sender, "recv-deb", "burst", t, false);
         slot.inbox_stamp.?.mtime_ns -|= 1;
         FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, t, t, true);
         try std.testing.expectEqual(@as(usize, 2), app.posted.items.len);
     }
-    try std.testing.expectEqual(@as(?i64, 5_000 + intercom.debounce_max_ms), FakeDrainRuntime.nextWakeMs(&app));
+    try std.testing.expectEqual(@as(?i64, 5_000 + max_wait), FakeDrainRuntime.nextWakeMs(&app));
     slot.inbox_stamp.?.mtime_ns -|= 1;
-    FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 7_000, 7_000, false);
+    FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 5_000 + max_wait, 5_000 + max_wait, false);
     try std.testing.expect(app.posted.items.len > 2);
     try std.testing.expectEqual(@as(?i64, null), FakeDrainRuntime.nextWakeMs(&app));
 
@@ -5569,7 +5828,7 @@ test "doorbell wake drains before 2_000 ms sweep, detachDoorbell resets fd, and 
     // even when the cached stamp matches the current directory stamp.
     try enqueueTestPeerMsg(io, scope, 0x603, "sender-db", "recv-db", "m3", 3_200, false);
     slot.inbox_stamp = intercom.pollInboxStamp(io, scope, "recv-db");
-    intercom.ringDoorbell(app.intercom.doorbell.?.path());
+    intercom.ringInScope(&long_scope, null, app.intercom.doorbell.?.path());
     try std.testing.expect(app.intercom.doorbell.?.drain());
     try std.testing.expect(!app.intercom.doorbell.?.drain());
     FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 3_200, 3_200, true);
@@ -5791,13 +6050,14 @@ const FakeHoldApp = struct {
         try self.last_notice_body.appendSlice(self.alloc, notice.body);
     }
 
-    pub fn postAgentMessageWithTaint(
+    pub fn postPeerMailWithId(
         self: *@This(),
         target: *FakeHoldAgent,
         text: []const u8,
         author: types.MessageAuthor,
         mail: agent_frame.MailKind,
         peer_tainted: bool,
+        _: []const u8,
     ) !void {
         if (mail == .message and author == .peer) target.worker.releasePeerMessage();
         const copy = try self.alloc.dupe(u8, text);
@@ -6228,7 +6488,8 @@ test "deliverPeerMessage leaves new/ intact without ack on crash and noteUserSto
     try std.testing.expect(intercom.hasPendingMail(io, scope, "recv-crash"));
     try std.testing.expectError(error.FileNotFound, readAckAlloc(alloc, io, scope, "recv-crash", m1));
 
-    // Re-open, drain again, and stop -> rejectPendingInFlight acks .rejected (peer_muted) and unlinks new/.
+    // Re-open, drain two messages, leave only m2 queued (m3 already popped),
+    // and verify noteUserStop rejects only m2 while preserving m3 until persisted.
     var tmp2 = std.testing.tmpDir(.{ .iterate = true });
     defer tmp2.cleanup();
     var v2_stop: FakeV2 = .{ .session_id = "recv-stop-if" };
@@ -6240,13 +6501,25 @@ test "deliverPeerMessage leaves new/ intact without ack on crash and noteUserSto
     var sender2 = try publishTestContact(io, scope2, "sender-c", "auto", "/Users/example/repo", "studio");
     defer sender2.withdraw(io, scope2);
     const m2 = "00000000000000000000000000000802";
+    const m3 = "00000000000000000000000000000803";
     try enqueueTestPeerMsg(io, scope2, 0x802, "sender-c", "recv-stop-if", "stop me", 1_000, false);
+    try enqueueTestPeerMsg(io, scope2, 0x803, "sender-c", "recv-stop-if", "already popped", 1_001, false);
     const chat2: FakeDrainRuntime.Chat = .{ .id = "recv-stop-if", .title = "r", .mode = "auto", .state = .idle, .agent = &app2.main_agent };
     FakeDrainRuntime.drainSlot(&app2, slot2, chat2, scope2, 1_000, 1_000);
+    try std.testing.expectEqual(@as(usize, 2), app2.posted.items.len);
+    app2.main_agent.worker.pushQueuedWithId(.peer, "sender-c", m2);
     try std.testing.expect(FakeDrainRuntime.noteUserStop(&app2, &app2.main_agent));
-    try std.testing.expect(!intercom.hasPendingMail(io, scope2, "recv-stop-if"));
     try expectAckContains(alloc, io, scope2, "recv-stop-if", m2, "\"status\":\"rejected\"");
     try expectAckContains(alloc, io, scope2, "recv-stop-if", m2, "\"reason\":\"peer_muted\"");
+    try std.testing.expectError(error.FileNotFound, readAckAlloc(alloc, io, scope2, "recv-stop-if", m3));
+    try std.testing.expect(intercom.hasPendingMail(io, scope2, "recv-stop-if"));
+
+    // Subsequent muted drain does not reject the already-popped unpersisted entry.
+    FakeDrainRuntime.drainSlot(&app2, slot2, chat2, scope2, 1_500, 1_500);
+    try std.testing.expectError(error.FileNotFound, readAckAlloc(alloc, io, scope2, "recv-stop-if", m3));
+    FakeDrainRuntime.notePeerMailPersisted(&app2, "recv-stop-if", m3);
+    try expectAckContains(alloc, io, scope2, "recv-stop-if", m3, "\"status\":\"delivered\"");
+    try std.testing.expect(!intercom.hasPendingMail(io, scope2, "recv-stop-if"));
 }
 
 test "noteUserStop matches retry slot, clears armed watches, and fireWatches propagates hop and suppresses while muted" {
@@ -6548,4 +6821,77 @@ test "close_latch gates drainSlot, syncWatches, and withdrawAll" {
     FakeDrainRuntime.withdrawAll(&app);
     try std.testing.expect(!intercom.hasPendingMail(io, scope, "sender-l"));
     try std.testing.expect(app.intercom.slots != null);
+}
+
+test "reconcilePendingInFlight prunes missing unpersisted entries, backoff caps at 2s, and State workspace frees cleanly" {
+    if (comptime !supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    defer resetCloseSnapshotForTest(io);
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var v2: FakeV2 = .{ .session_id = "recv-rec" };
+    var app: FakeDrainApp = undefined;
+    const slot = try initFakeDrainApp(alloc, io, &tmp, &v2, &app);
+    defer FakeDrainRuntime.withdrawAll(&app);
+    defer app.deinit();
+    const scope = app.intercom.dirs.?.scope;
+
+    var sender = try publishTestContact(io, scope, "sender-r", "auto", "/Users/example/repo", "studio");
+    defer sender.withdraw(io, scope);
+
+    const m1 = "00000000000000000000000000000981";
+    const m2 = "00000000000000000000000000000982";
+    try enqueueTestPeerMsg(io, scope, 0x981, "sender-r", "recv-rec", "gone", 1_000, false);
+    try enqueueTestPeerMsg(io, scope, 0x982, "sender-r", "recv-rec", "still here", 1_001, false);
+    const chat: FakeDrainRuntime.Chat = .{ .id = "recv-rec", .title = "r", .mode = "auto", .state = .idle, .agent = &app.main_agent };
+    FakeDrainRuntime.drainSlot(&app, slot, chat, scope, 1_000, 1_000);
+    const inflight = slot.pending_in_flight orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 2), inflight.count());
+
+    const id1 = intercom.DedupRing.parseHex16(m1).?;
+    const id2 = intercom.DedupRing.parseHex16(m2).?;
+    const e1_name = inflight.findById16(id1).?.file_name;
+    {
+        var ds = intercom.DrainSession.open(io, scope, "recv-rec") orelse return error.TestUnexpectedResult;
+        defer ds.close(io);
+        ds.unlinkDuplicate(&e1_name);
+    }
+    FakeDrainRuntime.drainSlot(&app, slot, chat, scope, 2_000, 2_000);
+    try std.testing.expect(!inflight.containsId16(id1));
+    try std.testing.expect(inflight.containsId16(id2));
+
+    // Exponential backoff caps at inflight_retry_max_ms and resets on success.
+    inflight.retry_needed = true;
+    inflight.scheduleRetryBackoff(1_000);
+    try std.testing.expectEqual(@as(i64, 1_250), inflight.next_retry_ms);
+    try std.testing.expect(!slotInFlightRetryDue(&app.intercom, io, slot, 1_249));
+    try std.testing.expect(slotInFlightRetryDue(&app.intercom, io, slot, 1_250));
+    inflight.scheduleRetryBackoff(1_250);
+    try std.testing.expectEqual(@as(i64, 1_750), inflight.next_retry_ms);
+    inflight.scheduleRetryBackoff(1_750);
+    try std.testing.expectEqual(@as(i64, 2_750), inflight.next_retry_ms);
+    inflight.scheduleRetryBackoff(2_750);
+    try std.testing.expectEqual(@as(i64, 4_750), inflight.next_retry_ms);
+    inflight.scheduleRetryBackoff(4_750);
+    try std.testing.expectEqual(@as(i64, 6_750), inflight.next_retry_ms);
+    inflight.resetRetryBackoff();
+    try std.testing.expectEqual(@as(i64, 0), inflight.next_retry_ms);
+
+    // State.workspace stores heap-duped path, updates on change, and clears on invalid path.
+    var st: State = .{ .enabled = true, .alloc = alloc };
+    defer st.deinit();
+    try std.testing.expectEqual(@as(?[]u8, null), try toolCopyWorkspaceFn(&st, io, alloc));
+    st.setWorkspace(io, alloc, "/Users/example/a");
+    const ws_a = (try toolCopyWorkspaceFn(&st, io, alloc)) orelse return error.TestUnexpectedResult;
+    defer alloc.free(ws_a);
+    try std.testing.expectEqualStrings("/Users/example/a", ws_a);
+    st.setWorkspace(io, alloc, "/Users/example/b");
+    const ws_b = (try toolCopyWorkspaceFn(&st, io, alloc)) orelse return error.TestUnexpectedResult;
+    defer alloc.free(ws_b);
+    try std.testing.expectEqualStrings("/Users/example/b", ws_b);
+    st.setWorkspace(io, alloc, "relative/invalid");
+    try std.testing.expectEqual(@as(?[]u8, null), try toolCopyWorkspaceFn(&st, io, alloc));
+    st.setWorkspace(io, alloc, "/Users/example/c");
 }

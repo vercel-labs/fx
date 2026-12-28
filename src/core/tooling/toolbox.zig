@@ -754,6 +754,34 @@ fn commandRunsSessionSendDepth(command: []const u8, depth: u8) bool {
     return false;
 }
 
+fn commandObjectOmitsPeerPayload(obj: std.json.ObjectMap, is_shell: bool) bool {
+    if (obj.get("command")) |cmd| {
+        if (cmd != .string) return true;
+        if (commandRunsSessionSend(cmd.string)) return true;
+    }
+    if (is_shell) {
+        if (obj.get("chars")) |chars| {
+            if (chars != .null) {
+                if (chars != .string) return true;
+                if (commandRunsSessionSend(chars.string)) return true;
+            }
+        }
+        if (obj.get("action")) |action| {
+            if (action != .null) {
+                if (action != .string) return true;
+                if (!std.mem.eql(u8, action.string, "run") and
+                    !std.mem.eql(u8, action.string, "interact") and
+                    !std.mem.eql(u8, action.string, "stop") and
+                    commandRunsSessionSend(action.string))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 fn valueOmitsPeerPayload(arena: Allocator, name: []const u8, args: std.json.Value) Allocator.Error!bool {
     var current_name = name;
     var current_args = args;
@@ -777,29 +805,10 @@ fn valueOmitsPeerPayload(arena: Allocator, name: []const u8, args: std.json.Valu
                 current_args = (try runArguments(arena, current_args)) orelse return true;
             }
             if (current_args != .object) return true;
-            if (current_args.object.get("command")) |cmd| {
-                if (cmd != .string) return true;
-                if (commandRunsSessionSend(cmd.string)) return true;
-            }
-            if (is_shell) {
-                if (current_args.object.get("chars")) |chars| {
-                    if (chars != .null) {
-                        if (chars != .string) return true;
-                        if (commandRunsSessionSend(chars.string)) return true;
-                    }
-                }
-                if (current_args.object.get("action")) |action| {
-                    if (action != .null) {
-                        if (action != .string) return true;
-                        if (!std.mem.eql(u8, action.string, "run") and
-                            !std.mem.eql(u8, action.string, "interact") and
-                            !std.mem.eql(u8, action.string, "stop") and
-                            commandRunsSessionSend(action.string))
-                        {
-                            return true;
-                        }
-                    }
-                }
+            if (commandObjectOmitsPeerPayload(current_args.object, is_shell)) return true;
+            if (current_args.object.get("request") != null) {
+                const unwrapped = (try tool_args.unwrapRequest(arena, current_args.object)) orelse return true;
+                return commandObjectOmitsPeerPayload(unwrapped, is_shell);
             }
             return false;
         }
@@ -816,13 +825,7 @@ pub fn inspectsArgsForOmission(name: []const u8) bool {
     return namesTool(name, "session_message") or isCommandTool(name);
 }
 
-/// Whether a call's payload may carry a peer session message (via
-/// `session_message`, `toolbox`-wrapped calls, or a `shell`/`run_command`/
-/// `monitor` `fx session send` command) and must be omitted from trace rings.
-/// Uses a `BufferFirstAllocator` backed by `page_allocator` and fails closed
-/// on malformed JSON, non-object arguments, non-string `run`/`command`, or
-/// nested `toolbox` depth exceeding 8.
-pub fn omitsPeerPayload(name: []const u8, arguments_json: []const u8) bool {
+fn omitsPeerPayloadWithAlloc(alloc: Allocator, name: []const u8, arguments_json: []const u8) Allocator.Error!bool {
     if (comptime !session_message_compiled_in) return false;
     if (namesTool(name, "session_message")) return true;
     const is_toolbox = namesToolbox(name);
@@ -832,17 +835,39 @@ pub fn omitsPeerPayload(name: []const u8, arguments_json: []const u8) bool {
         if (std.mem.startsWith(u8, trimmed, "[") or std.mem.startsWith(u8, trimmed, "\"")) return true;
         return commandRunsSessionSend(arguments_json);
     }
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return true,
+    };
+    defer parsed.deinit();
+    return valueOmitsPeerPayload(parsed.arena.allocator(), name, parsed.value);
+}
+
+/// Whether a call's payload may carry a peer session message (via
+/// `session_message`, `toolbox`-wrapped calls, or a `shell`/`run_command`/
+/// `monitor` `fx session send` command) and must be omitted from trace rings.
+/// Uses a `BufferFirstAllocator` backed by `page_allocator` and fails closed
+/// on malformed JSON, non-object arguments, non-string `run`/`command`, or
+/// nested `toolbox` depth exceeding 8.
+pub fn omitsPeerPayload(name: []const u8, arguments_json: []const u8) bool {
+    if (comptime !session_message_compiled_in) return false;
+    if (namesTool(name, "session_message")) return true;
+    if (!namesToolbox(name) and !isCommandTool(name)) return false;
     var buf: [2048]u8 = undefined;
     var scratch: std.heap.BufferFirstAllocator = .init(&buf, std.heap.page_allocator);
-    var parsed = std.json.parseFromSlice(std.json.Value, scratch.allocator(), arguments_json, .{}) catch return true;
-    defer parsed.deinit();
-    return valueOmitsPeerPayload(parsed.arena.allocator(), name, parsed.value) catch true;
+    return omitsPeerPayloadWithAlloc(scratch.allocator(), name, arguments_json) catch true;
+}
+
+pub fn omitsTracePayload(alloc: Allocator, name: []const u8, arguments_json: []const u8) Allocator.Error!bool {
+    if (namesTool(name, "web_fetch")) return true;
+    if (namesToolbox(name)) return mayHoldFetchUrl(alloc, name, arguments_json);
+    return omitsPeerPayloadWithAlloc(alloc, name, arguments_json);
 }
 
 /// Whether a call's arguments may hold a URL that web_fetch reads
 /// (`fetchUrlHold`). Only a toolbox call's arguments are parsed, and the
 /// parse needs no recursion, so arguments of any depth are safe here.
-pub fn mayHoldFetchUrl(alloc: Allocator, name: []const u8, arguments_json: []const u8) Allocator.Error!bool {
+fn mayHoldFetchUrl(alloc: Allocator, name: []const u8, arguments_json: []const u8) Allocator.Error!bool {
     if (namesTool(name, "web_fetch")) return true;
     if (comptime session_message_compiled_in) {
         if (namesTool(name, "session_message")) return true;
@@ -1976,11 +2001,16 @@ test "omitsPeerPayload covers quoted shell forms, stringified toolbox args, malf
         .{ "shell", "[\"fx session\\u0020send @peer hi\"]" },
         .{ "shell", "{\"action\":\"interact\",\"session_id\":\"s1\",\"chars\":\"fx session send @peer hi\\n\"}" },
         .{ "shell", "{\"action\":\"fx session send @peer hi\"}" },
+        .{ "shell", "{\"request\":{\"command\":\"fx session send @peer hi\"}}" },
+        .{ "toolbox", "{\"run\":\"shell\",\"arguments\":{\"request\":{\"action\":\"run\",\"command\":\"fx session send @peer hi\"}}}" },
+        .{ "shell", "{\"request\":\"{\\\"command\\\":\\\"fx session send @peer hi\\\"}\"}" },
+        .{ "shell", "{\"request\":1}" },
     };
     for (cases) |case| {
         try std.testing.expect(omitsPeerPayload(case[0], case[1]));
     }
     try std.testing.expect(!omitsPeerPayload("shell", "{\"command\":\"git status src/core/tooling/toolbox.zig\"}"));
+    try std.testing.expect(!omitsPeerPayload("shell", "{\"request\":{\"command\":\"git status\"}}"));
     try std.testing.expect(!omitsPeerPayload("toolbox", "{\"run\":\"shell\",\"arguments\":\"{\\\"command\\\":\\\"git status\\\"}\"}"));
     try std.testing.expect(!omitsPeerPayload("shell", "{\"action\":\"interact\",\"session_id\":\"s1\",\"chars\":\"ls\\n\"}"));
 }

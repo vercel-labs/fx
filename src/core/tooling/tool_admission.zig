@@ -132,6 +132,8 @@ pub const Input = struct {
     context_limits: context_limits.Values = .{},
     auto_classifier: permission_auto_classifier.Classifier = .disabled(),
     terminal_review_context: ?terminal_managed_observer.Context = null,
+    session_message: if (tool_dispatch.session_message_supported) ?tool_dispatch.SessionMessageHandle else void =
+        if (tool_dispatch.session_message_supported) null else {},
     /// Where a review reads a question's stored answers by handle. Null when
     /// the session has no result store.
     review_result_store: ?ReviewResultStore = null,
@@ -174,13 +176,14 @@ fn toolRequiresApproval(input: Input, name: []const u8) bool {
     return if (registeredTool(input, name)) |spec| spec.requires_approval else false;
 }
 
-fn registeredTerminalCallReadsOnly(
+fn registeredCallReadsOnly(
     input: Input,
     arena: Allocator,
     call: ToolCall,
 ) !bool {
     const tool = registeredTool(input, call.name) orelse return false;
-    if (tool.executor_kind != .terminal) return false;
+    const is_session_message = (comptime tool_dispatch.session_message_supported) and tool.executor_kind == .session_message;
+    if (tool.executor_kind != .terminal and !is_session_message) return false;
     const decode_ctx = tool_dispatch.DispatchContext{
         .allocator = arena,
         .workspace_root = input.workspace_root,
@@ -1241,6 +1244,12 @@ fn fileMutationPermissionTargets(
     return targets;
 }
 
+const BuiltReviewRequest = struct {
+    request: permission_auto_classifier.ReviewRequest,
+    session_message_pin: if (tool_dispatch.session_message_supported) ?tool_dispatch.SessionMessagePin else void =
+        if (tool_dispatch.session_message_supported) null else {},
+};
+
 fn reviewRequestForCall(
     input: Input,
     arena: Allocator,
@@ -1249,6 +1258,17 @@ fn reviewRequestForCall(
     is_dynamic_tool: bool,
     reviewable_file: ?ReviewableFileMutation,
 ) !permission_auto_classifier.ReviewRequest {
+    return (try buildReviewRequestForCall(input, arena, call, targets, is_dynamic_tool, reviewable_file)).request;
+}
+
+fn buildReviewRequestForCall(
+    input: Input,
+    arena: Allocator,
+    call: ToolCall,
+    targets: []const permissions.PermissionCallTarget,
+    is_dynamic_tool: bool,
+    reviewable_file: ?ReviewableFileMutation,
+) !BuiltReviewRequest {
     const action: permission_auto_classifier.Action =
         if (reviewable_file) |reviewable| blk: {
             const prepared = reviewable.prepared;
@@ -1307,14 +1327,69 @@ fn reviewRequestForCall(
     );
     review_turn.current_turn_untrusted_messages = &.{};
     review_turn.opening_peer_message = null;
-    return .{
-        .review_turn = review_turn,
-        .proven_bindings = try provenBindingsForAction(arena, action),
-        .prior_tool_results = prior_tool_results,
-        .targets = targets,
-        .action = action,
-        .stored_results = try storedResultsFor(input, arena),
+    const built_session_message = if (comptime tool_dispatch.session_message_supported) blk: {
+        var bindings = try provenBindingsForAction(arena, action);
+        var pin: ?tool_dispatch.SessionMessagePin = null;
+        if (!is_dynamic_tool and action == .tool and std.mem.eql(u8, action.tool.tool_name, "session_message")) {
+            if (try inspectSessionMessageSendTarget(input, arena, action.tool.arguments_json, .auto)) |info| {
+                if (info.scope != .unknown) {
+                    bindings.session_message_recipient = .{
+                        .scope = @tagName(info.scope),
+                        .handle = try arena.dupe(u8, info.handle()),
+                    };
+                    pin = tool_dispatch.SessionMessagePin.fromInfo(info);
+                }
+            }
+        }
+        break :blk .{ .bindings = bindings, .pin = pin };
+    } else .{
+        .bindings = try provenBindingsForAction(arena, action),
+        .pin = {},
     };
+    return .{
+        .request = .{
+            .review_turn = review_turn,
+            .proven_bindings = built_session_message.bindings,
+            .prior_tool_results = prior_tool_results,
+            .targets = targets,
+            .action = action,
+            .stored_results = try storedResultsFor(input, arena),
+        },
+        .session_message_pin = built_session_message.pin,
+    };
+}
+
+fn admissionSessionMessagePin(pin: tool_dispatch.SessionMessagePin) command_admission.SessionMessagePin {
+    return .{
+        .id_buf = pin.id_buf,
+        .id_len = pin.id_len,
+        .started_ms = pin.started_ms,
+        .scope = switch (pin.scope) {
+            .unknown => .unknown,
+            .same_workspace_same_class => .same_workspace_same_class,
+            .cross_workspace => .cross_workspace,
+            .cross_class => .cross_class,
+        },
+    };
+}
+
+fn inspectSessionMessageSendTarget(
+    input: Input,
+    arena: Allocator,
+    arguments_json: []const u8,
+    permission_mode: PermissionMode,
+) Allocator.Error!(if (tool_dispatch.session_message_supported) ?tool_dispatch.SessionMessageTargetInfo else void) {
+    if (comptime !tool_dispatch.session_message_supported) return;
+    const handle = input.session_message orelse return null;
+    const args = tool_args.parseToolArgsObject(arena, arguments_json) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    const action = tool_args.optionalStringArg(args, "action") orelse return null;
+    if (!std.mem.eql(u8, action, "send")) return null;
+    const to = tool_args.optionalStringArg(args, "to") orelse return null;
+    if (to.len == 0) return null;
+    return handle.inspectTarget(to, permission_mode.label());
 }
 
 fn isShellInputCall(input: Input, arena: Allocator, call: ToolCall) !bool {
@@ -1889,7 +1964,7 @@ fn automaticReviewOutcome(
         return reviewerUnavailableOutcome(input, arena, call, .turn_review_budget_exhausted);
     }
 
-    var request = reviewRequestForCall(
+    const built = buildReviewRequestForCall(
         input,
         arena,
         call,
@@ -1903,6 +1978,7 @@ fn automaticReviewOutcome(
         if (builtin_tools_built and err == error.ShellInputNotTty) return .{ .tool_failure = try shellInputNotTtyText(arena, call) };
         return (try permissionTargetRefusal(arena, call, err)) orelse return err;
     };
+    var request = built.request;
     var attempt_log: permission_auto_classifier.AttemptLog = .{};
     if (request.action == .command) request.action.command.git_config_warning = git_config_warning;
     request.attempt_log = &attempt_log;
@@ -1930,6 +2006,11 @@ fn automaticReviewOutcome(
             .auto_classifier,
         );
     outcome.auto_review_result = review.valid;
+    if (comptime tool_dispatch.session_message_supported) {
+        if (built.session_message_pin) |pin| {
+            outcome.session_message_pin = admissionSessionMessagePin(pin);
+        }
+    }
     return outcome;
 }
 
@@ -2076,11 +2157,9 @@ fn resolveOrdinaryPermissionOutcome(
 ) !command_admission.PermissionOutcome {
     const command_call = if (builtin_tools_built) try isRunCommandCall(input, arena, call) else false;
     var warning: ?[]const u8 = null;
-    var git_scan_incomplete = false;
     if (command_call) {
         if (try runCommandContextOrNull(input, arena, call)) |command| {
             const git_scan: command_effect.GitTargetScan = try command_effect.collectGitTargetDirs(arena, command.command, command.resolved_cwd);
-            git_scan_incomplete = git_scan.incomplete;
             const allow_user_git = !git_scan.incomplete and git_scan.dirs.len > 0 and permission_mode == .auto and command.environment == .user and command.execution_mode == .captured and command.monitor_kind != .scheduled and command.placement == .local and startupNamesForAuto(input, command, try shellCallRequestsReload(arena, call)) == .clear;
             var checked_cwd = false;
             const default_outcome = try defaultRunCommandPermissionOutcome(arena, command, permission_mode, allow_user_git, &checked_cwd);
@@ -2108,7 +2187,7 @@ fn resolveOrdinaryPermissionOutcome(
     if (permission_mode == .auto and
         !command_call and
         !is_dynamic_tool and
-        try registeredTerminalCallReadsOnly(input, arena, call))
+        try registeredCallReadsOnly(input, arena, call))
     {
         return ordinaryPermissionOutcome(.once);
     }
@@ -2117,31 +2196,6 @@ fn resolveOrdinaryPermissionOutcome(
     }
 
     if (permission_mode == .auto) {
-        if (command_call) {
-            const command = try runCommandContext(input, arena, call);
-            if (!inputIsPeerTainted(input) and
-                !git_scan_incomplete and
-                command.execution_mode == .captured and
-                command.monitor_kind != .scheduled and
-                try command_effect.knownReversibleAutoCommand(
-                    arena,
-                    command.command,
-                    false,
-                ))
-            {
-                switch (startupNamesForAuto(input, command, try shellCallRequestsReload(arena, call))) {
-                    .clear => |grant_epoch| {
-                        var auto_outcome = withShellGrantEpoch(
-                            shellPermissionOutcome(command, .once, .auto_mode),
-                            grant_epoch,
-                        );
-                        auto_outcome.warning = warning;
-                        return auto_outcome;
-                    },
-                    .review => {},
-                }
-            }
-        }
         var reviewed = try automaticReviewOutcome(
             input,
             arena,
@@ -5260,9 +5314,10 @@ fn interactivePermissionRequest(
         const every = std.mem.trim(u8, every_raw, " \t\r\n");
         const prompt_raw = tool_args.nullablePlaceholderStringArg(args, "prompt") orelse "";
         if (every.len > 0) {
+            const encoded_every = try text_utils.encodeTerminalSafeInline(arena, every, 64);
             const encoded_prompt = try text_utils.encodeTerminalSafeInline(arena, prompt_raw, diff_mod.max_encoded_label_bytes);
-            const label = try arena.print("monitor.reminder {s} {s}", .{ every, encoded_prompt.bytes });
-            const explanation = try arena.print("Sends this reminder every {s} until it is stopped or reaches 100 events.", .{every});
+            const label = try arena.print("monitor.reminder {s} {s}", .{ encoded_every.bytes, encoded_prompt.bytes });
+            const explanation = try arena.print("Sends this reminder every {s} until it is stopped or reaches 100 events.", .{encoded_every.bytes});
             return .{
                 .label = label,
                 .explanation = explanation,
@@ -5298,7 +5353,7 @@ fn formatMonitorCommandLabel(
 ) ![]const u8 {
     const encoded = try text_utils.encodeTerminalSafeInline(arena, command, diff_mod.max_encoded_label_bytes);
     if (every) |cadence| {
-        return arena.print("{s} {s} {s}", .{ prefix, cadence, encoded.bytes });
+        return arena.print("{s} {f} {s}", .{ prefix, text_utils.terminalSafe(cadence), encoded.bytes });
     }
     return arena.print("{s} {s}", .{ prefix, encoded.bytes });
 }
@@ -5321,13 +5376,13 @@ fn monitorCommandExplanation(
             if (context.monitor_until) |until| {
                 const encoded = try text_utils.encodeTerminalSafeInline(arena, until, 64);
                 break :blk try arena.print(
-                    "Runs every {s} until a line matches \"{s}\", or until it is stopped, ends, or reaches 100 events.",
-                    .{ cadence, encoded.bytes },
+                    "Runs every {f} until a line matches \"{s}\", or until it is stopped, ends, or reaches 100 events.",
+                    .{ text_utils.terminalSafe(cadence), encoded.bytes },
                 );
             }
             break :blk try arena.print(
-                "Runs every {s} until it is stopped, ends, or reaches 100 events.",
-                .{cadence},
+                "Runs every {f} until it is stopped, ends, or reaches 100 events.",
+                .{text_utils.terminalSafe(cadence)},
             );
         },
     };
@@ -5353,7 +5408,10 @@ fn formatVisionPathPermissionLabel(
     try out.writer.writeAll("vision ");
     for (authority.targets, 0..) |target, index| {
         if (index > 0) try out.writer.writeAll(", ");
-        try out.writer.writeAll(target.canonical_path);
+        try out.writer.print("{f}", .{text_utils.terminalSafe(target.canonical_path)});
+    }
+    if (out.written().len > diff_mod.max_encoded_label_bytes) {
+        return error.RequestProjectionTooLarge;
     }
     return try out.toOwnedSlice();
 }
@@ -6497,8 +6555,8 @@ test "admission returns out of memory for a shell call in every mode and never a
     }
 
     // In auto mode a clean run is planned, and the plan holds git in a
-    // repository whose config names a filter safe git cannot turn off. A plan
-    // lost to out of memory would let `knownReversibleAutoCommand` approve it.
+    // repository whose config names a filter safe git cannot turn off. Out of
+    // memory is returned instead of dropping that refusal.
     try tmp.dir.createDirPath(std.testing.io, "repo/.git/objects");
     try tmp.dir.createDirPath(std.testing.io, "repo/.git/refs");
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "repo/.git/HEAD", .data = "ref: refs/heads/main\n" });
@@ -7912,6 +7970,8 @@ const FakeAutoClassifier = struct {
     review_target_call_id: []const u8 = "",
     review_untrusted_message_count: usize = 0,
     proven_current_branch: ?[]const u8 = null,
+    proven_session_message_recipient: if (permission_auto_classifier.session_message_evidence_supported) ?permission_auto_classifier.SessionMessageRecipient else void =
+        if (permission_auto_classifier.session_message_evidence_supported) null else {},
     action_tag: ?std.meta.Tag(permission_auto_classifier.Action) = null,
     exact_command: ?[]const u8 = null,
     git_config_warning: ?[]const u8 = null,
@@ -7934,6 +7994,9 @@ const FakeAutoClassifier = struct {
         self.review_target_call_id = request.review_turn.target_call_id;
         self.review_untrusted_message_count = request.review_turn.current_turn_untrusted_messages.len;
         self.proven_current_branch = request.proven_bindings.current_branch;
+        if (comptime permission_auto_classifier.session_message_evidence_supported) {
+            self.proven_session_message_recipient = request.proven_bindings.session_message_recipient;
+        }
         self.action_tag = std.meta.activeTag(request.action);
         switch (request.action) {
             .shell_input => |shell_input| self.exact_arguments_json = shell_input.arguments_json,
@@ -10509,16 +10572,13 @@ test "exhausted review transport preserves deterministic auto lanes" {
         .{
             .id = "safe-after-budget",
             .name = "shell",
-            .arguments_json = "{\"action\":\"run\",\"command\":\"which sh\"}",
+            .arguments_json = "{\"action\":\"run\",\"command\":\"pwd\",\"profile\":\"clean\"}",
         },
         .auto,
         &.{},
     );
     try std.testing.expectEqual(ToolPermissionDecision.once, safe.decision);
-    try std.testing.expectEqual(
-        command_admission.ShellAuthorizationSource.auto_mode,
-        safe.execution_authority.?.run_command.shell_allowed.source,
-    );
+    try std.testing.expect(safe.execution_authority.?.run_command == .direct_only);
 
     const unresolved = try requestPermissionOutcome(
         input,
@@ -10805,22 +10865,32 @@ test "TTY admission fingerprints route and explicit shell startup" {
     ));
 }
 
-fn npmAliasSnapshotCapture(request: shell_snapshot.CaptureRequest) shell_snapshot.CaptureOutcome {
+fn namedAliasSnapshotCapture(request: shell_snapshot.CaptureRequest, name: []const u8) shell_snapshot.CaptureOutcome {
     const generation = shell_snapshot.Generation.create() catch return .{ .failed = .out_of_memory };
     const alloc = generation.arena.allocator();
     generation.shell_path = alloc.dupe(u8, request.shell_path) catch {
         generation.destroy();
         return .{ .failed = .out_of_memory };
     };
-    generation.names.put(alloc, "npm", {}) catch {
+    generation.names.put(alloc, name, {}) catch {
         generation.destroy();
         return .{ .failed = .out_of_memory };
     };
     return .{ .ready = generation };
 }
 
+fn gitAliasSnapshotCapture(request: shell_snapshot.CaptureRequest) shell_snapshot.CaptureOutcome {
+    return namedAliasSnapshotCapture(request, "git");
+}
+
+fn otherAliasSnapshotCapture(request: shell_snapshot.CaptureRequest) shell_snapshot.CaptureOutcome {
+    return namedAliasSnapshotCapture(request, "other_cmd");
+}
+
 test "routine commands that a user alias or function redefines go to review" {
-    shell_snapshot.resetProcessOwnerForTest(npmAliasSnapshotCapture);
+    command_effect.setGitPreparedForTest(.{ .ready = .{ .executable = "/usr/bin/git", .filter_names = &.{} } });
+    defer command_effect.setGitPreparedForTest(null);
+    shell_snapshot.resetProcessOwnerForTest(gitAliasSnapshotCapture);
     defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
     const lease = (try shell_snapshot.processOwner().acquire("/bin/zsh", "/tmp", .{})).snapshot;
     lease.release();
@@ -10840,7 +10910,7 @@ test "routine commands that a user alias or function redefines go to review" {
     const redefined = try requestPermissionOutcome(
         input,
         arena_state.allocator(),
-        .{ .id = "aliased", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"npm install 2>&1\"}" },
+        .{ .id = "aliased", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git status\"}" },
         .auto,
         &.{},
     );
@@ -10850,17 +10920,18 @@ test "routine commands that a user alias or function redefines go to review" {
     );
     try std.testing.expectEqual(@as(usize, 1), fake.calls);
 
+    // An alias on an unrelated command leaves allowlisted `git status` direct.
+    shell_snapshot.resetProcessOwnerForTest(otherAliasSnapshotCapture);
+    const other_lease = (try shell_snapshot.processOwner().acquire("/bin/zsh", "/tmp", .{})).snapshot;
+    other_lease.release();
     const routine = try requestPermissionOutcome(
         input,
         arena_state.allocator(),
-        .{ .id = "routine", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"which sh\"}" },
+        .{ .id = "routine", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git status\"}" },
         .auto,
         &.{},
     );
-    try std.testing.expectEqual(
-        command_admission.ShellAuthorizationSource.auto_mode,
-        routine.execution_authority.?.run_command.shell_allowed.source,
-    );
+    try std.testing.expect(routine.execution_authority.?.run_command == .direct_only);
     try std.testing.expectEqual(@as(usize, 1), fake.calls);
 }
 
@@ -10878,7 +10949,9 @@ fn noNamesSnapshotCapture(request: shell_snapshot.CaptureRequest) shell_snapshot
 // checks the names of the snapshot the command runs with, not the empty one
 // before the first capture.
 test "the first routine command waits for the snapshot, so a function that redefines it goes to review" {
-    shell_snapshot.resetProcessOwnerForTest(npmAliasSnapshotCapture);
+    command_effect.setGitPreparedForTest(.{ .ready = .{ .executable = "/usr/bin/git", .filter_names = &.{} } });
+    defer command_effect.setGitPreparedForTest(null);
+    shell_snapshot.resetProcessOwnerForTest(gitAliasSnapshotCapture);
     defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -10893,11 +10966,11 @@ test "the first routine command waits for the snapshot, so a function that redef
             FakeAutoClassifier.classify,
         ),
     );
-    // Nothing is captured yet; admission captures and sees `npm`.
+    // Nothing is captured yet; admission captures and sees `git`.
     const first = try requestPermissionOutcome(
         input,
         arena_state.allocator(),
-        .{ .id = "first", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"npm install 2>&1\"}" },
+        .{ .id = "first", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git status\"}" },
         .auto,
         &.{},
     );
@@ -10907,7 +10980,7 @@ test "the first routine command waits for the snapshot, so a function that redef
     );
     try std.testing.expectEqual(@as(usize, 1), fake.calls);
     // Quotes stop an alias but never a function, so a quoted name is the same name.
-    for ([_][]const u8{ "n\"\"pm install 2>&1", "'npm' install 2>&1", "\\npm install 2>&1" }, 2..) |command, calls| {
+    for ([_][]const u8{ "g\"\"it status", "'git' status" }, 2..) |command, calls| {
         const arguments = try arena_state.allocator().print(
             "{{\"action\":\"run\",\"command\":{f}}}",
             .{std.json.fmt(command, .{})},
@@ -10927,8 +11000,17 @@ test "the first routine command waits for the snapshot, so a function that redef
     }
 }
 
-test "a routine command that skips review holds only under the snapshot epoch it checked" {
-    shell_snapshot.resetProcessOwnerForTest(noNamesSnapshotCapture);
+test "a routine command that skips review rechecks the snapshot after refresh" {
+    command_effect.setGitPreparedForTest(.{ .ready = .{ .executable = "/usr/bin/git", .filter_names = &.{} } });
+    defer command_effect.setGitPreparedForTest(null);
+    const Toggle = struct {
+        var alias_git = std.atomic.Value(bool).init(false);
+        fn capture(request: shell_snapshot.CaptureRequest) shell_snapshot.CaptureOutcome {
+            return if (alias_git.load(.seq_cst)) gitAliasSnapshotCapture(request) else noNamesSnapshotCapture(request);
+        }
+    };
+    Toggle.alias_git.store(false, .seq_cst);
+    shell_snapshot.resetProcessOwnerForTest(Toggle.capture);
     defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -10943,24 +11025,35 @@ test "a routine command that skips review holds only under the snapshot epoch it
             FakeAutoClassifier.classify,
         ),
     );
-    const call: ToolCall = .{ .id = "routine", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"which sh\"}" };
+    const call: ToolCall = .{ .id = "routine", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git status\"}" };
+    const ctx = try runCommandContext(input, arena_state.allocator(), call);
     const before = try requestPermissionOutcome(input, arena_state.allocator(), call, .auto, &.{});
-    const shell_before = before.execution_authority.?.run_command.shell_allowed;
-    try std.testing.expectEqual(command_admission.ShellAuthorizationSource.auto_mode, shell_before.source);
-    try std.testing.expectEqual(@as(?u64, 0), shell_before.grant_epoch);
+    try std.testing.expect(before.execution_authority.?.run_command == .direct_only);
+    try std.testing.expectEqual(StartupNames{ .clear = 0 }, startupNamesForAuto(input, ctx, false));
 
+    Toggle.alias_git.store(true, .seq_cst);
+    shell_snapshot.processOwner().markDirty(.user_reload);
+    const aliased = try requestPermissionOutcome(input, arena_state.allocator(), call, .auto, &.{});
+    try std.testing.expectEqual(
+        command_admission.ShellAuthorizationSource.auto_classifier,
+        aliased.execution_authority.?.run_command.shell_allowed.source,
+    );
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+
+    Toggle.alias_git.store(false, .seq_cst);
     shell_snapshot.processOwner().markDirty(.user_reload);
     const after = try requestPermissionOutcome(input, arena_state.allocator(), call, .auto, &.{});
-    const shell_after = after.execution_authority.?.run_command.shell_allowed;
-    try std.testing.expectEqual(command_admission.ShellAuthorizationSource.auto_mode, shell_after.source);
-    try std.testing.expectEqual(@as(?u64, 1), shell_after.grant_epoch);
-    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+    try std.testing.expect(after.execution_authority.?.run_command == .direct_only);
+    try std.testing.expectEqual(StartupNames{ .clear = 2 }, startupNamesForAuto(input, ctx, false));
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
 }
 
 // A reload call checks the names before its own reload, so it binds no
 // epoch: a bound epoch would make the runner refuse it with exit 126 on
 // every try.
 test "a routine command that asks to reload the startup files goes to review and binds no epoch" {
+    command_effect.setGitPreparedForTest(.{ .ready = .{ .executable = "/usr/bin/git", .filter_names = &.{} } });
+    defer command_effect.setGitPreparedForTest(null);
     shell_snapshot.resetProcessOwnerForTest(noNamesSnapshotCapture);
     defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
 
@@ -10977,8 +11070,8 @@ test "a routine command that asks to reload the startup files goes to review and
         ),
     );
     for ([_][]const u8{
-        "{\"action\":\"run\",\"command\":\"which sh\",\"reload\":true}",
-        "{\"action\":\"run\",\"command\":\"npm -v\",\"reload\":true}",
+        "{\"action\":\"run\",\"command\":\"git status\",\"reload\":true}",
+        "{\"action\":\"run\",\"command\":\"git diff\",\"reload\":true}",
     }, 1..) |arguments, calls| {
         const outcome = try requestPermissionOutcome(
             input,
@@ -10992,18 +11085,15 @@ test "a routine command that asks to reload the startup files goes to review and
         try std.testing.expectEqual(@as(?u64, null), shell.grant_epoch);
         try std.testing.expectEqual(calls, fake.calls);
     }
-    // Without the reload, the same command still skips review.
+    // Without the reload, the same command still skips review via the direct route.
     const routine = try requestPermissionOutcome(
         input,
         arena_state.allocator(),
-        .{ .id = "routine", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"which sh\",\"reload\":false}" },
+        .{ .id = "routine", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git status\",\"reload\":false}" },
         .auto,
         &.{},
     );
-    try std.testing.expectEqual(
-        command_admission.ShellAuthorizationSource.auto_mode,
-        routine.execution_authority.?.run_command.shell_allowed.source,
-    );
+    try std.testing.expect(routine.execution_authority.?.run_command == .direct_only);
     try std.testing.expectEqual(@as(usize, 2), fake.calls);
 }
 
@@ -11012,6 +11102,8 @@ fn failedSnapshotCapture(_: shell_snapshot.CaptureRequest) shell_snapshot.Captur
 }
 
 test "routine commands go to review while the snapshot has fallen back" {
+    command_effect.setGitPreparedForTest(.{ .ready = .{ .executable = "/usr/bin/git", .filter_names = &.{} } });
+    defer command_effect.setGitPreparedForTest(null);
     shell_snapshot.resetProcessOwnerForTest(failedSnapshotCapture);
     defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
     try std.testing.expect((try shell_snapshot.processOwner().acquire("/bin/zsh", "/tmp", .{})) == .full_startup);
@@ -11031,7 +11123,7 @@ test "routine commands go to review while the snapshot has fallen back" {
     const outcome = try requestPermissionOutcome(
         input,
         arena_state.allocator(),
-        .{ .id = "fallback", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"which sh\"}" },
+        .{ .id = "fallback", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git status\"}" },
         .auto,
         &.{},
     );
@@ -11056,7 +11148,7 @@ test "a routine user command that cannot run from the snapshot goes to review" {
     const input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
     // A NUL cannot travel through the snapshot's stdin script.
     const ineligible: command_admission.CommandContext = .{
-        .command = "which s\x00h",
+        .command = "git st\x00atus",
         .resolved_cwd = "/tmp",
         .target_os = builtin.target.os.tag,
         .environment = .{ .user = "/bin/zsh" },
@@ -11065,16 +11157,19 @@ test "a routine user command that cannot run from the snapshot goes to review" {
     try std.testing.expect(startupNamesForAuto(input, ineligible, false) == .review);
     // The same command without the NUL is checked on the snapshot's names.
     var eligible = ineligible;
-    eligible.command = "which sh";
+    eligible.command = "git status";
     try std.testing.expectEqual(StartupNames{ .clear = 0 }, startupNamesForAuto(input, eligible, false));
 }
 
-test "known reversible auto commands bypass the reviewer" {
-    // An earlier test's snapshot could redefine a routine name.
+test "formerly reversible auto commands and tty commands go to review" {
+    command_effect.setGitPreparedForTest(.{ .ready = .{ .executable = "/usr/bin/git", .filter_names = &.{} } });
+    defer command_effect.setGitPreparedForTest(null);
+    // An earlier test's snapshot could redefine a command name.
     shell_snapshot.resetProcessOwnerForTest(noNamesSnapshotCapture);
     defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
+    const arena = arena_state.allocator();
     var worker: WorkerRuntime = .{};
     defer worker.deinit(std.testing.allocator);
     var fake = FakeAutoClassifier{};
@@ -11085,6 +11180,7 @@ test "known reversible auto commands bypass the reviewer" {
             FakeAutoClassifier.classify,
         ),
     );
+    var expected_calls: usize = 0;
     for ([_][]const u8{
         "node -v && npm -v",
         "which sh",
@@ -11092,41 +11188,41 @@ test "known reversible auto commands bypass the reviewer" {
         "npm run dev",
         "zig build test",
     }) |command| {
-        const arguments = try arena_state.allocator().print(
+        const arguments = try arena.print(
             "{{\"action\":\"run\",\"command\":{f}}}",
             .{std.json.fmt(command, .{})},
         );
         const outcome = try requestPermissionOutcome(
             input,
-            arena_state.allocator(),
-            .{ .id = "ordinary", .name = "shell", .arguments_json = arguments },
+            arena,
+            .{ .id = "reviewed", .name = "shell", .arguments_json = arguments },
             .auto,
             &.{},
         );
-        try std.testing.expectEqual(ToolPermissionDecision.once, outcome.decision);
+        expected_calls += 1;
+        try std.testing.expectEqual(expected_calls, fake.calls);
         try std.testing.expectEqual(
-            command_admission.ShellAuthorizationSource.auto_mode,
+            command_admission.ShellAuthorizationSource.auto_classifier,
             outcome.execution_authority.?.run_command.shell_allowed.source,
         );
     }
-    try std.testing.expectEqual(@as(usize, 0), fake.calls);
 
     var tty_tmp = std.testing.tmpDir(.{});
     defer tty_tmp.cleanup();
     var tty_input = input;
-    tty_input.workspace_root = try io_mod.dirRealpathAlloc(arena_state.allocator(), tty_tmp.dir, ".");
+    tty_input.workspace_root = try io_mod.dirRealpathAlloc(arena, tty_tmp.dir, ".");
     const tty = try requestPermissionOutcome(
         tty_input,
-        arena_state.allocator(),
+        arena,
         .{
-            .id = "known-reversible-tty",
+            .id = "allowlisted-tty",
             .name = "shell",
             .arguments_json = "{\"action\":\"run\",\"command\":\"git status --short --branch\",\"profile\":\"clean\",\"tty\":true}",
         },
         .auto,
         &.{},
     );
-    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+    try std.testing.expectEqual(expected_calls + 1, fake.calls);
     try std.testing.expectEqual(
         command_admission.ShellAuthorizationSource.auto_classifier,
         tty.execution_authority.?.run_command.shell_allowed.source,
@@ -11536,23 +11632,17 @@ test "harden auto git routing: incomplete scans and non-repo refusal routing" {
         try std.testing.expectEqual(before + 1, fake.calls);
     }
 
-    // Incomplete scan skips knownReversibleAutoCommand and disables allow_user_git.
+    // Incomplete scan disables allow_user_git (short git status runs direct).
     input.workspace_root = clean_dir;
-    const rev_baseline_before = fake.calls;
-    const rev_baseline = try requestPermissionOutcome(input, arena, .{
-        .id = "rev-short",
+    const git_short_before = fake.calls;
+    const git_short = try requestPermissionOutcome(input, arena, .{
+        .id = "git-user-short",
         .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"node --version\",\"profile\":\"user\"}",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"git status\",\"profile\":\"user\"}",
     }, .auto, &.{});
-    try std.testing.expect(rev_baseline.tool_failure == null);
-    try std.testing.expectEqual(rev_baseline_before, fake.calls);
-
-    const rev_long_cmd = try arena.print("node --version {s}", .{spaces});
-    const rev_long_args = try arena.print("{{\"action\":\"run\",\"command\":{f},\"profile\":\"user\"}}", .{std.json.fmt(rev_long_cmd, .{})});
-    const rev_long_before = fake.calls;
-    const rev_long = try requestPermissionOutcome(input, arena, .{ .id = "rev-long", .name = "shell", .arguments_json = rev_long_args }, .auto, &.{});
-    try std.testing.expect(rev_long.tool_failure == null);
-    try std.testing.expectEqual(rev_long_before + 1, fake.calls);
+    try std.testing.expect(git_short.tool_failure == null);
+    try std.testing.expectEqual(git_short_before, fake.calls);
+    try std.testing.expect(git_short.execution_authority.?.run_command == .direct_only);
 
     const git_long_cmd = try arena.print("git status {s}", .{spaces});
     const git_long_args = try arena.print("{{\"action\":\"run\",\"command\":{f},\"profile\":\"user\"}}", .{std.json.fmt(git_long_cmd, .{})});
@@ -21086,4 +21176,197 @@ test "peer-tainted read_file ENOENT admission suppresses sibling suggestions" {
     tainted_via_flag.peer_tainted = true;
     const flag_outcome = try requestPermissionOutcome(tainted_via_flag, arena, miss_call, .auto, &grants);
     try std.testing.expectEqualStrings("Path not found: src/store.rs", flag_outcome.tool_failure.?);
+}
+
+const TestSessionMessageStub = if (tool_dispatch.session_message_supported) struct {
+    scope: tool_dispatch.SessionMessageTargetScope = .unknown,
+    handle: []const u8 = "",
+    id: []const u8 = "",
+    started_ms: i64 = 0,
+    inspect_calls: usize = 0,
+    last_sender_mode: []const u8 = "",
+
+    fn execute(
+        _: *anyopaque,
+        _: []const u8,
+        _: tool_dispatch.DispatchContext,
+        _: tool_dispatch.ToolInput,
+    ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+        return error.OutOfMemory;
+    }
+
+    fn inspect(
+        raw: *anyopaque,
+        _: []const u8,
+        _: []const u8,
+        sender_mode: []const u8,
+    ) tool_dispatch.SessionMessageTargetInfo {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        self.inspect_calls += 1;
+        self.last_sender_mode = sender_mode;
+        var info: tool_dispatch.SessionMessageTargetInfo = .{
+            .scope = self.scope,
+            .started_ms = self.started_ms,
+        };
+        const handle_n = @min(self.handle.len, info.handle_buf.len);
+        @memcpy(info.handle_buf[0..handle_n], self.handle[0..handle_n]);
+        info.handle_len = @intCast(handle_n);
+        const id_n = @min(self.id.len, info.id_buf.len);
+        @memcpy(info.id_buf[0..id_n], self.id[0..id_n]);
+        info.id_len = @intCast(id_n);
+        return info;
+    }
+
+    fn handleFor(self: *@This()) tool_dispatch.SessionMessageHandle {
+        return .{
+            .ctx = @ptrCast(self),
+            .self_id = "self-session-1",
+            .execute_fn = execute,
+            .inspect_target_fn = inspect,
+        };
+    }
+} else void;
+
+test "session_message read-only fast path respects deny rules and mode while send requires review" {
+    if (comptime !tool_dispatch.session_message_supported) return;
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+
+    var fake: FakeAutoClassifier = .{};
+    var stub: TestSessionMessageStub = .{
+        .scope = .same_workspace_same_class,
+        .handle = "peer-same",
+        .id = "sess-same-1",
+        .started_ms = 1234,
+    };
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify),
+    );
+    input.tool_registry = test_builtin_tools.registry;
+    input.session_message = stub.handleFor();
+
+    var tainted = input;
+    tainted.peer_tainted = true;
+
+    var deny_rules = [_]types.PermissionRule{.{
+        .permission = @constCast("session_message"),
+        .pattern = @constCast("*"),
+        .action = .deny,
+    }};
+    var denied = input;
+    denied.permission_rules = .{ .rules = &deny_rules };
+
+    const list_call: ToolCall = .{ .id = "sm-list", .name = "session_message", .arguments_json = "{\"action\":\"list\"}" };
+    const status_call: ToolCall = .{ .id = "sm-status", .name = "session_message", .arguments_json = "{\"action\":\"status\"}" };
+    const send_call: ToolCall = .{ .id = "sm-send", .name = "session_message", .arguments_json = "{\"action\":\"send\",\"to\":\"@peer-same\",\"message\":\"hi\"}" };
+
+    for ([_]ToolCall{ list_call, status_call }) |call| {
+        const clean_out = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+        try std.testing.expectEqual(ToolPermissionDecision.once, clean_out.decision);
+        try std.testing.expect(clean_out.session_message_pin == null);
+        try std.testing.expectEqual(ToolPermissionDecision.once, (try requestPermissionOutcome(tainted, arena, call, .auto, &.{})).decision);
+        try std.testing.expectEqual(ToolPermissionDecision.policy_denied, (try requestPermissionOutcome(denied, arena, call, .auto, &.{})).decision);
+    }
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+
+    try std.testing.expectEqual(ToolPermissionDecision.policy_denied, (try requestPermissionOutcome(denied, arena, send_call, .auto, &.{})).decision);
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+
+    var tainted_disabled = tainted;
+    tainted_disabled.auto_classifier = permission_auto_classifier.Classifier.disabled();
+    const blocked = try requestPermissionOutcome(tainted_disabled, arena, send_call, .auto, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.deny, blocked.decision);
+    try std.testing.expect(blocked.auto_review_failure == .reviewer_unconfigured);
+    try std.testing.expect(blocked.session_message_pin == null);
+
+    var prompter: SequencePrompter = .{ .decisions = &.{.once} };
+    var ask_input = input;
+    ask_input.permission_prompter = prompter.prompter();
+    try std.testing.expectEqual(ToolPermissionDecision.once, (try requestPermissionOutcome(ask_input, arena, send_call, .ask, &.{})).decision);
+    try std.testing.expectEqual(@as(usize, 1), prompter.calls);
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+}
+
+test "session_message send routes through auto_classifier with proven recipient bindings and pin" {
+    if (comptime !tool_dispatch.session_message_supported) return;
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+
+    var fake: FakeAutoClassifier = .{};
+    var stub: TestSessionMessageStub = .{};
+    var enabled = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify),
+    );
+    enabled.tool_registry = test_builtin_tools.registry;
+    enabled.session_message = stub.handleFor();
+
+    var disabled = enabled;
+    disabled.auto_classifier = permission_auto_classifier.Classifier.disabled();
+
+    const send_call: ToolCall = .{ .id = "sm-send", .name = "session_message", .arguments_json = "{\"action\":\"send\",\"to\":\"@peer-x\",\"message\":\"hi\"}" };
+
+    const cases = [_]struct {
+        scope: tool_dispatch.SessionMessageTargetScope,
+        handle: []const u8,
+        id: []const u8,
+        started_ms: i64,
+        expected_scope: ?[]const u8,
+        expected_pin_scope: ?command_admission.SessionMessagePinScope,
+    }{
+        .{ .scope = .same_workspace_same_class, .handle = "peer-same", .id = "sess-same", .started_ms = 1001, .expected_scope = "same_workspace_same_class", .expected_pin_scope = .same_workspace_same_class },
+        .{ .scope = .cross_workspace, .handle = "peer-cw", .id = "sess-cw", .started_ms = 1002, .expected_scope = "cross_workspace", .expected_pin_scope = .cross_workspace },
+        .{ .scope = .cross_class, .handle = "peer-cc", .id = "sess-cc", .started_ms = 1003, .expected_scope = "cross_class", .expected_pin_scope = .cross_class },
+        .{ .scope = .unknown, .handle = "peer-unk", .id = "sess-unk", .started_ms = 1004, .expected_scope = null, .expected_pin_scope = null },
+    };
+
+    for (cases, 0..) |case, idx| {
+        stub.scope = case.scope;
+        stub.handle = case.handle;
+        stub.id = case.id;
+        stub.started_ms = case.started_ms;
+        fake.proven_session_message_recipient = null;
+
+        const unavailable = try requestPermissionOutcome(disabled, arena, send_call, .auto, &.{});
+        try std.testing.expectEqual(ToolPermissionDecision.deny, unavailable.decision);
+        try std.testing.expect(unavailable.denial_reason == .review_unavailable);
+        try std.testing.expect(unavailable.auto_review_failure == .reviewer_unconfigured);
+        try std.testing.expect(unavailable.session_message_pin == null);
+
+        const reviewed = try requestPermissionOutcome(enabled, arena, send_call, .auto, &.{});
+        try std.testing.expectEqual(ToolPermissionDecision.once, reviewed.decision);
+        try std.testing.expectEqual(idx + 1, fake.calls);
+        try std.testing.expectEqual(idx + 1, stub.inspect_calls);
+        try std.testing.expectEqualStrings("auto", stub.last_sender_mode);
+        if (case.expected_scope) |expected_scope| {
+            const recipient = fake.proven_session_message_recipient orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqualStrings(expected_scope, recipient.scope);
+            try std.testing.expectEqualStrings(case.handle, recipient.handle);
+            const pin = reviewed.session_message_pin orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqualStrings(case.id, pin.id());
+            try std.testing.expectEqual(case.started_ms, pin.started_ms);
+            try std.testing.expectEqual(case.expected_pin_scope.?, pin.scope);
+        } else {
+            try std.testing.expect(fake.proven_session_message_recipient == null);
+            try std.testing.expect(reviewed.session_message_pin == null);
+        }
+    }
+
+    stub.scope = .same_workspace_same_class;
+    stub.handle = "peer-same";
+    stub.id = "sess-same";
+    stub.started_ms = 1001;
+    fake.decision = .caution;
+    const cautioned = try requestPermissionOutcome(enabled, arena, send_call, .auto, &.{});
+    try std.testing.expect(cautioned.decision.isDenied());
+    try std.testing.expect(cautioned.session_message_pin == null);
 }

@@ -264,7 +264,7 @@ comptime {
 }
 
 /// Zero-heap-allocation equivalent of `isPeerFrame` for callers without an
-/// allocator (such as `checkpoint.agentOpener`). Scans top-level keys and
+/// allocator. Scans top-level keys and
 /// values (including JSON escape chunks) using a bounded stack buffer and
 /// rejects duplicate `PeerSender` keys, non-string field values, or nesting
 /// past `json_depth.max_depth` without allocating.

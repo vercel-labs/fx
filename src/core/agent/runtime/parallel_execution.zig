@@ -496,7 +496,7 @@ comptime {
         &.{ "skill_locations", "credential", "root_user_intent_context", "root_user_evidence_complete", "authorized_image_catalog", "current_turn_messages", "peer_tainted", "advertised_dynamic_tool_names", "agent_settings", "toolbox_behind", "toolbox_mcp_servers", "presentation_group_id", "trace_turn_id", "trace_step_id" },
         &.{ "call", "permission_mode", "session_grants", "live_authority", "classification_complete", "lifecycle_id" },
         &.{ "call_allocator", "result_allocator" },
-        &.{ "observer", "handoff_allocator", "authority", "root_user_messages", "expected_mcp_runtime_generation", "expected_mcp_binding", "command_timeout_started_ms", "command_replay_capture", "command_replay_unavailable", "has_trailing_ready_call" },
+        &.{ "observer", "handoff_allocator", "authority", "root_user_messages", "expected_mcp_runtime_generation", "expected_mcp_binding", "command_timeout_started_ms", "command_replay_capture", "command_replay_unavailable", "has_trailing_ready_call", "session_message_pin" },
     });
     // ToolExecutionResult (26 fields): copy_value, dupe_owned, reject, reject_and_release.
     assertExhaustiveFieldGroups(ToolExecutionResult, &.{

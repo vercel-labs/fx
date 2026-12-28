@@ -30,6 +30,7 @@ const command_output_content = @import("../tooling/command_output_content.zig");
 const language_script = @import("../shared/language_script.zig");
 const types = @import("../shared/types.zig");
 const agent_frame = @import("../shared/agent_frame.zig");
+const history_range = @import("../shared/history_range.zig");
 const model_provider = @import("../config/model_provider.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const StartupState = @import("../config/startup_state.zig").StartupState;
@@ -2126,9 +2127,7 @@ pub const WorkerRuntime = struct {
         if (prompt.author != .user and agent_frame.isPeerTaintedFrameNoAlloc(prompt.prompt)) return true;
         if (prompt.resumed.checkpoint) |checkpoint| {
             if (checkpoint.execution.peer_tainted_prefix) return true;
-            for (checkpoint.execution.steering) |item| {
-                if (item.peer_tainted or agent_frame.isPeerTaintedFrameNoAlloc(item.text)) return true;
-            }
+            if (history_range.steeringHasPeerTaint(checkpoint.execution.steering)) return true;
         }
         return false;
     }
@@ -3785,6 +3784,7 @@ pub const WorkerRuntime = struct {
         // One stable pass takes this turn's prompts and keeps the rest in
         // order, so a boundary costs the same however many wait.
         var kept: usize = 0;
+        var taken: usize = 0;
         for (self.queued_prompts.items) |prompt| {
             if (prompt.delivery.activeTurnId() != turn_id) {
                 self.queued_prompts.items[kept] = prompt;
@@ -3795,10 +3795,11 @@ pub const WorkerRuntime = struct {
                 receipt.state.store(.applied, .seq_cst);
                 debug_trace.eventf("subagent", "feedback_applied", .{}, "operation={s}", .{receipt.operation_id});
             }
-            if (prompt.peer_tainted or prompt.author == .peer or (prompt.author != .user and agent_frame.isPeerTaintedFrameNoAlloc(prompt.prompt))) {
+            if (messages[taken].peer_tainted) {
                 self.last_begun_turn_peer_tainted = true;
                 if (turn_id != 0) self.last_tainted_turn_id = turn_id;
             }
+            taken += 1;
             if (typedByUser(prompt)) self.noteTypedLocked(alloc, turn_id, prompt.prompt);
             self.noteSteeringUnsentLocked(prompt);
             freeQueuedPrompt(alloc, prompt);
@@ -4251,12 +4252,41 @@ pub const WorkerRuntime = struct {
         return drop;
     }
 
+    pub const DroppedPeerId = struct {
+        buf: [peer_msg_id_bytes]u8 = @splat(0),
+        len: u8 = 0,
+
+        pub fn slice(self: *const @This()) []const u8 {
+            return self.buf[0..@min(@as(usize, self.len), self.buf.len)];
+        }
+    };
+
+    pub const DropPeerResult = struct {
+        dropped: usize = 0,
+        ids_len: usize = 0,
+        overflow: bool = false,
+    };
+
+    fn collectDroppedPeerId(result: *DropPeerResult, out: []DroppedPeerId, id: []const u8) void {
+        if (id.len == 0) return;
+        if (result.ids_len < out.len) {
+            var entry: DroppedPeerId = .{ .len = @intCast(id.len) };
+            @memcpy(entry.buf[0..id.len], id);
+            out[result.ids_len] = entry;
+            result.ids_len += 1;
+        } else {
+            result.overflow = true;
+        }
+    }
+
     /// Drops only `.peer` prompts from `held_back_feedback` and `queued_prompts`,
-    /// keeping `.child`, `.parent`, and `.user` items intact. `alloc` is the queue's.
-    pub fn dropPeerMessages(self: *WorkerRuntime, alloc: std.mem.Allocator) usize {
+    /// keeping `.child`, `.parent`, and `.user` items intact, and records each
+    /// non-empty `peer_msg_id` into `out` (setting `overflow` if `out` is full).
+    /// `alloc` is the queue's.
+    pub fn dropPeerMessagesCollecting(self: *WorkerRuntime, alloc: std.mem.Allocator, out: []DroppedPeerId) DropPeerResult {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
-        var dropped: usize = 0;
+        var result: DropPeerResult = .{};
         var held_index: usize = 0;
         while (held_index < self.held_back_feedback.items.len) {
             if (self.held_back_feedback.items[held_index].author != .peer) {
@@ -4265,7 +4295,8 @@ pub const WorkerRuntime = struct {
             }
             const prompt = self.held_back_feedback.orderedRemove(held_index);
             debug_trace.eventf("worker", "agent_message_dropped", .{ .turn_id = prompt.turn_id }, "author=peer reason=stopped_by_user", .{});
-            dropped += 1;
+            result.dropped += 1;
+            collectDroppedPeerId(&result, out, prompt.peerMsgId());
             freeQueuedPrompt(alloc, prompt);
         }
         var index: usize = 0;
@@ -4277,7 +4308,8 @@ pub const WorkerRuntime = struct {
             }
             const prompt = self.queued_prompts.orderedRemove(index);
             debug_trace.eventf("worker", "agent_message_dropped", .{ .turn_id = prompt.turn_id }, "author=peer reason=stopped_by_user", .{});
-            dropped += 1;
+            result.dropped += 1;
+            collectDroppedPeerId(&result, out, prompt.peerMsgId());
             removed = true;
             freeQueuedPrompt(alloc, prompt);
         }
@@ -4285,7 +4317,13 @@ pub const WorkerRuntime = struct {
             types.freeHistoryTurnSlice(alloc, self.queued_history);
             self.queued_history = &.{};
         }
-        return dropped;
+        return result;
+    }
+
+    /// Drops only `.peer` prompts from `held_back_feedback` and `queued_prompts`,
+    /// keeping `.child`, `.parent`, and `.user` items intact. `alloc` is the queue's.
+    pub fn dropPeerMessages(self: *WorkerRuntime, alloc: std.mem.Allocator) usize {
+        return self.dropPeerMessagesCollecting(alloc, &.{}).dropped;
     }
 
     pub fn hasPeerActivity(self: *WorkerRuntime) bool {
@@ -18227,6 +18265,65 @@ test "dropPeerMessages removes only peer prompts from held-back and queued lists
     try std.testing.expectEqual(@as(usize, 1), peer_only.queued_history.len);
     try std.testing.expectEqual(@as(usize, 1), peer_only.dropPeerMessages(alloc));
     try std.testing.expectEqual(@as(usize, 0), peer_only.queued_history.len);
+}
+
+test "dropPeerMessagesCollecting records dropped peer message ids and flags overflow" {
+    const alloc = std.testing.allocator;
+    var runtime: WorkerRuntime = .{};
+    defer runtime.deinit(alloc);
+
+    const setId = struct {
+        fn apply(prompt: *QueuedPrompt, id: []const u8) void {
+            prompt.peer_msg_id_len = @intCast(id.len);
+            @memcpy(prompt.peer_msg_id[0..id.len], id);
+        }
+    }.apply;
+
+    var held = try makePrompt(alloc, "held peer", "model");
+    errdefer freeQueuedPrompt(alloc, held);
+    held.author = .peer;
+    setId(&held, "id-held-1");
+    try runtime.held_back_feedback.append(alloc, held);
+
+    var queued_no_id = try makePrompt(alloc, "queued no id", "model");
+    queued_no_id.author = .peer;
+    try runtime.postMail(alloc, queued_no_id);
+
+    var queued_child = try makePrompt(alloc, "queued child", "model");
+    queued_child.author = .child;
+    setId(&queued_child, "id-child");
+    try runtime.postMail(alloc, queued_child);
+
+    var queued = try makePrompt(alloc, "queued peer", "model");
+    queued.author = .peer;
+    queued.mail = .message;
+    setId(&queued, "id-queued-2");
+    try runtime.postMail(alloc, queued);
+
+    var out: [2]WorkerRuntime.DroppedPeerId = undefined;
+    const res = runtime.dropPeerMessagesCollecting(alloc, &out);
+    try std.testing.expectEqual(@as(usize, 3), res.dropped);
+    try std.testing.expectEqual(@as(usize, 2), res.ids_len);
+    try std.testing.expect(!res.overflow);
+    try std.testing.expectEqualStrings("id-held-1", out[0].slice());
+    try std.testing.expectEqualStrings("id-queued-2", out[1].slice());
+    try std.testing.expectEqual(@as(usize, 1), runtime.queued_prompts.items.len);
+
+    var p1 = try makePrompt(alloc, "p1", "model");
+    p1.author = .peer;
+    setId(&p1, "m1");
+    try runtime.postMail(alloc, p1);
+    var p2 = try makePrompt(alloc, "p2", "model");
+    p2.author = .peer;
+    setId(&p2, "m2");
+    try runtime.postMail(alloc, p2);
+
+    var small: [1]WorkerRuntime.DroppedPeerId = undefined;
+    const overflowed = runtime.dropPeerMessagesCollecting(alloc, &small);
+    try std.testing.expectEqual(@as(usize, 2), overflowed.dropped);
+    try std.testing.expectEqual(@as(usize, 1), overflowed.ids_len);
+    try std.testing.expect(overflowed.overflow);
+    try std.testing.expectEqualStrings("m1", small[0].slice());
 }
 
 test "hasPeerActivity tracks reservations, active peer and tainted turns, and queued or held peer prompts" {

@@ -139,7 +139,7 @@ pub const Doorbell = struct {
     /// `live` lock intact so another local user cannot reclaim the fallback
     /// directory name while contact offers still advertise it. Call `close`
     /// after all offers are withdrawn.
-    pub fn closeSocket(self: *Doorbell) void {
+    fn closeSocket(self: *Doorbell) void {
         if (comptime !sys.supported) return;
         if (self.sock_fd >= 0) {
             sys.closeFd(self.sock_fd);

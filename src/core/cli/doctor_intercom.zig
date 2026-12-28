@@ -93,7 +93,7 @@ fn appendIntercomReport(
     }
     if (report.bad_permissions > 0) {
         if (wrote) w.writeAll(sep) catch return error.OutOfMemory;
-        w.print("{d} intercom director{s} writable by group/other or symlinked", .{
+        w.print("{d} intercom director{s} accessible by group/other or symlinked", .{
             report.bad_permissions,
             if (report.bad_permissions == 1) "y is" else "ies are",
         }) catch return error.OutOfMemory;
@@ -171,7 +171,7 @@ fn checkIntercomReports(alloc: Allocator) !void {
     try std.testing.expect(std.mem.find(u8, checks.items[2].fix.?, Area.again(.sessions)) != null);
 
     try std.testing.expectEqual(CheckStatus.fail, checks.items[3].status);
-    try std.testing.expect(std.mem.find(u8, checks.items[3].detail, "1 intercom directory is writable by group/other or symlinked") != null);
+    try std.testing.expect(std.mem.find(u8, checks.items[3].detail, "1 intercom directory is accessible by group/other or symlinked") != null);
     try std.testing.expect(std.mem.find(u8, checks.items[3].fix.?, Area.again(.sessions)) != null);
 
     try std.testing.expectEqual(CheckStatus.ok, checks.items[4].status);

@@ -254,7 +254,7 @@ pub const Offer = struct {
 };
 
 /// What one scan found. Everything lives in `arena`; `deinit` frees it.
-const Scan = struct {
+pub const Scan = struct {
     arena: std.heap.ArenaAllocator,
     /// Live chats on this host, deduplicated per session id to the newest
     /// `(started_ms, activity_ms, nonce16)`.

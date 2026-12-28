@@ -1923,7 +1923,6 @@ pub const SessionRuntime = struct {
         prepared: HistoryTurn,
     ) void {
         var turn = prepared;
-        self.agent.notePeerSeenForTurn(turn);
         core_types.dropSavedExecution(alloc, &turn);
         if (isCurrentCompactionCheckpoint(turn)) {
             self.disarmCacheWarming("history_compacted");
@@ -1946,7 +1945,6 @@ pub const SessionRuntime = struct {
         self.agent.dropHistory(alloc);
         self.agent.history.deinit(alloc);
         self.agent.history = std.ArrayList(HistoryTurn).fromOwnedSlice(history);
-        self.agent.notePeerSeenInHistory(self.agent.history.items);
         self.agent.fresh = false;
         self.unversioned_history_len = if (uncertain) history.len else 0;
     }
@@ -1957,7 +1955,6 @@ pub const SessionRuntime = struct {
         errdefer if (owns_turn) freeHistoryTurn(alloc, turn);
 
         try self.agent.history.append(alloc, turn);
-        self.agent.notePeerSeenForTurn(turn);
         owns_turn = false;
     }
 

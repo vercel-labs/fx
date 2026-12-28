@@ -80,26 +80,78 @@ pub const session_message_supported = experiment_build.native and build_options.
 pub const session_message_unavailable_message =
     "{\"ok\":false,\"status\":\"failed\",\"message_id\":\"\",\"detail\":\"session_message is unavailable in this session.\",\"retryable\":false}";
 
+pub const SessionMessageTargetScope = if (session_message_supported) enum {
+    unknown,
+    same_workspace_same_class,
+    cross_workspace,
+    cross_class,
+} else void;
+
+pub const SessionMessageTargetInfo = if (session_message_supported) struct {
+    scope: SessionMessageTargetScope = .unknown,
+    handle_buf: [64]u8 = undefined,
+    handle_len: u8 = 0,
+    id_buf: [64]u8 = undefined,
+    id_len: u8 = 0,
+    started_ms: i64 = 0,
+
+    pub fn handle(self: *const @This()) []const u8 {
+        return self.handle_buf[0..self.handle_len];
+    }
+
+    pub fn id(self: *const @This()) []const u8 {
+        return self.id_buf[0..self.id_len];
+    }
+} else void;
+
+pub const SessionMessagePin = if (session_message_supported) struct {
+    id_buf: [64]u8 = undefined,
+    id_len: u8 = 0,
+    started_ms: i64 = 0,
+    scope: SessionMessageTargetScope = .unknown,
+
+    pub fn id(self: *const @This()) []const u8 {
+        return self.id_buf[0..self.id_len];
+    }
+
+    pub fn fromInfo(info: SessionMessageTargetInfo) @This() {
+        return .{
+            .id_buf = info.id_buf,
+            .id_len = info.id_len,
+            .started_ms = info.started_ms,
+            .scope = info.scope,
+        };
+    }
+} else void;
+
 /// Per-instance capability handle for `session_message`. Always `null` for
 /// subagents, `fx ask`, ACP, libfx, or when `experimental.walkie_talkie` is off.
 pub const SessionMessageHandle = if (session_message_supported) struct {
     ctx: *anyopaque,
     /// Calling session's validated id (borrowed for the duration of the call).
     self_id: []const u8,
-    /// Optional monotonic latch updated when `list` sees at least one peer.
-    peer_seen: ?*std.atomic.Value(bool) = null,
     /// Runs `list`, `send`, or `status` in the native intercom host without
     /// coupling `tool_dispatch` or `session_message` to `src/core/intercom/`.
     execute_fn: *const fn (
         ctx: *anyopaque,
         self_id: []const u8,
-        peer_seen: ?*std.atomic.Value(bool),
         dispatch_ctx: DispatchContext,
         input: ToolInput,
     ) DispatchError!ToolResult,
+    inspect_target_fn: ?*const fn (
+        ctx: *anyopaque,
+        self_id: []const u8,
+        target: []const u8,
+        sender_mode: []const u8,
+    ) SessionMessageTargetInfo = null,
 
     pub fn execute(self: @This(), dispatch_ctx: DispatchContext, input: ToolInput) DispatchError!ToolResult {
-        return self.execute_fn(self.ctx, self.self_id, self.peer_seen, dispatch_ctx, input);
+        return self.execute_fn(self.ctx, self.self_id, dispatch_ctx, input);
+    }
+
+    pub fn inspectTarget(self: @This(), target: []const u8, sender_mode: []const u8) SessionMessageTargetInfo {
+        const f = self.inspect_target_fn orelse return .{};
+        return f(self.ctx, self.self_id, target, sender_mode);
     }
 } else void;
 
@@ -358,6 +410,7 @@ pub const DispatchContext = struct {
     monitor_output: ?monitor.CaptureConfig = null,
     /// Per-instance handle for `session_message`. Always `null` when unavailable.
     session_message: if (session_message_supported) ?SessionMessageHandle else void = if (session_message_supported) null else {},
+    session_message_pin: if (session_message_supported) ?SessionMessagePin else void = if (session_message_supported) null else {},
     /// Whether this call executes in a `.peer` (or peer-tainted) turn, used to
     /// increment the outbound `session_message` hop counter.
     session_message_peer_turn: bool = false,
@@ -648,6 +701,7 @@ pub const CallPresentation = struct {
     activity_kind: core_types.ToolActivityKind,
     action_label: []const u8,
     completed_action_label: []const u8,
+    failed_action_label: if (session_message_supported) ?[]const u8 else void = if (session_message_supported) null else {},
     label_arg_kind: LabelArgKind,
     label_arg_default: []const u8,
 };

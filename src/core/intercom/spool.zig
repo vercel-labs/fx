@@ -38,6 +38,8 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
 const DirStamp = sys.DirStamp;
+const StrictString = contact.StrictString;
+const StrictInt = contact.StrictInt;
 
 const version: i64 = 1;
 const inbox_domain = "fx-intercom-inbox-v1\x00";
@@ -126,7 +128,7 @@ pub const SpoolMessage = struct {
 
 pub const AckStatus = enum { delivered, denied, rejected, expired };
 
-pub const AckRecord = struct {
+const AckRecord = struct {
     msg_id: []const u8,
     status: AckStatus,
     reason: ?[]const u8 = null,
@@ -137,7 +139,7 @@ pub const AckRecord = struct {
     body_hash: ?[64]u8 = null,
 };
 
-pub const ReadMessageResult = union(enum) {
+const ReadMessageResult = union(enum) {
     ok: SpoolMessage,
     invalid,
     hop_limit,
@@ -187,51 +189,6 @@ const WireAck = struct {
     body_hash: ?[]const u8 = null,
 };
 
-/// JSON string only (rejects `std.json`'s byte-array coercion for `[]const u8`,
-/// keeping `core/intercom/` `std`-only).
-const StrictString = struct {
-    value: []const u8,
-
-    pub fn jsonParse(
-        allocator: Allocator,
-        source: anytype,
-        options: std.json.ParseOptions,
-    ) std.json.ParseError(@TypeOf(source.*))!StrictString {
-        if (try source.peekNextTokenType() != .string) return error.UnexpectedToken;
-        return switch (try source.nextAllocMax(allocator, options.allocate.?, options.max_value_len.?)) {
-            inline .string, .allocated_string => |s| .{ .value = s },
-            else => error.UnexpectedToken,
-        };
-    }
-};
-
-/// JSON integer number only (rejects quoted strings, `-0`, `+`, `_`, floats,
-/// scientific notation, hex literals, and `f128` rounding).
-fn StrictInt(comptime T: type) type {
-    return struct {
-        value: T,
-
-        pub fn jsonParse(
-            allocator: Allocator,
-            source: anytype,
-            options: std.json.ParseOptions,
-        ) std.json.ParseError(@TypeOf(source.*))!@This() {
-            if (try source.peekNextTokenType() != .number) return error.UnexpectedToken;
-            const token = try source.nextAllocMax(allocator, .alloc_if_needed, options.max_value_len.?);
-            defer switch (token) {
-                .allocated_number => |s| allocator.free(s),
-                else => {},
-            };
-            const slice = switch (token) {
-                inline .number, .allocated_number => |s| s,
-                else => return error.UnexpectedToken,
-            };
-            if (!std.json.isNumberFormattedLikeAnInteger(slice)) return error.InvalidNumber;
-            return .{ .value = try std.fmt.parseInt(T, slice, 10) };
-        }
-    };
-}
-
 const WireMessageDecode = struct {
     version: StrictInt(i64),
     msg_id: StrictString,
@@ -258,7 +215,7 @@ const WireAckDecode = struct {
     body_hash: ?StrictString = null,
 };
 
-pub fn validMsgId(id: []const u8) bool {
+fn validMsgId(id: []const u8) bool {
     return id.len == msg_id_bytes and sys.validHexLower(id);
 }
 
@@ -323,7 +280,7 @@ fn validAck(ack: AckRecord) bool {
 }
 
 /// Returns the lowercase hexadecimal SHA-256 digest of a spool message `body`.
-pub fn computeBodyHash(body: []const u8) [64]u8 {
+fn computeBodyHash(body: []const u8) [64]u8 {
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(body, &digest, .{});
     return std.fmt.bytesToHex(digest, .lower);
@@ -470,7 +427,7 @@ fn formatFileName(buf: *[file_name_bytes]u8, sent_ms: i64, msg_id: []const u8, s
     return std.mem.print(buf, "{x:0>16}-{s}-{s}.json", .{ ts, msg_id, sender_hex }) catch unreachable;
 }
 
-pub const ParsedFileName = struct {
+const ParsedFileName = struct {
     sent_ms: i64,
     msg_id: [msg_id_bytes]u8,
     sender_hex: [16]u8,
@@ -690,23 +647,6 @@ pub const DrainSession = struct {
         return ackExistsForSender(self.ack_dir, sender_hex, msg_id) catch false;
     }
 
-    /// Checks whether `ack/` holds `msg_id` (legacy `<msg_id32>.json` or any
-    /// sender-scoped `*-<msg_id32>.json`). Prefer `hasAckForSender` when the
-    /// sender hash is known so distinct senders cannot collide.
-    pub fn hasAck(self: *const DrainSession, msg_id: []const u8) bool {
-        if (!validMsgId(msg_id)) return false;
-        if (ackExistsLegacy(self.ack_dir, msg_id) catch false) return true;
-        var it = self.ack_dir.iterate();
-        var scanned: usize = 0;
-        while (it.next(self.io) catch return false) |entry| {
-            if (scanned == max_sweep_scan_entries) break;
-            scanned += 1;
-            const parsed = parseAckFileName(entry.name) orelse continue;
-            if (std.mem.eql(u8, &parsed.msg_id, msg_id)) return true;
-        }
-        return false;
-    }
-
     /// Reads and validates `entry` from `new/` using `O_NOFOLLOW` and
     /// single-link UID ownership checks (`sys.openRegularAt`). Returned string
     /// slices inside `.ok` are owned by `arena`.
@@ -764,21 +704,11 @@ pub const DrainSession = struct {
 
 pub const EnqueueResult = enum { queued, duplicate, queue_full };
 
-pub const AckWriteResult = enum { written, already_exists };
+const AckWriteResult = enum { written, already_exists };
 
 fn ackExistsForSender(ack_dir: Io.Dir, sender_hex: *const [16]u8, msg_id: []const u8) !bool {
     var name_buf: [ack_file_name_bytes]u8 = undefined;
     const name = formatAckName(&name_buf, sender_hex, msg_id) orelse return false;
-    _ = sys.statAtNoFollow(ack_dir.handle, name) catch |err| switch (err) {
-        error.FileNotFound => return false,
-        else => return err,
-    };
-    return true;
-}
-
-fn ackExistsLegacy(ack_dir: Io.Dir, msg_id: []const u8) !bool {
-    var name_buf: [legacy_ack_file_name_bytes]u8 = undefined;
-    const name = formatLegacyAckName(&name_buf, msg_id) orelse return false;
     _ = sys.statAtNoFollow(ack_dir.handle, name) catch |err| switch (err) {
         error.FileNotFound => return false,
         else => return err,
@@ -862,7 +792,7 @@ pub fn readAckForSender(
 /// a unique sender-scoped `<sender_hex16>-<msg_id32>.json`, failing closed with
 /// `.read_error` if multiple senders share `msg_id` or the scan caps out).
 /// Prefer `readAckForSender` whenever the sender identity is known.
-pub fn readAck(
+fn readAck(
     arena: Allocator,
     io: Io,
     scope_dir: Io.Dir,
@@ -911,43 +841,10 @@ pub fn matchPendingBodyForSender(
     source: Source,
     expected_body: []const u8,
 ) Allocator.Error!PendingBodyMatch {
-    return matchPendingBodyImpl(arena, io, scope_dir, session_id, from_id, msg_id, source, expected_body);
-}
-
-/// Checks whether a pending `<scope_dir>/inbox/<hash64>/new/` entry for
-/// `msg_id` has the expected `source` and `expected_body` (used to distinguish
-/// idempotent retries from conflicting bodies without modifying the spool).
-pub fn matchPendingBody(
-    arena: Allocator,
-    io: Io,
-    scope_dir: Io.Dir,
-    session_id: []const u8,
-    msg_id: []const u8,
-    source: Source,
-    expected_body: []const u8,
-) Allocator.Error!PendingBodyMatch {
-    return matchPendingBodyImpl(arena, io, scope_dir, session_id, null, msg_id, source, expected_body);
-}
-
-fn matchPendingBodyImpl(
-    arena: Allocator,
-    io: Io,
-    scope_dir: Io.Dir,
-    session_id: []const u8,
-    from_id: ?[]const u8,
-    msg_id: []const u8,
-    source: Source,
-    expected_body: []const u8,
-) Allocator.Error!PendingBodyMatch {
     if (comptime !sys.supported) return .read_error;
-    if (!validSessionId(session_id) or !validMsgId(msg_id)) return .invalid;
-    var sender_hex_buf: [16]u8 = undefined;
-    var expected_sender_hex: ?*const [16]u8 = null;
-    if (from_id) |fid| {
-        if (!validSenderId(fid)) return .invalid;
-        senderHash16(fid, &sender_hex_buf);
-        expected_sender_hex = &sender_hex_buf;
-    }
+    if (!validSessionId(session_id) or !validSenderId(from_id) or !validMsgId(msg_id)) return .invalid;
+    var sender_hex: [16]u8 = undefined;
+    senderHash16(from_id, &sender_hex);
     const new_dir = switch (openInboxSubdir(io, scope_dir, session_id, new_dir_name)) {
         .dir => |d| d,
         .not_found => return .not_found,
@@ -956,15 +853,12 @@ fn matchPendingBodyImpl(
     defer new_dir.close(io);
     var it = new_dir.iterate();
     var scanned: usize = 0;
-    var saw_other_source = false;
     while (it.next(io) catch return .read_error) |entry| {
         if (scanned == max_scan_entries) return .read_error;
         scanned += 1;
         const parsed = parseFileName(entry.name) orelse continue;
         if (!std.mem.eql(u8, &parsed.msg_id, msg_id)) continue;
-        if (expected_sender_hex) |sh| {
-            if (!std.mem.eql(u8, &parsed.sender_hex, sh)) continue;
-        }
+        if (!std.mem.eql(u8, &parsed.sender_hex, &sender_hex)) continue;
         const file = sys.openRegularAt(new_dir, entry.name, false) catch |err| switch (err) {
             error.FileNotFound => continue,
             else => return .read_error,
@@ -980,17 +874,10 @@ fn matchPendingBodyImpl(
             error.Invalid, error.Incompatible => .invalid,
         };
         if (!std.mem.eql(u8, msg.msg_id, msg_id)) return .invalid;
-        if (from_id) |fid| {
-            if (!std.mem.eql(u8, msg.from_id, fid)) continue;
-            return if (msg.source == source and std.mem.eql(u8, msg.body, expected_body)) .match else .mismatch;
-        }
-        if (msg.source != source) {
-            saw_other_source = true;
-            continue;
-        }
-        return if (std.mem.eql(u8, msg.body, expected_body)) .match else .mismatch;
+        if (!std.mem.eql(u8, msg.from_id, from_id)) continue;
+        return if (msg.source == source and std.mem.eql(u8, msg.body, expected_body)) .match else .mismatch;
     }
-    return if (saw_other_source) .mismatch else .not_found;
+    return .not_found;
 }
 
 fn evictOldestAcksIfFull(io: Io, ack_dir: Io.Dir, max_keep: usize) void {
@@ -1361,6 +1248,51 @@ fn sweepTmpDir(io: Io, tmp_dir: Io.Dir, new_dir: ?Io.Dir, ack_dir: Io.Dir, now_n
     }
 }
 
+const ReconcileStats = struct {
+    orphans: usize = 0,
+    removed: usize = 0,
+    complete: bool = true,
+};
+
+fn reconcileAckedPending(io: Io, new_dir: Io.Dir, ack_dir: Io.Dir, unlink: bool) ReconcileStats {
+    var stats: ReconcileStats = .{};
+    var synced_ack = false;
+    var it = new_dir.iterate();
+    var scanned: usize = 0;
+    while (true) {
+        const entry = (it.next(io) catch {
+            stats.complete = false;
+            break;
+        }) orelse break;
+        if (scanned == max_scan_entries) {
+            stats.complete = false;
+            break;
+        }
+        scanned += 1;
+        const parsed = parseFileName(entry.name) orelse continue;
+        const has_existing = ackExistsForSender(ack_dir, &parsed.sender_hex, &parsed.msg_id) catch {
+            stats.complete = false;
+            continue;
+        };
+        if (!has_existing) continue;
+        stats.orphans += 1;
+        if (!unlink) continue;
+        if (!synced_ack) {
+            sys.trySyncDir(ack_dir) catch {
+                stats.complete = false;
+                break;
+            };
+            synced_ack = true;
+        }
+        if (sys.tryUnlinkAt(new_dir, entry.name)) {
+            stats.removed += 1;
+        } else {
+            stats.complete = false;
+        }
+    }
+    return stats;
+}
+
 fn sweepLockedInbox(io: Io, tmp_dir: Io.Dir, new_dir_opt: ?Io.Dir, ack_dir: Io.Dir, now_ms: i64, now_ns: i128) void {
     sweepTmpDir(io, tmp_dir, new_dir_opt, ack_dir, now_ns);
 
@@ -1368,21 +1300,7 @@ fn sweepLockedInbox(io: Io, tmp_dir: Io.Dir, new_dir_opt: ?Io.Dir, ack_dir: Io.D
     // `writeAckOnce` and `unlinkAt`) before sweeping `ack/`, so write-once acks
     // are never aged out and replaced by `.expired`.
     if (new_dir_opt) |new_dir| {
-        var synced_ack = false;
-        var it = new_dir.iterate();
-        var scanned: usize = 0;
-        while (it.next(io) catch null) |entry| {
-            if (scanned == max_scan_entries) break;
-            scanned += 1;
-            const parsed = parseFileName(entry.name) orelse continue;
-            const has_existing = ackExistsForSender(ack_dir, &parsed.sender_hex, &parsed.msg_id) catch false;
-            if (!has_existing) continue;
-            if (!synced_ack) {
-                sys.trySyncDir(ack_dir) catch break;
-                synced_ack = true;
-            }
-            sys.unlinkAt(new_dir, entry.name);
-        }
+        _ = reconcileAckedPending(io, new_dir, ack_dir, true);
     }
 
     sweepAckDir(io, ack_dir, now_ns);
@@ -1537,10 +1455,11 @@ fn tryLockExisting(io: Io, dir: Io.Dir, name: []const u8, can_repair: *bool, bad
 }
 
 /// Counts (and when `repair` is true and required locks are held, removes)
-/// aged owned orphan entries in `<scope_dir>/inbox/<hash64>/tmp/`, expired
-/// `ack/` entries, and `<scope_dir>/.gc/` trees (bounded post-order removal).
-/// Never creates directories, never counts or deletes unread `new/` messages,
-/// and never unlinks `drain.lock` or `.retire.lock` in place.
+/// aged owned orphan entries in `<scope_dir>/inbox/<hash64>/tmp/`, already-acked
+/// `new/` leftovers, expired `ack/` entries, and `<scope_dir>/.gc/` trees
+/// (bounded post-order removal). Never creates directories, never counts or
+/// deletes unread `new/` messages, and never unlinks `drain.lock` or
+/// `.retire.lock` in place.
 pub fn auditOrRepairScope(io: Io, scope_dir: Io.Dir, repair: bool, now_ns: i128) AuditResult {
     var result: AuditResult = .{};
     if (comptime !sys.supported) return result;
@@ -1623,6 +1542,13 @@ fn auditInboxEntry(io: Io, inbox_root: Io.Dir, hash_name: []const u8, repair: bo
     }
 
     if (ack_dir) |ad| {
+        const ack_reconciled = if (new_dir) |nd| blk: {
+            const rec = reconcileAckedPending(io, nd, ad, inbox_repair);
+            result.orphans += rec.orphans;
+            result.removed += rec.removed;
+            break :blk rec.complete;
+        } else true;
+        const can_unlink_ack = inbox_repair and ack_reconciled;
         var it = ad.iterate();
         var scanned: usize = 0;
         var removed: usize = 0;
@@ -1633,7 +1559,7 @@ fn auditInboxEntry(io: Io, inbox_root: Io.Dir, hash_name: []const u8, repair: bo
             if (!sys.isRegularOwnedSingleLink(info)) continue;
             if (now_ns -| @max(info.mtime_ns, info.ctime_ns) < ack_ttl_ns) continue;
             result.orphans += 1;
-            if (inbox_repair and removed < max_ack_entries and sys.tryUnlinkAt(ad, entry.name)) {
+            if (can_unlink_ack and removed < max_ack_entries and sys.tryUnlinkAt(ad, entry.name)) {
                 result.removed += 1;
                 removed += 1;
             }
@@ -2016,7 +1942,7 @@ test "spool enqueue dedupes per sender, enforces 8 per sender, and tracks DirSta
     const s2 = pollInboxStamp(io, tmp.dir, "target-b").?;
     try testing.expect(s1.eql(s2));
 
-    // matchPendingBodyForSender and matchPendingBody keep distinct senders separate.
+    // matchPendingBodyForSender keeps distinct senders separate.
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -2024,7 +1950,6 @@ test "spool enqueue dedupes per sender, enforces 8 per sender, and tracks DirSta
     try testing.expectEqual(PendingBodyMatch.match, try matchPendingBodyForSender(arena, io, tmp.dir, "target-b", "sender-b", m0, .intercom, "from b"));
     try testing.expectEqual(PendingBodyMatch.mismatch, try matchPendingBodyForSender(arena, io, tmp.dir, "target-b", "sender-b", m0, .intercom, "hello\nworld"));
     try testing.expectEqual(PendingBodyMatch.match, try matchPendingBodyForSender(arena, io, tmp.dir, "target-b", "cli", m0, .cli, "from cli"));
-    try testing.expectEqual(PendingBodyMatch.match, try matchPendingBody(arena, io, tmp.dir, "target-b", m0, .cli, "from cli"));
 
     // Acking m0 for sender-a does not block or expose m0 for cli; readAck fails closed when ambiguous.
     var drain = DrainSession.open(io, tmp.dir, "target-b") orelse return error.TestUnexpectedResult;
@@ -2241,14 +2166,13 @@ test "DrainSession open, listPending, readMessage, ackAndUnlink, seedDedup, swee
     try testing.expectEqual(ReadMessageResult.invalid, session.readMessage(arena, io, &both_entry));
 
     // ackAndUnlink writes once before unlinking and rejects overwrite on retry.
-    try testing.expect(!session.hasAck(m2));
+    try testing.expect(!session.hasAckForSender(&sender_hex, m2));
     try testing.expectEqual(AckWriteResult.written, try session.ackAndUnlink(io, entries[0].name(), .{
         .msg_id = m2,
         .status = .delivered,
         .seq = 7,
         .at_ms = 5_000,
     }));
-    try testing.expect(session.hasAck(m2));
     try testing.expect(session.hasAckForSender(&sender_hex, m2));
     try testing.expect(!session.hasAckForSender(&wrong_sender_hex, m2));
     try testing.expectError(error.FileNotFound, sys.statAtNoFollow(session.new_dir.handle, entries[0].name()));
@@ -2273,7 +2197,7 @@ test "DrainSession open, listPending, readMessage, ackAndUnlink, seedDedup, swee
 
     // unlinkDuplicate removes the file without creating an ack.
     session.unlinkDuplicate(entries[1].name());
-    try testing.expect(!session.hasAck(m1));
+    try testing.expect(!session.hasAckForSender(&sender_hex, m1));
     try testing.expectError(error.FileNotFound, sys.statAtNoFollow(session.new_dir.handle, entries[1].name()));
 
     // Clean out crafted entries.
@@ -2292,7 +2216,7 @@ test "DrainSession open, listPending, readMessage, ackAndUnlink, seedDedup, swee
     // sweepExpired expires remaining m3 while holding DrainSession's lock.
     const future_ms = Io.Clock.real.now(io).toMilliseconds() +| (25 * std.time.ms_per_hour);
     session.sweepExpired(io, tmp.dir, future_ms);
-    try testing.expect(session.hasAck(m3));
+    try testing.expect(session.hasAckForSender(&sender_hex, m3));
     try testing.expect(!hasPendingMail(io, tmp.dir, "target-b"));
 }
 
@@ -3558,7 +3482,7 @@ fn fuzzSpoolState(ctx: SpoolStateContext, smith: *std.testing.Smith) anyerror!vo
     try verifySpoolModel(io, &arena_state, scope_dir, &targets);
 }
 
-test "matchPendingBody distinguishes matching, mismatched, and missing pending messages" {
+test "matchPendingBodyForSender distinguishes matching, mismatched, and missing pending messages" {
     if (comptime !sys.supported) return error.SkipZigTest;
     const io = testing.io;
     var tmp = testing.tmpDir(.{ .iterate = true });
@@ -3574,7 +3498,7 @@ test "matchPendingBody distinguishes matching, mismatched, and missing pending m
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    try testing.expectEqual(PendingBodyMatch.not_found, try matchPendingBody(arena, io, dirs.scope, "recv-1", msg_id, .cli, "hello"));
+    try testing.expectEqual(PendingBodyMatch.not_found, try matchPendingBodyForSender(arena, io, dirs.scope, "recv-1", "cli", msg_id, .cli, "hello"));
     try testing.expectEqual(EnqueueResult.queued, try enqueue(io, dirs.scope, .{
         .msg_id = msg_id,
         .source = .cli,
@@ -3587,9 +3511,9 @@ test "matchPendingBody distinguishes matching, mismatched, and missing pending m
         .host = "studio",
         .body = "hello",
     }, 100));
-    try testing.expectEqual(PendingBodyMatch.match, try matchPendingBody(arena, io, dirs.scope, "recv-1", msg_id, .cli, "hello"));
-    try testing.expectEqual(PendingBodyMatch.mismatch, try matchPendingBody(arena, io, dirs.scope, "recv-1", msg_id, .cli, "different"));
-    try testing.expectEqual(PendingBodyMatch.mismatch, try matchPendingBody(arena, io, dirs.scope, "recv-1", msg_id, .intercom, "hello"));
+    try testing.expectEqual(PendingBodyMatch.match, try matchPendingBodyForSender(arena, io, dirs.scope, "recv-1", "cli", msg_id, .cli, "hello"));
+    try testing.expectEqual(PendingBodyMatch.mismatch, try matchPendingBodyForSender(arena, io, dirs.scope, "recv-1", "cli", msg_id, .cli, "different"));
+    try testing.expectEqual(PendingBodyMatch.mismatch, try matchPendingBodyForSender(arena, io, dirs.scope, "recv-1", "cli", msg_id, .intercom, "hello"));
 }
 
 test "auditOrRepairScope fails closed when locks are missing, respects tmp TTL, and bounds gc removal" {
@@ -3701,6 +3625,68 @@ test "auditOrRepairScope fails closed when locks are missing, respects tmp TTL, 
     }
     evictOldestAcksIfFull(io, ack_dir, 4);
     try expectDirCount(io, ack_dir, 4);
+}
+
+test "auditOrRepairScope reconciles already-acked new leftovers before deleting expired acks" {
+    if (comptime !sys.supported) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const inbox_root = try sys.openOrCreatePrivateDirAt(tmp.dir, inbox_dir_name);
+    defer inbox_root.close(io);
+    var hash_buf: [inbox_hash_bytes]u8 = undefined;
+    const hash_name = inboxDirHash("target-r", &hash_buf);
+    const inbox = try sys.openOrCreatePrivateDirAt(inbox_root, hash_name);
+    defer inbox.close(io);
+    const new_dir = try sys.openOrCreatePrivateDirAt(inbox, new_dir_name);
+    defer new_dir.close(io);
+    const ack_dir = try sys.openOrCreatePrivateDirAt(inbox, ack_dir_name);
+    defer ack_dir.close(io);
+
+    const msg_id = "0123456789abcdef0123456789abcdef";
+    var sh_acked: [16]u8 = undefined;
+    var sh_unread: [16]u8 = undefined;
+    senderHash16("sender-a", &sh_acked);
+    senderHash16("sender-b", &sh_unread);
+
+    var acked_new_buf: [file_name_bytes]u8 = undefined;
+    var unread_new_buf: [file_name_bytes]u8 = undefined;
+    var ack_buf: [ack_file_name_bytes]u8 = undefined;
+    const acked_new_name = formatFileName(&acked_new_buf, 1_000, msg_id, &sh_acked).?;
+    const unread_new_name = formatFileName(&unread_new_buf, 1_001, msg_id, &sh_unread).?;
+    const ack_name = formatAckName(&ack_buf, &sh_acked, msg_id).?;
+
+    try writeRawSpoolFile(io, new_dir, acked_new_name, "{}");
+    try writeRawSpoolFile(io, new_dir, unread_new_name, "{}");
+    try writeRawSpoolFile(io, ack_dir, ack_name, "{}");
+
+    const now_ns: i128 = Io.Clock.real.now(io).toNanoseconds();
+    const expired_ns: i128 = now_ns + ack_ttl_ns + std.time.ns_per_hour;
+
+    const ro = auditOrRepairScope(io, tmp.dir, false, expired_ns);
+    try testing.expectEqual(@as(usize, 2), ro.orphans);
+    try testing.expectEqual(@as(usize, 0), ro.removed);
+    _ = try sys.statAtNoFollow(new_dir.handle, acked_new_name);
+    _ = try sys.statAtNoFollow(ack_dir.handle, ack_name);
+
+    const no_locks = auditOrRepairScope(io, tmp.dir, true, expired_ns);
+    try testing.expectEqual(@as(usize, 2), no_locks.orphans);
+    try testing.expectEqual(@as(usize, 0), no_locks.removed);
+    _ = try sys.statAtNoFollow(new_dir.handle, acked_new_name);
+    _ = try sys.statAtNoFollow(ack_dir.handle, ack_name);
+
+    const retire_f = try sys.openOrCreateRegularAt(inbox_root, retire_lock_name, 0o600);
+    retire_f.close(io);
+    const drain_f = try sys.openOrCreateRegularAt(inbox, drain_lock_name, 0o600);
+    drain_f.close(io);
+
+    const repaired = auditOrRepairScope(io, tmp.dir, true, expired_ns);
+    try testing.expectEqual(@as(usize, 2), repaired.orphans);
+    try testing.expectEqual(@as(usize, 2), repaired.removed);
+    try testing.expectError(error.FileNotFound, sys.statAtNoFollow(new_dir.handle, acked_new_name));
+    try testing.expectError(error.FileNotFound, sys.statAtNoFollow(ack_dir.handle, ack_name));
+    _ = try sys.statAtNoFollow(new_dir.handle, unread_new_name);
 }
 
 test "Intercom spool operations preserve queue caps, sender-scoped write-once acks, and stamps on fuzzed sequences" {

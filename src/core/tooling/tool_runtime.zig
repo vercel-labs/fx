@@ -18,7 +18,6 @@ const self_exe = @import("../shared/self_exe.zig");
 const shared_theme = @import("../shared/theme.zig");
 const managed_execution = @import("../execution/managed_execution.zig");
 const monitor = @import("../monitor/monitor.zig");
-const agent_frame = @import("../shared/agent_frame.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const diagnostics = @import("../workspace/diagnostics.zig");
 const image_attachments = @import("../images/image_attachments.zig");
@@ -250,6 +249,7 @@ pub const Context = struct {
     managed_executions: ?*managed_execution.Runtime = null,
     monitors: ?*monitor.Registry = null,
     session_message: if (tool_dispatch.session_message_supported) ?tool_dispatch.SessionMessageHandle else void = if (tool_dispatch.session_message_supported) null else {},
+    session_message_pin: if (tool_dispatch.session_message_supported) ?tool_dispatch.SessionMessagePin else void = if (tool_dispatch.session_message_supported) null else {},
     command_timeout_ms: ?usize = null,
     command_timeout_started_ms: ?i64 = null,
     command_replay_capture: ?*command_replay_store.Capture = null,
@@ -359,6 +359,7 @@ pub const Context = struct {
             .access_scope = self.access_scope,
             .permission_review_turn = self.permission_review_turn,
             .may_suggest_siblings = self.lifecycle_scope.kind != .subagent,
+            .peer_tainted = self.peer_tainted,
             .trace_chat = self.trace_chat,
             .permission_grants = self.permission_grants,
             .permission_rules = self.permission_rules,
@@ -376,6 +377,7 @@ pub const Context = struct {
             .context_limits = self.context_limits,
             .auto_classifier = self.admissionAutoClassifier(),
             .terminal_review_context = if (builtin_tools_built) self.terminalReviewContext() else null,
+            .session_message = if (comptime tool_dispatch.session_message_supported) self.session_message else {},
             .review_result_store = .{
                 .capability = self.session_child_capability,
                 .result_dir = self.tool_result_dir,
@@ -555,6 +557,9 @@ pub fn executeToolCallAuthorized(
     execution_ctx.expected_mcp_binding = request.expected_mcp_binding;
     execution_ctx.current_turn_messages = request.current_turn_messages;
     execution_ctx.peer_tainted = request.peer_tainted;
+    if (comptime tool_dispatch.session_message_supported) {
+        execution_ctx.session_message_pin = if (request.session_message_pin) |pin| sessionMessagePinFromAdmission(pin) else null;
+    }
     execution_ctx.output_chunk_lifecycle_id = request.lifecycle_id;
     execution_ctx.output_chunk_presentation_group_id = request.presentation_group_id;
     execution_ctx.command_timeout_started_ms = request.command_timeout_started_ms;
@@ -1299,11 +1304,7 @@ fn checkNestedCall(ctx: Context, arena: Allocator, call: ToolCall, mcp: ?tool_mc
         check.expected_mcp_binding = resolved.mcp_binding;
     }
     const peer_tainted = ctx.peer_tainted or for (ctx.current_turn_messages) |msg| {
-        if (msg.role != .user) continue;
-        if (msg.author == .peer or msg.peer_tainted) break true;
-        if (msg.author != .user) if (msg.content) |content| {
-            if (agent_frame.isPeerTaintedFrameNoAlloc(content)) break true;
-        };
+        if (permission_auto_classifier.messageHasPeerTaint(msg)) break true;
     } else false;
     check.peer_tainted = peer_tainted;
     if (peer_tainted) {
@@ -1359,6 +1360,9 @@ fn checkNestedCall(ctx: Context, arena: Allocator, call: ToolCall, mcp: ?tool_mc
     if (!outcome.decision.isDenied() and outcome.tool_failure == null) {
         if (outcome.decision == .always and !peer_tainted) {
             try retainNestedAlwaysGrants(check, arena, call, outcome);
+        }
+        if (comptime tool_dispatch.session_message_supported) {
+            check.session_message_pin = if (outcome.session_message_pin) |pin| sessionMessagePinFromAdmission(pin) else null;
         }
         return .{ .allow = .{ .context = check, .note = outcome.feedback } };
     }
@@ -1518,7 +1522,13 @@ fn explainToolboxRunTexts(raw: *anyopaque, arena: Allocator, tool: []const u8) a
     if (ctx.tool_registry.lookup(tool)) |spec| {
         if (comptime tool_dispatch.session_message_supported) {
             if (std.mem.eql(u8, spec.name, "session_message") and !containsName(ctx.toolbox_behind, spec.name)) {
-                return .{ .model = try arena.dupe(u8, tool_dispatch.session_message_unavailable_message) };
+                return .{ .model = try arena.dupe(
+                    u8,
+                    if (ctx.session_message != null)
+                        "session_message is a direct tool, call it directly instead of via toolbox"
+                    else
+                        tool_dispatch.session_message_unavailable_message,
+                ) };
             }
         }
         if (!toolbox.runs(spec.*)) return model_context_encoding.formatModelAndDisplay(arena, "{f} is one of this host's tools; call it directly.", .{model_context_encoding.scalar(tool)});
@@ -2663,6 +2673,7 @@ fn typedDispatchContext(ctx: Context, arena: Allocator) tool_dispatch.DispatchCo
         .managed_executions = ctx.managed_executions,
         .monitors = ctx.monitors,
         .session_message = ctx.session_message,
+        .session_message_pin = ctx.session_message_pin,
         .session_message_peer_turn = ctx.peer_tainted,
         .command_artifact_dir = ctx.command_artifact_dir,
         .terminal_owner_session_id = ctx.lifecycle_scope.session_id,
@@ -2701,6 +2712,20 @@ fn typedDispatchContext(ctx: Context, arena: Allocator) tool_dispatch.DispatchCo
         .mcp_access_changed = ctx.mcp_access_changed,
         .mcp_input_responder = ctx.mcp_input_responder,
         .mcp_permission_rules = mcpRulesOf(ctx),
+    };
+}
+
+fn sessionMessagePinFromAdmission(pin: command_admission.SessionMessagePin) tool_dispatch.SessionMessagePin {
+    return .{
+        .id_buf = pin.id_buf,
+        .id_len = pin.id_len,
+        .started_ms = pin.started_ms,
+        .scope = switch (pin.scope) {
+            .unknown => .unknown,
+            .same_workspace_same_class => .same_workspace_same_class,
+            .cross_workspace => .cross_workspace,
+            .cross_class => .cross_class,
+        },
     };
 }
 

@@ -177,7 +177,25 @@ fn requestBodyJson(
     messages: []const types.ChatMessage,
     target_call_id: []const u8,
 ) Allocator.Error![]u8 {
-    const policy = if (instructions.len > 0) instructions[0].content orelse "" else "";
+    var policy_owned: ?[]u8 = null;
+    defer if (policy_owned) |buf| alloc.free(buf);
+    const policy: []const u8 = if (instructions.len == 0)
+        ""
+    else if (instructions.len == 1)
+        instructions[0].content orelse ""
+    else blk: {
+        var buf: std.Io.Writer.Allocating = .init(alloc);
+        errdefer buf.deinit();
+        for (instructions) |inst| {
+            const part = inst.content orelse continue;
+            if (part.len == 0) continue;
+            if (buf.written().len > 0) buf.writer.writeAll("\n\n") catch return error.OutOfMemory;
+            buf.writer.writeAll(part) catch return error.OutOfMemory;
+        }
+        const joined = buf.toOwnedSlice() catch return error.OutOfMemory;
+        policy_owned = joined;
+        break :blk joined;
+    };
     const context = if (messages.len > 0) messages[0].content orelse "" else "";
     var call_name: []const u8 = "unknown";
     var call_args: []const u8 = "{}";

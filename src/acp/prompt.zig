@@ -3347,13 +3347,10 @@ pub fn handlePromptWithInputId(
     const prompt_author: types.MessageAuthor = if (recovery_checkpoint) |checkpoint| checkpoint.user.author else .user;
     const prompt_peer_tainted = prompt_author == .peer or
         (prompt_author != .user and agent_frame.isPeerTaintedFrameNoAlloc(owned_prompt)) or
-        if (recovery_checkpoint) |checkpoint| blk: {
-            if (checkpoint.execution.peer_tainted_prefix) break :blk true;
-            for (checkpoint.execution.steering) |item| {
-                if (item.peer_tainted or agent_frame.isPeerTaintedFrameNoAlloc(item.text)) break :blk true;
-            }
-            break :blk false;
-        } else false;
+        if (recovery_checkpoint) |checkpoint|
+            checkpoint.execution.peer_tainted_prefix or history_range.steeringHasPeerTaint(checkpoint.execution.steering)
+        else
+            false;
 
     const current_images = if (recovery_checkpoint) |checkpoint| checkpoint.user.images else prompt_input.images;
     const authorized_image_catalog = if (recovery_checkpoint != null)

@@ -24,6 +24,8 @@ pub fn setWake(wake: *const fn () void) void {
 pub const Build = struct {
     /// The request's memory, where the app builds the context.
     arena: Allocator,
+    peer_tainted: bool = false,
+    agent_peer_tainted: bool = false,
     /// What the app built, typed by its builder, or why it could not.
     result: ?*const anyopaque = null,
     failure: ?anyerror = null,

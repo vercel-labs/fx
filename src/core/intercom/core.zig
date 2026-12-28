@@ -135,7 +135,7 @@ const TargetQuery = union(enum) {
     handle: []const u8,
 };
 
-const ResolveResult = union(enum) {
+pub const ResolveResult = union(enum) {
     match: *const contact.Contact,
     not_found,
     ambiguous: usize,
@@ -254,13 +254,12 @@ pub const RecordState = struct {
 /// Maximum symmetric (`sent + recv`) messages per `peer_id` between local user turns.
 pub const max_pair_messages: u16 = 12;
 pub const max_hop: u8 = 16;
-pub const max_peer_steps: usize = 16;
 /// Refill interval per message token (`6/min`).
 pub const rate_refill_ms: u32 = 10_000;
 /// Token bucket burst capacity (4 messages).
-pub const rate_burst_ms: u32 = 40_000;
-pub const dedup_capacity: usize = 256;
-pub const lru_capacity: usize = 256;
+const rate_burst_ms: u32 = 40_000;
+const dedup_capacity: usize = 256;
+const lru_capacity: usize = 256;
 
 const peer_key_domain = "fx-intercom-peer-key-v1\x00";
 
@@ -275,11 +274,6 @@ pub const PeerClass = enum {
         return null;
     }
 
-    /// Lower privilege class (`.prompting < .full_access`).
-    pub fn min(a: PeerClass, b: PeerClass) PeerClass {
-        return if (a == .prompting or b == .prompting) .prompting else .full_access;
-    }
-
     /// Effective sender class combining the message's `from_mode` and the live
     /// `Contact.mode`. Fails closed (`null`) if either is unknown or they
     /// disagree, so neither direction crosses classes silently (`RULES.md` S1).
@@ -287,7 +281,7 @@ pub const PeerClass = enum {
         const claimed = from_class orelse return null;
         const live = contact_class orelse return null;
         if (claimed != live) return null;
-        return min(claimed, live);
+        return claimed;
     }
 
     /// User-facing label for a permission mode string (`full access`, never `yolo`).
@@ -483,6 +477,19 @@ const RateDecision = union(enum) {
     limited: u32,
 };
 
+fn lruVictimIndex(comptime T: type, entries: []const T) usize {
+    std.debug.assert(entries.len > 0);
+    var victim: usize = 0;
+    var oldest_seq = entries[0].seq;
+    for (entries[1..], 1..) |*entry, i| {
+        if (entry.seq < oldest_seq) {
+            oldest_seq = entry.seq;
+            victim = i;
+        }
+    }
+    return victim;
+}
+
 const RateEntry = struct {
     key: [16]u8,
     last_ms: i64,
@@ -536,7 +543,7 @@ const RateLimiter = struct {
             const i: usize = self.len;
             self.len += 1;
             break :blk i;
-        } else self.lruVictimIndex();
+        } else lruVictimIndex(RateEntry, &self.entries);
         self.entries[slot] = .{
             .key = key,
             .last_ms = now_ms,
@@ -544,18 +551,6 @@ const RateLimiter = struct {
             .tokens_ms = rate_burst_ms - rate_refill_ms,
         };
         return .allowed;
-    }
-
-    fn lruVictimIndex(self: *const RateLimiter) usize {
-        var victim: usize = 0;
-        var oldest_seq = self.entries[0].seq;
-        for (self.entries[1..lru_capacity], 1..) |entry, i| {
-            if (entry.seq < oldest_seq) {
-                oldest_seq = entry.seq;
-                victim = i;
-            }
-        }
-        return victim;
     }
 };
 
@@ -600,7 +595,7 @@ const PairCounts = struct {
 };
 
 /// Inputs to `PeerGuardState.checkInboundGuards` (all flags explicit so checks fail closed).
-pub const InboundGuardInput = struct {
+const InboundGuardInput = struct {
     valid_envelope: bool,
     hop: u8,
     cross_class: bool,
@@ -611,7 +606,7 @@ pub const InboundGuardInput = struct {
 };
 
 /// Guard rejection returned by `PeerGuardState.checkInboundGuards`.
-pub const InboundRejection = struct {
+const InboundRejection = struct {
     reason: RejectReason,
     retry_after_ms: ?u32 = null,
 };
@@ -686,9 +681,9 @@ pub const PeerGuardState = struct {
 };
 
 /// Quiet window (awake ms) before draining newly arrived mail on an idle chat.
-pub const debounce_quiet_ms: i64 = 500;
+pub const debounce_quiet_ms: i64 = 25;
 /// Maximum delay (awake ms) from the first arrival before draining a burst.
-pub const debounce_max_ms: i64 = 2_000;
+pub const debounce_max_ms: i64 = 200;
 /// Cumulative delivered body-byte cap per drain pass (always allows at least 1 message).
 pub const max_drain_batch_bytes: usize = 256 * 1024;
 /// Maximum distinct `notify_when_idle` watchers retained per session.
@@ -856,9 +851,6 @@ pub const WatchSet = struct {
 };
 
 test "PeerClass effectiveSender, modeUiLabel, and PeerGrantSet fail closed and reject cli" {
-    try std.testing.expectEqual(PeerClass.prompting, PeerClass.min(.prompting, .full_access));
-    try std.testing.expectEqual(PeerClass.prompting, PeerClass.min(.full_access, .prompting));
-    try std.testing.expectEqual(PeerClass.full_access, PeerClass.min(.full_access, .full_access));
     try std.testing.expectEqual(@as(?PeerClass, .prompting), PeerClass.effectiveSender(.prompting, .prompting));
     try std.testing.expectEqual(@as(?PeerClass, .full_access), PeerClass.effectiveSender(.full_access, .full_access));
     try std.testing.expectEqual(@as(?PeerClass, null), PeerClass.effectiveSender(.prompting, .full_access));
@@ -983,7 +975,7 @@ pub const SentReceiptCache = struct {
             const i: usize = self.len;
             self.len += 1;
             break :blk i;
-        } else self.lruVictimIndex();
+        } else lruVictimIndex(SentReceipt, &self.entries);
         self.entries[slot] = item;
     }
 
@@ -1008,18 +1000,6 @@ pub const SentReceiptCache = struct {
             out[written] = self.entries[idx];
         }
         return written;
-    }
-
-    fn lruVictimIndex(self: *const SentReceiptCache) usize {
-        var victim: usize = 0;
-        var oldest_seq = self.entries[0].seq;
-        for (self.entries[1..lru_capacity], 1..) |entry, i| {
-            if (entry.seq < oldest_seq) {
-                oldest_seq = entry.seq;
-                victim = i;
-            }
-        }
-        return victim;
     }
 };
 
@@ -1071,15 +1051,6 @@ pub const ToolInfo = struct {
     host_buf: [contact.max_host_bytes]u8 = undefined,
     host_len: usize = 0,
 
-    pub fn init(scope_slice: []const u8, host_slice: []const u8) ToolInfo {
-        const sl = @min(scope_slice.len, sys.max_scope_bytes);
-        const hl = @min(host_slice.len, contact.max_host_bytes);
-        var info: ToolInfo = .{ .scope_len = sl, .host_len = hl };
-        @memcpy(info.scope_buf[0..sl], scope_slice[0..sl]);
-        @memcpy(info.host_buf[0..hl], host_slice[0..hl]);
-        return info;
-    }
-
     pub fn scope(self: *const ToolInfo) []const u8 {
         return self.scope_buf[0..self.scope_len];
     }
@@ -1089,7 +1060,7 @@ pub const ToolInfo = struct {
     }
 };
 
-test "IdleDebounce enforces 500 ms quiet window, 2 s max cap, bump, clear, and clock edges" {
+test "IdleDebounce enforces 25 ms quiet window, 200 ms max cap, bump, clear, and clock edges" {
     var d: IdleDebounce = .{};
     try std.testing.expect(!d.active());
     try std.testing.expect(d.deadlineMs() == null);
@@ -1097,28 +1068,28 @@ test "IdleDebounce enforces 500 ms quiet window, 2 s max cap, bump, clear, and c
 
     d.armOrBump(1_000);
     try std.testing.expect(d.active());
-    try std.testing.expectEqual(@as(?i64, 1_500), d.deadlineMs());
-    try std.testing.expect(!d.ready(1_499));
-    try std.testing.expect(d.ready(1_500));
+    try std.testing.expectEqual(@as(?i64, 1_000 + debounce_quiet_ms), d.deadlineMs());
+    try std.testing.expect(!d.ready(1_000 + debounce_quiet_ms - 1));
+    try std.testing.expect(d.ready(1_000 + debounce_quiet_ms));
 
     // Backwards timestamp does not rewind last_ms.
     d.armOrBump(900);
-    try std.testing.expectEqual(@as(?i64, 1_500), d.deadlineMs());
+    try std.testing.expectEqual(@as(?i64, 1_000 + debounce_quiet_ms), d.deadlineMs());
 
     // Bumping resets the quiet window without moving first_ms.
-    d.armOrBump(1_300);
+    d.armOrBump(1_015);
     try std.testing.expectEqual(@as(?i64, 1_000), d.first_ms);
-    try std.testing.expectEqual(@as(?i64, 1_800), d.deadlineMs());
-    try std.testing.expect(!d.ready(1_799));
+    try std.testing.expectEqual(@as(?i64, 1_015 + debounce_quiet_ms), d.deadlineMs());
+    try std.testing.expect(!d.ready(1_015 + debounce_quiet_ms - 1));
 
-    // Continuous bursts are capped at first_ms + 2 s.
-    d.armOrBump(1_700);
-    d.armOrBump(2_100);
-    d.armOrBump(2_500);
-    d.armOrBump(2_900);
-    try std.testing.expectEqual(@as(?i64, 3_000), d.deadlineMs());
-    try std.testing.expect(!d.ready(2_999));
-    try std.testing.expect(d.ready(3_000));
+    // Continuous bursts are capped at first_ms + 200 ms.
+    var t: i64 = 1_035;
+    while (t < 1_000 + debounce_max_ms) : (t += 20) {
+        d.armOrBump(t);
+    }
+    try std.testing.expectEqual(@as(?i64, 1_000 + debounce_max_ms), d.deadlineMs());
+    try std.testing.expect(!d.ready(1_000 + debounce_max_ms - 1));
+    try std.testing.expect(d.ready(1_000 + debounce_max_ms));
 
     d.clear();
     try std.testing.expect(!d.active());

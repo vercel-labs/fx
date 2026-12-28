@@ -372,10 +372,9 @@ const omit_check_stack_bytes = 4 * 1024;
 /// nested, or unreadable. Without the memory to read the arguments, none of
 /// them is kept.
 pub fn omitsPayloads(tool_name: []const u8, arguments_json: []const u8) bool {
-    if (toolbox.omitsPeerPayload(tool_name, arguments_json)) return true;
     var buffer: [omit_check_stack_bytes]u8 = undefined;
     var scratch: std.heap.BufferFirstAllocator = .init(&buffer, std.heap.page_allocator);
-    return toolbox.mayHoldFetchUrl(scratch.allocator(), tool_name, arguments_json) catch true;
+    return toolbox.omitsTracePayload(scratch.allocator(), tool_name, arguments_json) catch true;
 }
 
 var mutex: std.Io.Mutex = .init;

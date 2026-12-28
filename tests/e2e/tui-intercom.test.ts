@@ -74,8 +74,12 @@ for (const [label, setup] of [
       expect(bodies.length).toBeGreaterThan(0);
       for (const body of bodies) {
         const tools: Array<{ name?: string; function?: { name?: string } }> = JSON.parse(body).tools ?? [];
-        expect(tools.map((tool) => tool.name ?? tool.function?.name)).not.toContain("intercom");
+        const toolNames = tools.map((tool) => tool.name ?? tool.function?.name);
+        expect(toolNames).not.toContain("intercom");
+        expect(toolNames).not.toContain("session_message");
+        expect(body).not.toContain("session_message");
         expect(body.toLowerCase()).not.toContain("intercom");
+        expect(body.toLowerCase()).not.toContain("walkie_talkie");
       }
 
       // `/agents` opens as before.
@@ -403,7 +407,7 @@ test.skipIf(!tmuxAvailable())("fx session send stays dark when off, refuses FX_A
     expect(offline.code).toBe(1);
     const offlineJson = JSON.parse(offline.stdout);
     expect(offlineJson).toMatchObject({ kind: "session_send", code: "TargetOffline" });
-    expect(offlineJson.error).toContain(`fx ask --resume ${autoId}`);
+    expect(offlineJson.error).toContain(`fx session resume ${autoId}`);
 
     // Cross-class hold: CLI is clamped to prompting even when FX_PERMISSION_MODE=full-access.
     const fullShell = await launchIn(profile, "full-peer");
