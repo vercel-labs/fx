@@ -174,6 +174,7 @@ pub const no_human_approval: HumanApprovalProvenance = .{ .kind = .none, .shell_
 pub const PermissionOutcome = struct {
     decision: types.ToolPermissionDecision = .policy_denied,
     execution_authority: ?ToolExecutionAuthority = null,
+    expected_read_identity: ?*const file_mutation_contract.FileIdentity = null,
     human_approval: HumanApprovalProvenance = no_human_approval,
     denial_reason: ?types.ToolPermissionDenialReason = null,
     requirement: ?PermissionRequirement = null,

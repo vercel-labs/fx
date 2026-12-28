@@ -2703,16 +2703,14 @@ fn readFilePathArgForSuggestion(arena: Allocator, call: ToolCall) Allocator.Erro
     return if (path.len > 0) path else null;
 }
 
-fn requestPermissionOutcomeResolved(
-    input: Input,
-    arena: Allocator,
-    call: ToolCall,
-    permission_mode: PermissionMode,
-    local_grants: []const PermissionGrant,
-    prior: ?RevalidatedApproval,
-    dynamic_availability: ?tool_mcp_runtime.ToolAvailability,
-    lookup_why: ?[]const u8,
-) !command_admission.PermissionOutcome {
+fn requestPermissionOutcomeResolved(input: Input, arena: Allocator, call: ToolCall, permission_mode: PermissionMode, local_grants: []const PermissionGrant, prior: ?RevalidatedApproval, dynamic_availability: ?tool_mcp_runtime.ToolAvailability, lookup_why: ?[]const u8) !command_admission.PermissionOutcome {
+    var expected_read_identity: ?*const file_mutation_contract.FileIdentity = null;
+    var outcome = try requestPermissionOutcomeResolvedInner(input, arena, call, permission_mode, local_grants, prior, dynamic_availability, lookup_why, &expected_read_identity);
+    if (!outcome.decision.isDenied() and outcome.tool_failure == null) outcome.expected_read_identity = expected_read_identity;
+    return outcome;
+}
+
+noinline fn requestPermissionOutcomeResolvedInner(input: Input, arena: Allocator, call: ToolCall, permission_mode: PermissionMode, local_grants: []const PermissionGrant, prior: ?RevalidatedApproval, dynamic_availability: ?tool_mcp_runtime.ToolAvailability, lookup_why: ?[]const u8, expected_read_identity_out: *?*const file_mutation_contract.FileIdentity) !command_admission.PermissionOutcome {
     // An MCP tool's two names, which its rules match (`permissions.mcpRuleDecision`).
     const mcp_names: ?permissions.McpNames = if (call.mcp_permission) |permission| permissions.McpNames.of(permission, mcpCallAlias(call, permission)) else null;
     if (file_mutation_contract.isToolName(call.name) and
@@ -2785,6 +2783,19 @@ fn requestPermissionOutcomeResolved(
     var targets = permissionTargetsForCall(input, arena, call) catch |err|
         return (try permissionTargetRefusalForAdmission(input, arena, call, permission_mode, local_grants, err)) orelse return err;
     defer targets.deinit(arena);
+    const id_res = if (builtin_tools_built and !builtin.target.cpu.arch.isWasm() and target_kind == .path_existing and targets.items.len > 0) blk: {
+        const reg = input.tool_registry.lookup(call.name) orelse break :blk null;
+        if (reg.executor_kind != .read_file) break :blk null;
+        break :blk pathing.pathIdentityNoFollow(targets.items[0].path) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir, error.SymLinkLoop => if (!input.judge_missing_path) return .{ .tool_failure = types.target_changed_tool_result_output } else null,
+            else => null,
+        };
+    } else null;
+    if (id_res) |val| {
+        const slot = try arena.create(file_mutation_contract.FileIdentity);
+        slot.* = val;
+        expected_read_identity_out.* = slot;
+    }
     const vision_path_authority = visionPathExecutionAuthority(
         arena,
         call,

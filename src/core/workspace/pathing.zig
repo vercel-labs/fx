@@ -105,18 +105,26 @@ pub fn directoryIdentity(
 /// The identity of the file that `path` names, through any symlinks. Its device, inode, and
 /// kind come from one stat, so they describe one file, and the path is never opened.
 pub fn pathIdentity(path: []const u8) std.Io.Dir.StatFileError!file_mutation_contract.FileIdentity {
+    return pathIdentityImpl(path, true);
+}
+
+pub fn pathIdentityNoFollow(path: []const u8) std.Io.Dir.StatFileError!file_mutation_contract.FileIdentity {
+    return pathIdentityImpl(path, false);
+}
+
+fn pathIdentityImpl(path: []const u8, follow: bool) std.Io.Dir.StatFileError!file_mutation_contract.FileIdentity {
     const io = io_mod.getIo();
     const cwd = std.Io.Dir.cwd();
     switch (builtin_mod.target.os.tag) {
         .linux => {
-            const statx = try io_mod.linuxStatx(io, cwd.handle, path, true);
+            const statx = try io_mod.linuxStatx(io, cwd.handle, path, follow);
             return fileIdentity(linuxDevice(statx.dev_major, statx.dev_minor), try std.Io.Threaded.statFromLinux(&statx));
         },
         .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos => {
-            const native = try io_mod.posixStat(io, cwd.handle, path, true);
+            const native = try io_mod.posixStat(io, cwd.handle, path, follow);
             return fileIdentity(darwinDevice(native.dev), std.Io.Threaded.statFromPosix(&native));
         },
-        else => return fileIdentity(0, try io_mod.statFile(cwd, path, .{})),
+        else => return fileIdentity(0, try io_mod.statFile(cwd, path, .{ .follow_symlinks = follow })),
     }
 }
 

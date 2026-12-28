@@ -1018,6 +1018,28 @@
       "test_file": "tui-decision-prompts.test.ts"
     },
     {
+      "name": "verify-tui-deferred-shell-run",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-deferred-shell-run.test.ts"
+      ],
+      "test_file": "tui-deferred-shell-run.test.ts"
+    },
+    {
+      "name": "verify-tui-deferred-shell-run-fuzz",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-deferred-shell-run-fuzz.test.ts"
+      ],
+      "test_file": "tui-deferred-shell-run-fuzz.test.ts"
+    },
+    {
       "name": "verify-tui-control-dir",
       "argv": [
         "bun",

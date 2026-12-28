@@ -149,6 +149,7 @@ pub const StartCapturedInput = struct {
     /// When set, `startCaptured` stops waiting before `yield_time_ms` and
     /// returns the command running (`steerYieldDue`). It never stops it.
     tool_yield_flag: ?*const std.atomic.Value(bool) = null,
+    steer_yield_immediate: bool = false,
     /// Where the agent that starts the command runs (`child_env`). Copied
     /// before `startCaptured` returns.
     identity: child_env.Identity = .{},
@@ -170,6 +171,25 @@ pub const EndNotice = struct {
     fn send(self: EndNotice) void {
         self.notify(self.id);
     }
+};
+
+pub const PendingRun = struct {
+    execution_id: []const u8,
+    started_ms: i64,
+    yield_time_ms: u32,
+    quiet_wait: quiet_notice.Wait,
+    steer_yield_immediate: bool = false,
+};
+
+const DeferredStart = union(enum) {
+    pending: PendingRun,
+    existing: PreparedSnapshot,
+};
+
+const PollPending = union(enum) {
+    still_running,
+    ready: PreparedSnapshot,
+    cancelled,
 };
 
 pub const TtyCursor = struct {
@@ -964,6 +984,7 @@ const Entry = struct {
             self.barrier.output_drained = true;
             self.mutex.unlock(zio);
             self.worker_done.set(zio);
+            self.runtime.signalAnyChanged(zio);
             if (self.end_notice) |notice| notice.send();
             return;
         };
@@ -985,6 +1006,7 @@ const Entry = struct {
         self.barrier = next.barrier;
         self.mutex.unlock(zio);
         self.worker_done.set(zio);
+        self.runtime.signalAnyChanged(zio);
         if (self.end_notice) |notice| notice.send();
     }
 
@@ -1111,6 +1133,9 @@ const Entry = struct {
 pub const Runtime = struct {
     alloc: Allocator,
     mutex: std.Io.Mutex = .init,
+    any_changed_mutex: std.Io.Mutex = .init,
+    any_changed: std.Io.Condition = .init,
+    change_seq: u64 = 0,
     entries: [max_entries]?*Entry = @splat(null),
     next_reservation_id: u64 = 1,
     next_generated_id: u64 = 1,
@@ -1207,106 +1232,135 @@ pub const Runtime = struct {
         return false;
     }
 
-    pub fn startCaptured(
-        self: *Runtime,
-        alloc: Allocator,
-        input: StartCapturedInput,
-    ) !PreparedSnapshot {
+    fn signalAnyChanged(self: *Runtime, zio: std.Io) void {
+        self.any_changed_mutex.lockUncancelable(zio);
+        self.change_seq +%= 1;
+        self.any_changed.broadcast(zio);
+        self.any_changed_mutex.unlock(zio);
+    }
+
+    pub noinline fn waitAnyChanged(self: *Runtime, since_seq: u64, timeout_ms: i64) u64 {
+        const zio = io_mod.getIo();
+        self.any_changed_mutex.lockUncancelable(zio);
+        defer self.any_changed_mutex.unlock(zio);
+        if (self.change_seq == since_seq and timeout_ms > 0) {
+            self.any_changed.waitTimeout(zio, &self.any_changed_mutex, .{ .duration = .{ .raw = .fromMilliseconds(@min(timeout_ms, capturedWaitPollMs())), .clock = .awake } }) catch {}; // Canceled/Timeout re-poll with latest sequence.
+        }
+        return self.change_seq;
+    }
+
+    pub noinline fn startCapturedDeferred(self: *Runtime, alloc: Allocator, input: *const StartCapturedInput) !DeferredStart {
         if (input.yield_time_ms > contract.max_wait_ceiling_ms) {
-            if (input.end_notice) |notice| notice.send();
+            if (input.end_notice) |n| n.send();
             return error.InvalidYieldTime;
         }
-        const admission = self.admitCaptured(input) catch |err| {
-            if (input.end_notice) |notice| notice.send();
+        if (input.cancel_flag) |f| if (f.load(.seq_cst)) {
+            if (input.end_notice) |n| n.send();
+            return error.Cancelled;
+        };
+        const admission = self.admitCaptured(input.*) catch |err| {
+            if (input.end_notice) |n| n.send();
             return err;
         };
         const entry = admission.entry;
-        var published = false;
-        errdefer if (admission.created and !published) {
-            self.cancelUnpublished(entry.execution_id);
-        };
-
+        errdefer if (admission.created) self.cancelUnpublished(entry.execution_id);
         if (!admission.created) {
-            // The entry already runs with the notice it was started with.
-            if (input.end_notice) |notice| notice.send();
-            published = true;
-            return self.prepareSnapshot(alloc, entry.execution_id);
+            if (input.end_notice) |n| n.send();
+            return .{ .existing = try self.prepareSnapshot(alloc, entry.execution_id) };
         }
-
+        const zio = io_mod.getIo();
         if (input.yield_time_ms == 0) {
             const prepared = try self.prepareSnapshot(alloc, entry.execution_id);
-            const zio = io_mod.getIo();
             entry.mutex.lockUncancelable(zio);
             entry.published_running = true;
             entry.mutex.unlock(zio);
-            published = true;
             entry.start_gate.set(zio);
-            return prepared;
+            return .{ .existing = prepared };
         }
-
-        entry.start_gate.set(io_mod.getIo());
-
+        entry.start_gate.set(zio);
         const started_ms = io_mod.awakeMilliTimestamp();
-        const yield_grace_ms = if (input.tool_yield_flag != null) steerYieldGraceMs() else 0;
-        const poll_ms = capturedWaitPollMs();
-        const zio = io_mod.getIo();
-        // The wait ends at its yield, when the command ends, or at a steering
-        // yield, never early for quiet (`quiet_notice.poll`).
         const limit_ms = quietLimitMs();
         entry.mutex.lockUncancelable(zio);
-        var quiet_wait = quiet_notice.beginWait(started_ms, entry.last_output_ms, input.yield_time_ms, limit_ms);
+        const quiet_wait = quiet_notice.beginWait(started_ms, entry.last_output_ms, input.yield_time_ms, limit_ms);
         entry.maybeRefreshBaselineAtWaitStartLocked(quiet_wait.armed, input.yield_time_ms, limit_ms);
         entry.mutex.unlock(zio);
-        var quiet_crossed = false;
-        while (true) {
-            entry.mutex.lockUncancelable(zio);
-            const terminal = entry.isTerminal();
-            const last_output_ms = entry.last_output_ms;
-            entry.maybeRefreshActivityBaselineLocked(!terminal, io_mod.awakeMilliTimestamp(), limit_ms);
-            entry.mutex.unlock(zio);
-            if (terminal) break;
-            if (input.cancel_flag) |flag| {
-                if (flag.load(.seq_cst)) {
-                    traceDroppedCrossing(
-                        quiet_wait,
-                        io_mod.awakeMilliTimestamp(),
-                        last_output_ms,
-                        limit_ms,
-                        entry.execution_id,
-                        "cancelled",
-                    );
+        return .{ .pending = .{ .execution_id = entry.execution_id, .started_ms = started_ms, .yield_time_ms = input.yield_time_ms, .quiet_wait = quiet_wait, .steer_yield_immediate = input.steer_yield_immediate } };
+    }
+
+    const CapturedStep = union(enum) { still_running, done: bool, cancelled };
+
+    noinline fn stepCapturedRun(entry: *Entry, pending: *PendingRun, cancel_flag: ?*std.atomic.Value(bool), tool_yield_flag: ?*const std.atomic.Value(bool)) CapturedStep {
+        const limit_ms = quietLimitMs();
+        const yield_grace_ms: i64 = if (tool_yield_flag != null and !pending.steer_yield_immediate) steerYieldGraceMs() else 0;
+        const zio = io_mod.getIo();
+        entry.mutex.lockUncancelable(zio);
+        const terminal = entry.isTerminal();
+        const last_output_ms = entry.last_output_ms;
+        entry.maybeRefreshActivityBaselineLocked(!terminal, io_mod.awakeMilliTimestamp(), limit_ms);
+        entry.mutex.unlock(zio);
+        if (terminal) return .{ .done = false };
+        if (cancel_flag) |flag| if (flag.load(.seq_cst)) {
+            traceDroppedCrossing(pending.quiet_wait, io_mod.awakeMilliTimestamp(), last_output_ms, limit_ms, entry.execution_id, "cancelled");
+            return .cancelled;
+        };
+        const now_ms = io_mod.awakeMilliTimestamp();
+        const step = quiet_notice.poll(pending.quiet_wait, now_ms, last_output_ms, limit_ms);
+        pending.quiet_wait = step.wait;
+        if (step.end == .ceiling) {
+            yield_test_controls.holdTimedYield();
+            return .{ .done = step.crossed };
+        }
+        if (steerYieldDue(tool_yield_flag, pending.started_ms, now_ms, yield_grace_ms)) {
+            debug_trace.logf("managed-execution", "run yielded for steering execution={s} elapsed_ms={d} grace_ms={d}", .{ entry.execution_id, now_ms - pending.started_ms, yield_grace_ms });
+            return .{ .done = quiet_notice.crossedAt(pending.quiet_wait, now_ms, last_output_ms, limit_ms) };
+        }
+        return .still_running;
+    }
+
+    pub noinline fn pollPendingRun(self: *Runtime, alloc: Allocator, pending: *PendingRun, cancel_flag: ?*std.atomic.Value(bool), tool_yield_flag: ?*const std.atomic.Value(bool)) !PollPending {
+        const entry = self.acquireEntry(pending.execution_id) orelse return error.ExecutionNotFound;
+        defer self.releaseEntry(entry);
+        const quiet_crossed = switch (stepCapturedRun(entry, pending, cancel_flag, tool_yield_flag)) {
+            .still_running => return .still_running,
+            .cancelled => {
+                self.cancelUnpublished(pending.execution_id);
+                return .cancelled;
+            },
+            .done => |crossed| crossed,
+        };
+        errdefer self.cancelUnpublished(pending.execution_id);
+        const prepared = try self.prepareSnapshotById(alloc, pending.execution_id, quiet_crossed);
+        const zio = io_mod.getIo();
+        entry.mutex.lockUncancelable(zio);
+        if (prepared.snapshot.state == .running) entry.published_running = true;
+        entry.mutex.unlock(zio);
+        return .{ .ready = prepared };
+    }
+
+    pub noinline fn startCaptured(self: *Runtime, alloc: Allocator, input: StartCapturedInput) !PreparedSnapshot {
+        var pending = switch (try self.startCapturedDeferred(alloc, &input)) {
+            .existing => |prepared| return prepared,
+            .pending => |run| run,
+        };
+        const entry = self.acquireEntry(pending.execution_id) orelse return error.ExecutionNotFound;
+        defer self.releaseEntry(entry);
+        var published = false;
+        errdefer if (!published) self.cancelUnpublished(pending.execution_id);
+        const zio = io_mod.getIo();
+        const quiet_crossed = while (true) {
+            switch (stepCapturedRun(entry, &pending, input.cancel_flag, input.tool_yield_flag)) {
+                .still_running => entry.waitForWorkerOrPoll(zio, capturedWaitPollMs()),
+                .done => |crossed| break crossed,
+                .cancelled => {
                     entry.cancel.store(true, .seq_cst);
                     self.joinEntry(entry);
-                    const prepared = try self.prepareSnapshot(
-                        alloc,
-                        entry.execution_id,
-                    );
                     published = true;
-                    return prepared;
-                }
+                    return self.prepareSnapshot(alloc, pending.execution_id);
+                },
             }
-            const now_ms = io_mod.awakeMilliTimestamp();
-            const elapsed = now_ms - started_ms;
-            const step = quiet_notice.poll(quiet_wait, now_ms, last_output_ms, limit_ms);
-            quiet_wait = step.wait;
-            if (step.end == .ceiling) {
-                quiet_crossed = step.crossed;
-                yield_test_controls.holdTimedYield();
-                break;
-            }
-            if (steerYieldDue(input.tool_yield_flag, started_ms, now_ms, yield_grace_ms)) {
-                quiet_crossed = quiet_notice.crossedAt(quiet_wait, now_ms, last_output_ms, limit_ms);
-                debug_trace.logf("managed-execution", "run yielded for steering execution={s} elapsed_ms={d}", .{ entry.execution_id, elapsed });
-                break;
-            }
-            entry.waitForWorkerOrPoll(zio, poll_ms);
-        }
-
-        // A command that ended as the wait finished is no crossing; an active one is deferred.
-        const prepared = try self.prepareSnapshotById(alloc, entry.execution_id, quiet_crossed);
-        if (builtin.is_test) {
-            if (test_start_prepare_window_hook) |hook| hook.run(hook.context);
-        }
+        };
+        const prepared = try self.prepareSnapshotById(alloc, pending.execution_id, quiet_crossed);
+        if (builtin.is_test) if (test_start_prepare_window_hook) |hook| hook.run(hook.context);
         entry.mutex.lockUncancelable(zio);
         if (prepared.snapshot.state == .running) entry.published_running = true;
         entry.mutex.unlock(zio);
@@ -1608,7 +1662,7 @@ pub const Runtime = struct {
     ) !PreparedSnapshot {
         // `waitOrYield` without steering, for callers no steering reaches,
         // such as tests.
-        return self.waitOrYield(alloc, execution_id, wait_ceiling_ms, cancel_flag, null);
+        return self.waitOrYield(alloc, execution_id, wait_ceiling_ms, cancel_flag, null, false);
     }
 
     /// `wait`, which also returns the command running once `tool_yield_flag`
@@ -1620,6 +1674,7 @@ pub const Runtime = struct {
         wait_ceiling_ms: u32,
         cancel_flag: ?*std.atomic.Value(bool),
         tool_yield_flag: ?*const std.atomic.Value(bool),
+        steer_yield_immediate: bool,
     ) !PreparedSnapshot {
         if (wait_ceiling_ms > contract.max_wait_ceiling_ms) {
             return error.InvalidWaitCeiling;
@@ -1643,7 +1698,7 @@ pub const Runtime = struct {
         // yield, never early for quiet (`quiet_notice.poll`).
         const limit_ms = quietLimitMs();
         const wait_started_ms = io_mod.awakeMilliTimestamp();
-        const yield_grace_ms = if (tool_yield_flag != null) steerYieldGraceMs() else 0;
+        const yield_grace_ms: i64 = if (tool_yield_flag != null and !steer_yield_immediate) steerYieldGraceMs() else 0;
         var quiet_wait = quiet_notice.beginWait(wait_started_ms, entry.last_output_ms, wait_ceiling_ms, limit_ms);
         entry.maybeRefreshBaselineAtWaitStartLocked(quiet_wait.armed, wait_ceiling_ms, limit_ms);
         entry.mutex.unlock(zio);
@@ -1685,7 +1740,7 @@ pub const Runtime = struct {
             const now_ms = io_mod.awakeMilliTimestamp();
             if (steerYieldDue(tool_yield_flag, wait_started_ms, now_ms, yield_grace_ms)) {
                 quiet_crossed = quiet_notice.crossedAt(quiet_wait, now_ms, last_output_ms, limit_ms);
-                debug_trace.logf("managed-execution", "wait yielded for steering execution={s} elapsed_ms={d}", .{ execution_id, now_ms - wait_started_ms });
+                debug_trace.logf("managed-execution", "wait yielded for steering execution={s} elapsed_ms={d} grace_ms={d}", .{ execution_id, now_ms - wait_started_ms, yield_grace_ms });
                 break;
             }
             const step = quiet_notice.poll(quiet_wait, now_ms, last_output_ms, limit_ms);
@@ -2341,7 +2396,7 @@ pub const Runtime = struct {
         entry.mutex.unlock(zio);
     }
 
-    fn cancelUnpublished(self: *Runtime, execution_id: []const u8) void {
+    pub fn cancelUnpublished(self: *Runtime, execution_id: []const u8) void {
         const entry = self.acquireEntry(execution_id) orelse return;
         entry.cancel.store(true, .seq_cst);
         entry.start_gate.set(io_mod.getIo());
@@ -3238,7 +3293,7 @@ test "steering yield returns a captured command running and keeps it running" {
     // as many polls, and the command still runs.
     const wait_timeouts_before = test_wait_poll_timeouts.load(.monotonic);
     const wait_started_ms = io_mod.awakeMilliTimestamp();
-    var followed = try runtime.waitOrYield(alloc, input.execution_id, state_wait_ms, null, &yield_flag);
+    var followed = try runtime.waitOrYield(alloc, input.execution_id, state_wait_ms, null, &yield_flag, false);
     defer followed.deinit(alloc);
     try std.testing.expect(try Trace.has(alloc, trace_path, "wait yielded for steering execution=managed-steer-yield "));
     try std.testing.expect(io_mod.awakeMilliTimestamp() - wait_started_ms >= steerYieldGraceMs());
@@ -3613,7 +3668,7 @@ test "cancelling or preempting a run or wait past the quiet limit traces the dro
         defer wait_helper_stop.store(true, .seq_cst);
         try std.testing.expectError(
             error.Cancelled,
-            runtime.waitOrYield(alloc, wait_execution_id, state_wait_ms, &wait_cancel, null),
+            runtime.waitOrYield(alloc, wait_execution_id, state_wait_ms, &wait_cancel, null, false),
         );
     }
     try std.testing.expect(!wait_timed_out.load(.seq_cst));
@@ -3647,7 +3702,7 @@ test "cancelling or preempting a run or wait past the quiet limit traces the dro
         defer preempt_helper_stop.store(true, .seq_cst);
         try std.testing.expectError(
             error.WaitPreempted,
-            runtime.waitOrYield(alloc, preempt_execution_id, state_wait_ms, null, null),
+            runtime.waitOrYield(alloc, preempt_execution_id, state_wait_ms, null, null, false),
         );
     }
     try std.testing.expect(!preempt_timed_out.load(.seq_cst));
@@ -5319,7 +5374,7 @@ test "captured waits, stop settle, and quiet durations ignore wall clock jumps" 
     JumpClock.watched.store(@intFromPtr(&entry.worker_done), .seq_cst);
     JumpClock.jump_delta_ms.store(1_000_000, .seq_cst);
 
-    var waited = try runtime.waitOrYield(alloc, gated_execution_id, 50, null, null);
+    var waited = try runtime.waitOrYield(alloc, gated_execution_id, 50, null, null, false);
     defer {
         // Cleanup-only retry; the happy path commits below before `stop_with_ceiling`.
         runtime.commitDelivery(waited.snapshot.execution_id, waited.reservation_id) catch {};
