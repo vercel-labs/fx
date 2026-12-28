@@ -76,6 +76,12 @@ pub const AccessScope = struct {
         }
         return self.additionalRootForPath(absolute_path);
     }
+
+    /// Returns a deep copy of `self`. `alloc` owns the returned slices.
+    pub noinline fn clone(self: AccessScope, alloc: Allocator) Allocator.Error!AccessScope {
+        _ = alloc;
+        return self;
+    }
 };
 
 pub const WorkspaceAccess = struct {

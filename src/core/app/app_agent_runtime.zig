@@ -207,11 +207,8 @@ pub fn Runtime(comptime App: type) type {
             rules: types.PermissionRuleSet,
         };
 
-        fn appAccessScope(app: *const App) ?workspace_access.AccessScope {
-            if (comptime @hasDecl(App, "workspaceAccessScope")) {
-                return app.workspaceAccessScope();
-            }
-            return null;
+        fn appAccessScopeCopy(app: *App, alloc: Allocator) Allocator.Error!?workspace_access.AccessScope {
+            return if (comptime @hasDecl(App, "workspaceAccessScopeCopy")) try app.workspaceAccessScopeCopy(alloc) else null;
         }
 
         fn appHostWorkspaceInfo(app: *const App) ?*const js_host_workspace.Info {
@@ -227,13 +224,13 @@ pub fn Runtime(comptime App: type) type {
         };
 
         /// A host workspace owns the root that tools, turns, and project
-        /// context use; otherwise the app's local workspace does.
-        fn turnWorkspace(app: *const App) TurnWorkspace {
+        /// context use; otherwise `alloc` owns the copied local `access_scope`.
+        fn turnWorkspace(app: *App, alloc: Allocator) Allocator.Error!TurnWorkspace {
             if (appHostWorkspaceInfo(app)) |info| return .{
                 .root = info.root(),
                 .access_scope = workspace_access.AccessScope.primaryOnly(info.root()),
             };
-            return .{ .root = app.workspace_root, .access_scope = appAccessScope(app) };
+            return .{ .root = app.workspace_root, .access_scope = try appAccessScopeCopy(app, alloc) };
         }
 
         fn modelVisibleProjectContext(app: *App, agent: *AppAgent) []const u8 {
@@ -245,7 +242,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// `agent`'s tool context. A subagent's reads its run's admission. An
-        /// instance's reads a copy of the permission rules taken now, in
+        /// instance's reads a copy of the permission rules and access scope in
         /// `rules_arena`, which must outlive every use of the context: an
         /// `/allowlist` reload frees the live rules on the UI thread while
         /// a worker's call reads them.
@@ -272,6 +269,7 @@ pub fn Runtime(comptime App: type) type {
             return toolContextWithAuthority(
                 app,
                 agent,
+                rules_arena,
                 ignored_list_entries,
                 max_list_entries,
                 max_read_file_lines,
@@ -463,6 +461,7 @@ pub fn Runtime(comptime App: type) type {
         pub fn toolContextForSubagent(
             app: *App,
             agent: *AppAgent,
+            copy_arena: Allocator,
             ignored_list_entries: []const []const u8,
             max_list_entries: usize,
             max_read_file_lines: usize,
@@ -471,10 +470,11 @@ pub fn Runtime(comptime App: type) type {
             gateway_retry_count: usize,
             gateway_chat_url: []const u8,
             admission: subagent_domain.AdmissionSnapshot,
-        ) tool_runtime.Context {
+        ) Allocator.Error!tool_runtime.Context {
             return toolContextWithAuthority(
                 app,
                 agent,
+                copy_arena,
                 ignored_list_entries,
                 max_list_entries,
                 max_read_file_lines,
@@ -493,6 +493,7 @@ pub fn Runtime(comptime App: type) type {
         fn toolContextWithAuthority(
             app: *App,
             agent: *AppAgent,
+            copy_arena: Allocator,
             ignored_list_entries: []const []const u8,
             max_list_entries: usize,
             max_read_file_lines: usize,
@@ -501,9 +502,9 @@ pub fn Runtime(comptime App: type) type {
             gateway_retry_count: usize,
             gateway_chat_url: []const u8,
             authority: ToolAuthorityView,
-        ) tool_runtime.Context {
+        ) Allocator.Error!tool_runtime.Context {
             const host_workspace = appHostWorkspaceInfo(app);
-            const workspace = turnWorkspace(app);
+            const workspace = try turnWorkspace(app, copy_arena);
             const agent_settings = agent.worker.effectiveAgentTurnSettings();
             const child_capability =
                 if (comptime agents.hasAgentField(App, "session_persistence"))
@@ -1057,13 +1058,13 @@ pub fn Runtime(comptime App: type) type {
                 if (!app.runsMonitors(agent)) return tool_admission.monitorReadmissionHold();
             }
             if (appHostWorkspaceInfo(app) != null) return tool_admission.monitorReadmissionHold();
-            const workspace = turnWorkspace(app);
 
-            // `copy` owns only policy snapshots (`rules` and `session_state`)
+            // `copy` owns only policy snapshots (`workspace`, `rules`, and `session_state`)
             // consumed as enum verdicts inside `requestPermissionOutcome`;
             // every allocated slice in `outcome` comes from the caller's `arena`.
             var copy = std.heap.ArenaAllocator.init(app.alloc);
             defer copy.deinit();
+            const workspace = try turnWorkspace(app, copy.allocator());
 
             const mode = app_permission_runtime.Runtime(App).livePermissionSnapshot(app, agent).mode;
             const rules = try app_permission_runtime.Runtime(App).rulesCopy(app, copy.allocator());
@@ -1449,6 +1450,7 @@ pub fn Runtime(comptime App: type) type {
                 // request reaches its command's next one (`retainMcpCallGrant`).
                 ctx.session_grants = try types.dupePermissionGrantSlice(arena, try app_permission_runtime.Runtime(App).copyGrantsAfter(app, agent, arena, ctx.session_grants));
             }
+            debug_trace.eventf("workspace", "workspace.mcp_clone", .{}, "v=1 owned=false present={}", .{ctx.access_scope != null});
             ctx.model = try arena.dupe(u8, ctx.model);
             ctx.agent_settings = try ctx.agent_settings.clone(arena);
             ctx.cancel_flag = null;
@@ -1535,7 +1537,7 @@ pub fn Runtime(comptime App: type) type {
         ) !void {
             const permission_snapshot = app_permission_runtime.Runtime(App).livePermissionSnapshot(app, agent);
             const host_workspace = appHostWorkspaceInfo(app);
-            const workspace = turnWorkspace(app);
+            const workspace = try turnWorkspace(app, arena);
             // The agent's own subagents, as its turn started with them.
             const subagents: ?[]const u8 = if (comptime agents.hasAgentField(App, "session_persistence"))
                 if (app_session_runtime.Runtime(App).ownSubagentHost(agent)) |team_host| try team_host.teamNote(arena, agent.worker.activeTurnId()) else null
@@ -1580,10 +1582,10 @@ pub fn Runtime(comptime App: type) type {
             agent.context_snapshot.deinit(app.alloc);
             if (!app.context_enabled) return;
 
-            const workspace = turnWorkspace(app);
             var instructions = instructionFilterState(app, agent);
             var rules_arena_state = std.heap.ArenaAllocator.init(app.alloc);
             defer rules_arena_state.deinit();
+            const workspace = try turnWorkspace(app, rules_arena_state.allocator());
             const read_rules: permissions.InstructionReadRules = .{
                 .mode = if (comptime @hasField(App, "permission_engine")) app_permission_runtime.Runtime(App).livePermissionSnapshot(app, agent).mode else .auto,
                 .rules = if (comptime @hasField(App, "permission_engine")) try app_permission_runtime.Runtime(App).rulesCopy(app, rules_arena_state.allocator()) else .{},
@@ -1702,6 +1704,9 @@ pub fn Runtime(comptime App: type) type {
             // integration outside it are refused.
             if (childRun(agent)) |run| deps.live_tool_authority = childLiveToolAuthority(run);
             const semantic_presentation = app_callbacks.Bindings(App).semanticPresentationSink(agent);
+            // Also owns `workspace.access_scope` through `processAgentPrompt`.
+            var toolbox_arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+            defer toolbox_arena_state.deinit();
             var config = buildQueuedPromptConfig(
                 app,
                 agent,
@@ -1711,9 +1716,8 @@ pub fn Runtime(comptime App: type) type {
                 gateway_retry_count,
                 &tool_projection,
                 session_child_capability,
+                try turnWorkspace(app, toolbox_arena_state.allocator()),
             );
-            var toolbox_arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
-            defer toolbox_arena_state.deinit();
             const menu = try toolboxMcpMenu(app, agent, toolbox_arena_state.allocator());
             config.toolbox_mcp_servers = menu.servers;
             config.toolbox_mcp_tools = menu.tools;
@@ -2125,7 +2129,9 @@ pub fn Runtime(comptime App: type) type {
             // top of the child's tree, so a launched instance's subagents use
             // its provider and approvals, not the first instance's.
             const root = rootInstanceOfChild(app, child_id);
-            const base_context = app.subagentToolContextForAdmission(root, admission);
+            var prompt_arena = std.heap.ArenaAllocator.init(alloc);
+            defer prompt_arena.deinit();
+            const base_context = try app.subagentToolContextForAdmission(root, prompt_arena.allocator(), admission);
             var credential: ?credentials.Credential = null;
             errdefer if (credential) |*value| value.deinit(alloc);
             if (admission.provider == .configured or
@@ -2155,8 +2161,6 @@ pub fn Runtime(comptime App: type) type {
                     return error.ProviderFailed;
                 }
             }
-            var prompt_arena = std.heap.ArenaAllocator.init(alloc);
-            defer prompt_arena.deinit();
             const child_prompt = try subagent_agent_adapter.childPrompt(
                 prompt_arena.allocator(),
                 subagent_agent_adapter.childProfile(resolver, child_id),
@@ -2337,9 +2341,9 @@ pub fn Runtime(comptime App: type) type {
             gateway_retry_count: usize,
             tool_projection: *const tool_projection_mod.EffectiveToolProjection,
             session_child_capability: ?*session_child_store.SessionChildCapability,
+            workspace: TurnWorkspace,
         ) agent_runtime.Config {
             const prompt_policy = app.promptPolicy(agent);
-            const workspace = turnWorkspace(app);
             const child_run = childRun(agent);
             const parent_run = parentRunOf(child_run, job);
             return .{
@@ -3018,11 +3022,13 @@ const FakeApp = struct {
     fn subagentToolContextForAdmission(
         self: *FakeApp,
         _: anytype,
+        copy_arena: Allocator,
         admission: subagent_domain.AdmissionSnapshot,
-    ) tool_runtime.Context {
+    ) Allocator.Error!tool_runtime.Context {
         return Runtime(FakeApp).toolContextForSubagent(
             self,
             self.agent(),
+            copy_arena,
             &test_ignored_list_entries,
             100,
             40,
@@ -4039,12 +4045,12 @@ test "app agent runtime turn workspace prefers the host workspace root" {
     };
     defer app.deinit();
 
-    const local = Runtime(RefreshContextApp).turnWorkspace(&app);
+    const local = try Runtime(RefreshContextApp).turnWorkspace(&app, alloc);
     try std.testing.expectEqualStrings("/", local.root);
     try std.testing.expect(local.access_scope == null);
 
     app.host_info = try js_host_workspace.Adapter(TestHostWorkspace).loadInfo(alloc);
-    const hosted = Runtime(RefreshContextApp).turnWorkspace(&app);
+    const hosted = try Runtime(RefreshContextApp).turnWorkspace(&app, alloc);
     try std.testing.expectEqualStrings("/workspace", hosted.root);
     const scope = hosted.access_scope orelse return error.TestExpectedEqual;
     try std.testing.expectEqualStrings("/workspace", scope.primary_directory);
@@ -5242,7 +5248,7 @@ test "subagent tool context uses immutable admission authority" {
     });
     defer admission.deinit(alloc);
 
-    const ctx = app.subagentToolContextForAdmission(app.agent(), admission);
+    const ctx = try app.subagentToolContextForAdmission(app.agent(), app.context_arena.allocator(), admission);
     try std.testing.expectEqual(PermissionMode.auto, ctx.permission_mode);
     try std.testing.expectEqual(@as(usize, 1), ctx.permission_rules.rules.len);
     try std.testing.expectEqualStrings(
@@ -5551,7 +5557,7 @@ test "app agent runtime queued prompt config builds from the captured job, not s
         .toolbox_builtins = try alloc.alloc([]const u8, 0),
     };
     defer tool_projection.deinit(alloc);
-    const config = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), job, .{ .skills = &.{} }, &.{}, 1, &tool_projection, null);
+    const config = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), job, .{ .skills = &.{} }, &.{}, 1, &tool_projection, null, try Runtime(FakeApp).turnWorkspace(&app, app.context_arena.allocator()));
 
     try std.testing.expectEqualSlices([]const u8, tool_projection.advertised_names, config.advertised_tool_names);
     try std.testing.expectEqualSlices(model_tool_schema.FunctionSchema, tool_projection.advertised_functions, config.advertised_functions);
@@ -5597,7 +5603,7 @@ test "a subagent's turn its parent started trusts the run's root request, never 
         .toolbox_builtins = try alloc.alloc([]const u8, 0),
     };
     defer tool_projection.deinit(alloc);
-    const config = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), job, .{ .skills = &.{} }, &.{}, 1, &tool_projection, null);
+    const config = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), job, .{ .skills = &.{} }, &.{}, 1, &tool_projection, null, try Runtime(FakeApp).turnWorkspace(&app, app.context_arena.allocator()));
 
     try std.testing.expect(config.origin == .subagent);
     try std.testing.expectEqualStrings("current_request: ROOT_REQUEST\n", config.root_user_intent_context);
@@ -5641,7 +5647,7 @@ test "a turn on a subagent that carries no work id of its parent's run is a root
         var job = try makeQueuedPrompt(alloc);
         defer worker_runtime.freeQueuedPrompt(alloc, job);
         job.author = author;
-        const config = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), job, .{ .skills = &.{} }, &.{}, 1, &tool_projection, null);
+        const config = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), job, .{ .skills = &.{} }, &.{}, 1, &tool_projection, null, try Runtime(FakeApp).turnWorkspace(&app, app.context_arena.allocator()));
         try std.testing.expect(config.origin == .root);
         try std.testing.expectEqualStrings("", config.root_user_intent_context);
     }
@@ -5650,7 +5656,7 @@ test "a turn on a subagent that carries no work id of its parent's run is a root
     defer worker_runtime.freeQueuedPrompt(alloc, other);
     other.author = .parent;
     other.work_id = try alloc.dupe(u8, "work-0");
-    const config = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), other, .{ .skills = &.{} }, &.{}, 1, &tool_projection, null);
+    const config = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), other, .{ .skills = &.{} }, &.{}, 1, &tool_projection, null, try Runtime(FakeApp).turnWorkspace(&app, app.context_arena.allocator()));
     try std.testing.expect(config.origin == .root);
 }
 
@@ -5693,7 +5699,7 @@ test "subagent ChildRun splits and forwards subagent_context for parent and user
 
     const root_job = try makeQueuedPrompt(alloc);
     defer worker_runtime.freeQueuedPrompt(alloc, root_job);
-    const root_cfg = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), root_job, .{ .skills = &.{} }, &.{}, 1, &tool_projection, null);
+    const root_cfg = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), root_job, .{ .skills = &.{} }, &.{}, 1, &tool_projection, null, try Runtime(FakeApp).turnWorkspace(&app, app.context_arena.allocator()));
     try std.testing.expectEqualStrings("", root_cfg.subagent_context);
 
     var base = try Runtime(FakeApp).prepareChildRunBase(&app, "worker-1", &resolver, "focus on tests", admission, null, null);
@@ -5716,14 +5722,14 @@ test "subagent ChildRun splits and forwards subagent_context for parent and user
     defer worker_runtime.freeQueuedPrompt(alloc, parent_job);
     parent_job.author = .parent;
     parent_job.work_id = try alloc.dupe(u8, "work-1");
-    const parent_cfg = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), parent_job, .{ .skills = &.{} }, &.{}, 1, &tool_projection, null);
+    const parent_cfg = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), parent_job, .{ .skills = &.{} }, &.{}, 1, &tool_projection, null, try Runtime(FakeApp).turnWorkspace(&app, app.context_arena.allocator()));
     try std.testing.expectEqualStrings(test_prompt_policy.system_prompt, parent_cfg.system_prompt);
     try std.testing.expectEqualStrings(expected_ctx, parent_cfg.subagent_context);
 
     var user_job = try makeQueuedPrompt(alloc);
     defer worker_runtime.freeQueuedPrompt(alloc, user_job);
     user_job.author = .user;
-    const user_cfg = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), user_job, .{ .skills = &.{} }, &.{}, 1, &tool_projection, null);
+    const user_cfg = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), user_job, .{ .skills = &.{} }, &.{}, 1, &tool_projection, null, try Runtime(FakeApp).turnWorkspace(&app, app.context_arena.allocator()));
     try std.testing.expectEqualStrings(test_prompt_policy.system_prompt, user_cfg.system_prompt);
     try std.testing.expectEqualStrings(expected_ctx, user_cfg.subagent_context);
 }

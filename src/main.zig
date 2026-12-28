@@ -3658,9 +3658,10 @@ const App = struct {
     pub fn subagentToolContextForAdmission(
         self: *App,
         agent: *agents.Agent,
+        copy_arena: Allocator,
         admission: subagent_domain.AdmissionSnapshot,
-    ) tool_runtime.Context {
-        return AgentAppRuntime.toolContextForSubagent(self, agent, &ignored_list_entries, max_list_entries, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl(), admission);
+    ) Allocator.Error!tool_runtime.Context {
+        return AgentAppRuntime.toolContextForSubagent(self, agent, copy_arena, &ignored_list_entries, max_list_entries, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl(), admission);
     }
 
     pub fn bindSubagentWorker(
@@ -4206,8 +4207,8 @@ const App = struct {
         return WorkspaceAppRuntime.access(self);
     }
 
-    pub fn workspaceAccessScope(self: *const App) app_workspace_runtime.AccessScope {
-        return WorkspaceAppRuntime.scope(self);
+    pub fn workspaceAccessScopeCopy(self: *App, alloc: Allocator) Allocator.Error!app_workspace_runtime.AccessScope {
+        return WorkspaceAppRuntime.scopeCopy(self, alloc);
     }
 
     pub fn adoptWorkspaceAccess(self: *App, access: app_workspace_runtime.Access) void {

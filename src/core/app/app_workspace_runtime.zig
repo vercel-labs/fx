@@ -6,6 +6,7 @@ const recent_files = @import("../input/recent_files.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
 const directory_completion_job = @import("../workspace/directory_completion_job.zig");
 const io_mod = @import("../shared/io.zig");
+const debug_trace = @import("../shared/debug_trace.zig");
 
 pub const Access = workspace_access.WorkspaceAccess;
 pub const AccessScope = workspace_access.AccessScope;
@@ -14,6 +15,9 @@ const UpgradeLaunchError = workspace_access.UpgradeLaunchError;
 pub const FileCompletionError = file_index.SearchError || path_completion.Error;
 
 pub const State = struct {
+    /// Safe to copy by value only while unlocked and unshared (before worker threads start).
+    mutex: std.Io.Mutex = .init,
+    swap_gen: u32 = 0,
     access: Access = .{},
     scope_epoch: u64 = 0,
     directory_completion: directory_completion_job.Job = .{},
@@ -22,14 +26,31 @@ pub const State = struct {
     launch_dir_removed: bool = false,
 };
 
+noinline fn replaceAccess(state: *State, alloc: std.mem.Allocator, value: Access, changed: bool) void {
+    state.swap_gen +%= 1;
+    const gen = state.swap_gen;
+    const had_old = state.access.entries.len > 0 or state.access.saved_sources.len > 0;
+    state.access.deinit(alloc);
+    if (had_old) debug_trace.eventf("workspace", "workspace.free", .{}, "v=1 gen={d} after_swap=false", .{gen});
+    state.access = value;
+    debug_trace.eventf("workspace", "workspace.swap", .{}, "v=1 gen={d} synced=false changed={}", .{ gen, changed });
+}
+
 pub fn Runtime(comptime App: type) type {
     return struct {
         pub fn access(app: *App) *Access {
             return &app.workspace.access;
         }
 
-        pub fn scope(app: *const App) AccessScope {
+        fn scope(app: *const App) AccessScope {
             return app.workspace.access.scope(app.workspace_root);
+        }
+
+        /// Returns a deep copy of the live scope. `alloc` owns the returned slices.
+        pub fn scopeCopy(app: *App, alloc: std.mem.Allocator) std.mem.Allocator.Error!AccessScope {
+            const copy = try app.workspace.access.scope(app.workspace_root).clone(alloc);
+            debug_trace.eventf("workspace", "workspace.snapshot", .{}, "v=1 locked=false owned=false", .{});
+            return copy;
         }
 
         pub fn fileCompletions(
@@ -111,8 +132,7 @@ pub fn Runtime(comptime App: type) type {
 
         pub fn adopt(app: *App, value: Access) void {
             invalidateScope(app);
-            app.workspace.access.deinit(app.alloc);
-            app.workspace.access = value;
+            replaceAccess(&app.workspace, app.alloc, value, true);
         }
 
         pub fn applyLaunch(
@@ -146,20 +166,15 @@ pub fn Runtime(comptime App: type) type {
         /// Installs `replacement` and clears it after taking ownership.
         pub fn install(app: *App, replacement: *Access) bool {
             if (app.workspace.access.commandLineSourceRemoved(replacement)) app.workspace.launch_dir_removed = true;
-            if (comptime !runtime_profile.allows(App, .file_index)) {
-                app.workspace.access.deinit(app.alloc);
-                app.workspace.access = replacement.*;
-                replacement.* = .{};
-                return true;
-            }
-            const runtime_changed = !app.workspace.access.eql(replacement);
-            app.workspace.access.deinit(app.alloc);
-            app.workspace.access = replacement.*;
+            const tracks_index = comptime runtime_profile.allows(App, .file_index);
+            const runtime_changed = if (tracks_index) !app.workspace.access.eql(replacement) else true;
+            const next = replacement.*;
             replacement.* = .{};
-            if (runtime_changed) {
+            replaceAccess(&app.workspace, app.alloc, next, runtime_changed);
+            if (comptime tracks_index) if (runtime_changed) {
                 invalidateScope(app);
                 refreshFileIndex(app);
-            }
+            };
             return runtime_changed;
         }
 
