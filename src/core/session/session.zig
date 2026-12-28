@@ -1529,6 +1529,7 @@ pub const SessionRuntime = struct {
     /// first agent turn of the resumed session, so no lock is required. The
     /// next prompt takes it with `takeStaleShellHandles`.
     has_stale_shell_handles: bool = false,
+    large_skill_hint_shown: std.atomic.Value(bool) = .init(false),
 
     pub fn init(max_history_turns: usize) SessionRuntime {
         return .{ .max_history_turns = max_history_turns };
@@ -1645,6 +1646,7 @@ pub const SessionRuntime = struct {
         self.clearContextNotices();
         self.setConversationLanguage(ConversationLanguage.default());
         self.has_stale_shell_handles = false;
+        self.large_skill_hint_shown.store(false, .release);
     }
 
     pub fn restore(self: *SessionRuntime, alloc: Allocator, language: ConversationLanguage, history: []const HistoryTurn) !void {
@@ -1654,6 +1656,7 @@ pub const SessionRuntime = struct {
         self.clearContextNotices();
         self.setConversationLanguage(language);
         self.has_stale_shell_handles = false;
+        self.large_skill_hint_shown.store(false, .release);
 
         for (history) |turn| {
             try self.appendHistoryEntry(alloc, turn);

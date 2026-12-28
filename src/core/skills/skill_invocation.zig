@@ -57,15 +57,64 @@ const TestLoadHook = struct {
 const LoadOptions = struct {
     mode: enum { chunk, whole } = .chunk,
     cancel_flag: ?*std.atomic.Value(bool) = null,
+    large_skill_hint_shown: ?*std.atomic.Value(bool) = null,
     test_after_candidate_validation: if (@import("builtin").is_test) ?TestLoadHook else void =
         if (@import("builtin").is_test) null else {},
 };
 const HintState = enum { shown, already_shown, ineligible_surface, ineligible_source, no_room, none };
+const ChunkTrailer = enum { none, skill_chunk_bytes, max_tool_result_bytes, skill_file_bytes };
 fn finishLoad(alloc: Allocator, result: ExecuteResult, discovery_notice: *?[]u8, max_tool_result_bytes: ?usize, mode: []const u8, reads: usize, offset: usize, next_offset: usize, limit: []const u8, hint: HintState) error{OutOfMemory}!ExecuteResult {
     const final = try attachOwnedDiscoveryNotice(alloc, result, discovery_notice, max_tool_result_bytes);
     debug_trace.logf("skills", "event=skill_load v=1 mode={s} outcome={s} reads={d} offset={d} next_offset={d} output_bytes={d} max_bytes={d} limit={s} hint={t}", .{ mode, if (final == .loaded) "loaded" else "failed", reads, offset, next_offset, final.modelOutput().len, max_tool_result_bytes orelse 0, limit, hint });
     return final;
 }
+fn toolBudgetFailure(alloc: Allocator, primary_budget: usize) error{OutOfMemory}!ExecuteResult {
+    const message = try fmt_rt.allocPrint(alloc, "Complete skill content exceeds max_tool_result_bytes ({d} bytes). No complete instructions were loaded.", .{primary_budget});
+    defer alloc.free(message);
+    return .{ .failure = .{ .model_output = try boundedSkillError(alloc, message, primary_budget) } };
+}
+const ChunkPage = struct {
+    name: []const u8,
+    resource: []const u8,
+    read: SkillResourceRead,
+    budget: usize,
+    limits: context_limits.Values,
+    fn write(self: ChunkPage, w: *std.Io.Writer, body: []const u8, start: usize, end: usize, trailer: ChunkTrailer) std.Io.Writer.Error!void {
+        try w.writeAll(content_name_prefix);
+        try model_context_encoding.writeScalar(w, self.name);
+        try w.writeAll("\" resource=\"");
+        try model_context_encoding.writeScalar(w, self.resource);
+        try fmt_rt.print(w, "\" offset=\"{d}\" next_offset=\"{d}\">\n", .{ start, end });
+        try w.writeAll(body);
+        switch (trailer) {
+            .none => {},
+            .skill_chunk_bytes => try fmt_rt.print(w, "\n<context_limit name=\"skill_chunk_bytes\" action=\"truncated\" observed_bytes=\"{d}\" effective_bytes=\"{d}\" source=\"{s}\" next_offset=\"{d}\" override=\"--context-limit skill_chunk_bytes=BYTES|off\" />", .{ self.read.bytes.len - start, self.limits.skill_chunk_bytes.effectiveBytes(), self.limits.skill_chunk_bytes.source.label(), end }),
+            .max_tool_result_bytes => try fmt_rt.print(w, "\n<context_limit name=\"max_tool_result_bytes\" action=\"truncated\" observed_bytes=\"{d}\" effective_bytes=\"{d}\" next_offset=\"{d}\" />", .{ self.read.bytes.len - start, self.budget, end }),
+            .skill_file_bytes => {
+                try w.writeByte('\n');
+                try writeSkillFileBlockedMarker(w, self.resource, self.read.observed_bytes, self.limits.skill_file_bytes);
+            },
+        }
+        try w.writeAll("\n</skill_content>");
+    }
+    fn writeHint(self: ChunkPage, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.writeAll("\nWhen you finish the task, mention once in your own words that skill \"");
+        try model_context_encoding.writeScalar(w, self.name);
+        try w.writeAll("\" (");
+        try model_context_encoding.writeScalar(w, self.resource);
+        try fmt_rt.print(w, ", {d} bytes) is large and offer to make it smaller, without changing it unless the user says yes.", .{self.read.observed_bytes});
+    }
+    fn wrapper(self: ChunkPage, start: usize, end: usize, trailer: ChunkTrailer) usize {
+        var counter: std.Io.Writer.Discarding = .init(&.{});
+        self.write(&counter.writer, &.{}, start, end, trailer) catch return std.math.maxInt(usize); // Discarding writer never fails.
+        return std.math.cast(usize, counter.fullCount()) orelse std.math.maxInt(usize);
+    }
+    fn hintLen(self: ChunkPage) usize {
+        var counter: std.Io.Writer.Discarding = .init(&.{});
+        self.writeHint(&counter.writer) catch return std.math.maxInt(usize); // Discarding writer never fails.
+        return std.math.cast(usize, counter.fullCount()) orelse std.math.maxInt(usize);
+    }
+};
 
 const ExecuteOutput = skill_contract.ExecuteOutput;
 
@@ -559,7 +608,7 @@ fn appendExplicitSkill(
 
 /// Resolves and reads one skill from an already discovered catalog.
 /// The returned result owns its output slices.
-pub fn loadByIdentity(
+fn loadByIdentity(
     alloc: Allocator,
     catalog: Catalog,
     name: []const u8,
@@ -582,7 +631,7 @@ pub fn loadByIdentity(
     );
 }
 
-pub fn loadWholeByLocation(
+fn loadWholeByLocation(
     alloc: Allocator,
     catalog: Catalog,
     location: []const u8,
@@ -715,7 +764,8 @@ test "prepared skill diagnostic ownership survives allocation failures" {
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, checkPreparedIdentityDiagnostics, .{});
 }
 
-fn loadByIdentityWithOptions(
+/// The caller owns the returned slices; release with `freeExecuteResult`.
+pub fn loadByIdentityWithOptions(
     alloc: Allocator,
     catalog: Catalog,
     name: []const u8,
@@ -811,7 +861,7 @@ fn loadByIdentityWithOptions(
     if (!skill_runtime.resourceIsSkillFile(resource_path)) {
         try revalidatePrimaryIdentity(alloc, candidate.skillFile(), skill.*);
     }
-    if (options.mode == .whole) {
+    if (options.mode == .whole) whole: {
         if (resource_read.observed_bytes > resource_read.bytes.len) {
             return finishLoad(alloc, try contextLimitFailure(alloc, try formatSkillFileBlocked(
                 alloc,
@@ -850,10 +900,9 @@ fn loadByIdentityWithOptions(
         full.writer.writeAll("\n</skill_content>") catch return error.OutOfMemory;
         const output = try tool_result_limits.prepareSanitizedOutput(alloc, full.written());
         if (output.len > primary_budget) {
-            defer alloc.free(output);
-            const message = try alloc.print("Complete skill content exceeds max_tool_result_bytes ({d} bytes). No complete instructions were loaded.", .{primary_budget});
-            defer alloc.free(message);
-            return finishLoad(alloc, .{ .failure = .{ .model_output = try boundedSkillError(alloc, message, primary_budget) } }, &discovery_notice, max_tool_result_bytes, "whole", resource_reads, 0, 0, "max_tool_result_bytes", .none);
+            alloc.free(output);
+            if (max_tool_result_bytes != null and limits.skill_chunk_bytes.source == .compiled_default) break :whole;
+            return finishLoad(alloc, try toolBudgetFailure(alloc, primary_budget), &discovery_notice, max_tool_result_bytes, "whole", resource_reads, 0, 0, "max_tool_result_bytes", .none);
         }
         const notice = if (!std.mem.eql(u8, output, full.written()))
             alloc.dupe(u8, "fx removed unsafe characters from the skill before the model read it\n") catch |err| {
@@ -876,75 +925,56 @@ fn loadByIdentityWithOptions(
         )), &discovery_notice, max_tool_result_bytes, "chunk", resource_reads, offset, offset, "skill_file_bytes", .none);
     }
 
+    const mode: []const u8 = if (options.mode == .whole) "whole_to_chunk" else "chunk";
     const remaining = resource_read.bytes[offset..];
     const chunk_limit = limits.skill_chunk_bytes;
-    const chunk_len = context_limits.lineSafePrefixLength(remaining, chunk_limit.effectiveBytes());
-    if (remaining.len > 0 and chunk_len == 0) {
-        return finishLoad(alloc, try contextLimitFailure(alloc, try formatSkillChunkBlocked(
-            alloc,
-            skill.name,
-            resource_path,
-            remaining.len,
-            chunk_limit,
-            offset,
-        )), &discovery_notice, max_tool_result_bytes, "chunk", resource_reads, offset, offset, "skill_chunk_bytes", .none);
+    const explicit_chunk = chunk_limit.source != .compiled_default;
+    const cap_by_tool = max_tool_result_bytes != null and !(explicit_chunk and chunk_limit.value == .off);
+    const chunk_cap = if (explicit_chunk or max_tool_result_bytes == null) chunk_limit.effectiveBytes() else std.math.maxInt(usize);
+    const end_trailer: ChunkTrailer = if (resource_read.observed_bytes > resource_read.bytes.len) .skill_file_bytes else .none;
+    const page: ChunkPage = .{ .name = skill.name, .resource = resource_path, .read = resource_read, .budget = primary_budget, .limits = limits };
+    const end_wrap = if (cap_by_tool) page.wrapper(offset, resource_read.bytes.len, end_trailer) else 0;
+    var trailer = end_trailer;
+    var chunk_len = remaining.len;
+    if (!cap_by_tool) {
+        chunk_len = context_limits.lineSafePrefixLength(remaining, chunk_cap);
+        if (chunk_len < remaining.len) trailer = .skill_chunk_bytes;
+    } else if (remaining.len > chunk_cap or end_wrap > primary_budget or remaining.len > primary_budget - end_wrap) {
+        const explicit_len = if (explicit_chunk) context_limits.lineSafePrefixLength(remaining, chunk_cap) else 0;
+        if (remaining.len > 0 and explicit_chunk and explicit_len < remaining.len and page.wrapper(offset, offset + explicit_len, .skill_chunk_bytes) +| explicit_len <= primary_budget) {
+            trailer = .skill_chunk_bytes;
+            chunk_len = explicit_len;
+        } else {
+            trailer = .max_tool_result_bytes;
+            const max_body = @min(chunk_cap, remaining.len -| 1);
+            const c1 = context_limits.lineSafePrefixLength(remaining, @min(max_body, primary_budget -| page.wrapper(offset, offset, .max_tool_result_bytes)));
+            chunk_len = context_limits.lineSafePrefixLength(remaining, @min(max_body, primary_budget -| page.wrapper(offset, offset + c1, .max_tool_result_bytes)));
+            if (remaining.len > 0 and chunk_len == 0 and c1 > 0) {
+                const cp = std.unicode.utf8ByteSequenceLength(remaining[0]) catch 0;
+                if (cp > 0 and cp <= c1 and page.wrapper(offset, offset + cp, .max_tool_result_bytes) +| cp <= primary_budget) chunk_len = cp;
+            }
+        }
+    }
+    if ((remaining.len > 0 and chunk_len == 0) or (remaining.len == 0 and trailer == .max_tool_result_bytes)) {
+        const failure = if (trailer == .skill_chunk_bytes) try contextLimitFailure(alloc, try formatSkillChunkBlocked(alloc, skill.name, resource_path, remaining.len, chunk_limit, offset)) else try toolBudgetFailure(alloc, primary_budget);
+        return finishLoad(alloc, failure, &discovery_notice, max_tool_result_bytes, mode, resource_reads, offset, offset, @tagName(trailer), .none);
     }
     const next_offset = offset + chunk_len;
-    const chunk_truncated = next_offset < resource_read.bytes.len;
-    const file_blocked = next_offset == resource_read.bytes.len and resource_read.observed_bytes > resource_read.bytes.len;
-
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    out.writer.writeAll(content_name_prefix) catch return error.OutOfMemory;
-    model_context_encoding.writeScalar(&out.writer, skill.name) catch return error.OutOfMemory;
-    out.writer.writeAll("\" resource=\"") catch return error.OutOfMemory;
-    model_context_encoding.writeScalar(&out.writer, resource_path) catch return error.OutOfMemory;
-    out.writer.print("\" offset=\"{d}\" next_offset=\"{d}\">\n", .{ offset, next_offset }) catch return error.OutOfMemory;
-    out.writer.writeAll(remaining[0..chunk_len]) catch return error.OutOfMemory;
-    if (chunk_truncated) {
-        out.writer.print(
-            "\n<context_limit name=\"skill_chunk_bytes\" action=\"truncated\" observed_bytes=\"{d}\" effective_bytes=\"{d}\" source=\"{s}\" next_offset=\"{d}\" override=\"--context-limit skill_chunk_bytes=BYTES|off\" />",
-            .{ remaining.len, chunk_limit.effectiveBytes(), chunk_limit.source.label(), next_offset },
-        ) catch return error.OutOfMemory;
-    } else if (file_blocked) {
-        out.writer.writeByte('\n') catch return error.OutOfMemory;
-        writeSkillFileBlockedMarker(
-            &out.writer,
-            resource_path,
-            resource_read.observed_bytes,
-            limits.skill_file_bytes,
-        ) catch return error.OutOfMemory;
+    page.write(&out.writer, remaining[0..chunk_len], offset, next_offset, trailer) catch return error.OutOfMemory;
+    var hint: HintState = .none;
+    if (cap_by_tool and trailer == .none and offset > 0 and remaining.len > 0 and resource_read.bytes.len +| page.wrapper(0, resource_read.bytes.len, .none) > primary_budget and chunk_cap > primary_budget -| page.wrapper(0, @min(chunk_cap, resource_read.bytes.len), .skill_chunk_bytes) and text_utils.isModelSafeText(out.written())) {
+        hint = if (options.large_skill_hint_shown) |flag| (if (skill.source != .global_fx and skill.source != .global_agents) .ineligible_source else if (flag.load(.acquire)) .already_shown else if (out.written().len +| page.hintLen() > primary_budget) .no_room else if (flag.swap(true, .acq_rel)) .already_shown else .shown) else .ineligible_surface;
     }
-    out.writer.writeAll("\n</skill_content>") catch return error.OutOfMemory;
-
+    errdefer if (hint == .shown) if (options.large_skill_hint_shown) |flag| flag.store(false, .release);
+    if (hint == .shown) page.writeHint(&out.writer) catch return error.OutOfMemory;
     const model_content = out.toOwnedSlice() catch return error.OutOfMemory;
-    const notice = if (chunk_truncated)
-        formatSkillChunkNotice(
-            alloc,
-            skill.name,
-            resource_path,
-            remaining.len,
-            chunk_limit,
-            next_offset,
-        ) catch |err| {
-            alloc.free(model_content);
-            return err;
-        }
-    else if (file_blocked)
-        formatSkillFileBlockedNotice(
-            alloc,
-            skill.name,
-            resource_path,
-            resource_read.observed_bytes,
-            limits.skill_file_bytes,
-        ) catch |err| {
-            alloc.free(model_content);
-            return err;
-        }
-    else
-        null;
-
-    return finishLoad(alloc, .{ .loaded = .{ .model_output = model_content, .notice = notice } }, &discovery_notice, max_tool_result_bytes, "chunk", resource_reads, offset, next_offset, if (chunk_truncated) "skill_chunk_bytes" else if (file_blocked) "skill_file_bytes" else "none", .none);
+    const notice = notice: {
+        errdefer alloc.free(model_content);
+        break :notice if (trailer == .skill_chunk_bytes and explicit_chunk) try formatSkillChunkNotice(alloc, skill.name, resource_path, remaining.len, chunk_limit, next_offset) else if (trailer == .skill_file_bytes) try formatSkillFileBlockedNotice(alloc, skill.name, resource_path, resource_read.observed_bytes, limits.skill_file_bytes) else null;
+    };
+    return finishLoad(alloc, .{ .loaded = .{ .model_output = model_content, .notice = notice } }, &discovery_notice, max_tool_result_bytes, mode, resource_reads, offset, next_offset, @tagName(trailer), hint);
 }
 
 fn formatDiscoveryNotice(
@@ -1402,7 +1432,7 @@ fn formatSkillFileBlocked(
 ) error{OutOfMemory}![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try writeSkillFileBlockedMarker(&out.writer, resource, observed_bytes, limit);
+    writeSkillFileBlockedMarker(&out.writer, resource, observed_bytes, limit) catch return error.OutOfMemory;
     return out.toOwnedSlice() catch return error.OutOfMemory;
 }
 
@@ -1411,15 +1441,15 @@ fn writeSkillFileBlockedMarker(
     resource: []const u8,
     observed_bytes: usize,
     limit: context_limits.Resolved,
-) error{OutOfMemory}!void {
-    writer.writeAll("<context_limit name=\"skill_file_bytes\" action=\"blocked_remainder\" observed_bytes=\"") catch return error.OutOfMemory;
-    writer.print("{d}\" effective_bytes=\"{d}\" source=\"{s}\" resource=\"", .{
+) std.Io.Writer.Error!void {
+    try writer.writeAll("<context_limit name=\"skill_file_bytes\" action=\"blocked_remainder\" observed_bytes=\"");
+    try writer.print("{d}\" effective_bytes=\"{d}\" source=\"{s}\" resource=\"", .{
         observed_bytes,
         limit.effectiveBytes(),
         limit.source.label(),
-    }) catch return error.OutOfMemory;
-    model_context_encoding.writeScalar(writer, resource) catch return error.OutOfMemory;
-    writer.writeAll("\" override=\"--context-limit skill_file_bytes=BYTES|off\" />") catch return error.OutOfMemory;
+    });
+    try model_context_encoding.writeScalar(writer, resource);
+    try writer.writeAll("\" override=\"--context-limit skill_file_bytes=BYTES|off\" />");
 }
 
 fn formatSkillFileBlockedNotice(
@@ -2632,4 +2662,236 @@ test "ambiguous skill failure uses configured bound and exact omitted count" {
     try expectContains(output, "all 2 advertised locations were omitted by the 1024-byte tool-result limit");
     try expectContains(output, "Refresh available skills");
     try std.testing.expect(std.mem.find(u8, output, tail) == null);
+}
+
+fn parseAttrUsize(text: []const u8, key: []const u8) !usize {
+    const s = (std.mem.find(u8, text, key) orelse return error.MissingAttr) + key.len;
+    return std.fmt.parseInt(usize, text[s .. s + (std.mem.findScalar(u8, text[s..], '"') orelse return error.MissingAttr)], 10);
+}
+
+fn parseSkillPage(output: []const u8) !struct { offset: usize, next_offset: usize, body: []const u8, truncated: bool } {
+    const s = if (std.mem.startsWith(u8, output, discovery_model_notice)) output[discovery_model_notice.len..] else output;
+    const hdr_end = std.mem.find(u8, s, ">\n") orelse return error.MissingOpenTag;
+    const after = s[hdr_end + 2 ..];
+    const inner = after[0 .. std.mem.find(u8, after, "\n</skill_content>") orelse return error.MissingCloseTag];
+    if (std.mem.find(u8, s[0..hdr_end], "complete=\"true\"") != null) return .{ .offset = 0, .next_offset = inner.len, .body = inner, .truncated = false };
+    const off = try parseAttrUsize(s[0..hdr_end], "offset=\"");
+    const next = try parseAttrUsize(s[0..hdr_end], "next_offset=\"");
+    if (std.mem.find(u8, inner, "\n<context_limit ")) |t| return .{ .offset = off, .next_offset = next, .body = inner[0..t], .truncated = true };
+    return .{ .offset = off, .next_offset = next, .body = inner, .truncated = false };
+}
+
+fn expectSkillLoadTrace(trace: []const u8, expected_calls: usize) !void {
+    var count: usize = 0;
+    var lines = std.mem.splitScalar(u8, trace, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.find(u8, line, "event=skill_load v=1 ") == null) continue;
+        count += 1;
+        try expectContains(line, "reads=1 ");
+        const os = (std.mem.find(u8, line, "output_bytes=") orelse return error.MissingField) + "output_bytes=".len;
+        const ms = (std.mem.find(u8, line, "max_bytes=") orelse return error.MissingField) + "max_bytes=".len;
+        const ob = try std.fmt.parseInt(usize, line[os .. os + (std.mem.findScalar(u8, line[os..], ' ') orelse return error.MissingField)], 10);
+        const mb = try std.fmt.parseInt(usize, line[ms .. ms + (std.mem.findScalar(u8, line[ms..], ' ') orelse return error.MissingField)], 10);
+        if (mb > 0) try std.testing.expect(ob <= mb);
+    }
+    try std.testing.expectEqual(expected_calls, count);
+}
+
+fn writeTmpSkillFile(dir: std.Io.Dir, rel: []const u8, data: []const u8) !void {
+    var f = try dir.createFile(io_mod.getIo(), rel, .{});
+    defer f.close(io_mod.getIo());
+    try f.writeStreamingAll(io_mod.getIo(), data);
+}
+
+test "large skill auto-paginates to tool result budget without notice" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "h/ws", "h/.fx/skills/big/references", "h/.fx/skills/bad", "h/.fx/skills/u/references" }) |d| try tmp.dir.createDirPath(io_mod.getIo(), d);
+    const big_ref = text_utils.repeat("line-item: caf\xc3\xa9 \xe2\x82\xac end.\n", 2800);
+    const big_md = "---\nname: big\ndescription: large\n---\n" ++ big_ref;
+    try writeTmpSkillFile(tmp.dir, "h/.fx/skills/big/SKILL.md", big_md);
+    try writeTmpSkillFile(tmp.dir, "h/.fx/skills/big/references/guide.md", big_ref);
+    try writeTmpSkillFile(tmp.dir, "h/.fx/skills/bad/SKILL.md", "---\ndescription: missing name\n---\n");
+    try writeTmpSkillFile(tmp.dir, "h/.fx/skills/u/SKILL.md", "---\nname: u\ndescription: utf8\n---\n");
+    try writeTmpSkillFile(tmp.dir, "h/.fx/skills/u/references/u.txt", "abcdef\xe2\x82\xacxxxxxxxxxx");
+    const wide = try a.alloc(u8, 100_000);
+    @memset(wide, 'w');
+    try writeTmpSkillFile(tmp.dir, "h/.fx/skills/big/references/wide.md", wide);
+    const ws = try io_mod.dirRealpathAlloc(a, tmp.dir, "h/ws");
+    const sdir = try io_mod.dirRealpathAlloc(a, tmp.dir, "h/.fx/skills");
+    const big_path = try io_mod.dirRealpathAlloc(a, tmp.dir, "h/.fx/skills/big");
+    const u_path = try io_mod.dirRealpathAlloc(a, tmp.dir, "h/.fx/skills/u");
+    const trace_file = try std.Io.Dir.path.join(a, &.{ try io_mod.dirRealpathAlloc(a, tmp.dir, "h"), "trace.log" });
+    try setTestHome(null);
+    defer io_mod.resetEnvironForTest();
+    var disc = try loadVisibleSkillsForContext(alloc, ws, sdir);
+    defer disc.deinit(alloc);
+    const cat: Catalog = .{ .skills = disc.skills, .diagnostics = disc.diagnostics };
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_file, "skills");
+
+    var calls: usize = 0;
+    for ([_]struct { res: ?[]const u8, data: []const u8 }{ .{ .res = null, .data = big_md }, .{ .res = "references/guide.md", .data = big_ref } }) |t| {
+        const p1 = try loadWholeByLocation(alloc, cat, big_path, t.res, .{}, 65536, null);
+        defer freeExecuteResult(alloc, p1);
+        calls += 1;
+        try std.testing.expect(p1 == .loaded and !p1.loaded.complete and p1.contextNotice() == null and p1.modelOutput().len <= 65536);
+        try expectContains(p1.modelOutput(), "name=\"max_tool_result_bytes\" action=\"truncated\"");
+        try expectContains(p1.modelOutput(), "effective_bytes=\"65483\"");
+        try expectNotContains(p1.modelOutput(), "--context-limit");
+        const c1 = try parseSkillPage(p1.modelOutput());
+        try std.testing.expect(c1.offset == 0 and c1.next_offset > 60000 and c1.truncated);
+        const p2 = try loadByIdentity(alloc, cat, "big", big_path, t.res, c1.next_offset, .{}, 65536);
+        defer freeExecuteResult(alloc, p2);
+        calls += 1;
+        try std.testing.expect(p2 == .loaded and p2.contextNotice() == null and p2.modelOutput().len <= 65536);
+        const c2 = try parseSkillPage(p2.modelOutput());
+        try std.testing.expect(!c2.truncated);
+        try std.testing.expectEqualStrings(t.data, try std.mem.concat(a, u8, &.{ c1.body, c2.body }));
+    }
+    var lim: context_limits.Values = .{};
+    lim.skill_chunk_bytes = .{ .value = .{ .bytes = 100 * 1024 }, .source = .command_line };
+    const r_hi = try loadByIdentity(alloc, cat, "big", big_path, "references/guide.md", 0, lim, 4096);
+    defer freeExecuteResult(alloc, r_hi);
+    try std.testing.expect(r_hi == .loaded and r_hi.contextNotice() == null and r_hi.modelOutput().len <= 4096);
+    try expectContains(r_hi.modelOutput(), "name=\"max_tool_result_bytes\"");
+    lim.skill_chunk_bytes = .{ .value = .{ .bytes = 96 }, .source = .command_line };
+    const r_lo = try loadByIdentity(alloc, cat, "big", big_path, "references/guide.md", 0, lim, 4096);
+    defer freeExecuteResult(alloc, r_lo);
+    try std.testing.expect(r_lo == .loaded and r_lo.contextNotice() != null);
+    try expectContains(r_lo.modelOutput(), "name=\"skill_chunk_bytes\"");
+    const clean: Catalog = .{ .skills = disc.skills };
+    const huge_res = "SKILL.md" ++ text_utils.repeat(" ", 2000);
+    for ([_]Catalog{ cat, clean }) |c| {
+        const r_tiny = try loadWholeByLocation(alloc, c, u_path, huge_res, .{}, 1024, null);
+        defer freeExecuteResult(alloc, r_tiny);
+        try std.testing.expect(r_tiny == .failure and r_tiny.modelOutput().len <= 1024);
+        try expectContains(r_tiny.modelOutput(), "Complete skill content exceeds max_tool_result_bytes");
+    }
+    const tight = ("<skill_content name=\"u\" resource=\"references/u.txt\" offset=\"6\" next_offset=\"9\">\n" ++
+        "\n<context_limit name=\"max_tool_result_bytes\" action=\"truncated\" observed_bytes=\"13\" effective_bytes=\"999\" next_offset=\"9\" />\n</skill_content>").len + 4;
+    const r_u = try loadByIdentity(alloc, clean, "u", u_path, "references/u.txt", 6, .{}, tight);
+    defer freeExecuteResult(alloc, r_u);
+    try std.testing.expect(r_u == .loaded and r_u.modelOutput().len <= tight);
+    const cu = try parseSkillPage(r_u.modelOutput());
+    try std.testing.expect(cu.next_offset >= 9 and std.unicode.utf8ValidateSlice(cu.body));
+
+    lim.skill_chunk_bytes = .{ .value = .{ .bytes = 65229 }, .source = .command_line };
+    var shown = std.atomic.Value(bool).init(false);
+    const w1 = try loadByIdentityWithOptions(alloc, clean, "big", big_path, "references/wide.md", 0, lim, 65536, .{ .mode = .chunk, .large_skill_hint_shown = &shown });
+    defer freeExecuteResult(alloc, w1);
+    try std.testing.expect(w1 == .loaded and !shown.load(.acquire));
+    try expectContains(w1.modelOutput(), "name=\"max_tool_result_bytes\"");
+    const w2 = try loadByIdentityWithOptions(alloc, clean, "big", big_path, "references/wide.md", (try parseSkillPage(w1.modelOutput())).next_offset, lim, 65536, .{ .mode = .chunk, .large_skill_hint_shown = &shown });
+    defer freeExecuteResult(alloc, w2);
+    try std.testing.expect(w2 == .loaded and shown.load(.acquire) and w2.modelOutput().len <= 65536);
+    try expectContains(w2.modelOutput(), "\nWhen you finish the task,");
+    calls += 7;
+
+    debug_trace.shutdown();
+    const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "h/trace.log", a, .limited(1 << 20));
+    try expectSkillLoadTrace(trace, calls);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, trace, "mode=whole_to_chunk outcome=loaded"));
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, trace, "mode=whole_to_chunk "));
+    try expectContains(trace, "event=skill_load v=1 mode=whole_to_chunk outcome=loaded reads=1 offset=0 ");
+    try expectContains(trace, "limit=max_tool_result_bytes hint=none");
+    try expectContains(trace, "limit=none hint=ineligible_surface");
+    try expectContains(trace, "hint=shown");
+}
+
+test "fuzz: skill chunk pagination invariants with fixed seed" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "h/ws", "h/.fx/skills/fz/references", "h/.fx/skills/bad" }) |d| try tmp.dir.createDirPath(io_mod.getIo(), d);
+    try writeTmpSkillFile(tmp.dir, "h/.fx/skills/fz/SKILL.md", "---\nname: fz\ndescription: fuzz\n---\n");
+    try writeTmpSkillFile(tmp.dir, "h/.fx/skills/bad/SKILL.md", "---\ndescription: bad\n---\n");
+    const ws = try io_mod.dirRealpathAlloc(a, tmp.dir, "h/ws");
+    const sdir = try io_mod.dirRealpathAlloc(a, tmp.dir, "h/.fx/skills");
+    const fz_path = try io_mod.dirRealpathAlloc(a, tmp.dir, "h/.fx/skills/fz");
+    const trace_file = try std.Io.Dir.path.join(a, &.{ try io_mod.dirRealpathAlloc(a, tmp.dir, "h"), "fuzz.log" });
+    try setTestHome(null);
+    defer io_mod.resetEnvironForTest();
+    var disc = try loadVisibleSkillsForContext(alloc, ws, sdir);
+    defer disc.deinit(alloc);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_file, "skills");
+
+    const fz_base = for (disc.skills) |s| {
+        if (std.mem.eql(u8, s.name, "fz")) break s;
+    } else unreachable;
+    var prng = std.Random.DefaultPrng.init(0x5c11_f023);
+    const rng = prng.random();
+    const atoms = [_][]const u8{ "a", "Z", "7", " ", "\xc3\xa9", "\xe2\x82\xac", "\xf0\x9f\x9a\x80" };
+    var total_calls: usize = 0;
+    for (0..48) |iter| {
+        const target = rng.intRangeAtMost(usize, 100, 2500);
+        const multiline = rng.boolean();
+        var data: std.ArrayList(u8) = .empty;
+        while (data.items.len < target) {
+            if (multiline and rng.uintLessThan(usize, 16) == 0) try data.append(a, '\n') else try data.appendSlice(a, atoms[rng.uintLessThan(usize, atoms.len)]);
+        }
+        try writeTmpSkillFile(tmp.dir, "h/.fx/skills/fz/references/d.md", data.items);
+        const max_bytes = rng.intRangeAtMost(usize, 1024, 2048);
+        var fz_skill = fz_base;
+        const track_hint = iter % 2 == 0;
+        const is_global = iter % 4 == 0;
+        if (track_hint) fz_skill.source = if (is_global) .global_fx else .workspace_fx;
+        const cat: Catalog = .{ .skills = &.{fz_skill}, .diagnostics = if (rng.boolean()) disc.diagnostics else &.{} };
+        var lim: context_limits.Values = .{};
+        const is_default = rng.uintLessThan(usize, 3) == 0;
+        const explicit: usize = switch (rng.uintLessThan(usize, 4)) {
+            0 => 0,
+            1 => 1,
+            2 => rng.intRangeAtMost(usize, 3, 1500),
+            else => 4096,
+        };
+        if (!is_default) lim.skill_chunk_bytes = .{ .value = .{ .bytes = explicit }, .source = .command_line };
+        var shown = std.atomic.Value(bool).init(false);
+        var hint_hits: usize = 0;
+        var offset: usize = 0;
+        var steps: usize = 0;
+        var reassembled: std.ArrayList(u8) = .empty;
+        var blocked = false;
+        while (true) {
+            steps += 1;
+            try std.testing.expect(steps <= 4000);
+            const res = if (is_default and offset == 0)
+                try loadWholeByLocation(alloc, cat, fz_path, "references/d.md", lim, max_bytes, null)
+            else
+                try loadByIdentityWithOptions(alloc, cat, "fz", fz_path, "references/d.md", offset, lim, max_bytes, .{ .mode = .chunk, .large_skill_hint_shown = if (track_hint and offset > 0) &shown else null });
+            defer freeExecuteResult(alloc, res);
+            total_calls += 1;
+            if (res == .failure) {
+                try std.testing.expect(!is_default and explicit < (if (offset < data.items.len) try std.unicode.utf8ByteSequenceLength(data.items[offset]) else 0));
+                blocked = true;
+                break;
+            }
+            const out = res.modelOutput();
+            try std.testing.expect(out.len <= max_bytes);
+            if (std.mem.find(u8, out, "\nWhen you finish the task,") != null) hint_hits += 1;
+            if (std.mem.find(u8, out, "name=\"max_tool_result_bytes\"") != null) try std.testing.expect(res.contextNotice() == null);
+            const page = try parseSkillPage(out);
+            try std.testing.expect(page.offset == offset and page.next_offset <= data.items.len and std.unicode.utf8ValidateSlice(data.items[0..page.next_offset]));
+            if (offset < data.items.len) try std.testing.expect(page.next_offset > offset);
+            try reassembled.appendSlice(a, page.body);
+            offset = page.next_offset;
+            if (!page.truncated) break;
+        }
+        try std.testing.expect(hint_hits <= 1);
+        if (track_hint and !is_global) try std.testing.expect(!shown.load(.acquire) and hint_hits == 0);
+        if (hint_hits == 1) try std.testing.expect(track_hint and is_global and shown.load(.acquire));
+        if (!blocked) try std.testing.expectEqualStrings(data.items, reassembled.items);
+    }
+    debug_trace.shutdown();
+    try expectSkillLoadTrace(try tmp.dir.readFileAlloc(io_mod.getIo(), "h/fuzz.log", a, .limited(1 << 20)), total_calls);
 }

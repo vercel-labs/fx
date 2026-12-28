@@ -521,16 +521,9 @@ fn openSkill(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_dispa
     }
 }
 
-/// The location to read a skill at, as the skill tool reads a catalog
-/// skill: its whole files. Null leaves the skill tool's named form, which
-/// reads in chunks when `skill_chunk_bytes` is set, continues an `offset`,
-/// finds a skill installed since the turn began, and says which skills a
-/// shared name could mean.
+/// The skill's advertised location, preserving exact identity across offsets
+/// and chunk limits. Null uses `name` for newly installed or shared names.
 fn skillLocation(ctx: tool_dispatch.DispatchContext, arena: Allocator, input: *const Input) Allocator.Error!?[]const u8 {
-    if (input.offset != null) return null;
-    // A set chunk limit asks for chunks; a whole read past it would load
-    // nothing.
-    if (ctx.context_limits.skill_chunk_bytes.source != .compiled_default) return null;
     if (isSkillLocation(input.target)) return input.target;
     const locations = ctx.skill_locations orelse return null;
     var found: ?[]const u8 = null;

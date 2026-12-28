@@ -17,7 +17,7 @@ pub const Input = struct {
     name: ?[]u8 = null,
     location: ?[]u8 = null,
     resource: ?[]u8 = null,
-    offset: usize = 0,
+    offset: ?usize = null,
 
     pub fn deinit(self: *Input, alloc: Allocator) void {
         if (self.name) |name| alloc.free(name);
@@ -58,9 +58,6 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
         }
     }
     const offset_value = parsed.value.object.get("offset");
-    if (name_value == null and offset_value != null) {
-        return .{ .failure = try ctx.allocator.dupe(u8, "skill offset requires the legacy named resource form") };
-    }
     if (offset_value) |value| {
         if (value != .integer or value.integer < 0) {
             return .{ .failure = try ctx.allocator.dupe(u8, "skill field \"offset\" must be a non-negative integer") };
@@ -80,7 +77,7 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
         .name = name,
         .location = location,
         .resource = resource,
-        .offset = if (offset_value) |value| std.math.cast(usize, value.integer) orelse return error.InvalidToolArguments else 0,
+        .offset = if (offset_value) |value| std.math.cast(usize, value.integer) orelse return error.InvalidToolArguments else null,
     };
 
     return .{ .input = .{ .ptr = input, .deinit_fn = inputDeinit } };
@@ -121,7 +118,7 @@ fn prepareInput(ctx: tool_dispatch.DispatchContext, input: *const Input) !skill_
         for (locations.skills) |skill| if (std.mem.eql(u8, skill.path, path)) break :blk true;
         break :blk false;
     } else false;
-    debug_trace.logf("skills", "event=skill_resolve v=1 resolution={s} has_location={} offset={d}", .{ if (from_catalog) @as([]const u8, "catalog") else "scan", input.location != null, input.offset });
+    debug_trace.logf("skills", "event=skill_resolve v=1 resolution={s} has_location={} offset={d}", .{ if (from_catalog) @as([]const u8, "catalog") else "scan", input.location != null, input.offset orelse 0 });
     if (from_catalog) return skill_invocation.prepareIdentity(ctx.allocator, .{ .skills = locations.skills, .diagnostics = locations.diagnostics }, input.name, location, ctx.max_tool_result_bytes);
     var discovery = try builtin_skills.loadVisibleSkillsForTool(ctx.allocator, ctx.workspace_root, ctx.skills_dir);
     defer discovery.deinit(ctx.allocator);
@@ -163,10 +160,8 @@ fn loadInput(ctx: tool_dispatch.DispatchContext, input: *const Input) !skill_inv
 fn loadSelected(ctx: tool_dispatch.DispatchContext, input: *const Input, prepared: skill_contract.PreparedSkill) !skill_invocation.ExecuteResult {
     const skill = prepared.skill;
     const catalog: skill_invocation.Catalog = .{ .skills = &.{skill}, .diagnostics = prepared.diagnostics };
-    if (input.name != null) {
-        return skill_invocation.loadByIdentity(ctx.allocator, catalog, skill.name, skill.path, input.resource, input.offset, ctx.context_limits, ctx.max_tool_result_bytes);
-    }
-    return skill_invocation.loadWholeByLocation(ctx.allocator, catalog, skill.path, input.resource, ctx.context_limits, ctx.max_tool_result_bytes, ctx.cancel_flag);
+    const chunked = input.name != null or input.offset != null or ctx.context_limits.skill_chunk_bytes.source != .compiled_default;
+    return skill_invocation.loadByIdentityWithOptions(ctx.allocator, catalog, skill.name, skill.path, input.resource, input.offset orelse 0, ctx.context_limits, ctx.max_tool_result_bytes, .{ .mode = if (chunked) .chunk else .whole, .cancel_flag = if (input.name != null) null else ctx.cancel_flag, .large_skill_hint_shown = ctx.large_skill_hint_shown });
 }
 
 /// Decodes `args_json` and prepares the skill it names, as a call does.
