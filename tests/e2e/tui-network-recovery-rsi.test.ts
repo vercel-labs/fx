@@ -237,7 +237,7 @@ describe.skipIf(SKIP)("tui: network recovery", () => {
 
         expect(await waitForCondition(() => attempt2Started, 10_000)).toBe(true);
         const inFlightPane = await session.waitForPane(
-          (pane) => /(?:Connecting|Sending|Waiting for reply) \(\d+s\) · try 2/.test(pane),
+          (pane) => /Waiting for reply \(\d+s\) · try 2/.test(pane),
           10_000,
         );
         expect(inFlightPane).toMatch(/Waiting for reply \(\d+s\) · try 2/);
@@ -444,7 +444,7 @@ describe.skipIf(SKIP)("tui: network recovery", () => {
         },
       });
       await session.waitForStableComposer(TIMEOUT);
-      await session.waitForText("update ready: ctrl+g to reload", 45_000);
+      await session.waitForText("Update ready: ctrl+g to reload", 45_000);
 
       await session.sendText("Start a prompt that hits a 10s retry wait.");
       await session.waitForText("Gateway error · in", 10_000);

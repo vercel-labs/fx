@@ -128,7 +128,7 @@ pub const RestartWait = enum {
     releasing,
 };
 
-const restart_wait_label = "restart pending · ctrl+g to cancel";
+const restart_wait_label = "Restart pending · ctrl+g to cancel";
 
 pub const AutoUpgrade = struct {
     state: std.atomic.Value(u8) = std.atomic.Value(u8).init(@backingInt(State.idle)),
@@ -276,16 +276,16 @@ pub const AutoUpgrade = struct {
 
     pub fn statusLabel(self: *AutoUpgrade, buf: []u8) []const u8 {
         if (self.restart == .waiting) return restart_wait_label;
-        if (self.restart == .when_idle) return "update ready · restarts when idle · ctrl+g to cancel";
+        if (self.restart == .when_idle) return "Update ready · restarts when idle · ctrl+g to cancel";
         const state = self.getState();
         switch (state) {
             .downloading => {
                 var ver_buf: [32]u8 = undefined;
                 const ver = self.getLatestVersion(&ver_buf);
-                return fmt_rt.bufPrint(buf, "updating to {s}...", .{ver}) catch "";
+                return fmt_rt.bufPrint(buf, "Updating to {s}...", .{ver}) catch "";
             },
-            .ready => return "update ready: ctrl+g to reload",
-            .failed => return "update failed",
+            .ready => return "Update ready: ctrl+g to reload",
+            .failed => return "Update failed",
             else => return "",
         }
     }
@@ -363,7 +363,7 @@ pub const AutoUpgrade = struct {
         if (helpers.cancelRequested(&self.should_stop)) return;
         // Run steady-state update checks in a short-lived owned subprocess while
         // the current binary is still on disk, so DNS/TLS/keychain pages are
-        // reclaimed by the OS on exit instead of growing idle RSS (`RULES.md` R3.9, R6.3).
+        // reclaimed by the OS on exit instead of growing idle RSS (`RULES.md` D7, RULES A7).
         var target = (if (!staged.installed and !@import("builtin").is_test)
             helpers.fetchTargetInSubprocess(alloc, self.selected_channel, self.transferControl())
         else
@@ -397,7 +397,7 @@ pub const AutoUpgrade = struct {
     }
 
     /// Whether a failed install is worth showing: a cancel the person made ends
-    /// the update without a failure to show (RULES.md R2.4).
+    /// the update without a failure to show (RULES.md D6).
     fn failureToShow(err: anyerror) bool {
         return err != error.Cancelled;
     }
@@ -707,7 +707,7 @@ test "statusLabel downloading shows ellipsis" {
     au.setState(.downloading);
     var buf: [64]u8 = undefined;
     const label = au.statusLabel(&buf);
-    try std.testing.expectEqualStrings("updating to 0.3.0...", label);
+    try std.testing.expectEqualStrings("Updating to 0.3.0...", label);
 }
 
 test "statusLabel ready explains ctrl+g reload" {
@@ -715,7 +715,7 @@ test "statusLabel ready explains ctrl+g reload" {
     au.setState(.ready);
     var buf: [64]u8 = undefined;
     const label = au.statusLabel(&buf);
-    try std.testing.expectEqualStrings("update ready: ctrl+g to reload", label);
+    try std.testing.expectEqualStrings("Update ready: ctrl+g to reload", label);
 }
 
 test "setLatestVersion stores normalized version" {
@@ -770,9 +770,9 @@ test "a waiting restart says how to cancel it" {
     var au = AutoUpgrade{};
     var buf: [64]u8 = undefined;
     au.restart = .waiting;
-    try std.testing.expectEqualStrings("restart pending · ctrl+g to cancel", au.statusLabel(&buf));
+    try std.testing.expectEqualStrings("Restart pending · ctrl+g to cancel", au.statusLabel(&buf));
     au.restart = .none;
-    try std.testing.expect(!std.mem.eql(u8, "restart pending · ctrl+g to cancel", au.statusLabel(&buf)));
+    try std.testing.expect(!std.mem.eql(u8, "Restart pending · ctrl+g to cancel", au.statusLabel(&buf)));
 }
 
 test "statusLabel waiting returns empty" {
@@ -788,7 +788,7 @@ test "a restart a prompt put off until idle says so, and an exit before it drops
     var buf: [64]u8 = undefined;
     try au.requestRelaunch("/tmp/fx-upgraded");
     au.restart = .when_idle;
-    try std.testing.expectEqualStrings("update ready · restarts when idle · ctrl+g to cancel", au.statusLabel(&buf));
+    try std.testing.expectEqualStrings("Update ready · restarts when idle · ctrl+g to cancel", au.statusLabel(&buf));
     try std.testing.expect(au.takeRelaunchRequest() == null);
 }
 
@@ -811,7 +811,7 @@ test "statusLabel failed shows update failed" {
     au.setState(.failed);
     var buf: [64]u8 = undefined;
     const label = au.statusLabel(&buf);
-    try std.testing.expectEqualStrings("update failed", label);
+    try std.testing.expectEqualStrings("Update failed", label);
 }
 
 test "footer statuses for downloading, ready and failed all say update" {
@@ -821,7 +821,7 @@ test "footer statuses for downloading, ready and failed all say update" {
     for ([_]State{ .downloading, .ready, .failed }) |state| {
         au.setState(state);
         const label = au.statusLabel(&buf);
-        try std.testing.expect(std.mem.find(u8, label, "updat") != null);
+        try std.testing.expect(std.mem.find(u8, label, "Updat") != null);
     }
 }
 

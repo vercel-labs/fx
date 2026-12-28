@@ -126,7 +126,7 @@ pub const SessionMenuProjection = struct {
     selection_failure: ?session_catalog.ResumeFailure = null,
     /// The rows are a listing's first part; the rest still loads.
     rest_loading: bool = false,
-    /// Enter was ignored while sessions were still loading (R3.8).
+    /// Enter was ignored while sessions were still loading (RULES D9).
     enter_while_loading: bool = false,
     /// The session the picker opens, whose row shows it opening.
     opening_id: ?[]const u8 = null,
@@ -151,7 +151,7 @@ pub const SessionMenuProjection = struct {
 
     /// Whether the hint row explains why Enter was ignored while the session
     /// list was still loading: derived from loading state so it clears as soon
-    /// as the list is ready, fails, or closes (R3.8).
+    /// as the list is ready, fails, or closes (RULES D9).
     pub fn showsLoadingEnterHint(self: SessionMenuProjection) bool {
         return self.enter_while_loading and
             (self.load_state == .loading or (self.load_state == .ready and self.rest_loading and self.filteredItemCount() == 0));
@@ -615,7 +615,7 @@ pub const RenderContext = struct {
     status_note_warns: bool = false,
     /// When true, `status_note` may replace an approval's keys row on narrow
     /// widths (used while orphan control-string discard is ignoring plain keys
-    /// so the recovery hint is never hidden, R3.8).
+    /// so the recovery hint is never hidden, RULES D9).
     status_note_replaces_hint: bool = false,
     /// A setting change that waits for its hooks, such as "Checking hooks for the permission mode… Esc twice stops it".
     gate_status: []const u8 = "",
@@ -623,7 +623,7 @@ pub const RenderContext = struct {
     /// shown on the right after the status above it (`input_presentation.composeHintRow`).
     background: BackgroundWork = .{},
     /// The activity row while the agent on screen is idle and its own
-    /// subagents or active monitors still run, such as "• waiting on 1 monitor
+    /// subagents or active monitors still run, such as "• Waiting on 1 monitor
     /// (18m42s) · ↓ to view".
     subagent_wait: []const u8 = "",
     /// When `subagent_wait`'s clock started, 0 without one; its bullet blinks
@@ -1127,9 +1127,8 @@ fn fitWaitStatusLabel(label: []const u8, cols: u16) ActivityProjection {
         return .{ .turn_thinking = .{ .label = without_hint, .tone = .live } };
     }
     const without_clock = if (std.mem.find(u8, without_hint, " (")) |end| without_hint[0..end] else without_hint;
-    const prefix = "• waiting on ";
-    const compact = if (!fitsColumns(without_clock, cols) and std.mem.startsWith(u8, without_clock, prefix))
-        without_clock[prefix.len..]
+    const compact = if (!fitsColumns(without_clock, cols) and std.mem.startsWith(u8, without_clock, activity_status.wait_status_prefix))
+        without_clock[activity_status.wait_status_prefix.len..]
     else
         without_clock;
     return .{ .turn_thinking = .{ .label = compact, .tone = .live } };
@@ -1220,7 +1219,7 @@ pub fn frameActivityBlink(ctx: RenderContext) ActivityBlink {
 }
 
 /// The bullet on `clock`'s turn clock, or with the animation when it times
-/// nothing, such as "waiting on N subagents" after a turn that saved no end
+/// nothing, such as "Waiting on N subagents" after a turn that saved no end
 /// time.
 fn clockBlink(clock: StreamState, now_ms: i64) ActivityBlink {
     const lit = activity_status.activityBlinkVisible(clock, now_ms) orelse return .animation;
@@ -1258,7 +1257,7 @@ pub fn waitHoldsRow(ctx: RenderContext) bool {
     return waitRow(ctx) != .none;
 }
 
-/// Whether the activity row is the "waiting on ..." one: nothing of
+/// Whether the activity row is the "Waiting on ..." one: nothing of
 /// the agent's own turn is going on or still being written out.
 fn subagentWaitShown(ctx: RenderContext) bool {
     return ctx.subagent_wait.len > 0 and !ctx.stream.active and !ctx.pending_prompt_activity and
@@ -1286,7 +1285,6 @@ fn turnActivityProjection(
     shell: *TranscriptRuntime,
     ctx: RenderContext,
 ) ActivityProjection {
-    _ = shell;
     if (!ctx.stream.active) {
         if (ctx.completed_assistant_presentation_tail) {
             var deferred_stream = ctx.stream;
@@ -1306,6 +1304,11 @@ fn turnActivityProjection(
 
     var visible_stream = ctx.stream;
     visible_stream.last_activity_kind = null;
+    visible_stream.phase = activity_status.displayTurnPhase(
+        visible_stream.phase,
+        shell.collapse_tool_calls,
+        shell.activeToolActivityCount(),
+    );
     if (activity_status.buildTurnLabel(buf, visible_stream, ctx.now_ms)) |label| {
         return .{ .turn_thinking = .{ .label = label } };
     }
@@ -1483,6 +1486,65 @@ test "frame-owned thinking activity projects the thinking label" {
     }
 }
 
+test "collapsed mode shows Thinking instead of Running when no tool is active" {
+    const alloc = std.testing.allocator;
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var shell = TranscriptRuntime{};
+    defer shell.deinit(alloc);
+    const ctx: RenderContext = .{
+        .stream = .{ .active = true, .phase = .running },
+        .has_api_key = true,
+        .model = "gpt-5.1",
+        .shimmer_pos = 0,
+        .input = &input,
+    };
+
+    var dot_buf: [128]u8 = undefined;
+    // Expanded mode keeps the held Running label unchanged.
+    try std.testing.expectEqualStrings("• Running", frameOwnedActivityProjection(&dot_buf, &shell, ctx, null).turn_thinking.label);
+
+    // Collapsed mode with zero active tools flips held Running to Thinking.
+    shell.collapse_tool_calls = true;
+    try std.testing.expectEqualStrings("• Thinking", frameOwnedActivityProjection(&dot_buf, &shell, ctx, null).turn_thinking.label);
+
+    // Once a tool is active (provisional or authoritative), collapsed mode shows Running again.
+    _ = try shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = .{ .turn_id = 1, .step_id = 1, .call_id = "c1" },
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+    } });
+    try std.testing.expectEqualStrings("• Running", frameOwnedActivityProjection(&dot_buf, &shell, ctx, null).turn_thinking.label);
+
+    // After the tool finishes, it returns to Thinking while waiting on the next step.
+    _ = try shell.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = .{ .turn_id = 1, .step_id = 1, .call_id = "c1" },
+        .outcome = .{ .kind = .completed, .summary = "Ran" },
+    } });
+    try std.testing.expectEqualStrings("• Thinking", frameOwnedActivityProjection(&dot_buf, &shell, ctx, null).turn_thinking.label);
+
+    // A provisional (streaming) tool still counts as active so Running stays up.
+    _ = try shell.applyToolLifecycle(alloc, .{ .provisional = .{
+        .id = .{ .turn_id = 1, .step_id = 2, .call_id = "c2" },
+        .tool_name = "shell",
+        .activity_kind = .command,
+    } });
+    try std.testing.expectEqualStrings("• Running", frameOwnedActivityProjection(&dot_buf, &shell, ctx, null).turn_thinking.label);
+
+    // Non-running phases (working, waiting_for_subagent) stay unchanged even when collapsed.
+    _ = try shell.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = .{ .turn_id = 1, .step_id = 2, .call_id = "c2" },
+        .outcome = .{ .kind = .completed, .summary = "Ran" },
+    } });
+    var working_ctx = ctx;
+    working_ctx.stream.phase = .working;
+    try std.testing.expectEqualStrings("• Working", frameOwnedActivityProjection(&dot_buf, &shell, working_ctx, null).turn_thinking.label);
+    var subagent_ctx = ctx;
+    subagent_ctx.stream.phase = .waiting_for_subagent;
+    try std.testing.expectEqualStrings("• Running", frameOwnedActivityProjection(&dot_buf, &shell, subagent_ctx, null).turn_thinking.label);
+}
+
 test "frame compaction overrides idle and tool activity but not blocking feedback or questions" {
     var input = InputRuntime{};
     defer input.deinit(std.testing.allocator);
@@ -1533,13 +1595,13 @@ test "an idle agent waiting on its subagents shows a live row that a turn or que
     var buf: [256]u8 = undefined;
     try std.testing.expect(frameOwnedActivityProjection(&buf, &shell, ctx, null) == .none);
 
-    ctx.subagent_wait = "• waiting on 3 subagents · ↓ to view";
+    ctx.subagent_wait = "• Waiting on 3 subagents · ↓ to view";
     const waiting = frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking;
-    try std.testing.expectEqualStrings("• waiting on 3 subagents · ↓ to view", waiting.label);
+    try std.testing.expectEqualStrings("• Waiting on 3 subagents · ↓ to view", waiting.label);
     try std.testing.expectEqual(ActivityProjection.Tone.live, waiting.tone);
     // A row narrower than the label drops the key hint instead of wrapping.
     shell.layout.cols = 30;
-    try std.testing.expectEqualStrings("• waiting on 3 subagents", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
+    try std.testing.expectEqualStrings("• Waiting on 3 subagents", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
     shell.layout.cols = 0;
     // Without a clock, the frame phase drives the blink.
     ctx.now_ms = 10_000;
@@ -1675,7 +1737,7 @@ test "a waiting row never leaves its bullet to the animation phase" {
     var rows: [4]RenderContext = @splat(base);
     // A prompt that waits to start, after an idle subagent wait.
     rows[0].pending_prompt_activity = true;
-    rows[0].subagent_wait = "• waiting on 1 subagent · ↓ to view";
+    rows[0].subagent_wait = "• Waiting on 1 subagent · ↓ to view";
     rows[0].subagent_wait_since_ms = now_ms - 2_300;
     rows[0].waiting_clock = .{ .started_ms = now_ms - 100 };
     // A waiting row in the first and the second half of one of its seconds,
@@ -2066,7 +2128,7 @@ test "monitor activity: wait label fits 40 cols for single monitor and mixed sub
         .has_api_key = true,
         .model = "gpt-5.1",
         .input = &input,
-        .subagent_wait = "• waiting on 1 monitor (18m42s) · ↓ to view",
+        .subagent_wait = "• Waiting on 1 monitor (18m42s) · ↓ to view",
         .subagent_wait_since_ms = 10_000,
         .monitor_wait_active = true,
         .now_ms = 10_200,
@@ -2075,7 +2137,7 @@ test "monitor activity: wait label fits 40 cols for single monitor and mixed sub
     // 80 cols keeps the full label.
     shell.layout.cols = 80;
     try std.testing.expectEqualStrings(
-        "• waiting on 1 monitor (18m42s) · ↓ to view",
+        "• Waiting on 1 monitor (18m42s) · ↓ to view",
         frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label,
     );
     try std.testing.expect(monitorWaitShown(ctx, false));
@@ -2084,27 +2146,27 @@ test "monitor activity: wait label fits 40 cols for single monitor and mixed sub
     // 40 cols drops the key hint and keeps the elapsed clock for a single monitor.
     shell.layout.cols = 40;
     const single_40 = frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label;
-    try std.testing.expectEqualStrings("• waiting on 1 monitor (18m42s)", single_40);
+    try std.testing.expectEqualStrings("• Waiting on 1 monitor (18m42s)", single_40);
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(single_40) <= 40);
 
     // Mixed label drops key hint at 48 cols, and drops clock too at 40 cols so it stays on one row.
-    ctx.subagent_wait = "• waiting on 1 subagent and 1 monitor (18m42s) · ↓ to view";
+    ctx.subagent_wait = "• Waiting on 1 subagent and 1 monitor (18m42s) · ↓ to view";
     shell.layout.cols = 80;
     try std.testing.expectEqualStrings(
-        "• waiting on 1 subagent and 1 monitor (18m42s) · ↓ to view",
+        "• Waiting on 1 subagent and 1 monitor (18m42s) · ↓ to view",
         frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label,
     );
     shell.layout.cols = 48;
     try std.testing.expectEqualStrings(
-        "• waiting on 1 subagent and 1 monitor (18m42s)",
+        "• Waiting on 1 subagent and 1 monitor (18m42s)",
         frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label,
     );
     shell.layout.cols = 40;
     const mixed_40 = frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label;
-    try std.testing.expectEqualStrings("• waiting on 1 subagent and 1 monitor", mixed_40);
+    try std.testing.expectEqualStrings("• Waiting on 1 subagent and 1 monitor", mixed_40);
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(mixed_40) <= 40);
 
-    ctx.subagent_wait = "• waiting on 12 subagents and 16 monitors (18m42s) · ↓ to view";
+    ctx.subagent_wait = "• Waiting on 12 subagents and 16 monitors (18m42s) · ↓ to view";
     const large = frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label;
     try std.testing.expectEqualStrings("12 subagents and 16 monitors", large);
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(large) <= 40);
@@ -2121,4 +2183,164 @@ test "monitor activity: wait label fits 40 cols for single monitor and mixed sub
     var with_error = ctx;
     with_error.activity = .{ .turn_thinking = .{ .label = "Request failed", .tone = .danger } };
     try std.testing.expect(!monitorWaitShown(with_error, false));
+}
+
+test "fitWaitStatusLabel piecewise tiers, bounds, and prefix strip (seeded)" {
+    const tokens = [_][]const u8{
+        "• Waiting on ",
+        "• waiting on ",
+        " · ",
+        " (",
+        ")",
+        "1",
+        "subagent",
+        "monitor",
+        "é",
+        "中",
+        "\u{1F680}",
+        "\u{0301}",
+        "↓",
+        " ",
+        "\x1b[31m",
+        "\x1b[0m",
+        "\x1b[1m",
+        "\x1b[22m",
+        "\x1b",
+        "x",
+        "ab",
+    };
+
+    const Check = struct {
+        fn width(s: []const u8) usize {
+            return display_width.visibleWidthIgnoringAnsi(s);
+        }
+
+        fn verify(label: []const u8, cols: u16) ![]const u8 {
+            const res = fitWaitStatusLabel(label, cols);
+            try std.testing.expect(res == .turn_thinking);
+            try std.testing.expectEqual(ActivityProjection.Tone.live, res.turn_thinking.tone);
+            const out = res.turn_thinking.label;
+
+            const in_start = @intFromPtr(label.ptr);
+            const out_start = @intFromPtr(out.ptr);
+            try std.testing.expect(out_start >= in_start and out_start + out.len <= in_start + label.len);
+
+            if (cols == 0) {
+                try std.testing.expectEqualStrings(label, out);
+                return out;
+            }
+
+            const without_hint = if (std.mem.find(u8, label, " · ")) |end| label[0..end] else label;
+            const without_clock = if (std.mem.find(u8, without_hint, " (")) |end| without_hint[0..end] else without_hint;
+            const compact = if (std.mem.startsWith(u8, without_clock, "• Waiting on "))
+                without_clock["• Waiting on ".len..]
+            else
+                without_clock;
+
+            const expected = if (cols >= width(label))
+                label
+            else if (cols >= width(without_hint))
+                without_hint
+            else if (cols >= width(without_clock))
+                without_clock
+            else
+                compact;
+            try std.testing.expectEqualStrings(expected, out);
+
+            if (!std.mem.startsWith(u8, out, "• Waiting on ")) {
+                try std.testing.expectEqualStrings(out, fitWaitStatusLabel(out, cols).turn_thinking.label);
+            }
+            return out;
+        }
+
+        fn checkLabel(rng: std.Random, label: []const u8) !void {
+            _ = try verify(label, 0);
+            const without_hint = if (std.mem.find(u8, label, " · ")) |end| label[0..end] else label;
+            const without_clock = if (std.mem.find(u8, without_hint, " (")) |end| without_hint[0..end] else without_hint;
+            const widths = [_]usize{ width(without_clock), width(without_hint), width(label) };
+
+            var probe_cols: [14]u16 = undefined;
+            var n: usize = 0;
+            for (widths) |w| {
+                probe_cols[n] = @intCast(@min(@max(w -| 1, 1), std.math.maxInt(u16)));
+                n += 1;
+                probe_cols[n] = @intCast(@min(@max(w, 1), std.math.maxInt(u16)));
+                n += 1;
+                probe_cols[n] = @intCast(@min(@max(w +| 1, 1), std.math.maxInt(u16)));
+                n += 1;
+            }
+            while (n < probe_cols.len) : (n += 1) {
+                probe_cols[n] = rng.intRangeAtMost(u16, 1, @intCast(@min(widths[2] + 8, std.math.maxInt(u16))));
+            }
+            std.mem.sort(u16, probe_cols[0..n], {}, std.sort.asc(u16));
+
+            var prev_width: usize = 0;
+            for (probe_cols[0..n], 0..) |c, idx| {
+                const out = try verify(label, c);
+                const ow = width(out);
+                if (idx > 0) try std.testing.expect(prev_width <= ow);
+                prev_width = ow;
+            }
+        }
+    };
+
+    var prng = std.Random.DefaultPrng.init(0x5761_6974_0001);
+    const rng = prng.random();
+
+    for ([_][]const u8{
+        "",
+        "• Waiting on ",
+        "• Waiting on • Waiting on x",
+        "• waiting on 12 subagents and 16 monitors",
+    }) |edge| {
+        try Check.checkLabel(rng, edge);
+    }
+
+    try std.testing.expectEqualStrings(
+        "• waiting on 12 subagents and 16 monitors",
+        fitWaitStatusLabel("• waiting on 12 subagents and 16 monitors", 30).turn_thinking.label,
+    );
+    const once = fitWaitStatusLabel("• Waiting on • Waiting on x", 5).turn_thinking.label;
+    try std.testing.expectEqualStrings("• Waiting on x", once);
+    try std.testing.expectEqualStrings("x", fitWaitStatusLabel(once, 5).turn_thinking.label);
+
+    var buf: [512]u8 = undefined;
+    for (0..2_000) |iter| {
+        var writer: std.Io.Writer = .fixed(&buf);
+        if (iter % 2 == 0) {
+            var subagents = rng.intRangeAtMost(u16, 0, 999);
+            const monitors = rng.intRangeAtMost(u16, 0, 999);
+            if (subagents == 0 and monitors == 0) subagents = 1;
+            try writer.writeAll("• Waiting on ");
+            if (subagents > 0) {
+                try writer.print("{d} {s}", .{ subagents, if (subagents == 1) "subagent" else "subagents" });
+                if (monitors > 0) try writer.writeAll(" and ");
+            }
+            if (monitors > 0) {
+                try writer.print("{d} {s}", .{ monitors, if (monitors == 1) "monitor" else "monitors" });
+            }
+            if (rng.boolean()) {
+                const elapsed: i64 = if (rng.boolean()) 0 else rng.intRangeAtMost(i64, 1, 360_000);
+                try writer.writeAll(" (");
+                try activity_status.writeElapsed(&writer, elapsed);
+                try writer.writeByte(')');
+            }
+            const hint = if (rng.boolean()) "↓" else "ctrl+x";
+            try writer.print(" · {s} to view", .{hint});
+        } else {
+            const count = rng.intRangeAtMost(usize, 0, 14);
+            for (0..count) |_| {
+                const tok = tokens[rng.uintLessThan(usize, tokens.len)];
+                if (writer.buffered().len + tok.len > buf.len) break;
+                try writer.writeAll(tok);
+            }
+            if (rng.boolean() and writer.buffered().len < buf.len) {
+                const extra = rng.intRangeAtMost(usize, 0, @min(8, buf.len - writer.buffered().len));
+                for (0..extra) |_| {
+                    try writer.writeByte(rng.intRangeAtMost(u8, 0x20, 0x7e));
+                }
+            }
+        }
+        try Check.checkLabel(rng, writer.buffered());
+    }
 }

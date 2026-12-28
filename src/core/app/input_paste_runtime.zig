@@ -36,7 +36,7 @@ pub const PasteCaptureTarget = struct {
     /// (`provider_picker_runtime.Runtime.keyEntryHoldsComposer`), such as the
     /// inline `/provider` key field while its key saves. The paste may be
     /// that key, so it never lands, even when the entry lets the composer go
-    /// before the paste ends (`RULES.md` R4.8).
+    /// before the paste ends (`RULES.md` S3).
     key_entry_held: bool,
 };
 
@@ -153,7 +153,7 @@ test "pasted image slash removes only a prefix before a captured path" {
 
 /// Decoded text, such as a terminal paste event's, that lands while a
 /// bracketed paste is still arriving: the person's paste keeps every byte.
-pub const paste_arriving_notice = "clipboard paste not added while another paste was arriving; paste again";
+pub const paste_arriving_notice = "Clipboard paste not added while another paste was arriving; paste again";
 
 /// The notice for a paste whose owner takes no text, such as a decision
 /// prompt or a device sign-in. Bracketed pastes and terminal paste events
@@ -161,8 +161,8 @@ pub const paste_arriving_notice = "clipboard paste not added while another paste
 /// The status note for bytes that came after a paste's end marker in the same delivery and were no terminal report.
 pub const suffix_dropped_notice = "Input that arrived right after the paste was ignored.";
 
-const no_text_notice = "this prompt doesn't take pasted text";
-pub const compact_menu_paste_notice = "paste not added while a menu is open; paste again";
+const no_text_notice = "This prompt doesn't take pasted text";
+pub const compact_menu_paste_notice = "Paste not added while a menu is open; paste again";
 
 /// What fx says when a paste for `owner`, which takes no text, is dropped.
 /// The notice for a paste over a decision that stopped before its end marker:
@@ -178,15 +178,15 @@ pub fn droppedPasteNotice(owner: paste_framing.Owner) []const u8 {
 /// entry opened, a masked key field or a sign-in code entry: it is dropped,
 /// never held, so it can neither mix with the key nor land in the draft
 /// after it, and the person pastes again. "Sign-in field" names either
-/// entry, and no notice names the secret (`RULES.md` R4.8).
-pub const key_field_paste_notice = "paste not added while a sign-in field is open; paste again";
-pub const key_field_typing_notice = "typing not added while a sign-in field is open";
-const key_field_image_notice = "image not attached while a sign-in field is open; paste again";
+/// entry, and no notice names the secret (`RULES.md` S3).
+pub const key_field_paste_notice = "Paste not added while a sign-in field is open; paste again";
+pub const key_field_typing_notice = "Typing not added while a sign-in field is open";
+const key_field_image_notice = "Image not attached while a sign-in field is open; paste again";
 /// The notices for clipboard text or an image whose paste a secret entry
 /// opened during, which lands once the entry no longer holds the composer:
 /// the clipboard may now hold the key.
-pub const key_field_opened_paste_notice = "paste not added because a sign-in field opened during it; paste again";
-const key_field_opened_image_notice = "image not attached because a sign-in field opened during it; paste again";
+pub const key_field_opened_paste_notice = "Paste not added because a sign-in field opened during it; paste again";
+const key_field_opened_image_notice = "Image not attached because a sign-in field opened during it; paste again";
 
 /// The notice for clipboard text that `late` drops.
 pub fn keyFieldPasteNotice(late: LateComposerWrite) []const u8 {
@@ -490,7 +490,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
         /// included while a continuation may follow it. Nothing else that
         /// lands then may touch the composer or the terminal's input: a
         /// terminal's clipboard reply, a paste event, or Ctrl+V's text is
-        /// dropped, and the person's paste keeps every byte (R3.8).
+        /// dropped, and the person's paste keeps every byte (RULES D9).
         pub fn pasteArriving(app: *const App) bool {
             return app.input_runtime.paste.active();
         }
@@ -599,7 +599,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
             // end marker embedded in the paste. The trace says what the bytes
             // were by kind. A terminal's report that came right after a paste
             // is no input the person typed, so only other bytes get a status
-            // note (RULES.md R3.8).
+            // note (RULES.md D9).
             var dropped_other_bytes: usize = 0;
             if (finish.dropped_suffix_bytes > 0) {
                 const shape = app.input_runtime.paste.suffixShape();

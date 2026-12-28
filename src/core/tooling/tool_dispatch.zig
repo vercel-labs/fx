@@ -17,7 +17,6 @@ const message = @import("../shared/message.zig");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
 const permission_gate = @import("../permissions/permission_gate.zig");
 const change_tracker = @import("../workspace/change_tracker.zig");
-const read_tracker_mod = @import("../workspace/read_tracker.zig");
 const session_child_store = @import("../session/session_child_store.zig");
 const command_replay_store = @import("../session/command_replay_store.zig");
 const command_runner = @import("../execution/command_runner.zig");
@@ -68,7 +67,6 @@ const default_ignored_list_entries = [_][]const u8{
     "target",
 };
 pub const default_max_list_entries: usize = 100;
-const default_max_read_file_bytes: usize = 50 * 1024;
 pub const default_read_file_lines: usize = 400;
 pub const default_max_read_file_lines: usize = 1000;
 pub const default_max_read_file_line_len: usize = 2000;
@@ -246,7 +244,7 @@ pub const DispatchError = std.json.ParseError(std.json.Scanner) || error{
     PathOutsideWorkspace,
     WorkspaceUnavailable,
     Cancelled,
-    /// The terminal hung up at an MCP question the call asked (R2.5). The turn ends.
+    /// The terminal hung up at an MCP question the call asked (RULES P2). The turn ends.
     TerminalHungUp,
 };
 
@@ -299,7 +297,6 @@ pub const DispatchContext = struct {
     access_scope: ?workspace_access.AccessScope = null,
     ignored_list_entries: []const []const u8 = &default_ignored_list_entries,
     max_list_entries: usize = default_max_list_entries,
-    max_read_file_bytes: usize = default_max_read_file_bytes,
     max_read_file_lines: usize = default_max_read_file_lines,
     max_read_file_line_len: usize = default_max_read_file_line_len,
     max_tool_result_bytes: usize = tool_result_limits.default_max_tool_result_bytes,
@@ -307,7 +304,6 @@ pub const DispatchContext = struct {
     skills_dir: []const u8 = "",
     skill_locations: ?*const skill_contract.Locations = null,
     context_limits: context_limits.Values = .{},
-    read_tracker: ?*read_tracker_mod.ReadTracker = null,
     change_tracker: ?*change_tracker.ChangeTracker = null,
     cancel_flag: ?*std.atomic.Value(bool) = null,
     /// Set when steering waits for this turn behind a running tool

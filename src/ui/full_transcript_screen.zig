@@ -1765,7 +1765,7 @@ test "a character drawn as ? takes the marks after its tab, in one piece or past
 
 // The rows count work for the marks they skip after a `?`, so a key pressed
 // while they drop a run of marks, in one piece or over whole pages, stops
-// them (R2.1).
+// them (RULES H3).
 test "a pending key stops the rows while they drop the marks after a ?" {
     const alloc = std.testing.allocator;
     // More marks than the checkpoint's work between two polls.
@@ -1849,7 +1849,7 @@ test "the Ctrl+O rows step over a run of tabs past the row's end at once" {
 }
 
 // The rows count more than one unit of work for a long escape sequence, so a
-// key pressed while they write a long link stops them (R2.1).
+// key pressed while they write a long link stops them (RULES H3).
 test "a pending key stops the Ctrl+O rows in a long escape sequence or run of tabs" {
     const alloc = std.testing.allocator;
     // More bytes than the checkpoint's work between two polls.
@@ -2579,7 +2579,7 @@ test "full projection prefers ordered replay and omits command envelopes and inp
     try std.testing.expect(std.mem.find(u8, source, "WRONG_ENVELOPE") == null);
     try std.testing.expect(std.mem.find(u8, source, "<stdout>") == null);
     try std.testing.expect(std.mem.find(u8, source, "  input") == null);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "    exit code 7"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "    Exit code 7"));
 }
 
 test "cancelled command detail keeps its semantic heading without raw arguments" {
@@ -2822,7 +2822,7 @@ test "active overflow marker is replaced by the terminal source" {
     try std.testing.expect(std.mem.find(
         u8,
         active_source,
-        "    … full output available when command finishes",
+        "    … Full output available when command finishes",
     ) != null);
     const active_stable = std.mem.find(u8, active_source, "    stable prefix") orelse
         return error.TestExpectedStablePrefix;
@@ -2945,7 +2945,7 @@ test "corrupt required replay keeps a safe fallback and permanent marker" {
     const source = try renderProjectionViewportSource(alloc, &projection, &capability, 80, 10, 0);
     defer alloc.free(source);
     try std.testing.expect(std.mem.find(u8, source, "SAFE_RETAINED_FALLBACK") != null);
-    try std.testing.expect(std.mem.find(u8, source, "    … full output unavailable") != null);
+    try std.testing.expect(std.mem.find(u8, source, "    … Full output unavailable") != null);
     try std.testing.expect(std.mem.find(
         u8,
         source,
@@ -2991,7 +2991,7 @@ test "unavailable replay extracts a grammar-valid inline command fallback" {
     try std.testing.expect(std.mem.find(u8, source, "<stdout>") == null);
     try std.testing.expect(std.mem.find(u8, source, "</stdout>") == null);
     try std.testing.expect(std.mem.find(u8, source, "Full saved result unavailable") == null);
-    try std.testing.expect(std.mem.find(u8, source, "    … full output unavailable") != null);
+    try std.testing.expect(std.mem.find(u8, source, "    … Full output unavailable") != null);
 }
 
 test "unavailable replay terminal-safes an ambiguous inline command fallback" {
@@ -3031,7 +3031,7 @@ test "unavailable replay terminal-safes an ambiguous inline command fallback" {
     try std.testing.expect(std.mem.find(u8, source, "\x1b[2J") == null);
     try std.testing.expect(std.mem.find(u8, source, "\\x1b") != null);
     try std.testing.expect(std.mem.find(u8, source, "Full saved result unavailable") == null);
-    try std.testing.expect(std.mem.find(u8, source, "    … full output unavailable") != null);
+    try std.testing.expect(std.mem.find(u8, source, "    … Full output unavailable") != null);
 }
 
 test "stored command detail keeps one normal gap before a following assistant" {
@@ -3075,12 +3075,12 @@ test "stored command detail keeps one normal gap before a following assistant" {
     try std.testing.expect(std.mem.find(
         u8,
         source,
-        "    … full output unavailable\n\n  AFTER_COMMAND",
+        "    … Full output unavailable\n\n  AFTER_COMMAND",
     ) != null);
     try std.testing.expect(std.mem.find(
         u8,
         source,
-        "    … full output unavailable\n\n\n  AFTER_COMMAND",
+        "    … Full output unavailable\n\n\n  AFTER_COMMAND",
     ) == null);
 }
 
@@ -3140,12 +3140,12 @@ test "deferred command replay keeps one normal gap before a following assistant"
     try std.testing.expect(std.mem.find(
         u8,
         source,
-        "    … full output unavailable\n\n  AFTER_DEFERRED_COMMAND",
+        "    … Full output unavailable\n\n  AFTER_DEFERRED_COMMAND",
     ) != null);
     try std.testing.expect(std.mem.find(
         u8,
         source,
-        "    … full output unavailable\n\n\n  AFTER_DEFERRED_COMMAND",
+        "    … Full output unavailable\n\n\n  AFTER_DEFERRED_COMMAND",
     ) == null);
 }
 
@@ -3181,7 +3181,7 @@ test "legacy command result without replay does not claim permanent loss" {
     try std.testing.expect(std.mem.find(u8, source, "LEGACY_COMMAND_RESULT") != null);
     try std.testing.expect(std.mem.find(u8, source, "\x1b[2J") == null);
     try std.testing.expect(std.mem.find(u8, source, "\\x1b") != null);
-    try std.testing.expect(std.mem.find(u8, source, "full output unavailable") == null);
+    try std.testing.expect(std.mem.find(u8, source, "Full output unavailable") == null);
 }
 
 test "bounded command source rejects a truncated absolute record range" {
@@ -3237,7 +3237,7 @@ test "bounded command source rejects a truncated absolute record range" {
 
 // The bounded command source renders each record with checkpoints, so a key
 // pressed while the wrap drops a long run of marks after a `?` stops it
-// (R2.1).
+// (RULES H3).
 test "a pending key stops a bounded command source while it renders a record's marks after a ?" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -4202,7 +4202,7 @@ const EnvelopeScanFixture = struct {
 };
 
 // The envelope scan gets a checkpoint here, so a scan that counts none of its
-// bytes as work fails (R2.1).
+// bytes as work fails (RULES H3).
 test "a Ctrl+O envelope scan polls for input once for each quota of bytes it reads" {
     const alloc = std.testing.allocator;
     const tag = EnvelopeScanFixture.tag;
@@ -4662,7 +4662,7 @@ const LiveTail = struct {
 
 /// Builds the projection and polls `checkpoint` as it goes, so the page
 /// worker's build stops at its next checkpoint once its page is no longer
-/// wanted (R2.1).
+/// wanted (RULES H3).
 pub fn buildProjectionWithDiffResolverInterruptible(
     alloc: Allocator,
     entries: []const transcript_blocks.TranscriptEntry,
@@ -5407,7 +5407,7 @@ const ProjectionRowWalker = struct {
             // tabs that a mark can still follow, fill this one.
             self.drops_marks = display_width.marksRunGoesOn(bytes, index);
             // The bytes of the marks it drops count as work, so a page of them
-            // still polls for input (R2.1).
+            // still polls for input (RULES H3).
             try build_checkpoint.consume(self.build_checkpoint, index);
         }
         if (self.drops_marks) {
@@ -5427,7 +5427,7 @@ const ProjectionRowWalker = struct {
             if (ch == 0x1b) {
                 const end = display_width.ansiSequenceEnd(bytes, index);
                 // The tick counted the escape's first byte, and the rest
-                // count too, so a long link still polls for input (R2.1).
+                // count too, so a long link still polls for input (RULES H3).
                 try build_checkpoint.consume(self.build_checkpoint, end -| (index + 1));
                 try self.emit(bytes[index..end]);
                 self.row_has_bytes = true;
@@ -5451,7 +5451,7 @@ const ProjectionRowWalker = struct {
             }
             if (ch == '\t') {
                 // The run goes in one step. The tick counted its first tab,
-                // and the rest count too (R2.1).
+                // and the rest count too (RULES H3).
                 const run_end = std.mem.findNonePos(u8, bytes, index, "\t") orelse bytes.len;
                 try build_checkpoint.consume(self.build_checkpoint, run_end - index - 1);
                 try self.appendTabs(run_end - index);
@@ -5501,7 +5501,7 @@ const ProjectionRowWalker = struct {
 
     /// Holds the `count` tabs that end a piece after a `?`, until the next
     /// piece shows whether a mark follows them. Their bytes count as work,
-    /// so a page of them still polls for input (R2.1).
+    /// so a page of them still polls for input (RULES H3).
     fn holdTabs(self: *ProjectionRowWalker, count: usize) !void {
         self.held_tabs += count;
         try build_checkpoint.consume(self.build_checkpoint, count);
@@ -5525,7 +5525,7 @@ const CommandBodyRange = struct {
 
 /// How many steps `PagedReaderCursor.findFrom` took in tests, so a test can
 /// pin that it reads a window at a time, not a byte, without reading a clock
-/// (`RULES.md` R7.3).
+/// (`RULES.md` V6).
 threadlocal var test_cursor_find_steps: usize = 0;
 
 const PagedReaderCursor = struct {
@@ -5562,7 +5562,7 @@ const PagedReaderCursor = struct {
     /// The offset of the first `needle` at or after `start`, or null. Each
     /// step looks through a window of at most `build_checkpoint.work_quota`
     /// bytes of the page, and the bytes it steps over count as work, so a
-    /// pending key stops it (R2.1). A needle can start in a window's last
+    /// pending key stops it (RULES H3). A needle can start in a window's last
     /// bytes and end past it, so the next step starts there, in a page that
     /// holds the whole needle.
     fn findFrom(
@@ -5919,7 +5919,7 @@ fn appendBoundedCommandSource(
 
 /// How many units `PagedLiteralCommandRecord.appendUnits` has stepped over in
 /// tests, so a test can pin how much work a record does without reading a
-/// clock (`RULES.md` R7.3).
+/// clock (`RULES.md` V6).
 threadlocal var test_paged_record_steps: usize = 0;
 
 const PagedLiteralCommandRecord = struct {
@@ -6001,7 +6001,7 @@ const PagedLiteralCommandRecord = struct {
             offset = display_width.marksRunEnd(text, 0);
             self.drops_marks = display_width.marksRunGoesOn(text, offset);
             // The marks go in one step, so their bytes count as work, as the
-            // rows count them (R2.1).
+            // rows count them (RULES H3).
             try build_checkpoint.consume(self.walker.build_checkpoint, offset);
         }
         while (offset < text.len) {
@@ -6020,7 +6020,7 @@ const PagedLiteralCommandRecord = struct {
                     // At the row's last column a tab writes nothing and starts
                     // no row, and so does each tab after it, as the tabs after
                     // a `?` at one column do, so the record steps over the run
-                    // at once. Its bytes still count as work (R2.1). It draws
+                    // at once. Its bytes still count as work (RULES H3). It draws
                     // no cell, so the zero-width run goes on past it, and a row
                     // of such tabs and zero-width characters still ends at
                     // `literal_command_zero_width_row_byte_limit`, as in the
@@ -6138,7 +6138,7 @@ const PagedLiteralCommandRecord = struct {
     /// owns the bytes. A run of zero-width bytes in a row ends at
     /// `literal_command_zero_width_row_byte_limit`, but each visible unit
     /// starts a new run, so the two rows it can hold reach about 39 KiB at 80
-    /// columns, and their render counts as work (R2.1).
+    /// columns, and their render counts as work (RULES H3).
     fn renderHeldRows(self: *PagedLiteralCommandRecord, alloc: Allocator) ![]u8 {
         // The rows go back with their tabs, so the shared renderer breaks
         // them where its wrap of the whole text does.
@@ -7087,7 +7087,7 @@ test "a paged command record keeps the marks a line starts with after a line tha
 
 // A paged command record counts work for the marks it drops after a `?`, as
 // the rows count them, and renders the text it holds with checkpoints, so a
-// key pressed meanwhile stops it (R2.1).
+// key pressed meanwhile stops it (RULES H3).
 test "a pending key stops a paged command record while it drops the marks after a ?" {
     const alloc = std.testing.allocator;
     const Probe = struct {
@@ -7205,7 +7205,7 @@ test "a pending key stops each Ctrl+O command record in memory while it renders"
 }
 
 // The Ctrl+O build reflows a diff and wraps a notice's gray rows with
-// checkpoints, so a pending key never waits for a large one (R2.1).
+// checkpoints, so a pending key never waits for a large one (RULES H3).
 test "a pending key stops the Ctrl+O build while it reflows a diff or wraps a notice's rows" {
     const alloc = std.testing.allocator;
     const plain = transcript_blocks.Styles{
@@ -7248,7 +7248,7 @@ test "a pending key stops the Ctrl+O build while it reflows a diff or wraps a no
 // terminal-safe, and the pass that takes the styles out of a turn's totals,
 // count the text they read, not only the gray rows after them, so text that
 // draws no row, such as trailing line breaks or styles alone, never keeps a
-// pending key waiting (R2.1).
+// pending key waiting (RULES H3).
 test "a pending key stops the Ctrl+O build while it reads a notice's text or a turn's totals" {
     const alloc = std.testing.allocator;
     // More bytes than the checkpoint's work between two polls, none of
@@ -7280,7 +7280,7 @@ test "a pending key stops the Ctrl+O build while it reads a notice's text or a t
 }
 
 // Ctrl+O polls before it makes all of a tool's output terminal-safe, so a
-// pending key never waits for that pass over a large output (R2.1).
+// pending key never waits for that pass over a large output (RULES H3).
 test "Ctrl+O polls for a pending key before it makes all of a large tool output terminal-safe" {
     const test_alloc = std.testing.allocator;
     // Letters, wide and four-byte characters, controls, tabs, and line
@@ -7345,7 +7345,7 @@ const OutputGrowthProbe = struct {
 };
 
 // Ctrl+O polls while it writes the wrapped rows of a tool's output, and of a
-// notice line, so a pending key never waits for all of them (R2.1).
+// notice line, so a pending key never waits for all of them (RULES H3).
 test "Ctrl+O polls for input while it writes the wrapped rows of a tool output or a notice line" {
     const alloc = std.testing.allocator;
     const quota = build_checkpoint.work_quota;
@@ -7388,7 +7388,7 @@ test "Ctrl+O polls for input while it writes the wrapped rows of a tool output o
 }
 
 // When a saved result itself is gone, Ctrl+O polls before it makes all of its
-// preview terminal-safe, so a pending key never waits for that pass (R2.1).
+// preview terminal-safe, so a pending key never waits for that pass (RULES H3).
 test "Ctrl+O polls for a pending key before it makes all of an unavailable result's preview terminal-safe" {
     const test_alloc = std.testing.allocator;
     var preview: std.ArrayList(u8) = .empty;
@@ -7638,7 +7638,7 @@ test "a paged command record draws the same rows from pieces as from the whole r
 }
 
 // An empty record wraps to nothing, so its wrap ticks nothing, yet a block or
-// a result of thousands of empty lines polls while it renders them (R2.1).
+// a result of thousands of empty lines polls while it renders them (RULES H3).
 test "a pending key stops each Ctrl+O command record in memory in a run of empty lines" {
     const alloc = std.testing.allocator;
     const plain = transcript_blocks.Styles{
@@ -7692,7 +7692,7 @@ test "a pending key stops each Ctrl+O command record in memory in a run of empty
 
 // A stored result's fallbacks copy a block's raw entries, after a scan of
 // every transcript entry, and write a result that is not a command's output,
-// with checkpoints, so a pending key never waits for all of it (R2.1).
+// with checkpoints, so a pending key never waits for all of it (RULES H3).
 test "a pending key stops a command fallback while it copies a block's entries or writes a result" {
     const alloc = std.testing.allocator;
     const plain = transcript_blocks.Styles{
@@ -7775,7 +7775,7 @@ test "a result written under the detail indent in pieces is the same as written 
 
 // A piece of the indented result is one checkpoint quota, not 4096 bytes by
 // its own number, so a smaller quota still polls once for each quota
-// (R1.8, R2.1).
+// (RULES A4, RULES H3).
 test "a result written under the detail indent polls for input once for each checkpoint quota" {
     const alloc = std.testing.allocator;
     const quotas = 8;
@@ -7797,7 +7797,7 @@ const TaggedCommandRun = struct {
 };
 
 /// The most bytes a reader decodes between two takes, so the bytes it takes
-/// count as work at least once for each checkpoint quota (R2.1).
+/// count as work at least once for each checkpoint quota (RULES H3).
 const command_record_piece_bytes: usize = build_checkpoint.work_quota;
 
 /// The first bytes of `run` that one decode takes: through its first line
@@ -7864,7 +7864,7 @@ const CommandByteReader = struct {
 
     /// Takes the first `count` bytes of the run that `peekRun` returned. Each
     /// counts as one unit of work, as when the readers took one byte at a
-    /// time (R2.1).
+    /// time (RULES H3).
     fn take(self: *CommandByteReader, count: usize) !void {
         if (self.source == .replay) {
             self.source.replay.takeRun(count);
@@ -8315,7 +8315,7 @@ test "the Ctrl+O command readers read a stored record in runs, not one byte at a
 // A reader decodes at most `command_record_piece_bytes` between two
 // takes, and each take counts its bytes as work, so a long record still polls
 // for input once for each quota of work, as when the readers took one byte at
-// a time (R2.1).
+// a time (RULES H3).
 test "the Ctrl+O command readers poll for input once for each checkpoint quota that they read" {
     const alloc = std.testing.allocator;
     var text: std.ArrayList(u8) = .empty;
@@ -8340,7 +8340,7 @@ test "the Ctrl+O command readers poll for input once for each checkpoint quota t
 }
 
 // A reader of one stream reads the other's bytes too, and skips
-// them, so a pending key must stop it there (R2.1).
+// them, so a pending key must stop it there (RULES H3).
 test "a pending key stops a Ctrl+O command reader while it skips the other stream's runs" {
     const alloc = std.testing.allocator;
     const plain = transcript_blocks.Styles{
@@ -8801,7 +8801,7 @@ const TerminalSafeIndentedWriter = struct {
 
     /// `append` a piece of `terminal_safe_piece_bytes` at a time, each piece
     /// counted as work for `checkpoint`, so a pending key stops a long text
-    /// (R2.1). The encoder carries a letter or an escape that a piece cuts
+    /// (RULES H3). The encoder carries a letter or an escape that a piece cuts
     /// into the next.
     fn appendCounted(
         self: *TerminalSafeIndentedWriter,
@@ -8975,7 +8975,7 @@ fn appendPermanentCommandUnavailable(
 ) !bool {
     if (!try walker.append(styles.dim_style)) return false;
     if (!try walker.append(detail_indent)) return false;
-    if (!try walker.append("… full output unavailable")) return false;
+    if (!try walker.append("… Full output unavailable")) return false;
     if (!try walker.append(styles.reset_style)) return false;
     return walker.append("\n");
 }
@@ -9074,7 +9074,7 @@ fn degradeStoredResult(stored: *StoredResult, err: anyerror) StoredResultDegrada
 
 /// The preview a saved result keeps, terminal-safe, for when the result is
 /// gone. Its bytes count as work for `checkpoint` as it makes them safe
-/// (R2.1). The caller owns the returned bytes.
+/// (RULES H3). The caller owns the returned bytes.
 fn storedResultFallbackBytes(
     alloc: Allocator,
     styles: transcript_blocks.Styles,
@@ -9845,7 +9845,7 @@ const ProjectionComposeContext = struct {
 
     /// Word-wraps `text` to the screen, later rows under the detail indent,
     /// each row gray on its own. Each row it writes counts as work for the
-    /// build's checkpoint (R2.1).
+    /// build's checkpoint (RULES H3).
     fn appendGrayRows(self: *ProjectionComposeContext, out: *std.Io.Writer.Allocating, text: []const u8) !void {
         const wrapped = try transcript_blocks.wrapFullToolStatusInterruptible(self.alloc, text, self.cols, detail_indent, self.checkpoint);
         defer self.alloc.free(wrapped);
@@ -9969,7 +9969,7 @@ const ProjectionComposeContext = struct {
 };
 
 /// `bytes` with its SGR escapes left out.
-/// Counts the bytes each step reads as work for `checkpoint` (R2.1).
+/// Counts the bytes each step reads as work for `checkpoint` (RULES H3).
 fn writeWithoutSgr(writer: *std.Io.Writer, bytes: []const u8, checkpoint: ?*BuildCheckpoint) !void {
     var index: usize = 0;
     while (index < bytes.len) {
@@ -10300,7 +10300,7 @@ fn appendCommandBlockAtEntry(
             try writeDetailLine(
                 &out.writer,
                 styles,
-                "… full output available when command finishes",
+                "… Full output available when command finishes",
             );
             ends_with_newline = true;
         } else {
@@ -10405,7 +10405,7 @@ fn appendOwnedCommandBlockInline(
         try writeDetailLine(
             &out.writer,
             styles,
-            "… full output available when command finishes",
+            "… Full output available when command finishes",
         );
         ends_with_newline = true;
     } else {
@@ -10528,13 +10528,13 @@ fn appendStableActiveCommandPrefix(
     try writeDetailLine(
         &builder.staticOut().writer,
         styles,
-        "… full output available when command finishes",
+        "… Full output available when command finishes",
     );
 }
 
 /// Writes the raw entries that `block` owns. A transcript can hold thousands
 /// of entries and a block up to 1 MiB, so each entry it looks at and each byte
-/// it writes count as work (R2.1).
+/// it writes count as work (RULES H3).
 fn appendRetainedCommandEntries(
     writer: *std.Io.Writer,
     entries: []const transcript_blocks.TranscriptEntry,
@@ -10744,7 +10744,7 @@ fn argumentVisibleInToolHeading(
 /// `fx ask` show them (`execution_memory.redactFetchArgumentsJson`): each
 /// `url`, at any depth, as `url_reader.writeDisplay` shows it, and none of
 /// one that is not a string or of arguments no reader can tell a URL in
-/// (RULES.md R4.8), whether toolbox carries the run or refuses it. Other
+/// (RULES.md S3), whether toolbox carries the run or refuses it. Other
 /// calls' arguments show as written. The record keeps the call's own
 /// arguments. The result is `arguments_json` or lives in `scratch`.
 fn shownArgumentsJson(scratch: Allocator, detail: *const ToolDetailRecord, arguments_json: []const u8) Allocator.Error![]const u8 {
@@ -10762,7 +10762,7 @@ fn appendArgumentsAsText(
 ) !void {
     var row: std.Io.Writer.Allocating = .init(alloc);
     defer row.deinit();
-    try row.writer.writeAll("arguments: ");
+    try row.writer.writeAll("Arguments: ");
     try row.writer.writeAll(arguments_json);
     try appendTerminalSafeToolOutputInterruptible(writer, alloc, styles, row.written(), cols, checkpoint);
 }
@@ -10800,7 +10800,7 @@ fn appendFullSemanticArguments(
         else => {
             var fallback: std.Io.Writer.Allocating = .init(alloc);
             defer fallback.deinit();
-            try fallback.writer.writeAll("arguments: ");
+            try fallback.writer.writeAll("Arguments: ");
             try text_utils.writeJsonCompact(parsed.value, &fallback.writer);
             try appendTerminalSafeToolOutputInterruptible(
                 writer,
@@ -11221,10 +11221,10 @@ fn appendCommandProcessPresentation(
     cols: u16,
 ) !void {
     const text = switch (presentation) {
-        .exit_code => |code| try alloc.print("exit code {d}", .{code}),
-        .signal => |signal| try alloc.print("signal {d}", .{signal}),
-        .timed_out => try alloc.dupe(u8, "timed out"),
-        .output_capture_failed => try alloc.dupe(u8, "output capture failed"),
+        .exit_code => |code| try alloc.print("Exit code {d}", .{code}),
+        .signal => |signal| try alloc.print("Signal {d}", .{signal}),
+        .timed_out => try alloc.dupe(u8, "Timed out"),
+        .output_capture_failed => try alloc.dupe(u8, "Output capture failed"),
     };
     defer alloc.free(text);
     const rendered = try command_output_runtime.renderFullDetailCommandOutputRecord(
@@ -11330,11 +11330,11 @@ fn appendPermanentCommandUnavailableToWriter(
     writer: *std.Io.Writer,
     styles: transcript_blocks.Styles,
 ) !void {
-    try writeDetailLine(writer, styles, "… full output unavailable");
+    try writeDetailLine(writer, styles, "… Full output unavailable");
 }
 
 /// Writes `raw` terminal-safe under the detail indent, a piece at a time, and
-/// counts each piece as work, so a pending key stops a long result (R2.1).
+/// counts each piece as work, so a pending key stops a long result (RULES H3).
 fn appendTerminalSafeIndented(writer: *std.Io.Writer, raw: []const u8, checkpoint: ?*BuildCheckpoint) !void {
     var stream = TerminalSafeIndentedWriter{};
     try stream.appendCounted(writer, raw, checkpoint);
@@ -11482,7 +11482,7 @@ test "zero-line command output block preserves detail.result and unavailable rep
         const source = try renderProjectionViewportSource(alloc, &projection, null, 80, 20, 0);
         defer alloc.free(source);
 
-        try std.testing.expect(std.mem.find(u8, source, "… full output unavailable") != null);
+        try std.testing.expect(std.mem.find(u8, source, "… Full output unavailable") != null);
     }
 }
 
@@ -11554,8 +11554,8 @@ test "real TranscriptRuntime zero-output placeholder command preserves result an
         defer alloc.free(source);
 
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "REAL_RUNTIME_NONDEFERRED_ERR"));
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "exit code 1"));
-        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, source, "… full output unavailable"));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "Exit code 1"));
+        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, source, "… Full output unavailable"));
     }
 
     // Deferred (both .tool_status and .command_output placeholder in page) with unavailable handle (store-blocked).
@@ -11605,8 +11605,8 @@ test "real TranscriptRuntime zero-output placeholder command preserves result an
         defer alloc.free(source);
 
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "REAL_RUNTIME_UNAVAIL_ERR"));
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "… full output unavailable"));
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "exit code 1"));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "… Full output unavailable"));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "Exit code 1"));
     }
 
     // Saved TranscriptRuntime with unavailable replay and inline result (no result_handle).
@@ -11655,8 +11655,8 @@ test "real TranscriptRuntime zero-output placeholder command preserves result an
         defer alloc.free(source);
 
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "REAL_RUNTIME_SAVED_ERR"));
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "… full output unavailable"));
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "exit code 1"));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "… Full output unavailable"));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "Exit code 1"));
     }
 
     // Sibling stored_result check with .available replay missing at read time (activity_kind = .command).
@@ -11700,8 +11700,8 @@ test "real TranscriptRuntime zero-output placeholder command preserves result an
         const source = try renderProjectionViewportSource(alloc, &projection, null, 80, 20, 0);
         defer alloc.free(source);
 
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "… full output unavailable"));
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "exit code 1"));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "… Full output unavailable"));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "Exit code 1"));
     }
 }
 
@@ -11755,8 +11755,8 @@ test "deferred zero-output command block without result_handle preserves detail.
         defer alloc.free(source);
 
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "DEFERRED_ZERO_NO_HANDLE_ERR"));
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "exit code 1"));
-        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, source, "… full output unavailable"));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "Exit code 1"));
+        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, source, "… Full output unavailable"));
     }
 
     // Real invisible-placeholder deferred block with non-canonical detail.result and unavailable replay.
@@ -11807,8 +11807,8 @@ test "deferred zero-output command block without result_handle preserves detail.
         defer alloc.free(source);
 
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "DEFERRED_ZERO_NONCANONICAL_ERR"));
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "… full output unavailable"));
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "exit code 1"));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "… Full output unavailable"));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "Exit code 1"));
     }
 
     // Truly silent successful command produces no spurious unavailable notice.
@@ -11850,7 +11850,7 @@ test "deferred zero-output command block without result_handle preserves detail.
         const source = try renderProjectionViewportSource(alloc, &projection, null, 80, 20, 0);
         defer alloc.free(source);
 
-        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, source, "… full output unavailable"));
+        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, source, "… Full output unavailable"));
     }
 }
 
@@ -11940,7 +11940,7 @@ fn projectEmptyRetainedBlockWithUnavailableReplay(alloc: Allocator) !void {
     defer alloc.free(page.source);
 
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, page.source, "EMPTY_RETAINED_BLOCK_ERR"));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, page.source, "… full output unavailable"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, page.source, "… Full output unavailable"));
 }
 
 test "an empty retained command block with unavailable replay shows a canonical result's output without its envelope" {
@@ -11956,7 +11956,7 @@ test "an empty retained command block with unavailable replay shows a canonical 
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, page.source, "CANONICAL_STDOUT_BODY"));
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, page.source, "<stdout>"));
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, page.source, "Full saved result unavailable."));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, page.source, "… full output unavailable"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, page.source, "… Full output unavailable"));
 }
 
 test "an empty retained command block with replay available keeps no degraded fallback" {
@@ -11967,7 +11967,7 @@ test "an empty retained command block with replay available keeps no degraded fa
     try std.testing.expect(!page.has_retained_fallback);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, page.source, "REPLAY_PREVIEW_ERR"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, page.source, "Full saved result unavailable."));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, page.source, "… full output unavailable"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, page.source, "… Full output unavailable"));
 }
 
 test "an empty retained command block with unavailable replay frees its fallback once on every allocation failure" {
@@ -12044,8 +12044,8 @@ test "saved TranscriptRuntime zero-output placeholder command with missing resul
         defer alloc.free(source);
 
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "SAVED_ZERO_MISSING_HANDLE_ERR"));
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "… full output unavailable"));
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "exit code 1"));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "… Full output unavailable"));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "Exit code 1"));
     }
 }
 
@@ -12113,8 +12113,8 @@ test "counted invisible-only and uncounted visible command blocks preserve detai
         defer alloc.free(source);
 
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "COUNTED_INVISIBLE_ONLY_ERR"));
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "… full output unavailable"));
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "exit code 1"));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "… Full output unavailable"));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "Exit code 1"));
     }
 
     // 2. Uncounted visible line (total_lines = 0) with missing .available replay:
@@ -12168,7 +12168,7 @@ test "counted invisible-only and uncounted visible command blocks preserve detai
         defer alloc.free(source);
 
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "UNCOUNTED_VISIBLE"));
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "… full output unavailable"));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "… Full output unavailable"));
     }
 
     {
@@ -12212,7 +12212,7 @@ test "counted invisible-only and uncounted visible command blocks preserve detai
         defer alloc.free(source);
 
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "CANONICAL_FALLBACK_ERR"));
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "… full output unavailable"));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "… Full output unavailable"));
     }
 
     // 3. Trimmed partial block with command_output_replay = .unavailable + missing result_handle
@@ -12257,7 +12257,7 @@ test "counted invisible-only and uncounted visible command blocks preserve detai
         defer alloc.free(source);
 
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "TRIMMED_RESULT_STDERR"));
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "… full output unavailable"));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "… Full output unavailable"));
     }
 
     // 4. Captured command with non-canonical detail.result and 0-line invisible placeholder
@@ -12301,7 +12301,7 @@ test "counted invisible-only and uncounted visible command blocks preserve detai
         defer alloc.free(source);
 
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "CAPTURED_NONCANONICAL_ZERO_ERR"));
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "exit code 1"));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "Exit code 1"));
     }
 }
 
@@ -13626,10 +13626,10 @@ test "viewport selector keeps pinned command line past row cap and refreshes pla
 test "full projection shows none of a fetch's arguments that do not parse, as ACP shows them, and other calls' as written" {
     const alloc = std.testing.allocator;
     const cases = [_]struct { tool_name: []const u8, arguments_json: []const u8, row: []const u8 }{
-        .{ .tool_name = "web_fetch", .arguments_json = "{\"url\":\"https://user:pw@host:tok_test_C1/x\"", .row = "arguments: \"[redacted URL]\"" },
-        .{ .tool_name = "web_fetch", .arguments_json = "{\"url\":\"http://user:tok_test_C2@example.com/p\",", .row = "arguments: \"[redacted URL]\"" },
-        .{ .tool_name = "web_fetch", .arguments_json = "[\"https://user:tok_test_C3@example.com/p\"]", .row = "arguments: \"[redacted URL]\"" },
-        .{ .tool_name = "read_file", .arguments_json = "{\"path\":\"a.txt\"", .row = "arguments: {\"path\":\"a.txt\"" },
+        .{ .tool_name = "web_fetch", .arguments_json = "{\"url\":\"https://user:pw@host:tok_test_C1/x\"", .row = "Arguments: \"[redacted URL]\"" },
+        .{ .tool_name = "web_fetch", .arguments_json = "{\"url\":\"http://user:tok_test_C2@example.com/p\",", .row = "Arguments: \"[redacted URL]\"" },
+        .{ .tool_name = "web_fetch", .arguments_json = "[\"https://user:tok_test_C3@example.com/p\"]", .row = "Arguments: \"[redacted URL]\"" },
+        .{ .tool_name = "read_file", .arguments_json = "{\"path\":\"a.txt\"", .row = "Arguments: {\"path\":\"a.txt\"" },
     };
     const styles: transcript_blocks.Styles = .{ .system_notice_label_style = "", .system_notice_text_style = "", .reset_style = "", .dim_style = "", .red_style = "" };
     for (cases) |case| {
@@ -13805,7 +13805,7 @@ test "full projection shows a call's arguments nested past the stringify limit a
         const painted = try paintFailedCallArgumentsForTest(alloc, case.tool_name, case.arguments_json);
         defer alloc.free(painted);
         errdefer std.debug.print("{s} {d} bytes:\n{s}\n", .{ case.tool_name, case.arguments_json.len, painted });
-        try std.testing.expect(std.mem.find(u8, painted, "arguments:") != null);
+        try std.testing.expect(std.mem.find(u8, painted, "Arguments:") != null);
         try std.testing.expect(std.mem.find(u8, painted, case.text) != null);
         try std.testing.expect(std.mem.find(u8, painted, case.parsed) == null);
     }
@@ -13819,13 +13819,13 @@ test "full projection shows a call's arguments nested exactly to the stringify l
     errdefer std.debug.print("{s}\n", .{object});
     try std.testing.expect(std.mem.find(u8, object, "a:") != null);
     try std.testing.expect(std.mem.find(u8, object, "{\"a\":{\"a\":{\"a\":") != null);
-    try std.testing.expect(std.mem.find(u8, object, "arguments:") == null);
+    try std.testing.expect(std.mem.find(u8, object, "Arguments:") == null);
 
     // A value that is not an object shows whole, written back compact.
     const array = try paintFailedCallArgumentsForTest(alloc, "read_file", nestedSpacedArraysForTest(limit));
     defer alloc.free(array);
     errdefer std.debug.print("{s}\n", .{array});
-    try std.testing.expect(std.mem.find(u8, array, "arguments:") != null);
+    try std.testing.expect(std.mem.find(u8, array, "Arguments:") != null);
     try std.testing.expect(std.mem.find(u8, array, "[[[[") != null);
     try std.testing.expect(std.mem.find(u8, array, "[ [") == null);
 }
@@ -14014,10 +14014,10 @@ test "full projection attributes parallel shell outputs and exit codes to each c
     const o0 = std.mem.find(u8, live_out, "    OUT-ZERO") orelse return error.TestExpectedOut0;
     const h1 = std.mem.find(u8, live_out, "● Exited 1 echo OUT-ONE; exit 1") orelse return error.TestExpectedHeader1;
     const o1 = std.mem.find(u8, live_out, "    OUT-ONE") orelse return error.TestExpectedOut1;
-    const e1 = std.mem.find(u8, live_out, "    exit code 1") orelse return error.TestExpectedExit1;
+    const e1 = std.mem.find(u8, live_out, "    Exit code 1") orelse return error.TestExpectedExit1;
     const h2 = std.mem.find(u8, live_out, "● Exited 2 echo OUT-TWO; exit 2") orelse return error.TestExpectedHeader2;
     const o2 = std.mem.find(u8, live_out, "    OUT-TWO") orelse return error.TestExpectedOut2;
-    const e2 = std.mem.find(u8, live_out, "    exit code 2") orelse return error.TestExpectedExit2;
+    const e2 = std.mem.find(u8, live_out, "    Exit code 2") orelse return error.TestExpectedExit2;
     try std.testing.expect(h0 < o0 and o0 < h1);
     try std.testing.expect(h1 < o1 and o1 < e1 and e1 < h2);
     try std.testing.expect(h2 < o2 and o2 < e2);
@@ -14305,7 +14305,7 @@ test "full projection attributes interleaved parallel shells, cancelled calls, a
     const h2 = std.mem.find(u8, out, "● Exited 3 cmd-two") orelse return error.TestExpectedH2;
     const o2a = std.mem.find(u8, out, "TWO_A") orelse return error.TestExpectedO2A;
     const o2b = std.mem.find(u8, out, "TWO_B") orelse return error.TestExpectedO2B;
-    const e2 = std.mem.find(u8, out, "exit code 3") orelse return error.TestExpectedE2;
+    const e2 = std.mem.find(u8, out, "Exit code 3") orelse return error.TestExpectedE2;
     try std.testing.expect(h1 < o1a and o1a < o1b and o1b < he);
     try std.testing.expect(he < de and de < hc);
     try std.testing.expect(hc < oc and oc < h2);
@@ -14389,7 +14389,7 @@ test "Ctrl+O unknown tool call orders by step_order instead of late notebook ent
         const h2_err = std.mem.find(u8, out, "Unsupported tool: no_such_tool") orelse return error.TestExpectedH2Err;
         const h3 = std.mem.find(u8, out, "● Exited 1 echo VALID-1; exit 1") orelse return error.TestExpectedH3;
         const h3_out = std.mem.find(u8, out, "VALID-1") orelse return error.TestExpectedH3Out;
-        const h3_exit = std.mem.find(u8, out, "exit code 1") orelse return error.TestExpectedH3Exit;
+        const h3_exit = std.mem.find(u8, out, "Exit code 1") orelse return error.TestExpectedH3Exit;
         const h4 = std.mem.find(u8, out, "● Exited 3 echo VALID-2; exit 3") orelse return error.TestExpectedH4;
         const prose = std.mem.find(u8, out, "FINAL_PROSE") orelse return error.TestExpectedProse;
         try std.testing.expect(h1 < h2 and h2 < h2_err and h2_err < h3);

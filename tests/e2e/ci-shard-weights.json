@@ -97,7 +97,7 @@
   { "file": "tui-status-session.test.ts", "weight": 74 },
   { "file": "tui-terminal-replies-composer.test.ts", "weight": 20 },
   { "file": "tui-terminal-tool.test.ts", "weight": 60 },
-  { "file": "tui-tool-story.test.ts", "weight": 190 },
+  { "file": "tui-tool-story.test.ts", "weight": 275 },
   { "file": "tui-transcript-window.test.ts", "weight": 79 },
   { "file": "tui-wait-wakeups.test.ts", "weight": 10 },
   { "file": "ultrafast-fake-gateway.test.ts", "weight": 36 },
@@ -128,5 +128,6 @@
   { "file": "gateway-replay.test.ts", "weight": 3 },
   { "file": "subagent-failure-diagnostics.test.ts", "weight": 15 },
   { "file": "tui-subagent-failure-diagnostics.test.ts", "weight": 45 },
-  { "file": "shell-action-repair.test.ts", "weight": 25 }
+  { "file": "shell-action-repair.test.ts", "weight": 25 },
+  { "file": "subagent-authority-memory.test.ts", "weight": 5 }
 ]

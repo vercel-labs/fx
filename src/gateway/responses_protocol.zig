@@ -891,7 +891,7 @@ pub const Reducer = struct {
     requested_model: []const u8 = "",
     /// The secrets the request sent, borrowed until deinit. The failure
     /// detail masks each before its cut, so a cut that splits one shows none
-    /// of its bytes (RULES.md R4.8).
+    /// of its bytes (RULES.md S3).
     secrets: []const []const u8 = &.{},
     provider_failure_detail: ?[]u8 = null,
     provider_failure_cause: ?types.ProviderFailureCause = null,

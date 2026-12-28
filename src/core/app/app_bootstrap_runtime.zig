@@ -342,7 +342,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// Records skill discovery issues. Unreadable roots and unreadable skill
         /// entries are shown inline as warnings so the user knows what was
-        /// skipped and why (R2.3); metadata and link diagnostics stay in the
+        /// skipped and why (RULES D10); metadata and link diagnostics stay in the
         /// full transcript because most roots belong to other agent tools.
         /// Claiming the body keeps later refreshes and skill calls from repeating it.
         pub fn writeSkillDiagnosticsNotice(app: *App, agent: *AppAgent) !void {

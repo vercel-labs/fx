@@ -117,14 +117,13 @@ pub const ShellAuthorizationSource = enum {
     session_grant,
     interactive_once,
     interactive_always,
-    auto_mode,
     auto_classifier,
     yolo,
     js_host,
     /// A user's PreToolUse hook approved the call.
     hook,
     /// A saved monitor restarts on reopen or Resume. The approval its start
-    /// got covers the monitor until it ends (R4.2).
+    /// got covers the monitor until it ends (RULES S1).
     monitor_start,
 };
 
@@ -207,9 +206,8 @@ const DefaultApproval = union(enum) {
     approval_required: command_effect.ApprovalReason,
 };
 
-/// Out of memory is returned: a plan read as a planning failure loses the
-/// plan's reason, such as `unsafe_git`, and an automatic routine command could
-/// then be approved without it.
+/// Out of memory is returned: treating it as a planning failure drops the
+/// plan's refusal reason, such as `unsafe_git`.
 fn defaultForRunCommand(
     alloc: std.mem.Allocator,
     command_ctx: CommandContext,

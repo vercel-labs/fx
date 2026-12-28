@@ -1302,8 +1302,9 @@ pub fn repairPersistedToolArguments(
         const integrity = call.argument_integrity;
         if (integrity == .non_object_json) {
             // Repair replay input without changing what the stored result says happened.
-            if (call.provider_result != null or result.provider_native) {
+            if (call.provenance == .provider_executed or call.provider_result != null or result.provider_native) {
                 call.provenance = .provider_executed;
+                call.provenance_known = true;
                 call.argument_integrity = .valid;
                 continue;
             }
@@ -1340,8 +1341,9 @@ pub fn repairPersistedInterruptedToolArguments(
     if (call.argument_integrity == .valid) return;
     const integrity = call.argument_integrity;
     if (integrity == .non_object_json) {
-        if (call.provider_result != null) {
+        if (call.provenance == .provider_executed or call.provider_result != null) {
             call.provenance = .provider_executed;
+            call.provenance_known = true;
             call.argument_integrity = .valid;
             return;
         }
@@ -1591,7 +1593,7 @@ pub const SessionRuntime = struct {
 
     /// Advances `warming_epoch` and disarms (or cancels when `cancel_in_flight`
     /// is true) the session's warmer in place without freeing it while a worker
-    /// may still hold a borrowed pointer (`RULES.md` R1.8, R2.1).
+    /// may still hold a borrowed pointer (`RULES.md` A4, RULES H3).
     pub fn invalidateCacheWarming(self: *SessionRuntime, why: []const u8, cancel_in_flight: bool) void {
         if (comptime host_target.is_wasm) return;
         const io = io_mod.getIo();
@@ -6051,7 +6053,7 @@ test "cache warming stop: SessionRuntime preserves epoch across lazy creation an
         .model = "anthropic/claude-opus-5.5",
         .session_id = "s",
         .agent_trace = .{ .kind = .main },
-        .body = body,
+        .body = try cache_warmer.OwnedBody.dupe(std.testing.allocator, body),
         .api_key = "k",
         .credential_source = .ai_gateway_api_key,
         .account_id = null,
@@ -6065,7 +6067,7 @@ test "cache warming stop: SessionRuntime preserves epoch across lazy creation an
         .model = "anthropic/claude-opus-5.5",
         .session_id = "s",
         .agent_trace = .{ .kind = .main },
-        .body = body,
+        .body = try cache_warmer.OwnedBody.dupe(std.testing.allocator, body),
         .api_key = "k",
         .credential_source = .ai_gateway_api_key,
         .account_id = null,

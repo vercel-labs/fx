@@ -169,7 +169,6 @@ pub const Context = struct {
     access_scope: ?workspace_access.AccessScope = null,
     ignored_list_entries: []const []const u8,
     max_list_entries: usize,
-    max_read_file_bytes: usize,
     max_read_file_lines: usize,
     max_read_file_line_len: usize,
     max_command_output_bytes: usize,
@@ -2587,7 +2586,6 @@ fn typedDispatchContext(ctx: Context, arena: Allocator) tool_dispatch.DispatchCo
         .context_limits = ctx.context_limits,
         .ignored_list_entries = ctx.ignored_list_entries,
         .max_list_entries = ctx.max_list_entries,
-        .max_read_file_bytes = ctx.max_read_file_bytes,
         .max_read_file_lines = ctx.max_read_file_lines,
         .max_read_file_line_len = ctx.max_read_file_line_len,
         .max_tool_result_bytes = ctx.agent_settings.max_tool_result_bytes,
@@ -3653,7 +3651,7 @@ const SubagentApprovalCheck = struct {
         // `requestPermissionOutcome` allows a name it has no contract for as
         // its not-registered default, and the child's own admission runs the
         // action, so allowing it would grant what main never saw (RULES.md
-        // R4.3). An MCP tool main does not advertise is such a name, since
+        // S7). An MCP tool main does not advertise is such a name, since
         // the child's profile may select servers main never did.
         if (ctx.tool_registry.lookup(call.name) == null and
             !containsName(ctx.advertised_dynamic_tool_names, call.name))
@@ -4137,7 +4135,6 @@ const TestRuntime = struct {
             .workspace_root = self.workspace_root,
             .ignored_list_entries = self.ignored_list_entries,
             .max_list_entries = 100,
-            .max_read_file_bytes = 64 * 1024,
             .max_read_file_lines = 400,
             .max_read_file_line_len = 2000,
             .max_command_output_bytes = self.max_command_output_bytes,
@@ -4456,7 +4453,7 @@ test "a safety review never gets a sign-in its provider does not take" {
     // A ChatGPT token never goes to AI Gateway's reviewer.
     ctx.provider = .gateway;
     try std.testing.expect(ctx.admissionInput().auto_classifier.provider.?.review_fn != unexpectedTestReview);
-    // That review is unavailable, so it never approves (R4.2).
+    // That review is unavailable, so it never approves (RULES S1).
     const refused = try ctx.admissionInput().auto_classifier.review(std.testing.allocator, undefined);
     try std.testing.expectEqual(permission_auto_classifier.ParseOutcome{ .invalid = .provider_context_missing }, refused);
 
@@ -6013,7 +6010,15 @@ test "local file mutations bypass review while external mutations use exact revi
         const prepared = authority.prepared orelse return error.TestExpectedEqual;
         try std.testing.expectEqual(@as(usize, 2), prepared.review.additions);
         try std.testing.expectEqual(@as(usize, 0), prepared.review.deletions);
-        try std.testing.expectEqual(@as(usize, 0), reviewer.calls);
+        if (index == 0) {
+            try std.testing.expectEqual(@as(usize, 0), reviewer.calls);
+        } else {
+            try std.testing.expectEqual(@as(usize, 1), reviewer.calls);
+            try std.testing.expectEqual(
+                std.meta.Tag(permission_auto_classifier.Action).file_mutation,
+                reviewer.action_tag.?,
+            );
+        }
         try std.testing.expect(rt.worker.pending_permission_request_shared == null);
         try std.testing.expect(!absolutePathExists(target));
     }
@@ -8382,8 +8387,8 @@ const McpFixture = struct {
         expected_runtime_generation: ?u64 = null,
     };
 
-    fn hasTrue(_: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) bool {
-        return true;
+    fn hasTrue(_: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) tool_mcp_runtime.LookupError!tool_mcp_runtime.ToolAvailability {
+        return .available;
     }
 
     fn validateArguments(raw_ctx: *anyopaque, arena: Allocator, _: []const u8, arguments_json: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) anyerror!tool_mcp_runtime.ValidationResult {
@@ -10597,6 +10602,35 @@ test "the approve check refuses a name main cannot resolve" {
         .{ .id = "call-1", .name = "not_a_main_tool", .arguments_json = "{}" },
     );
     try expectContains(refused.deny, "your parent's permissions cannot check this action");
+}
+
+test "subagent approve check and bridge authorization deny when advertised MCP tool is unavailable" {
+    const Unavailable = struct {
+        fn has(_: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) tool_mcp_runtime.LookupError!tool_mcp_runtime.ToolAvailability {
+            return .unavailable;
+        }
+    };
+    var marker: u8 = 0;
+    const advertised = [_][]const u8{"mcp_fixture_echo"};
+    var rt = TestRuntime{
+        .interactive = false,
+        .permission_mode = .auto,
+        .mcp_ctx = &marker,
+        .mcp_has_tool = Unavailable.has,
+        .mcp_tool_schema = echoMcpSchema,
+        .advertised_dynamic_tool_names = &advertised,
+    };
+    defer rt.deinit(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var check = SubagentApprovalCheck{ .runtime = rt.context() };
+    const subagent_verdict = try SubagentApprovalCheck.check(&check, arena.allocator(), .{ .id = "c1", .name = "mcp_fixture_echo", .arguments_json = "{}" });
+    try std.testing.expect(subagent_verdict == .deny);
+
+    var bridge: McpCallBridgeState = .{ .runtime = rt.context() };
+    const bridge_verdict = try authorizeBridgeCall(&bridge, arena.allocator(), "c2", "mcp_fixture_echo", "{}");
+    try std.testing.expect(bridge_verdict == .deny);
 }
 
 test "the approve check decides a subagent's toolbox open by the tool it replaced" {

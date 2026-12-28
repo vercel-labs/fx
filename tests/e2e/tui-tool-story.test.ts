@@ -879,7 +879,7 @@ test.skipIf(!tmuxAvailable())(
 
 // A provider's search whose query holds the C1 control U+009B, which a
 // terminal can read as the start of a control sequence, as a model can send
-// it. Core's status keeps it, so the row must show it as text (RULES.md R4.6).
+// it. Core's status keeps it, so the row must show it as text (RULES.md S8).
 const CONTROL_QUERY = "a\u009b31mred";
 const CONTROL_QUERY_SHOWN = "a\\u{009b}31mred";
 /// The end of the shown query, which the row writes as plain text.
@@ -3274,12 +3274,111 @@ test.skipIf(!tmuxAvailable())(
       settings: { collapse_tool_calls: true },
     });
     const lines = paneLines(pane);
-    expect(lines).toContain("● Ran commands ✗ · 1 failed");
+    expect(lines).toContain("● Ran 3 commands ✗ · 1 failed");
     // With no rows to show them, the header keeps the edit's counts.
-    expect(lines).toContain("● Edited a file +1 -1, ran a command, read a file, and more ✓");
+    expect(lines).toContain("● Edited 1 file +1 -1, ran 1 command, read 1 file, and more ✓");
     expect(lines.filter((line) => line.startsWith("├ ") || line.startsWith("└ "))).toEqual([]);
   },
   TIMEOUT * 2,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "the collapsed header updates in place with the active tool and splits on text",
+  async () => {
+    const root = createStoryRoot();
+    roots.push(root);
+    writeFileSync(
+      join(root.home, ".fx", "settings.json"),
+      JSON.stringify({ auto_upgrade: false, collapse_tool_calls: true }),
+    );
+    writeFileSync(join(root.workspace, "main.zig"), "pub fn main() void {}\n");
+    writeFileSync(join(root.workspace, "other.zig"), "pub const x = 1;\n");
+    const gate = join(root.workspace, "gate");
+    const ready = join(root.workspace, "ready.txt");
+    expect(spawnSync("mkfifo", [gate]).status).toBe(0);
+    writeFileSync(join(root.workspace, "step2.sh"), `printf ok > ${shellQuote(ready)}\nexec cat ${shellQuote(gate)}\n`);
+
+    const tracePath = join(root.home, "trace.log");
+    let step = 0;
+    const deferPromise = () => {
+      let resolve = () => {};
+      const promise = new Promise<void>((r) => { resolve = r; });
+      return { promise, resolve };
+    };
+    const allowStep1 = deferPromise();
+    const allowStep2 = deferPromise();
+    const allowStep3 = deferPromise();
+    const gateway = startDynamicFakeGateway(async () => {
+      const current = step++;
+      if (current === 0) return fakeGatewayToolCall("c1", "shell", { action: "run", command: "echo alpha" });
+      if (current === 1) {
+        await allowStep1.promise;
+        return fakeGatewayToolCall("c2", "shell", { action: "run", command: "sh step2.sh" });
+      }
+      if (current === 2) {
+        await allowStep2.promise;
+        return fakeGatewayToolCall("c3", "read_file", { path: "main.zig" });
+      }
+      if (current === 3) {
+        await allowStep3.promise;
+        return storyReply({ text: "Split here.", calls: [{ name: "read_file", input: { path: "other.zig" } }] });
+      }
+      return fakeGatewayFinalText("COLLAPSE_LIVE_DONE");
+    });
+    gateways.push(gateway);
+
+    const session = await TmuxSession.create({
+      cwd: root.workspace,
+      env: { ...storyEnv(root, gateway), FX_PERMISSION_MODE: "yolo", FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "tool,render" },
+      width: 100,
+      height: 30,
+    });
+    sessions.push(session);
+    try {
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("run live collapse");
+
+      const afterFirst = await session.waitForText("● Ran echo alpha", TIMEOUT);
+      expect(paneLines(afterFirst).filter((l) => /^[├└] /.test(l)), `trace: ${tracePath}`).toEqual([]);
+      const headerRow = paneLines(afterFirst).findIndex((l) => l === "● Ran echo alpha");
+      expect(headerRow, `trace: ${tracePath}`).toBeGreaterThanOrEqual(0);
+      await session.waitForText("Thinking (", TIMEOUT);
+      allowStep1.resolve();
+
+      const duringSecond = await session.waitForText("● Running sh step2.sh", TIMEOUT);
+      const duringLines = paneLines(duringSecond);
+      expect(duringLines[headerRow], `trace: ${tracePath}`).toBe("● Running sh step2.sh");
+      expect(duringLines[headerRow]!.includes("..."), `trace: ${tracePath}`).toBe(false);
+      expect(duringLines.filter((l) => /^[├└] /.test(l)), `trace: ${tracePath}`).toEqual([]);
+      await session.waitForText("Running (", TIMEOUT);
+      await session.waitForPane(() => existsSync(ready), TIMEOUT);
+      writeFileSync(gate, "go\n");
+
+      const afterSecond = await session.waitForText("● Ran 2 commands", TIMEOUT);
+      expect(paneLines(afterSecond)[headerRow], `trace: ${tracePath}`).toBe("● Ran 2 commands");
+      await session.waitForText("Thinking (", TIMEOUT);
+      allowStep2.resolve();
+
+      const afterThird = await session.waitForText("● Ran 2 commands, read 1 file", TIMEOUT);
+      expect(paneLines(afterThird)[headerRow], `trace: ${tracePath}`).toBe("● Ran 2 commands, read 1 file");
+      allowStep3.resolve();
+
+      const finalPane = await session.waitForReplyAndTurnEnd("COLLAPSE_LIVE_DONE", TIMEOUT);
+      const finalLines = paneLines(finalPane);
+      const firstHeader = finalLines.indexOf("● Ran 2 commands, read 1 file ✓");
+      const splitIdx = finalLines.findIndex((l) => l.includes("Split here."));
+      const secondHeader = finalLines.indexOf("● Read other.zig");
+      expect(firstHeader, `trace: ${tracePath}\n${finalLines.join("\n")}`).toBeGreaterThanOrEqual(0);
+      expect(splitIdx, `trace: ${tracePath}\n${finalLines.join("\n")}`).toBeGreaterThan(firstHeader);
+      expect(secondHeader, `trace: ${tracePath}\n${finalLines.join("\n")}`).toBeGreaterThan(splitIdx);
+      expect(finalLines.filter((l) => /^[├└] /.test(l)), `trace: ${tracePath}`).toEqual([]);
+    } finally {
+      allowStep1.resolve();
+      allowStep2.resolve();
+      allowStep3.resolve();
+    }
+  },
+  TIMEOUT * 3,
 );
 
 test.skipIf(!tmuxAvailable())(
@@ -5226,7 +5325,7 @@ test.skipIf(!tmuxAvailable())(
         paneLines(text).filter((line) => /^[●├└▪] /.test(line));
       const liveRows = groupAndCancelLines(liveScrollback);
       const expectedRows = collapse
-        ? ["● Ran commands ✗ · 1 failed · 1 cancelled", "▪ Cancelled · What can fx do differently?"]
+        ? ["● Ran 2 commands ✗ · 1 failed · 1 cancelled", "▪ Cancelled · What can fx do differently?"]
         : [
             "● Ran commands ✗ · 1 failed · 1 cancelled",
             "├ Ran echo ok",
@@ -5336,7 +5435,7 @@ test.skipIf(!tmuxAvailable())(
         waitFor: "Running",
         cancelBySingleEsc: false,
         expectRows: [
-          "● Ran a command ✓ · 2 cancelled",
+          "● Ran 1 command ✓ · 2 cancelled",
           "▪ Cancelled · What can fx do differently?",
         ],
         expectCtrlO: ["echo ok", "sleep 8", "sleep 9"],
@@ -6793,4 +6892,121 @@ test.skipIf(!tmuxAvailable())(
     }
   },
   TIMEOUT * 6,
+);
+
+type ScreenCall = { name: string; args: Record<string, unknown> };
+/** `resize` changes the window's rows before the step, one after another. */
+type ScreenStep = { calls: ScreenCall[]; resize?: number[] };
+
+const readLines = (path: string, start: number): ScreenCall => ({ name: "read_file", args: { path, start_line: start, line_count: 2 } });
+
+/** The blank rows between the transcript's last row and the status line. */
+function blankRowsAboveStatus(grid: string[]): number {
+  const status = grid.findLastIndex((row) => /^[\s•]*(Running|Working|Thinking|Generating)\b.*\(/.test(row));
+  expect(status, grid.join("\n")).toBeGreaterThan(0);
+  let blank = 0;
+  while (status - blank > 0 && grid[status - blank - 1]!.trim() === "") blank += 1;
+  return blank;
+}
+
+/**
+ * Fills the screen with one tool group, plays `steps` into it, and returns the
+ * blank rows above the status line after each step. The turn never ends, so
+ * the group stays open.
+ */
+async function blankRowsAfterSteps(steps: ScreenStep[], first: ScreenCall[]): Promise<number[]> {
+  const root = createStoryRoot();
+  roots.push(root);
+  const lines = Array.from({ length: 20 }, (_, i) => `line ${String(i).padStart(2, "0")}\n`).join("");
+  for (let i = 0; i < 48; i += 1) writeFileSync(join(root.workspace, `f${i}.md`), `old\n${lines}`);
+  const fill = Array.from({ length: 40 }, (_, i): ScreenCall => ({ name: "edit_file", args: { path: `f${i}.md`, old_string: "old", new_string: "new" } }));
+  const requests = Array.from({ length: steps.length + 2 }, () => Promise.withResolvers<void>());
+  const streams = requests.map(() => createHeldSseStream());
+  let request = 0;
+  const gateway = startDynamicFakeGateway(() => {
+    const at = request++;
+    requests[at]!.resolve();
+    return streams[at]!.response;
+  });
+  gateways.push(gateway);
+  const session = await TmuxSession.create({ cwd: root.workspace, env: storyEnv(root, gateway), width: 143, height: 40 });
+  sessions.push(session);
+  const steady = () => session.waitForSteadyPane((pane) => /^[\s•]*(Running|Working|Thinking|Generating)\b.*\(/m.test(pane), TIMEOUT);
+  const finish = (at: number) => {
+    streams[at]!.sendRaw(sseData(TOOL_CALLS_FINISH) + sseData("[DONE]"));
+    streams[at]!.close();
+  };
+  const blanks: number[] = [];
+  try {
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("Do the work.");
+    await requests[0]!.promise;
+    for (const [i, call] of [...first, ...fill].entries()) streams[0]!.sendRaw(gatewayStreamedCall({ id: `fill_${i}`, ...call }));
+    finish(0);
+    for (const [index, step] of steps.entries()) {
+      const at = index + 1;
+      await requests[at]!.promise;
+      await steady();
+      for (const rows of step.resize ?? []) {
+        await session.resizeWindow(143, rows);
+        await steady();
+      }
+      for (const [i, call] of step.calls.entries()) {
+        streams[at]!.sendRaw(gatewayStreamedCall({ id: `step_${at}_${i}`, ...call }));
+        // Paces the stream so fx paints between two calls.
+        await Bun.sleep(150);
+      }
+      finish(at);
+      // The next request says that every call of this step ran.
+      await requests[at + 1]!.promise;
+      blanks.push(blankRowsAboveStatus(paneLines(await steady())));
+    }
+  } finally {
+    for (const stream of streams) stream.close();
+    await session.kill();
+  }
+  return blanks;
+}
+
+const FOUR_READS = Array.from({ length: 4 }, (_, i) => readLines("f40.md", i * 2 + 1));
+const FULL_SCREENS: { name: string; first: ScreenCall[]; step: ScreenStep }[] = [
+  { name: "four reads that join an earlier read, after a resize", first: [readLines("f40.md", 1)], step: { calls: FOUR_READS, resize: [38, 40] } },
+  { name: "eight reads that join an earlier read, after a resize", first: [readLines("f41.md", 1)], step: { calls: [...FOUR_READS, ...FOUR_READS], resize: [38, 40] } },
+  { name: "four reads with no earlier read, after a resize", first: [], step: { calls: FOUR_READS, resize: [38, 40] } },
+  { name: "four reads that join an earlier read, with no resize", first: [readLines("f40.md", 1)], step: { calls: FOUR_READS } },
+];
+for (const screen of FULL_SCREENS) {
+  test.skipIf(!tmuxAvailable())(
+    `a full screen keeps one blank row above the status line: ${screen.name}`,
+    async () => {
+      expect(await blankRowsAfterSteps([screen.step], screen.first)).toEqual([1]);
+    },
+    TIMEOUT,
+  );
+}
+
+test.skipIf(!tmuxAvailable())(
+  "a full screen never shows more than one blank row above the status line, for seeded calls and resizes",
+  async () => {
+    for (const seed of fuzzSeeds()) {
+      const rng = fuzzRng(seed);
+      const pick = (count: number) => rng.int(count);
+      const randomCall = (id: string): ScreenCall => {
+        const path = `f${40 + pick(8)}.md`;
+        switch (pick(4)) {
+          case 0: return readLines(path, 1 + pick(10));
+          case 1: return { name: "edit_file", args: { path, old_string: `line ${String(pick(20)).padStart(2, "0")}`, new_string: `changed ${id}` } };
+          case 2: return { name: "grep_files", args: { pattern: ["old", "line", "missing"][pick(3)]! } };
+          default: return { name: "shell", args: { action: "run", command: `echo ${["one", "two"][pick(2)]}` } };
+        }
+      };
+      const steps = Array.from({ length: 8 }, (_, at): ScreenStep => ({
+        calls: Array.from({ length: 1 + pick(4) }, (_, i) => randomCall(`${at}_${i}`)),
+        resize: at === 0 || pick(2) === 0 ? [30 + pick(8), 40] : [],
+      }));
+      const blanks = await blankRowsAfterSteps(steps, [readLines("f40.md", 1), randomCall("a"), randomCall("b")]);
+      expect(Math.max(...blanks), `seed ${seed}: blank rows after each step: ${blanks.join(", ")}`).toBeLessThanOrEqual(1);
+    }
+  },
+  TIMEOUT * 4,
 );

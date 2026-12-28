@@ -5599,7 +5599,7 @@ test "provisional publish ignores arbitrary first-string hints when arguments JS
     try std.testing.expect(std.mem.find(u8, cmd_progress, "hello world") == null);
     try std.testing.expect(std.mem.find(u8, cmd_progress, "Writing a command\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "run") == null);
 
-    // 2. Shell complete command with secret: secret and raw arguments absent from progress, tracked label, and cancelled summary; masked in provisional arguments (R4.8).
+    // 2. Shell complete command with secret: secret and raw arguments absent from progress, tracked label, and cancelled summary; masked in provisional arguments (RULES S3).
     try statuses.publish(
         &hooks,
         alloc,
@@ -5676,7 +5676,7 @@ test "provisional publish ignores arbitrary first-string hints when arguments JS
     try std.testing.expectEqualStrings("src/a.zig", statuses.trackedLabel("edit_reordered").?);
 
     // 6. web_fetch (direct and unwrapped toolbox run) with raw credentialed URL:
-    //    must redact progress, tracked label, and provisional arguments_json (R4.8).
+    //    must redact progress, tracked label, and provisional arguments_json (RULES S3).
     var fetch_capture = ProvisionalStatusTestCapture{ .alloc = alloc };
     defer fetch_capture.deinit();
     var fetch_hooks = fetch_capture.hooks();

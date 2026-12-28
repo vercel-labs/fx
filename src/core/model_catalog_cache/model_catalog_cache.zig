@@ -25,7 +25,7 @@ const format_version: u32 = 1;
 pub const default_ttl_ms: i64 = 24 * std.time.ms_per_hour;
 /// Copies whose `mtime` is further ahead of the wall clock than this are ignored.
 const max_future_skew_ms: i64 = 60_000;
-/// Maximum `.json` catalog copies retained in `<fx folder>/model-catalog/` (RULES.md R3.7).
+/// Maximum `.json` catalog copies retained in `<fx folder>/model-catalog/` (RULES.md D8).
 const max_cached_catalogs: usize = 64;
 
 pub const ReadError = error{InvalidCopy};
@@ -197,7 +197,7 @@ fn ownedEntry(alloc: Allocator, stored: StoredEntry) (Allocator.Error || ReadErr
 const TextRule = enum { required, optional };
 
 /// Catalog text reaches the model picker, so a copy holds only text the
-/// screen can show as it is (`RULES.md` R4.6).
+/// screen can show as it is (`RULES.md` S8).
 fn checkText(text: []const u8, rule: TextRule) ReadError!void {
     if (rule == .required and text.len == 0) return error.InvalidCopy;
     if (text.len > max_text_bytes or !text_utils.isTerminalSafe(text)) return error.InvalidCopy;
@@ -264,7 +264,7 @@ pub fn write(alloc: Allocator, home: []const u8, name: []const u8, entries: []co
 /// `encodeAlloc` returned. The fx folder and its copy folder are made
 /// private, and neither is followed through a symlink. It renames a synced
 /// file into place, so a crash leaves the old copy or the new one, never part
-/// of one (`RULES.md` R3.4).
+/// of one (`RULES.md` H1).
 pub fn writeBytes(alloc: Allocator, home: []const u8, name: []const u8, bytes: []const u8) !void {
     const io = io_mod.getIo();
     // `.iterate` matters on Linux: without it the descriptor is O_PATH and

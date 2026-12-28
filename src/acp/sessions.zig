@@ -153,6 +153,7 @@ pub fn handleNewLibfxSession(
         error.OutOfMemory => return error.OutOfMemory,
         else => return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Invalid hooks" }),
     };
+    server.cancelAndReapActivePrompt(state);
     server.stopSubagentsForSwitch(state);
     try server.releaseActiveSession(state);
     requested_owned = false;
@@ -507,7 +508,7 @@ fn startV2Session(
     defer if (state.cfg.allowsAcpMcp() and session_host_owned) if (session_host) |h| h.destroy();
     const workspace_root = if (start.workspace) |binding| binding.root else state.workspace_root;
     // Every check that can refuse the new session runs before the active
-    // prompt stops, so a refused request leaves it running (R2.4, R3.8).
+    // prompt stops, so a refused request leaves it running (RULES D6, RULES D9).
     var plan = (try planOrRefuse(state, alloc, msg, workspace_root, null)) orelse return;
     defer plan.deinit(alloc);
     // A session whose first prompt could not send anything is refused here
@@ -962,7 +963,7 @@ fn handleRestoreSession(
         // reopens it through the ordinary rebinding path below.
         if (sameSessionId(active.session_id, session_id) and workspace != null) {
             // Its pair in the new workspace is checked while it still runs,
-            // so a refusal leaves its prompt running (R2.4, R3.8).
+            // so a refusal leaves its prompt running (RULES D6, RULES D9).
             var saved = try active.sink.currentPreferences(alloc);
             defer saved.deinit(alloc);
             var checked = (try planOrRefuse(state, alloc, msg, workspace_root, .{ .provider = saved.provider, .model = saved.model })) orelse return;
@@ -1305,10 +1306,17 @@ fn reloadActiveSession(
             });
         };
     }
+    var stop_previous = false;
     {
         state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
         defer state.subagent_authority_mutex.unlock(io_mod.getIo());
         if (!in_place) {
+            if (comptime !host_target.is_wasm) if (state.cfg.allowsAcpMcp()) if (previous_host) |h| {
+                // Before anyone can lease `session_host`.
+                h.retire();
+                h.retired = true;
+                stop_previous = h.leases == 0;
+            };
             active.mcp_host = session_host;
             session_host_owned.* = false;
         }
@@ -1317,7 +1325,7 @@ fn reloadActiveSession(
         active.permission_mode = start.permission_mode;
         active.observer_hooks = observer_hooks;
     }
-    if (state.cfg.allowsAcpMcp() and !in_place) if (previous_host) |h| h.stop();
+    if (comptime !host_target.is_wasm) if (state.cfg.allowsAcpMcp() and stop_previous) previous_host.?.stop();
     // A session whose host did not build when it opened gets one now, as
     // every reload gave it before.
     const owed_later = paged and state.subagent_host == null;
@@ -1448,7 +1456,7 @@ fn freshAcpState(
     const workspace = try alloc.dupe(u8, workspace_root);
     errdefer alloc.free(workspace);
     // The settings' pair, or fx's default: the environment's applies to every
-    // run of the process, and a session never keeps it (R4.7).
+    // run of the process, and a session never keeps it (RULES H7).
     const model = try alloc.dupe(u8, state.seed_model);
     errdefer alloc.free(model);
     const history = try alloc.alloc(types.HistoryTurn, 0);
@@ -3196,7 +3204,7 @@ test "ACP load of the active session keeps its subagent host and the session it 
     try std.testing.expect(rebuilt.report_sink.?.context == @as(?*anyopaque, @ptrCast(&state)));
 }
 
-test "the ACP server's end awaits a cancel marker that a session's end only asked to stop (RULES R3.9)" {
+test "the ACP server's end awaits a cancel marker that a session's end only asked to stop (RULES D7)" {
     // The end of the last session that watches a cancel only asks the marker to stop, so a libfx host that
     // destroys its engine relies on this end to keep no marker task.
     const cancel_marker = @import("../core/session/cancel_marker.zig");
@@ -3996,7 +4004,7 @@ const test_session_mode_registry = mode_registry.Registry{
 
 /// AI Gateway's catalog with a fetch that fails at once, as on a runner with
 /// no network. Session requests in these tests still refresh the catalog,
-/// but never reach AI Gateway (R7.3), and no load outlives its test.
+/// but never reach AI Gateway (RULES V6), and no load outlives its test.
 const OfflineTestCatalog = struct {
     var fetch_count = std.atomic.Value(usize).init(0);
 
@@ -4030,7 +4038,6 @@ fn acpSessionTestConfig() server.Config {
         .prompt_policy = .{ .system_prompt = "test" },
         .ignored_list_entries = &.{},
         .max_list_entries = 100,
-        .max_read_file_bytes = 64 * 1024,
         .max_read_file_lines = 1000,
         .max_read_file_line_len = 4096,
         .max_command_output_bytes = 64 * 1024,
@@ -5470,7 +5477,6 @@ test "ACP writeAvailableCommandsArray advertises native commands only outside mi
             .prompt_policy = .{ .system_prompt = "" },
             .ignored_list_entries = &.{},
             .max_list_entries = 0,
-            .max_read_file_bytes = 0,
             .max_read_file_lines = 0,
             .max_read_file_line_len = 0,
             .max_command_output_bytes = 0,
@@ -5507,7 +5513,7 @@ test "an MCP identity lookup that runs out of memory fails the session replay" {
     var mcp: mcp_host.Host = undefined;
     try mcp.catalog.init(std.testing.allocator, std.testing.io, &runtime, .{});
     defer mcp.catalog.deinit();
-    try std.testing.expect(mcp.catalog.hasTool("mcp_fake_echo", .unrestricted, null));
+    try std.testing.expect((try mcp.catalog.hasTool("mcp_fake_echo", .unrestricted, null)) == .available);
     {
         var check = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer check.deinit();
@@ -5581,7 +5587,7 @@ test "session replay uses the live MCP identity over the recorded one, and the r
     var mcp: mcp_host.Host = undefined;
     try mcp.catalog.init(std.testing.allocator, std.testing.io, &runtime, .{});
     defer mcp.catalog.deinit();
-    try std.testing.expect(mcp.catalog.hasTool("mcp_fake_echo", .unrestricted, null));
+    try std.testing.expect((try mcp.catalog.hasTool("mcp_fake_echo", .unrestricted, null)) == .available);
 
     var recorded_server = "recorded_server".*;
     var recorded_tool = "recorded_tool".*;

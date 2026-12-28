@@ -900,7 +900,7 @@ fn fuzzRecentFile(_: void, smith: *testing.Smith) anyerror!void {
     try checkFile(a, raw);
     // A mutation of a file almost always breaks the header's checksum, and a
     // row is a framed index line, so frame each line too, or the row and
-    // delta decoders never see a mutated payload (R3.2).
+    // delta decoders never see a mutated payload (RULES H8).
     var framed: std.ArrayList(u8) = .empty;
     var lines = std.mem.splitScalar(u8, raw, '\n');
     while (lines.next()) |line| {

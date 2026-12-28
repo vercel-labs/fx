@@ -859,7 +859,7 @@ test.skipIf(SKIP_TMUX)("tui generates a title in the fresh session an upgrade re
     });
     await tui.waitForStableComposer(15000);
     // No prompt before the relaunch: the session stays pristine and untitled.
-    await tui.waitForText("update ready: ctrl+g to reload", 60_000);
+    await tui.waitForText("Update ready: ctrl+g to reload", 60_000);
     await tui.sendHexBytes(["07"]);
     await tui.waitForStableComposer(15000);
 
@@ -943,6 +943,82 @@ test.skipIf(SKIP_TMUX)("tui /rename with no title names the session again from i
     expect(list.code).toBe(0);
     expect(list.stdout).toContain(RENAMED_TITLE);
     expect(readFileSync(join(root.root, "stderr.log"), "utf8")).toBe("");
+  } finally {
+    await tui?.kill();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 90_000);
+
+const TITLE_IDENTITY_SENTENCE = 'The user is talking to fx, a coding agent; "you" in the message means fx.';
+
+function titleSystemInstruction(body: string): string {
+  const prompt = (JSON.parse(body).prompt ?? []) as Array<{ role?: string; content?: unknown }>;
+  return prompt
+    .filter((message) => message.role === "system")
+    .map((message) => {
+      if (typeof message.content === "string") return message.content;
+      if (Array.isArray(message.content)) {
+        return message.content
+          .map((part) => (part && typeof part === "object" && "text" in part ? String((part as { text: unknown }).text) : ""))
+          .join("");
+      }
+      return "";
+    })
+    .join("\n");
+}
+
+test("fx ask tells the title model that you means fx while keeping the request prefix", async () => {
+  const root = createFixtureRoot("ask-identity");
+  const tracePath = join(root.home, "trace.log");
+  const gateway = startTitleAwareGateway(tracePath);
+  try {
+    const prompt = "how to give you access to ntoion?";
+    const result = await runFx(["ask", prompt], {
+      cwd: root.workspace,
+      env: { ...baseEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "session" },
+      timeoutMs: 30_000,
+    });
+    expect(result.code, `trace: ${tracePath}\nstderr: ${result.stderr}`).toBe(0);
+    const titleCalls = titleRequests(gateway);
+    expect(titleCalls, `trace: ${tracePath}`).toHaveLength(1);
+    const system = titleSystemInstruction(titleCalls[0]!.body);
+    expect(system.startsWith(TITLE_GENERATION_MARKER), `trace: ${tracePath}\nsystem: ${system}`).toBe(true);
+    expect(system, `trace: ${tracePath}`).toContain(TITLE_IDENTITY_SENTENCE);
+    expect(titleCalls[0]!.body, `trace: ${tracePath}`).toContain(prompt);
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 60_000);
+
+test.skipIf(SKIP_TMUX)("tui /rename tells the title model that you means fx while keeping the request prefix", async () => {
+  const root = createFixtureRoot("tui-rename-identity", JSON.stringify({ status_line: { session: true } }));
+  const tracePath = join(root.home, "trace.log");
+  const gateway = startRenameGateway([fakeGatewayFinalText("Initial title"), fakeGatewayFinalText("Give fx Notion access")]);
+  let tui: TmuxSession | undefined;
+  try {
+    tui = await TmuxSession.create({
+      cmd: JSON.stringify(FX_BIN),
+      cwd: root.workspace,
+      isolated: true,
+      remainOnExit: true,
+      stderrPath: join(root.root, "stderr.log"),
+      env: { ...baseEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "session" },
+    });
+    await tui.waitForStableComposer(15000);
+    await tui.sendText("how to give you access to ntoion?");
+    await tui.waitForText("MAIN_ANSWER_1", 20000);
+    await tui.waitForText("Initial title", 15000);
+    await tui.waitForPane(turnSettled, 15000);
+
+    await tui.sendText("/rename");
+    await tui.waitForText('renamed to "Give fx Notion access"', 15000);
+    expect(titleRequests(gateway), `trace: ${tracePath}`).toHaveLength(2);
+    const system = titleSystemInstruction(titleRequests(gateway)[1]!.body);
+    expect(system.startsWith(TITLE_GENERATION_MARKER), `trace: ${tracePath}\nsystem: ${system}`).toBe(true);
+    expect(system, `trace: ${tracePath}`).toContain("from its most recent messages");
+    expect(system, `trace: ${tracePath}`).toContain(TITLE_IDENTITY_SENTENCE);
   } finally {
     await tui?.kill();
     gateway.stop();

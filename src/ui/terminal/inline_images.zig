@@ -104,7 +104,7 @@ const cell_width_px: u32 = 10;
 /// length a file has, in base64.
 pub const max_transmit_bytes = 96 + (std.Io.Dir.max_path_bytes + 2) / 3 * 4;
 /// The most images a screen keeps for the terminal: as many as have a file
-/// (R3.7). The oldest goes first; its rows stay in the transcript, and the
+/// (RULES D8). The oldest goes first; its rows stay in the transcript, and the
 /// terminal draws them for as long as it keeps the image.
 const max_screen_images: usize = tool_image_display.max_images;
 

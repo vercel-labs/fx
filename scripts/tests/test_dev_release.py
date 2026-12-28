@@ -518,6 +518,106 @@ class DevReleaseScheduleTests(unittest.TestCase):
         self.assertIsNotNone(download)
         self.assertTrue(has_line(download.group(1), f"pattern: ${{{{ {HEAD_GATE_PASSED} && 'dev-head' || 'dev-green' }}}}-*"))
         self.assertTrue(has_line(download.group(1), "merge-multiple: true"))
+        self.assertTrue(has_line(download.group(1), "path: ${{ runner.temp }}/artifacts"))
+
+    def test_publish_uploads_artifacts_from_runner_temp_not_checkout(self) -> None:
+        import hashlib
+        import shutil
+
+        upload_curl = (
+            "#!/usr/bin/env python3\n"
+            "import json, os, pathlib, sys\n"
+            "args = sys.argv[1:]\n"
+            "url = args[args.index('-X') + 2]\n"
+            "data_arg = args[args.index('--data-binary') + 1]\n"
+            "assert data_arg.startswith('@'), data_arg\n"
+            "body = pathlib.Path(data_arg[1:]).read_bytes().decode('utf-8')\n"
+            "with pathlib.Path(os.environ['UPLOAD_LOG']).open('a', encoding='utf-8') as out:\n"
+            "    out.write(json.dumps({'url': url, 'body': body}) + '\\n')\n"
+            "print('200', end='')\n"
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            tools = root / "tools"
+            checkout = root / "checkout"
+            runner_temp = root / "runner_temp"
+            artifacts = runner_temp / "artifacts"
+            for folder in (tools, checkout, artifacts):
+                folder.mkdir(parents=True)
+            curl_bin = tools / "curl"
+            curl_bin.write_text(upload_curl, encoding="utf-8")
+            curl_bin.chmod(0o755)
+            if shutil.which("sha256sum") is None:
+                sha_bin = tools / "sha256sum"
+                sha_bin.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import hashlib, pathlib, sys\n"
+                    "assert sys.argv[1] == '--check', sys.argv\n"
+                    "line = pathlib.Path(sys.argv[2]).read_text(encoding='utf-8').strip()\n"
+                    "digest, name = line.split(None, 1)\n"
+                    "assert hashlib.sha256(pathlib.Path(name.lstrip('*')).read_bytes()).hexdigest() == digest\n",
+                    encoding="utf-8",
+                )
+                sha_bin.chmod(0o755)
+
+            tar_name = "fx-linux-x86_64.tar.gz"
+            (checkout / tar_name).write_text("from-checkout", encoding="utf-8")
+            (checkout / f"{tar_name}.sha256").write_text("decoy", encoding="utf-8")
+            (artifacts / tar_name).write_text("from-runner-temp", encoding="utf-8")
+            (artifacts / f"{tar_name}.sha256").write_text("real-sum", encoding="utf-8")
+
+            web_files = ("fx-sdk.js", "core-output.js", "tool-observation.js", "wasm-module.js", "fx-term.wasm")
+            for name in web_files:
+                checkout_data = f"checkout-{name}".encode("utf-8")
+                (checkout / name).write_bytes(checkout_data)
+                (checkout / f"{name}.sha256").write_text(
+                    f"{hashlib.sha256(checkout_data).hexdigest()}  {name}\n", encoding="utf-8"
+                )
+                temp_data = f"temp-{name}".encode("utf-8")
+                (artifacts / name).write_bytes(temp_data)
+                (artifacts / f"{name}.sha256").write_text(
+                    f"{hashlib.sha256(temp_data).hexdigest()}  {name}\n", encoding="utf-8"
+                )
+
+            log = root / "uploads.jsonl"
+            env = {
+                **os.environ,
+                "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}",
+                "RUNNER_TEMP": str(runner_temp),
+                "RELEASE_SHA": BUILD_SHA,
+                "BLOB_READ_WRITE_TOKEN": "token",
+                "UPLOAD_LOG": str(log),
+            }
+            for step in ("Publish immutable dev artifacts", "Publish immutable web artifacts"):
+                result = subprocess.run(
+                    ["bash", "-c", step_script(self.jobs["publish"], step)],
+                    cwd=checkout,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+            uploads = {entry["url"]: entry["body"] for entry in map(json.loads, log.read_text(encoding="utf-8").splitlines())}
+            self.assertEqual(uploads[f"https://blob.vercel-storage.com/cli/dev/{BUILD_SHA}/{tar_name}"], "from-runner-temp")
+            for name in web_files:
+                self.assertEqual(uploads[f"https://blob.vercel-storage.com/cli/dev/{BUILD_SHA}/web/{name}"], f"temp-{name}")
+
+            # Removing a web artifact from runner temp must fail even when the checkout has one.
+            (artifacts / "fx-sdk.js").unlink()
+            (artifacts / "fx-sdk.js.sha256").unlink()
+            missing = subprocess.run(
+                ["bash", "-c", step_script(self.jobs["publish"], "Publish immutable web artifacts")],
+                cwd=checkout,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertNotEqual(missing.returncode, 0, "step read web artifacts from checkout instead of runner temp")
 
     def test_the_fx_web_deploy_is_its_own_job_after_a_publish_that_moved_the_channel(self) -> None:
         # A timed-out deploy hook once failed the publish job after dev.json

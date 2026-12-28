@@ -656,7 +656,7 @@ test("fx login google on access_denied prints Sign-in was canceled. and keeps an
 
   const result = await second.closePromise;
   expect(result.code).toBe(1);
-  expect(result.stderr).toContain("Sign-in was canceled.");
+  expect(result.stderr).toContain("sign-in was canceled.");
   expect(readFileSync(authPath, "utf8")).toBe(savedBefore);
 }, TIMEOUT);
 
@@ -2600,12 +2600,12 @@ tmuxTest(
   60_000,
 );
 
-const KEY_FIELD_TYPING_NOTE = "typing not added while a sign-in field is open";
-const KEY_FIELD_PASTE_NOTE = "paste not added while a sign-in field is open; paste again";
+const KEY_FIELD_TYPING_NOTE = "Typing not added while a sign-in field is open";
+const KEY_FIELD_PASTE_NOTE = "Paste not added while a sign-in field is open; paste again";
 
 // The full transcript hides a key field whose line holds the composer, so
 // fx drops what is typed or pasted there and says so on the transcript's
-// footer (R3.8), never with the key's text (R4.8).
+// footer (RULES D9), never with the key's text (RULES S3).
 tmuxTest(
   "TUI: keys and pastes a subagent's Gemini key field drops under the full transcript show their note on its footer",
   async () => {

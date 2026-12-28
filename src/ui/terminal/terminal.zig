@@ -20,7 +20,7 @@ pub const paste_events_disable_with_fence_sequence =
 /// Frame-attached DEC mode 5522 / DA1 decision-fence transition so paste-event
 /// suppression and the CPR drain fence commit atomically with the frame that
 /// shows or hides a decision/auth surface (`disable`/`fence_only` before
-/// painted cells; `enable` after painted cells, R1.8, R4.1).
+/// painted cells; `enable` after painted cells, RULES A4, RULES S1).
 pub const PasteEventsTransition = enum { none, disable, enable, fence_only };
 const bracketed_and_paste_events_enable_sequence = "\x1b[?2004h\x1b[?5522h";
 pub const theme_notification_enable_sequence = "\x1b[?2031h";

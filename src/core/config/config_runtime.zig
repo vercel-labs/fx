@@ -1744,7 +1744,7 @@ fn mergeDetailedSettingsLayer(
                 .local => {
                     state.permission_sources.local.deinit(alloc);
                     state.permission_sources.local = try types.dupePermissionRuleSet(alloc, incoming.permission_rules);
-                    state.permission_sources.user_shadowed_by_local = true;
+                    state.permission_sources.user_shadowed_by_local = hasAllowRule(state.permission_sources.user.rules);
                 },
             }
         }
@@ -2671,7 +2671,7 @@ fn parseSettingsValueForLayer(
         root,
         parse_workspace_statusline,
     );
-    try parseProjectSafeFields(&settings, alloc, root);
+    try parseProjectSafeFields(&settings, root);
 
     return settings;
 }
@@ -2716,6 +2716,27 @@ fn parseProfileOnlyFields(
         if (provider_value != .string) return error.InvalidProviderType;
         settings.provider = model_provider.parse(provider_value.string) orelse
             return error.InvalidProviderValue;
+    }
+
+    if (root.object.get("provider_order")) |order_value| {
+        // An empty array explicitly clears an inherited routing list.
+        if (!provider_order.checkJson(order_value)) return error.InvalidProviderOrderValue;
+        const items = order_value.array.items;
+        const order = try alloc.alloc([]const u8, items.len);
+        errdefer alloc.free(order);
+        var filled: usize = 0;
+        errdefer for (order[0..filled]) |slug| alloc.free(@constCast(slug));
+        for (items, 0..) |item, index| {
+            order[index] = try alloc.dupe(u8, item.string);
+            filled += 1;
+        }
+        if (settings.provider_order) |old| provider_order.free(alloc, old);
+        settings.provider_order = order;
+    }
+
+    if (root.object.get("provider_strict")) |strict_value| {
+        if (strict_value != .bool) return error.InvalidProviderStrictType;
+        settings.provider_strict = strict_value.bool;
     }
 
     if (root.object.get("codex_model")) |model_value| {
@@ -3159,28 +3180,7 @@ fn printableInto(buffer: []u8, text: []const u8) []u8 {
     return buffer[0..len];
 }
 
-fn parseProjectSafeFields(settings: *Settings, alloc: Allocator, root: std.json.Value) !void {
-    if (root.object.get("provider_order")) |order_value| {
-        // An empty array explicitly clears an inherited routing list.
-        if (!provider_order.checkJson(order_value)) return error.InvalidProviderOrderValue;
-        const items = order_value.array.items;
-        var order = try alloc.alloc([]const u8, items.len);
-        errdefer alloc.free(order);
-        var filled: usize = 0;
-        errdefer for (order[0..filled]) |slug| alloc.free(@constCast(slug));
-        for (items, 0..) |item, index| {
-            order[index] = try alloc.dupe(u8, item.string);
-            filled += 1;
-        }
-        if (settings.provider_order) |old| provider_order.free(alloc, old);
-        settings.provider_order = order;
-    }
-
-    if (root.object.get("provider_strict")) |strict_value| {
-        if (strict_value != .bool) return error.InvalidProviderStrictType;
-        settings.provider_strict = strict_value.bool;
-    }
-
+fn parseProjectSafeFields(settings: *Settings, root: std.json.Value) !void {
     if (root.object.get("max_agent_steps")) |max_agent_steps_value| {
         const value = max_agent_steps_value;
         if (value != .integer) return error.InvalidMaxAgentStepsType;
@@ -3305,12 +3305,48 @@ fn mergeSettings(target: *Settings, incoming: *Settings, alloc: Allocator) !void
     }
 
     if (incoming.has_permission_rules) {
-        target.permission_rules.deinit(alloc);
-        target.permission_rules = incoming.permission_rules;
-        incoming.permission_rules = .{};
+        try mergePermissionRules(&target.permission_rules, &incoming.permission_rules, alloc);
         target.has_permission_rules = true;
         incoming.has_permission_rules = false;
     }
+}
+
+fn hasAllowRule(rules: []const types.PermissionRule) bool {
+    for (rules) |rule| if (rule.action == .allow) return true;
+    return false;
+}
+
+/// Replaces `target`'s allow rules with `incoming`, while keeping `target`'s
+/// `deny` and `ask` rules in the trailing inherited segment.
+fn mergePermissionRules(target: *types.PermissionRuleSet, incoming: *types.PermissionRuleSet, alloc: Allocator) Allocator.Error!void {
+    std.debug.assert(target.inheritedStart() == target.rules.len);
+    std.debug.assert(incoming.inheritedStart() == incoming.rules.len);
+    var kept: usize = 0;
+    for (target.rules) |rule| if (rule.action != .allow) {
+        kept += 1;
+    };
+    if (kept == 0) {
+        target.deinit(alloc);
+        target.* = incoming.*;
+        incoming.* = .{};
+        return;
+    }
+    const merged = try alloc.alloc(types.PermissionRule, incoming.rules.len + kept);
+    @memcpy(merged[0..incoming.rules.len], incoming.rules);
+    var dst = incoming.rules.len;
+    for (target.rules) |rule| {
+        if (rule.action != .allow) {
+            merged[dst] = .{ .permission = rule.permission, .pattern = rule.pattern, .action = rule.action, .inherited = true };
+            dst += 1;
+        } else {
+            alloc.free(rule.permission);
+            alloc.free(rule.pattern);
+        }
+    }
+    alloc.free(target.rules);
+    if (incoming.rules.len > 0) alloc.free(incoming.rules);
+    target.* = .{ .rules = merged };
+    incoming.* = .{};
 }
 
 fn parsePermissionConfig(alloc: Allocator, value: std.json.Value) !types.PermissionRuleSet {
@@ -3605,7 +3641,7 @@ test "loadMergedSettings merges project defaults before profile layers" {
     try std.testing.expectEqual(@as(usize, 8), settings.max_agent_steps.?);
 }
 
-test "provider routing settings merge across layers with project defaults" {
+test "provider routing settings merge across profile and workspace layers while ignoring project .fx.json" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -3638,8 +3674,6 @@ test "provider routing settings merge across layers with project defaults" {
     try std.testing.expectEqualStrings("vertex", order[0]);
     try std.testing.expectEqual(false, settings.provider_strict.?);
 
-    // Project defaults fill in only when neither the profile nor the workspace
-    // sets routing, so this case needs its own home without profile values.
     var project_settings = try loadMergedSettingsFor(std.testing.allocator, home_root, project_only_root, .resolve);
     defer project_settings.deinit(std.testing.allocator);
 
@@ -3649,7 +3683,7 @@ test "provider routing settings merge across layers with project defaults" {
     try std.testing.expectEqual(true, project_settings.provider_strict.?);
 }
 
-test "provider routing project defaults apply when profile is silent" {
+test "provider routing settings in project .fx.json are ignored with a warning even when profile is silent" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -3662,16 +3696,36 @@ test "provider routing project defaults apply when profile is silent" {
     defer std.testing.allocator.free(workspace_root);
 
     try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{}");
-    try writeFixtureFile(tmp.dir, "workspace/.fx.json", "{\"provider_order\":[\"azure\",\"openai\"],\"provider_strict\":true}");
+    try writeFixtureFile(tmp.dir, "workspace/.fx.json", "{\"provider_order\":[\"azure\",\"openai\"],\"provider_strict\":true,\"max_agent_steps\":11}");
 
     var settings = try loadMergedSettingsFor(std.testing.allocator, home_root, workspace_root, .resolve);
     defer settings.deinit(std.testing.allocator);
+    try std.testing.expect(settings.provider_order == null);
+    try std.testing.expect(settings.provider_strict == null);
+    try std.testing.expectEqual(@as(?usize, 11), settings.max_agent_steps);
 
-    const order = settings.provider_order.?;
-    try std.testing.expectEqual(@as(usize, 2), order.len);
-    try std.testing.expectEqualStrings("azure", order[0]);
-    try std.testing.expectEqualStrings("openai", order[1]);
-    try std.testing.expectEqual(true, settings.provider_strict.?);
+    var detailed = try loadMergedSettingsDetailedFromHome(std.testing.allocator, home_root, workspace_root);
+    defer detailed.deinit(std.testing.allocator);
+    try std.testing.expect(detailed.settings.provider_order == null);
+    try std.testing.expect(detailed.settings.provider_strict == null);
+    try std.testing.expectEqual(@as(?usize, 11), detailed.settings.max_agent_steps);
+    try std.testing.expectEqual(@as(usize, 2), detailed.diagnostics.len);
+    try expectIgnoredProjectKey(detailed.diagnostics, "provider_order");
+    try expectIgnoredProjectKey(detailed.diagnostics, "provider_strict");
+    for (detailed.diagnostics) |diagnostic| {
+        try std.testing.expect(!diagnostic.ignoresFile());
+        try std.testing.expect(diagnostic.reportAtStartup());
+    }
+
+    // Invalid types in .fx.json are ignored too, without blocking or returning an error.
+    try writeFixtureFile(tmp.dir, "workspace/.fx.json", "{\"provider_order\":\"azure\",\"provider_strict\":123,\"max_agent_steps\":9}");
+    var invalid = try loadMergedSettingsDetailedFromHome(std.testing.allocator, home_root, workspace_root);
+    defer invalid.deinit(std.testing.allocator);
+    try std.testing.expect(invalid.settings.provider_order == null);
+    try std.testing.expect(invalid.settings.provider_strict == null);
+    try std.testing.expectEqual(@as(?usize, 9), invalid.settings.max_agent_steps);
+    try expectIgnoredProjectKey(invalid.diagnostics, "provider_order");
+    try expectIgnoredProjectKey(invalid.diagnostics, "provider_strict");
 }
 
 test "provider routing empty list clears an inherited order" {
@@ -7733,4 +7787,247 @@ test "fuzz startup settings preservation" {
 
 test "every saved input of the startup_settings fuzz target fits its buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").startup_settings, startup_settings_fuzz_max_bytes);
+}
+
+const project_settings_profile_only_buffer_bytes = 2048;
+
+fn fuzzProjectSettingsProfileOnly(_: void, smith: *std.testing.Smith) !void {
+    const alloc = std.testing.allocator;
+    var buf: [project_settings_profile_only_buffer_bytes]u8 = undefined;
+    const input = buf[0..smith.slice(&buf)];
+
+    try std.testing.expect(settings_keys.ignoredInProject("provider_order"));
+    try std.testing.expect(settings_keys.ignoredInProject("provider_strict"));
+
+    if (parseSettingsJsonForLayer(alloc, input, .project)) |parsed_settings| {
+        var owned = parsed_settings;
+        defer owned.deinit(alloc);
+        try std.testing.expect(owned.provider_order == null);
+        try std.testing.expect(owned.provider_strict == null);
+    } else |err| if (err == error.OutOfMemory) return err;
+
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, input, .{}) catch |err| {
+        return if (err == error.OutOfMemory) err else {};
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) return;
+
+    var settings: Settings = .{};
+    defer settings.deinit(alloc);
+    var sources: ConfigSources = .{};
+    var layer_uses: LayerUses = .{};
+    var perm_sources: PermissionSourceViews = .{};
+    defer perm_sources.deinit(alloc);
+    var diagnostics: std.ArrayList(ConfigDiagnostic) = .empty;
+    defer {
+        for (diagnostics.items) |*d| d.deinit(alloc);
+        diagnostics.deinit(alloc);
+    }
+    var prompt_history_allowed = false;
+    const state: DetailedSettingsMergeState = .{
+        .settings = &settings,
+        .sources = &sources,
+        .layer_uses = &layer_uses,
+        .permission_sources = &perm_sources,
+        .diagnostics = &diagnostics,
+        .prompt_history_store_allowed = &prompt_history_allowed,
+    };
+    try appendIgnoredProjectProfileSettingDiagnostics(alloc, &diagnostics, parsed.value);
+    try mergeDetailedSettingsLayer(alloc, &state, parsed.value, .project, .project, .project, .none);
+    try std.testing.expect(settings.provider_order == null);
+    try std.testing.expect(settings.provider_strict == null);
+    if (parsed.value.object.contains("provider_order")) try expectIgnoredProjectKey(diagnostics.items, "provider_order");
+    if (parsed.value.object.contains("provider_strict")) try expectIgnoredProjectKey(diagnostics.items, "provider_strict");
+}
+
+test "project settings never populate provider_order or provider_strict on fuzzed JSON" {
+    try std.testing.fuzz({}, fuzzProjectSettingsProfileOnly, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "{}",
+            "{\"provider_order\":[\"anthropic\"],\"provider_strict\":true}",
+            "{\"provider_order\":\"bad\",\"provider_strict\":123,\"max_agent_steps\":5}",
+            "{broken",
+        }) ++ @import("fuzz_corpus").project_settings_profile_only.*),
+    });
+}
+
+test "every saved input of the project_settings_profile_only fuzz target fits its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").project_settings_profile_only, project_settings_profile_only_buffer_bytes);
+}
+
+test "workspace permission rules retain global deny and ask rules" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+
+    // Mixed global rules (deny, ask, allow) + workspace allow rule.
+    {
+        const raw = try alloc.print(
+            "{{\"permission\":{{\"bash\":{{\"rm *\":\"deny\",\"curl *\":\"ask\",\"user *\":\"allow\"}}}},\"workspaces\":{{\"{s}\":{{\"permission\":{{\"bash\":{{\"git *\":\"allow\"}}}}}}}}}}\n",
+            .{workspace_root},
+        );
+        defer alloc.free(raw);
+        try writeFixtureFile(tmp.dir, "home/.fx/settings.json", raw);
+
+        var merged = try loadMergedSettingsFor(alloc, home_root, workspace_root, .resolve);
+        defer merged.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 3), merged.permission_rules.rules.len);
+        try std.testing.expectEqual(@as(usize, 1), merged.permission_rules.inheritedStart());
+        try expectPermissionRule(merged.permission_rules.rules[0], "bash", "git *", .allow);
+        try std.testing.expect(!merged.permission_rules.rules[0].inherited);
+        try expectPermissionRule(merged.permission_rules.rules[1], "bash", "rm *", .deny);
+        try std.testing.expect(merged.permission_rules.rules[1].inherited);
+        try expectPermissionRule(merged.permission_rules.rules[2], "bash", "curl *", .ask);
+        try std.testing.expect(merged.permission_rules.rules[2].inherited);
+
+        var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+        defer detailed.deinit(alloc);
+        try std.testing.expect(detailed.permission_sources.user_shadowed_by_local);
+        try std.testing.expectEqual(@as(usize, 3), detailed.settings.permission_rules.rules.len);
+
+        var parsed = try parseProfilePermissions(alloc, raw, workspace_root, .resolve, null);
+        defer parsed.deinit(alloc);
+        try std.testing.expect(parsed.ok.effective.eql(detailed.settings.permission_rules));
+    }
+
+    // Global deny/ask only (no allow) is not reported as shadowed.
+    {
+        const raw = try alloc.print(
+            "{{\"permission\":{{\"bash\":{{\"rm *\":\"deny\"}},\"edit\":\"ask\"}},\"workspaces\":{{\"{s}\":{{\"permission\":{{}}}}}}}}\n",
+            .{workspace_root},
+        );
+        defer alloc.free(raw);
+        try writeFixtureFile(tmp.dir, "home/.fx/settings.json", raw);
+
+        var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+        defer detailed.deinit(alloc);
+        try std.testing.expect(!detailed.permission_sources.user_shadowed_by_local);
+        try std.testing.expectEqual(@as(usize, 2), detailed.settings.permission_rules.rules.len);
+        try expectPermissionRule(detailed.settings.permission_rules.rules[0], "bash", "rm *", .deny);
+        try expectPermissionRule(detailed.settings.permission_rules.rules[1], "edit", "*", .ask);
+    }
+}
+
+test "fixed-seed permission merge preserves global deny and ask rules across random layers" {
+    const alloc = std.testing.allocator;
+    const tools = [_][]const u8{ "bash", "edit", "read", "*" };
+    const patterns = [_][]const u8{ "a*", "b*", "*", "a/sub" };
+    const actions = [_]types.PermissionAction{ .allow, .ask, .deny };
+    var prng: std.Random.DefaultPrng = .init(0x7A14_0701);
+    const rng = prng.random();
+
+    for (0..1_000) |_| {
+        var global_rules: std.ArrayList(types.PermissionRule) = .empty;
+        errdefer {
+            for (global_rules.items) |r| {
+                alloc.free(r.permission);
+                alloc.free(r.pattern);
+            }
+            global_rules.deinit(alloc);
+        }
+        var local_rules: std.ArrayList(types.PermissionRule) = .empty;
+        errdefer {
+            for (local_rules.items) |r| {
+                alloc.free(r.permission);
+                alloc.free(r.pattern);
+            }
+            local_rules.deinit(alloc);
+        }
+        var expected_non_allow: usize = 0;
+        const g_len = rng.uintLessThan(usize, 6);
+        for (0..g_len) |_| {
+            const act = actions[rng.uintLessThan(usize, actions.len)];
+            if (act != .allow) expected_non_allow += 1;
+            const perm = try alloc.dupe(u8, tools[rng.uintLessThan(usize, tools.len)]);
+            errdefer alloc.free(perm);
+            const pat = try alloc.dupe(u8, patterns[rng.uintLessThan(usize, patterns.len)]);
+            errdefer alloc.free(pat);
+            try global_rules.append(alloc, .{ .permission = perm, .pattern = pat, .action = act });
+        }
+        const w_len = rng.uintLessThan(usize, 6);
+        var expected_allows: usize = 0;
+        for (0..w_len) |_| {
+            const act = actions[rng.uintLessThan(usize, actions.len)];
+            if (act == .allow) expected_allows += 1;
+            const perm = try alloc.dupe(u8, tools[rng.uintLessThan(usize, tools.len)]);
+            errdefer alloc.free(perm);
+            const pat = try alloc.dupe(u8, patterns[rng.uintLessThan(usize, patterns.len)]);
+            errdefer alloc.free(pat);
+            try local_rules.append(alloc, .{ .permission = perm, .pattern = pat, .action = act });
+        }
+        var target: Settings = .{ .has_permission_rules = true, .permission_rules = .{ .rules = try global_rules.toOwnedSlice(alloc) } };
+        defer target.deinit(alloc);
+        var snapshot = try types.dupePermissionRuleSet(alloc, target.permission_rules);
+        defer snapshot.deinit(alloc);
+        var incoming: Settings = .{ .has_permission_rules = true, .permission_rules = .{ .rules = try local_rules.toOwnedSlice(alloc) } };
+        defer incoming.deinit(alloc);
+
+        try mergeSettings(&target, &incoming, alloc);
+        try std.testing.expectEqual(w_len + expected_non_allow, target.permission_rules.rules.len);
+        try std.testing.expectEqual(w_len, target.permission_rules.inheritedStart());
+        for (target.permission_rules.rules, 0..) |r, idx| {
+            try std.testing.expectEqual(idx >= w_len, r.inherited);
+        }
+        var seen_allows: usize = 0;
+        for (target.permission_rules.rules) |r| {
+            if (r.action == .allow) seen_allows += 1;
+        }
+        try std.testing.expectEqual(expected_allows, seen_allows);
+        var tail_idx = w_len;
+        for (snapshot.rules) |r| {
+            if (r.action == .allow) continue;
+            try expectPermissionRule(target.permission_rules.rules[tail_idx], r.permission, r.pattern, r.action);
+            tail_idx += 1;
+        }
+    }
+}
+
+const permission_merge_rules_buffer_bytes = max_settings_bytes + 1;
+
+fn fuzzPermissionMergeRules(_: void, smith: *std.testing.Smith) !void {
+    const alloc = std.testing.allocator;
+    const buf = try alloc.alloc(u8, permission_merge_rules_buffer_bytes);
+    defer alloc.free(buf);
+    const input = buf[0..smith.slice(buf)];
+    var loaded = try parseProfilePermissions(alloc, input, "/workspace", .resolve, null);
+    defer loaded.deinit(alloc);
+    if (loaded != .ok) return;
+    const snap = loaded.ok;
+    const split = snap.effective.inheritedStart();
+    for (snap.effective.rules, 0..) |eff, idx| {
+        try std.testing.expectEqual(idx >= split, eff.inherited);
+        if (eff.inherited) try std.testing.expect(eff.action != .allow);
+    }
+    for (snap.sources.user.rules) |rule| {
+        if (rule.action == .allow) continue;
+        var found = false;
+        for (snap.effective.rules) |eff| {
+            if (eff.action == rule.action and std.mem.eql(u8, eff.permission, rule.permission) and std.mem.eql(u8, eff.pattern, rule.pattern)) {
+                found = true;
+                break;
+            }
+        }
+        try std.testing.expect(found);
+    }
+}
+
+test "permission_merge_rules keeps global deny and ask rules across fuzzed settings" {
+    try std.testing.fuzz({}, fuzzPermissionMergeRules, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "{}",
+            "{\"permission\":{\"bash\":{\"rm *\":\"deny\"}},\"workspaces\":{\"/workspace\":{\"permission\":{\"bash\":{\"git *\":\"allow\"}}}}}",
+            "{\"permission\":{\"edit\":\"ask\"},\"workspaces\":{\"/workspace\":{\"permission\":{}}}}",
+            "{\"permission\":{\"*\":\"deny\",\"read\":\"allow\"},\"workspaces\":{\"/workspace\":{\"permission\":{\"*\":\"allow\"}}}}",
+        }) ++ @import("fuzz_corpus").permission_merge_rules.*),
+    });
+}
+
+test "every saved input of the permission_merge_rules fuzz target fits its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").permission_merge_rules, permission_merge_rules_buffer_bytes);
 }

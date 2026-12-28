@@ -4389,7 +4389,7 @@ def emit_candidate_object(
             _require_nonempty_file(raw_asm, "candidate assembly")
             summary = outliner_suffix.rewrite_assembly(
                 raw_asm, rewritten_asm, is_macos=is_macos,
-                ir_path=paths.profile_use_ir if is_macos else None,
+                ir_path=paths.profile_use_ir,
             )
             expected_cold = set(summary.pop("expected_cold_symbols"))
             if int(summary["rewritten_helpers"]) == 0:

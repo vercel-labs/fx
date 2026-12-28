@@ -325,7 +325,7 @@ pub fn composeModelMenuRow(
     const layout = prepared.layout;
     if (layout.show_header and row_index == 0) {
         const label = providerTabLabel(prepared.tabs.indices[prepared.tabs.activePosition(projection.provider_index)]);
-        return menu_frame.composeTitleRow(alloc, "models", label, width);
+        return menu_frame.composeTitleRow(alloc, "Models", label, width);
     }
     if (projection.load_state != .ready or layout.match_count == 0) {
         if (layout.state_row == row_index) return composeStateRow(alloc, projection, width);
@@ -672,9 +672,9 @@ const token_pass_fact = "Token Pass";
 
 fn composeStateRow(alloc: Allocator, projection: ModelMenuProjection, width: u16) !std.ArrayList(u8) {
     const text = switch (projection.load_state) {
-        .loading => "loading models…",
-        .failed => retryableFailureText(projection.catalog_state.failure) orelse "unable to load models.",
-        .ready => if (projection.query.len > 0) "no matching models." else "no models.",
+        .loading => "Loading models…",
+        .failed => retryableFailureText(projection.catalog_state.failure) orelse "Unable to load models.",
+        .ready => if (projection.query.len > 0) "No matching models." else "No models.",
     };
     return menu_frame.composeMessageRow(alloc, text, width);
 }
@@ -778,7 +778,7 @@ test "model menu renders provider tabs and compact model facts" {
 
     var header = try composeModelMenuRow(alloc, &prepared, 0);
     defer header.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, header.items, "models") != null);
+    try std.testing.expect(std.mem.find(u8, header.items, "Models") != null);
     try std.testing.expect(std.mem.find(u8, header.items, "Models 2") == null);
     try std.testing.expect(std.mem.find(u8, header.items, "< All >") != null);
     try std.testing.expect(std.mem.find(u8, header.items, "Anthropic") == null);
@@ -871,13 +871,13 @@ test "model menu states and navigation budget stay bounded" {
     const loading_prepared = prepareModelMenu(loading, 80, rows);
     var state = try composeModelMenuRow(alloc, &loading_prepared, 2);
     defer state.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, state.items, "loading models…") != null);
+    try std.testing.expect(std.mem.find(u8, state.items, "Loading models…") != null);
 
     const empty: ModelMenuProjection = .{ .active = true, .load_state = .ready };
     const empty_prepared = prepareModelMenu(empty, 80, menuRowCount(empty, 80, 10));
     var empty_state = try composeModelMenuRow(alloc, &empty_prepared, 2);
     defer empty_state.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, empty_state.items, "no models.") != null);
+    try std.testing.expect(std.mem.find(u8, empty_state.items, "No models.") != null);
 
     const failed: ModelMenuProjection = .{ .active = true, .load_state = .failed, .catalog_state = .{ .failure = .{ .category = .transport, .retryable = true } } };
     const failed_prepared = prepareModelMenu(failed, 80, menuRowCount(failed, 80, 10));
@@ -911,7 +911,7 @@ test "empty model menu keeps catalog provenance below the empty state" {
 
     var state = try composeModelMenuRow(alloc, &prepared, 2);
     defer state.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, state.items, "no models.") != null);
+    try std.testing.expect(std.mem.find(u8, state.items, "No models.") != null);
 
     var gap = try composeModelMenuRow(alloc, &prepared, 3);
     defer gap.deinit(alloc);

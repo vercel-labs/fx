@@ -4335,7 +4335,7 @@ fn appendStagedTailPrefix(
 }
 
 /// Bounds the retained staged prefix to `notebook.max_transcript_bytes`
-/// (`RULES.md` R1.8, R3.7), far past any terminal viewport so visible lines
+/// (`RULES.md` A4, RULES D8), far past any terminal viewport so visible lines
 /// stay intact while multi-megabyte staged replies stay bounded.
 fn capStagedTailPrefix(self: anytype, alloc: Allocator) void {
     const cap = self.notebook.max_transcript_bytes;

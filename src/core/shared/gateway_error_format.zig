@@ -1016,7 +1016,7 @@ fn formatFallbackBounded(
 fn sanitizeExternalText(alloc: Allocator, raw: []const u8, max_bytes: usize) ![]u8 {
     // A provider can quote a key it cut short itself, such as `ghp_ab12...`,
     // which `maskSecrets` finds only whole. A later cut that drops the `...`
-    // would leave a start that no mask finds, so both forms go here (R4.8).
+    // would leave a start that no mask finds, so both forms go here (RULES S3).
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

@@ -8,7 +8,7 @@
 //! time. The kinds and reasons are closed sets, and the reasons reuse the sets
 //! that already exist: `login_words.Reason.Kind` and the engine's
 //! `auth.client.Failure`. No text a server sent, no token, code, address, or
-//! header ever goes in (RULES.md R4.8): a reason is a fixed word.
+//! header ever goes in (RULES.md S3): a reason is a fixed word.
 //!
 //! The runtime writes the events (`Runtime.signInEnded`) and `/trace` reads
 //! them. A login has one end, the host's first: the engine's late failure after the host's
