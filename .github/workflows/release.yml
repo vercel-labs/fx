@@ -21,6 +21,8 @@ on:
 permissions:
   contents: read
 
+cache-mode: none
+
 # Only a push to main that changes src/version.zig starts Release, and
 # check-version still skips one that leaves the version as it was. queue: max
 # keeps up to 100 waiting runs in order, so a later push can never replace a
