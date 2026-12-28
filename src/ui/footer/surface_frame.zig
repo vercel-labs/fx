@@ -1084,6 +1084,7 @@ pub const SurfaceFooterMeasurement = struct {
             footer_layout.totalReservedRows(self.input_visible, self.composer_top_chrome_rows, if (self.input_visible) self.input_extra else 0);
         const natural_rows = input_rows +| banner_rows +| picker_block_rows;
         return .{
+            .placement_policy = if (self.show_picker and self.picker_kind == .agents) .anchor_bottom else .compact_until_full,
             .natural_rows = natural_rows,
             .min_rows = 1,
             .max_rows = natural_rows,
