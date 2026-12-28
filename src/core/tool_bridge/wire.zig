@@ -250,7 +250,7 @@ fn nonEmptyString(object: std.json.ObjectMap, key: []const u8) RequestError![]co
     return value.string;
 }
 
-/// Writes one request line. A call's `arguments_json` must be a JSON object.
+/// Writes one request line. A call's `arguments_json` must be a valid JSON object.
 pub fn writeRequest(writer: *std.Io.Writer, token: mcp_call.Token, operation: Operation) std.Io.Writer.Error!void {
     const hex = tokenHex(token);
     try fmt_rt.print(writer, "{{\"v\":{d},\"token\":\"{s}\",\"op\":\"{s}\"", .{ mcp_call.protocol_version, &hex, @tagName(operation) });
@@ -259,7 +259,7 @@ pub fn writeRequest(writer: *std.Io.Writer, token: mcp_call.Token, operation: Op
             try writer.writeAll(",\"tool\":");
             try text_utils.writeJsonCompact(value.tool, writer);
             try writer.writeAll(",\"arguments\":");
-            try writer.writeAll(value.arguments_json);
+            try writeOneLine(writer, value.arguments_json);
         },
         .list => |server| try writeField(writer, "server", server),
         .search => |query| try writeField(writer, "query", query),
@@ -268,6 +268,19 @@ pub fn writeRequest(writer: *std.Io.Writer, token: mcp_call.Token, operation: Op
         .hello, .info => {},
     }
     try writer.writeAll("}\n");
+}
+
+/// Writes valid JSON text on one line. Frames end at LF, and valid JSON holds
+/// raw CR or LF only as whitespace between tokens, so each becomes a space,
+/// keeping byte length, string escapes, and numeric literals intact.
+fn writeOneLine(writer: *std.Io.Writer, json: []const u8) std.Io.Writer.Error!void {
+    var rest = json;
+    while (std.mem.findAny(u8, rest, "\r\n")) |index| {
+        try writer.writeAll(rest[0..index]);
+        try writer.writeByte(' ');
+        rest = rest[index + 1 ..];
+    }
+    try writer.writeAll(rest);
 }
 
 fn writeField(writer: *std.Io.Writer, comptime key: []const u8, text: []const u8) std.Io.Writer.Error!void {
@@ -420,6 +433,39 @@ test "a request line round-trips, and a bad token parses as no token" {
 
     const forged = try parseRequest(arena, "{\"v\":1,\"token\":\"nothex\",\"op\":\"call\",\"tool\":\"t\",\"arguments\":{}}");
     try std.testing.expect(forged.token == null);
+}
+
+test "writeRequest frames CR/LF arguments on one line while preserving length, escapes, and numeric literals" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const token: mcp_call.Token = @splat(0xab);
+    const prefix = "{\"v\":1,\"token\":\"" ++ text_utils.repeat("ab", 32) ++ "\",\"op\":\"call\",\"tool\":\"t\",\"arguments\":";
+    const cases = [_]struct { input: []const u8, expected: []const u8 }{
+        .{ .input = "{\"team\":\"ENG\",\"n\":1.00}", .expected = "{\"team\":\"ENG\",\"n\":1.00}" },
+        .{ .input = "{\"team\": \"ENG\", \"n\": 1}", .expected = "{\"team\": \"ENG\", \"n\": 1}" },
+        .{ .input = "{\"team\":\"ENG\"}\n", .expected = "{\"team\":\"ENG\"} " },
+        .{ .input = "{\"team\":\"ENG\"}\r\n", .expected = "{\"team\":\"ENG\"}  " },
+        .{ .input = "\r{\"team\":\"ENG\"}\r", .expected = " {\"team\":\"ENG\"} " },
+        .{
+            .input = "{\r\n  \"nl\":\"a\\nb\",\n  \"lit\":\"a\\\\nb\",\n  \"q\":\"\\\"x\\\"\\\\\",\n  \"s\":\"  a\\tb  \",\n  \"u\":\"\\u0041\\/café\",\n  \"nested\":{\"n\":[1.00,0.10,-0,1e+5,9007199254740993,123456789012345678901234567890,1e309]}\r\n}\n",
+            .expected = "{    \"nl\":\"a\\nb\",   \"lit\":\"a\\\\nb\",   \"q\":\"\\\"x\\\"\\\\\",   \"s\":\"  a\\tb  \",   \"u\":\"\\u0041\\/café\",   \"nested\":{\"n\":[1.00,0.10,-0,1e+5,9007199254740993,123456789012345678901234567890,1e309]}  } ",
+        },
+    };
+    var fixed_buf: [1024]u8 = undefined;
+    for (cases) |case| {
+        var writer: std.Io.Writer = .fixed(&fixed_buf);
+        try writeRequest(&writer, token, .{ .call = .{ .tool = "t", .arguments_json = case.input } });
+        const line = writer.buffered();
+        try std.testing.expect(std.mem.startsWith(u8, line, prefix));
+        try std.testing.expect(std.mem.endsWith(u8, line, "}\n"));
+        const raw_args = line[prefix.len .. line.len - 2];
+        try std.testing.expectEqual(case.input.len, raw_args.len);
+        try std.testing.expectEqualStrings(case.expected, raw_args);
+        const body = line[0 .. line.len - 1];
+        try std.testing.expect(std.mem.findAny(u8, body, "\r\n") == null);
+        try std.testing.expect((try parseRequest(arena, body)).operation == .call);
+    }
 }
 
 test "stable bridge accepts MCP requests but not session commands" {

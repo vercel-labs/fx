@@ -7046,6 +7046,143 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     expect(toolCalls(root)).toHaveLength(1);
   }, 90_000);
 
+  test("multiline and trailing-newline JSON arguments on argv and stdin reach the server, while invalid or oversized inputs still fail", async () => {
+    const root = createRoot("bridge-multiline-args", MODERN_FIXTURE);
+    const prettyStdin = [
+      "{",
+      '  "text": "stdin-pretty",',
+      '  "nested": {',
+      '    "newline": "line1\\nline2",',
+      '    "literal": "a\\\\nb",',
+      '    "quoted": "say \\"hi\\"\\\\",',
+      '    "spaces": "  keep   spaces  ",',
+      '    "items": [',
+      "      1,",
+      "      9007199254740993,",
+      "      123456789012345678901234567890",
+      "    ]",
+      "  }",
+      "}",
+      "",
+    ].join("\r\n");
+    const prettyArgv = [
+      "",
+      "{",
+      '  "text": "argv-pretty",',
+      '  "nested": {',
+      '    "literal": "x\\\\ny",',
+      '    "newline": "p\\nq",',
+      '    "arr": [',
+      '      "  tab\\there  "',
+      "    ]",
+      "  }",
+      "}",
+      "",
+    ].join("\n");
+    const largePad = "x".repeat(12 * 1024);
+    const largePretty = `{\n  "text": "large",\n  "pad": "${largePad}"\n}\n`;
+    const deep128Pretty = `\n{\n  "text": "deep",\n  "deep": ${nestedJsonObject(127)}\n}\n`;
+    const deep129Pretty = `\n${nestedJsonObject(129)}\n`;
+    const overStdin = `{"text":"${"x".repeat(1024 * 1024 + 1 - 12)}"}\n`;
+    expect(Buffer.byteLength(overStdin)).toBe(1024 * 1024 + 1);
+
+    writeFileSync(join(root.workspace, "pretty-stdin.json"), prettyStdin);
+    writeFileSync(join(root.workspace, "pretty-argv.json"), prettyArgv);
+    writeFileSync(join(root.workspace, "large-pretty.json"), largePretty);
+    writeFileSync(join(root.workspace, "deep-128.json"), deep128Pretty);
+    writeFileSync(join(root.workspace, "deep-129.json"), deep129Pretty);
+    writeFileSync(join(root.workspace, "over-stdin.json"), overStdin);
+    writeFileSync(
+      join(root.workspace, "run-cases.py"),
+      [
+        "import json, pathlib, subprocess, sys",
+        "fx, tool = sys.argv[1], sys.argv[2]",
+        "def run(name, args, data=None):",
+        "    p = subprocess.run([fx, 'mcp', 'call', tool] + args, input=data, capture_output=True)",
+        "    return {'name': name, 'code': p.returncode, 'out': p.stdout.decode(), 'err': p.stderr.decode()}",
+        "read = lambda p: pathlib.Path(p).read_bytes()",
+        "results = [",
+        "    run('stdin_nl', ['-'], b'{\"text\":\"stdin-nl\"}\\n'),",
+        "    run('stdin_pretty_crlf', ['-'], read('pretty-stdin.json')),",
+        "    run('argv_pretty', [read('pretty-argv.json').decode()]),",
+        "    run('large_early_nl', ['-'], read('large-pretty.json')),",
+        "    run('deep_128_pretty', ['-'], read('deep-128.json')),",
+        "    run('compact_argv', ['{\"text\":\"compact\",\"n\":9007199254740993}']),",
+        "    run('raw_nl_in_string', ['-'], b'{\"text\":\"bad\\nline\"}\\n'),",
+        "    run('array_nl', ['-'], b'[1, 2]\\n'),",
+        "    run('two_objects', ['-'], b'{\"text\":\"a\"}\\n{\"text\":\"b\"}\\n'),",
+        "    run('whitespace_only', ['-'], b'  \\n\\t\\n'),",
+        "    run('deep_129_pretty', ['-'], read('deep-129.json')),",
+        "    run('stdin_over_1mib', ['-'], read('over-stdin.json')),",
+        "]",
+        "pathlib.Path('results.json').write_text(json.dumps(results))",
+      ].join("\n"),
+    );
+
+    gateway = startFakeGateway([
+      fakeGatewayToolCall("run_call", "shell", {
+        action: "run",
+        command: `python3 run-cases.py ${shellQuote(FX_BIN)} ${TOOL_NAME} && printf '{"text":"pipe-nl"}\\n' | ${shellQuote(FX_BIN)} mcp call ${TOOL_NAME} - > pipe.out 2> pipe.err; echo "pipe=$?"`,
+      }),
+      () => fakeGatewayFinalText("MULTILINE_DONE"),
+    ], {
+      models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+    });
+    const result = await runFx(["ask", "--json", "--full-access", "--no-save", "Run the command."], {
+      cwd: root.workspace,
+      env: { ...fixtureEnv(root, gateway), FX_TRACE_SCOPES: "mcp,mcp-call" },
+      timeoutMs: 80_000,
+    });
+    const traceLines = existsSync(root.traceLogPath)
+      ? readFileSync(root.traceLogPath, "utf8").split("\n").filter((line) => line.includes("mcp-call")).slice(0, 20).join("\n")
+      : "";
+    const diag = `trace=${root.traceLogPath}\n${traceLines}`;
+    expect(result.code, diag).toBe(0);
+    const results = JSON.parse(readFileSync(join(root.workspace, "results.json"), "utf8")) as Array<{
+      name: string;
+      code: number;
+      out: string;
+      err: string;
+    }>;
+    const byName = Object.fromEntries(results.map((entry) => [entry.name, entry]));
+    for (const name of ["stdin_nl", "stdin_pretty_crlf", "argv_pretty", "large_early_nl", "deep_128_pretty", "compact_argv"]) {
+      expect(byName[name]!.code, `${name}: err=${JSON.stringify(byName[name]!.err)}\n${diag}`).toBe(0);
+    }
+    expect(byName.compact_argv!.out, diag).toBe(`${MODERN_RESULT}:compact\n`);
+    expect(fileText(join(root.workspace, "pipe.out")), `${fileText(join(root.workspace, "pipe.err"))}\n${diag}`).toBe(`${MODERN_RESULT}:pipe-nl\n`);
+    for (const name of ["raw_nl_in_string", "array_nl", "two_objects", "whitespace_only"]) {
+      expect(byName[name]!.code, `${name}\n${diag}`).toBe(2);
+      expect(byName[name]!.err, `${name}\n${diag}`).toContain("must be one JSON object");
+    }
+    expect(byName.deep_129_pretty!.code, diag).toBe(2);
+    expect(byName.deep_129_pretty!.err, diag).toContain("nest deeper than 128 levels");
+    expect(byName.stdin_over_1mib!.code, diag).toBe(2);
+    expect(byName.stdin_over_1mib!.err, diag).toContain("larger than 1048576 bytes");
+
+    const calls = toolCalls(root);
+    expect(calls, diag).toHaveLength(7);
+    expect(calls[0]!.message.params?.arguments).toEqual({ text: "stdin-nl" });
+    expect((calls[1]!.message.params?.arguments as Record<string, unknown>).nested).toMatchObject({
+      newline: "line1\nline2",
+      literal: "a\\nb",
+      quoted: 'say "hi"\\',
+      spaces: "  keep   spaces  ",
+    });
+    expect(calls[2]!.message.params?.arguments).toEqual({
+      text: "argv-pretty",
+      nested: { literal: "x\\ny", newline: "p\nq", arr: ["  tab\there  "] },
+    });
+    expect((calls[3]!.message.params?.arguments as { pad: string }).pad).toBe(largePad);
+    expect((calls[4]!.message.params?.arguments as { text: string }).text).toBe("deep");
+    expect(calls[6]!.message.params?.arguments).toEqual({ text: "pipe-nl" });
+
+    const rawLines = rawLinesAt(join(root.root, "mcp-raw-lines.txt"));
+    expect(rawLines, diag).toHaveLength(7);
+    expect(rawLines[1]).toContain("9007199254740993");
+    expect(rawLines[1]).toContain("123456789012345678901234567890");
+    expect(rawLines[5]).toContain("9007199254740993");
+  }, 90_000);
+
   // A root whose server answers with a short result: at once, or, with
   // `hold`, only after the file `release` exists. Then it writes one line to
   // `started` for each call it gets, so a test sees how many run at once.
