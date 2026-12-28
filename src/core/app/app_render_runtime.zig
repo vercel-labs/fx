@@ -26,6 +26,7 @@ const provider_runtime = @import("provider_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const loop_trace = @import("../shared/loop_trace.zig");
 const diff_mod = @import("../output/diff.zig");
+const display_width = @import("../shared/display_width.zig");
 const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const permission_request = @import("../permissions/permission_request.zig");
@@ -36,6 +37,7 @@ const file_index = @import("../workspace/file_index.zig");
 const statusline_identity = @import("../workspace/statusline_identity.zig");
 const diagnostics = @import("../workspace/diagnostics.zig");
 const activity_runtime = @import("../output/activity_runtime.zig");
+const activity_status = @import("../output/activity_status.zig");
 const event_loop = @import("../../ui/event_loop.zig");
 const surface_frame = @import("../../ui/footer/surface_frame.zig");
 const surface_invalidation = @import("../../ui/footer/surface_invalidation.zig");
@@ -43,6 +45,7 @@ const interaction_state = @import("../../ui/footer/interaction_state.zig");
 const approval_ui = @import("../../ui/footer/approval_ui.zig");
 const approval_prompt = @import("../permissions/approval_prompt.zig");
 const render_input = @import("../../ui/footer/render_input.zig");
+const footer_row_text = @import("../../ui/footer/row_text.zig");
 const turn_clock = @import("../output/turn_clock.zig");
 const picker_presentation = @import("../../ui/footer/picker_presentation.zig");
 const footer_viewport = @import("../../ui/footer/viewport.zig");
@@ -1375,9 +1378,6 @@ pub fn Runtime(comptime App: type) type {
                 .agent_label = if (comptime @hasDecl(App, "footerAgentLabel")) app.footerAgentLabel() else "",
                 .waiting_note = waiting_note,
                 .background = background,
-                .subagent_wait = subagent_wait.label,
-                .subagent_wait_since_ms = subagent_wait.since_ms,
-                .monitor_wait_active = subagent_wait.monitors.count > 0 and subagent_wait.label.len > 0,
                 .mcp_status = if (comptime @hasField(App, "mcp")) app.mcp.hostStatusText() else "",
                 .hook_status = hookStatusText(app),
                 .trace_status = if (comptime @hasField(App, "trace_job")) app.trace_job.statusText() else "",
@@ -2181,6 +2181,9 @@ pub fn Runtime(comptime App: type) type {
             defer if (footer_frame_initialized) footer_frame.deinit(app.alloc);
             var solved_layout: ?render_engine.frame_layout.FrameLayout = null;
             var resolved_transcript_target: ?transcript_runtime.TranscriptRuntime.ResolvedTranscriptTarget = null;
+            var inline_wait_row: u16 = 0;
+            var inline_wait_bytes: std.ArrayList(u8) = .empty;
+            defer inline_wait_bytes.deinit(app.alloc);
             const frame_owned_top: u16 = if (render_reconciliation.alternate_screen_owns_rendering)
                 1
             else
@@ -2377,6 +2380,17 @@ pub fn Runtime(comptime App: type) type {
                         app.shell.terminal_reset_pending,
                     ),
                 });
+                if (comptime @hasDecl(App, "subagentWaitStatus")) {
+                    if (presentation_commits_transcript and !presentation_shell.fullTranscriptActive() and visible_approval == null and footer_ctx.question == null and footer_ctx.wait_card == null and (if (comptime agents.hasAgentField(App, "session_persistence")) agent.session_persistence.pending_live_session_policy == null else true) and !footer_ctx.pending_prompt_activity and pending_card == null and footer_measurement != null and footer_measurement.?.activity_projection == .none and presentation_shell.layout.cols > 0) {
+                        const wait = app.subagentWaitStatus();
+                        const rows = if (resolved_transcript_target) |t| (if (t.bodyDisposition() == .paint) prepared_transcript.?.row_provenance.items else if (std.meta.eql(prepared_transcript.?.selection, t.selection())) presentation_shell.committedRowProvenance() else &.{}) else &.{};
+                        if (wait.label.len > 0) if (transcript_source) |source| if (findInlineWaitSummary(rows, solved_plan.transcript_band)) |hit| if (try formatInlineWaitRow(app.alloc, &inline_wait_bytes, wait.label, wait.since_ms, io_mod.milliTimestamp(), source, hit.entry_id, presentation_shell.layout.cols)) {
+                            inline_wait_row = hit.row;
+                            if (wait.subagents > 0) footer_ctx.background.working_subagents = 0;
+                            if (wait.monitors.count > 0) footer_ctx.background.monitors = 0;
+                        };
+                    }
+                }
                 if (footer_measurement) |*measurement| {
                     footer_frame = try surface_frame.prepareMeasuredSurfaceFooterFrameForPlan(
                         app.alloc,
@@ -2499,6 +2513,8 @@ pub fn Runtime(comptime App: type) type {
                     .none => .thinking,
                 },
                 .activity_result = .{ .painted = false, .row = 0, .overlay = false },
+                .inline_wait_row = inline_wait_row,
+                .inline_wait_bytes = inline_wait_bytes.items,
             };
             const document_append = if (transcript_transition) |*transition|
                 transition.document_append
@@ -2509,6 +2525,7 @@ pub fn Runtime(comptime App: type) type {
                     .paint => .paint,
                     .retain_committed => |retained| .{ .retain = retained },
                 } else .paint;
+            if (inline_wait_row != 0 or presentation_shell.shimmer_is_overlay) transcript_body = .paint;
             const pending_preview_overlaps_flow = pending_submission_card and if (prepared_transcript) |prepared|
                 pending_card.?.overlaps_flow_endpoint(prepared.cursor.cursor_col)
             else
@@ -2727,7 +2744,7 @@ pub fn Runtime(comptime App: type) type {
                 );
                 presentation_shell.recordCommittedPrimaryCleanupOffset();
                 presentation_shell.shimmer_active = frame_ctx.activity_result.painted;
-                presentation_shell.shimmer_is_overlay = frame_ctx.activity_result.overlay;
+                presentation_shell.shimmer_is_overlay = frame_ctx.activity_result.overlay or inline_wait_row != 0;
                 presentation_shell.loading_marker_active = footer_frame.composed.loading_marker_visible;
                 if (scroll_plan.remaining_inline_advance_rows > 0) {
                     presentation_shell.markTranscriptDirty();
@@ -3416,6 +3433,41 @@ fn transcriptAreaBeforePendingTail(
     return .{ .top = area.top, .bottom = area.top + canonical_rows - 1 };
 }
 
+fn findInlineWaitSummary(rows: []const render_engine.transcript_blocks.RowProvenance, band: render_engine.paint_plan.FrameBand) ?struct { row: u16, entry_id: u32 } {
+    var i = rows.len;
+    while (i > 0) : (i -= 1) {
+        const r = rows[i - 1];
+        if (!band.containsRow(r.row) or r.source == .block_separator or r.source == .boundary_blank) continue;
+        if (r.source != .entry) return null;
+        const e = r.source.entry;
+        if (e.entry_class == .system_notice or e.entry_class == .error_notice or e.entry_class == .context_notice) continue;
+        if (e.entry_class != .turn_summary) return null;
+        if ((i > 1 and rows[i - 2].source == .entry and rows[i - 2].source.entry.entry_id == e.entry_id) or (i < rows.len and rows[i].source == .entry and rows[i].source.entry.entry_id == e.entry_id)) return null;
+        return .{ .row = r.row, .entry_id = e.entry_id };
+    }
+    return null;
+}
+
+fn formatInlineWaitRow(alloc: std.mem.Allocator, out: *std.ArrayList(u8), label: []const u8, since_ms: i64, now_ms: i64, source: *const transcript_runtime.TranscriptPreparationSource, entry_id: u32, cols: u16) !bool {
+    var summary: []const u8 = "";
+    var j = @min(source.line_provenance.len, source.hard_line_starts.len);
+    while (j > 0) : (j -= 1) if (source.line_provenance[j - 1] == .entry and source.line_provenance[j - 1].entry.entry_id == entry_id) {
+        const ref = render_engine.viewport_selection.hardLineRefAt(.{ .starts = source.hard_line_starts, .ends_with_newline = source.hard_lines_end_with_newline }, source.bytes.len, j - 1);
+        summary = source.bytes[ref.start .. ref.start + ref.len];
+        break;
+    };
+    if (summary.len == 0) return false;
+    var trim: usize = 0;
+    while (trim < summary.len) {
+        if (summary[trim] == 0x1b) trim = display_width.ansiSequenceEnd(summary, trim) else if (summary[trim] == ' ') trim += 1 else break;
+    }
+    const lit = activity_status.activityBlinkVisible(.{ .turn_started_ms = since_ms }, now_ms) orelse true;
+    const raw = try std.mem.concat(alloc, u8, &.{ "  ", if (lit) ui_render.accent_style else "", if (lit) "•" else " ", if (lit) ui_render.reset_style else "", ui_render.permission_auto_style, if (std.mem.startsWith(u8, label, "•")) label["•".len..] else label, ui_render.dim_style, if (trim < summary.len) " · " else "", summary[trim..], ui_render.reset_style });
+    defer alloc.free(raw);
+    try footer_row_text.appendClippedEllipsized(alloc, out, raw, cols);
+    return true;
+}
+
 fn FramePaintContext(comptime App: type) type {
     return struct {
         app: *App,
@@ -3425,6 +3477,8 @@ fn FramePaintContext(comptime App: type) type {
         footer_frame: *const surface_frame.SurfaceFooterFrame,
         activity_style: shimmer_runtime.ActivityPaintStyle,
         activity_result: render_engine.paint_plan.ActivityPaintResult,
+        inline_wait_row: u16,
+        inline_wait_bytes: []const u8,
 
         fn paintBody(ctx: *anyopaque, surface: *render_engine.frame_surface.FrameSurface) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
@@ -3434,6 +3488,7 @@ fn FramePaintContext(comptime App: type) type {
                     if (self.prepared_transcript) |prepared| {
                         _ = try self.presentation_shell.paintPreparedTranscriptIntoSurface(self.app.alloc, surface, prepared);
                     }
+                    if (self.inline_wait_row != 0) _ = try surface.writeAnsiBandNoWrap(self.inline_wait_row, 1, self.inline_wait_bytes, .transcript, .same_owner);
                 },
                 .subagent_panel => |text| {
                     if (surface.plan.transcript_band.isEmpty() or text.len == 0) return;
@@ -9459,7 +9514,6 @@ test "core.app_render_runtime roomy resume footer paints twenty VT session rows"
 }
 
 test "core.app_render_runtime compaction row shows its count and its own clock in the VT, then the turn row goes on" {
-    const activity_status = @import("../output/activity_status.zig");
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
