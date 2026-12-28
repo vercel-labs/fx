@@ -1,5 +1,5 @@
 // Proves the step checker before it judges fx: strict traces, the hand-written
-// goldens, the red team's 25 wrong traces, the seeded generator, and exact sequences.
+// goldens, the red team's wrong traces, the seeded generator, and exact sequences.
 import { describe, expect, test } from "bun:test";
 import { GOLDEN, GOLDEN_S05_CONTINUE } from "./golden";
 import { type CheckOptions, brokenRules, leakedText, parseSteps, sequenceDiff, type Step } from "./steps";
@@ -103,6 +103,18 @@ describe("the checker accepts the designed steps", () => {
       exit run=1 hook=ding how=exit:0
       answer run=1 hook=ding value=none
       question kind=question
+      turn_end`))).toEqual([]);
+  });
+
+  test("W18 a question before the Notification hook starts is good under S14", () => {
+    expect(brokenRules(trace(`
+      fire run=1 on=Notification
+      match run=1 hooks=ding
+      question kind=question
+      trust run=1 hook=ding state=trusted loop=no
+      start run=1 hook=ding input=aa
+      exit run=1 hook=ding how=exit:0
+      answer run=1 hook=ding value=none
       turn_end`))).toEqual([]);
   });
 
@@ -345,6 +357,15 @@ describe("the checker rejects the right result with the wrong steps", () => {
       answer run=1 hook=h value=none
       result run=1 value=none
       act run=1 do=none`],
+    "a question before the Notification match": ["Q16", `
+      fire run=1 on=Notification
+      question kind=question
+      match run=1 hooks=ding
+      trust run=1 hook=ding state=trusted loop=no
+      start run=1 hook=ding input=aa
+      exit run=1 hook=ding how=exit:0
+      answer run=1 hook=ding value=none
+      turn_end`],
     "a trust line runs on the input loop": ["Q21", `
       fire run=1 on=PreToolUse call=c1
       match run=1 hooks=h
@@ -370,6 +391,77 @@ describe("the checker rejects the right result with the wrong steps", () => {
       load file=own state=ok agent=main
       turn_end agent=main`));
     expect(found.some((line) => line.startsWith("Q18") && line.includes("loop")), found.join("\n")).toBe(true);
+  });
+});
+
+describe("the checker handles a cancel while hooks wait for a place", () => {
+  const hooks = Array.from({ length: 9 }, (_, index) => `h${index + 1}`);
+
+  test("9 hooks: 8 stopped and 1 never started", () => {
+    const first8 = hooks.slice(0, 8);
+    expect(
+      brokenRules(
+        trace(`
+          model_request n=1
+          fire run=1 on=PreToolUse call=c1
+          match run=1 hooks=${hooks.join(",")}
+          ${first8.map((hook) => `trust run=1 hook=${hook} state=trusted loop=no\n          start run=1 hook=${hook} input=aa`).join("\n          ")}
+          ${first8.map((hook) => `exit run=1 hook=${hook} how=stopped`).join("\n          ")}
+          result run=1 value=cancelled
+          act run=1 do=none
+          turn_end`),
+      ),
+    ).toEqual([]);
+  });
+
+  test("9 hooks: 8 answered and 1 never started, then result cancelled", () => {
+    const first8 = hooks.slice(0, 8);
+    expect(
+      brokenRules(
+        trace(`
+          model_request n=1
+          fire run=1 on=PreToolUse call=c1
+          match run=1 hooks=${hooks.join(",")}
+          ${first8.map((hook) => `trust run=1 hook=${hook} state=trusted loop=no\n          start run=1 hook=${hook} input=aa\n          exit run=1 hook=${hook} how=exit:0\n          answer run=1 hook=${hook} value=none`).join("\n          ")}
+          result run=1 value=cancelled
+          act run=1 do=none
+          turn_end`),
+      ),
+    ).toEqual([]);
+  });
+
+  test("result cancelled is wrong when every hook answered", () => {
+    const found = brokenRules(
+      trace(`
+        model_request n=1
+        fire run=1 on=PreToolUse call=c1
+        match run=1 hooks=a,b
+        ${["a", "b"].map((hook) => `trust run=1 hook=${hook} state=trusted loop=no\n        start run=1 hook=${hook} input=aa\n        exit run=1 hook=${hook} how=exit:0\n        answer run=1 hook=${hook} value=none`).join("\n        ")}
+        result run=1 value=cancelled
+        act run=1 do=none
+        turn_end`),
+    );
+    expect(found.some((line) => line.startsWith("Q17")), found.join("\n") || "the checker found nothing").toBe(true);
+  });
+
+  test("a missing trust with result none is still an error", () => {
+    const found = brokenRules(
+      trace(`
+        model_request n=1
+        fire run=1 on=PreToolUse call=c1
+        match run=1 hooks=a,b
+        trust run=1 hook=a state=trusted loop=no
+        start run=1 hook=a input=aa
+        exit run=1 hook=a how=exit:0
+        answer run=1 hook=a value=none
+        result run=1 value=none
+        act run=1 do=ask
+        permission call=c1 result=allowed by=mode
+        tool_start call=c1
+        tool_end call=c1
+        turn_end`),
+    );
+    expect(found.some((line) => line.startsWith("Q16") && line.includes("has no trust")), found.join("\n") || "the checker found nothing").toBe(true);
   });
 });
 
@@ -618,18 +710,6 @@ const RED: RedCase[] = [
       match run=4 hooks=go
       act run=4 do=end
       turn_end`,
-    rule: "Q16",
-  },
-  {
-    id: "W18 a question appears before the Notification hook starts",
-    lines: `
-      fire run=1 on=Notification
-      match run=1 hooks=ding
-      question kind=question
-      trust run=1 hook=ding state=trusted
-      start run=1 hook=ding input=aa
-      exit run=1 hook=ding how=exit:0
-      answer run=1 hook=ding value=none`,
     rule: "Q16",
   },
   {
@@ -1177,7 +1257,7 @@ function classifyChange(base: string[], change: Change, options: CheckOptions): 
   if (change.kind === "remove" || change.kind === "repeat") return null;
   if (change.kind === "change file" || change.kind === "change state") return null;
   if (change.kind !== "move") return null;
-  if (step === "question") return { key: "notification-question-order", reason: "question may come after the last start, after a quick hook's exit and answer" };
+  if (step === "question") return { key: "notification-question-order", reason: "question may come anywhere after match, before, between, or after the hook's steps" };
   if (["trust", "start", "exit", "answer"].includes(step)) {
     const run = original.fields.run;
     const hook = original.fields.hook;

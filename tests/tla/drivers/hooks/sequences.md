@@ -102,9 +102,9 @@ model_request 1
 
 **S13. Stop continues:** `fire Stop > ... > result continue > act continue > model_request`. The fourth time: `fire Stop > act end > turn_end`, with no `match` and no `start`, because fx checks the limit first.
 
-**S14. A question to the person:** `fire Notification > match > trust > start > question`. `question` comes after the last `start` and does not wait for any `exit`. A quick hook can have its `exit` and `answer` before `question`. When the hook ends, `exit > answer none` follows, or `answer broken` with a message. There is no `result` and no `act`.
+**S14. A question to the person:** `fire Notification > match` come before `question`. `question` may come before, between, or after the `trust`, `start`, `exit`, and `answer` of the Notification hooks. The order for each hook stays exact, and there is exactly one `question` for each Notification run that has a matched hook. When a hook ends, `exit > answer none` follows, or `answer broken` with a message. There is no `result` and no `act`.
 
-**S15. A cancel while two hooks run:** each started hook gets `exit stopped`. Then `result cancelled > act none > turn_end`. After the cancel there is no `start`, `permission`, `tool_start`, or `model_request`.
+**S15. A cancel while two hooks run:** each started hook gets `exit stopped`. A matched hook that never got a place has no `trust` and no other step. Then `result cancelled > act none > turn_end`. After the cancel there is no `start`, `permission`, `tool_start`, or `model_request`.
 
 **S16. Hooks are off:** no `hook_step` line at all.
 
@@ -131,8 +131,8 @@ A checker applies these to every trace of every test, also in the outside tests:
 - **Q13** No `model_request` comes while a run has a `fire` but no `act`, except for `Notification`.
 - **Q14** After `result cancelled`, the turn has no `start`, `permission`, `tool_start`, or `model_request`.
 - **Q15** `act` fits its event and `result` in the table "What each result leads to". `Notification` has no `result` and no `act`.
-- **Q16** Each run is complete: `match`, then exactly one `trust` for each matched hook and for no other, then `start`, `exit`, and `answer` for each trusted hook, `answer changed` for each changed one, and nothing for a new one. Only the fourth `Stop` has no `match`.
-- **Q17** `result` is exactly what the answers give: on `PreToolUse`, `deny` if one blocks, else `allow` if one allows, else `none`. A broken hook with `if_broken: "continue"` counts as `none`. `result cancelled` needs at least one `exit stopped`.
+- **Q16** Each run is complete: `match`, then exactly one `trust` for each matched hook and for no other, then `start`, `exit`, and `answer` for each trusted hook, `answer changed` for each changed one, and nothing for a new one. Only the fourth `Stop` has no `match`. A matched hook that never got a place has no `trust` and no other step, and is allowed only when `result` is `cancelled`.
+- **Q17** `result` is exactly what the answers give: on `PreToolUse`, `deny` if one blocks, else `allow` if one allows, else `none`. A broken hook with `if_broken: "continue"` counts as `none`. `result cancelled` needs at least one `exit stopped` or at least one matched hook with no `trust`.
 - **Q18** Every field has a value from the table in "The trace". An unknown step, event, or value is an error.
 - **Q19** After `act block` of `UserPromptSubmit`, the turn has no `model_request`.
 - **Q20** The trace has no text of a prompt, a command, a tool input, or a hook's answer.

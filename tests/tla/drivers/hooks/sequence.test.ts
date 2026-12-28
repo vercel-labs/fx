@@ -1016,7 +1016,7 @@ describe("[dev-experiment:hooks] the hook steps of sequences S01 to S18", () => 
     expect(turn.times).toHaveLength(4);
   }, HOOK_TIMEOUT);
 
-  test("[S14] a question to the person: Notification starts before the question and does not wait for exit", async () => {
+  test("[S14] a question to the person: Notification fires and matches before the question, which does not wait for the hook", async () => {
     const world = newWorld();
     const question = "WHICH_COLOR_FOR_S14";
     const gate = join(world.top, "s14-question-gate.fifo");
@@ -1056,11 +1056,9 @@ describe("[dev-experiment:hooks] the hook steps of sequences S01 to S18", () => 
       await session.sendText("Ask me a question.");
       await session.waitForText(question, HOOK_TIMEOUT);
       const questionSeenAt = Date.now();
-      if (
-        traceSoFar(world.trace).some(
-          (step) => step.step === "start" && step.hook === "ask-hook",
-        )
-      ) {
+      if (traceSoFar(world.trace).length > 0) {
+        await waitForCondition(() => world.runsOf("ask-hook").length === 1, 15_000);
+        expect(world.runsOf("ask-hook")[0]!.end, "the hook ended before the question was answered").toBeNull();
         writeFileSync(gate, "go\n");
         await waitForCondition(() => {
           const runs = world.runsOf("ask-hook");
@@ -1077,13 +1075,19 @@ describe("[dev-experiment:hooks] the hook steps of sequences S01 to S18", () => 
         }, 15_000);
       }
       const steps = readSteps(world.trace);
+      const traceSteps = fromNotificationFire(
+        mainAgentSteps(steps, sessionFromHookStdin(world, "ask-hook", "S14"), "S14"),
+        "S14",
+      );
+      const questions = traceSteps.filter((step) => step.step === "question");
+      expect(questions, "exactly one question").toHaveLength(1);
+      expect(traceSteps.indexOf(questions[0]!), "question after fire and match").toBeGreaterThan(1);
       expect(
-        sequenceDiff(fromNotificationFire(mainAgentSteps(steps, sessionFromHookStdin(world, "ask-hook", "S14"), "S14"), "S14"), [
+        sequenceDiff(traceSteps.filter((step) => step.step !== "question"), [
           "fire Notification",
           "match ask-hook",
           "trust ask-hook trusted",
           "start ask-hook",
-          "question question",
           "exit ask-hook exit:0",
           "answer ask-hook none",
         ]),

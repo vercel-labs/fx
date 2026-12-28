@@ -155,7 +155,6 @@ function checkAgent(steps: Step[], options: CheckOptions): string[] {
           if (run.matched === undefined) fail("Q16", step, "trust before match");
           else if (!run.matched.includes(hook)) fail("Q16", step, `trust for unmatched hook ${hook}`);
           else if (phase !== "") fail("Q16", step, `hook ${hook} has two trust steps`);
-          else if (run.question) fail("Q16", step, "trust after question");
           else run.state.set(hook, String(step.state));
           break;
         }
@@ -166,7 +165,6 @@ function checkAgent(steps: Step[], options: CheckOptions): string[] {
           else if (phase === "") fail("Q2", step, `${hook} starts without trust`);
           else if (phase !== "trusted") fail("Q16", step, `hook ${hook} in state ${phase} cannot start`);
           else {
-            if (run.question) fail("Q16", step, "start after question");
             run.state.set(hook, "started"); running.add(`${id}/${hook}`);
             run.inputs.add(String(step.input));
             if (run.inputs.size > 1) fail("Q10", step, "the hooks of one run get different input");
@@ -208,16 +206,18 @@ function checkAgent(steps: Step[], options: CheckOptions): string[] {
         if (run.on === "Notification") { fail("Q15", step, "Notification has no result"); run.result = String(step.value); break; }
         if (run.matched === undefined) { fail("Q16", step, "result before match"); break; }
         if (run.matched.length === 0) { fail("Q17", step, "result with no matching hook"); run.result = String(step.value); break; }
-        for (const missing of missingHooks(run)) fail("Q16", step, missing);
+        const value = String(step.value);
+        const noTrust = run.matched.some((hook) => (run.state.get(hook) ?? "") === "");
+        for (const missing of missingHooks(run)) if (!(value === "cancelled" && missing.endsWith("has no trust"))) fail("Q16", step, missing);
         for (const hook of run.matched) {
           const phase = run.state.get(hook);
           if ((phase === "started" || phase === "exited") && !run.answers.has(hook)) fail("Q3", step, `the result comes before the answer of ${hook}`);
         }
-        const value = String(step.value);
         if (run.stopped > 0) {
           if (value !== "cancelled") fail("Q17", step, `a stopped hook makes the result cancelled, not ${value}`);
-        } else if (value === "cancelled") fail("Q17", step, "result cancelled needs an exit stopped");
-        else if (run.answers.size === 0) fail("Q17", step, "result needs at least one answer");
+        } else if (value === "cancelled") {
+          if (!noTrust) fail("Q17", step, "result cancelled needs an exit stopped or a matched hook with no trust");
+        } else if (run.answers.size === 0) fail("Q17", step, "result needs at least one answer");
         else {
           const want = answersResult(run);
           const flexible = options.nonBlocking === undefined && [...run.answers.values()].includes("broken");
@@ -311,10 +311,9 @@ function checkAgent(steps: Step[], options: CheckOptions): string[] {
         break;
       }
       case "question": {
-        const target = [...runs.values()].reverse().find((item) => item.on === "Notification" && !item.question && item.line > lastTurnEnd);
-        if (!target || target.matched === undefined || target.matched.length === 0) { fail("Q16", step, "question without a Notification run"); break; }
-        if (!target.matched.every((hook) => !["", "trusted", "exited"].includes(target.state.get(hook) ?? ""))) fail("Q16", step, "question comes before every Notification hook is trusted and started, or between exit and answer");
-        if (target.question) fail("Q16", step, "two questions for one Notification run");
+        const target = [...runs.values()].reverse().find((item) => item.on === "Notification" && item.line > lastTurnEnd);
+        if (!target || target.matched === undefined) { fail("Q16", step, "question before match or without a Notification run"); break; }
+        if (target.question) { fail("Q16", step, "two questions for one Notification run"); break; }
         target.question = true;
         break;
       }

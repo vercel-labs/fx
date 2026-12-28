@@ -18,7 +18,7 @@
      Answer    fx records what one hook said
      Result    fx combines the answers of the run (only if some hook answered)
      Act       fx does what the result says (block, allow, ask, or none)
-     Question  for Notification, fx shows the question (does not wait for exit)
+     Question  for Notification, fx shows the question after Match (does not wait for any hook step)
    Cancel (the person) and Edit (the editor) are the other actions.
 
    The model includes:
@@ -368,15 +368,13 @@ Act ==
        /\ UNCHANGED <<matched, status, pending, answer, ver, childAlive,
                       result, cancelled, badStart, questioned>>
 
-\* For Notification, fx shows the question without waiting for hooks to exit.
+\* For Notification, fx shows the question after Match, without waiting for
+\* any hook step.
 Question ==
     /\ phase = "run"
     /\ Event = "Notification"
     /\ ~questioned
     /\ ~Stopped
-    /\ \A h \in matched :
-         status[h] \in {"running", "hung", "exited", "answered",
-                         "changedAnswered", "stopped", "new"}
     /\ questioned' = TRUE
     /\ UNCHANGED <<phase, matched, status, pending, answer, ver, childAlive,
                    result, act, cancelled, badStart, afterCancelStart,
