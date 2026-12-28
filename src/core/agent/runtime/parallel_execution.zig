@@ -375,6 +375,8 @@ fn parallelWorkerMain(
     call: ToolCall,
     index: usize,
 ) void {
+    const policy = io_mod.dataless_policy.off();
+    defer policy.restore();
     defer markParallelWorkerCompleted(completion_state, slot);
     if (cancelRequested(options.cancel_flag)) {
         slot.err = error.Cancelled;
@@ -1836,4 +1838,43 @@ test "parallel batch contract: runParallelCalls sequential runs in order and can
     try std.testing.expect(run.attempts[1] == .cancelled);
     try std.testing.expect(run.attempts[2] == .cancelled);
     try std.testing.expectEqual(@as(?usize, 1), run.first_cancelled_index);
+}
+
+fn parallelToolExec(raw: *anyopaque, alloc: Allocator, call: ToolCall, _: usize) anyerror!ToolExecutionResult {
+    const probe = @import("../../shared/dataless_policy_probe.zig");
+    const tools = @import("../../../builtins/tools.zig");
+    const workspace: *const []u8 = @ptrCast(@alignCast(raw));
+    const ctx: tool_dispatch.DispatchContext = .{ .allocator = alloc, .scratch_allocator = alloc, .permission_mode = .auto, .workspace_root = workspace.* };
+    var one = try tool_dispatch.dispatchToolCall(ctx, tools.registry, call);
+    defer one.deinit(alloc);
+    var two = try tool_dispatch.dispatchToolCall(ctx, tools.registry, call);
+    defer two.deinit(alloc);
+    if (probe.is_macos) try std.testing.expectEqual(1, probe.threadPolicy());
+    return .{ .status = if (two.status == .success) .success else .failure, .model_output = try alloc.dupe(u8, two.body) };
+}
+fn parallelPolicyRun(alloc: Allocator, old_policy: c_int, sequential: bool) !void {
+    const probe = @import("../../shared/dataless_policy_probe.zig");
+    if (!probe.is_macos) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "cloud.txt", .data = "hello\n" });
+    var root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const keep = probe.threadPolicy();
+    defer _ = probe.setThreadPolicy(keep);
+    _ = probe.setThreadPolicy(old_policy);
+    probe.Probe.start(1);
+    defer probe.Probe.stop();
+    const calls = [_]ToolCall{toolCall("c1", "read_file", "{\"path\":\"cloud.txt\"}")};
+    var run = try runParallelCalls(alloc, &calls, .{ .exec_ctx = @ptrCast(&root), .execute = parallelToolExec, .format_ctx = @ptrCast(&root), .format_error = parallelTestFormatError, .sequential = sequential });
+    defer run.deinit(alloc);
+    probe.Probe.stop();
+    try probe.Probe.verify(false);
+    try std.testing.expectEqual(old_policy, probe.threadPolicy());
+}
+test "a parallel tool thread makes file calls with the dataless read policy off" {
+    try parallelPolicyRun(std.testing.allocator, 0, false);
+}
+test "a guarded call restores the old 0/1/2 policy and keeps process and child policy" {
+    for ([_]c_int{ 0, 1, 2 }) |old| try parallelPolicyRun(std.testing.allocator, old, true);
 }

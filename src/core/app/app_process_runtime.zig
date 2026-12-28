@@ -265,6 +265,8 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn agentWorkerThreadMain(app: *App, agent: *AppAgent) void {
+            const policy = io_mod.dataless_policy.off();
+            defer policy.restore();
             runWorkerLoop(app, agent);
         }
 

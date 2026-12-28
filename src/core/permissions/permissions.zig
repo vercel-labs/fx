@@ -6,6 +6,7 @@ const shell_snapshot = @import("../terminal/shell_snapshot.zig");
 const command_environment = @import("../execution/command_environment.zig");
 
 const io_mod = @import("../shared/io.zig");
+const debug_trace = @import("../shared/debug_trace.zig");
 const name_fold = @import("../shared/name_fold.zig");
 const hooks_host = @import("../hooks_host/hooks_host.zig");
 const control_file_targets = @import("control_file_targets.zig");
@@ -1091,6 +1092,11 @@ fn workspaceRelativePermissionPath(workspace_root: []const u8, target_path: []co
     return target_path[workspace_root.len + 1 ..];
 }
 
+fn filesystemUnavailableAfterUnexpected() file_mutation_contract.FileTargetResolutionFailure {
+    debug_trace.logf("permission", "event=file_target_resolution_unexpected err=Unexpected", .{});
+    return .filesystem_unavailable;
+}
+
 fn normalizeFileTargetResolverError(err: FileTargetResolverError) FileTargetEvaluationError!file_mutation_contract.FileTargetResolutionFailure {
     return switch (err) {
         error.PathOutsideWorkspace => .path_outside_workspace,
@@ -1123,7 +1129,7 @@ fn normalizeFileTargetResolverError(err: FileTargetResolverError) FileTargetEval
         error.Streaming,
         => .filesystem_unavailable,
         error.Canceled => error.Canceled,
-        error.Unexpected => error.Unexpected,
+        error.Unexpected => filesystemUnavailableAfterUnexpected(),
         error.SystemResources => error.SystemResources,
         error.ProcessFdQuotaExceeded => error.ProcessFdQuotaExceeded,
         error.SystemFdQuotaExceeded => error.SystemFdQuotaExceeded,
@@ -1140,7 +1146,7 @@ fn normalizeDirOpenError(err: std.Io.Dir.OpenError) FileTargetEvaluationError!fi
         error.NameTooLong => .name_too_long,
         error.BadPathName => .bad_path_name,
         error.Canceled => error.Canceled,
-        error.Unexpected => error.Unexpected,
+        error.Unexpected => filesystemUnavailableAfterUnexpected(),
         error.SystemResources => error.SystemResources,
         error.ProcessFdQuotaExceeded => error.ProcessFdQuotaExceeded,
         error.SystemFdQuotaExceeded => error.SystemFdQuotaExceeded,
@@ -1170,7 +1176,7 @@ fn normalizeStatFileError(err: std.Io.Dir.StatFileError) FileTargetEvaluationErr
         error.Streaming,
         => .filesystem_unavailable,
         error.Canceled => error.Canceled,
-        error.Unexpected => error.Unexpected,
+        error.Unexpected => filesystemUnavailableAfterUnexpected(),
         error.SystemResources => error.SystemResources,
         error.ProcessFdQuotaExceeded => error.ProcessFdQuotaExceeded,
         error.SystemFdQuotaExceeded => error.SystemFdQuotaExceeded,
@@ -5197,7 +5203,7 @@ test "file target evaluator requires approval for unconfigured external target i
 
 test "file target evaluator propagates only operational failures" {
     try std.testing.expectError(error.Canceled, normalizeFileTargetResolverError(error.Canceled));
-    try std.testing.expectError(error.Unexpected, normalizeFileTargetResolverError(error.Unexpected));
+    try std.testing.expectEqual(file_mutation_contract.FileTargetResolutionFailure.filesystem_unavailable, normalizeFileTargetResolverError(error.Unexpected));
     try std.testing.expectError(error.SystemResources, normalizeDirOpenError(error.SystemResources));
     try std.testing.expectError(error.ProcessFdQuotaExceeded, normalizeDirOpenError(error.ProcessFdQuotaExceeded));
     try std.testing.expectError(error.SystemFdQuotaExceeded, normalizeStatFileError(error.SystemFdQuotaExceeded));

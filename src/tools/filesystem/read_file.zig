@@ -263,7 +263,7 @@ fn readFileFailure(alloc: Allocator, err: anyerror, path: []const u8) tool_dispa
     };
     return .{ .failure = try tool_result_errors.toolExecutionFailureJson(alloc, .{
         .tool_name = "read_file",
-        .message = "read_file failed",
+        .message = if (io_mod.dataless_policy.pathFailedOnCloudStorage(path)) "read_file failed: " ++ io_mod.dataless_policy.unavailable_text else "read_file failed",
         .details = &details,
         .suggestion = "Run glob_files to discover matching paths, or check the path relative to the workspace.",
     }) };
@@ -850,6 +850,22 @@ test "read_file non-regular paths return structured recovery" {
             defer alloc.free(body);
             try std.testing.expect(false);
         },
+    }
+}
+
+test "read_file non-cloud failure after a cloud failure keeps the main text" {
+    if (comptime !io_mod.dataless_policy.supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    std.c._errno().* = 11;
+    const result = try readFileFailure(alloc, error.FileTooBig, "/");
+    switch (result) {
+        .rich => return error.TestUnexpectedRichResult,
+        .failure => |body| {
+            defer alloc.free(body);
+            try std.testing.expect(std.mem.find(u8, body, "\"message\":\"read_file failed\"") != null);
+            try std.testing.expect(std.mem.find(u8, body, "cloud storage") == null);
+        },
+        .success => return error.TestUnexpectedSuccessfulResult,
     }
 }
 

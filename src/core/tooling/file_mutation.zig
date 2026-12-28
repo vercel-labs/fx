@@ -5115,3 +5115,26 @@ test "edit_range prepare and apply guard unique text, preserve separators, delet
         try std.testing.expectEqualStrings("head\nconcurrent_change", disk);
     }
 }
+fn prepareUnreadableWrite(alloc: Allocator, tmp: *std.testing.TmpDir) !void {
+    try createFile(tmp, "cloud.txt", "old\n");
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const call: types.ToolCall = .{ .id = "unreadable", .name = "write_file", .arguments_json = try writeArgumentsJson(arena, "cloud.txt", "new\n") };
+    const policy = try evaluatePolicy(arena, try workspaceRoot(arena, tmp.*), call);
+    const input = try decodeTestMutationInput(arena, call);
+    io_mod.stat_check_for_test = &@import("../shared/dataless_policy_probe.zig").failCloudStat;
+    defer io_mod.stat_check_for_test = null;
+    if (prepare(arena, call, input, policy, .plain)) |result| switch (result) {
+        .prepared => return error.TestUnexpectedResult,
+        .semantic_failure => {},
+    } else |_| {}
+}
+test "a write never replaces a target whose preimage could not be read" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try prepareUnreadableWrite(std.testing.allocator, &tmp);
+    const old = try readTestFile(std.testing.allocator, &tmp, "cloud.txt");
+    defer std.testing.allocator.free(old);
+    try std.testing.expectEqualStrings("old\n", old);
+}

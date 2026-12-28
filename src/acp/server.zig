@@ -3782,6 +3782,8 @@ fn notificationTargetsActiveSession(
 }
 
 fn promptWorkerMain(active: *ActivePrompt) void {
+    const policy = io_mod.dataless_policy.off();
+    defer policy.restore();
     // A prompt that sends no model request waits for no Token Pass answer.
     if (active.state.active_session) |*session| {
         if (prompt_handler.promptAsksModel(active.state, session, active.command, active.launch_sign_in_failure)) {

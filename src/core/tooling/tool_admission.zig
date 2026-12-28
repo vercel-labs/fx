@@ -596,13 +596,21 @@ fn decodeFileMutationInput(
 
 /// The reason a file tool gives when its target cannot be admitted. The trust file has its own reason, which
 /// names the one command that changes it.
-fn targetFailureText(alloc: Allocator, failure: file_mutation_contract.FileTargetResolutionFailure) ![]const u8 {
-    return switch (failure) {
-        .hooks_trust_file => try alloc.dupe(u8, "the hooks trust file changes only through fx hook trust"),
-        .control_dir => try alloc.dupe(u8, "the control dir takes only commands its controller signs; no file tool writes it"),
-        .control_dir_unchecked => try alloc.dupe(u8, "fx cannot check where the control dir is, so no file tool writes until it can; make the folders on its path readable again"),
-        else => try fmt_rt.allocPrint(alloc, "file mutation target resolution failed: {s}", .{@tagName(failure)}),
-    };
+fn targetFailureText(alloc: Allocator, failure: file_mutation_contract.FileTargetResolutionFailure, path: []const u8) ![]const u8 {
+    switch (failure) {
+        .hooks_trust_file => return alloc.dupe(u8, "the hooks trust file changes only through fx hook trust"),
+        .control_dir => return alloc.dupe(u8, "the control dir takes only commands its controller signs; no file tool writes it"),
+        .control_dir_unchecked => return alloc.dupe(u8, "fx cannot check where the control dir is, so no file tool writes until it can; make the folders on its path readable again"),
+        else => {
+            const reason = "file mutation target resolution failed";
+            if (builtin.target.os.tag != .macos or failure != .filesystem_unavailable) {
+                return fmt_rt.allocPrint(alloc, "{s}: {s}", .{ reason, @tagName(failure) });
+            }
+            const shown_path = try model_context_encoding.scalarAlloc(alloc, path);
+            defer alloc.free(shown_path);
+            return fmt_rt.allocPrint(alloc, "{s}: {s}. \"{s}\"{s}", .{ reason, @tagName(failure), shown_path, cloud_storage_hint });
+        },
+    }
 }
 
 pub fn prepareFileMutationCall(
@@ -641,7 +649,7 @@ pub fn prepareFileMutationCallForExecution(
         request.workspace_root,
         input,
     )) {
-        .target_resolution_failure => |failure| return .{ .target_resolution_failure = try targetFailureText(alloc, failure) },
+        .target_resolution_failure => |failure| return .{ .target_resolution_failure = try targetFailureText(alloc, failure, input.path()) },
         .prepared => |value| value,
     };
     errdefer targets.deinit(alloc);
@@ -738,7 +746,7 @@ fn preflightPreparedFileMutation(
         );
     var policy_targets = switch (policy_result) {
         .target_resolution_failure => |failure| {
-            return .{ .tool_failure = try targetFailureText(arena, failure) };
+            return .{ .tool_failure = try targetFailureText(arena, failure, input.path()) };
         },
         .policy_denied => return .policy_denied,
         .evaluated => |evaluated| evaluated,
@@ -5323,6 +5331,9 @@ fn isInvalidToolArgumentsError(err: anyerror) bool {
 }
 
 const duplicate_vision_path_failure = "Vision paths must reference different files; two paths resolve to the same file.";
+/// Follows the cause of a failed path lookup on macOS, where a file that is only in cloud storage fails with an
+/// error that Zig does not name.
+const cloud_storage_hint = " may be in cloud storage (such as iCloud) and not downloaded; if so, ask the person to download it.";
 
 test "a target failure text never names a null placeholder cwd as the path" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -5341,6 +5352,23 @@ test "the shared permission-target failure text refuses a duplicate Vision path 
     const failure = (try permissionTargetResolutionFailureMessageTexts(arena_state.allocator(), call, error.DuplicateVisionPath)) orelse
         return error.TestExpectedFailureText;
     try std.testing.expectEqualStrings(duplicate_vision_path_failure, failure.model);
+}
+
+test "the cloud hint follows the main target failure text on macOS only" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const call = ToolCall{ .id = "call-1", .name = "write_file", .arguments_json = "{\"path\":\"note.txt\",\"content\":\"x\"}" };
+    const permission = (try permissionTargetResolutionFailureMessageTexts(alloc, call, error.Unexpected)) orelse return error.TestExpectedFailureText;
+    const target = try targetFailureText(std.testing.allocator, .filesystem_unavailable, "note.txt");
+    defer std.testing.allocator.free(target);
+    if (builtin.target.os.tag == .macos) {
+        try std.testing.expectEqualStrings("Cannot resolve path \"note.txt\": Unexpected. It" ++ cloud_storage_hint, permission.model);
+        try std.testing.expectEqualStrings("file mutation target resolution failed: filesystem_unavailable. \"note.txt\"" ++ cloud_storage_hint, target);
+    } else {
+        try std.testing.expectEqualStrings("Cannot resolve path \"note.txt\": Unexpected", permission.model);
+        try std.testing.expectEqualStrings("file mutation target resolution failed: filesystem_unavailable", target);
+    }
 }
 
 pub fn permissionTargetResolutionFailureMessageTexts(
@@ -5366,6 +5394,7 @@ pub fn permissionTargetResolutionFailureMessageTexts(
         error.HomeNotSet,
         error.InvalidPath,
         error.WorkspaceUnavailable,
+        error.Unexpected,
         => null,
         else => return null,
     };
@@ -5376,10 +5405,11 @@ pub fn permissionTargetResolutionFailureMessageTexts(
         else
             .{ .model = try arena.dupe(u8, text) };
     }
+    const hint = if (builtin.target.os.tag == .macos and err == error.Unexpected) ". It" ++ cloud_storage_hint else "";
     return if (path_arg) |path|
-        try model_context_encoding.formatModelAndDisplay(arena, "Cannot resolve path \"{f}\": {s}", .{ model_context_encoding.scalar(path), @errorName(err) })
+        try model_context_encoding.formatModelAndDisplay(arena, "Cannot resolve path \"{f}\": {s}{s}", .{ model_context_encoding.scalar(path), @errorName(err), hint })
     else
-        .{ .model = try arena.print("Cannot resolve tool target path: {s}", .{@errorName(err)}) };
+        .{ .model = try arena.print("Cannot resolve tool target path: {s}{s}", .{ @errorName(err), hint }) };
 }
 
 fn shellPathForFailureMessage(arena: Allocator, call: ToolCall) !?[]const u8 {
@@ -20849,5 +20879,39 @@ test "ask-safe-labels: monitor and vision permission labels stay terminal-safe a
         const rem_expl = req.explanation.?;
         try std.testing.expect(text_utils.isTerminalSafe(rem_expl));
         try std.testing.expect(rem_expl.len <= 256);
+    }
+}
+test "an unreadable permission target is a failed tool call, never allowed" {
+    const alloc = std.testing.allocator;
+    const probe = @import("../shared/dataless_policy_probe.zig");
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    input.workspace_root = workspace;
+    input.tool_registry = .{ .tools = &.{ test_builtin_tools.read_file, test_builtin_tools.glob_files, test_builtin_tools.grep_files, test_builtin_tools.write_file, test_builtin_tools.edit_file } };
+    io_mod.stat_check_for_test = &probe.failCloudStat;
+    io_mod.realpath_check_for_test = &probe.failCloudStat;
+    io_mod.bounded_stat_check_for_test = &probe.failCloudStat;
+    defer io_mod.stat_check_for_test = null;
+    defer io_mod.realpath_check_for_test = null;
+    defer io_mod.bounded_stat_check_for_test = null;
+    const calls = [_]ToolCall{
+        .{ .id = "r", .name = "read_file", .arguments_json = "{\"path\":\"cloud/file.txt\"}" },
+        .{ .id = "g", .name = "glob_files", .arguments_json = "{\"pattern\":\"**/*\",\"path\":\"cloud/file.txt\"}" },
+        .{ .id = "s", .name = "grep_files", .arguments_json = "{\"pattern\":\"x\",\"path\":\"cloud/file.txt\"}" },
+        .{ .id = "w", .name = "write_file", .arguments_json = "{\"path\":\"cloud/file.txt\",\"content\":\"new\"}" },
+        .{ .id = "e", .name = "edit_file", .arguments_json = "{\"path\":\"cloud/file.txt\",\"old_string\":\"a\",\"new_string\":\"b\"}" },
+    };
+    for (calls) |call| {
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const outcome = try requestPermissionOutcome(input, arena_state.allocator(), call, .yolo, &.{});
+        const failure = outcome.tool_failure orelse return error.TestExpectedToolFailure;
+        try std.testing.expect(outcome.execution_authority == null);
+        if (builtin.target.os.tag == .macos) try std.testing.expect(std.mem.find(u8, failure, "cloud") != null);
     }
 }

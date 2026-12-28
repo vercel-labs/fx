@@ -2116,3 +2116,50 @@ fn takesCall(arena: std.mem.Allocator, tool: ToolSpec, args_json: []const u8) !b
     // ask_user_question reads its fields only where someone can answer it.
     return try validate(.{ .allocator = arena, .ask_question_batch = AskDispatchFixture.request }, input) == null;
 }
+test "a normal file works and every file tool fails under a second when calls answer EDEADLK" {
+    const io_mod = @import("../core/shared/io.zig");
+    const probe = @import("../core/shared/dataless_policy_probe.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "cloud.txt", .data = "needle\n" });
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    var plain = try tool_dispatch.dispatchToolCall(.{ .allocator = alloc, .scratch_allocator = alloc, .permission_mode = .auto, .workspace_root = root }, registry, .{ .id = "a3", .name = "read_file", .arguments_json = "{\"path\":\"cloud.txt\"}" });
+    defer plain.deinit(alloc);
+    try std.testing.expect(plain.status == .success and std.mem.find(u8, plain.body, "needle") != null);
+    const cases = [_]types.ToolCall{
+        .{ .id = "a4r", .name = "read_file", .arguments_json = "{\"path\":\"cloud.txt\"}" },
+        .{ .id = "a4g", .name = "glob_files", .arguments_json = "{\"pattern\":\"**/*\"}" },
+        .{ .id = "a4s", .name = "grep_files", .arguments_json = "{\"pattern\":\"needle\",\"path\":\"cloud.txt\"}" },
+        .{ .id = "a4w", .name = "write_file", .arguments_json = "{\"path\":\"cloud.txt\",\"content\":\"new\\n\"}" },
+        .{ .id = "a4e", .name = "edit_file", .arguments_json = "{\"path\":\"cloud.txt\",\"old_string\":\"needle\",\"new_string\":\"new\"}" },
+    };
+    for (cases) |call| {
+        io_mod.stat_check_for_test = &probe.failCloudStat;
+        defer io_mod.stat_check_for_test = null;
+        const started = io_mod.milliTimestamp();
+        var result = try tool_dispatch.dispatchToolCall(.{ .allocator = alloc, .scratch_allocator = alloc, .permission_mode = .yolo, .workspace_root = root }, registry, call);
+        defer result.deinit(alloc);
+        try std.testing.expect(io_mod.milliTimestamp() - started < 1000);
+        try std.testing.expectEqual(@as(bool, true), result.status == .failure or std.mem.find(u8, result.body, "could not be read") != null);
+    }
+}
+test "grep shows the incomplete note after a skipped cloud folder and not on a normal search" {
+    const io_mod = @import("../core/shared/io.zig");
+    const probe = @import("../core/shared/dataless_policy_probe.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "needle.txt", .data = "needle\n" });
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    var normal = try tool_dispatch.dispatchToolCall(.{ .allocator = alloc, .scratch_allocator = alloc, .permission_mode = .auto, .workspace_root = root }, registry, .{ .id = "a10", .name = "grep_files", .arguments_json = "{\"pattern\":\"needle\"}" });
+    defer normal.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, normal.body, "could not be read") == null);
+    io_mod.stat_check_for_test = &probe.failCloudStat;
+    defer io_mod.stat_check_for_test = null;
+    var skipped = try tool_dispatch.dispatchToolCall(.{ .allocator = alloc, .scratch_allocator = alloc, .permission_mode = .auto, .workspace_root = root }, registry, .{ .id = "a10b", .name = "grep_files", .arguments_json = "{\"pattern\":\"needle\"}" });
+    defer skipped.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, skipped.body, "could not be read") != null);
+}

@@ -89,6 +89,8 @@
         "src/core/session_manager/storage.zig",
         "src/core/shared/child_wait.zig",
         "src/core/shared/darwin_process_spawn.zig",
+        "src/core/shared/dataless_policy.zig",
+        "src/core/shared/dataless_policy_probe.zig",
         "src/core/shared/http_pool.zig",
         "src/core/shared/io.zig",
         "src/core/shared/job_stop.zig",
