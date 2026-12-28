@@ -30,6 +30,8 @@ pub const Input = struct {
     /// and post-commit full view). Defaults to `result_allocator` when null so
     /// direct callers keep the result-scoped contract.
     handoff_allocator: ?Allocator = null,
+    /// Must match the workspace root used when evaluating `authorization.policy_targets`.
+    workspace_root: []const u8,
     call: ToolCall,
     authorization: ?file_mutation_contract.FileExecutionAuthorization,
     maybe_cancel_flag: ?*std.atomic.Value(bool) = null,
@@ -71,6 +73,7 @@ pub fn execute(input: Input) Error!ToolExecutionResult {
         }
         authorization.prepared = switch (file_mutation.prepare(
             input.call_allocator,
+            input.workspace_root,
             input.call,
             authorization.input,
             authorization.policy_targets,
@@ -394,6 +397,7 @@ test "canonical file executor rejects aliased call and result owners before muta
     const result = try execute(.{
         .call_allocator = arena,
         .result_allocator = arena,
+        .workspace_root = workspace,
         .call = call,
         .authorization = .{
             .input = mutation_input,
@@ -463,6 +467,7 @@ test "file executor retains full review input after committing an interactive wr
     const result = try execute(.{
         .call_allocator = call_alloc,
         .result_allocator = result_alloc,
+        .workspace_root = workspace,
         .call = call,
         .authorization = .{
             .input = mutation_input,
@@ -524,6 +529,7 @@ test "post-commit full view capture failure preserves the committed file" {
     };
     const prepared = switch (try file_mutation.prepare(
         call_alloc,
+        workspace,
         call,
         mutation_input,
         policy_targets,
@@ -625,6 +631,7 @@ test "file executor kinds semantic failures preflight and missing authority deni
     const result = try execute(.{
         .call_allocator = call_alloc,
         .result_allocator = result_alloc,
+        .workspace_root = workspace,
         .call = call,
         .authorization = .{
             .input = mutation_input,
@@ -646,6 +653,7 @@ test "file executor kinds semantic failures preflight and missing authority deni
     const no_authority = try execute(.{
         .call_allocator = call_alloc,
         .result_allocator = result_alloc,
+        .workspace_root = workspace,
         .call = call,
         .authorization = null,
     });
@@ -720,6 +728,7 @@ test "lazy file mutation execution verifies edit_range on commit and rejects sta
         const result = try execute(.{
             .call_allocator = call_alloc,
             .result_allocator = result_alloc,
+            .workspace_root = workspace,
             .call = .{ .id = case.id, .name = "edit_file", .arguments_json = args },
             .authorization = .{ .input = mutation_input, .policy_targets = policy_targets },
         });
@@ -785,6 +794,7 @@ test "1998_U3: prepared no-op rejects stale file bytes changed on disk after pre
     };
     const prepared = switch (try file_mutation.prepare(
         call_alloc,
+        workspace,
         call,
         mutation_input,
         policy_targets,
@@ -804,6 +814,7 @@ test "1998_U3: prepared no-op rejects stale file bytes changed on disk after pre
     const result = try execute(.{
         .call_allocator = call_alloc,
         .result_allocator = result_alloc,
+        .workspace_root = workspace,
         .call = call,
         .authorization = .{
             .input = mutation_input,
@@ -861,6 +872,7 @@ fn prepareNoopFixture(
     };
     const prepared = switch (try file_mutation.prepare(
         call_alloc,
+        workspace,
         call,
         mutation_input,
         policy_targets,
@@ -954,6 +966,7 @@ test "2090_U2: prepared no-op target replaced with FIFO returns stale without ha
     const result = try execute(.{
         .call_allocator = call_alloc,
         .result_allocator = result_alloc,
+        .workspace_root = workspace,
         .call = call,
         .authorization = .{
             .input = mutation_input,
@@ -1014,6 +1027,7 @@ test "2090_U3: unchanged 0444 file no-op write after reveal-once succeeds with N
     const result = try execute(.{
         .call_allocator = call_alloc,
         .result_allocator = result_alloc,
+        .workspace_root = external,
         .call = call,
         .authorization = .{
             .input = mutation_input,
@@ -1064,6 +1078,7 @@ test "2090_U6: prepared no-op target deleted or replaced with symlink rejects as
         const result = try execute(.{
             .call_allocator = call_alloc,
             .result_allocator = result_alloc,
+            .workspace_root = workspace,
             .call = call,
             .authorization = .{
                 .input = mutation_input,
@@ -1113,6 +1128,7 @@ test "2090_U6: prepared no-op target deleted or replaced with symlink rejects as
         const result = try execute(.{
             .call_allocator = call_alloc,
             .result_allocator = result_alloc,
+            .workspace_root = workspace,
             .call = call,
             .authorization = .{
                 .input = mutation_input,
@@ -1192,6 +1208,7 @@ test "handoff_allocator keeps committed file snapshots off result_allocator whil
             .call_allocator = call_alloc,
             .result_allocator = counted_result.allocator(),
             .handoff_allocator = call_alloc,
+            .workspace_root = workspace,
             .call = call,
             .authorization = .{
                 .input = mutation_input,
@@ -1244,6 +1261,7 @@ test "handoff_allocator keeps committed file snapshots off result_allocator whil
         const result = try execute(.{
             .call_allocator = call_alloc,
             .result_allocator = result_alloc,
+            .workspace_root = workspace,
             .call = call,
             .authorization = .{
                 .input = mutation_input,
@@ -1259,4 +1277,89 @@ test "handoff_allocator keeps committed file snapshots off result_allocator whil
         try std.testing.expectEqualStrings(before_content, handoff.full_view.?.after_content);
         try std.testing.expectEqualStrings("wrote note.txt (8192 bytes)", result.model_output);
     }
+}
+
+test "lazy file mutation execution resolves nested relative external path against workspace root" {
+    const io_mod = @import("../shared/io.zig");
+    const permissions = @import("../permissions/permissions.zig");
+
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    try tmp.dir.createDirPath(io_mod.getIo(), "external/nested/dir");
+    try tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = "external/nested/dir/edit.txt",
+        .data = "before\n",
+    });
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const external = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "external");
+    defer alloc.free(external);
+    const nested = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "external/nested/dir");
+    defer alloc.free(nested);
+    const allow_pattern = try fmt_rt.allocPrint(alloc, "{s}/**", .{external});
+    defer alloc.free(allow_pattern);
+    var allow_rules = [_]types.PermissionRule{.{
+        .permission = @constCast("edit"),
+        .pattern = allow_pattern,
+        .action = .allow,
+    }};
+
+    var call_arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer call_arena_state.deinit();
+    var result_arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer result_arena_state.deinit();
+    const call_alloc = call_arena_state.allocator();
+    const result_alloc = result_arena_state.allocator();
+    const call: ToolCall = .{
+        .id = "nested-rel-edit",
+        .name = "edit_file",
+        .arguments_json = "{\"path\":\"../external/nested/dir/edit.txt\",\"old_string\":\"before\",\"new_string\":\"after\"}",
+    };
+    const mutation_input: file_mutation_contract.FileMutationInput = .{ .edit = .{
+        .path = try call_alloc.dupe(u8, "../external/nested/dir/edit.txt"),
+        .old_string = try call_alloc.dupe(u8, "before"),
+        .new_string = try call_alloc.dupe(u8, "after"),
+    } };
+    const policy_targets = switch (try permissions.evaluateFileMutationTargets(
+        call_alloc,
+        workspace,
+        mutation_input,
+        .auto,
+        .{ .rules = &allow_rules },
+        &.{},
+        &.{},
+    )) {
+        .evaluated => |value| value,
+        .target_resolution_failure, .policy_denied => return error.TestExpectedAllowed,
+    };
+    try std.testing.expect(!policy_targets.prompt_required);
+
+    const wrong_root = try execute(.{
+        .call_allocator = call_alloc,
+        .result_allocator = result_alloc,
+        .workspace_root = nested,
+        .call = call,
+        .authorization = .{ .input = mutation_input, .policy_targets = policy_targets },
+    });
+    try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, wrong_root.status);
+    try std.testing.expectEqualStrings(
+        "file mutation preparation failed: approved target no longer matches the call",
+        wrong_root.model_output,
+    );
+
+    const ok = try execute(.{
+        .call_allocator = call_alloc,
+        .result_allocator = result_alloc,
+        .workspace_root = workspace,
+        .call = call,
+        .authorization = .{ .input = mutation_input, .policy_targets = policy_targets },
+    });
+    try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.success, ok.status);
+    var file = try tmp.dir.openFile(io_mod.getIo(), "external/nested/dir/edit.txt", .{});
+    defer file.close(io_mod.getIo());
+    const after = try io_mod.readFileToEnd(alloc, &file, 64);
+    defer alloc.free(after);
+    try std.testing.expectEqualStrings("after\n", after);
 }

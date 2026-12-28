@@ -203,14 +203,17 @@ const AfterTargetStatHook = *const fn (dir: std.Io.Dir, name: []const u8) void;
 var after_target_stat_hook_for_test: if (builtin.is_test) ?AfterTargetStatHook else void =
     if (builtin.is_test) null else {};
 
+/// Prepares a mutation and re-resolves `input.path()` against `workspace_root`,
+/// which must match the root used to evaluate `policy_targets`.
 pub fn prepare(
     call_alloc: std.mem.Allocator,
+    workspace_root: []const u8,
     call: types.ToolCall,
     input: file_mutation_contract.FileMutationInput,
     policy_targets: file_mutation_contract.PolicyEvaluatedFileTargets,
     failure_detail: file_mutation_contract.EditFailureDetail,
 ) FileMutationPrepareError!file_mutation_contract.PrepareResult {
-    return prepareInternal(call_alloc, call, input, policy_targets, true, failure_detail);
+    return prepareInternal(call_alloc, workspace_root, call, input, policy_targets, failure_detail);
 }
 
 /// Prepares a mutation whose decoded input and canonical target proof were
@@ -223,15 +226,15 @@ pub fn prepareResolvedTarget(
     policy_targets: file_mutation_contract.PolicyEvaluatedFileTargets,
     failure_detail: file_mutation_contract.EditFailureDetail,
 ) FileMutationPrepareError!file_mutation_contract.PrepareResult {
-    return prepareInternal(call_alloc, call, input, policy_targets, false, failure_detail);
+    return prepareInternal(call_alloc, null, call, input, policy_targets, failure_detail);
 }
 
 fn prepareInternal(
     call_alloc: std.mem.Allocator,
+    verify_workspace_root: ?[]const u8,
     call: types.ToolCall,
     input: file_mutation_contract.FileMutationInput,
     policy_targets: file_mutation_contract.PolicyEvaluatedFileTargets,
-    verify_target_resolution: bool,
     failure_detail: file_mutation_contract.EditFailureDetail,
 ) FileMutationPrepareError!file_mutation_contract.PrepareResult {
     if (policyIdentityBindingMismatch(policy_targets)) {
@@ -240,8 +243,10 @@ fn prepareInternal(
     if (!policy_targets.proofValid()) {
         return .{ .semantic_failure = target_mismatch_message };
     }
-    if (verify_target_resolution and !try resolvedTargetMatches(input, policy_targets)) {
-        return .{ .semantic_failure = target_mismatch_message };
+    if (verify_workspace_root) |workspace_root| {
+        if (!try resolvedTargetMatches(workspace_root, input, policy_targets)) {
+            return .{ .semantic_failure = target_mismatch_message };
+        }
     }
 
     const preimage_result = try verifyAndReadPreimage(call_alloc, input, policy_targets);
@@ -1367,6 +1372,7 @@ fn checkedCharge(base: usize, count: usize, item_size: usize) ?usize {
 }
 
 fn resolvedTargetMatches(
+    workspace_root: []const u8,
     input: file_mutation_contract.FileMutationInput,
     policy: PolicyEvaluatedFileTargets,
 ) FileMutationPrepareError!bool {
@@ -1376,7 +1382,7 @@ fn resolvedTargetMatches(
     var component_scratch: [file_mutation_contract.max_file_target_components]pathing.BoundedFileTargetComponent =
         undefined;
     const resolved = pathing.resolveFileMutationTargetBounded(
-        policy.anchorPath(),
+        workspace_root,
         input.path(),
         switch (input) {
             .write => .create,
@@ -1396,6 +1402,7 @@ fn resolvedTargetMatches(
         policy.canonical_target_path,
     )) return false;
     if (resolved.anchor_path_end != policy.anchor.path_end) return false;
+    if (resolved.anchor_is_external != (policy.anchor.scope == .external)) return false;
     if (resolved.relative_components.len != policy.anchor.relative_components.len) {
         return false;
     }
@@ -2460,11 +2467,12 @@ fn evaluatePolicy(
 
 fn expectPrepared(
     alloc: Allocator,
+    workspace_root: []const u8,
     call: types.ToolCall,
     policy: PolicyEvaluatedFileTargets,
 ) !PreparedFileMutation {
     const input = try decodeTestMutationInput(alloc, call);
-    return switch (try prepare(alloc, call, input, policy, .plain)) {
+    return switch (try prepare(alloc, workspace_root, call, input, policy, .plain)) {
         .prepared => |prepared| prepared,
         .semantic_failure => error.UnexpectedSemanticFailure,
     };
@@ -2472,20 +2480,22 @@ fn expectPrepared(
 
 fn expectSemanticFailure(
     alloc: Allocator,
+    workspace_root: []const u8,
     call: types.ToolCall,
     policy: PolicyEvaluatedFileTargets,
 ) ![]const u8 {
-    return expectSemanticFailureWithDetail(alloc, call, policy, .plain);
+    return expectSemanticFailureWithDetail(alloc, workspace_root, call, policy, .plain);
 }
 
 fn expectSemanticFailureWithDetail(
     alloc: Allocator,
+    workspace_root: []const u8,
     call: types.ToolCall,
     policy: PolicyEvaluatedFileTargets,
     failure_detail: file_mutation_contract.EditFailureDetail,
 ) ![]const u8 {
     const input = try decodeTestMutationInput(alloc, call);
-    return switch (try prepare(alloc, call, input, policy, failure_detail)) {
+    return switch (try prepare(alloc, workspace_root, call, input, policy, failure_detail)) {
         .prepared => error.UnexpectedPreparedMutation,
         .semantic_failure => |message| message,
     };
@@ -2565,7 +2575,7 @@ test "prepare derives a missing write without creating the target" {
         .content = try arena.dupe(u8, "hello\n"),
     } };
     defer input.deinit(arena);
-    const prepared = switch (try prepare(arena, call, input, policy, .plain)) {
+    const prepared = switch (try prepare(arena, root, call, input, policy, .plain)) {
         .prepared => |value| value,
         .semantic_failure => return error.UnexpectedSemanticFailure,
     };
@@ -2608,7 +2618,7 @@ test "prepare shows the canonical external target when a symlink redirects outsi
         .arguments_json = try writeArgumentsJson(arena, misleading_path, "hello\n"),
     };
     const policy = try evaluatePolicy(arena, workspace, call);
-    const prepared = try expectPrepared(arena, call, policy);
+    const prepared = try expectPrepared(arena, workspace, call, policy);
 
     try std.testing.expectEqual(.external, prepared.policy_targets.anchor.scope);
     try std.testing.expectEqualStrings(policy.canonical_target_path, prepared.display_path);
@@ -2643,7 +2653,7 @@ test "prepare retains full review separately from the bounded approval preview" 
         ),
     };
     const policy = try evaluatePolicy(arena, root, call);
-    var prepared = try expectPrepared(arena, call, policy);
+    var prepared = try expectPrepared(arena, root, call, policy);
 
     try std.testing.expect(prepared.preview.lines.len <= diff_mod.max_preview_lines);
     var viewport = try prepared.review.viewport(arena, 24, 6);
@@ -2689,7 +2699,7 @@ test "prepare reads a preimage that grows during the read without panicking" {
     io_mod.test_after_reader_init = &GrowAfterSize.run;
     defer io_mod.test_after_reader_init = null;
 
-    const prepared = try expectPrepared(arena, call, policy);
+    const prepared = try expectPrepared(arena, root, call, policy);
     const present = prepared.preimage.present;
     try std.testing.expectEqual(@as(usize, initial.len + GrowAfterSize.appended.len), present.content.len);
     try std.testing.expectEqualSlices(u8, &initial, present.content[0..initial.len]);
@@ -2755,7 +2765,7 @@ test "prepare derives an existing write from the exact reviewed preimage" {
     };
     const policy = try evaluatePolicy(arena, root, call);
 
-    const prepared = try expectPrepared(arena, call, policy);
+    const prepared = try expectPrepared(arena, root, call, policy);
 
     const present = prepared.preimage.present;
     try std.testing.expectEqualStrings("old\n", present.content);
@@ -2788,7 +2798,7 @@ test "prepare computes one exact edit occurrence" {
     };
     const policy = try evaluatePolicy(arena, root, call);
 
-    const prepared = try expectPrepared(arena, call, policy);
+    const prepared = try expectPrepared(arena, root, call, policy);
 
     try std.testing.expectEqual(file_mutation_contract.Kind.edit, prepared.kind);
     try std.testing.expectEqualStrings("alpha\nbeta\ngamma\n", prepared.preimage.present.content);
@@ -2815,7 +2825,7 @@ test "prepare preserves exact edit semantic failures" {
     const identical_policy = try evaluatePolicy(arena, root, identical_call);
     try std.testing.expectEqualStrings(
         "edit_file failed: old_string and new_string are identical",
-        try expectSemanticFailure(arena, identical_call, identical_policy),
+        try expectSemanticFailure(arena, root, identical_call, identical_policy),
     );
 
     const missing_args = try editArgumentsJson(arena, "note.txt", "missing", "new");
@@ -2827,7 +2837,7 @@ test "prepare preserves exact edit semantic failures" {
     const missing_policy = try evaluatePolicy(arena, root, missing_call);
     try std.testing.expectEqualStrings(
         "edit_file failed: old_string not found in file. Re-read the file to see its current contents; if the change is already applied, do not retry this edit.",
-        try expectSemanticFailure(arena, missing_call, missing_policy),
+        try expectSemanticFailure(arena, root, missing_call, missing_policy),
     );
 
     const duplicate_args = try editArgumentsJson(arena, "note.txt", "same", "new");
@@ -2839,12 +2849,12 @@ test "prepare preserves exact edit semantic failures" {
     const duplicate_policy = try evaluatePolicy(arena, root, duplicate_call);
     try std.testing.expectEqualStrings(
         "edit_file failed: old_string is not unique (found 2 occurrences), provide more context",
-        try expectSemanticFailure(arena, duplicate_call, duplicate_policy),
+        try expectSemanticFailure(arena, root, duplicate_call, duplicate_policy),
     );
     // Lines of the file appear only when the caller allows them.
     try std.testing.expectEqualStrings(
         "edit_file failed: old_string is not unique (found 2 occurrences, on line 1), provide more context\nLine 1 reads:\nsame twice same",
-        try expectSemanticFailureWithDetail(arena, duplicate_call, duplicate_policy, .file_lines),
+        try expectSemanticFailureWithDetail(arena, root, duplicate_call, duplicate_policy, .file_lines),
     );
 }
 
@@ -2866,7 +2876,7 @@ test "zero-occurrence edit failure explains recovery and leaves the file untouch
     };
     const policy = try evaluatePolicy(arena, root, call);
 
-    const failure = try expectSemanticFailure(arena, call, policy);
+    const failure = try expectSemanticFailure(arena, root, call, policy);
     try std.testing.expect(std.mem.find(u8, failure, "old_string not found in file") != null);
     try std.testing.expect(std.mem.find(u8, failure, "Re-read the file") != null);
     try std.testing.expect(std.mem.find(u8, failure, "if the change is already applied, do not retry") != null);
@@ -3279,7 +3289,7 @@ test "an edit copied from tool output that escaped a carried tag edits the file'
             "&lt;scoped-rules from=\"a\">new rule&lt;/scoped-rules>",
         ),
     };
-    const copied = try expectPrepared(arena, copied_call, try evaluatePolicy(arena, root, copied_call));
+    const copied = try expectPrepared(arena, root, copied_call, try evaluatePolicy(arena, root, copied_call));
     try std.testing.expectEqualStrings("intro\n<scoped-rules from=\"a\">new rule</scoped-rules>\nend\n", copied.after_content);
 
     // Text the file really holds escaped is matched as it is first.
@@ -3288,7 +3298,7 @@ test "an edit copied from tool output that escaped a carried tag edits the file'
         .name = "edit_file",
         .arguments_json = try editArgumentsJson(arena, "html.md", "&lt;scoped-rules> as text", "&lt;scoped-rules> kept as text"),
     };
-    const literal = try expectPrepared(arena, literal_call, try evaluatePolicy(arena, root, literal_call));
+    const literal = try expectPrepared(arena, root, literal_call, try evaluatePolicy(arena, root, literal_call));
     try std.testing.expectEqualStrings("&lt;scoped-rules> kept as text\n<scoped-rules> as tag\n", literal.after_content);
 
     // Neither form matching still fails as before.
@@ -3297,7 +3307,7 @@ test "an edit copied from tool output that escaped a carried tag edits the file'
         .name = "edit_file",
         .arguments_json = try editArgumentsJson(arena, "doc.md", "&lt;scoped-rules from=\"b\">", "x"),
     };
-    const failure = try expectSemanticFailure(arena, missing_call, try evaluatePolicy(arena, root, missing_call));
+    const failure = try expectSemanticFailure(arena, root, missing_call, try evaluatePolicy(arena, root, missing_call));
     try std.testing.expect(std.mem.find(u8, failure, "old_string not found in file") != null);
 }
 
@@ -3317,7 +3327,7 @@ test "prepare emits explicit empty and no-change notices" {
         .arguments_json = empty_args,
     };
     const empty_policy = try evaluatePolicy(arena, root, empty_call);
-    const empty = try expectPrepared(arena, empty_call, empty_policy);
+    const empty = try expectPrepared(arena, root, empty_call, empty_policy);
     try std.testing.expectEqual(@as(usize, 0), empty.preview.additions);
     try std.testing.expectEqual(@as(usize, 0), empty.preview.deletions);
     try std.testing.expectEqual(@as(usize, 1), empty.preview.lines.len);
@@ -3331,7 +3341,7 @@ test "prepare emits explicit empty and no-change notices" {
         .arguments_json = same_args,
     };
     const same_policy = try evaluatePolicy(arena, root, same_call);
-    const same = try expectPrepared(arena, same_call, same_policy);
+    const same = try expectPrepared(arena, root, same_call, same_policy);
     try std.testing.expectEqual(@as(usize, 0), same.preview.additions);
     try std.testing.expectEqual(@as(usize, 0), same.preview.deletions);
     try std.testing.expectEqualStrings("no content changes", same.preview.lines[0].text);
@@ -3354,7 +3364,7 @@ test "prepare terminal-encodes hostile path and preview content" {
     };
     const policy = try evaluatePolicy(arena, root, call);
 
-    const prepared = try expectPrepared(arena, call, policy);
+    const prepared = try expectPrepared(arena, root, call, policy);
 
     try expectTerminalSafe(prepared.display_path);
     try std.testing.expect(!std.mem.eql(u8, hostile_path, prepared.display_path));
@@ -3384,7 +3394,7 @@ test "prepare enforces independent preimage and postimage caps" {
     const preimage_policy = try evaluatePolicy(arena, root, preimage_call);
     try std.testing.expectEqualStrings(
         file_too_large_message,
-        try expectSemanticFailure(arena, preimage_call, preimage_policy),
+        try expectSemanticFailure(arena, root, preimage_call, preimage_policy),
     );
 
     const maximum_preimage = try arena.alloc(u8, max_content_bytes);
@@ -3399,7 +3409,7 @@ test "prepare enforces independent preimage and postimage caps" {
     const postimage_policy = try evaluatePolicy(arena, root, postimage_call);
     try std.testing.expectEqualStrings(
         edited_file_too_large_message,
-        try expectSemanticFailure(arena, postimage_call, postimage_policy),
+        try expectSemanticFailure(arena, root, postimage_call, postimage_policy),
     );
     var buf: [edit_range.max_token_bytes]u8 = undefined;
     const canonical = try io_mod.dirRealpathAlloc(arena, tmp.dir, "maximum.txt");
@@ -3409,7 +3419,7 @@ test "prepare enforces independent preimage and postimage caps" {
         .name = "edit_file",
         .arguments_json = try editRangeArgumentsJson(arena, "maximum.txt", token, "a", "aa"),
     };
-    try std.testing.expectEqualStrings(edited_file_too_large_message, try expectSemanticFailure(arena, guarded, try evaluatePolicy(arena, root, guarded)));
+    try std.testing.expectEqualStrings(edited_file_too_large_message, try expectSemanticFailure(arena, root, guarded, try evaluatePolicy(arena, root, guarded)));
 }
 
 test "prepare hashes exact raw JSON bytes" {
@@ -3431,8 +3441,8 @@ test "prepare hashes exact raw JSON bytes" {
     };
     const policy_a = try evaluatePolicy(arena, root, call_a);
     const policy_b = try evaluatePolicy(arena, root, call_b);
-    const prepared_a = try expectPrepared(arena, call_a, policy_a);
-    const prepared_b = try expectPrepared(arena, call_b, policy_b);
+    const prepared_a = try expectPrepared(arena, root, call_a, policy_a);
+    const prepared_b = try expectPrepared(arena, root, call_b, policy_b);
 
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     hasher.update(call_a.arguments_json);
@@ -3466,21 +3476,21 @@ test "prepare rejects call target and authority identity mismatches" {
     };
     try std.testing.expectEqualStrings(
         "file mutation preparation failed: approved target no longer matches the call",
-        try expectSemanticFailure(arena, call_b, policy_a),
+        try expectSemanticFailure(arena, root, call_b, policy_a),
     );
 
     var changed_anchor = policy_a;
     changed_anchor.anchor.identity.inode +%= 1;
     try std.testing.expectEqualStrings(
         "file mutation preparation failed: approved filesystem identity changed",
-        try expectSemanticFailure(arena, call_a, changed_anchor),
+        try expectSemanticFailure(arena, root, call_a, changed_anchor),
     );
 
     try createFile(&tmp, "replacement.txt", "replacement");
     try tmp.dir.rename("replacement.txt", tmp.dir, "a.txt", std.testing.io);
     try std.testing.expectEqualStrings(
         "file mutation preparation failed: approved filesystem identity changed",
-        try expectSemanticFailure(arena, call_a, policy_a),
+        try expectSemanticFailure(arena, root, call_a, policy_a),
     );
 }
 
@@ -3522,8 +3532,107 @@ test "prepare rejects an intermediate-directory retarget" {
 
     try std.testing.expectEqualStrings(
         "file mutation preparation failed: approved target no longer matches the call",
-        try expectSemanticFailure(arena, call, policy),
+        try expectSemanticFailure(arena, root, call, policy),
     );
+}
+
+test "prepare resolves relative external paths against workspace root and rejects retarget or scope mismatch" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const zio = std.testing.io;
+    try tmp.dir.createDirPath(zio, "ws/sub");
+    try tmp.dir.createDirPath(zio, "external/nested/dir");
+    try tmp.dir.createDirPath(zio, "other");
+    try createFile(&tmp, "sibling.txt", "before\n");
+    try createFile(&tmp, "external/edit.txt", "before\n");
+    try createFile(&tmp, "external/nested/dir/edit.txt", "before\n");
+    try createFile(&tmp, "other/file.txt", "before\n");
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const parent = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const ws = try io_mod.dirRealpathAlloc(arena, tmp.dir, "ws");
+    const ws_sub = try io_mod.dirRealpathAlloc(arena, tmp.dir, "ws/sub");
+    const external = try io_mod.dirRealpathAlloc(arena, tmp.dir, "external");
+
+    const Case = struct {
+        id: []const u8,
+        base: []const u8,
+        tool: []const u8,
+        rel: []const u8,
+        expected_rel: []const u8,
+    };
+    const cases = [_]Case{
+        .{ .id = "sib-edit", .base = ws, .tool = "edit_file", .rel = "../sibling.txt", .expected_rel = "sibling.txt" },
+        .{ .id = "sib-write", .base = ws, .tool = "write_file", .rel = "../sibling-new.txt", .expected_rel = "sibling-new.txt" },
+        .{ .id = "nested-edit", .base = ws, .tool = "edit_file", .rel = "../external/nested/dir/edit.txt", .expected_rel = "external/nested/dir/edit.txt" },
+        .{ .id = "nested-write", .base = ws, .tool = "write_file", .rel = "../external/nested/dir/new.txt", .expected_rel = "external/nested/dir/new.txt" },
+        .{ .id = "missing-sib", .base = ws, .tool = "write_file", .rel = "../missing-sibling/created.txt", .expected_rel = "missing-sibling/created.txt" },
+        .{ .id = "two-up", .base = ws_sub, .tool = "edit_file", .rel = "../../other/file.txt", .expected_rel = "other/file.txt" },
+    };
+    for (cases) |case| {
+        const args = if (std.mem.eql(u8, case.tool, "edit_file"))
+            try editArgumentsJson(arena, case.rel, "before", "after")
+        else
+            try writeArgumentsJson(arena, case.rel, "after\n");
+        const call: types.ToolCall = .{ .id = case.id, .name = case.tool, .arguments_json = args };
+        const policy = try evaluatePolicy(arena, case.base, call);
+        const prepared = try expectPrepared(arena, case.base, call, policy);
+        const expected = try std.Io.Dir.path.join(arena, &.{ parent, case.expected_rel });
+        try std.testing.expectEqual(.external, prepared.policy_targets.anchor.scope);
+        try std.testing.expectEqualStrings(expected, prepared.target_path);
+    }
+
+    // Passing the external anchor instead of workspace root must fail even when
+    // ../external/edit.txt happens to land on the same canonical path.
+    const depth_one_call: types.ToolCall = .{
+        .id = "depth-one-scope",
+        .name = "edit_file",
+        .arguments_json = try editArgumentsJson(arena, "../external/edit.txt", "before", "after"),
+    };
+    const depth_one_policy = try evaluatePolicy(arena, ws, depth_one_call);
+    try std.testing.expectEqualStrings(
+        target_mismatch_message,
+        try expectSemanticFailure(arena, external, depth_one_call, depth_one_policy),
+    );
+
+    const sibling_call: types.ToolCall = .{
+        .id = "mismatch-other",
+        .name = "edit_file",
+        .arguments_json = try editArgumentsJson(arena, "../other/file.txt", "before", "after"),
+    };
+    try std.testing.expectEqualStrings(
+        target_mismatch_message,
+        try expectSemanticFailure(arena, ws, sibling_call, depth_one_policy),
+    );
+
+    if (builtin.target.os.tag != .windows) {
+        try tmp.dir.createDirPath(zio, "deep/a/b");
+        try tmp.dir.createDirPath(zio, "alt/a/b");
+        try createFile(&tmp, "deep/a/b/file.txt", "before\n");
+        try createFile(&tmp, "alt/a/b/file.txt", "before\n");
+        tmp.dir.symLink(zio, "deep/a/b", "link", .{ .is_directory = true }) catch |err| switch (err) {
+            error.AccessDenied, error.PermissionDenied => return,
+            else => return err,
+        };
+        const link_call: types.ToolCall = .{
+            .id = "link-edit",
+            .name = "edit_file",
+            .arguments_json = try editArgumentsJson(arena, "../link/file.txt", "before", "after"),
+        };
+        const link_policy = try evaluatePolicy(arena, ws, link_call);
+        const link_prepared = try expectPrepared(arena, ws, link_call, link_policy);
+        const expected_link = try std.Io.Dir.path.join(arena, &.{ parent, "deep/a/b/file.txt" });
+        try std.testing.expectEqualStrings(expected_link, link_prepared.target_path);
+
+        try tmp.dir.deleteFile(zio, "link");
+        try tmp.dir.symLink(zio, "alt/a/b", "link", .{ .is_directory = true });
+        try std.testing.expectEqualStrings(
+            target_mismatch_message,
+            try expectSemanticFailure(arena, ws, link_call, link_policy),
+        );
+    }
 }
 
 test "preimage read of a target swapped for a FIFO after the stat fails as changed without hanging" {
@@ -3605,7 +3714,7 @@ test "preimage read of a target swapped for a FIFO after the stat fails as chang
 
     try std.testing.expectEqualStrings(
         identity_changed_message,
-        try expectSemanticFailure(arena, call, policy),
+        try expectSemanticFailure(arena, root, call, policy),
     );
     try std.testing.expect(!released_by_helper.load(.seq_cst));
 }
@@ -3687,7 +3796,7 @@ test "prepare rejects a corrupted permission target proof" {
 
     try std.testing.expectEqualStrings(
         target_mismatch_message,
-        try expectSemanticFailure(arena, call, corrupted_policy),
+        try expectSemanticFailure(arena, root, call, corrupted_policy),
     );
     try std.testing.expectError(
         error.FileNotFound,
@@ -3723,7 +3832,7 @@ fn prepareForApply(
     return .{
         .input = input,
         .policy = policy,
-        .prepared = switch (try prepare(alloc, call, input, policy, .plain)) {
+        .prepared = switch (try prepare(alloc, workspace_root, call, input, policy, .plain)) {
             .prepared => |prepared| prepared,
             .semantic_failure => return error.UnexpectedSemanticFailure,
         },
@@ -5001,7 +5110,7 @@ test "edit_range prepare and apply guard unique text, preserve separators, delet
             .arguments_json = try editRangeArgumentsJson(arena, "dup.txt", dup_token, old, "changed();"),
         };
         const policy = try evaluatePolicy(arena, root, rejected);
-        const failure = try expectSemanticFailure(arena, rejected, policy);
+        const failure = try expectSemanticFailure(arena, root, rejected, policy);
         const reason = if (std.mem.eql(u8, old, "dup();")) "not unique" else "outside edit_range";
         try std.testing.expect(std.mem.find(u8, failure, reason) != null);
     }
@@ -5029,7 +5138,7 @@ test "edit_range prepare and apply guard unique text, preserve separators, delet
             .arguments_json = try editRangeArgumentsJson(arena, "dup.txt", dup_token, "changed();", "stale();"),
         };
         const policy = try evaluatePolicy(arena, root, call);
-        const failure = try expectSemanticFailureWithDetail(arena, call, policy, .file_lines);
+        const failure = try expectSemanticFailureWithDetail(arena, root, call, policy, .file_lines);
         try std.testing.expectEqualStrings(edit_range_mismatch_message, failure);
         try std.testing.expect(std.mem.find(u8, failure, "changed();") == null);
     }
@@ -5042,7 +5151,7 @@ test "edit_range prepare and apply guard unique text, preserve separators, delet
             .arguments_json = try editRangeArgumentsJson(arena, "copy.txt", dup_token, "second: dup();", "hijack();"),
         };
         const policy = try evaluatePolicy(arena, root, call);
-        const failure = try expectSemanticFailureWithDetail(arena, call, policy, .file_lines);
+        const failure = try expectSemanticFailureWithDetail(arena, root, call, policy, .file_lines);
         try std.testing.expectEqualStrings(edit_range_mismatch_message, failure);
     }
 
@@ -5054,7 +5163,7 @@ test "edit_range prepare and apply guard unique text, preserve separators, delet
             .arguments_json = try editRangeArgumentsJson(arena, "secret.txt", dup_token, "second: dup();", "x"),
         };
         const policy = try evaluatePolicy(arena, root, call);
-        const failure = try expectSemanticFailureWithDetail(arena, call, policy, .file_lines);
+        const failure = try expectSemanticFailureWithDetail(arena, root, call, policy, .file_lines);
         try std.testing.expectEqualStrings(edit_range_mismatch_message, failure);
         try std.testing.expect(std.mem.find(u8, failure, "TOP_SECRET_RANGE_TOKEN") == null);
     }
@@ -5069,7 +5178,7 @@ test "edit_range prepare and apply guard unique text, preserve separators, delet
             .arguments_json = try editRangeArgumentsJson(arena, "crlf.txt", crlf_token, "second", "SECOND"),
         };
         const policy = try evaluatePolicy(arena, root, call);
-        const prepared = try expectPrepared(arena, call, policy);
+        const prepared = try expectPrepared(arena, root, call, policy);
         try std.testing.expectEqualStrings("first\r\nSECOND\r\nthird\r\n", prepared.after_content);
     }
     {
@@ -5079,7 +5188,7 @@ test "edit_range prepare and apply guard unique text, preserve separators, delet
             .arguments_json = try editRangeArgumentsJson(arena, "crlf.txt", crlf_token, "second\r\n", ""),
         };
         const policy = try evaluatePolicy(arena, root, call);
-        const prepared = try expectPrepared(arena, call, policy);
+        const prepared = try expectPrepared(arena, root, call, policy);
         try std.testing.expectEqualStrings("first\r\nthird\r\n", prepared.after_content);
     }
 
@@ -5093,7 +5202,7 @@ test "edit_range prepare and apply guard unique text, preserve separators, delet
             .arguments_json = try editRangeArgumentsJson(arena, "noeof.txt", noeof_token, "tail", "TAIL"),
         };
         const policy = try evaluatePolicy(arena, root, call);
-        const prepared = try expectPrepared(arena, call, policy);
+        const prepared = try expectPrepared(arena, root, call, policy);
         try std.testing.expectEqualStrings("head\nTAIL", prepared.after_content);
     }
 

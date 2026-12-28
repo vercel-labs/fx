@@ -594,6 +594,7 @@ pub fn executeToolCallAuthorized(
             .call_allocator = request.call_allocator,
             .result_allocator = request.result_allocator,
             .handoff_allocator = request.handoff_allocator,
+            .workspace_root = execution_ctx.workspace_root,
             .call = request.call,
             .authorization = switch (request.authority) {
                 .file_mutation => |value| value,

@@ -2349,6 +2349,219 @@ describe("filesystem path handling", () => {
   );
 
   test(
+    "explicitly allowed nested relative parent edits and writes resolve from workspace root while denied paths stay rejected",
+    async () => {
+      const root = createIsolatedRoot();
+      const allowTracePath = join(root.home, "relative-allow-trace.log");
+      try {
+        const nestedDir = join(root.external, "nested", "dir");
+        const blockedDir = join(root.external, "blocked", "sub");
+        mkdirSync(nestedDir, { recursive: true });
+        mkdirSync(blockedDir, { recursive: true });
+        const editTarget = join(nestedDir, "edit.txt");
+        const writeTarget = join(nestedDir, "new.txt");
+        const blockedEdit = join(blockedDir, "secret.txt");
+        const blockedWrite = join(blockedDir, "denied.txt");
+        writeFileSync(editTarget, "BEFORE_NESTED\n");
+        writeFileSync(blockedEdit, "KEEP_SECRET\n");
+        symlinkSync(blockedDir, join(root.external, "blocked-link"), "dir");
+
+        writeFileSync(
+          join(root.home, ".fx", "settings.json"),
+          JSON.stringify({
+            permission: {
+              edit: {
+                [`${root.external}/**`]: "allow",
+                [`${root.external}/blocked/**`]: "deny",
+              },
+            },
+          }),
+        );
+
+        const allowGateway = startFakeGateway([
+          toolCall("nested_edit_1", "edit_file", {
+            path: "../external/nested/dir/edit.txt",
+            old_string: "BEFORE_NESTED",
+            new_string: "AFTER_NESTED",
+          }),
+          (body) => {
+            const out = toolResultOutput(body, "nested_edit_1");
+            expect(out, `trace: ${allowTracePath}`).toContain(editTarget);
+            expect(out, `trace: ${allowTracePath}`).not.toContain("approved target no longer matches");
+            return toolCall("nested_write_1", "write_file", {
+              path: "../external/nested/dir/new.txt",
+              content: "NESTED_NEW\n",
+            });
+          },
+          (body) => {
+            const out = toolResultOutput(body, "nested_write_1");
+            expect(out, `trace: ${allowTracePath}`).toContain(writeTarget);
+            expect(out, `trace: ${allowTracePath}`).not.toContain("approved target no longer matches");
+            return toolCall("blocked_edit_1", "edit_file", {
+              path: "../external/blocked/sub/secret.txt",
+              old_string: "KEEP_SECRET",
+              new_string: "CHANGED",
+            });
+          },
+          (body) => {
+            const reason = toolResultReason(body, "blocked_edit_1");
+            expect(reason, `trace: ${allowTracePath}`).toContain("policy_denied");
+            expect(reason, `trace: ${allowTracePath}`).not.toContain("approved target no longer matches");
+            return toolCall("blocked_write_1", "write_file", {
+              path: "../external/blocked/sub/denied.txt",
+              content: "DENIED\n",
+            });
+          },
+          (body) => {
+            const reason = toolResultReason(body, "blocked_write_1");
+            expect(reason, `trace: ${allowTracePath}`).toContain("policy_denied");
+            expect(reason, `trace: ${allowTracePath}`).not.toContain("approved target no longer matches");
+            return toolCall("blocked_link_edit_1", "edit_file", {
+              path: "../external/blocked-link/secret.txt",
+              old_string: "KEEP_SECRET",
+              new_string: "CHANGED",
+            });
+          },
+          (body) => {
+            const reason = toolResultReason(body, "blocked_link_edit_1");
+            expect(reason, `trace: ${allowTracePath}`).toContain("policy_denied");
+            expect(reason, `trace: ${allowTracePath}`).not.toContain("approved target no longer matches");
+            return finalText("nested relative allow handled");
+          },
+        ]);
+        try {
+          const result = await runFx(
+            ["ask", "--auto", "--json", "--no-save", "Run the relative external file calls."],
+            {
+              cwd: root.workspace,
+              env: gatewayEnv(root, allowGateway, root.home, {
+                FX_TRACE_LOG: allowTracePath,
+                FX_TRACE_SCOPES: "tool,permission",
+              }),
+              timeoutMs: TIMEOUT,
+            },
+          );
+          const json = parseFxJson(result);
+          expect(allowGateway.classifierRequests, `trace: ${allowTracePath}`).toHaveLength(0);
+          expect(allowGateway.remainingResponseCount(), `trace: ${allowTracePath}`).toBe(0);
+          expect(withoutCallDetails(json.tool_calls), `trace: ${allowTracePath}`).toEqual([
+            { name: "edit_file", status: "success" },
+            { name: "write_file", status: "success" },
+            { name: "edit_file", status: "error" },
+            { name: "write_file", status: "error" },
+            { name: "edit_file", status: "error" },
+          ]);
+          expect(readFileSync(editTarget, "utf8")).toBe("AFTER_NESTED\n");
+          expect(readFileSync(writeTarget, "utf8")).toBe("NESTED_NEW\n");
+          expect(readFileSync(blockedEdit, "utf8")).toBe("KEEP_SECRET\n");
+          expect(existsSync(blockedWrite)).toBe(false);
+        } finally {
+          allowGateway.stop();
+        }
+      } finally {
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT + 5_000,
+  );
+
+  test(
+    "full access sibling relative writes resolve from workspace root while a retargeted symlink stays rejected",
+    async () => {
+      const root = createIsolatedRoot();
+      const yoloTracePath = join(root.home, "relative-yolo-trace.log");
+      try {
+        const siblingFile = join(root.root, "sibling.txt");
+        const newSiblingFile = join(root.root, "new-sibling", "created.txt");
+        const swapA = join(root.external, "swap-a", "note.txt");
+        const swapB = join(root.external, "swap-b", "note.txt");
+        mkdirSync(join(root.external, "swap-a"), { recursive: true });
+        mkdirSync(join(root.external, "swap-b"), { recursive: true });
+        writeFileSync(swapA, "FROM_A\n");
+        writeFileSync(swapB, "FROM_A\n");
+        symlinkSync("swap-a", join(root.external, "swap-link"), "dir");
+
+        const yoloGateway = startFakeGateway([
+          toolCall("sibling_write_1", "write_file", {
+            path: "../sibling.txt",
+            content: "SIBLING_OK\n",
+          }),
+          (body) => {
+            expect(toolResultOutput(body, "sibling_write_1"), `trace: ${yoloTracePath}`).toContain(siblingFile);
+            return toolCall("new_sibling_write_1", "write_file", {
+              path: "../new-sibling/created.txt",
+              content: "NEW_SIBLING_OK\n",
+            });
+          },
+          (body) => {
+            expect(toolResultOutput(body, "new_sibling_write_1"), `trace: ${yoloTracePath}`).toContain(newSiblingFile);
+            return sse([
+              {
+                type: "tool-call",
+                toolCallId: "swap_shell_1",
+                toolName: "shell",
+                input: { action: "run", cwd: root.external, command: "ln -sfn swap-b swap-link" },
+              },
+              {
+                type: "tool-call",
+                toolCallId: "swap_edit_1",
+                toolName: "edit_file",
+                input: {
+                  path: "../external/swap-link/note.txt",
+                  old_string: "FROM_A",
+                  new_string: "MUTATED",
+                },
+              },
+              { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+            ]);
+          },
+          (body) => {
+            const out = toolResultOutput(body, "swap_edit_1");
+            expect(out, `trace: ${yoloTracePath}`).toContain(
+              "Not executed: the file target of this mutation changed after this step was prepared.",
+            );
+            expect(out, `trace: ${yoloTracePath}`).not.toContain(swapA);
+            expect(out, `trace: ${yoloTracePath}`).not.toContain(swapB);
+            return finalText("yolo relative sibling handled");
+          },
+        ]);
+        try {
+          const result = await runFx(
+            ["ask", "--yolo", "--json", "--no-save", "Run the sibling relative file calls."],
+            {
+              cwd: root.workspace,
+              env: gatewayEnv(root, yoloGateway, root.home, {
+                FX_TRACE_LOG: yoloTracePath,
+                FX_TRACE_SCOPES: "tool,permission",
+              }),
+              timeoutMs: TIMEOUT,
+            },
+          );
+          const json = parseFxJson(result);
+          expect(yoloGateway.remainingResponseCount(), `trace: ${yoloTracePath}`).toBe(0);
+          expect(
+            json.tool_calls.map(({ name, status }) => ({ name, status })),
+            `trace: ${yoloTracePath}`,
+          ).toEqual([
+            { name: "write_file", status: "success" },
+            { name: "write_file", status: "success" },
+            { name: "shell", status: "success" },
+          ]);
+          expect(readFileSync(siblingFile, "utf8")).toBe("SIBLING_OK\n");
+          expect(readFileSync(newSiblingFile, "utf8")).toBe("NEW_SIBLING_OK\n");
+          expect(readFileSync(swapA, "utf8")).toBe("FROM_A\n");
+          expect(readFileSync(swapB, "utf8")).toBe("FROM_A\n");
+        } finally {
+          yoloGateway.stop();
+        }
+      } finally {
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT + 5_000,
+  );
+
+  test(
     "missing HOME returns HomeNotSet without treating tilde as workspace-relative",
     async () => {
       const root = createIsolatedRoot();
