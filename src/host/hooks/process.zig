@@ -5,12 +5,14 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const hooks_lib = @import("libfx_hooks");
+const debug_trace = @import("../../core/shared/debug_trace.zig");
 const net_connect = @import("../../core/shared/net_connect.zig");
 const poll_once = @import("../../core/shared/poll_once.zig");
 const process_group = @import("../../core/shared/process_group.zig");
 const process_tree = @import("../../core/execution/process_tree.zig");
 
 const Allocator = std.mem.Allocator;
+const Timestamp = std.Io.Clock.Timestamp;
 const limits = hooks_lib.limits;
 
 /// What one hook process is asked to do. All slices are borrowed for the call.
@@ -34,18 +36,19 @@ pub const Finished = struct {
 
 const empty_output: hooks_lib.Output = .{ .stdout = "" };
 
-/// How long the loop waits on the pipes before it looks again at the hook
-/// process, its deadline, and the cancel flag.
-const poll_ms: i64 = 10;
+/// The shortest and longest wait on the pipes before the loop looks again at
+/// the hook process, its deadline, and the cancel flag.
+const poll_min_ms: i64 = 1;
+const poll_max_ms: i64 = 10;
 /// The longest `runProcess` waits for the hook's process group to be empty
 /// after the hook process itself has been collected.
 const group_gone_wait_ms: i64 = 200;
 /// How many bytes the loop reads from one pipe in one turn.
 const read_chunk_bytes = 16 * 1024;
 
-/// Runs one hook process to its end. A cancel before the start spawns nothing
-/// and returns `.stopped`. On every path the function closes its pipes,
-/// collects its process, and leaves no process of the hook's group alive.
+/// Runs one hook process to its end. A cancel by the caller before the start
+/// spawns nothing and returns `.stopped`. On every path the function closes
+/// its pipes, collects its process, and leaves no process of its group alive.
 pub fn runProcess(
     arena: Allocator,
     io: std.Io,
@@ -63,12 +66,47 @@ fn runWithTimeout(
     timeout: std.Io.Duration,
 ) Allocator.Error!Finished {
     if (isCancelled(cancel)) return finished(.stopped);
-    const deadline = std.Io.Clock.Timestamp.now(io, .awake)
-        .addDuration(.{ .raw = timeout, .clock = .awake });
-    if (!std.Io.Clock.Timestamp.now(io, .awake).compare(.lt, deadline)) {
+    const deadline = Timestamp.now(io, .awake).addDuration(.{ .raw = timeout, .clock = .awake });
+    if (!Timestamp.now(io, .awake).compare(.lt, deadline)) {
         return .{ .exit = .{ .timeout = request.timeout_seconds }, .output = empty_output };
     }
 
+    var started = try start(arena, io, request);
+    switch (started) {
+        .finished => |result| return result,
+        .running => {},
+    }
+    var owner = &started.running;
+    defer owner.deinit(io);
+    owner.setup(request) catch |err| return otherFailure(@errorName(err));
+
+    var collected: Collected = .{};
+    var stdin_offset: usize = 0;
+    var buffer: [read_chunk_bytes]u8 = undefined;
+    var wait_ms: i64 = poll_min_ms;
+    const stop = while (true) {
+        // The hook's own exit ends the result, also while a child holds the
+        // output pipes open.
+        if (!process_tree.childIsRunning(owner.pid)) break Stop.exited;
+        if (isCancelled(cancel)) break Stop.cancelled;
+        const now = Timestamp.now(io, .awake);
+        if (!now.compare(.lt, deadline)) break Stop.timed_out;
+        switch (try pollTurn(arena, owner, &collected, request, &stdin_offset, &buffer, waitForMs(deadline, now, wait_ms))) {
+            .active => wait_ms = poll_min_ms,
+            .interrupted => {},
+            .timed_out => wait_ms = @min(poll_max_ms, wait_ms * 2),
+            .failed => |name| return otherFailure(name),
+        }
+    };
+    return finish(arena, io, owner, request, deadline, stop, &collected, &buffer);
+}
+
+const Started = union(enum) {
+    running: Owner,
+    finished: Finished,
+};
+
+fn start(arena: Allocator, io: std.Io, request: Request) Allocator.Error!Started {
     const arg_count = std.math.add(usize, request.args.len, 1) catch return error.OutOfMemory;
     const argv = try arena.alloc([]const u8, arg_count);
     argv[0] = request.command;
@@ -82,128 +120,146 @@ fn runWithTimeout(
         .stdout = .pipe,
         .stderr = .pipe,
         .pgid = 0,
-    }, .{ .owner = request.owner }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Canceled => return finished(.stopped),
-        // A missing program and a script whose interpreter is missing are
-        // both FileNotFound; a file without `#!`, a folder, and a file
-        // without execute permission are AccessDenied or InvalidExe.
-        error.FileNotFound => return startFailed(.{ .missing_program = request.command }),
-        else => return startFailed(.{ .not_executable = request.command }),
+    }, .{ .owner = request.owner }) catch |err| {
+        return .{ .finished = try spawnFailure(arena, io, request, err) };
     };
-    var child = spawned.child;
-    const slot = spawned.slot;
-    const pid = child.id.?;
+    return .{ .running = Owner.init(spawned) };
+}
 
-    var pipes = Pipes.take(&child);
-    defer pipes.closeAll();
-    var needs_cleanup = true;
-    defer if (needs_cleanup) process_group.killAndReap(&child, slot, "hook");
-
-    pipes.setNonblocking() catch return finished(.{ .code = 1 });
-    var sigpipe: Sigpipe = .{};
-    if (request.input.len > 0) {
-        if (pipes.stdin) |fd| sigpipe = Sigpipe.init(fd) catch return finished(.{ .code = 1 });
-    }
-    defer sigpipe.deinit();
-    if (request.input.len == 0) pipes.closeStdin();
-
-    var collected: Collected = .{};
-    var stdin_offset: usize = 0;
-    var buffer: [read_chunk_bytes]u8 = undefined;
-    const stop = while (true) {
-        // The hook's own exit ends the result, also while a child holds the
-        // output pipes open.
-        if (!process_tree.childIsRunning(pid)) break Stop.exited;
-        if (isCancelled(cancel)) break Stop.cancelled;
-        const now = std.Io.Clock.Timestamp.now(io, .awake);
-        if (!now.compare(.lt, deadline)) break Stop.timed_out;
-
-        var fds: [3]std.posix.pollfd = undefined;
-        var fd_count: usize = 0;
-        var stdin_index: ?usize = null;
-        var stdout_index: ?usize = null;
-        var stderr_index: ?usize = null;
-        if (pipes.stdin) |fd| {
-            stdin_index = fd_count;
-            fds[fd_count] = .{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 };
-            fd_count += 1;
-        }
-        if (pipes.stdout) |fd| {
-            stdout_index = fd_count;
-            fds[fd_count] = .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 };
-            fd_count += 1;
-        }
-        if (pipes.stderr) |fd| {
-            stderr_index = fd_count;
-            fds[fd_count] = .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 };
-            fd_count += 1;
-        }
-        const outcome = poll_once.pollOnce(fds[0..fd_count], waitForMs(deadline, now)) catch break Stop.cancelled;
-        if (outcome != .ready) continue;
-
-        if (stdin_index) |index| {
-            if (fds[index].revents & (std.posix.POLL.OUT | std.posix.POLL.HUP | std.posix.POLL.ERR) != 0) {
-                if (pipes.stdin) |fd| {
-                    switch (writeSome(fd, request.input[stdin_offset..], &sigpipe)) {
-                        .wrote => |written| {
-                            stdin_offset += written;
-                            if (stdin_offset == request.input.len) pipes.closeStdin();
-                        },
-                        .would_block => {},
-                        .closed => pipes.closeStdin(),
-                    }
-                }
-            }
-        }
-        if (stdout_index) |index| {
-            if (fds[index].revents & ready_read_mask != 0) {
-                if (pipes.stdout) |fd| {
-                    if (try readOnce(arena, &collected, .stdout, fd, &buffer) == .eof) pipes.closeStdout();
-                }
-            }
-        }
-        if (stderr_index) |index| {
-            if (fds[index].revents & ready_read_mask != 0) {
-                if (pipes.stderr) |fd| {
-                    if (try readOnce(arena, &collected, .stderr, fd, &buffer) == .eof) pipes.closeStderr();
-                }
-            }
-        }
+fn spawnFailure(
+    arena: Allocator,
+    io: std.Io,
+    request: Request,
+    err: process_group.SpawnError,
+) Allocator.Error!Finished {
+    if (err == error.OutOfMemory) return error.OutOfMemory;
+    return switch (err) {
+        error.FileNotFound => if (try programExists(arena, io, request))
+            startFailed(.{ .missing_interpreter = request.command })
+        else
+            startFailed(.{ .missing_program = request.command }),
+        error.InvalidExe => startFailed(.{ .not_a_program = request.command }),
+        error.AccessDenied, error.PermissionDenied, error.IsDir, error.NotDir => startFailed(.{ .not_executable = request.command }),
+        else => |other_err| startFailed(.{ .other = @errorName(other_err) }),
     };
+}
 
-    switch (stop) {
-        .exited => {
-            // Take what the hook left in the pipes, then stop the rest of its
-            // group while the hook's pid still names the group.
-            try drainAvailable(arena, &collected, &pipes, &buffer);
-            const held = process_tree.childHeldUntilCollected(pid);
-            if (held) process_group.stopChild(slot);
-            const term = process_group.waitWithDeadline(&child, slot, deadline) catch {
-                process_group.killAndReap(&child, slot, "hook");
-                needs_cleanup = false;
-                if (held) waitGroupGone(io, pid);
-                return .{ .exit = .{ .code = 1 }, .output = collected.output() };
-            };
-            needs_cleanup = false;
-            waitGroupGone(io, pid);
-            return .{ .exit = exitFromTerm(term), .output = collected.output() };
-        },
-        .timed_out, .cancelled => {
-            process_group.killAndReap(&child, slot, "hook");
-            needs_cleanup = false;
-            waitGroupGone(io, pid);
-            if (stop == .timed_out) {
-                return .{ .exit = .{ .timeout = request.timeout_seconds }, .output = empty_output };
-            }
-            return finished(.stopped);
-        },
+/// Whether the program path itself exists. A script whose `#!` interpreter is
+/// missing fails the spawn with FileNotFound as a missing program does; this
+/// tells the two apart.
+fn programExists(arena: Allocator, io: std.Io, request: Request) Allocator.Error!bool {
+    const command = request.command;
+    if (std.Io.Dir.path.isAbsolute(command) or std.mem.findScalar(u8, command, '/') != null) {
+        const path = if (std.Io.Dir.path.isAbsolute(command))
+            command
+        else
+            try std.Io.Dir.path.join(arena, &.{ request.cwd, command });
+        std.Io.Dir.cwd().access(io, path, .{}) catch return false;
+        return true;
     }
+    const path_value = request.environment.get("PATH") orelse return false;
+    var dirs = std.mem.tokenizeScalar(u8, path_value, ':');
+    while (dirs.next()) |dir| {
+        if (dir.len == 0) continue;
+        const candidate = try std.Io.Dir.path.join(arena, &.{ dir, command });
+        std.Io.Dir.cwd().access(io, candidate, .{}) catch continue;
+        return true;
+    }
+    return false;
 }
 
 const Stop = enum { exited, timed_out, cancelled };
 
-const ready_read_mask = std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL;
+const TurnOutcome = union(enum) {
+    active,
+    timed_out,
+    interrupted,
+    failed: []const u8,
+};
+
+fn pollTurn(
+    arena: Allocator,
+    owner: *Owner,
+    collected: *Collected,
+    request: Request,
+    stdin_offset: *usize,
+    buffer: []u8,
+    wait_ms: i64,
+) Allocator.Error!TurnOutcome {
+    const result = owner.pipes.poll(wait_ms) catch |err| return .{ .failed = @errorName(err) };
+    switch (result) {
+        .timed_out => return .timed_out,
+        .interrupted => return .interrupted,
+        .ready => |ready| {
+            if (ready.stdin) writeInput(owner, request.input, stdin_offset);
+            if (ready.stdout) try readStdout(arena, owner, collected, buffer);
+            if (ready.stderr) try readStderr(arena, owner, collected, buffer);
+            return .active;
+        },
+    }
+}
+
+fn writeInput(owner: *Owner, input: []const u8, offset: *usize) void {
+    const fd = owner.pipes.stdin orelse return;
+    switch (writeSome(fd, input[offset.*..], &owner.sigpipe)) {
+        .wrote => |written| {
+            offset.* += written;
+            if (offset.* >= input.len) owner.pipes.closeStdin();
+        },
+        .would_block => {},
+        .closed => owner.pipes.closeStdin(),
+    }
+}
+
+fn readStdout(arena: Allocator, owner: *Owner, collected: *Collected, buffer: []u8) Allocator.Error!void {
+    const fd = owner.pipes.stdout orelse return;
+    if (try readOnce(arena, collected, .stdout, fd, buffer) == .eof) owner.pipes.closeStdout();
+}
+
+fn readStderr(arena: Allocator, owner: *Owner, collected: *Collected, buffer: []u8) Allocator.Error!void {
+    const fd = owner.pipes.stderr orelse return;
+    if (try readOnce(arena, collected, .stderr, fd, buffer) == .eof) owner.pipes.closeStderr();
+}
+
+/// Finishes a hook whose own process has ended, timed out, or been cancelled
+/// by the caller. The owner's `deinit` still releases anything left.
+fn finish(
+    arena: Allocator,
+    io: std.Io,
+    owner: *Owner,
+    request: Request,
+    deadline: Timestamp,
+    stop: Stop,
+    collected: *Collected,
+    buffer: []u8,
+) Allocator.Error!Finished {
+    switch (stop) {
+        .exited => {
+            // Take what the hook left in the pipes, then stop the rest of its
+            // group while the hook's pid still names the group.
+            try drainAvailable(arena, collected, &owner.pipes, buffer);
+            const held = process_tree.childHeldUntilCollected(owner.pid);
+            if (held) process_group.stopChild(owner.slot);
+            const term = process_group.waitWithDeadline(&owner.child, owner.slot, deadline) catch |err| {
+                process_group.killAndReap(&owner.child, owner.slot, "hook");
+                if (held) waitGroupGone(io, owner.pid);
+                return otherFailure(@errorName(err));
+            };
+            waitGroupGone(io, owner.pid);
+            return .{ .exit = exitFromTerm(term), .output = collected.output() };
+        },
+        .timed_out => {
+            process_group.killAndReap(&owner.child, owner.slot, "hook");
+            waitGroupGone(io, owner.pid);
+            return .{ .exit = .{ .timeout = request.timeout_seconds }, .output = empty_output };
+        },
+        .cancelled => {
+            process_group.killAndReap(&owner.child, owner.slot, "hook");
+            waitGroupGone(io, owner.pid);
+            return finished(.stopped);
+        },
+    }
+}
 
 fn finished(exit: hooks_lib.Exit) Finished {
     return .{ .exit = exit, .output = empty_output };
@@ -211,6 +267,10 @@ fn finished(exit: hooks_lib.Exit) Finished {
 
 fn startFailed(why: hooks_lib.NotStarted) Finished {
     return .{ .exit = .{ .not_started = why }, .output = empty_output };
+}
+
+fn otherFailure(name: []const u8) Finished {
+    return startFailed(.{ .other = name });
 }
 
 fn isCancelled(cancel: ?*const std.atomic.Value(bool)) bool {
@@ -228,12 +288,26 @@ fn exitFromTerm(term: std.process.Child.Term) hooks_lib.Exit {
 
 /// The milliseconds the loop may wait on the pipes before it looks at the
 /// hook process, its deadline, and the cancel flag again.
-fn waitForMs(deadline: std.Io.Clock.Timestamp, now: std.Io.Clock.Timestamp) i64 {
+fn waitForMs(deadline: Timestamp, now: Timestamp, limit_ms: i64) i64 {
     const left_ns = now.raw.durationTo(deadline.raw).nanoseconds;
     if (left_ns <= 0) return 1;
     const rounded = @divTrunc(left_ns + std.time.ns_per_ms - 1, std.time.ns_per_ms);
-    return @intCast(@max(1, @min(@as(i96, poll_ms), rounded)));
+    return @intCast(@max(1, @min(@as(i96, limit_ms), rounded)));
 }
+
+const Source = enum { stdin, stdout, stderr };
+
+const Ready = struct {
+    stdin: bool = false,
+    stdout: bool = false,
+    stderr: bool = false,
+};
+
+const PollResult = union(enum) {
+    ready: Ready,
+    timed_out,
+    interrupted,
+};
 
 const Pipes = struct {
     stdin: ?std.posix.fd_t,
@@ -250,10 +324,43 @@ const Pipes = struct {
         return .{ .stdin = stdin, .stdout = stdout, .stderr = stderr };
     }
 
-    fn setNonblocking(self: *const Pipes) error{Unexpected}!void {
-        if (self.stdin) |fd| try net_connect.setNonblocking(fd);
-        if (self.stdout) |fd| try net_connect.setNonblocking(fd);
-        if (self.stderr) |fd| try net_connect.setNonblocking(fd);
+    fn setNonblocking(self: *const Pipes) error{PipeSetupFailed}!void {
+        if (self.stdin) |fd| net_connect.setNonblocking(fd) catch return error.PipeSetupFailed;
+        if (self.stdout) |fd| net_connect.setNonblocking(fd) catch return error.PipeSetupFailed;
+        if (self.stderr) |fd| net_connect.setNonblocking(fd) catch return error.PipeSetupFailed;
+    }
+
+    fn poll(self: *const Pipes, wait_ms: i64) std.posix.PollError!PollResult {
+        const Events = @FieldType(std.posix.pollfd, "events");
+        const entries = [_]struct { fd: ?std.posix.fd_t, kind: Source, events: Events }{
+            .{ .fd = self.stdin, .kind = .stdin, .events = std.posix.POLL.OUT },
+            .{ .fd = self.stdout, .kind = .stdout, .events = std.posix.POLL.IN },
+            .{ .fd = self.stderr, .kind = .stderr, .events = std.posix.POLL.IN },
+        };
+        var fds: [entries.len]std.posix.pollfd = undefined;
+        var kinds: [entries.len]Source = undefined;
+        var count: usize = 0;
+        for (entries) |entry| {
+            const fd = entry.fd orelse continue;
+            fds[count] = .{ .fd = fd, .events = entry.events, .revents = 0 };
+            kinds[count] = entry.kind;
+            count += 1;
+        }
+        switch (try poll_once.pollOnce(fds[0..count], wait_ms)) {
+            .timed_out => return .timed_out,
+            .interrupted => return .interrupted,
+            .ready => {},
+        }
+        var ready: Ready = .{};
+        for (fds[0..count], kinds[0..count]) |pfd, kind| {
+            if (pfd.revents == 0) continue;
+            switch (kind) {
+                .stdin => ready.stdin = true,
+                .stdout => ready.stdout = true,
+                .stderr => ready.stderr = true,
+            }
+        }
+        return .{ .ready = ready };
     }
 
     fn closeStdin(self: *Pipes) void {
@@ -275,6 +382,38 @@ const Pipes = struct {
         self.closeStdin();
         self.closeStdout();
         self.closeStderr();
+    }
+};
+
+const Owner = struct {
+    child: std.process.Child,
+    slot: process_group.Slot,
+    pid: std.posix.pid_t,
+    pipes: Pipes,
+    sigpipe: Sigpipe = .{},
+
+    fn init(spawned: process_group.Spawned) Owner {
+        var child = spawned.child;
+        const pid = child.id.?;
+        const pipes = Pipes.take(&child);
+        return .{ .child = child, .slot = spawned.slot, .pid = pid, .pipes = pipes };
+    }
+
+    fn setup(self: *Owner, request: Request) error{ PipeSetupFailed, SigpipeSetupFailed }!void {
+        try self.pipes.setNonblocking();
+        if (request.input.len > 0) {
+            if (self.pipes.stdin) |fd| self.sigpipe = try Sigpipe.init(fd);
+        } else {
+            self.pipes.closeStdin();
+        }
+    }
+
+    fn deinit(self: *Owner, io: std.Io) void {
+        const still_owned = self.child.id != null;
+        process_group.killAndReap(&self.child, self.slot, "hook");
+        if (still_owned) waitGroupGone(io, self.pid);
+        self.pipes.closeAll();
+        self.sigpipe.deinit();
     }
 };
 
@@ -370,12 +509,7 @@ fn writeSome(fd: std.posix.fd_t, bytes: []const u8, sigpipe: *Sigpipe) WriteResu
 /// Takes the output already in the pipes when the hook process has exited,
 /// and nothing that a later writer adds. Reading stops once stdout is over
 /// its limit and stderr has its first 4 KiB.
-fn drainAvailable(
-    arena: Allocator,
-    collected: *Collected,
-    pipes: *Pipes,
-    buffer: []u8,
-) Allocator.Error!void {
+fn drainAvailable(arena: Allocator, collected: *Collected, pipes: *Pipes, buffer: []u8) Allocator.Error!void {
     while (true) {
         var progress = false;
         if (pipes.stdout) |fd| {
@@ -409,12 +543,12 @@ const LinuxSigpipe = struct {
     saved: std.posix.sigset_t = undefined,
     blocked: bool = false,
 
-    fn init(fd: std.posix.fd_t) error{Unexpected}!LinuxSigpipe {
+    fn init(fd: std.posix.fd_t) error{SigpipeSetupFailed}!LinuxSigpipe {
         _ = fd;
         var set = std.posix.sigemptyset();
         std.posix.sigaddset(&set, .PIPE);
         var old: std.posix.sigset_t = undefined;
-        if (std.c.pthread_sigmask(std.posix.SIG.BLOCK, &set, &old) != 0) return error.Unexpected;
+        if (std.c.pthread_sigmask(std.posix.SIG.BLOCK, &set, &old) != 0) return error.SigpipeSetupFailed;
         return .{ .saved = old, .blocked = true };
     }
 
@@ -442,9 +576,9 @@ const LinuxSigpipe = struct {
 };
 
 const MacSigpipe = struct {
-    fn init(fd: std.posix.fd_t) error{Unexpected}!MacSigpipe {
+    fn init(fd: std.posix.fd_t) error{SigpipeSetupFailed}!MacSigpipe {
         const rc = std.c.fcntl(fd, @as(c_int, std.c.F.SETNOSIGPIPE), @as(c_int, 1));
-        if (rc == -1) return error.Unexpected;
+        if (rc == -1) return error.SigpipeSetupFailed;
         return .{};
     }
 
@@ -454,7 +588,7 @@ const MacSigpipe = struct {
 };
 
 const OtherSigpipe = struct {
-    fn init(_: std.posix.fd_t) error{Unexpected}!OtherSigpipe {
+    fn init(_: std.posix.fd_t) error{SigpipeSetupFailed}!OtherSigpipe {
         return .{};
     }
 
@@ -479,12 +613,15 @@ extern "c" fn sigtimedwait(
 /// Waits, bounded, until the process group `pgid` has no member left.
 fn waitGroupGone(io: std.Io, pgid: std.posix.pid_t) void {
     if (pgid <= 1) return;
-    const deadline = std.Io.Clock.Timestamp.now(io, .awake)
+    const deadline = Timestamp.now(io, .awake)
         .addDuration(.{ .raw = .fromMilliseconds(group_gone_wait_ms), .clock = .awake });
     while (true) {
         if (!groupHasMember(pgid)) return;
-        const now = std.Io.Clock.Timestamp.now(io, .awake);
-        if (!now.compare(.lt, deadline)) return;
+        const now = Timestamp.now(io, .awake);
+        if (!now.compare(.lt, deadline)) {
+            debug_trace.logf("hooks", "hook process group still has a member after wait_ms={d} pgid={d}", .{ group_gone_wait_ms, pgid });
+            return;
+        }
         var none: [0]std.posix.pollfd = .{};
         _ = poll_once.pollOnce(none[0..], 1) catch {};
     }
@@ -582,6 +719,16 @@ fn readPid(arena: Allocator, tmp: *std.testing.TmpDir, name: []const u8) !std.po
 
 fn nowMs() i64 {
     return std.Io.Clock.awake.now(std.testing.io).toMilliseconds();
+}
+
+fn expectNotStarted(result: Finished, comptime kind: std.meta.Tag(hooks_lib.NotStarted), text: []const u8) !void {
+    try std.testing.expect(result.exit == .not_started);
+    const got = result.exit.not_started;
+    if (std.meta.activeTag(got) != kind) return error.TestUnexpectedResult;
+    const value = switch (got) {
+        inline else => |payload| payload,
+    };
+    try std.testing.expectEqualStrings(text, value);
 }
 
 test "a hook reads its input and both streams come back" {
@@ -685,11 +832,7 @@ test "a missing program is not started with its path" {
         .environment = &env,
         .timeout_seconds = 5,
     }, null);
-    try std.testing.expect(result.exit == .not_started);
-    switch (result.exit.not_started) {
-        .missing_program => |path| try std.testing.expectEqualStrings("/nonexistent/fx-hook-missing", path),
-        .not_executable => return error.TestUnexpectedResult,
-    }
+    try expectNotStarted(result, .missing_program, "/nonexistent/fx-hook-missing");
 }
 
 test "a file that is not executable is not started with its path" {
@@ -708,11 +851,7 @@ test "a file that is not executable is not started with its path" {
         .environment = &env,
         .timeout_seconds = 5,
     }, null);
-    try std.testing.expect(result.exit == .not_started);
-    switch (result.exit.not_started) {
-        .not_executable => |reported| try std.testing.expectEqualStrings(path, reported),
-        .missing_program => return error.TestUnexpectedResult,
-    }
+    try expectNotStarted(result, .not_executable, path);
 }
 
 test "a script with no interpreter line and a folder are not executable" {
@@ -733,11 +872,7 @@ test "a script with no interpreter line and a folder are not executable" {
         .environment = &env,
         .timeout_seconds = 5,
     }, null);
-    try std.testing.expect(no_interpreter.exit == .not_started);
-    switch (no_interpreter.exit.not_started) {
-        .not_executable => |reported| try std.testing.expectEqualStrings(script, reported),
-        .missing_program => return error.TestUnexpectedResult,
-    }
+    try expectNotStarted(no_interpreter, .not_a_program, script);
 
     const is_folder = try runProcess(arena, std.testing.io, .{
         .command = folder,
@@ -745,14 +880,10 @@ test "a script with no interpreter line and a folder are not executable" {
         .environment = &env,
         .timeout_seconds = 5,
     }, null);
-    try std.testing.expect(is_folder.exit == .not_started);
-    switch (is_folder.exit.not_started) {
-        .not_executable => |reported| try std.testing.expectEqualStrings(folder, reported),
-        .missing_program => return error.TestUnexpectedResult,
-    }
+    try expectNotStarted(is_folder, .not_executable, folder);
 }
 
-test "a script whose interpreter is missing reports a missing program" {
+test "a script whose interpreter is missing reports a missing interpreter" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -768,10 +899,46 @@ test "a script whose interpreter is missing reports a missing program" {
         .environment = &env,
         .timeout_seconds = 5,
     }, null);
-    try std.testing.expect(result.exit == .not_started);
-    switch (result.exit.not_started) {
-        .missing_program => |reported| try std.testing.expectEqualStrings(script, reported),
-        .not_executable => return error.TestUnexpectedResult,
+    try expectNotStarted(result, .missing_interpreter, script);
+}
+
+test "a full child list gives another reason with the error name" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env = try testEnv(std.testing.allocator);
+    defer env.deinit();
+    var taken: [process_group.capacity]process_group.Slot = undefined;
+    const count = process_group.fillForTest(&taken);
+    defer for (taken[0..count]) |slot| process_group.release(slot);
+
+    const result = try runScript(arena, &env, "exit 0", "", 5);
+    try expectNotStarted(result, .other, "TooManyChildren");
+}
+
+test "the new start causes have the exact text of behaviors.md" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cases = [_]struct { cause: hooks_lib.Cause, text: []const u8 }{
+        .{
+            .cause = .{ .not_a_program = "/guard.sh" },
+            .text = "fx cannot start /guard.sh: it needs a first line such as #!/bin/sh",
+        },
+        .{
+            .cause = .{ .missing_interpreter = "/guard.sh" },
+            .text = "fx cannot start /guard.sh: the program in its first line does not exist",
+        },
+        .{
+            .cause = .{ .other = "TooManyChildren" },
+            .text = "fx could not run it (TooManyChildren)",
+        },
+    };
+    for (cases) |case| {
+        var out: std.Io.Writer.Allocating = .init(arena);
+        defer out.deinit();
+        try hooks_lib.messages.writeCause(&out.writer, case.cause);
+        try std.testing.expectEqualStrings(case.text, out.written());
     }
 }
 

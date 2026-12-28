@@ -304,6 +304,9 @@ fn copyCause(arena: Allocator, cause: answer.Cause) Allocator.Error!answer.Cause
         .too_large => .too_large,
         .missing_program => |path| .{ .missing_program = try arena.dupe(u8, path) },
         .not_executable => |path| .{ .not_executable = try arena.dupe(u8, path) },
+        .not_a_program => |path| .{ .not_a_program = try arena.dupe(u8, path) },
+        .missing_interpreter => |path| .{ .missing_interpreter = try arena.dupe(u8, path) },
+        .other => |name| .{ .other = try arena.dupe(u8, name) },
     };
 }
 
@@ -830,7 +833,7 @@ fn arenaText(arena: Allocator, random: std.Random, max_chars: usize) ![]const u8
 }
 
 fn randomCause(arena: Allocator, random: std.Random) !answer.Cause {
-    return switch (random.uintAtMost(u8, 9)) {
+    return switch (random.uintAtMost(u8, 12)) {
         0 => .{ .exit_code = .{ .code = random.int(u8), .stderr_first_line = try arenaText(arena, random, 12) } },
         1 => .{ .signal = random.int(u8) },
         2 => .{ .timeout = random.uintAtMost(u32, 600) },
@@ -840,7 +843,10 @@ fn randomCause(arena: Allocator, random: std.Random) !answer.Cause {
         6 => .{ .not_executable = try arenaText(arena, random, 8) },
         7 => .not_one_object,
         8 => .empty_answer,
-        else => .no_reason,
+        9 => .no_reason,
+        10 => .{ .not_a_program = try arenaText(arena, random, 8) },
+        11 => .{ .missing_interpreter = try arenaText(arena, random, 8) },
+        else => .{ .other = try arenaText(arena, random, 8) },
     };
 }
 
@@ -950,5 +956,8 @@ fn causeEql(a: answer.Cause, b: answer.Cause) bool {
         .wrong_decision => |value| std.mem.eql(u8, value, b.wrong_decision),
         .missing_program => |path| std.mem.eql(u8, path, b.missing_program),
         .not_executable => |path| std.mem.eql(u8, path, b.not_executable),
+        .not_a_program => |path| std.mem.eql(u8, path, b.not_a_program),
+        .missing_interpreter => |path| std.mem.eql(u8, path, b.missing_interpreter),
+        .other => |name| std.mem.eql(u8, name, b.other),
     };
 }

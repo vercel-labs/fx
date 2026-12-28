@@ -310,6 +310,18 @@ fn fuzzAnswerRead(_: void, smith: *testing.Smith) !void {
                         .not_executable => |got| try testing.expectEqualStrings(program, got),
                         else => return error.TestUnexpectedResult,
                     },
+                    .not_a_program => |program| switch (cause) {
+                        .not_a_program => |got| try testing.expectEqualStrings(program, got),
+                        else => return error.TestUnexpectedResult,
+                    },
+                    .missing_interpreter => |program| switch (cause) {
+                        .missing_interpreter => |got| try testing.expectEqualStrings(program, got),
+                        else => return error.TestUnexpectedResult,
+                    },
+                    .other => |name| switch (cause) {
+                        .other => |got| try testing.expectEqualStrings(name, got),
+                        else => return error.TestUnexpectedResult,
+                    },
                 },
                 else => return error.TestUnexpectedResult,
             }
@@ -351,7 +363,7 @@ fn fuzzAnswerRead(_: void, smith: *testing.Smith) !void {
             try testing.expect(text.len <= stdout.len);
         },
         .broken => |cause| switch (cause) {
-            .exit_code, .signal, .timeout, .missing_program, .not_executable, .not_utf8, .too_large => return error.TestUnexpectedResult,
+            .exit_code, .signal, .timeout, .missing_program, .not_executable, .not_a_program, .missing_interpreter, .other, .not_utf8, .too_large => return error.TestUnexpectedResult,
             .unknown_key, .not_text, .duplicate_key, .wrong_decision => |text| try testing.expect(text.len <= stdout.len),
             .not_one_object, .empty_answer, .no_reason, .missing_decision => {},
         },

@@ -38,6 +38,9 @@ pub fn writeCause(writer: *Writer, cause: answer.Cause) Writer.Error!void {
         .too_large => try writer.writeAll("it printed more than 1 MiB"),
         .missing_program => |path| try writer.print("fx cannot find {s}", .{path}),
         .not_executable => |path| try writer.print("{s} is not executable", .{path}),
+        .not_a_program => |path| try writer.print("fx cannot start {s}: it needs a first line such as #!/bin/sh", .{path}),
+        .missing_interpreter => |path| try writer.print("fx cannot start {s}: the program in its first line does not exist", .{path}),
+        .other => |name| try writer.print("fx could not run it ({s})", .{name}),
     }
 }
 

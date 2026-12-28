@@ -10,6 +10,9 @@ const Allocator = std.mem.Allocator;
 pub const NotStarted = union(enum) {
     missing_program: []const u8,
     not_executable: []const u8,
+    not_a_program: []const u8,
+    missing_interpreter: []const u8,
+    other: []const u8,
 };
 
 /// How one hook process ended.
@@ -53,6 +56,9 @@ pub const Cause = union(enum) {
     too_large,
     missing_program: []const u8,
     not_executable: []const u8,
+    not_a_program: []const u8,
+    missing_interpreter: []const u8,
+    other: []const u8,
 };
 
 /// What one hook answered. Every slice is allocated in the answer's arena.
@@ -87,6 +93,9 @@ pub fn readAnswer(
         .not_started => |started| switch (started) {
             .missing_program => |path| return .{ .broken = .{ .missing_program = try arena.dupe(u8, path) } },
             .not_executable => |path| return .{ .broken = .{ .not_executable = try arena.dupe(u8, path) } },
+            .not_a_program => |path| return .{ .broken = .{ .not_a_program = try arena.dupe(u8, path) } },
+            .missing_interpreter => |path| return .{ .broken = .{ .missing_interpreter = try arena.dupe(u8, path) } },
+            .other => |name| return .{ .broken = .{ .other = try arena.dupe(u8, name) } },
         },
         .code => |code| {
             if (code != 0) {
@@ -300,6 +309,9 @@ test "readAnswer maps each broken cause to the table of behaviors.md" {
     try expectCause(.too_large, try readAnswer(arena, .pre_tool_use, .{ .code = 0 }, .{ .stdout = "", .stdout_over_limit = true }));
     try expectCause(.{ .missing_program = "/missing" }, try readAnswer(arena, .pre_tool_use, .{ .not_started = .{ .missing_program = "/missing" } }, .{ .stdout = "" }));
     try expectCause(.{ .not_executable = "/guard.sh" }, try readAnswer(arena, .pre_tool_use, .{ .not_started = .{ .not_executable = "/guard.sh" } }, .{ .stdout = "" }));
+    try expectCause(.{ .not_a_program = "/guard.sh" }, try readAnswer(arena, .pre_tool_use, .{ .not_started = .{ .not_a_program = "/guard.sh" } }, .{ .stdout = "" }));
+    try expectCause(.{ .missing_interpreter = "/guard.sh" }, try readAnswer(arena, .pre_tool_use, .{ .not_started = .{ .missing_interpreter = "/guard.sh" } }, .{ .stdout = "" }));
+    try expectCause(.{ .other = "TooManyChildren" }, try readAnswer(arena, .pre_tool_use, .{ .not_started = .{ .other = "TooManyChildren" } }, .{ .stdout = "" }));
 }
 
 test "readAnswer checks the exit, then the size, then UTF-8, then JSON" {
@@ -364,16 +376,19 @@ test "L8: any bytes and any exit code give an answer or broken and never crash" 
 
         const len = random.uintAtMost(usize, bytes.len);
         random.bytes(bytes[0..len]);
-        const exit: Exit = switch (random.uintAtMost(u8, 5)) {
+        const exit: Exit = switch (random.uintAtMost(u8, 8)) {
             0 => .{ .code = 0 },
             1 => .{ .code = random.int(u8) },
             2 => .{ .signal = random.int(u8) },
             3 => .{ .timeout = random.uintAtMost(u32, 1000) },
             4 => .stopped,
+            5 => .{ .not_started = .{ .missing_program = "/missing" } },
+            6 => .{ .not_started = .{ .not_executable = "/guard.sh" } },
+            7 => .{ .not_started = .{ .not_a_program = "/guard.sh" } },
             else => if (random.boolean())
-                .{ .not_started = .{ .missing_program = "/missing" } }
+                .{ .not_started = .{ .missing_interpreter = "/guard.sh" } }
             else
-                .{ .not_started = .{ .not_executable = "/guard.sh" } },
+                .{ .not_started = .{ .other = "TooManyChildren" } },
         };
         const tag = tags[random.uintAtMost(usize, tags.len - 1)];
         const result = try readAnswer(arena, tag, exit, .{
@@ -394,7 +409,7 @@ test "L8: any bytes and any exit code give an answer or broken and never crash" 
                 .not_text => |key| try std.testing.expect(key.len <= len),
                 .duplicate_key => |key| try std.testing.expect(key.len <= len),
                 .missing_decision => {},
-                .missing_program, .not_executable => {},
+                .missing_program, .not_executable, .not_a_program, .missing_interpreter, .other => {},
             },
         }
     }
@@ -572,5 +587,8 @@ fn causeEql(a: Cause, b: Cause) bool {
         .wrong_decision => |value| std.mem.eql(u8, value, b.wrong_decision),
         .missing_program => |path| std.mem.eql(u8, path, b.missing_program),
         .not_executable => |path| std.mem.eql(u8, path, b.not_executable),
+        .not_a_program => |path| std.mem.eql(u8, path, b.not_a_program),
+        .missing_interpreter => |path| std.mem.eql(u8, path, b.missing_interpreter),
+        .other => |name| std.mem.eql(u8, name, b.other),
     };
 }
