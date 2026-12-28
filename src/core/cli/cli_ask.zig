@@ -5,7 +5,6 @@ const testing_allocator = @import("../shared/testing_allocator.zig");
 const std_builtin = @import("builtin");
 const command_admission = @import("../permissions/command_admission.zig");
 const agent_runtime = @import("../agent/agent_runtime.zig");
-const runtime_user_hooks = @import("../agent/runtime/user_hooks.zig");
 const agent_stream_provider = @import("../agent/stream_provider.zig");
 const startup_state = @import("../config/startup_state.zig");
 const shared_theme = @import("../shared/theme.zig");
@@ -44,6 +43,7 @@ const runtime_lifecycle = @import("../agent/runtime/lifecycle.zig");
 const notification_contract = @import("../notifications/notification_contract.zig");
 const io_mod = @import("../shared/io.zig");
 const hooks_host = @import("../hooks_host/hooks_host.zig");
+const host_hooks = @import("../../host/hooks/hooks.zig");
 const folder_trust = @import("../folder_trust/folder_trust.zig");
 const closer = @import("../agent/runtime/closer.zig");
 const select_watch = @import("../shared/select_watch.zig");
@@ -404,6 +404,7 @@ fn runAskChild(
         .project_context = ctx.modelVisibleProjectContext(),
         .workspace_capture = if (ctx.workspaceCaptureContext()) |context| .{ .home = context.home, .path = context.path } else null,
         .user_hooks = if (ctx.user_hooks) |*rt| rt else null,
+        .hooks = if (ctx.hooks) |*h| h else null,
         .hooks_trust_required = true,
         .recovery_retry_budget_ms = ctx.recovery_retry_budget_ms,
     }, turn, message, admission, cancel);
@@ -1069,6 +1070,7 @@ const AskContext = struct {
     capability_resolver: gateway_provider.CapabilityResolver = .{},
     /// The user's hooks runtime for this run, or null when hooks are off.
     user_hooks: ?hooks_host.Runtime = null,
+    hooks: ?host_hooks.Hooks = null,
     active_turn_id: u64 = 0,
     /// The turn of this `fx ask` process, set once at its start. Mail turns that
     /// follow run under it too (the known U4 gap).
@@ -1145,6 +1147,7 @@ const AskContext = struct {
         self.capability_resolver.discardForExit(self.alloc);
         if (comptime experiment_build.included) {
             if (self.user_hooks) |*rt| rt.deinit();
+            if (self.hooks) |*h| h.deinit();
         }
         self.tool_identities.deinit(self.alloc);
         if (self.v2) |v2| v2.close();
@@ -1198,6 +1201,7 @@ const AskContext = struct {
             },
             .outcome_allocator = self.alloc,
             .user_hooks = if (self.user_hooks) |*rt| rt else null,
+            .hooks = if (self.hooks) |*h| h else null,
             .trust_required = true,
         };
     }
@@ -2456,6 +2460,14 @@ fn takeStartupRead(scope: *AskExitScope, provider: model_provider.ProviderId, pr
     return read;
 }
 
+fn initAskHooks(alloc: Allocator, enabled: bool, home: ?[]const u8) !host_hooks.Hooks {
+    return host_hooks.Hooks.init(alloc, .{
+        .enabled = enabled,
+        .home = home,
+        .place = .elsewhere,
+    });
+}
+
 fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: ?PermissionMode, initial_cfg: Config, options: RunOptions) !PromptRunResult {
     var cfg = initial_cfg;
     var scope: AskExitScope = .{ .alloc = alloc };
@@ -2621,6 +2633,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             debug_trace.logf("hooks", "could not start hooks: {s}", .{@errorName(err)});
             break :blk null;
         };
+        ctx.hooks = try initAskHooks(std.heap.c_allocator, startup.experimental_hooks, io_mod.homeDir());
         if (comptime !host_target.is_wasm) {
             if (startup.sandbox_execution) ctx.sandbox_policy = sandbox_policy.loadForProcess(alloc);
         }
@@ -2950,7 +2963,6 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     loaded_skills.dir = &.{};
     if (startup.context_enabled) {
         try ctx.checkCancellation();
-        var instructions: runtime_user_hooks.InstructionFilterState = .{ .lifecycle = ctx.lifecycleContext() };
         const read_rules: permissions.InstructionReadRules = .{
             .mode = ctx.permission_mode,
             .rules = ctx.permission_rules,
@@ -2960,7 +2972,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             .workspace_root = startup.workspace_root,
             .access_scope = ctx.workspace_access.scope(ctx.workspace_root),
             .context_limits = ctx.context_limits,
-            .instruction_filter = instructions.filter(),
+            .instruction_filter = null,
             .read_policy = read_rules.policy(),
         });
         try ctx.checkCancellation();
@@ -17952,4 +17964,9 @@ test "cli_ask_permission_prompt: prompt formatting stays terminal-safe and bound
 
 test "every saved input of the cli_ask_permission_prompt fuzz target starts with the length of the bytes it holds, within its buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").cli_ask_permission_prompt, cli_ask_permission_prompt_buffer_bytes);
+}
+
+test "fx ask returns an error when the hook runner cannot start" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, initAskHooks(failing.allocator(), true, "/tmp"));
 }

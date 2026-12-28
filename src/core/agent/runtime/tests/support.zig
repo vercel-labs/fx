@@ -28,6 +28,9 @@ const file_mutation_contract = @import("../../../tooling/file_mutation_contract.
 const context_contract = @import("../../../workspace/context_contract.zig");
 const io_mod = @import("../../../shared/io.zig");
 const hooks_host = @import("../../../hooks_host/hooks_host.zig");
+const host_hooks = @import("../../../../host/hooks/hooks.zig");
+const host_trust = @import("../../../../host/hooks/trust.zig");
+const hooks_lib = @import("libfx_hooks");
 const folder_trust = @import("../../../folder_trust/folder_trust.zig");
 const profile_paths = @import("../../../shared/profile_paths.zig");
 const close_latch = @import("../../../shared/close_latch.zig");
@@ -2846,6 +2849,7 @@ pub fn testLifecycleContext(
         .scope = .{
             .kind = .interactive,
             .workspace_root = workspace_root,
+            .session_id = "test-session",
         },
         .outcome_allocator = alloc,
     };
@@ -3172,6 +3176,32 @@ pub const UserStopFixture = struct {
         self.* = undefined;
     }
 
+    /// Starts a v2 hook that runs one shell command for `event`.
+    pub fn startCommand(self: *UserStopFixture, alloc: std.mem.Allocator, event: []const u8, command: []const u8) !host_hooks.Hooks {
+        const file_path = try profile_paths.rootPath(alloc, self.home, &.{"hooks.json"});
+        defer alloc.free(file_path);
+        var escaped_cmd: std.ArrayList(u8) = .empty;
+        defer escaped_cmd.deinit(alloc);
+        for (command) |byte| {
+            if (byte == '"' or byte == '\\') try escaped_cmd.append(alloc, '\\');
+            try escaped_cmd.append(alloc, byte);
+        }
+        const hooks_json = try std.fmt.allocPrint(alloc, "{{\"hooks\":{{\"{s}\":[{{\"id\":\"test-hook\",\"command\":\"/bin/sh\",\"args\":[\"-c\",\"{s}\"]}}]}}}}", .{ event, escaped_cmd.items });
+        defer alloc.free(hooks_json);
+        try io_mod.writeFileAtomic(alloc, file_path, hooks_json);
+        try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), file_path, std.Io.File.Permissions.fromMode(0o600), .{});
+        const tag: hooks_lib.Tag = if (std.mem.eql(u8, event, "Stop")) .stop else if (std.mem.eql(u8, event, "PreToolUse")) .pre_tool_use else if (std.mem.eql(u8, event, "PostToolUse")) .post_tool_use else if (std.mem.eql(u8, event, "UserPromptSubmit")) .user_prompt_submit else if (std.mem.eql(u8, event, "SessionStart")) .session_start else unreachable;
+        const args = [_][]const u8{ "-c", command };
+        const hook: hooks_lib.Hook = .{ .event = tag, .id = "test-hook", .command = "/bin/sh", .args = &args, .timeout = 60, .if_broken = .block };
+        var store: folder_trust.Store = .{};
+        defer store.deinit(alloc);
+        _ = try store.approveHook(alloc, file_path, hook.id, host_trust.hookHash(hook));
+        const trust_file = try folder_trust.path(alloc, self.home);
+        defer alloc.free(trust_file);
+        try folder_trust.save(alloc, trust_file, &store);
+        return try host_hooks.Hooks.init(alloc, .{ .enabled = true, .home = self.home, .place = .elsewhere });
+    }
+
     /// Writes the profile's hooks file, then starts a user hooks runtime that reads it.
     pub fn startRuntime(self: *UserStopFixture, alloc: std.mem.Allocator, hooks_json: []const u8) !runtime_lifecycle.UserHooksRuntime {
         const file_path = try profile_paths.rootPath(alloc, self.home, &.{"hooks.json"});
@@ -3202,28 +3232,58 @@ pub const StopHookMode = enum { allow, continue_once, always_continue };
 /// A user Stop hook in a temp profile, logging each input under the workspace.
 pub const UserStopHook = struct {
     fixture: UserStopFixture,
-    runtime: runtime_lifecycle.UserHooksRuntime,
+    hooks: host_hooks.Hooks,
 
     pub fn init(alloc: std.mem.Allocator, mode: StopHookMode, reason: []const u8) !UserStopHook {
         var fixture = try UserStopFixture.init(alloc);
         errdefer fixture.deinit(alloc);
-        const command = try stopHookCommand(alloc, &fixture, mode, reason);
-        defer alloc.free(command);
-        const hooks_json = try startEventHooksJson(alloc, "Stop", command);
+        const script_path = try std.Io.Dir.path.join(alloc, &.{ fixture.workspace, "stop.sh" });
+        defer alloc.free(script_path);
+        const log_path = try std.Io.Dir.path.join(alloc, &.{ fixture.workspace, "stop-hook.log" });
+        defer alloc.free(log_path);
+        const body = switch (mode) {
+            .allow => try std.fmt.allocPrint(alloc, "cat >> '{s}'; printf '\\n' >> '{s}'", .{ log_path, log_path }),
+            .continue_once => try std.fmt.allocPrint(alloc, "input=$(cat)\nprintf '%s\\n' \"$input\" >> '{s}'\ncase \"$input\" in\n  *'\"continuation_active\":true'*) printf '%s' '{{}}' ;;\n  *) printf '%s' '{{\"decision\":\"continue\",\"reason\":\"{s}\"}}' ;;\nesac\n", .{ log_path, reason }),
+            .always_continue => try std.fmt.allocPrint(alloc, "input=$(cat)\nprintf '%s\\n' \"$input\" >> '{s}'\nprintf '%s' '{{\"decision\":\"continue\",\"reason\":\"{s}\"}}'", .{ log_path, reason }),
+        };
+        defer alloc.free(body);
+        const text = try std.fmt.allocPrint(alloc, "#!/bin/sh\n{s}\n", .{body});
+        defer alloc.free(text);
+        try io_mod.writeFileAtomic(alloc, script_path, text);
+        try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), script_path, std.Io.File.Permissions.fromMode(0o755), .{});
+        const file_path = try profile_paths.rootPath(alloc, fixture.home, &.{"hooks.json"});
+        defer alloc.free(file_path);
+        var escaped: std.ArrayList(u8) = .empty;
+        defer escaped.deinit(alloc);
+        for (script_path) |byte| {
+            if (byte == '"' or byte == '\\') try escaped.append(alloc, '\\');
+            try escaped.append(alloc, byte);
+        }
+        const hooks_json = try std.fmt.allocPrint(alloc, "{{\"hooks\":{{\"Stop\":[{{\"id\":\"test-hook\",\"command\":\"/bin/sh\",\"args\":[\"{s}\"]}}]}}}}", .{escaped.items});
         defer alloc.free(hooks_json);
-        const runtime = try fixture.startRuntime(alloc, hooks_json);
-        return .{ .fixture = fixture, .runtime = runtime };
+        try io_mod.writeFileAtomic(alloc, file_path, hooks_json);
+        try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), file_path, std.Io.File.Permissions.fromMode(0o600), .{});
+        const args = [_][]const u8{script_path};
+        const hook: hooks_lib.Hook = .{ .event = .stop, .id = "test-hook", .command = "/bin/sh", .args = &args, .timeout = 60, .if_broken = .block };
+        var store: folder_trust.Store = .{};
+        defer store.deinit(alloc);
+        _ = try store.approveHook(alloc, file_path, hook.id, host_trust.hookHash(hook));
+        const trust_file = try folder_trust.path(alloc, fixture.home);
+        defer alloc.free(trust_file);
+        try folder_trust.save(alloc, trust_file, &store);
+        const hooks = try host_hooks.Hooks.init(alloc, .{ .enabled = true, .home = fixture.home, .place = .elsewhere });
+        return .{ .fixture = fixture, .hooks = hooks };
     }
 
     pub fn deinit(self: *UserStopHook, alloc: std.mem.Allocator) void {
-        self.runtime.deinit();
+        self.hooks.deinit();
         self.fixture.deinit(alloc);
     }
 
     pub fn lifecycle(self: *UserStopHook, alloc: std.mem.Allocator) runtime_lifecycle.LifecycleContext {
-        self.runtime.native.base_env = &self.fixture.env;
         var context = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, self.fixture.workspace);
-        context.user_hooks = &self.runtime;
+        context.scope.session_id = "stop-test-session";
+        context.hooks = &self.hooks;
         return context;
     }
 
@@ -3242,31 +3302,6 @@ pub const UserStopHook = struct {
         };
     }
 };
-
-fn stopHookCommand(
-    alloc: std.mem.Allocator,
-    fixture: *UserStopFixture,
-    mode: StopHookMode,
-    reason: []const u8,
-) ![]u8 {
-    const log_path = try std.Io.Dir.path.join(alloc, &.{ fixture.workspace, "stop-hook.log" });
-    defer alloc.free(log_path);
-    return switch (mode) {
-        .allow => alloc.print("cat >> '{s}'; printf '\\n' >> '{s}'", .{ log_path, log_path }),
-        .continue_once => blk: {
-            const script_path = try std.Io.Dir.path.join(alloc, &.{ fixture.workspace, "stop.sh" });
-            defer alloc.free(script_path);
-            const script = try alloc.print(
-                "input=$(cat)\nprintf '%s\\n' \"$input\" >> '{s}'\ncase \"$input\" in\n  *'\"stop_hook_active\":true'*) printf '%s' '{{}}' ;;\n  *) printf '%s' '{{\"decision\":\"block\",\"reason\":\"{s}\"}}' ;;\nesac\n",
-                .{ log_path, reason },
-            );
-            defer alloc.free(script);
-            try io_mod.writeFileAtomic(alloc, script_path, script);
-            break :blk try alloc.print("sh '{s}'", .{script_path});
-        },
-        .always_continue => alloc.print("input=$(cat)\nprintf '%s\\n' \"$input\" >> '{s}'\nprintf '%s' '{{\"decision\":\"block\",\"reason\":\"{s}\"}}'", .{ log_path, reason }),
-    };
-}
 
 /// A hooks file whose one hook for `event` runs `command`.
 /// The hook file that runs `command` for `event`. The command is escaped as a JSON string, so a

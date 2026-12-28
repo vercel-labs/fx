@@ -46,16 +46,6 @@ const PreCompactApplied = struct {
     instructions: ?[]const u8 = null,
 };
 
-/// What the user's UserPromptSubmit hooks decided about one prompt.
-const PromptSubmitApplied = struct {
-    /// Set when a hook blocked or stopped the prompt. Its text is the notice the person sees.
-    blocked_notice: ?[]const u8 = null,
-    /// A hook's replacement prompt, which the model sees in place of the person's text.
-    prompt: ?[]const u8 = null,
-    /// Framed context for this turn, sent as one fx message after the prompt.
-    context: ?[]const u8 = null,
-};
-
 /// What the post-tool hooks changed about one tool result.
 const PostToolApplied = struct {
     /// The output the model sees: the tool's own, or a hook's replacement.
@@ -495,15 +485,7 @@ pub const TurnHooks = struct {
     }
 
     /// Whether the user's Stop hooks still have to check this reply: they listen, the
-    /// reply is not checked yet, and the cap has room. `stop` makes the same checks.
-    pub fn stopPending(self: *const TurnHooks, continuations: u8, done: bool) bool {
-        if (comptime !file_hooks_included) return false;
-        if (!self.active() or done) return false;
-        if (continuations >= self.stopCap()) return false;
-        return self.wants(self.stopEvent(), null);
-    }
-
-    /// Runs the user's SessionStart hooks (SubagentStart in a subagent turn) the first time this
+    /// reply is not checked yet, and the cap has room. `stop` makes the same checks.    /// Runs the user's SessionStart hooks (SubagentStart in a subagent turn) the first time this
     /// session has a turn in this process, and keeps their context for the session. A turn with no session
     /// (`--no-save`) runs none of them, but still tells the person about hooks that wait for trust.
     pub fn sessionStart(self: *TurnHooks, arena: std.mem.Allocator, resumed: bool) void {
@@ -628,36 +610,7 @@ pub const TurnHooks = struct {
 
     /// Runs the user's UserPromptSubmit hooks on one prompt a person sent. A block or stop
     /// gives the notice the person sees; a rewrite gives the prompt the model sees instead;
-    /// added context becomes the turn's fx message after the prompt (`turnStartContext`).
-    pub fn userPromptSubmit(self: *TurnHooks, arena: std.mem.Allocator, prompt: []const u8) PromptSubmitApplied {
-        if (comptime !file_hooks_included) return .{};
-        if (!self.active()) return .{};
-        if (!self.wants(.user_prompt_submit, null)) return .{};
-
-        const fields = [_]hooks_engine.Field{
-            .{ .key = "prompt", .value = .{ .string = prompt } },
-        };
-        const outcome = (self.dispatch(arena, .user_prompt_submit, null, &fields) catch |err| {
-            debug_trace.logf("hooks", "dropped UserPromptSubmit hooks: {s}; the prompt goes on unchanged", .{@errorName(err)});
-            return .{};
-        }) orelse return .{};
-
-        // A block never turns into a proceed: if the notice cannot be built, a fixed notice is used.
-        if (outcome.decision == .deny or outcome.stop_reason != null) {
-            return .{ .blocked_notice = promptBlockNotice(arena, &outcome) };
-        }
-
-        var applied: PromptSubmitApplied = .{ .prompt = outcome.updated_input };
-        if (outcome.additional_context) |text| {
-            applied.context = frameContext(arena, "UserPromptSubmit", null, text) catch |err| blk: {
-                debug_trace.logf("hooks", "dropped UserPromptSubmit context: {s}", .{@errorName(err)});
-                break :blk null;
-            };
-        }
-        return applied;
-    }
-
-    /// Runs the user's PreCompact hooks before one compaction. A deny skips it. The hook's
+    /// added context becomes the turn's fx message after the prompt (`turnStartContext`).    /// Runs the user's PreCompact hooks before one compaction. A deny skips it. The hook's
     /// context is not framed: it goes to the summary model as instructions only.
     pub fn preCompact(self: *TurnHooks, arena: std.mem.Allocator, trigger: []const u8) PreCompactApplied {
         if (comptime !file_hooks_included) return .{};
@@ -742,49 +695,8 @@ pub const TurnHooks = struct {
         };
     }
 
-    /// Runs the user's PreModelRequest hooks before one of the turn's model requests.
-    pub fn preModelRequest(self: *TurnHooks, arena: std.mem.Allocator, model: []const u8, message_count: usize) void {
-        if (comptime !file_hooks_included) return;
-        if (!self.active()) return;
-        if (!self.wants(.pre_model_request, null)) return;
-
-        const fields = [_]hooks_engine.Field{
-            .{ .key = "model", .value = .{ .string = model } },
-            .{ .key = "message_count", .value = .{ .integer = @intCast(message_count) } },
-        };
-        _ = self.dispatch(arena, .pre_model_request, null, &fields) catch |err| {
-            debug_trace.logf("hooks", "dropped PreModelRequest hooks: {s}", .{@errorName(err)});
-            return;
-        };
-    }
-
-    /// Runs the user's PostModelRequest hooks after one of the turn's model requests returned. The outcome
-    /// is `completed`, `failed`, or the name of the error that ended the request.
-    pub fn postModelRequest(
-        self: *TurnHooks,
-        arena: std.mem.Allocator,
-        model: []const u8,
-        outcome: []const u8,
-        input_tokens: ?u64,
-        output_tokens: ?u64,
-    ) void {
-        if (comptime !file_hooks_included) return;
-        if (!self.active()) return;
-        if (!self.wants(.post_model_request, null)) return;
-
-        const fields = [_]hooks_engine.Field{
-            .{ .key = "model", .value = .{ .string = model } },
-            .{ .key = "outcome", .value = .{ .string = outcome } },
-            .{ .key = "input_tokens", .value = tokenValue(input_tokens) },
-            .{ .key = "output_tokens", .value = tokenValue(output_tokens) },
-        };
-        _ = self.dispatch(arena, .post_model_request, null, &fields) catch |err| {
-            debug_trace.logf("hooks", "dropped PostModelRequest hooks: {s}", .{@errorName(err)});
-            return;
-        };
-    }
-
-    /// A token count as a hook field. Null when the provider did not report it, or when it does not fit.
+    /// Runs the user's PreModelRequest hooks before one of the turn's model requests.    /// Runs the user's PostModelRequest hooks after one of the turn's model requests returned. The outcome
+    /// is `completed`, `failed`, or the name of the error that ended the request.    /// A token count as a hook field. Null when the provider did not report it, or when it does not fit.
     fn tokenValue(count: ?u64) hooks_engine.Value {
         const value = count orelse return .null_value;
         const fits = std.math.cast(i64, value) orelse {
@@ -1019,13 +931,8 @@ fn denyNoticeFor(arena: std.mem.Allocator, outcome: *const hooks_engine.Outcome,
 
 /// The notice a PreToolUse hook's stop shows the person: the reason the hook gave, escaped as the
 /// other hook notices are (RULES S8). The model's copy of the reason is a tool result, built elsewhere.
-pub fn stopNoticeText(arena: std.mem.Allocator, reason: []const u8) std.mem.Allocator.Error![]u8 {
-    if (comptime !file_hooks_included) return arena.dupe(u8, "");
-    return arena.print("A hook ended the turn: {f}", .{text_utils.terminalSafe(reason)});
-}
-
 /// What a PreToolUse hook asked of fx's permission check for one call.
-pub const PermissionHint = permission_auto_classifier.HookPermission;
+const PermissionHint = permission_auto_classifier.HookPermission;
 
 /// What PreToolUse changed beyond the call itself.
 const PreToolUseApplied = struct { permission: PermissionHint = .none, stop_reason: ?[]const u8 = null };
@@ -1654,7 +1561,7 @@ pub fn beginPostModelSwitch(gate: *HookGate, lifecycle: runtime_lifecycle.Lifecy
 
 /// The note the model reads when a PermissionDenied hook allowed one retry of
 /// `call`, which it names as the call's hooks name it (`hookToolOf`).
-pub fn deniedRetryNote(arena: std.mem.Allocator, call: types.ToolCall) ![]u8 {
+fn deniedRetryNote(arena: std.mem.Allocator, call: types.ToolCall) ![]u8 {
     if (comptime !file_hooks_included) return arena.dupe(u8, "");
     return frameContext(arena, "PermissionDenied", hookToolOf(call).name, "A user hook allows one retry of this denied call. Try it again only if a change makes it safe.");
 }

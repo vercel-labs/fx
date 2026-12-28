@@ -5360,3 +5360,7 @@ test "inherited rules combine as stricter across path, web_fetch, MCP, and hidde
     try std.testing.expectEqual(RuleDecision.deny, mcpRuleDecision(ms, null, names));
     try std.testing.expect(mcpRulesHide(ms, names));
 }
+
+test "a terminal rule does not match a shell tool" {
+    try std.testing.expect(!ruleMatchesPermission("terminal", "shell", "shell"));
+}

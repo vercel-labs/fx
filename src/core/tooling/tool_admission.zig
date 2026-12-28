@@ -11984,6 +11984,36 @@ test "hook allow approves a shell call once with no prompt" {
     );
 }
 
+test "in full access an allowing hook does not make fx stricter than a deny rule" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.disabled(),
+    );
+    var recording = RecordingPrompter{};
+    input.permission_prompter = recording.prompter();
+    input.permission_review_turn.?.hook_permission = .allow;
+    var rules = [_]types.PermissionRule{.{
+        .permission = @constCast("bash"),
+        .pattern = @constCast("touch *"),
+        .action = .deny,
+    }};
+    input.permission_rules = .{ .rules = &rules };
+    const call = ToolCall{
+        .id = "hook-allow-yolo",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"touch hooked.txt\"}",
+    };
+
+    const outcome = try requestPermissionOutcome(input, arena_state.allocator(), call, .yolo, &.{});
+    try std.testing.expectEqual(@as(usize, 0), recording.calls);
+    try std.testing.expectEqual(ToolPermissionDecision.once, outcome.decision);
+    try std.testing.expect(outcome.execution_authority != null);
+}
+
 test "hook allow never overrides a configured deny rule" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();

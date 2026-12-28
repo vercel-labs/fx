@@ -5,6 +5,7 @@ const types = @import("../../shared/types.zig");
 const tool_result_errors = @import("../../tooling/tool_result_errors.zig");
 const host_target = @import("../../hosts/target.zig");
 const hooks_host = @import("../../hooks_host/hooks_host.zig");
+const host_hooks = @import("../../../host/hooks/hooks.zig");
 const runtime_user_hooks = @import("user_hooks.zig");
 const agent_stream_provider = @import("../stream_provider.zig");
 const child_env = @import("../../child_env/child_env.zig");
@@ -87,6 +88,8 @@ pub const LifecycleContext = struct {
     outcome_allocator: Allocator,
     /// The user's hooks runtime, or null when this surface runs none.
     user_hooks: ?*UserHooksRuntime = null,
+    /// The host hooks front door for this turn (hooks v2).
+    hooks: ?*host_hooks.Hooks = null,
     /// Whether only hooks a person trusted may run. Every surface keeps it on: a waiting hook never
     /// runs, and the default is the safe value.
     trust_required: bool = true,

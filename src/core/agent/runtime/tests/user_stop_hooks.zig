@@ -3,7 +3,9 @@ const types = @import("../../../shared/types.zig");
 const io_mod = @import("../../../shared/io.zig");
 const profile_paths = @import("../../../shared/profile_paths.zig");
 const testing_fifo = @import("../../../shared/testing_fifo.zig");
-const hooks_host = @import("../../../hooks_host/hooks_host.zig");
+const host_hooks = @import("../../../../host/hooks/hooks.zig");
+const host_trust = @import("../../../../host/hooks/trust.zig");
+const hooks_lib = @import("libfx_hooks");
 const folder_trust = @import("../../../folder_trust/folder_trust.zig");
 const worker_runtime = @import("../../worker_runtime.zig");
 const runtime_lifecycle = @import("../lifecycle.zig");
@@ -53,33 +55,34 @@ const StopFixture = struct {
         self.* = undefined;
     }
 
-    fn startRuntime(self: *StopFixture, alloc: Allocator, hooks_json: []const u8) !runtime_lifecycle.UserHooksRuntime {
+    fn startHook(self: *StopFixture, alloc: Allocator, event: []const u8, script_path: []const u8) !host_hooks.Hooks {
         const file_path = try profile_paths.rootPath(alloc, self.home, &.{"hooks.json"});
         defer alloc.free(file_path);
+        const hooks_json = try v2EventHooksJson(alloc, event, script_path);
+        defer alloc.free(hooks_json);
         try io_mod.writeFileAtomic(alloc, file_path, hooks_json);
         try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), file_path, std.Io.File.Permissions.fromMode(0o600), .{});
-        var listed = try hooks_host.folder_trust.review(alloc, .{ .home = self.home, .workspace_root = self.workspace });
-        defer listed.deinit();
-        _ = try folder_trust.apply(alloc, self.home, &listed);
-        var runtime = try runtime_lifecycle.UserHooksRuntime.init(alloc, .{
-            .enabled = true,
-            .home = self.home,
-            .workspace_root = self.workspace,
-        });
-        runtime.native.base_env = &self.env;
-        runtime.refresh();
-        return runtime;
+        const tag: hooks_lib.Tag = if (std.mem.eql(u8, event, "Stop")) .stop else if (std.mem.eql(u8, event, "PreToolUse")) .pre_tool_use else if (std.mem.eql(u8, event, "PostToolUse")) .post_tool_use else if (std.mem.eql(u8, event, "UserPromptSubmit")) .user_prompt_submit else if (std.mem.eql(u8, event, "SessionStart")) .session_start else unreachable;
+        const args = [_][]const u8{script_path};
+        const hook: hooks_lib.Hook = .{ .event = tag, .id = "test-hook", .command = "/bin/sh", .args = &args, .timeout = 60, .if_broken = .block };
+        var store: folder_trust.Store = .{};
+        defer store.deinit(alloc);
+        _ = try store.approveHook(alloc, file_path, hook.id, host_trust.hookHash(hook));
+        const trust_file = try folder_trust.path(alloc, self.home);
+        defer alloc.free(trust_file);
+        try folder_trust.save(alloc, trust_file, &store);
+        return try host_hooks.Hooks.init(alloc, .{ .enabled = true, .home = self.home, .place = .elsewhere });
     }
 };
 
-fn eventHooksJson(alloc: Allocator, event: []const u8, command: []const u8) ![]u8 {
+fn v2EventHooksJson(alloc: Allocator, event: []const u8, script_path: []const u8) ![]u8 {
     var escaped: std.ArrayList(u8) = .empty;
     defer escaped.deinit(alloc);
-    for (command) |byte| {
+    for (script_path) |byte| {
         if (byte == '"' or byte == '\\') try escaped.append(alloc, '\\');
         try escaped.append(alloc, byte);
     }
-    return std.mem.concat(alloc, u8, &.{ "{\"hooks\":{\"", event, "\":[{\"matcher\":\"*\",\"hooks\":[{\"type\":\"command\",\"command\":\"", escaped.items, "\"}]}]}}" });
+    return std.fmt.allocPrint(alloc, "{{\"hooks\":{{\"{s}\":[{{\"id\":\"test-hook\",\"command\":\"/bin/sh\",\"args\":[\"{s}\"]}}]}}}}", .{ event, escaped.items });
 }
 
 fn readOutput(alloc: Allocator, fixture: *StopFixture, name: []const u8) ![]u8 {
@@ -99,32 +102,33 @@ fn workspaceFifoPath(alloc: Allocator, fixture: *StopFixture, name: []const u8) 
     return std.Io.Dir.path.joinZ(alloc, &.{ fixture.workspace, name });
 }
 
-/// A real user hook in a temporary profile, running `stop-hook.sh` from the workspace.
+/// A real v2 hook in a temporary profile, running `stop-hook.sh` from the workspace.
 const UserStopHook = struct {
     fixture: StopFixture,
-    runtime: runtime_lifecycle.UserHooksRuntime,
+    hooks: host_hooks.Hooks,
 
     fn initScript(alloc: Allocator, event: []const u8, script_body: []const u8) !UserStopHook {
         var fixture = try StopFixture.init(alloc);
         errdefer fixture.deinit(alloc);
         const script_path = try std.Io.Dir.path.join(alloc, &.{ fixture.workspace, "stop-hook.sh" });
         defer alloc.free(script_path);
-        try io_mod.writeFileAtomic(alloc, script_path, script_body);
-        const hooks_json = try eventHooksJson(alloc, event, "sh stop-hook.sh");
-        defer alloc.free(hooks_json);
-        const runtime = try fixture.startRuntime(alloc, hooks_json);
-        return .{ .fixture = fixture, .runtime = runtime };
+        const script_text = try std.fmt.allocPrint(alloc, "#!{s}\n{s}", .{ "/bin/sh", script_body });
+        defer alloc.free(script_text);
+        try io_mod.writeFileAtomic(alloc, script_path, script_text);
+        try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), script_path, std.Io.File.Permissions.fromMode(0o755), .{});
+        const hooks = try fixture.startHook(alloc, event, script_path);
+        return .{ .fixture = fixture, .hooks = hooks };
     }
 
     fn deinit(self: *UserStopHook, alloc: Allocator) void {
-        self.runtime.deinit();
+        self.hooks.deinit();
         self.fixture.deinit(alloc);
     }
 
     fn lifecycle(self: *UserStopHook, alloc: Allocator) runtime_lifecycle.LifecycleContext {
-        self.runtime.native.base_env = &self.fixture.env;
         var context = test_support.testLifecycleContext(LifecycleView.empty(), alloc, self.fixture.workspace);
-        context.user_hooks = &self.runtime;
+        context.scope.session_id = "stop-test-session";
+        context.hooks = &self.hooks;
         return context;
     }
 
@@ -270,6 +274,10 @@ const TurnRun = struct {
     step_limit: ?usize = null,
 
     fn initWithScript(self: *TurnRun, alloc: Allocator, script_body: []const u8, step_limit: ?usize) !void {
+        return self.initWithEventScript(alloc, "Stop", script_body, step_limit);
+    }
+
+    fn initWithEventScript(self: *TurnRun, alloc: Allocator, event: []const u8, script_body: []const u8, step_limit: ?usize) !void {
         self.* = .{
             .deps = FakeAgentRuntimeDeps.init(alloc),
             .hook = undefined,
@@ -277,7 +285,7 @@ const TurnRun = struct {
         };
         errdefer self.deps.deinit();
         errdefer self.worker.deinit(alloc);
-        self.hook = try UserStopHook.initScript(alloc, "Stop", script_body);
+        self.hook = try UserStopHook.initScript(alloc, event, script_body);
         errdefer self.hook.deinit(alloc);
         try self.worker.admitInteractivePrompt(alloc, try ownedWorkerPrompt(alloc, "user prompt"));
         self.work = (try self.worker.tryTakeNextWork(alloc)) orelse return error.TestExpectedQueuedWork;
@@ -675,4 +683,461 @@ test "a provider-run tool and a malformed call start no user PreToolUse hook" {
     const log = try hook.output(alloc, "workspace/pre-tool.log");
     defer alloc.free(log);
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, log, "ran\n"));
+}
+
+test "a PreToolUse hook deny stops the tool and gives the reason" {
+    const alloc = std.testing.allocator;
+    var hook = try UserStopHook.initScript(alloc, "PreToolUse",
+        \\printf '%s' '{"decision":"deny","reason":"NO_ENTRY"}'
+        \\
+    );
+    defer hook.deinit(alloc);
+    const calls = [_]ToolCall{toolCall("call_deny", "read_file", "{\"path\":\"README.md\"}")};
+    var gateway = FakeGateway.init(alloc, &.{
+        .{ .tool_calls = &calls },
+        .{ .content = "after deny" },
+    });
+    defer gateway.deinit();
+    var deps = FakeAgentRuntimeDeps.init(alloc);
+    defer deps.deinit();
+    var fixture = PromptFixture{};
+
+    try test_support.runFakePromptWithLifecycle(&gateway, &deps, fixture.config(), fixture.job(), hook.lifecycle(alloc));
+
+    try std.testing.expectEqual(@as(usize, 0), deps.executed_names.items.len);
+    try std.testing.expect(deps.system_notices.items.len > 0);
+    var found = false;
+    for (deps.system_notices.items) |notice| if (std.mem.find(u8, notice, "NO_ENTRY") != null) {
+        found = true;
+    };
+    try std.testing.expect(found);
+}
+
+test "a PreToolUse hook sees the exact tool input JSON" {
+    const alloc = std.testing.allocator;
+    var hook = try UserStopHook.initScript(alloc, "PreToolUse",
+        \\cat > seen.json
+        \\printf '%s' '{"decision":"allow"}'
+        \\
+    );
+    defer hook.deinit(alloc);
+    const calls = [_]ToolCall{toolCall("call_input", "read_file", "{\"path\":\"README.md\"}")};
+    var gateway = FakeGateway.init(alloc, &.{
+        .{ .tool_calls = &calls },
+        .{ .content = "done" },
+    });
+    defer gateway.deinit();
+    var deps = FakeAgentRuntimeDeps.init(alloc);
+    defer deps.deinit();
+    var fixture = PromptFixture{};
+
+    try test_support.runFakePromptWithLifecycle(&gateway, &deps, fixture.config(), fixture.job(), hook.lifecycle(alloc));
+
+    try std.testing.expectEqual(@as(usize, 1), deps.executed_names.items.len);
+    const seen = try hook.output(alloc, "workspace/seen.json");
+    defer alloc.free(seen);
+    try std.testing.expect(std.mem.find(u8, seen, "\"tool_name\":\"read_file\"") != null);
+    try std.testing.expect(std.mem.find(u8, seen, "\"tool_input\":{\"path\":\"README.md\"}") != null);
+}
+
+test "a cancel during a user UserPromptSubmit hook sends no request and saves nothing" {
+    const alloc = std.testing.allocator;
+    var turn: TurnRun = undefined;
+    try turn.initWithEventScript(alloc, "UserPromptSubmit",
+        \\echo ran >> pre-prompt.log
+        \\printf x > started
+        \\sleep 20
+        \\
+    , null);
+    defer turn.deinit(alloc);
+    const started_fifo = try workspaceFifoPath(alloc, &turn.hook.fixture, "started");
+    defer alloc.free(started_fifo);
+    try testing_fifo.makeFifo(started_fifo.ptr);
+    var started_guard: testing_fifo.WriterGuard = .{ .bound_ms = hook_start_bound_ms };
+    try started_guard.start(started_fifo.ptr);
+    var guard_finished = false;
+    defer if (!guard_finished) started_guard.finish();
+    var gateway = FakeGateway.init(alloc, &.{.{ .content = "NEVER_SENT" }});
+    defer gateway.deinit();
+    var canceller: CancelWhenStarts = .{
+        .fifo = started_fifo.ptr,
+        .guard = &started_guard,
+        .cancel = &turn.worker.worker_cancel_requested,
+    };
+    const thread = try std.Thread.spawn(.{}, CancelWhenStarts.run, .{&canceller});
+
+    turn.run(alloc, &gateway) catch |err| try std.testing.expect(err == error.Cancelled);
+    thread.join();
+    started_guard.finish();
+    guard_finished = true;
+
+    try std.testing.expectEqual(@as(?anyerror, null), canceller.failure);
+    try std.testing.expect(!started_guard.fired.load(.seq_cst));
+    try std.testing.expectEqual(@as(usize, 0), gateway.request_bodies.items.len);
+    try std.testing.expectEqual(@as(usize, 0), turn.deps.history_turns.items.len);
+    const log = try turn.hook.output(alloc, "workspace/pre-prompt.log");
+    defer alloc.free(log);
+    try std.testing.expect(std.mem.find(u8, log, "ran\n") != null);
+}
+
+test "a cancel during a user PreToolUse hook starts no tool and kills the hook" {
+    const alloc = std.testing.allocator;
+    var turn: TurnRun = undefined;
+    try turn.initWithEventScript(alloc, "PreToolUse",
+        \\echo ran >> pre-tool-cancel.log
+        \\printf x > started
+        \\sleep 20
+        \\
+    , null);
+    defer turn.deinit(alloc);
+    const started_fifo = try workspaceFifoPath(alloc, &turn.hook.fixture, "started");
+    defer alloc.free(started_fifo);
+    try testing_fifo.makeFifo(started_fifo.ptr);
+    var started_guard: testing_fifo.WriterGuard = .{ .bound_ms = hook_start_bound_ms };
+    try started_guard.start(started_fifo.ptr);
+    var guard_finished = false;
+    defer if (!guard_finished) started_guard.finish();
+    const calls = [_]ToolCall{toolCall("call_cancel", "read_file", "{\"path\":\"README.md\"}")};
+    var gateway = FakeGateway.init(alloc, &.{.{ .tool_calls = &calls }});
+    defer gateway.deinit();
+    var canceller: CancelWhenStarts = .{
+        .fifo = started_fifo.ptr,
+        .guard = &started_guard,
+        .cancel = &turn.worker.worker_cancel_requested,
+    };
+    const thread = try std.Thread.spawn(.{}, CancelWhenStarts.run, .{&canceller});
+
+    turn.run(alloc, &gateway) catch |err| try std.testing.expect(err == error.Cancelled or err == error.TestUnexpectedResult);
+    thread.join();
+    started_guard.finish();
+    guard_finished = true;
+
+    try std.testing.expectEqual(@as(?anyerror, null), canceller.failure);
+    try std.testing.expect(!started_guard.fired.load(.seq_cst));
+    try std.testing.expectEqual(@as(usize, 0), turn.deps.executed_names.items.len);
+    const log = try turn.hook.output(alloc, "workspace/pre-tool-cancel.log");
+    defer alloc.free(log);
+    try std.testing.expect(std.mem.find(u8, log, "ran\n") != null);
+}
+
+test "a steering message during a user UserPromptSubmit hook joins the turn" {
+    const alloc = std.testing.allocator;
+    var turn: TurnRun = undefined;
+    try turn.initWithEventScript(alloc, "UserPromptSubmit",
+        \\echo start >> pre-prompt-steer.log
+        \\if [ ! -e passed ]; then touch passed; printf x > started; sleep 20; fi
+        \\echo done >> pre-prompt-steer.log
+        \\
+    , null);
+    defer turn.deinit(alloc);
+    const started_fifo = try workspaceFifoPath(alloc, &turn.hook.fixture, "started");
+    defer alloc.free(started_fifo);
+    try testing_fifo.makeFifo(started_fifo.ptr);
+    var started_guard: testing_fifo.WriterGuard = .{ .bound_ms = hook_start_bound_ms };
+    try started_guard.start(started_fifo.ptr);
+    var guard_finished = false;
+    defer if (!guard_finished) started_guard.finish();
+    var gateway = FakeGateway.init(alloc, &.{ .{ .content = "First answer" }, .{ .content = "Updated answer" } });
+    defer gateway.deinit();
+    var steer: SteerWhenStarts = .{
+        .alloc = alloc,
+        .started_fifo = started_fifo.ptr,
+        .started_guard = &started_guard,
+        .worker = &turn.worker,
+        .text = "STEER_DURING_USER_PROMPT_SUBMIT",
+    };
+    const thread = try std.Thread.spawn(.{}, SteerWhenStarts.run, .{&steer});
+
+    try turn.run(alloc, &gateway);
+    thread.join();
+    started_guard.finish();
+    guard_finished = true;
+
+    try std.testing.expectEqual(@as(?anyerror, null), steer.failure);
+    try std.testing.expect(steer.admitted);
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+    try test_support.expectBodyContainsInOrder(&gateway, 0, &.{ "user prompt", "user_steering", "STEER_DURING_USER_PROMPT_SUBMIT" });
+    try turn.expectOneCompletedTurn("First answer", 0);
+    const log = try turn.hook.output(alloc, "workspace/pre-prompt-steer.log");
+    defer alloc.free(log);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, log, "start\n"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, log, "done\n"));
+}
+
+test "a steering message during a user PreToolUse hook waits for the tool phase and joins after the tool" {
+    const alloc = std.testing.allocator;
+    var turn: TurnRun = undefined;
+    try turn.initWithEventScript(alloc, "PreToolUse",
+        \\echo ran >> pre-tool-steer.log
+        \\printf x > started
+        \\sleep 1
+        \\printf '%s' '{"decision":"allow"}'
+        \\
+    , null);
+    defer turn.deinit(alloc);
+    const started_fifo = try workspaceFifoPath(alloc, &turn.hook.fixture, "started");
+    defer alloc.free(started_fifo);
+    try testing_fifo.makeFifo(started_fifo.ptr);
+    var started_guard: testing_fifo.WriterGuard = .{ .bound_ms = hook_start_bound_ms };
+    try started_guard.start(started_fifo.ptr);
+    var guard_finished = false;
+    defer if (!guard_finished) started_guard.finish();
+    const calls = [_]ToolCall{toolCall("call_steer", "read_file", "{\"path\":\"README.md\"}")};
+    var gateway = FakeGateway.init(alloc, &.{
+        .{ .tool_calls = &calls },
+        .{ .content = "Updated answer" },
+    });
+    defer gateway.deinit();
+    var steer: SteerWhenStarts = .{
+        .alloc = alloc,
+        .started_fifo = started_fifo.ptr,
+        .started_guard = &started_guard,
+        .worker = &turn.worker,
+        .text = "STEER_DURING_PRE_TOOL_USE",
+    };
+    const thread = try std.Thread.spawn(.{}, SteerWhenStarts.run, .{&steer});
+
+    try turn.run(alloc, &gateway);
+    thread.join();
+    started_guard.finish();
+    guard_finished = true;
+
+    try std.testing.expectEqual(@as(?anyerror, null), steer.failure);
+    try std.testing.expect(steer.admitted);
+    try std.testing.expectEqual(@as(usize, 1), turn.deps.executed_names.items.len);
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try test_support.expectBodyContainsInOrder(&gateway, 1, &.{ "user_steering", "STEER_DURING_PRE_TOOL_USE" });
+    try turn.expectOneCompletedTurn("Updated answer", 0);
+}
+
+test "a UserPromptSubmit deny runs again after steering and sends no model request" {
+    const alloc = std.testing.allocator;
+    var turn: TurnRun = undefined;
+    try turn.initWithEventScript(alloc, "UserPromptSubmit",
+        \\echo start >> pre-prompt-deny.log
+        \\if [ ! -e passed ]; then touch passed; printf x > started; sleep 20; fi
+        \\echo done >> pre-prompt-deny.log
+        \\printf '%s' '{"decision":"deny","reason":"NO_AFTER_STEER"}'
+        \\
+    , null);
+    defer turn.deinit(alloc);
+    const started_fifo = try workspaceFifoPath(alloc, &turn.hook.fixture, "started");
+    defer alloc.free(started_fifo);
+    try testing_fifo.makeFifo(started_fifo.ptr);
+    var started_guard: testing_fifo.WriterGuard = .{ .bound_ms = hook_start_bound_ms };
+    try started_guard.start(started_fifo.ptr);
+    var guard_finished = false;
+    defer if (!guard_finished) started_guard.finish();
+    var gateway = FakeGateway.init(alloc, &.{.{ .content = "NEVER_SENT" }});
+    defer gateway.deinit();
+    var steer: SteerWhenStarts = .{
+        .alloc = alloc,
+        .started_fifo = started_fifo.ptr,
+        .started_guard = &started_guard,
+        .worker = &turn.worker,
+        .text = "STEER_WITH_DENIED_PROMPT",
+    };
+    const thread = try std.Thread.spawn(.{}, SteerWhenStarts.run, .{&steer});
+
+    try turn.run(alloc, &gateway);
+    thread.join();
+    started_guard.finish();
+    guard_finished = true;
+
+    try std.testing.expectEqual(@as(?anyerror, null), steer.failure);
+    try std.testing.expect(steer.admitted);
+    try std.testing.expectEqual(@as(usize, 0), gateway.request_bodies.items.len);
+    try std.testing.expectEqual(@as(usize, 0), turn.deps.history_turns.items.len);
+    var found = false;
+    for (turn.deps.system_notices.items) |notice| if (std.mem.find(u8, notice, "NO_AFTER_STEER") != null) {
+        found = true;
+    };
+    try std.testing.expect(found);
+    const log = try turn.hook.output(alloc, "workspace/pre-prompt-deny.log");
+    defer alloc.free(log);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, log, "start\n"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, log, "done\n"));
+}
+
+test "a SessionStart hook runs again after steering and adds its context" {
+    const alloc = std.testing.allocator;
+    var turn: TurnRun = undefined;
+    try turn.initWithEventScript(alloc, "SessionStart",
+        \\echo start >> session-start-steer.log
+        \\if [ ! -e passed ]; then touch passed; printf x > started; sleep 20; fi
+        \\echo done >> session-start-steer.log
+        \\printf '%s' '{"additional_context":"SESSION_AFTER_STEER"}'
+        \\
+    , null);
+    defer turn.deinit(alloc);
+    const started_fifo = try workspaceFifoPath(alloc, &turn.hook.fixture, "started");
+    defer alloc.free(started_fifo);
+    try testing_fifo.makeFifo(started_fifo.ptr);
+    var started_guard: testing_fifo.WriterGuard = .{ .bound_ms = hook_start_bound_ms };
+    try started_guard.start(started_fifo.ptr);
+    var guard_finished = false;
+    defer if (!guard_finished) started_guard.finish();
+    var gateway = FakeGateway.init(alloc, &.{.{ .content = "First answer" }});
+    defer gateway.deinit();
+    var steer: SteerWhenStarts = .{
+        .alloc = alloc,
+        .started_fifo = started_fifo.ptr,
+        .started_guard = &started_guard,
+        .worker = &turn.worker,
+        .text = "STEER_DURING_SESSION_START",
+    };
+    const thread = try std.Thread.spawn(.{}, SteerWhenStarts.run, .{&steer});
+
+    try turn.run(alloc, &gateway);
+    thread.join();
+    started_guard.finish();
+    guard_finished = true;
+
+    try std.testing.expectEqual(@as(?anyerror, null), steer.failure);
+    try std.testing.expect(steer.admitted);
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+    try test_support.expectBodyContainsInOrder(&gateway, 0, &.{ "SESSION_AFTER_STEER", "user prompt", "user_steering", "STEER_DURING_SESSION_START" });
+    try turn.expectOneCompletedTurn("First answer", 0);
+    const log = try turn.hook.output(alloc, "workspace/session-start-steer.log");
+    defer alloc.free(log);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, log, "start\n"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, log, "done\n"));
+}
+
+test "a steering message during a user PreToolUse hook cancels the tool and continues the turn" {
+    const alloc = std.testing.allocator;
+    var hook = try UserStopHook.initScript(alloc, "PreToolUse",
+        \\echo start >> pre-tool-steer-cancel.log
+        \\printf x > started
+        \\sleep 20
+        \\
+    );
+    defer hook.deinit(alloc);
+    const started_fifo = try workspaceFifoPath(alloc, &hook.fixture, "started");
+    defer alloc.free(started_fifo);
+    try testing_fifo.makeFifo(started_fifo.ptr);
+    var started_guard: testing_fifo.WriterGuard = .{ .bound_ms = hook_start_bound_ms };
+    try started_guard.start(started_fifo.ptr);
+    var guard_finished = false;
+    defer if (!guard_finished) started_guard.finish();
+    const calls = [_]ToolCall{toolCall("call_steer_cancel", "read_file", "{\"path\":\"README.md\"}")};
+    var gateway = FakeGateway.init(alloc, &.{
+        .{ .tool_calls = &calls },
+        .{ .content = "Updated answer" },
+    });
+    defer gateway.deinit();
+    var deps = FakeAgentRuntimeDeps.init(alloc);
+    defer deps.deinit();
+    var fixture = PromptFixture{};
+    const steering = [_][]const u8{"STEER_CANCELS_PRE_TOOL_USE"};
+    deps.immediate_steering_messages = &steering;
+    deps.immediate_steering_cancel_flag = &fixture.cancel_flag;
+    var canceller: CancelWhenStarts = .{
+        .fifo = started_fifo.ptr,
+        .guard = &started_guard,
+        .cancel = &fixture.cancel_flag,
+    };
+    const thread = try std.Thread.spawn(.{}, CancelWhenStarts.run, .{&canceller});
+
+    try test_support.runFakePromptWithLifecycle(&gateway, &deps, fixture.config(), fixture.job(), hook.lifecycle(alloc));
+    thread.join();
+    started_guard.finish();
+    guard_finished = true;
+
+    try std.testing.expectEqual(@as(?anyerror, null), canceller.failure);
+    try std.testing.expect(canceller.fired);
+    try std.testing.expect(!started_guard.fired.load(.seq_cst));
+    try std.testing.expectEqual(@as(usize, 0), deps.executed_names.items.len);
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try test_support.expectBodyContainsInOrder(&gateway, 1, &.{ "user_steering", "STEER_CANCELS_PRE_TOOL_USE" });
+    try std.testing.expectEqual(types.TurnPresentationOutcome.completed, deps.finalized_outcome.?);
+    const log = try hook.output(alloc, "workspace/pre-tool-steer-cancel.log");
+    defer alloc.free(log);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, log, "start\n"));
+}
+
+test "hooks on with no session ID still run a hook with the unsaved ID" {
+    const alloc = std.testing.allocator;
+    var hook = try UserStopHook.initScript(alloc, "PreToolUse",
+        \\cat > seen.json
+        \\printf '%s' '{"decision":"allow"}'
+        \\
+    );
+    defer hook.deinit(alloc);
+    const calls = [_]ToolCall{toolCall("call_no_session", "read_file", "{\"path\":\"README.md\"}")};
+    var gateway = FakeGateway.init(alloc, &.{
+        .{ .tool_calls = &calls },
+        .{ .content = "done" },
+    });
+    defer gateway.deinit();
+    var deps = FakeAgentRuntimeDeps.init(alloc);
+    defer deps.deinit();
+    var fixture = PromptFixture{};
+    var lifecycle = hook.lifecycle(alloc);
+    lifecycle.scope.session_id = null;
+
+    try test_support.runFakePromptWithLifecycle(&gateway, &deps, fixture.config(), fixture.job(), lifecycle);
+
+    try std.testing.expectEqual(@as(usize, 1), deps.executed_names.items.len);
+    const seen = try hook.output(alloc, "workspace/seen.json");
+    defer alloc.free(seen);
+    try std.testing.expect(std.mem.find(u8, seen, "\"session_id\":\"unsaved\"") != null);
+}
+
+test "a broken PreToolUse hook gives the model the first line the person sees" {
+    const alloc = std.testing.allocator;
+    var hook = try UserStopHook.initScript(alloc, "PreToolUse",
+        \\exit 2
+        \\
+    );
+    defer hook.deinit(alloc);
+    const calls = [_]ToolCall{toolCall("call_broken", "read_file", "{\"path\":\"README.md\"}")};
+    var gateway = FakeGateway.init(alloc, &.{
+        .{ .tool_calls = &calls },
+        .{ .content = "after broken hook" },
+    });
+    defer gateway.deinit();
+    var deps = FakeAgentRuntimeDeps.init(alloc);
+    defer deps.deinit();
+    var fixture = PromptFixture{};
+
+    try test_support.runFakePromptWithLifecycle(&gateway, &deps, fixture.config(), fixture.job(), hook.lifecycle(alloc));
+
+    try std.testing.expectEqual(@as(usize, 0), deps.executed_names.items.len);
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try std.testing.expect(std.mem.find(u8, gateway.request_bodies.items[1], "Hook test-hook broke, so fx blocked read_file: it exited with code 2.") != null);
+    try std.testing.expect(std.mem.find(u8, gateway.request_bodies.items[1], "a hook broke") == null);
+}
+
+test "a changed PreToolUse hook gives the model the first line the person sees" {
+    const alloc = std.testing.allocator;
+    var hook = try UserStopHook.initScript(alloc, "PreToolUse",
+        \\printf '%s' '{"decision":"allow"}'
+        \\
+    );
+    defer hook.deinit(alloc);
+    const file_path = try profile_paths.rootPath(alloc, hook.fixture.home, &.{"hooks.json"});
+    defer alloc.free(file_path);
+    try io_mod.writeFileAtomic(alloc, file_path, "{\"hooks\":{\"PreToolUse\":[{\"id\":\"test-hook\",\"command\":\"/bin/sh\",\"args\":[\"-c\",\"true\"]}]}}");
+    const calls = [_]ToolCall{toolCall("call_changed", "read_file", "{\"path\":\"README.md\"}")};
+    var gateway = FakeGateway.init(alloc, &.{
+        .{ .tool_calls = &calls },
+        .{ .content = "after changed hook" },
+    });
+    defer gateway.deinit();
+    var deps = FakeAgentRuntimeDeps.init(alloc);
+    defer deps.deinit();
+    var fixture = PromptFixture{};
+
+    try test_support.runFakePromptWithLifecycle(&gateway, &deps, fixture.config(), fixture.job(), hook.lifecycle(alloc));
+
+    const first_line = "Hook test-hook changed since you trusted it, so fx blocked read_file.";
+    try std.testing.expectEqual(@as(usize, 0), deps.executed_names.items.len);
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try std.testing.expect(std.mem.find(u8, gateway.request_bodies.items[1], first_line) != null);
+    var found = false;
+    for (deps.system_notices.items) |notice| if (std.mem.find(u8, notice, first_line) != null) {
+        found = true;
+    };
+    try std.testing.expect(found);
 }

@@ -2,6 +2,7 @@ const std = @import("std");
 const skill_invocation = @import("../skills/skill_invocation.zig");
 const agent_runtime = @import("../agent/agent_runtime.zig");
 const runtime_lifecycle = @import("../agent/runtime/lifecycle.zig");
+const host_hooks = @import("../../host/hooks/hooks.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
@@ -77,6 +78,7 @@ pub const Config = struct {
     workspace_capture: ?turn_capture.Target = null,
     /// The parent's hooks runtime, or null when hooks run nowhere on this surface.
     user_hooks: ?*runtime_lifecycle.UserHooksRuntime = null,
+    hooks: ?*host_hooks.Hooks = null,
     /// Whether only hooks a person trusted may run here. Always true in production; the default is the safe value.
     hooks_trust_required: bool = true,
     /// The surface's rule for the credential of a child's route, the one its
@@ -509,6 +511,7 @@ pub fn run(
             },
             .outcome_allocator = turn.alloc,
             .user_hooks = config.user_hooks,
+            .hooks = config.hooks,
             .trust_required = config.hooks_trust_required,
             .parent_session_id = admission.parent_id,
             // The same chat and name as the child's programs get (`Context.toolContext`).
