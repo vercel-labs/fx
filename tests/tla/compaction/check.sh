@@ -48,7 +48,7 @@
 # It must pass; mutation-refold-keeps-bound, a repair that leaves them raw,
 # mutation-refold-misses-open-turn, a resume that does not count the running
 # turn's kept steps, and mutation-blocked-refold-sends, a turn that sends its
-# step after a PreCompact hook blocked the repair, must violate SentAfterRead.
+# first step without the required refold, must violate SentAfterRead.
 #
 # provider-compaction-refold-effort.cfg runs the same with two efforts: the
 # repair drops the summarized turns' updates and the turn decides again, so

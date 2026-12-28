@@ -3,7 +3,7 @@ EXTENDS Naturals, Sequences, FiniteSets
 CONSTANT MaxMessages, MaxSteps
 \* "recovery" is fx's own prompt to a stalled turn (src/core/shared/recovery_prompt.zig).
 \* "notice" is a tool's notice to the model, such as the Vision outage, and "hook" is a
-\* Stop hook's message to continue the turn. All three are messages fx sends on its own,
+\* Stop hook's continuation message. All three are messages fx sends on its own,
 \* which the saved turn keeps inside the same marker.
 Kinds == {"steering", "restored", "feedback", "recovery", "notice", "hook", "plain"}
 Entry == [kind : Kinds, after : 0..MaxSteps, valid : BOOLEAN]

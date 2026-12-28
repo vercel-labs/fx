@@ -81,8 +81,8 @@ Cat(s) == IF s = <<>> THEN <<>> ELSE Head(s) \o Cat(Tail(s))
 \* What fx writes to the client about a child. Today it writes nothing.
 ToClient(msgs) == IF Rules THEN msgs ELSE <<>>
 
-\* The client knows a child's id: from its announcement or, today, from the
-\* hooks and the report.
+\* The client knows a child's id: from its announcement or, today, from
+\* the report.
 KnowsChild(k) == seen[k] \/ ~Rules
 
 Init ==

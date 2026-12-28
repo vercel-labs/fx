@@ -6,7 +6,7 @@
 # saved-turn.cfg must pass: the next turn's request starts with the turn's last
 # request, and so does each request of a turn with the one before it. It is the
 # design fx implements: a tool's notice joins once its step's results and
-# feedback are in, the notice and a Stop hook's message are marked as fx's own
+# feedback are in, the notice and a Stop hook's continuation message are marked as fx's own
 # steering so the save keeps them, and a boundary's notes join before the
 # steering the last step ended with. A UserPromptSubmit hook's context is fx's own
 # steering too: it joins the first request, and the save keeps it at boundary 0.
@@ -24,7 +24,7 @@
 #
 #   notice-inline     a tool's notice between two results of its step   ResultsTogether
 #   notice-plain      a tool's notice with no marker, dropped by the save  NothingDropped
-#   hook-plain        a Stop hook's message with no marker               NothingDropped
+#   hook-plain        a Stop hook's continuation message with no marker   NothingDropped
 #   steering-first    a restore that puts steering before notes          RoundTrip
 #   prefix-dropped    the save forgets the assistant message before steering  NothingDropped
 #

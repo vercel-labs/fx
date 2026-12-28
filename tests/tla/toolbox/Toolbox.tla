@@ -62,12 +62,13 @@ AllowSources == {"full_access", "rule_allow", "grant", "hook_allow", "reviewer_a
 
 \* The sources a call can get, given its hook answer, whether a configured deny
 \* covers it, and whether the session is in full access. The order follows the
-\* code: a hook deny is refused before admission (user_hooks.zig:707-719); full
-\* access approves before the configured rules unless a hook asks
-\* (tool_admission.zig:1574-1582); a configured deny refuses (:1594-1596); a hook
-\* allow approves without the reviewer or the prompt (:1686-1692); a hook ask
-\* prompts the person (:1635-1654). Configured asks and remembered session
-\* approvals are not modeled.
+\* code: a hook deny is refused before admission
+\* (`src/core/agent/runtime/hook_events.zig:182-203`); full access approves
+\* before the configured rules unless a hook asks
+\* (`src/core/tooling/tool_admission.zig:2806-2816`); a configured deny refuses
+\* (:2850-2872); a hook allow approves without the reviewer or the prompt
+\* (:3026-3033); a hook ask prompts the person (:2958-2986). Configured asks
+\* and remembered session approvals are not modeled.
 Decide(hook, covered, full) ==
     IF hook = "deny" THEN {"hook_deny"}
     ELSE IF full /\ hook # "ask" THEN {"full_access"}
