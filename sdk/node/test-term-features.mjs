@@ -117,7 +117,7 @@ for (const text of ["/provider ", "/login "]) {
   runtime.write(text);
   await waitFor(() => grid().includes(`┃ ${text.trimEnd()}`), `${text.trimEnd()} typed`);
   await flush();
-  assert.ok(!grid().includes("no matching providers"), `${text.trimEnd()} opened an empty provider column:\n${grid()}`);
+  assert.ok(!grid().includes("No matching providers"), `${text.trimEnd()} opened an empty provider column:\n${grid()}`);
   runtime.write("\x7f".repeat(text.length));
   await waitFor(() => !grid().includes(`┃ ${text.trimEnd()}`), `${text.trimEnd()} erased`);
 }
@@ -128,7 +128,7 @@ await command("/skills list", "Skills are unavailable in this host");
 runtime.write("/model\r");
 await waitFor(() => grid().includes("feature-model") && grid().includes("other-model"), "model catalog menu");
 runtime.write("\x1b");
-await waitFor(() => !/^models\s/m.test(grid()), "model catalog close");
+await waitFor(() => !/^Models\s/m.test(grid()), "model catalog close");
 
 runtime.write("/exit\r");
 const code = await Promise.race([runtime.exited, new Promise((_, reject) => setTimeout(() => reject(new Error("exit timeout")), 5000))]);

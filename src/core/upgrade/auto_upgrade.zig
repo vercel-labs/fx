@@ -128,7 +128,7 @@ pub const RestartWait = enum {
     releasing,
 };
 
-const restart_wait_label = "restart pending · ctrl+g to cancel";
+const restart_wait_label = "Restart pending · ctrl+g to cancel";
 
 pub const AutoUpgrade = struct {
     state: std.atomic.Value(u8) = std.atomic.Value(u8).init(@backingInt(State.idle)),
@@ -276,16 +276,16 @@ pub const AutoUpgrade = struct {
 
     pub fn statusLabel(self: *AutoUpgrade, buf: []u8) []const u8 {
         if (self.restart == .waiting) return restart_wait_label;
-        if (self.restart == .when_idle) return "update ready · restarts when idle · ctrl+g to cancel";
+        if (self.restart == .when_idle) return "Update ready · restarts when idle · ctrl+g to cancel";
         const state = self.getState();
         switch (state) {
             .downloading => {
                 var ver_buf: [32]u8 = undefined;
                 const ver = self.getLatestVersion(&ver_buf);
-                return fmt_rt.bufPrint(buf, "updating to {s}...", .{ver}) catch "";
+                return fmt_rt.bufPrint(buf, "Updating to {s}...", .{ver}) catch "";
             },
-            .ready => return "update ready: ctrl+g to reload",
-            .failed => return "update failed",
+            .ready => return "Update ready: ctrl+g to reload",
+            .failed => return "Update failed",
             else => return "",
         }
     }
@@ -707,7 +707,7 @@ test "statusLabel downloading shows ellipsis" {
     au.setState(.downloading);
     var buf: [64]u8 = undefined;
     const label = au.statusLabel(&buf);
-    try std.testing.expectEqualStrings("updating to 0.3.0...", label);
+    try std.testing.expectEqualStrings("Updating to 0.3.0...", label);
 }
 
 test "statusLabel ready explains ctrl+g reload" {
@@ -715,7 +715,7 @@ test "statusLabel ready explains ctrl+g reload" {
     au.setState(.ready);
     var buf: [64]u8 = undefined;
     const label = au.statusLabel(&buf);
-    try std.testing.expectEqualStrings("update ready: ctrl+g to reload", label);
+    try std.testing.expectEqualStrings("Update ready: ctrl+g to reload", label);
 }
 
 test "setLatestVersion stores normalized version" {
@@ -770,9 +770,9 @@ test "a waiting restart says how to cancel it" {
     var au = AutoUpgrade{};
     var buf: [64]u8 = undefined;
     au.restart = .waiting;
-    try std.testing.expectEqualStrings("restart pending · ctrl+g to cancel", au.statusLabel(&buf));
+    try std.testing.expectEqualStrings("Restart pending · ctrl+g to cancel", au.statusLabel(&buf));
     au.restart = .none;
-    try std.testing.expect(!std.mem.eql(u8, "restart pending · ctrl+g to cancel", au.statusLabel(&buf)));
+    try std.testing.expect(!std.mem.eql(u8, "Restart pending · ctrl+g to cancel", au.statusLabel(&buf)));
 }
 
 test "statusLabel waiting returns empty" {
@@ -788,7 +788,7 @@ test "a restart a prompt put off until idle says so, and an exit before it drops
     var buf: [64]u8 = undefined;
     try au.requestRelaunch("/tmp/fx-upgraded");
     au.restart = .when_idle;
-    try std.testing.expectEqualStrings("update ready · restarts when idle · ctrl+g to cancel", au.statusLabel(&buf));
+    try std.testing.expectEqualStrings("Update ready · restarts when idle · ctrl+g to cancel", au.statusLabel(&buf));
     try std.testing.expect(au.takeRelaunchRequest() == null);
 }
 
@@ -811,7 +811,7 @@ test "statusLabel failed shows update failed" {
     au.setState(.failed);
     var buf: [64]u8 = undefined;
     const label = au.statusLabel(&buf);
-    try std.testing.expectEqualStrings("update failed", label);
+    try std.testing.expectEqualStrings("Update failed", label);
 }
 
 test "footer statuses for downloading, ready and failed all say update" {
@@ -821,7 +821,7 @@ test "footer statuses for downloading, ready and failed all say update" {
     for ([_]State{ .downloading, .ready, .failed }) |state| {
         au.setState(state);
         const label = au.statusLabel(&buf);
-        try std.testing.expect(std.mem.find(u8, label, "updat") != null);
+        try std.testing.expect(std.mem.find(u8, label, "Updat") != null);
     }
 }
 

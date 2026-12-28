@@ -51,8 +51,10 @@ const secret = @import("../../auth/secret.zig");
 const auth_transition = @import("../../auth/auth_transition.zig");
 const credentials = @import("../../auth/credentials.zig");
 const credential_authority = @import("../../auth/credential_authority.zig");
+const model_tool_schema = @import("../../tooling/model_tool_schema.zig");
 const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
 const tool_input_repair = @import("../../tooling/tool_input_repair.zig");
+const tool_projection = @import("../../tooling/tool_projection.zig");
 const command_result_mapping = @import("../../tooling/command_result_mapping.zig");
 const tooling_presentation = @import("../../tooling/tool_presentation.zig");
 const tool_result_errors = @import("../../tooling/tool_result_errors.zig");
@@ -4609,6 +4611,7 @@ const LiveTargetFailure = struct {
 
 fn resolveLiveToolAuthority(
     deps: *const AgentRuntimeDeps,
+    action_arena: Allocator,
     arena: Allocator,
     call: ToolCall,
     workspace_root: []const u8,
@@ -4622,7 +4625,7 @@ fn resolveLiveToolAuthority(
     const reads_names = target_override == null or opensMcpTool(call);
     const resolved_target: ?[]const u8 = if (reads_names) deps.permission_target_for_call(
         deps.ctx,
-        arena,
+        action_arena,
         call,
         advertised_dynamic_tool_names,
     ) catch |err| {
@@ -4633,11 +4636,11 @@ fn resolveLiveToolAuthority(
     const target = target_override orelse resolved_target.?;
     const target_kind = try tooling_tool_admission.permissionTargetKindForCallWithRegistry(
         deps.tool_registry,
-        arena,
+        action_arena,
         call,
     );
     return .{ .resolved = try provider.resolve(
-        arena,
+        action_arena,
         call,
         workspace_root,
         target,
@@ -4707,6 +4710,7 @@ fn recordToolActivity(deps: *const AgentRuntimeDeps, call: ToolCall, phase: runt
 
 noinline fn revalidateLiveToolAuthority(
     deps: *const AgentRuntimeDeps,
+    action_arena: Allocator,
     arena: Allocator,
     call_allocator: Allocator,
     config: *const Config,
@@ -4728,7 +4732,7 @@ noinline fn revalidateLiveToolAuthority(
     var validated_permission_generation = initial_generation;
     var exact_human_approval = permission_result.human_approval;
     while (permission_result.tool_failure == null and !permission_result.decision.isDenied() and deps.live_tool_authority != null) {
-        const refreshed = switch (resolveLiveToolAuthority(deps, arena, resolve_call, config.workspace_root, advertised_dynamic_tool_names, live_authority_target) catch |err| {
+        const refreshed = switch (resolveLiveToolAuthority(deps, action_arena, arena, resolve_call, config.workspace_root, advertised_dynamic_tool_names, live_authority_target) catch |err| {
             if (err != error.Cancelled or !(try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse))) return err;
             return null;
         }) {
@@ -12098,22 +12102,83 @@ test "tracing shortened skill descriptions keeps a warning from the same catalog
     }
 }
 
+/// Whether a fresh toolbox catalog holds anything beyond `install_skill` and
+/// therefore needs the `toolbox` tool and its `<toolbox>` menu.
+fn toolboxNeedsMenu(
+    skill_section: ?*const skill_runtime.BoundedPromptSection,
+    mcp_servers: []const []const u8,
+    behind: []const []const u8,
+) bool {
+    if (skill_section) |section| {
+        if (section.locations.skills.len > 0) return true;
+    }
+    if (mcp_servers.len > 0) return true;
+    for (behind) |name| {
+        if (!std.mem.eql(u8, name, "install_skill")) return true;
+    }
+    return false;
+}
+
+/// Drops `toolbox` from `config` when a fresh catalog has nothing else to list.
+/// When `expose_install_skill` is true (interactive TUI or ACP), promotes
+/// `install_skill` directly into `toolbox`'s slot if it was offered behind
+/// `toolbox`. Slices written into `config` live in `arena`.
+fn omitEmptyToolbox(
+    arena: Allocator,
+    registry: tool_dispatch.Registry,
+    config: *Config,
+    expose_install_skill: bool,
+) Allocator.Error!void {
+    const promote_install = expose_install_skill and
+        tool_projection.containsName(config.toolbox_behind, "install_skill");
+    const install_tool = if (promote_install) registry.lookup("install_skill") else null;
+
+    var names: std.ArrayList([]const u8) = .empty;
+    try names.ensureTotalCapacity(arena, config.advertised_tool_names.len);
+    for (config.advertised_tool_names) |name| {
+        if (toolbox.isCall(name)) {
+            if (install_tool) |tool| names.appendAssumeCapacity(tool.name);
+            continue;
+        }
+        names.appendAssumeCapacity(name);
+    }
+
+    var functions: std.ArrayList(model_tool_schema.FunctionSchema) = .empty;
+    try functions.ensureTotalCapacity(arena, config.advertised_functions.len);
+    for (config.advertised_functions) |function| {
+        if (toolbox.isCall(function.name)) {
+            if (install_tool) |tool| functions.appendAssumeCapacity(tool.model_schema);
+            continue;
+        }
+        functions.appendAssumeCapacity(function);
+    }
+
+    config.advertised_tool_names = names.items;
+    config.advertised_functions = functions.items;
+    config.toolbox_behind = &.{};
+    debug_trace.logf("toolbox", "omitted empty catalog promote_install={}", .{install_tool != null});
+}
+
 /// The toolbox menu for this request: the one this conversation sent first,
 /// saved with the turn that sent it so a resume sends it too, or, on its
 /// first request, one rendered from the visible skills, the configured MCP
 /// servers, and the built-in tools behind toolbox. Null when toolbox isn't
-/// advertised. The result lives in `agent`; what the turn keeps or notes
-/// goes in `finalization`, so every save of the turn records it (D103).
+/// advertised or when a fresh catalog has nothing beyond `install_skill` (in
+/// which case `toolbox` is dropped from `config`, promoting `install_skill`
+/// directly only when `expose_install_skill` is true). The result lives in
+/// `agent`; what the turn keeps or notes goes in `finalization`, so every save
+/// of the turn records it (D103).
 fn toolboxMenu(
     alloc: Allocator,
     arena: Allocator,
     deps: *const AgentRuntimeDeps,
-    config: Config,
+    config: *Config,
     agent: *runtime_agent.Agent,
     job: QueuedPrompt,
     finalization: *TurnFinalizationGuard,
     skill_section: ?*const skill_runtime.BoundedPromptSection,
     context_window: ?u32,
+    expose_install_skill: bool,
     turn_notes: *std.ArrayList(ChatMessage),
 ) !?[]const u8 {
     const attempt = if (job.resumed.checkpoint) |checkpoint| checkpoint.execution else null;
@@ -12128,6 +12193,10 @@ fn toolboxMenu(
     // all a request needs: the change hash and the change note read only
     // those, so the descriptions and the shared-name scan are skipped.
     const kept = agent.toolbox_menu.get() != null;
+    if (!kept and !toolboxNeedsMenu(skill_section, config.toolbox_mcp_servers, config.toolbox_behind)) {
+        try omitEmptyToolbox(arena, deps.tool_registry, config, expose_install_skill);
+        return null;
+    }
     var entries: std.ArrayList(toolbox.Entry) = .empty;
     const descriptions_limited = try appendSkillEntries(arena, &entries, skill_section, config.context_limits, kept);
     if (descriptions_limited > 0) {
@@ -12300,6 +12369,740 @@ test "a toolbox change noted before a compaction is noted again after it, and th
     // Nothing changed since the menu: a compaction adds no note.
     agent.dropHistory(alloc);
     try std.testing.expectEqual(@as(?[]const u8, null), (try keptToolboxMenu(alloc, arena, &agent.toolbox_menu, &first, "", .{})).note);
+}
+
+test "empty toolbox catalog omits toolbox and menu and promotes install_skill interactively and in ACP" {
+    const builtin_tools = @import("../../../builtins/tools.zig");
+    const support = @import("tests/support.zig");
+    const alloc = std.testing.allocator;
+    const base_names = [_][]const u8{ "read_file", "toolbox", "web_fetch" };
+    const base_fns = [_]model_tool_schema.FunctionSchema{
+        builtin_tools.read_file.model_schema,
+        builtin_tools.toolbox.model_schema,
+        builtin_tools.web_fetch.model_schema,
+    };
+    const with_install_names = [_][]const u8{ "read_file", "install_skill", "toolbox", "web_fetch" };
+    const with_install_fns = [_]model_tool_schema.FunctionSchema{
+        builtin_tools.read_file.model_schema,
+        builtin_tools.install_skill.model_schema,
+        builtin_tools.toolbox.model_schema,
+        builtin_tools.web_fetch.model_schema,
+    };
+    const denied_names = [_][]const u8{ "read_file", "web_fetch" };
+    const denied_fns = [_]model_tool_schema.FunctionSchema{
+        builtin_tools.read_file.model_schema,
+        builtin_tools.web_fetch.model_schema,
+    };
+
+    const Case = struct {
+        kind: hooks.ScopeKind,
+        names: []const []const u8,
+        fns: []const model_tool_schema.FunctionSchema,
+        behind: []const []const u8,
+        install_count: usize,
+        install_index: ?usize = null,
+        expect_trace: ?[]const u8,
+    };
+    const cases = [_]Case{
+        .{ .kind = .ask, .names = &base_names, .fns = &base_fns, .behind = &.{"install_skill"}, .install_count = 0, .expect_trace = "[toolbox] omitted empty catalog promote_install=false" },
+        .{ .kind = .subagent, .names = &base_names, .fns = &base_fns, .behind = &.{"install_skill"}, .install_count = 0, .expect_trace = "[toolbox] omitted empty catalog promote_install=false" },
+        .{ .kind = .interactive, .names = &base_names, .fns = &base_fns, .behind = &.{"install_skill"}, .install_count = 1, .install_index = 1, .expect_trace = "[toolbox] omitted empty catalog promote_install=true" },
+        .{ .kind = .acp, .names = &base_names, .fns = &base_fns, .behind = &.{"install_skill"}, .install_count = 1, .install_index = 1, .expect_trace = "[toolbox] omitted empty catalog promote_install=true" },
+        // Denied `skill` removes `install_skill` from `toolbox_behind`; it must not reappear.
+        .{ .kind = .interactive, .names = &base_names, .fns = &base_fns, .behind = &.{}, .install_count = 0, .expect_trace = "[toolbox] omitted empty catalog promote_install=false" },
+        .{ .kind = .acp, .names = &base_names, .fns = &base_fns, .behind = &.{}, .install_count = 0, .expect_trace = "[toolbox] omitted empty catalog promote_install=false" },
+        // Explicit `install_skill=always` keeps a single direct entry.
+        .{ .kind = .interactive, .names = &with_install_names, .fns = &with_install_fns, .behind = &.{}, .install_count = 1, .install_index = 1, .expect_trace = "[toolbox] omitted empty catalog promote_install=false" },
+        .{ .kind = .acp, .names = &with_install_names, .fns = &with_install_fns, .behind = &.{}, .install_count = 1, .install_index = 1, .expect_trace = "[toolbox] omitted empty catalog promote_install=false" },
+        // Denied `toolbox` leaves tools behind it out too.
+        .{ .kind = .interactive, .names = &denied_names, .fns = &denied_fns, .behind = &.{"install_skill"}, .install_count = 0, .expect_trace = null },
+        .{ .kind = .acp, .names = &denied_names, .fns = &denied_fns, .behind = &.{"install_skill"}, .install_count = 0, .expect_trace = null },
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const trace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(trace_root);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+
+    for (cases, 0..) |case, idx| {
+        var file_buf: [32]u8 = undefined;
+        const file_name = try std.mem.print(&file_buf, "case-{d}.log", .{idx});
+        const trace_path = try std.Io.Dir.path.join(alloc, &.{ trace_root, file_name });
+        defer alloc.free(trace_path);
+        debug_trace.resetForTest();
+        try debug_trace.configureForTestWithScopes(alloc, trace_path, "toolbox");
+
+        const completions = [_]support.FakeCompletion{.{ .content = "Done" }};
+        var gateway = support.FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var fake = support.FakeAgentRuntimeDeps.init(alloc);
+        defer fake.deinit();
+        fake.tool_registry = builtin_tools.registry;
+        var fixture = support.PromptFixture{};
+        var config = fixture.config();
+        config.advertised_tool_names = case.names;
+        config.advertised_functions = case.fns;
+        config.toolbox_behind = case.behind;
+        var agent: runtime_agent.Agent = .{};
+        defer agent.deinit(alloc);
+        var lifecycle = support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, config.workspace_root);
+        lifecycle.scope.kind = case.kind;
+        try support.runFakePromptOnAgent(&agent, &gateway, &fake, config, fixture.job(), lifecycle);
+        debug_trace.shutdown();
+        const trace = try tmp.dir.readFileAlloc(std.testing.io, file_name, alloc, .limited(1 << 16));
+        defer alloc.free(trace);
+        if (case.expect_trace) |needle| {
+            try std.testing.expect(std.mem.find(u8, trace, needle) != null);
+        } else {
+            try std.testing.expectEqualStrings("", trace);
+        }
+        try std.testing.expectEqual(@as(?[]const u8, null), agent.toolbox_menu.get());
+        const body = gateway.request_bodies.items[0];
+        try std.testing.expect(std.mem.find(u8, body, "<toolbox>") == null);
+        try std.testing.expect(std.mem.find(u8, body, "through the toolbox tool") == null);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+        defer parsed.deinit();
+        var toolbox_count: usize = 0;
+        var install_count: usize = 0;
+        var install_index: ?usize = null;
+        var read_count: usize = 0;
+        var web_count: usize = 0;
+        for (parsed.value.object.get("tools").?.array.items, 0..) |tool, tool_idx| {
+            const name = tool.object.get("name") orelse continue;
+            if (name != .string) continue;
+            if (toolbox.isCall(name.string)) toolbox_count += 1;
+            if (std.mem.eql(u8, name.string, "install_skill")) {
+                install_count += 1;
+                install_index = tool_idx;
+            }
+            if (std.mem.eql(u8, name.string, "read_file")) read_count += 1;
+            if (std.mem.eql(u8, name.string, "web_fetch")) web_count += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 0), toolbox_count);
+        try std.testing.expectEqual(case.install_count, install_count);
+        try std.testing.expectEqual(case.install_index, install_index);
+        try std.testing.expectEqual(@as(usize, 1), read_count);
+        try std.testing.expectEqual(@as(usize, 1), web_count);
+    }
+}
+
+test "non-empty or resumed toolbox catalog keeps toolbox and menu unchanged" {
+    const builtin_tools = @import("../../../builtins/tools.zig");
+    const support = @import("tests/support.zig");
+    const alloc = std.testing.allocator;
+    const names = [_][]const u8{ "read_file", "toolbox" };
+    const fns = [_]model_tool_schema.FunctionSchema{ builtin_tools.read_file.model_schema, builtin_tools.toolbox.model_schema };
+    const one_skill = [_]skill_runtime.Skill{
+        .{ .name = "review", .description = "Review a change.", .path = "/skills/review", .source = .global_fx },
+    };
+    const Case = struct {
+        skills: []const skill_runtime.Skill = &.{},
+        mcp_servers: []const []const u8 = &.{},
+        behind: []const []const u8 = &.{"install_skill"},
+        saved_menu: ?[]const u8 = null,
+        needle: []const u8,
+    };
+    const cases = [_]Case{
+        .{ .skills = &one_skill, .needle = "- review" },
+        .{ .mcp_servers = &.{"fixture"}, .needle = "- fixture" },
+        .{ .behind = &.{ "glob_files", "install_skill" }, .needle = "- glob_files" },
+        .{ .saved_menu = "<toolbox>\nTools\n- install_skill\n</toolbox>\n", .needle = "- install_skill" },
+    };
+    for (cases) |case| {
+        const completions = [_]support.FakeCompletion{.{ .content = "Done" }};
+        var gateway = support.FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var fake = support.FakeAgentRuntimeDeps.init(alloc);
+        defer fake.deinit();
+        fake.tool_registry = builtin_tools.registry;
+        var fixture = support.PromptFixture{};
+        var config = fixture.config();
+        config.advertised_tool_names = &names;
+        config.advertised_functions = &fns;
+        config.skill_catalog = .{ .skills = case.skills };
+        config.toolbox_mcp_servers = case.mcp_servers;
+        config.toolbox_behind = case.behind;
+        var agent: runtime_agent.Agent = .{};
+        defer agent.deinit(alloc);
+        var job = fixture.job();
+        var history: [1]types.HistoryTurn = undefined;
+        if (case.saved_menu) |menu| {
+            history[0] = .{ .assistant = .{
+                .user = .{ .text = @constCast("earlier") },
+                .assistant = @constCast("ok"),
+                .execution = .{ .toolbox_menu = .{ .text = @constCast(menu), .entries_hash = 42 } },
+            } };
+            job.history = &history;
+        }
+        var lifecycle = support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, config.workspace_root);
+        lifecycle.scope.kind = .ask;
+        try support.runFakePromptOnAgent(&agent, &gateway, &fake, config, job, lifecycle);
+        try std.testing.expect(agent.toolbox_menu.get() != null);
+        const body = gateway.request_bodies.items[0];
+        try std.testing.expect(std.mem.find(u8, body, "<toolbox>") != null);
+        try std.testing.expect(std.mem.find(u8, body, case.needle) != null);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+        defer parsed.deinit();
+        var toolbox_count: usize = 0;
+        var install_count: usize = 0;
+        for (parsed.value.object.get("tools").?.array.items) |tool| {
+            const name = tool.object.get("name") orelse continue;
+            if (name != .string) continue;
+            if (toolbox.isCall(name.string)) toolbox_count += 1;
+            if (std.mem.eql(u8, name.string, "install_skill")) install_count += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 1), toolbox_count);
+        try std.testing.expectEqual(@as(usize, 0), install_count);
+    }
+}
+
+test "toolbox catalog transitions from empty to non-empty and stays pinned when emptied" {
+    const builtin_tools = @import("../../../builtins/tools.zig");
+    const support = @import("tests/support.zig");
+    const alloc = std.testing.allocator;
+    const names = [_][]const u8{ "read_file", "toolbox", "web_fetch" };
+    const fns = [_]model_tool_schema.FunctionSchema{
+        builtin_tools.read_file.model_schema,
+        builtin_tools.toolbox.model_schema,
+        builtin_tools.web_fetch.model_schema,
+    };
+    const one_skill = [_]skill_runtime.Skill{
+        .{ .name = "review", .description = "Review a change.", .path = "/skills/review", .source = .global_fx },
+    };
+    const inspect = struct {
+        const Result = struct {
+            toolbox_count: usize = 0,
+            toolbox_index: ?usize = null,
+            install_count: usize = 0,
+            install_index: ?usize = null,
+        };
+        fn tools(a: Allocator, body: []const u8) !Result {
+            var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+            defer parsed.deinit();
+            var out: Result = .{};
+            for (parsed.value.object.get("tools").?.array.items, 0..) |tool, idx| {
+                const name = tool.object.get("name") orelse continue;
+                if (name != .string) continue;
+                if (toolbox.isCall(name.string)) {
+                    out.toolbox_count += 1;
+                    out.toolbox_index = idx;
+                }
+                if (std.mem.eql(u8, name.string, "install_skill")) {
+                    out.install_count += 1;
+                    out.install_index = idx;
+                }
+            }
+            return out;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const trace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(trace_root);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+
+    for ([_]hooks.ScopeKind{ .acp, .interactive }) |kind| {
+        for ([_]bool{ true, false }) |use_skill| {
+            const completions = [_]support.FakeCompletion{
+                .{ .content = "Done 1" },
+                .{ .content = "Done 2" },
+                .{ .content = "Done 3" },
+            };
+            var gateway = support.FakeGateway.init(alloc, &completions);
+            defer gateway.deinit();
+            var fake = support.FakeAgentRuntimeDeps.init(alloc);
+            defer fake.deinit();
+            fake.tool_registry = builtin_tools.registry;
+            var fixture = support.PromptFixture{};
+            var agent: runtime_agent.Agent = .{};
+            defer agent.deinit(alloc);
+            var lifecycle = support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, fixture.config().workspace_root);
+            lifecycle.scope.kind = kind;
+            var turn2_menu: ?[]u8 = null;
+            defer if (turn2_menu) |buf| alloc.free(buf);
+
+            for (0..3) |turn| {
+                var file_buf: [64]u8 = undefined;
+                const file_name = try std.mem.print(&file_buf, "{s}-{s}-{d}.log", .{ @tagName(kind), if (use_skill) "skill" else "mcp", turn });
+                const trace_path = try std.Io.Dir.path.join(alloc, &.{ trace_root, file_name });
+                defer alloc.free(trace_path);
+                debug_trace.resetForTest();
+                try debug_trace.configureForTestWithScopes(alloc, trace_path, "toolbox");
+
+                var config = fixture.config();
+                config.advertised_tool_names = &names;
+                config.advertised_functions = &fns;
+                config.toolbox_behind = &.{"install_skill"};
+                if (turn == 1) {
+                    if (use_skill) {
+                        config.skill_catalog = .{ .skills = &one_skill };
+                    } else {
+                        config.toolbox_mcp_servers = &.{"fixture"};
+                    }
+                }
+                // Call processAgentPrompt directly instead of runFakePromptOnAgent,
+                // which invokes restoreHistory and clears agent.toolbox_menu each turn.
+                fake.workspace_root = config.workspace_root;
+                var deps = fake.deps();
+                deps.agent_stream_provider = gateway.provider();
+                try processAgentPrompt(&agent, &deps, null, lifecycle, config, fixture.job());
+                debug_trace.shutdown();
+                const trace = try tmp.dir.readFileAlloc(std.testing.io, file_name, alloc, .limited(1 << 16));
+                defer alloc.free(trace);
+                const body = gateway.request_bodies.items[turn];
+                const seen = try inspect.tools(alloc, body);
+                switch (turn) {
+                    0 => {
+                        try std.testing.expectEqual(@as(usize, 0), seen.toolbox_count);
+                        try std.testing.expectEqual(@as(usize, 1), seen.install_count);
+                        try std.testing.expectEqual(@as(?usize, 1), seen.install_index);
+                        try std.testing.expectEqual(@as(?[]const u8, null), agent.toolbox_menu.get());
+                        try std.testing.expect(std.mem.find(u8, body, "<toolbox>") == null);
+                        try std.testing.expect(std.mem.find(u8, trace, "[toolbox] omitted empty catalog promote_install=true") != null);
+                        try std.testing.expect(std.mem.find(u8, trace, "menu kept") == null);
+                    },
+                    1 => {
+                        try std.testing.expectEqual(@as(usize, 1), seen.toolbox_count);
+                        try std.testing.expectEqual(@as(?usize, 1), seen.toolbox_index);
+                        try std.testing.expectEqual(@as(usize, 0), seen.install_count);
+                        try std.testing.expect(std.mem.find(u8, body, "<toolbox>") != null);
+                        try std.testing.expect(std.mem.find(u8, body, if (use_skill) "- review" else "- fixture") != null);
+                        try std.testing.expect(std.mem.find(u8, body, "- install_skill") != null);
+                        turn2_menu = try alloc.dupe(u8, agent.toolbox_menu.get().?);
+                        try std.testing.expect(std.mem.find(u8, trace, "[toolbox] menu kept bytes=") != null);
+                        try std.testing.expect(std.mem.find(u8, trace, "omitted empty catalog") == null);
+                        try std.testing.expect(std.mem.find(u8, trace, "change noted") == null);
+                    },
+                    else => {
+                        try std.testing.expectEqual(@as(usize, 1), seen.toolbox_count);
+                        try std.testing.expectEqual(@as(usize, 0), seen.install_count);
+                        try std.testing.expectEqualStrings(turn2_menu.?, agent.toolbox_menu.get().?);
+                        try std.testing.expect(std.mem.find(u8, body, "The toolbox now holds something other than the toolbox menu above lists.") != null);
+                        try std.testing.expect(std.mem.find(u8, trace, "[toolbox] change noted entries=1 bytes=") != null);
+                        try std.testing.expect(std.mem.find(u8, trace, "omitted empty catalog") == null);
+                        try std.testing.expect(std.mem.find(u8, trace, "menu kept") == null);
+                    },
+                }
+            }
+        }
+    }
+}
+
+test "resumed toolbox restores saved menu even when empty and stays omitted without one" {
+    const builtin_tools = @import("../../../builtins/tools.zig");
+    const support = @import("tests/support.zig");
+    const alloc = std.testing.allocator;
+    const names = [_][]const u8{ "read_file", "toolbox", "web_fetch" };
+    const fns = [_]model_tool_schema.FunctionSchema{
+        builtin_tools.read_file.model_schema,
+        builtin_tools.toolbox.model_schema,
+        builtin_tools.web_fetch.model_schema,
+    };
+    const saved_menu = "<toolbox>\nSkills\n- review: Review a change.\nTools\n- install_skill\n</toolbox>\n";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const trace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(trace_root);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+
+    for ([_]hooks.ScopeKind{ .acp, .interactive }) |kind| {
+        for ([_]bool{ true, false }) |has_saved| {
+            var file_buf: [64]u8 = undefined;
+            const file_name = try std.mem.print(&file_buf, "{s}-{s}.log", .{ @tagName(kind), if (has_saved) "saved" else "empty" });
+            const trace_path = try std.Io.Dir.path.join(alloc, &.{ trace_root, file_name });
+            defer alloc.free(trace_path);
+            debug_trace.resetForTest();
+            try debug_trace.configureForTestWithScopes(alloc, trace_path, "toolbox");
+
+            const completions = [_]support.FakeCompletion{.{ .content = "Done" }};
+            var gateway = support.FakeGateway.init(alloc, &completions);
+            defer gateway.deinit();
+            var fake = support.FakeAgentRuntimeDeps.init(alloc);
+            defer fake.deinit();
+            fake.tool_registry = builtin_tools.registry;
+            var fixture = support.PromptFixture{};
+            var config = fixture.config();
+            config.advertised_tool_names = &names;
+            config.advertised_functions = &fns;
+            config.toolbox_behind = &.{"install_skill"};
+            var agent: runtime_agent.Agent = .{};
+            defer agent.deinit(alloc);
+            var history = [_]types.HistoryTurn{.{ .assistant = .{
+                .user = .{ .text = @constCast("earlier") },
+                .assistant = @constCast("ok"),
+                .execution = if (has_saved) .{ .toolbox_menu = .{ .text = @constCast(saved_menu), .entries_hash = 42 } } else .{},
+            } }};
+            var job = fixture.job();
+            job.history = &history;
+            var lifecycle = support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, config.workspace_root);
+            lifecycle.scope.kind = kind;
+            try support.runFakePromptOnAgent(&agent, &gateway, &fake, config, job, lifecycle);
+            debug_trace.shutdown();
+            const trace = try tmp.dir.readFileAlloc(std.testing.io, file_name, alloc, .limited(1 << 16));
+            defer alloc.free(trace);
+
+            const body = gateway.request_bodies.items[0];
+            var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+            defer parsed.deinit();
+            var toolbox_count: usize = 0;
+            var install_count: usize = 0;
+            for (parsed.value.object.get("tools").?.array.items) |tool| {
+                const name = tool.object.get("name") orelse continue;
+                if (name != .string) continue;
+                if (toolbox.isCall(name.string)) toolbox_count += 1;
+                if (std.mem.eql(u8, name.string, "install_skill")) install_count += 1;
+            }
+            if (has_saved) {
+                try std.testing.expectEqual(@as(usize, 1), toolbox_count);
+                try std.testing.expectEqual(@as(usize, 0), install_count);
+                try std.testing.expectEqualStrings(saved_menu, agent.toolbox_menu.get().?);
+                try std.testing.expect(std.mem.find(u8, body, "<toolbox>") != null);
+                try std.testing.expect(std.mem.find(u8, body, "- review") != null);
+                try std.testing.expect(std.mem.find(u8, trace, "[toolbox] menu restored bytes=") != null);
+                try std.testing.expect(std.mem.find(u8, trace, "[toolbox] change noted entries=1 bytes=") != null);
+                try std.testing.expect(std.mem.find(u8, trace, "omitted empty catalog") == null);
+            } else {
+                try std.testing.expectEqual(@as(usize, 0), toolbox_count);
+                try std.testing.expectEqual(@as(usize, 1), install_count);
+                try std.testing.expectEqual(@as(?[]const u8, null), agent.toolbox_menu.get());
+                try std.testing.expect(std.mem.find(u8, body, "<toolbox>") == null);
+                try std.testing.expect(std.mem.find(u8, trace, "[toolbox] omitted empty catalog promote_install=true") != null);
+                try std.testing.expect(std.mem.find(u8, trace, "menu restored") == null);
+                try std.testing.expect(std.mem.find(u8, trace, "menu kept") == null);
+            }
+        }
+    }
+}
+
+test "empty toolbox omission keeps diagnostics warning and handles registry without install_skill" {
+    const builtin_tools = @import("../../../builtins/tools.zig");
+    const support = @import("tests/support.zig");
+    const alloc = std.testing.allocator;
+    const names = [_][]const u8{ "read_file", "toolbox", "web_fetch" };
+    const fns = [_]model_tool_schema.FunctionSchema{
+        builtin_tools.read_file.model_schema,
+        builtin_tools.toolbox.model_schema,
+        builtin_tools.web_fetch.model_schema,
+    };
+    const skill_diagnostics = [_]skill_runtime.SkillDiagnostic{.{
+        .path = "/skills/malformed",
+        .source = .global_fx,
+        .scope = .candidate,
+        .cause = .{ .invalid_metadata = .missing_name },
+    }};
+    const minimal_tools = [_]tool_dispatch.Tool{
+        builtin_tools.read_file,
+        builtin_tools.toolbox,
+        builtin_tools.web_fetch,
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const trace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(trace_root);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+
+    // Diagnostics-only skill catalog still omits toolbox and preserves the warning.
+    {
+        const trace_path = try std.Io.Dir.path.join(alloc, &.{ trace_root, "diag.log" });
+        defer alloc.free(trace_path);
+        debug_trace.resetForTest();
+        try debug_trace.configureForTestWithScopes(alloc, trace_path, "toolbox");
+
+        const completions = [_]support.FakeCompletion{.{ .content = "Done" }};
+        var gateway = support.FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var fake = support.FakeAgentRuntimeDeps.init(alloc);
+        defer fake.deinit();
+        fake.tool_registry = builtin_tools.registry;
+        var fixture = support.PromptFixture{};
+        var config = fixture.config();
+        config.advertised_tool_names = &names;
+        config.advertised_functions = &fns;
+        config.toolbox_behind = &.{"install_skill"};
+        config.skill_catalog = .{ .skills = &.{}, .diagnostics = &skill_diagnostics };
+        var agent: runtime_agent.Agent = .{};
+        defer agent.deinit(alloc);
+        var lifecycle = support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, config.workspace_root);
+        lifecycle.scope.kind = .acp;
+        try support.runFakePromptOnAgent(&agent, &gateway, &fake, config, fixture.job(), lifecycle);
+        debug_trace.shutdown();
+        const trace = try tmp.dir.readFileAlloc(std.testing.io, "diag.log", alloc, .limited(1 << 16));
+        defer alloc.free(trace);
+
+        const body = gateway.request_bodies.items[0];
+        try std.testing.expectEqual(@as(?[]const u8, null), agent.toolbox_menu.get());
+        try std.testing.expect(std.mem.find(u8, body, "<toolbox>") == null);
+        try std.testing.expect(std.mem.find(u8, body, "<skill_discovery_warning") != null);
+        try std.testing.expect(std.mem.find(u8, trace, "[toolbox] omitted empty catalog promote_install=true") != null);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+        defer parsed.deinit();
+        var toolbox_count: usize = 0;
+        var install_count: usize = 0;
+        var install_index: ?usize = null;
+        for (parsed.value.object.get("tools").?.array.items, 0..) |tool, idx| {
+            const name = tool.object.get("name") orelse continue;
+            if (name != .string) continue;
+            if (toolbox.isCall(name.string)) toolbox_count += 1;
+            if (std.mem.eql(u8, name.string, "install_skill")) {
+                install_count += 1;
+                install_index = idx;
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 0), toolbox_count);
+        try std.testing.expectEqual(@as(usize, 1), install_count);
+        try std.testing.expectEqual(@as(?usize, 1), install_index);
+    }
+
+    // Minimal registry lacking install_skill skips promotion without panicking.
+    for ([_]hooks.ScopeKind{ .interactive, .acp }) |kind| {
+        var file_buf: [32]u8 = undefined;
+        const file_name = try std.mem.print(&file_buf, "min-{s}.log", .{@tagName(kind)});
+        const trace_path = try std.Io.Dir.path.join(alloc, &.{ trace_root, file_name });
+        defer alloc.free(trace_path);
+        debug_trace.resetForTest();
+        try debug_trace.configureForTestWithScopes(alloc, trace_path, "toolbox");
+
+        const completions = [_]support.FakeCompletion{.{ .content = "Done" }};
+        var gateway = support.FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var fake = support.FakeAgentRuntimeDeps.init(alloc);
+        defer fake.deinit();
+        fake.tool_registry = .{ .tools = &minimal_tools };
+        var fixture = support.PromptFixture{};
+        var config = fixture.config();
+        config.advertised_tool_names = &names;
+        config.advertised_functions = &fns;
+        config.toolbox_behind = &.{"install_skill"};
+        var agent: runtime_agent.Agent = .{};
+        defer agent.deinit(alloc);
+        var lifecycle = support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, config.workspace_root);
+        lifecycle.scope.kind = kind;
+        try support.runFakePromptOnAgent(&agent, &gateway, &fake, config, fixture.job(), lifecycle);
+        debug_trace.shutdown();
+        const trace = try tmp.dir.readFileAlloc(std.testing.io, file_name, alloc, .limited(1 << 16));
+        defer alloc.free(trace);
+
+        const body = gateway.request_bodies.items[0];
+        try std.testing.expectEqual(@as(?[]const u8, null), agent.toolbox_menu.get());
+        try std.testing.expect(std.mem.find(u8, trace, "[toolbox] omitted empty catalog promote_install=false") != null);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+        defer parsed.deinit();
+        var toolbox_count: usize = 0;
+        var install_count: usize = 0;
+        for (parsed.value.object.get("tools").?.array.items) |tool| {
+            const name = tool.object.get("name") orelse continue;
+            if (name != .string) continue;
+            if (toolbox.isCall(name.string)) toolbox_count += 1;
+            if (std.mem.eql(u8, name.string, "install_skill")) install_count += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 0), toolbox_count);
+        try std.testing.expectEqual(@as(usize, 0), install_count);
+    }
+}
+
+test "toolbox catalog omission keeps scope, promotion, and kept-menu invariants across seeded random catalogs" {
+    const builtin_tools = @import("../../../builtins/tools.zig");
+    const support = @import("tests/support.zig");
+    const alloc = std.testing.allocator;
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+
+    const minimal_tools = [_]tool_dispatch.Tool{
+        builtin_tools.read_file,
+        builtin_tools.web_fetch,
+        builtin_tools.toolbox,
+        builtin_tools.glob_files,
+        builtin_tools.grep_files,
+    };
+    const minimal_registry: tool_dispatch.Registry = .{ .tools = &minimal_tools };
+    const scopes = [_]hooks.ScopeKind{ .interactive, .ask, .acp, .subagent };
+    const skill_pool = [_]skill_runtime.Skill{
+        .{ .name = "review", .description = "Review a change.", .path = "/skills/review", .source = .global_fx },
+        .{ .name = "deploy", .description = "Deploy a service.", .path = "/skills/deploy", .source = .global_fx },
+    };
+    const mcp_pool = [_][]const u8{ "fixture", "linear" };
+    const saved_menu = "<toolbox>\nTools\n- install_skill\n</toolbox>\n";
+
+    var prng = std.Random.DefaultPrng.init(0x5a3c_19e7);
+    const rand = prng.random();
+    const iterations: usize = 4096;
+
+    for (0..iterations) |_| {
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        const scope = scopes[rand.uintLessThan(usize, scopes.len)];
+        const expose = scope == .interactive or scope == .acp;
+        const has_read = rand.boolean();
+        const has_install_direct = rand.boolean();
+        const has_toolbox = rand.boolean();
+        const has_web = rand.boolean();
+        // Match tool_projection precondition: install_skill is never both advertised and behind toolbox.
+        const behind_has_install = if (has_install_direct) false else rand.boolean();
+        const behind_has_glob = rand.boolean();
+        const behind_has_grep = rand.boolean();
+        const skill_count = rand.uintLessThan(usize, skill_pool.len + 1);
+        const pass_empty_section = skill_count == 0 and rand.boolean();
+        const mcp_count = rand.uintLessThan(usize, mcp_pool.len + 1);
+        const kept = rand.boolean();
+        const registry_has_install = rand.boolean();
+
+        // Always pair advertised names and schemas (no duplicate toolbox).
+        var names_buf: [4][]const u8 = undefined;
+        var fns_buf: [4]model_tool_schema.FunctionSchema = undefined;
+        var tool_len: usize = 0;
+        var orig_toolbox_index: ?usize = null;
+        if (has_read) {
+            names_buf[tool_len] = "read_file";
+            fns_buf[tool_len] = builtin_tools.read_file.model_schema;
+            tool_len += 1;
+        }
+        if (has_install_direct) {
+            names_buf[tool_len] = "install_skill";
+            fns_buf[tool_len] = builtin_tools.install_skill.model_schema;
+            tool_len += 1;
+        }
+        if (has_toolbox) {
+            orig_toolbox_index = tool_len;
+            names_buf[tool_len] = "toolbox";
+            fns_buf[tool_len] = builtin_tools.toolbox.model_schema;
+            tool_len += 1;
+        }
+        if (has_web) {
+            names_buf[tool_len] = "web_fetch";
+            fns_buf[tool_len] = builtin_tools.web_fetch.model_schema;
+            tool_len += 1;
+        }
+        const orig_names = names_buf[0..tool_len];
+        const orig_fns = fns_buf[0..tool_len];
+
+        var behind_buf: [3][]const u8 = undefined;
+        var behind_len: usize = 0;
+        if (behind_has_install) {
+            behind_buf[behind_len] = "install_skill";
+            behind_len += 1;
+        }
+        if (behind_has_glob) {
+            behind_buf[behind_len] = "glob_files";
+            behind_len += 1;
+        }
+        if (behind_has_grep) {
+            behind_buf[behind_len] = "grep_files";
+            behind_len += 1;
+        }
+        const orig_behind = behind_buf[0..behind_len];
+        const skills = skill_pool[0..skill_count];
+        const mcp_servers = mcp_pool[0..mcp_count];
+        const skill_section_val: skill_runtime.BoundedPromptSection = .{
+            .text = @constCast(""),
+            .locations = .{ .skills = skills },
+        };
+        const skill_section_ptr: ?*const skill_runtime.BoundedPromptSection = if (skill_count > 0 or pass_empty_section) &skill_section_val else null;
+
+        const expected_needs = skill_count > 0 or mcp_count > 0 or behind_has_glob or behind_has_grep;
+        try std.testing.expectEqual(expected_needs, toolboxNeedsMenu(skill_section_ptr, mcp_servers, orig_behind));
+
+        var fake = support.FakeAgentRuntimeDeps.init(alloc);
+        defer fake.deinit();
+        fake.tool_registry = if (registry_has_install) builtin_tools.registry else minimal_registry;
+        const deps = fake.deps();
+        var fixture = support.PromptFixture{};
+        var config = fixture.config();
+        config.advertised_tool_names = orig_names;
+        config.advertised_functions = orig_fns;
+        config.toolbox_behind = orig_behind;
+        config.toolbox_mcp_servers = mcp_servers;
+        config.skill_catalog = .{ .skills = skills };
+
+        var agent: runtime_agent.Agent = .{};
+        defer agent.deinit(alloc);
+        if (kept) try agent.toolbox_menu.keep(alloc, "", saved_menu, 42);
+
+        var lifecycle = support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, config.workspace_root);
+        lifecycle.scope.kind = scope;
+        var finalization = TurnFinalizationGuard.init(&deps, 1, lifecycle);
+        defer finalization.deinit();
+        var turn_notes: std.ArrayList(ChatMessage) = .empty;
+
+        const menu = try toolboxMenu(
+            alloc,
+            arena,
+            &deps,
+            &config,
+            &agent,
+            fixture.job(),
+            &finalization,
+            skill_section_ptr,
+            null,
+            expose,
+            &turn_notes,
+        );
+
+        try std.testing.expectEqual(config.advertised_tool_names.len, config.advertised_functions.len);
+        for (config.advertised_tool_names, config.advertised_functions) |name, schema| {
+            try std.testing.expectEqualStrings(name, schema.name);
+        }
+
+        if (!has_toolbox) {
+            try std.testing.expectEqual(@as(?[]const u8, null), menu);
+            try std.testing.expectEqual(orig_names.len, config.advertised_tool_names.len);
+            for (orig_names, config.advertised_tool_names) |want, got| {
+                try std.testing.expectEqualStrings(want, got);
+            }
+            try std.testing.expectEqual(orig_behind.len, config.toolbox_behind.len);
+            continue;
+        }
+
+        var toolbox_count: usize = 0;
+        var install_count: usize = 0;
+        for (config.advertised_tool_names) |name| {
+            if (toolbox.isCall(name)) toolbox_count += 1;
+            if (std.mem.eql(u8, name, "install_skill")) install_count += 1;
+        }
+
+        if (!kept and !expected_needs) {
+            const promoted = !has_install_direct and expose and behind_has_install and registry_has_install;
+            const expected_install = has_install_direct or promoted;
+            try std.testing.expectEqual(@as(?[]const u8, null), menu);
+            try std.testing.expectEqual(@as(?[]const u8, null), agent.toolbox_menu.get());
+            try std.testing.expectEqual(@as(usize, 0), config.toolbox_behind.len);
+            try std.testing.expectEqual(@as(usize, 0), toolbox_count);
+            try std.testing.expectEqual(@as(usize, @intFromBool(expected_install)), install_count);
+            if (promoted) {
+                try std.testing.expectEqualStrings("install_skill", config.advertised_tool_names[orig_toolbox_index.?]);
+            }
+            // Non-toolbox, non-install tools stay in their exact relative order.
+            var expected_other: [2][]const u8 = undefined;
+            var expected_other_len: usize = 0;
+            if (has_read) {
+                expected_other[expected_other_len] = "read_file";
+                expected_other_len += 1;
+            }
+            if (has_web) {
+                expected_other[expected_other_len] = "web_fetch";
+                expected_other_len += 1;
+            }
+            var got_other_len: usize = 0;
+            for (config.advertised_tool_names) |name| {
+                if (std.mem.eql(u8, name, "install_skill")) continue;
+                try std.testing.expectEqualStrings(expected_other[got_other_len], name);
+                got_other_len += 1;
+            }
+            try std.testing.expectEqual(expected_other_len, got_other_len);
+        } else {
+            try std.testing.expect(menu != null);
+            try std.testing.expect(agent.toolbox_menu.get() != null);
+            try std.testing.expectEqual(@as(usize, 1), toolbox_count);
+            try std.testing.expectEqual(@as(usize, @intFromBool(has_install_direct)), install_count);
+            try std.testing.expectEqual(orig_behind.len, config.toolbox_behind.len);
+            if (kept) try std.testing.expectEqualStrings(saved_menu, menu.?);
+        }
+    }
 }
 
 test "the toolbox menu stays as first sent, and each change is noted once" {
@@ -12494,7 +13297,7 @@ fn processQueuedPromptInner(
     finalization: *TurnFinalizationGuard,
     agent: *runtime_agent.Agent,
 ) !void {
-    const config = config_in;
+    var config = config_in;
     var arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     var inner_scope: PromptInnerExitScope = .{
         .deps = deps,
@@ -12738,7 +13541,10 @@ fn processQueuedPromptInner(
     const job_route = try model_provider.routeKey(arena, job.provider, job.model);
     agent.restoreRequestTokenCalibration(job.history, job_route);
     agent.restoreLearnedContextWindow(job.history, job_route);
-    const toolbox_menu = try toolboxMenu(lifecycle.outcome_allocator, arena, deps, config, agent, job, finalization, if (skill_section) |*section| section else null, request_capabilities.context_window, &within_turn_suffix);
+    const toolbox_menu = try toolboxMenu(lifecycle.outcome_allocator, arena, deps, &config, agent, job, finalization, if (skill_section) |*section| section else null, request_capabilities.context_window, switch (lifecycle.scope.kind) {
+        .interactive, .acp => true,
+        .ask, .subagent => false,
+    }, &within_turn_suffix);
     // A resumed conversation sends the rules its instructions held (D93).
     const rules_attempt = if (job.resumed.checkpoint) |checkpoint| checkpoint.execution else null;
     const restoring_rules = agent.sent_rules.instructions == null;
@@ -14775,7 +15581,6 @@ fn processQueuedPromptLoop(
     // The permission policy decides each rule file outside the workspace that a selection would load.
     var instruction_read_check: InstructionReadCheck = .{
         .deps = deps,
-        .arena = arena,
         .workspace_root = config.workspace_root,
         .captured_permission_mode = job.permission_mode,
         .local_grants = &local_grants,
@@ -19340,6 +20145,9 @@ fn processQueuedPromptLoop(
         var steering_yielded = false;
         for (prepared_tool_calls, 0..) |prepared_tool_call, tool_call_index| {
             if (tool_call_index < parallel_skip_until) continue;
+            var tool_call_arena_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
+            defer tool_call_arena_state.deinit();
+            const tool_call_arena = tool_call_arena_state.allocator();
             // What the model called, which an interrupted turn saves; the
             // call that runs is what a toolbox run carries, when it is one.
             const identity_call = prepared_tool_call.call();
@@ -19501,14 +20309,14 @@ fn processQueuedPromptLoop(
                     }
                 }
 
-                var parallel_scope: ParallelBatchScope = .{ .arena = arena };
+                var parallel_scope: ParallelBatchScope = .{ .arena = tool_call_arena };
                 defer parallel_scope.release();
                 parallel_scope.executable_calls_live = true;
                 const executable_calls = &parallel_scope.executable_calls;
-                parallel_scope.executable_admitted = try arena.alloc(runtime_parallel_execution.AdmittedParallelCall, parallel_calls.len);
+                parallel_scope.executable_admitted = try tool_call_arena.alloc(runtime_parallel_execution.AdmittedParallelCall, parallel_calls.len);
                 var executable_admitted_count: usize = 0;
                 if (comptime live_tool_authority_built) {
-                    parallel_scope.admitted_slots = try arena.alloc(AdmittedParallelSlot, parallel_calls.len);
+                    parallel_scope.admitted_slots = try tool_call_arena.alloc(AdmittedParallelSlot, parallel_calls.len);
                 }
                 var admitted_len = parallel_calls.len;
                 var admitted_slot_count: usize = 0;
@@ -19541,7 +20349,7 @@ fn processQueuedPromptLoop(
                         var live_rejected_or_failed = false;
                         var live_cancelled = false;
                         if (deps.live_tool_authority != null) {
-                            const resolution = resolveLiveToolAuthority(deps, arena, authorityCall(parallel_call), config.workspace_root, advertised_dynamic_tool_names, target_override) catch |err| blk: {
+                            const resolution = resolveLiveToolAuthority(deps, tool_call_arena, arena, authorityCall(parallel_call), config.workspace_root, advertised_dynamic_tool_names, target_override) catch |err| blk: {
                                 if (err != error.Cancelled or !(try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse))) return err;
                                 live_cancelled = true;
                                 break :blk null;
@@ -19651,7 +20459,7 @@ fn processQueuedPromptLoop(
                         const initial_outcome = maybe_parallel_permission orelse break :checked null;
                         if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) break :checked null;
                         if (comptime live_tool_authority_built) {
-                            break :checked try revalidateLiveToolAuthority(deps, arena, arena, &config, authorityCall(parallel_call), parallel_call, target_override, &parallel_review_context, &active_api_key, &job, &call_live_authority, &initial_outcome, if (call_live_authority) |resolved| resolved.authority.generation else 0, advertised_dynamic_tool_names, advertised_dynamic_tools, step_ctx);
+                            break :checked try revalidateLiveToolAuthority(deps, tool_call_arena, arena, arena, &config, authorityCall(parallel_call), parallel_call, target_override, &parallel_review_context, &active_api_key, &job, &call_live_authority, &initial_outcome, if (call_live_authority) |resolved| resolved.authority.generation else 0, advertised_dynamic_tool_names, advertised_dynamic_tools, step_ctx);
                         }
                         break :checked initial_outcome;
                     };
@@ -19717,7 +20525,7 @@ fn processQueuedPromptLoop(
                         };
                         admitted_slot_count += 1;
                     } else {
-                        try executable_calls.append(arena, parallel_call);
+                        try executable_calls.append(tool_call_arena, parallel_call);
                         parallel_scope.executable_admitted[executable_admitted_count] = .{
                             .permission_mode = action_permission_mode,
                             .classification_complete = classification_complete,
@@ -19763,7 +20571,7 @@ fn processQueuedPromptLoop(
                                 &review_wait_line,
                                 &parallel_review_refresher,
                             );
-                            const revalidated = (try revalidateLiveToolAuthority(deps, arena, arena, &config, authorityCall(slot.call), slot.call, slot.target_override, &barrier_review_context, &active_api_key, &job, &slot.live_authority, &slot.permission_outcome, current_live.authority.generation, advertised_dynamic_tool_names, advertised_dynamic_tools, step_ctx)) orelse {
+                            const revalidated = (try revalidateLiveToolAuthority(deps, tool_call_arena, arena, arena, &config, authorityCall(slot.call), slot.call, slot.target_override, &barrier_review_context, &active_api_key, &job, &slot.live_authority, &slot.permission_outcome, current_live.authority.generation, advertised_dynamic_tool_names, advertised_dynamic_tools, step_ctx)) orelse {
                                 try parallel_cancel.finish(admitted_len, slot.call);
                                 return;
                             };
@@ -19792,7 +20600,7 @@ fn processQueuedPromptLoop(
                     for (admitted_slots) |slot| {
                         if (admitted_precomputed_results[slot.group_index] != null) continue;
                         if (parallel_group.kind == .read_only and slot.permission_mode == .ask) has_ask_read_only_state = true;
-                        try executable_calls.append(arena, slot.call);
+                        try executable_calls.append(tool_call_arena, slot.call);
                         parallel_scope.executable_admitted[executable_admitted_count] = .{
                             .live_authority = if (slot.live_authority) |resolved| resolved.authority else null,
                             .permission_mode = slot.permission_mode,
@@ -20628,6 +21436,7 @@ fn processQueuedPromptLoop(
             var live_authority: ?runtime_deps.ResolvedLiveToolAuthority = if (live_tool_authority_built and deps.live_tool_authority != null) live: {
                 const resolution: LiveToolAuthorityResolution = if (prefetched_live_authority) |v| .{ .resolved = v } else resolveLiveToolAuthority(
                     deps,
+                    tool_call_arena,
                     arena,
                     authorityCall(tool_call),
                     config.workspace_root,
@@ -20837,7 +21646,7 @@ fn processQueuedPromptLoop(
                 const permission_result = maybe_permission orelse break :checked null;
                 if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) break :checked null;
                 if (comptime live_tool_authority_built) {
-                    break :checked try revalidateLiveToolAuthority(deps, arena, call_allocator, &config, tool_call, execution_call, live_authority_target, &review_context, &active_api_key, &job, &live_authority, &permission_result, permission_authority_generation, advertised_dynamic_tool_names, advertised_dynamic_tools, step_ctx);
+                    break :checked try revalidateLiveToolAuthority(deps, tool_call_arena, arena, call_allocator, &config, tool_call, execution_call, live_authority_target, &review_context, &active_api_key, &job, &live_authority, &permission_result, permission_authority_generation, advertised_dynamic_tool_names, advertised_dynamic_tools, step_ctx);
                 }
                 break :checked permission_result;
             };
@@ -22789,6 +23598,7 @@ test "resolveLiveToolAuthority resolves toolbox_lookup calls with target_kind no
     const plain_res = try resolveLiveToolAuthority(
         &deps,
         arena,
+        arena,
         .{
             .id = "call-run",
             .name = "shell",
@@ -22802,6 +23612,7 @@ test "resolveLiveToolAuthority resolves toolbox_lookup calls with target_kind no
 
     const lookup_res = try resolveLiveToolAuthority(
         &deps,
+        arena,
         arena,
         .{
             .id = "call-lookup",
@@ -22865,7 +23676,7 @@ test "a live-authority call whose arguments give no permission target is refused
     deps.tool_registry = .{ .tools = &.{builtin_tools.web_fetch} };
     deps.live_tool_authority = .{ .context = &probe, .resolve_fn = Probe.resolve };
 
-    const padded = try resolveLiveToolAuthority(&deps, arena, .{
+    const padded = try resolveLiveToolAuthority(&deps, arena, arena, .{
         .id = "fetch-padded",
         .name = "web_fetch",
         .arguments_json = "{\"url\":\" https://example.com/x \"}",
@@ -22874,7 +23685,7 @@ test "a live-authority call whose arguments give no permission target is refused
     try std.testing.expectEqual(@as(usize, 1), probe.targets.items.len);
     try std.testing.expectEqualStrings("domain:example.com", probe.targets.items[0]);
 
-    const unsupported = try resolveLiveToolAuthority(&deps, arena, .{
+    const unsupported = try resolveLiveToolAuthority(&deps, arena, arena, .{
         .id = "fetch-ftp",
         .name = "web_fetch",
         .arguments_json = "{\"url\":\"ftp://example.com/x\"}",
