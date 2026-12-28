@@ -529,7 +529,7 @@ describe("[dev-experiment:hooks] the hook steps of sequences S01 to S18", () => 
   }, HOOK_TIMEOUT);
 
   test("[S04] a hook allows, and a deny rule matches: permission is denied by the rule", async () => {
-    const world = newWorld({ experimental: { hooks: true }, permission: { shell: "deny" } });
+    const world = newWorld({ experimental: { hooks: true }, permission_mode: "auto", permission: { bash: "deny" }, sandbox: "none" });
     world.writeOwn({
       hooks: {
         PreToolUse: [
@@ -545,7 +545,7 @@ describe("[dev-experiment:hooks] the hook steps of sequences S01 to S18", () => 
     const turn = await world.ask("Make the file.", [
       fakeShellRun("call_1", `touch '${world.toolRan}'`),
       fakeGatewayFinalText("done"),
-    ]);
+    ], { flags: [] }); // Full access ignores the rules, so this row needs another mode.
     const steps = readSteps(world.trace);
     const traceSteps = withoutHookLoads(mainAgentSteps(steps, turn.json?.session_id, "S04"), "S04");
     expect(

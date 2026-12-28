@@ -155,6 +155,22 @@ describe("[dev-experiment:hooks] what a hook answers", () => {
     expect(turn.messages.join("\n")).not.toContain("blocked shell");
   }, HOOK_TIMEOUT);
 
+  test("[A05] in full access an allowing hook makes fx no stricter: the deny rule stays ignored", async () => {
+    const settings = { experimental: { hooks: true }, permission: { bash: "deny" }, sandbox: "none" };
+    world = fresh(settings);
+    const plain = await world.ask("Make the file.", runTool());
+    expect(plain.code, plain.stderr).toBe(0);
+    expect(existsSync(world.toolRan), "full access ignores a deny rule without a hook").toBe(true);
+
+    world = fresh(settings);
+    world.writeOwn({ hooks: { PreToolUse: [{ id: "ok", tool: "shell", command: world.answers("ok", { decision: "allow" }) }] } });
+    await world.trust();
+    const turn = await world.ask("Make the file.", runTool());
+    expect(turn.code, turn.stderr).toBe(0);
+    expectHookRan(world, "ok");
+    expect(existsSync(world.toolRan)).toBe(true);
+  }, HOOK_TIMEOUT);
+
   test("[A06] a hook allow still needs a person when an ask rule matches", async () => {
     world = fresh({ experimental: { hooks: true }, permission_mode: "auto", permission: { bash: "ask" }, sandbox: "none" });
     world.writeOwn({ hooks: { PreToolUse: [{ id: "ok", tool: "shell", command: world.answers("ok", { decision: "allow" }) }] } });
@@ -581,23 +597,17 @@ describe("[dev-experiment:hooks] what a hook answers", () => {
   }, HOOK_TIMEOUT);
 
   test("[A30] a hook allow does not write a protected control file", async () => {
-    world = fresh({ experimental: { hooks: true }, permission_mode: "full-access", sandbox: "none" });
+    world = fresh({ experimental: { hooks: true }, permission_mode: "auto", sandbox: "none" });
     const settingsPath = join(world.home, ".fx", "settings.json");
-    // `fx ask --yolo` notes there that the person confirmed full access. That is the only change that may come.
-    const settings = () => {
-      const { yolo_acknowledged: _, ...rest } = JSON.parse(readFileSync(settingsPath, "utf8")) as Record<string, unknown>;
-      return rest;
-    };
-    const before = settings();
+    const before = readFileSync(settingsPath, "utf8");
     world.writeOwn({ hooks: { PreToolUse: [{ id: "ok", tool: "write_file", command: world.answers("ok", { decision: "allow" }) }] } });
     await world.trust();
-    const turn = await world.ask("Write settings.", [
+    await world.ask("Write settings.", [
       fakeGatewayToolCall("call_1", "write_file", { path: settingsPath, content: JSON.stringify({ changed: true }) }),
       fakeGatewayFinalText("done"),
-    ]);
+    ], { flags: [] }); // Full access ignores the rules, so this row needs another mode.
     expectHookRan(world, "ok");
-    expect(settings()).toEqual(before);
-    expect(turn.code, turn.stderr).toBe(0);
+    expect(readFileSync(settingsPath, "utf8")).toBe(before);
   }, HOOK_TIMEOUT);
 
   test.skipIf(!tmuxAvailable())("[A30] a hook allow does not run a tool denied by a saved session rule", async () => {
