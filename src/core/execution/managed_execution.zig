@@ -1296,7 +1296,7 @@ pub const Runtime = struct {
             }
             if (steerYieldDue(input.tool_yield_flag, started_ms, now_ms, yield_grace_ms)) {
                 quiet_crossed = quiet_notice.crossedAt(quiet_wait, now_ms, last_output_ms, limit_ms);
-                debug_trace.logf("managed-execution", "run yielded for steering execution={s} elapsed_ms={d}", .{ entry.execution_id, elapsed });
+                debug_trace.logf("managed-execution", "run yielded for steering execution={s} elapsed_ms={d} grace_ms={d}", .{ entry.execution_id, elapsed, yield_grace_ms });
                 break;
             }
             entry.waitForWorkerOrPoll(zio, poll_ms);
@@ -1685,7 +1685,7 @@ pub const Runtime = struct {
             const now_ms = io_mod.awakeMilliTimestamp();
             if (steerYieldDue(tool_yield_flag, wait_started_ms, now_ms, yield_grace_ms)) {
                 quiet_crossed = quiet_notice.crossedAt(quiet_wait, now_ms, last_output_ms, limit_ms);
-                debug_trace.logf("managed-execution", "wait yielded for steering execution={s} elapsed_ms={d}", .{ execution_id, now_ms - wait_started_ms });
+                debug_trace.logf("managed-execution", "wait yielded for steering execution={s} elapsed_ms={d} grace_ms={d}", .{ execution_id, now_ms - wait_started_ms, yield_grace_ms });
                 break;
             }
             const step = quiet_notice.poll(quiet_wait, now_ms, last_output_ms, limit_ms);

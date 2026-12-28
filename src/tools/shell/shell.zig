@@ -2735,13 +2735,14 @@ fn waitTtyExitOrYield(
     var authority = reloadTerminalAuthority(ctx, session_id) catch |err|
         return .{ .failure = try runtimeFailure(ctx, err) };
     defer authority.deinit();
+    const yield_grace_ms = managed_execution.steerYieldGraceMs();
     var waited: ParsedTerminalExecution = .{ .result = terminal_action_executor.execute(.{
         .alloc = ctx.allocator,
         .lifecycle_allocator = ctx.lifecycle_allocator,
         .runtime = ctx.terminal_client orelse return .{ .failure = try unavailable(ctx) },
         .cancel_flag = ctx.cancel_flag,
         .yield_flag = ctx.tool_yield_flag,
-        .yield_grace_ms = managed_execution.steerYieldGraceMs(),
+        .yield_grace_ms = yield_grace_ms,
     }, .{ .wait = .{
         .session_id = session_id,
         .return_when = .exit,
@@ -2753,7 +2754,7 @@ fn waitTtyExitOrYield(
         .failure => |failure| {
             const user_cancelled = if (ctx.cancel_flag) |flag| flag.load(.seq_cst) else false;
             if (failure.code == .cancelled and !user_cancelled and steerYieldRequested(ctx)) {
-                debug_trace.logf("shell", "tty wait yielded for steering session={s}", .{session_id});
+                debug_trace.logf("shell", "tty wait yielded for steering session={s} grace_ms={d}", .{ session_id, yield_grace_ms });
                 return .{ .state = .running };
             }
             return .{ .failure = try cloneTerminalFailure(ctx, waited.result.view()) };
