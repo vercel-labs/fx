@@ -1,5 +1,7 @@
 # tests
 
+Before you fix a bug or build a feature, load the `testing` skill (`.fx/skills/testing/SKILL.md`): both workflows, step by step, with a worked example of each.
+
 ## How fx is tested
 
 fx is tested from the outside, the way a person or an app uses it.
