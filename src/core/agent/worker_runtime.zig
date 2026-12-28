@@ -973,7 +973,7 @@ pub const WorkerEvent = union(enum) {
     /// A turn gave its prompt back to the composer: its session already left
     /// the turn out, so the prompt is the person's alone. Owned by the event;
     /// the consumer frees it.
-    prompt_given_back: GivenBackPrompt,
+    prompt_given_back: *const GivenBackPrompt,
 };
 
 /// A prompt a turn gave back to the composer (`AgentRuntimeDeps.give_back_prompt`).
@@ -8772,7 +8772,7 @@ pub fn dupeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) !WorkerEven
         .finish_prompt => |finished| .{ .finish_prompt = try boxOrFree(alloc, try types.dupeFinishedPrompt(alloc, finished.*), types.freeFinishedPrompt) },
         .session_grant => |grant| .{ .session_grant = try types.dupePermissionGrant(alloc, grant) },
         .error_text => |notice| .{ .error_text = try boxOrFree(alloc, try types.dupeSemanticNotice(alloc, notice.*), types.freeSemanticNotice) },
-        .prompt_given_back => |given| .{ .prompt_given_back = try dupeGivenBackPrompt(alloc, given) },
+        .prompt_given_back => |given| .{ .prompt_given_back = try boxOrFree(alloc, try dupeGivenBackPrompt(alloc, given.*), freeGivenBackPrompt) },
     };
 }
 
@@ -8807,6 +8807,11 @@ fn dupeGivenBackPrompt(alloc: std.mem.Allocator, given: GivenBackPrompt) !GivenB
         .session_id = if (given.session_id) |id| try alloc.dupe(u8, id) else null,
         .copy = given.copy,
     };
+}
+
+fn freeGivenBackPrompt(alloc: std.mem.Allocator, given: GivenBackPrompt) void {
+    alloc.free(given.text);
+    if (given.session_id) |id| alloc.free(id);
 }
 
 pub fn freeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) void {
@@ -8845,10 +8850,7 @@ pub fn freeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) void {
             types.freePermissionGrant(alloc, grant);
         },
         .error_text => |notice| freeBox(alloc, notice, types.freeSemanticNotice),
-        .prompt_given_back => |given| {
-            alloc.free(given.text);
-            if (given.session_id) |id| alloc.free(id);
-        },
+        .prompt_given_back => |given| freeBox(alloc, given, freeGivenBackPrompt),
         .turn_held_block_update => |held| freeBox(alloc, held, freeHeldBlockUpdate),
         else => {},
     }

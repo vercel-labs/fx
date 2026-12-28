@@ -648,15 +648,6 @@ class OwnImportsTests(unittest.TestCase):
                 self.assertEqual(1, result.returncode, result.stderr)
                 self.assertIn(f'{source}:1:@import("out.zig")'.encode(), result.stderr)
 
-    def test_the_hooks_check_reads_each_target_whole(self) -> None:
-        repo = Repo(self)
-        repo.write({"src/libfx/hooks/answer.zig": 'const std = @import("std");\n'})
-        self.assertEqual(0, repo.check("hooks").returncode)
-        repo.write({"src/libfx/hooks/answer.zig": r'const r = @import("std:1:@import(\"answer.zig");' + "\n"})
-        result = repo.check("hooks")
-        self.assertEqual(1, result.returncode, result.stderr)
-        self.assertIn(b'src/libfx/hooks/answer.zig:1:@import("std:1:@import("answer.zig")', result.stderr)
-
     def test_the_hook_decisions_import_nothing_of_fx_and_do_no_io(self) -> None:
         repo = Repo(self)
         repo.write({

@@ -2670,7 +2670,7 @@ pub fn Runtime(comptime App: type) type {
                         app.shell.render_requests.request(.footer);
                         try handlers.error_text(handlers.ctx, notice.*);
                     },
-                    .prompt_given_back => |given| try putGivenBackPrompt(app, agent, given),
+                    .prompt_given_back => |given| try putGivenBackPrompt(app, agent, given.*),
                 }
                 applied = true;
             }
@@ -5026,7 +5026,7 @@ test "core.app_worker_runtime a given-back prompt that closes the /effort menu o
     try app.input_runtime.openEffortMenu(alloc, "test/model", .{ .reasoning_efforts = .fromSlice(&levels) }, .auto);
     try app.input_runtime.textReplacementState().replace(alloc, "l");
     app.shell.render_requests = .{};
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{ .text = @constCast("failed prompt") } });
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = &.{ .text = @constCast("failed prompt") } });
 
     try tickNoop(&app);
 
@@ -5044,7 +5044,7 @@ test "core.app_worker_runtime a given-back prompt over a card's model picker giv
         app.input_runtime.setDraftAsideForModelPicker(.agent_choice);
         try app.input_runtime.textReplacementState().replace(alloc, "/model ");
         app.shell.render_requests = .{};
-        try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{ .text = @constCast("failed prompt") } });
+        try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = &.{ .text = @constCast("failed prompt") } });
 
         try tickNoop(&app);
 
@@ -5068,7 +5068,7 @@ test "core.app_worker_runtime a failed prompt closes the help and settings menus
             }
             try app.input_runtime.textReplacementState().replace(alloc, query);
             app.shell.render_requests = .{};
-            try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{ .text = @constCast("failed prompt") } });
+            try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = &.{ .text = @constCast("failed prompt") } });
 
             try tickNoop(&app);
 
@@ -7927,7 +7927,7 @@ test "core.app_worker_runtime cancelled drain preserves notification events" {
         CancelledEventAdmission.admit,
         Runtime(FakeApp).cancelledEventAdmission(
             NoopBridge.lifecyclePresenter(&app),
-            .{ .prompt_given_back = .{ .text = @constCast("  rejected prompt  ") } },
+            .{ .prompt_given_back = &.{ .text = @constCast("  rejected prompt  ") } },
             &.{},
         ),
     );
@@ -7937,7 +7937,7 @@ test "core.app_worker_runtime cancelled drain preserves notification events" {
         CancelledEventAdmission.admit,
         Runtime(FakeApp).cancelledEventAdmission(
             NoopBridge.lifecyclePresenter(&app),
-            .{ .prompt_given_back = .{ .text = @constCast("look at [Image #1]"), .copy = .after_cancel } },
+            .{ .prompt_given_back = &.{ .text = @constCast("look at [Image #1]"), .copy = .after_cancel } },
             &.{},
         ),
     );
@@ -7945,7 +7945,7 @@ test "core.app_worker_runtime cancelled drain preserves notification events" {
         CancelledEventAdmission.drop,
         Runtime(FakeApp).cancelledEventAdmission(
             NoopBridge.lifecyclePresenter(&app),
-            .{ .prompt_given_back = .{ .text = @constCast("look at [Image #1]"), .copy = .after_failure } },
+            .{ .prompt_given_back = &.{ .text = @constCast("look at [Image #1]"), .copy = .after_failure } },
             &.{},
         ),
     );
@@ -7957,7 +7957,7 @@ test "core.app_worker_runtime a copy of a prompt goes only to an empty composer 
         var app = FakeApp.init(alloc);
         defer app.deinit();
         try app.input_runtime.textReplacementState().replace(alloc, draft);
-        try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{
+        try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = &.{
             .text = @constCast("look at [Image #1]"),
             .copy = .after_cancel,
         } });
@@ -7974,7 +7974,7 @@ test "core.app_worker_runtime a prompt given back by a session the agent no long
     var app = FakeApp.init(alloc);
     defer app.deinit();
 
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = &.{
         .text = @constCast("from the other chat"),
         .input_id = 7,
         .session_id = @constCast("left-session"),
@@ -7989,12 +7989,12 @@ test "core.app_worker_runtime a cancelled drain puts every given-back prompt in 
     defer app.deinit();
     app.agent().worker.worker_cancel_requested.store(true, .seq_cst);
 
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{ .text = @constCast("  keep outer spaces\n") } });
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = &.{ .text = @constCast("  keep outer spaces\n") } });
     try tickNoop(&app);
     try std.testing.expectEqualStrings("  keep outer spaces\n", app.input_runtime.edit_state.input.items);
 
     // An occupied composer is never overwritten, and the prompt is never dropped.
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{ .text = @constCast("second") } });
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = &.{ .text = @constCast("second") } });
     try tickNoop(&app);
     try std.testing.expectEqualStrings("  keep outer spaces\n\n\nsecond", app.input_runtime.edit_state.input.items);
 }
@@ -10037,7 +10037,7 @@ test "B1828 U3: a given-back prompt closes /usage with empty search and comes ba
     app.input_runtime.usage_menu.active = true;
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
 
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{ .text = @constCast("fix the bug") } });
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = &.{ .text = @constCast("fix the bug") } });
     try tickNoop(&app);
 
     try std.testing.expect(!app.input_runtime.usage_menu.active);
@@ -10052,7 +10052,7 @@ test "B1828 U4: a given-back prompt closes /usage with typed search and comes ba
     app.input_runtime.usage_menu.active = true;
     try app.input_runtime.textReplacementState().replace(alloc, "op");
 
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{ .text = @constCast("fix the bug") } });
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = &.{ .text = @constCast("fix the bug") } });
     try tickNoop(&app);
 
     try std.testing.expect(!app.input_runtime.usage_menu.active);
@@ -10079,7 +10079,7 @@ test "B1828 U5: a given-back prompt over /usage follows the draft it set aside" 
     app.input_runtime.usage_menu.active = true;
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
 
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{ .text = @constCast("fix the bug") } });
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = &.{ .text = @constCast("fix the bug") } });
     try tickNoop(&app);
 
     try std.testing.expect(!app.input_runtime.usage_menu.active);
@@ -10116,7 +10116,7 @@ test "a given-back prompt over /usage follows a draft history browsing set aside
     app.input_runtime.stashUsageDraft();
     app.input_runtime.usage_menu.active = true;
 
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{ .text = @constCast("fix the bug") } });
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = &.{ .text = @constCast("fix the bug") } });
     try tickNoop(&app);
 
     try std.testing.expect(!app.input_runtime.usage_menu.active);
@@ -10293,7 +10293,7 @@ test "core.app_worker_runtime two prompts with the same text restore their own i
     app.main_agent.pending_images.clearRetainingCapacity();
     try app.input_runtime.textReplacementState().replace(alloc, "");
 
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = &.{
         .text = @constCast("look [Image #1]"),
         .turn_id = 2,
     } });
@@ -10324,7 +10324,7 @@ test "core.app_worker_runtime a queued prompt restores its own snapshot by turn 
         .images = &.{},
         .next_paste_id = 1,
     });
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = &.{
         .text = @constCast("same text"),
         .turn_id = 4,
     } });
@@ -10351,7 +10351,7 @@ test "core.app_worker_runtime a given back prompt with images after a draft says
     app.main_agent.pending_images.clearRetainingCapacity();
     try app.input_runtime.textReplacementState().replace(alloc, "my draft");
 
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = &.{
         .text = @constCast("look [Image #1]"),
         .turn_id = 9,
     } });
@@ -10377,7 +10377,7 @@ test "core.app_worker_runtime a given back prompt with a big paste restores the 
     for (app.input_runtime.entities.pasted_blocks.items) |*block| alloc.free(block.text);
     app.input_runtime.entities.pasted_blocks.clearRetainingCapacity();
 
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = &.{
         .text = @constCast("see [Pasted text #1]"),
         .turn_id = 12,
     } });
@@ -10391,7 +10391,7 @@ test "core.app_worker_runtime a given back prompt with images and no snapshot sa
     const alloc = std.testing.allocator;
     var app = FakeApp.init(alloc);
     defer app.deinit();
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = &.{
         .text = @constCast("look [Image #1]"),
         .turn_id = 77,
     } });

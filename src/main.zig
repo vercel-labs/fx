@@ -17362,7 +17362,7 @@ test "after the first instance closes, any other event left in its slot is dropp
     // Only cues reach a closed first instance's queue today; these two
     // stand in for anything else that would.
     const gpa = std.heap.c_allocator;
-    try app.main_agent.worker.pushEvent(gpa, .{ .prompt_given_back = .{ .text = @constCast("closed prompt") } });
+    try app.main_agent.worker.pushEvent(gpa, .{ .prompt_given_back = &.{ .text = @constCast("closed prompt") } });
     try app.main_agent.worker.pushEvent(gpa, .{ .notification = .{ .kind = .turn_end } });
     try app.main_agent.worker.pushEvent(gpa, .{ .append_agent_message = @constCast("closed message") });
     try App.AgentsAppRuntime.tickChildren(&app, {}, App.tickAgentInContext);
@@ -18039,7 +18039,7 @@ test "a hidden agent's given-back prompt goes back to its own draft, and the scr
     defer app.agent_on_screen = null;
     app.input_runtime.help_menu.open();
 
-    try app.main_agent.worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{ .text = @constCast("main failed prompt") } });
+    try app.main_agent.worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = &.{ .text = @constCast("main failed prompt") } });
     try App.tickAgentInContext({}, &app, &app.main_agent);
 
     try std.testing.expect(app.input_runtime.help_menu.active);
@@ -18047,7 +18047,7 @@ test "a hidden agent's given-back prompt goes back to its own draft, and the scr
     try std.testing.expectEqualStrings("main failed prompt", app.main_screen.draft.edit.input.items);
 
     // A draft main already keeps stays, and the next prompt follows it.
-    try app.main_agent.worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{ .text = @constCast("second failed prompt") } });
+    try app.main_agent.worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = &.{ .text = @constCast("second failed prompt") } });
     try App.tickAgentInContext({}, &app, &app.main_agent);
 
     try std.testing.expectEqualStrings("main failed prompt\n\nsecond failed prompt", app.main_screen.draft.edit.input.items);
@@ -18058,7 +18058,7 @@ test "a hidden agent's given-back prompt goes back to its own draft, and the scr
 /// main's composer holds what the failure left in its kept draft.
 fn failPromptWhileMainIsHidden(app: *App, viewer: *app_agents_runtime.ChildAgent, prompt: []const u8) !void {
     try App.AgentsAppRuntime.show(app, viewer);
-    try app.main_agent.worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{ .text = @constCast(prompt) } });
+    try app.main_agent.worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = &.{ .text = @constCast(prompt) } });
     try App.AgentsAppRuntime.tickChildren(app, {}, App.tickAgentInContext);
     try App.AgentsAppRuntime.show(app, null);
 }
@@ -18141,7 +18141,7 @@ test "a hidden agent's given-back prompt restores its snapshot into its own hidd
         .images = images,
         .next_paste_id = 1,
     });
-    try app.main_agent.worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{
+    try app.main_agent.worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = &.{
         .text = @constCast("hidden [Image #1]"),
         .turn_id = 42,
     } });
@@ -18181,7 +18181,7 @@ test "a hidden agent's given-back prompt follows a draft its history browsing se
 
 /// Fails `prompt` on main while main is on screen.
 fn failPromptOnScreen(app: *App, prompt: []const u8) !void {
-    try app.main_agent.worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{ .text = @constCast(prompt) } });
+    try app.main_agent.worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = &.{ .text = @constCast(prompt) } });
     try App.tickAgentInContext({}, app, &app.main_agent);
 }
 
@@ -18320,7 +18320,7 @@ test "a given-back prompt for a hidden agent with no kept draft traces only its 
     const listed = app.child_agents;
     app.child_agents = .empty;
     defer app.child_agents = listed;
-    try unlisted.agent.worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{ .text = @constCast("lost failed prompt") } });
+    try unlisted.agent.worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = &.{ .text = @constCast("lost failed prompt") } });
     try App.tickAgentInContext({}, &app, &unlisted.agent);
 
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
@@ -29968,7 +29968,7 @@ test "a given-back prompt that lands while help holds a set-aside draft follows 
     try sendTerminalBytes(&app, "\x06");
     try std.testing.expect(app.input_runtime.help_menu.active);
 
-    try app.main_agent.worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{ .text = @constCast("failed prompt") } });
+    try app.main_agent.worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = &.{ .text = @constCast("failed prompt") } });
     try App.tickAgentInContext({}, &app, &app.main_agent);
 
     // The draft comes back, and the given-back prompt follows it.
@@ -32280,7 +32280,7 @@ test "a failed prompt of the agent the agent list opened on stays with it while 
     try std.testing.expect(app.agent_on_screen == other);
     try app.input_runtime.edit_state.setText(alloc, "oth");
 
-    try app.main_agent.worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{ .text = @constCast("main failed prompt") } });
+    try app.main_agent.worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = &.{ .text = @constCast("main failed prompt") } });
     try App.tickAgentInContext({}, &app, &app.main_agent);
 
     // The list stays open on the agent it previews, its search stays, and

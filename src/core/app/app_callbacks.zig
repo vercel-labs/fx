@@ -1881,7 +1881,7 @@ pub fn Bindings(comptime App: type) type {
             defer kept.deinit();
             // pushEvent copies the payload into the queue's ownership.
             const active_turn = if (comptime @hasDecl(@TypeOf(agent.worker), "activeTurnId")) agent.worker.activeTurnId() else 0;
-            app_worker_runtime.Runtime(App).pushEvent(app, agent, .{ .prompt_given_back = .{
+            app_worker_runtime.Runtime(App).pushEvent(app, agent, .{ .prompt_given_back = &.{
                 .text = @constCast(prompt),
                 .turn_id = if (active_turn != 0) active_turn else null,
                 .input_id = kept.input_id,
@@ -1898,7 +1898,7 @@ pub fn Bindings(comptime App: type) type {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
             // pushEvent copies the payload into the queue's ownership.
-            try app_worker_runtime.Runtime(App).pushEvent(app, agent, .{ .prompt_given_back = .{
+            try app_worker_runtime.Runtime(App).pushEvent(app, agent, .{ .prompt_given_back = &.{
                 .text = @constCast(prompt),
                 .copy = copy,
             } });
