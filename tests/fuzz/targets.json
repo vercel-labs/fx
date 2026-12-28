@@ -1453,6 +1453,12 @@
       "iterations": 100000
     },
     {
+      "name": "hook_answer_read",
+      "module": "fx",
+      "test": "a hook's exit code and output read as one answer or broken for fuzzed bytes",
+      "iterations": 100000
+    },
+    {
       "name": "hook_trust_load",
       "module": "fx",
       "test": "a trust file loads into folders, approvals, and disabled hooks, or is refused, for fuzzed bytes",

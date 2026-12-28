@@ -16,7 +16,7 @@ pub fn writeCause(writer: *Writer, cause: answer.Cause) Writer.Error!void {
     switch (cause) {
         .exit_code => |exit| {
             try writer.print("it exited with code {d}", .{exit.code});
-            if (firstLine(exit.stderr_first_line).len > 0) {
+            if (answer.firstLine(exit.stderr_first_line).len > 0) {
                 try writer.writeAll(": ");
                 try writeStderrLine(writer, exit.stderr_first_line);
             }
@@ -29,6 +29,9 @@ pub fn writeCause(writer: *Writer, cause: answer.Cause) Writer.Error!void {
         .not_one_object => try writer.writeAll("its answer is not one JSON object"),
         .empty_answer => try writer.writeAll("its answer is empty"),
         .unknown_key => |key| try writer.print("its answer has an unknown key \"{s}\"", .{key}),
+        .missing_decision => try writer.writeAll("its answer has no \"decision\""),
+        .not_text => |key| try writer.print("its answer has a \"{s}\" that is not text", .{key}),
+        .duplicate_key => |key| try writer.print("its answer has \"{s}\" twice", .{key}),
         .wrong_decision => |decision| try writer.print("its answer cannot be \"{s}\" here", .{decision}),
         .no_reason => try writer.writeAll("its answer has no reason"),
         .not_utf8 => try writer.writeAll("its answer is not UTF-8 text"),
@@ -66,6 +69,22 @@ pub fn writeDenyTool(writer: *Writer, id: []const u8, tool: []const u8, reason: 
 /// The message that shows a prompt blocked by a hook's deny.
 pub fn writeDenyPrompt(writer: *Writer, id: []const u8, reason: []const u8) Writer.Error!void {
     try writer.print("Hook {s} blocked your prompt: {s}", .{ id, reason });
+}
+
+/// The message that blocks a tool because a hook changed since it was trusted.
+/// `hint` is `/trust` in the terminal and `fx hook trust` elsewhere.
+pub fn writeChangedTool(writer: *Writer, id: []const u8, tool: []const u8, hint: []const u8) Writer.Error!void {
+    try writer.print("Hook {s} changed since you trusted it, so fx blocked {s}.\nRun {s} to review it.", .{ id, tool, hint });
+}
+
+/// The message that blocks a prompt because a hook changed since it was trusted.
+pub fn writeChangedPrompt(writer: *Writer, id: []const u8, hint: []const u8) Writer.Error!void {
+    try writer.print("Hook {s} changed since you trusted it, so fx blocked your prompt.\nRun {s} to review it.", .{ id, hint });
+}
+
+/// The message for a changed hook on an event that cannot be blocked.
+pub fn writeChanged(writer: *Writer, id: []const u8, hint: []const u8) Writer.Error!void {
+    try writer.print("Hook {s} changed since you trusted it. Run {s} to review it.", .{ id, hint });
 }
 
 /// The message that says a hook's text was cut to the limit.
@@ -151,14 +170,8 @@ fn writeWrong(writer: *Writer, wrong: file.Problem.Wrong) Writer.Error!void {
     }
 }
 
-fn firstLine(text: []const u8) []const u8 {
-    const trimmed = std.mem.trim(u8, text, " \t\r\n");
-    const line = trimmed[0 .. std.mem.findScalar(u8, trimmed, '\n') orelse trimmed.len];
-    return std.mem.trimEnd(u8, line, " \t\r");
-}
-
 fn writeStderrLine(writer: *Writer, text: []const u8) Writer.Error!void {
-    const line = firstLine(text);
+    const line = answer.firstLine(text);
     var count: usize = 0;
     var index: usize = 0;
     while (index < line.len and count < limits.max_stderr_chars_in_message) : (count += 1) {
