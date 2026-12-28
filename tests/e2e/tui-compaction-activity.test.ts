@@ -2764,6 +2764,195 @@ describe.skipIf(typeof Bun.Terminal !== "function")("tui: session transition sta
 
 
 
+  test("session transition stays responsive: /fork during compaction follow-up saves summary and forks", async () => {
+    const h = await withCompactionTransitionHarness({ holdSecondSummary: true });
+    try {
+      await startHeldCompaction(h);
+      const forkOff = h.pty.output().length;
+      h.pty.write("/fork\r");
+      expect(await waitForPredicate(() => h.pty.plain(forkOff).includes("enter fork"), 3_000, 5)).toBe(true);
+
+      const cmdOffset = h.pty.output().length;
+      const isSettled = (plain: string) => /Forked|Run \/help for commands|TRANSITION_SEED_5/.test(plain);
+      h.pty.write("\r");
+      await verifyResponsiveAndReleaseIfDeferred(h, {
+        label: "/fork",
+        cmdOffset,
+        settledPredicate: isSettled,
+        allowResizeProbe: true,
+      });
+
+      const saved = await waitForPredicate(() => h.originalCheckpoints() === 1, TRANSITION_POST_SAVE_TIMEOUT_MS, 5);
+      expect(saved, "/fork: finished compaction checkpoint dropped").toBe(true);
+      expect(h.summaries()).toBe(2);
+
+      expect(await waitForPredicate(() => isSettled(h.pty.plain(cmdOffset)), TRANSITION_POST_SAVE_TIMEOUT_MS, 5), `/fork did not settle; ${compactionDiag(h, cmdOffset)}`).toBe(true);
+      await verifyComposerEchoes(h, "ALIVE_PROBE_FORK", "/fork");
+      const pingOff = h.pty.output().length;
+      h.pty.write("PING_TRANSITION_FORK\r");
+      expect(await waitForPredicate(() => h.pty.plain(pingOff).includes("PONG_TRANSITION_FORK"), 10_000, 10)).toBe(true);
+      const pingReq = h.gateway.requests.findLast((r) => r.body.includes("PING_TRANSITION_FORK"));
+      expect(pingReq).toBeDefined();
+      expect(
+        pingReq!.body.includes("INTERNAL_HANDOFF_4e12") || pingReq!.body.includes("TRANSITION_SEED_5"),
+        "/fork target lost pre-fork context",
+      ).toBe(true);
+      assertDistinctSessionHasMarker(h.home, h.sessionId, "PING_TRANSITION_FORK", "/fork");
+      await h.quitCleanly();
+    } finally {
+      await h.cleanup();
+    }
+  }, TRANSITION_TEST_TIMEOUT_MS);
+
+  test("session transition stays responsive: /resume during compaction follow-up saves summary and switches", async () => {
+    const h = await withCompactionTransitionHarness({ holdSecondSummary: true, seedOlderSession: true });
+    try {
+      await startHeldCompaction(h);
+      const resOff = h.pty.output().length;
+      h.pty.write("/resume\r");
+      expect(await waitForPredicate(() => h.pty.plain(resOff).includes(TRANSITION_OLDER_PROMPT), 3_000, 5)).toBe(true);
+
+      const cmdOffset = h.pty.output().length;
+      const isSettled = (plain: string) => plain.includes(TRANSITION_OLDER_REPLY);
+      h.pty.write("\r");
+      await verifyResponsiveAndReleaseIfDeferred(h, {
+        label: "/resume",
+        cmdOffset,
+        settledPredicate: isSettled,
+        allowResizeProbe: true,
+        waitBeyondOpening: true,
+      });
+
+      const settled = await waitForPredicate(() => isSettled(h.pty.plain(cmdOffset)), TRANSITION_POST_SAVE_TIMEOUT_MS, 5);
+      expect(settled, `/resume did not settle within ${TRANSITION_POST_SAVE_TIMEOUT_MS}ms; ${compactionDiag(h, cmdOffset)}`).toBe(true);
+      const saved = await waitForPredicate(() => h.originalCheckpoints() === 1, TRANSITION_POST_SAVE_TIMEOUT_MS, 5);
+      expect(saved, "/resume: finished compaction checkpoint dropped").toBe(true);
+      expect(h.summaries()).toBe(2);
+
+      await verifyComposerEchoes(h, "ALIVE_PROBE_RESUME", "/resume");
+      const pingOff = h.pty.output().length;
+      h.pty.write("PING_TRANSITION_RESUME\r");
+      expect(await waitForPredicate(() => h.pty.plain(pingOff).includes("PONG_TRANSITION_RESUME"), 10_000, 10)).toBe(true);
+      const pingReq = h.gateway.requests.findLast((r) => r.body.includes("PING_TRANSITION_RESUME"));
+      expect(pingReq?.body).toContain(TRANSITION_OLDER_REPLY);
+      expect(h.olderSessionId).toBeTruthy();
+      expect(readFileSync(join(sessionDir(h.home, h.olderSessionId!), "log.jsonl"), "utf8")).toContain("PING_TRANSITION_RESUME");
+      await h.quitCleanly();
+    } finally {
+      await h.cleanup();
+    }
+  }, TRANSITION_TEST_TIMEOUT_MS);
+
+  for (const kind of ["fork", "resume"] as const) {
+    test(`session transition stays responsive: Esc while /${kind} waits on compaction follow-up stays responsive`, async () => {
+      const h = await withCompactionTransitionHarness({ holdSecondSummary: true, seedOlderSession: kind === "resume" });
+      try {
+        await startHeldCompaction(h);
+        const menuOff = h.pty.output().length;
+        h.pty.write(`/${kind}\r`);
+        expect(await waitForPredicate(
+          () => h.pty.plain(menuOff).includes(kind === "fork" ? "enter fork" : TRANSITION_OLDER_PROMPT),
+          3_000,
+          5,
+        )).toBe(true);
+        const cmdOff = h.pty.output().length;
+        const settledRe = kind === "fork" ? /Forked|Run \/help for commands|TRANSITION_SEED_5/ : new RegExp(TRANSITION_OLDER_REPLY);
+        h.pty.write("\r");
+        expect(await waitForPredicate(
+          () => h.summary2.isCancelled() || h.pty.plain(cmdOff).length > 0,
+          TRANSITION_RESPONSE_TIMEOUT_MS,
+          1,
+        ), `/${kind} before Esc not accepted within ${TRANSITION_RESPONSE_TIMEOUT_MS}ms; ${compactionDiag(h, cmdOff)}`).toBe(true);
+        const escOff = h.pty.output().length;
+        const escStart = performance.now();
+        h.pty.write("\x1b");
+        await waitForPredicate(
+          () => /esc again|esc esc|Session change cancelled/i.test(h.pty.plain(escOff)) ||
+            (settledRe.test(h.pty.plain(cmdOff)) && performance.now() - escStart >= 45) ||
+            !h.isAlive(),
+          TRANSITION_RESPONSE_TIMEOUT_MS,
+          1,
+        );
+        if (performance.now() - escStart < 45) {
+          await waitForPredicate(() => performance.now() - escStart >= 45 || !h.isAlive(), 100, 1);
+        }
+        // If /resume was cancelled back to the picker, Esc once more closes the picker to the composer.
+        if (kind === "resume" && h.pty.plain(escOff).includes("Session change cancelled")) {
+          const closeStart = performance.now();
+          h.pty.write("\x1b");
+          await waitForPredicate(() => performance.now() - closeStart >= 45 || !h.isAlive(), 100, 1);
+        }
+        const probeOff = h.pty.output().length;
+        const probeStart = performance.now();
+        h.pty.write("KZ_ESC_OK");
+        expect(
+          await waitForPredicate(
+            () => h.pty.plain(probeOff).includes("KZ_ESC_OK") || settledRe.test(h.pty.plain(cmdOff)),
+            TRANSITION_RESPONSE_TIMEOUT_MS,
+            1,
+          ),
+          `/${kind} Esc: UI froze within ${TRANSITION_RESPONSE_TIMEOUT_MS}ms (elapsed=${Math.round(performance.now() - probeStart)}ms); ${compactionDiag(h, probeOff)}`,
+        ).toBe(true);
+        if (!h.summary2.isCancelled()) h.summary2.release(HANDOFF);
+        await h.quitCleanly();
+      } finally {
+        await h.cleanup();
+      }
+    }, TRANSITION_TEST_TIMEOUT_MS);
+  }
+
+  test("session transition stays responsive: fixed-seed fuzz (seed=70092027) /fork and /resume during compaction follow-up", async () => {
+    let state = 70092027 >>> 0;
+    const nextU32 = () => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return (t ^ (t >>> 14)) >>> 0;
+    };
+    for (let round = 0; round < 3; round += 1) {
+      const kind = round === 0 ? "fork" : round === 1 ? "resume" : (nextU32() % 2 === 0 ? "fork" : "resume");
+      const action = nextU32() % 3; // 0: settle, 1: Esc, 2: Ctrl+C
+      const h = await withCompactionTransitionHarness({ holdSecondSummary: true, seedOlderSession: kind === "resume" });
+      try {
+        await startHeldCompaction(h);
+        const menuOff = h.pty.output().length;
+        h.pty.write(`/${kind}\r`);
+        expect(await waitForPredicate(
+          () => h.pty.plain(menuOff).includes(kind === "fork" ? "enter fork" : TRANSITION_OLDER_PROMPT),
+          3_000,
+          5,
+        ), `fuzz round=${round} /${kind}: menu did not open`).toBe(true);
+        const cmdOff = h.pty.output().length;
+        const settledRe = kind === "fork" ? /Forked|Run \/help for commands|TRANSITION_SEED_5/ : new RegExp(TRANSITION_OLDER_REPLY);
+        h.pty.write("\r");
+        if (action === 1) h.pty.write("\x1b");
+        else if (action === 2) h.pty.write("\x03\x03");
+        const resizeOff = h.pty.output().length;
+        h.pty.resize(124, 32, h.proc.pid);
+        const wideRule = "─".repeat(124);
+        const alive = await waitForPredicate(
+          () => !h.isAlive() || h.pty.plain(resizeOff).includes(wideRule) || settledRe.test(h.pty.plain(cmdOff)),
+          TRANSITION_RESIZE_TIMEOUT_MS,
+          1,
+        );
+        expect(alive, `fuzz round=${round} /${kind} action=${action}: UI froze > ${TRANSITION_RESIZE_TIMEOUT_MS}ms; ${compactionDiag(h, cmdOff)}`).toBe(true);
+        expect(h.pty.plain()).not.toMatch(/panic:|Segmentation fault/);
+        expect(existsSync(crashReportPath(h.home))).toBe(false);
+        if (!h.summary2.isCancelled()) h.summary2.release(HANDOFF);
+        if (h.isAlive()) {
+          h.pty.write("\x1b");
+          const t0 = performance.now();
+          await waitForPredicate(() => performance.now() - t0 >= 40 || !h.isAlive(), 80, 1);
+          await h.quitCleanly();
+        } else {
+          expect(h.proc.exitCode).toBe(0);
+        }
+      } finally {
+        await h.cleanup();
+      }
+    }
+  }, TRANSITION_TEST_TIMEOUT_MS);
+
   test("session transition stays responsive: /new cancels 30s summary follow-up, keeps saved summary, and opens new chat", async () => {
     const h = await withCompactionTransitionHarness({ holdSecondSummary: true });
     try {

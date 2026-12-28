@@ -9,6 +9,7 @@ const loop_wake = @import("loop_wake.zig");
 const wait = @import("../wait/wait.zig");
 const provider_order = @import("../shared/provider_order.zig");
 const cond_wait = @import("../shared/cond_wait.zig");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const testing_event = @import("../shared/testing_event.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const durable_model = @import("../shared/durable_model.zig");
@@ -2666,6 +2667,7 @@ pub const WorkerRuntime = struct {
 
     fn waitForChange(self: *WorkerRuntime) std.Io.Cancelable!void {
         if (comptime !builtin.single_threaded) {
+            input_loop_guard.noteBlockingWork(.condition_wait);
             self.signalEnteredWaitForTest();
             return self.worker_cond.wait(io_mod.getIo(), &self.worker_mutex);
         }
@@ -2678,6 +2680,7 @@ pub const WorkerRuntime = struct {
     /// `waitForChange` until `timeout` passes, then `error.Timeout`.
     fn waitForChangeTimeout(self: *WorkerRuntime, timeout: std.Io.Timeout) WaitError!void {
         if (comptime !builtin.single_threaded) {
+            input_loop_guard.noteBlockingWork(.condition_wait);
             self.signalEnteredWaitForTest();
             return self.worker_cond.waitTimeout(io_mod.getIo(), &self.worker_mutex, timeout);
         }
@@ -4611,14 +4614,6 @@ pub const WorkerRuntime = struct {
         self.active_tool_calls.deinit(alloc);
         self.active_tool_calls = .empty;
         self.active_tool_allocator = null;
-    }
-
-    pub fn waitUntilIdle(self: *WorkerRuntime) void {
-        self.worker_mutex.lockUncancelable(io_mod.getIo());
-        defer self.worker_mutex.unlock(io_mod.getIo());
-        while (self.worker_processing) {
-            self.waitForChange() catch break;
-        }
     }
 
     pub fn isProcessing(self: *WorkerRuntime) bool {
@@ -15091,6 +15086,42 @@ test "b9a: compaction question stays open after Esc leaves cancel flag set" {
     defer freeAnswers(alloc, mcp_state.answers);
     try std.testing.expect(mcp_ended);
     try std.testing.expectEqualStrings("Yes", mcp_state.answers.?[0]);
+}
+
+test "b9b: waitUntilIdle removed and waitForChange reports condition_wait on input loop" {
+    try std.testing.expect(!@hasDecl(WorkerRuntime, "waitUntilIdle"));
+    const guard = @import("../shared/input_loop_guard.zig");
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(std.testing.allocator);
+
+    const before = guard.reportCountForTest();
+    guard.enter();
+    defer guard.leave();
+
+    var entered: std.Io.Event = .unset;
+    runtime.test_entered_wait = &entered;
+    const Waker = struct {
+        rt: *WorkerRuntime,
+        ev: *std.Io.Event,
+        fn run(self: @This()) void {
+            _ = testing_event.setInTime(self.ev);
+            self.rt.worker_mutex.lockUncancelable(io_mod.getIo());
+            self.rt.worker_cond.broadcast(io_mod.getIo());
+            self.rt.worker_mutex.unlock(io_mod.getIo());
+        }
+    };
+    const waker = try std.Thread.spawn(.{}, Waker.run, .{Waker{ .rt = &runtime, .ev = &entered }});
+    runtime.worker_mutex.lockUncancelable(io_mod.getIo());
+    runtime.waitForChange() catch {};
+    runtime.worker_mutex.unlock(io_mod.getIo());
+    waker.join();
+    try std.testing.expect(guard.reportCountForTest() >= before + 1);
+
+    const before_timeout = guard.reportCountForTest();
+    runtime.worker_mutex.lockUncancelable(io_mod.getIo());
+    runtime.waitForChangeTimeout(.{ .duration = .{ .raw = .fromMilliseconds(1), .clock = .boot } }) catch {};
+    runtime.worker_mutex.unlock(io_mod.getIo());
+    try std.testing.expect(guard.reportCountForTest() >= before_timeout + 1);
 }
 
 test "question resume observer runs only for accepted answers before releasing the worker" {

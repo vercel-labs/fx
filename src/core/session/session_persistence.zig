@@ -77,6 +77,7 @@ pub const LiveSessionWait = union(enum) {
     worker: u64,
     geometry: u64,
 };
+pub const PendingLiveSessionTarget = union(enum) { fresh, picked_resume, fork: ?bool };
 
 /// Where the picker's next page starts: an owned copy of the listing's
 /// continuation.
@@ -2983,6 +2984,7 @@ pub const Persistence = struct {
     resume_handoff_intent: ResumeHandoffIntent = .none,
     pending_live_session_policy: ?BackgroundSessionPolicy = null,
     pending_live_session_wait: ?LiveSessionWait = null,
+    pending_live_session_target: PendingLiveSessionTarget = .fresh,
     /// The request the resumed session's newest turn left unfinished, which
     /// `startPendingResume` sends again once the worker runs.
     pending_request_resume: ?types.RecoveryResume = null,
@@ -3009,7 +3011,7 @@ pub const Persistence = struct {
     /// in a static release-binary template.
     pub fn initInto(storage: *Persistence) void {
         comptime {
-            if (@typeInfo(Persistence).@"struct".field_names.len != 62) {
+            if (@typeInfo(Persistence).@"struct".field_names.len != 63) {
                 @compileError("update Persistence.initInto for the changed field set");
             }
         }
@@ -3068,6 +3070,7 @@ pub const Persistence = struct {
         storage.resume_handoff_intent = .none;
         storage.pending_live_session_policy = null;
         storage.pending_live_session_wait = null;
+        storage.pending_live_session_target = .fresh;
         storage.pending_request_resume = null;
         storage.pending_resume_yielded = false;
         storage.interrupted_turn_hint_pending = false;
