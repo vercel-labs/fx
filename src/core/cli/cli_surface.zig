@@ -1902,9 +1902,30 @@ fn activateProviderSelection(
 /// target's model list did not load, and for `fx acp`, such as the frames it
 /// refuses. Without a working directory the command goes on without one.
 fn configureCommandTrace(alloc: Allocator) void {
+    if (debug_trace.isEnabled() or !debug_trace.hasEnvSink()) return;
     const workspace_root = io_mod.realpathAlloc(alloc, ".") catch return;
     defer alloc.free(workspace_root);
     debug_trace.configureFromEnv(alloc, workspace_root);
+}
+
+const LaunchRejectReason = enum { unknown_flag, removed, invalid_option, unsupported_modifier, other };
+
+fn launchFailureReason(failure: ?cli_flags.Failure) LaunchRejectReason {
+    return if (failure) |found| switch (found) {
+        .unknown => .unknown_flag,
+        .removed => .removed,
+        .missing_value, .unexpected_value => .invalid_option,
+    } else .invalid_option;
+}
+
+fn traceLaunchRejected(alloc: Allocator, reason: LaunchRejectReason) void {
+    configureCommandTrace(alloc);
+    debug_trace.eventf("cli", "launch_parse", .{}, "v=1 outcome=rejected reason={t}", .{reason});
+}
+
+fn traceLaunchAccepted(alloc: Allocator) void {
+    configureCommandTrace(alloc);
+    debug_trace.eventf("cli", "launch_parse", .{}, "v=1 outcome=accepted mode=interactive", .{});
 }
 
 /// Its callers, `fx login` and `fx provider`, start the command trace first.
@@ -2433,10 +2454,12 @@ fn runIfRequestedWithDeps(alloc: Allocator, args: []const [:0]const u8, cfg: Con
     var parsed_launch = parseInteractiveLaunch(alloc, args, cfg.command_catalog) catch |err| {
         if (err == error.InvalidResumeArgs) {
             try writeTopLevelUsage(cfg.command_catalog, deps, .@"resume");
+            traceLaunchRejected(alloc, .invalid_option);
             return usage_failure;
         }
         if (removedSpellingHint(err)) |hint| {
             try writeStderr(deps, hint);
+            traceLaunchRejected(alloc, .removed);
             return usage_failure;
         }
         var writer: std.Io.Writer.Allocating = .init(alloc);
@@ -2445,22 +2468,27 @@ fn runIfRequestedWithDeps(alloc: Allocator, args: []const [:0]const u8, cfg: Con
             error.PrintFlagUseAsk, error.UnknownCommandTypo, error.EmptyLaunchPrompt, error.UnquotedPrompt => {
                 try writeLaunchWordProblem(&writer.writer, cfg.command_catalog, args, err);
                 try writeStderr(deps, writer.written());
+                traceLaunchRejected(alloc, .other);
                 return usage_failure;
             },
             else => {},
         }
-        if (err == error.InvalidFlag or err == error.UnknownLaunchFlag) {
+        const reason: LaunchRejectReason = if (err == error.InvalidFlag or err == error.UnknownLaunchFlag) blk: {
             try writer.writer.writeAll("fx: ");
             const failure = if (err == error.InvalidFlag) launchFlagFailure(args) else unknownLaunchFlagFailure(args);
             if (failure) |found| try found.write(&writer.writer);
             try writer.writer.writeAll("\n");
-        } else if (globalLaunchErrorMessage(err)) |message| {
+            break :blk launchFailureReason(failure);
+        } else if (globalLaunchErrorMessage(err)) |message| blk: {
             try writer.writer.print("fx: {s}\n", .{message});
-        } else {
+            break :blk .invalid_option;
+        } else blk: {
             try writer.writer.print("fx: could not read the launch options: {f}\n", .{error_words.of(err)});
-        }
+            break :blk .other;
+        };
         try writer.writer.writeAll(builtin_commands.launch_usage);
         try writeStderr(deps, writer.written());
+        traceLaunchRejected(alloc, reason);
         return usage_failure;
     };
     try writeOlderPlacementWarning(alloc, deps, switch (parsed_launch) {
@@ -2476,6 +2504,7 @@ fn runIfRequestedWithDeps(alloc: Allocator, args: []const [:0]const u8, cfg: Con
                     try message.writer.print("fx: {f} is not a session folder in this profile\n", .{text_utils.terminalSafe(folder)});
                     try writeStderr(deps, message.written());
                     launch.deinit(alloc);
+                    traceLaunchRejected(alloc, .other);
                     return usage_failure;
                 }
             }
@@ -2485,10 +2514,12 @@ fn runIfRequestedWithDeps(alloc: Allocator, args: []const [:0]const u8, cfg: Con
                     try writeStderr(deps, message);
                     var rejected = launch.*;
                     rejected.deinit(alloc);
+                    traceLaunchRejected(alloc, .other);
                     return .handled_failure;
                 }
             }
             try writeMcpProfileWarningIfPresent(alloc, cfg, deps);
+            traceLaunchAccepted(alloc);
             return .{ .interactive = launch.* };
         },
         .noninteractive => |value| {
@@ -2545,6 +2576,7 @@ fn runNonInteractiveWithDeps(
         !commandSupportsWorkspaceModifiers(parsed_command))
     {
         try writeWorkspaceModifierUsage(deps);
+        traceLaunchRejected(alloc, .unsupported_modifier);
         return usage_failure;
     }
 
@@ -2554,18 +2586,22 @@ fn runNonInteractiveWithDeps(
     };
     if (global_args.modifiers.profile_name != null) {
         try writeStderr(deps, "fx: --profile applies to interactive sessions\n");
+        traceLaunchRejected(alloc, .unsupported_modifier);
         return usage_failure;
     }
     if (global_args.modifiers.hasModelOverrides() and !acp_ultrafast_override) {
         try writeModelModifierUsage(alloc, deps, parsed_command, global_args.modifiers);
+        traceLaunchRejected(alloc, .unsupported_modifier);
         return usage_failure;
     }
     if (global_args.modifiers.instances != null) {
         try writeStderr(deps, "fx: --instances applies to interactive sessions\n");
+        traceLaunchRejected(alloc, .unsupported_modifier);
         return usage_failure;
     }
     if (global_args.modifiers.control_dir != null) {
         try writeStderr(deps, "fx: --control-dir applies to interactive sessions\n");
+        traceLaunchRejected(alloc, .unsupported_modifier);
         return usage_failure;
     }
 
