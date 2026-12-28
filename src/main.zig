@@ -34963,6 +34963,8 @@ const InlineWaitFx = struct {
         self.app = .{ .alloc = alloc, .monitor_enabled = true, .terminal = .{ .stdin_fd = self.stdin_pipe[0] }, .shell = .{ .stdout_file = self.out_file } };
         self.app.main_agent.monitors = .{ .alloc = alloc };
         self.host = quietTestHost();
+        self.host.report_sink = null;
+        self.host.alloc = alloc;
         self.app.main_agent.session_persistence.subagent_host = &self.host;
         try self.app.shell.initBacking(alloc);
         try self.resize(alloc, cols, rows);
