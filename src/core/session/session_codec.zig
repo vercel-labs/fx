@@ -171,7 +171,7 @@ pub const ProviderModel = struct {
 /// The saved model of a new session whose provider the settings name with
 /// no model, where fx has none of its own (`model_provider.hasDefaultModel`),
 /// as a custom connection: the session keeps that provider, and neither an
-/// environment model nor another provider (R4.7). Each run takes its model
+/// environment model nor another provider (RULES H7). Each run takes its model
 /// for that provider as a new run does (`config_runtime.settingsModelFor`).
 /// It is a valid model id that no provider serves (`model_provider.no_model`),
 /// so a released fx opens the session as any other.
@@ -1063,6 +1063,298 @@ test "v1 round-trip of provider-executed question calls never restores user answ
     }
 }
 
+test "tool call provenance survives durable codec round-trips" {
+    const alloc = std.testing.allocator;
+    const answers = "[{\"question\":\"Q?\",\"answer\":\"A\"}]";
+    var calls = [_]session.ToolCall{
+        .{ .id = "p-direct", .name = "ask_user_question", .arguments_json = "{}", .provenance = .provider_executed },
+        .{ .id = "p-toolbox", .name = "toolbox", .arguments_json = "{\"run\":\"ask_user_question\",\"arguments\":{}}", .provenance = .provider_executed },
+        .{ .id = "p-payload", .name = "ask_user_question", .arguments_json = "{}", .provenance = .provider_executed, .provider_result = answers },
+        .{ .id = "l-direct", .name = "ask_user_question", .arguments_json = "{}", .provenance = .fx_local },
+        .{ .id = "l-toolbox", .name = "toolbox", .arguments_json = "{\"run\":\"ask_user_question\",\"arguments\":{}}", .provenance = .fx_local },
+    };
+    const mk = struct {
+        fn res(id: []const u8, name: []const u8, out: []const u8) session.PersistedToolResult {
+            return .{ .tool_call_id = @constCast(id), .tool_name = @constCast(name), .status = .success, .output = @constCast(out), .output_bytes = out.len, .stored_output_bytes = out.len };
+        }
+    }.res;
+    var results = [_]session.PersistedToolResult{
+        mk("p-direct", "ask_user_question", answers),
+        mk("p-toolbox", "toolbox", answers),
+        mk("p-payload", "ask_user_question", answers),
+        mk("l-direct", "ask_user_question", answers),
+        mk("l-toolbox", "toolbox", answers),
+    };
+    var steps = [_]session.ToolExecutionStep{.{ .tool_calls = &calls, .tool_results = &results }};
+    const assistant_turn: session.HistoryTurn = .{ .assistant = .{
+        .user = .{ .text = @constCast("check") },
+        .assistant = @constCast("done"),
+        .execution = .{ .tool_steps = &steps },
+    } };
+    const interrupted_turn: session.HistoryTurn = .{ .interrupted = .{
+        .user = .{ .text = @constCast("stop") },
+        .tool_call = .{ .id = "i-prov", .name = "ask_user_question", .arguments_json = "{}", .provenance = .provider_executed },
+        .execution = .{ .tool_steps = &steps },
+    } };
+    const state: DurableSessionState = .{
+        .id = @constCast("prov-state"),
+        .origin_workspace_root = @constCast("/tmp/w"),
+        .workspace_root = @constCast("/tmp/w"),
+        .created_at_ms = 1,
+        .updated_at_ms = 2,
+        .conversation_language = session.ConversationLanguage.literal("en"),
+        .preferences = .{ .model = @constCast("openai/gpt-test"), .effort = .auto, .fast_mode = false },
+        .history = @constCast(&[_]session.HistoryTurn{ assistant_turn, interrupted_turn }),
+        .total_input_tokens = 1,
+        .total_output_tokens = 1,
+        .recovery_checkpoint = .{
+            .turn_id = 3,
+            .user = .{ .text = @constCast("open") },
+            .assistant_source = @constCast(""),
+            .execution = .{ .tool_steps = &steps },
+            .cause = .response_interrupted,
+            .action = .continuing_response,
+            .authority = .{ .provider = .gateway, .model = @constCast("openai/gpt-test") },
+            .requested_fast_mode = false,
+            .fast_mode = false,
+            .max_provider_attempts = 2,
+            .consumed_provider_attempts = 1,
+        },
+    };
+    var encoded: std.Io.Writer.Allocating = .init(alloc);
+    defer encoded.deinit();
+    _ = try encodeState(state, &encoded.writer);
+    var reader = std.Io.Reader.fixed(encoded.written());
+    var decoded = try decodeState(alloc, &reader, .{});
+    defer decoded.deinit(alloc);
+
+    const execs = [_]session.ExecutionMemory{
+        decoded.history[0].assistant.execution,
+        decoded.history[1].interrupted.execution,
+        decoded.recovery_checkpoint.?.execution,
+    };
+    const expected_prov = [_]types.ToolExecutionProvenance{ .provider_executed, .provider_executed, .provider_executed, .fx_local, .fx_local };
+    const expected_ans = [_]bool{ false, false, false, true, true };
+    var scratch_state = std.heap.ArenaAllocator.init(alloc);
+    defer scratch_state.deinit();
+    for (execs) |exec| {
+        const step = exec.tool_steps[0];
+        for (step.tool_calls, expected_prov) |call, want| {
+            try std.testing.expectEqual(want, call.provenance);
+            try std.testing.expectEqual(want, call.executionProvenance());
+        }
+        try std.testing.expect(!try isStoppedQuestion(scratch_state.allocator(), step.tool_calls[0], answeredResult("p-direct", "ask_user_question", null)));
+        try std.testing.expect(!try isStoppedQuestion(scratch_state.allocator(), step.tool_calls[1], answeredResult("p-toolbox", "toolbox", null)));
+        try std.testing.expect(try isStoppedQuestion(scratch_state.allocator(), step.tool_calls[3], answeredResult("l-direct", "ask_user_question", null)));
+        var messages: std.ArrayList(types.ChatMessage) = .empty;
+        defer messages.deinit(alloc);
+        try session.appendExecutionMemoryChatMessages(alloc, &messages, exec);
+        for (messages.items[1..], expected_ans) |rebuilt, want| {
+            try std.testing.expectEqual(want, rebuilt.user_answer);
+            try std.testing.expectEqual(want, rebuilt.user_answer_source != null);
+        }
+    }
+    try std.testing.expectEqual(types.ToolExecutionProvenance.provider_executed, decoded.history[1].interrupted.tool_call.?.provenance);
+
+    // writeToolCalls / parseToolCalls (used by journal tool_intent).
+    var intent_buf: std.Io.Writer.Allocating = .init(alloc);
+    defer intent_buf.deinit();
+    try writeToolCalls(&intent_buf.writer, &calls);
+    var intent_parsed = try std.json.parseFromSlice(std.json.Value, alloc, intent_buf.written(), .{});
+    defer intent_parsed.deinit();
+    const intent_calls = try parseToolCalls(alloc, intent_parsed.value);
+    defer session.freeToolCallSlice(alloc, intent_calls);
+    for (intent_calls, expected_prov) |call, want| try std.testing.expectEqual(want, call.provenance);
+
+    // Non-object arguments on a provider_executed call with null provider_result
+    // and provider_native == false are preserved (both step and interrupted).
+    var prov_non_obj = [_]session.ToolCall{.{ .id = "p-arr", .name = "native_tool", .arguments_json = "[]", .provenance = .provider_executed }};
+    var prov_res = [_]session.PersistedToolResult{mk("p-arr", "native_tool", "ok")};
+    var prov_steps = [_]session.ToolExecutionStep{.{ .tool_calls = &prov_non_obj, .tool_results = &prov_res }};
+    const prov_turn: session.HistoryTurn = .{ .interrupted = .{
+        .user = .{ .text = @constCast("arr") },
+        .tool_call = prov_non_obj[0],
+        .execution = .{ .tool_steps = &prov_steps },
+    } };
+    var prov_enc: std.Io.Writer.Allocating = .init(alloc);
+    defer prov_enc.deinit();
+    try writeHistoryTurn(&prov_enc.writer, prov_turn);
+    var prov_parsed = try std.json.parseFromSlice(std.json.Value, alloc, prov_enc.written(), .{});
+    defer prov_parsed.deinit();
+    const prov_dec = try parseHistoryTurn(alloc, prov_parsed.value);
+    defer session.freeHistoryTurn(alloc, prov_dec);
+    try std.testing.expectEqualStrings("[]", prov_dec.interrupted.execution.tool_steps[0].tool_calls[0].arguments_json);
+    try std.testing.expectEqual(types.ToolExecutionProvenance.provider_executed, prov_dec.interrupted.execution.tool_steps[0].tool_calls[0].provenance);
+    try std.testing.expect(prov_dec.interrupted.execution.tool_steps[0].tool_calls[0].provenance_known);
+    try std.testing.expectEqualStrings("[]", prov_dec.interrupted.tool_call.?.arguments_json);
+    try std.testing.expectEqual(types.ToolExecutionProvenance.provider_executed, prov_dec.interrupted.tool_call.?.provenance);
+    try std.testing.expect(prov_dec.interrupted.tool_call.?.provenance_known);
+}
+
+test "legacy durable tool call without provenance opens and stays untrusted as user answer" {
+    const alloc = std.testing.allocator;
+    const legacy =
+        "{\"kind\":\"assistant\",\"user\":{\"text\":\"old\",\"images\":[]},\"assistant\":\"done\"," ++
+        "\"execution\":{\"schema_version\":1,\"tool_steps\":[{\"assistant\":null," ++
+        "\"tool_calls\":[" ++
+        "{\"id\":\"q1\",\"name\":\"ask_user_question\",\"arguments_json\":\"{\\\"questions\\\":[]}\",\"provider_result\":null}," ++
+        "{\"id\":\"q2\",\"name\":\"toolbox\",\"arguments_json\":\"{\\\"run\\\":\\\"ask_user_question\\\",\\\"arguments\\\":{\\\"questions\\\":[]}}\",\"provider_result\":null}," ++
+        "{\"id\":\"r1\",\"name\":\"read_file\",\"arguments_json\":\"{\\\"path\\\":\\\"a.txt\\\"}\",\"provider_result\":null}" ++
+        "],\"tool_results\":[" ++
+        "{\"tool_call_id\":\"q1\",\"tool_name\":\"ask_user_question\",\"status\":\"success\",\"output\":\"[{\\\"question\\\":\\\"Q?\\\",\\\"answer\\\":\\\"OLD\\\"}]\",\"output_handle\":null,\"preview\":null,\"output_bytes\":32,\"stored_output_bytes\":32,\"truncated\":false,\"provider_native\":false,\"created_at_ms\":1}," ++
+        "{\"tool_call_id\":\"q2\",\"tool_name\":\"toolbox\",\"status\":\"success\",\"output\":\"[{\\\"question\\\":\\\"Q?\\\",\\\"answer\\\":\\\"OLD\\\"}]\",\"output_handle\":null,\"preview\":null,\"output_bytes\":32,\"stored_output_bytes\":32,\"truncated\":false,\"provider_native\":false,\"created_at_ms\":1}," ++
+        "{\"tool_call_id\":\"r1\",\"tool_name\":\"read_file\",\"status\":\"success\",\"output\":\"ok\",\"output_handle\":null,\"preview\":null,\"output_bytes\":2,\"stored_output_bytes\":2,\"truncated\":false,\"provider_native\":false,\"created_at_ms\":1}" ++
+        "]}],\"files\":[]}}";
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, legacy, .{});
+    defer parsed.deinit();
+    const first = try parseHistoryTurn(alloc, parsed.value);
+    defer session.freeHistoryTurn(alloc, first);
+
+    // Re-encoding and decoding must not promote unknown provenance to fx_local.
+    var reencoded: std.Io.Writer.Allocating = .init(alloc);
+    defer reencoded.deinit();
+    try writeHistoryTurn(&reencoded.writer, first);
+    try std.testing.expect(std.mem.find(u8, reencoded.written(), "\"provenance\"") == null);
+    var reparsed = try std.json.parseFromSlice(std.json.Value, alloc, reencoded.written(), .{});
+    defer reparsed.deinit();
+    const second = try parseHistoryTurn(alloc, reparsed.value);
+    defer session.freeHistoryTurn(alloc, second);
+
+    for ([_]session.HistoryTurn{ first, second }) |turn| {
+        const calls = turn.assistant.execution.tool_steps[0].tool_calls;
+        for (calls) |call| {
+            // Wire provenance stays fx_local so old non-question calls still replay to strict providers.
+            try std.testing.expectEqual(types.ToolExecutionProvenance.fx_local, call.provenance);
+            try std.testing.expectEqual(types.ToolExecutionProvenance.provider_executed, call.executionProvenance());
+        }
+        try std.testing.expect(!try isStoppedQuestion(alloc, calls[0], answeredResult("q1", "ask_user_question", null)));
+        var messages: std.ArrayList(types.ChatMessage) = .empty;
+        defer messages.deinit(alloc);
+        try session.appendExecutionMemoryChatMessages(alloc, &messages, turn.assistant.execution);
+        for (messages.items[1..]) |rebuilt| {
+            try std.testing.expect(!rebuilt.user_answer);
+            try std.testing.expect(rebuilt.user_answer_source == null);
+        }
+    }
+}
+
+test "durable tool call rejects invalid provenance values without leaking" {
+    const alloc = std.testing.allocator;
+    const bad_values = [_][]const u8{ "null", "true", "false", "0", "\"\"", "\"unknown\"", "\"FX_LOCAL\"", "[102,120]", "{}" };
+    for ([_][]const u8{ "null", "\"payload\"" }) |provider_result| {
+        for (bad_values) |bad| {
+            const raw = try alloc.print("{{\"id\":\"c\",\"name\":\"read_file\",\"arguments_json\":\"{{}}\",\"provider_result\":{s},\"provenance\":{s}}}", .{ provider_result, bad });
+            defer alloc.free(raw);
+            var parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
+            defer parsed.deinit();
+            try std.testing.expectError(error.InvalidSessionFormat, parseToolCall(alloc, parsed.value));
+        }
+    }
+    // Contradictory provider_result with fx_local provenance normalizes fail-closed.
+    const raw_conflict = "{\"id\":\"c\",\"name\":\"ask_user_question\",\"arguments_json\":\"{}\",\"provider_result\":\"[]\",\"provenance\":\"fx_local\"}";
+    var conflict_parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw_conflict, .{});
+    defer conflict_parsed.deinit();
+    const conflict = try parseToolCall(alloc, conflict_parsed.value);
+    defer session.freeToolCall(alloc, conflict);
+    try std.testing.expectEqual(types.ToolExecutionProvenance.provider_executed, conflict.provenance);
+    try std.testing.expectEqual(types.ToolExecutionProvenance.provider_executed, conflict.executionProvenance());
+}
+
+test "seeded fuzz: tool call provenance round-trip and legacy records stay fail-closed" {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x5f201408);
+    const rand = prng.random();
+    const answers = "[{\"question\":\"Q?\",\"answer\":\"A\"}]";
+    const names = [_][]const u8{ "ask_user_question", "toolbox", "read_file", "exa_search" };
+    const args_list = [_][]const u8{
+        "{}",
+        "{\"questions\":[]}",
+        "{\"run\":\"ask_user_question\",\"arguments\":{\"questions\":[]}}",
+        "{\"search\":\"ask_user_question\"}",
+    };
+    for (0..400) |trial| {
+        const name = names[rand.uintLessThan(usize, names.len)];
+        const args = if (std.mem.eql(u8, name, "toolbox") and rand.boolean()) args_list[2] else args_list[rand.uintLessThan(usize, args_list.len)];
+        const is_provider = rand.boolean();
+        const has_payload = rand.boolean();
+        const provider_native = rand.boolean();
+        const legacy_omitted = rand.boolean();
+        const id = try alloc.print("f{d}", .{trial});
+        defer alloc.free(id);
+
+        if (legacy_omitted) {
+            const pr_json = if (has_payload) "\"[]\"" else "null";
+            const raw = try alloc.print("[{{\"id\":\"{s}\",\"name\":\"{s}\",\"arguments_json\":\"{{}}\",\"provider_result\":{s}}}]", .{ id, name, pr_json });
+            defer alloc.free(raw);
+            var parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
+            defer parsed.deinit();
+            const decoded = try parseToolCalls(alloc, parsed.value);
+            defer session.freeToolCallSlice(alloc, decoded);
+            var out: std.Io.Writer.Allocating = .init(alloc);
+            defer out.deinit();
+            try writeToolCalls(&out.writer, decoded);
+            var reparsed = try std.json.parseFromSlice(std.json.Value, alloc, out.written(), .{});
+            defer reparsed.deinit();
+            const again = try parseToolCalls(alloc, reparsed.value);
+            defer session.freeToolCallSlice(alloc, again);
+            try std.testing.expectEqual(has_payload, std.mem.find(u8, out.written(), "\"provenance\":\"provider_executed\"") != null);
+            try std.testing.expect(std.mem.find(u8, out.written(), "\"provenance\":\"fx_local\"") == null);
+            try std.testing.expectEqual(types.ToolExecutionProvenance.provider_executed, again[0].executionProvenance());
+            continue;
+        }
+
+        var calls = [_]session.ToolCall{.{
+            .id = id,
+            .name = name,
+            .arguments_json = args,
+            .provenance = if (is_provider) .provider_executed else .fx_local,
+            .provider_result = if (has_payload) answers else null,
+        }};
+        var results = [_]session.PersistedToolResult{.{
+            .tool_call_id = id,
+            .tool_name = @constCast(name),
+            .status = .success,
+            .output = @constCast(answers),
+            .output_bytes = answers.len,
+            .stored_output_bytes = answers.len,
+            .provider_native = provider_native,
+        }};
+        var steps = [_]session.ToolExecutionStep{.{ .tool_calls = &calls, .tool_results = &results }};
+        const turn: session.HistoryTurn = if (rand.boolean())
+            .{ .assistant = .{ .user = .{ .text = @constCast("u") }, .assistant = @constCast("a"), .execution = .{ .tool_steps = &steps } } }
+        else
+            .{ .interrupted = .{ .user = .{ .text = @constCast("u") }, .tool_call = calls[0], .execution = .{ .tool_steps = &steps } } };
+        var encoded: std.Io.Writer.Allocating = .init(alloc);
+        defer encoded.deinit();
+        try writeHistoryTurn(&encoded.writer, turn);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, encoded.written(), .{});
+        defer parsed.deinit();
+        const decoded = try parseHistoryTurn(alloc, parsed.value);
+        defer session.freeHistoryTurn(alloc, decoded);
+        const exec = switch (decoded) {
+            .assistant => |e| e.execution,
+            .interrupted => |e| e.execution,
+            else => unreachable,
+        };
+        const want_prov: types.ToolExecutionProvenance = if (is_provider or has_payload) .provider_executed else .fx_local;
+        try std.testing.expectEqual(want_prov, exec.tool_steps[0].tool_calls[0].provenance);
+        try std.testing.expectEqual(want_prov, exec.tool_steps[0].tool_calls[0].executionProvenance());
+        if (decoded == .interrupted) try std.testing.expectEqual(want_prov, decoded.interrupted.tool_call.?.provenance);
+        var messages: std.ArrayList(types.ChatMessage) = .empty;
+        defer messages.deinit(alloc);
+        try session.appendExecutionMemoryChatMessages(alloc, &messages, exec);
+        const is_q = std.mem.eql(u8, name, "ask_user_question") or (std.mem.eql(u8, name, "toolbox") and std.mem.eql(u8, args, args_list[2]));
+        const want_ans = is_q and !is_provider and !has_payload and !provider_native;
+        try std.testing.expectEqual(want_ans, messages.items[1].user_answer);
+        try std.testing.expectEqual(want_ans, messages.items[1].user_answer_source != null);
+        // Re-encoding after decode is byte-identical.
+        var reencoded: std.Io.Writer.Allocating = .init(alloc);
+        defer reencoded.deinit();
+        try writeHistoryTurn(&reencoded.writer, decoded);
+        try std.testing.expectEqualStrings(encoded.written(), reencoded.written());
+    }
+}
+
 test "appendAnsweredRunning splits cumulative prefixes, skips represented, and preserves empty vs null deltas" {
     const alloc = std.testing.allocator;
     const c1: types.ToolCall = .{ .id = "s1", .name = "exa_search", .arguments_json = "{\"q\":\"1\"}", .provenance = .provider_executed };
@@ -1746,6 +2038,27 @@ pub fn turnUsesNotesSchema(turn: session.HistoryTurn) bool {
 /// instead (`session_adapter.zig` `steering_handoff_type`).
 pub fn turnHasSteeringHandoff(turn: session.HistoryTurn) bool {
     return turn == .interrupted and turn.interrupted.steering_handoff;
+}
+
+/// Whether durable encoding emits `provenance` on any call in `calls`.
+pub fn callsHavePersistedProvenance(calls: []const session.ToolCall) bool {
+    for (calls) |call| if (call.persistedProvenance() != null) return true;
+    return false;
+}
+
+/// Whether durable encoding emits `provenance` on any step from `from_step` onward.
+pub fn executionHasPersistedProvenance(execution: session.ExecutionMemory, from_step: usize) bool {
+    for (execution.tool_steps[from_step..]) |step| if (callsHavePersistedProvenance(step.tool_calls)) return true;
+    return false;
+}
+
+/// Whether durable encoding emits `provenance` on any tool call in `turn`.
+pub fn turnHasPersistedProvenance(turn: session.HistoryTurn) bool {
+    return switch (turn) {
+        .assistant => |entry| executionHasPersistedProvenance(entry.execution, 0),
+        .interrupted => |entry| (if (entry.tool_call) |call| call.persistedProvenance() != null else false) or executionHasPersistedProvenance(entry.execution, 0),
+        .compacted_summary => false,
+    };
 }
 
 pub fn turnNamesImages(turn: session.HistoryTurn, stored: ?*const StoredImages) bool {
@@ -2995,6 +3308,12 @@ fn writeSnapshotLocator(writer: *std.Io.Writer, value: ?[]const u8) !void {
     try writeDurableBytes(writer, locator);
 }
 
+/// Highest durable execution memory schema version written and read here.
+/// Shared by `writeExecutionMemoryJsonFrom`, `parseExecutionMemoryWith`, and
+/// `parseToolResultWith` so a version bump cannot leave the tool-result
+/// decoder behind (D93).
+const current_execution_schema_version: u64 = 15;
+
 const ExecutionMemoryJsonFormat = enum {
     durable,
     presentation,
@@ -3033,7 +3352,7 @@ noinline fn writeExecutionMemoryJsonFrom(
     // it too.
     const with_runtime_context = format == .durable and (execution.runtime_context != null or with_toolbox);
     try writer.writeAll(if (with_rules)
-        "{\"schema_version\":15,\"tool_steps\":["
+        std.fmt.comptimePrint("{{\"schema_version\":{d},\"tool_steps\":[", .{current_execution_schema_version})
     else if (with_effort)
         "{\"schema_version\":14,\"tool_steps\":["
     else if (with_toolbox)
@@ -3332,6 +3651,10 @@ fn writeExecutionToolCall(
     try writeExecutionBytes(writer, tool_call.arguments_json, format);
     try writer.writeAll(",\"provider_result\":");
     try writeOptionalExecutionBytes(writer, tool_call.provider_result, format);
+    if (format == .durable) if (tool_call.persistedProvenance()) |provenance| {
+        try writer.writeAll(",\"provenance\":");
+        try writeJsonString(writer, @tagName(provenance));
+    };
     try writer.writeByte('}');
 }
 
@@ -3813,7 +4136,7 @@ fn parseExecutionMemoryWith(alloc: Allocator, value: std.json.Value, sources: Im
         12 => try exactObject(value, &.{ "schema_version", "tool_steps", "files", "steering", "context_notes", "runtime_context", "turn_summary" }),
         13 => try exactObject(value, &.{ "schema_version", "tool_steps", "files", "steering", "context_notes", "runtime_context", "toolbox_menu", "toolbox_noted", "turn_summary" }),
         14 => try exactObject(value, &.{ "schema_version", "tool_steps", "files", "steering", "context_notes", "runtime_context", "toolbox_menu", "toolbox_noted", "turn_effort", "effort_update", "turn_summary" }),
-        15 => try exactObject(value, &.{ "schema_version", "tool_steps", "files", "steering", "context_notes", "runtime_context", "toolbox_menu", "toolbox_noted", "turn_effort", "effort_update", "sent_rules", "turn_summary" }),
+        current_execution_schema_version => try exactObject(value, &.{ "schema_version", "tool_steps", "files", "steering", "context_notes", "runtime_context", "toolbox_menu", "toolbox_noted", "turn_effort", "effort_update", "sent_rules", "turn_summary" }),
         else => return error.InvalidSessionFormat,
     };
     const tool_steps = try parseToolSteps(
@@ -4200,13 +4523,29 @@ pub fn parseToolCalls(alloc: Allocator, value: std.json.Value) ![]session.ToolCa
     return calls;
 }
 
+/// Resolved provenance for a decoded persisted tool call.
+const ResolvedToolProvenance = struct {
+    provenance: types.ToolExecutionProvenance,
+    known: bool,
+};
+
+/// Parses an optional JSON `provenance` field, rejecting non-strings and
+/// unknown tags. A non-null `provider_result` always resolves as known
+/// `.provider_executed`; an omitted field without one keeps `.fx_local` for
+/// replay while leaving `known = false`.
+pub fn resolveToolCallProvenance(raw: ?std.json.Value, has_provider_result: bool) error{InvalidSessionFormat}!ResolvedToolProvenance {
+    const parsed: ?types.ToolExecutionProvenance = if (raw) |entry| switch (entry) {
+        .string => |text| std.meta.stringToEnum(types.ToolExecutionProvenance, text) orelse return error.InvalidSessionFormat,
+        else => return error.InvalidSessionFormat,
+    } else null;
+    return if (has_provider_result)
+        .{ .provenance = .provider_executed, .known = true }
+    else
+        .{ .provenance = parsed orelse .fx_local, .known = parsed != null };
+}
+
 fn parseToolCall(alloc: Allocator, value: std.json.Value) !session.ToolCall {
-    const object = try exactObject(value, &.{
-        "id",
-        "name",
-        "arguments_json",
-        "provider_result",
-    });
+    const object = try exactObjectWithOptionalKeys(value, &.{ "id", "name", "arguments_json", "provider_result" }, &.{"provenance"});
     const id = try parseRequiredDurableBytes(alloc, object, "id");
     errdefer mem_utils.free(alloc, id);
     const name = try parseRequiredDurableBytes(alloc, object, "name");
@@ -4223,12 +4562,16 @@ fn parseToolCall(alloc: Allocator, value: std.json.Value) !session.ToolCall {
         alloc,
         object.get("provider_result") orelse return error.InvalidSessionFormat,
     );
+    errdefer if (provider_result) |result| mem_utils.free(alloc, result);
+    const resolved = try resolveToolCallProvenance(object.get("provenance"), provider_result != null);
     return .{
         .id = id,
         .name = name,
         .arguments_json = arguments_json,
         .argument_integrity = argument_integrity,
         .provider_result = provider_result,
+        .provenance = resolved.provenance,
+        .provenance_known = resolved.known,
     };
 }
 
@@ -4381,9 +4724,10 @@ fn parseToolResultWith(
             try exactObject(value, &(v4_keys.* ++ [_][]const u8{"tool_image_handle"}))
         else
             try exactObject(value, v4_keys), .extended = true },
-        // Versions 11 (D93), 12 (D94), 13 (D103) and 14 (D106) changed only
-        // the execution's keys.
-        10, 11, 12, 13, 14 => blk: {
+        // Versions 11 (D93), 12 (D94), 13 (D103), 14 (D106), and 15 (D93)
+        // changed only the execution's keys; track the writer's upper bound so
+        // newer versions cannot drift past the tool-result decoder.
+        10...current_execution_schema_version => blk: {
             const keys = v4_keys.* ++ [_][]const u8{"review_feedback"};
             break :blk .{ .object = if (value == .object and value.object.contains("tool_images"))
                 try exactObject(value, &(keys ++ [_][]const u8{"tool_images"}))
@@ -6725,6 +7069,305 @@ test "a turn's sent rules round-trip at version 15, and a turn without them keep
     }
 }
 
+const test_tiny_png_base64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP0cAAAAASUVORK5CYII=";
+
+fn expectOptionalEffortEqual(expected: ?types.ReasoningEffort, actual: ?types.ReasoningEffort) !void {
+    try std.testing.expectEqual(expected != null, actual != null);
+    if (expected) |*want| try std.testing.expectEqualStrings(want.label(), actual.?.label());
+}
+
+fn expectFullExecutionMemoryEqual(expected: session.ExecutionMemory, actual: session.ExecutionMemory) !void {
+    try expectExecutionMemoryEqual(expected, actual);
+    try std.testing.expectEqual(expected.context_notes.len, actual.context_notes.len);
+    for (expected.context_notes, actual.context_notes) |note, got| {
+        try std.testing.expectEqualSlices(u8, note.text, got.text);
+        try std.testing.expectEqual(note.after_tool_step_count, got.after_tool_step_count);
+        try std.testing.expectEqual(note.sources.len, got.sources.len);
+        for (note.sources, got.sources) |src, got_src| {
+            try std.testing.expectEqualSlices(u8, src.path, got_src.path);
+            try std.testing.expectEqual(src.stamp, got_src.stamp);
+        }
+    }
+    try std.testing.expectEqual(expected.runtime_context != null, actual.runtime_context != null);
+    if (expected.runtime_context) |texts| {
+        try std.testing.expectEqual(texts.len, actual.runtime_context.?.len);
+        for (texts, actual.runtime_context.?) |text, got| try std.testing.expectEqualSlices(u8, text, got);
+    }
+    try std.testing.expectEqual(expected.toolbox_menu != null, actual.toolbox_menu != null);
+    if (expected.toolbox_menu) |menu| {
+        try std.testing.expectEqualSlices(u8, menu.text, actual.toolbox_menu.?.text);
+        try std.testing.expectEqual(menu.entries_hash, actual.toolbox_menu.?.entries_hash);
+    }
+    try std.testing.expectEqual(expected.toolbox_noted != null, actual.toolbox_noted != null);
+    if (expected.toolbox_noted) |noted| {
+        try std.testing.expectEqual(noted.entries_hash, actual.toolbox_noted.?.entries_hash);
+        try std.testing.expectEqual(noted.compaction_count, actual.toolbox_noted.?.compaction_count);
+    }
+    try expectOptionalEffortEqual(expected.turn_effort, actual.turn_effort);
+    try expectOptionalEffortEqual(expected.effort_update, actual.effort_update);
+    try std.testing.expectEqual(expected.sent_rules != null, actual.sent_rules != null);
+    if (expected.sent_rules) |rules| {
+        const got = actual.sent_rules.?;
+        try std.testing.expectEqualSlices(u8, rules.workspace_root, got.workspace_root);
+        try std.testing.expectEqualSlices(u8, rules.instructions, got.instructions);
+        try std.testing.expectEqual(rules.compaction_count, got.compaction_count);
+        try std.testing.expectEqual(rules.copies.len, got.copies.len);
+        for (rules.copies, got.copies) |copy, got_copy| {
+            try std.testing.expectEqualSlices(u8, copy.path, got_copy.path);
+            try std.testing.expectEqual(copy.stamp, got_copy.stamp);
+            try expectOptionalBytesEqual(copy.text, got_copy.text);
+            try std.testing.expectEqual(copy.seeded, got_copy.seeded);
+        }
+    }
+    for (expected.tool_steps, actual.tool_steps) |step, got_step| {
+        for (step.tool_results, got_step.tool_results) |result, got_result| {
+            try std.testing.expectEqual(result.permission_feedback.len, got_result.permission_feedback.len);
+            for (result.permission_feedback, got_result.permission_feedback) |item, got_item| {
+                try std.testing.expectEqualSlices(u8, item, got_item);
+            }
+            try expectOptionalBytesEqual(result.tool_image_handle, got_result.tool_image_handle);
+            try std.testing.expectEqual(result.tool_images.len, got_result.tool_images.len);
+            for (result.tool_images, got_result.tool_images) |img, got_img| {
+                try std.testing.expectEqualSlices(u8, img.data, got_img.data);
+                try std.testing.expectEqualSlices(u8, img.mime_type, got_img.mime_type);
+                try expectOptionalBytesEqual(img.source_ref, got_img.source_ref);
+                try std.testing.expectEqual(img.name != null, got_img.name != null);
+                if (img.name) |name| try std.testing.expectEqualSlices(u8, &name, &got_img.name.?);
+            }
+        }
+    }
+}
+
+test "a turn or recovery checkpoint at version 15 round-trips sent rules with tool results and rejects version 16 (D93)" {
+    const alloc = std.testing.allocator;
+    var copies = [_]types.SavedRuleCopy{
+        .{ .path = @constCast("/w/AGENTS.md"), .stamp = 7, .seeded = true },
+        .{ .path = @constCast("/w/sub/AGENTS.md"), .stamp = 9, .text = @constCast("sub \"rules\"\n") },
+    };
+    const populated_rules: types.SavedSentRules = .{
+        .workspace_root = @constCast("/w"),
+        .instructions = @constCast("&lt;project-rules>\nUse tabs.\n"),
+        .copies = &copies,
+        .compaction_count = 2,
+    };
+    const empty_rules: types.SavedSentRules = .{
+        .workspace_root = @constCast("/w"),
+        .instructions = @constCast(""),
+    };
+    var perm_feedback = [_][]u8{@constCast("needs review")};
+    var inline_images = [_]types.ToolImage{.{
+        .data = @constCast(test_tiny_png_base64),
+        .mime_type = @constCast("image/png"),
+        .source_ref = @constCast("host:img-1"),
+    }};
+    var calls = [_]session.ToolCall{
+        .{ .id = "call_review", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"echo hi\"}" },
+        .{ .id = "call_img", .name = "read_file", .arguments_json = "{\"path\":\"pixel.png\"}" },
+        .{ .id = "call_handle", .name = "read_file", .arguments_json = "{\"path\":\"large.png\"}" },
+    };
+    var results = [_]session.PersistedToolResult{
+        .{
+            .tool_call_id = @constCast("call_review"),
+            .tool_name = @constCast("shell"),
+            .status = .failure,
+            .output = @constCast("held"),
+            .output_handle = @constCast("blob:review"),
+            .preview = @constCast("held preview"),
+            .output_bytes = 64,
+            .stored_output_bytes = 4,
+            .truncated = true,
+            .provider_native = false,
+            .review_feedback = true,
+            .created_at_ms = 10,
+            .permission_feedback = &perm_feedback,
+        },
+        .{
+            .tool_call_id = @constCast("call_img"),
+            .tool_name = @constCast("read_file"),
+            .status = .success,
+            .output = @constCast("rendered"),
+            .output_bytes = 8,
+            .stored_output_bytes = 8,
+            .created_at_ms = 11,
+            .tool_images = &inline_images,
+        },
+        .{
+            .tool_call_id = @constCast("call_handle"),
+            .tool_name = @constCast("read_file"),
+            .status = .success,
+            .output = @constCast("stored"),
+            .output_bytes = 6,
+            .stored_output_bytes = 6,
+            .created_at_ms = 12,
+            .tool_image_handle = @constCast("blob:img-2"),
+        },
+    };
+    var steps = [_]session.ToolExecutionStep{.{
+        .assistant = @constCast("Checking."),
+        .tool_calls = &calls,
+        .tool_results = &results,
+    }};
+
+    for ([_]types.SavedSentRules{ populated_rules, empty_rules }) |sent| {
+        const execution: session.ExecutionMemory = .{
+            .tool_steps = &steps,
+            .sent_rules = sent,
+        };
+
+        const turn: session.HistoryTurn = .{ .assistant = .{
+            .user = .{ .text = @constCast("prompt") },
+            .assistant = @constCast("done"),
+            .execution = execution,
+        } };
+        var turn_encoded: std.Io.Writer.Allocating = .init(alloc);
+        defer turn_encoded.deinit();
+        try writeHistoryTurn(&turn_encoded.writer, turn);
+        try std.testing.expect(std.mem.find(u8, turn_encoded.written(), "\"schema_version\":15,\"tool_steps\":[") != null);
+        var turn_parsed = try std.json.parseFromSlice(std.json.Value, alloc, turn_encoded.written(), .{ .allocate = .alloc_always });
+        defer turn_parsed.deinit();
+        const decoded_turn = try parseHistoryTurn(alloc, turn_parsed.value);
+        defer session.freeHistoryTurn(alloc, decoded_turn);
+        try expectFullExecutionMemoryEqual(execution, decoded_turn.assistant.execution);
+        var turn_reencoded: std.Io.Writer.Allocating = .init(alloc);
+        defer turn_reencoded.deinit();
+        try writeHistoryTurn(&turn_reencoded.writer, decoded_turn);
+        try std.testing.expectEqualStrings(turn_encoded.written(), turn_reencoded.written());
+
+        const turn_v16 = try std.mem.replaceOwned(u8, alloc, turn_encoded.written(), "\"schema_version\":15", "\"schema_version\":16");
+        defer alloc.free(turn_v16);
+        var turn_v16_parsed = try std.json.parseFromSlice(std.json.Value, alloc, turn_v16, .{ .allocate = .alloc_always });
+        defer turn_v16_parsed.deinit();
+        try std.testing.expectError(error.InvalidSessionFormat, parseHistoryTurn(alloc, turn_v16_parsed.value));
+
+        const checkpoint: RecoveryCheckpoint = .{
+            .turn_id = 3,
+            .user = .{ .text = @constCast("prompt") },
+            .assistant_source = @constCast("partial"),
+            .execution = execution,
+            .cause = .response_interrupted,
+            .action = .continuing_response,
+            .authority = .{ .provider = .gateway, .model = @constCast("test/model") },
+            .requested_fast_mode = false,
+            .fast_mode = false,
+            .max_provider_attempts = 3,
+            .consumed_provider_attempts = 1,
+        };
+        var cp_encoded: std.Io.Writer.Allocating = .init(alloc);
+        defer cp_encoded.deinit();
+        try writeRecoveryCheckpoint(&cp_encoded.writer, checkpoint);
+        try std.testing.expect(std.mem.find(u8, cp_encoded.written(), "\"schema_version\":15,\"tool_steps\":[") != null);
+        var cp_parsed = try std.json.parseFromSlice(std.json.Value, alloc, cp_encoded.written(), .{ .allocate = .alloc_always });
+        defer cp_parsed.deinit();
+        var decoded_cp = try parseRecoveryCheckpoint(alloc, cp_parsed.value);
+        defer decoded_cp.deinit(alloc);
+        try expectFullExecutionMemoryEqual(execution, decoded_cp.execution);
+        var cp_reencoded: std.Io.Writer.Allocating = .init(alloc);
+        defer cp_reencoded.deinit();
+        try writeRecoveryCheckpoint(&cp_reencoded.writer, decoded_cp);
+        try std.testing.expectEqualStrings(cp_encoded.written(), cp_reencoded.written());
+
+        const cp_v16 = try std.mem.replaceOwned(u8, alloc, cp_encoded.written(), "\"schema_version\":15", "\"schema_version\":16");
+        defer alloc.free(cp_v16);
+        var cp_v16_parsed = try std.json.parseFromSlice(std.json.Value, alloc, cp_v16, .{ .allocate = .alloc_always });
+        defer cp_v16_parsed.deinit();
+        try std.testing.expectError(error.InvalidSessionFormat, parseRecoveryCheckpoint(alloc, cp_v16_parsed.value));
+    }
+}
+
+test "durable execution schema versions 10 through current all decode tool results and reject the next version" {
+    const alloc = std.testing.allocator;
+    var calls = [_]session.ToolCall{.{ .id = "call_1", .name = "read_file", .arguments_json = "{}" }};
+    var results = [_]session.PersistedToolResult{persistedResultForTest("call_1", "read_file")};
+    var steps = [_]session.ToolExecutionStep{.{ .tool_calls = &calls, .tool_results = &results }};
+    var note_sources = [_]types.ContextNoteSource{.{ .path = "/w/AGENTS.md", .stamp = 1 }};
+    var notes = [_]types.PersistedContextNote{.{
+        .text = @constCast("note"),
+        .after_tool_step_count = 1,
+        .sources = &note_sources,
+    }};
+    var runtime_ctx = [_][]u8{@constCast("Runtime context: permission mode is ask.")};
+    const menu: types.SavedToolboxMenu = .{ .text = @constCast("lead\n- tool"), .entries_hash = 11 };
+    const noted: types.ToolboxNoted = .{ .entries_hash = 11, .compaction_count = 1 };
+    const rules: types.SavedSentRules = .{
+        .workspace_root = @constCast("/w"),
+        .instructions = @constCast("Use spaces.\n"),
+    };
+
+    const Case = struct {
+        version: u64,
+        execution: session.ExecutionMemory,
+    };
+    const cases = [_]Case{
+        .{ .version = 10, .execution = .{ .tool_steps = &steps } },
+        .{ .version = 11, .execution = .{ .tool_steps = &steps, .context_notes = &notes } },
+        .{ .version = 12, .execution = .{ .tool_steps = &steps, .runtime_context = &runtime_ctx } },
+        .{ .version = 13, .execution = .{ .tool_steps = &steps, .toolbox_menu = menu, .toolbox_noted = noted } },
+        .{ .version = 14, .execution = .{ .tool_steps = &steps, .turn_effort = types.ReasoningEffort.literal("low"), .effort_update = types.ReasoningEffort.literal("medium") } },
+        .{ .version = 15, .execution = .{ .tool_steps = &steps, .sent_rules = rules } },
+    };
+    comptime std.debug.assert(cases.len == current_execution_schema_version - 10 + 1);
+    const current_prefix = comptime std.fmt.comptimePrint("{{\"schema_version\":{d},\"tool_steps\":[", .{current_execution_schema_version});
+    try std.testing.expectEqualStrings("{\"schema_version\":15,\"tool_steps\":[", current_prefix);
+
+    for (cases, 0..) |case, idx| {
+        try std.testing.expectEqual(@as(u64, 10) + idx, case.version);
+        const turn: session.HistoryTurn = .{ .assistant = .{
+            .user = .{ .text = @constCast("prompt") },
+            .assistant = @constCast("done"),
+            .execution = case.execution,
+        } };
+        var encoded: std.Io.Writer.Allocating = .init(alloc);
+        defer encoded.deinit();
+        try writeHistoryTurn(&encoded.writer, turn);
+        var tag_buf: [64]u8 = undefined;
+        const tag = try std.mem.print(&tag_buf, "\"schema_version\":{d},\"tool_steps\":[", .{case.version});
+        try std.testing.expect(std.mem.find(u8, encoded.written(), tag) != null);
+
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, encoded.written(), .{ .allocate = .alloc_always });
+        defer parsed.deinit();
+        const decoded = try parseHistoryTurn(alloc, parsed.value);
+        defer session.freeHistoryTurn(alloc, decoded);
+        try expectFullExecutionMemoryEqual(case.execution, decoded.assistant.execution);
+
+        var reencoded: std.Io.Writer.Allocating = .init(alloc);
+        defer reencoded.deinit();
+        try writeHistoryTurn(&reencoded.writer, decoded);
+        try std.testing.expectEqualStrings(encoded.written(), reencoded.written());
+    }
+
+    const direct_result: session.PersistedToolResult = .{
+        .tool_call_id = @constCast("direct_1"),
+        .tool_name = @constCast("shell"),
+        .status = .failure,
+        .output = @constCast("denied"),
+        .output_bytes = 6,
+        .stored_output_bytes = 6,
+        .review_feedback = true,
+        .created_at_ms = 5,
+        .tool_image_handle = @constCast("blob:direct"),
+    };
+    var result_encoded: std.Io.Writer.Allocating = .init(alloc);
+    defer result_encoded.deinit();
+    try writeExecutionToolResult(&result_encoded.writer, direct_result, .durable, false);
+    var parsed_result = try std.json.parseFromSlice(std.json.Value, alloc, result_encoded.written(), .{ .allocate = .alloc_always });
+    defer parsed_result.deinit();
+
+    var version: u64 = 10;
+    while (version <= current_execution_schema_version + 1) : (version += 1) {
+        if (version <= current_execution_schema_version) {
+            const decoded = try parseToolResult(alloc, parsed_result.value, version);
+            defer types.freePersistedToolResult(alloc, decoded);
+            try std.testing.expectEqualStrings("direct_1", decoded.tool_call_id);
+            try std.testing.expectEqual(session.PersistedToolStatus.failure, decoded.status);
+            try std.testing.expectEqualStrings("denied", decoded.output);
+            try std.testing.expect(decoded.review_feedback);
+            try std.testing.expectEqualStrings("blob:direct", decoded.tool_image_handle.?);
+        } else {
+            try std.testing.expectError(error.InvalidSessionFormat, parseToolResult(alloc, parsed_result.value, version));
+        }
+    }
+}
+
 test "a turn with toolbox records and an effort round-trips at version 14; toolbox alone stays 13 (D103, D106)" {
     const alloc = std.testing.allocator;
     const effort = types.ReasoningEffort.literal;
@@ -7688,6 +8331,7 @@ fn expectToolCallEqual(expected: session.ToolCall, actual: session.ToolCall) !vo
     try std.testing.expectEqualSlices(u8, expected.name, actual.name);
     try std.testing.expectEqualSlices(u8, expected.arguments_json, actual.arguments_json);
     try expectOptionalBytesEqual(expected.provider_result, actual.provider_result);
+    try std.testing.expectEqual(expected.persistedProvenance(), actual.persistedProvenance());
 }
 
 fn expectOptionalBytesEqual(expected: anytype, actual: @TypeOf(expected)) !void {
@@ -8391,6 +9035,304 @@ fn fuzzAppendAnsweredRunning(_: void, smith: *std.testing.Smith) !void {
         }
     }
     try std.testing.expectEqual(expected_ids.items.len, seen);
+}
+
+/// The most bytes of an input that `fuzzExecutionSchemaVersions` reads. A saved
+/// input past it reads as empty.
+const session_codec_execution_schema_versions_buffer_bytes = 512;
+
+test "session_codec_execution_schema_versions round-trips durable tool results across schema versions 10 through current on fuzzed inputs" {
+    try std.testing.fuzz({}, fuzzExecutionSchemaVersions, .{ .corpus = &(@import("fuzz_seed").slices(.{
+        "",
+        "\x05\x00\x00\x00\x00\x00\x01\x01\x00\x02\x00\x00",
+        "\x05\x01\x01\x01\x01\x02\x01\x00\x03\x02\x01\x00",
+    }) ++ @import("fuzz_corpus").session_codec_execution_schema_versions.*) });
+}
+
+test "every saved input of the session_codec_execution_schema_versions fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").session_codec_execution_schema_versions, session_codec_execution_schema_versions_buffer_bytes);
+}
+
+fn fuzzExecutionSchemaVersions(_: void, smith: *std.testing.Smith) !void {
+    const alloc = std.testing.allocator;
+    var input_arena = std.heap.ArenaAllocator.init(alloc);
+    defer input_arena.deinit();
+    const ia = input_arena.allocator();
+
+    var raw: [session_codec_execution_schema_versions_buffer_bytes]u8 = undefined;
+    const bytes = raw[0..smith.slice(&raw)];
+    const Plan = struct {
+        data: []const u8,
+        at: usize = 0,
+        fn byte(self: *@This()) u8 {
+            if (self.at >= self.data.len) return 0;
+            defer self.at += 1;
+            return self.data[self.at];
+        }
+        fn below(self: *@This(), n: usize) usize {
+            return self.byte() % n;
+        }
+        fn flag(self: *@This()) bool {
+            return (self.byte() & 1) != 0;
+        }
+        fn nextU16(self: *@This()) u16 {
+            return @as(u16, self.byte()) | (@as(u16, self.byte()) << 8);
+        }
+        fn ascii(self: *@This(), arena: Allocator, min_len: usize, max_len: usize) ![]u8 {
+            const len = min_len + self.below(max_len - min_len + 1);
+            const out = try arena.alloc(u8, len);
+            for (out) |*ch| ch.* = 33 + @as(u8, @intCast(self.below(94)));
+            return out;
+        }
+        fn durable(self: *@This(), arena: Allocator, max_len: usize) ![]u8 {
+            if (self.data.len == 0) return arena.dupe(u8, "");
+            const start = self.below(self.data.len + 1);
+            const len = self.below(@min(self.data.len - start + 1, max_len + 1));
+            return arena.dupe(u8, self.data[start .. start + len]);
+        }
+    };
+    var plan: Plan = .{ .data = bytes };
+
+    const version_count: usize = @intCast(current_execution_schema_version - 10 + 1);
+    const target_version: u64 = 10 + @as(u64, @intCast(plan.below(version_count)));
+    const as_checkpoint = plan.flag();
+    const as_interrupted = plan.flag();
+
+    const tool_names = [_][]const u8{ "read_file", "shell", "write_file", "glob_files" };
+    const valid_args = [_][]const u8{
+        "{}",
+        "{\"path\":\"a.txt\"}",
+        "{\"action\":\"run\",\"command\":\"echo ok\"}",
+        "{\"limit\":2,\"ok\":true}",
+    };
+
+    const step_count = 1 + plan.below(3);
+    const steps = try ia.alloc(session.ToolExecutionStep, step_count);
+    for (steps, 0..) |*step, si| {
+        const assistant = if (plan.flag()) try plan.durable(ia, 24) else null;
+        const call_count = 1 + plan.below(3);
+        const calls = try ia.alloc(session.ToolCall, call_count);
+        const results = try ia.alloc(session.PersistedToolResult, call_count);
+        for (0..call_count) |ci| {
+            const id = try ia.print("c_{d}_{d}", .{ si, ci });
+            const name = try ia.dupe(u8, tool_names[plan.below(tool_names.len)]);
+            const args = valid_args[plan.below(valid_args.len)];
+            calls[ci] = .{
+                .id = id,
+                .name = name,
+                .arguments_json = args,
+                .provenance = if (plan.flag()) .provider_executed else .fx_local,
+                .provider_result = if (plan.flag()) try plan.durable(ia, 16) else null,
+                .provenance_known = plan.flag(),
+            };
+
+            const status: session.PersistedToolStatus = if (plan.flag()) .failure else .success;
+            const provider_native = plan.flag();
+            const review_feedback = status == .failure and !provider_native and plan.flag();
+            const output = try plan.durable(ia, 32);
+            const output_handle = if (plan.flag()) try plan.durable(ia, 16) else null;
+            const preview = if (plan.flag()) try plan.durable(ia, 16) else null;
+            const fb_count = plan.below(3);
+            const perm_fb = try ia.alloc([]u8, fb_count);
+            for (perm_fb) |*item| item.* = try plan.durable(ia, 16);
+
+            var tool_images: []types.ToolImage = &.{};
+            var tool_image_handle: ?[]u8 = null;
+            switch (plan.below(3)) {
+                1 => tool_image_handle = try plan.durable(ia, 16),
+                2 => {
+                    const img_count = 1 + plan.below(2);
+                    const imgs = try ia.alloc(types.ToolImage, img_count);
+                    for (imgs) |*img| {
+                        const source_ref = if (plan.flag()) try plan.ascii(ia, 1, 24) else null;
+                        img.* = .{
+                            .data = @constCast(test_tiny_png_base64),
+                            .mime_type = @constCast("image/png"),
+                            .source_ref = source_ref,
+                        };
+                    }
+                    tool_images = imgs;
+                },
+                else => {},
+            }
+
+            results[ci] = .{
+                .tool_images = tool_images,
+                .tool_image_handle = tool_image_handle,
+                .tool_call_id = id,
+                .tool_name = name,
+                .status = status,
+                .output = output,
+                .output_handle = output_handle,
+                .preview = preview,
+                .output_bytes = plan.nextU16(),
+                .stored_output_bytes = plan.nextU16(),
+                .truncated = plan.flag(),
+                .provider_native = provider_native,
+                .review_feedback = review_feedback,
+                .created_at_ms = @as(i64, plan.nextU16()) - 1000,
+                .permission_feedback = perm_fb,
+            };
+        }
+        step.* = .{
+            .assistant = assistant,
+            .tool_calls = calls,
+            .tool_results = results,
+        };
+    }
+
+    var context_notes: []types.PersistedContextNote = &.{};
+    if (target_version == 11 or (target_version > 11 and plan.flag())) {
+        const note_count = 1 + plan.below(3);
+        const notes = try ia.alloc(types.PersistedContextNote, note_count);
+        var cursor: usize = 0;
+        for (notes) |*note| {
+            cursor += plan.below(step_count - cursor + 1);
+            const note_text = try plan.durable(ia, 24);
+            const src_count = plan.below(3);
+            const sources = try ia.alloc(types.ContextNoteSource, src_count);
+            for (sources) |*src| {
+                const path = try plan.ascii(ia, 1, 24);
+                src.* = .{ .path = path, .stamp = plan.nextU16() };
+            }
+            note.* = .{
+                .text = note_text,
+                .after_tool_step_count = cursor,
+                .sources = sources,
+            };
+        }
+        context_notes = notes;
+    }
+
+    var runtime_context: ?[][]u8 = null;
+    if (target_version == 12 or (target_version > 12 and plan.flag())) {
+        const ctx_count = 1 + plan.below(3);
+        const texts = try ia.alloc([]u8, ctx_count);
+        for (texts) |*text| text.* = try plan.ascii(ia, 1, 32);
+        runtime_context = texts;
+    }
+
+    var toolbox_menu: ?types.SavedToolboxMenu = null;
+    var toolbox_noted: ?types.ToolboxNoted = null;
+    if (target_version == 13 or (target_version > 13 and plan.flag())) {
+        const kind = plan.below(3);
+        if (kind == 0 or kind == 2) {
+            const menu_text = try plan.durable(ia, 24);
+            toolbox_menu = .{ .text = menu_text, .entries_hash = plan.nextU16() };
+        }
+        if (kind == 1 or kind == 2) {
+            toolbox_noted = .{ .entries_hash = plan.nextU16(), .compaction_count = plan.below(8) };
+        }
+    }
+
+    var turn_effort: ?types.ReasoningEffort = null;
+    var effort_update: ?types.ReasoningEffort = null;
+    if (target_version == 14 or (target_version > 14 and plan.flag())) {
+        const efforts = [_]types.ReasoningEffort{
+            .auto,
+            types.ReasoningEffort.literal("low"),
+            types.ReasoningEffort.literal("medium"),
+            types.ReasoningEffort.literal("high"),
+        };
+        const kind = plan.below(3);
+        if (kind == 0 or kind == 2) turn_effort = efforts[plan.below(efforts.len)];
+        if (kind == 1 or kind == 2) effort_update = efforts[plan.below(efforts.len)];
+    }
+
+    var sent_rules: ?types.SavedSentRules = null;
+    if (target_version == current_execution_schema_version) {
+        const workspace_root = try plan.durable(ia, 24);
+        const instructions = try plan.durable(ia, 32);
+        const copy_count = plan.below(3);
+        const copies = try ia.alloc(types.SavedRuleCopy, copy_count);
+        for (copies) |*copy| {
+            const path = try plan.durable(ia, 24);
+            const text = if (plan.flag()) try plan.durable(ia, 24) else null;
+            copy.* = .{
+                .path = path,
+                .stamp = plan.nextU16(),
+                .text = text,
+                .seeded = plan.flag(),
+            };
+        }
+        sent_rules = .{
+            .workspace_root = workspace_root,
+            .instructions = instructions,
+            .copies = copies,
+            .compaction_count = plan.below(16),
+        };
+    }
+
+    const execution: session.ExecutionMemory = .{
+        .tool_steps = steps,
+        .context_notes = context_notes,
+        .runtime_context = runtime_context,
+        .toolbox_menu = toolbox_menu,
+        .toolbox_noted = toolbox_noted,
+        .turn_effort = turn_effort,
+        .effort_update = effort_update,
+        .sent_rules = sent_rules,
+    };
+
+    var tag_buf: [64]u8 = undefined;
+    const tag = try std.mem.print(&tag_buf, "\"schema_version\":{d},\"tool_steps\":[", .{target_version});
+
+    var encoded: std.Io.Writer.Allocating = .init(ia);
+    var reencoded: std.Io.Writer.Allocating = .init(ia);
+
+    if (as_checkpoint) {
+        const checkpoint: RecoveryCheckpoint = .{
+            .turn_id = 1 + plan.nextU16(),
+            .user = .{ .text = @constCast("prompt") },
+            .assistant_source = @constCast("partial"),
+            .execution = execution,
+            .cause = .response_interrupted,
+            .action = .continuing_response,
+            .authority = .{ .provider = .gateway, .model = @constCast("test/model") },
+            .requested_fast_mode = false,
+            .fast_mode = false,
+            .max_provider_attempts = 3,
+            .consumed_provider_attempts = 1,
+        };
+        try writeRecoveryCheckpoint(&encoded.writer, checkpoint);
+        try std.testing.expect(std.mem.find(u8, encoded.written(), tag) != null);
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, ia, encoded.written(), .{ .allocate = .alloc_always });
+        var decoded = try parseRecoveryCheckpoint(alloc, parsed);
+        defer decoded.deinit(alloc);
+        try expectFullExecutionMemoryEqual(execution, decoded.execution);
+        try writeRecoveryCheckpoint(&reencoded.writer, decoded);
+        try std.testing.expectEqualSlices(u8, encoded.written(), reencoded.written());
+        if (target_version == current_execution_schema_version) {
+            parsed.object.getPtr("execution").?.object.getPtr("schema_version").?.* = .{ .integer = @intCast(current_execution_schema_version + 1) };
+            try std.testing.expectError(error.InvalidSessionFormat, parseRecoveryCheckpoint(alloc, parsed));
+        }
+    } else {
+        const turn: session.HistoryTurn = if (as_interrupted) .{ .interrupted = .{
+            .user = .{ .text = @constCast("prompt") },
+            .execution = execution,
+        } } else .{ .assistant = .{
+            .user = .{ .text = @constCast("prompt") },
+            .assistant = @constCast("done"),
+            .execution = execution,
+        } };
+        try writeHistoryTurn(&encoded.writer, turn);
+        try std.testing.expect(std.mem.find(u8, encoded.written(), tag) != null);
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, ia, encoded.written(), .{ .allocate = .alloc_always });
+        const decoded = try parseHistoryTurn(alloc, parsed);
+        defer session.freeHistoryTurn(alloc, decoded);
+        const decoded_exec = switch (decoded) {
+            .assistant => |entry| entry.execution,
+            .interrupted => |entry| entry.execution,
+            else => return error.TestUnexpectedResult,
+        };
+        try expectFullExecutionMemoryEqual(execution, decoded_exec);
+        try writeHistoryTurn(&reencoded.writer, decoded);
+        try std.testing.expectEqualSlices(u8, encoded.written(), reencoded.written());
+        if (target_version == current_execution_schema_version) {
+            parsed.object.getPtr("execution").?.object.getPtr("schema_version").?.* = .{ .integer = @intCast(current_execution_schema_version + 1) };
+            try std.testing.expectError(error.InvalidSessionFormat, parseHistoryTurn(alloc, parsed));
+        }
+    }
 }
 
 /// The most bytes of an input that `fuzzWorkProvenanceHistoryTurn` reads. A saved input past it

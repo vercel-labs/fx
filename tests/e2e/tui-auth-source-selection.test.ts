@@ -2720,7 +2720,7 @@ tmuxTest("/provider takes Tab, Right, Left, and Space while a refused request wa
 
 // A sign-in that /login opens during the wait shows over it, so it takes
 // the keys and pastes: a pasted code goes to its masked field, never to the
-// composer, where Enter could send it (R4.8).
+// composer, where Enter could send it (RULES S3).
 tmuxTest("a sign-in opened while a refused request waits takes the pasted code, and the switch puts the prompt back", async () => {
   const grok = startFakeGrokOAuth();
   try {
@@ -5286,7 +5286,7 @@ for (const [provider, previousProvider] of [
           }
           await session.sendText("/model");
           const catalog = await session.waitForPane(
-            (pane) => /^models\s/m.test(pane) && pane.includes(model) && pane.includes(otherModel),
+            (pane) => /^Models\s/m.test(pane) && pane.includes(model) && pane.includes(otherModel),
             10_000,
           );
           if (provider !== "gateway") expect(catalog).not.toContain(FAKE_GATEWAY_MODEL);
@@ -5479,7 +5479,7 @@ tmuxTest(
     await session.sendText("/model");
     const codexCatalog = await session.waitForPane(
       (pane) =>
-        /^models\s/m.test(pane) &&
+        /^Models\s/m.test(pane) &&
         pane.includes("gpt-5.6-sol") &&
         pane.includes("gpt-5.4-mini") &&
         !pane
@@ -5737,7 +5737,7 @@ tmuxTest(
     await session.sendLiteral("keep my draft");
     await session.waitForText("keep my draft", TIMEOUT);
     await session.sendKeys("C-p");
-    await session.waitForPane((pane) => !pane.includes("keep my draft") && /^models\s/m.test(pane), TIMEOUT);
+    await session.waitForPane((pane) => !pane.includes("keep my draft") && /^Models\s/m.test(pane), TIMEOUT);
     await session.sendLiteral("gpt");
     await session.waitForPane((pane) => pane.split("\n").some((line) => line.trim() === "┃ gpt"), TIMEOUT);
     releaseRefresh();
@@ -5832,7 +5832,7 @@ for (const key of ["Enter", "Escape"] as const) {
 
 // Ctrl+C on that sign-in steps it back one stage and goes no further: it arms
 // no exit and stops no turn, not even the request that waits for the sign-in,
-// and the search help holds in the composer under it stays (R3.8).
+// and the search help holds in the composer under it stays (RULES D9).
 tmuxTest(
   "Ctrl+C on a sign-in that opens over help steps it back, stops no turn, and keeps help's search",
   async () => {
@@ -8736,7 +8736,7 @@ tmuxTest(
     await session.sendKeys("BSpace");
     await session.sendKeys("BSpace");
     const erased = await session.waitForPane((pane) => composerLine(pane) === "┃ /provider vercel oaut" && !pane.includes("vercel-labs"), TIMEOUT);
-    expect(erased).not.toContain("no matching providers");
+    expect(erased).not.toContain("No matching providers");
     expect(erased).toContain("oauth");
     expect(erased).not.toContain("api-key");
     // Enter there takes the row it shows, back into the team column.
@@ -9430,7 +9430,7 @@ async function expectStaleSaveLeftNoTrace(testHome: string): Promise<void> {
 // The inline key field asks the save to switch to the gateway, but a choice
 // the person makes while the save still runs is the newer one: the save only
 // stores the key, and that choice keeps its provider, credential, and any
-// switch it started (R4.7).
+// switch it started (RULES H7).
 tmuxTest(
   "an inline key save that lands after a local provider pick keeps the local provider and sends nothing to the gateway",
   async () => {
@@ -9631,7 +9631,7 @@ tmuxTest(
 );
 
 // A sign-out that leaves the credential fx uses as it was is still the
-// person's choice: the save only stores its key (R4.7).
+// person's choice: the save only stores its key (RULES H7).
 for (const signedOut of ["on a local provider", "on the gateway's environment key"] as const) {
   tmuxTest(
     `an inline key save that lands after /logout ${signedOut} keeps the provider and credential in use`,
@@ -9756,7 +9756,7 @@ function lastComposerRow(pane: string): string | undefined {
 
 // Ctrl+U took the key line while the key saved, which closes the key column,
 // so a `/provider` or `/login` command typed after it is the person's and the
-// save's end keeps it (R3.8).
+// save's end keeps it (RULES D9).
 for (const typed of ["/provider vercel", "/login vercel"] as const) {
   tmuxTest(
     `${typed.split(" ")[0]} typed after Ctrl+U took the key line while the key saved stays when the save ends`,
@@ -9774,7 +9774,7 @@ for (const typed of ["/provider vercel", "/login vercel"] as const) {
         // key column, so the composer below is what that end left.
         const saved = await session!.waitForText("Saved the API key to profile file", TIMEOUT);
         expect(lastComposerRow(saved)).toBe(`┃ ${typed}`);
-        expect(saved).not.toContain("saving the key");
+        expect(saved).not.toContain("Saving the key");
         expect(readFileSync(join(home, ".fx", "api-key"), "utf8")).toBe(STALE_SAVE_KEY);
         const output = await session!.captureFullScrollback();
         expect(output).not.toContain(STALE_SAVE_KEY);
@@ -9788,7 +9788,7 @@ for (const typed of ["/provider vercel", "/login vercel"] as const) {
 }
 
 // Ctrl+C and text typed after it reach fx in one read: the key field closes
-// with its line on Ctrl+C, so the text lands in the composer (R3.8).
+// with its line on Ctrl+C, so the text lands in the composer (RULES D9).
 tmuxTest(
   "Ctrl+C on the /provider key field and text in the same read keeps the text and saves no key",
   async () => {
@@ -12137,7 +12137,7 @@ tmuxTest(
       await waitForNewScrollbackText(session, "Switched to Grok subscription with grok-4.20.", grokSwitches);
       await session.sendText("/model");
       const grokCatalog = await session.waitForPane(
-        (pane) => /^models\s/m.test(pane) && pane.includes("grok-4.20"),
+        (pane) => /^Models\s/m.test(pane) && pane.includes("grok-4.20"),
         TIMEOUT,
       );
       expect(grokCatalog).toContain("< All >");
@@ -15114,7 +15114,7 @@ tmuxTest(
 
     await session.sendKeys("Escape");
     await session.waitForPane(
-      (pane) => !/^models\s/m.test(pane) && !pane.includes("esc close"),
+      (pane) => !/^Models\s/m.test(pane) && !pane.includes("esc close"),
       TIMEOUT,
     );
     await session.waitForComposer(TIMEOUT);
@@ -15501,7 +15501,7 @@ for (const reply of ["a team list", "a failed team list"] as const) {
         const pane = await session.capturePane();
         expect(pane).toContain("/provider google");
         expect(pane).not.toContain("google oauth");
-        expect(pane).not.toContain("no matching sign-in methods");
+        expect(pane).not.toContain("No matching sign-in methods");
         expect(providerSetting()).toBe(providerBefore);
         expect(readFileSync(stderrPath, "utf8")).toBe("");
       } finally {
@@ -15899,10 +15899,10 @@ for (const scenario of [
 
       await session.sendText("/model");
       const pane = await session.waitForPane(
-        (text) => text.includes("no models.") && text.includes(scenario.status),
+        (text) => text.includes("No models.") && text.includes(scenario.status),
         TIMEOUT,
       );
-      expect(pane).toContain("no models.");
+      expect(pane).toContain("No models.");
       expect(pane).toContain(scenario.status);
 
       expect(gateway.modelRequests).toHaveLength(scenario.authenticated ? 2 : 1);
@@ -18767,7 +18767,7 @@ tmuxTest(
 );
 
 // In auto mode the instance's safety review never uses the first instance's
-// reviewer, AI Gateway's, which would get the ChatGPT token (R4.8).
+// reviewer, AI Gateway's, which would get the ChatGPT token (RULES S3).
 tmuxTest(
   "a Codex instance beside an AI Gateway first instance reviews on Codex and never sends AI Gateway its ChatGPT token",
   async () => {

@@ -66,7 +66,7 @@ pub fn ApprovalRuntime(comptime App: type) type {
                     return .consumed;
                 },
                 .decision => |decision| {
-                    // Safety invariant (`RULES.md` R4.1): if an earlier byte or
+                    // Safety invariant (`RULES.md` S1): if an earlier byte or
                     // action on this decision surface was dropped by the replay
                     // guard, CPR fence, or orphan discard (for example, `'3'` in
                     // `3\r`, a mangled arrow, or a timed-out CPR `ESC`), never

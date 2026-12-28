@@ -685,7 +685,7 @@ pub const Runtime = struct {
     /// copied it. Over `arena_wiping`: the engine configs kept here hold a
     /// server's headers and client secret.
     arena: std.heap.ArenaAllocator,
-    /// `gpa`, wiping each block of `arena` before it goes back (`RULES.md` R4.8).
+    /// `gpa`, wiping each block of `arena` before it goes back (`RULES.md` S3).
     arena_wiping: secret.Wiping,
     /// Replaced by `reload` on the owner thread under `mutex`; other threads
     /// read it under `mutex` (`servers`).
@@ -1156,7 +1156,7 @@ pub const Runtime = struct {
         }
         // Only the owner ends a posted request, so a caller cancel or a
         // mid-batch `post` failure must still await every posted request and
-        // cancel request before freeing `reqs` and `cancel_reqs` (RULES.md R3.9).
+        // cancel request before freeing `reqs` and `cancel_reqs` (RULES.md D7).
         var canceled = false;
         const cancel_poll_ms: u32 = 100;
         while (true) {
@@ -3826,7 +3826,7 @@ pub const Runtime = struct {
     fn keepHeldSignOut(r: *Runtime, i: usize) !?KeptSignOut {
         const s = r.resolved.servers[i];
         // The credential holds its tokens and client secret, and the writer
-        // gives back each block it grows out of, so every block is wiped (R4.8).
+        // gives back each block it grows out of, so every block is wiped (RULES S3).
         var wiping: secret.Wiping = .init(r.gpa);
         var out: std.Io.Writer.Allocating = .init(wiping.allocator());
         defer out.deinit();
@@ -3838,7 +3838,7 @@ pub const Runtime = struct {
     /// its revocation is sent. Returns it, owned, or null when it revokes
     /// nothing or wasn't kept; the debug trace says why.
     fn keepSignOut(r: *Runtime, saved: []const u8, url: []const u8) ?KeptSignOut {
-        // The tokens decode into the arena, so its blocks are wiped (R4.8).
+        // The tokens decode into the arena, so its blocks are wiped (RULES S3).
         var wiping: secret.Wiping = .init(r.gpa);
         var arena: std.heap.ArenaAllocator = .init(wiping.allocator());
         defer arena.deinit();
@@ -4308,7 +4308,7 @@ test "one server's read of the store that works leaves another server's login un
 }
 
 // A `ReleaseScan` tells a wipe from a free only in ReleaseFast and ReleaseSmall, where a free
-// does not overwrite the block (R4.8, `tests/tla/secret/SecretWipe.tla` NoSecretReleased).
+// does not overwrite the block (RULES S3, `tests/tla/secret/SecretWipe.tla` NoSecretReleased).
 test "saving a login gives back no block that still holds its credential" {
     const needle = "SECRET_MARK_mcp_save";
     // The access token comes first and the long refresh token after it, so the writer grows after it holds the needle.
@@ -4801,7 +4801,7 @@ fn serveOwner(io: std.Io, gpa: Allocator, home: []const u8, stop: *std.atomic.Va
     owner.serve(io, gpa, home, stop, owner.test_client_version) catch {};
 }
 
-/// Whether `event` is set within `ms` on `testing.io` (RULES.md R7.3).
+/// Whether `event` is set within `ms` on `testing.io` (RULES.md V6).
 fn eventSetWithin(event: *std.Io.Event, ms: u32) bool {
     event.waitTimeout(testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(ms) } }) catch return false;
     return true;

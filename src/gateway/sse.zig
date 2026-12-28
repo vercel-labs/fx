@@ -143,7 +143,7 @@ pub const Reader = struct {
     }
 };
 
-/// Linear-time streaming repetition detector (`RULES.md` R1.3, R1.5, R3.7).
+/// Linear-time streaming repetition detector (`RULES.md` A1, RULES A2, RULES D8).
 /// Reports repetition only after `min_channel_bytes` on a channel and at least
 /// `min_repeat_bytes` (and two full copies) of a consecutive pattern of period
 /// `1..max_period_bytes`. Allocates `last_pos` lazily at `min_channel_bytes`.

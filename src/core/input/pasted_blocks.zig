@@ -99,6 +99,17 @@ pub fn expand(alloc: Allocator, text: []const u8, blocks: []const PastedBlock) !
     return .{ .text = try out.toOwnedSlice(alloc), .owned = true };
 }
 
+/// Whether `expand` would substitute at least one registered pasted-text span in `text`.
+/// Allocates nothing and matches `expand(...).owned`.
+pub fn hasRegisteredBlock(text: []const u8, blocks: []const PastedBlock) bool {
+    if (blocks.len == 0) return false;
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        if (registeredBlockStartingAt(text, blocks, i) != null) return true;
+    }
+    return false;
+}
+
 /// Expanded text paired with the half-open byte ranges in `text` that came from
 /// registered pasted blocks. Caller owns both slices (`deinit`).
 const ExpandedWithRanges = struct {
@@ -598,5 +609,49 @@ test "collapseRanges falls back to plain text on invalid ranges" {
         try std.testing.expectEqualStrings(text, collapsed.raw.items);
         try std.testing.expectEqual(@as(usize, 0), collapsed.blocks.items.len);
         try std.testing.expectEqual(@as(usize, 1), collapsed.next_id);
+    }
+}
+
+test "hasRegisteredBlock matches expand owned without allocating" {
+    const alloc = std.testing.allocator;
+    const p1 = "[Pasted text #1, 1 line]";
+    const p2 = "[Pasted text #2, 3 lines]";
+    const raw = "prefix " ++ p1 ++ " mid " ++ p2;
+    const p1_start = "prefix ".len;
+    const p2_start = p1_start + p1.len + " mid ".len;
+
+    try std.testing.expect(!hasRegisteredBlock(raw, &.{}));
+    try std.testing.expect(!hasRegisteredBlock("", &.{}));
+
+    const valid = [_]PastedBlock{
+        .{ .id = 1, .text = @constCast("a"), .line_count = 1, .span = .{ .raw_start = p1_start, .raw_end = p1_start + p1.len } },
+        .{ .id = 2, .text = @constCast("b\nc\nd"), .line_count = 3, .span = .{ .raw_start = p2_start, .raw_end = p2_start + p2.len } },
+    };
+    const stale_then_valid = [_]PastedBlock{
+        .{ .id = 1, .text = @constCast("a"), .line_count = 2, .span = .{ .raw_start = p1_start, .raw_end = p1_start + p1.len } },
+        .{ .id = 2, .text = @constCast("b"), .line_count = 3, .span = .{ .raw_start = p2_start, .raw_end = p2_start + p2.len } },
+    };
+    const unsorted_with_stale = [_]PastedBlock{
+        .{ .id = 9, .text = @constCast("x"), .line_count = 1, .span = .{ .raw_start = 999, .raw_end = 1005 } },
+        .{ .id = 2, .text = @constCast("b"), .line_count = 3, .span = .{ .raw_start = p2_start, .raw_end = p2_start + p2.len } },
+    };
+    const stale_only = [_]PastedBlock{
+        .{ .id = 1, .text = @constCast("a"), .line_count = 1, .span = .{ .raw_start = p1_start, .raw_end = p1_start + p1.len - 1 } },
+        .{ .id = 1, .text = @constCast("a"), .line_count = 2, .span = .{ .raw_start = p1_start, .raw_end = p1_start + p1.len } },
+        .{ .id = 3, .text = @constCast("a"), .line_count = 1, .span = .{ .raw_start = p1_start, .raw_end = p1_start + p1.len } },
+    };
+    const cases = [_]struct { text: []const u8, blocks: []const PastedBlock, expected: bool }{
+        .{ .text = raw, .blocks = &.{}, .expected = false },
+        .{ .text = raw, .blocks = &valid, .expected = true },
+        .{ .text = raw, .blocks = &stale_then_valid, .expected = true },
+        .{ .text = raw, .blocks = &unsorted_with_stale, .expected = false },
+        .{ .text = raw, .blocks = &stale_only, .expected = false },
+        .{ .text = "prefix [Pasted text #1, 1 line", .blocks = &valid, .expected = false },
+    };
+    for (cases) |case| {
+        const expanded = try expand(alloc, case.text, case.blocks);
+        defer if (expanded.owned) alloc.free(expanded.text);
+        try std.testing.expectEqual(case.expected, expanded.owned);
+        try std.testing.expectEqual(expanded.owned, hasRegisteredBlock(case.text, case.blocks));
     }
 }

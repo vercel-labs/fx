@@ -55,6 +55,7 @@
   { "file": "sessions.test.ts", "weight": 447 },
   { "file": "shell-action-repair.test.ts", "weight": 25 },
   { "file": "slack-install.test.ts", "weight": 10 },
+  { "file": "subagent-authority-memory.test.ts", "weight": 5 },
   { "file": "subagent-failure-diagnostics.test.ts", "weight": 15 },
   { "file": "subagent-retry-budget.test.ts", "weight": 45 },
   { "file": "theme-cli.test.ts", "weight": 2 },

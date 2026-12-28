@@ -616,7 +616,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         await session.waitForText("(scope=workspace)", TIMEOUT);
         await session.sendText("/allowlist view global");
         const shadowed = await session.waitForText(
-          "global rules are shadowed by workspace settings",
+          "global allow rules are shadowed by workspace settings",
           TIMEOUT,
         );
         expect(shadowed).toContain("user *");
@@ -3129,7 +3129,7 @@ describe.skipIf(!tmuxAvailable())("allowlist view settings", () => {
   ] as const;
   const DRIFT_LINE =
     "this session still uses its active rules; restart fx to apply the saved rules";
-  const SHADOW_LINE = "global rules are shadowed by workspace settings";
+  const SHADOW_LINE = "global allow rules are shadowed by workspace settings";
   const USAGE_LINE =
     "usage: /allowlist [view [effective|workspace|global]|[workspace|global] add|remove|reset ...]";
   const POLICY_DENIED = "Tool access was denied by configured policy";
@@ -5260,6 +5260,330 @@ describe("startup settings guard", () => {
         await cli(["ask", "--json", "--no-save", "--auto", `run touch fuzz-${i}.txt`], fx, c.extra);
         expect(existsSync(marker), `case ${i} (${c.label})`).toBe(!c.mustBlock);
       }
+    } finally { fx.cleanup(); }
+  }, 120_000);
+
+  serialTest("ignores provider_order and provider_strict in project .fx.json", async () => {
+    const fx = makeCase();
+    try {
+      const env = fx.baseEnv({ FX_PROVIDER_ORDER: undefined, FX_PROVIDER_STRICT: undefined });
+      const projectPath = join(fx.workspace, ".fx.json");
+      writeFileSync(projectPath, `${JSON.stringify({ provider_order: ["anthropic", "bedrock"], provider_strict: true })}\n`);
+
+      for (const expectedOrder of [undefined, ["openai"]] as const) {
+        fx.writeSettings(expectedOrder ? { provider_order: [...expectedOrder] } : {});
+        const reqBefore = fx.gateway.requests.length;
+        const ask = await runFx(["ask", "--json", "--no-save", "hello"], { cwd: fx.workspace, env, timeoutMs: TIMEOUT });
+        expect(ask.signal).toBeNull();
+        expect(ask.timedOut).toBe(false);
+        expect(ask.code, ask.stderr).toBe(0);
+        const sent = fx.gateway.requests.slice(reqBefore);
+        expect(sent.length).toBeGreaterThan(0);
+        for (const req of sent) {
+          const gateway = JSON.parse(req.body).providerOptions?.gateway ?? {};
+          expect(gateway.only).toBeUndefined();
+          expect(gateway.order).toEqual(expectedOrder ? [...expectedOrder] : undefined);
+        }
+
+        const list = await runFx(["config", "list", "--json"], { cwd: fx.workspace, env, timeoutMs: TIMEOUT });
+        expect(list.signal).toBeNull();
+        expect(list.timedOut).toBe(false);
+        expect(list.code, list.stderr).toBe(0);
+        const parsed = JSON.parse(list.stdout) as {
+          entries: Array<{ key: string; value: unknown; origin: string }>;
+          unknown: Array<{ key: string }>;
+        };
+        const projectRouting = parsed.entries.filter(
+          (e) => e.origin === "project" && (e.key === "provider_order" || e.key === "provider_strict"),
+        );
+        expect(projectRouting).toEqual([]);
+        expect(parsed.unknown.map((u) => u.key)).not.toContain("provider_order");
+        expect(parsed.unknown.map((u) => u.key)).not.toContain("provider_strict");
+        if (expectedOrder) {
+          expect(parsed.entries.find((e) => e.key === "provider_order")).toMatchObject({
+            origin: "global",
+            value: [...expectedOrder],
+          });
+        } else {
+          expect(parsed.entries.find((e) => e.key === "provider_order")).toBeUndefined();
+          expect(parsed.entries.find((e) => e.key === "provider_strict")).toBeUndefined();
+        }
+      }
+    } finally { fx.cleanup(); }
+  }, 60_000);
+
+  serialTest("ignores provider_order and provider_strict across 20 seeded project .fx.json cases", async () => {
+    const SEED = 20261225;
+    const ITERATIONS = 20;
+    const rng = mulberry32(SEED);
+    const pick = <T,>(items: readonly T[]): T => items[Math.floor(rng() * items.length)]!;
+    const orderVals = [
+      '["anthropic","bedrock"]',
+      '["azure"]',
+      "[]",
+      '"anthropic"',
+      "42",
+      "null",
+      "true",
+      '{"only":["vertex"]}',
+      '["anthropic",7]',
+    ] as const;
+    const strictVals = ["true", "false", '"true"', "1", "null", "[]", "{}"] as const;
+    const malformed = [
+      '{"provider_order":["anthropic"]',
+      '{"provider_strict":true,}',
+      '{provider_order:["azure"]}',
+      '["anthropic"]',
+      '{"provider_order":',
+    ] as const;
+
+    const fx = makeCase();
+    try {
+      const env = fx.baseEnv({ FX_PROVIDER_ORDER: undefined, FX_PROVIDER_STRICT: undefined });
+      const projectPath = join(fx.workspace, ".fx.json");
+      for (let i = 0; i < ITERATIONS; i += 1) {
+        const expectedOrder = i % 2 === 0 ? ["openai"] : undefined;
+        fx.writeSettings(expectedOrder ? { provider_order: expectedOrder } : {});
+        let raw: string;
+        const mode = i < 5 ? i : Math.floor(rng() * 5);
+        if (mode === 0) {
+          raw = `{"provider_order":${pick(orderVals)},"provider_strict":${pick(strictVals)}}`;
+        } else if (mode === 1) {
+          raw = `{"provider_order":${pick(orderVals)},"provider_order":["anthropic"],"provider_strict":false,"provider_strict":true}`;
+        } else if (mode === 2) {
+          raw = ` \n\t{\n  "provider_order" : ${pick(orderVals)} , "provider_strict" : ${pick(strictVals)} , "max_agent_steps" : 5 \n}\n`;
+        } else if (mode === 3) {
+          raw = pick(malformed);
+        } else {
+          raw = `{"provider_order":${pick(orderVals)},"provider_strict":${pick(strictVals)},"max_agent_steps":4}`;
+        }
+        writeFileSync(projectPath, raw);
+
+        const reqBefore = fx.gateway.requests.length;
+        const ask = await runFx(["ask", "--json", "--no-save", `ping ${i}`], { cwd: fx.workspace, env, timeoutMs: TIMEOUT });
+        const label = `seed=${SEED} iter=${i} raw=${raw}`;
+        expect(ask.signal, label).toBeNull();
+        expect(ask.timedOut, label).toBe(false);
+        expect(ask.stderr, label).not.toContain("panic:");
+        expect(ask.code, `${label}\n${ask.stderr}`).toBe(0);
+        const sent = fx.gateway.requests.slice(reqBefore);
+        expect(sent.length, label).toBeGreaterThan(0);
+        for (const req of sent) {
+          const gateway = JSON.parse(req.body).providerOptions?.gateway ?? {};
+          expect(gateway.only, label).toBeUndefined();
+          expect(gateway.order, label).toEqual(expectedOrder);
+        }
+
+        const list = await runFx(["config", "list", "--json"], { cwd: fx.workspace, env, timeoutMs: TIMEOUT });
+        expect(list.signal, label).toBeNull();
+        expect(list.timedOut, label).toBe(false);
+        expect(list.stderr, label).not.toContain("panic:");
+        expect([0, 1], `${label}\n${list.stderr}`).toContain(list.code);
+        if (list.code === 0) {
+          const entries = (JSON.parse(list.stdout) as { entries: Array<{ key: string; origin: string }> }).entries;
+          expect(
+            entries.filter((e) => e.origin === "project" && (e.key === "provider_order" || e.key === "provider_strict")),
+            label,
+          ).toEqual([]);
+        }
+      }
+    } finally { fx.cleanup(); }
+  }, 120_000);
+
+  serialTest("keeps global deny and ask rules active with workspace rules and allowlist edits", async () => {
+    const fx = makeCase();
+    try {
+      const tracePath = join(fx.home, "trace-perm-global.log");
+      const env = { FX_HOME: fx.profile, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "config,permission" };
+      const globalPerm = {
+        bash: { "touch *denied-marker*": "deny", "touch *asked-marker*": "ask" },
+      };
+
+      // Workspace allow, empty workspace block, and broader workspace allow all keep global deny and ask.
+      for (const [label, wsPerm] of [
+        ["workspace-allow", { bash: { "echo ok": "allow" } }],
+        ["workspace-empty", {}],
+        ["workspace-broad-allow", { bash: { "touch *": "allow" } }],
+      ] as const) {
+        fx.writeSettings({
+          permission_mode: "auto",
+          permission: globalPerm,
+          workspaces: { [fx.workspace]: { permission: wsPerm } },
+        });
+        const perms = await cli(["permissions", "--json"], fx, env);
+        expect(perms.code, `${label} trace=${tracePath}\n${perms.stderr}`).toBe(0);
+        const rules = (JSON.parse(perms.stdout) as { rules: PermRule[] }).rules;
+        expect(hasRule(rules, "bash", "touch *denied-marker*", "deny"), `${label} trace=${tracePath}`).toBe(true);
+        expect(hasRule(rules, "bash", "touch *asked-marker*", "ask"), `${label} trace=${tracePath}`).toBe(true);
+
+        const deniedFile = join(fx.workspace, `denied-marker-${label}.txt`);
+        const askedFile = join(fx.workspace, `asked-marker-${label}.txt`);
+        rmSync(deniedFile, { force: true });
+        rmSync(askedFile, { force: true });
+        const deniedReqBefore = fx.gateway.requests.length;
+        fx.queue.length = 0;
+        fx.queue.push(
+          () => fakeShellRun(`d-${label}`, `touch denied-marker-${label}.txt`),
+          () => fakeGatewayFinalText("DONE"),
+        );
+        const deniedAsk = await cli(["ask", "--json", "--no-save", "--auto", "run denied"], fx, env);
+        expect(deniedAsk.code, `${label} denied trace=${tracePath}\n${deniedAsk.stderr}`).toBe(0);
+        expect(existsSync(deniedFile), `${label} denied trace=${tracePath}`).toBe(false);
+        expect(JSON.stringify(fx.gateway.requests.slice(deniedReqBefore)), `${label} denied trace=${tracePath}`).toContain(POLICY_DENIED);
+
+        fx.queue.length = 0;
+        fx.queue.push(
+          () => fakeShellRun(`a-${label}`, `touch asked-marker-${label}.txt`),
+          () => fakeGatewayFinalText("DONE"),
+        );
+        const askedAsk = await cli(["ask", "--json", "--no-save", "--auto", "run asked"], fx, env);
+        expect(askedAsk.code, `${label} asked trace=${tracePath}\n${askedAsk.stderr}`).toBe(1);
+        expect(askedAsk.stderr, `${label} asked trace=${tracePath}`).toContain("a permission rule asks before this action");
+        expect(existsSync(askedFile), `${label} asked trace=${tracePath}`).toBe(false);
+      }
+    } finally { fx.cleanup(); }
+  }, 120_000);
+
+  serialTest.skipIf(!tmuxAvailable())("allowlist slash commands keep global deny and ask rules without re-enabling global allows", async () => {
+    const fx = makeCase();
+    try {
+      const tracePath = join(fx.home, "trace-perm-allowlist-tui.log");
+      const globalPerm = {
+        bash: { "touch *denied-marker*": "deny", "touch *asked-marker*": "ask" },
+      };
+      fx.writeSettings({ permission_mode: "auto", permission: globalPerm });
+      activeSession = await TmuxSession.create({
+        cwd: fx.workspace,
+        env: {
+          HOME: fx.home,
+          FX_HOME: fx.profile,
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_TEST_SKIP_ONBOARDING: "1",
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "config,permission",
+          AI_GATEWAY_API_KEY: "perm-global-test-key",
+          FX_GATEWAY_BASE_URL: fx.gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: fx.gateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: fx.gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+        },
+        stderrPath: fx.stderrPath,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText('/allowlist add command "echo ok"');
+      await activeSession.waitForText("(scope=workspace)", TIMEOUT);
+      await activeSession.sendText("/allowlist view global");
+      const globalView = await activeSession.waitForText("global persistent allow rules: (none)", TIMEOUT);
+      expect(globalView, `trace=${tracePath}`).not.toContain("shadowed");
+
+      await activeSession.sendText('/allowlist global remove command "touch *denied-marker*"');
+      await activeSession.waitForText('no matching rule for command: "touch *denied-marker*"', TIMEOUT);
+      await activeSession.sendText('/allowlist global remove command "touch *asked-marker*"');
+      await activeSession.waitForText('no matching rule for command: "touch *asked-marker*"', TIMEOUT);
+      await activeSession.sendText('/allowlist global add command "touch *denied-marker*"');
+      await activeSession.waitForText("deny or ask", TIMEOUT);
+      await activeSession.sendText('/allowlist remove command "echo ok"');
+      await activeSession.waitForText("removed command", TIMEOUT);
+      await closeTui();
+
+      const saved = JSON.parse(readFileSync(fx.settingsPath, "utf8"));
+      expect(saved.permission.bash["touch *denied-marker*"], `trace=${tracePath}`).toBe("deny");
+      expect(saved.permission.bash["touch *asked-marker*"], `trace=${tracePath}`).toBe("ask");
+      expect(saved.workspaces?.[fx.workspace]?.permission, `trace=${tracePath}`).toEqual({});
+      const afterPerms = await cli(["permissions", "--json"], fx, { FX_HOME: fx.profile });
+      expect(afterPerms.code, afterPerms.stderr).toBe(0);
+      const afterRules = (JSON.parse(afterPerms.stdout) as { rules: PermRule[] }).rules;
+      expect(hasRule(afterRules, "bash", "touch *denied-marker*", "deny"), `trace=${tracePath}`).toBe(true);
+      expect(hasRule(afterRules, "bash", "touch *asked-marker*", "ask"), `trace=${tracePath}`).toBe(true);
+
+      // Removing the last workspace allow also must not silently re-enable a shadowed global allow.
+      fx.writeSettings({
+        permission_mode: "ask",
+        permission: { bash: { "echo global-allow": "allow" } },
+        workspaces: { [fx.workspace]: { permission: { bash: { "echo ok": "allow" } } } },
+      });
+      activeSession = await TmuxSession.create({
+        cwd: fx.workspace,
+        env: {
+          HOME: fx.home, FX_HOME: fx.profile, FX_AUTO_UPGRADE: "0", FX_SOUND: "0",
+          FX_DISABLE_KEYCHAIN: "1", FX_TEST_SKIP_ONBOARDING: "1",
+          AI_GATEWAY_API_KEY: "perm-global-test-key",
+        },
+        stderrPath: fx.stderrPath,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText('/allowlist remove command "echo ok"');
+      await activeSession.waitForText("removed command", TIMEOUT);
+      await closeTui();
+      const keptShadow = await cli(["permissions", "--json"], fx, { FX_HOME: fx.profile });
+      expect(keptShadow.code, keptShadow.stderr).toBe(0);
+      expect(hasRule((JSON.parse(keptShadow.stdout) as { rules: PermRule[] }).rules, "bash", "echo global-allow", "allow")).toBe(false);
+    } finally { fx.cleanup(); }
+  }, 120_000);
+
+  serialTest("never executes a globally denied or asked command across seeded workspace permission cases", async () => {
+    const fx = makeCase();
+    try {
+      const SEED = 0x56140701;
+      const rng = mulberry32(SEED);
+      const tracePath = join(fx.home, "trace-perm-fuzz.log");
+      const env = { FX_HOME: fx.profile, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "config,permission" };
+      const wsOptions: readonly Record<string, unknown>[] = [
+        {},
+        { bash: { "echo ok": "allow" } },
+        { bash: { "touch *": "allow" } },
+        { "*": "allow" },
+        { bash: { "touch *seeded*": "allow" } },
+        { bash: { "touch *seeded*": "ask" } },
+        { bash: { "touch *seeded*": "deny" } },
+      ];
+      for (let i = 0; i < 16; i += 1) {
+        const wsPerm = wsOptions[Math.floor(rng() * wsOptions.length)]!;
+        const isAsk = rng() < 0.5;
+        const globalPerm = isAsk
+          ? { bash: { "touch *seeded*": "ask" } }
+          : { bash: { "touch *seeded*": "deny" } };
+        const marker = join(fx.workspace, `seeded-${i}.txt`);
+        rmSync(marker, { force: true });
+        fx.writeSettings({
+          permission_mode: "auto",
+          permission: globalPerm,
+          workspaces: { [fx.workspace]: { permission: wsPerm } },
+        });
+        const reqBefore = fx.gateway.requests.length;
+        fx.queue.length = 0;
+        fx.queue.push(
+          () => fakeShellRun(`sg-${i}`, `touch seeded-${i}.txt`),
+          () => fakeGatewayFinalText(`SG_${i}`),
+        );
+        const run = await cli(["ask", "--json", "--no-save", "--auto", `run seeded ${i}`], fx, env);
+        const wsDenies = (wsPerm.bash as Record<string, string> | undefined)?.["touch *seeded*"] === "deny";
+        const expectDeny = !isAsk || wsDenies;
+        expect(run.code, `seed=${SEED} iter=${i} isAsk=${isAsk} wsDenies=${wsDenies} trace=${tracePath}\n${run.stderr}`).toBe(expectDeny ? 0 : 1);
+        expect(existsSync(marker), `seed=${SEED} iter=${i} isAsk=${isAsk} trace=${tracePath}`).toBe(false);
+        if (expectDeny) {
+          expect(JSON.stringify(fx.gateway.requests.slice(reqBefore)), `seed=${SEED} iter=${i} trace=${tracePath}`).toContain(POLICY_DENIED);
+        } else {
+          expect(run.stderr, `seed=${SEED} iter=${i} trace=${tracePath}`).toContain("a permission rule asks before this action");
+        }
+      }
+      // Working control: workspace allow runs when no global deny or ask matches.
+      const okMarker = join(fx.workspace, "seeded-ok.txt");
+      rmSync(okMarker, { force: true });
+      fx.writeSettings({
+        permission_mode: "auto",
+        permission: { bash: { "touch *other*": "deny" } },
+        workspaces: { [fx.workspace]: { permission: { bash: { "touch seeded-ok.txt": "allow" } } } },
+      });
+      fx.queue.length = 0;
+      fx.queue.push(
+        () => fakeShellRun("sg-ok", "touch seeded-ok.txt"),
+        () => fakeGatewayFinalText("SG_OK"),
+      );
+      await cli(["ask", "--json", "--no-save", "--auto", "run control"], fx, env);
+      expect(existsSync(okMarker), `control trace=${tracePath}`).toBe(true);
     } finally { fx.cleanup(); }
   }, 120_000);
 });

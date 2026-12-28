@@ -566,6 +566,29 @@ pub const ServerState = struct {
         }
     }
 
+    /// The active session's MCP catalog, kept alive until `releaseCatalog`,
+    /// even if a reload replaces the host meanwhile; null when there is none.
+    pub noinline fn acquireCatalog(self: *ServerState) ?*mcp_host.Catalog {
+        if (comptime host_target.is_wasm) return null;
+        if (!self.cfg.allowsAcpMcp()) return null;
+        self.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+        defer self.subagent_authority_mutex.unlock(io_mod.getIo());
+        const session = if (self.active_session) |*active| active else return null;
+        const h = session.mcp_host orelse return null;
+        h.leases += 1;
+        return &h.catalog;
+    }
+
+    pub noinline fn releaseCatalog(self: *ServerState, catalog: *mcp_host.Catalog) void {
+        if (comptime host_target.is_wasm) return;
+        const h: *mcp_host.Host = @fieldParentPtr("catalog", catalog);
+        self.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+        h.leases -= 1;
+        const last = h.retired and h.leases == 0;
+        self.subagent_authority_mutex.unlock(io_mod.getIo());
+        if (last) h.stop();
+    }
+
     /// Frees the startup notes that no session has shown yet.
     pub fn clearStartupNotes(self: *ServerState) void {
         for (self.startup_notes.items) |note| self.alloc.free(note.text);
@@ -1256,6 +1279,10 @@ fn destroyActiveSession(state: *ServerState) void {
         debug_trace.logf("session", "event=title_generation_dropped reason=session_release", .{});
         task.destroy();
     }
+    // `forgetSession` reads `active.session_id`, so clear its remote mark before freeing it.
+    if (comptime experiment_build.included and !host_target.is_wasm) {
+        if (state.sandbox_policy) |policy| policy.remote.forgetSession(active.session_id);
+    }
     state.alloc.free(active.session_id);
     state.alloc.free(active.model);
     if (active.client_system_prompt.len > 0) state.alloc.free(active.client_system_prompt);
@@ -1264,10 +1291,10 @@ fn destroyActiveSession(state: *ServerState) void {
     active.staged_images.deinit(state.alloc);
     types.freePermissionGrantSlice(state.alloc, active.session_grants);
     if (comptime !host_target.is_wasm) {
-        if (state.cfg.allowsAcpMcp()) if (active.mcp_host) |h| h.destroy();
-        if (comptime experiment_build.included) {
-            if (state.sandbox_policy) |policy| policy.remote.forgetSession(active.session_id);
-        }
+        if (state.cfg.allowsAcpMcp()) if (active.mcp_host) |h| {
+            std.debug.assert(h.leases == 0);
+            h.destroy();
+        };
     }
     active.session_rt.deinit(state.alloc);
     // Before the session closes: a start capture still running uses it.
@@ -1450,7 +1477,7 @@ pub const QueuedReport = struct {
 
 /// Fixed-capacity batch of trailing queued ACP reports returned by
 /// `takeQueuedReportContinuations` without heap allocation, so popping after
-/// copying can never fail mid-batch (`RULES.md` R3.8).
+/// copying can never fail mid-batch (`RULES.md` D9).
 pub const QueuedReportBatch = struct {
     items: [worker_runtime.max_absorbed_continuations]QueuedReport = undefined,
     len: usize = 0,
@@ -1494,7 +1521,7 @@ pub fn takeQueuedReport(state: *ServerState) ?QueuedReport {
 /// (matching `postAcpReport`'s lock order `report_mutex -> worker_mutex`).
 /// Queued `.message` entries never coalesce with `.report` entries so each
 /// message keeps its own ACP turn. An allocation failure in `arena` leaves both
-/// the worker queue and `report_calls` untouched (`RULES.md` R3.8).
+/// the worker queue and `report_calls` untouched (`RULES.md` D9).
 pub fn takeQueuedReportContinuations(
     state: *ServerState,
     arena: Allocator,
@@ -4174,7 +4201,7 @@ fn launchStartModel(state: *const ServerState) bool {
 /// Before a new session replaces the active one: settles the launch
 /// credential that `awaitTokenPassForSessionStart` will wait for, so a read
 /// that fails, EOF, or a cancel refuses the request while the active prompt
-/// still runs (R2.4, R3.8). A start model that nothing chose follows the
+/// still runs (RULES D6, RULES D9). A start model that nothing chose follows the
 /// team's Token Pass check, and a client that reads the models only from the
 /// reply waits for the catalog; both need the credential.
 pub fn settleStartupCredentialForSessionStart(state: *ServerState, start_model: bool) !void {
@@ -6079,7 +6106,7 @@ const cancel_not_taken_closing: jsonrpc.RpcError = .{
 
 /// The client cancelled the running turn: the session's cancel marker writes
 /// the turn's durable cancel mark, off this reader thread, so the next
-/// launch never continues it (D108, `RULES.md` R2.1), and the turn stops.
+/// launch never continues it (D108, `RULES.md` H3), and the turn stops.
 /// Returns whether fx took the cancel.
 fn handleUserCancel(state: *ServerState) bool {
     // After a close signal or the end of input, the closer saves the turn
@@ -6143,6 +6170,7 @@ fn handleCancel(state: *ServerState, notify_client: bool) void {
 
 pub fn cancelAndReapActivePrompt(state: *ServerState) void {
     handleCancel(state, true);
+    if (state.active_prompt != null) if (state.cfg.host_fetch_abort) |fetch| fetch.abort();
     reapActivePrompt(state, true);
 }
 
@@ -10874,7 +10902,7 @@ test "cache warming stop: ACP credential and config commits stop stale warming" 
                 .model = "anthropic/claude-opus-5.5",
                 .session_id = "s-warm",
                 .agent_trace = .{ .kind = .main },
-                .body = armBody,
+                .body = @import("../core/agent/runtime/cache_warmer.zig").OwnedBody.dupe(std.testing.allocator, armBody) catch @panic("oom"),
                 .api_key = "tok-old",
                 .credential_source = .fx_login,
                 .account_id = "acct-1",
@@ -11026,4 +11054,537 @@ test "cache warming stop: ACP credential and config commits stop stale warming" 
     try std.testing.expect(warmer.state.armed);
     try commitActiveSessionProvider(alloc, active, .codex, "openai/gpt-5");
     try std.testing.expect(!warmer.state.armed);
+}
+
+/// Builds a minimal `ServerState` carrying an active session and a caller-owned
+/// `policy`. Call `destroyActiveSession` (or clear `sandbox_policy` before
+/// `deinit`) so `policy` is destroyed once by its owner.
+fn testServerStateWithActiveSession(
+    alloc: Allocator,
+    session_id: []const u8,
+    policy: if (host_target.is_wasm) void else *sandbox_policy.Policy,
+) Allocator.Error!ServerState {
+    const owned_id = try alloc.dupe(u8, session_id);
+    errdefer alloc.free(owned_id);
+    const owned_model = try alloc.dupe(u8, "test-model");
+    errdefer alloc.free(owned_model);
+    return .{
+        .alloc = alloc,
+        .cfg = prompt_handler.testServerConfig(),
+        .writer = jsonrpc.Writer.initCallback(null, discardReply),
+        .sandbox_policy = policy,
+        .active_session = .{
+            .session_id = owned_id,
+            .sink = .none,
+            .model = owned_model,
+            .mode = "default",
+            .workspace_root = "/Users/example",
+            .api_key = &.{},
+            .agent_step_limit = 1,
+            .turn_settings = .{},
+            .permission_mode = .ask,
+            .permission_rules = .{},
+            .session_rt = session_runtime.SessionRuntime.init(4),
+            .cancel_flag = std.atomic.Value(bool).init(false),
+            .pending_prompt_id = null,
+        },
+    };
+}
+
+test "destroyActiveSession forgets the active session's remote mark before freeing its id" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const fx_home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(fx_home);
+    const policy = try sandbox_policy.load(alloc, fx_home, "/Users/example", null);
+    defer policy.destroy();
+
+    const active_id = "sid-active";
+    const poison_survivor: [active_id.len]u8 = @splat(0xaa);
+    const other_survivor = "other-session";
+
+    var state = try testServerStateWithActiveSession(alloc, active_id, policy);
+    defer destroyActiveSession(&state);
+
+    const active = &state.active_session.?;
+    try policy.remote.recordMark(active.session_id, 1, .declined);
+    try policy.remote.recordMark(other_survivor, 1, .declined);
+    try policy.remote.recordMark(&poison_survivor, 1, .declined);
+
+    destroyActiveSession(&state);
+
+    try std.testing.expect(state.active_session == null);
+    try std.testing.expect(policy.remote.markFor(active_id, 1) == .none);
+    try std.testing.expect(policy.remote.markFor(other_survivor, 1) == .declined);
+    try std.testing.expect(policy.remote.markFor(&poison_survivor, 1) == .declined);
+    try std.testing.expectEqual(@as(usize, 2), policy.remote.marks.items.len);
+}
+
+const acp_destroy_session_remote_marks_buffer_bytes = 512;
+const max_fuzzed_session_id_bytes: usize = 64;
+const max_fuzzed_victim_writes: usize = 8;
+const max_fuzzed_survivors: usize = 8;
+
+const RemoteMarkFuzzContext = struct {
+    policy: if (host_target.is_wasm) void else *sandbox_policy.Policy,
+};
+
+fn decodeFuzzedTurnId(raw: u8) u64 {
+    return if (raw == 0xff) std.math.maxInt(u64) else 1 + @as(u64, raw);
+}
+
+fn fuzzDestroyActiveSessionRemoteMarks(ctx: RemoteMarkFuzzContext, smith: *std.testing.Smith) !void {
+    if (comptime host_target.is_wasm) return;
+    const alloc = std.testing.allocator;
+    const policy = ctx.policy;
+    var buffer: [acp_destroy_session_remote_marks_buffer_bytes]u8 = undefined;
+    const raw = buffer[0..smith.slice(&buffer)];
+    const Cursor = struct {
+        bytes: []const u8,
+        pos: usize = 0,
+
+        fn byte(self: *@This()) u8 {
+            if (self.pos >= self.bytes.len) return 0;
+            const value = self.bytes[self.pos];
+            self.pos += 1;
+            return value;
+        }
+
+        fn take(self: *@This(), len: usize) []const u8 {
+            const avail = self.bytes.len -| self.pos;
+            const count = @min(avail, len);
+            const slice = self.bytes[self.pos .. self.pos + count];
+            self.pos += count;
+            return slice;
+        }
+    };
+    const VictimWrite = struct {
+        turn_id: u64,
+        no_answer: bool,
+    };
+    const Survivor = struct {
+        id: []const u8,
+        turn_id: u64,
+        no_answer: bool,
+    };
+
+    var cursor: Cursor = .{ .bytes = raw };
+    const flags = cursor.byte();
+    const survivors_first = (flags & 1) != 0;
+    const victim_len = cursor.byte() % (max_fuzzed_session_id_bytes + 1);
+    const victim = cursor.take(victim_len);
+
+    var victim_copy_buf: [max_fuzzed_session_id_bytes]u8 = undefined;
+    @memcpy(victim_copy_buf[0..victim.len], victim);
+    const victim_copy = victim_copy_buf[0..victim.len];
+
+    const write_count = cursor.byte() % (max_fuzzed_victim_writes + 1);
+    var writes: [max_fuzzed_victim_writes]VictimWrite = undefined;
+    for (0..write_count) |i| {
+        writes[i] = .{
+            .turn_id = decodeFuzzedTurnId(cursor.byte()),
+            .no_answer = (cursor.byte() & 1) != 0,
+        };
+    }
+
+    var poison_buf: [max_fuzzed_session_id_bytes]u8 = @splat(0xaa);
+    const poison_id = poison_buf[0..victim.len];
+    const poison_turn = decodeFuzzedTurnId(cursor.byte());
+    const poison_no_answer = (cursor.byte() & 1) != 0;
+
+    var survivors: [max_fuzzed_survivors + 1]Survivor = undefined;
+    var survivor_count: usize = 0;
+    if (!std.mem.eql(u8, poison_id, victim_copy)) {
+        survivors[survivor_count] = .{
+            .id = poison_id,
+            .turn_id = poison_turn,
+            .no_answer = poison_no_answer,
+        };
+        survivor_count += 1;
+    }
+
+    const extra_count = cursor.byte() % (max_fuzzed_survivors + 1);
+    for (0..extra_count) |_| {
+        const slen = cursor.byte() % (max_fuzzed_session_id_bytes + 1);
+        const cand = cursor.take(slen);
+        const turn_id = decodeFuzzedTurnId(cursor.byte());
+        const no_answer = (cursor.byte() & 1) != 0;
+        if (std.mem.eql(u8, cand, victim_copy)) continue;
+        var duplicate = false;
+        for (survivors[0..survivor_count]) |entry| {
+            if (std.mem.eql(u8, entry.id, cand)) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) continue;
+        survivors[survivor_count] = .{
+            .id = cand,
+            .turn_id = turn_id,
+            .no_answer = no_answer,
+        };
+        survivor_count += 1;
+    }
+
+    try std.testing.expectEqual(@as(usize, 0), policy.remote.marks.items.len);
+    var recorded_survivors: usize = 0;
+    defer {
+        policy.remote.forgetSession(victim_copy);
+        for (survivors[0..recorded_survivors]) |entry| policy.remote.forgetSession(entry.id);
+        // Release the reused backing buffer each iteration so the fuzz runner's per-iteration leak check passes.
+        policy.remote.marks.clearAndFree(alloc);
+    }
+
+    var state = try testServerStateWithActiveSession(alloc, victim_copy, policy);
+    defer destroyActiveSession(&state);
+    const active = &state.active_session.?;
+
+    if (survivors_first) {
+        for (survivors[0..survivor_count]) |entry| {
+            recorded_survivors += 1;
+            try policy.remote.recordMark(entry.id, entry.turn_id, if (entry.no_answer) .no_answer else .declined);
+        }
+    }
+    for (writes[0..write_count]) |write| {
+        try policy.remote.recordMark(active.session_id, write.turn_id, if (write.no_answer) .no_answer else .declined);
+    }
+    if (!survivors_first) {
+        for (survivors[0..survivor_count]) |entry| {
+            recorded_survivors += 1;
+            try policy.remote.recordMark(entry.id, entry.turn_id, if (entry.no_answer) .no_answer else .declined);
+        }
+    }
+
+    destroyActiveSession(&state);
+
+    try std.testing.expect(state.active_session == null);
+    try std.testing.expect(policy.remote.markFor(victim_copy, 0) == .none);
+    for (writes[0..write_count]) |write| {
+        try std.testing.expect(policy.remote.markFor(victim_copy, write.turn_id) == .none);
+    }
+    try std.testing.expectEqual(survivor_count, policy.remote.marks.items.len);
+    for (survivors[0..survivor_count]) |entry| {
+        const mark = policy.remote.markFor(entry.id, entry.turn_id);
+        try std.testing.expect(if (entry.no_answer) mark == .no_answer else mark == .declined);
+    }
+}
+
+test "destroyActiveSession forgets fuzzed active session remote marks while keeping survivors" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const fuzz_seed = @import("fuzz_seed");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const fx_home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(fx_home);
+    const policy = try sandbox_policy.load(alloc, fx_home, "/Users/example", null);
+    defer policy.destroy();
+
+    const ctx: RemoteMarkFuzzContext = .{ .policy = policy };
+    try std.testing.fuzz(ctx, fuzzDestroyActiveSessionRemoteMarks, .{
+        .corpus = &(fuzz_seed.slices(.{
+            "",
+            "\x00\x0asid-active\x01\x00\x00\x00\x00\x00",
+            "\x01\x04\xaa\xaa\xaa\xaa\x02\x00\x00\x01\x01\x00\x00\x00",
+        }) ++ @import("fuzz_corpus").acp_destroy_session_forgets_remote_marks.*),
+    });
+}
+
+test "every saved input of the acp_destroy_session_forgets_remote_marks fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").acp_destroy_session_forgets_remote_marks, acp_destroy_session_remote_marks_buffer_bytes);
+}
+
+const LibfxPromptWorker = struct {
+    state: *ServerState,
+    expected_session_id: []const u8,
+    started: std.Io.Event = .unset,
+    abort_wait: std.atomic.Value(bool) = .init(false),
+    saw_cancel: std.atomic.Value(bool) = .init(false),
+    saw_original_session: std.atomic.Value(bool) = .init(false),
+    exited: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *@This()) void {
+        const io = io_mod.getIo();
+        self.state.outbound_mutex.lockUncancelable(io);
+        self.started.set(io);
+        while (!self.abort_wait.load(.acquire)) {
+            if (self.state.active_session) |*session| {
+                if (session.cancel_flag.load(.acquire)) {
+                    self.saw_cancel.store(true, .release);
+                    break;
+                }
+            }
+            self.state.outbound_cond.waitUncancelable(io, &self.state.outbound_mutex);
+        }
+        if (self.saw_cancel.load(.acquire)) {
+            if (self.state.active_session) |*session| {
+                self.saw_original_session.store(
+                    std.mem.eql(u8, session.session_id, self.expected_session_id),
+                    .release,
+                );
+            }
+        }
+        self.state.outbound_mutex.unlock(io);
+        self.exited.store(true, .release);
+    }
+
+    fn wakeAndAbort(self: *@This()) void {
+        const io = io_mod.getIo();
+        self.abort_wait.store(true, .release);
+        self.state.outbound_mutex.lockUncancelable(io);
+        self.state.outbound_cond.broadcast(io);
+        self.state.outbound_mutex.unlock(io);
+    }
+
+    fn waitUntilParked(self: *@This()) void {
+        const io = io_mod.getIo();
+        self.started.waitUncancelable(io);
+        // Acquiring outbound_mutex after started guarantees the worker has entered waitUncancelable.
+        self.state.outbound_mutex.lockUncancelable(io);
+        self.state.outbound_mutex.unlock(io);
+    }
+};
+
+fn attachWaitingPrompt(
+    state: *ServerState,
+    alloc: Allocator,
+    worker: *LibfxPromptWorker,
+    prompt_id: i64,
+    thread: std.Thread,
+) !void {
+    const active = try alloc.create(ActivePrompt);
+    errdefer alloc.destroy(active);
+    const seed = jsonrpc.Message{
+        .id = .{ .integer = prompt_id },
+        .method = "session/prompt",
+        .params_raw = "{}",
+    };
+    active.* = .{
+        .state = state,
+        .alloc = alloc,
+        .msg = try cloneMessage(alloc, &seed),
+        .mode = state.active_session.?.mode,
+        .permission_mode = state.active_session.?.permission_mode,
+        .thread = thread,
+    };
+    state.active_prompt = active;
+    worker.waitUntilParked();
+}
+
+test "libfx/new cancels and reaps an active prompt before replacing the active session" {
+    if (comptime host_target.is_wasm or @import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "libfx-new-active-prompt.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+
+    var state = try sessions.initAcpSessionTestState(alloc, workspace, capture);
+    defer state.deinit();
+    state.initialized = true;
+    state.cfg.minimal_kernel = true;
+    state.cfg.allow_acp_mcp = false;
+    state.cfg.allow_native_tools = false;
+
+    var first_msg = jsonrpc.Message{
+        .id = .{ .integer = 1 },
+        .method = "libfx/new",
+        .params_raw = "{\"sessionId\":\"session-first\"}",
+    };
+    try sessions.handleNewLibfxSession(&state, alloc, &first_msg);
+
+    var worker = LibfxPromptWorker{
+        .state = &state,
+        .expected_session_id = "session-first",
+    };
+    defer worker.wakeAndAbort();
+    const thread = try std.Thread.spawn(.{}, LibfxPromptWorker.run, .{&worker});
+    var attached = false;
+    errdefer if (!attached) {
+        worker.wakeAndAbort();
+        thread.join();
+    };
+    try attachWaitingPrompt(&state, alloc, &worker, 10, thread);
+    attached = true;
+
+    var second_msg = jsonrpc.Message{
+        .id = .{ .integer = 2 },
+        .method = "libfx/new",
+        .params_raw = "{\"sessionId\":\"session-second\"}",
+    };
+    try sessions.handleNewLibfxSession(&state, alloc, &second_msg);
+
+    try std.testing.expectEqual(@as(?*ActivePrompt, null), state.active_prompt);
+    try std.testing.expect(worker.exited.load(.acquire));
+    try std.testing.expect(worker.saw_cancel.load(.acquire));
+    try std.testing.expect(worker.saw_original_session.load(.acquire));
+    try std.testing.expectEqualStrings("session-second", state.active_session.?.session_id);
+}
+
+test "libfx/new randomized prompt and session sequence always reaps active prompts before replacement" {
+    if (comptime host_target.is_wasm or @import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "libfx-new-seq.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+
+    var state = try sessions.initAcpSessionTestState(alloc, workspace, capture);
+    defer state.deinit();
+    state.initialized = true;
+    state.cfg.minimal_kernel = true;
+    state.cfg.allow_acp_mcp = false;
+    state.cfg.allow_native_tools = false;
+
+    var init_msg = jsonrpc.Message{
+        .id = .{ .integer = 1 },
+        .method = "libfx/new",
+        .params_raw = "{\"sessionId\":\"seq-0\"}",
+    };
+    try sessions.handleNewLibfxSession(&state, alloc, &init_msg);
+    var current_sid = try alloc.dupe(u8, "seq-0");
+    defer alloc.free(current_sid);
+
+    var worker_storage: LibfxPromptWorker = undefined;
+    var worker_live = false;
+    defer if (worker_live) worker_storage.wakeAndAbort();
+
+    var prng = std.Random.DefaultPrng.init(0x2026_c4e8_319f_70a3);
+    const rng = prng.random();
+    var next_id: i64 = 2;
+    var gen: usize = 1;
+
+    for (0..32) |_| {
+        const op = rng.uintLessThan(u8, 4);
+        switch (op) {
+            0 => {
+                // Start a waiting prompt when none is running.
+                if (state.active_prompt == null) {
+                    worker_storage = .{
+                        .state = &state,
+                        .expected_session_id = current_sid,
+                    };
+                    const thread = try std.Thread.spawn(.{}, LibfxPromptWorker.run, .{&worker_storage});
+                    errdefer if (state.active_prompt == null) {
+                        worker_storage.wakeAndAbort();
+                        thread.join();
+                    };
+                    try attachWaitingPrompt(&state, alloc, &worker_storage, next_id, thread);
+                    worker_live = true;
+                    next_id += 1;
+                }
+            },
+            1, 2 => {
+                // Replace the session through dispatch or handleNewLibfxSession.
+                const next_sid = try alloc.print("seq-{d}", .{gen});
+                defer alloc.free(next_sid);
+                gen += 1;
+                const params = try alloc.print("{{\"sessionId\":\"{s}\"}}", .{next_sid});
+                defer alloc.free(params);
+                var msg = jsonrpc.Message{
+                    .id = .{ .integer = next_id },
+                    .method = "libfx/new",
+                    .params_raw = params,
+                };
+                next_id += 1;
+                const had_prompt = worker_live;
+                if (op == 1) {
+                    try sessions.handleNewLibfxSession(&state, alloc, &msg);
+                } else {
+                    try dispatch(&state, alloc, &msg);
+                }
+                try std.testing.expectEqual(@as(?*ActivePrompt, null), state.active_prompt);
+                if (had_prompt) {
+                    try std.testing.expect(worker_storage.exited.load(.acquire));
+                    try std.testing.expect(worker_storage.saw_cancel.load(.acquire));
+                    try std.testing.expect(worker_storage.saw_original_session.load(.acquire));
+                    worker_live = false;
+                }
+                try std.testing.expectEqualStrings(next_sid, state.active_session.?.session_id);
+                const duped_sid = try alloc.dupe(u8, next_sid);
+                alloc.free(current_sid);
+                current_sid = duped_sid;
+            },
+            else => {
+                // Cancel and reap the running prompt before any session change.
+                if (state.active_prompt != null) {
+                    cancelAndReapActivePrompt(&state);
+                    try std.testing.expect(state.active_prompt == null);
+                    try std.testing.expect(worker_storage.exited.load(.acquire));
+                    worker_live = false;
+                }
+            },
+        }
+    }
+}
+
+test "cancelAndReapActivePrompt aborts host fetch only when a prompt is active" {
+    if (comptime host_target.is_wasm or @import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const Probe = struct {
+        aborts: usize = 0,
+        cancelled_at_abort: bool = false,
+        session: ?*ActiveSessionState = null,
+
+        fn abort(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.aborts += 1;
+            const session = self.session.?;
+            self.cancelled_at_abort = session.cancel_flag.load(.seq_cst) and session.turn_cancel.load(.seq_cst);
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "cancel-reap-abort.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+
+    var state = try sessions.initAcpSessionTestState(alloc, workspace, capture);
+    defer state.deinit();
+    state.initialized = true;
+    state.cfg.minimal_kernel = true;
+    state.cfg.allow_acp_mcp = false;
+    state.cfg.allow_native_tools = false;
+    var probe = Probe{};
+    state.cfg.host_fetch_abort = .{ .context = &probe, .abort_fn = Probe.abort };
+
+    var init_msg = jsonrpc.Message{
+        .id = .{ .integer = 1 },
+        .method = "libfx/new",
+        .params_raw = "{\"sessionId\":\"abort-check\"}",
+    };
+    try sessions.handleNewLibfxSession(&state, alloc, &init_msg);
+    probe.session = &state.active_session.?;
+
+    cancelAndReapActivePrompt(&state);
+    try std.testing.expectEqual(@as(usize, 0), probe.aborts);
+
+    state.active_session.?.cancel_flag.store(false, .seq_cst);
+    state.active_session.?.turn_cancel.store(false, .seq_cst);
+    var worker = LibfxPromptWorker{
+        .state = &state,
+        .expected_session_id = "abort-check",
+    };
+    defer worker.wakeAndAbort();
+    const thread = try std.Thread.spawn(.{}, LibfxPromptWorker.run, .{&worker});
+    var attached = false;
+    errdefer if (!attached) {
+        worker.wakeAndAbort();
+        thread.join();
+    };
+    try attachWaitingPrompt(&state, alloc, &worker, 2, thread);
+    attached = true;
+
+    cancelAndReapActivePrompt(&state);
+    try std.testing.expectEqual(@as(usize, 1), probe.aborts);
+    try std.testing.expect(probe.cancelled_at_abort);
+    try std.testing.expectEqual(@as(?*ActivePrompt, null), state.active_prompt);
+    try std.testing.expect(worker.exited.load(.acquire));
 }

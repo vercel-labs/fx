@@ -50,7 +50,7 @@ pub fn setupPrompt(alloc: std.mem.Allocator, ctx: SetupPromptContext) std.mem.Al
         \\1. Show my current choice from the facts above.
         \\2. If the Vercel CLI is installed, list my teams with `vercel teams ls`, and ask me with the ask tool which team to use, with keeping the current choice as one option.
         \\3. Then list the projects of that one team with `vercel project ls --scope <team>`, and ask me which project to use, with fx-sandbox as one option. If a Vercel command waits for a login, stop it and ask me instead.
-        \\4. Save my answer with `{s} config set {s} <slug>` and `{s} config set {s} <name>`, or go back to the defaults with `{s} config unset {s}` and `{s} config unset {s}`.
+        \\4. Ask me to run `{s} config set {s} <slug>` and `{s} config set {s} <name>` to save my answer, or `{s} config unset {s}` and `{s} config unset {s}` to go back to the defaults.
         \\fx asks me again before it first copies a repository to a team or project I have not used.
     ,
         .{

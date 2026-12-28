@@ -1823,7 +1823,7 @@ describe("subagent failure diagnostics and post-failure/post-recovery summary (h
               expect(liveStatus, tag).not.toContain("\n- forged");
               assertNoSecrets(liveStatus, `${tag} status`);
 
-              // R4.4: teamNote stays a fixed summary and omits untrusted failure text.
+              // RULES S2: teamNote stays a fixed summary and omits untrusted failure text.
               const rosterText = liveUpdates.filter((u) => u.includes("worker")).join("\n");
               expect(rosterText, tag).toContain("worker: idle, last work failed.");
               expect(rosterText, tag).not.toContain(`HTTP ${spec.status}`);

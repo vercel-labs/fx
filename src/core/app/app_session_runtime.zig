@@ -444,7 +444,7 @@ fn shouldCreateResumeHandoff(state: ResumeHandoffState) bool {
 /// sends what it recalls as the person's own words. Only a prompt the person
 /// sent on the main conversation does: a parent's task and a turn a
 /// subagent's report opened are model text, and recalling them would let
-/// that text speak as the person (R4.4).
+/// that text speak as the person (RULES S2).
 fn recallsContinuedPrompt(on_main_conversation: bool, author: types.MessageAuthor) bool {
     return on_main_conversation and author == .user;
 }
@@ -594,7 +594,7 @@ pub const ShutdownOutcome = struct {
     handoff: ?ResumeHandoff = null,
     failure: ?anyerror = null,
     /// The prompts the exit dropped that no session keeps, which the exit says
-    /// were not sent (R3.8).
+    /// were not sent (RULES D9).
     dropped_prompts: app_lifecycle.ExitPrompts = .{},
 
     pub fn deinit(self: *ShutdownOutcome, alloc: Allocator) void {
@@ -1022,7 +1022,7 @@ pub fn Runtime(comptime App: type) type {
         /// kept, as fx ask does (`cli_ask.catalogListsModel`). The run uses
         /// them either way (`process_model_override`). An agent that no longer
         /// runs on the pair's provider drops it, so no session moves back to
-        /// it (R4.7). Returns whether it settled.
+        /// it (RULES H7). Returns whether it settled.
         pub fn settleLaunchPair(app: *App, agent: *AppAgent) !bool {
             if (comptime !agents.hasAgentField(App, "session_persistence")) return false;
             const persistence = &agent.session_persistence;
@@ -1156,7 +1156,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// The v2 store's notice that converting a v1 session is slow, as a
         /// dim line (D61), or what it left out. It names files of the v1
-        /// folder, which is outside text (R4.6).
+        /// folder, which is outside text (RULES S8).
         fn conversionNotice(context: ?*anyopaque, text: []const u8) void {
             if (comptime !@hasDecl(App, "writeDomainNotice")) return;
             const app: *App = @ptrCast(@alignCast(context.?));
@@ -1171,7 +1171,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// The reason a v1 session the startup resume refused with `err`
         /// can't be converted (D61), for the launch's exit message, or null.
-        /// It names a file of the v1 folder, so it is terminal-safe (R4.6).
+        /// It names a file of the v1 folder, so it is terminal-safe (RULES S8).
         /// Caller owns it.
         pub fn conversionRefusal(agent: *AppAgent, alloc: Allocator, err: anyerror) ?[]u8 {
             if (err != error.InvalidSessionFormat) return null;
@@ -1187,7 +1187,7 @@ pub fn Runtime(comptime App: type) type {
             if (err != error.InvalidSessionFormat) return;
             const problem = store.conversionProblem() orelse return;
             var buffer: [640]u8 = undefined;
-            // It names a file of the v1 folder, which is outside text (R4.6).
+            // It names a file of the v1 folder, which is outside text (RULES S8).
             const body = std.mem.print(&buffer, "This session can't be converted (InvalidSessionFormat): {f}", .{text_utils.terminalSafeText(problem)}) catch "This session can't be converted (InvalidSessionFormat).";
             app.writeDomainNotice(.{ .topic = "session", .tone = .@"error", .body = body }, true) catch |write_err|
                 debug_trace.logf("convert", "action=NoticeDropped err={s}", .{@errorName(write_err)});
@@ -1777,7 +1777,7 @@ pub fn Runtime(comptime App: type) type {
         /// Says, in the session a switch opened, in one notice, what the switch did not send: the prompts that
         /// had not started, the root agent's queued prompts the session log keeps, which the session it left gives
         /// back when it is reopened, the ones the log does not keep, and its stopped subagents' queued prompts
-        /// (R3.8).
+        /// (RULES D9).
         fn noteSwitchDroppedPrompts(app: *App, agent: *AppAgent) void {
             var notice = takeSwitchDropped(agent);
             const root = takeSwitchRootQueued(agent);
@@ -1911,7 +1911,7 @@ pub fn Runtime(comptime App: type) type {
         /// now: where the person stayed, the recorded ones are withdrawn and will not come back, and one whose
         /// withdrawal was not written comes back when this session is reopened; where the switch had closed
         /// the session, its log keeps them all, and they come back when it is reopened. The unrecorded ones
-        /// never come back (R3.8).
+        /// never come back (RULES D9).
         fn noteDroppedUnstartedPrompt(app: *App, agent: *AppAgent) void {
             var notice = takeSwitchDropped(agent);
             const root = takeSwitchRootQueued(agent);
@@ -1951,7 +1951,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// Says on the screen, in one notice, what a close dropped: the prompts the closed agents waited to send,
         /// which no session keeps, the ones their stopped workers had queued or took as steering that no request
-        /// carried, and the steering a request carried with no response byte back (R3.8).
+        /// carried, and the steering a request carried with no response byte back (RULES D9).
         pub fn noteDroppedPrompts(app: *App, dropped: DroppedPrompts) void {
             writePromptsNotice(app, .{
                 .unsent = dropped.unsent,
@@ -1979,7 +1979,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Holds the subagents of `agent`'s tree with `agent`'s own switch hold, so none sends a queued prompt
-        /// while the switch waits for `agent`'s turn (R3.8).
+        /// while the switch waits for `agent`'s turn (RULES D9).
         fn holdSubagentsForSwitch(app: *App, agent: *AppAgent) void {
             if (comptime !@hasField(App, "child_agents")) return;
             @import("app_agents_runtime.zig").Runtime(App).holdSubagentsForSwitch(app, agent);
@@ -2055,7 +2055,7 @@ pub fn Runtime(comptime App: type) type {
         /// Takes `agent`'s session switch hold and holds the subagents of its tree with it. Returns whether this
         /// call took `agent`'s hold, which was not held before. Every hold a switch takes goes through here and
         /// every release through `releaseSwitchHolds`, so no path lets go of `agent` and keeps its subagents
-        /// held (R3.8).
+        /// held (RULES D9).
         fn takeSwitchHolds(app: *App, agent: *AppAgent) bool {
             const took = if (comptime @hasDecl(@TypeOf(agent.worker), "takeSessionTransitionHold")) agent.worker.takeSessionTransitionHold() else false;
             holdSubagentsForSwitch(app, agent);
@@ -2238,7 +2238,7 @@ pub fn Runtime(comptime App: type) type {
             // `tests/tla/session_manager/Wiring.tla` SwitchEnds).
             const stopped = try stopSubagentsForSwitch(app, agent);
             agent.session_persistence.switch_stopped_tasks = stopped.working;
-            // Said in the new session with the agent's own, after the transcript below is cleared (R3.8).
+            // Said in the new session with the agent's own, after the transcript below is cleared (RULES D9).
             if (comptime @hasField(@TypeOf(agent.session_persistence), "switch_dropped_unstarted_prompts")) {
                 agent.session_persistence.switch_dropped_unstarted_prompts += stopped.dropped.unsent;
             }
@@ -2320,7 +2320,7 @@ pub fn Runtime(comptime App: type) type {
         /// A launch that names a session, such as `fx --resume <id>`, first
         /// reads the folder the session works in, without its lock, as the
         /// picker's open does (D112). One lockless peek of one session, so
-        /// the launch's cost does not grow with saved sessions (R2.2).
+        /// the launch's cost does not grow with saved sessions (RULES P1).
         fn resumeLaunchSession(app: *App, agent: *AppAgent, session_id: []const u8) !GroupRestore {
             const v2_store = agent.session_persistence.v2_store orelse return resumeRequestedSessionWithNotice(app, agent, .session);
             const saved = session_adapter.sessionFolder(v2_store, app.alloc, session_id) catch |err| switch (err) {
@@ -2844,8 +2844,7 @@ pub fn Runtime(comptime App: type) type {
                         question.refused = true;
                         return;
                     };
-                    const launch_args: []const []const u8 = if (comptime @hasField(App, "launch_args")) app.launch_args else &.{};
-                    relaunch.args = session_persistence.FolderRelaunch.restartArgs(app.alloc, launch_args, chosenPermissionMode(app, agent)) catch |err| {
+                    relaunch.args = restartArgs(app, agent, app.alloc) catch |err| {
                         debug_trace.logf("session", "event=picker_folder_restart_failed err={s}", .{@errorName(err)});
                         question.refused = true;
                         return;
@@ -2869,13 +2868,92 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// The mode the person chose for `agent` in this run, which the
-        /// folder restart keeps; null when only startup or a profile set it.
+        fn restartArgs(app: *App, agent: *AppAgent, alloc: Allocator) Allocator.Error![][]u8 {
+            const launch_args: []const []const u8 = if (comptime @hasField(App, "launch_args")) app.launch_args else &.{};
+            return session_persistence.FolderRelaunch.restartArgs(alloc, launch_args, chosenPermissionMode(app, agent));
+        }
+
+        pub const UpgradeRestartArgsError = Allocator.Error || error{InstancePermissionModeConflict};
+
+        /// Copies the resumed instance's restart flags, or returns `InstancePermissionModeConflict`
+        /// if a launch workspace directory was removed, the explicit launch profile differs from
+        /// the resumed instance's profile, or an open instance or explicitly overridden subagent
+        /// would lose a stricter permission mode across the restart (RULES S1, RULES S7).
+        /// Caller frees with `cli_surface.freeArgs`.
+        pub fn upgradeRestartArgs(app: *App, alloc: Allocator) UpgradeRestartArgsError![][]u8 {
+            if (comptime @hasField(App, "workspace") and @hasField(@FieldType(App, "workspace"), "launch_dir_removed")) {
+                if (app.workspace.launch_dir_removed) return error.InstancePermissionModeConflict;
+            }
+            const target = upgradeResumeTarget(app);
+            if (hasLaunchProfileMismatch(app, target)) return error.InstancePermissionModeConflict;
+            const chosen_mode = chosenPermissionMode(app, target);
+            const override_mode: ?types.PermissionMode = chosen_mode orelse
+                if (comptime @hasField(App, "launch_permission_override")) app.launch_permission_override else null;
+            if (hasStricterOpenAgent(app, override_mode)) return error.InstancePermissionModeConflict;
+            return restartArgs(app, target, alloc);
+        }
+
+        fn hasLaunchProfileMismatch(app: *const App, target: *const AppAgent) bool {
+            if (comptime !@hasField(App, "instances") or !@hasField(@FieldType(App, "instances"), "seed") or
+                !agents.hasAgentField(App, "profile")) return false;
+            const launch_profile = app.instances.seed.profile_name orelse return false;
+            const owner = if (comptime agents.hasAgentField(App, "role") and agents.hasAgentField(App, "root_instance"))
+                (if (target.role == .subagent) target.root_instance orelse &app.main_agent else target)
+            else
+                target;
+            return !std.mem.eql(u8, owner.profile.profile.name, launch_profile);
+        }
+
         fn chosenPermissionMode(app: *App, agent: *AppAgent) ?types.PermissionMode {
             if (comptime !agents.hasAgentField(App, "permission_mode_chosen")) return null;
             const Permission = app_permission_runtime.Runtime(App);
             if (!Permission.chosenMode(app, agent)) return null;
-            return Permission.modeOf(app, agent);
+            return Permission.viewOf(app, agent).mode;
+        }
+
+        fn upgradeResumeTarget(app: *App) *AppAgent {
+            if (comptime @hasField(App, "child_agents")) {
+                const app_agents = @import("app_agents_runtime.zig");
+                if (comptime std.meta.Elem(@TypeOf(app.child_agents.items)) == *app_agents.ChildAgent) {
+                    const Agents = app_agents.Runtime(App);
+                    Agents.liftResumeIntent(app);
+                    if (Agents.resumeIntentHolder(app)) |holder| return holder;
+                }
+            }
+            return if (comptime @hasField(App, "screen_owner") or @hasDecl(App, "agent")) agents.screenAgentOf(app) else &app.main_agent;
+        }
+
+        fn hasStricterOpenAgent(app: *App, override_mode: ?types.PermissionMode) bool {
+            if (comptime !agents.hasAgentField(App, "permission_mode")) return false;
+            const Permission = app_permission_runtime.Runtime(App);
+            if (comptime @hasField(App, "child_agents")) {
+                const first_open = @import("app_agents_runtime.zig").Runtime(App).firstOpen(app);
+                if (override_mode) |mode| {
+                    const limit = modeRank(mode);
+                    if (first_open and modeRank(Permission.viewOf(app, &app.main_agent).mode) < limit) return true;
+                    for (app.child_agents.items) |child| {
+                        const m = if (child.agent.role == .subagent) child.agent.permission_mode orelse continue else Permission.viewOf(app, &child.agent).mode;
+                        if (modeRank(m) < limit) return true;
+                    }
+                    return false;
+                }
+                if (first_open and chosenPermissionMode(app, &app.main_agent) != null) return true;
+                for (app.child_agents.items) |child| {
+                    if (child.agent.role == .instance and chosenPermissionMode(app, &child.agent) != null) return true;
+                    if (child.agent.role == .subagent) if (child.agent.permission_mode) |own| if (own != .yolo) return true;
+                }
+                return false;
+            }
+            const mode = override_mode orelse return false;
+            return modeRank(Permission.viewOf(app, &app.main_agent).mode) < modeRank(mode);
+        }
+
+        fn modeRank(mode: types.PermissionMode) u8 {
+            return switch (mode) {
+                .ask => 0,
+                .auto => 1,
+                .yolo => 2,
+            };
         }
 
         fn folderRestartStopsWork(app: *App) bool {
@@ -2997,7 +3075,7 @@ pub fn Runtime(comptime App: type) type {
             const title = for (picker.summaries.items) |summary| {
                 if (std.mem.eql(u8, summary.id, session_id)) break session_catalog.displayTitle(summary);
             } else session_id;
-            // A saved title is outside text (R4.6).
+            // A saved title is outside text (RULES S8).
             const safe_title = try text_utils.dupeTerminalSafeText(alloc, title);
             defer alloc.free(safe_title);
             return alloc.print("{s}: {s}", .{ safe_title, session_catalog.resumeFailureText(failure) });
@@ -3245,7 +3323,7 @@ pub fn Runtime(comptime App: type) type {
                 return status_note.showOn(app, .{
                     .topic = "session",
                     .tone = .neutral,
-                    .body = "nothing to fork yet",
+                    .body = "Nothing to fork yet",
                 });
             }
             const menu = &agent.session_persistence.fork_menu;
@@ -3537,7 +3615,7 @@ pub fn Runtime(comptime App: type) type {
         /// Milliseconds until `collectDraft` has work to do, or null when the
         /// loop can sleep. Mirrors `collectDraft`'s guards so the loop never
         /// polls with a 0 ms timeout when no save can start, such as while a
-        /// secret entry holds the composer or after a move fails (R3.9).
+        /// secret entry holds the composer or after a move fails (RULES D7).
         pub fn draftWakeMs(app: *App, now_ms: i64) ?i32 {
             if (comptime !keepsDrafts()) return null;
             const agent = &app.main_agent;
@@ -3562,7 +3640,7 @@ pub fn Runtime(comptime App: type) type {
             const saver = &agent.session_persistence.draft;
             const was_busy = saver.busy();
             saver.collect();
-            // A task that runs ends on its own; the loop looks again soon (R2.1).
+            // A task that runs ends on its own; the loop looks again soon (RULES H3).
             if (saver.busy()) return;
             if (was_busy) withdrawHeldInputs(agent, v2, .kept);
             const now_ms = io_mod.milliTimestamp();
@@ -3726,7 +3804,7 @@ pub fn Runtime(comptime App: type) type {
         /// paste ranges are restored as `[Pasted text #N ...]` placeholders
         /// with registered pasted blocks. When both do not fit in the box, the
         /// person's typing stays and a note says the kept draft did not come
-        /// back (R3.8).
+        /// back (RULES D9).
         pub fn restoreDraft(app: *App, text: []const u8, pastes: []const entity_spans.ByteRange) !void {
             const input = &app.input_runtime;
             const existing_len = input.edit_state.input.items.len;
@@ -4217,7 +4295,7 @@ pub fn Runtime(comptime App: type) type {
             // The resume reads the project instructions and the session from
             // disk. It runs once the resumed session's first frame is on
             // screen (`commitStartupResumeReplayAnchor`), so nothing is read
-            // before the first paint (RULES.md R2.2).
+            // before the first paint (RULES.md P1).
             debug_trace.logf("recovery", "event=resume_start yielded={}", .{yielded});
             const stop: continuation.Stop = if (yielded) .yielded else .interrupted;
             continueStoppedTurn(app, agent, resumed, stop) catch |err| {
@@ -4545,7 +4623,7 @@ pub fn Runtime(comptime App: type) type {
                 try status_note.showOn(app, .{
                     .topic = "session",
                     .tone = .neutral,
-                    .body = "resume is unavailable until the response finishes",
+                    .body = "Resume is unavailable until the response finishes",
                 });
                 return;
             }
@@ -5707,15 +5785,16 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// Shows one notice when the Rex resume rule was added. Every other
-        /// outcome is only traced.
+        /// Shows one notice when the Rex resume rule was added, or when only the
+        /// person can add it. Every other outcome is only traced.
         pub fn noticeRexRule(app: *App) void {
             if (comptime !@hasField(App, "rex_rule")) return;
             const outcome = app.rex_rule.takeOutcome() orelse return;
-            if (outcome != .added) {
+            var body_buffer: [@import("../rex_rule/installer.zig").max_notice_bytes]u8 = undefined;
+            const body = app.rex_rule.notice(outcome, &body_buffer) orelse {
                 debug_trace.logf("rex_rule", "outcome={s}", .{@tagName(outcome)});
                 return;
-            }
+            };
             const agent = @import("app_agents_runtime.zig").Runtime(App).firstInstance(app) orelse {
                 debug_trace.logf("rex_rule", "notice dropped reason=no_open_instance", .{});
                 return;
@@ -5723,7 +5802,7 @@ pub fn Runtime(comptime App: type) type {
             app_worker_runtime.Runtime(App).pushSemanticNotice(app, agent, .{
                 .topic = "rex",
                 .tone = .information,
-                .body = "fx added its Rex resume rule",
+                .body = body,
             }) catch |err| debug_trace.logf("rex_rule", "notice dropped err={s}", .{@errorName(err)});
         }
 
@@ -5883,6 +5962,7 @@ pub fn Runtime(comptime App: type) type {
                     .rex_bin_dir = io_mod.getenv("REX_BIN_DIR"),
                     .rex_block = io_mod.getenv("REX_BLOCK"),
                     .rex_server = io_mod.getenv("REX_SERVER"),
+                    .home = io_mod.getenv("HOME"),
                 },
                 .workspace_root = app.workspace_root,
                 .setting_on = app.rex_session_rename_enabled,
@@ -6032,7 +6112,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// Starts one background title request for `agent`'s session. The app
         /// holds one sign-in for all its instances, so the request goes out
-        /// only with a sign-in that `agent`'s provider takes (R4.8), and with
+        /// only with a sign-in that `agent`'s provider takes (RULES S3), and with
         /// the session's AI Gateway routing.
         fn spawnTitleTask(
             app: *App,
@@ -6210,7 +6290,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Says what a bare `/rename` did as it starts, so the person sees at
-        /// once that fx is working on it (R2.1).
+        /// once that fx is working on it (RULES H3).
         pub fn announceTitleRenameStart(app: *App, agent: *AppAgent, start: TitleRenameStart) !void {
             switch (start) {
                 .started => try writeTitleRenameNotice(app, agent, .neutral, "naming the session from its recent messages…"),
@@ -6515,7 +6595,7 @@ pub fn Runtime(comptime App: type) type {
         /// (`turn_capture.ForkCopy.leave`) end here, for a full teardown that
         /// the process outlives, such as a host's or a test's, once every agent
         /// that could own one has closed. The process's end awaits them in
-        /// `Persistence.deinitForProcessExit` (RULES.md R3.9).
+        /// `Persistence.deinitForProcessExit` (RULES.md D7).
         pub fn finishLeftForkCopies() void {
             if (comptime !turn_capture.supported) return;
             turn_capture.finishLeftForkCopies();
@@ -7534,7 +7614,7 @@ pub fn Runtime(comptime App: type) type {
         ) !void {
             switch (notice) {
                 .session => {
-                    // A saved title is outside text (R4.6).
+                    // A saved title is outside text (RULES S8).
                     const title = try text_utils.dupeTerminalSafeText(app.alloc, display.title);
                     defer app.alloc.free(title);
                     try sink.appendNotice(.{
@@ -7810,7 +7890,7 @@ pub fn Runtime(comptime App: type) type {
         /// step's prose onto `interrupted.assistant` carry that prose twice: on
         /// the last `tool_step` and again on `interrupted.assistant` before the
         /// cancelled call. Skip the duplicate on resume without rewriting the
-        /// saved log (R3.5).
+        /// saved log (RULES H2).
         fn isDuplicatedInterruptedStepAssistant(
             entry: types.InterruptedHistoryTurn,
             final_calls: full_transcript_metadata.StepCalls,
@@ -7882,7 +7962,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Recovers the active cancelled command row for pre-fix multi-call
-        /// sessions (R3.5) where `finishPendingCancelledCalls` overwrote
+        /// sessions (RULES H2) where `finishPendingCancelledCalls` overwrote
         /// `pending_cancelled_command`, causing the active command's
         /// `cancelled_command` item to be omitted even though queued siblings
         /// were saved as `tool_running`.
@@ -8088,7 +8168,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// A saved steering entry as it was shown live: fx's resume notice as the
         /// notice a resumed request shows, and any other text as the user's own
-        /// message (RULES.md R4.4: fx's own text is never the user's words).
+        /// message (RULES.md S2: fx's own text is never the user's words).
         fn writeSavedSteering(sink: anytype, text: []u8) !void {
             if (std.mem.eql(u8, text, continuation.resume_notice)) {
                 return sink.appendNotice(session_runtime.resumed_request_notice);
@@ -9437,7 +9517,7 @@ pub fn Runtime(comptime App: type) type {
         /// Whether `FX_PROVIDER` moves a session `agent` resumes to its
         /// provider: only until the person chose the provider and model in a
         /// session of this launch, after which a resumed session stays on
-        /// its own provider (R4.7).
+        /// its own provider (RULES H7).
         fn envProviderMovesResume(agent: *AppAgent) bool {
             if (config_runtime.providerEnvOverride() == null) return false;
             if (comptime agents.hasAgentField(App, "session_persistence")) {
@@ -11693,7 +11773,7 @@ test "/fork waits for the turn and a prompt, then opens on the row below the new
     try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
     try Runtime(TestApp).beginFresh(&app, (&app).agent(), .later, null);
     try Runtime(TestApp).openForkMenu(&app, (&app).agent());
-    try std.testing.expectEqualStrings("» session: nothing to fork yet", app.notices.last().?);
+    try std.testing.expectEqualStrings("» session: Nothing to fork yet", app.notices.last().?);
 
     for ([_][]const u8{ "first", "second", "third" }) |prompt| {
         try app.agent().session_persistence.v2.?.commitTurn(.{ .assistant = .{
@@ -15792,7 +15872,7 @@ test "pending cancelled sibling commands do not overwrite active cancelled comma
     try std.testing.expect(history[0].interrupted.cancelled_command != null);
 }
 
-test "replay renders cancelled sibling calls in call order for new and pre-fix multi-call sessions (R3.5)" {
+test "replay renders cancelled sibling calls in call order for new and pre-fix multi-call sessions (RULES H2)" {
     const alloc = std.testing.allocator;
     const c1: types.ToolCall = .{ .id = "c1", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 8\"}" };
     const c2: types.ToolCall = .{ .id = "c2", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 9\"}" };
@@ -15849,7 +15929,7 @@ test "replay renders cancelled sibling calls in call order for new and pre-fix m
         }
     }
 
-    // 2. Pre-fix R3.5 multi-call log: cancelled_command was lost to sibling overwrite,
+    // 2. Pre-fix RULES H2 multi-call log: cancelled_command was lost to sibling overwrite,
     //    yet c1, c2, r1 all recover cleanly in call order while ask_user_question stays hidden.
     {
         var app = try TestApp.init(alloc, "/workspace");
@@ -20464,6 +20544,10 @@ test "the Rex resume rule notice reaches the open instance once the first instan
             self.outcome = null;
             return outcome;
         }
+
+        pub fn notice(_: *const @This(), outcome: Outcome, _: []u8) ?[]const u8 {
+            return if (outcome == .added) "fx added its Rex resume rule" else null;
+        }
     };
     const Child = struct { agent: agents.Agent };
     const FakeApp = struct {
@@ -20498,6 +20582,10 @@ test "the Rex resume rule notice is dropped, and main takes none, when no instan
             const outcome = self.outcome;
             self.outcome = null;
             return outcome;
+        }
+
+        pub fn notice(_: *const @This(), outcome: Outcome, _: []u8) ?[]const u8 {
+            return if (outcome == .added) "fx added its Rex resume rule" else null;
         }
     };
     const FakeApp = struct {
@@ -22378,7 +22466,7 @@ test "a restored MCP failure reads a 20 KiB zod cause from the full stored copy 
     try std.testing.expectEqualStrings("the server rejected the call's parameters (-32602)", fallback);
 }
 
-test "isDuplicatedInterruptedStepAssistant skips legacy duplicate prose on same step and keeps next-step prose (R3.5)" {
+test "isDuplicatedInterruptedStepAssistant skips legacy duplicate prose on same step and keeps next-step prose (RULES H2)" {
     const ToolStep = std.meta.Elem(@FieldType(types.ExecutionMemory, "tool_steps"));
     const ModelCall = std.meta.Elem(@FieldType(types.ExecutionMemory, "model_calls"));
     const c3: types.ToolCall = .{

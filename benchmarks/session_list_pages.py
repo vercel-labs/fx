@@ -166,7 +166,7 @@ def fx_env(home: Path) -> dict[str, str]:
     return env
 
 
-# How long `fx sessions convert` may take for the largest profile (RULES.md R2.3).
+# How long `fx sessions convert` may take for the largest profile (RULES.md D10).
 CONVERT_TIMEOUT_SECONDS = 600
 
 

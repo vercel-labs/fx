@@ -640,7 +640,7 @@ fn composeSignInPickerRow(
     var label_buf: [512]u8 = undefined;
     // The address and the code come from the sign-in server, so as text they
     // draw with visible escapes and never reach the terminal as sequences
-    // (R4.6).
+    // (RULES S8).
     const label = switch (row_index) {
         0 => if (source == .chatgpt_subscription)
             "   Sign in with Codex"
@@ -968,7 +968,7 @@ pub noinline fn composePickerOptionRowAnnotated(
     const base_style = if (selected) selected_style else ui_render.dim_style;
     const available = width_usize - @as(usize, start_col - 1);
     // An item can be outside text, such as a catalog's model id, so it is
-    // measured and drawn with its escapes shown as text (R4.6).
+    // measured and drawn with its escapes shown as text (RULES S8).
     const item_width = row_text.terminalSafeSingleLineWidth(item);
     const annotation_width = if (annotation.len == 0)
         0
@@ -1023,11 +1023,11 @@ pub fn filePickerStartColumn(anchor: u16, items: []const file_index.SearchResult
 
 pub fn filePickerStatusLabel(loading: bool, failed: bool) []const u8 {
     return if (loading)
-        "indexing files..."
+        "Indexing files..."
     else if (failed)
-        "unable to index files"
+        "Unable to index files"
     else
-        "no matching files";
+        "No matching files";
 }
 
 pub fn composeFilePickerOptionRow(
@@ -1089,36 +1089,36 @@ pub fn composePickerStatusRowWithProvider(
     const label = switch (kind) {
         .model_stage => switch (model_stage) {
             .model => if (loading)
-                "loading models..."
+                "Loading models..."
             else if (failed)
-                "unable to load models"
+                "Unable to load models"
             else
-                "no matching models",
-            .effort => "no matching effort",
-            .fast => "no matching mode",
+                "No matching models",
+            .effort => "No matching effort",
+            .fast => "No matching mode",
         },
-        .copy_stage => if (failed) "copy targets changed or unavailable; edit to refresh" else "no matching copy targets",
+        .copy_stage => if (failed) "Copy targets changed or unavailable; edit to refresh" else "No matching copy targets",
         .provider_stage => switch (provider_stage) {
-            .provider => "no matching providers",
-            .method => "no matching sign-in methods",
-            .team => if (loading) auth_runtime.team_list_loading_label else if (failed) "unable to load teams" else "no matching teams",
-            .key_source => "no matching key sources",
+            .provider => "No matching providers",
+            .method => "No matching sign-in methods",
+            .team => if (loading) auth_runtime.team_list_loading_label else if (failed) "Unable to load teams" else "No matching teams",
+            .key_source => "No matching key sources",
             .api_key => "",
         },
-        .models => "no models available",
-        .effort => "no reasoning effort levels",
+        .models => "No models available",
+        .effort => "No reasoning effort levels",
         .file => filePickerStatusLabel(loading, failed),
         .slash => unreachable,
-        .skills => "no matching skills",
-        .help => "no matching commands",
-        .settings => "no matching settings",
-        .sessions => "no matching sessions",
-        .fork => "nothing to fork yet",
-        .agents => "no fx instances open",
-        .mcp => "no MCP items available",
+        .skills => "No matching skills",
+        .help => "No matching commands",
+        .settings => "No matching settings",
+        .sessions => "No matching sessions",
+        .fork => "Nothing to fork yet",
+        .agents => "No fx instances open",
+        .mcp => "No MCP items available",
         .monitors => if (experiment_build.included) "No monitors are running." else "",
         .usage => usage_presentation.no_matching_models_text,
-        .auth => "authentication actions unavailable",
+        .auth => "Authentication actions unavailable",
     };
 
     try row_text.appendClipped(alloc, &row, label, @intCast(width_usize - @as(usize, start_col - 1)));
@@ -1443,7 +1443,7 @@ pub const SlashMenuFrame = struct {
 
     pub fn spec(self: *const SlashMenuFrame, layout: SlashMenuLayout) menu_frame.Spec {
         return .{
-            .title = if (layout.command_count == layout.result_count) "commands" else "results",
+            .title = if (layout.command_count == layout.result_count) "Commands" else "Results",
             .ctx = self,
             .item_count = layout.result_count,
             .column_count = if (self.include_metadata) 3 else 2,
@@ -1719,7 +1719,7 @@ test "slash menu shows a plain title and counts hidden commands below" {
 
     var title = try testSlashMenuRow(&source, layout, 0, 80);
     defer title.deinit(std.testing.allocator);
-    try std.testing.expect(std.mem.find(u8, title.items, "commands") != null);
+    try std.testing.expect(std.mem.find(u8, title.items, "Commands") != null);
     try std.testing.expect(std.mem.find(u8, title.items, "7") == null);
     try std.testing.expect(std.mem.find(u8, title.items, "type to filter") == null);
 
@@ -1798,7 +1798,7 @@ test "slash menu keeps matching skill source labels" {
     const source: SlashMenuFrame = .{ .registry = picker_test_slash_registry, .prefix = "/fx-test", .skills = &skills, .include_metadata = true };
     var title = try testSlashMenuRow(&source, layout, 0, 80);
     defer title.deinit(std.testing.allocator);
-    try std.testing.expect(std.mem.find(u8, title.items, "results") != null);
+    try std.testing.expect(std.mem.find(u8, title.items, "Results") != null);
 
     var row = try testSlashMenuRow(&source, layout, 2, 64);
     defer row.deinit(std.testing.allocator);
@@ -2401,18 +2401,18 @@ test "compose model picker status row aligns to active token" {
     defer row.deinit(std.testing.allocator);
 
     try std.testing.expect(std.mem.find(u8, row.items, "\x1b[23G") != null);
-    try std.testing.expect(std.mem.find(u8, row.items, "no matching mode") != null);
+    try std.testing.expect(std.mem.find(u8, row.items, "No matching mode") != null);
 }
 
 test "model picker status row says loading over a failure while a retry runs" {
     var loading = try composePickerStatusRow(std.testing.allocator, .model_stage, .model, true, true, 1, 60);
     defer loading.deinit(std.testing.allocator);
-    try std.testing.expect(std.mem.find(u8, loading.items, "loading models...") != null);
-    try std.testing.expect(std.mem.find(u8, loading.items, "unable to load models") == null);
+    try std.testing.expect(std.mem.find(u8, loading.items, "Loading models...") != null);
+    try std.testing.expect(std.mem.find(u8, loading.items, "Unable to load models") == null);
 
     var failed = try composePickerStatusRow(std.testing.allocator, .model_stage, .model, false, true, 1, 60);
     defer failed.deinit(std.testing.allocator);
-    try std.testing.expect(std.mem.find(u8, failed.items, "unable to load models") != null);
+    try std.testing.expect(std.mem.find(u8, failed.items, "Unable to load models") != null);
 }
 
 test "auth onboarding composes the welcome copy and setup choices" {
@@ -2982,7 +2982,7 @@ test "each subscription's sign-in action links its address only while a terminal
 test "a sign-in address or code drawn as text shows its escapes and starts no sequence" {
     // When the Vercel address cannot be a link, its row and the code row show
     // their escapes as text, so no sequence from the sign-in server reaches
-    // the terminal (R4.6).
+    // the terminal (RULES S8).
     const alloc = std.testing.allocator;
     const sequences = "\x1b]8;;https://evil.example\x1b\\click\x1b]8;;\x1b\\\x07\x1b[2J";
     const snapshot: login_flow.SignInSnapshot = .{

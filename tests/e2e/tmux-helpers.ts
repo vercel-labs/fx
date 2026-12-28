@@ -491,7 +491,7 @@ function isLiveCauseStatusRow(row: string[]): boolean {
   );
 }
 
-/** The pane shows no running turn: none of the live turn, wait, compaction, or retry activity rows remain. A reply's last line can show before its turn ends, so a reply marker alone does not mean the turn is over or saved. Post-turn rows such as `• waiting on N subagents ...`, `● Running <command>`, and completed `Ran ...` / `(↑... ↓...)` lines do not block settling. */
+/** The pane shows no running turn: none of the live turn, wait, compaction, or retry activity rows remain. A reply's last line can show before its turn ends, so a reply marker alone does not mean the turn is over or saved. Post-turn rows such as `• Waiting on N subagents ...`, `● Running <command>`, and completed `Ran ...` / `(↑... ↓...)` lines do not block settling. */
 export function turnSettled(pane: string): boolean {
   if (
     LIVE_TURN_STATUS_ROW.test(pane) ||
@@ -903,7 +903,7 @@ function serveFakeGateway(
   // that carried completions.
   const completionPorts = new Set<number>();
   // The replies still out, each with a way to end it. `stop()` ends them, so a
-  // reply the test held and never released does not stay parked (RULES.md R3.9).
+  // reply the test held and never released does not stay parked (RULES.md D7).
   // A reply leaves the set as soon as it settles, so finished replies are not kept.
   const pending = new Set<() => void>();
   const handle = async (req: Request): Promise<Response> => {
@@ -1166,7 +1166,7 @@ const liveSessions = new Set<TmuxSession>();
 // Shared servers where TmuxSession.create disabled `exit-empty` so ending the
 // last session never tears down the server out from under the next new-session.
 // Re-armed in killLiveTmuxSessions, on process exit, and on SIGINT/SIGTERM so
-// no idle server outlives the process (R3.9).
+// no idle server outlives the process (RULES D7).
 const keepAliveServers = new Set<string>();
 const TERMINATION_SIGNALS = ["SIGINT", "SIGTERM"] as const;
 type TerminationSignal = (typeof TERMINATION_SIGNALS)[number];

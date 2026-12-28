@@ -21,7 +21,7 @@ pub const response_idle_timeout_ms: i64 = 75;
 /// after the fence.
 const background_response_timeout_ms: i64 = 1_000;
 /// Hard absolute cap on progress-extended expected-reply holds from the time a
-/// query is sent (`RULES.md` R1.8, R3.8). 15 s provides 1.5x headroom over a
+/// query is sent (`RULES.md` A4, RULES D9). 15 s provides 1.5x headroom over a
 /// worst-case all-split launch (2-byte chunks at 500 ms gaps across CPR1,
 /// CPR2, OSC 11, and DA1 ≈ 10.0 s) while guaranteeing a broken terminal cannot
 /// hold input indefinitely.
@@ -68,14 +68,14 @@ pub const ForwardBytes = struct {
     buffered_started_ms: i64 = 0,
     /// Number of leading bytes in `storage[0..len]` that were held across a
     /// read boundary or >= 30 ms gap before a rejecting byte triggered
-    /// forwarding (`RULES.md` R3.8, R4.1).
+    /// forwarding (`RULES.md` D9, RULES S1).
     held_prefix_len: u8 = 0,
     held_across_gap: bool = false,
     /// Number of leading bytes in `slice()` that were released from an
     /// expected-reply hold (`theme_monitor`). Callers pass `from_reply_hold =
     /// index < replay_prefix_len` into `handleTerminalInputByteWithReplay` so
     /// released fragments carry untrusted provenance while any fresh disproving
-    /// user byte at `index >= replay_prefix_len` stays trusted (`RULES.md` R1.8, R4.1).
+    /// user byte at `index >= replay_prefix_len` stays trusted (`RULES.md` A4, RULES S1).
     replay_prefix_len: u8 = 0,
 
     pub fn slice(self: *const ForwardBytes) []const u8 {
@@ -151,7 +151,7 @@ pub const Monitor = struct {
     deferred_from_reply_hold: bool = false,
     deferred_in_flight_from_reply_hold: bool = false,
     /// Sliding progress deadline and hard cap for an outstanding or late
-    /// OSC 11 background query (`RULES.md` R1.8, R4.1). `osc11_unanswered`
+    /// OSC 11 background query (`RULES.md` A4, RULES S1). `osc11_unanswered`
     /// clears only when OSC 11 itself answers or the cap expires — never early
     /// on DA1 alone.
     expected_osc11_deadline_ms: i64 = 0,
@@ -174,7 +174,7 @@ pub const Monitor = struct {
     /// reply window so any release carries untrusted replay provenance.
     candidate_held_for_expected_reply: bool = false,
     /// Sliding progress deadline and hard cap for an outstanding DA1 / DECRPM /
-    /// color-scheme query (`RULES.md` R1.8).
+    /// color-scheme query (`RULES.md` A4).
     expected_da1_deadline_ms: i64 = 0,
     expected_da1_cap_ms: i64 = 0,
     /// Bounded tail-discard window after a confirmed OSC 11 reply hits its 15 s
@@ -188,17 +188,17 @@ pub const Monitor = struct {
     /// True after a private CSI reply prefix (`\x1b[?...` such as DA1/DECRPM)
     /// timed out without its final byte (`0x40..0x7E`), persisting across
     /// composer-to-decision transitions so a late `";22c"` tail enters
-    /// fail-closed `orphan_csi` instead of approving a later prompt (`RULES.md` R4.1).
+    /// fail-closed `orphan_csi` instead of approving a later prompt (`RULES.md` S1).
     abandoned_private_csi: bool = false,
     /// Same fail-closed provenance as `abandoned_private_csi`, scoped strictly
     /// to a tagged private DECXCPR prefix deferred while `cursor_probe` was
     /// waiting so completing that reply later clears only its own marker without
-    /// discarding an unrelated stalled DA1/DECRPM/DEC-2031 prefix (`RULES.md` R4.1).
+    /// discarding an unrelated stalled DA1/DECRPM/DEC-2031 prefix (`RULES.md` S1).
     abandoned_private_csi_from_cursor_probe: bool = false,
     /// Latched while an expected OSC 11 reply (`\x1b]1...`) or post-cap tail is
     /// actively holding bytes so a focused decision/auth surface blocks
     /// affirmative submits until the reply completes cleanly (uncorrupted
-    /// equal-channel RGB) or the user navigates with an arrow key (`RULES.md` R3.8, R4.1).
+    /// equal-channel RGB) or the user navigates with an arrow key (`RULES.md` D9, RULES S1).
     osc11_filter_held_byte: bool = false,
     /// Latched when a sticky drop occurs in `theme_monitor` (malformed/aborted
     /// OSC 11 or non-clean post-cap tail) so the host permanently latches
@@ -232,18 +232,18 @@ pub const Monitor = struct {
     /// candidate (`osc11_idle_timeout`, `escape_inside_reply`, or
     /// `dropBrokenClipboardStart`) so a focused decision/auth surface can
     /// transition the decoder into orphan discard after any interrupting
-    /// complete sequence finishes (R1.8, R4.1).
+    /// complete sequence finishes (RULES A4, RULES S1).
     abandoned_control_string: ?AbandonedControlString = null,
     /// A clipboard request is open, so more reply starts are held
     /// (`clipboard_protocol.holdsReplyStart`). The input loop sets it before
     /// each byte (`expectClipboardReply`).
     /// Set whenever `holdsDecisionFenceCsiCandidate()` drops an incomplete CSI
     /// prefix because a fresh `0x1b` arrived (such as DECRPM/DA1 interrupting
-    /// a held `ESC [ ?...` while a decision fence is pending, `RULES.md` R3.8,
-    /// R4.1). Consumed by `adoptAbandonedControlString` to latch the sticky
+    /// a held `ESC [ ?...` while a decision fence is pending, `RULES.md` D9,
+    /// RULES S1). Consumed by `adoptAbandonedControlString` to latch the sticky
     /// `decision_dropped_input_guard`.
     dropped_decision_fence_csi: bool = false,
-    /// Monotonic process-wide DA1 (`CSI c`) ledger (single owner, R1.8, R4.1).
+    /// Monotonic process-wide DA1 (`CSI c`) ledger (single owner, RULES A4, RULES S1).
     /// `da1_sent` increments only after a write containing a DA1 query succeeds
     /// and is NEVER decremented on query timeouts. `da1_received` increments on
     /// each consumed DA1 reply while `da1_received < da1_sent` (stale replies
@@ -255,7 +255,7 @@ pub const Monitor = struct {
     /// it is never overwritten for the session. On a focused decision/auth
     /// surface, any DA1 that spans a read boundary/gap OR deviates from this
     /// baseline (or arrives before a baseline is known) latches the sticky
-    /// guard (`RULES.md` R3.8, R4.1).
+    /// guard (`RULES.md` D9, RULES S1).
     canonical_da1: [32]u8 = undefined,
     canonical_da1_len: u8 = 0,
     /// Candidate baseline captured within the current read delivery; promoted
@@ -268,12 +268,12 @@ pub const Monitor = struct {
     /// True once non-decision (composer) user input has been forwarded in this
     /// session, distinguishing a launch-resumed decision surface (`fx -c` /
     /// `--resume`, where no composer input preceded frame 1) from an approval
-    /// opened after user typing when launch DA1 was suppressed (`RULES.md` R4.1).
+    /// opened after user typing when launch DA1 was suppressed (`RULES.md` S1).
     saw_composer_input: bool = false,
     /// Wall-clock expiry timestamp recorded by `recordDa1SentWithProbeSnapshot`
     /// (for callers like `beginDecisionFence()` that do not take an injected
     /// `now_ms`) so `hasOutstandingDa1` stays accurate without polluting
-    /// injected-clock `expected_da1_deadline_ms` (`RULES.md` R1.8, R3.8).
+    /// injected-clock `expected_da1_deadline_ms` (`RULES.md` A4, RULES D9).
     da1_wall_deadline_ms: i64 = 0,
     /// Set if any write containing a DA1 query failed or was partial/cut so the
     /// exact number of terminal-received DA1 queries is unknown (fail closed).
@@ -284,12 +284,12 @@ pub const Monitor = struct {
     decision_fence_target: ?u64 = null,
     /// Target `da1_sent` position for the active decision/auth surface's CPR
     /// drain fence (armed only when a cursor probe ran since the last cleared
-    /// fence, and cleared by the DA1 ledger alone, `RULES.md` R4.1).
+    /// fence, and cleared by the DA1 ledger alone, `RULES.md` S1).
     cpr_fence_target: ?u64 = null,
     /// Target `da1_sent` position carried over to the composer when an untrusted
     /// `Esc` cancels a decision surface while `cpr_fence_target` is still
     /// unanswered, so late CPR tail fragments (`21;1R`, `[21;1R`) are absorbed
-    /// instead of leaking into the composer draft (`RULES.md` R4.1, R3.8).
+    /// instead of leaking into the composer draft (`RULES.md` S1, RULES D9).
     composer_cpr_drain_target: ?u64 = null,
     /// True once a CPR drain fence was armed for the active decision surface
     /// (so an uncertain DA1 write fails closed only when a probe actually ran).
@@ -298,7 +298,7 @@ pub const Monitor = struct {
     /// when each in-flight DA1 (`CSI c`) was written. Receiving DA1 `k`
     /// advances `fenced_cursor_probes` strictly to `snapshot_k`, never to the
     /// live `probes_started`, so an older startup/theme DA1 reply can never
-    /// mark a later cursor probe as drained (`RULES.md` R1.8, R4.1).
+    /// mark a later cursor probe as drained (`RULES.md` A4, RULES S1).
     da1_probe_snapshots: [da1_probe_snapshot_capacity]u64 = @splat(0),
     da1_probe_snapshot_head: u8 = 0,
     da1_probe_snapshot_len: u8 = 0,
@@ -307,7 +307,7 @@ pub const Monitor = struct {
     fenced_cursor_probes: u64 = 0,
     /// True when the immediately preceding reply before the fence DA1 was a
     /// DECRPM for mode 5522 reporting reset (`Ps=2`) or unrecognized (`Ps=0`),
-    /// tagging our fence reply against stale external DA1 replies (R4.1).
+    /// tagging our fence reply against stale external DA1 replies (RULES S1).
     decision_fence_decrpm_confirmed: bool = false,
     clipboard_reply_expected: bool = false,
     private_cursor_reply_expected: bool = false,
@@ -479,7 +479,7 @@ pub const Monitor = struct {
     /// Records that interactive startup already wrote
     /// `theme_background_query_with_fence` before the event loop began, so the
     /// monitor owns its OSC 11 reply and DA1 fence without writing a second
-    /// query or blocking the first frame (`RULES.md` R2.1).
+    /// query or blocking the first frame (`RULES.md` H3).
     pub fn noteLaunchBackgroundQuerySent(self: *Monitor, unanswered: ?bool, now_ms: i64) void {
         self.noteDa1Sent();
         if (!self.enabled) return;
@@ -517,7 +517,7 @@ pub const Monitor = struct {
     /// reply in wire order such as a launch/resize CPR, or a continuing chunk
     /// of an expected theme/fence reply). Extends active expected-reply hold
     /// windows from `now_ms`, strictly bounded by each query's 15 s hard cap
-    /// (`RULES.md` R1.8, R3.8).
+    /// (`RULES.md` A4, RULES D9).
     pub fn noteReplyStreamProgress(self: *Monitor, now_ms: i64) void {
         if (!self.enabled) return;
         const next = io_mod.addMillis(now_ms, background_response_timeout_ms);
@@ -624,7 +624,7 @@ pub const Monitor = struct {
     /// Marks that the current read delivery contained at least one byte that
     /// passed upstream reply owners (`theme_monitor`, `launch_cursor`,
     /// `cursor_probe`) into `terminal_action_decoder`, so any DA1 seen in the
-    /// same read cannot establish the session DA1 baseline (`RULES.md` R4.1).
+    /// same read cannot establish the session DA1 baseline (`RULES.md` S1).
     pub fn noteReadHadNonReplyByte(self: *Monitor) void {
         self.read_had_forwarded_byte = true;
         self.pending_canonical_da1_len = 0;
@@ -639,7 +639,7 @@ pub const Monitor = struct {
     }
 
     /// Whether an unanswered OSC 11 background query is still within its
-    /// response window (`RULES.md` R1.8, R3.8). Shares one source of truth
+    /// response window (`RULES.md` A4, RULES D9). Shares one source of truth
     /// (`osc11_unanswered` + `expected_osc11_deadline_ms`) with split-reply holding.
     pub fn hasOutstandingOsc11(self: *const Monitor, now_ms: i64) bool {
         return self.enabled and
@@ -649,7 +649,7 @@ pub const Monitor = struct {
     }
 
     /// Whether at least one unanswered DA1 query is still within its response
-    /// window (`RULES.md` R1.8, R3.8). Shares one source of truth
+    /// window (`RULES.md` A4, RULES D9). Shares one source of truth
     /// (`da1_received < da1_sent` + `expected_da1_deadline_ms`) with split-reply holding.
     pub fn hasOutstandingDa1(self: *const Monitor, now_ms: i64) bool {
         const deadline = @max(self.expected_da1_deadline_ms, self.da1_wall_deadline_ms);
@@ -660,7 +660,7 @@ pub const Monitor = struct {
     }
 
     /// Whether a DEC-2031 color-scheme report is currently awaited and within
-    /// its deadline (`RULES.md` R1.8, R3.8).
+    /// its deadline (`RULES.md` A4, RULES D9).
     pub fn hasOutstandingColorSchemeReport(self: *const Monitor, now_ms: i64) bool {
         if (!self.enabled) return false;
         return switch (self.query_state) {
@@ -729,7 +729,7 @@ pub const Monitor = struct {
     /// anchors the hold absolutely from when the query was sent so stale queries
     /// cannot extend a user Esc press. Original arrival timestamps are preserved
     /// across handoffs so `terminal_action_decoder` enforces the 30 ms
-    /// non-introducer pairing cutoff independently of this quiet hold (R1.8).
+    /// non-introducer pairing cutoff independently of this quiet hold (RULES A4).
     fn loneEscapeCandidateDeadlineMs(self: *const Monitor, now_ms: i64) i64 {
         const relative = io_mod.addMillis(now_ms, response_idle_timeout_ms);
         return switch (self.query_state) {
@@ -775,14 +775,14 @@ pub const Monitor = struct {
     }
 
     /// Records that a write containing a DA1 (`CSI c`) query succeeded in this
-    /// process. Never forgotten on query timeout (R1.8, R4.1). Uses snapshot 0
+    /// process. Never forgotten on query timeout (RULES A4, RULES S1). Uses snapshot 0
     /// so non-probe-aware DA1 sends conservatively never claim to drain probes.
     pub fn noteDa1Sent(self: *Monitor) void {
         self.recordDa1SentWithProbeSnapshot(0);
     }
 
     /// Records a DA1 (`CSI c`) send together with the exact `probes_started`
-    /// watermark written before this DA1 on the wire (`RULES.md` R4.1).
+    /// watermark written before this DA1 on the wire (`RULES.md` S1).
     pub fn noteDa1SentWithProbes(self: *Monitor, probes_started: u64) void {
         self.recordDa1SentWithProbeSnapshot(probes_started);
     }
@@ -811,7 +811,7 @@ pub const Monitor = struct {
     /// Marks that a decision/auth surface committed `\x1b[?5522l\x1b[?5522$p\x1b[c]`.
     /// Records the exact monotonic ledger position so earlier unconsumed DA1
     /// queries (including timed-out theme queries, startup DA1, or prior
-    /// decision surfaces) cannot prematurely clear this fence (R1.8, R4.1).
+    /// decision surfaces) cannot prematurely clear this fence (RULES A4, RULES S1).
     pub fn beginDecisionFence(self: *Monitor) void {
         self.beginDecisionFenceWithProbes(0);
     }
@@ -830,7 +830,7 @@ pub const Monitor = struct {
 
     /// Arms the CPR drain fence at the DA1 query just recorded by
     /// `beginDecisionFenceWithProbes`. Callers invoke this only when at least
-    /// one cursor probe remains unfenced (`RULES.md` R4.1).
+    /// one cursor probe remains unfenced (`RULES.md` S1).
     pub fn armCprFenceAtCurrentDa1(self: *Monitor) void {
         self.composer_cpr_drain_target = null;
         self.cpr_fence_target = self.da1_sent;
@@ -844,7 +844,7 @@ pub const Monitor = struct {
 
     /// Arms the CPR drain fence at the active decision surface's in-flight DA1
     /// target when the launch cursor probe ends at an earlier DA1 reply while a
-    /// decision/auth surface is already focused (`RULES.md` R4.1). Because the
+    /// decision/auth surface is already focused (`RULES.md` S1). Because the
     /// terminal just answered a DA1 query, silent non-DA1 direct PTYs never hit
     /// this path.
     pub fn armCprFenceIfDecisionPending(self: *Monitor) void {
@@ -861,7 +861,7 @@ pub const Monitor = struct {
 
     /// Marks that a decision/auth surface committed a standalone DA1 (`CSI c`)
     /// CPR drain fence (used under tmux or when DEC mode 5522 is not enabled
-    /// and a cursor probe was issued prior to the decision surface, R4.1).
+    /// and a cursor probe was issued prior to the decision surface, RULES S1).
     pub fn beginCprOnlyDecisionFenceWithProbes(self: *Monitor, probes_started: u64) void {
         self.composer_cpr_drain_target = null;
         self.recordDa1SentWithProbeSnapshot(probes_started);
@@ -876,7 +876,7 @@ pub const Monitor = struct {
 
     /// Whether any cursor probe started so far has not yet been proven drained
     /// by a DA1 query written *after* it. Returns false when zero probes ever
-    /// ran; fails closed when the DA1 ledger is unknown and probes ran (R4.1).
+    /// ran; fails closed when the DA1 ledger is unknown and probes ran (RULES S1).
     pub fn hasUnfencedCursorProbes(self: *const Monitor, probes_started: u64) bool {
         if (probes_started == 0) return false;
         if (self.da1_ledger_unknown) return true;
@@ -887,7 +887,7 @@ pub const Monitor = struct {
     /// Does NOT alter `da1_sent` or `da1_received`, so any still-unconsumed DA1
     /// from this surface remains accounted for by future surfaces. Drops any
     /// held decision-fence CSI candidate cleanly so composer typing resumes
-    /// without leaking partial reply bytes (R4.1, R3.8).
+    /// without leaking partial reply bytes (RULES S1, RULES D9).
     /// Clears the pending decision-fence hold when the decision/auth surface
     /// closes, dropping any held private CSI reply prefix (`ESC [ ?...`) that
     /// cannot start a bracketed paste while preserving bare `ESC [`
@@ -918,10 +918,10 @@ pub const Monitor = struct {
 
     /// True while a decision/auth surface's CPR drain fence was armed and has
     /// not yet been satisfied by its matching DA1 reply (or the process DA1
-    /// ledger became unknown after a cut/failed write, failing closed per R4.1).
+    /// ledger became unknown after a cut/failed write, failing closed per RULES S1).
     /// Transfers a still-pending decision CPR fence to a composer-side drain
     /// fence when an untrusted `Esc` cancels and closes a decision surface
-    /// before DA1 proves earlier CPR bytes have drained (`RULES.md` R4.1, R3.8).
+    /// before DA1 proves earlier CPR bytes have drained (`RULES.md` S1, RULES D9).
     pub fn armComposerCprDrainFromPendingFence(self: *Monitor) void {
         if (self.cpr_fence_target) |target| {
             if (!self.da1_ledger_unknown and self.da1_received < target) {
@@ -958,7 +958,7 @@ pub const Monitor = struct {
     /// decision-surface fence is pending. Retaining ownership prevents 75 ms /
     /// 1 s expiry from forwarding or dropping the prefix so fragmented DECRPM
     /// and DA1 replies complete cleanly and never leak digits onto a decision
-    /// surface (R4.1, R3.8).
+    /// surface (RULES S1, RULES D9).
     fn holdsDecisionFenceCsiCandidate(self: *const Monitor) bool {
         return self.decisionFencePending() and
             self.candidate_len >= 2 and
@@ -970,7 +970,7 @@ pub const Monitor = struct {
     /// delivery as held across a read boundary so downstream decoders preserve
     /// gap provenance when the candidate is later forwarded, and promotes a
     /// clean whole-read DA1 baseline captured during that delivery (`RULES.md`
-    /// R3.8, R4.1).
+    /// D9, RULES S1).
     pub fn noteDeliveryEnd(self: *Monitor) void {
         if (self.candidate_len > 0) {
             self.candidate_held_across_gap = true;
@@ -1052,7 +1052,7 @@ pub const Monitor = struct {
                     if (decision_surface_focused) {
                         // A post-cap OSC 11 tail spanned the 15 s cap and read
                         // boundaries, so ST completion must latch the sticky
-                        // guard regardless of syntactic validity (`RULES.md` R3.8, R4.1).
+                        // guard regardless of syntactic validity (`RULES.md` D9, RULES S1).
                         self.osc11_filter_sticky_drop = true;
                     } else {
                         self.osc11_filter_held_byte = false;
@@ -1086,7 +1086,7 @@ pub const Monitor = struct {
                 if (decision_surface_focused) {
                     // A post-cap OSC 11 tail spanned the 15 s cap and read
                     // boundaries, so BEL completion must latch the sticky guard
-                    // regardless of syntactic validity (`RULES.md` R3.8, R4.1).
+                    // regardless of syntactic validity (`RULES.md` D9, RULES S1).
                     self.osc11_filter_sticky_drop = true;
                 } else {
                     self.osc11_filter_held_byte = false;
@@ -1166,7 +1166,7 @@ pub const Monitor = struct {
         //   keys straight through without flushing the buffered OSC 11 prefix.
         // - On decision/auth surfaces, allow only CSI arrow recovery (`ESC [`),
         //   latching the sticky guard on any other non-OSC11 byte so a swallowed
-        //   Deny digit followed by Enter can never approve default (`RULES.md` R4.1).
+        //   Deny digit followed by Enter can never approve default (`RULES.md` S1).
         if (self.osc11_unanswered and now_ms < self.expected_osc11_cap_ms and self.candidate_len >= 3) {
             const cur = self.candidate[0..self.candidate_len];
             if (cur.len < osc11_prefix.len and std.mem.startsWith(u8, osc11_prefix, cur)) {
@@ -1470,7 +1470,7 @@ pub const Monitor = struct {
                     // Any OSC 11 reply that spanned a read boundary/gap or had
                     // unequal channel widths on a focused decision/auth surface
                     // could have absorbed a user key (e.g. `rgb:123` + '3' +
-                    // `/1234/1234`): latch the sticky guard (`RULES.md` R3.8, R4.1).
+                    // `/1234/1234`): latch the sticky guard (`RULES.md` D9, RULES S1).
                     self.osc11_filter_sticky_drop = true;
                 } else if (clean_channels) {
                     self.osc11_filter_held_byte = false;
@@ -1582,7 +1582,7 @@ pub const Monitor = struct {
         self.abandoned_saw_esc = false;
         // Transfer the unterminated OSC 11 introducer to fail-closed orphan
         // control-string discard so late RGB digits cannot reach a focused
-        // decision or auth surface — now or when one opens later (`RULES.md` R4.1).
+        // decision or auth surface — now or when one opens later (`RULES.md` S1).
         self.noteAbandonedControlString(osc11_confirmed_prefix);
     }
 
@@ -2013,7 +2013,7 @@ pub const Monitor = struct {
         // sticky guard), or any held prefix across a read boundary / expected
         // reply. Bare 2-byte `\x1b[` + arrow (`candidate_len == 3`) and
         // single-read non-private CSI (`\x1b[200~`, `\x1b[I`/`\x1b[O`, CSI-u)
-        // stay trusted (`RULES.md` R3.8, R4.1).
+        // stay trusted (`RULES.md` D9, RULES S1).
         const candidate = self.candidate[begin..self.candidate_len];
         const is_expected_private_cpr = self.private_cursor_reply_expected and
             self.candidate_synthetic_prefix_len == 0 and
@@ -2050,7 +2050,7 @@ pub const Monitor = struct {
     /// Forwards an invalid candidate prefix while keeping its trailing `0x1b`
     /// as the start of the next escape sequence so a truncated prefix (such as
     /// `ESC [` from a split CPR) cannot blind the monitor to a following DA1
-    /// or OSC 11 reply (`RULES.md` R4.1).
+    /// or OSC 11 reply (`RULES.md` S1).
     fn forwardCandidateRetainingEscape(self: *Monitor, now_ms: i64) FeedResult {
         const begin: u8 = @min(self.candidate_synthetic_prefix_len, self.candidate_len - 1);
         const prefix_len = (self.candidate_len - 1) - begin;
@@ -2125,7 +2125,7 @@ fn isOsc11BodyByte(byte: u8) bool {
 /// conformance class (`1, 4, 6, 7, 12, 60..65`) and only known DEC/xterm
 /// attribute codes (`0..29, 42, 44, 45, 46, 52`) so corrupted replies that
 /// absorbed user digits (e.g. `32`, `232`, `322`, `632`) can never poison
-/// the session DA1 baseline (`RULES.md` R3.8, R4.1).
+/// the session DA1 baseline (`RULES.md` D9, RULES S1).
 fn isValidCanonicalDa1(candidate: []const u8) bool {
     if (candidate.len < 5 or !std.mem.startsWith(u8, candidate, "\x1b[?") or candidate[candidate.len - 1] != 'c') {
         return false;

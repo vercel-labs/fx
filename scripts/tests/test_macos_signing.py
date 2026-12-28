@@ -1088,9 +1088,39 @@ class MacosSigningWorkflowTests(unittest.TestCase):
         action = REPO_ROOT / ".github" / "actions" / "setup-pgso"
         self.assertEqual(action / "action.yml", local_uses_file(action))
 
-    def test_pgso_release_chain_pins_every_external_action(self) -> None:
+    @staticmethod
+    def _parse_uses_value(line: str) -> str | None:
+        """Return the scalar value of a YAML `uses:` line, ignoring comments, or None."""
+        match = re.match(r"^[ \t]*(?:-[ \t]+)?uses:[ \t]+(.*)$", line)
+        if match is None:
+            return None
+        raw = match.group(1).strip()
+        if not raw or raw.startswith("#"):
+            return None
+        if raw[0] in ("'", '"'):
+            end = raw.find(raw[0], 1)
+            if end == -1:
+                return raw
+            after = raw[end + 1 :]
+            if after and re.match(r"[ \t]+#", after) is None:
+                return raw
+            return raw[1:end]
+        return re.split(r"[ \t]+#", raw, maxsplit=1)[0].rstrip()
+
+    @classmethod
+    def _collect_workflow_uses(
+        cls,
+        entry_path: pathlib.Path,
+        root: pathlib.Path = REPO_ROOT,
+    ) -> tuple[set[pathlib.Path], list[str], list[tuple[pathlib.Path, int, str, str]]]:
+        """Walk local `./` workflows and actions reachable from `entry_path`.
+
+        Returns `(checked, mutable_references, external_references)`, reporting
+        every external `uses:` entry not pinned to a 40-lowercase-hex commit SHA.
+        """
         mutable_references: list[str] = []
-        pending = [RELEASE_WORKFLOW_PATH]
+        external_references: list[tuple[pathlib.Path, int, str, str]] = []
+        pending = [entry_path]
         checked: set[pathlib.Path] = set()
         while pending:
             path = pending.pop()
@@ -1101,17 +1131,23 @@ class MacosSigningWorkflowTests(unittest.TestCase):
                 path.read_text(encoding="utf-8").splitlines(),
                 start=1,
             ):
-                local = re.search(r"uses:\s+\./(\S+)", line)
-                if local:
-                    target = REPO_ROOT / local.group(1)
-                    pending.append(local_uses_file(target))
+                value = cls._parse_uses_value(line)
+                if value is None:
                     continue
-                match = re.search(r"uses:\s+([^\s@]+)@([^\s#]+)", line)
-                if match and not re.fullmatch(r"[0-9a-f]{40}", match.group(2)):
+                if value.startswith("./") and re.fullmatch(r"\./\S+", value):
+                    pending.append(local_uses_file(root / value[2:]))
+                    continue
+                action, sep, ref = value.partition("@")
+                if sep:
+                    external_references.append((path, line_number, action, ref))
+                if re.fullmatch(r"[^\s@'\"#]+@[0-9a-f]{40}", value) is None:
                     mutable_references.append(
-                        f"{path.relative_to(REPO_ROOT)}:{line_number}: {line.strip()}"
+                        f"{path.relative_to(root)}:{line_number}: {line.strip()}"
                     )
+        return checked, mutable_references, external_references
 
+    def test_pgso_release_chain_pins_every_external_action(self) -> None:
+        checked, mutable_references, _ = self._collect_workflow_uses(RELEASE_WORKFLOW_PATH)
         for path in (
             PGSO_WORKFLOW_PATH,
             PGSO_LINUX_WORKFLOW_PATH,
@@ -1120,6 +1156,122 @@ class MacosSigningWorkflowTests(unittest.TestCase):
         ):
             self.assertIn(path, checked)
         self.assertEqual([], mutable_references)
+
+    def test_publish_libfx_chain_pins_every_external_action(self) -> None:
+        checked, mutable_references, external_references = self._collect_workflow_uses(
+            PUBLISH_LIBFX_WORKFLOW_PATH
+        )
+        for action_name in ("setup-zig", "setup-llvm", "save-zig-cache"):
+            self.assertIn(
+                REPO_ROOT / ".github" / "actions" / action_name / "action.yml",
+                checked,
+            )
+        self.assertEqual([], mutable_references)
+
+        publish_bun_refs = {
+            ref
+            for path, _, action, ref in external_references
+            if path == PUBLISH_LIBFX_WORKFLOW_PATH and action == "oven-sh/setup-bun"
+        }
+        _, _, pgso_external_references = self._collect_workflow_uses(PGSO_SETUP_ACTION_PATH)
+        pgso_bun_refs = {
+            ref for _, _, action, ref in pgso_external_references if action == "oven-sh/setup-bun"
+        }
+        self.assertEqual(1, len(pgso_bun_refs))
+        pgso_bun_sha = next(iter(pgso_bun_refs))
+        self.assertIsNotNone(re.fullmatch(r"[0-9a-f]{40}", pgso_bun_sha))
+        self.assertEqual({pgso_bun_sha}, publish_bun_refs)
+
+    def test_workflow_uses_pin_checker_accepts_only_40_hex_shas(self) -> None:
+        import random
+
+        rng = random.Random(20261227)
+        lower_hex = "0123456789abcdef"
+        upper_hex = "ABCDEF"
+        non_hex = "ghijklmnopqrstuvwxyz"
+        prefixes = ("    ", "      - ", "        ", "      -   ")
+        comments = ("", " # v2", "   # pinned", "\t# note")
+
+        def rand_hex(length: int) -> str:
+            return "".join(rng.choice(lower_hex) for _ in range(length))
+
+        def rand_action() -> str:
+            parts = rng.choice((2, 2, 3))
+            names = [f"seg{rng.randrange(1000)}" for _ in range(parts)]
+            return "/".join(names)
+
+        def wrap(text: str) -> str:
+            quote = rng.choice(("", "'", '"'))
+            return f"{quote}{text}{quote}" if quote else text
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            workflow = root / ".github" / "workflows" / "ci.yml"
+            local_action = root / ".github" / "actions" / "helper" / "action.yml"
+            local_workflow = root / ".github" / "workflows" / "sub.yaml"
+            workflow.parent.mkdir(parents=True)
+            local_action.parent.mkdir(parents=True)
+
+            for trial in range(50):
+                local_action_pinned = (trial % 2) == 0
+                local_ref = rand_hex(40) if local_action_pinned else f"v{rng.randint(1, 9)}"
+                local_action_line = f"      - uses: {wrap(f'{rand_action()}@{local_ref}')}"
+                local_action.write_text(f"{local_action_line}\n", encoding="utf-8")
+                local_workflow.write_text(
+                    f"        uses: {rand_action()}@{rand_hex(40)} # ok\n"
+                    f"        # uses: {rand_action()}@v1\n",
+                    encoding="utf-8",
+                )
+
+                lines: list[str] = [
+                    f"        uses: {wrap('./.github/actions/helper')}{rng.choice(comments)}",
+                    f"    uses: ./.github/workflows/sub.yaml{rng.choice(comments)}",
+                ]
+                expected_mutable: list[str] = []
+                if not local_action_pinned:
+                    expected_mutable.append(
+                        f".github/actions/helper/action.yml:1: {local_action_line.strip()}"
+                    )
+
+                # Valid pinned references and ignored comment lines.
+                for _ in range(4):
+                    valid_value = f"{rand_action()}@{rand_hex(40)}"
+                    lines.append(
+                        f"{rng.choice(prefixes)}uses: {wrap(valid_value)}{rng.choice(comments)}"
+                    )
+                    lines.append(f"        # uses: {wrap(f'{rand_action()}@v{rng.randint(1, 9)}')}")
+
+                # Invalid references of every class must be reported.
+                sha = rand_hex(40)
+                pos = rng.randrange(40)
+                upper_sha = sha[:pos] + rng.choice(upper_hex) + sha[pos + 1 :]
+                bad_char_sha = sha[:pos] + rng.choice(non_hex) + sha[pos + 1 :]
+                invalid_raws = [
+                    wrap(f"{rand_action()}@v{rng.randint(1, 9)}"),
+                    wrap(f"{rand_action()}@main"),
+                    wrap(f"{rand_action()}@{rand_hex(rng.choice((7, 39)))}"),
+                    wrap(f"{rand_action()}@{rand_hex(rng.choice((41, 64)))}"),
+                    wrap(f"{rand_action()}@{upper_sha}"),
+                    wrap(f"{rand_action()}@{bad_char_sha}"),
+                    f"{rand_action()}@{sha} extra",
+                    f"{rand_action()}@{sha}#nospace",
+                    f'"{rand_action()}@{sha}" extra',
+                    f"'{rand_action()}@{sha}'#nospace",
+                    f'"{rand_action()}@{sha}',
+                    f"'{rand_action()}@{sha}\"",
+                    wrap(rand_action()),
+                    wrap(f"{rand_action()}@"),
+                    wrap(f"{rand_action()}@{sha}@{sha}"),
+                ]
+                for raw in invalid_raws:
+                    line = f"{rng.choice(prefixes)}uses: {raw}"
+                    lines.append(line)
+                    expected_mutable.append(f".github/workflows/ci.yml:{len(lines)}: {line.strip()}")
+
+                workflow.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                checked, mutable, _ = self._collect_workflow_uses(workflow, root=root)
+                self.assertEqual({workflow, local_action, local_workflow}, checked)
+                self.assertEqual(sorted(expected_mutable), sorted(mutable))
 
 
 class LinuxReleaseWorkflowTests(unittest.TestCase):
@@ -1311,6 +1463,33 @@ class IntelReleaseWorkflowTests(unittest.TestCase):
         self.assertTrue(has_line(download, "name: fx-macos-x86_64"))
         self.assertIn("    needs: [check-version, build-macos-x86_64, package-linux, sign-macos-x86_64, sign-macos-arm64, verify-macos-x86_64, verify-release]\n", self.release)
 
+    def test_the_notarized_arm64_candidate_is_verified_on_every_release(self) -> None:
+        sign_arm64 = workflow_job(self.release, "sign-macos-arm64")
+        verify_cand = workflow_step(sign_arm64, "      - name: Verify notarized arm64 candidate\n")
+        # Candidate notarization verification runs on every release, not only validate_only.
+        self.assertNotIn("if:", verify_cand)
+        self.assertNotIn("continue-on-error", verify_cand)
+        self.assertTrue(has_line(verify_cand, 'binary="$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx"'))
+        self.assertTrue(has_line(verify_cand, 'codesign --verify --strict --check-notarization -R=notarized "$binary"'))
+        self.assertTrue(has_line(verify_cand, '"$binary" --version'))
+        self.assertTrue(has_line(verify_cand, '"$binary" help'))
+        self.assertTrue(
+            in_code_order(
+                sign_arm64,
+                (
+                    "      - name: Sign and notarize stable release candidate\n",
+                    "      - name: Verify notarized arm64 candidate\n",
+                    "      - name: Package stable release candidate\n",
+                ),
+            )
+        )
+        verify_ctrl = workflow_step(sign_arm64, "      - name: Verify notarized arm64 signing control\n")
+        self.assertTrue(
+            has_line(verify_ctrl, "if: github.event_name == 'workflow_dispatch' && inputs.validate_only", "        ")
+        )
+        self.assertTrue(has_line(verify_ctrl, 'binary="$RUNNER_TEMP/fx-signing-control/fx"'))
+        self.assertTrue(has_line(verify_ctrl, 'codesign --verify --strict --check-notarization -R=notarized "$binary"'))
+
     def test_the_unpack_step_refuses_an_archive_that_is_not_the_one_named(self) -> None:
         unpack = workflow_step(self.verify, "      - name: Unpack the archive it names\n")
         self.assertTrue(has_line(unpack, "shasum -a 256 -c fx-macos-x86_64.tar.gz.sha256"))
@@ -1433,7 +1612,7 @@ def signs_only_after_hash(job: str) -> bool:
     """Whether the job signs only after its hash check: the signing step's
     whole `run:` line comes after the hash step, and no other line before the
     hash step names the signing script, in any form, such as a second sign
-    step in a `run: |` block. A comment line is not a use (R7.4)."""
+    step in a `run: |` block. A comment line is not a use (RULES M2)."""
     hash_at = step_index(job, SIGN_FROM_RUN_HASH_STEP)
     return hash_at < sign_from_run_signs(job) and first_code_line(job, "sign-and-notarize-macos.sh", 0, hash_at) == -1
 GOOD_RUN_FIELDS = (
@@ -1486,7 +1665,7 @@ def in_code_order(job: str, marks: tuple[str, ...]) -> bool:
     whole name line (`      - name: ...\n`) is read with step_start, and
     any other mark at the first line that names it and is not a comment, in
     any form, so a comment left where a command was cannot stand in for it,
-    and a second real use of it still counts (R7.4). A missing mark of
+    and a second real use of it still counts (RULES M2). A missing mark of
     either kind is False."""
     positions = []
     for mark in marks:

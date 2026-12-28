@@ -97,6 +97,12 @@
       "iterations": 100000
     },
     {
+      "name": "oauth_signin_url_validation",
+      "module": "fx",
+      "test": "OAuth sign-in URL validation enforces scheme, authority, and control-byte invariants on fuzzed bytes",
+      "iterations": 100000
+    },
+    {
       "name": "acp_mcp_servers",
       "module": "fx",
       "test": "ACP MCP parser handles fuzzed request bytes",
@@ -112,6 +118,12 @@
       "name": "acp_history_request",
       "module": "fx",
       "test": "a history request parses or is refused on fuzzed bytes, and its cursor writes back the same",
+      "iterations": 100000
+    },
+    {
+      "name": "acp_destroy_session_forgets_remote_marks",
+      "module": "fx",
+      "test": "destroyActiveSession forgets fuzzed active session remote marks while keeping survivors",
       "iterations": 100000
     },
     {
@@ -157,6 +169,12 @@
       "iterations": 3000000
     },
     {
+      "name": "upgrade_redirect",
+      "module": "fx",
+      "test": "upgrade_redirect: resolved HTTPS upgrade redirects stay on the same origin or fail on fuzzed bytes",
+      "iterations": 1000000
+    },
+    {
       "name": "gateway_endpoint_settings",
       "module": "fx",
       "test": "gateway endpoint settings, keys and addresses decode or are refused on fuzzed bytes",
@@ -166,6 +184,12 @@
       "name": "startup_settings",
       "module": "fx",
       "test": "fuzz startup settings preservation",
+      "iterations": 100000
+    },
+    {
+      "name": "permission_merge_rules",
+      "module": "fx",
+      "test": "permission_merge_rules keeps global deny and ask rules across fuzzed settings",
       "iterations": 100000
     },
     {
@@ -208,6 +232,12 @@
       "name": "fx_login_replace_rejected",
       "module": "fx",
       "test": "a forced fx login refresh rotates only a rejected or expired saved login on fuzzed tokens and deadlines",
+      "iterations": 20000
+    },
+    {
+      "name": "fx_login_failure_no_fallback",
+      "module": "fx",
+      "test": "fx_login_failure_no_fallback: failed fx login never falls back to stored_key across fuzzed errors, modes, and preferences",
       "iterations": 20000
     },
     {
@@ -535,6 +565,12 @@
       "iterations": 20000
     },
     {
+      "name": "cli_ask_permission_prompt",
+      "module": "fx",
+      "test": "cli_ask_permission_prompt: prompt formatting stays terminal-safe and bounded on fuzzed bytes",
+      "iterations": 100000
+    },
+    {
       "name": "display_width",
       "module": "fx",
       "test": "fuzz display unit boundaries",
@@ -635,6 +671,12 @@
       "module": "fx",
       "test": "parseSkillFile keeps fuzzed borrowed slices inside the input",
       "iterations": 5000000
+    },
+    {
+      "name": "skill_install_source",
+      "module": "fx",
+      "test": "skill install source parses or is refused on fuzzed bytes",
+      "iterations": 200000
     },
     {
       "name": "command_output_content",
@@ -961,6 +1003,12 @@
       "iterations": 1200000
     },
     {
+      "name": "cli_config_authority",
+      "module": "fx",
+      "test": "cli_config_authority: change and parseOverride never accept an authority key for fx's own agent on fuzzed bytes",
+      "iterations": 400000
+    },
+    {
       "name": "ask_questions_text",
       "module": "fx",
       "test": "ask_user_question questions sent as JSON text decode or refuse arbitrary bytes",
@@ -1103,6 +1151,12 @@
       "module": "fx",
       "test": "an alias stays within 64 bytes of a function name's bytes, the same for the same identity, on fuzzed server and tool bytes",
       "iterations": 400000
+    },
+    {
+      "name": "mcp_admission_availability",
+      "module": "fx",
+      "test": "mcp_admission_availability: advertised MCP admission fails closed on unavailable or absent lookup under fuzzed inputs",
+      "iterations": 50000
     },
     {
       "name": "network_error_message",
@@ -1537,6 +1591,12 @@
       "iterations": 100000
     },
     {
+      "name": "cert_chain_check",
+      "module": "fx",
+      "test": "cert_chain_check: decoders accept or refuse arbitrary bytes without crashing",
+      "iterations": 200000
+    },
+    {
       "name": "cert_der_check",
       "module": "fx",
       "test": "certificateFits accepts only DER that std parses without a panic, for fuzzed bytes",
@@ -1657,6 +1717,30 @@
       "iterations": 120000
     },
     {
+      "name": "instruction_read_rules",
+      "module": "fx",
+      "test": "instruction_read_rules: InstructionReadRules evaluates fuzzed patterns and paths safely",
+      "iterations": 400000
+    },
+    {
+      "name": "sensitive_auto_write_target",
+      "module": "fx",
+      "test": "sensitive auto write target matcher recognizes git and control paths without crashing on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
+      "name": "control_file_fx_folder",
+      "module": "fx",
+      "test": "fx home folder path check matches the folder and its children without matching siblings, on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
+      "name": "project_settings_profile_only",
+      "module": "fx",
+      "test": "project settings never populate provider_order or provider_strict on fuzzed JSON",
+      "iterations": 200000
+    },
+    {
       "name": "edit_range",
       "module": "fx",
       "test": "an edit_range token decodes or is refused on fuzzed bytes, and what decodes writes back the same",
@@ -1667,6 +1751,12 @@
       "module": "fx",
       "test": "the input escape parser never leaks control strings or long CSI and settles on fuzzed bytes",
       "iterations": 300000
+    },
+    {
+      "name": "collapsed_paste_slash_command",
+      "module": "fx",
+      "test": "collapsed paste submit never routes expanded text as a slash command on fuzzed inputs",
+      "iterations": 400000
     },
     {
       "name": "glob_pattern_compile",
@@ -1729,6 +1819,12 @@
       "iterations": 500000
     },
     {
+      "name": "session_codec_execution_schema_versions",
+      "module": "fx",
+      "test": "session_codec_execution_schema_versions round-trips durable tool results across schema versions 10 through current on fuzzed inputs",
+      "iterations": 200000
+    },
+    {
       "name": "identical_failure_escalation_observe",
       "module": "fx",
       "test": "identical_failure_escalation_observe: observe stays bounded and ignores volatile shell JSON fields on fuzzed input",
@@ -1759,9 +1855,81 @@
       "iterations": 200000
     },
     {
+      "name": "shell_decode",
+      "module": "fx",
+      "test": "shell_decode: shell argument decode enforces strict JSON types on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
+      "name": "shells_file_contains",
+      "module": "fx",
+      "test": "shells_file_contains: shellsFileContains parses fuzzed entries safely",
+      "iterations": 400000
+    },
+    {
       "name": "pty_partial_write_outcome",
       "module": "fx",
       "test": "pty_partial_write_outcome: writeNonblocking stops on WouldBlock with exact prefix and bounds calls on fuzzed input",
+      "iterations": 200000
+    },
+    {
+      "name": "std_cert_der_bounds",
+      "module": "fx",
+      "test": "std_cert_der_bounds: std Certificate parsers handle arbitrary bytes without crashing",
+      "iterations": 200000
+    },
+    {
+      "name": "terminal_checkpoint_restore",
+      "module": "fx",
+      "test": "terminal checkpoint restore and replay stay bounded on fuzzed bytes",
+      "iterations": 100000
+    },
+    {
+      "name": "cli_acp_launch_modifiers",
+      "module": "fx",
+      "test": "cli_acp_launch_modifiers: hasOnlyUltrafastOverride never allows permission or other agent-run overrides on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
+      "name": "compactor_ledger_read",
+      "module": "fx",
+      "test": "compactor ledger read handles malformed earlier entries and fuzzed replies without panicking",
+      "iterations": 200000
+    },
+    {
+      "name": "upgrade_relaunch_args",
+      "module": "fx",
+      "test": "upgrade_relaunch_args: UpgradeArgs.build preserves launch flags and round-trips through parseInteractiveLaunch on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
+      "name": "terminal_safe_label",
+      "module": "fx",
+      "test": "terminal_safe_label: encodeTerminalSafeLabel stays bounded, valid UTF-8, terminal-safe, and idempotent on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
+      "name": "authority_check_sequences",
+      "module": "fx",
+      "test": "authority check sequences keep decisions, memory, and lifetimes on fuzzed operations",
+      "iterations": 300
+    },
+    {
+      "name": "permission_label_safe",
+      "module": "fx",
+      "test": "permission_label_safe: formatPermissionLabelWithRiskNote returns terminal-safe idempotent labels on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
+      "name": "wildmatch_match",
+      "module": "fx",
+      "test": "wildmatch_match returns without crashing or hanging on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
+      "name": "ignore_parse",
+      "module": "fx",
+      "test": "ignore_parse parses and matches without crashing or hanging on fuzzed bytes",
       "iterations": 200000
     }
   ]

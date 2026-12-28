@@ -81,8 +81,9 @@ function step(request: { body: Body }) {
  * A session of six turns on `model` through the fake gateway, then `body`
  * with it. The gateway's evidence is kept when `body` fails.
  */
-async function withSession(model: string, options: Partial<ProviderGatewayOptions>, body: (session: Session, gateway: Gateway) => Promise<void>, turnArgs: (turn: number) => string[] = () => []) {
+async function withSession(model: string, options: Partial<ProviderGatewayOptions>, body: (session: Session, gateway: Gateway) => Promise<void>, turnArgs: (turn: number) => string[] = () => [], beforeStart?: (home: string) => void) {
   const { root, home, cwd } = fixture(model);
+  beforeStart?.(home);
   const started = startProviderGateway({
     models: [{ id: model, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }],
     defaultModel: model,
@@ -593,6 +594,10 @@ describe("provider compaction", () => {
           acp.kill();
           await acp.exited;
         }
+      }, undefined, (home) => {
+        const skill = join(home, ".fx", "skills", "menu-first");
+        mkdirSync(skill, { recursive: true });
+        writeFileSync(join(skill, "SKILL.md"), "---\nname: menu-first\ndescription: The menu-first steps.\n---\n\n# menu-first\n");
       });
     }, 240_000);
   }
@@ -621,6 +626,10 @@ describe("provider compaction", () => {
       const noted = JSON.stringify(eighthRequest.prompt.at(-1));
       expect(noted).toContain("The toolbox now holds something other than the toolbox menu above lists.");
       expect(noted).toContain("menu-added");
+    }, undefined, (home) => {
+      const skill = join(home, ".fx", "skills", "menu-first");
+      mkdirSync(skill, { recursive: true });
+      writeFileSync(join(skill, "SKILL.md"), "---\nname: menu-first\ndescription: The menu-first steps.\n---\n\n# menu-first\n");
     });
   }, 240_000);
 
@@ -1485,7 +1494,7 @@ describe("provider compaction", () => {
   }
 
   const injected = "anthropic/claude-sonnet-4.6\x1b[31mINJECTED\x1b[0m";
-  // What fx shows for it: each ESC as the four characters `\x1b` (R4.6).
+  // What fx shows for it: each ESC as the four characters `\x1b` (RULES S8).
   const injectedShown = "anthropic/claude-sonnet-4.6\\x1b[31mINJECTED\\x1b[0m";
 
   test("[dev-experiment:hooks] a saved model with terminal escapes shows escaped in the notice of a turn a PreCompact hook stops", async () => {
@@ -1640,7 +1649,7 @@ describe("provider compaction", () => {
     expect(summaries.length).toBeGreaterThan(0);
     for (const one of summaries) expect(JSON.stringify(one.body.prompt)).not.toMatch(/SIG_/);
     expect(compactions()).toBe(compactionsBefore + 1);
-    // Nothing saved before is rewritten (RULES R3.5).
+    // Nothing saved before is rewritten (RULES H2).
     expect(readFileSync(log, "utf8").startsWith(saved)).toBe(true);
   }
 
