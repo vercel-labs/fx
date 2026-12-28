@@ -1,4 +1,4 @@
-//! Intercom discovery in the terminal app: while `experimental.intercom` is
+//! Intercom discovery in the terminal app: while `experimental.walkie_talkie` is
 //! on, each chat this process has open, the first instance and every other
 //! one, is offered in the profile's contacts folder, so another fx of the
 //! same profile on this computer finds it before it holds a turn
@@ -34,7 +34,7 @@ const retry_after_ms = 1000;
 
 /// Owned by this runtime; `App.intercom` holds it.
 pub const State = struct {
-    /// `experimental.intercom`, read once at startup.
+    /// `experimental.walkie_talkie`, read once at startup.
     enabled: bool = false,
     folder: Folder = .unopened,
     host_buf: [intercom.max_host_bytes]u8 = undefined,

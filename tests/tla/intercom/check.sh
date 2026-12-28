@@ -1,20 +1,6 @@
 #!/bin/sh
-# Model-check the Intercom models.
+# Model-check IntercomDiscovery.tla (discovery before the first prompt).
 #
-# IntercomSwitch.tla is experimental.intercom, the personal switch.
-# design-b (the code) and design-a must pass. current, fx before the switch,
-# must break SetSavesTheWord. design-a-starts must break
-# InvalidValueStillStarts: in design a, the rule of every other typed switch,
-# a value of the wrong type refuses the launch; in design b fx ignores that
-# value alone and starts with Intercom off. Each mutant-* plants one bug in
-# design b and must fail the rule named in its verdict below.
-# simulate-ideal (fx config and launches only) and simulate-nonideal (with
-# hand edits) run random walks; SIM_RUNS sets how many (default 20000).
-#
-# tests/tla/drivers/intercom/switch.ts walks the built fx along the walk-*
-# configs.
-#
-# IntercomDiscovery.tla is discovery before the first prompt.
 # discovery-design-b (the code: a record per chat beside a lock its process
 # holds) must pass, alone, with a third process of each kind, with records a
 # scan cannot read, and with three ids. discovery-current, fx before it, must
@@ -36,20 +22,6 @@ CDPATH='' cd -- "$(dirname -- "$0")/."
 
 sim="-simulate num=${SIM_RUNS:-20000} -depth 20 -seed 1"
 tlc_verdicts "$@" <<EOF
-IntercomSwitch current SetSavesTheWord
-IntercomSwitch design-b -
-IntercomSwitch design-a -
-IntercomSwitch design-a-starts InvalidValueStillStarts
-IntercomSwitch mutant-workspace-entry LaunchReadsOnlyProfileTrue
-IntercomSwitch mutant-project LaunchReadsOnlyProfileTrue
-IntercomSwitch mutant-lenient-type LaunchReadsOnlyProfileTrue
-IntercomSwitch mutant-default-on LaunchReadsOnlyProfileTrue
-IntercomSwitch mutant-live-read RunningKeepsLaunchValue
-IntercomSwitch mutant-flip SetSavesTheWord
-IntercomSwitch mutant-refused-write RefusedWritesNothing
-IntercomSwitch mutant-drop-others OthersKept
-IntercomSwitch simulate-ideal simulate $sim
-IntercomSwitch simulate-nonideal simulate $sim
 IntercomDiscovery discovery-current Complete
 IntercomDiscovery discovery-design-b -
 IntercomDiscovery discovery-design-b-off -

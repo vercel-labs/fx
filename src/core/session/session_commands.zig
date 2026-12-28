@@ -193,7 +193,6 @@ fn postCommitResolutionError(
             .invalid_skill_symlink_authorities,
             .invalid_env_allow,
             .invalid_shortcuts,
-            .invalid_intercom,
             .older_tool_placement_words,
             .ignored_project_user_only_setting,
             .legacy_workspace_preferences,
