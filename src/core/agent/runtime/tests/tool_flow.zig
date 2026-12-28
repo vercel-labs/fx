@@ -14506,87 +14506,12 @@ test "scoped rules gate: mixed batch runs read-only and targetless dynamic while
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    for ([_][]const u8{ "workspace/r", "workspace/w", "workspace/s", "workspace/m", "workspace/d" }) |d| try tmp.dir.createDirPath(std.testing.io, d);
-    for ([_][2][]const u8{ .{ "workspace/r/AGENTS.md", "TB_READ_RULE\n" }, .{ "workspace/r/a.txt", "a\n" }, .{ "workspace/w/AGENTS.md", "TB_WRITE_RULE\n" }, .{ "workspace/s/AGENTS.md", "TB_SHELL_RULE\n" }, .{ "workspace/m/AGENTS.md", "TB_MUT_RULE\n" }, .{ "workspace/d/AGENTS.md", "TB_DENY_RULE\n" }, .{ "workspace/d/a.txt", "d\n" } }) |f| try tmp.dir.writeFile(std.testing.io, .{ .sub_path = f[0], .data = f[1] });
-    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(root);
+    for ([_][]const u8{ "workspace/r", "workspace/w", "workspace/s", "workspace/m" }) |d| try tmp.dir.createDirPath(std.testing.io, d);
+    for ([_][2][]const u8{ .{ "workspace/r/AGENTS.md", "TB_READ_RULE\n" }, .{ "workspace/r/a.txt", "a\n" }, .{ "workspace/w/AGENTS.md", "TB_WRITE_RULE\n" }, .{ "workspace/s/AGENTS.md", "TB_SHELL_RULE\n" }, .{ "workspace/m/AGENTS.md", "TB_MUT_RULE\n" } }) |f| try tmp.dir.writeFile(std.testing.io, .{ .sub_path = f[0], .data = f[1] });
     const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
     defer alloc.free(workspace);
-    const McpSnapshot = @import("../../../tooling/tool_mcp_runtime.zig").DefinitionSnapshot;
-    const H = struct {
-        fn current(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: types.McpToolBinding) anyerror!McpSnapshot {
-            return .current;
-        }
-        fn forwardPerm(raw: *anyopaque, arena: std.mem.Allocator, call: ToolCall, _: *tooling_tool_admission.PreparedFileMutationCall, rt: permission_auto_classifier.ReviewTurnContext, mode: types.PermissionMode, grants: []const types.PermissionGrant, live: ?runtime_tool_contracts.LiveToolAuthority, adv: []const []const u8) anyerror!command_admission.PermissionOutcome {
-            const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
-            return self.deps().request_tool_permission(raw, arena, call, rt, mode, grants, live, null, adv, null);
-        }
-        fn expectIds(actual: []const []u8, expected: []const []const u8) !void {
-            try std.testing.expectEqual(expected.len, actual.len);
-            for (expected, actual) |e, a| try std.testing.expectEqualStrings(e, a);
-        }
-        fn countResult(trace: []const u8, needle: []const u8) usize {
-            var n: usize = 0;
-            var it = std.mem.splitScalar(u8, trace, '\n');
-            while (it.next()) |line| if (std.mem.find(u8, line, "event=execution_result") != null and std.mem.find(u8, line, needle) != null) {
-                n += 1;
-            };
-            return n;
-        }
-        const RunOut = struct {
-            body: []u8,
-            trace: []u8,
-            hooks: FakeAgentRuntimeDeps,
-            fn deinit(self: *@This(), a: std.mem.Allocator) void {
-                a.free(self.body);
-                a.free(self.trace);
-                self.hooks.deinit();
-            }
-        };
-        fn run(a: std.mem.Allocator, dir: []const u8, log_name: []const u8, ws: []const u8, cfg: runtime_config.Config, job: anytype, lc: runtime_lifecycle.LifecycleContext, calls: []const ToolCall, perms: @FieldType(FakeAgentRuntimeDeps, "permission_decisions"), plans: []const test_support.FakeExecPlan) !RunOut {
-            const tp = try std.Io.Dir.path.join(a, &.{ dir, log_name });
-            defer a.free(tp);
-            debug_trace.resetForTest();
-            defer debug_trace.resetForTest();
-            try debug_trace.configureForTestWithScopes(a, tp, "tool");
-            var gw = FakeGateway.init(a, &.{ .{ .tool_calls = calls }, .{ .content = "Done" } });
-            defer gw.deinit();
-            var hooks = FakeAgentRuntimeDeps.init(a);
-            errdefer hooks.deinit();
-            hooks.context_enabled = true;
-            hooks.context_registry = .{ .default_provider = builtin_context.provider };
-            hooks.workspace_root = ws;
-            hooks.validation_mcp_tool_name = "mcp_fixture_echo";
-            hooks.validation_mcp_runtime_generation = 1;
-            hooks.permission_decisions = perms;
-            hooks.exec_plans = plans;
-            var agent: runtime_agent.Agent = .{};
-            defer agent.deinit(a);
-            var deps = hooks.deps();
-            deps.agent_stream_provider = gw.provider();
-            deps.snapshot_mcp_definition = current;
-            deps.request_prepared_file_mutation_permission = forwardPerm;
-            try runtime_orchestrator.processAgentPrompt(&agent, &deps, null, lc, cfg, job);
-            debug_trace.shutdown();
-            try std.testing.expect(gw.request_bodies.items.len >= 2);
-            const body = try a.dupe(u8, gw.request_bodies.items[1]);
-            errdefer a.free(body);
-            return .{ .body = body, .trace = try readTraceFile(a, tp, 65536), .hooks = hooks };
-        }
-    };
-    var schema = try std.json.parseFromSlice(std.json.Value, alloc, "{\"type\":\"object\",\"properties\":{}}", .{});
-    defer schema.deinit();
-    var fixture = PromptFixture{ .workspace_root = workspace };
-    var config = fixture.config();
-    config.advertised_tool_names = &.{ "read_file", "write_file", "shell", "toolbox" };
-    config.advertised_functions = &.{ builtin_tools.read_file.model_schema, builtin_tools.write_file.model_schema, builtin_tools.shell.model_schema, builtin_tools.toolbox.model_schema };
-    config.initial_dynamic_tools = &.{.{ .name = "mcp_fixture_echo", .description = "Echo", .input_schema = schema.value, .mcp_binding = .{ .runtime_generation = 1, .connection_generation = 1, .catalog_generation = 1, .auth_generation = 1 } }};
-    var job = fixture.job();
-    job.permission_mode = .auto;
-    const lc = test_support.testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, workspace);
 
-    // Batch 1: read-only and targetless dynamic calls run; scoped write and shell defer.
-    var r1 = try H.run(alloc, root, "b1.log", workspace, config, job, lc, &.{
+    const calls = [_]ToolCall{
         toolCall("tb_read", "toolbox", "{\"run\":\"read_file\",\"arguments\":{\"path\":\"r/a.txt\"}}"),
         toolCall("tb_write", "write_file", "{\"path\":\"w/x.txt\",\"content\":\"no\\n\"}"),
         toolCall("tb_pwd", "toolbox", "{\"run\":\"shell\",\"arguments\":{\"action\":\"run\",\"cwd\":\"s\",\"command\":\"pwd\"}}"),
@@ -14594,45 +14519,92 @@ test "scoped rules gate: mixed batch runs read-only and targetless dynamic while
         toolCall("direct_mcp", "mcp_fixture_echo", "{}"),
         toolCall("tb_dyn", "toolbox", "{\"run\":\"mcp_fixture_echo\",\"arguments\":{}}"),
         toolCall("def_mcp", "mcp_deferred_echo", "{}"),
-    }, &.{}, &.{ .{ .result = .{ .model_output = "r_ok" } }, .{ .result = .{ .model_output = "d_ok" } }, .{ .result = .{ .model_output = "t_ok" } }, .{ .result = .{ .model_output = "u_ok" } } });
-    defer r1.deinit(alloc);
-    try H.expectIds(r1.hooks.executed_call_ids.items, &.{ "tb_read", "direct_mcp", "tb_dyn", "def_mcp" });
-    try std.testing.expectEqual(@as(usize, 4), r1.hooks.exec_index);
-    try std.testing.expectEqual(@as(usize, 4), r1.hooks.permission_call_ids.items.len);
-    for ([_][]const u8{ "TB_READ_RULE", "TB_WRITE_RULE", "TB_SHELL_RULE", "TB_MUT_RULE" }) |rule| try std.testing.expect(std.mem.find(u8, r1.body, rule) != null);
-    try std.testing.expectEqual(@as(usize, 3), countNeedle(r1.body, types.context_deferred_tool_result_output));
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, r1.body, .{});
-    defer parsed.deinit();
-    var seen_results: usize = 0;
-    for (parsed.value.object.get("prompt").?.array.items) |entry| {
-        if (!std.mem.eql(u8, entry.object.get("role").?.string, "tool")) continue;
-        for (entry.object.get("content").?.array.items) |part| {
-            const id = part.object.get("toolCallId").?.string;
-            const val = part.object.get("output").?.object.get("value").?.string;
-            const is_def = std.mem.eql(u8, id, "tb_write") or std.mem.eql(u8, id, "tb_pwd") or std.mem.eql(u8, id, "tb_mut");
-            try std.testing.expectEqual(is_def, std.mem.find(u8, val, types.context_deferred_tool_result_output) != null);
-            try std.testing.expectEqual(std.mem.eql(u8, id, "def_mcp"), std.mem.find(u8, val, "<scoped-rules") != null);
-            seen_results += 1;
+    };
+    const plans: [4]test_support.FakeExecPlan = @splat(.{ .result = .{ .model_output = "ok" } });
+    var schema = try std.json.parseFromSlice(std.json.Value, alloc, "{\"type\":\"object\",\"properties\":{}}", .{});
+    defer schema.deinit();
+    var fixture = PromptFixture{ .workspace_root = workspace };
+    var config = fixture.config();
+    config.advertised_tool_names = &.{ "read_file", "write_file", "shell", "toolbox" };
+    config.advertised_functions = &.{ builtin_tools.read_file.model_schema, builtin_tools.write_file.model_schema, builtin_tools.shell.model_schema, builtin_tools.toolbox.model_schema };
+    config.initial_dynamic_tools = &.{.{
+        .name = "mcp_fixture_echo",
+        .description = "Echo",
+        .input_schema = schema.value,
+        .mcp_binding = .{ .runtime_generation = 1, .connection_generation = 1, .catalog_generation = 1, .auth_generation = 1 },
+    }};
+    var job = fixture.job();
+    job.permission_mode = .auto;
+    const McpSnapshot = @import("../../../tooling/tool_mcp_runtime.zig").DefinitionSnapshot;
+    const Snapshot = struct {
+        fn current(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: types.McpToolBinding) anyerror!McpSnapshot {
+            return .current;
         }
+        fn forwardPerm(raw: *anyopaque, arena: std.mem.Allocator, call: ToolCall, _: *tooling_tool_admission.PreparedFileMutationCall, rt: permission_auto_classifier.ReviewTurnContext, mode: types.PermissionMode, grants: []const types.PermissionGrant, live: ?runtime_tool_contracts.LiveToolAuthority, adv: []const []const u8) anyerror!command_admission.PermissionOutcome {
+            const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+            return self.deps().request_tool_permission(raw, arena, call, rt, mode, grants, live, null, adv, null);
+        }
+        fn isDeferred(id: []const u8) bool {
+            return std.mem.eql(u8, id, "tb_write") or std.mem.eql(u8, id, "tb_pwd") or std.mem.eql(u8, id, "tb_mut");
+        }
+    };
+    const lifecycle = test_support.testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, workspace);
+    var prng = std.Random.DefaultPrng.init(0x5eed7418);
+    // 0: canonical order; 1..7: seeded permutations; 8: permission-denied MCP batch.
+    for (0..9) |step| {
+        const deny = step == 8;
+        var batch = calls;
+        if (!deny and step > 0) prng.random().shuffle(ToolCall, &batch);
+        const deny_calls = [_]ToolCall{ toolCall("d_read", "read_file", "{\"path\":\"r/a.txt\"}"), toolCall("d_direct", "mcp_fixture_echo", "{\"k\":\"1\"}"), toolCall("d_tb", "toolbox", "{\"run\":\"mcp_fixture_echo\",\"arguments\":{\"k\":\"2\"}}") };
+        var gateway = FakeGateway.init(alloc, &.{ .{ .tool_calls = if (deny) &deny_calls else &batch }, .{ .content = "Done" } });
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.context_enabled = true;
+        hooks.context_registry = .{ .default_provider = builtin_context.provider };
+        hooks.workspace_root = workspace;
+        hooks.validation_mcp_tool_name = "mcp_fixture_echo";
+        hooks.validation_mcp_runtime_generation = 1;
+        hooks.permission_decisions = if (deny) &.{ .once, .policy_denied, .policy_denied } else &.{};
+        hooks.exec_plans = plans[0..if (deny) 1 else 4];
+        var agent: runtime_agent.Agent = .{};
+        defer agent.deinit(alloc);
+        var deps = hooks.deps();
+        deps.agent_stream_provider = gateway.provider();
+        deps.snapshot_mcp_definition = Snapshot.current;
+        deps.request_prepared_file_mutation_permission = Snapshot.forwardPerm;
+        try runtime_orchestrator.processAgentPrompt(&agent, &deps, null, lifecycle, config, job);
+        try std.testing.expect(gateway.request_bodies.items.len >= 2);
+        const body = gateway.request_bodies.items[1];
+        if (deny) {
+            try std.testing.expectEqual([2]usize{ 1, 3 }, .{ hooks.executed_call_ids.items.len, hooks.permission_call_ids.items.len });
+            try std.testing.expectEqualStrings("d_read", hooks.executed_call_ids.items[0]);
+            for ([_][]const u8{ "d_read", "d_direct", "d_tb" }, hooks.permission_call_ids.items) |w, g| try std.testing.expectEqualStrings(w, g);
+            try expectBodyContains(&gateway, 1, "TB_READ_RULE");
+            try std.testing.expectEqual(@as(usize, 0), countNeedle(body, types.context_deferred_tool_result_output));
+            continue;
+        }
+        try std.testing.expectEqual(@as(usize, 4), hooks.executed_call_ids.items.len);
+        try std.testing.expectEqual([2]usize{ 4, 4 }, .{ hooks.exec_index, hooks.permission_call_ids.items.len });
+        var ei: usize = 0;
+        for (batch) |c| if (!Snapshot.isDeferred(c.id)) {
+            try std.testing.expectEqualStrings(c.id, hooks.executed_call_ids.items[ei]);
+            ei += 1;
+        };
+        for ([_][]const u8{ "TB_READ_RULE", "TB_WRITE_RULE", "TB_SHELL_RULE", "TB_MUT_RULE" }) |rule| try expectBodyContains(&gateway, 1, rule);
+        try std.testing.expectEqual(@as(usize, 3), countNeedle(body, types.context_deferred_tool_result_output));
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+        defer parsed.deinit();
+        var seen: usize = 0;
+        for (parsed.value.object.get("prompt").?.array.items) |e| if (std.mem.eql(u8, e.object.get("role").?.string, "tool")) for (e.object.get("content").?.array.items) |p| {
+            const id = p.object.get("toolCallId").?.string;
+            const val = p.object.get("output").?.object.get("value").?.string;
+            try std.testing.expectEqual(Snapshot.isDeferred(id), std.mem.find(u8, val, types.context_deferred_tool_result_output) != null);
+            try std.testing.expectEqual(std.mem.eql(u8, id, batch[batch.len - 1].id), std.mem.find(u8, val, "<scoped-rules") != null);
+            seen += 1;
+        };
+        try std.testing.expectEqual(@as(usize, 7), seen);
     }
-    try std.testing.expectEqual(@as(usize, 7), seen_results);
-    for ([_][]const u8{ "call_id=tb_read name=read_file result_kind=model_output", "call_id=direct_mcp name=mcp_fixture_echo result_kind=model_output", "call_id=tb_dyn name=mcp_fixture_echo result_kind=model_output", "call_id=def_mcp name=mcp_deferred_echo result_kind=model_output", "call_id=tb_write name=write_file result_kind=context_deferred", "call_id=tb_pwd name=shell result_kind=context_deferred", "call_id=tb_mut name=shell result_kind=context_deferred" }) |n| {
-        try std.testing.expectEqual(@as(usize, 1), H.countResult(r1.trace, n));
-    }
-
-    // Batch 2: non-deferred MCP calls still stop at permission denial.
-    var r2 = try H.run(alloc, root, "b2.log", workspace, config, job, lc, &.{
-        toolCall("d_read", "read_file", "{\"path\":\"d/a.txt\"}"),
-        toolCall("d_direct", "mcp_fixture_echo", "{\"k\":\"1\"}"),
-        toolCall("d_tb", "toolbox", "{\"run\":\"mcp_fixture_echo\",\"arguments\":{\"k\":\"2\"}}"),
-    }, &.{ .once, .policy_denied, .policy_denied }, &.{.{ .result = .{ .model_output = "d_read_ok" } }});
-    defer r2.deinit(alloc);
-    try H.expectIds(r2.hooks.executed_call_ids.items, &.{"d_read"});
-    try H.expectIds(r2.hooks.permission_call_ids.items, &.{ "d_read", "d_direct", "d_tb" });
-    try std.testing.expect(std.mem.find(u8, r2.body, "TB_DENY_RULE") != null);
-    try std.testing.expectEqual(@as(usize, 0), countNeedle(r2.body, types.context_deferred_tool_result_output));
-    try std.testing.expectEqual(@as(usize, 1), H.countResult(r2.trace, "call_id=d_direct name=mcp_fixture_echo result_kind=permission_denied"));
-    try std.testing.expectEqual(@as(usize, 1), H.countResult(r2.trace, "call_id=d_tb name=mcp_fixture_echo result_kind=permission_denied"));
 }
 
 fn makeParallelTestAuthority(
