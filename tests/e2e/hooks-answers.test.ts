@@ -8,7 +8,7 @@ import { FX_BIN } from "../evals/eval-helpers";
 import { waitForCondition } from "./fixtures/shared-helpers";
 import { expectHookRan, HOOK_TIMEOUT, HookWorld, type HookRun } from "./hook-harness";
 import { spawnFx } from "./fx-spawn";
-import { childExited } from "./hooks-helpers";
+import { childExited } from "./fixtures/wait-helpers";
 import { liveProcessGroupPids, pidWrittenTo, processAlive, signalProcess } from "./process-alive";
 import { rootSessionIds } from "./saved-sessions";
 import {

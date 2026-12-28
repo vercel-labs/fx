@@ -10,7 +10,7 @@ import { fxChildEnv } from "../../../evals/eval-helpers";
 import { waitForCondition } from "../../../e2e/fixtures/shared-helpers";
 import { spawnFx } from "../../../e2e/fx-spawn";
 import { HookWorld, HOOK_TIMEOUT } from "../../../e2e/hook-harness";
-import { makeFifo } from "../../../e2e/hooks-helpers";
+import { makeFifo } from "../../../e2e/fixtures/wait-helpers";
 import { LineQueue } from "../../../e2e/line-queue";
 import { processAlive, signalableProcessId, signalProcess } from "../../../e2e/process-alive";
 import {

@@ -18,7 +18,6 @@ const runtime_telemetry = @import("telemetry.zig");
 const runtime_tool_admission = @import("tool_admission.zig");
 const runtime_tool_contracts = @import("tool_contracts.zig");
 const runtime_tool_presentation = @import("tool_presentation.zig");
-const runtime_user_hooks = @import("user_hooks.zig");
 const runtime_hook_events = @import("hook_events.zig");
 
 const Allocator = std.mem.Allocator;
@@ -41,9 +40,6 @@ pub const StepBatchState = struct {
     /// Turn-scoped identical-failure tracker owned by the orchestrator step
     /// loop. Null disables escalation (tests and non-turn callers).
     identical_failure_escalation: ?*runtime_tool_admission.IdenticalFailureEscalationState = null,
-    /// Old runtime hook state kept for the old module's tests.
-    stop_reason: ?[]const u8 = null,
-    user_hooks: ?*runtime_user_hooks.TurnHooks = null,
     /// The turn's host hook events, which see each executed tool's result; null in tests and outside a turn.
     turn_events: ?*runtime_hook_events.TurnEvents = null,
 };

@@ -13,7 +13,7 @@ const io_mod = @import("../shared/io.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const testing_listener = @import("../shared/testing_listener.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
-const hooks_host = @import("../hooks_host/hooks_host.zig");
+const test_signal = @import("../shared/testing_signal.zig");
 const folder_trust = @import("../folder_trust/folder_trust.zig");
 
 /// The most bytes the footer's working line holds.
@@ -332,7 +332,7 @@ test "a cancelled /hook test prints no result, even for a hook set to block on f
     defer alloc.free(home);
     // The hook writes its pid and sleeps, so only the cancel can end it, and its stop would read as a
     // block-on-failure deny. The cancel waits for that line, so the hook is running when it is stopped.
-    var pid_signal = try hooks_host.test_signal.Signal.create(alloc, home, "hook.pid");
+    var pid_signal = try test_signal.Signal.create(alloc, home, "hook.pid");
     defer pid_signal.deinit(alloc);
     const command = try std.mem.concat(alloc, u8, &.{ "echo $$ > '", pid_signal.path, "'; exec sleep 30" });
     defer alloc.free(command);

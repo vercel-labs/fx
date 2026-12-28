@@ -11,6 +11,7 @@ const input_loop_guard = @import("../../core/shared/input_loop_guard.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const profile_paths = @import("../../core/shared/profile_paths.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
+const testing_fifo = @import("../../core/shared/testing_fifo.zig");
 
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
@@ -634,4 +635,31 @@ test "an untrusted bad project file is a message, while a trusted bad own file s
     const result2 = try report(arena2.allocator(), snapshot2, .elsewhere);
     try std.testing.expect(result2.stop != null);
     try std.testing.expect(std.mem.endsWith(u8, result2.stop.?, hooks_lib.messages.fix_hint));
+}
+
+test "a FIFO own hook file is refused without waiting for a writer" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(std.testing.io, &buf)];
+    const home = try std.Io.Dir.path.join(alloc, &.{ root, "home" });
+    defer alloc.free(home);
+    const workspace = try std.Io.Dir.path.join(alloc, &.{ root, "workspace" });
+    defer alloc.free(workspace);
+    try tmp.dir.createDirPath(std.testing.io, "home/.fx");
+    try tmp.dir.createDirPath(std.testing.io, "workspace");
+    const own_file = try trust.ownFilePath(alloc, home);
+    defer alloc.free(own_file);
+    const fifo = try alloc.allocSentinel(u8, own_file.len, 0);
+    defer alloc.free(fifo);
+    @memcpy(fifo, own_file);
+    try testing_fifo.makeFifo(fifo.ptr);
+
+    var store: folder_trust.Store = .{};
+    defer store.deinit(alloc);
+    var snapshot = try load(alloc, null, home, workspace, .{ .ok = &store }, "session-1", .none);
+    defer snapshot.deinit();
+    try std.testing.expectEqual(steps.LoadState.invalid, snapshot.own.state);
+    try std.testing.expect(snapshot.own.refusal != null);
 }

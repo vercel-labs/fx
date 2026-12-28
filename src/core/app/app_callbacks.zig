@@ -1817,7 +1817,7 @@ pub fn Bindings(comptime App: type) type {
         fn agentPushHookNotice(ctx: *anyopaque, tone: agent_runtime.HookNoticeTone, text: []const u8) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
-            // The hook's text is escaped where the notice is built (user_hooks.zig), so it is safe to draw here (RULES S8).
+            // The hook's text is escaped where the notice is built, so it is safe to draw here (RULES S8).
             try app_worker_runtime.Runtime(App).pushSemanticNotice(app, agent, .{
                 .topic = "hooks",
                 .tone = switch (tone) {

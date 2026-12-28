@@ -1,7 +1,7 @@
 //! The latch a close sets once it saved the turns: from then on nothing that
 //! acts for a turn may start. Every request fx sends holds at the one place
 //! it opens (`net_proxy.open`), every hook holds at the one place the hooks
-//! host runs them (`hooks_host` `Runtime.dispatchOn`), and every tool holds
+//! host runs them, and every tool holds
 //! at its start, so the records the close saved stay the last true state
 //! (`tests/tla/recovery/HeadlessClose.tla` NoStepAfterClose). The closer ends
 //! the process after its save, so outside tests a hold lasts until then.

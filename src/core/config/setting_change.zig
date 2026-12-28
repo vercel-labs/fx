@@ -1,7 +1,6 @@
-//! A setting change that waits for its ConfigChange hooks: which setting
-//! changes, the fields its hooks see, and the text its apply step reads. The
-//! terminal app, `fx acp`, and libfx build the same change for an on/off
-//! setting, so it imports nothing from the screen.
+//! A setting change: which setting changes, its feedback, and the text its
+//! apply step reads. The terminal app, `fx acp`, and libfx build the same
+//! change for an on/off setting, so it imports nothing from the screen.
 
 /// How a setting's apply step reports itself: the feedback the synchronous path gave. `saved`, `named`, and `none`
 /// are the effort's reports; `announce` and `silent` are the statusline's.

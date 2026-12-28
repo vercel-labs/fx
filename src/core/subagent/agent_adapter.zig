@@ -77,7 +77,6 @@ pub const Config = struct {
     /// on; the child's own session receives its captures (D98).
     workspace_capture: ?turn_capture.Target = null,
     /// The parent's hooks runtime, or null when hooks run nowhere on this surface.
-    user_hooks: ?*runtime_lifecycle.UserHooksRuntime = null,
     hooks: ?*host_hooks.Hooks = null,
     /// Whether only hooks a person trusted may run here. Always true in production; the default is the safe value.
     hooks_trust_required: bool = true,
@@ -510,7 +509,6 @@ pub fn run(
                 .subagent_id = trace_context.subagent_id,
             },
             .outcome_allocator = turn.alloc,
-            .user_hooks = config.user_hooks,
             .hooks = config.hooks,
             .trust_required = config.hooks_trust_required,
             .parent_session_id = admission.parent_id,

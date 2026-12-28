@@ -1,8 +1,8 @@
-// Waits for the hook E2E tests. The process and pipe waits resolve on the event they name; `untilChange` polls
+// Waits for E2E tests. The process and pipe waits resolve on the event they name; `untilChange` polls
 // its check with a limit (`waitForCondition`), because Bun's fs.watch can miss a write under load.
 import { type ChildProcess, spawnSync } from "node:child_process";
 import { createReadStream, existsSync, readFileSync } from "node:fs";
-import { FILE_WAIT_TIMEOUT_MS, shownFileState, waitForCondition } from "./fixtures/shared-helpers";
+import { FILE_WAIT_TIMEOUT_MS, shownFileState, waitForCondition } from "./shared-helpers";
 
 // Resolves true once `child` has exited, and at once when it already has.
 export function childExited(child: ChildProcess): Promise<boolean> {
@@ -10,7 +10,7 @@ export function childExited(child: ChildProcess): Promise<boolean> {
   return new Promise((resolve) => child.once("exit", () => resolve(true)));
 }
 
-// Creates a named pipe. A hook script opens it for writing with `exec 3> '<path>'`, so every process the
+// Creates a named pipe. A hook or test script opens it for writing with `exec 3> '<path>'`, so every process the
 // script starts inherits fd 3.
 export function makeFifo(path: string): void {
   const made = spawnSync("mkfifo", [path]);
@@ -30,7 +30,7 @@ export function untilWritersGone(fifo: string): Promise<boolean> {
 
 // Resolves once `ready()` holds, which it checks every 25 ms, and fails after `timeoutMs` with what `dir`
 // holds and `describe`, what the test waits for. It does not wait on `dir`'s change events: Bun can report a
-// file's creation and not the write right after it, as a hook's `echo $$ > path` makes, so a check that ran
+// file's creation and not the write right after it, as a script's `echo $$ > path` makes, so a check that ran
 // between the two would never run again. It reads `dir` only for the failure, and never opens a fifo there.
 export async function untilChange(
   dir: string,
@@ -42,7 +42,7 @@ export async function untilChange(
   throw new Error(`${dir} did not show ${describe} within ${timeoutMs} ms. It holds:\n${shownFileState(dir)}`);
 }
 
-// Whether a hook's `echo $$ > path` has written its whole pid line, not only created the file.
+// Whether a script's `echo $$ > path` has written its whole pid line, not only created the file.
 export function pidWritten(path: string): boolean {
   return existsSync(path) && readFileSync(path, "utf8").endsWith("\n");
 }

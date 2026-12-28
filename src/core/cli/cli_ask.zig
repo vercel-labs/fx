@@ -43,7 +43,6 @@ const runtime_lifecycle = @import("../agent/runtime/lifecycle.zig");
 const notification_contract = @import("../notifications/notification_contract.zig");
 const io_mod = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
-const hooks_host = @import("../hooks_host/hooks_host.zig");
 const host_hooks = @import("../../host/hooks/hooks.zig");
 const folder_trust = @import("../folder_trust/folder_trust.zig");
 const closer = @import("../agent/runtime/closer.zig");
@@ -186,10 +185,9 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
         // After a close signal, the closer saves the turn open and ends fx by that signal. A cancel now would end
         // the turn the close leaves open for the next launch (`tests/tla/recovery/HeadlessClose.tla` CloseResumes).
         if (closer.closeTaken()) return;
-        // Stops the hook groups too, so a hook that runs after the cancel ends with the turn (RULES D7). A
-        // cancel stops only what the turns own: fx's own children, a terminal or a server, are left to fx's exit,
+        // The turn's hooks and commands watch this flag and end their own process groups (RULES D7). A cancel
+        // stops only what the turns own: fx's own children, a terminal or a server, are left to fx's exit,
         // which ends each by its own stop (`tests/tla/recovery/HeadlessClose.tla` CancelScope).
-        hooks_host.killLiveGroups();
         cancel_requested.store(true, .seq_cst);
         // The session's cancel marker writes the turn's durable cancel
         // mark; this handler only asks for it and wakes the marker: atomic
@@ -208,7 +206,7 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
         // On the closer thread this is plain code, and the drop is traced.
         ask_presentation.dropOpenPasteAtClose(closer.onCloserThread());
         ask_presentation.giveBackTerminal();
-        hooks_host.exitBySignal(sig);
+        host_hooks.exitBySignal(sig);
     }
 
     const Scope = struct {
@@ -601,7 +599,7 @@ const ToolCallRecord = struct {
     result_preview: ?ask_tool_call_json.ResultPreview = null,
     /// The tool's own whole output, masked before any cut, so a secret whose
     /// key the runtime's budget cut away stays masked. `result` shows it
-    /// only when no PostToolUse hook replaced the output.
+    /// once the runtime settles the call.
     own_result_preview: ?ask_tool_call_json.ResultPreview = null,
     action: ?ShellAction = null,
     error_category: ?workspace_diagnostics.ToolCallOutcome = null,
@@ -620,17 +618,12 @@ const ToolCallClock = struct {
     ended_ms: ?i64 = null,
 };
 
-/// One call the runtime settled: its `tool_result` observation. A hook's
-/// replacement is masked on its own, as `preview`; otherwise the record's
-/// own masked output stands for what the model read.
+/// One call the runtime settled: its `tool_result` observation.
 const FinalToolResult = struct {
     call_id: []u8,
-    hook_replaced: bool,
-    preview: ?ask_tool_call_json.ResultPreview,
 
     fn deinit(self: FinalToolResult, alloc: Allocator) void {
         alloc.free(self.call_id);
-        if (self.preview) |preview| preview.deinit(alloc);
     }
 };
 
@@ -3028,7 +3021,6 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             .workspace_root = startup.workspace_root,
             .access_scope = ctx.workspace_access.scope(ctx.workspace_root),
             .context_limits = ctx.context_limits,
-            .instruction_filter = null,
             .read_policy = read_rules.policy(),
         });
         try ctx.checkCancellation();
@@ -3514,9 +3506,9 @@ fn takeToolCallRecords(ctx: *AskContext, alloc: Allocator) ![]ToolCallRecord {
 
 /// Gives each record the result of its call: the n-th record of a call id
 /// takes the n-th settled result of that id, since both keep the order the
-/// calls settled in. A hook's replacement shows when a hook replaced the
-/// output, else the record's own masked output; a record the runtime never
-/// settled shows none. Results left over, for a call with no record, are freed.
+/// calls settled. The record's own masked output shows when the runtime
+/// settled the call; a record it never settled shows none. Results left over,
+/// for a call with no record, are freed.
 fn attachFinalResultsLocked(ctx: *AskContext) void {
     var used = std.bit_set.Dynamic.initEmpty(ctx.alloc, ctx.final_tool_results.items.len) catch {
         // Out of memory: the records go out without `result`, never with the tool's own output.
@@ -3533,13 +3525,8 @@ fn attachFinalResultsLocked(ctx: *AskContext) void {
         for (ctx.final_tool_results.items, 0..) |*final, index| {
             if (used.isSet(index) or !std.mem.eql(u8, final.call_id, record.call_id)) continue;
             used.set(index);
-            if (final.hook_replaced) {
-                record.result_preview = final.preview;
-                final.preview = null;
-            } else {
-                record.result_preview = own;
-                own_shown = true;
-            }
+            record.result_preview = own;
+            own_shown = true;
             break;
         }
         if (!own_shown) if (own) |preview| preview.deinit(ctx.alloc);
@@ -3553,8 +3540,8 @@ fn clearFinalResultsLocked(ctx: *AskContext) void {
 }
 
 /// The observer that `agentRuntimeDeps` hands the runtime in `--json` and
-/// `--stream-events` modes, so `result` shows only the output the model
-/// read after PostToolUse hooks.
+/// `--stream-events` modes, so `result` shows only the calls the runtime
+/// settled.
 fn toolResultObserver(ctx: *AskContext) *observation.Observer {
     ctx.tool_result_observer = .{ .sink = .{ .context = @ptrCast(ctx), .emit_fn = observeToolResult } };
     return &ctx.tool_result_observer;
@@ -3566,23 +3553,19 @@ fn observeToolResult(raw_ctx: *anyopaque, _: usize, event: observation.Event) vo
         .tool_result => |value| value,
         else => return,
     };
-    appendFinalToolResult(ctx, result.call.id, result.output, result.hook_replaced) catch |err| {
+    appendFinalToolResult(ctx, result.call.id) catch |err| {
         // The record then has no `result`, never the tool's own output.
         debug_trace.logf("cli_ask", "tool-call final result dropped name={s} err={s}", .{ result.call.name, @errorName(err) });
     };
 }
 
-/// Notes that the runtime settled `call_id`. A hook's replacement is masked
-/// here, on its own; the tool's own output was masked whole when its record
-/// was made, before the runtime's budget could cut a secret from its key.
-fn appendFinalToolResult(ctx: *AskContext, call_id: []const u8, output: []const u8, hook_replaced: bool) Allocator.Error!void {
-    const preview = if (hook_replaced) try ask_tool_call_json.previewResult(ctx.alloc, output) else null;
-    errdefer if (preview) |value| value.deinit(ctx.alloc);
+/// Notes that the runtime settled `call_id`.
+fn appendFinalToolResult(ctx: *AskContext, call_id: []const u8) Allocator.Error!void {
     const owned_id = try ctx.alloc.dupe(u8, call_id);
     errdefer ctx.alloc.free(owned_id);
     ctx.tool_call_records_mutex.lockUncancelable(io_mod.getIo());
     defer ctx.tool_call_records_mutex.unlock(io_mod.getIo());
-    try ctx.final_tool_results.append(ctx.alloc, .{ .call_id = owned_id, .hook_replaced = hook_replaced, .preview = preview });
+    try ctx.final_tool_results.append(ctx.alloc, .{ .call_id = owned_id });
 }
 
 fn agentRuntimeDeps(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
@@ -13043,7 +13026,6 @@ test "fx ask json gives each tool call its call id, masked arguments, times, and
         .call = .{ .id = "call_shell_1", .name = "shell", .arguments_json = "{}" },
         .output = model_output,
         .status = .success,
-        .hook_replaced = false,
     } });
 
     const result = try takePromptRunResult(&ctx, alloc);
@@ -13074,7 +13056,7 @@ test "fx ask json gives each tool call its call id, masked arguments, times, and
     try std.testing.expect(result_object.get("truncated").?.bool);
 }
 
-test "fx ask json shows a tool call's final output after a hook replaced it, never the tool's own output" {
+test "fx ask json shows a tool call's own final output, and none for a call the runtime never settled" {
     const alloc = std.testing.allocator;
     var ctx = AskContext.init(alloc, testConfig(), .{
         .context_registry = test_no_context_registry,
@@ -13085,23 +13067,20 @@ test "fx ask json shows a tool call's final output after a hook replaced it, nev
     const deps = agentRuntimeDeps(&ctx);
     const observer = deps.observer orelse return error.MissingObserver;
 
-    // The tool's own output reaches the record first; the hook's replacement
-    // is what the runtime settles and observes.
-    try appendToolCallRecord(&ctx, .{ .id = "read_1", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" }, "success", .{ .model_output = "CONFIDENTIAL-RAW" }, null, null);
-    observer.emit(.{ .tool_result = .{ .call = .{ .id = "read_1", .name = "read_file", .arguments_json = "{}" }, .output = "sanitized by hook", .status = .success, .hook_replaced = true } });
+    try appendToolCallRecord(&ctx, .{ .id = "read_1", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" }, "success", .{ .model_output = "FIRST-RAW" }, null, null);
+    observer.emit(.{ .tool_result = .{ .call = .{ .id = "read_1", .name = "read_file", .arguments_json = "{}" }, .output = "FIRST-RAW", .status = .success } });
     // A reused id takes its own final output, in order.
-    try appendToolCallRecord(&ctx, .{ .id = "read_1", .name = "read_file", .arguments_json = "{\"path\":\"b.txt\"}" }, "success", .{ .model_output = "CONFIDENTIAL-RAW-2" }, null, null);
-    observer.emit(.{ .tool_result = .{ .call = .{ .id = "read_1", .name = "read_file", .arguments_json = "{}" }, .output = "second", .status = .success, .hook_replaced = true } });
+    try appendToolCallRecord(&ctx, .{ .id = "read_1", .name = "read_file", .arguments_json = "{\"path\":\"b.txt\"}" }, "success", .{ .model_output = "SECOND-RAW" }, null, null);
+    observer.emit(.{ .tool_result = .{ .call = .{ .id = "read_1", .name = "read_file", .arguments_json = "{}" }, .output = "SECOND-RAW", .status = .success } });
     // A call the runtime never settled has no result.
-    try appendToolCallRecord(&ctx, .{ .id = "unsettled", .name = "read_file", .arguments_json = "{}" }, "success", .{ .model_output = "CONFIDENTIAL-RAW-3" }, null, null);
+    try appendToolCallRecord(&ctx, .{ .id = "unsettled", .name = "read_file", .arguments_json = "{}" }, "success", .{ .model_output = "UNSETTLED-RAW" }, null, null);
 
     const result = try takePromptRunResult(&ctx, alloc);
     defer result.deinit(alloc);
     const rendered = try renderFinalJsonResult(alloc, result);
     defer alloc.free(rendered);
-    try std.testing.expect(std.mem.find(u8, rendered, "CONFIDENTIAL") == null);
-    try std.testing.expectEqualStrings("sanitized by hook", result.tool_calls[0].result_preview.?.text);
-    try std.testing.expectEqualStrings("second", result.tool_calls[1].result_preview.?.text);
+    try std.testing.expectEqualStrings("FIRST-RAW", result.tool_calls[0].result_preview.?.text);
+    try std.testing.expectEqualStrings("SECOND-RAW", result.tool_calls[1].result_preview.?.text);
     try std.testing.expect(result.tool_calls[2].result_preview == null);
 }
 
@@ -13120,7 +13099,7 @@ test "fx ask json masks a tool's whole output before the runtime's budget can cu
     const own_output = "1\tname: demo\n2\tdeploy_token:\n3\t  opaque-head-part\n4\t  opaque-tail-part\n";
     const budgeted = "1\tname: demo\n[... output cut ...]\n4\t  opaque-tail-part\n";
     try appendToolCallRecord(&ctx, .{ .id = "big", .name = "read_file", .arguments_json = "{\"path\":\"c.yaml\"}" }, "success", .{ .model_output = own_output }, null, null);
-    observer.emit(.{ .tool_result = .{ .call = .{ .id = "big", .name = "read_file", .arguments_json = "{}" }, .output = budgeted, .status = .success, .hook_replaced = false } });
+    observer.emit(.{ .tool_result = .{ .call = .{ .id = "big", .name = "read_file", .arguments_json = "{}" }, .output = budgeted, .status = .success } });
 
     const result = try takePromptRunResult(&ctx, alloc);
     defer result.deinit(alloc);
@@ -16288,7 +16267,6 @@ test "fx ask shows the same start and end times for a tool call in its stream ev
         .call = .{ .id = "denied", .name = "read_file", .arguments_json = "{}" },
         .output = "denied",
         .status = .failure,
-        .hook_replaced = false,
     } });
     try appendToolCallRecord(&ctx, .{ .id = "denied", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" }, "error", .{ .status = .failure, .model_output = "denied" }, .rejected, "rejected");
 

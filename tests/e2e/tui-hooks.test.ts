@@ -22,7 +22,7 @@ import {
   TmuxSession,
   tmuxAvailable,
 } from "./tmux-helpers";
-import { makeFifo, pidWritten, untilChange, untilWritersGone } from "./hooks-helpers";
+import { makeFifo, pidWritten, untilChange, untilWritersGone } from "./fixtures/wait-helpers";
 import { Profile } from "./shell-sessions";
 import { PtySession } from "./pty-session";
 import { waitForNewTraceReport } from "./trace-report";

@@ -5,7 +5,7 @@ const wait = @import("core/wait/wait.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const io_mod = @import("core/shared/io.zig");
-const hooks_host = @import("core/hooks_host/hooks_host.zig");
+const host_hooks = @import("host/hooks/hooks.zig");
 const self_exe = @import("core/shared/self_exe.zig");
 const profile_paths = @import("core/shared/profile_paths.zig");
 const terminal_env = @import("core/shared/terminal_env.zig");
@@ -1566,7 +1566,7 @@ const App = struct {
     /// handoff is owned by the caller.
     pub fn shutdownForProcessExit(self: *App, upgrade: ?app_entry_runtime.Upgrade) app_session_runtime.ShutdownOutcome {
         // The process ends here, so every session closed below reports exit, whatever brought it here. A hangup
-        // closes without setting should_exit, and its SessionEnd hooks would otherwise run as a switch.
+        // closes without setting should_exit.
         self.should_exit = true;
         // Before taking owed notices and handing the terminal back, write any
         // transcript rows still owed to the primary screen/scrollback (for
@@ -8529,7 +8529,7 @@ fn runAcpServer(_: ?*anyopaque, alloc: Allocator, cfg: acp_runner.Config) anyerr
     // stops the hook groups and ends fx by the signal (`tests/tla/recovery/HeadlessClose.tla`).
     // Every close asks the MCP servers to end before it kills them.
     closer.setSignalChildren(mcp_host.signalServersForExit, mcp_host.serversLeftForExit);
-    var close_signals = closer.installAll(hooks_host.exitBySignal);
+    var close_signals = closer.installAll(host_hooks.exitBySignal);
     defer close_signals.restore();
     // Before the signals go back: a server that ends after fx took a close signal, even before the
     // save, waits for the closer to end fx by that signal (`closer.claimExit`).
@@ -14430,9 +14430,6 @@ test {
     _ = @import("core/agent/runtime/journal.zig");
     _ = @import("core/session/libfx_journal.zig");
     _ = @import("mcp/mcp.zig");
-    _ = @import("hooks/hooks.zig");
-    _ = @import("core/hooks_host/hooks_host.zig");
-    _ = @import("core/hooks_host/decoder_tests.zig");
     _ = @import("core/mcp_host/host.zig");
     _ = @import("core/mcp_host/runtime.zig");
     _ = @import("core/app/app_mcp_runtime.zig");
@@ -14475,7 +14472,6 @@ test {
     _ = @import("core/agent/runtime/prompt_context.zig");
     _ = @import("core/agent/runtime/runtime_context.zig");
     _ = @import("core/agent/runtime/effort_anchor.zig");
-    _ = @import("core/agent/runtime/user_hooks.zig");
     _ = @import("core/app/app_agent_runtime.zig");
     _ = @import("core/app/app_auth_runtime.zig");
     _ = auth_runtime;

@@ -4,7 +4,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { FX_BIN, runTeardown } from "../evals/eval-helpers";
 import { expectHookRan, type HookEntry, type HookEvent, HookWorld, type HookRun } from "./hook-harness";
-import { makeFifo, pidWritten, untilChange, untilWritersGone } from "./hooks-helpers";
+import { makeFifo, pidWritten, untilChange, untilWritersGone } from "./fixtures/wait-helpers";
 import { liveProcessGroupPids, processAlive } from "./process-alive";
 import { readSteps } from "../tla/drivers/hooks/steps";
 import { waitForCondition } from "./fixtures/shared-helpers";

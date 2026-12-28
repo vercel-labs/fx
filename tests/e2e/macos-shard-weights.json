@@ -22,7 +22,6 @@
   { "file": "google-sign-in.test.ts", "weight": 42 },
   { "file": "hooks-acp.test.ts", "weight": 20 },
   { "file": "hooks-answers.test.ts", "weight": 30 },
-  { "file": "hooks-ask.test.ts", "weight": 2 },
   { "file": "hooks-broken.test.ts", "weight": 40 },
   { "file": "hooks-cli.test.ts", "weight": 1 },
   { "file": "hooks-commands.test.ts", "weight": 5 },

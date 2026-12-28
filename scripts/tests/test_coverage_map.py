@@ -133,7 +133,7 @@ class GroupCoverageTests(unittest.TestCase):
             select_checks.Group("macos", ("src/m.zig",), (), measure=select_checks.Measure("e2e", ("a.test.ts",))),
             select_checks.Group("sdk", ("src/acp/",), (), measure=select_checks.Measure("libfx", ("npm run --prefix sdk test:node-napi",)), seconds=480),
             select_checks.Group("fuzz:x", ("src/x.zig",), (), measure=select_checks.Measure("zig-test", "x")),
-            select_checks.Group("tla-hooks", ("src/hooks/",), ()),
+            select_checks.Group("tla-model", ("src/model/",), ()),
         ]
         jobs = coverage_map.plan(manifest, ["a.test.ts", "b.test.ts"], 900, groups)
         flat = sorted(check for job in jobs for check in job)

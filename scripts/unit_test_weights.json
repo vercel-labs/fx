@@ -7,7 +7,6 @@
     "core/auth": 12.0,
     "core/execution": 83.3,
     "core/flight_recorder": 5.1,
-    "core/hooks_host": 7.4,
     "core/images": 5.1,
     "core/mcp": 9.3,
     "core/mcp_host": 34.0,

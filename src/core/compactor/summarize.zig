@@ -137,7 +137,7 @@ pub const Request = struct {
     counter: ?*progress.Counter = null,
     /// These turns are the compaction's last part, whose sections count.
     last_part: bool = true,
-    /// Extra instructions for the summary, such as the user's PreCompact hooks gave; null for none.
+    /// Extra instructions for the summary; null for none.
     instructions: ?[]const u8 = null,
     /// False asks no model: the turns are saved and written out with their
     /// user messages, final replies and tool lines exact, and no notes. The

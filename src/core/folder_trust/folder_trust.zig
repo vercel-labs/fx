@@ -1,6 +1,6 @@
 //! Folder trust: the trust file `~/.fx/hooks-trust.json`, its lock, the folders the person trusted, the
 //! refusal rule that `/trust` and `.mcp.json` share, and the folder review that `/trust` uses. The old user
-//! hooks keep their approval rule on top, in `src/core/hooks_host/trust.zig`.
+//! Hook trust keeps its approval rule on top.
 
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");

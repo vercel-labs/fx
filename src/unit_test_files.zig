@@ -99,7 +99,6 @@ test {
     _ = @import("core/agent/runtime/tool_batch.zig");
     _ = @import("core/agent/runtime/tool_contracts.zig");
     _ = @import("core/agent/runtime/tool_presentation.zig");
-    _ = @import("core/agent/runtime/user_hooks.zig");
     _ = @import("core/agent/runtime/vision_contracts.zig");
     _ = @import("core/agent/runtime/vision_executor.zig");
     _ = @import("core/agent/stream_provider.zig");
@@ -121,6 +120,7 @@ test {
     _ = @import("core/app/app_entry_runtime.zig");
     _ = @import("core/app/app_folder_trust_runtime.zig");
     _ = @import("core/app/app_hook_job_runtime.zig");
+    _ = @import("core/app/app_hooks_runtime.zig");
     _ = @import("core/app/app_host_calls.zig");
     _ = @import("core/app/app_host_config_runtime.zig");
     _ = @import("core/app/app_input_runtime.zig");
@@ -295,15 +295,6 @@ test {
     _ = @import("core/github/git_context.zig");
     _ = @import("core/github/github_publish.zig");
     _ = @import("core/github/github_workflows.zig");
-    _ = @import("core/hooks_host/decoder_tests.zig");
-    _ = @import("core/hooks_host/exit_signals.zig");
-    _ = @import("core/hooks_host/folder_trust.zig");
-    _ = @import("core/hooks_host/live_groups.zig");
-    _ = @import("core/hooks_host/loader.zig");
-    _ = @import("core/hooks_host/process.zig");
-    _ = @import("core/hooks_host/runtime.zig");
-    _ = @import("core/hooks_host/test_signal.zig");
-    _ = @import("core/hooks_host/trust.zig");
     _ = @import("core/hosts/browser_capabilities.zig");
     _ = @import("core/hosts/host.zig");
     _ = @import("core/hosts/host_attachments.zig");
@@ -625,6 +616,7 @@ test {
     _ = @import("core/shared/testing_event.zig");
     _ = @import("core/shared/testing_listener.zig");
     _ = @import("core/shared/testing_pid.zig");
+    _ = @import("core/shared/testing_signal.zig");
     _ = @import("core/shared/testing_signal_storm.zig");
     _ = @import("core/shared/testing_threads.zig");
     _ = @import("core/shared/testing_timeout.zig");
@@ -810,16 +802,9 @@ test {
     _ = @import("gateway/xai_grok.zig");
     _ = @import("gateway/xai_grok_models.zig");
     _ = @import("gateway/xai_grok_permission_reviewer.zig");
-    _ = @import("hooks/answer.zig");
-    _ = @import("hooks/config.zig");
-    _ = @import("hooks/engine.zig");
-    _ = @import("hooks/event.zig");
-    _ = @import("hooks/limits.zig");
-    _ = @import("hooks/match.zig");
-    _ = @import("hooks/merge.zig");
-    _ = @import("hooks/protocol.zig");
     _ = @import("host/hooks/commands.zig");
     _ = @import("host/hooks/contract_test.zig");
+    _ = @import("host/hooks/exit_signals.zig");
     _ = @import("host/hooks/loader.zig");
     _ = @import("host/hooks/log.zig");
     _ = @import("host/hooks/process.zig");
